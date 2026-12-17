@@ -28,7 +28,12 @@ from access_control.decisions import AccessService
 from access_control.entities import PersonPrincipal
 from access_control.starter_profiles import apply_starter_profile
 from custom_agents import access_request_runtime, access_runtime
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+)
 from custom_agents.protocol1_control_work import DecodedAccessDecision
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
@@ -151,15 +156,16 @@ def make_agent(
         task_manager=manager,
         instance_root=None,
         test_task_id=task_id,  # the task the agent is running now
-        _interrupted_turn_sessions={},
         paused=False,
         is_executing=False,
         main_lane_busy=False,  # the main lane (runtime_hosting.agent_execution)
         should_exit=asyncio.Event(),
         logger=logging.getLogger(f"test.{agent_type}"),
         stores=AgentStoreRegistry(),
-        _pending_work_task=None,
-        _continue_pending_work=AsyncMock(),
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(),
+        strands_runtime=AgentStrandsRuntimeState(),
+        continue_pending_work=AsyncMock(),
     )
     return agent
 
@@ -281,30 +287,30 @@ async def test_an_access_interrupt_waits_here_and_a_decision_resumes_the_task(st
     decision = _decoded_decision(request_id, task_id, "granted")
     outcome = await access_request_runtime.handle_access_decision(worker, decision=decision)
     assert outcome == "resumed_live"
-    steering = worker._pending_interrupt_responses[task_id]
+    steering = worker.turn_execution.pending_interrupt_responses[task_id]
     assert steering.interrupt_responses[0]["response"]["status"] == "granted"
-    session = worker._interrupted_turn_sessions[task_id]
+    session = worker.turn_execution.interrupted_turn_sessions[task_id]
     assert session.pending_recovery_directive
     assert manager.read_runtime_resume_directive(task_id) == session.pending_recovery_directive
     # Handler returned before the turn; the retained drain runs it.
-    worker._continue_pending_work.assert_not_awaited()
-    await asyncio.wait_for(worker._pending_work_task, 2)
-    worker._continue_pending_work.assert_awaited()
+    worker.continue_pending_work.assert_not_awaited()
+    await asyncio.wait_for(worker.pending_work.task, 2)
+    worker.continue_pending_work.assert_awaited()
 
     # After a restart there is no live turn: the task resumes from a byte-identical directive (C04 dedupe).
-    worker._interrupted_turn_sessions.clear()
-    worker._pending_interrupt_responses.clear()
-    worker._continue_pending_work.reset_mock()
-    worker._pending_work_task = None
+    worker.turn_execution.interrupted_turn_sessions.clear()
+    worker.turn_execution.pending_interrupt_responses.clear()
+    worker.continue_pending_work.reset_mock()
+    worker.pending_work.task = None
     assert await access_request_runtime.handle_access_decision(worker, decision=decision) == "resumed_from_directive"
     assert get_human_interaction_blocker(manager, task_id) is None
     assert manager.get_task_info(task_id).state == ProgressState.ACCEPTED
     # Byte-identical directive deduplicated to one copy instead of stacking (C04).
     assert manager.read_runtime_resume_directive(task_id) == session.pending_recovery_directive
     # The decision's handler returned before the turn; the retained drain runs it.
-    worker._continue_pending_work.assert_not_awaited()
-    await asyncio.wait_for(worker._pending_work_task, 2)
-    worker._continue_pending_work.assert_awaited()
+    worker.continue_pending_work.assert_not_awaited()
+    await asyncio.wait_for(worker.pending_work.task, 2)
+    worker.continue_pending_work.assert_awaited()
 
 
 def test_a_request_is_withdrawn_when_its_task_ends_first(storage, tmp_path) -> None:
@@ -382,10 +388,10 @@ def _restarted(worker):
 
     restarted = SimpleNamespace(**vars(worker))
     restarted.id = "agent-WebResearchAgent-after-restart"
-    restarted._interrupted_turn_sessions = {}
+    restarted.turn_execution.interrupted_turn_sessions = {}
     restarted.should_exit = asyncio.Event()
-    restarted._pending_work_task = None
-    restarted._continue_pending_work = AsyncMock()
+    restarted.pending_work.task = None
+    restarted.continue_pending_work = AsyncMock()
     return restarted
 
 
@@ -410,7 +416,7 @@ async def test_a_decision_made_while_the_agent_restarted_still_resumes_its_task(
     assert get_human_interaction_blocker(worker.task_manager, task_id) is None
     assert worker.task_manager.get_task_info(task_id).state == ProgressState.ACCEPTED
     await asyncio.sleep(0)
-    restarted._continue_pending_work.assert_awaited()  # queued, not run inside the scheduler pass
+    restarted.continue_pending_work.assert_awaited()  # queued, not run inside the scheduler pass
     assert await access_request_runtime.resume_decided_access_waits(restarted, now=200.0) == 0
 
 
@@ -493,9 +499,9 @@ async def test_an_approval_refused_when_applied_resumes_the_task_with_the_refusa
     # The live turn is answered through its interrupt with the refusal (and durable recovery directive).
     decision = _decoded_decision(request_id, task_id, "refused")
     assert await access_request_runtime.handle_access_decision(worker, decision=decision) == "resumed_live"
-    response = worker._pending_interrupt_responses[task_id].interrupt_responses[0]["response"]
+    response = worker.turn_execution.pending_interrupt_responses[task_id].interrupt_responses[0]["response"]
     assert response["status"] == "refused" and reason.rstrip(".") in response["reason"]
-    await asyncio.wait_for(worker._pending_work_task, 2)
+    await asyncio.wait_for(worker.pending_work.task, 2)
 
     # The resumed tool call reads the store and returns the refusal; it does not ask again.
     context = Context()
@@ -507,16 +513,16 @@ async def test_an_approval_refused_when_applied_resumes_the_task_with_the_refusa
     assert not decide(worker, "create_scheduled_job", {}).allowed
 
     # After a restart there is no live turn: the directive carries the reason.
-    worker._interrupted_turn_sessions.clear()
-    worker._pending_interrupt_responses.clear()
-    worker._pending_work_task = None
+    worker.turn_execution.interrupted_turn_sessions.clear()
+    worker.turn_execution.pending_interrupt_responses.clear()
+    worker.pending_work.task = None
     assert await access_request_runtime.handle_access_decision(worker, decision=decision) == "resumed_from_directive"
     manager = worker.task_manager
     assert get_human_interaction_blocker(manager, task_id) is None
     assert manager.get_task_info(task_id).state == ProgressState.ACCEPTED
     directive = manager.read_runtime_resume_directive(task_id) or ""
     assert '"status": "refused"' in directive and "data/reports/q1.csv" in directive
-    await asyncio.wait_for(worker._pending_work_task, 2)
+    await asyncio.wait_for(worker.pending_work.task, 2)
 
 
 @pytest.mark.asyncio
@@ -553,7 +559,7 @@ async def test_a_batch_resumed_after_a_restart_learns_each_decision_and_the_refu
     assert requests.decide(granted_id, OWNER, AccessReviewChoice.APPROVE).status is AccessRequestStatus.GRANTED
     assert requests.decide(refused_id, OWNER, AccessReviewChoice.APPROVE).status is AccessRequestStatus.REFUSED
 
-    worker._interrupted_turn_sessions.clear()  # restarted: no live turn
+    worker.turn_execution.interrupted_turn_sessions.clear()  # restarted: no live turn
     decision = _decoded_decision(refused_id, task_id, "refused")
     assert await access_request_runtime.handle_access_decision(worker, decision=decision) == "resumed_from_directive"
 
@@ -565,7 +571,7 @@ async def test_a_batch_resumed_after_a_restart_learns_each_decision_and_the_refu
     assert by_id[granted_id]["status"] == "granted" and "reason" not in by_id[granted_id]
     assert by_id[refused_id]["status"] == "refused" and "data/reports/q1.csv" in by_id[refused_id]["reason"]
     assert "refused when applied only with the corrected target" in directive
-    await asyncio.wait_for(worker._pending_work_task, 2)
+    await asyncio.wait_for(worker.pending_work.task, 2)
 
 
 def test_advance_approval_for_knowledge_pages_is_never_asked_for_one_use() -> None:
@@ -616,8 +622,8 @@ async def test_a3_missing_access_request_row_resumes_with_note_and_respects_cust
     directive = worker.task_manager.read_runtime_resume_directive(task_id) or ""
     assert request_id in directive and "no longer exist" in directive
     assert "event=access_request_missing_row" in caplog.text
-    assert task_id not in worker._interrupted_turn_sessions
-    await asyncio.wait_for(worker._pending_work_task, 2)
+    assert task_id not in worker.turn_execution.interrupted_turn_sessions
+    await asyncio.wait_for(worker.pending_work.task, 2)
 
     # 2. Batch wait: one deleted row + one WAITING sibling waits until sibling is decided, then resumes with both.
     worker_b, first_id, task_b = await _waiting_on_request(storage, tmp_path / "batch")
@@ -654,4 +660,4 @@ async def test_a3_missing_access_request_row_resumes_with_note_and_respects_cust
     by_id = {item["access_request_id"]: item for item in summaries}
     assert by_id[first_id]["status"] == "missing"
     assert by_id[second_id]["status"] == "granted"
-    await asyncio.wait_for(worker_b._pending_work_task, 2)
+    await asyncio.wait_for(worker_b.pending_work.task, 2)

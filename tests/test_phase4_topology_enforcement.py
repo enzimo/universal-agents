@@ -17,6 +17,10 @@ import pytest
 
 from access_control.authority_verifier import use_process_verifier
 from runtime_settings.instance_config import GatewayInstanceConfig
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentTurnExecutionState,
+)
 from custom_agents.live_controls import _may_probe_task
 from custom_agents.protocol1_routing import (
     DEFAULT_THREAD_TOPOLOGY,
@@ -952,9 +956,9 @@ async def test_c05_notify_user_refuses_delegated_worker_plainly_and_allows_direc
         task_manager=fake_tm,
         _protocol1_work_bridge=worker_bridge,
         _protocol1_default_edge="web",
-        _runtime_loop=asyncio.get_running_loop(),
+        turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
         should_exit=asyncio.Event(),
-        _owned_tasks=set(),
+        pending_work=AgentPendingWorkState(owned_tasks=set()),
         logger=logging.getLogger("test.c05.worker"),
         test_task_id="sub_c05",
     )

@@ -84,8 +84,8 @@ def _lead(tmp_path, monkeypatch, *, children: int, interactive: bool = True, par
 
     agent._p1_harness = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
     agent._execution_gate = _ExecutionGate()
-    agent._execution_lanes = agent._execution_gate.lanes
-    agent._execution_scope = agent._execution_gate.scope
+    agent.turn_execution.execution_lanes = agent._execution_gate.lanes
+    agent.execution_scope = agent._execution_gate.scope
     for index in range(children):
         child_id = f"child_{index}"
         manager.add_subtask(
@@ -198,7 +198,7 @@ async def test_a_wake_skips_a_parent_another_path_resumed_while_it_waited(tmp_pa
     turns: list[tuple[str, str]] = []
 
     async def process_llm_interaction(msg_content, msg_header, msg_meta):
-        async with agent._execution_scope():
+        async with agent.execution_scope():
             info = manager.get_task_info(msg_content.task_id)
             turns.append((asyncio.current_task().get_name(), info.state.value if info else "gone"))
             return Task(task_id=msg_content.task_id, task_type=MessageMetaType.RESPONSE, answer="done")
@@ -209,10 +209,10 @@ async def test_a_wake_skips_a_parent_another_path_resumed_while_it_waited(tmp_pa
     agent.process_llm_interaction = process_llm_interaction
     agent._complete_task_and_schedule_aar_review = complete
     agent._refresh_self_agent_state = AsyncMock()
-    agent._notify_context_after_turn = AsyncMock()
+    agent.notify_context_after_turn = AsyncMock()
     agent.stores.conversation_store = agent.stores.conversation_compactor = None
     agent.stores.conversation_artifact_offloader = agent.stores.conversation_summary_generator = None
-    agent._strands_agent = SimpleNamespace(messages=[])
+    agent.strands_runtime.strands_agent = SimpleNamespace(messages=[])
     agent.named_agent_type = "TeamArchitect"
     delegated_tasks(agent).set_check_back(
         team_id="team", parent_task_id="root", requester_agent_id="lead", at=NOW
@@ -220,7 +220,7 @@ async def test_a_wake_skips_a_parent_another_path_resumed_while_it_waited(tmp_pa
 
     async def result_delivery():
         # A TaskResponse delivery holds the execution slot while it is handled.
-        async with agent._execution_scope():
+        async with agent.execution_scope():
             gate.waiting.clear()
             await gate.waiting.wait()  # the wake is now waiting for the slot
             manager.runtime_operations_coordinator.try_transition_task_state(
@@ -299,7 +299,7 @@ def _capture_lanes(agent, monkeypatch) -> list[list[str]]:
     seen: list[list[str]] = []
 
     async def turn(*_args, **_kwargs):
-        seen.append(agent._execution_lanes.held_lanes())
+        seen.append(agent.turn_execution.execution_lanes.held_lanes())
 
     monkeypatch.setattr("custom_agents.task_resume_runtime.resume_task_with_directive", turn)
     return seen

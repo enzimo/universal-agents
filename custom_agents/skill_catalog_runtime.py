@@ -60,11 +60,11 @@ def _seen_mutations(agent: Any) -> deque[str]:
 
 
 def _runtime_state(agent: Any) -> SkillCatalogRuntimeState:
-    state = getattr(agent, "_skill_catalog_runtime_state", None)
+    state = agent.strands_runtime.skill_catalog_runtime_state
     if isinstance(state, SkillCatalogRuntimeState):
         return state
     replacement = SkillCatalogRuntimeState()
-    setattr(agent, "_skill_catalog_runtime_state", replacement)
+    agent.strands_runtime.skill_catalog_runtime_state = replacement
     return replacement
 
 
@@ -142,11 +142,11 @@ def _live_strands_agents(agent: Any) -> list[Any]:
     """Every Strands agent the agent's turns may call now: the main one, each
     parallel lane's and each running turn's (``custom_agents.execution_lanes_runtime``)."""
 
-    candidates = [getattr(agent, "_strands_agent", None)]
-    lanes = getattr(agent, "_parallel_lanes", None)
+    candidates = [agent.strands_runtime.strands_agent]
+    lanes = agent.turn_execution.parallel_lanes
     if lanes is not None:
         candidates.extend(parts.agent for parts in lanes.parts.values())
-    for work in list(getattr(agent, "_running_turns", {}).values()):
+    for work in list(agent.turn_execution.running_turns.values()):
         if work.strands is not None:
             candidates.append(work.strands.agent)
     unique: dict[int, Any] = {}
@@ -169,7 +169,7 @@ async def _hydrate_skill_plugins(
     call.
     """
 
-    sdk_agent = getattr(agent, "_strands_agent", None)
+    sdk_agent = agent.strands_runtime.strands_agent
     plugins = getattr(agent, "plugins", None) or []
     reloaded_plugin_count = 0
     available_skill_names: set[str] = set()
@@ -194,17 +194,17 @@ async def refresh_agent_skill_catalog(
 ) -> SkillCatalogRefreshResult:
     """Rescan local sources and hydrate SDK caches; the gateway reads the skills with ``agent.status``."""
 
-    refresh = getattr(agent, "_refresh_skills_plugins", None)
+    refresh = getattr(agent, "refresh_skills_plugins", None)
     if not callable(refresh):
         return SkillCatalogRefreshResult(False, 0, ())
 
-    previous_fingerprint = getattr(agent, "_skills_fingerprint", None)
+    previous_fingerprint = agent.strands_runtime.skills_fingerprint
     runtime_state = _runtime_state(agent)
     prior_error = str(runtime_state.last_error or "")
     try:
         verify_managed_skill_catalog_integrity(agent)
         refresh(force=force)
-        current_fingerprint = getattr(agent, "_skills_fingerprint", None)
+        current_fingerprint = agent.strands_runtime.skills_fingerprint
         changed = bool(
             force or prior_error or previous_fingerprint != current_fingerprint
         )

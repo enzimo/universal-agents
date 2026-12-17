@@ -37,7 +37,11 @@ from custom_messages.enums import (
 )
 from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
 from tests.test_terminalization_engine import _inject_single_fault
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 
 
 def _utc(offset_seconds: float = 0.0) -> str:
@@ -93,17 +97,19 @@ def _fake_agent(mgr: TaskManager, *, agent_id: str = "agent-1") -> Any:
         main_lane_busy=False,
         is_executing=False,
         logger=logging.getLogger(f"test.{agent_id}"),
-        _finalize_conversation_turn=AsyncMock(),
-        _notify_context_after_turn=AsyncMock(),
+        finalize_conversation_turn=AsyncMock(),
+        notify_context_after_turn=AsyncMock(),
         _send_task_error_response=AsyncMock(),
         _schedule_after_action_report_batch_review=AsyncMock(),
-        _pending_work_task=None,
-        _continue_pending_work=AsyncMock(),
+        pending_work=AgentPendingWorkState(task=None),
+        continue_pending_work=AsyncMock(),
         _recovery_retry_deadline_seconds=lambda: None,
         _parse_iso_timestamp=lambda raw: datetime.fromisoformat(raw) if raw else None,
         should_exit=SimpleNamespace(is_set=lambda: False),
-        _processed_task_steering_ids=set(),
-        _pending_interrupt_responses={},
+        turn_execution=AgentTurnExecutionState(
+            processed_task_steering_ids=set(),
+            pending_interrupt_responses={},
+        ),
         paused=False,
         subtask_watchdog_interval_seconds=60.0,
         stores=AgentStoreRegistry(
@@ -206,7 +212,7 @@ async def test_restart_after_reply_sent_and_archive_failed_sends_no_second_respo
     await runtime_recovery.recover_runtime_after_restart(agent2)
 
     assert agent2._send_task_error_response.await_count == 0
-    assert agent2._finalize_conversation_turn.await_count == 0
+    assert agent2.finalize_conversation_turn.await_count == 0
     assert mgr2.get_task_info("t-notified") is None
     assert mgr2.get_task_from_db("t-notified")["status"] == ProgressState.FAILED
 
@@ -240,7 +246,7 @@ async def test_crash_before_reply_notifies_once_with_custody_token_across_startu
 
     assert agent2._send_task_error_response.await_count == 1
     assert agent2._send_task_error_response.await_args.kwargs.get("custody_token") == 19
-    assert agent2._finalize_conversation_turn.await_count == 1
+    assert agent2.finalize_conversation_turn.await_count == 1
     assert mgr2.get_task_info("t-unnotified") is not None
     assert mgr2.execution_state.terminalization_records["t-unnotified"].requester_notified is True
 
@@ -251,7 +257,7 @@ async def test_crash_before_reply_notifies_once_with_custody_token_across_startu
     await runtime_recovery.recover_runtime_after_restart(agent3)
 
     assert agent3._send_task_error_response.await_count == 0
-    assert agent3._finalize_conversation_turn.await_count == 0
+    assert agent3.finalize_conversation_turn.await_count == 0
     assert mgr3.get_task_info("t-unnotified") is None
     assert mgr3.get_task_from_db("t-unnotified")["status"] == ProgressState.FAILED
 
@@ -398,14 +404,14 @@ async def test_startup_send_error_keeps_record_and_retries_on_restart_and_spaced
     rec = mgr.execution_state.terminalization_records["t-send-err"]
     assert rec.requester_notified is False
     assert rec.turn_finalized is True
-    assert agent._finalize_conversation_turn.await_count == 1
+    assert agent.finalize_conversation_turn.await_count == 1
 
     # Spaced pass after 30s succeeds -> notifies once (no second turn finalization) and archives.
     await task_terminalization_runtime.finish_unarchived_terminal_tasks(
         agent, _utc(MIN_SPACED_RETRY_INTERVAL_SECONDS + 10), spaced_pass=True, notify_failed_requesters=True, wake=False
     )
     assert attempts["n"] == 2
-    assert agent._finalize_conversation_turn.await_count == 1
+    assert agent.finalize_conversation_turn.await_count == 1
     assert mgr.get_task_info("t-send-err") is None
     assert mgr.get_task_from_db("t-send-err")["status"] == ProgressState.FAILED
 

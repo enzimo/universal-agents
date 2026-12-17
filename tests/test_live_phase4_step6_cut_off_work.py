@@ -40,6 +40,7 @@ from typing import Any, Mapping, Optional
 import pytest
 
 from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
+from custom_agents.agent_runtime_state import AgentTurnExecutionState
 from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
 from custom_agents.protocol1_control_work import DecodedTaskSteer, DecodedTaskStop
 from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
@@ -678,15 +679,17 @@ async def test_live_late_work_adoption_and_non_holder_refusal_a5(
             _work_ledger=lead_ledger,
             deferred_inbox=lead_deferred,
             logger=logging.getLogger("live.lead"),
-            _running_turns={},
+            turn_execution=AgentTurnExecutionState(
+                running_turns={},
+                processed_task_steering_ids=set(),
+                pending_proactive_task_steering={},
+                consumed_task_steering_ids={},
+                interrupted_turn_sessions={},
+                pending_interrupt_responses={},
+            ),
             _stop_reasons_by_task_id={},
             _stop_reply_owner_counts={},
-            _processed_task_steering_ids=set(),
-            _pending_proactive_task_steering={},
-            _consumed_task_steering_ids={},
             _guidance_pass_on_failures={},
-            _interrupted_turn_sessions={},
-            _pending_interrupt_responses={},
             paused=False,
             should_exit=asyncio.Event(),
             main_lane_busy=False,

@@ -248,7 +248,7 @@ def build_change_review_resume_directive(response: Mapping[str, Any]) -> str:
 
 
 def _matching_interrupt_session(agent: Any, task_id: str, request_id: str) -> tuple[Any | None, Any | None]:
-    session = getattr(agent, "_interrupted_turn_sessions", {}).get(task_id)
+    session = agent.turn_execution.interrupted_turn_sessions.get(task_id)
     if session is None:
         return None, None
     interrupt = next(
@@ -403,7 +403,7 @@ async def _resume_live_change_review_interrupt(
         },
     )
 
-    current_session = getattr(agent, "_interrupted_turn_sessions", {}).get(task_id)
+    current_session = agent.turn_execution.interrupted_turn_sessions.get(task_id)
     if current_session is None:
         return await _resume_change_review_without_live_turn(
             agent,
@@ -647,7 +647,7 @@ async def resume_live_change_review_interrupt_if_decided(agent: Any, task_id: st
     from custom_agents.access_request_runtime import _task_lock_for
 
     async with _task_lock_for(agent, task_id):
-        session = getattr(agent, "_interrupted_turn_sessions", {}).get(task_id)
+        session = agent.turn_execution.interrupted_turn_sessions.get(task_id)
         if session is None:
             return False
         interrupt = next(

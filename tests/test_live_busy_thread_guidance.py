@@ -349,7 +349,7 @@ async def _team(
             AuthorityTokenVerifier(trust=broker_trust_store, people=broker_people_store())
         ),
         patch("custom_agents.strands_agent.Agent", return_value=lead_model),
-        patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=MagicMock()),
+        patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=MagicMock()),
     ):
         lead = _agent(
             agent_id=manager_id,

@@ -62,7 +62,7 @@ async def test_only_holder_can_complete_subtask(tmp_path, sender):
         task_manager=manager,
         logger=logging.getLogger(__name__),
         _resume_parent_task_if_ready=AsyncMock(),
-        _runtime_coordinator=lambda: SimpleNamespace(replay_event_id=None),
+        get_runtime_coordinator=lambda: SimpleNamespace(replay_event_id=None),
     )
     record_publication(
         agent,

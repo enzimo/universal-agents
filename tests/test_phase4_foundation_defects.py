@@ -82,7 +82,11 @@ from tests.protocol1_receiver_support import (
     _FakeClock,
     _build_trust_and_hosts,
 )
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 
 
 class _MemoryEventOutput:
@@ -768,11 +772,11 @@ class _B5AgentHost(TurnHost):
 
     is_executing = UniversalAgent.is_executing
     main_lane_busy = UniversalAgent.main_lane_busy
-    _execution_scope = UniversalAgent._execution_scope
+    execution_scope = UniversalAgent.execution_scope
     process_llm_interaction = UniversalAgent.process_llm_interaction
-    _check_and_process_next_task = UniversalAgent._check_and_process_next_task
-    _resume_interrupted_task_turn = UniversalAgent._resume_interrupted_task_turn
-    _can_continue_pending_work = UniversalAgent._can_continue_pending_work
+    check_and_process_next_task = UniversalAgent.check_and_process_next_task
+    resume_interrupted_task_turn = UniversalAgent.resume_interrupted_task_turn
+    can_continue_pending_work = UniversalAgent.can_continue_pending_work
 
 
 def _make_b5_host(
@@ -829,17 +833,21 @@ def _make_b5_host(
         paused=False,
         _worker_ready=True,
         should_exit=asyncio.Event(),
-        _execution_lanes=lanes,
-        _parallel_lanes=ParallelLanes(),
-        _pending_interrupt_responses={},
+        turn_execution=AgentTurnExecutionState(
+            execution_lanes=lanes,
+            parallel_lanes=ParallelLanes(),
+            pending_interrupt_responses={},
+            consumed_task_steering_ids={},
+        ),
         deferred_inbox=None,
-        _pending_work_timers=set(),
-        _owned_tasks=set(),
+        pending_work=AgentPendingWorkState(
+            timers=set(),
+            owned_tasks=set(),
+        ),
         logger=logging.getLogger("test.b5"),
         _refresh_self_agent_state=_refresh_self_agent_state,
-        _drain_due_turn_action_outbox=_no_due_outbox,
-        _runtime_coordinator=lambda: empty_coordinator,
-        _consumed_task_steering_ids={},
+        drain_due_turn_action_outbox=_no_due_outbox,
+        get_runtime_coordinator=lambda: empty_coordinator,
         turn_executor=SimpleNamespace(process_llm_interaction=_invoke_model),
     )
     host_ref["agent"] = agent
@@ -856,7 +864,7 @@ async def test_b5_drained_main_lane_announces_busy_before_model_and_idle_afterwa
     agent, timeline = _make_b5_host(tmp_path, monkeypatch)
 
     # 1. Empty drain probe produces ZERO announcements.
-    assert await agent._check_and_process_next_task(MAIN_LANE) is False
+    assert await agent.check_and_process_next_task(MAIN_LANE) is False
     assert timeline == []
 
     # 2. Queued main-lane task announces busy BEFORE model_enter and idle AFTER model_exit.
@@ -867,7 +875,7 @@ async def test_b5_drained_main_lane_announces_busy_before_model_and_idle_afterwa
         MessageMeta(),
         owner_person_id=None,
     )
-    assert await agent._check_and_process_next_task(MAIN_LANE) is True
+    assert await agent.check_and_process_next_task(MAIN_LANE) is True
 
     enter_idx = next(i for i, ev in enumerate(timeline) if ev[0] == "model_enter")
     exit_idx = next(i for i, ev in enumerate(timeline) if ev[0] == "model_exit")
@@ -971,7 +979,7 @@ async def test_b5_parallel_lane_announces_busy_before_model_no_spurious_idle_sta
             await agent.process_llm_interaction(nested_task, env.msg_header, env.msg_meta)
 
     agent.deferred_inbox = _OneShotDeferredInbox(deferred_reply)
-    agent._dispatch_deferred_envelope = _dispatch_deferred
+    agent.dispatch_deferred_envelope = _dispatch_deferred
     await run_parallel_lane(agent, parallel_lane("task_b5_par2"))
 
     enter_idx = next(i for i, ev in enumerate(timeline) if ev[0] == "model_enter")
@@ -993,7 +1001,7 @@ async def test_b5_parallel_lane_announces_busy_before_model_no_spurious_idle_sta
         par_meta,
         owner_person_id="owner",
     )
-    assert await agent._check_and_process_next_task(parallel_lane("task_b5_par3")) is True
+    assert await agent.check_and_process_next_task(parallel_lane("task_b5_par3")) is True
     enter_idx = next(i for i, ev in enumerate(timeline) if ev[0] == "model_enter")
     exit_idx = next(i for i, ev in enumerate(timeline) if ev[0] == "model_exit")
     pre_announces = [ev for ev in timeline[:enter_idx] if ev[0] == "announce"]
@@ -1036,10 +1044,10 @@ async def test_c25_parallel_lane_resumed_interrupt_announces_busy_and_nested_sco
         ProgressState.WAITING,
         datetime.now(timezone.utc).isoformat(),
     )
-    agent._pending_interrupt_responses["task_c25_res"] = [{"interruptId": "int_1", "response": "ok"}]
+    agent.turn_execution.pending_interrupt_responses["task_c25_res"] = [{"interruptId": "int_1", "response": "ok"}]
 
     async def _fake_resume_interrupted(this_agent: Any, task_id: str) -> None:
-        this_agent._pending_interrupt_responses.pop(task_id, None)
+        this_agent.turn_execution.pending_interrupt_responses.pop(task_id, None)
         timeline.append(("resumed_model_enter", task_id, this_agent.is_executing))
         await asyncio.sleep(0)
         timeline.append(("resumed_model_exit", task_id, this_agent.is_executing))
@@ -1068,7 +1076,7 @@ async def test_c25_parallel_lane_resumed_interrupt_announces_busy_and_nested_sco
         MessageMeta(),
         owner_person_id=None,
     )
-    async with agent._execution_scope(MAIN_LANE):
+    async with agent.execution_scope(MAIN_LANE):
         with task_work("task_c25_nested"):
             await agent.process_llm_interaction(
                 nested_main,
@@ -1152,7 +1160,12 @@ async def test_b6_query_agent_state_live_without_target_agent_and_roster_availab
 
         loop = asyncio.get_running_loop()
 
-        caller = SimpleNamespace(id="lead_1", team_id=env["writer"].team_id, _agent_id_by_name={}, stores=AgentStoreRegistry(agent_state_store=state_store))
+        caller = SimpleNamespace(
+            id="lead_1",
+            team_id=env["writer"].team_id,
+            stores=AgentStoreRegistry(agent_state_store=state_store),
+            _agent_id_by_name={},
+        )
         monkeypatch.setattr(agent_management, "get_agent_ref", lambda: caller)
 
         # Bridge _run_agent_coroutine synchronously from a worker thread back to the running loop.

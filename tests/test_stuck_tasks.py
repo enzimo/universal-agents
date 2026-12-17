@@ -120,7 +120,10 @@ from tests.broker_access_support import (
     use_broker_authority_verifier,
 )
 from time_presentation import format_user_timestamp
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 
 GATEWAY_ROUTE = "gateway.instance.responses"
 JORDAN_DELIVERY_REF = "dr_" + "J" * 43
@@ -151,6 +154,7 @@ def lead(tmp_path, monkeypatch):
             schedule_store=ScheduleStore(storage_settings=manager.storage_settings),
             agent_state_store=AgentStateStore(storage_settings=manager.storage_settings, logger=logging.getLogger("t")),
         ),
+        turn_execution=AgentTurnExecutionState(),
     )
     agent._p1_harness = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
     yield agent
@@ -914,10 +918,10 @@ def finish_setup_with_a_live_turn(lead, monkeypatch):
             pieces=(RunPieceV1(piece_id="sign_in", tool_id="http:registrar", kind="sign_in", status=DONE),),
         )
     )
-    lead._interrupted_turn_sessions = {
+    lead.turn_execution.interrupted_turn_sessions = {
         "root": SimpleNamespace(interrupts=[SimpleNamespace(interrupt_id="i1")], strands=SimpleNamespace())
     }
-    lead._pending_interrupt_responses = {}
+    lead.turn_execution.pending_interrupt_responses = {}
     woken = []
     # The lane is busy (or the agent paused): the drain does not run the resume yet.
     monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
@@ -935,7 +939,7 @@ async def test_a_finished_setup_run_whose_answer_waits_for_a_busy_lane_is_never_
 
     await tool_setup_run_runtime.advance(lead, "run-1")  # the last page ended: the run finishes
 
-    assert "root" in lead._pending_interrupt_responses and woken, "the answer waits for its lane"
+    assert "root" in lead.turn_execution.pending_interrupt_responses and woken, "the answer waits for its lane"
     # Review C05: the owner's own held answer is what excuses the task.
     (row,) = [row for row in manager.runtime_state_store.peek_task_runtime_by_team("team") if row.owner_agent_id == "lead"]
     work = SavedWork.from_snapshot(decode_runtime_snapshot(row.runtime_state_json), owner_agent_id="lead")
@@ -957,8 +961,8 @@ async def test_a_dropped_turn_whose_resume_keeps_failing_is_reported(lead, monke
     """
     finish_setup_with_a_live_turn(lead, monkeypatch)
     await tool_setup_run_runtime.advance(lead, "run-1")
-    steering = lead._pending_interrupt_responses.pop("root")
-    lead._interrupted_turn_sessions.clear()  # the paused turn ended after its answer was held
+    steering = lead.turn_execution.pending_interrupt_responses.pop("root")
+    lead.turn_execution.interrupted_turn_sessions.clear()  # the paused turn ended after its answer was held
 
     def unreadable(agent, run):
         raise RuntimeError("the catalog could not be read")

@@ -101,7 +101,7 @@ def _restarted_agent(
     agent.same_role_runtime_takeover_enabled = same_role_takeover
     agent._recovery_retry_deadline_seconds = lambda: grace_seconds
     agent._parse_iso_timestamp = lambda v: datetime.fromisoformat(v) if v else None
-    agent._finalize_conversation_turn = AsyncMock()
+    agent.finalize_conversation_turn = AsyncMock()
     agent._send_task_error_response = AsyncMock()
     agent.stores.agent_state_store = None
     agent.deferred_inbox.restore_role = AsyncMock(return_value=False)
@@ -331,7 +331,7 @@ async def test_matrix_c_crash_during_resume_handover_all_three_windows(
 
     now_c1[0] = BASE_TIME + timedelta(minutes=10, seconds=5)
     assert await resume_due_timed_waits(agent_c1) == 1
-    assert TASK_ID in agent_c1._pending_interrupt_responses
+    assert TASK_ID in agent_c1.turn_execution.pending_interrupt_responses
 
     # Inject crash right when resume_interrupted_task_turn tries to persist ProgressState.IN_PROGRESS.
     orig_update = agent_c1.task_manager.update_main_task_state

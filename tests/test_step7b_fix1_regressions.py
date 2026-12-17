@@ -81,7 +81,11 @@ from storage.worker_handback_repository import (
 from team_services.custody import TeamCustodyService, custody_window_open_until
 from team_services.custody_operations import CustodyOperations
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 
 NOW = datetime(2026, 12, 3, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -407,10 +411,12 @@ def _make_draining_agent(
         should_exit=asyncio.Event(),
         _active_turn_registry=None,
         _active_tasks=set(),
-        _owned_tasks=set(),
-        _running_turns={},
+        pending_work=AgentPendingWorkState(owned_tasks=set()),
+        turn_execution=AgentTurnExecutionState(
+            running_turns={},
+            execution_lanes=SimpleNamespace(held_lanes=lambda: ()),
+        ),
         schedule_workers={},
-        _execution_lanes=SimpleNamespace(held_lanes=lambda: ()),
         _protocol1_work_bridge=bridge,
         _protocol1_custody_coordinator=None,
         task_manager=tm,
@@ -466,7 +472,7 @@ async def test_f1_error_response_preserves_custody_token_after_fail_task(tmp_pat
         logger=logging.getLogger("test.f1"),
         _send_task_error_response=_send_err,
         _refresh_self_agent_state=AsyncMock(),
-        _notify_context_after_turn=AsyncMock(),
+        notify_context_after_turn=AsyncMock(),
         stores=AgentStoreRegistry(
             conversation_store=None,
             conversation_compactor=None,
@@ -2437,15 +2443,17 @@ async def test_c57_f1_all_failure_paths_preserve_custody_token_2(
         named_agent_type="Researcher",
         task_manager=tm,
         logger=logging.getLogger("test.c57.f1.wdog"),
-        _notify_context_after_turn=AsyncMock(),
+        notify_context_after_turn=AsyncMock(),
         _send_task_error_response=_cap_wdog,
-        _finalize_conversation_turn=AsyncMock(),
+        finalize_conversation_turn=AsyncMock(),
         stores=AgentStoreRegistry(
             conversation_summary_generator=None,
             conversation_compactor=None,
             conversation_artifact_offloader=None,
             conversation_store=None,
         ),
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(),
     )
     await _fail_subtask_and_reconcile_parent(
         wdog_agent,
@@ -2495,13 +2503,13 @@ async def test_c57_f1_all_failure_paths_preserve_custody_token_2(
         datetime.fromisoformat(str(raw).replace("Z", "+00:00")) if raw else None
     )
     wdog_agent._active_tasks = set()
-    wdog_agent._owned_tasks = set()
-    wdog_agent._running_turns = {}
+    wdog_agent.pending_work.owned_tasks = set()
+    wdog_agent.turn_execution.running_turns = {}
     wdog_agent._active_turn_registry = None
-    wdog_agent._execution_lanes = SimpleNamespace(held_lanes=lambda: ())
+    wdog_agent.turn_execution.execution_lanes = SimpleNamespace(held_lanes=lambda: ())
     wdog_agent.schedule_workers = {}
     wdog_agent.should_exit = asyncio.Event()
-    wdog_agent._pending_work_task = None
+    wdog_agent.pending_work.task = None
     wdog_agent._pending_work_needed = False
     wdog_agent._process_pending_work_loop = AsyncMock()
     wdog_tokens.clear()
@@ -2528,7 +2536,7 @@ async def test_c57_f1_all_failure_paths_preserve_custody_token_2(
         team_id="team_new",
         task_manager=tm,
         logger=logging.getLogger("test.c57.f1.rec"),
-        _finalize_conversation_turn=AsyncMock(),
+        finalize_conversation_turn=AsyncMock(),
         _send_task_error_response=_cap_rec,
         _protocol1_work_bridge=None,
     )

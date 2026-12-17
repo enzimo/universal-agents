@@ -70,7 +70,7 @@ async def test_a_deferred_pause_decision_survives_shutdown_before_resolution(tmp
 
     task_manager.operations_runtime.run = stop_after_query_save
     with pytest.raises(asyncio.CancelledError):
-        await agent.deferred_inbox.drain(dispatch=agent._dispatch_deferred_envelope, available=lambda: True)
+        await agent.deferred_inbox.drain(dispatch=agent.dispatch_deferred_envelope, available=lambda: True)
 
     restored = _make_task_manager(tmp_path)
     restarted = _make_agent(tmp_path, task_manager=restored)
@@ -84,7 +84,7 @@ async def test_a_deferred_pause_decision_survives_shutdown_before_resolution(tmp
 
     # The retained reply follows the real handler after restart and completes
     # the person's decision, rather than merely preserving a history entry.
-    assert await restarted.deferred_inbox.drain(dispatch=restarted._dispatch_deferred_envelope, available=lambda: True)
+    assert await restarted.deferred_inbox.drain(dispatch=restarted.dispatch_deferred_envelope, available=lambda: True)
     assert len(restarted.deferred_inbox) == 0
     assert restored.get_pending_recoverable_pause(parent.task_id) is None
     if decision is TaskQueryDecision.CANCEL:
@@ -215,13 +215,13 @@ async def test_a_delayed_retry_decision_creates_one_schedule_across_restart(tmp_
 
     object.__setattr__(agent, "_schedule_provider_overload_retry", schedule_then_shutdown)
     with pytest.raises(asyncio.CancelledError):
-        await agent.deferred_inbox.drain(dispatch=agent._dispatch_deferred_envelope, available=lambda: True)
+        await agent.deferred_inbox.drain(dispatch=agent.dispatch_deferred_envelope, available=lambda: True)
     restored = _make_task_manager(tmp_path)
     restarted = _make_agent(tmp_path, task_manager=restored)
     setattr(restarted.stores, 'conversation_store', None)
     await recover_runtime_after_restart(restarted)
     assert len(restarted.deferred_inbox) == (1 if shutdown == "before_schedule" else 0)
-    assert await restarted.deferred_inbox.drain(dispatch=restarted._dispatch_deferred_envelope, available=lambda: True)
+    assert await restarted.deferred_inbox.drain(dispatch=restarted.dispatch_deferred_envelope, available=lambda: True)
     assert len(restarted.ensure_schedule_store().get_all()) == 1
     assert restored.get_task_info(parent.task_id).state == ProgressState.PAUSED
     assert not restored.has_queued_top_level_tasks()

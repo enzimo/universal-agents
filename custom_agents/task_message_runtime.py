@@ -926,7 +926,7 @@ async def _handle_secure_credential_collection_result(
                 publish=getattr(self, "_publish_turn_outbound", None),
                 agent_name=getattr(self, "name", None),
             )
-            await self._notify_context_after_turn(
+            await self.notify_context_after_turn(
                 task_info=parent_task_info,
                 task_status=ProgressState.COMPLETED.value,
             )
@@ -967,7 +967,7 @@ async def _handle_secure_credential_collection_result(
                 named_agent_type=self.named_agent_type,
                 summary_generator=self.stores.conversation_summary_generator,
             )
-            await self._notify_context_after_turn(
+            await self.notify_context_after_turn(
                 task_info=parent_task_info,
                 task_status=ProgressState.FAILED.value,
             )
@@ -1087,7 +1087,7 @@ async def _handle_task_query_for_parent(
             self.task_manager.runtime_operations_coordinator.resolve_root_task_id, task_query_msg
         )
         if await self.task_manager.operations_runtime.run(
-            self._runtime_coordinator().defer_envelope_if_blocked,
+            self.get_runtime_coordinator().defer_envelope_if_blocked,
             root_task_id=root_task_id,
             event_type="task_query_response",
             event_class="deferrable",
@@ -1419,7 +1419,7 @@ async def _handle_task_query_for_parent(
                         pending_pause.partial_tool_call_limit
                         if pending_pause is not None
                         else self._partial_tool_call_limit(
-                            self._resolved_max_tool_calls_per_task()
+                            self.resolved_max_tool_calls_per_task()
                         )
                     ),
                 )
@@ -2245,7 +2245,7 @@ async def _admit_request_turn(
 
 
 @staticmethod
-async def _check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
+async def check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
     """Start the next queued task of ``lane`` and run its turn; the caller holds that lane.
 
     The main lane takes ordinary work while its slot is free; a parallel
@@ -2295,7 +2295,7 @@ async def _check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
 
         shutdown_cancelled = False
         try:
-            lanes = getattr(self, "_execution_lanes", None)
+            lanes = self.turn_execution.execution_lanes
             mark_announced = getattr(lanes, "mark_announced", None)
             if not callable(mark_announced) or mark_announced(lane):
                 await self._refresh_self_agent_state()
@@ -2435,7 +2435,7 @@ async def _apply_task_processing_result(
                     publish=getattr(self, "_publish_turn_outbound", None),
                     agent_name=getattr(self, "name", None),
                 )
-                await self._notify_context_after_turn(
+                await self.notify_context_after_turn(
                     task_info=task_info,
                     task_status=ProgressState.COMPLETED.value,
                 )
@@ -2598,7 +2598,7 @@ async def _handle_task_response(
             self.task_manager.runtime_operations_coordinator.resolve_root_task_id, sub_task_response
         )
         if await self.task_manager.operations_runtime.run(
-            self._runtime_coordinator().defer_envelope_if_blocked,
+            self.get_runtime_coordinator().defer_envelope_if_blocked,
             root_task_id=root_task_id,
             event_type="task_response",
             event_class="deferrable",
@@ -2758,7 +2758,7 @@ async def _handle_task_response(
             to_state=next_state,
             timestamp=next_state_timestamp,
             reason="Delegated subtask response arrived.",
-            event_id=self._runtime_coordinator().replay_event_id,
+            event_id=self.get_runtime_coordinator().replay_event_id,
             source="coordinator",
         )
         if not transitioned:
@@ -2855,7 +2855,7 @@ async def _handle_task_response(
                 task_info=parent_task_info,
                 trigger=paused_trigger,
                 friendly_reason=friendly_reason,
-                base_tool_call_limit=self._resolved_max_tool_calls_per_task(),
+                base_tool_call_limit=self.resolved_max_tool_calls_per_task(),
                 affected_subtask_id=subtask_id,
                 affected_agent_id=msg_header.from_agent_id,
                 affected_named_agent_type=getattr(

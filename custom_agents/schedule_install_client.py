@@ -568,7 +568,7 @@ def install_schedule_via_team_services_sync(
         ),
         timeout=total_timeout,
     )
-    runtime_loop = getattr(agent, "_runtime_loop", None)
+    runtime_loop = agent.turn_execution.runtime_loop
     if runtime_loop is not None and runtime_loop.is_running():
         try:
             running = asyncio.get_running_loop()

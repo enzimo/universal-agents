@@ -131,8 +131,8 @@ async def handle_delegated_provider_limit(agent: Any, *, task_info: Any, error: 
         ) from error
     delay = min(settings.cooldown_seconds * (2**waited), settings.max_cooldown_seconds)
     retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
-    agent._provider_cooldown_until = time.monotonic() + delay
-    agent._provider_cooldown = {
+    agent.pending_work.provider_cooldown_until = time.monotonic() + delay
+    agent.pending_work.provider_cooldown = {
         "provider": getattr(agent, "model_provider", None),
         "model_id": getattr(agent, "model_id", None),
         "until_utc": retry_at.isoformat(),

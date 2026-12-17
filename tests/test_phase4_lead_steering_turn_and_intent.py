@@ -14,6 +14,7 @@ from typing import Any, Optional
 import pytest
 
 import custom_agents.task_steering_runtime as task_steering_runtime
+from custom_agents.agent_runtime_state import AgentTurnExecutionState
 from custom_agents.lead_steering_context import build_worker_intent_context
 from custom_agents.lead_steering_runtime import (
     build_turn_steering_instruction,
@@ -222,6 +223,7 @@ async def test_a4_priority_lead_steering_turn_runs_next_after_settled_turn_with_
         is_team_lead=True,
         task_manager=tm,
         _team_custody_repository=custody,
+        turn_execution=AgentTurnExecutionState(),
         logger=logging.getLogger("test.a4.lead"),
     )
 
@@ -560,6 +562,7 @@ async def test_a4_worker_task_result_tagging_and_lead_stale_intent_flagging_in_l
         team_id=TEAM,
         is_team_lead=False,
         task_manager=SimpleNamespace(get_task_info=lambda _tid: None),
+        turn_execution=AgentTurnExecutionState(),
         _protocol1_work_bridge=_ResultBridge(),
     )
     get_worker_hold_registry(worker_agent).record_steering_seen("sub_1", "steer_lead_42")
@@ -636,6 +639,7 @@ async def test_a4_worker_task_result_tagging_and_lead_stale_intent_flagging_in_l
         is_team_lead=False,
         paused=True,
         mid_turn_steering_enabled=True,
+        turn_execution=AgentTurnExecutionState(),
         task_manager=SimpleNamespace(
             operations_runtime=SimpleNamespace(run=AsyncMock(side_effect=lambda fn, *a, **kw: fn(*a, **kw))),
             append_history_entry=_append_hist,
@@ -687,6 +691,7 @@ async def test_a4_worker_task_result_tagging_and_lead_stale_intent_flagging_in_l
         team_id=TEAM,
         is_team_lead=False,
         task_manager=SimpleNamespace(get_task_info=lambda _tid: None),
+        turn_execution=AgentTurnExecutionState(),
         _protocol1_work_bridge=_ResultBridge(),
     )
     # Rebuild holds from persisted history ALSO restores last_steering_seen accurately.
@@ -700,6 +705,7 @@ async def test_a4_worker_task_result_tagging_and_lead_stale_intent_flagging_in_l
         team_id=TEAM,
         is_team_lead=False,
         task_manager=SimpleNamespace(get_task_info=lambda _tid: None),
+        turn_execution=AgentTurnExecutionState(),
         _protocol1_work_bridge=_ResultBridge(),
     )
     res_with_history = MessageEnvelope(

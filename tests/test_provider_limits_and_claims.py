@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from custom_agents.agent_runtime_state import AgentPendingWorkState
 from custom_agents.provider_limits import (
     PROVIDER_LIMIT_COOLDOWN_EVENT,
     ProviderCooldownScheduled,
@@ -58,8 +59,10 @@ def _worker(tmp_path, history_events: int = 0):
         model_id="model-x",
         task_manager=manager,
         logger=logging.getLogger("provider-test"),
-        _provider_cooldown_until=None,
-        _provider_cooldown=None,
+        pending_work=AgentPendingWorkState(
+            provider_cooldown_until=None,
+            provider_cooldown=None,
+        ),
         _schedule_provider_cooldown_retry=AsyncMock(),
     )
     return agent, SimpleNamespace(task=task), states, entries, storage
@@ -80,7 +83,7 @@ async def test_a_provider_limit_pauses_the_task_and_holds_new_work(tmp_path):
         await handle_delegated_provider_limit(agent, task_info=task_info, error=_Overloaded("rate limited"))
     assert states == [ProgressState.PAUSED]
     assert entries[0]["event"] == PROVIDER_LIMIT_COOLDOWN_EVENT and entries[0]["delay_seconds"] == 10
-    assert agent._provider_cooldown_until > time.monotonic()
+    assert agent.pending_work.provider_cooldown_until > time.monotonic()
     agent._schedule_provider_cooldown_retry.assert_awaited_once()
     events = WorkerPoolRepository(storage).provider_limit_events("team_t", since=datetime(2000, 1, 1, tzinfo=timezone.utc))
     assert [(e.agent_type, e.status_code) for e in events] == [("WebResearchAgent", 429)]

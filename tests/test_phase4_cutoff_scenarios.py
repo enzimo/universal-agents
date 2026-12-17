@@ -24,7 +24,10 @@ from typing import Any, Mapping, Optional
 
 import pytest
 
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
 from custom_agents.pending_report_runtime import (
     CUTOFF_DISCONNECT_GRACE_SECONDS,
@@ -749,15 +752,17 @@ def test_scenario_05_reassignment_and_late_work_adopt_merge_drop(
             _work_ledger=ledger_s5,
             deferred_inbox=deferred_inbox_s5,
             logger=logging.getLogger("test.s5.lead"),
-            _running_turns={},
+            turn_execution=AgentTurnExecutionState(
+                running_turns={},
+                processed_task_steering_ids=set(),
+                pending_proactive_task_steering={},
+                consumed_task_steering_ids={},
+                interrupted_turn_sessions={},
+                pending_interrupt_responses={},
+            ),
             _stop_reasons_by_task_id={},
             _stop_reply_owner_counts={},
-            _processed_task_steering_ids=set(),
-            _pending_proactive_task_steering={},
-            _consumed_task_steering_ids={},
             _guidance_pass_on_failures={},
-            _interrupted_turn_sessions={},
-            _pending_interrupt_responses={},
             paused=False,
             should_exit=asyncio.Event(),
             main_lane_busy=False,
@@ -954,6 +959,7 @@ def test_scenario_07_remote_installation_other_team_standin_and_outbox(tmp_path:
             _work_ledger=ledger,
             _team_view_reader=_EmptyTeamView(),
             stores=AgentStoreRegistry(),
+            turn_execution=AgentTurnExecutionState(),
             logger=logging.getLogger("test.s7"),
             task_manager=SimpleNamespace(),
         )
@@ -1102,15 +1108,17 @@ def test_scenario_09_dual_finish_at_most_one_outward_effect_decision_51(tmp_path
             task_manager=tm,
             deferred_inbox=SimpleNamespace(admit_with_replay=lambda *_a, **_kw: asyncio.sleep(0, result=ReplayStatus.NEW)),
             logger=logging.getLogger("test.s9.worker"),
-            _running_turns={},
+            turn_execution=AgentTurnExecutionState(
+                running_turns={},
+                processed_task_steering_ids=set(),
+                pending_proactive_task_steering={},
+                consumed_task_steering_ids={},
+                interrupted_turn_sessions={},
+                pending_interrupt_responses={},
+            ),
             _stop_reasons_by_task_id={},
             _stop_reply_owner_counts={},
-            _processed_task_steering_ids=set(),
-            _pending_proactive_task_steering={},
-            _consumed_task_steering_ids={},
             _guidance_pass_on_failures={},
-            _interrupted_turn_sessions={},
-            _pending_interrupt_responses={},
             paused=False,
             should_exit=asyncio.Event(),
             main_lane_busy=False,
@@ -1384,6 +1392,7 @@ def test_scenario_13_deadline_partial_result_and_past_7_day_abandonment(
             id="worker_1",
             team_id=TEAM,
             _work_ledger=w_ledger,
+            turn_execution=AgentTurnExecutionState(),
             _agent_host=SimpleNamespace(
                 is_connected=False,
                 last_host_record_at=deadline_at - timedelta(seconds=CUTOFF_DISCONNECT_GRACE_SECONDS + 5),

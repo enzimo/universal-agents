@@ -15,6 +15,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentTurnExecutionState,
+)
 from custom_agents.delegated_work_runtime import delegated_tasks, record_publication
 from custom_agents.orphaned_subtasks import (
     PARENT_ENDED_REASON,
@@ -59,9 +63,12 @@ def lead(tmp_path):
         named_agent_type_queue_map={"WebResearchAgent": "team_WebResearchAgent"},
         logger=logging.getLogger("orphaned-subtasks-test"),
         should_exit=asyncio.Event(),
-        _owned_tasks=set(),
-        _pending_work_task=None,
-        _pending_work_timers=set(),
+        pending_work=AgentPendingWorkState(
+            owned_tasks=set(),
+            task=None,
+            timers=set(),
+        ),
+        turn_execution=AgentTurnExecutionState(),
     )
     # The child was published to the shared queue and taken by worker-3.
     record_publication(
@@ -122,8 +129,8 @@ async def test_stop_sends_are_owned_and_stopped_at_shutdown(lead):
     lead._protocol1_work_bridge.send_task_stop = AsyncMock(side_effect=slow_send)
     lead.task_manager.fail_task("root", "The model call failed.", now())
     await asyncio.wait_for(sending.wait(), 5)
-    assert len(lead._owned_tasks) == 1
+    assert len(lead.pending_work.owned_tasks) == 1
 
     await close_pending_work(lead)
-    assert lead._owned_tasks == set()
+    assert lead.pending_work.owned_tasks == set()
     assert lead.task_manager.is_execution_cancelled("child")

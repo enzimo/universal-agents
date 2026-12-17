@@ -227,7 +227,7 @@ async def test_the_task_resumes_only_after_every_request_of_the_batch_is_decided
         )
         == "batch_waiting"
     )
-    assert "task-lead" not in getattr(lead, "_pending_interrupt_responses", {})
+    assert "task-lead" not in lead.turn_execution.pending_interrupt_responses
 
     people_side(lead).decide(second, OWNER, AccessReviewChoice.APPROVE)
     assert (
@@ -236,13 +236,13 @@ async def test_the_task_resumes_only_after_every_request_of_the_batch_is_decided
         )
         == "resumed_live"
     )
-    steering = lead._pending_interrupt_responses["task-lead"]
+    steering = lead.turn_execution.pending_interrupt_responses["task-lead"]
     assert steering.idempotency_key == f"access_resume:{raised.interrupt.id}"
-    assert lead._interrupted_turn_sessions["task-lead"].pending_recovery_directive
+    assert lead.turn_execution.interrupted_turn_sessions["task-lead"].pending_recovery_directive
     answered = [(item["interrupt_id"], item["response"]) for item in steering.interrupt_responses]
     assert clear_answered_blocker(manager, "task-lead", answered)
     assert get_human_interaction_blocker(manager, "task-lead") is None
-    await asyncio.wait_for(lead._pending_work_task, 2)
+    await asyncio.wait_for(lead.pending_work.task, 2)
 
 
 def test_a_task_cannot_finish_while_its_workflow_has_unfinished_steps(lead, changes) -> None:

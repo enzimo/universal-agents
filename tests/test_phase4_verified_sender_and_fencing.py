@@ -11,6 +11,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from custom_agents.agent_runtime_state import (
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+)
 from custom_agents.context_engine.base import ContextAssemblyRequest
 from custom_agents.context_engine.default import ContextEngineAdapters, DefaultContextEngine
 from custom_agents.context_engine.thread_renderer import (
@@ -484,17 +488,20 @@ def test_agent_system_prompt_carries_verified_self_identity_and_generated_contac
         system_prompt="Custom worker instructions.",
         tools=[],
         plugins=[],
-        _strands_model=object(),
-        _configure_model=lambda: object(),
-        _refresh_skills_plugins=lambda: None,
+        strands_runtime=AgentStrandsRuntimeState(
+            strands_model=object(),
+            strands_generation=1,
+            context_engine=None,
+            context_debug_dump_plugin=None,
+        ),
+        turn_execution=AgentTurnExecutionState(),
+        configure_model=lambda: object(),
+        refresh_skills_plugins=lambda: None,
         structured_output_failure_threshold=3,
         max_tool_calls_per_task=10,
         max_tool_result_tokens_per_call=2000,
         logger=logging.getLogger("test.a3.builder"),
-        _strands_generation=1,
         task_manager=tm,
-        _context_engine=None,
-        _context_debug_dump_plugin=None,
         instance_root=str(tmp_path / "inst"),
         workspace_dir=str(tmp_path / "inst" / "workspaces"),
         _protocol1_work_bridge=None,
@@ -526,8 +533,10 @@ def test_agent_system_prompt_carries_verified_self_identity_and_generated_contac
         model_fields_set=set(),
         logger=logging.getLogger("test.a3.ua"),
         task_manager=tm,
-        _context_engine=SimpleNamespace(agent_id="auto-id-1234", system_prompt="", memory_plugin_manager=None),
-        _strands_agent=None,
+        strands_runtime=AgentStrandsRuntimeState(
+            context_engine=SimpleNamespace(agent_id="auto-id-1234", system_prompt="", memory_plugin_manager=None),
+            strands_agent=None,
+        ),
         _protocol1_work_bridge=None,
         allowed_topologies=("hub_and_spoke",),
     )
@@ -538,7 +547,7 @@ def test_agent_system_prompt_carries_verified_self_identity_and_generated_contac
     assert "- Agent ID: worker-adopted-9876" in ua_stub.system_prompt
     assert "- Agent ID: auto-id-1234" not in ua_stub.system_prompt
     assert ua_stub.system_prompt.count(VERIFIED_IDENTITY_START_MARKER) == 1
-    assert ua_stub._context_engine.system_prompt == ua_stub.system_prompt
+    assert ua_stub.strands_runtime.context_engine.system_prompt == ua_stub.system_prompt
 
 
 # ---------------------------------------------------------------------------

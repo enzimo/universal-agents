@@ -107,6 +107,7 @@ from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from tests.own_nats_server import own_nats_server
 from tests.test_live_message_contract import nats_server
 from tests.test_nats_operator_auth_and_rotation import _start_operator_nats, _stop_proc, needs_nats_server
+from custom_agents.agent_runtime_state import AgentTurnExecutionState
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -1662,7 +1663,7 @@ async def test_live_f1_unowned_partition_claim_renews_scoped_jwt_before_serve_an
                 team_id=TEAM,
                 known_agents=SimpleNamespace(agent_map={}),
                 logger=logging.getLogger("test.f1.stand_in"),
-                _runtime_loop=asyncio.get_running_loop(),
+                turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
             )
             caplog.clear()
             t0 = asyncio.get_running_loop().time()
@@ -1958,7 +1959,7 @@ async def test_live_gone_lead_partition_drain_gating_and_handover_stop_zero_perm
                 known_agents=SimpleNamespace(agent_map={}),
                 _protocol1_work_bridge=bridge,
                 logger=logging.getLogger("test.live.gone_drain.agent"),
-                _runtime_loop=asyncio.get_running_loop(),
+                turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
             )
 
             caplog.clear()

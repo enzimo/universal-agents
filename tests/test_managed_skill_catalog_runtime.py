@@ -14,6 +14,10 @@ from strands.sandbox.not_a_sandbox_local_environment import (
 
 from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents import agent_requests
+from custom_agents.agent_runtime_state import (
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+)
 from custom_agents.live_controls import skills_changed
 from custom_agents.skill_catalog_runtime import (
     apply_managed_skill_catalog_change,
@@ -102,9 +106,11 @@ async def _specialist_runtime(
         skills_dir=str(team_skills),
         additional_skill_directories=[str(managed_root)],
         plugins=[plugin],
-        _strands_agent=sdk_agent,
-        _skills_fingerprint=None,
-        _runtime_loop=object(),
+        strands_runtime=AgentStrandsRuntimeState(
+            strands_agent=sdk_agent,
+            skills_fingerprint=None,
+        ),
+        turn_execution=AgentTurnExecutionState(runtime_loop=object()),
         logger=logging.getLogger("test_managed_skill_catalog_runtime"),
         _refresh_self_agent_state=AsyncMock(
             side_effect=lambda: refreshed_state.append(True)
@@ -113,15 +119,15 @@ async def _specialist_runtime(
     )
 
     def refresh(force: bool = False) -> None:
-        runtime._skills_fingerprint = refresh_skills_plugin(
+        runtime.strands_runtime.skills_fingerprint = refresh_skills_plugin(
             plugin,
             skills_dir=runtime.skills_dir,
             additional_skill_directories=runtime.additional_skill_directories,
             force=force,
-            previous_fingerprint=runtime._skills_fingerprint,
+            previous_fingerprint=runtime.strands_runtime.skills_fingerprint,
         )
 
-    runtime._refresh_skills_plugins = refresh
+    runtime.refresh_skills_plugins = refresh
     refresh(force=False)
     await plugin.init_agent(sdk_agent)  # type: ignore[arg-type]
     return runtime, plugin
@@ -217,7 +223,7 @@ async def test_install_notification_refreshes_an_idle_specialist(
     config, config_path = _instance(tmp_path)
     specialist, plugin = await _specialist_runtime(config, config_path)
     managed_root = Path(specialist.additional_skill_directories[0])
-    assert list_agent_skill_names(plugin, specialist._strands_agent) == ["base"]
+    assert list_agent_skill_names(plugin, specialist.strands_runtime.strands_agent) == ["base"]
 
     _write_skill(managed_root, "grill-me")
     tree_digest = _write_attestation(specialist, "grill-me")
@@ -245,7 +251,7 @@ async def test_install_notification_refreshes_an_idle_specialist(
     assert body == {"operation": "install", "change_id": INSTALL_CHANGE_ID, "skill_name": "grill-me",
                     "installed_tree_sha256": tree_digest}
     await skills_changed(specialist, _event(body))
-    assert list_agent_skill_names(plugin, specialist._strands_agent) == [
+    assert list_agent_skill_names(plugin, specialist.strands_runtime.strands_agent) == [
         "base",
         "grill-me",
     ]
@@ -277,7 +283,7 @@ async def test_notification_rejects_a_sender_that_is_not_the_lead_and_a_missing_
         assert not await apply_managed_skill_catalog_change(specialist, notification)
     assert "event=skills_changed_sender_rejected" in caplog.text
     assert "event=managed_skill_catalog_notification_failed" in caplog.text
-    assert list_agent_skill_names(plugin, specialist._strands_agent) == ["base"]
+    assert list_agent_skill_names(plugin, specialist.strands_runtime.strands_agent) == ["base"]
 
 
 @pytest.mark.asyncio
@@ -316,5 +322,5 @@ async def test_install_notification_rejects_tampered_managed_tree(
             specialist,
             reason="presence_heartbeat",
         )
-    assert list_agent_skill_names(plugin, specialist._strands_agent) == ["base"]
+    assert list_agent_skill_names(plugin, specialist.strands_runtime.strands_agent) == ["base"]
     assert "Managed skill contents changed" in caplog.text

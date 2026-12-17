@@ -26,6 +26,7 @@ from custom_agents.task_runtime_state import (
 )
 from ua_kernel.agent_roles import (
     AgentIdentity,
+    AgentPendingWorkHost,
     AgentSettingsView,
     AgentStores,
     AgentStoresHost,
@@ -55,6 +56,7 @@ def _static_protocol_conformance_checks() -> None:
     _settings: AgentSettingsView = cast(UniversalAgent, None)
     _schedule_settings: ScheduleSettingsView = cast(UniversalAgent, None)
     _stores_host: AgentStoresHost = cast(UniversalAgent, None)
+    _pending_work_host: AgentPendingWorkHost = cast(UniversalAgent, None)
     _host: HostRuntime = cast(AgentProcessHost, None)
     del (
         _stores,
@@ -67,6 +69,7 @@ def _static_protocol_conformance_checks() -> None:
         _settings,
         _schedule_settings,
         _stores_host,
+        _pending_work_host,
         _host,
     )
 

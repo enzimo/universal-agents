@@ -151,7 +151,11 @@ from tests.test_live_step7b_stops_handbacks import (
 )
 from tests.test_step8_objectives_operations import _seed_objective
 from tests.test_step8_people_set_standing import _seed_schedule
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -590,25 +594,29 @@ def _make_worker_stub(
         deferred_inbox=None,
         _active_turn_registry=None,
         _refresh_self_agent_state=AsyncMock(),
-        _notify_context_after_turn=AsyncMock(),
-        _finalize_conversation_turn=AsyncMock(),
+        notify_context_after_turn=AsyncMock(),
+        finalize_conversation_turn=AsyncMock(),
         named_agent_type_queue_map={},
         _agent_id_by_name={},
         _stop_reasons_by_task_id={},
         _stop_reply_owner_counts={},
-        _pending_proactive_task_steering={},
-        _pending_interrupt_responses={},
-        _interrupted_turn_sessions={},
-        _running_turns={},
+        turn_execution=AgentTurnExecutionState(
+            pending_proactive_task_steering={},
+            pending_interrupt_responses={},
+            interrupted_turn_sessions={},
+            running_turns={},
+        ),
         _active_tasks=set(),
-        _owned_tasks=set(),
+        pending_work=AgentPendingWorkState(
+            owned_tasks=set(),
+            task=None,
+            requested=False,
+        ),
         mid_turn_steering_enabled=True,
         mid_turn_steering_config={"enabled": True},
         _steering_retry_counts={},
         paused=True,
         should_exit=asyncio.Event(),
-        _pending_work_task=None,
-        _pending_work_requested=False,
         stores=AgentStoreRegistry(
             conversation_store=None,
             conversation_compactor=None,
@@ -976,13 +984,13 @@ async def test_live_step8_tasks_inventory_and_cancel_with_pool_withdrawal_and_wo
                 raise
 
         turn_task = asyncio.create_task(_active_worker_turn())
-        worker_stub._running_turns[claimed_id] = SimpleNamespace(
+        worker_stub.turn_execution.running_turns[claimed_id] = SimpleNamespace(
             task_id=claimed_id,
             turn_owner=turn_task,
             tool_stop=None,
         )
         worker_stub._active_tasks.add(claimed_id)
-        worker_stub._owned_tasks.add(claimed_id)
+        worker_stub.pending_work.owned_tasks.add(claimed_id)
 
         # 3) Gateway queries tasks.inventory under real gateway JWT.
         inv = await _gw_command(
@@ -1459,7 +1467,7 @@ async def test_live_step8_tasks_steer_end_to_end_blob_forwarding_and_clarificati
                 },
             )
         )
-        lead_stub._interrupted_turn_sessions[root_id] = SimpleNamespace(
+        lead_stub.turn_execution.interrupted_turn_sessions[root_id] = SimpleNamespace(
             interrupts=[
                 TaskSteeringInterruptRecord(
                     interrupt_id="int_s8_clarify",
@@ -1482,10 +1490,10 @@ async def test_live_step8_tasks_steer_end_to_end_blob_forwarding_and_clarificati
         assert clarify_reply["outcome"] == "ok"
         assert clarify_reply["state"] == "accepted"
         await _wait_until(
-            lambda: root_id in lead_stub._pending_interrupt_responses,
+            lambda: root_id in lead_stub.turn_execution.pending_interrupt_responses,
             message="lead routed tasks.steer clarifying answer to _pending_interrupt_responses",
         )
-        answer_payload = lead_stub._pending_interrupt_responses[root_id]
+        answer_payload = lead_stub.turn_execution.pending_interrupt_responses[root_id]
         assert answer_payload.guidance_text == "Q4 2026 only."
 
         # 3) Rejected: cross-person steer from Bob is refused with not_allowed.

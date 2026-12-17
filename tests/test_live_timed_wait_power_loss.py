@@ -368,7 +368,7 @@ def _power_loss_agent(
     agent.authorization_config = {"enabled": False}
     agent.tools = [wait]
     agent.same_role_runtime_takeover_enabled = same_role_takeover
-    agent._strands_parts.replace_before_next_turn = True
+    agent.strands_runtime.strands_parts.replace_before_next_turn = True
     return agent
 
 
@@ -496,7 +496,7 @@ async def _run_power_loss_scenario(
                 # Right before agent 2 starts, agent 1's row still names the killed process (nothing wrote since).
                 assert _saved_agent_status(db_path, first_agent_id) == (0, first_identity)
 
-                with patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=second_model):
+                with patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=second_model):
                     agent2 = _power_loss_agent(
                         agent_id=second_agent_id,
                         team_id=team_id,
@@ -630,8 +630,8 @@ async def _run_power_loss_scenario(
 
                                 # Move clock past resume_at and wake the real scheduler loop.
                                 now_box[0] = BASE_TIME + resume_offset
-                                if agent2._scheduler_wake is not None:
-                                    agent2._scheduler_wake.set()
+                                if agent2.pending_work.scheduler_wake is not None:
+                                    agent2.pending_work.scheduler_wake.set()
 
                             reply = await _fetch_p1_reply(timeout=15.0)
                             await _wait_for(lambda: agent2.task_manager.get_task_info(task_id) is None, timeout=10.0)

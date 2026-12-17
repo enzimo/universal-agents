@@ -89,12 +89,12 @@ async def test_a_schedule_removed_while_the_session_finishes_is_not_recreated(tm
         return edit(schedule_id, *args, **kwargs)
 
     monkeypatch.setattr(store, "edit_schedule_memory", removed_first)
-    agent._strands_agent = SimpleNamespace(invoke_async=AsyncMock(), messages=[])
+    agent.strands_runtime.strands_agent = SimpleNamespace(invoke_async=AsyncMock(), messages=[])
     agent.stores.conversation_store = None
     object.__setattr__(agent, "_refresh_self_agent_state", AsyncMock())
-    object.__setattr__(agent, "_notify_context_after_turn", AsyncMock())
+    object.__setattr__(agent, "notify_context_after_turn", AsyncMock())
 
-    assert await task_message_runtime._check_and_process_next_task(agent)
+    assert await task_message_runtime.check_and_process_next_task(agent)
 
     saved = manager.get_task_from_db(info.task.task_id, owner_agent_id=agent.id)
     assert saved["main_task"].task_state[-1][0] == ProgressState.FAILED
@@ -293,11 +293,11 @@ async def test_a4_completion_succeeds_past_500_checkpoints_and_rejects_cross_obj
     assert exc_info.value.reason == "checkpoint_mismatch"
 
     # Real completion runs cleanly past 500 checkpoints.
-    agent._strands_agent = SimpleNamespace(invoke_async=AsyncMock(), messages=[])
+    agent.strands_runtime.strands_agent = SimpleNamespace(invoke_async=AsyncMock(), messages=[])
     agent.stores.conversation_store = None
     object.__setattr__(agent, "_refresh_self_agent_state", AsyncMock())
-    object.__setattr__(agent, "_notify_context_after_turn", AsyncMock())
-    assert await task_message_runtime._check_and_process_next_task(agent)
+    object.__setattr__(agent, "notify_context_after_turn", AsyncMock())
+    assert await task_message_runtime.check_and_process_next_task(agent)
 
     saved = manager.get_task_from_db(info.task.task_id, owner_agent_id=agent.id)
     assert saved["main_task"].task_state[-1][0] == ProgressState.COMPLETED

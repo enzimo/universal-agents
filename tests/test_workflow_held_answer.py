@@ -184,7 +184,7 @@ def _resume_with_final_answer(agent, manager, parent: Task, answer: str):
         created_at=_now(),
         interrupts=[],
     )
-    agent._interrupted_turn_sessions[parent.task_id] = session
+    agent.turn_execution.interrupted_turn_sessions[parent.task_id] = session
     steering = TaskSteering(steering_type=TaskSteeringType.INTERRUPT_RESPONSE, target_task_id=parent.task_id)
     tool_stop = ToolStop(agent_id=agent.id, task_id=parent.task_id)
     return task_steering_runtime._run_resumed_turn(agent, session, steering, info, [{"interruptResponse": {}}], tool_stop)
@@ -205,7 +205,7 @@ def test_a_final_answer_held_in_a_resumed_turn_also_queues_the_task_to_run_again
     [note] = turn_work_notes(manager.get_task(parent.task_id))
     assert note.details["ended_by"] == ENDED_BY_ANSWER_HELD
     assert note.details["sent"] == ["final answer, held back and not sent: Set up; here are the prices."]
-    assert parent.task_id not in agent._interrupted_turn_sessions
+    assert parent.task_id not in agent.turn_execution.interrupted_turn_sessions
     assert manager.get_next_task_to_process() == parent.task_id
 
 
@@ -266,7 +266,7 @@ def _queue_agent(tmp_path, manager, turns, **agent_settings):
     agent = _make_agent(tmp_path, task_manager=manager, **agent_settings)
     agent.stores.conversation_store = None
     object.__setattr__(agent, "_refresh_self_agent_state", AsyncMock())
-    object.__setattr__(agent, "_notify_context_after_turn", AsyncMock())
+    object.__setattr__(agent, "notify_context_after_turn", AsyncMock())
     pending = list(turns)
 
     async def process_llm_interaction(*, msg_content, msg_header, msg_meta):
@@ -314,7 +314,7 @@ def test_the_queue_runs_the_held_task_again_with_its_note_and_the_guidance_sent_
     agent = _queue_agent(tmp_path, manager, [first, second])
 
     async def scenario() -> None:
-        assert await agent._check_and_process_next_task()
+        assert await agent.check_and_process_next_task()
         _assert_held_to_run_again(manager, agent, task.task_id, workflow.workflow_id)
         async def _no_files(*_args, **_kwargs):
             return []
@@ -330,8 +330,8 @@ def test_the_queue_runs_the_held_task_again_with_its_note_and_the_guidance_sent_
             ),
             keep_files=_no_files,
         )
-        assert await agent._check_and_process_next_task()  # the same task, at once
-        assert not await agent._check_and_process_next_task()
+        assert await agent.check_and_process_next_task()  # the same task, at once
+        assert not await agent.check_and_process_next_task()
 
     asyncio.run(scenario())
 
@@ -369,9 +369,9 @@ def test_a_second_answer_without_progress_fails_the_task_and_tells_the_person(tm
     agent = _queue_agent(tmp_path, manager, [first, second])
 
     async def scenario() -> None:
-        assert await agent._check_and_process_next_task()
-        assert await agent._check_and_process_next_task()
-        assert not await agent._check_and_process_next_task()  # nothing runs it again
+        assert await agent.check_and_process_next_task()
+        assert await agent.check_and_process_next_task()
+        assert not await agent.check_and_process_next_task()  # nothing runs it again
 
     asyncio.run(scenario())
 
@@ -477,7 +477,7 @@ def test_a_resumed_turn_whose_held_answer_meets_a_fault_still_leaves_its_note(
     manager = _make_task_manager(tmp_path)
     parent = _add_active_parent_task(manager)
     agent = _make_agent(tmp_path, task_manager=manager, turn_action_outbox=RETRY_AT_ONCE)
-    object.__setattr__(agent, "_continue_pending_work", AsyncMock())  # the retry timer is not part of this test
+    object.__setattr__(agent, "continue_pending_work", AsyncMock())  # the retry timer is not part of this test
     _open_workflow(manager, parent.task_id)
     failed = _fail_once_after_the_hold(manager, parent.task_id, "held_back_save", monkeypatch)
 

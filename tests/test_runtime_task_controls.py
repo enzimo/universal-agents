@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from tests.task_work_support import TurnHost
+from custom_agents.agent_runtime_state import AgentStrandsRuntimeState
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
@@ -49,8 +50,8 @@ def agent(tmp_path, request):
         team_comms=_CaptureComms(),
         logger=logging.getLogger(__name__),
         _stop_reasons_by_task_id={},
-        _strands_agent=SimpleNamespace(),
-        _finalize_conversation_turn=AsyncMock(),
+        strands_runtime=AgentStrandsRuntimeState(strands_agent=SimpleNamespace()),
+        finalize_conversation_turn=AsyncMock(),
         named_agent_type_queue_map={},
         _agent_id_by_name={},
     )

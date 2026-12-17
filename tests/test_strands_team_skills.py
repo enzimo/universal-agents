@@ -6,6 +6,10 @@ from strands import AgentSkills, Skill
 from strands.sandbox.not_a_sandbox_local_environment import NotASandboxLocalEnvironment
 from strands.types.tools import ToolContext
 
+from custom_agents.agent_runtime_state import (
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+)
 from custom_agents.sdk.strands.skills import (
     PromptBoundedAgentSkills,
     build_skills_plugin,
@@ -288,25 +292,27 @@ async def test_managed_skill_mutation_eagerly_reloads_the_agents_skills(
     refreshed_state: list[bool] = []
 
     runtime = SimpleNamespace(
-        _strands_agent=sdk_agent,
+        strands_runtime=AgentStrandsRuntimeState(
+            strands_agent=sdk_agent,
+            skills_fingerprint=None,
+        ),
         plugins=[plugin],
-        _skills_fingerprint=None,
         _refresh_self_agent_state=AsyncMock(
             side_effect=lambda: refreshed_state.append(True)
         ),
         team_id="team_skills",
-        _runtime_loop=object(),
+        turn_execution=AgentTurnExecutionState(runtime_loop=object()),
         logger=__import__("logging").getLogger(__name__),
         id="agent_skills",
     )
-    runtime._refresh_skills_plugins = lambda force=False: setattr(
-        runtime,
-        "_skills_fingerprint",
+    runtime.refresh_skills_plugins = lambda force=False: setattr(
+        runtime.strands_runtime,
+        "skills_fingerprint",
         refresh_skills_plugin(
             plugin,
             skills_dir=str(tmp_path),
             force=force,
-            previous_fingerprint=runtime._skills_fingerprint,
+            previous_fingerprint=runtime.strands_runtime.skills_fingerprint,
         ),
     )
     from custom_agents.team_skill_changes import reload_agent_skills

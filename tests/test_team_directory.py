@@ -85,9 +85,12 @@ def directory_owner(*, agent_id: str = "lead_1", is_lead: bool = True, pending: 
         if withdrawn
         else AsyncMock(side_effect=RuntimeError("team_services withdrawal stop failed"))
     )
+    from custom_agents.agent_runtime_state import AgentTurnExecutionState
+
     return SimpleNamespace(
         id=agent_id, team_id="team", is_team_lead=is_lead, known_agents=AgentStatusMap(), _agent_id_by_name={},
         logger=logging.getLogger("test.team_directory"),
+        turn_execution=AgentTurnExecutionState(),
         task_manager=SimpleNamespace(operations_runtime=SimpleNamespace(run=run), get_pending_subtasks=lambda: subtasks, get_parent_task_id=lambda task_id: f"parent_of_{task_id}", get_task_info=lambda task_id: None, is_terminal_state=lambda state: False, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda task_id: "request_1")),
         fail_subtask_spy=AsyncMock(), _delegated_task_repository=records or _Records(),
         _protocol1_work_bridge=SimpleNamespace(send_task_stop=stop_mock),
@@ -433,7 +436,7 @@ async def test_an_agent_that_restored_its_work_checks_it_once_the_view_is_read(m
         reader.ready.clear()
     with _own_loop() as loop:
         owner = directory_owner(pending=[subtask("sub_1", "worker_1")])
-        owner._runtime_loop = loop
+        owner.turn_execution.runtime_loop = loop
         host = _host_with(owner, reader)
         monkeypatch.setattr(agent_requests, "_PROCESS_HOST", host)
 
@@ -477,7 +480,7 @@ async def test_an_older_view_never_puts_back_an_agent_that_left() -> None:
     reader = _Reader()
     with _own_loop() as loop:
         owner = directory_owner(lane_seconds=0.3)
-        owner._runtime_loop = loop
+        owner.turn_execution.runtime_loop = loop
         host = _host_with(owner, reader)
         alpha, beta = member("agent_a", "alpha"), member("agent_b", "beta")
         host._team_changed(reader.show({"agent_a": alpha, "agent_b": beta}))
@@ -495,7 +498,7 @@ async def test_an_older_view_never_removes_an_agent_that_came_back() -> None:
     reader = _Reader()
     with _own_loop() as loop:
         owner = directory_owner(lane_seconds=0.3)
-        owner._runtime_loop = loop
+        owner.turn_execution.runtime_loop = loop
         host = _host_with(owner, reader)
         alpha, beta = member("agent_a", "alpha"), member("agent_b", "beta")
         host._team_changed(reader.show({"agent_a": alpha, "agent_b": beta}))
@@ -512,7 +515,7 @@ async def test_the_host_hands_on_who_left_for_good_but_not_who_went_quiet() -> N
     with _own_loop() as loop:
         owner = directory_owner(is_lead=False, agent_id="worker_5",
                                 pending=[subtask("sub_1", "agent_a"), subtask("sub_2", "agent_b")])
-        owner._runtime_loop = loop
+        owner.turn_execution.runtime_loop = loop
         host = _host_with(owner, reader)
         host._team_changed(reader.show({"agent_a": member("agent_a", "alpha"), "agent_b": member("agent_b", "beta")}))
         host._team_changed(reader.show({}, agent_a="session_closed"))  # agent_b only went quiet
@@ -592,7 +595,7 @@ async def test_a_departure_fails_only_the_untaken_subtask_and_resumes_the_parent
                                MessageHeader(from_agent_id="lead_1", to_routing_path="team_one_Researcher"),
                                MessageMeta(from_agent_name="TeamLead", to_named_agent_type="Researcher"))
     requester.name = "TeamLead"
-    requester._runtime_coordinator = lambda: SimpleNamespace(defer_subtask_failure_if_blocked=lambda **_: False)
+    requester.get_runtime_coordinator = lambda: SimpleNamespace(defer_subtask_failure_if_blocked=lambda **_: False)
     requester._resume_parent_task_if_ready = AsyncMock()
     requester._send_task_error_response = AsyncMock()
     requester.fail_subtask_spy = None
@@ -622,7 +625,7 @@ async def test_a_parent_the_failure_step_could_not_resume_is_resumed_once_more_w
     state = ProgressState.WAITING if parent_waits else ProgressState.IN_PROGRESS
     assert manager.update_main_task_state("task_parent", state, datetime.now(timezone.utc).isoformat())
     requester.name = "TeamLead"
-    requester._runtime_coordinator = lambda: SimpleNamespace(defer_subtask_failure_if_blocked=lambda **_: False)
+    requester.get_runtime_coordinator = lambda: SimpleNamespace(defer_subtask_failure_if_blocked=lambda **_: False)
     requester._resume_parent_task_if_ready = AsyncMock(side_effect=[OSError("database is locked"), None])
     requester.fail_subtask_spy = None
 

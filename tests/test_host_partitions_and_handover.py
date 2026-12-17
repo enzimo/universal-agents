@@ -25,6 +25,10 @@ from custom_agents.agent_host import (
     wait_for_initial_identity_settlement,
 )
 from custom_agents.agent_requests import configure_process_host
+from custom_agents.agent_runtime_state import (
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+)
 from custom_agents.runtime_state_store import RuntimeStateStore
 from custom_agents.stable_agent_identity import ROLE_LEAD, ROLE_WORKER, lead_identity_slot, worker_identity_slot
 from custom_messages.wire.encoding import format_timestamp
@@ -396,7 +400,7 @@ def _make_fake_agent(
         "is_team_lead": is_team_lead,
         "model_fields_set": set(),
         "_worker_launch": None,
-        "_runtime_loop": asyncio.get_running_loop(),
+        "turn_execution": AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
         "should_exit": asyncio.Event(),
         "logger": logging.getLogger(f"test.{agent_id}"),
         "_recovered_previous_agent_ids": [],
@@ -418,6 +422,10 @@ def _attach_hosted(
     rebuild_work_bridge: Any = None,
     with_left: bool = False,
 ) -> _HostedAgent:
+    if not hasattr(agent, "should_exit"):
+        agent.should_exit = asyncio.Event()
+    if not hasattr(agent, "turn_execution"):
+        agent.turn_execution = AgentTurnExecutionState()
     hosted = _HostedAgent(
         agent,
         agent_type,
@@ -758,7 +766,8 @@ def test_universal_agent_adopt_agent_id_preserves_process_scope_and_updates_subs
         model_fields_set=set(),
         _worker_launch=None,
         task_manager=tm,
-        _context_engine=ctx,
+        turn_execution=AgentTurnExecutionState(),
+        strands_runtime=AgentStrandsRuntimeState(context_engine=ctx),
         logger=None,
     )
 
@@ -821,13 +830,16 @@ def test_adopt_agent_id_rebuilds_strands_offloader_and_passes_owns_artifact(tmp_
         model_fields_set=set(),
         _worker_launch=None,
         task_manager=tm,
-        _context_engine=_DummyContextEngine("agent_old00001"),
-        _context_debug_dump_plugin=None,
+        turn_execution=AgentTurnExecutionState(),
+        strands_runtime=AgentStrandsRuntimeState(
+            context_engine=_DummyContextEngine("agent_old00001"),
+            context_debug_dump_plugin=None,
+            strands_model=object(),
+            strands_generation=1,
+            strands_parts=None,
+            strands_agent=None,
+        ),
         logger=None,
-        _strands_model=object(),
-        _strands_generation=1,
-        _strands_parts=None,
-        _strands_agent=None,
         system_prompt="prompt",
         structured_output_failure_threshold=2,
         max_tool_calls_per_task=10,
@@ -836,32 +848,32 @@ def test_adopt_agent_id_rebuilds_strands_offloader_and_passes_owns_artifact(tmp_
         plugins=[],
         instance_config_path=str(layout.root / "instance_config.yaml"),
         agent_definition_path=None,
-        _refresh_skills_plugins=lambda: None,
-        _configure_model=lambda: object(),
+        refresh_skills_plugins=lambda: None,
+        configure_model=lambda: object(),
     )
 
-    def _create_strands_agent(*, keep_loaded_tools: bool = False) -> None:
+    def create_strands_agent(*, keep_loaded_tools: bool = False) -> None:
         parts = build_strands_parts(fake, agent_class=_DummyStrandsAgent, loaded=None)
-        fake._strands_parts = parts
-        fake._strands_agent = parts.agent
+        fake.strands_runtime.strands_parts = parts
+        fake.strands_runtime.strands_agent = parts.agent
 
-    fake._create_strands_agent = _create_strands_agent
-    fake._create_strands_agent()
+    fake.create_strands_agent = create_strands_agent
+    fake.create_strands_agent()
 
-    initial_offloader = next(h for h in fake._strands_agent.hooks if isinstance(h, TaskAwareToolResultOffloader))
+    initial_offloader = next(h for h in fake.strands_runtime.strands_agent.hooks if isinstance(h, TaskAwareToolResultOffloader))
     assert initial_offloader.storage.agent_id == "agent_old00001"
-    assert fake._strands_agent.conversation_manager.storage.agent_id == "agent_old00001"
+    assert fake.strands_runtime.strands_agent.conversation_manager.storage.agent_id == "agent_old00001"
 
     UniversalAgent._adopt_agent_id(fake, "agent_new99999")  # type: ignore[arg-type]
 
-    rebuilt_offloader = next(h for h in fake._strands_agent.hooks if isinstance(h, TaskAwareToolResultOffloader))
+    rebuilt_offloader = next(h for h in fake.strands_runtime.strands_agent.hooks if isinstance(h, TaskAwareToolResultOffloader))
     assert rebuilt_offloader is not initial_offloader
     assert rebuilt_offloader.storage.agent_id == "agent_new99999"
-    assert fake._strands_agent.conversation_manager.storage is rebuilt_offloader.storage
+    assert fake.strands_runtime.strands_agent.conversation_manager.storage is rebuilt_offloader.storage
 
     # Offload an oversized result during a turn (event.agent is the Strands SDK Agent with no .id) and verify _owns_artifact.
     fake_event = SimpleNamespace(
-        agent=fake._strands_agent,
+        agent=fake.strands_runtime.strands_agent,
         tool_use={"name": "big_tool", "toolUseId": "tu-1"},
         result={"status": "success", "content": [{"text": "x" * 2000}]},
     )
@@ -1866,7 +1878,7 @@ async def test_f1_f3_hold_session_waits_for_jwt_rotation_and_kv_refresh_with_ato
         _runtime_identity_renaming=True,
         _runtime_identity_frozen=False,
         should_exit=asyncio.Event(),
-        _runtime_loop=asyncio.get_running_loop(),
+        turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
     )
 
     async def _finish_rename_soon() -> None:

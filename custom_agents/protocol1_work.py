@@ -6852,7 +6852,6 @@ _TAKEOVER_SETTLED_HANDLER: Optional[Callable[[Any, Any, str], Awaitable[None]]] 
 _ADOPTED_TASK_GONE_HANDLER: Optional[Callable[[Any, Any, int], Awaitable[None]]] = None
 _ADOPTED_TASK_DRAINING_HANDLER: Optional[Callable[[Any, Any, int], Awaitable[str]]] = None
 _CONFIRMED_REDISPATCH_TAKEOVER_HANDLER: Optional[Callable[[Any, str], Awaitable[bool]]] = None
-_MISSING_RUNTIME_LOOP = object()
 
 
 def register_expired_tool_setup_handler(handler: Optional[ExpiredToolSetupHandler]) -> None:
@@ -7016,16 +7015,16 @@ async def _run_on_owner_agent_loop(
     request_id: str,
     logger: logging.Logger,
 ) -> Any:
-    """Run ``coro_factory`` on ``owner_agent._runtime_loop``; raise retryable ``RuntimeError`` when unavailable (F6, F7)."""
+    """Run ``coro_factory`` on ``owner_agent.turn_execution.runtime_loop``; raise retryable ``RuntimeError`` when unavailable (F6, F7)."""
 
     if owner_agent is None:
         raise RuntimeError(
             f"No live agent is available to handle expired {kind} "
             f"(task_id={task_id}, request_id={request_id})."
         )
-    raw_loop: Any = getattr(owner_agent, "_runtime_loop", _MISSING_RUNTIME_LOOP)
+    raw_loop: Any = owner_agent.turn_execution.runtime_loop
     current_loop = asyncio.get_running_loop()
-    if raw_loop is _MISSING_RUNTIME_LOOP or raw_loop is current_loop:
+    if raw_loop is current_loop:
         return await coro_factory()
     if raw_loop is None or raw_loop.is_closed() or not raw_loop.is_running():
         logger.warning(
@@ -7186,7 +7185,7 @@ async def _fail_expired_credential_form_request(
         admit = getattr(deferred_inbox, "admit", None)
         if callable(admit):
             await admit(synthetic_envelope)
-            if hasattr(owner_agent, "_pending_work_requested") and hasattr(owner_agent, "should_exit"):
+            if hasattr(owner_agent, "pending_work") and hasattr(owner_agent, "should_exit"):
                 from custom_agents.pending_work_runtime import schedule_pending_work
 
                 schedule_pending_work(owner_agent)
@@ -7328,7 +7327,7 @@ async def _fail_expired_delegated_task_request(
         if ended:
             resume_parent = getattr(owner_agent, "_resume_parent_task_if_ready", None)
             if callable(resume_parent):
-                if hasattr(owner_agent, "_owned_tasks") and hasattr(owner_agent, "should_exit"):
+                if hasattr(owner_agent, "pending_work") and hasattr(owner_agent, "should_exit"):
                     from custom_agents.pending_work_runtime import start_owned_task
 
                     async def _run_parent_resume() -> None:
@@ -7345,7 +7344,7 @@ async def _fail_expired_delegated_task_request(
                     result = resume_parent(parent_task_id)
                     if inspect.isawaitable(result):
                         await result
-            elif hasattr(owner_agent, "_pending_work_requested") and hasattr(owner_agent, "should_exit"):
+            elif hasattr(owner_agent, "pending_work") and hasattr(owner_agent, "should_exit"):
                 from custom_agents.pending_work_runtime import schedule_pending_work
 
                 schedule_pending_work(owner_agent)
@@ -7527,9 +7526,9 @@ async def handle_agent_outbox_expired(
                 )
 
         try:
-            raw_loop: Any = getattr(owner_agent, "_runtime_loop", _MISSING_RUNTIME_LOOP)
+            raw_loop: Any = owner_agent.turn_execution.runtime_loop
             current_loop = asyncio.get_running_loop()
-            if raw_loop is _MISSING_RUNTIME_LOOP or raw_loop is None or raw_loop is current_loop:
+            if raw_loop is None or raw_loop is current_loop:
                 await _update_local_task_state()
             elif not raw_loop.is_closed() and raw_loop.is_running():
                 await _run_on_owner_agent_loop(

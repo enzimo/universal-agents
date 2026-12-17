@@ -147,6 +147,8 @@ def _make_ua_agent(
         task_archive_repository=SimpleNamespace(get_archived_task=lambda *_a, **_k: None),
     )
     bind_task("task-1")
+    from custom_agents.agent_runtime_state import AgentTurnExecutionState
+
     ua = SimpleNamespace(
         id=f"agent-{agent_type}",
         named_agent_type=agent_type,
@@ -155,6 +157,7 @@ def _make_ua_agent(
         access_role="team_lead" if lead else "worker",
         authorization_config={"enabled": enabled, "cedar_binary_path": str(BINARY)},
         task_manager=task_manager,
+        turn_execution=AgentTurnExecutionState(),
         instance_root=None,
         work_id=signed.bound_to.request_id,
         tool_filter={"tool_presentation": mode, **(tool_filter or {})},
@@ -194,9 +197,13 @@ def _build_agent(
             resolve_name=group_target_resolver(ua_agent),
         ),
     )
+    from custom_agents.agent_runtime_state import AgentStrandsRuntimeState
+
     parts.agent = inner
-    ua_agent._strands_parts = parts
-    ua_agent._strands_agent = inner
+    if not hasattr(ua_agent, "strands_runtime"):
+        ua_agent.strands_runtime = AgentStrandsRuntimeState()
+    ua_agent.strands_runtime.strands_parts = parts
+    ua_agent.strands_runtime.strands_agent = inner
     return inner, parts
 
 
@@ -859,10 +866,10 @@ def test_c06_call_tool_hook_is_first_before_tool_call_callback_on_built_agent(
             "tool_presentation": TOOL_PRESENTATION_INDEX,
         }
     )
-    with patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=ScriptedStepsModel([])):
+    with patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=ScriptedStepsModel([])):
         agent = create_strands_agent(config)
     try:
-        entries = agent._strands_agent.hooks._registered_callbacks[BeforeToolCallEvent]
+        entries = agent.strands_runtime.strands_agent.hooks._registered_callbacks[BeforeToolCallEvent]
         assert entries, "expected BeforeToolCallEvent callbacks on built agent"
         first_cb = entries[0].callback
         assert isinstance(getattr(first_cb, "__self__", None), CallToolHook), (
@@ -1388,7 +1395,7 @@ def test_c09_call_tool_wait_pauses_resumes_once_and_records_wait_in_ledger(
     ua = _make_ua_agent(storage, agent_type="WebResearchAgent", lead=False, mode=TOOL_PRESENTATION_INDEX_AND_SCRIPTS)
     ua.task_manager = mgr
     ua.timed_wait_limits = TimedWaitLimits()
-    ua._scheduler_wake = SimpleNamespace(count=0, set=lambda: None)
+    ua.pending_work.scheduler_wake = SimpleNamespace(count=0, set=lambda: None)
     bind_task("task-wait-1")
 
     inner, parts = _build_agent(

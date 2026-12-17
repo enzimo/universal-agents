@@ -60,6 +60,10 @@ from storage.gateway_state_repository import create_gateway_state_repository
 from assistant_gateway.team_view_tasks import GatewayTeamViewTasks
 from tests.gateway_test_support import EmptyAttachments, SimpleIdGen
 from custom_agents.agent_host import LEAD_HOST_ROLES
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentTurnExecutionState,
+)
 from custom_agents.message_routing import (
     build_outgoing_meta,
     construct_header,
@@ -389,10 +393,10 @@ def _make_agent_harness(
         logger=logging.getLogger(f"test.live_p4s2.agent.{agent_id}"),
         authorization_config={"enabled": False},
         instance_config_path=str(tmp_path / "instance" / "instance_config.yaml"),
-        _runtime_loop=asyncio.get_running_loop(),
+        turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
         _process_host=host,
         should_exit=asyncio.Event(),
-        _owned_tasks=set(),
+        pending_work=AgentPendingWorkState(owned_tasks=set()),
         _protocol1_default_edge=EDGE_ID,
     )
     return {

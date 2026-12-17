@@ -60,9 +60,20 @@ def world(tmp_path: Path):
     tasks = TaskManager(db_path=str(tmp_path / "tasks.db"))
     tasks.set_owner_identity(agent_id="manager_1", agent_name="manager", team_id=TEAM, named_agent_type="TeamArchitect")
     store = ScheduleStore(db_path=str(tmp_path / "schedules.db"))
-    agent = SimpleNamespace(id="manager_1", team_id=TEAM, task_manager=tasks, ensure_schedule_store=lambda: store, is_team_lead=True, schedule_maintenance={}, _local_team_runtime=SimpleNamespace(
+    agent = SimpleNamespace(
+        id="manager_1",
+        team_id=TEAM,
+        task_manager=tasks,
+        stores=AgentStoreRegistry(schedule_store=store),
+        ensure_schedule_store=lambda: store,
+        is_team_lead=True,
+        schedule_maintenance={},
+        # The definition lookup the team's composition gives the manager.
+        _local_team_runtime=SimpleNamespace(
             resolve_definition=lambda agent_type: None if agent_type == "GoneAgent" else {"agent_type": agent_type}
-        ), logger=logging.getLogger("test.stale.manager"), stores=AgentStoreRegistry(schedule_store=store))
+        ),
+        logger=logging.getLogger("test.stale.manager"),
+    )
     access = AccessRepository(tasks.storage_settings)
     return SimpleNamespace(agent=agent, store=store, access=access)
 

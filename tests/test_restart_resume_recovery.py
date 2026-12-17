@@ -37,7 +37,12 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, TaskHistoryImportance, TaskHistoryType
 from storage.config import resolve_storage_settings
 from custom_messages.contracts.access_v2 import AccessRequestStatus
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+)
 
 TASK_ID = "task_approve_restart"
 
@@ -102,6 +107,9 @@ def _restarted_agent(root: Path, agent_type: str = "TeamArchitect") -> SimpleNam
         _recovery_retry_deadline_seconds=lambda: 900.0,
         _parse_iso_timestamp=lambda value: datetime.fromisoformat(value) if value else None,
         stores=AgentStoreRegistry(agent_state_store=None),
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(),
+        strands_runtime=AgentStrandsRuntimeState(),
     )
 
 
@@ -218,9 +226,9 @@ async def test_distinct_requester_corrections_survive_until_the_restarted_tasks_
     agent = _restarted_agent(tmp_path)
     agent.paused = True
     agent.mid_turn_steering = {"enabled": True}
-    agent._interrupted_turn_sessions = {}
-    agent._pending_proactive_task_steering = {}
-    agent._processed_task_steering_ids = set()
+    agent.turn_execution.interrupted_turn_sessions = {}
+    agent.turn_execution.pending_proactive_task_steering = {}
+    agent.turn_execution.processed_task_steering_ids = set()
     agent._agent_id_by_name = {}
     agent.named_agent_type_queue_map = {}
     agent.name = "Manager"
@@ -269,8 +277,10 @@ async def test_distinct_requester_corrections_survive_until_the_restarted_tasks_
     restored_agent = SimpleNamespace(
         id="manager_1",
         task_manager=restored,
-        _pending_proactive_task_steering={},
-        _processed_task_steering_ids=set(),
+        turn_execution=AgentTurnExecutionState(
+            pending_proactive_task_steering={},
+            processed_task_steering_ids=set(),
+        ),
         logger=logging.getLogger("test.restart_resume"),
     )
     guidance = await consume_pending_proactive_guidance_message(restored_agent, TASK_ID)
@@ -344,7 +354,7 @@ async def test_a_turn_cancelled_at_shutdown_keeps_its_note_through_a_restart(tmp
         await turn
 
     agent = _restarted_agent(tmp_path, "WebResearchAgent")  # restarted within the grace period
-    agent._finalize_conversation_turn = AsyncMock()
+    agent.finalize_conversation_turn = AsyncMock()
     agent._send_task_error_response = AsyncMock()
     await recover_runtime_after_restart(agent)
 

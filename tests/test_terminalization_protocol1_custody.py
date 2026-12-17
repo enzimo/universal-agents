@@ -55,7 +55,10 @@ from tests.test_protocol1_durable_receiver import (
     _BindOnlyFakeJetStream,
     _FakeClock,
 )
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+)
 
 
 def _utc(offset_seconds: float = 0.0) -> str:
@@ -193,12 +196,12 @@ def _fake_agent(
         main_lane_busy=False,
         is_executing=False,
         logger=logging.getLogger(f"test.{agent_id}"),
-        _finalize_conversation_turn=AsyncMock(),
-        _notify_context_after_turn=AsyncMock(),
+        finalize_conversation_turn=AsyncMock(),
+        notify_context_after_turn=AsyncMock(),
         _send_task_error_response=AsyncMock(),
         _schedule_after_action_report_batch_review=AsyncMock(),
-        _pending_work_task=None,
-        _continue_pending_work=AsyncMock(),
+        pending_work=AgentPendingWorkState(task=None),
+        continue_pending_work=AsyncMock(),
         _recovery_retry_deadline_seconds=lambda: None,
         _parse_iso_timestamp=lambda raw: datetime.fromisoformat(raw) if raw else None,
         should_exit=SimpleNamespace(is_set=lambda: False),

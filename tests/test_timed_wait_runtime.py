@@ -89,7 +89,12 @@ from tests.broker_access_support import (
     forget_task_context_keys,
     use_scheduler_key,
 )
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+)
 
 BASE_TIME = datetime(2026, 11, 26, 12, 0, 0, tzinfo=timezone.utc)
 AGENT_ID = "agent-worker-tw"
@@ -203,14 +208,19 @@ def _make_runtime_agent(
         timed_wait_limits=TimedWaitLimits(),
         authorization_config={"enabled": True},
         tools=[wait],
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
-        _processed_task_steering_ids=set(),
-        _pending_proactive_task_steering={},
-        _scheduler_wake=wake,
+        turn_execution=AgentTurnExecutionState(
+            interrupted_turn_sessions={},
+            pending_interrupt_responses={},
+            processed_task_steering_ids=set(),
+            pending_proactive_task_steering={},
+            running_turns={},
+        ),
+        pending_work=AgentPendingWorkState(
+            scheduler_wake=wake,
+            provider_cooldown_until=None,
+        ),
         _worker_ready=True,
         _pool_draining=False,
-        _provider_cooldown_until=None,
         paused=False,
         is_executing=False,
         same_role_runtime_takeover_enabled=False,
@@ -220,11 +230,11 @@ def _make_runtime_agent(
         _agent_id_by_name={},
         named_agent_type_queue_map={},
         team_comms=SimpleNamespace(send_message=AsyncMock()),
-        _running_turns={},
         schedule_workers={},
         _refresh_self_agent_state=AsyncMock(),
         logger=logging.getLogger("test.timed_wait_runtime"),
         stores=AgentStoreRegistry(schedule_store=fake_store),
+        strands_runtime=AgentStrandsRuntimeState(),
     )
     return agent
 
@@ -297,8 +307,8 @@ async def _invoke_and_pause(
 async def _resume_live_turn(agent: Any, *, task_id: str = TASK_ID) -> Any:
     """Execute the queued interrupt response against the real paused Strands Agent."""
 
-    session = agent._interrupted_turn_sessions[task_id]
-    steering = agent._pending_interrupt_responses[task_id]
+    session = agent.turn_execution.interrupted_turn_sessions[task_id]
+    steering = agent.turn_execution.pending_interrupt_responses[task_id]
     blocks = _build_interrupt_response_blocks(session, steering)
     assert blocks
 
@@ -321,7 +331,7 @@ async def _resume_live_turn(agent: Any, *, task_id: str = TASK_ID) -> Any:
                     full_prompt=sess.full_prompt,
                 )
             else:
-                agent._interrupted_turn_sessions.pop(task_id, None)
+                agent.turn_execution.interrupted_turn_sessions.pop(task_id, None)
             return res
         finally:
             set_agent_ref(None)
@@ -355,7 +365,7 @@ async def test_a2_wait_pauses_frees_slot_and_resumes_through_scheduler_pass(
     result, _parts = await _invoke_and_pause(agent, strands_agent)
     assert result.stop_reason == "interrupt"
     assert agent.team_comms.send_message.await_count == 0
-    assert agent._scheduler_wake.count == 1
+    assert agent.pending_work.scheduler_wake.count == 1
 
     mgr = agent.task_manager
     task_info = mgr.get_task_info(TASK_ID)
@@ -379,13 +389,13 @@ async def test_a2_wait_pauses_frees_slot_and_resumes_through_scheduler_pass(
     # 2. Scheduler pass before due does nothing.
     now_box[0] = BASE_TIME + timedelta(minutes=9, seconds=59)
     assert await resume_due_timed_waits(agent) == 0
-    assert TASK_ID not in agent._pending_interrupt_responses
+    assert TASK_ID not in agent.turn_execution.pending_interrupt_responses
     assert not answer_held(get_human_interaction_blocker(mgr, TASK_ID))
 
     # 3. Scheduler pass after due hands the answer and marks the record held.
     now_box[0] = BASE_TIME + timedelta(minutes=10, seconds=6)
     await _run_real_scheduler_pass(agent, monkeypatch)
-    assert TASK_ID in agent._pending_interrupt_responses
+    assert TASK_ID in agent.turn_execution.pending_interrupt_responses
     assert woken == [agent]
     held_blocker = get_human_interaction_blocker(mgr, TASK_ID)
     assert answer_held(held_blocker, AGENT_ID)
@@ -610,7 +620,7 @@ async def test_c01_c15_wait_deferred_behind_access_request_starts_at_approval_ti
     # 30 minutes later (12:30): person approves access request.
     now_box[0] = BASE_TIME + timedelta(minutes=30)
     access_int_id = blocker["interrupt_id"]
-    agent._pending_interrupt_responses[TASK_ID] = TaskSteering(
+    agent.turn_execution.pending_interrupt_responses[TASK_ID] = TaskSteering(
         steering_id="acc-approved",
         steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
         target_task_id=TASK_ID,
@@ -695,7 +705,7 @@ async def test_c01_c15_wait_deferred_behind_setup_run_starts_at_setup_completion
     # 30 minutes later (12:30): setup run finishes.
     now_box[0] = BASE_TIME + timedelta(minutes=30)
     setup_int_id = blocker["interrupt_id"]
-    agent._pending_interrupt_responses[TASK_ID] = TaskSteering(
+    agent.turn_execution.pending_interrupt_responses[TASK_ID] = TaskSteering(
         steering_id="setup-done",
         steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
         target_task_id=TASK_ID,
@@ -779,7 +789,7 @@ async def test_c15_stage_timed_wait_refuses_without_charging_when_next_run_no_lo
         # Nothing charged, no blocker left, refusal response queued for immediate resume.
         assert WaitLedger.from_history(agent.task_manager.get_task_info(TASK_ID)).total_minutes == 0
         assert get_human_interaction_blocker(agent.task_manager, TASK_ID) is None
-        assert TASK_ID in agent._pending_interrupt_responses
+        assert TASK_ID in agent.turn_execution.pending_interrupt_responses
         assert woken == [agent]
 
         resumed = await _resume_live_turn(agent)
@@ -851,7 +861,7 @@ async def test_c01_timed_wait_does_not_replace_pending_interrupt_response(
         resume_at=(BASE_TIME + timedelta(minutes=5)).isoformat(),
     )
     record_human_interaction_blocker(agent.task_manager, TASK_ID, rec)
-    agent._interrupted_turn_sessions[TASK_ID] = SimpleNamespace(
+    agent.turn_execution.interrupted_turn_sessions[TASK_ID] = SimpleNamespace(
         task_id=TASK_ID,
         interrupts=[SimpleNamespace(interrupt_id="int-tw")],
         strands=SimpleNamespace(replace_before_next_turn=True),
@@ -863,15 +873,15 @@ async def test_c01_timed_wait_does_not_replace_pending_interrupt_response(
         guidance_text="other answer",
         status=TaskSteeringStatus.PENDING,
     )
-    agent._pending_interrupt_responses[TASK_ID] = other_steering
+    agent.turn_execution.pending_interrupt_responses[TASK_ID] = other_steering
 
     now_box[0] = BASE_TIME + timedelta(minutes=6)
     assert await resume_due_timed_waits(agent) == 0
-    assert agent._pending_interrupt_responses[TASK_ID] is other_steering
+    assert agent.turn_execution.pending_interrupt_responses[TASK_ID] is other_steering
     assert not answer_held(get_human_interaction_blocker(agent.task_manager, TASK_ID))
 
     # Once the other pending answer is consumed, the next pass hands the timed-wait answer.
-    agent._pending_interrupt_responses.pop(TASK_ID)
+    agent.turn_execution.pending_interrupt_responses.pop(TASK_ID)
     assert await resume_due_timed_waits(agent) == 1
     assert answer_held(get_human_interaction_blocker(agent.task_manager, TASK_ID), AGENT_ID)
 
@@ -899,7 +909,7 @@ async def test_resume_without_paused_turn_drops_turn_and_resumes_from_note(
     )
     record_human_interaction_blocker(agent.task_manager, TASK_ID, rec)
     mark_answer_held(agent.task_manager, TASK_ID, TIMED_WAIT_BLOCKER, "int-drop", holder_id=AGENT_ID, at=now_box[0].isoformat())
-    agent._interrupted_turn_sessions[TASK_ID] = SimpleNamespace(
+    agent.turn_execution.interrupted_turn_sessions[TASK_ID] = SimpleNamespace(
         task_id=TASK_ID,
         interrupts=[SimpleNamespace(interrupt_id="int-drop")],
         strands=SimpleNamespace(replace_before_next_turn=False),
@@ -916,7 +926,7 @@ async def test_resume_without_paused_turn_drops_turn_and_resumes_from_note(
         handled = await resume_without_paused_turn(agent, TASK_ID, steering, why="answer_not_converted")
 
     assert handled is True
-    assert TASK_ID not in agent._interrupted_turn_sessions
+    assert TASK_ID not in agent.turn_execution.interrupted_turn_sessions
     assert get_human_interaction_blocker(agent.task_manager, TASK_ID) is None
     assert agent.task_manager.get_task_info(TASK_ID).state == ProgressState.ACCEPTED
     assert TASK_ID in agent.task_manager.task_state.task_queue
@@ -945,7 +955,7 @@ async def test_a6_stopping_a_waiting_task_clears_blocker_drops_turn_and_never_re
     result, parts = await _invoke_and_pause(agent, strands_agent)
     assert result.stop_reason == "interrupt"
     assert get_human_interaction_blocker(agent.task_manager, TASK_ID) is not None
-    assert TASK_ID in agent._interrupted_turn_sessions
+    assert TASK_ID in agent.turn_execution.interrupted_turn_sessions
 
     # Stop/cancel the waiting task: terminal cleanup removes the blocker and drops the paused turn.
     now_box[0] = BASE_TIME + timedelta(minutes=2)
@@ -957,8 +967,8 @@ async def test_a6_stopping_a_waiting_task_clears_blocker_drops_turn_and_never_re
     )
     assert cancelled is True
     assert get_human_interaction_blocker(agent.task_manager, TASK_ID) is None
-    assert TASK_ID not in agent._interrupted_turn_sessions
-    assert TASK_ID not in agent._pending_interrupt_responses
+    assert TASK_ID not in agent.turn_execution.interrupted_turn_sessions
+    assert TASK_ID not in agent.turn_execution.pending_interrupt_responses
     assert parts.replace_before_next_turn is True
 
     # Past the original resume time, nothing resumes or schedules a wake.
@@ -1151,7 +1161,7 @@ async def test_draining_agent_scheduler_pass_resumes_due_timed_wait_and_caps_idl
 
     now_box[0] = BASE_TIME + timedelta(minutes=10, seconds=6)
     await _run_real_scheduler_pass(agent, monkeypatch)
-    assert TASK_ID in agent._pending_interrupt_responses
+    assert TASK_ID in agent.turn_execution.pending_interrupt_responses
     assert woken == [agent]
     assert answer_held(get_human_interaction_blocker(agent.task_manager, TASK_ID), AGENT_ID)
 
@@ -1523,7 +1533,7 @@ async def test_f3_resumed_live_turn_releases_live_wait_note_when_decision_keeps_
     storage_settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
     model = _WaitThenKeepOpenModel()
 
-    with patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=model):
+    with patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=model):
         agent = UniversalAgent(
             id=AGENT_ID,
             name="Worker",
@@ -1556,8 +1566,8 @@ async def test_f3_resumed_live_turn_releases_live_wait_note_when_decision_keeps_
         try:
             with task_work(TASK_ID) as work:
                 strands_agent = Agent(model=model, tools=[wait], callback_handler=None)
-                agent._strands_parts.agent = strands_agent
-                work.strands = agent._strands_parts
+                agent.strands_runtime.strands_parts.agent = strands_agent
+                work.strands = agent.strands_runtime.strands_parts
                 res = await strands_agent.invoke_async(
                     "Wait 5 minutes for redeploy.",
                     structured_output_model=ModelAgentTurnDecision,
@@ -1577,12 +1587,12 @@ async def test_f3_resumed_live_turn_releases_live_wait_note_when_decision_keeps_
             set_agent_ref(None)
 
         assert agent.task_manager.get_task_info(TASK_ID).state == ProgressState.WAITING
-        assert TASK_ID in agent._interrupted_turn_sessions
+        assert TASK_ID in agent.turn_execution.interrupted_turn_sessions
 
         # Step 2: Advance clock past resume_at and hold the live answer.
         now_box[0] = BASE_TIME + timedelta(minutes=5, seconds=5)
         assert await resume_due_timed_waits(agent) == 1
-        assert TASK_ID in agent._pending_interrupt_responses
+        assert TASK_ID in agent.turn_execution.pending_interrupt_responses
 
         # Step 3: Resume through the REAL resume_interrupted_task_turn -> _run_resumed_turn ->
         # _execute_turn_decision_outbox path with a NoOp decision that keeps the task open.

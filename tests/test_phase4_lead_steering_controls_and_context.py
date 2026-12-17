@@ -61,7 +61,10 @@ from tests.broker_access_support import (
     use_broker_authority_verifier,
 )
 from tests.test_protocol1_durable_receiver import TEAM
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 
 
 class _LeadMiniTaskManager:
@@ -516,6 +519,7 @@ async def test_lead_steering_controls_and_strands_tools_roundtrip_auth_labels_an
         is_team_lead=True,
         logger=logging.getLogger("test.steering.lead_1"),
         task_manager=tm,
+        turn_execution=AgentTurnExecutionState(),
     )
     worker = SimpleNamespace(
         id="worker_1",
@@ -523,6 +527,7 @@ async def test_lead_steering_controls_and_strands_tools_roundtrip_auth_labels_an
         is_team_lead=False,
         logger=logging.getLogger("test.steering.worker_1"),
         task_manager=tm,
+        turn_execution=AgentTurnExecutionState(),
     )
 
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: str(tok_root_1.person))
@@ -705,6 +710,7 @@ async def test_priority_lead_steering_turn_c10_single_undecided_and_b4_restart_r
         is_team_lead=True,
         task_manager=tm,
         _team_custody_repository=custody,
+        turn_execution=AgentTurnExecutionState(),
         logger=logging.getLogger("test.cp8.lead"),
     )
 
@@ -745,6 +751,7 @@ async def test_priority_lead_steering_turn_c10_single_undecided_and_b4_restart_r
         is_team_lead=True,
         task_manager=tm_restarted,
         _team_custody_repository=custody,
+        turn_execution=AgentTurnExecutionState(),
         logger=logging.getLogger("test.cp8.lead_restarted"),
     )
     await _transition_recovered_tasks(lead_restarted)
@@ -790,6 +797,7 @@ async def test_c34_c35_c36_c37_lane_marshaling_post_settlement_sanitization_and_
         team_id=TEAM,
         is_team_lead=True,
         task_manager=tm,
+        turn_execution=AgentTurnExecutionState(),
         logger=logging.getLogger("test.c34"),
     )
     assert await request_priority_steering_turn(lead, "root_lane", reason="c34_lane_test") is True
@@ -798,7 +806,7 @@ async def test_c34_c35_c36_c37_lane_marshaling_post_settlement_sanitization_and_
 
     # --- C35: REAL _check_and_process_next_task path — mid-turn wake & failure settlement (no manual state writes) ---
     from custom_agents.task_manager import TaskManager
-    from custom_agents.task_message_runtime import _check_and_process_next_task
+    from custom_agents.task_message_runtime import check_and_process_next_task
 
     real_tm = TaskManager(
         storage_settings=StorageSettings(
@@ -848,10 +856,11 @@ async def test_c34_c35_c36_c37_lane_marshaling_post_settlement_sanitization_and_
         is_team_lead=True,
         paused=False,
         task_manager=real_tm,
+        turn_execution=AgentTurnExecutionState(),
         process_llm_interaction=_fake_process_llm_interaction,
         _refresh_self_agent_state=AsyncMock(return_value=None),
-        _finalize_conversation_turn=AsyncMock(return_value=None),
-        _notify_context_after_turn=AsyncMock(return_value=None),
+        finalize_conversation_turn=AsyncMock(return_value=None),
+        notify_context_after_turn=AsyncMock(return_value=None),
         _send_task_response=AsyncMock(return_value=None),
         _complete_task_and_schedule_aar_review=AsyncMock(return_value=None),
         logger=logging.getLogger("test.c35.live"),
@@ -867,7 +876,7 @@ async def test_c34_c35_c36_c37_lane_marshaling_post_settlement_sanitization_and_
 
     # 1. Running turn is IN_PROGRESS -> mid-turn wake defers -> _apply_task_processing_result settles WAITING
     #    -> finally runs post-steering check -> root_live automatically promoted to ACCEPTED at index 0!
-    turn_task = asyncio.create_task(_check_and_process_next_task(live_lead))
+    turn_task = asyncio.create_task(check_and_process_next_task(live_lead))
     await asyncio.wait_for(turn_started.wait(), timeout=2.0)
     assert real_tm.get_task_info("root_live").state == ProgressState.IN_PROGRESS
     assert await request_priority_steering_turn(live_lead, "root_live", reason="mid_turn_wake") is True
@@ -882,7 +891,7 @@ async def test_c34_c35_c36_c37_lane_marshaling_post_settlement_sanitization_and_
     turn_started.clear()
     release_turn.clear()
     turn_mode["mode"] = "fail"
-    fail_turn = asyncio.create_task(_check_and_process_next_task(live_lead))
+    fail_turn = asyncio.create_task(check_and_process_next_task(live_lead))
     await asyncio.wait_for(turn_started.wait(), timeout=2.0)
     assert await request_priority_steering_turn(live_lead, "root_live", reason="mid_turn_before_fail") is True
     release_turn.set()
@@ -1044,9 +1053,19 @@ async def test_c40_completion_error_does_not_call_settle_failed_turn_and_task_qu
     monkeypatch.setattr("custom_agents.task_resume_runtime.settle_failed_turn", _fail_settle)
     monkeypatch.setattr("custom_agents.lead_steering_runtime.maybe_run_post_steering_turn_check", _record_post_check)
 
-    lead = SimpleNamespace(id="lead_1", name="Lead", team_id=TEAM, is_team_lead=True, task_manager=tm, process_llm_interaction=AsyncMock(
+    lead = SimpleNamespace(
+        id="lead_1",
+        name="Lead",
+        team_id=TEAM,
+        is_team_lead=True,
+        task_manager=tm,
+        stores=AgentStoreRegistry(conversation_store=None),
+        process_llm_interaction=AsyncMock(
             return_value=Task(task_id="root_c40", task_type=MessageMetaType.RESPONSE, answer="Final answer")
-        ), _complete_task_and_schedule_aar_review=_boom_complete, logger=logging.getLogger("test.c40"), stores=AgentStoreRegistry(conversation_store=None))
+        ),
+        _complete_task_and_schedule_aar_review=_boom_complete,
+        logger=logging.getLogger("test.c40"),
+    )
 
     with pytest.raises(RuntimeError, match="aar scheduling exploded"):
         await _resume_task_with_directive(lead, parent_info, "Resume now")
@@ -1173,8 +1192,10 @@ async def test_f7_resume_interrupted_task_turn_runs_post_steering_check_except_o
         is_team_lead=True,
         paused=True,
         task_manager=tm,
-        _interrupted_turn_sessions={"root_f7": _make_session()},
-        _pending_interrupt_responses={"root_f7": _make_steering()},
+        turn_execution=AgentTurnExecutionState(
+            interrupted_turn_sessions={"root_f7": _make_session()},
+            pending_interrupt_responses={"root_f7": _make_steering()},
+        ),
         _refresh_self_agent_state=AsyncMock(),
         logger=logging.getLogger("test.f7"),
     )
@@ -1209,8 +1230,8 @@ async def test_f7_resume_interrupted_task_turn_runs_post_steering_check_except_o
         "wait_id": "wait_1",
     }
     assert await request_priority_steering_turn(lead, "root_f7", reason="arrived_before_shutdown") is False
-    lead._interrupted_turn_sessions = {"root_f7": _make_session()}
-    lead._pending_interrupt_responses = {"root_f7": _make_steering()}
+    lead.turn_execution.interrupted_turn_sessions = {"root_f7": _make_session()}
+    lead.turn_execution.pending_interrupt_responses = {"root_f7": _make_steering()}
     monkeypatch.setattr("custom_agents.task_steering_runtime._run_resumed_turn", _fake_run_resumed_cancel)
     with pytest.raises(asyncio.CancelledError):
         await _resume_interrupted_task_turn(lead, "root_f7", TaskWork(task_id="root_f7"))
@@ -1265,6 +1286,7 @@ async def test_f11_extend_hold_acknowledges_current_turn_only_and_preserves_c10_
         team_id=TEAM,
         is_team_lead=True,
         task_manager=tm,
+        turn_execution=AgentTurnExecutionState(),
     )
     coord = get_lead_steering_coordinator(lead)
 

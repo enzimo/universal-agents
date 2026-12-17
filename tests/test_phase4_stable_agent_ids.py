@@ -49,7 +49,10 @@ from storage.runtime_state_repository import (
 from tests.change_approval_support import use_signed_contexts
 from tests.test_orphaned_work_takeover import held_work
 from tests.test_schedule_worker_service import lead  # noqa: F401
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 
 TEAM = "team_phase4"
 NOW = datetime(2026, 12, 5, 12, 0, 0, tzinfo=timezone.utc)
@@ -1388,7 +1391,7 @@ def test_f2_resolve_stable_agent_id_wakes_on_should_exit_and_connect_nats_bails_
             pass
 
         dummy = SimpleNamespace(
-            _runtime_loop=None,
+            turn_execution=AgentTurnExecutionState(runtime_loop=None),
             _activity_client=None,
             should_exit=asyncio.Event(),
             logger=logging.getLogger("test.f2.connect"),

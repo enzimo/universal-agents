@@ -215,7 +215,7 @@ def _session_holders(agent: Any, parts: Any) -> list[str]:
     return sorted(
         session_task_id
         for session_task_id, session in dict(
-            getattr(agent, "_interrupted_turn_sessions", {}) or {}
+            agent.turn_execution.interrupted_turn_sessions or {}
         ).items()
         if session.strands is parts
     )
@@ -246,20 +246,20 @@ def ensure_fresh_strands_agent_for_new_turn(
 
         work.strands = strands_parts_for_lane(agent, lane)
         return False
-    current = agent._strands_parts
+    current = agent.strands_runtime.strands_parts
     session_owners = _session_holders(agent, current)
     replaced = bool(current.replace_before_next_turn or session_owners)
     if replaced:
         _rotate_main_strands_agent(agent, task_id=task_id, session_owners=session_owners)
-    work.strands = agent._strands_parts
+    work.strands = agent.strands_runtime.strands_parts
     return replaced
 
 
 def _rotate_main_strands_agent(agent: Any, *, task_id: Optional[str], session_owners: list[str]) -> None:
-    current = getattr(agent, "_strands_agent", None)
+    current = agent.strands_runtime.strands_agent
     previous_id = id(current) if current is not None else None
-    agent._create_strands_agent()
-    replacement = getattr(agent, "_strands_agent", None)
+    agent.create_strands_agent()
+    replacement = agent.strands_runtime.strands_agent
     if replacement is None or replacement is current:
         raise RuntimeError(
             "Could not isolate a live Strands interrupt from a new task turn."
@@ -303,20 +303,20 @@ def _discard_task_steering_memory(
 ) -> bool:
     """Discard all in-memory steering state when a task becomes terminal."""
 
-    pending_response = getattr(agent, "_pending_interrupt_responses", {}).pop(
+    pending_response = agent.turn_execution.pending_interrupt_responses.pop(
         task_id, None
     )
-    session = getattr(agent, "_interrupted_turn_sessions", {}).pop(task_id, None)
-    proactive = getattr(agent, "_pending_proactive_task_steering", {}).pop(
+    session = agent.turn_execution.interrupted_turn_sessions.pop(task_id, None)
+    proactive = agent.turn_execution.pending_proactive_task_steering.pop(
         task_id, None
     )
-    getattr(agent, "_consumed_task_steering_ids", {}).pop(task_id, None)
+    agent.turn_execution.consumed_task_steering_ids.pop(task_id, None)
     from custom_agents.worker_steering_hold import get_worker_hold_registry
 
     # C28: Drop per-task steering hold state, closed-session markers, and sequence counters on terminalization.
     get_worker_hold_registry(agent).clear_all_for_task(task_id)
     # C37: Prune per-root lead steering coordinator state on terminalization so long-lived leads do not leak.
-    lead_coord = getattr(agent, "_lead_steering_coordinator", None)
+    lead_coord = agent.turn_execution.lead_steering_coordinator
     if lead_coord is not None and callable(getattr(lead_coord, "clear_for_root", None)):
         lead_coord.clear_for_root(task_id)
     if session is not None:
@@ -607,7 +607,7 @@ async def _take_interrupt_response(
 
     task_id = task_info.task.task_id
     restart_allowed = bool(mid_turn_steering_config(agent).get("allow_restart_fallback", True))
-    if agent._interrupted_turn_sessions.get(task_id) is None and not restart_allowed:
+    if agent.turn_execution.interrupted_turn_sessions.get(task_id) is None and not restart_allowed:
         # Refused before this delivery keeps any file. An earlier delivery of
         # the same answer may have kept them and then stopped (a restart
         # ends the live session); the refusal logs those (module docstring).
@@ -639,7 +639,7 @@ async def _take_interrupt_response(
         f"{response_text}"
     )
     # Read again: the live session may have ended while the files were recorded.
-    session = agent._interrupted_turn_sessions.get(task_id)
+    session = agent.turn_execution.interrupted_turn_sessions.get(task_id)
     if session is not None:
         if restart_allowed:
             # CON-3: Durably persist the received interrupt answer BEFORE returning
@@ -663,8 +663,8 @@ async def _take_interrupt_response(
             )
             session.pending_recovery_directive = recovery_directive
         _note_replaced_setup_answer(agent, task_id, steering)
-        agent._pending_interrupt_responses[task_id] = steering
-        agent._processed_task_steering_ids.add(dedupe_key)
+        agent.turn_execution.pending_interrupt_responses[task_id] = steering
+        agent.turn_execution.processed_task_steering_ids.add(dedupe_key)
         await channel.accepted(steering, "Interrupt response accepted for live Strands resume.")
         # The Core NATS subscription must remain free to answer status and
         # stop requests while the resumed SDK turn runs.
@@ -719,7 +719,7 @@ async def _take_interrupt_response(
             "steering_id": steering.steering_id,
         },
     )
-    agent._processed_task_steering_ids.add(dedupe_key)
+    agent.turn_execution.processed_task_steering_ids.add(dedupe_key)
     await channel.accepted(steering, "Interrupt response accepted as durable recovery guidance.")
     schedule_pending_work(agent)
     return ANSWER_TAKEN_RECOVERY
@@ -733,7 +733,7 @@ def _note_replaced_setup_answer(agent: Any, task_id: str, steering: TaskSteering
     and the tool reports ``ended_early``.
     """
 
-    pending = agent._pending_interrupt_responses.get(task_id)
+    pending = agent.turn_execution.pending_interrupt_responses.get(task_id)
     if pending is None:
         return
     responses = [
@@ -879,8 +879,8 @@ async def resume_interrupted_task_turn(agent: Any, task_id: str) -> Optional[Any
 
 
 async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork) -> Optional[Any]:
-    session = agent._interrupted_turn_sessions.get(task_id)
-    steering = agent._pending_interrupt_responses.pop(task_id, None)
+    session = agent.turn_execution.interrupted_turn_sessions.get(task_id)
+    steering = agent.turn_execution.pending_interrupt_responses.pop(task_id, None)
     if session is None or steering is None:
         if steering is not None:
             await _answer_not_taken(agent, task_id, steering, why="paused_turn_gone")
@@ -891,7 +891,7 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
         agent.task_manager.get_task_info, task_id
     )
     if task_info is None:
-        agent._interrupted_turn_sessions.pop(task_id, None)
+        agent.turn_execution.interrupted_turn_sessions.pop(task_id, None)
         await agent.task_manager.operations_runtime.run(
             partial(clear_human_interaction_blocker, agent.task_manager), task_id
         )
@@ -971,7 +971,7 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
         except Exception as exc:
             # The task holds the execution slot (IN_PROGRESS above). Unhandled, it
             # kept it and no queued task ever started again (turn_failure_runtime).
-            agent._interrupted_turn_sessions.pop(task_id, None)
+            agent.turn_execution.interrupted_turn_sessions.pop(task_id, None)
             agent.logger.warning(
                 "A resumed turn failed; ending its task. event=resumed_turn_failed "
                 "task_id=%s steering_id=%s error_type=%s",
@@ -1156,7 +1156,7 @@ async def _finish_resumed_turn(
 
     task_id = session.task_id
     await agent._apply_task_processing_result(task_id, task_info, content)
-    agent._interrupted_turn_sessions.pop(task_id, None)
+    agent.turn_execution.interrupted_turn_sessions.pop(task_id, None)
     _mark_strands_resumable(agent, resumed=session.strands)
     await agent.task_manager.operations_runtime.run(
         partial(_record_interrupted_turn_resumed, agent.task_manager),
@@ -1281,7 +1281,7 @@ async def send_interrupt_request_for_result(
         status=TaskSteeringStatus.PENDING,
         expires_at=expires_at,
     )
-    agent._interrupted_turn_sessions[task.task_id] = StrandsInterruptedTurnSession(
+    agent.turn_execution.interrupted_turn_sessions[task.task_id] = StrandsInterruptedTurnSession(
         task_id=task.task_id,
         strands=strands,
         invoke_kwargs=dict(invoke_kwargs),
@@ -1509,12 +1509,10 @@ async def consume_pending_proactive_guidance_message(
     saved, openable = await agent.task_manager.operations_runtime.run(
         partial(_pending_guidance_state, agent.task_manager), task_id
     )
-    if not hasattr(agent, "_consumed_task_steering_ids"):
-        agent._consumed_task_steering_ids = {}
-    consumed = agent._consumed_task_steering_ids.setdefault(task_id, set())
+    consumed = agent.turn_execution.consumed_task_steering_ids.setdefault(task_id, set())
     guidance_by_key = {
         item.idempotency_key or item.steering_id: item
-        for item in agent._pending_proactive_task_steering.get(task_id, [])
+        for item in agent.turn_execution.pending_proactive_task_steering.get(task_id, [])
     }
     guidance_by_key.update(saved)
     guidance_by_key = {key: item for key, item in guidance_by_key.items() if key not in consumed}
@@ -1524,13 +1522,13 @@ async def consume_pending_proactive_guidance_message(
     text = await _guidance_block(agent, task_id, guidance, openable)
     consumed.update(guidance_by_key)
     remaining = [
-        item for item in agent._pending_proactive_task_steering.get(task_id, [])
+        item for item in agent.turn_execution.pending_proactive_task_steering.get(task_id, [])
         if (item.idempotency_key or item.steering_id) not in guidance_by_key
     ]
     if remaining:
-        agent._pending_proactive_task_steering[task_id] = remaining
+        agent.turn_execution.pending_proactive_task_steering[task_id] = remaining
     else:
-        agent._pending_proactive_task_steering.pop(task_id, None)
+        agent.turn_execution.pending_proactive_task_steering.pop(task_id, None)
     return text
 
 
@@ -1568,7 +1566,7 @@ class RuntimeSteeringPlugin:
             # C02: Even when mid-turn steering is disabled on a worker, session steering
             # (from team_services hold/decision or timeout fallback) must still be delivered.
             pending_items = (
-                (getattr(agent, "_pending_proactive_task_steering", None) or {}).get(task_id, ())
+                (agent.turn_execution.pending_proactive_task_steering or {}).get(task_id, ())
                 if task_id
                 else ()
             )
@@ -1605,7 +1603,7 @@ def _log_resumed_tool_call(agent: Any, task_id: Optional[str], event: BeforeTool
     call, which is the result this rule keeps.
     """
 
-    waiting = len(agent._pending_proactive_task_steering.get(task_id, ())) if task_id else 0
+    waiting = len(agent.turn_execution.pending_proactive_task_steering.get(task_id, ())) if task_id else 0
     agent.logger.info(
         "[%s] A resumed tool call keeps its result; any pending guidance waits for the next call. "
         "event=task_steering_resumed_tool_call task_id=%s tool=%s tool_use_id=%s guidance_waiting=%s",
@@ -1681,11 +1679,11 @@ def answers_waiting_question(agent: Any, task_info: Any) -> bool:
     """
 
     task_id = task_info.task.task_id
-    if (getattr(agent, "_pending_interrupt_responses", None) or {}).get(task_id) is not None:
+    if (agent.turn_execution.pending_interrupt_responses or {}).get(task_id) is not None:
         return False
     if getattr(task_info, "state", None) in RUNNING_STATES:
         return False
-    session = (getattr(agent, "_interrupted_turn_sessions", None) or {}).get(task_id)
+    session = (agent.turn_execution.interrupted_turn_sessions or {}).get(task_id)
     if session is not None:
         if getattr(session, "resuming", False):
             return False
@@ -1694,10 +1692,10 @@ def answers_waiting_question(agent: Any, task_info: Any) -> bool:
 
 
 def _processed_steering_ids(agent: Any) -> set[str]:
-    seen = getattr(agent, "_processed_task_steering_ids", None)
+    seen = agent.turn_execution.processed_task_steering_ids
     if not isinstance(seen, set):
         seen = set()
-        agent._processed_task_steering_ids = seen
+        agent.turn_execution.processed_task_steering_ids = seen
     return seen
 
 
@@ -1849,10 +1847,10 @@ async def apply_person_task_steer(
         )
     assert accepted is not None
     seen.add(decoded.steer_id)
-    pending = getattr(agent, "_pending_proactive_task_steering", None)
+    pending = agent.turn_execution.pending_proactive_task_steering
     if not isinstance(pending, dict):
         pending = {}
-        agent._pending_proactive_task_steering = pending
+        agent.turn_execution.pending_proactive_task_steering = pending
     pending.setdefault(task_id, []).append(accepted)
     schedule_pending_work(agent)
     return "guidance_applied"

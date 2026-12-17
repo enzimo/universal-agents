@@ -184,7 +184,7 @@ def test_a4_gone_holder_takeover_moves_custody_interrupts_former_holder_and_upda
             interrupted_turns.append(root_task_id)
             return SimpleNamespace(task_id=root_task_id)
 
-        worker_1._running_turns = {"turn_1": SimpleNamespace(task_id=task_id)}
+        worker_1.turn_execution.running_turns = {"turn_1": SimpleNamespace(task_id=task_id)}
         install_custody_listeners(worker_1, interrupt_turn=_interrupt_turn)
 
         w1_host = SimpleNamespace(
@@ -1430,7 +1430,7 @@ def test_c28_custody_moved_release_callbacks_per_reason_and_unconfirmed_skips_re
         )
         w1_identity = env["w1_id"].with_session("worker_1", "s-w1")
         worker_1 = _real_agent(storage_settings, agent_id="worker_1")
-        worker_1._running_turns = {}
+        worker_1.turn_execution.running_turns = {}
 
         released_callbacks: list[tuple[str, str | None]] = []
         worker_1.task_manager.add_task_release_callback(
@@ -1582,7 +1582,7 @@ def test_c28_stale_executing_taken_over_task_fails_after_custody_confirmed(
         _attach_authority_verifier(worker_2, env, clock)
         worker_2._recovery_retry_deadline_seconds = lambda: 60.0
         worker_2._parse_iso_timestamp = lambda raw: datetime.fromisoformat(raw) if raw else None
-        worker_2._finalize_conversation_turn = AsyncMock()
+        worker_2.finalize_conversation_turn = AsyncMock()
         error_responses: list[tuple[str, int | None, str]] = []
 
         async def _record_error_response(
@@ -2368,7 +2368,7 @@ def test_c34_discard_team_change_logs_warning_when_worker_cannot_send_team_stop(
 
     storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c34.db")))
     worker = _real_agent(storage, agent_id="worker_c34", is_team_lead=False)
-    worker._finalize_conversation_turn = AsyncMock()
+    worker.finalize_conversation_turn = AsyncMock()
     worker._send_task_error_response = AsyncMock()
     worker.task_manager.add_task(
         Task(task_id="task_c34_team_change", task_type=MessageMetaType.REQUEST, problem_statement="old team work"),
@@ -2639,14 +2639,14 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
         worker_2.stores.agent_state_store = SimpleNamespace(query=lambda _q: [SimpleNamespace(self_id="worker_1")])
         worker_2.stores.conversation_store = None
         worker_2._resume_parent_task_if_ready = AsyncMock()
-        worker_2._runtime_coordinator = lambda: SimpleNamespace(
+        worker_2.get_runtime_coordinator = lambda: SimpleNamespace(
             defer_envelope_if_blocked=lambda **_kw: False,
             replay_event_id=None,
         )
         worker_2.paused = True
         worker_2.mid_turn_steering = {"enabled": True}
-        worker_2._pending_proactive_task_steering = {}
-        worker_2._processed_task_steering_ids = set()
+        worker_2.turn_execution.pending_proactive_task_steering = {}
+        worker_2.turn_execution.processed_task_steering_ids = set()
         worker_2.team_comms = SimpleNamespace(send_message=AsyncMock())
         worker_2._find_original_task_query = lambda parent_id, qid: next(
             (q for q in worker_2.task_manager.get_task_queries(parent_id) if q.task_query_id == qid),
@@ -2814,7 +2814,7 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
         assert any("Yes, proceed." in h.summary for h in (q_info.task.execution_history or []))
         assert any(
             s.guidance_text == "Keep it concise."
-            for s in worker_2._pending_proactive_task_steering.get(q_parent, [])
+            for s in worker_2.turn_execution.pending_proactive_task_steering.get(q_parent, [])
         )
 
         # Post-adoption departed-target hook ran AND deferred messages + gone-lead inbox drain ran after owner settled!
@@ -3428,7 +3428,7 @@ def test_c43_probe_q_gateway_answer_defers_durably_across_second_restart_and_tas
         )
         worker_3.stores.conversation_store = None
         worker_3._resume_parent_task_if_ready = AsyncMock()
-        worker_3._runtime_coordinator = lambda: SimpleNamespace(
+        worker_3.get_runtime_coordinator = lambda: SimpleNamespace(
             defer_envelope_if_blocked=lambda **_kw: False,
             replay_event_id=None,
         )

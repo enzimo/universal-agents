@@ -140,7 +140,7 @@ def _worker(tmp_path: Path, layout: InstanceLayout, *, agent_id: str = WORKER_ID
     tasks.set_owner_identity(agent_id, "Researcher", TEAM, WORKER_TYPE)
     with (
         patch("custom_agents.strands_agent.Agent"),
-        patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=MagicMock()),
+        patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=MagicMock()),
     ):
         agent = UniversalAgent(
             role="Researcher",

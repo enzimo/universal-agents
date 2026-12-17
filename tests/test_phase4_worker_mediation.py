@@ -13,6 +13,7 @@ import pytest
 from pydantic import ValidationError
 
 from access_catalog.catalog import load_catalog
+from custom_agents.agent_runtime_state import AgentStrandsRuntimeState
 from custom_agents.protocol1_work import AgentProtocol1WorkBridge
 from custom_agents.strands_parts import StrandsParts
 from custom_agents.structured_llm_messages import (
@@ -167,7 +168,7 @@ def _fake_agent(
             get_task_info=lambda _tid: None,
             storage_settings=storage,
         ),
-        _strands_parts=None,
+        strands_runtime=AgentStrandsRuntimeState(strands_parts=None),
     )
     return agent
 
@@ -239,7 +240,7 @@ def test_notify_user_dynamic_sync_switches_between_delegation_and_schedule_auth_
     parts.sync = sync
     registry = _FakeToolRegistry(initial)
     parts.agent = SimpleNamespace(tool_registry=registry)
-    agent._strands_parts = parts
+    agent.strands_runtime.strands_parts = parts
 
     assert NOTIFY_USER_NAME in registry.registry
 
@@ -283,7 +284,7 @@ async def test_notify_user_withheld_from_tool_index_call_tool_and_grant_sync_aut
     parts.sync = sync
     registry = _FakeToolRegistry([notify_user])
     parts.agent = SimpleNamespace(tool_registry=registry, system_prompt="Base prompt")
-    agent._strands_parts = parts
+    agent.strands_runtime.strands_parts = parts
     index_hook = ToolIndexHook(agent, parts)
     call_hook = CallToolHook(agent)
 

@@ -42,7 +42,11 @@ from custom_messages.enums import (
 )
 from tests.broker_access_support import signed_task_token
 from tests.change_approval_support import CEDAR_BINARY, needs_cedar, use_signed_contexts
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 
 
 def owner_context(person_id: str = "owner", team_id: str = "team") -> GatewayContext:
@@ -159,7 +163,8 @@ def lead(tmp_path, monkeypatch):
         logger=logging.getLogger(__name__),
         started_at=utc_now(),
         should_exit=asyncio.Event(),
-        _scheduler_wake=asyncio.Event(),
+        pending_work=AgentPendingWorkState(scheduler_wake=asyncio.Event()),
+        turn_execution=AgentTurnExecutionState(),
         schedule_workers={},
         _local_team_runtime=SimpleNamespace(
             agent_types=lambda: tuple(definitions),

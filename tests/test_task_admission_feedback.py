@@ -269,7 +269,7 @@ async def test_decision_52_admission_accepts_token_valid_at_stored_at_even_when_
         message_id="msg_d52_ok",
     )
     try:
-        async with agent._execution_lanes.hold():
+        async with agent.turn_execution.execution_lanes.hold():
             status = await asyncio.wait_for(bridge._handle_task_request(delivery), 5)
             assert status is ReplayStatus.NEW
             info = agent.task_manager.get_task_info(task_id)
@@ -340,7 +340,7 @@ async def test_decision_52_admission_refuses_token_already_expired_at_stored_at(
         message_id="msg_d52_expired",
     )
     try:
-        async with agent._execution_lanes.hold():
+        async with agent.turn_execution.execution_lanes.hold():
             with pytest.raises(DeliveryRefused) as exc_info:
                 await asyncio.wait_for(bridge._handle_task_request(delivery), 5)
             assert exc_info.value.reason == "edge_not_allowed"

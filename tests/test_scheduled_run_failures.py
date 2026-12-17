@@ -27,7 +27,10 @@ from tests.broker_access_support import (
 )
 from tests.scheduled_run_support import ANN, SCHEDULE_ID, TEAM, build_world
 from tests.test_schedule_final_runs import start_final_run
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+)
 
 DAILY = 86_400_000
 NAME = "Starship launch check"
@@ -126,8 +129,8 @@ def test_a_refused_workflow_answer_is_never_quoted_in_notices(world, work):
     worker = SimpleNamespace(
         id=world.worker.id, name="researcher", team_id=TEAM, named_agent_type=world.worker.named_agent_type,
         task_manager=world.tasks, team_comms=SimpleNamespace(send_message=AsyncMock()),
-        _send_task_error_response=AsyncMock(), _notify_context_after_turn=AsyncMock(),
-        logger=logging.getLogger("workflow-refusal"), _strands_agent=None,
+        _send_task_error_response=AsyncMock(), notify_context_after_turn=AsyncMock(),
+        logger=logging.getLogger("workflow-refusal"), strands_runtime=AgentStrandsRuntimeState(strands_agent=None),
         _custody_release=None,
         stores=AgentStoreRegistry(
             conversation_store=None,

@@ -14,6 +14,10 @@ import custom_agents.lease_loss_wind_down as wind_down
 from tests.task_work_support import TurnHost, register_turn
 from custom_agents import paused_wait_resume
 from custom_agents import timed_waits as timed_waits_rules
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStrandsRuntimeState,
+)
 from custom_agents.control_runtime import (
     handle_interrupted_turn,
 )
@@ -119,8 +123,8 @@ def _worker(manager, *, inbox=None, wait_seconds=1800.0, monkeypatch=None):
         _stop_reply_owner_counts={},
         _lease_loss_wind_down=None,
         should_exit=asyncio.Event(),
-        _owned_tasks=set(),
-        _strands_agent=None,
+        pending_work=AgentPendingWorkState(owned_tasks=set()),
+        strands_runtime=AgentStrandsRuntimeState(strands_agent=None),
         _worker_launch=SimpleNamespace(
             launch_id="launch_1",
             lease_expires_at_utc=datetime.now(timezone.utc) - timedelta(seconds=5),
@@ -452,14 +456,14 @@ async def test_wind_down_fails_hopeless_timed_wait_immediately_on_wind_down_star
     # Full 30-minute wind-down deadline: waiting for it would time out the test.
     agent = _worker(manager, wait_seconds=1800.0, monkeypatch=monkeypatch)
     fake_strands = SimpleNamespace(replace_before_next_turn=False)
-    agent._interrupted_turn_sessions = {
+    agent.turn_execution.interrupted_turn_sessions = {
         "waiting": SimpleNamespace(
             task_id="waiting",
             interrupts=[SimpleNamespace(interrupt_id="int-late")],
             strands=fake_strands,
         )
     }
-    agent._pending_interrupt_responses = {}
+    agent.turn_execution.pending_interrupt_responses = {}
 
     with caplog.at_level(logging.WARNING):
         wind_down.start_lease_loss_wind_down(agent, reason="stale_launch_lease")
@@ -480,7 +484,7 @@ async def test_wind_down_fails_hopeless_timed_wait_immediately_on_wind_down_star
     assert "cause=launch_lease_lost" in caplog.text
     assert f"resume_at={resume_at}" in caplog.text
     assert get_human_interaction_blocker(manager, "waiting") is None
-    assert "waiting" not in agent._interrupted_turn_sessions
+    assert "waiting" not in agent.turn_execution.interrupted_turn_sessions
     assert fake_strands.replace_before_next_turn is True
     archived = manager.get_task_from_db("waiting")
     assert archived is not None and archived["status"] == ProgressState.FAILED.value
@@ -536,8 +540,8 @@ async def test_wind_down_does_not_early_fail_held_answer_or_person_waits(manager
     )
 
     agent = _worker(manager, wait_seconds=1800.0, monkeypatch=monkeypatch)
-    agent._interrupted_turn_sessions = {}
-    agent._pending_interrupt_responses = {}
+    agent.turn_execution.interrupted_turn_sessions = {}
+    agent.turn_execution.pending_interrupt_responses = {}
 
     state = wind_down.start_lease_loss_wind_down(agent, reason="stale_launch_lease")
     await asyncio.sleep(0.04)
@@ -601,8 +605,8 @@ async def test_wind_down_for_another_contract_fails_hopeless_timed_wait_immediat
 
     monkeypatch.setattr(wind_down, "request_subtask_stop", record_stop)
     agent = _worker(manager, wait_seconds=1800.0, monkeypatch=monkeypatch)
-    agent._interrupted_turn_sessions = {}
-    agent._pending_interrupt_responses = {}
+    agent.turn_execution.interrupted_turn_sessions = {}
+    agent.turn_execution.pending_interrupt_responses = {}
 
     with caplog.at_level(logging.WARNING, logger="test.wind_down"):
         wind_down.start_lease_loss_wind_down(
@@ -665,8 +669,8 @@ async def test_wind_down_for_another_contract_fails_late_timed_wait_naming_that_
         at=start.isoformat(),
     )
     agent = _worker(manager, wait_seconds=0.05, monkeypatch=monkeypatch)
-    agent._interrupted_turn_sessions = {}
-    agent._pending_interrupt_responses = {}
+    agent.turn_execution.interrupted_turn_sessions = {}
+    agent.turn_execution.pending_interrupt_responses = {}
 
     with caplog.at_level(logging.WARNING, logger="test.wind_down"):
         wind_down.start_lease_loss_wind_down(
@@ -739,8 +743,8 @@ async def test_c06_discard_steering_failure_after_saved_fail_still_notifies_requ
     monkeypatch.setattr(wind_down, "discard_task_steering_state", broken_discard)
 
     agent = _worker(manager, wait_seconds=1800.0, monkeypatch=monkeypatch)
-    agent._interrupted_turn_sessions = {}
-    agent._pending_interrupt_responses = {}
+    agent.turn_execution.interrupted_turn_sessions = {}
+    agent.turn_execution.pending_interrupt_responses = {}
 
     with caplog.at_level(logging.WARNING):
         wind_down.start_lease_loss_wind_down(agent, reason="wind_down_reason", cause=cause)
@@ -765,8 +769,8 @@ async def test_c06_discard_steering_failure_after_saved_fail_still_notifies_requ
             {"kind": "access_request", "access_request_id": f"req-{tid}"},
         )
     agent2 = _worker(manager, wait_seconds=0.05, monkeypatch=monkeypatch)
-    agent2._interrupted_turn_sessions = {}
-    agent2._pending_interrupt_responses = {}
+    agent2.turn_execution.interrupted_turn_sessions = {}
+    agent2.turn_execution.pending_interrupt_responses = {}
 
     with caplog.at_level(logging.WARNING):
         wind_down.start_lease_loss_wind_down(agent2, reason="wind_down_reason", cause=cause)
@@ -821,8 +825,8 @@ async def test_wind_down_leaves_a_taken_over_timed_wait_alone_without_answering_
 
     monkeypatch.setattr(wind_down, "request_subtask_stop", record_stop)
     agent = _worker(manager, wait_seconds=1800.0, monkeypatch=monkeypatch)
-    agent._interrupted_turn_sessions = {}
-    agent._pending_interrupt_responses = {}
+    agent.turn_execution.interrupted_turn_sessions = {}
+    agent.turn_execution.pending_interrupt_responses = {}
 
     with caplog.at_level(logging.WARNING):
         wind_down.start_lease_loss_wind_down(agent, reason="stale_launch_lease")
@@ -871,8 +875,8 @@ async def test_contract_drain_deadline_poll_fails_a_due_wait_with_its_message_de
         ),
     )
     agent = _worker(manager, wait_seconds=0.0, monkeypatch=monkeypatch)
-    agent._interrupted_turn_sessions = {}
-    agent._pending_interrupt_responses = {}
+    agent.turn_execution.interrupted_turn_sessions = {}
+    agent.turn_execution.pending_interrupt_responses = {}
     woken: list = []
     monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
     end_at_deadline = wind_down._end_at_deadline

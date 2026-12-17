@@ -156,7 +156,11 @@ class _FakeAgent:
                 now=datetime.now(timezone.utc),
                 root_task_id="task_current",
             )
-        from custom_agents.agent_runtime_state import AgentStoreRegistry
+        from custom_agents.agent_runtime_state import (
+            AgentPendingWorkState,
+            AgentStoreRegistry,
+            AgentTurnExecutionState,
+        )
 
         # The tool calls below are the person's request's own turn.
         self.test_task_id = "task_current"
@@ -166,7 +170,8 @@ class _FakeAgent:
                 db_path=db_path, artifacts_dir=Path(db_path).parent / "conversation_artifacts"
             ),
         )
-        self._scheduler_wake = _FakeWake()
+        self.pending_work = AgentPendingWorkState(scheduler_wake=_FakeWake())
+        self.turn_execution = AgentTurnExecutionState()
         self.id = "manager_id"
         self.name = "manager"
         self.team_id = "team_1"
@@ -260,11 +265,16 @@ class _LoopAgent:
         self.main_lane_busy = not can_start
         self.paused = False
         self.subtask_watchdog_interval_seconds = 1
-        from custom_agents.agent_runtime_state import AgentStoreRegistry
+        from custom_agents.agent_runtime_state import (
+            AgentPendingWorkState,
+            AgentStoreRegistry,
+            AgentTurnExecutionState,
+        )
 
         self.logger = logging.getLogger("test_scheduler_loop")
         self.should_exit = asyncio.Event()
-        self._scheduler_wake = asyncio.Event()
+        self.pending_work = AgentPendingWorkState(scheduler_wake=asyncio.Event())
+        self.turn_execution = AgentTurnExecutionState()
         self.task_manager = _LoopTaskManager(can_start=can_start)
         self.stores = AgentStoreRegistry(schedule_store=_LoopScheduleStore(scheduled_message))
         # Mirrors UniversalAgent's private state; scheduler_loop runs the
@@ -309,7 +319,7 @@ def test_schedule_tools_create_pause_resume_disable_and_remove(tmp_path: Path):
     )
     schedule_id = created["schedule_id"]
     assert created["schedule_name"] == "tool schedule"
-    assert agent._scheduler_wake.was_set is True
+    assert agent.pending_work.scheduler_wake.was_set is True
 
     listing = tool_json(list_scheduled_jobs())
     assert listing["returned"] == 1
@@ -954,7 +964,7 @@ async def test_schedule_install_client_resends_same_request_id_and_rereads_store
                 raise
 
         monkeypatch.setattr(install_client, "ask_team", _hang_forever)
-        agent._runtime_loop = bg_loop
+        agent.turn_execution.runtime_loop = bg_loop
         slow_sched = sched.model_copy(deep=True)
         slow_sched.schedule_id = "sched_sync_timeout"
         started = asyncio.get_running_loop().time()
@@ -971,7 +981,7 @@ async def test_schedule_install_client_resends_same_request_id_and_rereads_store
         assert elapsed < 1.5, f"expected single overall deadline ~0.25s, took {elapsed:.2f}s"
         assert cancelled_event.wait(timeout=1.0), "timed-out install coroutine must be cancelled"
     finally:
-        agent._runtime_loop = None
+        agent.turn_execution.runtime_loop = None
         bg_loop.call_soon_threadsafe(bg_loop.stop)
         bg_thread.join(timeout=2.0)
         bg_loop.close()

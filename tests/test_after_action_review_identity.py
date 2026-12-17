@@ -69,7 +69,10 @@ from tests.broker_access_support import (
 )
 from tests.knowledge_support import BACKENDS, knowledge_storage
 from tests.scheduled_run_support import NOW, bind_test_scheduler
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+)
 
 TEAM = "team_1"
 ANN = "usr_ann"
@@ -99,14 +102,16 @@ def _build_world(db_path: str, monkeypatch: pytest.MonkeyPatch | None = None) ->
         instance_root=None,
         instance_timezone="UTC",
         task_manager=tasks,
-        _scheduler_wake=None,
+        pending_work=AgentPendingWorkState(
+            scheduler_wake=None,
+            task=None,
+        ),
         paused=False,
         is_executing=True,  # queue the review instead of starting a model turn
         main_lane_busy=True,  # the main lane (runtime_hosting.agent_execution)
         # The review's wake-up is recorded; with is_executing=True the drain finds the slot busy, so the review stays queued.
         should_exit=asyncio.Event(),
-        _pending_work_task=None,
-        _continue_pending_work=AsyncMock(),
+        continue_pending_work=AsyncMock(),
         _ensure_request_timezone=lambda meta, top_level_request: meta,
         logger=logging.getLogger("test.lead"),
         stores=AgentStoreRegistry(

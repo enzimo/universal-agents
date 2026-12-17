@@ -486,7 +486,6 @@ def test_c02_spawned_thread_worker_reuses_host_adapter_without_connecting_or_clo
                 user_queue_postfix = "user_queue"
                 named_agent_type_queue_map: dict[str, str] = {}
                 _activity_client = None
-                _runtime_loop = None
                 _local_schedule_task = None
                 _self_refresh_task = None
                 _scheduler_task = None
@@ -496,7 +495,12 @@ def test_c02_spawned_thread_worker_reuses_host_adapter_without_connecting_or_clo
                 logger = logging.getLogger("test_c02")
 
                 def __init__(self) -> None:
-                    from custom_agents.agent_runtime_state import AgentStoreRegistry
+                    from custom_agents.agent_runtime_state import (
+                        AgentPendingWorkState,
+                        AgentStoreRegistry,
+                        AgentStrandsRuntimeState,
+                        AgentTurnExecutionState,
+                    )
 
                     self.team_comms = SimpleNamespace(
                         nats_adapter=None,
@@ -507,6 +511,9 @@ def test_c02_spawned_thread_worker_reuses_host_adapter_without_connecting_or_clo
                     self.task_manager = SimpleNamespace(_db_path=str(tmp_path / "db.sqlite"), storage_settings=None)
                     self.should_exit = asyncio.Event()
                     self.stores = AgentStoreRegistry()
+                    self.pending_work = AgentPendingWorkState()
+                    self.turn_execution = AgentTurnExecutionState()
+                    self.strands_runtime = AgentStrandsRuntimeState()
 
                 def _bind_task_manager_authority_verifier(self) -> None:
                     return

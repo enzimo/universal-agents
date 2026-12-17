@@ -56,7 +56,10 @@ from tests.broker_access_support import (
     forget_task_context_keys,
 )
 from tests.task_work_support import bind_task
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+)
 
 TEAM = "team_1"
 ANN = "usr_ann"
@@ -728,8 +731,8 @@ def worker_agent(tasks: TaskManager, store: ScheduleStore, agent_id: str) -> Sim
         is_executing=True,  # queue the run instead of starting a model turn
         main_lane_busy=True,  # the main lane (runtime_hosting.agent_execution)
         should_exit=asyncio.Event(),
-        _pending_work_task=None,
-        _continue_pending_work=AsyncMock(),
+        pending_work=AgentPendingWorkState(task=None),
+        continue_pending_work=AsyncMock(),
         _ensure_request_timezone=lambda meta, top_level_request: meta,
         logger=logging.getLogger("test.worker"),
         stores=AgentStoreRegistry(

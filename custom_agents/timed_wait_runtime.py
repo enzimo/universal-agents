@@ -123,7 +123,7 @@ def _lock(agent: Any, task_id: str) -> asyncio.Lock:
 
 
 def _wake_scheduler(agent: Any) -> None:
-    wake = getattr(agent, "_scheduler_wake", None)
+    wake = agent.pending_work.scheduler_wake
     if wake is not None:
         wake.set()
 
@@ -320,7 +320,7 @@ async def _refuse_at_start(agent: Any, *, task_id: str, interrupt_id: str, refus
         getattr(agent, "id", "-"),
     )
     if paused_turn_waits(agent, task_id, interrupt_id):
-        if task_id in agent._pending_interrupt_responses:
+        if task_id in agent.turn_execution.pending_interrupt_responses:
             logger.warning(
                 "Could not hand a start-time wait refusal because another interrupt answer is pending. "
                 "event=timed_wait_refusal_deferred task_id=%s interrupt_id=%s",
@@ -328,7 +328,7 @@ async def _refuse_at_start(agent: Any, *, task_id: str, interrupt_id: str, refus
                 interrupt_id,
             )
             return
-        agent._pending_interrupt_responses[task_id] = TaskSteering(
+        agent.turn_execution.pending_interrupt_responses[task_id] = TaskSteering(
             steering_id=f"timed_wait_refused_{interrupt_id}",
             steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
             target_task_id=task_id,
@@ -988,7 +988,7 @@ def _hopeless_timed_wait_snapshot(
         return None
     if answer_held(blocker):
         return None
-    if task_id in (getattr(agent, "_pending_interrupt_responses", None) or {}):
+    if task_id in (agent.turn_execution.pending_interrupt_responses or {}):
         return None
     pending_subtasks = tuple(manager.get_pending_subtasks(task_id))
     return task_info, blocker, pending_subtasks

@@ -75,7 +75,10 @@ from tests.broker_access_support import (
 from tests.scheduled_run_support import bind_test_scheduler
 from tests.test_internal_improvement_runtime import _Manager, _Worker
 from tests.tool_result_support import tool_json
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
@@ -186,7 +189,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             instance_root=str(layout.root),
             workspace_dir=str(layout.workspaces_dir),
             test_task_id=task_id,
-            _scheduler_wake=None,
+            pending_work=AgentPendingWorkState(scheduler_wake=None),
             named_agent_type_queue_map={},
             team_comms=None,
             logger=logging.getLogger(f"test.{agent_type}"),

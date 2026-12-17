@@ -213,7 +213,7 @@ async def test_report_retry_after_publish_keeps_its_id_without_delegation_state(
     assert not report_record.side_effects.get(PUBLISH_CONFIRMED)
     assert "delegated_task_id" not in report_record.side_effects
     manager.runtime_operations_coordinator.mark_turn_action_record(report_record.action_id, next_retry_at="2000-01-01T00:00:00+00:00")
-    assert await agent._drain_due_turn_action_outbox()
+    assert await agent.drain_due_turn_action_outbox()
     reports = [
         call.kwargs["message"].msg_content
         for call in agent.team_comms.send_message.await_args_list

@@ -321,7 +321,7 @@ async def test_guidance_files_are_kept_before_it_is_acknowledged_and_survive_rea
     assert entry.details["message_id"] == steering.steering_id
     assert [item["attachment_id"] for item in entry.details["task_files"]] == [page_two.attachment_id]
     assert _own(lead.task_manager, lead.stores.conversation_store) == [first_page, page_two.attachment_id]
-    assert [att.attachment_id for att in lead._pending_proactive_task_steering[TASK][0].attachments] == [
+    assert [att.attachment_id for att in lead.turn_execution.pending_proactive_task_steering[TASK][0].attachments] == [
         page_two.attachment_id
     ]
     assert _messages(caplog, "conversation_turn_attachments_merged")
@@ -436,7 +436,7 @@ async def test_guidance_sent_again_counts_only_the_files_the_lead_kept(
 
     await _send(lead, guidance)
     if restarted:
-        lead._processed_task_steering_ids.clear()
+        lead.turn_execution.processed_task_steering_ids.clear()
     await _send(lead, guidance)
 
     assert copies == []
@@ -475,7 +475,7 @@ async def test_answer_files_without_a_conversation_record_stay_the_tasks_own_aft
 @pytest.mark.asyncio
 async def test_a_live_answer_names_its_files_and_adds_them_to_the_turn(lead, layout: InstanceLayout) -> None:
     session = SimpleNamespace(interrupts=[SimpleNamespace(interrupt_id="interrupt_1", reason={"kind": "question"})])
-    lead._interrupted_turn_sessions[TASK] = session
+    lead.turn_execution.interrupted_turn_sessions[TASK] = session
     photo = _upload(layout, "pan.png")
     answer = _steering(TaskSteeringType.INTERRUPT_RESPONSE, [photo], "answer_live", "This pan.")
 
@@ -484,7 +484,7 @@ async def test_a_live_answer_names_its_files_and_adds_them_to_the_turn(lead, lay
     assert outcome == ANSWER_TAKEN_LIVE
     assert photo.attachment_id in _turn_files(lead)
     assert len(_files_entries(lead.task_manager)) == 1
-    [block] = _build_interrupt_response_blocks(session, lead._pending_interrupt_responses[TASK])
+    [block] = _build_interrupt_response_blocks(session, lead.turn_execution.pending_interrupt_responses[TASK])
     response = block["interruptResponse"]["response"]
     assert response.startswith("This pan.")
     assert f"`{photo.attachment_id}` pan.png" in response and "attachment_id" in response
@@ -670,8 +670,8 @@ async def _first_delivery_stops_after_keeping_files(monkeypatch: pytest.MonkeyPa
         await _send(lead, steering)
     monkeypatch.setattr(task_steering_runtime, "record_turn_attachments", merge)
     # A restart: the live session and the handler's memory of seen messages are gone.
-    lead._interrupted_turn_sessions.pop(TASK, None)
-    lead._processed_task_steering_ids.clear()
+    lead.turn_execution.interrupted_turn_sessions.pop(TASK, None)
+    lead.turn_execution.processed_task_steering_ids.clear()
 
 
 def _saved_before_the_update(lead, steering: TaskSteering) -> None:

@@ -1811,7 +1811,7 @@ async def _finalize_cutoff_deadline_stop(
     stop_reasons = getattr(agent, "_stop_reasons_by_task_id", None)
     if isinstance(stop_reasons, dict):
         stop_reasons[task.task_id] = dl_res.reason
-    hold_registry = getattr(agent, "_worker_hold_registry", None)
+    hold_registry = agent.turn_execution.worker_hold_registry
     if hold_registry is not None and callable(getattr(hold_registry, "mark_stopped", None)):
         hold_registry.mark_stopped(task.task_id)
 

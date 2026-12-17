@@ -148,24 +148,24 @@ async def test_parallel_sdk_turns_keep_their_context_and_artifacts_then_main_con
     model = RecordingModel()
     agent.tools = [get_context_status]
     agent.tool_filter = {"tool_presentation": "full_definitions"}
-    agent._strands_model = model
+    agent.strands_runtime.strands_model = model
     agent.stores.conversation_artifact_offloader = RecursiveLargeTextArtifactOffloader()
     agent._create_context_engine()
     # The fixture replaces Agent during construction only. All running turns use the real SDK.
-    agent._create_strands_agent()
-    assert isinstance(agent._strands_agent, Agent)
+    agent.create_strands_agent()
+    assert isinstance(agent.strands_runtime.strands_agent, Agent)
     # Run the queue steps explicitly so a release cannot start an unobserved drain.
-    agent._execution_lanes.on_release = None
+    agent.turn_execution.execution_lanes.on_release = None
     object.__setattr__(agent, "_refresh_self_agent_state", AsyncMock())
     epochs = {label: _seed_conversation(agent, label) for label in ("A", "B")}
     _add_request(agent, "task-a", label="A", parallel=False)
     _add_request(agent, "task-b", label="B", parallel=True)
     set_agent_ref(agent)
-    ordinary = asyncio.create_task(agent._check_and_process_next_task())
+    ordinary = asyncio.create_task(agent.check_and_process_next_task())
 
     async def parallel_turn() -> bool:
-        async with agent._execution_scope(parallel_lane("task-b")):
-            return await agent._check_and_process_next_task(parallel_lane("task-b"))
+        async with agent.execution_scope(parallel_lane("task-b")):
+            return await agent.check_and_process_next_task(parallel_lane("task-b"))
 
     parallel = None
     try:
@@ -174,9 +174,9 @@ async def test_parallel_sdk_turns_keep_their_context_and_artifacts_then_main_con
         assert await asyncio.wait_for(parallel, 10)
         assert not ordinary.done(), "The main SDK call remains held while the parallel turn finishes"
         assert agent.task_manager.get_task_info("task-a").state == ProgressState.IN_PROGRESS
-        parallel_sdk = agent._parallel_lanes.parts[parallel_lane("task-b")].agent
-        assert isinstance(parallel_sdk, Agent) and parallel_sdk is not agent._strands_agent
-        assert parallel_sdk.model is agent._strands_agent.model is model
+        parallel_sdk = agent.turn_execution.parallel_lanes.parts[parallel_lane("task-b")].agent
+        assert isinstance(parallel_sdk, Agent) and parallel_sdk is not agent.strands_runtime.strands_agent
+        assert parallel_sdk.model is agent.strands_runtime.strands_agent.model is model
         model.release_ordinary.set()
         assert await asyncio.wait_for(ordinary, 10)
 
@@ -204,7 +204,7 @@ async def test_parallel_sdk_turns_keep_their_context_and_artifacts_then_main_con
                 assert f"EPOCH_ONLY_{own}" in raw and f"EPOCH_ONLY_{other}" not in raw
 
         _add_request(agent, "task-a-followup", label="A", parallel=False)
-        assert await asyncio.wait_for(agent._check_and_process_next_task(), 10)
+        assert await asyncio.wait_for(agent.check_and_process_next_task(), 10)
         followup = model.calls["task-a-followup"]
         text = json.dumps(followup[0]["messages"])
         assert "ANSWER_ONLY_task-a" in text, "A later turn must read its persisted answer"

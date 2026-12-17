@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from tests.task_work_support import TurnHost, register_turn
+from custom_agents.agent_runtime_state import AgentStrandsRuntimeState
 from custom_agents.control_runtime import _interrupt_active_execution, consume_handback_interrupt
 from custom_agents.custody_loss import install_custody_listeners
 from custom_agents.sdk.strands.turn_tool_stop import CUSTODY_LOST_REASON
@@ -109,7 +110,7 @@ def agent_for(task_manager: TaskManager, inbox: DeferredMessageInbox) -> TurnHos
         team_comms=SimpleNamespace(send_message=AsyncMock()),
         _send_task_error_response=AsyncMock(),
         logger=logging.getLogger("test.custody_loss"),
-        _strands_agent=None,
+        strands_runtime=AgentStrandsRuntimeState(strands_agent=None),
         _custody_release=None,
         _lease_loss_wind_down=None,
     )
@@ -198,7 +199,7 @@ def failing_agent(task_manager: TaskManager, monkeypatch) -> SimpleNamespace:
     from custom_agents.agent_runtime_state import AgentStoreRegistry
 
     agent = agent_for(task_manager, inbox_for(OLD, task_manager))
-    agent._notify_context_after_turn = AsyncMock()
+    agent.notify_context_after_turn = AsyncMock()
     agent.stores = AgentStoreRegistry()
     agent.team_id, agent.named_agent_type = "team", "ResearchAgent"
     monkeypatch.setattr("custom_agents.turn_failure_runtime.finalize_conversation_turn", AsyncMock())

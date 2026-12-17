@@ -26,6 +26,7 @@ from access_control.decisions import HandDownRefused
 from access_control.entities import PersonPrincipal
 from strands.interrupt import Interrupt, InterruptException
 from custom_agents import access_runtime
+from custom_agents.agent_runtime_state import AgentStrandsRuntimeState
 from custom_messages.contracts.access_v2 import AccessReviewChoice, ChangeApprovalMode
 from custom_agents.runtime_settings_service import RuntimeSettingsService
 from storage.config import resolve_storage_settings
@@ -230,6 +231,7 @@ def _fake_agent(config_path: Path) -> _FakeAgent:
         probed_profiles=[],
         probed_request_settings=[],
         applied_context_dump_settings=[],
+        strands_runtime=AgentStrandsRuntimeState(),
     )
 
 

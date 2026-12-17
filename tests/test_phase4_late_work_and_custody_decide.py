@@ -26,6 +26,7 @@ from typing import Any, Mapping, Optional
 import pytest
 
 from access_catalog.catalog import load_catalog
+from custom_agents.agent_runtime_state import AgentTurnExecutionState
 from custom_agents.protocol1_late_work import (
     decide_late_work_control,
     handle_requester_late_work_arrival,
@@ -1321,15 +1322,17 @@ def test_c34_c37_adopt_delivers_single_team_services_frame_through_real_bridge(
             _work_ledger=ledger,
             deferred_inbox=deferred_inbox,
             logger=logging.getLogger("test.lead_1"),
-            _running_turns={},
+            turn_execution=AgentTurnExecutionState(
+                running_turns={},
+                processed_task_steering_ids=set(),
+                pending_proactive_task_steering={},
+                consumed_task_steering_ids={},
+                interrupted_turn_sessions={},
+                pending_interrupt_responses={},
+            ),
             _stop_reasons_by_task_id={},
             _stop_reply_owner_counts={},
-            _processed_task_steering_ids=set(),
-            _pending_proactive_task_steering={},
-            _consumed_task_steering_ids={},
             _guidance_pass_on_failures={},
-            _interrupted_turn_sessions={},
-            _pending_interrupt_responses={},
             paused=False,
             should_exit=asyncio.Event(),
             main_lane_busy=False,
@@ -1956,6 +1959,7 @@ def test_r2_6_reassign_from_checkpoint_delivered_and_loaded_by_taking_over_worke
             _work_ledger=w2_ledger,
             _pending_report_runtime=PendingReportRuntime(w2_ledger, clock=lambda: clock.now),
             _clock=lambda: clock.now,
+            turn_execution=AgentTurnExecutionState(),
             mid_turn_task_steering_enabled=False,  # Even with mid-turn steering off, reassignment checkpoint still applies!
             paused=True,
         )

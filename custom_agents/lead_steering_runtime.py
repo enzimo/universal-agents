@@ -143,11 +143,11 @@ class LeadSteeringTurnCoordinator:
 def get_lead_steering_coordinator(agent: Any) -> LeadSteeringTurnCoordinator:
     """Return the per-agent ``LeadSteeringTurnCoordinator``, creating it on first use."""
 
-    existing = getattr(agent, "_lead_steering_coordinator", None)
+    existing = agent.turn_execution.lead_steering_coordinator
     if isinstance(existing, LeadSteeringTurnCoordinator):
         return existing
     with _FALLBACK_LOCK:
-        existing = getattr(agent, "_lead_steering_coordinator", None)
+        existing = agent.turn_execution.lead_steering_coordinator
         if isinstance(existing, LeadSteeringTurnCoordinator):
             return existing
         try:
@@ -158,7 +158,7 @@ def get_lead_steering_coordinator(agent: Any) -> LeadSteeringTurnCoordinator:
             return cached
         coord = LeadSteeringTurnCoordinator()
         try:
-            setattr(agent, "_lead_steering_coordinator", coord)
+            agent.turn_execution.lead_steering_coordinator = coord
             return coord
         except Exception:  # noqa: BLE001
             try:

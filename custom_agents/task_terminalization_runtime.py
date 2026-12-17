@@ -944,8 +944,8 @@ async def _finalize_recovered_failed_turn(
     task_info: Any,
 ) -> None:
     task_id = task_info.task.task_id
-    finalize_turn = getattr(agent, "_finalize_conversation_turn", None)
-    notify_context = getattr(agent, "_notify_context_after_turn", None)
+    finalize_turn = getattr(agent, "finalize_conversation_turn", None)
+    notify_context = getattr(agent, "notify_context_after_turn", None)
     finalized_ok = False
     if callable(finalize_turn):
         try:

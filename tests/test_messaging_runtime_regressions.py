@@ -17,7 +17,10 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
 from protocol1_durable.durable_receiver import DeliveryRefused
 from custom_tools.providers import agent_management
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 
 
 def test_live_refresh_without_target_asks_each_matching_agent(monkeypatch):
@@ -119,8 +122,8 @@ def test_live_status_says_why_when_this_process_cannot_ask(monkeypatch):
 def _steering_agent(manager):
     return SimpleNamespace(
         id="lead", name="Lead", team_id="team", paused=True, task_manager=manager,
-        mid_turn_steering={"enabled": True}, _pending_proactive_task_steering={},
-        _processed_task_steering_ids=set(), _agent_id_by_name={}, named_agent_type_queue_map={},
+        mid_turn_steering={"enabled": True}, turn_execution=AgentTurnExecutionState(pending_proactive_task_steering={}, processed_task_steering_ids=set()),
+        _agent_id_by_name={}, named_agent_type_queue_map={},
         logger=logging.getLogger(__name__),
     )
 
@@ -197,6 +200,6 @@ async def test_guidance_is_not_accepted_when_task_history_cannot_be_saved(tmp_pa
             decoded=decoded,
             keep_files=_no_steer_files,
         )
-    assert agent._pending_proactive_task_steering == {}
-    assert agent._processed_task_steering_ids == set()
+    assert agent.turn_execution.pending_proactive_task_steering == {}
+    assert agent.turn_execution.processed_task_steering_ids == set()
     assert manager.get_task_info("root").task.execution_history == original_history

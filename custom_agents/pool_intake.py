@@ -25,7 +25,7 @@ from custom_agents.lease_loss_wind_down import is_winding_down
 def provider_cooldown_active(agent: Any) -> bool:
     """Whether the worker waits out a model provider's limit (no new work meanwhile)."""
 
-    until = getattr(agent, "_provider_cooldown_until", None)
+    until = agent.pending_work.provider_cooldown_until
     return until is not None and time.monotonic() < until
 
 
@@ -47,7 +47,7 @@ def may_take_pool_task(agent: Any) -> bool:
     state = manager.task_state
     if state.current_in_progress_task_id or state.task_queue:
         return False
-    if getattr(agent, "_pending_interrupt_responses", None):
+    if agent.turn_execution.pending_interrupt_responses:
         return False
     if len(agent.deferred_inbox):
         return False

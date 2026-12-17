@@ -89,6 +89,7 @@ from custom_agents.agent_host import (
     lead_host_profile,
     startup_agent_host_profile,
 )
+from custom_agents.agent_runtime_state import AgentTurnExecutionState
 from custom_agents.schedule_store import ScheduleStore, schedule_claim_scope_for_agent
 from custom_agents.stable_agent_identity import agent_host_runtime, resolve_stable_agent_id
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
@@ -332,7 +333,7 @@ def _standin_agent(
         model_fields_set=set(),
         _worker_launch=None,
         _recovered_previous_agent_ids=(),
-        _runtime_loop=loop,
+        turn_execution=AgentTurnExecutionState(runtime_loop=loop),
         known_agents=AgentStatusMap(agent_map={}),
         paused=False,
         is_executing=False,

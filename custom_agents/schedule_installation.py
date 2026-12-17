@@ -206,8 +206,8 @@ async def create_schedule_from_turn_action(
         raise ScheduleActionInstallRefused(exc.outcome, schedule_msg.schedule_id, str(exc)) from exc
     if reply.get("state") == SCHEDULE_KEPT:
         await _log_kept_schedule(agent, store, schedule_msg)
-    if agent._scheduler_wake:
-        agent._scheduler_wake.set()
+    if agent.pending_work.scheduler_wake:
+        agent.pending_work.scheduler_wake.set()
 
 
 async def _log_kept_schedule(agent: Any, store: Any, schedule_msg: ScheduledMessage) -> None:

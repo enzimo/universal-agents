@@ -297,8 +297,8 @@ async def test_f2_all_five_run_fail_task_callers_skip_reply_for_already_terminal
             named_agent_type=TEAM_ARCHITECT_AGENT_TYPE,
             task_manager=mgr,
             logger=mgr._logger,
-            _finalize_conversation_turn=AsyncMock(),
-            _notify_context_after_turn=AsyncMock(),
+            finalize_conversation_turn=AsyncMock(),
+            notify_context_after_turn=AsyncMock(),
             _send_task_error_response=AsyncMock(),
             _recovery_retry_deadline_seconds=lambda: 60.0,
             stores=AgentStoreRegistry(
@@ -319,7 +319,7 @@ async def test_f2_all_five_run_fail_task_callers_skip_reply_for_already_terminal
         agent1, "t_turn_err", info1, RuntimeError("turn exploded")
     )
     assert agent1._send_task_error_response.await_count == 0
-    assert agent1._notify_context_after_turn.await_count == 0
+    assert agent1.notify_context_after_turn.await_count == 0
 
     # 2. runtime_recovery.fail_recovered_executing_task (already failed & unarchived)
     _add_task(mgr, "t_stale_rec", response_requested=True)
@@ -341,7 +341,7 @@ async def test_f2_all_five_run_fail_task_callers_skip_reply_for_already_terminal
     async def _cancel_during_finalize(_info: Any, **_kw: Any) -> None:
         mgr.cancel_task("t_team_chg", "concurrent stop", _utc(2))
 
-    agent3._finalize_conversation_turn = AsyncMock(side_effect=_cancel_during_finalize)
+    agent3.finalize_conversation_turn = AsyncMock(side_effect=_cancel_during_finalize)
     await runtime_recovery.discard_runtime_state_for_team_change(agent3, previous_team_id="old_team")
     assert agent3._send_task_error_response.await_count == 0
 
@@ -356,7 +356,7 @@ async def test_f2_all_five_run_fail_task_callers_skip_reply_for_already_terminal
     sub_info4 = mgr.get_task_info("t_sub_4")
     assert sub_info4 is not None
     agent4 = _make_caller_agent()
-    agent4._notify_context_after_turn = AsyncMock(
+    agent4.notify_context_after_turn = AsyncMock(
         side_effect=lambda **_kw: mgr.cancel_task("t_parent_4", "concurrent stop", _utc(3))
     )
     await subtask_watchdog_runtime._fail_subtask_and_reconcile_parent(
@@ -406,7 +406,7 @@ async def test_f2_all_five_run_fail_task_callers_skip_reply_for_already_terminal
     agent5._parse_iso_timestamp = _parse_and_cancel_concurrently
     await subtask_watchdog_runtime._recover_stalled_subtasks(agent5)
     assert agent5._send_task_error_response.await_count == 0
-    assert agent5._notify_context_after_turn.await_count == 0
+    assert agent5.notify_context_after_turn.await_count == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1148,7 +1148,7 @@ async def test_f14_retried_failure_reply_preserves_provider_limit_failure(
         named_agent_type=TEAM_ARCHITECT_AGENT_TYPE,
         task_manager=mgr,
         logger=mgr._logger,
-        _notify_context_after_turn=AsyncMock(),
+        notify_context_after_turn=AsyncMock(),
         _send_task_error_response=_flaky_send,
         stores=AgentStoreRegistry(
             conversation_store=None,

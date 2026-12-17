@@ -37,7 +37,11 @@ from custom_agents.access_workflows import workflow_service_for
 from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker, answer_held
 from custom_agents import tool_setup_run_runtime
 from custom_agents.runtime_recovery import recover_runtime_after_restart
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 from custom_agents.task_manager import TaskManager
 from custom_messages.records.tool_setup_runs import (
     TOOL_SETUP_RUN_KIND,
@@ -118,10 +122,10 @@ async def test_repos_in_github_with_access_and_sign_in_missing(tmp_path: Path, m
     assert lead.task_manager.get_task_info("task-lead").state == ProgressState.WAITING
 
     await decide(lead, request.request_id, AccessReviewChoice.APPROVE)
-    assert not lead._pending_interrupt_responses, "the sign-in still waits"
+    assert not lead.turn_execution.pending_interrupt_responses, "the sign-in still waits"
     await gateway_result(lead, page, "completed", account_label="exampleuser")
 
-    steering = lead._pending_interrupt_responses["task-lead"]
+    steering = lead.turn_execution.pending_interrupt_responses["task-lead"]
     [answer] = steering.interrupt_responses
     assert answer["response"]["kind"] == TOOL_SETUP_RUN_RESPONSE_KIND
     # The record stays, marked, until the paused turn really resumes: the
@@ -198,7 +202,7 @@ async def test_work_a_worker_does_asks_once_for_access_the_team_lead_may_hand_on
 
     [grant] = [store(lead).get(grant_id) for grant_id in store(lead).get_request(request.request_id).grant_ids]
     assert grant.delegation_depth == 1, "the card's hand-on box starts ticked"
-    tool_call.response = lead._pending_interrupt_responses["task-lead"].interrupt_responses[0]["response"]
+    tool_call.response = lead.turn_execution.pending_interrupt_responses["task-lead"].interrupt_responses[0]["response"]
     result = call(lead, [GITHUB], tool_call, agent_type="WebResearchAgent", purpose="triage the GitHub issues")
     [github] = result["tools"]
     assert github["what_happened"][0] == "TeamLead may use GitHub and hand it on to WebResearchAgent's tasks."
@@ -239,7 +243,7 @@ async def test_expired_pages_are_offered_again_and_the_third_expiry_stops(tmp_pa
         await gateway_result(lead, pages[-1], "expired", attempt=attempt)
 
     assert len(sent_pages(lead)) == 3, "no fourth page"
-    tool_call.response = lead._pending_interrupt_responses["task-lead"].interrupt_responses[0]["response"]
+    tool_call.response = lead.turn_execution.pending_interrupt_responses["task-lead"].interrupt_responses[0]["response"]
     result = call(lead, [GITHUB], tool_call)
     assert result["status"] == "not_ready"
     [line] = result["tools"][0]["what_happened"]
@@ -256,7 +260,7 @@ async def test_a_closed_page_stops_the_setup_and_is_not_asked_again(tmp_path: Pa
 
     await gateway_result(lead, github, "declined")
 
-    assert "task-lead" in lead._pending_interrupt_responses, "a closed page ends the wait at once"
+    assert "task-lead" in lead.turn_execution.pending_interrupt_responses, "a closed page ends the wait at once"
     tool_call.response = {"kind": TOOL_SETUP_RUN_RESPONSE_KIND}
     result = call(lead, [GITHUB, "cli:google"], tool_call)
     lines = {tool["tool_id"]: tool["what_happened"] for tool in result["tools"]}
@@ -350,9 +354,8 @@ def _restarted(lead, tmp_path: Path) -> SimpleNamespace:
         **{
             **state,
             "task_manager": manager,
-            "_interrupted_turn_sessions": {},
-            "_pending_interrupt_responses": {},
-            "_pending_work_task": None,
+            "pending_work": AgentPendingWorkState(),
+            "turn_execution": AgentTurnExecutionState(),
             "logger": logging.getLogger("test.set_up_tools.restart"),
             # What restart recovery reads (runtime_recovery.recover_runtime_after_restart).
             "deferred_inbox": SimpleNamespace(
@@ -385,7 +388,7 @@ async def test_a_restart_while_the_answer_waits_for_its_lane_resumes_the_task_wi
     [page] = sent_pages(lead)
     await gateway_result(lead, page, "completed", account_label="exampleuser")
     assert answer_held(get_human_interaction_blocker(lead.task_manager, "task-lead"), lead.id)
-    await asyncio.wait_for(lead._pending_work_task, 2)  # the busy lane never ran the answer
+    await asyncio.wait_for(lead.pending_work.task, 2)  # the busy lane never ran the answer
 
     agent = _restarted(lead, tmp_path)
     with caplog.at_level(logging.WARNING):
@@ -399,7 +402,7 @@ async def test_a_restart_while_the_answer_waits_for_its_lane_resumes_the_task_wi
     assert list(manager.task_state.task_queue) == ["task-lead"]
     note = manager.read_runtime_resume_directive("task-lead")
     assert "Signed in to GitHub as exampleuser" in note and '"status": "ready"' in note
-    assert agent._pending_work_task is None, "startup wakes the drain itself once it is ready"
+    assert agent.pending_work.task is None, "startup wakes the drain itself once it is ready"
 
     # Review C03: a second pass past the pacing window looks again and resumes nothing more.
     reads = []
@@ -423,7 +426,7 @@ async def test_a_denied_access_request_stops_the_setup(tmp_path: Path, monkeypat
 
     await decide(lead, request.request_id, AccessReviewChoice.DENY)
 
-    tool_call.response = lead._pending_interrupt_responses["task-lead"].interrupt_responses[0]["response"]
+    tool_call.response = lead.turn_execution.pending_interrupt_responses["task-lead"].interrupt_responses[0]["response"]
     result = call(lead, [GITHUB], tool_call)
     assert result["status"] == "not_ready"
     assert "The person denied access to GitHub; do not ask again." in result["tools"][0]["what_happened"]
@@ -517,7 +520,7 @@ def _start_call(agent, tool_ids, call_id: str, **kwargs) -> tuple[ToolCall, Inte
 
 
 def _resume_live_setup(agent, tool_ids, tool_call: ToolCall, task_id: str = "task-lead", **kwargs) -> dict:
-    tool_call.response = agent._pending_interrupt_responses[task_id].interrupt_responses[0]["response"]
+    tool_call.response = agent.turn_execution.pending_interrupt_responses[task_id].interrupt_responses[0]["response"]
     return call(agent, tool_ids, tool_call, **kwargs)
 
 
@@ -702,7 +705,7 @@ async def test_c06_reused_setup_request_resumes_immediately_after_crash_when_wai
 
     # Approving R1 must resume the task IMMEDIATELY inside handle_access_decision (no recovery pass).
     await decide(lead, req1.request_id, AccessReviewChoice.APPROVE)
-    assert "task-lead" in lead._pending_interrupt_responses
+    assert "task-lead" in lead.turn_execution.pending_interrupt_responses
 
 
 @pytest.mark.asyncio
@@ -737,11 +740,11 @@ async def test_c06_reused_request_from_stopped_setup_run_resumes_immediately_via
     await decide(lead, reqs[GITHUB].request_id, AccessReviewChoice.DENY)
     assert the_run(lead).status == RUN_STOPPED
     assert store(lead).get_request(reqs["cli:google"].request_id).status is AccessRequestStatus.WAITING
-    assert "task-lead" in lead._pending_interrupt_responses
+    assert "task-lead" in lead.turn_execution.pending_interrupt_responses
 
     # Resumed turn clears the old blocker and calls request_access for Google, reusing its WAITING request R2.
-    lead._pending_interrupt_responses.clear()
-    lead._interrupted_turn_sessions.clear()
+    lead.turn_execution.pending_interrupt_responses.clear()
+    lead.turn_execution.interrupted_turn_sessions.clear()
     clear_human_interaction_blocker(lead.task_manager, "task-lead")
     lead.task_manager.update_main_task_state(
         "task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat()
@@ -757,7 +760,7 @@ async def test_c06_reused_request_from_stopped_setup_run_resumes_immediately_via
 
     # Approving R2 must resume the task IMMEDIATELY inside handle_access_decision (no recovery pass).
     await decide(lead, reqs["cli:google"].request_id, AccessReviewChoice.APPROVE)
-    assert "task-lead" in lead._pending_interrupt_responses
+    assert "task-lead" in lead.turn_execution.pending_interrupt_responses
 
 
 @pytest.mark.asyncio

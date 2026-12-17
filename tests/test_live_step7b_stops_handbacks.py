@@ -121,7 +121,11 @@ from tests.test_live_message_contract import (
     connect,
     isolated_broker,  # noqa: F401 - pytest fixture
 )
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -405,16 +409,18 @@ async def test_live_step7b_task_stop_reaches_holder_immediately_behind_queued_in
             deferred_inbox=None,
             _active_turn_registry=None,
             _refresh_self_agent_state=AsyncMock(),
-            _notify_context_after_turn=AsyncMock(),
-            _finalize_conversation_turn=AsyncMock(),
+            notify_context_after_turn=AsyncMock(),
+            finalize_conversation_turn=AsyncMock(),
             named_agent_type_queue_map={},
             _agent_id_by_name={},
             _stop_reasons_by_task_id={},
             _stop_reply_owner_counts={},
-            _pending_proactive_task_steering={},
-            _running_turns={},
+            turn_execution=AgentTurnExecutionState(
+                pending_proactive_task_steering={},
+                running_turns={},
+            ),
             _active_tasks=set(),
-            _owned_tasks=set(),
+            pending_work=AgentPendingWorkState(owned_tasks=set()),
             stores=AgentStoreRegistry(
                 conversation_store=None,
                 conversation_compactor=None,
@@ -874,8 +880,10 @@ async def test_live_step7b_task_steer_guidance_blob_replied_message_hold_and_rel
             paused=False,
             main_lane_busy=True,
             should_exit=asyncio.Event(),
-            _pending_work_task=None,
-            _owned_tasks=set(),
+            pending_work=AgentPendingWorkState(
+                task=None,
+                owned_tasks=set(),
+            ),
             _process_pending_work=lambda: asyncio.sleep(0),
             task_manager=worker_tm,
             logger=logging.getLogger("test.live.7b.worker.steer"),
@@ -1244,7 +1252,7 @@ async def test_live_step7b_lease_loss_handback_and_lead_redispatch_with_reassign
             logger=logging.getLogger("test.live.7b.lead"),
             team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0),
             schedule_workers=ScheduleWorkersConfig(),
-            _runtime_loop=None,
+            turn_execution=AgentTurnExecutionState(runtime_loop=None),
             _team_custody_repository=custody_repo,
         )
         from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook

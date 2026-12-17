@@ -149,7 +149,7 @@ class _ModelTurns:
 
 
 def _prompt(agent: Any, task: Task, header: MessageHeader, meta: MessageMeta) -> Any:
-    return agent._context_engine.assemble(
+    return agent.strands_runtime.context_engine.assemble(
         ContextAssemblyRequest(
             incoming_content=task,
             incoming_header=header,
@@ -524,7 +524,7 @@ async def _deliver(agent: Any, query: TaskQuery, meta: MessageMeta, **kwargs: An
 async def test_a_deferred_answer_keeps_its_files_once_when_handled_from_the_runtime_mailbox(
     asking_lead, layout: InstanceLayout, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    coordinator = asking_lead._runtime_coordinator()
+    coordinator = asking_lead.get_runtime_coordinator()
     # The task's turn holds the runtime lease, so the answer waits in the mailbox.
     monkeypatch.setattr(coordinator, "should_defer_for_active_lease", lambda **_kw: (True, SimpleNamespace(lease_id="lease_1")))
     monkeypatch.setattr(coordinator, "enforced", lambda: True)

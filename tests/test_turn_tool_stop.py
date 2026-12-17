@@ -21,6 +21,10 @@ import pytest
 from strands import Agent
 from strands.models.model import Model
 
+from custom_agents.agent_runtime_state import (
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+)
 from custom_agents.control_runtime import _interrupt_active_execution
 from custom_agents.sdk.strands.turn_tool_stop import (
     TASK_STOPPED_REASON,
@@ -53,19 +57,19 @@ class Host(TurnHost):
 
     is_executing = UniversalAgent.is_executing
     main_lane_busy = UniversalAgent.main_lane_busy
-    _execution_scope = UniversalAgent._execution_scope
+    execution_scope = UniversalAgent.execution_scope
     process_llm_interaction = UniversalAgent.process_llm_interaction
 
 
 def make_host(sdk: Agent) -> Host:
     host = Host(
         id="agent",
-        _execution_lanes=AgentExecutionLanes(),
+        turn_execution=AgentTurnExecutionState(execution_lanes=AgentExecutionLanes()),
         # Every turn here is ordinary work: the main lane.
         task_manager=SimpleNamespace(operations_runtime=TaskOperationRuntime(), lane_of=lambda _task_id: MAIN_LANE),
         logger=LOGGER,
         _refresh_self_agent_state=AsyncMock(),
-        _strands_agent=sdk,
+        strands_runtime=AgentStrandsRuntimeState(strands_agent=sdk),
     )
 
     async def turn(content, header, meta):
@@ -75,7 +79,7 @@ def make_host(sdk: Agent) -> Host:
         tool_stop = start_turn(host, content.task_id)
         try:
             await invoke_with_tool_stop(
-                host._strands_agent,
+                host.strands_runtime.strands_agent,
                 "go",
                 tool_stop=tool_stop,
                 invoke_kwargs=turn_invoke_kwargs(content.task_id),
@@ -149,7 +153,7 @@ async def test_a_stop_returns_only_after_the_running_command_ended(work_dir: Pat
     # The owner learned of the stop only after the command had ended.
     assert observed["pids_alive_when_owner_resumed"] == [False]
     assert not host.is_executing
-    assert host._running_turns == {}
+    assert host.turn_execution.running_turns == {}
 
 
 @pytest.mark.asyncio
@@ -318,9 +322,11 @@ async def test_a_resumed_turn_stopped_after_its_model_call_ends_background_proce
         id="manager",
         name="Manager",
         task_manager=manager,
-        _interrupted_turn_sessions={task.task_id: session},
-        _pending_interrupt_responses={task.task_id: steering},
-        _strands_agent=None,
+        turn_execution=AgentTurnExecutionState(
+            interrupted_turn_sessions={task.task_id: session},
+            pending_interrupt_responses={task.task_id: steering},
+        ),
+        strands_runtime=AgentStrandsRuntimeState(strands_agent=None),
         _strands_agent_replacement_required=False,
         _refresh_self_agent_state=AsyncMock(),
         _apply_task_processing_result=AsyncMock(),

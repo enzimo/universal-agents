@@ -84,7 +84,7 @@ async def wake_parent_for_decision(agent: Any, *, parent_task_id: str, directive
 
     manager = agent.task_manager
     run = manager.operations_runtime.run
-    async with agent._execution_scope(await lane_of(agent, parent_task_id)):
+    async with agent.execution_scope(await lane_of(agent, parent_task_id)):
         resumed = await run(
             partial(
                 manager.runtime_operations_coordinator.try_transition_task_state,
@@ -214,7 +214,7 @@ async def wake_due_check_backs(agent: Any, *, now: Optional[datetime] = None) ->
     for wait in await run(partial(waits_for_owned_parents, agent)):
         if wait.check_back_at_utc is None or wait.check_back_at_utc > moment:
             continue
-        if agent._execution_lanes.lane_busy(await lane_of(agent, wait.parent_task_id)):
+        if agent.turn_execution.execution_lanes.lane_busy(await lane_of(agent, wait.parent_task_id)):
             continue
         if not await run(
             partial(repository.take_due_check_back, str(agent.team_id), wait.parent_task_id, now=moment)

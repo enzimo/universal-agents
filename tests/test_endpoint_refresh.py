@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from custom_agents.agent_runtime_state import AgentStrandsRuntimeState
 from custom_agents.endpoint_refresh import forget_cached_configuration, refresh_team_endpoint
 from custom_messages.contracts.status_v1 import EnvironmentOverridesV1
 from docker.settings_environment import write_environment_overrides
@@ -54,22 +55,22 @@ def _agent(config_path: Path, *, agent_type: str = "GeneralAssistant", fail: boo
             conversation_compactor="old-compactor",
             conversation_summary_generator="old-summary",
         ),
-        _strands_model="old-model",
+        strands_runtime=AgentStrandsRuntimeState(strands_model="old-model"),
         rebuilt=[],
     )
 
     def rebuild() -> None:
         if fail:
-            agent._strands_model = "half-built"
+            agent.strands_runtime.strands_model = "half-built"
             agent.stores.conversation_compactor = "half-built-compactor"
             agent.stores.conversation_summary_generator = "half-built-summary"
             raise RuntimeError("the provider library refused the address")
         agent.rebuilt.append(agent.litellm_api_base)
-        agent._strands_model = "new-model"
+        agent.strands_runtime.strands_model = "new-model"
         agent.stores.conversation_compactor = "new-compactor"
         agent.stores.conversation_summary_generator = "new-summary"
 
-    agent._rebuild_runtime_llm_components = rebuild
+    agent.rebuild_runtime_llm_components = rebuild
     return agent
 
 
@@ -103,7 +104,7 @@ def test_a_failed_rebuild_keeps_the_old_endpoint_and_parts(tmp_path: Path, caplo
     agent = _agent(config_path, fail=True)
 
     assert refresh_team_endpoint(agent) is False
-    assert (agent.litellm_api_base, agent._strands_model) == (OLD, "old-model")
+    assert (agent.litellm_api_base, agent.strands_runtime.strands_model) == (OLD, "old-model")
     assert agent.stores.conversation_compactor == "old-compactor"
     assert agent.stores.conversation_summary_generator == "old-summary"
     assert "event=model_endpoint_switch_failed" in caplog.text

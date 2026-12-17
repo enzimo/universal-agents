@@ -14,6 +14,7 @@ import pytest
 from assistant_gateway.message_host import GATEWAY_RUNTIME, GatewayMessageHost, gateway_profile
 from custom_agents.agent_host import AgentProcessHost, startup_agent_host_profile
 from custom_agents.agent_requests import configure_process_host
+from custom_agents.agent_runtime_state import AgentTurnExecutionState
 from custom_agents.relayed_task_controls import RELAYED_HANDLERS
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
@@ -126,7 +127,7 @@ async def test_saved_long_waiting_questions_reach_the_gateway(broker, tmp_path, 
     manager.add_task_query("waiting-root", TaskQuery(parent_task_id="waiting-root",
                            query_type=MessageMetaType.REQUEST, message=original))
     agent = SimpleNamespace(id="worker_one", named_agent_type="Researcher", team_id=TEAM, is_team_lead=False,
-                            task_manager=manager, _runtime_loop=asyncio.get_running_loop(), _worker_ready=True)
+                            task_manager=manager, turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()), _worker_ready=True)
     async with _relayed_runtime(broker, tmp_path, dict(RELAYED_HANDLERS)) as (stack, _services, process, gateway):
         process.attach(agent, agent_type="Researcher", definition=DEFINITION,
                        nc=await connect(stack, broker, process.profile.runtime))
@@ -242,7 +243,7 @@ async def test_startup_drain_keeps_own_recovered_work_and_adopts_no_other_work(t
         ) as cluster, AsyncExitStack() as stack:
             await cluster.start_team_services(stack)
             with patch("custom_agents.strands_agent.Agent", return_value=MagicMock()), patch(
-                "custom_agents.strands_agent.UniversalAgent._configure_model", return_value=MagicMock()
+                "custom_agents.strands_agent.UniversalAgent.configure_model", return_value=MagicMock()
             ), patch("custom_agents.strands_agent.schedule_pending_work"):
                 agent = UniversalAgent(id="this_agent", name="Starting agent", team_id=TEAM,
                                        named_agent_type="Researcher", nats_servers=[cluster.nats_url],

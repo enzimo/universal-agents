@@ -44,6 +44,7 @@ from custom_tools.runtime_context import current_task_work
 
 if TYPE_CHECKING:
     from custom_agents.tool_loading import LoadedTools
+    from ua_kernel.agent_roles import AgentContext
 
 
 @dataclass(eq=False)
@@ -57,13 +58,13 @@ class StrandsParts:
     replace_before_next_turn: bool = False
 
 
-def current_parts(agent: Any) -> StrandsParts | None:
+def current_parts(agent: AgentContext) -> StrandsParts | None:
     """The parts of the turn bound in this context, else the agent's main parts (None without either)."""
 
     work = current_task_work()
     if work is not None and work.strands is not None:
         return work.strands
-    main: StrandsParts | None = getattr(agent, "_strands_parts", None)
+    main: StrandsParts | None = agent.strands_runtime.strands_parts
     return main
 
 
@@ -82,13 +83,13 @@ def mark_paused(strands_agent: Any) -> bool:
     return True
 
 
-def turn_strands_agent(agent: Any) -> Any:
+def turn_strands_agent(agent: AgentContext) -> Any:
     """The Strands agent the turn bound in this context calls, else the agent's main one."""
 
     work = current_task_work()
     if work is not None and work.strands is not None:
         return work.strands.agent
-    return getattr(agent, "_strands_agent", None)
+    return agent.strands_runtime.strands_agent
 
 
 def task_strands_messages(task_id: str) -> list[dict[str, Any]]:

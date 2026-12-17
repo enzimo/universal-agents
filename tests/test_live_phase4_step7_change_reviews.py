@@ -70,6 +70,10 @@ from ua_kernel.gateway_domain.message_types import ACCESS_REVIEW_MESSAGE_TYPE
 from ua_kernel.gateway_domain.protocol1_ports import GatewayAccessResolvedDispatch
 from ua_kernel.gateway_domain.sessions import SessionRecord
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentTurnExecutionState,
+)
 from custom_agents.change_review_runtime import resume_decided_change_reviews
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.protocol1_control_work import DecodedAccessDecision, Protocol1ControlCoordinator
@@ -680,9 +684,9 @@ async def _invoke_ask_about_change_tool(
         named_agent_type=LEAD_TYPE,
         storage_settings=env.storage,
         _protocol1_work_bridge=env.lead_bridge,
-        _runtime_loop=loop,
+        turn_execution=AgentTurnExecutionState(runtime_loop=loop),
         should_exit=asyncio.Event(),
-        _owned_tasks=set(),
+        pending_work=AgentPendingWorkState(owned_tasks=set()),
         task_manager=SimpleNamespace(
             storage_settings=env.storage,
             get_task_info=lambda tid: task_info if tid == task_id else None,
@@ -1181,7 +1185,7 @@ async def test_live_phase4_step7_stop_withdraw_restart_recovery_and_r3_schedule(
             named_agent_type=LEAD_TYPE,
             storage_settings=env.storage,
             task_manager=tm,
-            _interrupted_turn_sessions={},
+            turn_execution=AgentTurnExecutionState(interrupted_turn_sessions={}),
             _has_pending_work=False,
             paused=True,
             should_exit=asyncio.Event(),

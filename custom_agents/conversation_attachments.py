@@ -953,9 +953,10 @@ def resolve_agent_blob_store(agent: Any) -> tuple[Optional[Any], Optional[asynci
     if store is None:
         store = agent_blob_store(agent)
     host = process_host()
+    turn_execution = getattr(agent, "turn_execution", None)
     candidates = (
         getattr(host, "loop", None) if host is not None else None,
-        getattr(agent, "_runtime_loop", None),
+        turn_execution.runtime_loop if turn_execution is not None else None,
     )
     running_loop: Optional[asyncio.AbstractEventLoop] = None
     for candidate in candidates:

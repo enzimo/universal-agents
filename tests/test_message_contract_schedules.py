@@ -77,15 +77,15 @@ def unavailable(*_args: Any, **_kwargs: Any) -> None:
 
 def run_tool(agent: Any, tool: Any, inputs: dict[str, Any]) -> dict[str, Any]:
     async def scenario() -> dict[str, Any]:
-        agent._runtime_loop = asyncio.get_running_loop()
+        agent.turn_execution.runtime_loop = asyncio.get_running_loop()
         agent.should_exit = asyncio.Event()
-        agent._owned_tasks = set()
+        agent.pending_work.owned_tasks = set()
         try:
             result = await sdk_tool_result(tool, inputs)
             await asyncio.sleep(0)
             return result
         finally:
-            agent._runtime_loop = None
+            agent.turn_execution.runtime_loop = None
 
     result = asyncio.run(scenario())
     assert result["status"] == "success", result

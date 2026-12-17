@@ -249,7 +249,7 @@ def _persistent_override(agent: Any) -> dict[str, Any] | None:
         explicit_override_path=getattr(agent, "llm_override_path", None),
         agent_type=getattr(agent, "named_agent_type", None),
     )
-    agent._persistent_model_capabilities = resolved.get("model_capabilities") if resolved else None
+    agent.strands_runtime.persistent_model_capabilities = resolved.get("model_capabilities") if resolved else None
     return resolved
 
 
@@ -259,7 +259,7 @@ def _primary_candidate(agent: Any) -> ModelCandidate:
         resolved.get("model_provider")
         if resolved and resolved.get("model_provider")
         else (
-            getattr(agent, "_configured_model_provider", None)
+            agent.strands_runtime.configured_model_provider
             or getattr(agent, "model_provider", None)
         )
     )
@@ -267,7 +267,7 @@ def _primary_candidate(agent: Any) -> ModelCandidate:
         resolved.get("model_id")
         if resolved and resolved.get("model_id")
         else (
-            getattr(agent, "_configured_model_id", None)
+            agent.strands_runtime.configured_model_id
             or getattr(agent, "model_id", None)
         )
     )
@@ -861,7 +861,7 @@ def _turn_model_outdated(agent: Any) -> bool:
 
     work = current_task_work()
     parts = getattr(work, "strands", None)
-    generation = getattr(agent, "_strands_generation", None)
+    generation = agent.strands_runtime.strands_generation
     return parts is not None and generation is not None and parts.generation != generation
 
 

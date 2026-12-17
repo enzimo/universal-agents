@@ -112,7 +112,7 @@ def decision_response(request: AccessRequestV1) -> dict[str, Any]:
 
 
 def _matching_interrupt_session(agent: Any, task_id: str, request_id: str) -> tuple[Any | None, Any | None]:
-    session = getattr(agent, "_interrupted_turn_sessions", {}).get(task_id)
+    session = agent.turn_execution.interrupted_turn_sessions.get(task_id)
     if session is None:
         return None, None
     interrupt = next(
@@ -130,18 +130,18 @@ def _matching_interrupt(agent: Any, task_id: str, request_id: str) -> Any | None
 
 
 def _processed_steering_ids(agent: Any) -> set[str]:
-    seen = getattr(agent, "_processed_task_steering_ids", None)
+    seen = agent.turn_execution.processed_task_steering_ids
     if not isinstance(seen, set):
         seen = set()
-        agent._processed_task_steering_ids = seen
+        agent.turn_execution.processed_task_steering_ids = seen
     return seen
 
 
 def _pending_interrupt_responses(agent: Any) -> dict[str, TaskSteering]:
-    pending = getattr(agent, "_pending_interrupt_responses", None)
+    pending = agent.turn_execution.pending_interrupt_responses
     if not isinstance(pending, dict):
         pending = {}
-        agent._pending_interrupt_responses = pending
+        agent.turn_execution.pending_interrupt_responses = pending
     return pending
 
 
@@ -417,7 +417,7 @@ async def _resume_live_interrupt(
         },
     )
 
-    current_session = getattr(agent, "_interrupted_turn_sessions", {}).get(task_id)
+    current_session = agent.turn_execution.interrupted_turn_sessions.get(task_id)
     if current_session is None:
         return await _resume_without_live_turn(agent, request, directive_already_appended=True)
     if dedupe_key in seen or bool(getattr(current_session, "resuming", False)):
@@ -724,7 +724,7 @@ async def _resume_missing_access_wait(
         )
     )
     if outcome == "resumed_from_directive":
-        sessions = getattr(agent, "_interrupted_turn_sessions", None)
+        sessions = agent.turn_execution.interrupted_turn_sessions
         if isinstance(sessions, dict):
             session = sessions.pop(task_id, None)
             if session is not None and getattr(session, "strands", None) is not None:
@@ -867,7 +867,7 @@ async def resume_live_access_interrupt_if_decided(agent: Any, task_id: str) -> b
     from custom_agents.access_runtime import AuthorizationOff
 
     async with _task_lock_for(agent, task_id):
-        session = getattr(agent, "_interrupted_turn_sessions", {}).get(task_id)
+        session = agent.turn_execution.interrupted_turn_sessions.get(task_id)
         if session is None:
             return False
         access_interrupt = next(

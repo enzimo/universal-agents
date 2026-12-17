@@ -1151,6 +1151,7 @@ async def test_c68_outbox_expiry_closes_lead_form_wait_so_next_request_is_not_ot
 
     import logging
     from types import SimpleNamespace
+    from custom_agents.agent_runtime_state import AgentTurnExecutionState
     from custom_agents.protocol1_work import _fail_expired_credential_form_request
 
     store = RuntimeStateStore(db_path=str(tmp_path / "lead_outbox_exp.db"))
@@ -1180,6 +1181,7 @@ async def test_c68_outbox_expiry_closes_lead_form_wait_so_next_request_is_not_ot
         team_id="team_1",
         task_manager=SimpleNamespace(runtime_state_store=store),
         deferred_inbox=SimpleNamespace(admit=_admit),
+        turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
     )
     fake_entry = SimpleNamespace(message_id="msg_outbox_exp_1")
     await _fail_expired_credential_form_request(

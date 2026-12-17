@@ -283,7 +283,7 @@ def _sync_check_reply(
         getattr(agent, "_protocol1_work_bridge", None) is not None
         or getattr(agent, "_team_client", None) is not None
     )
-    runtime_loop = getattr(agent, "_runtime_loop", None)
+    runtime_loop = agent.turn_execution.runtime_loop
     if not has_team_transport or runtime_loop is None or not runtime_loop.is_running():
         return None
     active_tid = _active_task_id(agent, task_id)

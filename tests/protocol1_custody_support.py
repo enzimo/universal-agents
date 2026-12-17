@@ -58,7 +58,12 @@ from team_services.work_inbox import TeamWorkInbox
 from tests.message_contract_support import NOW as FIXTURE_NOW
 from tests.protocol1_receiver_support import INSTALLATION, TEAM, _FakeClock
 from tests.team_services_support import make_test_verified_frame
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+)
 
 NOW = FIXTURE_NOW
 PARTITIONS = DEFAULT_PARTITION_COUNT
@@ -1018,27 +1023,19 @@ def make_agent(
         named_agent_type_queue_map={"Researcher": f"{TEAM}_Researcher"},
         logger=logging.getLogger(f"test.{agent_id}"),
         stores=AgentStoreRegistry(),
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(),
+        strands_runtime=AgentStrandsRuntimeState(),
         _protocol1_work_bridge=bridge,
-        _running_turns={},
         _stop_reasons_by_task_id={},
         _stop_reply_owner_counts={},
-        _processed_task_steering_ids=set(),
-        _pending_proactive_task_steering={},
-        _consumed_task_steering_ids={},
         _guidance_pass_on_failures={},
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
         paused=False,
         should_exit=asyncio.Event(),
-        _pending_work_requested=False,
-        _pending_work_task=None,
-        _pending_work_failures=0,
-        _pending_work_retry=None,
-        _pending_work_timers=set(),
         main_lane_busy=False,
         mid_turn_steering={"enabled": True, "apply_proactive_guidance_before_tools": True},
-        _finalize_conversation_turn=AsyncMock(),
-        _continue_pending_work=AsyncMock(return_value=True),
+        finalize_conversation_turn=AsyncMock(),
+        continue_pending_work=AsyncMock(return_value=True),
         _handle_task_request=AsyncMock(return_value=ReplayStatus.NEW),
         deferred_inbox=SimpleNamespace(admit_with_replay=AsyncMock(return_value=ReplayStatus.NEW)),
     )
@@ -1072,7 +1069,9 @@ def make_real_agent(
         _active_turn_task_id=None,
         _active_turn_handle=None,
         should_exit=asyncio.Event(),
-        _owned_tasks=set(),
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(),
+        strands_runtime=AgentStrandsRuntimeState(),
         _send_task_error_response=AsyncMock(),
         stores=AgentStoreRegistry(
             conversation_store=None,

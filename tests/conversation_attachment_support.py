@@ -220,7 +220,7 @@ async def follow_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _FollowU
 
 def _follow_up_prompt(lead) -> Any:
     info = lead.task_manager.get_task_info(FOLLOW_UP)
-    return lead._context_engine.assemble(
+    return lead.strands_runtime.context_engine.assemble(
         ContextAssemblyRequest(
             incoming_content=info.task,
             incoming_header=info.header,

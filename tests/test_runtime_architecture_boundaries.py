@@ -1596,94 +1596,71 @@ _R1_OWNERS: dict[str, tuple[str, frozenset[str]]] = {
     ),
 }
 FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {
-    "custom_agents.access_request_runtime": 10,
-    "custom_agents.agent_host": 6,
+    "custom_agents.access_request_runtime": 2,
+    "custom_agents.agent_host": 5,
     "custom_agents.agent_instantiation_service": 10,
     "custom_agents.agent_liveness": 5,
     "custom_agents.agent_team_runtime": 4,
-    "custom_agents.change_review_runtime": 3,
     "custom_agents.contract_drain": 4,
     "custom_agents.contract_drain_state": 1,
-    "custom_agents.control_runtime": 10,
-    "custom_agents.conversation_attachments": 1,
+    "custom_agents.control_runtime": 9,
     "custom_agents.custody_loss": 3,
     "custom_agents.delegated_work_runtime": 1,
-    "custom_agents.delegation_wake": 3,
-    "custom_agents.endpoint_refresh": 1,
-    "custom_agents.execution_lanes_runtime": 31,
-    "custom_agents.internal_improvement_runtime": 1,
-    "custom_agents.lead_steering_runtime": 3,
+    "custom_agents.delegation_wake": 1,
+    "custom_agents.execution_lanes_runtime": 1,
     "custom_agents.lease_loss_wind_down": 9,
     "custom_agents.liveness_observation": 3,
     "custom_agents.local_schedule_policy": 1,
     "custom_agents.local_schedule_upgrade": 2,
     "custom_agents.manager_bootstrap_runtime": 1,
-    "custom_agents.mcp_server_tools": 2,
     "custom_agents.memory_review_cleanup_runtime": 1,
-    "custom_agents.model_failover_runtime": 4,
-    "custom_agents.model_tool_limit": 2,
     "custom_agents.orphaned_work_takeover": 7,
-    "custom_agents.paused_wait_resume": 12,
-    "custom_agents.pending_report_runtime": 2,
-    "custom_agents.pending_work_runtime": 34,
-    "custom_agents.person_model_runtime": 5,
-    "custom_agents.pool_intake": 4,
-    "custom_agents.protocol1_control_work": 6,
-    "custom_agents.protocol1_work": 19,
-    "custom_agents.provider_limits": 3,
-    "custom_agents.record_busy_enrichment": 1,
-    "custom_agents.runtime_recovery": 8,
+    "custom_agents.paused_wait_resume": 2,
+    "custom_agents.pending_report_runtime": 1,
+    "custom_agents.pool_intake": 2,
+    "custom_agents.protocol1_control_work": 1,
+    "custom_agents.protocol1_work": 14,
+    "custom_agents.provider_limits": 1,
+    "custom_agents.runtime_recovery": 6,
     "custom_agents.schedule_definition_identity": 1,
-    "custom_agents.schedule_install_client": 1,
-    "custom_agents.schedule_installation": 2,
     "custom_agents.schedule_occurrences": 1,
     "custom_agents.schedule_worker_controller": 5,
     "custom_agents.schedule_worker_inspection": 2,
     "custom_agents.schedule_worker_settings": 1,
     "custom_agents.scheduled_run_contexts": 1,
-    "custom_agents.scheduled_runtime": 8,
-    "custom_agents.shared_work_runtime": 4,
-    "custom_agents.skill_catalog_runtime": 10,
-    "custom_agents.skill_installation": 1,
-    "custom_agents.skill_semantic_review": 1,
-    "custom_agents.skill_uninstallation": 1,
+    "custom_agents.scheduled_runtime": 5,
+    "custom_agents.skill_catalog_runtime": 1,
     "custom_agents.stable_agent_identity": 2,
     "custom_agents.stale_schedules": 1,
-    "custom_agents.status_findings": 1,
     "custom_agents.strands_agent": 6,
-    "custom_agents.strands_agent_builder": 9,
-    "custom_agents.strands_parts": 2,
     "custom_agents.strands_team": 4,
-    "custom_agents.subtask_watchdog_runtime": 8,
+    "custom_agents.subtask_watchdog_runtime": 6,
     "custom_agents.task_admission_runtime": 1,
     "custom_agents.task_manager_ports": 6,
     "custom_agents.task_manager_terminalization": 1,
     "custom_agents.task_queue_notifications": 1,
     "custom_agents.task_queue_safety": 4,
     "custom_agents.task_state_transitions": 4,
-    "custom_agents.task_steering_runtime": 40,
-    "custom_agents.task_terminalization_runtime": 6,
+    "custom_agents.task_steering_runtime": 2,
+    "custom_agents.task_terminalization_runtime": 4,
     "custom_agents.team_directory": 4,
-    "custom_agents.timed_wait_runtime": 5,
-    "custom_agents.tool_loading": 1,
+    "custom_agents.timed_wait_runtime": 1,
     "custom_agents.turn_action_outbox_runtime": 1,
-    "custom_agents.turn_failure_runtime": 4,
-    "custom_agents.turn_registry": 9,
-    "custom_agents.worker_handback_runtime": 4,
+    "custom_agents.turn_failure_runtime": 1,
+    "custom_agents.turn_registry": 1,
+    "custom_agents.worker_handback_runtime": 3,
     "custom_agents.worker_interruption_escalation": 1,
     "custom_agents.worker_pool_controller": 18,
     "custom_agents.worker_pool_reviews": 1,
-    "custom_agents.worker_steering_hold": 4,
-    "custom_agents.working_requests": 1,
-    "custom_tools.providers._runtime": 2,
+    "custom_tools.providers._runtime": 1,
     "custom_tools.providers.agent_management": 1,
     "custom_tools.providers.context_memory": 2,
-    "custom_tools.providers.diagnostics": 4,
+    "custom_tools.providers.diagnostics": 1,
     "custom_tools.providers.heartbeat": 1,
     "custom_tools.providers.worker_pools": 3,
 }
-MAX_R1_PRIVATE_FIELD_CHANNELS = 87
-MAX_R1_PRIVATE_FIELD_SITES = 424
+MAX_R1_PRIVATE_FIELD_CHANNELS = 64
+MAX_R1_PRIVATE_FIELD_SITES = 196
 
 
 def _collect_owner_private_fields(trees_by_module: dict[str, ast.AST]) -> dict[str, set[str]]:
@@ -2789,6 +2766,8 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
         "    def ok(self):\n"
         "        return self._logger\n"
         "class _FakeAgent:\n"
+        "    _schedule_store: object = None\n"
+        "    _should_exit = None\n"
         "    def __init__(self):\n"
         "        self._schedule_store = None\n"
         "    def _ensure_schedule_store(self):\n"
@@ -2826,8 +2805,10 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
         ),
         allowed_entries=frozenset({("custom_agents/sneaky.py", "other_obj", "_allowed_unrelated")}),
     )
-    assert len(removed_hits) == 11, removed_hits
+    assert len(removed_hits) == 13, removed_hits
     assert not any("_allowed_unrelated" in item for item in removed_hits), removed_hits
+    assert any("defines removed field _schedule_store" in item for item in removed_hits), removed_hits
+    assert any("defines removed field _should_exit" in item for item in removed_hits), removed_hits
     assert any("self._schedule_store" in item for item in removed_hits), removed_hits
     assert any("_ensure_schedule_store" in item for item in removed_hits), removed_hits
     assert any("UniversalAgent" in item or "self._logger" in item for item in removed_hits), removed_hits
@@ -3633,6 +3614,60 @@ _FROZEN_PENDING_MIGRATION_PRIVATE_NAMES: frozenset[str] = _PHASE3A_ALL_PRIVATE_N
         "_knowledge_repository",
         "_memory_graph_repository",
         "_memory_graph_degraded_reason",
+        # Checkpoint 3 migrated: PendingWorkState (9) + TurnExecutionState (11) +
+        # StrandsRuntimeParts (13) + 19 promoted methods.
+        "_pending_work_task",
+        "_pending_work_requested",
+        "_pending_work_failures",
+        "_pending_work_retry",
+        "_pending_work_timers",
+        "_owned_tasks",
+        "_scheduler_wake",
+        "_provider_cooldown_until",
+        "_provider_cooldown",
+        "_running_turns",
+        "_runtime_loop",
+        "_execution_lanes",
+        "_parallel_lanes",
+        "_interrupted_turn_sessions",
+        "_pending_interrupt_responses",
+        "_pending_proactive_task_steering",
+        "_processed_task_steering_ids",
+        "_consumed_task_steering_ids",
+        "_lead_steering_coordinator",
+        "_worker_hold_registry",
+        "_strands_agent",
+        "_strands_model",
+        "_strands_parts",
+        "_strands_generation",
+        "_person_models",
+        "_context_engine",
+        "_context_debug_dump_plugin",
+        "_mcp_server_failures",
+        "_skills_fingerprint",
+        "_skill_catalog_runtime_state",
+        "_configured_model_provider",
+        "_configured_model_id",
+        "_persistent_model_capabilities",
+        "_can_continue_pending_work",
+        "_continue_pending_work",
+        "_start_parallel_lanes",
+        "_execution_scope",
+        "_runtime_coordinator",
+        "_drain_due_turn_action_outbox",
+        "_dispatch_deferred_envelope",
+        "_check_and_process_next_task",
+        "_resume_interrupted_task_turn",
+        "_create_strands_agent",
+        "_new_strands_parts",
+        "_rebuild_runtime_llm_components",
+        "_refresh_skills_plugins",
+        "_configure_model",
+        "_configure_model_for_profile",
+        "_resolved_context_window_tokens",
+        "_resolved_max_tool_calls_per_task",
+        "_finalize_conversation_turn",
+        "_notify_context_after_turn",
     }
 )
 
@@ -3726,16 +3761,33 @@ def _find_removed_agent_context_private_name_violations(
             return
         violations.append(f"{rel_path}:{lineno} {detail}")
 
-    def _visit(node: ast.AST, enclosing_class: str | None) -> None:
+    def _iter_target_names(target: ast.AST) -> list[str]:
+        if isinstance(target, ast.Name):
+            return [target.id]
+        if isinstance(target, (ast.Tuple, ast.List)):
+            out: list[str] = []
+            for elt in target.elts:
+                out.extend(_iter_target_names(elt))
+            return out
+        return []
+
+    def _is_generic_exempt(name: str, cls_name: str | None) -> bool:
+        return (
+            cls_name is not None
+            and cls_name not in _PHASE3A_OWNING_AND_MIXIN_CLASSES
+            and name in _GENERIC_SELF_EXEMPT_PRIVATE_NAMES
+        )
+
+    def _visit(node: ast.AST, enclosing_class: str | None, in_class_body: bool = False) -> None:
         if isinstance(node, ast.ClassDef):
             for child in node.body:
-                _visit(child, node.name)
+                _visit(child, node.name, True)
             for dec in node.decorator_list:
-                _visit(dec, enclosing_class)
+                _visit(dec, enclosing_class, False)
             for base in node.bases:
-                _visit(base, enclosing_class)
+                _visit(base, enclosing_class, False)
             for kw in node.keywords:
-                _visit(kw, enclosing_class)
+                _visit(kw, enclosing_class, False)
             return
 
         # Skip module/class/function docstrings so prose notes do not count as runtime references.
@@ -3748,12 +3800,10 @@ def _find_removed_agent_context_private_name_violations(
 
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if (
-                enclosing_class is not None
+                in_class_body
+                and enclosing_class is not None
                 and node.name in removed_names
-                and not (
-                    node.name in _GENERIC_SELF_EXEMPT_PRIVATE_NAMES
-                    and enclosing_class not in _PHASE3A_OWNING_AND_MIXIN_CLASSES
-                )
+                and not _is_generic_exempt(node.name, enclosing_class)
             ):
                 _record(
                     f"class:{enclosing_class}",
@@ -3761,15 +3811,29 @@ def _find_removed_agent_context_private_name_violations(
                     node.lineno,
                     f"class {enclosing_class} defines removed method {node.name}",
                 )
+            for child in ast.iter_child_nodes(node):
+                _visit(child, enclosing_class, False)
+            return
+
+        if in_class_body and enclosing_class is not None:
+            class_targets: list[ast.AST] = []
+            if isinstance(node, ast.Assign):
+                class_targets = list(node.targets)
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                class_targets = [node.target]
+            for target in class_targets:
+                for target_name in _iter_target_names(target):
+                    if target_name in removed_names and not _is_generic_exempt(target_name, enclosing_class):
+                        _record(
+                            f"class:{enclosing_class}",
+                            target_name,
+                            node.lineno,
+                            f"class {enclosing_class} defines removed field {target_name}",
+                        )
 
         if isinstance(node, ast.Attribute) and node.attr in removed_names:
             recv = ast.unparse(node.value)
-            if (
-                recv in {"self", "cls"}
-                and node.attr in _GENERIC_SELF_EXEMPT_PRIVATE_NAMES
-                and enclosing_class is not None
-                and enclosing_class not in _PHASE3A_OWNING_AND_MIXIN_CLASSES
-            ):
+            if recv in {"self", "cls"} and _is_generic_exempt(node.attr, enclosing_class):
                 pass
             else:
                 _record(recv, node.attr, node.lineno, f"accesses removed private attribute {recv}.{node.attr}")
@@ -3788,9 +3852,9 @@ def _find_removed_agent_context_private_name_violations(
                     )
 
         for child in ast.iter_child_nodes(node):
-            _visit(child, enclosing_class)
+            _visit(child, enclosing_class, False)
 
-    _visit(tree, None)
+    _visit(tree, None, False)
     return violations
 
 

@@ -2107,10 +2107,13 @@ def test_protocol1_memory_review_closes_custody_and_team_lead_accepts_quietly(
         to_routing_path=lead_id,
         response_routing_key=worker_id,
     )
+    from custom_agents.agent_runtime_state import AgentTurnExecutionState
+
     worker_agent = SimpleNamespace(
         id=worker_id,
         team_id=P1_TEAM,
         named_agent_type=MEM_REVIEW_AGENT_TYPE,
+        turn_execution=AgentTurnExecutionState(),
         _protocol1_work_bridge=SimpleNamespace(send_delegated_task_result=_fake_send_result),
         _protocol1_custody_coordinator=SimpleNamespace(record_task_closed=lambda tid: closed_tasks.append(tid)),
         task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(custody_token=1)),

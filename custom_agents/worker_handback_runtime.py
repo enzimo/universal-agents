@@ -1703,7 +1703,7 @@ async def handle_protocol1_confirmation_timeout_handback(
         )
         resume_parent = getattr(agent, "_resume_parent_task_if_ready", None)
         if callable(resume_parent):
-            if hasattr(agent, "_owned_tasks") and hasattr(agent, "should_exit"):
+            if hasattr(agent, "pending_work") and hasattr(agent, "should_exit"):
                 import inspect
                 from custom_agents.pending_work_runtime import start_owned_task
 

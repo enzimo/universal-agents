@@ -20,7 +20,7 @@ from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.records.task_results import TaskResultUpdate
 from custom_messages.enums import MessageMetaType
-from custom_agents.task_message_runtime import _check_and_process_next_task
+from custom_agents.task_message_runtime import check_and_process_next_task
 
 
 def _task_manager(tmp_path):
@@ -50,17 +50,21 @@ async def test_runtime_shutdown_propagates_cancellation_without_cancelling_durab
 
     cancel_spy = AsyncMock()
     monkeypatch.setattr("custom_agents.control_runtime.cancel_task_tree_locally", cancel_spy)
+    from custom_agents.agent_runtime_state import AgentPendingWorkState, AgentTurnExecutionState
+
     agent = SimpleNamespace(
         task_manager=manager,
         is_executing=False,
         main_lane_busy=False,  # the main lane (runtime_hosting.agent_execution)
         paused=False,
         logger=logging.getLogger(__name__),
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(),
         _refresh_self_agent_state=AsyncMock(),
         process_llm_interaction=invocation,
         _consume_stop_reason=lambda _: None,
     )
-    task = asyncio.create_task(_check_and_process_next_task(agent))
+    task = asyncio.create_task(check_and_process_next_task(agent))
     await asyncio.wait_for(started.wait(), 2)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):

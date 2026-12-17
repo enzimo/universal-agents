@@ -193,7 +193,17 @@ def _process(agent_types: Iterable[str] = ("Researcher",), *, catalog: Optional[
 
 
 def _hosted(agent_id: str, agent_type: str = "Researcher") -> _HostedAgent:
-    return _HostedAgent(SimpleNamespace(id=agent_id, named_agent_type=agent_type), agent_type, DEFINITION)
+    from custom_agents.agent_runtime_state import AgentTurnExecutionState
+
+    return _HostedAgent(
+        SimpleNamespace(
+            id=agent_id,
+            named_agent_type=agent_type,
+            turn_execution=AgentTurnExecutionState(),
+        ),
+        agent_type,
+        DEFINITION,
+    )
 
 
 def _events(caplog: pytest.LogCaptureFixture, event: str) -> list[str]:

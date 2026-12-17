@@ -36,6 +36,10 @@ from strands.types.tools import ToolContext
 
 from access_control.entities import PersonPrincipal
 from custom_agents import access_request_runtime, access_runtime
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentTurnExecutionState,
+)
 from custom_agents.change_review_runtime import (
     build_change_review_resume_directive,
     decision_response_from_case,
@@ -215,18 +219,22 @@ def _make_agent(
         task_manager=manager,
         storage_settings=storage_settings,
         authorization_config={"enabled": False},
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
-        _pending_proactive_task_steering={},
-        _processed_task_steering_ids=set(),
+        turn_execution=AgentTurnExecutionState(
+            interrupted_turn_sessions={},
+            pending_interrupt_responses={},
+            pending_proactive_task_steering={},
+            processed_task_steering_ids=set(),
+            runtime_loop=None,
+        ),
         _protocol1_work_bridge=bridge,
-        _runtime_loop=None,
-        _owned_tasks=set(),
+        pending_work=AgentPendingWorkState(
+            owned_tasks=set(),
+            task=None,
+        ),
         paused=False,
         main_lane_busy=False,
         should_exit=asyncio.Event(),
-        _pending_work_task=None,
-        _continue_pending_work=AsyncMock(),
+        continue_pending_work=AsyncMock(),
         mid_turn_steering={
             "enabled": mid_turn_steering,
             "apply_proactive_guidance_before_tools": True,
@@ -315,7 +323,7 @@ async def test_ask_about_change_wire_request_pause_and_wait_reason(env_storage, 
 
     bridge = SimpleNamespace(send_change_review_request=_fake_send)
     agent, req_id = _make_agent(tmp_path, bridge=bridge)
-    agent._runtime_loop = asyncio.get_running_loop()
+    agent.turn_execution.runtime_loop = asyncio.get_running_loop()
     _seed_case(tmp_path / "manager.db", request_id=req_id, case_id="case_wire_1")
     set_agent_ref(agent)
 
@@ -404,7 +412,7 @@ async def test_ask_about_change_c09_joins_asked_returns_decided_and_forwards_for
     )
     bridge = SimpleNamespace(send_change_review_request=wire_sender)
     agent, req_id = _make_agent(tmp_path, bridge=bridge)
-    agent._runtime_loop = asyncio.get_running_loop()
+    agent.turn_execution.runtime_loop = asyncio.get_running_loop()
     store = _seed_case(tmp_path / "manager.db", request_id=req_id, case_id="case_asked")
     store.open_review(
         team_id=TEAM,
@@ -543,8 +551,8 @@ async def test_handle_change_review_decision_live_restart_remote_and_tampered(en
         decode_access_decision(verified_early), verified_early, agent=agent, team_id=TEAM
     )
     assert outcome == "resumed_live"
-    assert "task_live_1" in agent._pending_interrupt_responses
-    steering = agent._pending_interrupt_responses["task_live_1"]
+    assert "task_live_1" in agent.turn_execution.pending_interrupt_responses
+    steering = agent.turn_execution.pending_interrupt_responses["task_live_1"]
     live_response = steering.interrupt_responses[0]["response"]
     assert live_response == decision_response_from_case(decided_case)
     assert live_response["seen_version"] == "v_live_9"
@@ -598,7 +606,7 @@ async def test_handle_change_review_decision_live_restart_remote_and_tampered(en
             full_prompt="prompt",
         )
     # Simulate process restart: clear in-memory interrupted session.
-    agent2._interrupted_turn_sessions.clear()
+    agent2.turn_execution.interrupted_turn_sessions.clear()
     expired_case, ok = store.record_decision(
         team_id=TEAM,
         review_request_id="cr_restart_1",
@@ -675,7 +683,7 @@ async def test_handle_change_review_decision_live_restart_remote_and_tampered(en
         )
         == "resumed_live"
     )
-    rem_resp = remote_worker._pending_interrupt_responses["task_remote_1"].interrupt_responses[0]["response"]
+    rem_resp = remote_worker.turn_execution.pending_interrupt_responses["task_remote_1"].interrupt_responses[0]["response"]
     assert rem_resp["status"] == "change_decided"
     assert rem_resp["choice"] == "keep_current"
     assert rem_resp["note"] == "Keep existing."
@@ -716,7 +724,7 @@ async def test_scheduler_safety_net_rebinds_resumes_and_task_end_withdraws(env_s
             callback_handler=lambda **_: None,
             full_prompt="prompt",
         )
-    agent._interrupted_turn_sessions.clear()
+    agent.turn_execution.interrupted_turn_sessions.clear()
 
     # Pass 1 while still ASKED -> rebinds requester_agent_id to agent-new-2, resumes 0 tasks.
     assert await resume_decided_change_reviews(agent, now=100.0) == 0
@@ -899,13 +907,13 @@ async def test_c06_message_during_wait_probe_lead_and_worker_both_orders(
                 decode_access_decision(verified), verified, agent=agent, team_id=TEAM
             )
             assert res == "resumed_live"
-            assert agent._pending_interrupt_responses[task_id].interrupt_responses[0]["response"]["by"] == "person_message"
+            assert agent.turn_execution.pending_interrupt_responses[task_id].interrupt_responses[0]["response"]["by"] == "person_message"
         else:
             # Stage an access-request live interrupt response (mirroring handle_access_decision).
             from custom_messages.contracts.task_v1 import TaskSteering
             from custom_messages.enums import TaskSteeringStatus, TaskSteeringType
 
-            agent._pending_interrupt_responses[task_id] = TaskSteering(
+            agent.turn_execution.pending_interrupt_responses[task_id] = TaskSteering(
                 steering_id=f"access_resume_{review_req_id}",
                 steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
                 target_task_id=task_id,
@@ -1072,7 +1080,7 @@ async def test_c22_real_strands_agent_serializes_pausing_tools_and_resumes_ask_a
 
     bridge = SimpleNamespace(send_change_review_request=_fake_send)
     agent, req_id = _make_agent(tmp_path, agent_id="agent-c22-real", task_id="task_c22_real", bridge=bridge)
-    agent._runtime_loop = asyncio.get_running_loop()
+    agent.turn_execution.runtime_loop = asyncio.get_running_loop()
     store = _seed_case(tmp_path / "manager.db", request_id=req_id, case_id="case_c22_real", version_shown="ver_c22_7")
     set_agent_ref(agent)
 
@@ -1154,7 +1162,7 @@ async def test_c22_real_strands_agent_serializes_pausing_tools_and_resumes_ask_a
         )
         == "resumed_live"
     )
-    steering = agent._pending_interrupt_responses["task_c22_real"]
+    steering = agent.turn_execution.pending_interrupt_responses["task_c22_real"]
     resp_item = steering.interrupt_responses[0]
     interrupt_blocks = [
         {"interruptResponse": {"interruptId": resp_item["interrupt_id"], "response": resp_item["response"]}}
@@ -1300,7 +1308,7 @@ async def test_f6_remote_worker_defers_early_withdrawn_person_message_during_int
     remote_agent, _ = _make_agent(tmp_path, agent_id="worker-remote-f6", task_id="task_f6_rem", with_storage=False)
     monkeypatch.setattr(change_review_runtime, "change_case_store_for_agent", lambda _a: None)
     remote_agent.task_manager.update_main_task_state("task_f6_rem", ProgressState.IN_PROGRESS, NOW.isoformat())
-    remote_agent._interrupted_turn_sessions = {}
+    remote_agent.turn_execution.interrupted_turn_sessions = {}
     remote_agent._inflight_change_review_calls = {("task_f6_rem", "tu_f6"): "cr_f6_rem_1"}
 
     # 1. Early withdrawn(person_message) while interrupt is still unwinding -> recognized & deferred (NOT ignored!)

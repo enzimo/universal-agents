@@ -21,6 +21,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from custom_agents import contract_drain, lease_loss_wind_down, turn_registry
 from custom_agents.agent_host import AgentProcessHost, _HostedAgent
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentTurnExecutionState,
+)
 from custom_agents.contract_drain import drain_agent, holds_work
 from custom_agents.contract_drain_state import is_contract_draining
 from custom_agents.lease_loss_wind_down import may_start_next_task
@@ -109,7 +113,7 @@ def _make_drain_agent(
         is_team_lead=is_team_lead,
         logger=logging.getLogger(f"test.a5.{agent_id}"),
         should_exit=asyncio.Event(),
-        _owned_tasks=set(),
+        pending_work=AgentPendingWorkState(owned_tasks=set()),
         task_manager=task_manager,
         adapter=adapter,
         deferred_inbox=SimpleNamespace(messages=list(inbox)),
@@ -274,7 +278,7 @@ async def test_a5_agent_process_host_drains_protocol1_outbox_with_retries_before
     process_host.host = fake_host  # type: ignore[assignment]
     process_host.stop_event = asyncio.Event()
     process_host._work_outbox = outbox
-    agent_stub = SimpleNamespace(id="worker_1", _runtime_loop=None, should_exit=asyncio.Event())
+    agent_stub = SimpleNamespace(id="worker_1", turn_execution=AgentTurnExecutionState(runtime_loop=None), should_exit=asyncio.Event())
     process_host.agents["worker_1"] = _HostedAgent(
         agent=agent_stub,
         agent_type="Researcher",

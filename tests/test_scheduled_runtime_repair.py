@@ -92,7 +92,7 @@ class _FakeAgent:
     named_agent_type = "TeamArchitect"
 
     def __init__(self, tmp_path=None):
-        from custom_agents.agent_runtime_state import AgentStoreRegistry
+        from custom_agents.agent_runtime_state import AgentPendingWorkState, AgentStoreRegistry
 
         self.task_manager = SimpleNamespace(operations_runtime=TaskOperationRuntime())
         self.logger = logging.getLogger("test_scheduled_runtime_repair")
@@ -107,7 +107,7 @@ class _FakeAgent:
                 else None
             ),
         )
-        self._scheduler_wake = _FakeSchedulerWake()
+        self.pending_work = AgentPendingWorkState(scheduler_wake=_FakeSchedulerWake())
         self.records = []
 
     async def _record_runtime_repair_anomaly(self, event, summary, **kwargs):

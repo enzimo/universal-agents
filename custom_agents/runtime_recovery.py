@@ -97,7 +97,7 @@ async def fail_recovered_executing_task(
         timestamp=now_ts,
         details=details,
     )
-    await agent._finalize_conversation_turn(
+    await agent.finalize_conversation_turn(
         task_info, task_status=ProgressState.FAILED.value
     )
     resolved_token = valid_custody_token(task_info)
@@ -271,7 +271,7 @@ async def discard_runtime_state_for_team_change(
                 "current_team_id": agent.team_id,
             },
         )
-        await agent._finalize_conversation_turn(
+        await agent.finalize_conversation_turn(
             task_info, task_status=ProgressState.FAILED.value
         )
         resolved_token = valid_custody_token(task_info)

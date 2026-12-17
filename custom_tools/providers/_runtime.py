@@ -155,7 +155,7 @@ def _run_agent_coroutine(
     """
     if _on_event_loop_thread():
         _refuse_tool_send(agent, coroutine, "event_loop_thread")
-    runtime_loop = getattr(agent, "_runtime_loop", None)
+    runtime_loop = agent.turn_execution.runtime_loop
     if runtime_loop is None or not runtime_loop.is_running():
         _refuse_tool_send(agent, coroutine, "agent_not_running")
     future = asyncio.run_coroutine_threadsafe(

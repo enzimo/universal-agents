@@ -24,7 +24,7 @@ def agent(tmp_path):
         id="lead", name="Lead", team_id="team", is_team_lead=True,
         task_manager=manager, team_comms=SimpleNamespace(send_message=AsyncMock()),
         logger=logging.getLogger(__name__), _stop_reasons_by_task_id={},
-        _finalize_conversation_turn=AsyncMock(), named_agent_type_queue_map={}, _agent_id_by_name={},
+        finalize_conversation_turn=AsyncMock(), named_agent_type_queue_map={}, _agent_id_by_name={},
     )
     agent._consume_stop_reason = lambda task_id: agent._stop_reasons_by_task_id.pop(task_id, None)
     assert manager.add_task(
@@ -87,7 +87,7 @@ async def test_explicit_stop_owns_the_reply_when_cleanup_is_late(agent, monkeypa
         release.set()
         await asyncio.wait_for(owner, 5)
     assert agent.team_comms.send_message.await_count == int(send_response)
-    agent._finalize_conversation_turn.assert_awaited_once()
+    agent.finalize_conversation_turn.assert_awaited_once()
     if send_response:
         message = agent.team_comms.send_message.call_args.kwargs["message"]
         assert message.msg_content.task_id == "request"
@@ -119,7 +119,7 @@ async def test_interrupt_without_an_explicit_stop_still_cancels_and_replies(agen
 @pytest.mark.asyncio
 async def test_cleanup_can_retry_after_failure(agent):
     info = agent.task_manager.get_task_info("request")
-    agent._finalize_conversation_turn.side_effect = [RuntimeError("injected storage failure"), None]
+    agent.finalize_conversation_turn.side_effect = [RuntimeError("injected storage failure"), None]
     with pytest.raises(RuntimeError, match="injected storage failure"):
         await control_runtime.cancel_task_tree_locally(
             agent, task_info=info, reason="stop", signal_pending_subtasks=False,

@@ -57,7 +57,10 @@ from storage.pinned_memory_repository import create_pinned_memory_repository, pi
 from storage.sql_dialect import SQLITE
 from storage.sqlite_connection import connect_sqlite
 from tests.knowledge_support import NOW, TEAM, agent, person
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 
 ALICE = "alice"
 BOB = "bob"
@@ -3097,6 +3100,7 @@ def test_c36_schedule_install_client_surfaces_change_conflict_brief_and_refusals
             id="lead_1", agent_id="lead_1", team_id=TEAM, is_team_lead=True, named_agent_type="TeamArchitect",
             _process_host=bound.host,
             stores=AgentStoreRegistry(schedule_store=sched_store),
+            turn_execution=AgentTurnExecutionState(),
         )
 
         def _sched(instruction: str) -> ScheduledMessage:

@@ -70,7 +70,7 @@ async def test_an_orphaned_in_progress_task_is_ended_and_the_queue_moves(tmp_pat
     assert not manager.can_start_new_task(), "the orphan blocks the queue before the guard"
 
     with caplog.at_level(logging.ERROR):
-        assert await agent._check_and_process_next_task() is True
+        assert await agent.check_and_process_next_task() is True
 
     assert ran == ["task_next"]
     assert manager.get_task_info("task_orphan") is None, "ended and archived"
@@ -90,7 +90,7 @@ async def test_a_task_waiting_for_an_outbox_retry_keeps_the_slot(tmp_path, caplo
     agent = _make_agent(tmp_path, task_manager=manager)
     object.__setattr__(agent, "process_llm_interaction", AsyncMock())
 
-    assert await agent._check_and_process_next_task() is False
+    assert await agent.check_and_process_next_task() is False
 
     agent.process_llm_interaction.assert_not_awaited()
     assert manager.get_task_info("task_retrying").state == ProgressState.RETRYING

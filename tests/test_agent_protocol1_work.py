@@ -76,7 +76,10 @@ from tests.test_protocol1_durable_receiver import (
     _FakeJetStreamMsg,
     _build_trust_and_hosts,
 )
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 
 PERSON_REF_ALICE = "p-AbCdEfGhIjKlMnOpQrStUv"
 PERSON_REF_UNKNOWN = "p-ZzYyXxWwVvUuTtSsRrQqPp"
@@ -1525,7 +1528,7 @@ def test_c31_work_bridge_runs_handlers_and_ready_on_agent_loop_and_stops_on_drai
             contract_sha256="a" * 64,
             installation_contract="b" * 64,
         )
-        agent = SimpleNamespace(id="lead", name="TeamLead", _runtime_loop=agent_loop)
+        agent = SimpleNamespace(id="lead", name="TeamLead", turn_execution=AgentTurnExecutionState(runtime_loop=agent_loop))
         hosted = _HostedAgent(agent=agent, agent_type="TeamLead", definition="d" * 64, state="idle")
         hosted.session = "s-lead-1"
         hosted.left = asyncio.Event()
@@ -2357,7 +2360,7 @@ async def test_c41_parallel_thread_starts_while_main_lane_busy_full_queue_and_an
     async def _fake_start_parallel() -> None:
         started_parallel.set()
 
-    monkeypatch.setattr(agent, "_start_parallel_lanes", _fake_start_parallel)
+    monkeypatch.setattr(type(agent), "start_parallel_lanes", lambda _self: _fake_start_parallel())
 
     # 1. While main lane is held, a parallel_thread=True task.request is admitted directly into
     #    TaskManager (not deferred_inbox), gets a non-main lane, and triggers parallel lane start.
@@ -2368,7 +2371,7 @@ async def test_c41_parallel_thread_starts_while_main_lane_busy_full_queue_and_an
         parallel_thread=True,
     )
     try:
-        async with agent._execution_lanes.hold():
+        async with agent.turn_execution.execution_lanes.hold():
             status = await bridge._handle_task_request(par_delivery)
             assert status is ReplayStatus.NEW
             assert not agent.deferred_inbox.messages
@@ -2464,7 +2467,7 @@ async def test_c41_parallel_thread_starts_while_main_lane_busy_full_queue_and_an
             seen_stored_at.append(kwargs.get("message_stored_at"))
 
         monkeypatch.setattr(agent, "_dispatch_message", _capture_dispatch)
-        await agent._dispatch_deferred_envelope(agent.deferred_inbox.messages[0])
+        await agent.dispatch_deferred_envelope(agent.deferred_inbox.messages[0])
         assert seen_stored_at == [answer_stored_at]
     finally:
         await close_pending_work(agent)
@@ -3120,7 +3123,7 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
         id="lead",
         task_manager=task_manager,
         logger=logging.getLogger("test.f3.runtime"),
-        _runtime_coordinator=lambda: SimpleNamespace(defer_envelope_if_blocked=lambda **_kw: False),
+        get_runtime_coordinator=lambda: SimpleNamespace(defer_envelope_if_blocked=lambda **_kw: False),
         stores=AgentStoreRegistry(conversation_store=None),
     )
     await _handle_task_query_for_parent(

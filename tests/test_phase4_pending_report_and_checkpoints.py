@@ -15,6 +15,10 @@ import pytest
 from strands.hooks import AfterToolCallEvent, BeforeToolCallEvent, HookRegistry
 
 from custom_agents.access_runtime import ACCESS_HOOK_ORDER, AccessDecisionHook
+from custom_agents.agent_runtime_state import (
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+)
 from custom_agents.pending_report_runtime import (
     CUSTODY_WINDOW_EXPIRED_HOLD_NOTE,
     PendingReportRuntime,
@@ -328,7 +332,7 @@ async def test_custody_window_expiry_holds_outward_actions_pre_access_with_zero_
         id="worker_1",
         task_manager=tm,
         _clock=clock,
-        _worker_hold_registry=reg,
+        turn_execution=AgentTurnExecutionState(worker_hold_registry=reg),
         _work_ledger=ledger,
         _pending_report_runtime=pending_runtime,
     )
@@ -489,7 +493,7 @@ async def test_post_access_in_flight_outward_tracking_skips_refused_and_reconcil
     agent = SimpleNamespace(
         id="worker_1",
         _clock=clock,
-        _worker_hold_registry=reg,
+        turn_execution=AgentTurnExecutionState(worker_hold_registry=reg),
         _work_ledger=ledger,
         _pending_report_runtime=pending_runtime,
         task_manager=None,
@@ -951,6 +955,7 @@ async def test_shared_durable_progress_sequence_across_periodic_steering_and_500
         _clock=clock,
         _work_ledger=worker_ledger,
         _protocol1_work_bridge=bridge,
+        turn_execution=AgentTurnExecutionState(),
     )
     task_info = SimpleNamespace(
         task=Task(task_id="sub_c25", task_type=MessageMetaType.REQUEST, problem_statement="Work"),
@@ -1160,8 +1165,9 @@ async def test_production_cutoff_pass_checkpoints_deadlines_assumption_tool_and_
         _agent_host=proc_host,
         _stop_reasons_by_task_id={},
         _stop_reply_owner_counts={},
-        _running_turns={},
-        _finalize_conversation_turn=_noop,
+        turn_execution=AgentTurnExecutionState(running_turns={}),
+        strands_runtime=AgentStrandsRuntimeState(),
+        finalize_conversation_turn=_noop,
         logger=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None, error=lambda *a, **k: None, debug=lambda *a, **k: None, exception=lambda *a, **k: None),
         mid_turn_task_steering_enabled=True,
         paused=True,
@@ -1572,8 +1578,9 @@ async def test_cutoff_deadline_stop_branch_cancels_turn_archives_and_dedupes_aft
         _agent_host=proc_host,
         _stop_reasons_by_task_id={},
         _stop_reply_owner_counts={},
-        _running_turns={},
-        _finalize_conversation_turn=_noop,
+        turn_execution=AgentTurnExecutionState(running_turns={}),
+        strands_runtime=AgentStrandsRuntimeState(),
+        finalize_conversation_turn=_noop,
         logger=SimpleNamespace(
             info=lambda *a, **k: None,
             warning=lambda *a, **k: None,
@@ -1728,7 +1735,7 @@ async def test_steering_rework_storage_failure_does_not_abort_hold_release_or_st
         task_manager=tm,
         logger=logging.getLogger("test.pending_report.c30"),
         _clock=clock,
-        _worker_hold_registry=reg,
+        turn_execution=AgentTurnExecutionState(worker_hold_registry=reg),
         _protocol1_work_bridge=bridge,
         mid_turn_task_steering_enabled=True,
         paused=True,

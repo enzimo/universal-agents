@@ -51,6 +51,10 @@ from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
 from access_control.entities import PersonPrincipal
 from custom_agents.access_runtime import AccessDecisionHook
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentTurnExecutionState,
+)
 from custom_agents.protocol1_control_work import (
     DecodedTaskSteer,
     STEERING_HOLD_APPLIED_EVENT,
@@ -304,17 +308,21 @@ def _make_worker_agent(
         named_agent_type="Researcher",
         task_manager=tm,
         _protocol1_work_bridge=bridge,
-        _pending_proactive_task_steering={},
-        _processed_task_steering_ids=set(),
-        _consumed_task_steering_ids={},
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
+        turn_execution=AgentTurnExecutionState(
+            pending_proactive_task_steering={},
+            processed_task_steering_ids=set(),
+            consumed_task_steering_ids={},
+            interrupted_turn_sessions={},
+            pending_interrupt_responses={},
+        ),
         _guidance_pass_on_failures={},
         mid_turn_steering={"enabled": mid_turn_enabled, "apply_proactive_guidance_before_tools": True},
         paused=False,
         should_exit=asyncio.Event(),
-        _pending_work_requested=False,
-        _pending_work_task=None,
+        pending_work=AgentPendingWorkState(
+            requested=False,
+            task=None,
+        ),
         logger=logging.getLogger("test.a3.worker"),
     )
     return agent, bridge, tm
@@ -660,8 +668,10 @@ async def test_a3_in_flight_tool_finishes_and_outward_tool_held_before_access_ho
             task_manager=tm,
             instance_root=None,
             _protocol1_work_bridge=bridge,
-            _pending_proactive_task_steering={},
-            _processed_task_steering_ids=set(),
+            turn_execution=AgentTurnExecutionState(
+                pending_proactive_task_steering={},
+                processed_task_steering_ids=set(),
+            ),
         )
 
         hooks = HookRegistry()
@@ -912,7 +922,7 @@ async def test_a3_cg1_refresh_and_c27_stale_refresh_hold_rejected_in_memory_and_
     assert "worker_steering_stale_hold" in caplog.text
 
     # Simulated restart: fresh registry rebuilt from persisted history ALSO rejects late refresh hold!
-    worker._worker_hold_registry = WorkerHoldRegistry(clock=clock)
+    worker.turn_execution.worker_hold_registry = WorkerHoldRegistry(clock=clock)
     rebuilt = get_worker_hold_registry(worker).rebuild_holds_from_history(
         task_id="sub_c27", history=sub_info.task.execution_history
     )
@@ -1806,14 +1816,16 @@ async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_c
         mid_turn_steering={"enabled": True},
         task_manager=tm,
         _protocol1_work_bridge=bridge,
-        _pending_proactive_task_steering={},
-        _processed_task_steering_ids=set(),
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
+        turn_execution=AgentTurnExecutionState(
+            pending_proactive_task_steering={},
+            processed_task_steering_ids=set(),
+            interrupted_turn_sessions={},
+            pending_interrupt_responses={},
+            running_turns={},
+        ),
         _stop_reasons_by_task_id={},
         _stop_reply_owner_counts={},
         _active_task_works={},
-        _running_turns={},
         logger=logging.getLogger("test.c33"),
     )
 
@@ -1847,7 +1859,7 @@ async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_c
 
     worker._consume_stop_reason = _consume_stop_reason
     monkeypatch.setattr("custom_agents.control_runtime.cancel_task_tree_locally", _cancel_tree_locally)
-    worker._finalize_conversation_turn = AsyncMock(return_value=None)
+    worker.finalize_conversation_turn = AsyncMock(return_value=None)
     worker._discard_task_steering_memory = lambda **_kw: False
     worker._refresh_self_agent_state = AsyncMock(return_value=None)
 
@@ -2091,17 +2103,19 @@ async def test_c38_slow_unwinding_turn_past_stop_grace_keeps_stop_reason_and_nev
         mid_turn_steering={"enabled": True},
         task_manager=tm,
         _protocol1_work_bridge=_SpyBridge(clock=_MutableClock(now)),
-        _pending_proactive_task_steering={},
-        _processed_task_steering_ids=set(),
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
+        turn_execution=AgentTurnExecutionState(
+            pending_proactive_task_steering={},
+            processed_task_steering_ids=set(),
+            interrupted_turn_sessions={},
+            pending_interrupt_responses={},
+            running_turns={},
+        ),
         _stop_reasons_by_task_id={},
         _stop_reply_owner_counts={},
-        _running_turns={},
         logger=logging.getLogger("test.c38"),
     )
     worker._consume_stop_reason = lambda tid: worker._stop_reasons_by_task_id.pop(tid, None)
-    worker._finalize_conversation_turn = AsyncMock(return_value=None)
+    worker.finalize_conversation_turn = AsyncMock(return_value=None)
     worker._discard_task_steering_memory = lambda **_kw: False
     worker._refresh_self_agent_state = AsyncMock(return_value=None)
 
@@ -2120,7 +2134,7 @@ async def test_c38_slow_unwinding_turn_past_stop_grace_keeps_stop_reason_and_nev
 
     async def _turn_host() -> None:
         inner = asyncio.create_task(_slow_turn_body())
-        worker._running_turns["sub_c38"] = TaskWork(
+        worker.turn_execution.running_turns["sub_c38"] = TaskWork(
             task_id="sub_c38",
             turn_owner=inner,
             tool_stop=ToolStop(agent_id="worker_1", task_id="sub_c38"),
@@ -2130,7 +2144,7 @@ async def test_c38_slow_unwinding_turn_past_stop_grace_keeps_stop_reason_and_nev
         except asyncio.CancelledError:
             await handle_interrupted_turn(worker, task_id="sub_c38", task_info=sub_info)
         finally:
-            worker._running_turns.pop("sub_c38", None)
+            worker.turn_execution.running_turns.pop("sub_c38", None)
 
     host_task = asyncio.create_task(_turn_host())
     await asyncio.wait_for(turn_started.wait(), timeout=2.0)
@@ -2262,7 +2276,7 @@ async def test_f1_hold_stays_open_during_async_attachment_verification_with_mid_
     wait_result = await asyncio.wait_for(waiter_task, timeout=2.0)
     assert wait_result == "released"
     assert reg.is_actively_held("sub_f1") is False
-    pending = worker._pending_proactive_task_steering.get("sub_f1") or []
+    pending = worker.turn_execution.pending_proactive_task_steering.get("sub_f1") or []
     assert len(pending) == 1 and pending[0].steering_id == "decide:ps_f1:sub_f1"
 
 

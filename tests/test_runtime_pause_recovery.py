@@ -21,7 +21,10 @@ from custom_messages.enums import (
     ProgressState,
 )
 from storage.config import resolve_storage_settings
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 
 
 def _manager(tmp_path: Path) -> TaskManager:
@@ -84,6 +87,7 @@ async def test_restart_preserves_waiting_task_with_durable_human_interaction_blo
         task_manager=restored_manager,
         logger=logging.getLogger("test.runtime_human_interaction_recovery"),
         stores=AgentStoreRegistry(agent_state_store=None),
+        turn_execution=AgentTurnExecutionState(),
     )
 
     await recover_runtime_after_restart(agent)

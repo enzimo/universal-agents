@@ -44,19 +44,6 @@ MODEL_PROFILE_FIELDS = (
 PROVIDER_ROUTE_FIELDS = ("litellm_api_mode",)
 
 
-# The agent's parts rebuilt when its model or endpoint changes; saved first and
-# put back when a rebuild fails (apply_runtime_llm_profile, endpoint_refresh).
-RUNTIME_LLM_REFERENCES = (
-    "_strands_model",
-    "_context_engine",
-    "_strands_agent",
-    "_strands_parts",
-    "_strands_generation",
-    "_context_debug_dump_plugin",
-    "_skills_fingerprint",
-)
-
-
 class RuntimeLLMProfile(BaseModel):
     """Complete non-secret profile for one running model selection."""
 

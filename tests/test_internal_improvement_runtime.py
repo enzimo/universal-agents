@@ -17,7 +17,7 @@ from custom_agents.internal_improvement_runtime import (
     prepare_internal_improvement_schedule_for_manager,
 )
 from custom_agents.manager_bootstrap_runtime import run_manager_bootstrap
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import AgentPendingWorkState, AgentStoreRegistry
 from custom_agents.schedule_store import (
     ScheduleStore,
     owner_canonical_user_id_for_schedule,
@@ -92,7 +92,7 @@ class _Manager:
             schedule_store=ScheduleStore(db_path=str(db_path)) if db_path else None,
             conversation_store=None,
         )
-        self._scheduler_wake = _Wake()
+        self.pending_work = AgentPendingWorkState(scheduler_wake=_Wake())
         self.team_comms = _Comms()
         self.named_agent_type_queue_map = {
             INTERNAL_IMPROVEMENT_AGENT_TYPE: f"{self.team_id}_{INTERNAL_IMPROVEMENT_AGENT_TYPE}"
@@ -177,7 +177,7 @@ async def test_multiple_manager_bootstraps_share_one_schedule_and_preserve_opera
         restored.payload_meta.gateway_context.delivery_mode
         == INTERNAL_IMPROVEMENT_DELIVERY_MODE
     )
-    assert manager._scheduler_wake.was_set is True
+    assert manager.pending_work.scheduler_wake.was_set is True
 
 
 def test_run_manager_bootstrap_installs_internal_improvement_schedule_even_without_bootstrap_config(
@@ -196,7 +196,7 @@ def test_run_manager_bootstrap_installs_internal_improvement_schedule_even_witho
     saved = store.get_scheduled_message(internal_improvement_schedule_id(manager.team_id))
     assert saved is not None
     assert saved.interval_ms == 120_000
-    assert manager._scheduler_wake.was_set is True
+    assert manager.pending_work.scheduler_wake.was_set is True
 
 
 def test_run_manager_bootstrap_skips_internal_improvement_schedule_cleanly_without_store(

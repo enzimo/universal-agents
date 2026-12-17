@@ -460,12 +460,12 @@ async def evaluate_subtask_standins(
     # C10: Deliver owed wakes through wake_parent_for_decision (WAITING -> IN_PROGRESS CAS).
     # Clear wake_owed_reason and mark late_work_notified_ids ONLY after wake succeeds (or parent is terminal).
     manager = getattr(agent, "task_manager", None)
-    lanes = getattr(agent, "_execution_lanes", None)
+    lanes = agent.turn_execution.execution_lanes
     can_wake = (
         manager is not None
         and lanes is not None
         and getattr(manager, "runtime_operations_coordinator", None) is not None
-        and callable(getattr(agent, "_execution_scope", None))
+        and callable(getattr(agent, "execution_scope", None))
     )
     for parent_task_id, items in owed_by_parent.items():
         if not can_wake:
@@ -690,7 +690,7 @@ async def _resume_parent_task_when_ready(self: Any, parent_task_id: str) -> None
                     publish=getattr(self, "_publish_turn_outbound", None),
                     agent_name=getattr(self, "name", None),
                 )
-                await self._notify_context_after_turn(
+                await self.notify_context_after_turn(
                     task_info=parent_task_info,
                     task_status=ProgressState.COMPLETED.value,
                 )
@@ -740,7 +740,7 @@ async def _fail_subtask_and_reconcile_parent(
         return
 
     if not from_runtime_mailbox and await self.task_manager.operations_runtime.run(
-        self._runtime_coordinator().defer_subtask_failure_if_blocked,
+        self.get_runtime_coordinator().defer_subtask_failure_if_blocked,
         parent_task_id=parent_task_id,
         subtask_id=subtask_info.task.task_id,
         error_message=error_message,
@@ -869,7 +869,7 @@ async def _fail_subtask_and_reconcile_parent(
         named_agent_type=self.named_agent_type,
         summary_generator=self.stores.conversation_summary_generator,
     )
-    await self._notify_context_after_turn(
+    await self.notify_context_after_turn(
         task_info=parent_task_info,
         task_status=ProgressState.FAILED.value,
     )
@@ -955,7 +955,7 @@ async def _prepare_local_task_finalization_before_dispatch(
         publish=getattr(self, "_publish_turn_outbound", None),
         agent_name=getattr(self, "name", None),
     )
-    await self._notify_context_after_turn(
+    await self.notify_context_after_turn(
         task_info=task_info,
         task_status=ProgressState.COMPLETED.value,
     )
@@ -1563,7 +1563,7 @@ async def _recover_stalled_subtasks(self) -> None:
         # The parent's execution lane runs a turn now; a later pass looks
         # again. Other requests' lanes are not held back by it
         # (custom_agents.execution_lanes).
-        if self._execution_lanes.lane_busy(await lane_of(self, parent_task_id)):
+        if self.turn_execution.execution_lanes.lane_busy(await lane_of(self, parent_task_id)):
             continue
         waiting_in_queue, claimed_at = await _queue_tracking(self, holders, subtask_info)
         if waiting_in_queue:
@@ -1701,7 +1701,7 @@ async def _recover_stalled_subtasks(self) -> None:
                         task_info=parent_task_info,
                         trigger=RecoverablePauseTrigger.DELEGATED_SUBTASK_TIMEOUT,
                         friendly_reason=friendly_reason,
-                        base_tool_call_limit=self._resolved_max_tool_calls_per_task(),
+                        base_tool_call_limit=self.resolved_max_tool_calls_per_task(),
                         affected_subtask_id=subtask_info.task.task_id,
                         affected_agent_id=getattr(
                             subtask_info.header, "to_routing_path", None
@@ -1810,7 +1810,7 @@ async def _recover_stalled_subtasks(self) -> None:
                 named_agent_type=self.named_agent_type,
                 summary_generator=self.stores.conversation_summary_generator,
             )
-            await self._notify_context_after_turn(
+            await self.notify_context_after_turn(
                 task_info=task_info,
                 task_status=ProgressState.FAILED.value,
             )

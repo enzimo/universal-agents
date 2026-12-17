@@ -26,7 +26,14 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, TypeVar
 
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+)
+from custom_agents.execution_lanes_runtime import ParallelLanes
+from runtime_hosting.agent_execution import AgentExecutionLanes
 
 from custom_tools.runtime_context import TaskWork, _task_work, task_work
 from custom_tools.runtime_context import set_agent_ref as _set_agent_ref
@@ -179,20 +186,41 @@ def attach_fake_access_bridge(agent: Any) -> Any:
                 setattr(agent, "_protocol1_work_bridge", FakeProtocol1AccessBridge(agent))
             except (AttributeError, TypeError):
                 pass
-        existing_loop = getattr(agent, "_runtime_loop", None)
-        if existing_loop is None or not existing_loop.is_running():
+        if not hasattr(agent, "turn_execution"):
             try:
-                setattr(agent, "_runtime_loop", _ensure_fake_agent_loop())
+                setattr(
+                    agent,
+                    "turn_execution",
+                    AgentTurnExecutionState(
+                        execution_lanes=AgentExecutionLanes(),
+                        parallel_lanes=ParallelLanes(),
+                    ),
+                )
             except (AttributeError, TypeError):
                 pass
+        turn_exec = getattr(agent, "turn_execution", None)
+        if turn_exec is not None:
+            existing_loop = turn_exec.runtime_loop
+            if existing_loop is None or not existing_loop.is_running():
+                turn_exec.runtime_loop = _ensure_fake_agent_loop()
         if not hasattr(agent, "should_exit"):
             try:
                 setattr(agent, 'should_exit', threading.Event())
             except (AttributeError, TypeError):
                 pass
-        if not hasattr(agent, "_owned_tasks"):
+        if not hasattr(agent, "pending_work"):
             try:
-                setattr(agent, "_owned_tasks", set())
+                setattr(agent, "pending_work", AgentPendingWorkState())
+            except (AttributeError, TypeError):
+                pass
+        if not hasattr(agent, "strands_runtime"):
+            try:
+                setattr(agent, "strands_runtime", AgentStrandsRuntimeState())
+            except (AttributeError, TypeError):
+                pass
+        if not hasattr(agent, "stores"):
+            try:
+                setattr(agent, "stores", AgentStoreRegistry())
             except (AttributeError, TypeError):
                 pass
     return agent
@@ -282,12 +310,20 @@ class TurnHost(SimpleNamespace):
     """
 
     def __init__(self, **attributes: Any) -> None:
-        attributes.setdefault("_running_turns", {})
         attributes.setdefault("_stop_reply_owner_counts", {})
         attributes.setdefault("logger", logging.getLogger("tests.turn_host"))
         attributes.setdefault("should_exit", asyncio.Event())
         attributes.setdefault("started_at", datetime.now(timezone.utc))
         attributes.setdefault("stores", AgentStoreRegistry())
+        attributes.setdefault("pending_work", AgentPendingWorkState())
+        attributes.setdefault(
+            "turn_execution",
+            AgentTurnExecutionState(
+                execution_lanes=AgentExecutionLanes(),
+                parallel_lanes=ParallelLanes(),
+            ),
+        )
+        attributes.setdefault("strands_runtime", AgentStrandsRuntimeState())
         super().__init__(**attributes)
 
     from custom_agents.strands_agent import UniversalAgent as _Agent
@@ -326,12 +362,16 @@ def with_turn_bookkeeping(agent: A) -> A:
 
     defaults = {
         "id": "agent-1",
-        "_running_turns": {},
         "logger": logging.getLogger("tests.turn_agent"),
         "should_exit": asyncio.Event(),
         "started_at": datetime.now(timezone.utc),
         "stores": AgentStoreRegistry(),
-        "_owned_tasks": set(),
+        "pending_work": AgentPendingWorkState(),
+        "turn_execution": AgentTurnExecutionState(
+            execution_lanes=AgentExecutionLanes(),
+            parallel_lanes=ParallelLanes(),
+        ),
+        "strands_runtime": AgentStrandsRuntimeState(),
     }
     for name, value in defaults.items():
         if not hasattr(agent, name):
@@ -384,7 +424,7 @@ def register_turn(host: Any, task_id: str, owner: Any, tool_stop: Any = None) ->
     """Record ``owner`` (an asyncio task) as the running turn of ``task_id`` on a test host."""
 
     work = TaskWork(task_id=task_id, turn_owner=owner, tool_stop=tool_stop)
-    host._running_turns[owner] = work
+    host.turn_execution.running_turns[owner] = work
     return work
 
 
@@ -407,11 +447,13 @@ def install_test_tool_sync(agent: Any, tools: list[Any]) -> Any:
 
     from custom_agents.tool_sync import install_tool_sync
 
-    parts = getattr(agent, "_strands_parts", None)
+    if not hasattr(agent, "strands_runtime"):
+        agent.strands_runtime = AgentStrandsRuntimeState()
+    parts = agent.strands_runtime.strands_parts
     if parts is None:
         parts = strands_parts(None)
         parts.agent = None
-        agent._strands_parts = parts
+        agent.strands_runtime.strands_parts = parts
     parts.sync = install_tool_sync(agent, tools, parts)
     return parts.sync
 
@@ -419,9 +461,11 @@ def install_test_tool_sync(agent: Any, tools: list[Any]) -> Any:
 def main_parts(agent: Any) -> Any:
     """A test agent's main Strands parts, made on first use (``install_test_tool_sync``)."""
 
-    parts = getattr(agent, "_strands_parts", None)
+    if not hasattr(agent, "strands_runtime"):
+        agent.strands_runtime = AgentStrandsRuntimeState()
+    parts = agent.strands_runtime.strands_parts
     if parts is None:
         parts = strands_parts(None)
         parts.agent = None
-        agent._strands_parts = parts
+        agent.strands_runtime.strands_parts = parts
     return parts

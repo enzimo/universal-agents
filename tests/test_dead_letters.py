@@ -20,7 +20,11 @@ from custom_transport.base import FetchPolicy
 from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
 from custom_transport.nats_pull import ENDED, RETURNED, PullRunner, return_or_end
 from tests.test_nats_pull_delivery import _JsMessage
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+)
 
 # -- Ending a message on its last delivery --------------------------------------------
 
@@ -183,8 +187,10 @@ async def test_protocol1_agent_bridge_reports_own_receivers_but_not_gone_agent_d
         name="Ada",
         team_id="team_t",
         is_team_lead=False,
-        _skill_catalog_runtime_state=SimpleNamespace(last_error=""),
-        _strands_parts=SimpleNamespace(sync=SimpleNamespace(servers=SimpleNamespace(failures=lambda: {}))),
+        strands_runtime=AgentStrandsRuntimeState(
+            skill_catalog_runtime_state=SimpleNamespace(last_error=""),
+            strands_parts=SimpleNamespace(sync=SimpleNamespace(servers=SimpleNamespace(failures=lambda: {}))),
+        ),
         team_comms=SimpleNamespace(nats_adapter=adapter),
         stores=AgentStoreRegistry(memory_graph_degraded_reason=""),
     )
@@ -475,7 +481,7 @@ async def test_detach_agent_stops_host_when_owning_loop_exits_even_with_lingerin
     host._close = close_mock  # type: ignore[method-assign]
     monkeypatch.setattr(agent_host_mod, "process_host", lambda: host)
 
-    lead = SimpleNamespace(id="lead_1", _runtime_loop=loop)
+    lead = SimpleNamespace(id="lead_1", turn_execution=AgentTurnExecutionState(runtime_loop=loop))
     await agent_host_mod.detach_agent(lead)
     stop_mock.assert_awaited_once()
     close_mock.assert_not_awaited()

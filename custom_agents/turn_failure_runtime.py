@@ -251,7 +251,7 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
             named_agent_type=agent.named_agent_type,
             summary_generator=agent.stores.conversation_summary_generator,
         )
-        await agent._notify_context_after_turn(task_info=task_info, task_status=ProgressState.FAILED.value)
+        await agent.notify_context_after_turn(task_info=task_info, task_status=ProgressState.FAILED.value)
         await mark_turn_finalized_best_effort(
             agent,
             agent.task_manager,
@@ -329,7 +329,7 @@ async def release_orphaned_slot_when_idle(agent: Any) -> bool:
     (``release_orphaned_parallel_tasks``).
     """
 
-    lanes = getattr(agent, "_execution_lanes", None)
+    lanes = agent.turn_execution.execution_lanes
     if lanes is None or lanes.main_busy or getattr(agent, "paused", False):
         return False
     async with lanes.hold(MAIN_LANE):
@@ -349,7 +349,7 @@ async def release_orphaned_parallel_tasks(agent: Any) -> bool:
     acquiring a free lock does not suspend, so no turn can start in between.
     """
 
-    lanes = getattr(agent, "_execution_lanes", None)
+    lanes = agent.turn_execution.execution_lanes
     manager = agent.task_manager
     # Only the team lead opens parallel lanes (custom_agents.execution_lanes).
     if lanes is None or getattr(agent, "paused", False) or not getattr(manager, "parallel_lanes_enabled", False):

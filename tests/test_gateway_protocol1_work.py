@@ -86,6 +86,10 @@ from tests.test_protocol1_durable_receiver import (
     _FakeClock,
     _FakeJetStreamMsg,
 )
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentTurnExecutionState,
+)
 
 
 def _edge_msg(
@@ -2177,9 +2181,9 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
         team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=AssertionError("must use protocol 1 bridge"))),
         _protocol1_work_bridge=agent_bridge,
         _protocol1_default_edge="web",
-        _runtime_loop=asyncio.get_running_loop(),
+        turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
         should_exit=asyncio.Event(),
-        _owned_tasks=set(),
+        pending_work=AgentPendingWorkState(owned_tasks=set()),
         logger=logging.getLogger("test.c48.lead"),
     )
 
@@ -2544,9 +2548,9 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
         team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=AssertionError("must use protocol 1 bridge"))),
         _protocol1_work_bridge=agent_bridge,
         _protocol1_default_edge="web",
-        _runtime_loop=asyncio.get_running_loop(),
+        turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
         should_exit=asyncio.Event(),
-        _owned_tasks=set(),
+        pending_work=AgentPendingWorkState(owned_tasks=set()),
         logger=logging.getLogger("test.c53_55.lead"),
         test_task_id="task_cli_1",
     )

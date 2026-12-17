@@ -21,6 +21,10 @@ from unittest.mock import AsyncMock
 import pytest
 
 from custom_agents import paused_wait_resume, runtime_recovery, task_steering_runtime, tool_setup_run_runtime
+from custom_agents.agent_runtime_state import (
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+)
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
     clear_answered_blocker,
@@ -77,10 +81,13 @@ def lead(tmp_path: Path) -> SimpleNamespace:
         id=AGENT_ID,
         team_id="team",
         task_manager=manager,
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
+        turn_execution=AgentTurnExecutionState(
+            interrupted_turn_sessions={},
+            pending_interrupt_responses={},
+            running_turns={},
+        ),
+        strands_runtime=AgentStrandsRuntimeState(),
         is_executing=False,
-        _running_turns={},
         schedule_workers={},
         _refresh_self_agent_state=AsyncMock(),
         logger=logging.getLogger("test.setup_run_resume_wait"),
@@ -102,7 +109,7 @@ def pause_on_setup(
             pieces=(RunPieceV1(piece_id="sign_in", tool_id="cli:github", kind="sign_in", status=page, attempt=1),),
         )
     )
-    agent._interrupted_turn_sessions[task_id] = SimpleNamespace(
+    agent.turn_execution.interrupted_turn_sessions[task_id] = SimpleNamespace(
         task_id=task_id, msg_meta=None, interrupts=[SimpleNamespace(interrupt_id=interrupt_id)],
         strands=SimpleNamespace(replace_before_next_turn=True),
     )
@@ -150,7 +157,7 @@ async def test_a_run_ending_with_a_live_turn_marks_the_record_and_holds_the_answ
 
     record = record_of(lead)
     assert record["run_id"] == "run-1" and answer_held(record, AGENT_ID)
-    [held] = lead._pending_interrupt_responses[TASK].interrupt_responses
+    [held] = lead.turn_execution.pending_interrupt_responses[TASK].interrupt_responses
     assert held == {"interrupt_id": "i1", "response": {"kind": TOOL_SETUP_RUN_RESPONSE_KIND, "run_id": "run-1"}}
     assert woken == [lead]
     assert lead.task_manager.get_task_info(TASK).state == ProgressState.WAITING
@@ -173,7 +180,7 @@ async def test_the_answered_record_is_removed_just_before_the_resumed_turn_runs(
 @pytest.mark.asyncio
 async def test_an_answer_for_another_wait_leaves_the_record(lead, woken, monkeypatch, interrupt_id, run_id) -> None:
     pause_on_setup(lead)
-    lead._pending_interrupt_responses[TASK] = answer(interrupt_id, run_id)
+    lead.turn_execution.pending_interrupt_responses[TASK] = answer(interrupt_id, run_id)
     seen = stub_turn(monkeypatch, lead)
 
     await resume_interrupted_task_turn(lead, TASK)
@@ -254,7 +261,7 @@ async def test_a_run_seen_ending_twice_at_once_answers_the_paused_turn_once(lead
 @pytest.mark.asyncio
 async def test_without_a_live_turn_two_resumes_at_once_queue_the_task_once(lead, woken, monkeypatch) -> None:
     pause_on_setup(lead)
-    lead._interrupted_turn_sessions.clear()  # the paused turn is gone
+    lead.turn_execution.interrupted_turn_sessions.clear()  # the paused turn is gone
     monkeypatch.setattr(tool_setup_run_runtime, "outcome_for", lambda agent, run: {"status": "ready", "run": run.run_id})
     run = ended(lead)
 
@@ -315,7 +322,7 @@ async def test_a_held_answer_whose_paused_turn_is_gone_resumes_the_task_from_a_n
     pause_on_setup(lead)
     await tool_setup_run_runtime.advance(lead, "run-1")
     queue_another_task(lead)
-    lead._interrupted_turn_sessions.clear()  # the paused turn ended after its answer was held
+    lead.turn_execution.interrupted_turn_sessions.clear()  # the paused turn ended after its answer was held
     seen = stub_turn(monkeypatch, lead)
 
     with caplog.at_level(logging.WARNING):
@@ -336,7 +343,7 @@ async def test_an_answer_the_sdk_cannot_take_resumes_the_task_from_a_note_and_dr
     pause_on_setup(lead)
     await tool_setup_run_runtime.advance(lead, "run-1")
     queue_another_task(lead)
-    session = lead._interrupted_turn_sessions[TASK]
+    session = lead.turn_execution.interrupted_turn_sessions[TASK]
     seen = stub_turn(monkeypatch, lead)
 
     with caplog.at_level(logging.WARNING):
@@ -344,7 +351,7 @@ async def test_an_answer_the_sdk_cannot_take_resumes_the_task_from_a_note_and_dr
 
     assert seen == []
     resumed_from_note(lead, tool_setup_run_runtime.RUN_ENDED_NOTE)
-    assert TASK not in lead._interrupted_turn_sessions and session.strands.replace_before_next_turn
+    assert TASK not in lead.turn_execution.interrupted_turn_sessions and session.strands.replace_before_next_turn
     assert "why=answer_not_converted" in caplog.text and "event=tool_setup_paused_turn_dropped" in caplog.text
     events = [(entry.details or {}).get("event") for entry in lead.task_manager.get_task_history_entries(TASK, limit=None)]
     assert "task_steering_interrupt_response_empty" in events and "tool_setup_run_resume" in events
@@ -357,8 +364,8 @@ async def test_a_held_answer_for_a_run_that_is_not_stored_resumes_saying_so(lead
     queue_another_task(lead)
     # The answer names a run the store does not have (its row is gone).
     record_human_interaction_blocker(lead.task_manager, TASK, {**record_of(lead), "run_id": "run-gone"})
-    lead._pending_interrupt_responses[TASK] = answer("i1", "run-gone")
-    lead._interrupted_turn_sessions.clear()
+    lead.turn_execution.pending_interrupt_responses[TASK] = answer("i1", "run-gone")
+    lead.turn_execution.interrupted_turn_sessions.clear()
 
     with caplog.at_level(logging.WARNING):
         await resume_interrupted_task_turn(lead, TASK)
@@ -379,9 +386,9 @@ def text_answer() -> TaskSteering:
 async def test_other_answers_keep_their_handling_in_those_branches(lead, woken, monkeypatch, branch) -> None:
     access = {"kind": ACCESS_REQUEST_BLOCKER, "access_request_id": "req-1", "interrupt_id": "i1"}
     record_human_interaction_blocker(lead.task_manager, TASK, access)
-    lead._pending_interrupt_responses[TASK] = text_answer()
+    lead.turn_execution.pending_interrupt_responses[TASK] = text_answer()
     if branch == "answer_not_converted":
-        lead._interrupted_turn_sessions[TASK] = SimpleNamespace(
+        lead.turn_execution.interrupted_turn_sessions[TASK] = SimpleNamespace(
             task_id=TASK, msg_meta=None, interrupts=[SimpleNamespace(interrupt_id="i1")], strands=SimpleNamespace(replace_before_next_turn=True)
         )
         monkeypatch.setattr(task_steering_runtime, "_build_interrupt_response_blocks", lambda session, steering, **_kw: [])
@@ -398,7 +405,7 @@ async def test_a_failure_while_resuming_from_a_note_leaves_the_record_for_recove
     """Review C06: the handoff runs in the drain; raising there would hold back every other task."""
     pause_on_setup(lead)
     await tool_setup_run_runtime.advance(lead, "run-1")
-    lead._interrupted_turn_sessions.clear()
+    lead.turn_execution.interrupted_turn_sessions.clear()
 
     async def unreadable(agent, run_id):
         raise RuntimeError("database is locked")
@@ -450,7 +457,7 @@ async def test_a_pass_answers_a_live_turn_whose_run_ended_without_resuming_it(le
     with caplog.at_level(logging.WARNING):
         assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS) == 1
 
-    assert answer_held(record_of(lead), AGENT_ID) and TASK in lead._pending_interrupt_responses
+    assert answer_held(record_of(lead), AGENT_ID) and TASK in lead.turn_execution.pending_interrupt_responses
     assert woken == [lead]
     assert "event=tool_setup_run_recovered" in caplog.text and "why=not_resumed" in caplog.text
 
@@ -460,7 +467,7 @@ async def test_a_pass_resumes_a_task_with_no_live_turn_from_a_note(lead, woken, 
     pause_on_setup(lead)
     ended(lead)
     queue_another_task(lead)
-    lead._interrupted_turn_sessions.clear()
+    lead.turn_execution.interrupted_turn_sessions.clear()
 
     assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS) == 1
 
@@ -479,7 +486,7 @@ async def test_a_pass_resumes_a_task_whose_run_is_not_stored_and_drops_its_pause
         assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS) == 1
 
     resumed_from_note(lead, tool_setup_run_runtime.RUN_NOT_FOUND_NOTE)
-    assert TASK not in lead._interrupted_turn_sessions
+    assert TASK not in lead.turn_execution.interrupted_turn_sessions
     assert "event=tool_setup_run_not_found" in caplog.text and "run_id=run-gone" in caplog.text
 
 
@@ -492,7 +499,7 @@ async def test_a_pass_leaves_an_answer_held_for_a_busy_lane_alone(lead, woken) -
 
     assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS) == 0
 
-    assert answer_held(record_of(lead), AGENT_ID) and TASK in lead._pending_interrupt_responses
+    assert answer_held(record_of(lead), AGENT_ID) and TASK in lead.turn_execution.pending_interrupt_responses
     assert not woken and not lead.task_manager.task_state.task_queue
 
 
@@ -533,7 +540,7 @@ async def test_a_failed_atomic_note_resume_rolls_back_and_next_pass_resumes_once
     """Review C05 / F2 / C02: a single-write failure keeps the record intact on disk and the next pass resumes once."""
     pause_on_setup(lead)
     ended(lead)
-    lead._interrupted_turn_sessions.clear()
+    lead.turn_execution.interrupted_turn_sessions.clear()
     manager = lead.task_manager
     persist_fails_once(monkeypatch, manager)
 
@@ -619,10 +626,10 @@ async def test_a_failed_save_of_the_mark_leaves_the_record_unmarked_for_recovery
         await tool_setup_run_runtime.advance(lead, "run-1")
 
     assert record_of(lead) == {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-1", "interrupt_id": "i1"}
-    assert TASK not in lead._pending_interrupt_responses and not woken
+    assert TASK not in lead.turn_execution.pending_interrupt_responses and not woken
     # The next pass answers the paused turn, once.
     assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS) == 1
-    assert answer_held(record_of(lead), AGENT_ID) and TASK in lead._pending_interrupt_responses
+    assert answer_held(record_of(lead), AGENT_ID) and TASK in lead.turn_execution.pending_interrupt_responses
     assert woken == [lead]
     assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS + 61) == 0
 
@@ -632,7 +639,7 @@ async def test_a_dropped_turn_takes_the_mark_with_it_even_when_the_resume_then_f
     """Review F3 (CRIT-1): no paused turn and no answer, so nothing may claim an answer is held."""
     pause_on_setup(lead)
     await tool_setup_run_runtime.advance(lead, "run-1")
-    lead._interrupted_turn_sessions.clear()  # the paused turn ended after its answer was held
+    lead.turn_execution.interrupted_turn_sessions.clear()  # the paused turn ended after its answer was held
 
     def unreadable(agent, run):
         raise RuntimeError("the catalog could not be read")
@@ -650,8 +657,8 @@ async def test_start_recovery_removes_every_mark_even_when_it_cannot_resume_the_
     """Review F4 (GEN-2): an agent whose id is fixed in its configuration keeps that id across a restart."""
     pause_on_setup(lead)
     await tool_setup_run_runtime.advance(lead, "run-1")
-    lead._interrupted_turn_sessions.clear()
-    lead._pending_interrupt_responses.clear()  # the restart: same agent id, nothing in memory
+    lead.turn_execution.interrupted_turn_sessions.clear()
+    lead.turn_execution.pending_interrupt_responses.clear()  # the restart: same agent id, nothing in memory
 
     async def unreadable(agent, run_id):
         raise RuntimeError("database is locked")
@@ -678,7 +685,7 @@ async def test_a_resumed_turn_holding_the_setup_interrupt_ends_only_a_marked_rec
     pause_on_setup(lead, page="done" if marked else "waiting")
     if marked:
         await tool_setup_run_runtime.advance(lead, "run-1")
-    lead._pending_interrupt_responses[TASK] = text_answer()  # replaces the held answer, if any
+    lead.turn_execution.pending_interrupt_responses[TASK] = text_answer()  # replaces the held answer, if any
     seen = stub_turn(monkeypatch, lead)
 
     await resume_interrupted_task_turn(lead, TASK)
@@ -691,7 +698,7 @@ async def test_a_resumed_turn_holding_the_setup_interrupt_ends_only_a_marked_rec
 
 def test_an_answer_replacing_a_held_setup_answer_is_logged(lead, caplog) -> None:
     """Review F5 (CONC-2)."""
-    lead._pending_interrupt_responses[TASK] = answer("i1", "run-1")
+    lead.turn_execution.pending_interrupt_responses[TASK] = answer("i1", "run-1")
 
     with caplog.at_level(logging.WARNING):
         task_steering_runtime._note_replaced_setup_answer(lead, TASK, text_answer())
@@ -706,7 +713,7 @@ async def test_a_pass_skips_a_finished_task_that_still_has_a_record(lead, woken,
     """Review F9 (EVD-04): a finished task never resumes; ending a task normally removes its record too."""
     pause_on_setup(lead)
     ended(lead)
-    lead._interrupted_turn_sessions.clear()
+    lead.turn_execution.interrupted_turn_sessions.clear()
     lead.task_manager.update_main_task_state(TASK, ProgressState.COMPLETED, _now())
     reads = count_reads(monkeypatch)
 
@@ -735,7 +742,7 @@ def _saved_setup_waits(tmp_path: Path, owner: str, *waits: tuple[str, str, bool]
 
     manager = TaskManager(db_path=str(tmp_path / "instance.db"))
     manager.set_owner_identity(owner, owner, "team", "TeamArchitect")
-    stopped = SimpleNamespace(id=owner, task_manager=manager, _interrupted_turn_sessions={})
+    stopped = SimpleNamespace(id=owner, task_manager=manager, turn_execution=AgentTurnExecutionState(interrupted_turn_sessions={}))
     for task_id, run_id, run_ended in waits:
         assert manager.add_task(
             Task(task_id=task_id, task_type=MessageMetaType.REQUEST), MessageHeader(from_agent_id="gateway"),
@@ -763,8 +770,7 @@ def _starting_lead(tmp_path: Path, *, draining: bool) -> SimpleNamespace:
         deferred_inbox=SimpleNamespace(stored_team_id=AsyncMock(return_value=None),
                                        restore_role=AsyncMock(return_value=False),
                                        restore=AsyncMock(return_value=False)),
-        _recovery_retry_deadline_seconds=lambda: None, _interrupted_turn_sessions={}, _pending_interrupt_responses={},
-    )
+        _recovery_retry_deadline_seconds=lambda: None, turn_execution=AgentTurnExecutionState(interrupted_turn_sessions={}, pending_interrupt_responses={}),     )
     if draining:
         # The stricter drain of a pool worker, which holds back tasks it never started (critique C04); a lead's own
         # drain holds back nothing.
@@ -903,10 +909,13 @@ async def test_c09_decision_in_flight_in_complete_access_steps_while_turn_pauses
         team_id="team",
         named_agent_type="TeamArchitect",
         task_manager=manager,
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
+        turn_execution=AgentTurnExecutionState(
+            interrupted_turn_sessions={},
+            pending_interrupt_responses={},
+            running_turns={},
+        ),
+        strands_runtime=AgentStrandsRuntimeState(),
         is_executing=False,
-        _running_turns={},
         schedule_workers={},
         _refresh_self_agent_state=AsyncMock(),
         logger=logging.getLogger("test.setup_run_c09"),
@@ -993,7 +1002,7 @@ async def test_c09_decision_in_flight_in_complete_access_steps_while_turn_pauses
     blocker = get_human_interaction_blocker(manager, TASK)
     assert blocker is not None and blocker["run_id"] == "run-c09"
     assert answer_held(blocker, AGENT_ID)
-    assert TASK in agent._pending_interrupt_responses
+    assert TASK in agent.turn_execution.pending_interrupt_responses
     assert len(woken) == 1
 
     # Resuming the paused turn succeeds once and clears the blocker.
@@ -1001,7 +1010,7 @@ async def test_c09_decision_in_flight_in_complete_access_steps_while_turn_pauses
     await resume_interrupted_task_turn(agent, TASK)
     assert seen == [None]
     assert get_human_interaction_blocker(manager, TASK) is None
-    assert TASK not in agent._pending_interrupt_responses
+    assert TASK not in agent.turn_execution.pending_interrupt_responses
 
 
 @pytest.mark.asyncio
@@ -1029,10 +1038,13 @@ async def test_f7_setup_run_settled_inside_stage_run_window_resumes_immediately_
         team_id="team",
         named_agent_type="TeamArchitect",
         task_manager=manager,
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
+        turn_execution=AgentTurnExecutionState(
+            interrupted_turn_sessions={},
+            pending_interrupt_responses={},
+            running_turns={},
+        ),
+        strands_runtime=AgentStrandsRuntimeState(),
         is_executing=False,
-        _running_turns={},
         schedule_workers={},
         _refresh_self_agent_state=AsyncMock(),
         logger=logging.getLogger("test.f7"),
@@ -1104,7 +1116,7 @@ async def test_f7_setup_run_settled_inside_stage_run_window_resumes_immediately_
         )
 
     assert advance_result == [False]
-    assert TASK in agent._pending_interrupt_responses
+    assert TASK in agent.turn_execution.pending_interrupt_responses
     assert len(woken) == 1
     blocker = get_human_interaction_blocker(manager, TASK)
     assert blocker is not None and answer_held(blocker, AGENT_ID)
@@ -1186,7 +1198,7 @@ async def test_a2_unreadable_setup_run_ordinary_db_error_still_retries(
 
     lead._send_task_error_response = AsyncMock()
     pause_on_setup(lead, "run-db-err", page=DONE)
-    lead._interrupted_turn_sessions.clear()  # restart-style recovery resumes via note
+    lead.turn_execution.interrupted_turn_sessions.clear()  # restart-style recovery resumes via note
     repo = run_repository(lead)
     orig_get = repo.get
     calls = 0
@@ -1289,6 +1301,8 @@ async def test_a2_unreadable_setup_run_access_decision_page_result_and_advance_p
             team_id="team",
             named_agent_type="TeamArchitect",
             task_manager=manager,
+            turn_execution=AgentTurnExecutionState(),
+            strands_runtime=AgentStrandsRuntimeState(),
             _send_task_error_response=AsyncMock(),
             logger=logging.getLogger(f"test.{name}"),
         )
@@ -1734,6 +1748,8 @@ async def test_f8_restart_after_failed_state_persisted_on_unreadable_setup_run_f
         team_id="team",
         named_agent_type="TeamArchitect",
         task_manager=mgr2,
+        turn_execution=AgentTurnExecutionState(),
+        strands_runtime=AgentStrandsRuntimeState(),
         _send_task_error_response=send_err,
     )
     await tool_setup_run_runtime.resume_ended_setup_runs(lead2, now=PASS, at_start=True)
@@ -1795,8 +1811,7 @@ async def test_f9_setup_run_recovery_rebinds_agent_id_applies_decisions_and_hand
     }
     lead2_attrs["id"] = "ta-f9-2"
     lead2_attrs["task_manager"] = mgr2
-    lead2_attrs["_interrupted_turn_sessions"] = {}
-    lead2_attrs["_pending_interrupt_responses"] = {}
+    lead2_attrs["turn_execution"] = AgentTurnExecutionState()
     lead2 = SimpleNamespace(**lead2_attrs)
 
     await tool_setup_run_runtime.resume_ended_setup_runs(lead2, now=PASS, at_start=True)
@@ -1822,7 +1837,7 @@ async def test_f9_setup_run_recovery_rebinds_agent_id_applies_decisions_and_hand
     with pytest.raises(InterruptException) as exc_del:
         run_tool(lead_del, set_up_tools, ["cli:github"], tc_del, purpose="check github")
     await pause_turn(lead_del, exc_del.value.interrupt)
-    lead_del._interrupted_turn_sessions.clear()  # simulate restart so resume uses durable note
+    lead_del.turn_execution.interrupted_turn_sessions.clear()  # simulate restart so resume uses durable note
     run_del = the_run(lead_del)
     req_del = next(p.request_id for p in run_del.pieces if p.kind == PIECE_ACCESS)
     store_del = access_runtime.runtime_access(lead_del).service.store
@@ -2211,7 +2226,7 @@ async def test_f2_fail_unreadable_wait_handles_custody_lost_during_terminal_non_
         lead.task_manager, task_failed, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-f2-failed"}
     )
     lead.named_agent_type = "TeamArchitect"
-    lead._finalize_conversation_turn = AsyncMock()
+    lead.finalize_conversation_turn = AsyncMock()
     lead._send_task_error_response = AsyncMock()
 
     store = AccessRepository(lead.task_manager.storage_settings)
@@ -2244,7 +2259,7 @@ async def test_f2_fail_unreadable_wait_handles_custody_lost_during_terminal_non_
         )
     assert result_failed is False
     assert "event=unreadable_wait_custody_moved" in caplog.text
-    assert lead._finalize_conversation_turn.await_count == 0
+    assert lead.finalize_conversation_turn.await_count == 0
     assert lead._send_task_error_response.await_count == 0
     kept = store.get_request(req_id)
     assert kept is not None and kept.status is AccessRequestStatus.WAITING

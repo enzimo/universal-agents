@@ -813,7 +813,7 @@ def test_forward_proactive_guidance_uses_protocol1_task_steer_and_step8_operatio
         # (2) Phase 4 Step 5 A6: the 0.9.5 blind auto-forward bypass is deleted — zero direct
         # task.steer frames are published by the lead during apply_person_task_steer.
         assert env["js"].published == []
-        assert [item.guidance_text for item in lead._pending_proactive_task_steering["root_1"]] == [
+        assert [item.guidance_text for item in lead.turn_execution.pending_proactive_task_steering["root_1"]] == [
             "Switch to metric units"
         ]
 

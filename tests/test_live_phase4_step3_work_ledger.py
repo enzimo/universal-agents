@@ -58,6 +58,10 @@ from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.message_host import GATEWAY_RUNTIME, GatewayMessageHost, gateway_profile
 from custom_agents.agent_host import LEAD_HOST_ROLES
 from custom_agents.agent_requests import configure_process_host
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentTurnExecutionState,
+)
 from custom_agents.context_engine import (
     ContextAssemblyRequest,
     ContextEngineAdapters,
@@ -353,10 +357,10 @@ def _make_agent_node(
         _people_directory=people_repo,
         logger=logging.getLogger(f"test.live_p4s3.agent.{agent_id}"),
         authorization_config={"enabled": False},
-        _runtime_loop=asyncio.get_running_loop(),
+        turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
         _process_host=host,
         should_exit=asyncio.Event(),
-        _owned_tasks=set(),
+        pending_work=AgentPendingWorkState(owned_tasks=set()),
         _protocol1_default_edge=EDGE_ID,
     )
 

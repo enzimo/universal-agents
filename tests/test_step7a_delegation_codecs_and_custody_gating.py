@@ -11,6 +11,10 @@ from typing import Any
 
 import pytest
 
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentTurnExecutionState,
+)
 from custom_agents.pool_intake import may_take_pool_task
 from custom_agents.protocol1_delegation import (
     build_delegated_task_request_body,
@@ -657,6 +661,8 @@ def test_protocol1_custody_gating_snapshot_persistence_and_zero_legacy_custody_w
         _pool_draining=False,
         is_executing=False,
         task_manager=manager,
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(),
         deferred_inbox=[],
     )
     assert may_take_pool_task(fake_worker) is False

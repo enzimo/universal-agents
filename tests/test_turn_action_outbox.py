@@ -13,6 +13,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tests.task_work_support import bind_task
 from tests.task_work_support import strands_parts
+from custom_agents.agent_runtime_state import (
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+)
 from custom_agents.structured_llm_messages import (
     DelegateTaskAction,
     ModelAgentTurnDecision,
@@ -112,7 +116,7 @@ def _make_agent(tmp_path, *, task_manager: TaskManager | None = None, **kwargs):
     with (
         patch("custom_agents.strands_agent.Agent"),
         patch(
-            "custom_agents.strands_agent.UniversalAgent._configure_model",
+            "custom_agents.strands_agent.UniversalAgent.configure_model",
             return_value=MagicMock(),
         ),
     ):
@@ -241,7 +245,7 @@ async def test_provider_timeout_returns_one_clean_terminal_error(tmp_path, caplo
         AsyncMock(side_effect=ProviderTimeoutError()),
     )
 
-    started = await agent._check_and_process_next_task()
+    started = await agent.check_and_process_next_task()
 
     assert started is True
     sent = agent.team_comms.send_message.await_args.kwargs["message"]
@@ -722,7 +726,7 @@ def test_credential_and_signup_actions_persist_parent_task_id_across_restart_wit
 
     restarted_agent.team_comms.send_message = AsyncMock(side_effect=record_send_message)
 
-    retried = asyncio.run(restarted_agent._drain_due_turn_action_outbox())
+    retried = asyncio.run(restarted_agent.drain_due_turn_action_outbox())
 
     assert retried is True
     assert len(published_messages) == 1
@@ -923,7 +927,7 @@ def test_credential_and_signup_from_incoming_task_query_and_non_task_link_parent
         replayed_messages.append((message, routing_key))
 
     restarted_agent.team_comms.send_message = AsyncMock(side_effect=capture_replay)
-    assert asyncio.run(restarted_agent._drain_due_turn_action_outbox()) is True
+    assert asyncio.run(restarted_agent.drain_due_turn_action_outbox()) is True
     assert len(replayed_messages) == 1
     replayed_env, _ = replayed_messages[0]
     assert replayed_env.msg_content.parent_task_id == parent_replay.task_id
@@ -1100,7 +1104,7 @@ def test_credential_and_signup_mismatched_parent_task_id_overwritten_and_recorde
         published.append((message, routing_key))
 
     restarted_agent.team_comms.send_message = AsyncMock(side_effect=capture)
-    assert asyncio.run(restarted_agent._drain_due_turn_action_outbox()) is True
+    assert asyncio.run(restarted_agent.drain_due_turn_action_outbox()) is True
     assert len(published) == 1
     assert published[0][0].msg_content.parent_task_id == parent.task_id
     assert restarted_agent._runtime_repair_anomaly_counts == {}
@@ -1311,7 +1315,7 @@ def test_publish_timeout_schedules_automatic_retry_without_model_reentry(
     assert record.attempt_count == 1
     assert record.next_retry_at
     assert manager.get_task_info(parent.task_id).state == ProgressState.RETRYING
-    agent._strands_agent.assert_not_called()
+    agent.strands_runtime.strands_agent.assert_not_called()
 
 
 def test_partial_failure_blocks_later_actions_and_builds_inline_recovery_brief(
@@ -1549,9 +1553,11 @@ def test_a_resumed_approval_turn_cancelled_at_shutdown_ends_its_tool_work_and_ke
             id="agent_id_manager",
             name="manager",
             task_manager=manager,
-            _interrupted_turn_sessions={parent.task_id: session},
-            _pending_interrupt_responses={parent.task_id: steering},
-            _strands_agent=None,
+            turn_execution=AgentTurnExecutionState(
+                interrupted_turn_sessions={parent.task_id: session},
+                pending_interrupt_responses={parent.task_id: steering},
+            ),
+            strands_runtime=AgentStrandsRuntimeState(strands_agent=None),
             _strands_agent_replacement_required=False,
             _refresh_self_agent_state=AsyncMock(),
             logger=logging.getLogger("test_turn_action_outbox"),

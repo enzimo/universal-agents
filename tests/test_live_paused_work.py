@@ -37,7 +37,7 @@ async def test_signed_pause_holds_direct_work_until_signed_resume(
     monkeypatch.setattr(boundary, "nats_transport_config_from_env", lambda **_: NatsTransportConfig(servers=[broker]))
     model = boundary.FakeStrandsAgent(boundary._task_response("completed after resume"))
     monkeypatch.setattr("custom_agents.strands_agent.Agent", lambda **_: model)
-    monkeypatch.setattr("custom_agents.strands_agent.UniversalAgent._configure_model", lambda *_: MagicMock())
+    monkeypatch.setattr("custom_agents.strands_agent.UniversalAgent.configure_model", lambda *_: MagicMock())
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     worker = boundary._agent(agent_id="paused_worker", name="Researcher-1", team_id=TEAM,

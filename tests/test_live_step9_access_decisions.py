@@ -71,6 +71,10 @@ from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInbo
 from assistant_gateway.access_setup import MembershipRoles
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
 from custom_agents import access_request_runtime, access_runtime
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentTurnExecutionState,
+)
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.protocol1_control_work import (
     DecodedAccessDecision,
@@ -250,16 +254,20 @@ def _make_live_agent(
         _protocol1_control_coordinator=control,
         _team_custody_repository=custody_repo,
         _protocol1_work_bridge=None,
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
-        _processed_task_steering_ids=set(),
+        turn_execution=AgentTurnExecutionState(
+            interrupted_turn_sessions={},
+            pending_interrupt_responses={},
+            processed_task_steering_ids=set(),
+        ),
         paused=False,
         is_executing=False,
         main_lane_busy=False,
         should_exit=asyncio.Event(),
-        _pending_work_task=None,
-        _pending_work_requested=False,
-        _continue_pending_work=AsyncMock(),
+        pending_work=AgentPendingWorkState(
+            task=None,
+            requested=False,
+        ),
+        continue_pending_work=AsyncMock(),
         mid_turn_steering={},
         _agent_id_by_name={},
         named_agent_type_queue_map={},
@@ -386,7 +394,7 @@ def _pause_agent_with_live_interrupt(
         pending_recovery_directive=None,
         resuming=False,
     )
-    agent._interrupted_turn_sessions[task_id] = session
+    agent.turn_execution.interrupted_turn_sessions[task_id] = session
     # Sanity-check our interrupt structure matches Strands interrupt format.
     assert result.interrupts[0].id == interrupt_id
     return session
@@ -843,8 +851,8 @@ async def test_live_step9_granted_with_until_expiry_resumes_worker_and_zero_lega
         )
 
         # Verify durable recovery directive persisted before ACK and live interrupt staged.
-        assert task_id in env.worker1._pending_interrupt_responses
-        steering = env.worker1._pending_interrupt_responses[task_id]
+        assert task_id in env.worker1.turn_execution.pending_interrupt_responses
+        steering = env.worker1.turn_execution.pending_interrupt_responses[task_id]
         assert steering.interrupt_responses[0]["response"]["status"] == "granted"
         assert steering.interrupt_responses[0]["response"]["access_request_id"] == req.request_id
         assert session.pending_recovery_directive is not None
@@ -929,7 +937,7 @@ async def test_live_step9_denied_with_note_carries_note_end_to_end(
         assert len(decision_frames) == 1
         assert decision_frames[0]["body"]["status"] == {"state": "denied", "note": deny_note}
 
-        steering = env.worker1._pending_interrupt_responses[task_id]
+        steering = env.worker1.turn_execution.pending_interrupt_responses[task_id]
         resp = steering.interrupt_responses[0]["response"]
         assert resp["status"] == "denied"
         assert resp["note"] == deny_note
@@ -1020,7 +1028,7 @@ async def test_live_step9_refused_when_applied_delivers_reason_end_to_end(
             "message": expected_reason,
         }
 
-        steering = env.worker1._pending_interrupt_responses[task_id]
+        steering = env.worker1.turn_execution.pending_interrupt_responses[task_id]
         resp = steering.interrupt_responses[0]["response"]
         assert resp["status"] == "refused"
         assert resp["reason"] == expected_reason
@@ -1090,7 +1098,7 @@ async def test_live_step9_multi_request_batch_stays_paused_until_last_decided(
         decoded1, outcome1 = env.decisions_by_agent[WORKER1_AGENT_ID][0]
         assert decoded1.request_id == req1.request_id
         assert outcome1 == "batch_waiting"
-        assert task_id not in env.worker1._pending_interrupt_responses
+        assert task_id not in env.worker1.turn_execution.pending_interrupt_responses
         assert session.pending_recovery_directive is None
         assert get_human_interaction_blocker(env.worker1.task_manager, task_id) is not None
 
@@ -1106,7 +1114,7 @@ async def test_live_step9_multi_request_batch_stays_paused_until_last_decided(
         decoded2, outcome2 = env.decisions_by_agent[WORKER1_AGENT_ID][1]
         assert decoded2.request_id == req2.request_id
         assert outcome2 == "resumed_live"
-        assert task_id in env.worker1._pending_interrupt_responses
+        assert task_id in env.worker1.turn_execution.pending_interrupt_responses
         assert session.pending_recovery_directive is not None
         assert req1.request_id in session.pending_recovery_directive
         assert req2.request_id in session.pending_recovery_directive

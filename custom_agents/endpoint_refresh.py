@@ -41,9 +41,25 @@ import logging
 import os
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
-from custom_agents.model_runtime_profile import RUNTIME_LLM_REFERENCES
+from custom_agents.agent_runtime_state import AgentStoreRegistry, AgentStrandsRuntimeState
+from ua_kernel.agent_roles import AgentIdentity
+
+
+class _EndpointRefreshAgent(Protocol):
+    @property
+    def id(self) -> str: ...
+    @property
+    def named_agent_type(self) -> str | None: ...
+    @property
+    def instance_config_path(self) -> str | None: ...
+    litellm_api_base: str | None
+    @property
+    def stores(self) -> AgentStoreRegistry: ...
+    @property
+    def strands_runtime(self) -> AgentStrandsRuntimeState: ...
+    def rebuild_runtime_llm_components(self) -> Any: ...
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +68,7 @@ _CACHE: dict[str, tuple[tuple[int, int], dict[str, str], bool]] = {}
 _CACHE_LOCK = threading.Lock()
 
 
-def refresh_team_endpoint(agent: Any) -> bool:
+def refresh_team_endpoint(agent: _EndpointRefreshAgent) -> bool:
     """Apply a changed saved endpoint to ``agent`` (module docstring); True when it switched."""
 
     saved = saved_endpoint(agent)
@@ -62,15 +78,14 @@ def refresh_team_endpoint(agent: Any) -> bool:
     if saved.rstrip("/") == current.rstrip("/"):
         return False
     previous_store_llm = agent.stores.snapshot_llm_components()
-    previous_references = {name: getattr(agent, name, None) for name in RUNTIME_LLM_REFERENCES}
+    previous_strands_llm = agent.strands_runtime.snapshot_llm_components()
     agent.litellm_api_base = saved
     try:
-        agent._rebuild_runtime_llm_components()
+        agent.rebuild_runtime_llm_components()
     except Exception:
         agent.litellm_api_base = current
         agent.stores.restore_llm_components(previous_store_llm)
-        for name, value in previous_references.items():
-            setattr(agent, name, value)
+        agent.strands_runtime.restore_llm_components(previous_strands_llm)
         logger.exception(
             "Could not switch to the saved model endpoint; the agent keeps the old one. "
             "event=model_endpoint_switch_failed agent_id=%s named_agent_type=%s old=%s new=%s",
@@ -92,7 +107,7 @@ def refresh_team_endpoint(agent: Any) -> bool:
     return True
 
 
-def saved_endpoint(agent: Any) -> str | None:
+def saved_endpoint(agent: AgentIdentity | _EndpointRefreshAgent) -> str | None:
     """The endpoint the saved configuration gives this agent's type; None when unknown or overridden by the operator."""
 
     path_text = str(getattr(agent, "instance_config_path", "") or "")

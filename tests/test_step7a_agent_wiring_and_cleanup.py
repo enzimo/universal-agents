@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
+from custom_agents.agent_runtime_state import AgentTurnExecutionState
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
 from custom_agents.delegated_work_runtime import record_publication, report_held_delegated_tasks
@@ -135,7 +136,10 @@ from tests.test_step7a_custody_runtime_and_bridge import (
     _build_identities,
 )
 from tests.test_turn_action_outbox import _make_agent
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+)
 
 register_protocol1_test_hooks()
 
@@ -422,6 +426,7 @@ async def test_dispatch_agent_protocol1_outbound_covers_all_step7a_kinds_and_dec
             agent_map={"lead_1": SimpleNamespace(is_team_lead=True, named_agent_type="TeamArchitect")}
         ),
         task_manager=manager,
+        turn_execution=AgentTurnExecutionState(),
         _protocol1_work_bridge=bridge,
         _protocol1_host=SimpleNamespace(ensure_pool_type_granted=_ensure_pool),
     )
@@ -920,7 +925,7 @@ async def test_build_agent_protocol1_work_bridge_step7a_handshake_escalation_and
         task_manager=lead_tm,
         team_comms=SimpleNamespace(send_message=_capture_send),
         _resume_parent_task_if_ready=_resume_parent,
-        _owned_tasks=owned,
+        pending_work=AgentPendingWorkState(owned_tasks=owned),
         should_exit=asyncio.Event(),
         logger=logging.getLogger("test.4c.hb"),
     )

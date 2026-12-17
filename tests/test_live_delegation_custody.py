@@ -87,6 +87,7 @@ from ua_kernel.gateway_domain.request_state import REQUEST_KIND_INTERACTIVE, RUN
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
 from tests.gateway_test_support import SimpleIdGen
 from assistant_gateway.team_view_tasks import GatewayTeamViewTasks
+from custom_agents.agent_runtime_state import AgentTurnExecutionState
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.delegated_work_runtime import register_expired_delegation_hook
 from custom_agents.pool_intake import register_pool_ready_hook
@@ -1924,7 +1925,7 @@ async def test_live_operator_confirmation_timeout_not_started_handback(
             logger=logging.getLogger("test.live.7a.lead"),
             team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0),
             schedule_workers=ScheduleWorkersConfig(),
-            _runtime_loop=None,
+            turn_execution=AgentTurnExecutionState(runtime_loop=None),
         )
         lead_bridge = build_agent_protocol1_work_bridge(
             lead_agent,

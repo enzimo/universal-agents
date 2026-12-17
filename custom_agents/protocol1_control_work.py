@@ -1702,10 +1702,10 @@ async def apply_protocol1_task_steer(
         if _clear_matching_hold():
             await _record_hold_cleared_on_refusal(agent, task_id=task_id, decoded=decoded)
         raise DeliveryRefused("task_unknown", task_id=task_id)
-    seen = getattr(agent, "_processed_task_steering_ids", None)
+    seen = agent.turn_execution.processed_task_steering_ids
     if not isinstance(seen, set):
         seen = set()
-        agent._processed_task_steering_ids = seen
+        agent.turn_execution.processed_task_steering_ids = seen
     _saved, saved_keys = _saved_proactive_guidance(task_info)
     if decoded.steer_id in seen or decoded.steer_id in saved_keys:
         if _clear_matching_hold():
@@ -1744,10 +1744,10 @@ async def apply_protocol1_task_steer(
             await _record_hold_cleared_on_refusal(agent, task_id=task_id, decoded=decoded)
         raise DeliveryRefused("task_closed", task_id=task_id)
     seen.add(decoded.steer_id)
-    pending_map = getattr(agent, "_pending_proactive_task_steering", None)
+    pending_map = agent.turn_execution.pending_proactive_task_steering
     if not isinstance(pending_map, dict):
         pending_map = {}
-        agent._pending_proactive_task_steering = pending_map
+        agent.turn_execution.pending_proactive_task_steering = pending_map
     pending_map.setdefault(task_id, []).append(steering)
     # Record any reassignment checkpoint blob_ref in WorkLedger so Your Work and resume context
     # expose the prior holder's checkpoint for fetching from UA1_BLOBS.
@@ -1852,7 +1852,7 @@ async def _steer_was_already_taken(
     and triggering a false "your message was not added" notice after the root task completed.
     """
 
-    seen = getattr(agent, "_processed_task_steering_ids", None)
+    seen = agent.turn_execution.processed_task_steering_ids
     if isinstance(seen, set) and steer_id in seen:
         return True
     if task_info is not None and _task_history_recorded_steer(getattr(task_info, "task", None), steer_id):

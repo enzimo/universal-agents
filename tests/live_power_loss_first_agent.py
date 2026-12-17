@@ -110,7 +110,7 @@ async def _run(args: dict[str, str]) -> None:
     transport = TransportSettings(nats_url=nats_url, nats_servers=[nats_url], storage="file")
     with (
         patch.object(timed_waits_rules, "utc_now", return_value=BASE_TIME),
-        patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=model),
+        patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=model),
     ):
         agent = _power_loss_agent(
             agent_id=agent_id,

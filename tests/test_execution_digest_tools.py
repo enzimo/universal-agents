@@ -61,16 +61,29 @@ class _FakeAgent:
         self.max_tool_calls_per_task = max_tool_calls_per_task
         self.inner_loop_context = {"max_total_tokens": 400}
         self.model_id = "fake-test-model"
-        self._strands_model = _FakeTokenCountingModel()
-        self._strands_agent = type(
-            "FakeStrandsRuntime",
-            (),
-            {"messages": strands_messages or [], "model": self._strands_model},
-        )()
-        from custom_agents.agent_runtime_state import AgentStoreRegistry
+        import logging
+        from custom_agents.agent_runtime_state import (
+            AgentPendingWorkState,
+            AgentStoreRegistry,
+            AgentStrandsRuntimeState,
+            AgentTurnExecutionState,
+        )
 
+        self.logger = logging.getLogger("test.execution_digest_tools")
+        strands_model = _FakeTokenCountingModel()
+        self.strands_runtime = AgentStrandsRuntimeState(
+            strands_model=strands_model,
+            strands_agent=type(
+                "FakeStrandsRuntime",
+                (),
+                {"messages": strands_messages or [], "model": strands_model},
+            )(),
+        )
         self.stores = AgentStoreRegistry(schedule_store=schedule_store)
-        self._scheduler_wake = type("FakeWake", (), {"set": lambda self: None})()
+        self.pending_work = AgentPendingWorkState(
+            scheduler_wake=type("FakeWake", (), {"set": lambda self: None})(),
+        )
+        self.turn_execution = AgentTurnExecutionState()
 
     def _build_team_routing_prompt_context(self):
         return ""

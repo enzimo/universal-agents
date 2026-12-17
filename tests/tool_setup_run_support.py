@@ -29,6 +29,10 @@ from access_control.inbox import StoredAccessInbox
 from access_control.requests import AccessRequests
 from tests.task_work_support import bind_turn
 from custom_agents import access_request_runtime, access_runtime, task_steering_runtime, tool_setup_runtime
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentTurnExecutionState,
+)
 from custom_agents.protocol1_control_work import DecodedAccessDecision
 from custom_agents.task_manager import TaskManager
 from custom_agents.tool_setup_run_runtime import run_repository
@@ -75,14 +79,16 @@ def lead_agent(
         instance_root=str(instance_root) if instance_root else None,
         instance_config_path=None,
         test_task_id=task_id,
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
-        _pending_work_task=None,
+        turn_execution=AgentTurnExecutionState(
+            interrupted_turn_sessions={},
+            pending_interrupt_responses={},
+        ),
+        pending_work=AgentPendingWorkState(task=None),
         should_exit=asyncio.Event(),
         paused=False,
         is_executing=False,
         main_lane_busy=False,
-        _continue_pending_work=AsyncMock(),
+        continue_pending_work=AsyncMock(),
         _access_workflow_limits_loaded=True,
         # What the steering runtime needs to record an interrupt.
         mid_turn_steering={},

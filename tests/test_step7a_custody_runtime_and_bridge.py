@@ -17,6 +17,10 @@ from typing import Any, Optional
 
 import pytest
 
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentTurnExecutionState,
+)
 from custom_agents.delegated_work_runtime import (
     delegated_tasks,
     record_publication,
@@ -1148,6 +1152,7 @@ async def test_handle_agent_outbox_expired_delegated_task_request_ends_unpublish
         id="lead_1",
         team_id=TEAM,
         task_manager=manager,
+        turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
         _resume_parent_task_if_ready=_resume_parent,
     )
     del_repo = delegated_tasks(fake_lead)
@@ -2146,7 +2151,7 @@ async def test_c27_expired_delegated_task_request_retries_unavailable_loop_and_w
     stopped_loop = asyncio.new_event_loop()
     stopped_loop.close()
     for bad_loop in (None, stopped_loop):
-        lead_stopped = SimpleNamespace(id="lead_1", team_id=TEAM, task_manager=manager, _runtime_loop=bad_loop)
+        lead_stopped = SimpleNamespace(id="lead_1", team_id=TEAM, task_manager=manager, turn_execution=AgentTurnExecutionState(runtime_loop=bad_loop))
         with pytest.raises(RuntimeError):
             await handle_agent_outbox_expired(
                 entry,
@@ -2166,7 +2171,7 @@ async def test_c27_expired_delegated_task_request_retries_unavailable_loop_and_w
         id="lead_1",
         team_id=TEAM,
         task_manager=manager,
-        _runtime_loop=asyncio.get_running_loop(),
+        turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
         _resume_parent_task_if_ready=_resume_parent,
     )
     await handle_agent_outbox_expired(
@@ -2242,9 +2247,9 @@ async def test_c28_expired_delegated_task_request_schedules_parent_resume_as_own
             id="lead_1",
             team_id=TEAM,
             task_manager=manager,
-            _runtime_loop=asyncio.get_running_loop(),
+            turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
             _resume_parent_task_if_ready=_slow_resume,
-            _owned_tasks=owned_tasks,
+            pending_work=AgentPendingWorkState(owned_tasks=owned_tasks),
             should_exit=asyncio.Event(),
             logger=logging.getLogger("test.c28"),
         )

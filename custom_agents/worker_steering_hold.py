@@ -1114,7 +1114,7 @@ def _clock_for_agent(agent: Any) -> Callable[[], datetime]:
 def get_worker_hold_registry(agent: Any) -> WorkerHoldRegistry:
     """Return the per-agent ``WorkerHoldRegistry``, creating it on first use."""
 
-    existing = getattr(agent, "_worker_hold_registry", None)
+    existing = agent.turn_execution.worker_hold_registry
     if isinstance(existing, WorkerHoldRegistry):
         if existing._clock is utc_now:
             agent_clock = _clock_for_agent(agent)
@@ -1122,7 +1122,7 @@ def get_worker_hold_registry(agent: Any) -> WorkerHoldRegistry:
                 existing._clock = agent_clock
         return existing
     with _FALLBACK_REGISTRY_LOCK:
-        existing = getattr(agent, "_worker_hold_registry", None)
+        existing = agent.turn_execution.worker_hold_registry
         if isinstance(existing, WorkerHoldRegistry):
             return existing
         try:
@@ -1137,7 +1137,7 @@ def get_worker_hold_registry(agent: Any) -> WorkerHoldRegistry:
             return cached
         registry = WorkerHoldRegistry(clock=_clock_for_agent(agent))
         try:
-            setattr(agent, "_worker_hold_registry", registry)
+            agent.turn_execution.worker_hold_registry = registry
             return registry
         except Exception:  # noqa: BLE001 - Pydantic BaseModel without PrivateAttr declared yet
             try:
@@ -1421,7 +1421,7 @@ def attach_hold_registry_to_task_manager(agent: Any) -> WorkerHoldRegistry:
 
             def _on_task_terminal(task_id: str, _state: Any, _timestamp: str) -> None:
                 registry.clear_all_for_task(task_id)
-                lead_coord = getattr(agent, "_lead_steering_coordinator", None)
+                lead_coord = agent.turn_execution.lead_steering_coordinator
                 if lead_coord is not None and callable(getattr(lead_coord, "clear_for_root", None)):
                     lead_coord.clear_for_root(task_id)
 

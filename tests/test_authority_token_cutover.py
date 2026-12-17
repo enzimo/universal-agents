@@ -71,7 +71,10 @@ from storage.sql_dialect import SQLITE
 from tests import message_contract_support as fixtures
 from tests import test_authority_tokens_and_verifier as tv
 from tests.broker_access_support import BROKER_ROOT, caller_headers
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 
 
 class _FakeSchedules:
@@ -466,7 +469,7 @@ def test_gateway_only_call_sites_refuse_scheduler_tokens_even_for_admins_c04(mon
 
         # 1. working_requests.turn_request_id
         tasks = SimpleNamespace(get_task_info=lambda tid: SimpleNamespace(meta=meta_sched if tid == "t_s" else meta_gw))
-        wr_agent = SimpleNamespace(id="lead_1", task_manager=tasks, _running_turns={})
+        wr_agent = SimpleNamespace(id="lead_1", task_manager=tasks, turn_execution=AgentTurnExecutionState(running_turns={}))
         monkeypatch.setattr(
             "custom_agents.access_runtime.runtime_access",
             lambda _a: SimpleNamespace(verifier=verifier, team_id=tv.TEAM, schedule_runs=None),

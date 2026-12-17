@@ -12,7 +12,11 @@ import pytest
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_operation_runtime import TaskOperationRuntime
 from storage.config import resolve_storage_settings
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 
 
 class SubscriptionProbeComplete(Exception):
@@ -30,7 +34,8 @@ def startup_probe(tmp_path):
         logger=logging.getLogger("test.startup_probe"),
         _refresh_self_agent_state=AsyncMock(),
         should_exit=asyncio.Event(),
-        _scheduler_wake=None,
+        pending_work=AgentPendingWorkState(scheduler_wake=None),
+        turn_execution=AgentTurnExecutionState(),
         _activity_client=None,
         _local_team_runtime=None,
         _self_refresh_task=None,

@@ -336,7 +336,7 @@ async def test_the_real_universal_agent_reports_its_running_turns_request_to_its
     meta = SimpleNamespace(gateway_context=GatewayContext(task_context=signed))
     agent = UniversalAgent.model_construct(task_manager=TaskManager(db_path=str(tmp_path / "task_history.db")), id="a1", named_agent_type="Researcher", name="Researcher", paused=False)
     agent._worker_ready = True
-    agent._running_turns = {}
+    agent.turn_execution.running_turns = {}
     agent.task_manager = SimpleNamespace(get_task_info=lambda task_id: SimpleNamespace(meta=meta))
 
     async def turn():

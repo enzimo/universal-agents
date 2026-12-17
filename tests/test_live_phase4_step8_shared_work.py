@@ -136,7 +136,11 @@ from tests.test_live_message_contract import (
     isolated_broker,  # noqa: F401 - pytest fixture
 )
 from tests.test_live_step7b_stops_handbacks import _provision_step7b_topology
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -519,9 +523,9 @@ async def test_live_separate_identities_claim_wait_busy_inbox_control_wake_and_p
             workspace_dir=str(ws_root),
             authorization_config={"enabled": False},
             _protocol1_work_bridge=w2_bridge,
-            _runtime_loop=loop,
+            turn_execution=AgentTurnExecutionState(runtime_loop=loop),
             should_exit=asyncio.Event(),
-            _owned_tasks=set(),
+            pending_work=AgentPendingWorkState(owned_tasks=set()),
             logger=LOGGER,
             task_manager=SimpleNamespace(storage_settings=w2_db, get_task_info=lambda tid: SimpleNamespace(meta=w2_meta) if tid == "task_w2_2" else None, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: "req_live_2" if tid == "task_w2_2" else tid)),
         )

@@ -1322,7 +1322,7 @@ class AgentProcessHost:
     def _call_on_agent_loop(self, hosted: _HostedAgent, function: Callable[[], Any], *, what: str) -> None:
         """Run ``function`` on the agent's own loop as a plain callback: callbacks run in the order they are handed."""
 
-        agent_loop = getattr(hosted.agent, "_runtime_loop", None)
+        agent_loop = hosted.agent.turn_execution.runtime_loop
 
         def call() -> None:
             try:
@@ -1340,7 +1340,7 @@ class AgentProcessHost:
                 pass
 
     def _on_agent_loop(self, hosted: _HostedAgent, work: Callable[[], Awaitable[Any]], *, what: str) -> None:
-        agent_loop = getattr(hosted.agent, "_runtime_loop", None)
+        agent_loop = hosted.agent.turn_execution.runtime_loop
 
         def done(future: Any) -> None:
             if not future.cancelled() and future.exception() is not None:
@@ -1931,7 +1931,7 @@ class AgentProcessHost:
             else:
                 hosted.agent.id = new_agent_id
 
-        agent_loop = getattr(hosted.agent, "_runtime_loop", None)
+        agent_loop = hosted.agent.turn_execution.runtime_loop
         if agent_loop is None or agent_loop is asyncio.get_running_loop() or agent_loop.is_closed():
             _apply()
             return
@@ -2305,7 +2305,7 @@ class AgentProcessHost:
             handler = self.handlers.get(verified.frame.kind)
             if handler is None:
                 raise Unsupported(verified.frame.kind)
-            agent_loop = getattr(hosted.agent, "_runtime_loop", None)
+            agent_loop = hosted.agent.turn_execution.runtime_loop
             if agent_loop is None or agent_loop is asyncio.get_running_loop():
                 return await handler(hosted.agent, verified)
             return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(handler(hosted.agent, verified),
@@ -3578,7 +3578,7 @@ class AgentProcessHost:
             return True
 
     async def _on_agent_loop_result(self, hosted: _HostedAgent, work: Callable[[], Coroutine[Any, Any, Any]]) -> Any:
-        agent_loop = getattr(hosted.agent, "_runtime_loop", None)
+        agent_loop = hosted.agent.turn_execution.runtime_loop
         if agent_loop is None or agent_loop is asyncio.get_running_loop():
             return await work()
         if agent_loop.is_closed() or not agent_loop.is_running():
@@ -4060,7 +4060,7 @@ async def detach_agent(agent: Any, *, timeout_seconds: float = 5.0) -> None:
         return
     try:
         if host.loop is asyncio.get_running_loop():
-            if getattr(agent, "_runtime_loop", None) is host.loop:
+            if agent.turn_execution.runtime_loop is host.loop:
                 # The host's owning loop is shutting down; stop every hosted session before
                 # adapter.close() closes the shared NATS connection underneath active receivers.
                 await asyncio.wait_for(host.stop(), timeout=timeout_seconds)

@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 from custom_agents import contract_drain, lease_loss_wind_down, turn_registry
+from custom_agents.agent_runtime_state import AgentPendingWorkState
 from custom_agents.contract_drain import drain_agent, holds_work
 from custom_agents.contract_drain_state import is_contract_draining
 from custom_agents.lease_loss_wind_down import may_start_next_task
@@ -56,7 +57,7 @@ def _agent(*, worker: bool = False, infos: tuple[SimpleNamespace, ...] = (), del
         is_terminal_state=TaskManager.is_terminal_state, is_executing_state=TaskManager.is_executing_state,
         get_task_info=by_id.get)
     agent = SimpleNamespace(id="agent_1", logger=logging.getLogger("test.contract_drain"), should_exit=asyncio.Event(),
-                            _owned_tasks=set(), task_manager=task_manager, _protocol1_work_bridge=work_bridge,
+                            pending_work=AgentPendingWorkState(owned_tasks=set()), task_manager=task_manager, _protocol1_work_bridge=work_bridge,
                             deferred_inbox=SimpleNamespace(messages=list(inbox)), _worker_ready=True)
     if worker:
         agent._worker_launch = SimpleNamespace(launch_id="launch-1")
@@ -165,7 +166,7 @@ async def test_a_draining_agent_says_in_its_status_that_it_takes_no_work(tmp_pat
     with (
         patch("custom_agents.strands_agent.Agent"),
         patch(
-            "custom_agents.strands_agent.UniversalAgent._configure_model",
+            "custom_agents.strands_agent.UniversalAgent.configure_model",
             return_value=MagicMock(),
         ),
     ):
@@ -279,8 +280,8 @@ async def test_contract_drain_pool_worker_fails_hopeless_timed_wait_only_once_wi
 
     agent = _worker(manager, wait_seconds=1800.0, monkeypatch=monkeypatch)
     agent._worker_ready = True
-    agent._interrupted_turn_sessions = {}
-    agent._pending_interrupt_responses = {}
+    agent.turn_execution.interrupted_turn_sessions = {}
+    agent.turn_execution.pending_interrupt_responses = {}
     agent.deferred_inbox = SimpleNamespace(messages=[], remove_messages=AsyncMock())
 
     running = {"running_task"}

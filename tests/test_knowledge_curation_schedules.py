@@ -68,7 +68,11 @@ def test_the_gateway_installs_a_run_per_person_and_one_team_run(world) -> None:
 
 def _curator(tmp_path):
     settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "knowledge.db")}})
-    return SimpleNamespace(team_id=TEAM, id="curator_1", stores=AgentStoreRegistry(knowledge_repository=create_knowledge_repository(settings)))
+    return SimpleNamespace(
+        team_id=TEAM,
+        id="curator_1",
+        stores=AgentStoreRegistry(knowledge_repository=create_knowledge_repository(settings)),
+    )
 
 
 def test_the_team_run_is_signed_for_no_person_and_a_person_run_is_not_changed(world, monkeypatch) -> None:
@@ -80,7 +84,12 @@ def test_the_team_run_is_signed_for_no_person_and_a_person_run_is_not_changed(wo
     sched = bind_test_scheduler(monkeypatch, store=world.manager.stores.schedule_store, team_id=TEAM)
     sched.scheduler.renew_permits()
     meta = MessageMeta.model_validate(stored[TEAM_ID].payload_meta.model_dump())
-    agent = SimpleNamespace(team_id=TEAM, id="curator_1", logger=logging.getLogger("test"), stores=AgentStoreRegistry(schedule_store=world.manager.stores.schedule_store))
+    agent = SimpleNamespace(
+        team_id=TEAM,
+        id="curator_1",
+        stores=AgentStoreRegistry(schedule_store=world.manager.stores.schedule_store),
+        logger=logging.getLogger("test"),
+    )
     assert asyncio.run(sign_system_run_async(agent, meta, schedule_id=TEAM_ID))
     lookup = ScheduleRunLookup.from_storage(
         resolve_storage_settings(

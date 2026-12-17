@@ -32,6 +32,7 @@ from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
 from access_control.entities import agent_role_resolver
 from custom_agents import access_runtime
+from custom_agents.agent_runtime_state import AgentTurnExecutionState
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import LinkOwnerKind
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
@@ -214,11 +215,11 @@ def _lead(world, *, roles: tuple[str, ...] = ("owner",), enabled: bool = True, l
         task_manager=manager,
         instance_root=None,
         test_task_id="task-lead",
-        _interrupted_turn_sessions={},
+        turn_execution=AgentTurnExecutionState(interrupted_turn_sessions={}),
         paused=False,
         is_executing=False,
         main_lane_busy=False,
-        _continue_pending_work=AsyncMock(),
+        continue_pending_work=AsyncMock(),
     )
     set_agent_ref(agent)
     return agent

@@ -32,15 +32,15 @@ def unavailable(*_args, **_kwargs):
 
 def run_tool(agent, tool, inputs):
     async def scenario():
-        agent._runtime_loop = asyncio.get_running_loop()
+        agent.turn_execution.runtime_loop = asyncio.get_running_loop()
         agent.should_exit = asyncio.Event()
-        agent._owned_tasks = set()
+        agent.pending_work.owned_tasks = set()
         try:
             result = await sdk_tool_result(tool, inputs)
             await asyncio.sleep(0)
             return result
         finally:
-            agent._runtime_loop = None
+            agent.turn_execution.runtime_loop = None
 
     return asyncio.run(scenario())
 
@@ -77,7 +77,7 @@ def test_saved_schedule_creation_returns_its_id_and_warning(
     assert "event=change_followup_failed" in caplog.text
     assert f"record_id={payload['schedule_id']}" in caplog.text
     if step == "history":
-        assert agent._scheduler_wake.was_set, (
+        assert agent.pending_work.scheduler_wake.was_set, (
             "failed history must not skip the scheduler wake"
         )
 

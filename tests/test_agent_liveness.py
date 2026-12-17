@@ -47,7 +47,10 @@ from storage.agent_state_repository import create_agent_state_repository
 from storage.config import resolve_storage_settings
 from tests.test_orphaned_work_takeover import held_work, launch_record
 from tests.test_schedule_worker_service import lead  # noqa: F401
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+)
 
 STARTUP = "agent_startup_worker"
 TEST = LivenessPurpose.STARTUP_TAKEOVER
@@ -168,9 +171,11 @@ def exiting_agent(team, agent_id, *, is_lead):
         logger=logging.getLogger("test.liveness.exit"),
         _agent_state_io=BlockingIOLane(),
         should_exit=asyncio.Event(),
-        _pending_work_task=None,
-        _pending_work_timers=set(),
-        _owned_tasks=set(),
+        pending_work=AgentPendingWorkState(
+            task=None,
+            timers=set(),
+            owned_tasks=set(),
+        ),
         _local_schedule_task=None,
         _self_refresh_task=None,
         _scheduler_task=None,
@@ -201,7 +206,7 @@ async def test_the_self_refresh_loop_checks_the_catalog_and_moves_the_status_row
     worker.is_executing = False
     worker.instance_root = str(tmp_path / "instance")  # no managed skills installed
     catalog_scans: list[bool] = []
-    worker._refresh_skills_plugins = lambda *, force: catalog_scans.append(force)
+    worker.refresh_skills_plugins = lambda *, force: catalog_scans.append(force)
     stale = report(team, "agent_worker", seen_ago=timedelta(minutes=5))
 
     reasons: list[str] = []

@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from custom_agents.agent_runtime_state import AgentStrandsRuntimeState
 from custom_agents.live_controls import status_reply_async
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_manager import TaskManager
@@ -94,7 +95,7 @@ async def test_build_runtime_pressure_snapshot_async_runs_on_owning_event_loop()
         context_window_tokens=128000,
         max_tool_calls_per_task=40,
         inner_loop_context={"enabled": True, "max_total_tokens": 64000},
-        _strands_agent=SimpleNamespace(messages=[], model=fake_model),
+        strands_runtime=AgentStrandsRuntimeState(strands_agent=SimpleNamespace(messages=[], model=fake_model)),
     )
 
     snapshot = await build_runtime_pressure_snapshot_async(agent, task_id)
@@ -117,7 +118,7 @@ async def test_get_self_status_async_and_live_status_reply_on_owning_event_loop(
     with (
         patch("custom_agents.strands_agent.Agent") as mock_agent_cls,
         patch(
-            "custom_agents.strands_agent.UniversalAgent._configure_model",
+            "custom_agents.strands_agent.UniversalAgent.configure_model",
             return_value=fake_model,
         ),
     ):

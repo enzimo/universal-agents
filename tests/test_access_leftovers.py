@@ -390,7 +390,7 @@ async def test_gap1_multi_step_set_up_tools_after_closed_workflow_publishes_fres
     [page] = sent_pages(lead)
     await decide(lead, request.request_id, AccessReviewChoice.APPROVE)
     await gateway_result(lead, page, "completed", account_label="octocat")
-    steering = lead._pending_interrupt_responses["task-lead"]
+    steering = lead.turn_execution.pending_interrupt_responses["task-lead"]
     tool_call.response = steering.interrupt_responses[0]["response"]
     result = _call_set_up_tools(lead, [GITHUB], tool_call, purpose="list your GitHub repositories")
     assert result["status"] == "ready"

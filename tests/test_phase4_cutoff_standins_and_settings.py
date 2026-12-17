@@ -490,8 +490,8 @@ def _make_watchdog_harness(
         "stores": AgentStoreRegistry(agent_state_store=agent_state_store),
     }
     agent = TurnHost(**host_kw)
-    agent._execution_lanes = lanes
-    agent._execution_scope = _scope
+    agent.turn_execution.execution_lanes = lanes
+    agent.execution_scope = _scope
 
     resumed_calls: list[tuple[str, str]] = []
     if monkeypatch is not None:
@@ -1217,7 +1217,10 @@ async def test_reachability_uncaught_up_and_missing_roster_and_heartbeat_fallbac
             ),
         ),
     )
-    from custom_agents.agent_runtime_state import AgentStoreRegistry
+    from custom_agents.agent_runtime_state import (
+        AgentStoreRegistry,
+        AgentTurnExecutionState,
+    )
 
     agent = SimpleNamespace(
         id="lead-1",
@@ -1226,6 +1229,7 @@ async def test_reachability_uncaught_up_and_missing_roster_and_heartbeat_fallbac
         task_manager=SimpleNamespace(runtime_state_store=repo),
         agent_settings={"unreachable_overdue_seconds": 86_400},
         stores=AgentStoreRegistry(),
+        turn_execution=AgentTurnExecutionState(),
         logger=logging.getLogger("c14-test"),
     )
 
@@ -1291,7 +1295,7 @@ async def test_turn_action_outbox_delegation_populates_deadline_and_inherits_par
 
     with (
         patch("custom_agents.strands_agent.Agent"),
-        patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=MagicMock()),
+        patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=MagicMock()),
     ):
         agent: Any = UniversalAgent(  # type: ignore[no-untyped-call]
             id="lead-c11",

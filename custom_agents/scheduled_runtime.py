@@ -1298,7 +1298,7 @@ async def _deferred_while_blocked(
         )
         return bool(
             await agent.task_manager.operations_runtime.run(
-                agent._runtime_coordinator().defer_envelope_if_blocked,
+                agent.get_runtime_coordinator().defer_envelope_if_blocked,
                 root_task_id=root_task_id,
                 event_type=event_type,
                 event_class=event_class,
@@ -1984,9 +1984,9 @@ async def _fill_missing_cron_timezones(agent: Any) -> None:
 
 
 async def _wait_for_scheduler_wake(agent: Any, timeout_seconds: float) -> None:
-    agent._scheduler_wake.clear()
+    agent.pending_work.scheduler_wake.clear()
     try:
-        await asyncio.wait_for(agent._scheduler_wake.wait(), timeout=timeout_seconds)
+        await asyncio.wait_for(agent.pending_work.scheduler_wake.wait(), timeout=timeout_seconds)
     except asyncio.TimeoutError:
         pass
 

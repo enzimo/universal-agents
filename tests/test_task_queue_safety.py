@@ -8,6 +8,10 @@ import logging
 import pytest
 
 from tests.task_work_support import strands_parts
+from custom_agents.agent_runtime_state import (
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+)
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_human_interaction_blockers import (
     record_human_interaction_blocker,
@@ -178,14 +182,16 @@ async def test_access_resume_clears_old_blocker_before_final_review(
         id="manager",
         name="Manager",
         task_manager=manager,
-        _interrupted_turn_sessions={task.task_id: session},
-        _pending_interrupt_responses={task.task_id: steering},
+        turn_execution=AgentTurnExecutionState(
+            interrupted_turn_sessions={task.task_id: session},
+            pending_interrupt_responses={task.task_id: steering},
+            pending_proactive_task_steering={},
+            running_turns={},
+        ),
         # A resumed turn checks for unread guidance after its call (task_steering_runtime).
-        _pending_proactive_task_steering={},
-        _strands_agent=sdk,
+        strands_runtime=AgentStrandsRuntimeState(strands_agent=sdk),
         _strands_agent_replacement_required=True,
         is_executing=False,
-        _running_turns={},
         schedule_workers={},
         logger=logging.getLogger(__name__),
         _refresh_self_agent_state=AsyncMock(),

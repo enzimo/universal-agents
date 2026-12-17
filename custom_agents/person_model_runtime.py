@@ -230,10 +230,10 @@ def person_for_task(agent: Any, task_id: str | None) -> str | None:
 
 
 def _state(agent: Any) -> PersonModelState:
-    state = getattr(agent, "_person_models", None)
+    state = agent.strands_runtime.person_models
     if state is None:
         state = PersonModelState()
-        setattr(agent, "_person_models", state)
+        agent.strands_runtime.person_models = state
     return state
 
 
@@ -274,7 +274,7 @@ def _build_bundle(agent: Any, person_id: str, profile: PersonModelProfileV1) -> 
     from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
 
     provider = factory_provider(profile.kind)
-    window = profile.context_window_tokens or int(agent._resolved_context_window_tokens())
+    window = profile.context_window_tokens or int(agent.resolved_context_window_tokens())
     try:
         model = build_strands_model(
             StrandsModelFactoryConfig(
@@ -335,7 +335,7 @@ def restore_team_model(agent: Any, work: Any) -> None:
 
     work.person_model = None
     strands = getattr(getattr(work, "strands", None), "agent", None)
-    team_model = getattr(agent, "_strands_model", None)
+    team_model = agent.strands_runtime.strands_model
     if strands is not None and team_model is not None and getattr(strands, "model", None) is not team_model:
         strands.model = team_model
 
@@ -344,7 +344,7 @@ def apply_model(agent: Any, strands_agent: Any) -> None:
     """Set ``strands_agent``'s model to the bound turn's choice: the person's, or the team's."""
 
     bundle = active_bundle(agent)
-    model = bundle.model if bundle is not None else getattr(agent, "_strands_model", None)
+    model = bundle.model if bundle is not None else agent.strands_runtime.strands_model
     if strands_agent is not None and model is not None and getattr(strands_agent, "model", None) is not model:
         strands_agent.model = model
 

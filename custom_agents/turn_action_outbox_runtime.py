@@ -2723,7 +2723,7 @@ async def _execute_turn_decision_outbox(
         )
         or source_task_id
     )
-    coordinator = self._runtime_coordinator()
+    coordinator = self.get_runtime_coordinator()
     lease = await self.task_manager.operations_runtime.run(
         coordinator.begin_batch,
         root_task_id=root_task_id,

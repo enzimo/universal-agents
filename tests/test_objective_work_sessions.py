@@ -49,7 +49,12 @@ from ua_kernel.instance_layout import InstanceLayout
 from tests.broker_access_support import signed_scheduler_token, signed_task_token
 from tests.change_approval_support import use_signed_contexts
 from tests.tool_result_support import tool_json, tool_yaml
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -187,8 +192,9 @@ def _tool_agent(
         layout=layout,
         task_manager=manager,
         plugins=[object()],
-        _strands_agent=object(),
-        _scheduler_wake=SimpleNamespace(set=lambda: None),
+        strands_runtime=AgentStrandsRuntimeState(strands_agent=object()),
+        pending_work=AgentPendingWorkState(scheduler_wake=SimpleNamespace(set=lambda: None)),
+        turn_execution=AgentTurnExecutionState(),
         logger=logging.getLogger("test.objective.work.tool"),
         instance_timezone="UTC",
         stores=AgentStoreRegistry(schedule_store=schedule_store),
@@ -305,8 +311,9 @@ def test_protected_schedule_fire_opens_session_and_resumes_plan(tmp_path: Path, 
         main_lane_busy=True,
         # The run's wake-up is recorded; with is_executing=True the drain finds the slot busy, so the run stays queued.
         should_exit=asyncio.Event(),
-        _pending_work_task=None,
-        _continue_pending_work=AsyncMock(),
+        pending_work=AgentPendingWorkState(task=None),
+        turn_execution=AgentTurnExecutionState(),
+        continue_pending_work=AsyncMock(),
         _ensure_request_timezone=lambda meta, top_level_request: meta,
         logger=logging.getLogger("test.objective.work.schedule"),
         stores=AgentStoreRegistry(

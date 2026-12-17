@@ -489,7 +489,7 @@ async def _cancel_task_tree_once(
         cascade_to_subtasks=signal_pending_subtasks,
     )
 
-    await agent._finalize_conversation_turn(
+    await agent.finalize_conversation_turn(
         root_task_info,
         task_status=ProgressState.CANCELLED.value,
     )

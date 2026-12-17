@@ -32,6 +32,7 @@ from tests.broker_access_support import (
     broker_people_store,
     broker_scheduler_identity,
 )
+from custom_agents.agent_runtime_state import AgentTurnExecutionState
 
 NOW = datetime.now(timezone.utc)
 GATEWAY = broker_gateway_identity()
@@ -71,7 +72,7 @@ class _Tasks:
 
 
 def _agent(metas: dict[str, Any]) -> SimpleNamespace:
-    return SimpleNamespace(id="agent_1", task_manager=_Tasks(metas), _running_turns={})
+    return SimpleNamespace(id="agent_1", task_manager=_Tasks(metas), turn_execution=AgentTurnExecutionState(running_turns={}))
 
 
 def _meta(**gateway: Any) -> SimpleNamespace:
@@ -176,7 +177,7 @@ async def test_a_turn_decides_once_when_it_starts_and_reports_at_start_and_end(m
 
 def test_the_working_requests_are_the_running_turns_each_once() -> None:
     agent = _agent({})
-    agent._running_turns = {
+    agent.turn_execution.running_turns = {
         "one": SimpleNamespace(request_task_id="task_b"),
         "two": SimpleNamespace(request_task_id=None),
         "three": SimpleNamespace(request_task_id="task_a"),

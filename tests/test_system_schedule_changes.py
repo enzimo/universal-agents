@@ -29,6 +29,7 @@ from storage.schedule_permits import (
     ScheduleMutationOperation,
     build_schedule_mutation_permit,
 )
+from custom_agents.agent_runtime_state import AgentPendingWorkState
 from custom_agents.schedule_store import ScheduleStore, schedule_record_digest
 from custom_messages.contracts.access_v2 import AccessRequestKind, AccessRequestStatus, AccessReviewChoice
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
@@ -87,7 +88,7 @@ def _lead(tmp_path: Path, *, authorization_enabled: bool) -> SimpleNamespace:
         config_path,
         authorization_enabled=authorization_enabled,
         stores=AgentStoreRegistry(schedule_store=ScheduleStore(storage_settings=config.manager_storage_settings)),
-        _scheduler_wake=None,
+        pending_work=AgentPendingWorkState(scheduler_wake=None),
         logger=logging.getLogger("test.system_schedule_changes"),
     )
 

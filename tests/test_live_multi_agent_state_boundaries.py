@@ -1322,7 +1322,7 @@ async def test_live_worker_manager_escalation_round_trips_through_team_architect
                 side_effect=[manager_llm, worker_llm],
             ),
             patch(
-                "custom_agents.strands_agent.UniversalAgent._configure_model",
+                "custom_agents.strands_agent.UniversalAgent.configure_model",
                 return_value=MagicMock(),
             ),
         ):
@@ -1666,7 +1666,7 @@ async def test_live_manager_two_specialists_keep_state_separate_and_record_aar(
                 side_effect=[manager_llm, web_llm, code_llm],
             ),
             patch(
-                "custom_agents.strands_agent.UniversalAgent._configure_model",
+                "custom_agents.strands_agent.UniversalAgent.configure_model",
                 return_value=MagicMock(),
             ),
         ):
@@ -1895,7 +1895,7 @@ async def test_live_named_queue_task_survives_specialist_restart_gap_and_complet
                 ],
             ),
             patch(
-                "custom_agents.strands_agent.UniversalAgent._configure_model",
+                "custom_agents.strands_agent.UniversalAgent.configure_model",
                 return_value=MagicMock(),
             ),
         ):

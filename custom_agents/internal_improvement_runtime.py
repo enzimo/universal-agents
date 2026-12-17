@@ -318,7 +318,7 @@ def ensure_internal_improvement_schedule_for_manager(
             prepared.schedule_id,
             prepared.next_fire_at,
         )
-        wake = getattr(agent, "_scheduler_wake", None)
+        wake = agent.pending_work.scheduler_wake
         if wake is not None:
             wake.set()
         return True

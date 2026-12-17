@@ -53,7 +53,11 @@ from team_services.custody import TeamCustodyService
 from team_services.decisions_ahead import DECISION_FORWARD_RESULT
 from team_services.team_view import TeamViewWriter
 from tests.test_phase4_team_view import _setup_writer_env
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 
 TEAM_ID = "team_r010_stab"
 INSTALL_ID = "inst_r010_stab"
@@ -1277,9 +1281,9 @@ def _build_worker_stop_harness(
         _agent_id_by_name={},
         _stop_reasons_by_task_id={},
         _stop_reply_owner_counts={},
-        _running_turns={},
+        turn_execution=AgentTurnExecutionState(running_turns={}),
         _active_turn_registry=None,
-        _finalize_conversation_turn=AsyncMock(),
+        finalize_conversation_turn=AsyncMock(),
         _protocol1_control_coordinator=control_coord,
         _protocol1_custody_coordinator=None,
         _protocol1_work_bridge=None,
@@ -1875,13 +1879,13 @@ async def test_live_a1_1_colocated_worker_on_lead_host_refused_while_lead_accept
         lead_id = lead_host.draw_agent_id(prefix="lead")
         worker_id = lead_host.draw_agent_id(prefix="worker")
         lead_host.attach(
-            SimpleNamespace(id=lead_id, named_agent_type="TeamArchitect", _runtime_loop=loop),
+            SimpleNamespace(id=lead_id, named_agent_type="TeamArchitect", turn_execution=AgentTurnExecutionState(runtime_loop=loop)),
             agent_type="TeamArchitect",
             definition=definition,
             nc=None,
         )
         lead_host.attach(
-            SimpleNamespace(id=worker_id, named_agent_type="Researcher", _runtime_loop=loop),
+            SimpleNamespace(id=worker_id, named_agent_type="Researcher", turn_execution=AgentTurnExecutionState(runtime_loop=loop)),
             agent_type="Researcher",
             definition=definition,
             nc=None,
@@ -2089,13 +2093,13 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
         lead_id = lead_host.draw_agent_id(prefix="lead")
         worker_id = worker_host.draw_agent_id(prefix="worker")
         lead_host.attach(
-            SimpleNamespace(id=lead_id, named_agent_type="TeamArchitect", _runtime_loop=loop),
+            SimpleNamespace(id=lead_id, named_agent_type="TeamArchitect", turn_execution=AgentTurnExecutionState(runtime_loop=loop)),
             agent_type="TeamArchitect",
             definition=definition,
             nc=None,
         )
         worker_host.attach(
-            SimpleNamespace(id=worker_id, named_agent_type="Researcher", _runtime_loop=loop),
+            SimpleNamespace(id=worker_id, named_agent_type="Researcher", turn_execution=AgentTurnExecutionState(runtime_loop=loop)),
             agent_type="Researcher",
             definition=definition,
             nc=None,
@@ -2190,20 +2194,22 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
             _protocol1_host=worker_host,
             team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0),
             schedule_workers=ScheduleWorkersConfig(),
-            _runtime_loop=loop,
+            turn_execution=AgentTurnExecutionState(
+                runtime_loop=loop,
+                pending_proactive_task_steering={},
+                running_turns={},
+            ),
             _team_custody_repository=None,
             _active_turn_registry=None,
             _refresh_self_agent_state=AsyncMock(),
-            _notify_context_after_turn=AsyncMock(),
-            _finalize_conversation_turn=AsyncMock(),
+            notify_context_after_turn=AsyncMock(),
+            finalize_conversation_turn=AsyncMock(),
             named_agent_type_queue_map={f"{team_id}_user": f"{team_id}_user_queue"},
             _agent_id_by_name={},
             _stop_reasons_by_task_id={},
             _stop_reply_owner_counts={},
-            _pending_proactive_task_steering={},
-            _running_turns={},
             _active_tasks=set(),
-            _owned_tasks=set(),
+            pending_work=AgentPendingWorkState(owned_tasks=set()),
             logger=logging.getLogger("test.live_a14.worker"),
             stores=AgentStoreRegistry(
                 conversation_store=None,
@@ -2432,20 +2438,22 @@ async def test_f1_confirmed_cancelled_transient_send_failure_and_crash_retry_via
             _protocol1_host=host_stub,
             team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0),
             schedule_workers=ScheduleWorkersConfig(),
-            _runtime_loop=None,
+            turn_execution=AgentTurnExecutionState(
+                runtime_loop=None,
+                pending_proactive_task_steering={},
+                running_turns={},
+            ),
             _team_custody_repository=None,
             _active_turn_registry=None,
             _refresh_self_agent_state=AsyncMock(),
-            _notify_context_after_turn=AsyncMock(),
-            _finalize_conversation_turn=AsyncMock(),
+            notify_context_after_turn=AsyncMock(),
+            finalize_conversation_turn=AsyncMock(),
             named_agent_type_queue_map={f"{TEAM_ID}_user": f"{TEAM_ID}_user_queue"},
             _agent_id_by_name={},
             _stop_reasons_by_task_id={},
             _stop_reply_owner_counts={},
-            _pending_proactive_task_steering={},
-            _running_turns={},
             _active_tasks=set(),
-            _owned_tasks=set(),
+            pending_work=AgentPendingWorkState(owned_tasks=set()),
             should_exit=asyncio.Event(),
             logger=logging.getLogger("test.f1.worker"),
             stores=AgentStoreRegistry(
@@ -2666,20 +2674,22 @@ async def test_c30_awaiting_custody_cancel_with_send_response_marks_notified_so_
         _protocol1_host=host_stub,
         team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0),
         schedule_workers=ScheduleWorkersConfig(),
-        _runtime_loop=None,
+        turn_execution=AgentTurnExecutionState(
+            runtime_loop=None,
+            pending_proactive_task_steering={},
+            running_turns={},
+        ),
         _team_custody_repository=None,
         _active_turn_registry=None,
         _refresh_self_agent_state=AsyncMock(),
-        _notify_context_after_turn=AsyncMock(),
-        _finalize_conversation_turn=AsyncMock(),
+        notify_context_after_turn=AsyncMock(),
+        finalize_conversation_turn=AsyncMock(),
         named_agent_type_queue_map={f"{TEAM_ID}_user": f"{TEAM_ID}_user_queue"},
         _agent_id_by_name={},
         _stop_reasons_by_task_id={},
         _stop_reply_owner_counts={},
-        _pending_proactive_task_steering={},
-        _running_turns={},
         _active_tasks=set(),
-        _owned_tasks=set(),
+        pending_work=AgentPendingWorkState(owned_tasks=set()),
         should_exit=asyncio.Event(),
         logger=logging.getLogger("test.c30.worker"),
         stores=AgentStoreRegistry(

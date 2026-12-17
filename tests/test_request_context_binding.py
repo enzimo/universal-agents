@@ -2348,7 +2348,13 @@ async def test_expected_scheduled_run_task_id_matches_every_firing_path(
     with store.worker_records._connect() as conn:
         ensure_occurrence_schema(conn)
         conn.commit()
-    worker = SimpleNamespace(id="worker_1", name="Worker", team_id=TEAM, named_agent_type="ResearchAgent", stores=AgentStoreRegistry(schedule_store=store))
+    worker = SimpleNamespace(
+        id="worker_1",
+        name="Worker",
+        team_id=TEAM,
+        named_agent_type="ResearchAgent",
+        stores=AgentStoreRegistry(schedule_store=store),
+    )
 
     owner_meta = MessageMeta(
         requester_type=RequesterType.USER_REQUESTER,
@@ -2486,7 +2492,12 @@ def test_expected_scheduled_run_task_id_callers_raise_without_fallback(
     due = "2026-12-05T12:00:00+00:00"
     settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "c14.db")}})
     store = ScheduleStore(storage_settings=settings)
-    worker = SimpleNamespace(id="worker_1", team_id=TEAM, named_agent_type="ResearchAgent", stores=AgentStoreRegistry(schedule_store=store))
+    worker = SimpleNamespace(
+        id="worker_1",
+        team_id=TEAM,
+        named_agent_type="ResearchAgent",
+        stores=AgentStoreRegistry(schedule_store=store),
+    )
     worker_sched = ScheduledMessage(
         schedule_id="sched_c14",
         management_class=ScheduleManagementClass.USER,

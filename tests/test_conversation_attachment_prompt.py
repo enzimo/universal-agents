@@ -99,7 +99,7 @@ def _request(lead: Any, task_id: str = CURRENT, **flags: Any) -> ContextAssembly
 def _assemble(lead: Any, task_id: str = CURRENT, **flags: Any) -> Any:
     """The prompt the lead's engine builds for ``task_id``'s next turn."""
 
-    return lead._context_engine.assemble(_request(lead, task_id, **flags))
+    return lead.strands_runtime.context_engine.assemble(_request(lead, task_id, **flags))
 
 
 class _CharacterCountingModel:

@@ -12,6 +12,10 @@ from strands import Agent, tool
 from strands.types.tools import ToolContext
 
 from tests.task_work_support import strands_parts
+from custom_agents.agent_runtime_state import (
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+)
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import StrandsInterruptedTurnSession, _run_resumed_turn
 from custom_agents.task_wait_limit import TaskWaitLimitReached
@@ -108,9 +112,11 @@ async def test_real_interrupt_resume_checks_waits_and_saves_work_before_dispatch
     agent = SimpleNamespace(
         id="worker_1", turn_executor=executor, task_manager=manager, logger=executor.logger,
         _apply_task_processing_result=AsyncMock(),
-        _interrupted_turn_sessions={"run_1": session}, _strands_agent=sdk,
+        turn_execution=AgentTurnExecutionState(
+            interrupted_turn_sessions={"run_1": session},
+            pending_proactive_task_steering={},
+        ), strands_runtime=AgentStrandsRuntimeState(strands_agent=sdk),
         # A resumed turn checks for unread guidance after its call (task_steering_runtime).
-        _pending_proactive_task_steering={},
     )
     steering = TaskSteering(steering_type=TaskSteeringType.INTERRUPT_RESPONSE, target_task_id="run_1")
     response = [{"interruptResponse": {"interruptId": paused.interrupts[0].id, "response": "approved"}}]

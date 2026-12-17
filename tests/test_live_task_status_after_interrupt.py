@@ -192,7 +192,7 @@ async def test_status_reply_while_approval_resumes_a_long_turn(
         worker.task_manager.update_main_task_state(
             task.task_id, ProgressState.WAITING, now_utc.isoformat()
         )
-        worker._interrupted_turn_sessions[task.task_id] = SimpleNamespace(
+        worker.turn_execution.interrupted_turn_sessions[task.task_id] = SimpleNamespace(
             task_id=task.task_id,
             interrupts=[TaskSteeringInterruptRecord(interrupt_id="approval", name="ask", reason={"q": "proceed?"})],
             steering_id="ask_live_1",
@@ -237,11 +237,11 @@ async def test_status_reply_while_approval_resumes_a_long_turn(
         )
 
         async def held_resume(task_id):
-            worker._pending_interrupt_responses.pop(task_id, None)
+            worker.turn_execution.pending_interrupt_responses.pop(task_id, None)
             entered.set()
             await release.wait()
 
-        object.__setattr__(worker, "_resume_interrupted_task_turn", held_resume)
+        object.__setattr__(worker, "resume_interrupted_task_turn", held_resume)
         root = Task(task_id="root", task_type=MessageMetaType.REQUEST)
         requester.task_manager.add_task(root, MessageHeader(from_agent_id="gateway"), MessageMeta(),
                                         owner_person_id=ALICE_ID)
@@ -355,7 +355,7 @@ async def test_status_reply_while_approval_resumes_a_long_turn(
             if bridge_task is not None:
                 with suppress(asyncio.CancelledError):
                     await asyncio.wait_for(bridge_task, timeout=10)
-            continuation = getattr(worker, "_pending_work_task", None)
+            continuation = worker.pending_work.task
             if continuation is not None:
                 await asyncio.wait_for(asyncio.gather(continuation, return_exceptions=True), 5)
             await worker_host.stop()

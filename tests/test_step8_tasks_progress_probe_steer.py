@@ -43,6 +43,7 @@ import pytest
 
 from runtime_settings.instance_config import GatewayInstanceConfig
 from ua_kernel.durable_owner_scope import manager_durable_scope_id
+from custom_agents.agent_runtime_state import AgentTurnExecutionState
 from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
 from custom_agents.requester_waits import INTERRUPT_REQUEST_EVENT, INTERRUPT_WAITS_ON_REQUESTER_KEY
 from custom_agents.task_steering_runtime import (
@@ -664,7 +665,7 @@ def test_person_answer_resumes_live_paused_turn_even_with_steering_off(tmp_path:
 
     lead = _lead(tmp_path, enabled=False)
     info = lead.task_manager.add_task("root_c02", to_named_agent_type=None)
-    lead._interrupted_turn_sessions["root_c02"] = SimpleNamespace(
+    lead.turn_execution.interrupted_turn_sessions["root_c02"] = SimpleNamespace(
         interrupts=[TaskSteeringInterruptRecord(interrupt_id="int_q", reason={"kind": "clarify"})],
         steering_id="steer_up",
     )
@@ -674,10 +675,10 @@ def test_person_answer_resumes_live_paused_turn_even_with_steering_off(tmp_path:
             lead, task_info=info, decoded=_person_steer("root_c02", "steer_ans", "Cover Q4."), blob_store=None
         )
         assert outcome == ANSWER_TAKEN_LIVE
-        pending = lead._pending_interrupt_responses["root_c02"]
+        pending = lead.turn_execution.pending_interrupt_responses["root_c02"]
         assert pending.steering_type == TaskSteeringType.INTERRUPT_RESPONSE
         assert pending.guidance_text == "Cover Q4."
-        assert "steer_ans" in lead._processed_task_steering_ids
+        assert "steer_ans" in lead.turn_execution.processed_task_steering_ids
         # The same steer again is a duplicate, never a second answer.
         again = await apply_protocol1_task_steer(
             lead, task_info=info, decoded=_person_steer("root_c02", "steer_ans", "Cover Q4."), blob_store=None
@@ -724,7 +725,7 @@ def test_person_guidance_with_files_records_turn_and_is_not_an_answer_to_a_local
 
     lead = _lead(tmp_path)
     info = lead.task_manager.add_task("root_g", to_named_agent_type=None)
-    lead._interrupted_turn_sessions["root_g"] = SimpleNamespace(
+    lead.turn_execution.interrupted_turn_sessions["root_g"] = SimpleNamespace(
         interrupts=[TaskSteeringInterruptRecord(interrupt_id="int_a", reason={"kind": "access_request"})],
         steering_id=None,
     )
@@ -745,8 +746,8 @@ def test_person_guidance_with_files_records_turn_and_is_not_an_answer_to_a_local
             lead, task_info=info, decoded=_person_steer("root_g", "steer_g", "See the file.", (raw,)), blob_store=blobs
         )
         assert outcome == "guidance_applied"
-        assert "root_g" not in lead._pending_interrupt_responses
-        assert [item.steering_id for item in lead._pending_proactive_task_steering["root_g"]] == ["steer_g"]
+        assert "root_g" not in lead.turn_execution.pending_interrupt_responses
+        assert [item.steering_id for item in lead.turn_execution.pending_proactive_task_steering["root_g"]] == ["steer_g"]
         assert lead.stores.conversation_store.merged == [("conv_1", "root_g", ["att_g"])]
         assert any((entry.details or {}).get("event") == "task_files_accepted" for entry in info.task.execution_history)
 
@@ -794,7 +795,7 @@ def test_person_guidance_saves_on_lead_without_blind_subtask_forwarding_and_dedu
         )
         assert outcome == "guidance_applied"
         assert sent == []
-        assert [item.guidance_text for item in lead._pending_proactive_task_steering["root_f"]] == [
+        assert [item.guidance_text for item in lead.turn_execution.pending_proactive_task_steering["root_f"]] == [
             "Switch to metric."
         ]
 
@@ -835,7 +836,7 @@ def test_c13_interrupt_answer_routing_and_deduplication_all_four_sequences(
         info1 = lead1.task_manager.add_task("root_s1", to_named_agent_type=None)
         lead1.task_manager.add_task("sub_s1", parent_task_id="root_s1", to_named_agent_type="Researcher")
         _ask_requester(info1, started=NOW - timedelta(minutes=5), asked=NOW - timedelta(minutes=1))
-        lead1._interrupted_turn_sessions["root_s1"] = SimpleNamespace(
+        lead1.turn_execution.interrupted_turn_sessions["root_s1"] = SimpleNamespace(
             interrupts=[TaskSteeringInterruptRecord(interrupt_id="int_1", reason={"kind": "clarify"})],
             steering_id="steer_up",
             resuming=True,
@@ -848,15 +849,15 @@ def test_c13_interrupt_answer_routing_and_deduplication_all_four_sequences(
             lead1, task_info=info1, decoded=_person_steer("root_s1", "steer_s2", "Also check EU."), blob_store=None
         )
         assert out1 == "guidance_applied"
-        assert "root_s1" not in lead1._pending_interrupt_responses
-        assert [item.steering_id for item in lead1._pending_proactive_task_steering["root_s1"]] == ["steer_s2"]
+        assert "root_s1" not in lead1.turn_execution.pending_interrupt_responses
+        assert [item.steering_id for item in lead1.turn_execution.pending_proactive_task_steering["root_s1"]] == ["steer_s2"]
         assert forwarded == []
 
         # Sequence 2: Second message while an answer s1 is queued in _pending_interrupt_responses.
         lead2 = _lead(tmp_path / "s2")
         info2 = lead2.task_manager.add_task("root_s2", to_named_agent_type=None)
         _ask_requester(info2, started=NOW - timedelta(minutes=5), asked=NOW - timedelta(minutes=1))
-        lead2._interrupted_turn_sessions["root_s2"] = SimpleNamespace(
+        lead2.turn_execution.interrupted_turn_sessions["root_s2"] = SimpleNamespace(
             interrupts=[TaskSteeringInterruptRecord(interrupt_id="int_2", reason={"kind": "clarify"})],
             steering_id="steer_up",
             resuming=False,
@@ -865,7 +866,7 @@ def test_c13_interrupt_answer_routing_and_deduplication_all_four_sequences(
             lead2, task_info=info2, decoded=_person_steer("root_s2", "steer_ans1", "Use Q4."), blob_store=None
         )
         assert ans == ANSWER_TAKEN_LIVE
-        assert lead2._pending_interrupt_responses["root_s2"].steering_id == "steer_ans1"
+        assert lead2.turn_execution.pending_interrupt_responses["root_s2"].steering_id == "steer_ans1"
         assert task_steering_runtime.answers_waiting_question(lead2, info2) is False
         # Redelivery of steer_ans1 while queued is still deduplicated as duplicate_answer.
         assert (
@@ -879,8 +880,8 @@ def test_c13_interrupt_answer_routing_and_deduplication_all_four_sequences(
             lead2, task_info=info2, decoded=_person_steer("root_s2", "steer_follow2", "Keep it short."), blob_store=None
         )
         assert follow2 == "guidance_applied"
-        assert lead2._pending_interrupt_responses["root_s2"].steering_id == "steer_ans1"
-        assert [item.steering_id for item in lead2._pending_proactive_task_steering["root_s2"]] == ["steer_follow2"]
+        assert lead2.turn_execution.pending_interrupt_responses["root_s2"].steering_id == "steer_ans1"
+        assert [item.steering_id for item in lead2.turn_execution.pending_proactive_task_steering["root_s2"]] == ["steer_follow2"]
 
         # Sequence 3: Follow-up after restart-recovery ACCEPTED stops waiting on requester immediately.
         lead3 = _lead(tmp_path / "s3", enabled=False)
@@ -902,7 +903,7 @@ def test_c13_interrupt_answer_routing_and_deduplication_all_four_sequences(
         assert refused.value.reason == "task_closed"
 
         # Sequence 4: Redelivery of an already-taken answer after restart (empty in-memory seen set).
-        lead3._processed_task_steering_ids.clear()
+        lead3.turn_execution.processed_task_steering_ids.clear()
         # Works with mid-turn steering OFF (no false DeliveryRefused):
         assert (
             await apply_protocol1_task_steer(
@@ -919,7 +920,7 @@ def test_c13_interrupt_answer_routing_and_deduplication_all_four_sequences(
             )
             == "duplicate_answer"
         )
-        assert "root_s3" not in lead3._pending_proactive_task_steering
+        assert "root_s3" not in lead3.turn_execution.pending_proactive_task_steering
         assert len(forwarded) == before_fwd
 
         # Also prove INTERRUPT_RESUMED_EVENT ends the requester wait and deduplicates after restart.
@@ -1074,7 +1075,7 @@ def test_c15_deferred_pass_on_redelivery_after_root_completes_acks_cleanly(
             )
 
             # Case 2: restart + archival (in-memory seen cleared, task removed from active map and archived).
-            lead._processed_task_steering_ids.clear()
+            lead.turn_execution.processed_task_steering_ids.clear()
             archived_task = info.task
             lead.task_manager.task_state.tasks.pop("root_c15")
             lead.task_manager.get_task_from_db = lambda tid: (  # type: ignore[method-assign]
@@ -1226,9 +1227,11 @@ def test_f6_interrupt_response_transient_db_error_and_crash_before_resume(tmp_pa
         named_agent_type="TeamArchitect",
         task_manager=manager,
         logger=logging.getLogger("test.f6"),
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
-        _processed_task_steering_ids=set(),
+        turn_execution=AgentTurnExecutionState(
+            interrupted_turn_sessions={},
+            pending_interrupt_responses={},
+            processed_task_steering_ids=set(),
+        ),
         mid_turn_steering={"enabled": True},
         paused=True,
     )
@@ -1267,11 +1270,11 @@ def test_f6_interrupt_response_transient_db_error_and_crash_before_resume(tmp_pa
         assert info is not None
         with pytest.raises(RuntimeError, match="transient sqlite busy"):
             await apply_person_task_steer(agent, task_info=info, decoded=decoded, keep_files=_no_files)
-        assert "steer_f6_retry" not in agent._processed_task_steering_ids
+        assert "steer_f6_retry" not in agent.turn_execution.processed_task_steering_ids
         # Redelivery succeeds instead of returning duplicate_answer!
         res = await apply_person_task_steer(agent, task_info=info, decoded=decoded, keep_files=_no_files)
         assert res == ANSWER_TAKEN_RECOVERY
-        assert "steer_f6_retry" in agent._processed_task_steering_ids
+        assert "steer_f6_retry" in agent.turn_execution.processed_task_steering_ids
 
     asyncio.run(_run_a())
 
@@ -1295,7 +1298,8 @@ def test_f6_interrupt_response_transient_db_error_and_crash_before_resume(tmp_pa
         named_agent_type="TeamArchitect",
         task_manager=manager_b,
         logger=logging.getLogger("test.f6b"),
-        _interrupted_turn_sessions={
+        turn_execution=AgentTurnExecutionState(
+            interrupted_turn_sessions={
             "task_f6_b": StrandsInterruptedTurnSession(
                 task_id="task_f6_b",
                 strands=SimpleNamespace(agent=object()),
@@ -1310,8 +1314,9 @@ def test_f6_interrupt_response_transient_db_error_and_crash_before_resume(tmp_pa
                 steering_id="ask_b",
             )
         },
-        _pending_interrupt_responses={},
-        _processed_task_steering_ids=set(),
+            pending_interrupt_responses={},
+            processed_task_steering_ids=set(),
+        ),
         mid_turn_steering={"enabled": True},
         paused=True,
     )
@@ -1349,6 +1354,7 @@ def test_f6_interrupt_response_transient_db_error_and_crash_before_resume(tmp_pa
             team_id=TEAM,
             named_agent_type="TeamArchitect",
             task_manager=manager_restarted,
+            turn_execution=AgentTurnExecutionState(),
             logger=logging.getLogger("test.f6b.restart"),
             _protocol1_work_bridge=None,
         )
@@ -1390,8 +1396,10 @@ def test_f9_upstream_interrupt_on_protocol1_fails_cleanly_before_mutating_state(
         _agent_id_by_name={},
         named_agent_type_queue_map={},
         logger=logging.getLogger("test.f9"),
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
+        turn_execution=AgentTurnExecutionState(
+            interrupted_turn_sessions={},
+            pending_interrupt_responses={},
+        ),
     )
     bind_turn("task_f9")
     with pytest.raises(UnroutableTaskInterruptError):
@@ -1407,7 +1415,7 @@ def test_f9_upstream_interrupt_on_protocol1_fails_cleanly_before_mutating_state(
                 full_prompt="",
             )
         )
-    assert not agent._interrupted_turn_sessions
+    assert not agent.turn_execution.interrupted_turn_sessions
     info = manager.get_task_info("task_f9")
     assert info is not None and info.state == ProgressState.IN_PROGRESS
     assert not any(

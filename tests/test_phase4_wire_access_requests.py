@@ -50,6 +50,10 @@ from tests.broker_access_support import (
     use_broker_authority_verifier,
 )
 from tests.task_work_support import bind_task
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentTurnExecutionState,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _CANDIDATE_CEDAR_BINARIES = (
@@ -1249,7 +1253,7 @@ def test_request_access_wire_only_c03_and_withdraw_access_request_tool(
             authorization_config={"enabled": True, "cedar_binary_path": str(cedar_bin)},
             task_manager=task_manager,
             instance_root=None,
-            _runtime_loop=None,
+            turn_execution=AgentTurnExecutionState(runtime_loop=None),
             _protocol1_work_bridge=None,
         )
         set_agent_ref(no_bridge_lead)
@@ -1322,7 +1326,7 @@ async def test_c29_handed_down_wakes_live_waiter_even_with_production_control_ha
         await control_coord.handle_access_decision(
             decoded,
             verified,
-            agent=SimpleNamespace(id="worker-1", task_manager=None, _interrupted_turn_sessions={}),
+            agent=SimpleNamespace(id="worker-1", task_manager=None, turn_execution=AgentTurnExecutionState(interrupted_turn_sessions={})),
             team_id=TEAM,
             taken_over_from_agent_id=taken_over,
         )
@@ -2702,9 +2706,9 @@ async def test_wire_access_request_crash_retry_reuses_waiting_card_and_wakes_wit
     )
     fake_agent = SimpleNamespace(
         id="worker-2",
-        _runtime_loop=loop,
+        turn_execution=AgentTurnExecutionState(runtime_loop=loop),
         should_exit=asyncio.Event(),
-        _owned_tasks=set(),
+        pending_work=AgentPendingWorkState(owned_tasks=set()),
         task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(meta=None)),
     )
     with pytest.raises(InterruptException):
@@ -2816,9 +2820,9 @@ async def test_wire_access_request_live_resume_after_reuse_sends_nothing_for_den
         )
         fake_agent = SimpleNamespace(
             id="worker-1",
-            _runtime_loop=loop,
+            turn_execution=AgentTurnExecutionState(runtime_loop=loop),
             should_exit=asyncio.Event(),
-            _owned_tasks=set(),
+            pending_work=AgentPendingWorkState(owned_tasks=set()),
             task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(meta=None, custody_token=None)),
         )
 
@@ -2956,9 +2960,9 @@ async def test_wire_access_request_timeout_binds_interrupt_to_matching_stored_wa
         )
         fake_agent = SimpleNamespace(
             id="worker-2",
-            _runtime_loop=loop,
+            turn_execution=AgentTurnExecutionState(runtime_loop=loop),
             should_exit=asyncio.Event(),
-            _owned_tasks=set(),
+            pending_work=AgentPendingWorkState(owned_tasks=set()),
             task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(meta=None, custody_token=None)),
         )
         with caplog.at_level(logging.WARNING):

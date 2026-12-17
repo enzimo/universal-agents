@@ -27,7 +27,12 @@ from strands.interrupt import Interrupt, InterruptException
 from access_control.changes import ChangeApproval
 from access_control.entities import PersonPrincipal
 from custom_agents import access_runtime
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+)
 from custom_messages.contracts.access_v2 import AccessRequestV1, AccessReviewChoice, ChangeApprovalMode
 from custom_tools.providers.changes import apply_change
 from tests.task_work_support import bind_task, set_agent_ref
@@ -147,6 +152,9 @@ def change_agent(
     agent_type = "TeamArchitect" if is_team_lead else "CodeWritingAgent"
     team_id = config.gateway.team_id
     extra.setdefault("stores", AgentStoreRegistry())
+    extra.setdefault("pending_work", AgentPendingWorkState())
+    extra.setdefault("turn_execution", AgentTurnExecutionState())
+    extra.setdefault("strands_runtime", AgentStrandsRuntimeState())
     extra.setdefault("logger", logging.getLogger("test.change_agent"))
     return SimpleNamespace(
         id="agent_team_lead" if is_team_lead else "agent_specialist",

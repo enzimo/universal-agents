@@ -31,7 +31,10 @@ from custom_agents.turn_work_notes import ENDED_BY_OPEN, ENDED_BY_WAIT, note_det
 from custom_messages.contracts.routing_v1 import GatewayContext, ManagerEscalationContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+)
 
 LIMIT = 5
 
@@ -139,9 +142,9 @@ def _failing_agent(manager: TaskManager) -> SimpleNamespace:
         task_manager=manager,
         team_comms=SimpleNamespace(send_message=AsyncMock()),
         _send_task_error_response=AsyncMock(),
-        _notify_context_after_turn=AsyncMock(),
+        notify_context_after_turn=AsyncMock(),
         logger=logging.getLogger("task-wait-limit-test"),
-        _strands_agent=None,
+        strands_runtime=AgentStrandsRuntimeState(strands_agent=None),
         _custody_release=None,
         stores=AgentStoreRegistry(
             conversation_store=None,

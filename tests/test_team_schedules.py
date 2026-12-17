@@ -76,7 +76,11 @@ from tests.team_services_support import checked_reply, stand_in_frame
 from tests.test_message_contract import body_schema_file, validator
 from tests.test_pinned_memory_stale_edits import BACKENDS
 from tests.test_pinned_memory_stale_edits import _storage as backend_storage
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 
 TEAM = "team_schedules"
 PEOPLE = {"ada": ("member",), "bo": ("member",), "olu": ("admin",)}
@@ -1883,7 +1887,8 @@ def test_agent_created_schedules_from_member_chat_route_replies_and_chat_list(
             team_id=TEAM,
             is_team_lead=True,
             instance_timezone="UTC",
-            _scheduler_wake=_FakeWake(),
+            pending_work=AgentPendingWorkState(scheduler_wake=_FakeWake()),
+            turn_execution=AgentTurnExecutionState(),
             task_manager=bo_tm,
             test_task_id="task_current",
             logger=logging.getLogger("test.c27_bo"),
@@ -2040,7 +2045,8 @@ def test_agent_created_schedules_from_member_chat_route_replies_and_chat_list(
             team_id=TEAM,
             is_team_lead=True,
             instance_timezone="UTC",
-            _scheduler_wake=_FakeWake(),
+            pending_work=AgentPendingWorkState(scheduler_wake=_FakeWake()),
+            turn_execution=AgentTurnExecutionState(),
             task_manager=ada_tm,
             test_task_id="task_current",
             logger=logging.getLogger("test.c27_ada"),
