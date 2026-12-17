@@ -142,8 +142,8 @@ LiteLLM 1.113.4+ permits `filelock<5`, allowing the runtime to install patched
 package metadata or ignoring advisories. Before changing the LiteLLM or Strands
 lines, run the installed Strands/LiteLLM HTTP round-trip, startup and reasoning
 tests, the runtime-install check and the Python audits. The remaining
-major-version limits (`google-genai<3`, `huggingface-hub<1.29`) remain until
-their adapter contracts are deliberately updated and verified.
+major-version limit (`google-genai<3`) remains until its adapter contract is
+deliberately updated and verified.
 
 Strands 1.62+ makes model-call middleware public. Context-debug capture uses
 `agent.add_middleware` with `strands.middleware.InvokeModelStage.Wrap`, not the

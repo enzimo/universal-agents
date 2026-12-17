@@ -38,7 +38,7 @@ filelock>=4.5.3
 openai>=3.72.0,<4
 tiktoken>=0.13.0
 # Own the hf CLI contract and generated skill, previously only transitive.
-huggingface-hub>=1.28.0,<1.29
+huggingface-hub>=2.8.0,<3
 
 # Security
 cryptography>=51.0.1
