@@ -864,7 +864,15 @@ def run_supervised_bundle(
             )
 
 
+def _prepare_bundle_launcher_process() -> None:
+    """Wire all runtime ports and verify startup completeness before starting the bundle."""
+    from runtime_wiring import wire_launcher_ports
+
+    wire_launcher_ports()
+
+
 def main() -> int:
+    _prepare_bundle_launcher_process()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     materialize_secret_file_envs()
     args = build_parser().parse_args()

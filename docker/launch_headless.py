@@ -3156,7 +3156,15 @@ def message_hosts_to_approve(
     }
 
 
+def _prepare_launcher_process() -> None:
+    """Wire all runtime ports and verify startup completeness before launching headless services."""
+    from runtime_wiring import wire_launcher_ports
+
+    wire_launcher_ports()
+
+
 def main() -> int:
+    _prepare_launcher_process()
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )

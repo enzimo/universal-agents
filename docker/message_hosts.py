@@ -230,6 +230,13 @@ def refresh_host_bootstrap_credentials(
     return changed
 
 
+def _prepare_message_hosts_launcher() -> None:
+    """Wire launcher runtime ports before preparing trust or starting message host services."""
+    from runtime_wiring import wire_launcher_ports
+
+    wire_launcher_ports()
+
+
 def prepare_message_host_trust(
     layout: InstanceLayout,
     hosts: Mapping[str, ExpectedHost] | None = None,
@@ -248,6 +255,7 @@ def prepare_message_host_trust(
     credentials bound into ``expected-hosts.json``.
     """
 
+    _prepare_message_hosts_launcher()
     del teams
     layout.trust_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     installation = _installation_id(layout)

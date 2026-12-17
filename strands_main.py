@@ -983,8 +983,16 @@ def _ensure_config_ready(config_path: str | None) -> Optional[str]:
     return str(status.path)
 
 
+def _prepare_agent_process() -> None:
+    """Wire all runtime ports and verify startup completeness before starting an agent."""
+    from runtime_wiring import wire_agent_ports
+
+    wire_agent_ports()
+
+
 def run_with_args(args: argparse.Namespace) -> None:
     """Start a NATS-backed Strands agent from parsed CLI args."""
+    _prepare_agent_process()
     if args.env and load_dotenv:
         load_dotenv(args.env)
         logger.info(f"Loaded environment variables from {args.env}")

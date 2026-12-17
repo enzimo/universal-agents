@@ -4067,29 +4067,75 @@ _MAX_UA_KERNEL_PORT_PROTOCOL_MEMBERS = 10
 _ALLOWED_RUNTIME_WIRING_IMPORTERS: frozenset[str] = frozenset(
     {
         "assistant_cli",
-        "docker.distrust_compromised_roots",
         "docker.launch_headless",
         "docker.message_hosts",
         "docker.run_bundle",
         "strands_main",
     }
 )
-_ALLOWED_DYNAMIC_IMPORT_PREFIXES: tuple[str, ...] = (
-    "assistant_cli",
-    "docker.",
-    "runtime_wiring",
-    "strands_main",
-)
 _FROZEN_LIBRARY_DYNAMIC_IMPORT_SITES: frozenset[tuple[str, str]] = frozenset(
     {
         ("assistant_gateway/interactive_apps/__init__.py", "import_module"),
         ("assistant_gateway/interactive_apps/builtin_registry.py", "import_module"),
         ("custom_agents/agent_result_transformers.py", "import_module"),
-        ("custom_agents/litellm_runtime.py", "importlib.import_module"),
-        ("custom_messages/schema.py", "importlib.import_module"),
+        ("custom_agents/litellm_runtime.py", "import_module"),
+        ("custom_messages/schema.py", "import_module"),
         ("storage/__init__.py", "import_module"),
     }
 )
+_DYNAMIC_IMPORT_TARGET_FUNCS: frozenset[str] = frozenset(
+    {
+        "import_module",
+        "__import__",
+        "spec_from_file_location",
+        "module_from_spec",
+        "run_module",
+        "run_path",
+        "resolve_name",
+    }
+)
+_DYNAMIC_IMPORT_TARGET_MODULES: frozenset[str] = frozenset(
+    {
+        "importlib",
+        "importlib.util",
+        "builtins",
+        "runpy",
+        "pkgutil",
+    }
+)
+# Explicit entry-point -> (prepare_helper, expected_wire_fn, ProcessKind) table (C08).
+_REQUIRED_ENTRY_POINT_WIRING: tuple[tuple[str, str, str, str, str], ...] = (
+    ("strands_main", "run_with_args", "_prepare_agent_process", "wire_agent_ports", "AGENT"),
+    ("assistant_cli", "_run_gateway_services", "_prepare_gateway_process", "wire_gateway_ports", "GATEWAY"),
+    ("assistant_cli", "_run_adapter_host_service", "_prepare_adapter_host_process", "wire_adapter_host_ports", "ADAPTER_HOST"),
+    ("assistant_cli", "_run_secure_tool_broker_service", "_prepare_broker_process", "wire_broker_ports", "BROKER"),
+    ("assistant_cli", "_run_team_services_service", "_prepare_team_services_process", "wire_team_services_ports", "TEAM_SERVICES"),
+    ("assistant_cli", "_run_installation_authority_service", "_prepare_authority_process", "wire_authority_ports", "AUTHORITY"),
+    ("assistant_cli", "_run_execution_controller_service", "_prepare_execution_controller_process", "wire_execution_controller_ports", "EXECUTION_CONTROLLER"),
+    ("assistant_cli", "_upgrade_authority_tokens", "_prepare_upgrade_child_process", "wire_upgrade_child_ports", "UPGRADE_CHILD"),
+    ("assistant_cli", "_upgrade_gateway_work", "_prepare_upgrade_child_process", "wire_upgrade_child_ports", "UPGRADE_CHILD"),
+    ("assistant_cli", "_upgrade_adapter_host_files", "_prepare_upgrade_child_process", "wire_upgrade_child_ports", "UPGRADE_CHILD"),
+    ("assistant_cli", "main", "_prepare_cli_process", "wire_cli_ports", "CLI"),
+    ("docker.launch_headless", "main", "_prepare_launcher_process", "wire_launcher_ports", "LAUNCHER"),
+    ("docker.run_bundle", "main", "_prepare_bundle_launcher_process", "wire_launcher_ports", "LAUNCHER"),
+    ("docker.message_hosts", "prepare_message_host_trust", "_prepare_message_hosts_launcher", "wire_launcher_ports", "LAUNCHER"),
+)
+# Entry module closure seeds per ProcessKind used to verify PortSlot.required_for reachability (C09).
+_PROCESS_KIND_REACHABILITY_SEEDS: dict[str, tuple[str, ...]] = {
+    "AGENT": ("strands_main",),
+    "GATEWAY": ("assistant_gateway.gateway",),
+    "ADAPTER_HOST": ("assistant_gateway.adapter_host",),
+    "BROKER": ("secure_tool_broker.service",),
+    "TEAM_SERVICES": ("team_services.process",),
+    "AUTHORITY": ("installation_authority.process",),
+    "EXECUTION_CONTROLLER": ("runtime_hosting.controller_service",),
+    "UPGRADE_CHILD": ("instance_upgrades", "team_transfer.cli"),
+    "LAUNCHER": ("docker.launch_headless", "docker.run_bundle", "docker.message_hosts"),
+    "CLI": ("assistant_cli",),
+}
+# Explicit allowlist for (slot_name, ProcessKind_name) pairs where a module is imported
+# transitively by a process kind whose code paths never call that slot, with rationale (C09).
+_PORT_SLOT_UNREACHABLE_ALLOWLIST: dict[tuple[str, str], str] = {}
 
 
 def _collect_type_checking_imports(tree: ast.AST, *, pkg: str) -> list[str]:
@@ -4295,19 +4341,61 @@ def test_cross_layer_edges_respect_layer_order() -> None:
     )
 
 
+def _find_dynamic_import_uses(tree: ast.Module) -> set[str]:
+    """Find calls or references to dynamic import helpers, tracking import aliases (C11)."""
+    fn_aliases: dict[str, str] = {"__import__": "__import__"}
+    mod_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in _DYNAMIC_IMPORT_TARGET_MODULES or alias.name.startswith("importlib."):
+                    mod_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if node.module in _DYNAMIC_IMPORT_TARGET_MODULES or node.module.startswith("importlib"):
+                for alias in node.names:
+                    if alias.name in _DYNAMIC_IMPORT_TARGET_FUNCS:
+                        fn_aliases[alias.asname or alias.name] = alias.name
+                    elif alias.name == "util" and node.module == "importlib":
+                        mod_aliases.add(alias.asname or alias.name)
+
+    hits: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in fn_aliases:
+                hits.add(fn_aliases[node.func.id])
+            elif isinstance(node.func, ast.Attribute) and node.func.attr in _DYNAMIC_IMPORT_TARGET_FUNCS:
+                base = ast.unparse(node.func.value)
+                if (
+                    base in mod_aliases
+                    or base in _DYNAMIC_IMPORT_TARGET_MODULES
+                    or any(base.startswith(ma + ".") for ma in mod_aliases)
+                ):
+                    hits.add(node.func.attr)
+        elif isinstance(node, ast.Attribute) and node.attr in _DYNAMIC_IMPORT_TARGET_FUNCS:
+            base = ast.unparse(node.value)
+            if (
+                base in mod_aliases
+                or base in _DYNAMIC_IMPORT_TARGET_MODULES
+                or any(base.startswith(ma + ".") for ma in mod_aliases)
+            ):
+                hits.add(node.attr)
+        elif isinstance(node, ast.Name) and node.id in fn_aliases and isinstance(node.ctx, ast.Load):
+            hits.add(fn_aliases[node.id])
+    return hits
+
+
 def test_dynamic_imports_are_confined_to_entry_points_and_allowlist() -> None:
-    """Forbid unapproved importlib.import_module / __import__ calls in library packages (C05)."""
+    """Forbid unapproved dynamic-import helpers in non-DPc library packages, alias-aware (C05, C11)."""
+    from tests.layer_order_map import EXPLICIT_MODULE_DP, SINGLE_DP_PACKAGE_MAP
+
     seen_library: set[tuple[str, str]] = set()
     for mod, path in sorted(_production_module_map().items()):
-        if mod in {"assistant_cli", "strands_main"} or mod.startswith(_ALLOWED_DYNAMIC_IMPORT_PREFIXES):
+        dp = EXPLICIT_MODULE_DP.get(mod) or SINGLE_DP_PACKAGE_MAP.get(mod.split(".", 1)[0])
+        if dp == "DPc":
             continue
         rel = path.relative_to(REPO_ROOT).as_posix()
-        for node in ast.walk(_parsed_ast(path)):
-            if not isinstance(node, ast.Call):
-                continue
-            fn = ast.unparse(node.func)
-            if fn in {"__import__", "importlib.import_module", "import_module"}:
-                seen_library.add((rel, fn))
+        for target_fn in _find_dynamic_import_uses(_parsed_ast(path)):
+            seen_library.add((rel, target_fn))
     new_sites = sorted(seen_library - _FROZEN_LIBRARY_DYNAMIC_IMPORT_SITES)
     assert not new_sites, f"New dynamic import site(s) outside DPc entry points: {new_sites}"
     stale_sites = sorted(_FROZEN_LIBRARY_DYNAMIC_IMPORT_SITES - seen_library)
@@ -4334,38 +4422,241 @@ def test_runtime_wiring_has_zero_library_importers() -> None:
     assert not docker_edges, f"runtime_wiring imports docker (creates cycle with launchers): {docker_edges}"
 
 
+def test_dpc_overrides_have_only_entry_point_importers() -> None:
+    """Every DPc-mapped module inside a non-DPc package has zero non-DPc importers (C12)."""
+    from tests.layer_order_map import EXPLICIT_MODULE_DP, SINGLE_DP_PACKAGE_MAP
+
+    graph = _runtime_module_graph()
+    dpc_entry_pkgs = frozenset({"assistant_cli", "runtime_wiring", "strands_main", "vulture_whitelist"})
+    offenders: list[tuple[str, str]] = []
+    for mod, dp in sorted(EXPLICIT_MODULE_DP.items()):
+        if dp != "DPc":
+            continue
+        if mod.split(".", 1)[0] in dpc_entry_pkgs:
+            continue
+        for src, targets in sorted(graph.items()):
+            if mod not in targets:
+                continue
+            src_dp = EXPLICIT_MODULE_DP.get(src) or SINGLE_DP_PACKAGE_MAP.get(src.split(".", 1)[0])
+            if src_dp != "DPc":
+                offenders.append((src, mod))
+    assert not offenders, f"Non-DPc module(s) import DPc entry-point override(s): {offenders}"
+
+
+def _resolve_port_slot_aliases(tree: ast.Module) -> tuple[set[str], set[str]]:
+    """Return (direct_PortSlot_aliases, module_aliases_for_port_slot) in a module (C09)."""
+    direct: set[str] = set()
+    mod_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "ua_kernel.port_slot":
+                    mod_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "ua_kernel.port_slot":
+            for alias in node.names:
+                if alias.name == "PortSlot":
+                    direct.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "ua_kernel":
+            for alias in node.names:
+                if alias.name == "port_slot":
+                    mod_aliases.add(alias.asname or alias.name)
+    return direct, mod_aliases
+
+
+def _is_port_slot_call(call: ast.Call, direct: set[str], mod_aliases: set[str]) -> bool:
+    func = call.func
+    if isinstance(func, ast.Subscript):
+        func = func.value
+    if isinstance(func, ast.Name) and func.id in direct:
+        return True
+    if isinstance(func, ast.Attribute) and func.attr == "PortSlot":
+        base = ast.unparse(func.value)
+        if base in mod_aliases or base == "ua_kernel.port_slot":
+            return True
+    return False
+
+
+def _extract_literal_process_kinds(expr: ast.expr) -> set[str] | None:
+    """Extract ProcessKind member names from a literal frozenset({ProcessKind.X, ...}) expression."""
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "frozenset"
+        and len(expr.args) == 1
+        and isinstance(expr.args[0], (ast.Set, ast.Tuple, ast.List))
+    ):
+        elts = expr.args[0].elts
+    elif isinstance(expr, (ast.Set, ast.Tuple, ast.List)):
+        elts = expr.elts
+    else:
+        return None
+    names: set[str] = set()
+    for elt in elts:
+        if isinstance(elt, ast.Attribute) and isinstance(elt.value, ast.Name) and elt.value.id == "ProcessKind":
+            names.add(elt.attr)
+        else:
+            return None
+    return names
+
+
+def _transitive_closure(graph: dict[str, set[str]], seeds: tuple[str, ...]) -> set[str]:
+    visited: set[str] = set()
+    stack = [seed for seed in seeds if seed in graph]
+    while stack:
+        current = stack.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        for nxt in graph.get(current, ()):
+            if nxt not in visited:
+                stack.append(nxt)
+    return visited
+
+
 def test_every_port_slot_is_registered_in_runtime_wiring() -> None:
-    """Every module-level PortSlot instantiated in production must be listed in ALL_PORT_SLOTS (C01)."""
+    """Enforce alias-aware PortSlot module-scope declaration, non-empty required_for, registration, and reachability (C01, C09)."""
     from runtime_wiring import ALL_PORT_SLOTS
 
-    declared_slot_names: set[str] = set()
-    for path in sorted(_production_module_map().values()):
+    declared_slots: dict[str, tuple[str, set[str]]] = {}
+    nested_violations: list[str] = []
+
+    for mod, path in sorted(_production_module_map().items()):
+        if mod == "ua_kernel.port_slot":
+            continue
         tree = _parsed_ast(path)
+        direct, mod_aliases = _resolve_port_slot_aliases(tree)
+        if not direct and not mod_aliases:
+            continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+
+        top_level_calls: set[int] = set()
         for stmt in tree.body:
             value: ast.expr | None = None
             if isinstance(stmt, ast.Assign):
                 value = stmt.value
             elif isinstance(stmt, ast.AnnAssign):
                 value = stmt.value
-            if not isinstance(value, ast.Call):
+            if not isinstance(value, ast.Call) or not _is_port_slot_call(value, direct, mod_aliases):
                 continue
-            fn_name = ast.unparse(value.func).rsplit(".", 1)[-1]
-            if fn_name != "PortSlot":
-                continue
+            top_level_calls.add(id(value))
             slot_name: str | None = None
             if value.args and isinstance(value.args[0], ast.Constant) and isinstance(value.args[0].value, str):
                 slot_name = value.args[0].value
-            else:
-                for kw in value.keywords:
-                    if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
-                        slot_name = kw.value.value
-            assert slot_name, f"{path.relative_to(REPO_ROOT)}:{stmt.lineno} PortSlot missing string literal name"
-            assert slot_name not in declared_slot_names, f"Duplicate PortSlot name {slot_name!r}"
-            declared_slot_names.add(slot_name)
+            required_kinds: set[str] | None = None
+            for kw in value.keywords:
+                if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                    slot_name = kw.value.value
+                elif kw.arg == "required_for":
+                    required_kinds = _extract_literal_process_kinds(kw.value)
+            assert slot_name, f"{rel}:{stmt.lineno} PortSlot missing string literal name"
+            assert required_kinds, (
+                f"{rel}:{stmt.lineno} PortSlot {slot_name!r} must specify a non-empty literal "
+                "frozenset({ProcessKind.X, ...}) for required_for"
+            )
+            assert slot_name not in declared_slots, f"Duplicate PortSlot name {slot_name!r}"
+            declared_slots[slot_name] = (mod, required_kinds)
+
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and id(node) not in top_level_calls
+                and _is_port_slot_call(node, direct, mod_aliases)
+            ):
+                nested_violations.append(f"{rel}:{node.lineno} PortSlot constructed outside module scope")
+
+    assert not nested_violations, "PortSlot construction outside module scope:\n" + "\n".join(nested_violations)
 
     registered_names = {slot.name for slot in ALL_PORT_SLOTS}
     assert len(registered_names) == len(ALL_PORT_SLOTS), "Duplicate PortSlot entry in ALL_PORT_SLOTS"
-    missing = sorted(declared_slot_names - registered_names)
+    missing = sorted(set(declared_slots) - registered_names)
     assert not missing, f"PortSlot(s) missing from runtime_wiring.bootstrap.ALL_PORT_SLOTS: {missing}"
-    stale = sorted(registered_names - declared_slot_names)
+    stale = sorted(registered_names - set(declared_slots))
     assert not stale, f"Stale PortSlot(s) in runtime_wiring.bootstrap.ALL_PORT_SLOTS: {stale}"
+
+    # Reachability check (C09): any process kind whose transitive import closure reaches a
+    # slot-declaring module must appear in that slot's required_for (or explicit allowlist).
+    graph = _runtime_module_graph()
+    reachability_gaps: list[str] = []
+    used_allowlist: set[tuple[str, str]] = set()
+    for kind_name, seeds in sorted(_PROCESS_KIND_REACHABILITY_SEEDS.items()):
+        closure = _transitive_closure(graph, seeds)
+        for slot_name, (slot_mod, declared_kinds) in sorted(declared_slots.items()):
+            if slot_mod not in closure or kind_name in declared_kinds:
+                continue
+            if (slot_name, kind_name) in _PORT_SLOT_UNREACHABLE_ALLOWLIST:
+                used_allowlist.add((slot_name, kind_name))
+                continue
+            reachability_gaps.append(
+                f"ProcessKind.{kind_name} transitively imports {slot_mod} which declares "
+                f"PortSlot {slot_name!r}, but {kind_name} is missing from required_for"
+            )
+    assert not reachability_gaps, "PortSlot required_for reachability gap(s):\n" + "\n".join(reachability_gaps)
+    stale_allowlist = sorted(set(_PORT_SLOT_UNREACHABLE_ALLOWLIST) - used_allowlist)
+    assert not stale_allowlist, f"Stale _PORT_SLOT_UNREACHABLE_ALLOWLIST entries — remove: {stale_allowlist}"
+
+
+def test_process_entry_points_wire_ports_before_serving() -> None:
+    """Every real process entry point must call its _prepare_* -> wire_<kind>_ports() before serving (C08)."""
+    modules = _production_module_map()
+    for mod_name, entry_fn_name, prepare_fn_name, expected_wire_fn, _kind_name in _REQUIRED_ENTRY_POINT_WIRING:
+        assert mod_name in modules, f"Entry-point module {mod_name!r} missing"
+        tree = _parsed_ast(modules[mod_name])
+        funcs = {
+            node.name: node
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        assert prepare_fn_name in funcs, f"{mod_name}.{prepare_fn_name} missing"
+        assert entry_fn_name in funcs, f"{mod_name}.{entry_fn_name} missing"
+
+        # 1. Verify prepare helper calls expected wire_<kind>_ports().
+        prepare_calls = {
+            ast.unparse(sub.func).rsplit(".", 1)[-1]
+            for sub in ast.walk(funcs[prepare_fn_name])
+            if isinstance(sub, ast.Call)
+        }
+        assert expected_wire_fn in prepare_calls, (
+            f"{mod_name}.{prepare_fn_name} does not call {expected_wire_fn}()"
+        )
+
+        # 2. Verify entry function calls prepare_fn_name before any await, service start, or subcommand dispatch.
+        entry_node = funcs[entry_fn_name]
+        body = list(entry_node.body)
+        if (
+            body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
+            body = body[1:]
+
+        prepare_stmt_idx: int | None = None
+        for idx, stmt in enumerate(body):
+            called = {
+                ast.unparse(sub.func).rsplit(".", 1)[-1]
+                for sub in ast.walk(stmt)
+                if isinstance(sub, ast.Call)
+            }
+            if prepare_fn_name in called:
+                prepare_stmt_idx = idx
+                break
+        assert prepare_stmt_idx is not None, (
+            f"{mod_name}.{entry_fn_name} never calls {prepare_fn_name}()"
+        )
+        # No await, loop, or service-launch statement may precede the prepare call.
+        for earlier in body[:prepare_stmt_idx]:
+            for sub in ast.walk(earlier):
+                assert not isinstance(sub, ast.Await), (
+                    f"{mod_name}.{entry_fn_name} awaits before calling {prepare_fn_name}()"
+                )
+        # For assistant_cli.main, only parser construction and parse_args may precede _prepare_cli_process().
+        if (mod_name, entry_fn_name) == ("assistant_cli", "main"):
+            assert prepare_stmt_idx <= 2, (
+                f"assistant_cli.main must call _prepare_cli_process() immediately after parse_args() "
+                f"(found at statement index {prepare_stmt_idx})"
+            )
+        else:
+            assert prepare_stmt_idx == 0, (
+                f"{mod_name}.{entry_fn_name} must call {prepare_fn_name}() as its first statement "
+                f"(found at statement index {prepare_stmt_idx})"
+            )

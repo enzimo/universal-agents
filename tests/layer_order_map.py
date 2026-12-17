@@ -1,4 +1,12 @@
-"""Explicit 19-DP and 45-package layer-order maps and shrink-only upward-edge ratchets (Phase 3B)."""
+"""Explicit 19-DP and 46-package layer-order maps and shrink-only upward-edge ratchets (Phase 3B).
+
+Note on 423 -> 402 baseline delta (C12): the initial exploratory count (423) placed the four
+process-launcher modules in ``docker/`` (``docker.launch_headless``, ``docker.run_bundle``,
+``docker.message_hosts``, ``docker.distrust_compromised_roots``) in ``DP9s``, which flagged
+their 21 downward launcher imports into ``DP3``/``DP12``/``DP1``/``DP7a``/``DP10`` as upward.
+Mapping those four process launchers to ``DPc`` (verified zero non-DPc importers by
+``test_dpc_overrides_have_only_entry_point_importers``) yields the exact 402-edge baseline.
+"""
 
 from __future__ import annotations
 
@@ -64,13 +72,13 @@ PACKAGE_LAYER_ORDER: tuple[str, ...] = (
     'assistant_gateway',
     'team_services',
     'custom_tools',
+    'mcp',  # Standalone MCP server scripts (DP7a; imports only mcp_control and custom_agents; zero importers).
     'team_transfer',
     'instance_upgrades',
     'runtime_wiring',
     'docker',
     'strands_main',
     'assistant_cli',
-    'mcp',
     'vulture_whitelist',
 )
 PACKAGE_LAYER_INDEX: dict[str, int] = {pkg: idx for idx, pkg in enumerate(PACKAGE_LAYER_ORDER)}

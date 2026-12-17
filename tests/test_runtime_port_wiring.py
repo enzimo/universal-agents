@@ -1,4 +1,4 @@
-"""Tests for fail-closed PortSlot mechanics, startup wiring completeness, and per-process wiring (C01, C07)."""
+"""Tests for fail-closed PortSlot mechanics, startup wiring completeness, and real entry-point wiring (C01, C07, C08, C10)."""
 
 from __future__ import annotations
 
@@ -35,10 +35,14 @@ class _ImplB:
         return "b"
 
 
-def test_port_slot_fails_closed_with_unwired_port_error() -> None:
+def test_port_slot_fails_closed_and_has_no_optional_fallback() -> None:
+    assert not hasattr(PortSlot, "get_optional"), "get_optional() must stay deleted (C10 / A2)"
+
+    with pytest.raises(ValueError, match="at least one ProcessKind"):
+        PortSlot("sample.empty", required_for=frozenset())
+
     slot: PortSlot[_SamplePort] = PortSlot("sample.port", required_for=frozenset({ProcessKind.AGENT}))
     assert not slot.is_bound()
-    assert slot.get_optional() is None
 
     with pytest.raises(UnwiredPortError) as exc_info:
         slot.require()
@@ -47,24 +51,29 @@ def test_port_slot_fails_closed_with_unwired_port_error() -> None:
     assert "sample.port" in str(exc_info.value)
 
 
-def test_port_slot_bind_override_and_thread_safety() -> None:
-    slot: PortSlot[_SamplePort] = PortSlot("sample.override")
+def test_port_slot_bind_is_idempotent_for_same_object_and_rejects_different_object() -> None:
+    slot: PortSlot[_SamplePort] = PortSlot("sample.rebind", required_for=frozenset({ProcessKind.AGENT}))
     impl_a = _ImplA()
     impl_b = _ImplB()
 
     slot.bind(impl_a)
-    assert slot.is_bound()
-    assert slot.require().ping() == "a"
+    slot.bind(impl_a)  # Idempotent for the exact same instance.
+    assert slot.require() is impl_a
 
+    with pytest.raises(RuntimeError, match="already bound to a different implementation"):
+        slot.bind(impl_b)
+    assert slot.require() is impl_a
+
+    # Tests use override() for scoped replacement and clean restoration.
     with slot.override(impl_b):
-        assert slot.require().ping() == "b"
-    assert slot.require().ping() == "a"
+        assert slot.require() is impl_b
+    assert slot.require() is impl_a
 
     with pytest.raises(ValueError, match="boom"):
         with slot.override(None):
             assert not slot.is_bound()
             raise ValueError("boom")
-    assert slot.require().ping() == "a"
+    assert slot.require() is impl_a
 
     errors: list[BaseException] = []
 
@@ -105,7 +114,6 @@ def test_assert_ports_wired_fails_closed_when_required_slot_unbound(
     with pytest.raises(UnwiredPortError, match="test.required.agent"):
         assert_ports_wired(ProcessKind.AGENT)
 
-    # Binding satisfies AGENT while BROKER still fails closed.
     unbound_slot.bind(_ImplA())
     assert_ports_wired(ProcessKind.AGENT)
     with pytest.raises(UnwiredPortError, match="test.required.broker"):
@@ -113,25 +121,43 @@ def test_assert_ports_wired_fails_closed_when_required_slot_unbound(
 
 
 def test_clear_all_port_slots_fixture_clears_and_restores(clear_all_port_slots: None) -> None:
-    # Fixture clears all registered slots without breaking session wiring afterward.
     for kind in ProcessKind:
         wire_ports(kind)
         assert_ports_wired(kind)
 
 
-@pytest.mark.parametrize("kind", list(ProcessKind))
-def test_process_kind_wiring_succeeds_in_fresh_interpreter_without_conftest(
+@pytest.mark.parametrize(
+    ("entry_module", "prepare_fn", "kind"),
+    (
+        ("strands_main", "_prepare_agent_process", ProcessKind.AGENT),
+        ("assistant_cli", "_prepare_gateway_process", ProcessKind.GATEWAY),
+        ("assistant_cli", "_prepare_adapter_host_process", ProcessKind.ADAPTER_HOST),
+        ("assistant_cli", "_prepare_broker_process", ProcessKind.BROKER),
+        ("assistant_cli", "_prepare_team_services_process", ProcessKind.TEAM_SERVICES),
+        ("assistant_cli", "_prepare_authority_process", ProcessKind.AUTHORITY),
+        ("assistant_cli", "_prepare_execution_controller_process", ProcessKind.EXECUTION_CONTROLLER),
+        ("assistant_cli", "_prepare_upgrade_child_process", ProcessKind.UPGRADE_CHILD),
+        ("assistant_cli", "_prepare_cli_process", ProcessKind.CLI),
+        ("docker.launch_headless", "_prepare_launcher_process", ProcessKind.LAUNCHER),
+        ("docker.run_bundle", "_prepare_bundle_launcher_process", ProcessKind.LAUNCHER),
+        ("docker.message_hosts", "_prepare_message_hosts_launcher", ProcessKind.LAUNCHER),
+    ),
+)
+def test_real_entry_point_prepare_wires_ports_in_fresh_interpreter_without_conftest(
+    entry_module: str,
+    prepare_fn: str,
     kind: ProcessKind,
 ) -> None:
-    """Every process kind's startup wiring runs cleanly without tests/conftest.py (C01)."""
+    """Every real entry point's startup helper wires its ProcessKind without tests/conftest.py (C01, C08)."""
     probe = f"""
+import importlib
 import sys
 from ua_kernel.ports.errors import ProcessKind
-from runtime_wiring import assert_ports_wired, wire_ports
+from runtime_wiring import assert_ports_wired
 
-kind = ProcessKind({kind.value!r})
-wire_ports(kind)
-assert_ports_wired(kind)
+mod = importlib.import_module({entry_module!r})
+getattr(mod, {prepare_fn!r})()
+assert_ports_wired(ProcessKind({kind.value!r}))
 assert "tests.conftest" not in sys.modules
 """
     completed = subprocess.run(
