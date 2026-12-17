@@ -54,7 +54,9 @@ NATS_DECISION_ENV_NAMES = (ENV_NATS_SERVERS, ENV_NATS_URL)
 
 # Generated names the environment does not have to hold: only Google Workspace sign-in
 # needs the keyring password (the broker says so when it is missing).
-_NOT_REQUIRED_INTERNAL_NAMES = frozenset({"GOG_KEYRING_PASSWORD"})
+_NOT_REQUIRED_INTERNAL_NAMES = frozenset(
+    {"GOG_KEYRING_PASSWORD", "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN"}
+)
 # Secrets a channel names but does not need to start: the Photon sidecar token
 # is made fresh at each start when unset.
 _OPTIONAL_CHANNEL_SECRETS = frozenset({"PHOTON_SIDECAR_TOKEN"})
@@ -63,6 +65,7 @@ _INTERNAL_PURPOSES: dict[str, str] = {
     "ACTIVITY_COLLECTOR_USER_TOKEN": "Opens the activity collector's user pages.",
     "ACTIVITY_COLLECTOR_ADMIN_TOKEN": "Opens the activity collector's admin pages.",
     "ACTIVITY_COLLECTOR_INGEST_TOKEN": "Lets agents send activity events to the collector.",
+    "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN": "Lets authorized agents read scoped telemetry summaries from the collector.",
     "WEB_CHAT_AUTH_TOKEN": "The token people use to sign in to Web Chat.",
     "POSTGRES_DSN": "Connection string for the PostgreSQL database.",
     "SECURE_TOOL_BROKER_TOKEN": "The secure tool broker's secret; every process gets a token made from it.",

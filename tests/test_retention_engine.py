@@ -111,7 +111,7 @@ def test_declarative_rule_catalog_has_unique_ids_single_table_owners_and_advisor
     assert rule_by_id("delegated_tasks").postgres_write_lock_key == DELEGATED_TASKS_WRITE_LOCK_KEY
     assert len(rules_for_owner(RetentionProcess.MANAGER)) >= 15
     assert len(rules_for_owner(RetentionProcess.GATEWAY)) == 9
-    assert len(rules_for_owner(RetentionProcess.ACTIVITY_COLLECTOR)) == 1
+    assert len(rules_for_owner(RetentionProcess.ACTIVITY_COLLECTOR)) == 4
     assert len(rules_for_owner(RetentionProcess.ADAPTER_CLIENT)) == 2
 
 

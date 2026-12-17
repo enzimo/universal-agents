@@ -88,10 +88,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
     "apply_onboarding_template": ("assistant_gateway.onboarding_engine", "apply_onboarding_template"),
     "apply_sealbox_cli_env": ("secure_tool_broker.sealbox_runtime", "apply_sealbox_cli_env"),
     "bootstrap_instance": ("assistant_gateway.bootstrap", "bootstrap_instance"),
-    "build_collector_runtime_settings": (
-        "runtime_settings.runtime_config",
-        "build_collector_runtime_settings",
-    ),
     "build_embedding_profile_spec": (
         "custom_agents.memory_graph_embedding_profile_runtime",
         "build_embedding_profile_spec",
@@ -111,6 +107,10 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
     "build_python_adapter_host_runtime": (
         "assistant_gateway.adapter_host.remote_host",
         "build_python_adapter_host_runtime",
+    ),
+    "build_telemetry_serve_command": (
+        "activity_collector.binary",
+        "build_telemetry_serve_command",
     ),
     "configure_broker_credential_environment": (
         "secure_tool_broker.credential_state",
@@ -136,6 +136,14 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
     "environment_secret_values": (
         "runtime_settings.instance_secrets",
         "environment_secret_values",
+    ),
+    "exec_or_run_telemetry_serve": (
+        "docker.launch_headless",
+        "exec_or_run_telemetry_serve",
+    ),
+    "inject_collector_postgres_dsn": (
+        "activity_collector.binary",
+        "inject_collector_postgres_dsn",
     ),
     "inspect_instance_config_version": (
         "runtime_settings.instance_config",
@@ -187,8 +195,12 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
         "ua_kernel.broker_defaults",
         "resolve_secure_tool_broker_internal_base_url",
     ),
-    "run_activity_collector": ("activity_collector.service", "run_activity_collector"),
+    "resolve_telemetry_binary": ("activity_collector.binary", "resolve_telemetry_binary"),
     "run_secure_tool_broker": ("secure_tool_broker.service", "run_secure_tool_broker"),
+    "run_telemetry_cli_subprocess": (
+        "docker.launch_headless",
+        "run_telemetry_cli_subprocess",
+    ),
     "seed_default_gateway_user": ("assistant_gateway.bootstrap", "seed_default_gateway_user"),
     "team_id_answer": ("assistant_gateway.onboarding_engine", "team_id_answer"),
     "write_onboarding_report": (
@@ -1919,6 +1931,33 @@ def build_parser() -> argparse.ArgumentParser:
         else:
             p.add_argument("peer_id", help="External peer identifier.")
             p.add_argument("--note", default=None)
+
+    telemetry_parser = subparsers.add_parser(
+        "telemetry",
+        help=(
+            "Inspect telemetry, manage frozen analysis scopes, run doctor checks, "
+            "or back up SQLite storage via the Rust ua-telemetry CLI."
+        ),
+    )
+    telemetry_parser.add_argument(
+        "--config",
+        default=None,
+        help="Path to instance_config.yaml (resolves collector DB, state dir, and team_id).",
+    )
+    telemetry_parser.add_argument(
+        "--env",
+        default=None,
+        help="Optional path to team.env to load before resolving collector storage settings.",
+    )
+    telemetry_parser.add_argument(
+        "telemetry_args",
+        nargs=argparse.REMAINDER,
+        help=(
+            "Subcommand and flags passed to ua-telemetry "
+            "(e.g. summary --json, actions --tool web_search, usage --group-by model, "
+            "observations, traces, trace <id>, scope create --name <name>, doctor --full, backup <dest>)."
+        ),
+    )
 
     return parser
 
@@ -4588,8 +4627,173 @@ async def _run_adapter_host_service(
 async def _run_activity_collector_service(
     config_path: str, *, env_path: str | None = None
 ) -> None:
+    from runtime_hosting.manifest_rendering import (
+        render_activity_collector_runtime_manifest,
+        write_runtime_manifest,
+    )
+    from runtime_hosting.manifests import RUNTIME_MANIFEST_FILENAMES
+
     config = _load_gateway_instance_config(config_path, env_path=env_path)
-    await _lazy("run_activity_collector")(_lazy("build_collector_runtime_settings")(config))
+    try:
+        command = _lazy("build_telemetry_serve_command")()
+    except FileNotFoundError as exc:
+        raise SystemExit(str(exc)) from exc
+
+    manifest = render_activity_collector_runtime_manifest(config)
+    manifests_dir = config.instance_root_path / "runtime" / "service-manifests"
+    manifest_path = write_runtime_manifest(
+        manifest,
+        manifests_dir / RUNTIME_MANIFEST_FILENAMES["activity_collector"],
+    )
+
+    child_env = dict(os.environ)
+    child_env["UA_RUNTIME_MANIFEST"] = str(manifest_path)
+    _lazy("inject_collector_postgres_dsn")(config, child_env, source_env=child_env)
+
+    # C69 / C77(3): Delegate OS process replacement/supervision to docker.launch_headless.
+    await _lazy("exec_or_run_telemetry_serve")(command, child_env)
+
+
+def _extract_wrapper_flag(
+    args: list[str], flag: str
+) -> tuple[str | None, list[str]]:
+    """Extract optional ``--config`` / ``--env`` if placed after the telemetry subcommand."""
+    extracted: str | None = None
+    kept: list[str] = []
+    i = 0
+    while i < len(args):
+        token = args[i]
+        if token == flag and i + 1 < len(args):
+            extracted = args[i + 1]
+            i += 2
+            continue
+        if token.startswith(f"{flag}="):
+            extracted = token.split("=", 1)[1]
+            i += 1
+            continue
+        kept.append(token)
+        i += 1
+    return extracted, kept
+
+
+def _has_any_flag(args: list[str], names: tuple[str, ...]) -> bool:
+    for token in args:
+        if token == "--":
+            break
+        base = token.split("=", 1)[0]
+        if base in names:
+            return True
+    return False
+
+
+def _insert_before_double_dash(args: list[str], extra: list[str]) -> list[str]:
+    """Insert auto-injected wrapper flags before the first ``--`` separator (F17)."""
+    if not extra:
+        return args
+    try:
+        sep = args.index("--")
+    except ValueError:
+        return [*args, *extra]
+    return [*args[:sep], *extra, *args[sep:]]
+
+
+def _run_telemetry_cli(
+    config_path: str | None,
+    *,
+    env_path: str | None = None,
+    telemetry_args: list[str] | None = None,
+) -> int:
+    """Invoke the Rust ``ua-telemetry`` operator CLI with config-derived target flags (no CLI secrets)."""
+    from ua_kernel.storage_backends import (
+        ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV,
+        STORAGE_BACKEND_POSTGRES,
+    )
+
+    remaining = list(telemetry_args or [])
+    if remaining and remaining[0] == "--":
+        remaining = remaining[1:]
+
+    trailing_cfg, remaining = _extract_wrapper_flag(remaining, "--config")
+    trailing_env, remaining = _extract_wrapper_flag(remaining, "--env")
+    effective_config = config_path or trailing_cfg
+    effective_env = env_path or trailing_env
+
+    try:
+        binary = _lazy("resolve_telemetry_binary")()
+    except FileNotFoundError as exc:
+        raise SystemExit(str(exc)) from exc
+
+    if not remaining:
+        remaining = ["--help"]
+
+    child_env = dict(os.environ)
+    subcmd = remaining[0]
+    # F17: Direct `telemetry serve` clearly to `assistant_cli run-activity-collector`.
+    if subcmd == "serve":
+        raise SystemExit(
+            "Use `assistant_cli run-activity-collector --config <path>` to run the telemetry collector server."
+        )
+    forwarded = list(remaining)
+
+    if effective_config and subcmd not in {"schema", "help", "--help", "-h", "--version", "-V"}:
+        config = _load_gateway_instance_config(
+            _ensure_instance_config_ready(effective_config),
+            env_path=effective_env,
+        )
+        # C105: Refresh child_env AFTER _load_gateway_instance_config so variables loaded from
+        # --env (including POSTGRES_DSN, ACTIVITY_COLLECTOR_POSTGRES_DSN, and *_FILE secrets)
+        # are visible to inject_collector_postgres_dsn and to ua-telemetry itself.
+        child_env = dict(os.environ)
+        _lazy("inject_collector_postgres_dsn")(config, child_env, source_env=child_env)
+        if subcmd == "retention":
+            if not _has_any_flag(forwarded, ("--manifest",)):
+                from runtime_hosting.manifest_rendering import (
+                    render_activity_collector_runtime_manifest,
+                    write_runtime_manifest,
+                )
+                from runtime_hosting.manifests import RUNTIME_MANIFEST_FILENAMES
+
+                manifest = render_activity_collector_runtime_manifest(config)
+                manifests_dir = config.instance_root_path / "runtime" / "service-manifests"
+                manifest_path = write_runtime_manifest(
+                    manifest,
+                    manifests_dir / RUNTIME_MANIFEST_FILENAMES["activity_collector"],
+                )
+                child_env["UA_RUNTIME_MANIFEST"] = str(manifest_path)
+        else:
+            injected: list[str] = []
+            if not _has_any_flag(
+                forwarded, ("--db", "--sqlite-path", "--manifest", "--backend")
+            ):
+                if config.activity_collector.storage.backend == STORAGE_BACKEND_POSTGRES:
+                    injected.extend(
+                        [
+                            "--backend",
+                            "postgres",
+                            "--postgres-dsn-env",
+                            ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV,
+                        ]
+                    )
+                else:
+                    sqlite_path = config.activity_collector_storage_settings.sqlite_path
+                    injected.extend(["--db", str(sqlite_path)])
+            if not _has_any_flag(forwarded, ("--state-dir",)):
+                injected.extend(["--state-dir", str(config.layout.state_dir)])
+            if (
+                subcmd != "backup"
+                and not _has_any_flag(forwarded, ("--team", "--team-id"))
+                and getattr(config.manager, "team_id", None)
+            ):
+                injected.extend(["--team", str(config.manager.team_id)])
+            forwarded = _insert_before_double_dash(forwarded, injected)
+    elif effective_env:
+        _load_cli_env_file(effective_env)
+        child_env = dict(os.environ)
+
+    returncode = _lazy("run_telemetry_cli_subprocess")(binary, forwarded, child_env)
+    if returncode != 0:
+        raise SystemExit(returncode)
+    return 0
 
 
 async def _run_installation_authority_service(
@@ -6526,6 +6730,13 @@ def main() -> None:
                 _ensure_instance_config_ready(args.config),
                 env_path=args.env,
             )
+        )
+        return
+    if args.command == "telemetry":
+        _run_telemetry_cli(
+            args.config,
+            env_path=args.env,
+            telemetry_args=args.telemetry_args,
         )
         return
     if args.command == "run-installation-authority":

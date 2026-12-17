@@ -76,6 +76,13 @@ def turn_executor_for(subject) -> LLMTurnExecutor:
             "refresh_shared_work_count",
             lambda _meta=None, _tid=None: None,
         ),
+        emit_telemetry_turn=getattr(subject, "emit_telemetry_turn", lambda _rec: None),
+        resolve_telemetry_context=getattr(
+            subject,
+            "resolve_telemetry_context",
+            getattr(subject, "_resolve_telemetry_context", lambda **_kw: None),
+        ),
+        telemetry_capture_settings=getattr(subject, "_telemetry_capture_settings", None),
     )
     executor = LLMTurnExecutor(
         settings=lambda: TurnRuntimeSettings(

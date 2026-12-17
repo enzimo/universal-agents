@@ -161,6 +161,10 @@ def build_runtime_config_from_instance_config(
             "max_buffered_events": instance_config.activity_collector.max_buffered_events,
             "drop_when_unavailable": instance_config.activity_collector.drop_when_unavailable,
             "ingest_token_env_var": instance_config.activity_collector.ingest_token_env_var,
+            "preview_max_chars": instance_config.activity_collector.preview_max_chars,
+            "debug_preview_enabled": instance_config.activity_collector.debug_preview_enabled,
+            "debug_preview_max_chars": instance_config.activity_collector.debug_preview_max_chars,
+            "otlp_ingest_enabled": instance_config.activity_collector.otlp_ingest_enabled,
         },
         "tool_policy": instance_config.tool_policy.model_dump(mode="json"),
         "retention": instance_config.retention.model_dump(mode="json"),
@@ -188,20 +192,6 @@ def build_runtime_config_from_instance_config(
         "settings"
     ]["public_port"] = instance_config.interactive_apps.internal_website.public_port
     return Config(_apply_env_overrides(generic_config))
-
-
-def build_collector_runtime_settings(config: GatewayInstanceConfig):
-    from runtime_settings.telemetry import CollectorRuntimeSettings
-
-    return CollectorRuntimeSettings(
-        activity_collector=config.activity_collector,
-        storage=config.activity_collector_storage_settings,
-        team_id=config.manager.team_id,
-        state_dir=config.layout.state_dir,
-        activity_events_days=config.retention.activity_events_days,
-        retention_record_path=config.layout.row_retention_record_path("activity_collector"),
-        retention_grace_state_path=config.layout.row_retention_record_path("manager"),
-    )
 
 
 def lead_memory_config(config: GatewayInstanceConfig) -> dict[str, Any]:

@@ -32,7 +32,9 @@ COPY rust/ua-anydoc-cli/Cargo.toml /src/rust/ua-anydoc-cli/Cargo.toml
 COPY rust/ua-anydoc-cli/src /src/rust/ua-anydoc-cli/src
 COPY rust/ua-cedar-authorizer/Cargo.toml /src/rust/ua-cedar-authorizer/Cargo.toml
 COPY rust/ua-cedar-authorizer/src /src/rust/ua-cedar-authorizer/src
-RUN cargo build --locked --release --bin anydoc --bin ua-cedar-authorizer
+COPY rust/ua-telemetry/Cargo.toml /src/rust/ua-telemetry/Cargo.toml
+COPY rust/ua-telemetry/src /src/rust/ua-telemetry/src
+RUN cargo build --locked --release --bin anydoc --bin ua-cedar-authorizer --bin ua-telemetry
 
 FROM python:3.13-slim-trixie
 
@@ -89,8 +91,9 @@ COPY docker/distrust_compromised_roots.py /app/docker/distrust_compromised_roots
 COPY data/security/distrusted_roots.json /app/data/security/distrusted_roots.json
 COPY --from=rust-tools-builder /src/target/release/anydoc /usr/local/bin/anydoc
 COPY --from=rust-tools-builder /src/target/release/ua-cedar-authorizer /usr/local/bin/ua-cedar-authorizer
+COPY --from=rust-tools-builder /src/target/release/ua-telemetry /usr/local/bin/ua-telemetry
 
-RUN anydoc --version
+RUN anydoc --version && ua-telemetry --version
 
 RUN set -eux; \
     case "${INSTALL_NODEJS}" in true|false) ;; *) echo "INSTALL_NODEJS must be true or false, got: ${INSTALL_NODEJS}" >&2; exit 2 ;; esac; \

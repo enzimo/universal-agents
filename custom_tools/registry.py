@@ -56,6 +56,7 @@ from custom_tools.providers.shared_work import PROVIDER as SHARED_WORK_PROVIDER
 from custom_tools.providers.solution_variations import PROVIDER as SOLUTION_VARIATIONS_PROVIDER
 from custom_tools.providers.steering import PROVIDER as STEERING_PROVIDER
 from custom_tools.providers.task_queue import PROVIDER as TASK_QUEUE_PROVIDER
+from custom_tools.providers.telemetry import PROVIDER as TELEMETRY_PROVIDER
 from custom_tools.providers.work_ledger import PROVIDER as WORK_LEDGER_PROVIDER
 from custom_tools.providers.timed_waits import LONG_WAIT_PROVIDER, WAIT_PROVIDER
 from custom_tools.providers.tool_loading import PROVIDER as TOOL_LOADING_PROVIDER
@@ -119,6 +120,7 @@ TOOL_PROVIDERS = (
     KNOWLEDGE_PROVIDER,
     KNOWLEDGE_CURATION_PROVIDER,
     DIAGNOSTICS_PROVIDER,
+    TELEMETRY_PROVIDER,
     HEARTBEAT_PROVIDER,
     OBJECTIVES_PROVIDER,
     EXECUTION_PLAN_PROVIDER,

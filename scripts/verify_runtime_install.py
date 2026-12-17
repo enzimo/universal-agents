@@ -33,7 +33,7 @@ def main() -> None:
         "assistant_gateway.interactive_apps.discord",
         "assistant_gateway.interactive_apps.telegram",
         "assistant_gateway.interactive_apps.whatsapp",
-        "secure_tool_broker.service", "activity_collector.service",
+        "secure_tool_broker.service", "activity_collector.binary",
         "custom_agents.installed_permission_registry",
         "user_docs.service",
     ):

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from runtime_settings.telemetry import (
     ACTIVITY_COLLECTOR_ADMIN_TOKEN_ENV,
+    ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN_ENV,
     ACTIVITY_COLLECTOR_USER_TOKEN_ENV,
 )
 from runtime_settings.instance_config import (
@@ -13,7 +14,11 @@ from runtime_settings.instance_config import (
     resolve_activity_collector_runtime_base_url,
 )
 from secure_tool_broker.mcp_config import BrokerMCPConfig
-from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import (
+    ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV,
+    STORAGE_BACKEND_POSTGRES,
+    STORAGE_BACKEND_SQLITE,
+)
 from storage.config import StorageSettings
 from ua_kernel.broker_defaults import resolve_secure_tool_broker_internal_base_url
 from runtime_hosting.manifests import (
@@ -41,7 +46,11 @@ def _with_hash(model: type[_ManifestT], payload: dict[str, object]) -> _Manifest
     return model.model_validate({**payload, "content_sha256": content_sha256})
 
 
-def _storage_manifest(settings: StorageSettings) -> RuntimeStorageManifestV1:
+def _storage_manifest(
+    settings: StorageSettings,
+    *,
+    postgres_dsn_env_var: str = "POSTGRES_DSN",
+) -> RuntimeStorageManifestV1:
     if settings.backend == STORAGE_BACKEND_SQLITE:
         return RuntimeStorageManifestV1(
             backend=STORAGE_BACKEND_SQLITE,
@@ -49,7 +58,7 @@ def _storage_manifest(settings: StorageSettings) -> RuntimeStorageManifestV1:
         )
     return RuntimeStorageManifestV1(
         backend=STORAGE_BACKEND_POSTGRES,
-        postgres_dsn=RuntimeSecretReferenceV1.for_env("POSTGRES_DSN"),
+        postgres_dsn=RuntimeSecretReferenceV1.for_env(postgres_dsn_env_var),
     )
 
 
@@ -144,6 +153,18 @@ def render_activity_collector_runtime_manifest(
     config: GatewayInstanceConfig,
 ) -> ActivityCollectorRuntimeManifestV1:
     settings = config.activity_collector
+    if settings.storage.backend == STORAGE_BACKEND_POSTGRES:
+        storage_manifest = RuntimeStorageManifestV1(
+            backend=STORAGE_BACKEND_POSTGRES,
+            postgres_dsn=RuntimeSecretReferenceV1.for_env(
+                ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV
+            ),
+        )
+    else:
+        storage_manifest = _storage_manifest(
+            config.activity_collector_storage_settings,
+            postgres_dsn_env_var=ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV,
+        )
     payload: dict[str, object] = {
         "schema_version": RUNTIME_MANIFEST_SCHEMA_VERSION,
         "service": "activity_collector",
@@ -156,7 +177,7 @@ def render_activity_collector_runtime_manifest(
         "admin_url_path": settings.admin_url_path,
         "otel_trace_base_url": settings.otel_trace_base_url,
         "batch_max_events": settings.batch_max_events,
-        "storage": _storage_manifest(config.activity_collector_storage_settings),
+        "storage": storage_manifest,
         "user_token": RuntimeSecretReferenceV1.for_env(
             ACTIVITY_COLLECTOR_USER_TOKEN_ENV
         ),
@@ -164,6 +185,21 @@ def render_activity_collector_runtime_manifest(
             ACTIVITY_COLLECTOR_ADMIN_TOKEN_ENV
         ),
         "ingest_token": RuntimeSecretReferenceV1.for_env(settings.ingest_token_env_var),
+        "agent_query_token": RuntimeSecretReferenceV1.for_env(
+            ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN_ENV
+        ),
+        "state_dir": str(config.layout.state_dir),
+        "retention_record_path": str(
+            config.layout.row_retention_record_path("activity_collector")
+        ),
+        "retention_grace_state_path": str(
+            config.layout.row_retention_record_path("manager")
+        ),
+        "activity_events_days": int(config.retention.activity_events_days),
+        "preview_max_chars": int(settings.preview_max_chars),
+        "debug_preview_enabled": bool(settings.debug_preview_enabled),
+        "debug_preview_max_chars": int(settings.debug_preview_max_chars),
+        "otlp_ingest_enabled": bool(settings.otlp_ingest_enabled),
     }
     return _with_hash(ActivityCollectorRuntimeManifestV1, payload)
 
@@ -273,6 +309,23 @@ def render_runtime_manifests(
     )
 
 
+def write_runtime_manifest(
+    manifest: RuntimeManifestV1,
+    path: str | Path,
+) -> Path:
+    """Atomically write one runtime manifest JSON file (C77)."""
+
+    target = Path(path).expanduser().resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(f"{target.suffix}.tmp.{os.getpid()}")
+    temporary.write_text(
+        json.dumps(manifest.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    temporary.replace(target)
+    return target
+
+
 def write_runtime_manifests(
     config: GatewayInstanceConfig,
     output_dir: str | Path,
@@ -284,14 +337,7 @@ def write_runtime_manifests(
     written: list[Path] = []
     for manifest in render_runtime_manifests(config):
         path = destination / RUNTIME_MANIFEST_FILENAMES[manifest.service]
-        temporary = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}")
-        temporary.write_text(
-            json.dumps(manifest.model_dump(mode="json"), indent=2, sort_keys=True)
-            + "\n",
-            encoding="utf-8",
-        )
-        temporary.replace(path)
-        written.append(path)
+        written.append(write_runtime_manifest(manifest, path))
     return tuple(written)
 
 

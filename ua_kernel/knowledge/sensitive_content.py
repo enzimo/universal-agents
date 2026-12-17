@@ -94,8 +94,12 @@ _PLACEHOLDER_RE = re.compile(
     r"required|optional|set|unset|stored|hidden|secret|env|true|false)[\w-]*)$"
 )
 _PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")
+_PRIVATE_KEY_BLOCK_RE = re.compile(
+    r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|$)"
+)
 _AWS_KEY_ID_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{20,}=*")
+_BEARER_CAPTURE_RE = re.compile(r"(?i)\b(bearer\s+)([A-Za-z0-9._~+/-]{20,}=*)")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
 _URL_CREDENTIAL_RE = re.compile(r"\b[a-z][a-z0-9+.-]{1,20}://[^\s:/@]+:(?P<value>[^\s/@]+)@[^\s/@]+")
 # US SSN: separated form anywhere; nine digits only when introduced as an SSN.
@@ -283,6 +287,82 @@ class SensitiveContentRules:
                     blocked.append(_finding(text, f"custom:{name}", f"blocked pattern '{name}'", match.start()))
             review.extend(_dedupe(_review_findings(text)))
         return ContentScan(blocked=tuple(blocked), review=tuple(review))
+
+    def redact(self, text: str, *, replacement: str = "[REDACTED]") -> tuple[str, bool]:
+        """Redact every blocked secret, credential, identity number, and custom blocked pattern.
+
+        Returns ``(redacted_text, changed)``. Preserves non-secret prefixes such as ``Bearer ``
+        and ``password: `` while replacing the sensitive value itself.
+        """
+
+        if not text:
+            return "", False
+
+        current = text.replace("\x00", "")
+        changed = current != text
+
+        def _apply(updated: str) -> None:
+            nonlocal current, changed
+            if updated != current:
+                current = updated
+                changed = True
+
+        _apply(_PRIVATE_KEY_BLOCK_RE.sub(replacement, current))
+        _apply(SECRET_VALUE_RE.sub(replacement, current))
+        _apply(_AWS_KEY_ID_RE.sub(replacement, current))
+        _apply(_BEARER_CAPTURE_RE.sub(lambda m: f"{m.group(1)}{replacement}", current))
+        _apply(_JWT_RE.sub(replacement, current))
+        _apply(
+            _URL_CREDENTIAL_RE.sub(
+                lambda m: (
+                    m.group(0)
+                    if _PLACEHOLDER_RE.match(m.group("value"))
+                    else m.group(0)[: m.start("value") - m.start(0)]
+                    + replacement
+                    + m.group(0)[m.end("value") - m.start(0) :]
+                ),
+                current,
+            )
+        )
+        for pattern in (_ASSIGNED_SECRET_RE, _PROSE_SECRET_RE):
+            _apply(
+                pattern.sub(
+                    lambda m: (
+                        m.group(0)[: m.start("value") - m.start(0)]
+                        + replacement
+                        + m.group(0)[m.end("value") - m.start(0) :]
+                        if _looks_secret(m.group("value"))
+                        else m.group(0)
+                    ),
+                    current,
+                )
+            )
+        _apply(_SSN_SEPARATED_RE.sub(replacement, current))
+        _apply(_SSN_LABELLED_RE.sub(replacement, current))
+        _apply(
+            _CARD_CANDIDATE_RE.sub(
+                lambda m: (
+                    replacement
+                    if (
+                        (digits := re.sub(r"\D", "", m.group(0)))
+                        and _card_brand_ok(digits)
+                        and _luhn_ok(digits)
+                    )
+                    else m.group(0)
+                ),
+                current,
+            )
+        )
+        _apply(
+            _IBAN_RE.sub(
+                lambda m: replacement if _iban_ok(m.group(0)) else m.group(0),
+                current,
+            )
+        )
+        for _name, pattern in self.extra_blocked:
+            _apply(pattern.sub(replacement, current))
+
+        return current, changed
 
 
 def _dedupe(findings: Iterable[ContentFinding]) -> list[ContentFinding]:

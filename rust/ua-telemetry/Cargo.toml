@@ -1,0 +1,48 @@
+[package]
+name = "ua-telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+deadpool-postgres.workspace = true
+der.workspace = true
+flate2.workspace = true
+futures-core.workspace = true
+hex.workspace = true
+percent-encoding.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rustls-pki-types.workspace = true
+rustls-webpki.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tokio-postgres-rustls.workspace = true
+tokio-stream.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+x509-cert.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tempfile.workspace = true
+tower.workspace = true
+
+[lib]
+name = "ua_telemetry"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ua-telemetry"
+path = "src/main.rs"

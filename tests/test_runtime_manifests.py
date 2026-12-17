@@ -48,3 +48,24 @@ def test_runtime_manifest_rejects_content_drift(tmp_path) -> None:
 
     with pytest.raises(ValidationError, match="content_sha256"):
         GatewayRuntimeManifestV1.model_validate(payload)
+
+
+def test_render_activity_collector_postgres_manifest_without_env_dsn(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C82(e): Rendering a Postgres activity_collector manifest needs no DSN in os.environ."""
+    from runtime_hosting.manifest_rendering import render_activity_collector_runtime_manifest
+
+    monkeypatch.delenv("POSTGRES_DSN", raising=False)
+    monkeypatch.delenv("POSTGRES_DSN_FILE", raising=False)
+    monkeypatch.delenv("ACTIVITY_COLLECTOR_POSTGRES_DSN", raising=False)
+    monkeypatch.delenv("ACTIVITY_COLLECTOR_POSTGRES_DSN_FILE", raising=False)
+
+    config = _config(tmp_path)
+    config.activity_collector.storage.backend = "postgres"
+    config.activity_collector.storage.postgres.dsn = ""
+
+    manifest = render_activity_collector_runtime_manifest(config)
+    assert manifest.storage.backend == "postgres"
+    assert manifest.storage.postgres_dsn is not None
+    assert manifest.storage.postgres_dsn.env_var == "ACTIVITY_COLLECTOR_POSTGRES_DSN"

@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from activity_collector.service import ActivityCollectorService
+from tests.telemetry_support import RunningTelemetryCollector
 from assistant_gateway.application.task_progress import (
     GatewayTaskProgressService,
     GatewayTaskProgressSettings,
@@ -23,7 +23,6 @@ from assistant_gateway.application.web_chat_live_progress import (
 )
 from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.http_activity_source import HttpGatewayActivitySource
-from runtime_settings.runtime_config import build_collector_runtime_settings
 from assistant_gateway.runtime_ports import (
     OwnershipPrivateResourceAuthorizer,
     SystemGatewayIdentitySecrets,
@@ -630,24 +629,24 @@ async def test_http_gateway_activity_source_round_trips_real_activity_collector(
         team_id="team_e2e",
         timezone="UTC",
     )
-    config.activity_collector.storage.sqlite.path = str(tmp_path / "instance" / "collector.db")
-    service = ActivityCollectorService(
-        build_collector_runtime_settings(config),
-        logger=logging.getLogger("test.live_progress.e2e"),
+    config.activity_collector.storage.sqlite.path = str(
+        tmp_path / "instance" / "collector.db"
     )
-    server = TestServer(service.build_app())
-    await server.start_server()
-    source = HttpGatewayActivitySource(
-        base_url=str(server.make_url("")).rstrip("/"),
-        token="user-secret",
-        connect_timeout_seconds=2.0,
-        request_timeout_seconds=5.0,
-    )
-    try:
-        now = datetime.now(timezone.utc).isoformat()
-        service._repository.upsert_events(
-            [
-                TaskActivityEvent(
+    async with RunningTelemetryCollector(config) as collector:
+        client = collector.client
+        assert client is not None
+        source = HttpGatewayActivitySource(
+            base_url=collector.base_url,
+            token="user-secret",
+            connect_timeout_seconds=2.0,
+            request_timeout_seconds=5.0,
+        )
+        try:
+            now = datetime.now(timezone.utc).isoformat()
+            ingest_resp = await client.post(
+                "/api/activity/events",
+                headers={"Authorization": "Bearer ingest-secret"},
+                json=TaskActivityEvent(
                     activity_event_id="evt-e2e-think",
                     created_at=now,
                     sequence=1,
@@ -664,21 +663,20 @@ async def test_http_gateway_activity_source_round_trips_real_activity_collector(
                     stage=TaskActivityStage.RUNNING,
                     summary="Checking deployment status.",
                     user_visible=False,
-                )
-            ]
-        )
-        payload = await source.fetch_conversation_progress(
-            top_level_task_id="root-e2e",
-            conversation_id="conv-e2e",
-            limit=20,
-        )
-        assert payload["top_level_task_id"] == "root-e2e"
-        assert len(payload["steps"]) == 1
-        assert payload["steps"][0]["summary"] == "Checking deployment status."
-        assert payload["steps"][0]["kind"] == "thinking"
-    finally:
-        await source.close()
-        await server.close()
+                ).model_dump(mode="json"),
+            )
+            assert ingest_resp.status == 202
+            payload = await source.fetch_conversation_progress(
+                top_level_task_id="root-e2e",
+                conversation_id="conv-e2e",
+                limit=20,
+            )
+            assert payload["top_level_task_id"] == "root-e2e"
+            assert len(payload["steps"]) == 1
+            assert payload["steps"][0]["summary"] == "Checking deployment status."
+            assert payload["steps"][0]["kind"] == "thinking"
+        finally:
+            await source.close()
 
 
 @pytest.mark.asyncio

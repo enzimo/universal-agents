@@ -702,7 +702,7 @@ tool_policy:                                    # Tool settings that are not acc
 retention:                                      # Grouped database row retention periods in days; 0 keeps a group forever. First activation or re-activation after 0 runs a 3-day count-only dry run with one silent admin Inbox notice. Administrators can also change these in Settings > Team > File Retention; changes apply after a restart.
   quiet_scheduled_runs_days: 14                 # Quiet scheduled runs (timer runs that did not notify anyone) and their matching task records; human chats and delivered runs are always kept.
   audit_history_days: 90                        # Access refusals, grant history, decided access requests, after-action report reviews, and gateway identity audit events; active/pending records and lasting grants stay.
-  activity_events_days: 45                      # Curated activity dashboard events in the activity collector database.
+  activity_events_days: 45                      # Activity dashboard events and rich telemetry records (turns, tool actions including previews, and local OTLP spans) in the ua-telemetry database.
   execution_records_days: 60                    # Finished execution run attempts and unreferenced execution artifacts (state/execution_artifacts).
 
 # Credential-owning secure tool broker / OpenShell integration. The broker always runs:
@@ -1062,12 +1062,17 @@ activity_collector:
   bind_port: 8765                               # Collector service listener port.
   user_url_path: "/user"                        # User dashboard URL path.
   admin_url_path: "/admin"                      # Admin dashboard URL path.
-  otel_trace_base_url: null                     # Optional OTEL trace UI base URL for linking traces.
-  ingest_token_env_var: "ACTIVITY_COLLECTOR_INGEST_TOKEN" # Env var containing the ingest token; keep the value in team.env or a secret file.
+  otel_trace_base_url: null                     # Optional external OTEL trace UI base URL for linking traces.
+  ingest_token_env_var: "ACTIVITY_COLLECTOR_INGEST_TOKEN" # Env var containing the write-only ingest token; keep the value in team.env or a secret file. Scoped agent telemetry queries use ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN separately.
+  preview_max_chars: 512                        # Maximum characters stored in redacted tool input/output previews (64-2048).
+  debug_preview_enabled: false                  # Admin opt-in: capture larger secret-redacted debug previews for /admin and CLI --include-debug.
+  debug_preview_max_chars: 4096                 # Maximum characters stored in admin debug previews when enabled (512-4096).
+  otlp_ingest_enabled: true                     # Accept metadata-only local OTLP/HTTP traces at POST /v1/traces (protobuf, JSON, gzip).
 
-  # Activity Collector storage settings. This is separate from manager/task-history
-  # storage and is used for live activity events, status displays, and dashboard data.
-  # It maps to instance_config.yaml activity_collector.storage during onboarding.
+  # Activity Collector storage settings (served by the Rust `ua-telemetry` binary).
+  # This is separate from manager/task-history storage and holds live activity events,
+  # model turn token/latency telemetry, correlated tool actions, local OTLP spans, and
+  # frozen analysis scopes. Maps to instance_config.yaml activity_collector.storage during onboarding.
   storage:
     backend: "sqlite"                           # Collector storage backend: "sqlite" or "postgres".
 
@@ -1075,15 +1080,15 @@ activity_collector:
     sqlite:
       path: "dbs/activity_collector.db"        # Activity Collector SQLite DB. Relative paths resolve under instance_root.
 
-    # Collector Postgres settings. Keep DSN in env.
+    # Collector Postgres settings. Keep DSN in env (ACTIVITY_COLLECTOR_POSTGRES_DSN or POSTGRES_DSN).
     postgres: {}                                # Activity Collector Postgres settings. DSNs are env-owned and not persisted into instance_config.yaml.
 
 # OpenTelemetry export settings.
 otel:
   enabled: false                                # Master OTEL switch.
-  enable_traces: false                          # Export traces.
-  enable_metrics: false                         # Export metrics.
-  otlp_endpoint: ""                             # OTLP endpoint.
+  enable_traces: false                          # Export traces. When enabled with otlp_endpoint empty and activity_collector.base_url set, traces auto-route locally to {activity_collector.base_url}/v1/traces (gzip, in-memory bearer auth). Metrics keep their existing destination.
+  enable_metrics: false                         # Export metrics (never sent to ua-telemetry).
+  otlp_endpoint: ""                             # Explicit OTLP traces endpoint (for example, the standard local external default http://localhost:4318/v1/traces). Leave empty to auto-route traces to ua-telemetry when activity_collector.base_url is set.
   service_name: "team_nats_agents"              # OTEL service name.
   headers: {}                                   # Optional non-secret OTEL headers.
 

@@ -1029,6 +1029,22 @@ class UniversalAgent(BaseModel):
         default=ACTIVITY_COLLECTOR_DEFAULTS.ingest_token_env_var.value,
         description="Environment variable containing the activity collector ingest token.",
     )
+    activity_collector_preview_max_chars: int = Field(
+        default=ACTIVITY_COLLECTOR_DEFAULTS.preview_max_chars.value,
+        description="Maximum length of redacted telemetry previews.",
+    )
+    activity_collector_debug_preview_enabled: bool = Field(
+        default=ACTIVITY_COLLECTOR_DEFAULTS.debug_preview_enabled.value,
+        description="Admin opt-in for extended (secret-redacted) telemetry debug previews.",
+    )
+    activity_collector_debug_preview_max_chars: int = Field(
+        default=ACTIVITY_COLLECTOR_DEFAULTS.debug_preview_max_chars.value,
+        description="Maximum length of telemetry debug previews when enabled.",
+    )
+    activity_collector_otlp_ingest_enabled: bool = Field(
+        default=ACTIVITY_COLLECTOR_DEFAULTS.otlp_ingest_enabled.value,
+        description="Whether the local collector accepts metadata-only OTLP/HTTP trace ingest.",
+    )
     otel_enabled: bool = Field(
         default=OTEL_DEFAULTS.enabled.value,
         description="Enable OpenTelemetry export through Strands and OTLP.",
@@ -1282,6 +1298,20 @@ class UniversalAgent(BaseModel):
             service_name=self.otel_service_name,
             headers=self.otel_headers,
             logger=self._logger,
+            activity_collector_base_url=self.activity_collector_base_url,
+            activity_collector_ingest_token_env_var=self.activity_collector_ingest_token_env_var,
+            activity_collector_otlp_ingest_enabled=self.activity_collector_otlp_ingest_enabled,
+        )
+        from custom_agents.telemetry_capture import (
+            TelemetryCaptureSettings,
+            build_telemetry_redaction_rules,
+        )
+
+        self._telemetry_capture_settings = TelemetryCaptureSettings(
+            preview_max_chars=self.activity_collector_preview_max_chars,
+            debug_preview_enabled=self.activity_collector_debug_preview_enabled,
+            debug_preview_max_chars=self.activity_collector_debug_preview_max_chars,
+            rules=build_telemetry_redaction_rules(self.knowledge_config),
         )
         self._agent_result_transformer = load_agent_result_transformer(
             self.agent_result_transformer_spec
@@ -1642,6 +1672,48 @@ class UniversalAgent(BaseModel):
         hours, remainder = divmod(remainder, 3600)
         minutes, seconds = divmod(remainder, 60)
         return f"{days}d {hours}h {minutes}m {seconds}s"
+
+    @property
+    def activity_client(self) -> Optional[ActivityCollectorClient]:
+        """Public read-only accessor for the agent's activity collector client."""
+        return self._activity_client
+
+    @property
+    def telemetry_capture_settings(self) -> Optional[Any]:
+        """Public read-only accessor for the agent's telemetry capture settings."""
+        return self._telemetry_capture_settings
+
+    def emit_telemetry_turn(self, turn: Dict[str, Any]) -> None:
+        """Best-effort enqueue of a per-turn telemetry record into the isolated turn buffer."""
+
+        if not self._activity_client or not self._activity_client.enabled:
+            return
+        self._activity_client.emit_turn(turn)
+
+    def emit_telemetry_action(self, action: Dict[str, Any]) -> None:
+        """Best-effort enqueue of a correlated tool-action telemetry record."""
+
+        if not self._activity_client or not self._activity_client.enabled:
+            return
+        self._activity_client.emit_action(action)
+
+    def _resolve_telemetry_context(
+        self,
+        *,
+        task_id: Optional[str] = None,
+        msg_meta: Optional[MessageMeta] = None,
+        msg_content: Any = None,
+        objective_id: Optional[str] = None,
+    ) -> Any:
+        from custom_agents.telemetry_capture import resolve_telemetry_context
+
+        return resolve_telemetry_context(
+            self,
+            task_id=task_id,
+            msg_meta=msg_meta,
+            msg_content=msg_content,
+            objective_id=objective_id,
+        )
 
     def emit_activity_event(
         self,
@@ -5130,6 +5202,9 @@ class UniversalAgent(BaseModel):
                     turn_decision_from_comms_message=partial(turn_action_outbox_runtime._turn_decision_from_comms_message, self),
                     turn_decision_from_structured_output=partial(turn_action_outbox_runtime._turn_decision_from_structured_output, self),
                     emit_activity_event=self.emit_activity_event,
+                    emit_telemetry_turn=self.emit_telemetry_turn,
+                    resolve_telemetry_context=self._resolve_telemetry_context,
+                    telemetry_capture_settings=self._telemetry_capture_settings,
                     refresh_persistent_llm_override=self.refresh_persistent_llm_override,
                     refresh_runtime_llm_selection=partial(model_failover_runtime.refresh_runtime_llm_selection, self),
                     should_notify_user=lambda: (

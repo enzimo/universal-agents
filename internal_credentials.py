@@ -22,6 +22,7 @@ INTERNAL_ENV_KEYS = {
     "ACTIVITY_COLLECTOR_USER_TOKEN",
     "ACTIVITY_COLLECTOR_ADMIN_TOKEN",
     "ACTIVITY_COLLECTOR_INGEST_TOKEN",
+    "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN",
     "WEB_CHAT_AUTH_TOKEN",
     "SECURE_TOOL_BROKER_TOKEN",
     "GOG_KEYRING_PASSWORD",
@@ -98,6 +99,11 @@ def generate_internal_credentials(
     activity_ingest_token = pick("ACTIVITY_COLLECTOR_INGEST_TOKEN", _random_secret("aci_"))
     if activity_ingest_token is not None:
         values["ACTIVITY_COLLECTOR_INGEST_TOKEN"] = activity_ingest_token
+    activity_agent_query_token = pick(
+        "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN", _random_secret("acq_")
+    )
+    if activity_agent_query_token is not None:
+        values["ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN"] = activity_agent_query_token
     if request.include_web_chat_token:
         web_chat_auth_token = pick("WEB_CHAT_AUTH_TOKEN", _random_secret("uaweb_"))
         if web_chat_auth_token is not None:
@@ -153,6 +159,7 @@ def internal_credential_names(request: InternalCredentialRequest) -> tuple[str, 
         "ACTIVITY_COLLECTOR_USER_TOKEN",
         "ACTIVITY_COLLECTOR_ADMIN_TOKEN",
         "ACTIVITY_COLLECTOR_INGEST_TOKEN",
+        "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN",
     ]
     if request.include_web_chat_token:
         names.append("WEB_CHAT_AUTH_TOKEN")

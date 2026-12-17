@@ -1005,6 +1005,22 @@ def create_strands_agent(config: dict):
             "activity_collector_ingest_token_env_var",
             ACTIVITY_COLLECTOR_DEFAULTS.ingest_token_env_var.value,
         ),
+        "activity_collector_preview_max_chars": config.get(
+            "activity_collector_preview_max_chars",
+            ACTIVITY_COLLECTOR_DEFAULTS.preview_max_chars.value,
+        ),
+        "activity_collector_debug_preview_enabled": config.get(
+            "activity_collector_debug_preview_enabled",
+            ACTIVITY_COLLECTOR_DEFAULTS.debug_preview_enabled.value,
+        ),
+        "activity_collector_debug_preview_max_chars": config.get(
+            "activity_collector_debug_preview_max_chars",
+            ACTIVITY_COLLECTOR_DEFAULTS.debug_preview_max_chars.value,
+        ),
+        "activity_collector_otlp_ingest_enabled": config.get(
+            "activity_collector_otlp_ingest_enabled",
+            ACTIVITY_COLLECTOR_DEFAULTS.otlp_ingest_enabled.value,
+        ),
         "otel_enabled": config.get("otel_enabled", OTEL_DEFAULTS.enabled.value),
         "otel_enable_traces": config.get(
             "otel_enable_traces", OTEL_DEFAULTS.enable_traces.value

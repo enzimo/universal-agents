@@ -1012,7 +1012,8 @@ def test_capability_attachments_and_tool_groups_are_gone() -> None:
             7,
             25,
         ),
-        ("custom_agents/strands_agent.py", "UniversalAgent", 134, 1_615),
+        # Recalibrated from (134, 1_615) after PR #344 added 5 telemetry methods on UniversalAgent.
+        ("custom_agents/strands_agent.py", "UniversalAgent", 139, 1_640),
         ("custom_agents/task_manager.py", "TaskManager", 96, 1_156),
         (
             "secure_tool_broker/service.py",
