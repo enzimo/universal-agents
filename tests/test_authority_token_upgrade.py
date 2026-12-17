@@ -1771,7 +1771,7 @@ def test_runtime_process_and_broker_refuse_removed_signing_keys_directly(
     import asyncio
 
     from assistant_cli import _upgrade_authority_tokens
-    from runtime_settings.runtime_config import build_runtime_config_from_instance_config
+    from config_loader import build_runtime_config_from_instance_config
     from runtime_settings.environment import _apply_env_overrides
     from secure_tool_broker.service import run_secure_tool_broker
     from tests.broker_access_support import BROKER_ROOT, open_gate

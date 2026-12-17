@@ -2659,12 +2659,12 @@ def _resolve_xai_oauth_command_settings(
 
 def _xai_oauth_login(args: argparse.Namespace) -> None:
     from custom_agents.xai_oauth_auth import (
-        DEFAULT_XAI_OAUTH_MODEL,
         XAIOAuthError,
         poll_xai_device_token,
         request_xai_device_authorization,
         save_xai_oauth_device_tokens,
     )
+    from ua_kernel.model_request_options import DEFAULT_XAI_OAUTH_MODEL
 
     if float(args.timeout) <= 0:
         raise SystemExit("--timeout must be greater than zero.")
@@ -2977,10 +2977,17 @@ def _resolve_instance_config_path(config_path: str | None) -> str:
 
 
 def _prepare_upgrade_child_process() -> None:
-    """Wire all runtime ports required by upgrade and finish-import child commands."""
+    """Wire all runtime ports required by ``assistant_cli upgrade <step>`` children."""
     from runtime_wiring import wire_upgrade_child_ports
 
     wire_upgrade_child_ports()
+
+
+def _prepare_team_transfer_process() -> None:
+    """Wire all runtime ports required by ``assistant_cli team ...`` commands (C15)."""
+    from runtime_wiring import wire_team_transfer_ports
+
+    wire_team_transfer_ports()
 
 
 def _prepare_gateway_process() -> None:
@@ -6682,10 +6689,26 @@ def _nats_external_account_setup(args: argparse.Namespace) -> None:
     )
 
 
+_DEDICATED_PROCESS_COMMANDS: frozenset[str] = frozenset(
+    {
+        "run-gateway",
+        "run-app",
+        "run-adapter-host",
+        "run-installation-authority",
+        "run-team-services",
+        "run-secure-tool-broker",
+        "run-execution-controller",
+        "upgrade",
+        "team",
+    }
+)
+
+
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
-    _prepare_cli_process()
+    if args.command not in _DEDICATED_PROCESS_COMMANDS:
+        _prepare_cli_process()
 
     if args.command == "onboard":
         _onboard(args)
@@ -6720,7 +6743,7 @@ def main() -> None:
         run_memory_command(args)
         return
     if args.command == "team":
-        _prepare_upgrade_child_process()
+        _prepare_team_transfer_process()
         from team_transfer.cli import run_team_command
 
         _load_cli_env_file(getattr(args, "env", None))

@@ -70,7 +70,7 @@ from custom_messages.enums import (
 from custom_transport.nats_adapter import NatsTransportAdapter
 from id_generation import new_id, new_id_suffix
 from runtime_settings.projection import _project_transport
-from runtime_settings.runtime_config import load_runtime_config_file
+from config_loader import load_runtime_config_file
 from storage import resolve_storage_settings
 from tests.broker_access_support import (
     forget_task_context_keys,

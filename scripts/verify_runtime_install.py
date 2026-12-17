@@ -42,7 +42,7 @@ def main() -> None:
 
     from config_loader import load_config
     from custom_agents.conversation_store import ConversationStore
-    from custom_agents.memory_plugins.config import normalize_memory_config
+    from runtime_settings.memory_config import normalize_memory_config
 
     config = load_config(None, search_default_paths=False)
     normalize_memory_config(config.get("agent.memory", {}))

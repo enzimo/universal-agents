@@ -17,8 +17,8 @@ from custom_agents.skill_repository import (
     is_valid_skill_name,
     scan_skill_with_skillspector,
     select_skill_candidate,
-    validate_github_repository_url,
 )
+from ua_kernel.skill_urls import validate_github_repository_url
 
 
 def _write_skill(root: Path, relative: str, name: str = "example-skill") -> Path:

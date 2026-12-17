@@ -70,7 +70,7 @@ from ua_kernel.model_request_options import (
     normalize_litellm_api_mode,
     normalize_reasoning_summary,
 )
-from custom_agents.xai_oauth_auth import (
+from ua_kernel.model_request_options import (
     is_xai_oauth_provider,
     normalize_xai_oauth_provider,
     resolve_xai_oauth_model_id,

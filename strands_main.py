@@ -36,7 +36,7 @@ except ImportError:
     load_dotenv = None
 
 from runtime_settings.instance_config import GatewayInstanceConfig
-from runtime_settings.runtime_config import (
+from config_loader import (
     build_runtime_config_from_instance_config as _build_runtime_config_from_instance_config,
     is_instance_config_document,
     non_empty_env as _non_empty_env,
@@ -1109,7 +1109,7 @@ def run_with_args(args: argparse.Namespace) -> None:
 
     # Get LLM settings from config/env (can be overridden by CLI for the explicitly started agent)
     from custom_agents.strands_model_factory import normalize_model_provider
-    from custom_agents.xai_oauth_auth import resolve_xai_oauth_model_id
+    from ua_kernel.model_request_options import resolve_xai_oauth_model_id
 
     configured_model_provider = normalize_model_provider(agent_runtime_settings['model_provider'])
     model_provider = normalize_model_provider(args.model_provider or configured_model_provider)

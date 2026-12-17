@@ -20,12 +20,12 @@ import shutil
 import stat
 import subprocess
 from typing import Any, Iterable, Iterator, Mapping, Sequence
-from urllib.parse import urlparse
 
 import yaml
 
 
-GITHUB_HOST = "github.com"
+from ua_kernel.skill_urls import validate_github_repository_url
+
 GIT_CLONE_TIMEOUT_SECONDS = 90
 SCANNER_TIMEOUT_SECONDS = 180
 MAX_REPOSITORY_BYTES = 100 * 1024 * 1024
@@ -139,29 +139,6 @@ def _canonical_json(value: Any) -> str:
 
 def _sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
-
-
-def validate_github_repository_url(raw_url: str) -> str:
-    """Return one canonical, public, credential-free GitHub clone URL."""
-
-    rendered = str(raw_url or "").strip()
-    parsed = urlparse(rendered)
-    if parsed.scheme != "https" or (parsed.hostname or "").casefold() != GITHUB_HOST:
-        raise ValueError("Skill repositories must use a public https://github.com URL.")
-    if parsed.username or parsed.password or parsed.port:
-        raise ValueError("Skill repository URLs must not contain credentials or a port.")
-    if parsed.query or parsed.fragment or parsed.params:
-        raise ValueError("Skill repository URLs must not contain query parameters or fragments.")
-    parts = [part for part in parsed.path.split("/") if part]
-    if len(parts) != 2 or any(part in {".", ".."} for part in parts):
-        raise ValueError("Use a GitHub repository URL in the form https://github.com/owner/repo.")
-    owner, repository = parts
-    if repository.endswith(".git"):
-        repository = repository[:-4]
-    component_pattern = re.compile(r"[A-Za-z0-9_.-]+\Z")
-    if not owner or not repository or not component_pattern.fullmatch(owner) or not component_pattern.fullmatch(repository):
-        raise ValueError("GitHub owner and repository names contain unsupported characters.")
-    return f"https://github.com/{owner}/{repository}.git"
 
 
 def _safe_process_environment(*, home: Path) -> dict[str, str]:

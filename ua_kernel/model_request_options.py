@@ -68,3 +68,64 @@ def is_reasoning_summary_responses_transport(
         and normalize_litellm_api_mode(litellm_api_mode)
         == LITELLM_API_MODE_RESPONSES
     )
+
+
+MODEL_TOOL_LIMIT_FIELD = "max_tools_per_request"
+DEFAULT_MAX_TOOLS_PER_REQUEST = 128
+
+MODEL_CAPABILITY_FIELDS = (
+    "supports_image_input",
+    "supports_audio_input",
+    "supports_file_input",
+)
+MODEL_TUNING_FIELDS = (
+    "reasoning_effort",
+    "reasoning_summary",
+    "litellm_api_mode",
+    "context_window_tokens",
+)
+
+XAI_OAUTH_PROVIDER = "xai-oauth"
+DEFAULT_XAI_OAUTH_MODEL = "grok-4.5"
+_XAI_OAUTH_ALIASES = frozenset(
+    {
+        "xai-oauth",
+        "x-ai-oauth",
+        "xai grok oauth",
+        "xai-grok-oauth",
+        "grok-oauth",
+    }
+)
+
+
+def normalize_xai_oauth_provider(value: Any) -> str:
+    """Normalize provider aliases to canonical ``xai-oauth``."""
+
+    normalized = str(value or "").strip().lower().replace("_", "-")
+    return XAI_OAUTH_PROVIDER if normalized in _XAI_OAUTH_ALIASES else normalized
+
+
+def is_xai_oauth_provider(value: Any) -> bool:
+    """Return whether ``value`` names the xAI OAuth provider."""
+
+    return normalize_xai_oauth_provider(value) == XAI_OAUTH_PROVIDER
+
+
+def resolve_xai_oauth_model_id(
+    provider: Any,
+    requested_model_id: Any,
+    *,
+    inherited_provider: Any = None,
+    inherited_model_id: Any = None,
+) -> str:
+    """Resolve model inheritance when selecting the xAI OAuth provider."""
+
+    requested = str(requested_model_id or "").strip()
+    if requested:
+        return requested
+    inherited = str(inherited_model_id or "").strip()
+    if is_xai_oauth_provider(provider):
+        if is_xai_oauth_provider(inherited_provider) and inherited:
+            return inherited
+        return DEFAULT_XAI_OAUTH_MODEL
+    return inherited

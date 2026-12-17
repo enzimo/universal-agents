@@ -20,7 +20,7 @@ from typing import Any, List, Literal
 
 from strands import tool
 
-from custom_agents.memory_plugins.config import (
+from runtime_settings.memory_config import (
     memory_bank_settings,
     normalize_memory_config,
 )

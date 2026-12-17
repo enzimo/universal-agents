@@ -15,7 +15,7 @@ import pytest
 import yaml
 
 from runtime_settings.instance_config import GatewayInstanceConfig, _INSTANCE_CONFIG_COMMENTS
-from runtime_settings.runtime_config import load_runtime_config_file
+from config_loader import load_runtime_config_file
 from default_values import DEFAULT_SSH_DENIED_CIDRS
 from runtime_hosting.artifacts import FilesystemArtifactStore
 from runtime_hosting.authorization import ExecutionAccessGuard

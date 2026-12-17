@@ -73,10 +73,12 @@ from custom_agents.runtime_paths import (
     infer_instance_root,
 )
 from custom_agents.model_runtime_profile import (
-    MODEL_CAPABILITY_FIELDS,
-    MODEL_TUNING_FIELDS,
     RuntimeLLMProfile,
     runtime_llm_profile_from_agent,
+)
+from ua_kernel.model_request_options import (
+    MODEL_CAPABILITY_FIELDS,
+    MODEL_TUNING_FIELDS,
 )
 from env_secrets import get_env_with_file_fallback
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter

@@ -7,7 +7,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from mcp_control.registry import normalize_mcp_private_hosts
+from ua_kernel.mcp_contracts import normalize_mcp_private_hosts
 
 
 class BrokerConfigModel(BaseModel):

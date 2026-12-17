@@ -9,9 +9,9 @@ import pytest
 from custom_agents.external_skills import (
     EXTERNAL_SKILLS_MANIFEST,
     ExternalSkillsSyncError,
-    normalize_external_skill_repository_urls,
     sync_external_skill_repositories,
 )
+from ua_kernel.skill_urls import normalize_external_skill_repository_urls
 
 
 def _write_repository(root: Path, skills: dict[str, dict[str, str]]) -> Path:

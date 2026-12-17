@@ -245,7 +245,7 @@ def _load_instance_config_snapshot(
         return None, f"instance_config_path does not exist: {path}", None
     try:
         from runtime_settings.instance_config import GatewayInstanceConfig
-        from runtime_settings.runtime_config import (
+        from config_loader import (
             build_runtime_config_from_instance_config,
         )
 

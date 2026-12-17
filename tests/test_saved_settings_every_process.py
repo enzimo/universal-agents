@@ -22,7 +22,7 @@ from unittest import mock
 import pytest
 
 from runtime_settings.instance_config import GatewayInstanceConfig
-from runtime_settings.runtime_config import build_runtime_config_from_instance_config
+from config_loader import build_runtime_config_from_instance_config
 from docker.launch_headless import (
     build_instance_env_defaults,
     build_process_env,

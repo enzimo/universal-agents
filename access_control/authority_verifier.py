@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal, Optional, cast
 
+from ua_kernel.ports.identity import REFUSAL_BAD_AUTHORITY, IdentityRejected
 from access_control.people_directory import PeopleDirectory, PeopleStore, PersonNow
 from custom_messages.contracts.access_v2 import is_person_ref
 from custom_messages.wire.authority_bindings import (
@@ -83,21 +84,12 @@ REFUSAL_INVALID_PERSON_REF = "invalid_person_ref"
 REFUSAL_NO_PEOPLE_STORE = "no_people_store"
 REFUSAL_PERSON_UNKNOWN = "person_unknown"
 REFUSAL_PERSON_INACTIVE = "person_inactive"
-REFUSAL_BAD_AUTHORITY = "bad_authority"
 FETCHABLE_REFUSAL_CODES = frozenset({REFUSAL_UNKNOWN_ISSUER, REFUSAL_REVOCATIONS_NOT_CURRENT})
 
 IssuerRequirement = Literal["any", "gateway", "scheduler"]
 TrustProvider = Any
 PeopleProvider = PeopleStore | Callable[[], PeopleStore | None]
 IssuerFetcher = Callable[[Any], Awaitable[bool]]
-
-
-class IdentityRejected(PermissionError):
-    """An authority token is missing, malformed, forged, expired, revoked, or from the wrong issuer."""
-
-    def __init__(self, message: str, *, code: str = REFUSAL_BAD_AUTHORITY) -> None:
-        super().__init__(message)
-        self.code = code
 
 
 @dataclass(frozen=True)

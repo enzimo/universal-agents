@@ -64,9 +64,9 @@ from custom_agents.skill_repository import (
     scan_skill_with_skillspector,
     select_skill_candidate,
     read_skill_name,
-    validate_github_repository_url,
     verify_sha256,
 )
+from ua_kernel.skill_urls import validate_github_repository_url
 from id_generation import new_id, new_id_suffix
 from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.skill_assessment import SkillSemanticReviewSettings

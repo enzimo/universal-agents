@@ -24,9 +24,9 @@ from custom_agents.openai_codex_auth import (
 from custom_agents.xai_oauth_auth import (
     DEFAULT_XAI_OAUTH_BASE_URL,
     XAIOAuthError,
-    is_xai_oauth_provider,
     resolve_xai_oauth_credentials,
 )
+from ua_kernel.model_request_options import is_xai_oauth_provider
 from model_providers.connection_test import (
     ConnectionTestRequest,
     ConnectionTestResult,

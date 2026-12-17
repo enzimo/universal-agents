@@ -1,4 +1,4 @@
-"""Tests for fail-closed PortSlot mechanics, startup wiring completeness, and real entry-point wiring (C01, C07, C08, C10)."""
+"""Tests for fail-closed PortSlot mechanics, startup wiring completeness, repeat-call idempotency, and CP1b ports (C01, C07, C08, C10, C13-C15)."""
 
 from __future__ import annotations
 
@@ -64,7 +64,6 @@ def test_port_slot_bind_is_idempotent_for_same_object_and_rejects_different_obje
         slot.bind(impl_b)
     assert slot.require() is impl_a
 
-    # Tests use override() for scoped replacement and clean restoration.
     with slot.override(impl_b):
         assert slot.require() is impl_b
     assert slot.require() is impl_a
@@ -120,10 +119,42 @@ def test_assert_ports_wired_fails_closed_when_required_slot_unbound(
         assert_ports_wired(ProcessKind.BROKER)
 
 
-def test_clear_all_port_slots_fixture_clears_and_restores(clear_all_port_slots: None) -> None:
+def test_clear_all_port_slots_fixture_fails_closed_on_lower_stack_ports(
+    clear_all_port_slots: None,
+    tmp_path: Path,
+) -> None:
+    """Cleared lower-stack slots fail closed with UnwiredPortError rather than silently falling back (C01, C10)."""
+    from runtime_settings.agents import _tool_function_names, check_tool_names
+    from runtime_settings.approval_cutover import old_approval_records
+    from runtime_settings.instance_config import (
+        GatewayInstanceConfig,
+        resolve_team_composition_startup_agents,
+    )
+    from storage._ports import AUTHORITY_VERIFIER_PORT
+
+    _tool_function_names.cache_clear()
+    with pytest.raises(UnwiredPortError, match="runtime_settings.access_catalog"):
+        check_tool_names("allowed_tools", ["read_file"])
+
+    with pytest.raises(UnwiredPortError, match="runtime_settings.mcp_registry"):
+        old_approval_records(tmp_path)
+
+    with pytest.raises(UnwiredPortError, match="storage.authority_verifier"):
+        AUTHORITY_VERIFIER_PORT.require()
+
+    # resolve_team_composition_startup_agents resolves TEAM_COMPOSITION_PORT OUTSIDE its broad
+    # except block so an unwired port fails closed instead of silently returning base agents (C01).
+    dummy_cfg = GatewayInstanceConfig.model_construct(
+        gateway=GatewayInstanceConfig.model_fields["gateway"].default_factory(),  # type: ignore[misc]
+    )
+    with pytest.raises(UnwiredPortError, match="runtime_settings.team_composition"):
+        resolve_team_composition_startup_agents(dummy_cfg)
+
+    # Re-wiring satisfies every ProcessKind cleanly.
     for kind in ProcessKind:
         wire_ports(kind)
         assert_ports_wired(kind)
+    _tool_function_names.cache_clear()
 
 
 @pytest.mark.parametrize(
@@ -137,10 +168,11 @@ def test_clear_all_port_slots_fixture_clears_and_restores(clear_all_port_slots: 
         ("assistant_cli", "_prepare_authority_process", ProcessKind.AUTHORITY),
         ("assistant_cli", "_prepare_execution_controller_process", ProcessKind.EXECUTION_CONTROLLER),
         ("assistant_cli", "_prepare_upgrade_child_process", ProcessKind.UPGRADE_CHILD),
+        ("assistant_cli", "_prepare_team_transfer_process", ProcessKind.TEAM_TRANSFER),
         ("assistant_cli", "_prepare_cli_process", ProcessKind.CLI),
         ("docker.launch_headless", "_prepare_launcher_process", ProcessKind.LAUNCHER),
         ("docker.run_bundle", "_prepare_bundle_launcher_process", ProcessKind.LAUNCHER),
-        ("docker.message_hosts", "_prepare_message_hosts_launcher", ProcessKind.LAUNCHER),
+        ("mcp.skills_mcp", "_prepare_skills_mcp_process", ProcessKind.MCP_SERVER),
     ),
 )
 def test_real_entry_point_prepare_wires_ports_in_fresh_interpreter_without_conftest(
@@ -148,17 +180,67 @@ def test_real_entry_point_prepare_wires_ports_in_fresh_interpreter_without_conft
     prepare_fn: str,
     kind: ProcessKind,
 ) -> None:
-    """Every real entry point's startup helper wires its ProcessKind without tests/conftest.py (C01, C08)."""
+    """Every real entry point's startup helper wires its ProcessKind cleanly (and idempotently on repeat) without conftest (C01, C08, C13)."""
     probe = f"""
 import importlib
+import importlib.util
 import sys
+from pathlib import Path
 from ua_kernel.ports.errors import ProcessKind
 from runtime_wiring import assert_ports_wired
 
-mod = importlib.import_module({entry_module!r})
-getattr(mod, {prepare_fn!r})()
+entry_module = {entry_module!r}
+if entry_module == "mcp.skills_mcp":
+    # mcp/ has no __init__.py (the third-party mcp SDK owns the top-level package);
+    # skills_mcp.py is executed directly as a script path.
+    spec = importlib.util.spec_from_file_location("skills_mcp_script", Path("mcp/skills_mcp.py").resolve())
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+else:
+    mod = importlib.import_module(entry_module)
+prepare = getattr(mod, {prepare_fn!r})
+prepare()
+prepare()  # Repeat call must remain idempotent under strict PortSlot.bind() (C13).
 assert_ports_wired(ProcessKind({kind.value!r}))
 assert "tests.conftest" not in sys.modules
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+
+
+@pytest.mark.parametrize(
+    ("second_prepare_fn", "second_kind"),
+    (
+        ("_prepare_gateway_process", ProcessKind.GATEWAY),
+        ("_prepare_broker_process", ProcessKind.BROKER),
+        ("_prepare_team_services_process", ProcessKind.TEAM_SERVICES),
+        ("_prepare_authority_process", ProcessKind.AUTHORITY),
+        ("_prepare_execution_controller_process", ProcessKind.EXECUTION_CONTROLLER),
+        ("_prepare_adapter_host_process", ProcessKind.ADAPTER_HOST),
+        ("_prepare_upgrade_child_process", ProcessKind.UPGRADE_CHILD),
+        ("_prepare_team_transfer_process", ProcessKind.TEAM_TRANSFER),
+    ),
+)
+def test_sequential_cli_then_service_wiring_is_idempotent_under_strict_bind(
+    second_prepare_fn: str,
+    second_kind: ProcessKind,
+) -> None:
+    """Calling CLI wiring followed by any service/child wiring passes identical singletons (C13)."""
+    probe = f"""
+import assistant_cli
+from ua_kernel.ports.errors import ProcessKind
+from runtime_wiring import assert_ports_wired
+
+assistant_cli._prepare_cli_process()
+getattr(assistant_cli, {second_prepare_fn!r})()
+assert_ports_wired(ProcessKind({second_kind.value!r}))
 """
     completed = subprocess.run(
         [sys.executable, "-c", probe],

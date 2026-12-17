@@ -38,12 +38,14 @@ from custom_agents.openai_codex_auth import (
     resolve_openai_codex_credentials,
 )
 from custom_agents.xai_oauth_auth import (
+    make_xai_oauth_api_key_provider,
+    resolve_xai_oauth_settings,
+)
+from ua_kernel.model_request_options import (
     XAI_OAUTH_PROVIDER,
     is_xai_oauth_provider,
-    make_xai_oauth_api_key_provider,
     normalize_xai_oauth_provider,
     resolve_xai_oauth_model_id,
-    resolve_xai_oauth_settings,
 )
 
 OPENAI_CODEX_CONTEXT_WINDOW_TOKENS = 272000

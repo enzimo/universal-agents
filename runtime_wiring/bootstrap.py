@@ -4,8 +4,10 @@ This module sits in ``DPc`` above all library packages (never importing ``docker
 and never imported by any library package). Every ``PortSlot`` instantiated in
 production code is registered in ``ALL_PORT_SLOTS`` (verified by AST guard in
 ``tests/test_runtime_architecture_boundaries.py``). Every ``wire_<kind>_ports()``
-function ends with ``assert_ports_wired(kind)`` so a missing binding fails startup
-synchronously before NATS subscriptions, HTTP servers, or worker pools start.
+function binds process-lifetime singleton adapters (so repeated startup or restart
+calls are idempotent under strict ``PortSlot.bind()``, C10/C13) and ends with
+``assert_ports_wired(kind)`` so a missing binding fails startup synchronously
+before NATS subscriptions, HTTP servers, or worker pools start.
 """
 
 from __future__ import annotations
@@ -13,12 +15,15 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from runtime_wiring.lower_stack import LOWER_STACK_PORT_SLOTS, wire_lower_stack_ports
 from ua_kernel.port_slot import PortSlot
 from ua_kernel.ports.errors import ProcessKind, UnwiredPortError
 
 # Exhaustive tuple of every module-level PortSlot instantiated in production code.
 # Enforced against AST scan in tests/test_runtime_architecture_boundaries.py.
-ALL_PORT_SLOTS: tuple[PortSlot[Any], ...] = ()
+ALL_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
+    *LOWER_STACK_PORT_SLOTS,
+)
 
 
 def missing_ports_for(kind: ProcessKind) -> tuple[str, ...]:
@@ -50,7 +55,8 @@ def clear_all_ports() -> None:
 
 
 def _wire_common_ports() -> None:
-    """Bind cross-cutting ports shared across process kinds (populated in CP1b+)."""
+    """Bind cross-cutting lower-stack ports shared across process kinds."""
+    wire_lower_stack_ports()
 
 
 def wire_agent_ports() -> None:
@@ -96,13 +102,25 @@ def wire_execution_controller_ports() -> None:
 
 
 def wire_upgrade_child_ports() -> None:
-    """Wire all runtime ports for ``assistant_cli upgrade <step>`` / ``team finish-import``."""
+    """Wire all runtime ports for ``assistant_cli upgrade <step>`` children."""
     _wire_common_ports()
     assert_ports_wired(ProcessKind.UPGRADE_CHILD)
 
 
+def wire_team_transfer_ports() -> None:
+    """Wire all runtime ports for ``assistant_cli team ...`` subcommands (C15)."""
+    _wire_common_ports()
+    assert_ports_wired(ProcessKind.TEAM_TRANSFER)
+
+
+def wire_mcp_server_ports() -> None:
+    """Wire all runtime ports for standalone MCP server processes such as ``mcp.skills_mcp`` (C14)."""
+    _wire_common_ports()
+    assert_ports_wired(ProcessKind.MCP_SERVER)
+
+
 def wire_launcher_ports() -> None:
-    """Wire all runtime ports for ``docker`` launchers (``launch_headless``, ``run_bundle``, ``message_hosts``)."""
+    """Wire all runtime ports for ``docker`` launchers (``launch_headless``, ``run_bundle``)."""
     _wire_common_ports()
     assert_ports_wired(ProcessKind.LAUNCHER)
 
@@ -122,6 +140,8 @@ _WIRERS_BY_KIND: dict[ProcessKind, Callable[[], None]] = {
     ProcessKind.AUTHORITY: wire_authority_ports,
     ProcessKind.EXECUTION_CONTROLLER: wire_execution_controller_ports,
     ProcessKind.UPGRADE_CHILD: wire_upgrade_child_ports,
+    ProcessKind.TEAM_TRANSFER: wire_team_transfer_ports,
+    ProcessKind.MCP_SERVER: wire_mcp_server_ports,
     ProcessKind.LAUNCHER: wire_launcher_ports,
     ProcessKind.CLI: wire_cli_ports,
 }

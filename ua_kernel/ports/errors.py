@@ -16,6 +16,8 @@ class ProcessKind(str, Enum):
     AUTHORITY = "authority"
     EXECUTION_CONTROLLER = "execution_controller"
     UPGRADE_CHILD = "upgrade_child"
+    TEAM_TRANSFER = "team_transfer"
+    MCP_SERVER = "mcp_server"
     LAUNCHER = "launcher"
     CLI = "cli"
 

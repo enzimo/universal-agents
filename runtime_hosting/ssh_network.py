@@ -12,6 +12,7 @@ import sys
 from typing import TYPE_CHECKING
 
 from default_values import DEFAULT_SSH_DENIED_CIDRS
+from ua_kernel.ssh_network import normalize_ssh_hostname
 
 if TYPE_CHECKING:
     from runtime_settings.execution import ExecutionSSHSettings
@@ -96,28 +97,6 @@ def ssh_host_key_alias(host: str, port: int) -> str:
     """Return the OpenSSH known_hosts / HostKeyAlias entry name for host and port."""
 
     return host if port == 22 else f"[{host}]:{port}"
-
-
-def normalize_ssh_hostname(raw_host: str) -> str:
-    """Validate and normalize an SSH hostname or domain (lowercase, no trailing dot).
-
-    Shared by both runtime settings validation (``allowed_domains``) and
-    ``validate_ssh_host`` so domain matching rules cannot drift apart.
-    """
-
-    if not isinstance(raw_host, str):
-        raise ValueError("SSH hostname must be a non-empty string.")
-    candidate = raw_host.strip().lower()
-    if candidate.endswith("."):
-        candidate = candidate[:-1]
-    if not candidate or len(candidate) > 253:
-        raise ValueError(f"Invalid SSH hostname {raw_host!r}.")
-    if candidate.startswith("-") or any(ord(ch) <= 32 or ord(ch) == 127 for ch in candidate):
-        raise ValueError(f"Invalid SSH hostname {raw_host!r}.")
-    labels = candidate.split(".")
-    if any(not _HOST_LABEL_RE.match(label) for label in labels):
-        raise ValueError(f"Invalid SSH hostname {raw_host!r}.")
-    return candidate
 
 
 def default_ssh_host_resolver(host: str, port: int) -> tuple[str, ...]:

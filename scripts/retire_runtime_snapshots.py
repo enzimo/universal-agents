@@ -17,7 +17,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from dotenv import load_dotenv
 
-from runtime_settings.runtime_config import load_runtime_config_file
+from config_loader import load_runtime_config_file
 from config_loader import resolve_agent_type_settings
 from default_values import AGENT_DEFAULTS
 from env_secrets import materialize_secret_file_envs

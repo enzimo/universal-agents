@@ -55,15 +55,18 @@ class LaunchCapacity:
 
     @classmethod
     def defaults(cls) -> "LaunchCapacity":
-        from runtime_settings.schedule_workers import ScheduleWorkersConfig
-        from runtime_settings.worker_pools import WorkerPoolsConfig
+        from ua_kernel.schedule_worker_defaults import (
+            DEFAULT_MAX_LAUNCHES_PER_TYPE_PER_HOUR,
+            DEFAULT_MAX_TOTAL_WORKERS_PER_TEAM,
+            DEFAULT_MAX_WORKERS_PER_TYPE,
+            DEFAULT_SCHEDULE_WORKER_LEASE_SECONDS,
+        )
 
-        pools = WorkerPoolsConfig()
         return cls(
-            lease_seconds=ScheduleWorkersConfig().lease_seconds,
-            max_total_workers_per_team=pools.max_total_workers_per_team,
-            max_launches_per_type_per_hour=pools.max_launches_per_type_per_hour,
-            max_workers_of_type=pools.default_max_workers_per_type,
+            lease_seconds=DEFAULT_SCHEDULE_WORKER_LEASE_SECONDS,
+            max_total_workers_per_team=DEFAULT_MAX_TOTAL_WORKERS_PER_TEAM,
+            max_launches_per_type_per_hour=DEFAULT_MAX_LAUNCHES_PER_TYPE_PER_HOUR,
+            max_workers_of_type=DEFAULT_MAX_WORKERS_PER_TYPE,
         )
 
 

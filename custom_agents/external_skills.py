@@ -22,11 +22,12 @@ import uuid
 from custom_agents.skill_repository import (
     clone_public_github_repository,
     discover_skill_candidates,
-    validate_github_repository_url,
+)
+from ua_kernel.skill_urls import (
+    MAX_EXTERNAL_SKILL_REPOSITORIES,
+    normalize_external_skill_repository_urls,
 )
 
-
-MAX_EXTERNAL_SKILL_REPOSITORIES = 12
 EXTERNAL_SKILLS_MANIFEST = ".ua-external-skills.json"
 EXTERNAL_SKILLS_MANIFEST_SCHEMA_VERSION = 1
 GIT_CLONE_TIMEOUT_SECONDS = 60
@@ -70,33 +71,6 @@ class ExternalSkillsSyncResult:
 
 
 CloneRepository = Callable[[str, Path], None]
-
-
-def validate_external_skill_repository_url(raw_url: str) -> str:
-    return validate_github_repository_url(raw_url)
-
-
-def normalize_external_skill_repository_urls(raw_repositories: Any) -> list[str]:
-    if raw_repositories is None:
-        return []
-    if not isinstance(raw_repositories, (list, tuple)):
-        raise ValueError("External skill repositories must be a list of public GitHub URLs.")
-    repositories: list[str] = []
-    seen: set[str] = set()
-    for raw_url in raw_repositories:
-        rendered = str(raw_url or "").strip()
-        if not rendered:
-            continue
-        url = validate_external_skill_repository_url(rendered)
-        if url in seen:
-            continue
-        seen.add(url)
-        repositories.append(url)
-        if len(repositories) > MAX_EXTERNAL_SKILL_REPOSITORIES:
-            raise ValueError(
-                f"At most {MAX_EXTERNAL_SKILL_REPOSITORIES} external skill repositories are supported."
-            )
-    return repositories
 
 
 def clone_external_skill_repository(url: str, destination: Path) -> None:
@@ -316,7 +290,5 @@ __all__ = [
     "ExternalSkillsSyncResult",
     "MAX_EXTERNAL_SKILL_REPOSITORIES",
     "clone_external_skill_repository",
-    "normalize_external_skill_repository_urls",
     "sync_external_skill_repositories",
-    "validate_external_skill_repository_url",
 ]

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from custom_agents.memory_plugins.config import normalize_memory_config
+from runtime_settings.memory_config import normalize_memory_config
 from custom_agents.memory_plugins.hydration import (
     CorememHydrationPlugin,
     DomainTopicRecallPlugin,

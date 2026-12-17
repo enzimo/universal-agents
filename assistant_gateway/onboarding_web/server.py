@@ -57,21 +57,25 @@ from custom_agents.agent_catalog import (
 )
 from custom_agents.external_skills import (
     ExternalSkillsSyncError,
-    MAX_EXTERNAL_SKILL_REPOSITORIES,
-    normalize_external_skill_repository_urls,
     sync_external_skill_repositories,
-    validate_external_skill_repository_url,
 )
 from custom_agents.xai_oauth_auth import (
-    DEFAULT_XAI_OAUTH_MODEL,
     XAIDeviceAuthorization,
     XAIOAuthError,
     XAIOAuthSettings,
-    is_xai_oauth_provider,
     poll_xai_device_token,
     request_xai_device_authorization,
     resolve_xai_oauth_settings,
     save_xai_oauth_device_tokens,
+)
+from ua_kernel.model_request_options import (
+    DEFAULT_XAI_OAUTH_MODEL,
+    is_xai_oauth_provider,
+)
+from ua_kernel.skill_urls import (
+    MAX_EXTERNAL_SKILL_REPOSITORIES,
+    normalize_external_skill_repository_urls,
+    validate_github_repository_url as validate_external_skill_repository_url,
 )
 from default_values import (
     GATEWAY_DEFAULTS,

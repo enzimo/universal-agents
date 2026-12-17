@@ -12,7 +12,7 @@ from custom_messages.contracts.attachment_paths import extract_attachment_paths
 from custom_tools.workspace_scope import current_workspace_scope
 from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
 from custom_agents.instance_delivery_context import default_notification_gateway_context
-from custom_agents.memory_plugins.config import memory_notification_delivery_target
+from runtime_settings.memory_config import memory_notification_delivery_target
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import (

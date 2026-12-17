@@ -1334,10 +1334,10 @@ def test_phase02_deleted_orphan_modules_stay_deleted() -> None:
 
 
 # Ratchet 2: Package-level SCC and 2-cycle caps (shrink-only, including nested */contracts/).
-MAX_TOP_LEVEL_PKG_SCC = 17
-MAX_TOP_LEVEL_PKG_TWO_CYCLES = 11
-MAX_ALL_IMPORT_PKG_SCC = 20
-MAX_ALL_IMPORT_PKG_TWO_CYCLES = 22
+MAX_TOP_LEVEL_PKG_SCC = 8
+MAX_TOP_LEVEL_PKG_TWO_CYCLES = 5
+MAX_ALL_IMPORT_PKG_SCC = 15
+MAX_ALL_IMPORT_PKG_TWO_CYCLES = 12
 
 
 def _package_cycle_metrics(module_graph: dict[str, set[str]]) -> tuple[int, int]:
@@ -2204,6 +2204,21 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "recorded_files": "custom_agents.answer_files_helpers",
     "result_with_answer_files": "custom_agents.answer_files_helpers",
     "written_by_this_task": "custom_agents.answer_files_helpers",
+    "MODEL_CAPABILITY_FIELDS": "ua_kernel.model_request_options",
+    "MODEL_TOOL_LIMIT_FIELD": "ua_kernel.model_request_options",
+    "MODEL_TUNING_FIELDS": "ua_kernel.model_request_options",
+    "DEFAULT_MAX_TOOLS_PER_REQUEST": "ua_kernel.model_request_options",
+    "is_xai_oauth_provider": "ua_kernel.model_request_options",
+    "normalize_xai_oauth_provider": "ua_kernel.model_request_options",
+    "resolve_xai_oauth_model_id": "ua_kernel.model_request_options",
+    "normalize_ssh_hostname": "ua_kernel.ssh_network",
+    "normalize_mcp_private_hosts": "ua_kernel.mcp_contracts",
+    "validate_github_repository_url": "ua_kernel.skill_urls",
+    "normalize_external_skill_repository_urls": "ua_kernel.skill_urls",
+    "normalize_memory_config": "runtime_settings.memory_config",
+    "build_runtime_config_from_instance_config": "config_loader",
+    "load_runtime_config_file": "config_loader",
+    "lead_memory_config": "config_loader",
 }
 
 
@@ -2283,14 +2298,11 @@ def test_storage_does_not_import_runtime_hosting() -> None:
     assert violations == [], f"storage imports runtime_hosting: {violations}"
 
 
-# Remaining storage imports into access_control, runtime_settings, and custom_transport
-# (frozen shrink-only). storage.change_ledger -> access_control.authority_verifier uses the
-# process-wide verifier and stays pinned until Phase 3 injects a verifier port.
+# Remaining storage imports into access_control, runtime_settings, and custom_transport.
+# All access_control and runtime_settings imports are gone (P33a + ua_kernel defaults);
+# only downward custom_transport (DT < DS) remains pinned.
 _FROZEN_STORAGE_UPWARD_IMPORTS: frozenset[tuple[str, str]] = frozenset(
     {
-        ("storage.agent_launch_repository", "runtime_settings.schedule_workers"),
-        ("storage.agent_launch_repository", "runtime_settings.worker_pools"),
-        ("storage.change_ledger", "access_control.authority_verifier"),
         ("storage.protocol1_replay_ledger", "custom_transport.protocol1.replay"),
     }
 )
@@ -2319,25 +2331,16 @@ def test_storage_remaining_upward_imports_are_pinned_shrink_only() -> None:
     assert stale == [], f"Stale _FROZEN_STORAGE_UPWARD_IMPORTS entries — remove: {stale}"
 
 
+# All upward runtime_settings imports into higher packages (access_catalog, assistant_gateway,
+# config_loader, custom_agents, mcp_control, runtime_hosting, team_transfer) are gone; only
+# downward storage (DS < DP9c) imports remain in this pin.
 _FROZEN_RUNTIME_SETTINGS_UPWARD_IMPORTS: frozenset[tuple[str, str]] = frozenset(
     {
-        ("runtime_settings.agents", "access_catalog.catalog"),
-        ("runtime_settings.approval_cutover", "mcp_control.registry"),
         ("runtime_settings.approval_cutover", "storage.config"),
         ("runtime_settings.approval_cutover", "storage.schedule_worker_repository"),
-        ("runtime_settings.configuration", "runtime_hosting.manifest_rendering"),
-        ("runtime_settings.configuration", "runtime_hosting.manifests"),
-        ("runtime_settings.execution", "runtime_hosting.ssh_network"),
-        ("runtime_settings.instance_config", "custom_agents.team_composition"),
         ("runtime_settings.instance_config", "storage.config"),
         ("runtime_settings.instance_config", "storage.postgres_connection"),
-        ("runtime_settings.instance_config", "team_transfer.runtime_guard"),
-        ("runtime_settings.instance_secrets", "assistant_gateway.interactive_apps.builtin_registry"),
-        ("runtime_settings.instance_secrets", "assistant_gateway.interactive_apps.catalog"),
-        ("runtime_settings.mcp", "mcp_control.registry"),
         ("runtime_settings.projection", "storage.config"),
-        ("runtime_settings.runtime_config", "custom_agents.memory_plugins.config"),
-        ("runtime_settings.workspace", "custom_agents.external_skills"),
     }
 )
 # Packages and root modules runtime_settings may import freely; every other
@@ -4068,8 +4071,8 @@ _ALLOWED_RUNTIME_WIRING_IMPORTERS: frozenset[str] = frozenset(
     {
         "assistant_cli",
         "docker.launch_headless",
-        "docker.message_hosts",
         "docker.run_bundle",
+        "mcp.skills_mcp",
         "strands_main",
     }
 )
@@ -4103,7 +4106,7 @@ _DYNAMIC_IMPORT_TARGET_MODULES: frozenset[str] = frozenset(
         "pkgutil",
     }
 )
-# Explicit entry-point -> (prepare_helper, expected_wire_fn, ProcessKind) table (C08).
+# Explicit entry-point -> (prepare_helper, expected_wire_fn, ProcessKind) table (C08, C13, C14, C15).
 _REQUIRED_ENTRY_POINT_WIRING: tuple[tuple[str, str, str, str, str], ...] = (
     ("strands_main", "run_with_args", "_prepare_agent_process", "wire_agent_ports", "AGENT"),
     ("assistant_cli", "_run_gateway_services", "_prepare_gateway_process", "wire_gateway_ports", "GATEWAY"),
@@ -4116,22 +4119,52 @@ _REQUIRED_ENTRY_POINT_WIRING: tuple[tuple[str, str, str, str, str], ...] = (
     ("assistant_cli", "_upgrade_gateway_work", "_prepare_upgrade_child_process", "wire_upgrade_child_ports", "UPGRADE_CHILD"),
     ("assistant_cli", "_upgrade_adapter_host_files", "_prepare_upgrade_child_process", "wire_upgrade_child_ports", "UPGRADE_CHILD"),
     ("assistant_cli", "main", "_prepare_cli_process", "wire_cli_ports", "CLI"),
+    ("assistant_cli", "main", "_prepare_team_transfer_process", "wire_team_transfer_ports", "TEAM_TRANSFER"),
     ("docker.launch_headless", "main", "_prepare_launcher_process", "wire_launcher_ports", "LAUNCHER"),
     ("docker.run_bundle", "main", "_prepare_bundle_launcher_process", "wire_launcher_ports", "LAUNCHER"),
-    ("docker.message_hosts", "prepare_message_host_trust", "_prepare_message_hosts_launcher", "wire_launcher_ports", "LAUNCHER"),
+    ("mcp.skills_mcp", "main", "_prepare_skills_mcp_process", "wire_mcp_server_ports", "MCP_SERVER"),
 )
-# Entry module closure seeds per ProcessKind used to verify PortSlot.required_for reachability (C09).
+# Entry module closure seeds per ProcessKind reflecting every module the real process loads (C09, C14, C15).
 _PROCESS_KIND_REACHABILITY_SEEDS: dict[str, tuple[str, ...]] = {
     "AGENT": ("strands_main",),
-    "GATEWAY": ("assistant_gateway.gateway",),
-    "ADAPTER_HOST": ("assistant_gateway.adapter_host",),
+    "GATEWAY": (
+        "assistant_gateway.gateway",
+        "assistant_gateway.bootstrap",
+        "assistant_gateway.interactive_apps",
+        "assistant_gateway.onboarding_web.server",
+    ),
+    "ADAPTER_HOST": (
+        "assistant_gateway.adapter_host",
+        "assistant_gateway.adapter_host_runtime",
+        "runtime_hosting.manifest_rendering",
+    ),
     "BROKER": ("secure_tool_broker.service",),
     "TEAM_SERVICES": ("team_services.process",),
     "AUTHORITY": ("installation_authority.process",),
     "EXECUTION_CONTROLLER": ("runtime_hosting.controller_service",),
-    "UPGRADE_CHILD": ("instance_upgrades", "team_transfer.cli"),
+    "UPGRADE_CHILD": (
+        "instance_upgrades.authority_tokens",
+        "instance_upgrades.gateway_work",
+        "instance_upgrades.adapter_host_files",
+    ),
+    "TEAM_TRANSFER": ("team_transfer.cli",),
+    "MCP_SERVER": ("mcp.skills_mcp",),
     "LAUNCHER": ("docker.launch_headless", "docker.run_bundle", "docker.message_hosts"),
     "CLI": ("assistant_cli",),
+}
+# Standalone __main__ / python -m library children verified to reach ZERO PortSlot-declaring modules (C14).
+_STANDALONE_MAIN_MODULE_ALLOWLIST: dict[str, str] = {
+    "assistant_gateway.onboarding_web.provider_process": "Isolated provider probe child; reaches no PortSlot.",
+    "custom_tools.code_sandbox_exec": "Runs with -I -S in sandbox; stdlib only.",
+    "custom_tools.tool_script_runner": "Runs with -I -S in sandbox; stdlib only.",
+    "custom_tools.work_report.render_report": "Standalone HTML renderer; reaches no PortSlot.",
+    "docker.distrust_compromised_roots": "Image-build stdlib-only CA root verifier.",
+    "env_secrets": "CLI env-secret helper; touches only ua_kernel/stdlib.",
+    "internal_credentials": "Standalone credential generator; stdlib only.",
+    "mcp.noop_mcp": "No-op MCP probe server; touches only mcp_control.sdk_compat.",
+    "mcp_control.managed_server": "Managed MCP proxy process; reaches no PortSlot.",
+    "model_providers.diagnose": "Standalone provider diagnostics CLI; reaches no PortSlot.",
+    "runtime_hosting._ssh_askpass_helper": "SSH_ASKPASS helper script; stdlib only.",
 }
 # Explicit allowlist for (slot_name, ProcessKind_name) pairs where a module is imported
 # transitively by a process kind whose code paths never call that slot, with rationale (C09).
@@ -4649,14 +4682,68 @@ def test_process_entry_points_wire_ports_before_serving() -> None:
                 assert not isinstance(sub, ast.Await), (
                     f"{mod_name}.{entry_fn_name} awaits before calling {prepare_fn_name}()"
                 )
-        # For assistant_cli.main, only parser construction and parse_args may precede _prepare_cli_process().
-        if (mod_name, entry_fn_name) == ("assistant_cli", "main"):
+        # For assistant_cli.main, _prepare_cli_process runs immediately after parse_args(),
+        # and _prepare_team_transfer_process runs in the dedicated `team` branch before dispatch.
+        if (mod_name, entry_fn_name, prepare_fn_name) == ("assistant_cli", "main", "_prepare_cli_process"):
             assert prepare_stmt_idx <= 2, (
                 f"assistant_cli.main must call _prepare_cli_process() immediately after parse_args() "
                 f"(found at statement index {prepare_stmt_idx})"
             )
+        elif (mod_name, entry_fn_name, prepare_fn_name) == ("assistant_cli", "main", "_prepare_team_transfer_process"):
+            assert prepare_stmt_idx >= 2
         else:
             assert prepare_stmt_idx == 0, (
                 f"{mod_name}.{entry_fn_name} must call {prepare_fn_name}() as its first statement "
                 f"(found at statement index {prepare_stmt_idx})"
             )
+
+
+def _has_main_block(tree: ast.Module) -> bool:
+    for node in tree.body:
+        if not isinstance(node, ast.If):
+            continue
+        rendered = ast.unparse(node.test)
+        if "__name__" in rendered and "__main__" in rendered:
+            return True
+    return False
+
+
+def test_all_main_and_spawned_children_are_wired_or_allowlisted() -> None:
+    """Every __main__ production module is either DPc-wired or proven to reach zero PortSlots (C14)."""
+    modules = _production_module_map()
+    wired_modules = {entry[0] for entry in _REQUIRED_ENTRY_POINT_WIRING}
+    main_modules = {mod for mod, path in modules.items() if _has_main_block(_parsed_ast(path))}
+
+    # Collect modules declaring at least one PortSlot.
+    slot_modules: set[str] = set()
+    for mod, path in modules.items():
+        if mod == "ua_kernel.port_slot":
+            continue
+        tree = _parsed_ast(path)
+        direct, mod_aliases = _resolve_port_slot_aliases(tree)
+        if not direct and not mod_aliases:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and _is_port_slot_call(node, direct, mod_aliases):
+                slot_modules.add(mod)
+                break
+
+    unaccounted = sorted(main_modules - wired_modules - set(_STANDALONE_MAIN_MODULE_ALLOWLIST))
+    assert not unaccounted, (
+        "Production __main__ module(s) neither wired in _REQUIRED_ENTRY_POINT_WIRING nor in "
+        f"_STANDALONE_MAIN_MODULE_ALLOWLIST: {unaccounted}"
+    )
+    stale = sorted(set(_STANDALONE_MAIN_MODULE_ALLOWLIST) - main_modules)
+    assert not stale, f"Stale _STANDALONE_MAIN_MODULE_ALLOWLIST entries — remove: {stale}"
+
+    graph = _runtime_module_graph()
+    slot_leaks: list[str] = []
+    for mod in sorted(_STANDALONE_MAIN_MODULE_ALLOWLIST):
+        closure = _transitive_closure(graph, (mod,))
+        reached = sorted(closure & slot_modules)
+        if reached:
+            slot_leaks.append(f"{mod} transitively reaches PortSlot module(s): {reached}")
+    assert not slot_leaks, (
+        "Allowlisted standalone __main__ / -m child reaches PortSlot module(s) without wiring:\n"
+        + "\n".join(slot_leaks)
+    )

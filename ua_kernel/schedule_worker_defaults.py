@@ -1,4 +1,4 @@
-"""Shared schedule-worker rule defaults (single source of truth for contracts and default_values)."""
+"""Shared schedule-worker rule and launch-capacity defaults (single source of truth)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,16 @@ SCHEDULE_WORKER_RULE_LAUNCH_WHEN_BUSY: Final[bool] = False
 SCHEDULE_WORKER_RULE_IDLE_TTL_SECONDS: Final[float | None] = None
 SCHEDULE_WORKER_RULE_INTERRUPTED_RUN_SKIP_WINDOW_SECONDS: Final[float] = 900.0
 
+DEFAULT_SCHEDULE_WORKER_LEASE_SECONDS: Final[float] = 120.0
+DEFAULT_MAX_TOTAL_WORKERS_PER_TEAM: Final[int] = 32
+DEFAULT_MAX_LAUNCHES_PER_TYPE_PER_HOUR: Final[int] = 60
+DEFAULT_MAX_WORKERS_PER_TYPE: Final[int] = 4
+
 __all__ = [
+    "DEFAULT_MAX_LAUNCHES_PER_TYPE_PER_HOUR",
+    "DEFAULT_MAX_TOTAL_WORKERS_PER_TEAM",
+    "DEFAULT_MAX_WORKERS_PER_TYPE",
+    "DEFAULT_SCHEDULE_WORKER_LEASE_SECONDS",
     "SCHEDULE_WORKER_RULE_ADMISSION_TIMEOUT_SECONDS",
     "SCHEDULE_WORKER_RULE_CLAIM_WAIT_SECONDS",
     "SCHEDULE_WORKER_RULE_IDLE_TTL_SECONDS",
