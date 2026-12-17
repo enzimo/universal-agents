@@ -193,9 +193,9 @@ annotated-types==0.8.0 \
     # via
     #   -c requirements.lock.txt
     #   pydantic
-anthropic==0.125.0 \
-    --hash=sha256:3486013602eca76d8b12540764e53654f02cf4951110bca86cf06e67428a9f21 \
-    --hash=sha256:e0cdd336580cb7411c1cdab69f80973e9bf4bff7f8e08141811d46307d45c682
+anthropic==2.22.0 \
+    --hash=sha256:0c32bd48c16284937c6965780c13ae0a4116e87c68edb91fe95aad726135d062 \
+    --hash=sha256:333df25d6a10e8aae62fd132ebe2571b2eba141cd13d451c588e2743d60031c4
     # via
     #   -c requirements.lock.txt
     #   -r requirements.txt
@@ -1017,9 +1017,7 @@ distro==1.9.0 \
     --hash=sha256:7bffd925d65168f85027d8da9af6bddab658135b840670a223589bc0c8ef02b2
     # via
     #   -c requirements.lock.txt
-    #   anthropic
     #   google-genai
-    #   openai
 docstring-parser==0.18.0 \
     --hash=sha256:292510982205c12b1248696f44959db3cdd1740237a968ea1e2e7a900eeb2015 \
     --hash=sha256:b3fcbed555c47d8479be0796ef7e19c2670d428d72e96da63f3a40122860374b
@@ -1349,11 +1347,9 @@ httpx==0.28.1 \
     # via
     #   -c requirements.lock.txt
     #   -r requirements.txt
-    #   anthropic
     #   google-genai
     #   huggingface-hub
     #   litellm
-    #   openai
     #   python-telegram-bot
     #   strands-agents
 httpx2==2.18.1 \
@@ -1362,7 +1358,9 @@ httpx2==2.18.1 \
     # via
     #   -c requirements.lock.txt
     #   -r requirements.txt
+    #   anthropic
     #   mcp
+    #   openai
 httpx2-jsfetch==1.0 ; sys_platform == 'emscripten' \
     --hash=sha256:70a0e3eabfef7cce5ad9c629f7d01ca05e418f586646f4ddf14782e4c1454c60 \
     --hash=sha256:cb916b707601e69a07721aabc8f3f6659be3a6893bc1ff5c6f9e02241df2da32
@@ -2213,9 +2211,9 @@ nats-py==2.17.0 \
     # via
     #   -c requirements.lock.txt
     #   -r requirements.txt
-openai==2.54.0 \
-    --hash=sha256:89089789197ccdb87f173a03145ed1598d00795220c93e96cf712b1cbf5e5f2b \
-    --hash=sha256:e3e6f8bc1ba30ddf381ace1a14340eed381cb984a1a59bd0f34b5be3b5d49cfa
+openai==3.72.0 \
+    --hash=sha256:81a0b6989d73d526a3ea44db9cb2567655c84d137f94019e4eafdc2361790c1b \
+    --hash=sha256:f61827ddd51b8bbbe9f889633630f26a0faad93cd3e1aeac6db43578b53d68dd
     # via
     #   -c requirements.lock.txt
     #   -r requirements.txt
@@ -2225,6 +2223,7 @@ opentelemetry-api==1.46.1 \
     --hash=sha256:d1250d198381c8e55dc42239e073a9c413cd4149281419971ab766f9e8e2e4b5
     # via
     #   -c requirements.lock.txt
+    #   anthropic
     #   mcp
     #   opentelemetry-exporter-http-transport
     #   opentelemetry-exporter-otlp-proto-http
@@ -3572,7 +3571,6 @@ tqdm==4.70.1 \
     # via
     #   -c requirements.lock.txt
     #   huggingface-hub
-    #   openai
 truststore==0.10.5 \
     --hash=sha256:30d36967ccaded5cbb38d602c433f53600036c79d502f4533a49b60a03bbefcd \
     --hash=sha256:9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c

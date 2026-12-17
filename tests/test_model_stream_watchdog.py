@@ -16,6 +16,7 @@ import time
 from collections.abc import AsyncIterator
 
 import httpx
+import httpx2
 import pytest
 import pytest_asyncio
 from aiohttp import web
@@ -57,6 +58,8 @@ class _Source:
                     yield {"contentBlockDelta": {"delta": {"text": "."}}}
             elif self.then == "read_timeout":
                 raise httpx.ReadTimeout("")
+            elif self.then == "read_timeout_v2":
+                raise httpx2.ReadTimeout("")
         finally:
             self.closed = True
 
@@ -88,14 +91,21 @@ async def test_stalled_stream_ends_at_idle_limit_and_is_a_provider_timeout(caplo
 
 
 @pytest.mark.asyncio
-async def test_http_read_timeout_inside_the_stream_is_reported_as_a_timeout():
-    source = _Source([{"messageStart": {"role": "assistant"}}], then="read_timeout")
+@pytest.mark.parametrize(
+    ("then", "error_cls"),
+    [
+        ("read_timeout", httpx.ReadTimeout),
+        ("read_timeout_v2", httpx2.ReadTimeout),
+    ],
+)
+async def test_http_read_timeout_inside_the_stream_is_reported_as_a_timeout(then, error_cls):
+    source = _Source([{"messageStart": {"role": "assistant"}}], then=then)
 
     with pytest.raises(ModelStreamTimeoutError) as raised:
         await _collect(watch_model_stream(source.stream(), _FAST, model_id="m"))
 
     assert raised.value.limit == "read"
-    assert isinstance(raised.value.__cause__, httpx.ReadTimeout)
+    assert isinstance(raised.value.__cause__, error_cls)
     assert is_provider_timeout_error(raised.value)
 
 
