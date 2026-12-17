@@ -11,6 +11,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -81,6 +82,160 @@ def _req_actor(request_id: str, actor_id: str = "agent_1", who: str = ALICE):
 
 def _req_writer(request_id: str, person_id: str = ALICE) -> ChangeWriter:
     return ChangeWriter(ChangeWriterKind.REQUEST, request_id=request_id, person_id=person_id, checked=True)
+
+
+def _open_review(
+    cases: ChangeCaseStore,
+    case_id: str,
+    review_request_id: str,
+    *,
+    question: str = "Use Tuesday?",
+    task_id: str = "task_a",
+    requester_agent_id: str = "agent_a",
+    requester_agent_type: str = "TeamArchitect",
+    now: datetime = NOW,
+    expires_at: datetime | None = None,
+    team_id: str = TEAM,
+):
+    return cases.open_review(
+        team_id=team_id,
+        case_id=case_id,
+        review_request_id=review_request_id,
+        question=question,
+        expires_at=NOW + timedelta(days=2) if expires_at is None else expires_at,
+        task_id=task_id,
+        requester_agent_id=requester_agent_id,
+        requester_agent_type=requester_agent_type,
+        now=now,
+    )
+
+
+def _record_decision(
+    cases: ChangeCaseStore,
+    review_request_id: str,
+    choice: str = "use_change",
+    *,
+    decided_by: str = ALICE,
+    note: str = "",
+    now: datetime = NOW,
+    team_id: str = TEAM,
+):
+    return cases.record_decision(
+        team_id=team_id,
+        review_request_id=review_request_id,
+        choice=choice,
+        decided_by=decided_by,
+        note=note,
+        now=now,
+    )
+
+
+def _record_change(
+    conn: Any,
+    writer: ChangeWriter,
+    change: PlannedChange,
+    version: str,
+    *,
+    dialect: Any = SQLITE,
+    now: datetime = NOW,
+    team_id: str = TEAM,
+) -> int:
+    return record_change(conn, dialect, team_id=team_id, writer=writer, change=change, version=version, now=now)
+
+
+def _user_meta(person_id: str = ALICE) -> Any:
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+    from custom_messages.enums import RequesterType
+
+    return MessageMeta(
+        requester_type=RequesterType.USER_REQUESTER,
+        gateway_context=GatewayContext(canonical_user_id=person_id),
+    )
+
+
+def _make_file_agent_env(
+    tmp_path: Path,
+    db_name: str,
+    *,
+    inst_dir: str = "instance",
+    open_request_on_build: bool = True,
+    explicit_ids: bool = False,
+) -> tuple[Any, StorageSettings, ChangeRequestStore, ChangeCaseStore, Any]:
+    from types import SimpleNamespace
+    from ua_kernel.instance_layout import InstanceLayout
+    from tests.broker_access_support import (
+        forget_task_context_keys,
+        signed_task_token,
+        use_broker_authority_verifier,
+    )
+
+    layout = InstanceLayout.at(tmp_path / inst_dir)
+    layout.ensure_directories()
+    layout.person_dir(ALICE).mkdir(parents=True, exist_ok=True)
+    settings = _sqlite_settings(tmp_path, db_name)
+    reqs = ChangeRequestStore(settings)
+    cases = ChangeCaseStore(settings)
+    forget_task_context_keys()
+    use_broker_authority_verifier()
+
+    def _build_agent(tag: str) -> SimpleNamespace:
+        tok_kwargs: dict[str, Any] = {"team_id": TEAM, "roles": ("member",)}
+        if explicit_ids:
+            tok_kwargs["root_task_id"] = f"task_{tag}"
+            tok_kwargs["request_id"] = f"req_{tag}"
+        token = signed_task_token(ALICE, **tok_kwargs)
+        if open_request_on_build:
+            reqs.open(team_id=TEAM, request_id=token.bound_to.request_id, person_id=ALICE, now=NOW)
+        meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id=ALICE, task_context=token))
+        tm = SimpleNamespace(
+            current_task_id=f"task_{tag}",
+            get_task_info=lambda _tid: SimpleNamespace(meta=meta),
+            storage_settings=settings,
+        )
+        return SimpleNamespace(
+            id=f"agent_{tag}",
+            team_id=TEAM,
+            instance_root=str(layout.root),
+            workspace_dir=str(layout.workspaces_dir),
+            authorization_config={"enabled": False},
+            task_manager=tm,
+            test_task_id=f"task_{tag}",
+        )
+
+    return layout, settings, reqs, cases, _build_agent
+
+
+def _make_schedule(
+    schedule_id: str,
+    schedule_name: str,
+    *,
+    payload: Any,
+    interval_ms: int | None = 3_600_000,
+    next_fire_at: str | None = None,
+    created_at: str | None = None,
+    person_id: str = ALICE,
+    team_id: str = TEAM,
+    **extra: Any,
+) -> Any:
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+    from custom_messages.enums import ScheduleManagementClass
+
+    kwargs: dict[str, Any] = {
+        "schedule_id": schedule_id,
+        "schedule_name": schedule_name,
+        "management_class": ScheduleManagementClass.USER,
+        "payload": payload,
+        "payload_meta": _user_meta(person_id),
+        "claim_team_id": team_id,
+        **extra,
+    }
+    if interval_ms is not None:
+        kwargs["interval_ms"] = interval_ms
+    if next_fire_at is not None:
+        kwargs["next_fire_at"] = next_fire_at
+    if created_at is not None:
+        kwargs["created_at"] = created_at
+    return ScheduledMessage(**kwargs)
 
 
 def test_in_place_upgrade_from_r1b_adds_columns_drops_legacy_unique_and_keeps_rows(tmp_path: Path) -> None:
@@ -206,26 +361,9 @@ def test_use_this_change_is_single_use_exact_version_and_digest_on_knowledge_pag
     assert stored.planned_digest != ""
 
     # Open review and approve Use this change.
-    opened, transitioned = cases.open_review(
-        team_id=TEAM,
-        case_id=case_id,
-        review_request_id="cr_kb_1",
-        question="Keep Tuesday?",
-        expires_at=NOW + timedelta(days=2),
-        task_id="task_a",
-        requester_agent_id="agent_a",
-        requester_agent_type="TeamArchitect",
-        now=NOW,
-    )
+    opened, transitioned = _open_review(cases, case_id, "cr_kb_1", question="Keep Tuesday?")
     assert transitioned and opened is not None
-    decided, won = cases.record_decision(
-        team_id=TEAM,
-        review_request_id="cr_kb_1",
-        choice="use_change",
-        decided_by=ALICE,
-        note="Use Tuesday",
-        now=NOW + timedelta(seconds=5),
-    )
+    decided, won = _record_decision(cases, "cr_kb_1", note="Use Tuesday", now=NOW + timedelta(seconds=5))
     assert won and decided is not None and decided.state is CaseState.USED
 
     # Wrong planned value does NOT match digest and leaves approval unused!
@@ -295,25 +433,8 @@ def test_use_this_change_rejects_uncounted_version_drift_on_memory_fact(tmp_path
     assert stored.planned_fields == ("fact_text",)
 
     # Person approves Use this change.
-    cases.open_review(
-        team_id=TEAM,
-        case_id=case_id,
-        review_request_id="cr_mem_1",
-        question="Use Tuesday?",
-        expires_at=t0 + timedelta(days=2),
-        task_id="task_a",
-        requester_agent_id="agent_a",
-        requester_agent_type="TeamArchitect",
-        now=t0,
-    )
-    cases.record_decision(
-        team_id=TEAM,
-        review_request_id="cr_mem_1",
-        choice="use_change",
-        decided_by=ALICE,
-        note="",
-        now=t0,
-    )
+    _open_review(cases, case_id, "cr_mem_1", expires_at=t0 + timedelta(days=2), now=t0)
+    _record_decision(cases, "cr_mem_1", now=t0)
 
     # Uncounted system upkeep edits the fact -> v3 (no counted ledger change!).
     sys_upd = repo.replace_usermem(
@@ -352,14 +473,11 @@ def test_empty_version_cannot_consume_use_this_change(tmp_path: Path) -> None:
         conn.begin_write()
         open_request(conn, SQLITE, team_id=TEAM, request_id="req_a", person_id=ALICE, now=NOW)
         open_request(conn, SQLITE, team_id=TEAM, request_id="req_b", person_id=ALICE, now=NOW)
-        record_change(
+        _record_change(
             conn,
-            SQLITE,
-            team_id=TEAM,
-            writer=_req_writer("req_b"),
-            change=PlannedChange(rec, ChangeType.CHANGE, label="Morning", fields=frozenset({"message"})),
-            version="v2",
-            now=NOW,
+            _req_writer("req_b"),
+            PlannedChange(rec, ChangeType.CHANGE, label="Morning", fields=frozenset({"message"})),
+            "v2",
         )
         conn.commit()
     with connect_sqlite(str(settings.sqlite_path)) as conn:
@@ -388,20 +506,8 @@ def test_empty_version_cannot_consume_use_this_change(tmp_path: Path) -> None:
         conn.begin_write()
         save_review(conn, SQLITE, review)
         conn.commit()
-    cases.open_review(
-        team_id=TEAM,
-        case_id=review.case_id,
-        review_request_id="cr_empty",
-        question="Use A?",
-        expires_at=NOW + timedelta(days=2),
-        task_id="task_a",
-        requester_agent_id="agent_a",
-        requester_agent_type="TeamArchitect",
-        now=NOW,
-    )
-    cases.record_decision(
-        team_id=TEAM, review_request_id="cr_empty", choice="use_change", decided_by=ALICE, note="", now=NOW
-    )
+    _open_review(cases, review.case_id, "cr_empty", question="Use A?")
+    _record_decision(cases, "cr_empty")
     with connect_sqlite(str(settings.sqlite_path)) as conn:
         conn.begin_write()
         with pytest.raises(ChangeRefused) as refused:
@@ -457,20 +563,8 @@ def test_c03_post_decision_overlap_opens_new_case_and_pre_ask_revision_refreshes
     assert c1_refreshed.brief_dict()["you_planned"] == {"body": "Thursday"}
 
     # Person picks keep_current -> case_1 closes (kept).
-    cases.open_review(
-        team_id=TEAM,
-        case_id=case_1_id,
-        review_request_id="cr_c03_1",
-        question="Use Thursday?",
-        expires_at=NOW + timedelta(days=2),
-        task_id="task_a",
-        requester_agent_id="agent_a",
-        requester_agent_type="TeamArchitect",
-        now=NOW,
-    )
-    cases.record_decision(
-        team_id=TEAM, review_request_id="cr_c03_1", choice="keep_current", decided_by=ALICE, note="", now=NOW
-    )
+    _open_review(cases, case_1_id, "cr_c03_1", question="Use Thursday?")
+    _record_decision(cases, "cr_c03_1", "keep_current")
 
     # Later overlapping write gets a NEW non-empty askable case_id (not '' and not closed case_1_id).
     with pytest.raises(KnowledgeError) as follow_up:
@@ -513,25 +607,16 @@ def test_c04_escalation_excludes_escalation_retries_and_lifts_only_on_person_dec
         assert esc.value.details["case_id"]
 
     # Expiring or withdrawing a case does NOT lift escalation.
-    cases.open_review(
-        team_id=TEAM,
-        case_id=case_ids[0],
-        review_request_id="cr_esc_exp",
+    _open_review(
+        cases,
+        case_ids[0],
+        "cr_esc_exp",
         question="Check?",
         expires_at=NOW + timedelta(minutes=10),
         task_id="t1",
         requester_agent_id="a1",
-        requester_agent_type="TeamArchitect",
-        now=NOW,
     )
-    cases.record_decision(
-        team_id=TEAM,
-        review_request_id="cr_esc_exp",
-        choice="expired",
-        decided_by="",
-        note="",
-        now=NOW + timedelta(minutes=31),
-    )
+    _record_decision(cases, "cr_esc_exp", "expired", decided_by="", now=NOW + timedelta(minutes=31))
     with pytest.raises(KnowledgeError) as still_esc:
         mid_svc.write(_req_actor("req_1", "agent_req_1"), PAGE, DraftInput(title="Still esc"), base_revision=2)
     assert still_esc.value.code == ChangeRefusal.NEEDS_PERSON_DECISION
@@ -559,25 +644,17 @@ def test_c04_escalation_excludes_escalation_retries_and_lifts_only_on_person_dec
     assert "escalated_until" in esc_now.value.details
 
     # Person decides one case (keep_current) -> escalation lifts immediately!
-    cases.open_review(
-        team_id=TEAM,
-        case_id=new_case_ids[1],
-        review_request_id="cr_esc_lift",
+    _open_review(
+        cases,
+        new_case_ids[1],
+        "cr_esc_lift",
         question="Keep?",
         expires_at=t_next + timedelta(days=2),
         task_id="tx2",
         requester_agent_id="ax2",
-        requester_agent_type="TeamArchitect",
         now=t_next,
     )
-    cases.record_decision(
-        team_id=TEAM,
-        review_request_id="cr_esc_lift",
-        choice="keep_current",
-        decided_by=ALICE,
-        note="",
-        now=t_next + timedelta(seconds=5),
-    )
+    _record_decision(cases, "cr_esc_lift", "keep_current", now=t_next + timedelta(seconds=5))
     svc3 = _knowledge_service(settings, now=t_next + timedelta(seconds=10))
     ok = svc3.write(_req_actor("req_x1", "agent_req_x1"), PAGE, DraftInput(title="Lifted by decision"), base_revision=4)
     assert ok.page is not None and ok.page.title == "Lifted by decision"
@@ -595,14 +672,11 @@ def test_brief_redaction_and_1000_char_cap(tmp_path: Path) -> None:
         conn.begin_write()
         open_request(conn, SQLITE, team_id=TEAM, request_id="req_a", person_id=ALICE, now=NOW)
         open_request(conn, SQLITE, team_id=TEAM, request_id="req_b", person_id=ALICE, now=NOW)
-        record_change(
+        _record_change(
             conn,
-            SQLITE,
-            team_id=TEAM,
-            writer=_req_writer("req_b"),
-            change=PlannedChange(rec, ChangeType.CHANGE, label="notes.md", fields=frozenset({"content"})),
-            version="sha_v2",
-            now=NOW,
+            _req_writer("req_b"),
+            PlannedChange(rec, ChangeType.CHANGE, label="notes.md", fields=frozenset({"content"})),
+            "sha_v2",
         )
         conn.commit()
     with connect_sqlite(str(settings.sqlite_path)) as conn:
@@ -644,23 +718,18 @@ def test_r1d_unnoticed_changes_query_uses_request_index_and_advances_once(tmp_pa
         open_request(conn, SQLITE, team_id=TEAM, request_id="req_a", person_id=ALICE, now=NOW)
         open_request(conn, SQLITE, team_id=TEAM, request_id="req_b", person_id=ALICE, now=NOW)
         # Request A writes the record first.
-        record_change(
+        _record_change(
             conn,
-            SQLITE,
-            team_id=TEAM,
-            writer=_req_writer("req_a"),
-            change=PlannedChange(rec, ChangeType.CHANGE, label="Morning brief", fields=frozenset({"message"})),
-            version="v1",
-            now=NOW,
+            _req_writer("req_a"),
+            PlannedChange(rec, ChangeType.CHANGE, label="Morning brief", fields=frozenset({"message"})),
+            "v1",
         )
         # Request B then modifies it.
-        pos_b = record_change(
+        pos_b = _record_change(
             conn,
-            SQLITE,
-            team_id=TEAM,
-            writer=_req_writer("req_b"),
-            change=PlannedChange(rec, ChangeType.CHANGE, label="Morning brief", fields=frozenset({"cron_expression"})),
-            version="v2",
+            _req_writer("req_b"),
+            PlannedChange(rec, ChangeType.CHANGE, label="Morning brief", fields=frozenset({"cron_expression"})),
+            "v2",
             now=NOW + timedelta(seconds=15),
         )
         conn.commit()
@@ -696,26 +765,22 @@ def test_r1d_unnoticed_changes_query_uses_request_index_and_advances_once(tmp_pa
 
         # System upkeep does NOT trigger R1d; gateway person edit DOES.
         conn.begin_write()
-        record_change(
+        _record_change(
             conn,
-            SQLITE,
-            team_id=TEAM,
-            writer=ChangeWriter(ChangeWriterKind.SYSTEM),
-            change=PlannedChange(rec, ChangeType.CHANGE, label="Morning brief", fields=frozenset({"enabled"})),
-            version="v3",
+            ChangeWriter(ChangeWriterKind.SYSTEM),
+            PlannedChange(rec, ChangeType.CHANGE, label="Morning brief", fields=frozenset({"enabled"})),
+            "v3",
             now=NOW + timedelta(seconds=25),
         )
         conn.commit()
         assert unnoticed_changes(conn, SQLITE, team_id=TEAM, request_id="req_a", person_id=ALICE) == []
 
         conn.begin_write()
-        pos_person = record_change(
+        pos_person = _record_change(
             conn,
-            SQLITE,
-            team_id=TEAM,
-            writer=ChangeWriter(ChangeWriterKind.PERSON, person_id=ALICE),
-            change=PlannedChange(rec, ChangeType.CHANGE, label="Morning brief", fields=frozenset({"message"})),
-            version="v4",
+            ChangeWriter(ChangeWriterKind.PERSON, person_id=ALICE),
+            PlannedChange(rec, ChangeType.CHANGE, label="Morning brief", fields=frozenset({"message"})),
+            "v4",
             now=NOW + timedelta(seconds=30),
         )
         conn.commit()
@@ -739,30 +804,13 @@ def test_change_case_store_concurrent_decision_single_winner(tmp_path: Path) -> 
     with pytest.raises(KnowledgeError) as err:
         svc.write(_req_actor("req_a", "agent_a"), PAGE, DraftInput(body="Tuesday"), base_revision=2)
     case_id = err.value.details["case_id"]
-    cases.open_review(
-        team_id=TEAM,
-        case_id=case_id,
-        review_request_id="cr_race",
-        question="Which?",
-        expires_at=NOW + timedelta(days=2),
-        task_id="task_a",
-        requester_agent_id="agent_a",
-        requester_agent_type="TeamArchitect",
-        now=NOW,
-    )
+    _open_review(cases, case_id, "cr_race", question="Which?")
 
     barrier = threading.Barrier(2)
 
     def _attempt(choice: str) -> bool:
         barrier.wait()
-        _rec, won = cases.record_decision(
-            team_id=TEAM,
-            review_request_id="cr_race",
-            choice=choice,
-            decided_by=ALICE,
-            note="",
-            now=NOW + timedelta(seconds=5),
-        )
+        _rec, won = _record_decision(cases, "cr_race", choice, now=NOW + timedelta(seconds=5))
         return won
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -834,17 +882,7 @@ def test_c09_asked_case_blocks_sibling_newer_keep_current_supersedes_and_ids_nev
     with pytest.raises(KnowledgeError) as first:
         svc.write(_req_actor("req_a", "agent_a"), PAGE, DraftInput(body="Tuesday"), base_revision=2)
     case_1_id = first.value.details["case_id"]
-    cases.open_review(
-        team_id=TEAM,
-        case_id=case_1_id,
-        review_request_id="cr_c09_1",
-        question="Use Tuesday?",
-        expires_at=NOW + timedelta(days=2),
-        task_id="task_a",
-        requester_agent_id="agent_a",
-        requester_agent_type="TeamArchitect",
-        now=NOW,
-    )
+    _open_review(cases, case_1_id, "cr_c09_1")
 
     # While case 1 is 'asked', retrying with different text returns case 1 without opening a sibling or refreshing it.
     with pytest.raises(KnowledgeError) as while_asked:
@@ -859,29 +897,15 @@ def test_c09_asked_case_blocks_sibling_newer_keep_current_supersedes_and_ids_nev
         assert conn.execute("SELECT COUNT(*) FROM change_cases WHERE request_id='req_a'").fetchone()[0] == 1
 
     # Person approves case 1 (use_change) for "Tuesday" at rev 2, then a newer change arrives and person chooses keep_current.
-    cases.record_decision(
-        team_id=TEAM, review_request_id="cr_c09_1", choice="use_change", decided_by=ALICE, note="", now=NOW + timedelta(seconds=1)
-    )
+    _record_decision(cases, "cr_c09_1", now=NOW + timedelta(seconds=1))
     # Without consuming case 1, req_b makes a new change (rev 3) and req_a retries -> opens case 2.
     svc.write(_req_actor("req_b", "agent_b"), PAGE, DraftInput(body="Friday"), base_revision=2)
     with pytest.raises(KnowledgeError) as second:
         svc.write(_req_actor("req_a", "agent_a"), PAGE, DraftInput(body="Tuesday"), base_revision=3)
     case_2_id = second.value.details["case_id"]
     assert case_2_id != case_1_id
-    cases.open_review(
-        team_id=TEAM,
-        case_id=case_2_id,
-        review_request_id="cr_c09_2",
-        question="Use Tuesday over Friday?",
-        expires_at=NOW + timedelta(days=2),
-        task_id="task_a",
-        requester_agent_id="agent_a",
-        requester_agent_type="TeamArchitect",
-        now=NOW + timedelta(seconds=2),
-    )
-    cases.record_decision(
-        team_id=TEAM, review_request_id="cr_c09_2", choice="keep_current", decided_by=ALICE, note="", now=NOW + timedelta(seconds=3)
-    )
+    _open_review(cases, case_2_id, "cr_c09_2", question="Use Tuesday over Friday?", now=NOW + timedelta(seconds=2))
+    _record_decision(cases, "cr_c09_2", "keep_current", now=NOW + timedelta(seconds=3))
 
     # Even if rev somehow matched or agent retried with Tuesday, older unused use_change cannot bypass newer keep_current.
     with pytest.raises(KnowledgeError) as third:
@@ -890,20 +914,8 @@ def test_c09_asked_case_blocks_sibling_newer_keep_current_supersedes_and_ids_nev
     assert case_3_id not in {case_1_id, case_2_id}
 
     # Approve case 3, consume it, then check a later overlap does not collide with any previous case id.
-    cases.open_review(
-        team_id=TEAM,
-        case_id=case_3_id,
-        review_request_id="cr_c09_3",
-        question="Confirm Tuesday?",
-        expires_at=NOW + timedelta(days=2),
-        task_id="task_a",
-        requester_agent_id="agent_a",
-        requester_agent_type="TeamArchitect",
-        now=NOW + timedelta(seconds=4),
-    )
-    cases.record_decision(
-        team_id=TEAM, review_request_id="cr_c09_3", choice="use_change", decided_by=ALICE, note="", now=NOW + timedelta(seconds=5)
-    )
+    _open_review(cases, case_3_id, "cr_c09_3", question="Confirm Tuesday?", now=NOW + timedelta(seconds=4))
+    _record_decision(cases, "cr_c09_3", now=NOW + timedelta(seconds=5))
     result = svc.write(_req_actor("req_a", "agent_a"), PAGE, DraftInput(body="Tuesday"), base_revision=3)
     assert result.page.revision == 4
     with pytest.raises(KnowledgeError) as fourth:
@@ -928,20 +940,8 @@ def test_c11_own_disjoint_save_allows_use_change_while_system_drift_refuses(tmp_
     with pytest.raises(KnowledgeError) as err:
         svc.write(_req_actor("req_a", "agent_a"), PAGE, DraftInput(body="Tuesday"), base_revision=2)
     case_1_id = err.value.details["case_id"]
-    cases.open_review(
-        team_id=TEAM,
-        case_id=case_1_id,
-        review_request_id="cr_c11_1",
-        question="Use Tuesday?",
-        expires_at=NOW + timedelta(days=2),
-        task_id="task_a",
-        requester_agent_id="agent_a",
-        requester_agent_type="TeamArchitect",
-        now=NOW,
-    )
-    cases.record_decision(
-        team_id=TEAM, review_request_id="cr_c11_1", choice="use_change", decided_by=ALICE, note="", now=NOW + timedelta(seconds=1)
-    )
+    _open_review(cases, case_1_id, "cr_c11_1")
+    _record_decision(cases, "cr_c11_1", now=NOW + timedelta(seconds=1))
 
     # Before re-sending body="Tuesday", req_a saves disjoint field title="Summer Trip" (rev 2 -> rev 3).
     disjoint = svc.write(_req_actor("req_a", "agent_a"), PAGE, DraftInput(title="Summer Trip"), base_revision=2)
@@ -959,20 +959,8 @@ def test_c11_own_disjoint_save_allows_use_change_while_system_drift_refuses(tmp_
     with pytest.raises(KnowledgeError) as err2:
         svc.write(_req_actor("req_a", "agent_a"), PAGE, DraftInput(body="Friday"), base_revision=5)
     case_2_id = err2.value.details["case_id"]
-    cases.open_review(
-        team_id=TEAM,
-        case_id=case_2_id,
-        review_request_id="cr_c11_2",
-        question="Use Friday?",
-        expires_at=NOW + timedelta(days=2),
-        task_id="task_a",
-        requester_agent_id="agent_a",
-        requester_agent_type="TeamArchitect",
-        now=NOW + timedelta(seconds=5),
-    )
-    cases.record_decision(
-        team_id=TEAM, review_request_id="cr_c11_2", choice="use_change", decided_by=ALICE, note="", now=NOW + timedelta(seconds=6)
-    )
+    _open_review(cases, case_2_id, "cr_c11_2", question="Use Friday?", now=NOW + timedelta(seconds=5))
+    _record_decision(cases, "cr_c11_2", now=NOW + timedelta(seconds=6))
     # An unchecked/system write mutating the approved field ('body') invalidates use_change -> fails closed (C16).
     from custom_messages.records.knowledge import ActorKind, KnowledgeActor
     sys_actor = KnowledgeActor(kind=ActorKind.SYSTEM, actor_id="sys", team_id=TEAM, work_person_id=ALICE)
@@ -1057,12 +1045,37 @@ def test_c14_unnoticed_changes_single_query_returns_multiple_touched_records_in_
         r2 = RecordRef(ChangeRecordKind.OBJECTIVE, "obj_1")
         r3 = RecordRef(ChangeRecordKind.FILE, "users/alice/notes.md")
         # req_a touches r1 and r2 (not r3).
-        record_change(conn, SQLITE, team_id=TEAM, writer=_req_writer("req_a"), change=PlannedChange(r1, ChangeType.CREATE, label="Morning", fields=frozenset({"message"})), version="v1", now=NOW)
-        record_change(conn, SQLITE, team_id=TEAM, writer=_req_writer("req_a"), change=PlannedChange(r2, ChangeType.CREATE, label="Q4 Goal", fields=frozenset({"title"})), version="v1", now=NOW)
+        _record_change(
+            conn,
+            _req_writer("req_a"),
+            PlannedChange(r1, ChangeType.CREATE, label="Morning", fields=frozenset({"message"})),
+            "v1",
+        )
+        _record_change(
+            conn,
+            _req_writer("req_a"),
+            PlannedChange(r2, ChangeType.CREATE, label="Q4 Goal", fields=frozenset({"title"})),
+            "v1",
+        )
         # Other writers change r1, r2, r3.
-        record_change(conn, SQLITE, team_id=TEAM, writer=ChangeWriter(ChangeWriterKind.PERSON, person_id=ALICE), change=PlannedChange(r1, ChangeType.CHANGE, label="Morning", fields=frozenset({"message"})), version="v2", now=NOW)
-        record_change(conn, SQLITE, team_id=TEAM, writer=_req_writer("req_b"), change=PlannedChange(r2, ChangeType.CHANGE, label="Q4 Goal", fields=frozenset({"title"})), version="v2", now=NOW)
-        record_change(conn, SQLITE, team_id=TEAM, writer=_req_writer("req_b"), change=PlannedChange(r3, ChangeType.CREATE, label="notes.md", fields=frozenset({ALL_FIELDS})), version="v1", now=NOW)
+        _record_change(
+            conn,
+            ChangeWriter(ChangeWriterKind.PERSON, person_id=ALICE),
+            PlannedChange(r1, ChangeType.CHANGE, label="Morning", fields=frozenset({"message"})),
+            "v2",
+        )
+        _record_change(
+            conn,
+            _req_writer("req_b"),
+            PlannedChange(r2, ChangeType.CHANGE, label="Q4 Goal", fields=frozenset({"title"})),
+            "v2",
+        )
+        _record_change(
+            conn,
+            _req_writer("req_b"),
+            PlannedChange(r3, ChangeType.CREATE, label="notes.md", fields=frozenset({ALL_FIELDS})),
+            "v1",
+        )
         conn.commit()
 
     with connect_sqlite(str(settings.sqlite_path)) as conn:
@@ -1159,20 +1172,8 @@ def test_r1c_heartbeat_item_conflict_disjoint_disable_and_use_change(tmp_path: P
     assert disabled is not None and disabled.enabled is False
 
     # Person approves use_change for req_a's title change; req_a re-sends exact title (after own disjoint saves) -> succeeds!
-    cases.open_review(
-        team_id=TEAM,
-        case_id=case_id,
-        review_request_id="cr_hb_1",
-        question="Use finance title?",
-        expires_at=NOW + timedelta(days=2),
-        task_id="task_a",
-        requester_agent_id="agent_a",
-        requester_agent_type="TeamArchitect",
-        now=NOW,
-    )
-    cases.record_decision(
-        team_id=TEAM, review_request_id="cr_hb_1", choice="use_change", decided_by=ALICE, note="", now=NOW
-    )
+    _open_review(cases, case_id, "cr_hb_1", question="Use finance title?")
+    _record_decision(cases, "cr_hb_1")
     applied = store.update_item(
         item.heartbeat_item_id,
         title="Check finance inbox",
@@ -1275,20 +1276,8 @@ def test_r1c_objective_conflict_disjoint_pause_and_bookkeeping(tmp_path: Path) -
     assert paused is not None and paused.status == ObjectiveStatus.PAUSED
 
     # Approve use_change -> req_a re-sends exact progress_summary -> succeeds & consumes!
-    cases.open_review(
-        team_id=TEAM,
-        case_id=case_id,
-        review_request_id="cr_obj_1",
-        question="Use Frontend complete?",
-        expires_at=NOW + timedelta(days=2),
-        task_id="task_a",
-        requester_agent_id="agent_a",
-        requester_agent_type="TeamArchitect",
-        now=NOW,
-    )
-    cases.record_decision(
-        team_id=TEAM, review_request_id="cr_obj_1", choice="use_change", decided_by=ALICE, note="", now=NOW
-    )
+    _open_review(cases, case_id, "cr_obj_1", question="Use Frontend complete?")
+    _record_decision(cases, "cr_obj_1")
     applied = repo.change_objective(
         "obj_r1c_1",
         owner_agent_id="lead_scope",
@@ -1304,10 +1293,8 @@ def test_r1c_schedule_conflict_disjoint_disable_and_person_edits(tmp_path: Path)
     """R1c schedules: overlap refuses with case_id, disjoint succeeds, disable/pause never wait, person edits counted."""
 
     from custom_agents.schedule_store import ScheduleStore, schedule_record_digest
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
-    from custom_messages.contracts.schedule_v1 import ScheduledMessage
     from custom_messages.contracts.task_v1 import Task
-    from custom_messages.enums import MessageMetaType, RequesterType, ScheduleManagementClass
+    from custom_messages.enums import MessageMetaType
     from storage.schedule_changes import ScheduleWriter
 
     settings = _sqlite_settings(tmp_path, "r1c_sched.db")
@@ -1318,19 +1305,12 @@ def test_r1c_schedule_conflict_disjoint_disable_and_person_edits(tmp_path: Path)
     writer_b = ScheduleWriter(team_id=TEAM, writer=_req_writer("req_b"))
     writer_person = ScheduleWriter.person(TEAM, ALICE)
 
-    sched = ScheduledMessage(
-        schedule_id="sched_r1c_1",
-        schedule_name="Daily Brief",
-        management_class=ScheduleManagementClass.USER,
+    sched = _make_schedule(
+        "sched_r1c_1",
+        "Daily Brief",
         payload=Task(task_id="t_seed", task_type=MessageMetaType.REQUEST, problem_statement="Send daily summary"),
-        payload_meta=MessageMeta(
-            requester_type=RequesterType.USER_REQUESTER,
-            gateway_context=GatewayContext(canonical_user_id=ALICE),
-        ),
-        interval_ms=3_600_000,
         next_fire_at=(NOW + timedelta(hours=1)).isoformat(),
         created_at=NOW.isoformat(),
-        claim_team_id=TEAM,
     )
     store.add(sched, change_writer=writer_person)
     reqs.open(team_id=TEAM, request_id="req_a", person_id=ALICE, now=NOW)
@@ -1379,20 +1359,8 @@ def test_r1c_schedule_conflict_disjoint_disable_and_person_edits(tmp_path: Path)
     )
 
     # Person approves use_change -> req_a re-sends exact instruction -> succeeds & consumes!
-    cases.open_review(
-        team_id=TEAM,
-        case_id=case_id,
-        review_request_id="cr_sched_1",
-        question="Use alerts summary?",
-        expires_at=NOW + timedelta(days=2),
-        task_id="task_a",
-        requester_agent_id="agent_a",
-        requester_agent_type="TeamArchitect",
-        now=NOW,
-    )
-    cases.record_decision(
-        team_id=TEAM, review_request_id="cr_sched_1", choice="use_change", decided_by=ALICE, note="", now=NOW
-    )
+    _open_review(cases, case_id, "cr_sched_1", question="Use alerts summary?")
+    _record_decision(cases, "cr_sched_1")
     after_disable = store.get_scheduled_message("sched_r1c_1")
     assert after_disable is not None
     cand_retry = after_disable.model_copy(deep=True)
@@ -1405,47 +1373,13 @@ def test_r1c_schedule_conflict_disjoint_disable_and_person_edits(tmp_path: Path)
 def test_r1c_covered_file_tools_c05_atomicity_move_and_python_env(tmp_path: Path, monkeypatch: Any) -> None:
     """R1c + C05: file_write, file_move (existing dest & source), python_env write/delete, and swap rollback."""
 
-    from types import SimpleNamespace
-    from ua_kernel import safe_open
     from custom_tools import file_change_ledger, python_env_tool
     from custom_tools.non_interactive_file_tools import file_move, file_write
-    from ua_kernel.instance_layout import InstanceLayout
-    from tests.broker_access_support import (
-        forget_task_context_keys,
-        signed_task_token,
-        use_broker_authority_verifier,
-    )
+    from tests.broker_access_support import forget_task_context_keys
+    from ua_kernel import safe_open
     from tests.task_work_support import set_agent_ref
 
-    layout = InstanceLayout.at(tmp_path / "instance")
-    layout.ensure_directories()
-    layout.person_dir(ALICE).mkdir(parents=True, exist_ok=True)
-    settings = _sqlite_settings(tmp_path, "r1c_files.db")
-    reqs = ChangeRequestStore(settings)
-    cases = ChangeCaseStore(settings)
-
-    forget_task_context_keys()
-    use_broker_authority_verifier()
-
-    def _file_agent(tag: str) -> SimpleNamespace:
-        token = signed_task_token(ALICE, team_id=TEAM, roles=("member",))
-        req_id = token.bound_to.request_id
-        reqs.open(team_id=TEAM, request_id=req_id, person_id=ALICE, now=NOW)
-        meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id=ALICE, task_context=token))
-        tm = SimpleNamespace(
-            current_task_id=f"task_{tag}",
-            get_task_info=lambda _tid: SimpleNamespace(meta=meta),
-            storage_settings=settings,
-        )
-        return SimpleNamespace(
-            id=f"agent_{tag}",
-            team_id=TEAM,
-            instance_root=str(layout.root),
-            workspace_dir=str(layout.workspaces_dir),
-            authorization_config={"enabled": False},
-            task_manager=tm,
-            test_task_id=f"task_{tag}",
-        )
+    layout, settings, reqs, cases, _file_agent = _make_file_agent_env(tmp_path, "r1c_files.db")
 
     try:
         agent_a = _file_agent("file_a")
@@ -1471,20 +1405,15 @@ def test_r1c_covered_file_tools_c05_atomicity_move_and_python_env(tmp_path: Path
         assert refused_2["case_id"] == case_id
 
         # Approve use_change -> exact retry succeeds & consumes!
-        cases.open_review(
-            team_id=TEAM,
-            case_id=case_id,
-            review_request_id="cr_file_1",
+        _open_review(
+            cases,
+            case_id,
+            "cr_file_1",
             question="Use Plan A?",
-            expires_at=NOW + timedelta(days=2),
             task_id="task_file_a",
             requester_agent_id="agent_file_a",
-            requester_agent_type="TeamArchitect",
-            now=NOW,
         )
-        cases.record_decision(
-            team_id=TEAM, review_request_id="cr_file_1", choice="use_change", decided_by=ALICE, note="", now=NOW
-        )
+        _record_decision(cases, "cr_file_1")
         ok = file_write(path="notes.md", content="Plan A revised")
         assert ok["status"] == "success"
         assert (layout.person_dir(ALICE) / "notes.md").read_text(encoding="utf-8") == "Plan A revised"
@@ -1600,23 +1529,27 @@ def test_r1d_turn_start_changed_records_context_shown_once_and_cached_on_retry(t
         open_request(conn, SQLITE, team_id=TEAM, request_id="req_a", person_id=ALICE, now=NOW)
         open_request(conn, SQLITE, team_id=TEAM, request_id="req_b", person_id=ALICE, now=NOW)
         rec = RecordRef(ChangeRecordKind.SCHEDULE, "sched_r1d")
-        record_change(
+        _record_change(
             conn,
-            SQLITE,
-            team_id=TEAM,
-            writer=_req_writer("req_a"),
-            change=PlannedChange(rec, ChangeType.CREATE, label="Morning\n## Fake Header ghp_1234567890abcdef1234567890abcdef1234", fields=frozenset({ALL_FIELDS})),
-            version="v1",
-            now=NOW,
+            _req_writer("req_a"),
+            PlannedChange(
+                rec,
+                ChangeType.CREATE,
+                label="Morning\n## Fake Header ghp_1234567890abcdef1234567890abcdef1234",
+                fields=frozenset({ALL_FIELDS}),
+            ),
+            "v1",
         )
-        record_change(
+        _record_change(
             conn,
-            SQLITE,
-            team_id=TEAM,
-            writer=ChangeWriter(ChangeWriterKind.PERSON, person_id=ALICE),
-            change=PlannedChange(rec, ChangeType.CHANGE, label="Morning\n## Fake Header ghp_1234567890abcdef1234567890abcdef1234", fields=frozenset({"instruction"})),
-            version="v2",
-            now=NOW,
+            ChangeWriter(ChangeWriterKind.PERSON, person_id=ALICE),
+            PlannedChange(
+                rec,
+                ChangeType.CHANGE,
+                label="Morning\n## Fake Header ghp_1234567890abcdef1234567890abcdef1234",
+                fields=frozenset({"instruction"}),
+            ),
+            "v2",
         )
         conn.commit()
 
@@ -1690,14 +1623,11 @@ def test_r1d_turn_start_changed_records_context_shown_once_and_cached_on_retry(t
     # Another change later causes the line to appear once more!
     with connect_sqlite(str(settings.sqlite_path)) as conn:
         conn.begin_write()
-        record_change(
+        _record_change(
             conn,
-            SQLITE,
-            team_id=TEAM,
-            writer=_req_writer("req_b"),
-            change=PlannedChange(rec, ChangeType.CHANGE, label="Morning", fields=frozenset({"instruction"})),
-            version="v3",
-            now=NOW,
+            _req_writer("req_b"),
+            PlannedChange(rec, ChangeType.CHANGE, label="Morning", fields=frozenset({"instruction"})),
+            "v3",
         )
         conn.commit()
     req_3 = _make_req(message_id="msg_3", recovery_attempt=0)
@@ -1712,43 +1642,13 @@ def test_c15_file_write_overwrites_2mib_file_and_python_env_deletes_2mib_artifac
 ) -> None:
     """C15: overwriting a 2 MiB file and deleting a python_env holding a 2 MiB artifact both succeed."""
 
-    from types import SimpleNamespace
     from custom_tools import python_env_tool
     from custom_tools.non_interactive_file_tools import file_write
-    from ua_kernel.instance_layout import InstanceLayout
-    from tests.broker_access_support import (
-        forget_task_context_keys,
-        signed_task_token,
-        use_broker_authority_verifier,
-    )
+    from tests.broker_access_support import forget_task_context_keys
     from tests.task_work_support import set_agent_ref
 
-    layout = InstanceLayout.at(tmp_path / "instance")
-    layout.ensure_directories()
-    layout.person_dir(ALICE).mkdir(parents=True, exist_ok=True)
-    settings = _sqlite_settings(tmp_path, "c15_big.db")
-    reqs = ChangeRequestStore(settings)
-
-    forget_task_context_keys()
-    use_broker_authority_verifier()
-
-    token = signed_task_token(ALICE, team_id=TEAM, roles=("member",))
-    reqs.open(team_id=TEAM, request_id=token.bound_to.request_id, person_id=ALICE, now=NOW)
-    meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id=ALICE, task_context=token))
-    tm = SimpleNamespace(
-        current_task_id="task_big",
-        get_task_info=lambda _tid: SimpleNamespace(meta=meta),
-        storage_settings=settings,
-    )
-    agent = SimpleNamespace(
-        id="agent_big",
-        team_id=TEAM,
-        instance_root=str(layout.root),
-        workspace_dir=str(layout.workspaces_dir),
-        authorization_config={"enabled": False},
-        task_manager=tm,
-        test_task_id="task_big",
-    )
+    layout, settings, _reqs, _cases, _build_agent = _make_file_agent_env(tmp_path, "c15_big.db")
+    agent = _build_agent("big")
 
     try:
         set_agent_ref(agent)
@@ -1792,15 +1692,11 @@ def test_c16_schedule_advance_and_objective_upkeep_preserve_use_change(tmp_path:
     """C16: schedule update_after_fire and Objective upkeep on other fields do not void an approved use_change."""
 
     from custom_agents.schedule_store import ScheduleStore
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
-    from custom_messages.contracts.schedule_v1 import ScheduledMessage
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import (
         MessageMetaType,
         ObjectiveHorizon,
         ObjectiveStatus,
-        RequesterType,
-        ScheduleManagementClass,
     )
     from custom_messages.records.objectives import ObjectiveRecord, objective_version
     from storage.objective_changes import ObjectiveWriter
@@ -1815,20 +1711,13 @@ def test_c16_schedule_advance_and_objective_upkeep_preserve_use_change(tmp_path:
     writer_b = ScheduleWriter(team_id=TEAM, writer=_req_writer("req_b"))
     writer_person = ScheduleWriter.person(TEAM, ALICE)
 
-    sched = ScheduledMessage(
-        schedule_id="sched_c16",
-        schedule_name="Hourly Check",
-        management_class=ScheduleManagementClass.USER,
+    sched = _make_schedule(
+        "sched_c16",
+        "Hourly Check",
         payload=Task(task_id="t_c16", task_type=MessageMetaType.REQUEST, problem_statement="Check status"),
-        payload_meta=MessageMeta(
-            requester_type=RequesterType.USER_REQUESTER,
-            gateway_context=GatewayContext(canonical_user_id=ALICE),
-        ),
-        interval_ms=3_600_000,
         repeat_count=10,
         next_fire_at=(NOW + timedelta(hours=1)).isoformat(),
         created_at=NOW.isoformat(),
-        claim_team_id=TEAM,
     )
     store.add(sched, change_writer=writer_person)
     reqs.open(team_id=TEAM, request_id="req_a", person_id=ALICE, now=NOW)
@@ -1846,20 +1735,8 @@ def test_c16_schedule_advance_and_objective_upkeep_preserve_use_change(tmp_path:
     with pytest.raises(ChangeRefused) as err:
         store.update(cand_a, base=saved_b, change_writer=writer_a)
     case_id = err.value.details["case_id"]
-    cases.open_review(
-        team_id=TEAM,
-        case_id=case_id,
-        review_request_id="cr_c16_sched",
-        question="Use memory check?",
-        expires_at=NOW + timedelta(days=2),
-        task_id="task_a",
-        requester_agent_id="agent_a",
-        requester_agent_type="TeamArchitect",
-        now=NOW,
-    )
-    cases.record_decision(
-        team_id=TEAM, review_request_id="cr_c16_sched", choice="use_change", decided_by=ALICE, note="", now=NOW
-    )
+    _open_review(cases, case_id, "cr_c16_sched", question="Use memory check?")
+    _record_decision(cases, "cr_c16_sched")
 
     # Scheduler fires once between approval and re-send (moves next_fire_at and decrements remaining_count).
     outcome = store.update_after_fire("sched_c16", due_at=saved_b.next_fire_at)
@@ -1909,20 +1786,10 @@ def test_c16_schedule_advance_and_objective_upkeep_preserve_use_change(tmp_path:
             writer=ObjectiveWriter(team_id=TEAM, writer=_req_writer("req_oa")),
         )
     obj_case_id = obj_err.value.details["case_id"]
-    cases.open_review(
-        team_id=TEAM,
-        case_id=obj_case_id,
-        review_request_id="cr_c16_obj",
-        question="Set ACTIVE?",
-        expires_at=NOW + timedelta(days=2),
-        task_id="task_oa",
-        requester_agent_id="agent_oa",
-        requester_agent_type="TeamArchitect",
-        now=NOW,
+    _open_review(
+        cases, obj_case_id, "cr_c16_obj", question="Set ACTIVE?", task_id="task_oa", requester_agent_id="agent_oa"
     )
-    cases.record_decision(
-        team_id=TEAM, review_request_id="cr_c16_obj", choice="use_change", decided_by=ALICE, note="", now=NOW
-    )
+    _record_decision(cases, "cr_c16_obj")
     # Trusted upkeep writes progress_summary with no writer.
     obj_upkeep = obj_repo.change_objective(
         "obj_c16",
@@ -1948,43 +1815,13 @@ def test_c17_file_write_does_not_hold_sqlite_write_lock_during_disk_copy(
     """C17: an unrelated SQLite writer commits immediately while a file_write is mid-disk-copy."""
 
     from contextlib import contextmanager
-    from types import SimpleNamespace
-    from ua_kernel import safe_open
     from custom_tools import file_change_ledger
-    from ua_kernel.instance_layout import InstanceLayout
-    from tests.broker_access_support import (
-        forget_task_context_keys,
-        signed_task_token,
-        use_broker_authority_verifier,
-    )
+    from tests.broker_access_support import forget_task_context_keys
+    from ua_kernel import safe_open
     from tests.task_work_support import set_agent_ref
 
-    layout = InstanceLayout.at(tmp_path / "instance")
-    layout.ensure_directories()
-    layout.person_dir(ALICE).mkdir(parents=True, exist_ok=True)
-    settings = _sqlite_settings(tmp_path, "c17_lock.db")
-    reqs = ChangeRequestStore(settings)
-
-    forget_task_context_keys()
-    use_broker_authority_verifier()
-
-    token = signed_task_token(ALICE, team_id=TEAM, roles=("member",))
-    reqs.open(team_id=TEAM, request_id=token.bound_to.request_id, person_id=ALICE, now=NOW)
-    meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id=ALICE, task_context=token))
-    tm = SimpleNamespace(
-        current_task_id="task_lock",
-        get_task_info=lambda _tid: SimpleNamespace(meta=meta),
-        storage_settings=settings,
-    )
-    agent = SimpleNamespace(
-        id="agent_lock",
-        team_id=TEAM,
-        instance_root=str(layout.root),
-        workspace_dir=str(layout.workspaces_dir),
-        authorization_config={"enabled": False},
-        task_manager=tm,
-        test_task_id="task_lock",
-    )
+    layout, settings, reqs, _cases, _build_agent = _make_file_agent_env(tmp_path, "c17_lock.db")
+    agent = _build_agent("lock")
 
     entered_disk_write = threading.Event()
     release_disk_write = threading.Event()
@@ -2223,10 +2060,8 @@ def test_c21_schedule_retime_checked_and_approved_interval_edit_survives_later_r
     """C21: Explicit next_fire_at re-timing is conflict-checked; approved interval edit saves even when re-sent later."""
 
     from custom_agents.schedule_store import ScheduleStore
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
-    from custom_messages.contracts.schedule_v1 import ScheduleManagementClass, ScheduledMessage
     from custom_messages.contracts.task_v1 import Task
-    from custom_messages.enums import MessageMetaType, RequesterType
+    from custom_messages.enums import MessageMetaType
     from storage.schedule_changes import ScheduleWriter
 
     settings = _sqlite_settings(tmp_path)
@@ -2235,19 +2070,14 @@ def test_c21_schedule_retime_checked_and_approved_interval_edit_survives_later_r
     reqs = ChangeRequestStore(settings)
 
     # Part 1: Two requests re-time the same one-time reminder (explicit next_fire_at).
-    reminder = ScheduledMessage(
-        schedule_id="sched_retime_1",
-        schedule_name="Dentist reminder",
-        management_class=ScheduleManagementClass.USER,
+    reminder = _make_schedule(
+        "sched_retime_1",
+        "Dentist reminder",
         payload=Task(task_id="t_rt_1", task_type=MessageMetaType.REQUEST, problem_statement="Remind me"),
-        payload_meta=MessageMeta(
-            requester_type=RequesterType.USER_REQUESTER,
-            gateway_context=GatewayContext(canonical_user_id=ALICE),
-        ),
+        interval_ms=None,
         next_fire_at=(NOW + timedelta(days=1)).isoformat(),
         repeat_count=1,
         created_at=NOW.isoformat(),
-        claim_team_id=TEAM,
     )
     reqs.open(team_id=TEAM, request_id="req_init_rt", person_id=ALICE, now=NOW)
     store.add(reminder, change_writer=ScheduleWriter(TEAM, _req_writer("req_init_rt")))
@@ -2273,19 +2103,12 @@ def test_c21_schedule_retime_checked_and_approved_interval_edit_survives_later_r
     assert rt_err.value.reason is ChangeRefusal.CHANGE_CONFLICT
 
     # Part 2: Approved interval_ms edit saves when re-sent later even though next_fire_at is recomputed from wall time!
-    recurring = ScheduledMessage(
-        schedule_id="sched_interval_1",
-        schedule_name="Hourly check",
-        management_class=ScheduleManagementClass.USER,
+    recurring = _make_schedule(
+        "sched_interval_1",
+        "Hourly check",
         payload=Task(task_id="t_iv_1", task_type=MessageMetaType.REQUEST, problem_statement="Check status"),
-        payload_meta=MessageMeta(
-            requester_type=RequesterType.USER_REQUESTER,
-            gateway_context=GatewayContext(canonical_user_id=ALICE),
-        ),
-        interval_ms=3_600_000,
         next_fire_at=(NOW + timedelta(hours=1)).isoformat(),
         created_at=NOW.isoformat(),
-        claim_team_id=TEAM,
     )
     store.add(recurring, change_writer=ScheduleWriter(TEAM, _req_writer("req_init_rt")))
     reqs.open(team_id=TEAM, request_id="req_iv_a", person_id=ALICE, now=NOW)
@@ -2307,25 +2130,10 @@ def test_c21_schedule_retime_checked_and_approved_interval_edit_survives_later_r
         store.update(rec_a_first, base=saved_iv_b, change_writer=ScheduleWriter(TEAM, _req_writer("req_iv_a")))
     case_id = str(iv_err.value.details["case_id"])
 
-    cases.open_review(
-        team_id=TEAM,
-        case_id=case_id,
-        review_request_id="cr_iv_1",
-        question="Switch interval to 30 min?",
-        expires_at=NOW + timedelta(days=2),
-        task_id="task_iv_a",
-        requester_agent_id="lead",
-        requester_agent_type="TeamArchitect",
-        now=NOW,
+    _open_review(
+        cases, case_id, "cr_iv_1", question="Switch interval to 30 min?", task_id="task_iv_a", requester_agent_id="lead"
     )
-    cases.record_decision(
-        team_id=TEAM,
-        review_request_id="cr_iv_1",
-        choice="use_change",
-        decided_by=ALICE,
-        note="",
-        now=NOW + timedelta(minutes=10),
-    )
+    _record_decision(cases, "cr_iv_1", now=NOW + timedelta(minutes=10))
 
     # Later re-send of the exact same interval_ms=1_800_000 has a DIFFERENT wall-clock next_fire_at (+45m)!
     # Because derived next_fire_at is excluded from planned_fields when interval_ms changes, it MUST succeed!
@@ -2379,41 +2187,13 @@ def test_c23_safe_open_exclusive_link_fallback_when_hard_links_unsupported(
 def test_f1_file_write_planned_digest_binds_full_sha256_past_4k_and_binary(tmp_path: Path) -> None:
     """F1: file_write planned_digest hashes full SHA-256 so >4 KiB tail edits and equal-size binary swaps are rejected."""
 
-    from types import SimpleNamespace
     from custom_tools import file_change_ledger
-    from ua_kernel.instance_layout import InstanceLayout
-    from tests.broker_access_support import forget_task_context_keys, signed_task_token, use_broker_authority_verifier
+    from tests.broker_access_support import forget_task_context_keys
     from tests.task_work_support import set_agent_ref
 
-    layout = InstanceLayout.at(tmp_path / "inst_f1")
-    layout.ensure_directories()
-    layout.person_dir(ALICE).mkdir(parents=True, exist_ok=True)
-    settings = _sqlite_settings(tmp_path, "f1_files.db")
-    reqs = ChangeRequestStore(settings)
-    cases = ChangeCaseStore(settings)
-    forget_task_context_keys()
-    use_broker_authority_verifier()
-
-    def _agent(tag: str) -> SimpleNamespace:
-        tok = signed_task_token(
-            ALICE, team_id=TEAM, roles=("member",), root_task_id=f"task_{tag}", request_id=f"req_{tag}"
-        )
-        reqs.open(team_id=TEAM, request_id=f"req_{tag}", person_id=ALICE, now=NOW)
-        meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id=ALICE, task_context=tok))
-        tm = SimpleNamespace(
-            current_task_id=f"task_{tag}",
-            get_task_info=lambda _tid: SimpleNamespace(meta=meta),
-            storage_settings=settings,
-        )
-        return SimpleNamespace(
-            id=f"agent_{tag}",
-            team_id=TEAM,
-            instance_root=str(layout.root),
-            workspace_dir=str(layout.workspaces_dir),
-            authorization_config={"enabled": False},
-            task_manager=tm,
-            test_task_id=f"task_{tag}",
-        )
+    layout, settings, reqs, cases, _agent = _make_file_agent_env(
+        tmp_path, "f1_files.db", inst_dir="inst_f1", explicit_ids=True
+    )
 
     try:
         agent_a = _agent("f1_a")
@@ -2428,14 +2208,16 @@ def test_f1_file_write_planned_digest_binds_full_sha256_past_4k_and_binary(tmp_p
             file_change_ledger.checked_write_bytes("report.txt", safe_payload, agent=agent_a)
         assert err.value.reason is ChangeRefusal.CHANGE_CONFLICT
         case_id = str(err.value.details["case_id"])
-        cases.open_review(
-            team_id=TEAM, case_id=case_id, review_request_id="cr_f1_text", question="Use safe?",
-            expires_at=NOW + timedelta(days=2), task_id="task_f1_a",
-            requester_agent_id="agent_f1_a", requester_agent_type="TeamLead", now=NOW,
+        _open_review(
+            cases,
+            case_id,
+            "cr_f1_text",
+            question="Use safe?",
+            task_id="task_f1_a",
+            requester_agent_id="agent_f1_a",
+            requester_agent_type="TeamLead",
         )
-        cases.record_decision(
-            team_id=TEAM, review_request_id="cr_f1_text", choice="use_change", decided_by=ALICE, note="", now=NOW,
-        )
+        _record_decision(cases, "cr_f1_text")
         with pytest.raises(ChangeRefused) as evil_err:
             file_change_ledger.checked_write_bytes("report.txt", evil_payload, agent=agent_a)
         assert evil_err.value.reason is ChangeRefusal.NEEDS_PERSON_DECISION
@@ -2450,14 +2232,16 @@ def test_f1_file_write_planned_digest_binds_full_sha256_past_4k_and_binary(tmp_p
         with pytest.raises(ChangeRefused) as bin_err:
             file_change_ledger.checked_write_bytes("blob.bin", b"\xff\xfeAAAA", agent=agent_a)
         bin_case_id = str(bin_err.value.details["case_id"])
-        cases.open_review(
-            team_id=TEAM, case_id=bin_case_id, review_request_id="cr_f1_bin", question="Use binary?",
-            expires_at=NOW + timedelta(days=2), task_id="task_f1_a",
-            requester_agent_id="agent_f1_a", requester_agent_type="TeamLead", now=NOW,
+        _open_review(
+            cases,
+            bin_case_id,
+            "cr_f1_bin",
+            question="Use binary?",
+            task_id="task_f1_a",
+            requester_agent_id="agent_f1_a",
+            requester_agent_type="TeamLead",
         )
-        cases.record_decision(
-            team_id=TEAM, review_request_id="cr_f1_bin", choice="use_change", decided_by=ALICE, note="", now=NOW,
-        )
+        _record_decision(cases, "cr_f1_bin")
         with pytest.raises(ChangeRefused) as bad_bin:
             file_change_ledger.checked_write_bytes("blob.bin", b"\xff\xfeZZZZ", agent=agent_a)
         assert bad_bin.value.reason is ChangeRefusal.NEEDS_PERSON_DECISION
@@ -2475,45 +2259,18 @@ def test_f7_checked_write_bytes_rejects_concurrent_replacement_before_check_chan
     """F7: If another writer commits between pre-lock snapshot and ledger lock, checked_write_bytes aborts without corrupting brief/review."""
 
     from contextlib import contextmanager
-    from types import SimpleNamespace
-    from ua_kernel import safe_open
     from custom_tools import file_change_ledger
     from custom_tools.path_rules import PathPolicyError
-    from ua_kernel.instance_layout import InstanceLayout
-    from tests.broker_access_support import forget_task_context_keys, signed_task_token, use_broker_authority_verifier
+    from tests.broker_access_support import forget_task_context_keys
+    from ua_kernel import safe_open
     from tests.task_work_support import set_agent_ref
 
-    layout = InstanceLayout.at(tmp_path / "inst_f7")
-    layout.ensure_directories()
-    layout.person_dir(ALICE).mkdir(parents=True, exist_ok=True)
-    settings = _sqlite_settings(tmp_path, "f7_race.db")
-    reqs = ChangeRequestStore(settings)
-    forget_task_context_keys()
-    use_broker_authority_verifier()
+    layout, settings, reqs, _cases, _build_agent = _make_file_agent_env(
+        tmp_path, "f7_race.db", inst_dir="inst_f7", open_request_on_build=False, explicit_ids=True
+    )
 
-    def _agent(tag: str) -> tuple[SimpleNamespace, str]:
-        tok = signed_task_token(
-            ALICE, team_id=TEAM, roles=("member",), root_task_id=f"task_{tag}", request_id=f"req_{tag}"
-        )
-        rid = f"req_{tag}"
-        meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id=ALICE, task_context=tok))
-        tm = SimpleNamespace(
-            current_task_id=f"task_{tag}",
-            get_task_info=lambda _tid: SimpleNamespace(meta=meta),
-            storage_settings=settings,
-        )
-        return (
-            SimpleNamespace(
-                id=f"agent_{tag}",
-                team_id=TEAM,
-                instance_root=str(layout.root),
-                workspace_dir=str(layout.workspaces_dir),
-                authorization_config={"enabled": False},
-                task_manager=tm,
-                test_task_id=f"task_{tag}",
-            ),
-            rid,
-        )
+    def _agent(tag: str) -> tuple[Any, str]:
+        return _build_agent(tag), f"req_{tag}"
 
     try:
         agent_a, req_a = _agent("f7_a")
@@ -2562,14 +2319,12 @@ def test_f2_schedule_row_values_tracks_nested_memory_and_policy_fields(tmp_path:
     """F2: schedule_kind, notify, evidence_required, and notify_on_failure are read from schedule_memory / policy and enforced."""
 
     from custom_agents.schedule_store import ScheduleStore
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
     from custom_messages.contracts.schedule_v1 import (
         ScheduleMemoryPolicy,
         ScheduleTaskMemory,
-        ScheduledMessage,
     )
     from custom_messages.contracts.task_v1 import Task
-    from custom_messages.enums import MessageMetaType, RequesterType, ScheduleManagementClass
+    from custom_messages.enums import MessageMetaType
     from storage.schedule_changes import ScheduleWriter, schedule_row_values
 
     settings = _sqlite_settings(tmp_path, "f2_sched.db")
@@ -2578,19 +2333,12 @@ def test_f2_schedule_row_values_tracks_nested_memory_and_policy_fields(tmp_path:
     writer_a = ScheduleWriter(team_id=TEAM, writer=_req_writer("req_f2_a"))
     writer_b = ScheduleWriter(team_id=TEAM, writer=_req_writer("req_f2_b"))
 
-    sched = ScheduledMessage(
-        schedule_id="sched_f2_1",
-        schedule_name="Price Watch",
-        management_class=ScheduleManagementClass.USER,
+    sched = _make_schedule(
+        "sched_f2_1",
+        "Price Watch",
         payload=Task(task_id="t_f2", task_type=MessageMetaType.REQUEST, problem_statement="Check prices"),
-        payload_meta=MessageMeta(
-            requester_type=RequesterType.USER_REQUESTER,
-            gateway_context=GatewayContext(canonical_user_id=ALICE),
-        ),
-        interval_ms=3_600_000,
         next_fire_at=(NOW + timedelta(hours=1)).isoformat(),
         created_at=NOW.isoformat(),
-        claim_team_id=TEAM,
         schedule_memory=ScheduleTaskMemory(
             schedule_kind="price_watch",
             policy=ScheduleMemoryPolicy(
@@ -2662,15 +2410,20 @@ def test_f3_save_review_refreshes_shown_position_on_escalated_open_case(tmp_path
         for rid in ("esc_r1", "esc_r2", "esc_r3"):
             open_request(conn, SQLITE, team_id=TEAM, request_id=rid, person_id=ALICE, now=NOW)
         # Position 1 change by person
-        record_change(
-            conn, SQLITE, team_id=TEAM,
-            writer=ChangeWriter(ChangeWriterKind.PERSON, person_id=ALICE),
-            change=PlannedChange(
-                record=ref, change_type=ChangeType.CHANGE, label="escalated.md",
-                fields=frozenset({"content"}), current={"content": "v0"}, planned={"content": "v1"},
+        _record_change(
+            conn,
+            ChangeWriter(ChangeWriterKind.PERSON, person_id=ALICE),
+            PlannedChange(
+                record=ref,
+                change_type=ChangeType.CHANGE,
+                label="escalated.md",
+                fields=frozenset({"content"}),
+                current={"content": "v0"},
+                planned={"content": "v1"},
                 current_version="v0",
             ),
-            version="v1", now=NOW + timedelta(seconds=1),
+            "v1",
+            now=NOW + timedelta(seconds=1),
         )
         # 3 requests hit conflict -> record is now escalated; esc_r3 opens case at shown_position=1
         r3_case_id = ""
@@ -2691,15 +2444,20 @@ def test_f3_save_review_refreshes_shown_position_on_escalated_open_case(tmp_path
                 r3_case_id = err.value.review.case_id
 
         # Position 2 change by person
-        record_change(
-            conn, SQLITE, team_id=TEAM,
-            writer=ChangeWriter(ChangeWriterKind.PERSON, person_id=ALICE),
-            change=PlannedChange(
-                record=ref, change_type=ChangeType.CHANGE, label="escalated.md",
-                fields=frozenset({"content"}), current={"content": "v1"}, planned={"content": "v2"},
+        _record_change(
+            conn,
+            ChangeWriter(ChangeWriterKind.PERSON, person_id=ALICE),
+            PlannedChange(
+                record=ref,
+                change_type=ChangeType.CHANGE,
+                label="escalated.md",
+                fields=frozenset({"content"}),
+                current={"content": "v1"},
+                planned={"content": "v2"},
                 current_version="v1",
             ),
-            version="v2", now=NOW + timedelta(seconds=3),
+            "v2",
+            now=NOW + timedelta(seconds=3),
         )
         # esc_r3 retries against v2 while escalated -> reuses r3_case_id and MUST refresh shown_position to 2!
         planned_v2 = PlannedChange(
@@ -2718,14 +2476,17 @@ def test_f3_save_review_refreshes_shown_position_on_escalated_open_case(tmp_path
     assert refreshed is not None and refreshed.shown_position == 2 and refreshed.version_shown != ""
 
     # Person approves use_change -> immediate retry against v2 succeeds and consumes once!
-    cases.open_review(
-        team_id=TEAM, case_id=r3_case_id, review_request_id="cr_f3_1", question="Use v2 plan?",
-        expires_at=NOW + timedelta(days=2), task_id="task_f3",
-        requester_agent_id="lead", requester_agent_type="TeamLead", now=NOW + timedelta(seconds=5),
+    _open_review(
+        cases,
+        r3_case_id,
+        "cr_f3_1",
+        question="Use v2 plan?",
+        task_id="task_f3",
+        requester_agent_id="lead",
+        requester_agent_type="TeamLead",
+        now=NOW + timedelta(seconds=5),
     )
-    cases.record_decision(
-        team_id=TEAM, review_request_id="cr_f3_1", choice="use_change", decided_by=ALICE, note="", now=NOW + timedelta(seconds=6),
-    )
+    _record_decision(cases, "cr_f3_1", now=NOW + timedelta(seconds=6))
     with connect_sqlite(str(settings.sqlite_path)) as conn:
         conn.begin_write()
         check_change(conn, SQLITE, team_id=TEAM, writer=_req_writer("esc_r3"), change=planned_v2, now=NOW + timedelta(seconds=7))
@@ -2762,10 +2523,14 @@ def test_f8_change_case_store_withdraw_and_rebind_return_updated_rows_atomically
             ),
         )
         conn.commit()
-    cases.open_review(
-        team_id=TEAM, case_id="case_f8_1", review_request_id="cr_f8_1", question="Q?",
-        expires_at=NOW + timedelta(days=2), task_id="task_f8",
-        requester_agent_id="agent-old", requester_agent_type="TeamLead", now=NOW,
+    _open_review(
+        cases,
+        "case_f8_1",
+        "cr_f8_1",
+        question="Q?",
+        task_id="task_f8",
+        requester_agent_id="agent-old",
+        requester_agent_type="TeamLead",
     )
     rebound = cases.rebind_reviews_for_task(TEAM, "task_f8", "agent-new", now=NOW + timedelta(seconds=1))
     assert rebound == ["cr_f8_1"]
@@ -2827,10 +2592,8 @@ async def test_f10_agent_schedules_install_and_objective_link_switch_record_in_l
     from types import SimpleNamespace
     from custom_agents.heartbeat_store import HeartbeatStore
     from custom_agents.schedule_store import ScheduleStore
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
-    from custom_messages.contracts.schedule_v1 import ScheduledMessage
     from custom_messages.contracts.task_v1 import Task
-    from custom_messages.enums import MessageMetaType, RequesterType, ScheduleManagementClass
+    from custom_messages.enums import MessageMetaType
     from custom_tools.providers.objectives import _AgentLinkSwitch
     from custom_transport.protocol1.authority_tokens import root_task_token
     from storage.heartbeat_changes import HeartbeatWriter
@@ -2980,19 +2743,12 @@ async def test_f10_agent_schedules_install_and_objective_link_switch_record_in_l
             conversation_id="conv_f10", enabled=True,
             writer=HeartbeatWriter.person(TEAM, ALICE),
         )
-        sched_link_item = ScheduledMessage(
-            schedule_id="sched_f10_link",
-            schedule_name="Link Sched",
-            management_class=ScheduleManagementClass.USER,
+        sched_link_item = _make_schedule(
+            "sched_f10_link",
+            "Link Sched",
             payload=Task(task_id="t_l", task_type=MessageMetaType.REQUEST, problem_statement="Run"),
-            payload_meta=MessageMeta(
-                requester_type=RequesterType.USER_REQUESTER,
-                gateway_context=GatewayContext(canonical_user_id=ALICE),
-            ),
-            interval_ms=3_600_000,
             next_fire_at=(NOW + timedelta(hours=1)).isoformat(),
             created_at=NOW.isoformat(),
-            claim_team_id=TEAM,
             enabled=True,
         )
         sched_store.add(sched_link_item, change_writer=ScheduleWriter.person(TEAM, ALICE))
@@ -3300,10 +3056,9 @@ def test_c36_schedule_install_client_surfaces_change_conflict_brief_and_refusals
     from types import SimpleNamespace
     from custom_agents.schedule_install_client import install_schedule_via_team_services_sync
     from custom_agents.schedule_store import ScheduleStore, schedule_record_digest
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
     from custom_messages.contracts.schedule_v1 import ScheduledMessage
     from custom_messages.contracts.task_v1 import Task
-    from custom_messages.enums import MessageMetaType, RequesterType, ScheduleManagementClass
+    from custom_messages.enums import MessageMetaType
     from custom_transport.protocol1.authority_tokens import root_task_token
     from tests.broker_access_support import (
         broker_gateway_identity,
@@ -3343,18 +3098,12 @@ def test_c36_schedule_install_client_surfaces_change_conflict_brief_and_refusals
         )
 
         def _sched(instruction: str) -> ScheduledMessage:
-            return ScheduledMessage(
-                schedule_id="sched_c36_1",
-                schedule_name="Client test",
-                management_class=ScheduleManagementClass.USER,
+            return _make_schedule(
+                "sched_c36_1",
+                "Client test",
                 payload=Task(task_id="t", task_type=MessageMetaType.REQUEST, problem_statement=instruction),
-                payload_meta=MessageMeta(
-                    requester_type=RequesterType.USER_REQUESTER,
-                    gateway_context=GatewayContext(canonical_user_id=ALICE),
-                ),
                 interval_ms=600_000,
                 enabled=True,
-                claim_team_id=TEAM,
             )
 
         set_agent_ref(agent)
@@ -3417,10 +3166,8 @@ def test_c38_objective_resume_surfaces_case_id_when_person_paused_linked_schedul
     from types import SimpleNamespace
     from custom_agents.objective_lifecycle import _switch_links
     from custom_agents.schedule_store import ScheduleStore
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
-    from custom_messages.contracts.schedule_v1 import ScheduledMessage
     from custom_messages.contracts.task_v1 import Task
-    from custom_messages.enums import MessageMetaType, RequesterType, ScheduleManagementClass
+    from custom_messages.enums import MessageMetaType
     from custom_messages.records.objectives import ObjectiveRecord, ObjectiveScheduleLink
     from custom_tools.providers.objectives import _AgentLinkSwitch
     from storage.schedule_changes import ScheduleWriter
@@ -3441,19 +3188,12 @@ def test_c38_objective_resume_surfaces_case_id_when_person_paused_linked_schedul
         ChangeRequestStore(settings).open(team_id=TEAM, request_id=req_id, person_id=ALICE, now=NOW)
 
         # Schedule created, then paused by the person AFTER req_id opened!
-        sched = ScheduledMessage(
-            schedule_id="sched_c38_1",
-            schedule_name="Managed sched",
-            management_class=ScheduleManagementClass.USER,
+        sched = _make_schedule(
+            "sched_c38_1",
+            "Managed sched",
             payload=Task(task_id="t_c38", task_type=MessageMetaType.REQUEST, problem_statement="Run"),
-            payload_meta=MessageMeta(
-                requester_type=RequesterType.USER_REQUESTER,
-                gateway_context=GatewayContext(canonical_user_id=ALICE),
-            ),
-            interval_ms=3_600_000,
             next_fire_at=(NOW + timedelta(hours=1)).isoformat(),
             created_at=NOW.isoformat(),
-            claim_team_id=TEAM,
             enabled=True,
         )
         sched_store.add(sched, change_writer=ScheduleWriter.person(TEAM, ALICE))

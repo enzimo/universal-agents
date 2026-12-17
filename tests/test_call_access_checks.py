@@ -23,6 +23,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests.access_decision_support import build_grant, folder_target, grant_by_person, tool_target
 from strands import Agent, tool
 from strands.models.model import Model
 from strands.tools.executors import ConcurrentToolExecutor
@@ -1099,21 +1100,18 @@ def test_e2e_execution_job_activate_and_enable_through_strands_agent(tmp_path: P
         # 1. TeamArchitect with ONLY one-time fn:execution_control:
         #    create_execution_job(activate=True) and set_execution_job_enabled(enabled=True)
         #    both call ExecutionAccessGuard.require_authority and refuse BEFORE spending.
-        g_exec = service.grant_by_person(
+        g_exec = grant_by_person(
+            service,
             OWNER,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
-                level=AccessLevel.WRITE,
-                lifetime=GrantLifetime.ONE_TIME,
-                task_id=lead.work_id,
-                uses_remaining=1,
-                for_person_id=OWNER.person_id,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                created_at_utc=NOW,
-            ),
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+            target=tool_target("fn:execution_control"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=lead.work_id,
+            uses_remaining=1,
+            for_person_id=OWNER.person_id,
+            created_at_utc=NOW,
         )
         _, steps_create = _run_strands_agent(
             lead,
@@ -1161,35 +1159,28 @@ def test_e2e_execution_job_activate_and_enable_through_strands_agent(tmp_path: P
         # 3. C12(b): Even if a scheduled run holds a lasting schedule grant on fn:execution_control,
         #    guard.require_authority evaluates AgentPrincipal(holder, work_id=None, schedule_id=None),
         #    so create_execution_job(activate=True) STILL refuses before spending a one-time grant.
-        g_exec_sched = service.grant_by_person(
+        g_exec_sched = grant_by_person(
+            service,
             OWNER,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
-                level=AccessLevel.WRITE,
-                lifetime=GrantLifetime.ONE_TIME,
-                task_id=lead.work_id,
-                uses_remaining=1,
-                for_person_id=OWNER.person_id,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                created_at_utc=NOW,
-            ),
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+            target=tool_target("fn:execution_control"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=lead.work_id,
+            uses_remaining=1,
+            for_person_id=OWNER.person_id,
+            created_at_utc=NOW,
         )
-        service.grant_by_person(
+        grant_by_person(
+            service,
             OWNER,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                subject=SubjectRefV1(kind=SubjectKind.SCHEDULE, id=f"{TEAM}/sched-1"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
-                level=AccessLevel.WRITE,
-                lifetime=GrantLifetime.UNTIL_REVOKED,
-                for_person_id=OWNER.person_id,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                created_at_utc=NOW,
-            ),
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.SCHEDULE, id=f"{TEAM}/sched-1"),
+            target=tool_target("fn:execution_control"),
+            level=AccessLevel.WRITE,
+            for_person_id=OWNER.person_id,
+            created_at_utc=NOW,
         )
         _, steps_sched = _run_strands_agent(
             lead,
@@ -1210,35 +1201,28 @@ def test_e2e_execution_job_activate_and_enable_through_strands_agent(tmp_path: P
         # 4. F7: When lasting fn:execution_control is held, the hook spends nothing
         #    and skips before_consume; the tool's own ExecutionAccessGuard.require_host_execution
         #    refuses the LOCAL profile and leaves one-time code:unconfined unspent.
-        service.grant_by_person(
+        grant_by_person(
+            service,
             OWNER,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
-                level=AccessLevel.WRITE,
-                lifetime=GrantLifetime.UNTIL_REVOKED,
-                for_person_id=OWNER.person_id,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                created_at_utc=NOW,
-            ),
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+            target=tool_target("fn:execution_control"),
+            level=AccessLevel.WRITE,
+            for_person_id=OWNER.person_id,
+            created_at_utc=NOW,
         )
-        g_unconf = service.grant_by_person(
+        g_unconf = grant_by_person(
+            service,
             OWNER,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="code:unconfined"),
-                level=AccessLevel.FULL,
-                lifetime=GrantLifetime.ONE_TIME,
-                task_id=lead.work_id,
-                uses_remaining=1,
-                for_person_id=OWNER.person_id,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                created_at_utc=NOW,
-            ),
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+            target=tool_target("code:unconfined"),
+            level=AccessLevel.FULL,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=lead.work_id,
+            uses_remaining=1,
+            for_person_id=OWNER.person_id,
+            created_at_utc=NOW,
         )
         _, steps_local = _run_strands_agent(
             lead,
@@ -1353,20 +1337,17 @@ def test_e2e_ssh_delegated_worker_revoked_holder_missing_session_and_bundle(
         exec_repo.put_ssh_interaction(interact_act, bounds=bounds)
 
         # Holder (TeamArchitect) holds task-bound write on fn:execution_control.
-        g_lead_task = service.grant_by_person(
+        g_lead_task = grant_by_person(
+            service,
             OWNER,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
-                level=AccessLevel.WRITE,
-                lifetime=GrantLifetime.TASK,
-                task_id=lead.work_id,
-                for_person_id=OWNER.person_id,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                created_at_utc=NOW,
-            ),
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+            target=tool_target("fn:execution_control"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            task_id=lead.work_id,
+            for_person_id=OWNER.person_id,
+            created_at_utc=NOW,
         )
 
         # Mock only the broker HTTP call so the real SSH tool functions run end-to-end.
@@ -1379,21 +1360,18 @@ def test_e2e_ssh_delegated_worker_revoked_holder_missing_session_and_bundle(
         monkeypatch.setattr(ssh_tool_mod, "call_execution_ssh_broker", _fake_broker)
 
         def _give_worker_one_time() -> GrantV1:
-            return service.grant_by_person(
+            return grant_by_person(
+                service,
                 OWNER,
-                GrantV1(
-                    grant_id="new",
-                    team_id=TEAM,
-                    subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
-                    target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
-                    level=AccessLevel.WRITE,
-                    lifetime=GrantLifetime.ONE_TIME,
-                    task_id=worker.work_id,
-                    uses_remaining=1,
-                    for_person_id=OWNER.person_id,
-                    granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                    created_at_utc=NOW,
-                ),
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+                target=tool_target("fn:execution_control"),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.ONE_TIME,
+                task_id=worker.work_id,
+                uses_remaining=1,
+                for_person_id=OWNER.person_id,
+                created_at_utc=NOW,
             )
 
         # 1. C12: Delegated worker with ONLY a one-time fn:execution_control grant is ALLOWED
@@ -1452,30 +1430,26 @@ def test_e2e_ssh_delegated_worker_revoked_holder_missing_session_and_bundle(
         assert len(broker_calls) == 1
 
         # 4. C12: Blocked holder -> delegated worker is refused BEFORE spending its one-time grant.
-        service.grant_by_person(
+        grant_by_person(
+            service,
             OWNER,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
-                level=AccessLevel.WRITE,
-                lifetime=GrantLifetime.TASK,
-                task_id=lead.work_id,
-                for_person_id=OWNER.person_id,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                created_at_utc=NOW,
-            ),
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+            target=tool_target("fn:execution_control"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            task_id=lead.work_id,
+            for_person_id=OWNER.person_id,
+            created_at_utc=NOW,
         )
         b_lead = repo.create(
-            GrantV1(
+            build_grant(
                 grant_id=new_id("block"),
                 team_id=TEAM,
                 kind=GrantKind.BLOCK,
                 subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+                target=tool_target("fn:execution_control"),
                 level=AccessLevel.WRITE,
-                lifetime=GrantLifetime.UNTIL_REVOKED,
                 for_person_id=None,
                 granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
                 created_at_utc=NOW,
@@ -1593,21 +1567,18 @@ def test_e2e_ssh_delegated_worker_revoked_holder_missing_session_and_bundle(
 
         # Grant one-time folder on data/bundlebox -> both spent once, real _collect_workspace_bundle_entries succeeds,
         # and predicted folders equal checked folders in both directions.
-        g_bundle_folder = service.grant_by_person(
+        g_bundle_folder = grant_by_person(
+            service,
             OWNER,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
-                target=TargetRefV1(kind=TargetKind.FOLDER, id="data/bundlebox"),
-                level=AccessLevel.READ,
-                lifetime=GrantLifetime.ONE_TIME,
-                task_id=worker.work_id,
-                uses_remaining=1,
-                for_person_id=OWNER.person_id,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                created_at_utc=NOW,
-            ),
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+            target=folder_target("data/bundlebox"),
+            level=AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=worker.work_id,
+            uses_remaining=1,
+            for_person_id=OWNER.person_id,
+            created_at_utc=NOW,
         )
         bundle_args = {
             "session_id": "sess-deleg",
@@ -2919,21 +2890,18 @@ def test_f8_team_owned_ssh_session_and_real_broker_authorize_capability(tmp_path
         exec_repo.create_interactive_session(team_session)
 
         # 1. TEAM-owned HELD_ACCESS session with only one-time fn:execution_control -> hook MUST pre-check and refuse before spending!
-        g_team_ot = service.grant_by_person(
+        g_team_ot = grant_by_person(
+            service,
             OWNER,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
-                level=AccessLevel.WRITE,
-                lifetime=GrantLifetime.ONE_TIME,
-                task_id=worker.work_id,
-                uses_remaining=1,
-                for_person_id=OWNER.person_id,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                created_at_utc=NOW,
-            ),
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+            target=tool_target("fn:execution_control"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=worker.work_id,
+            uses_remaining=1,
+            for_person_id=OWNER.person_id,
+            created_at_utc=NOW,
         )
         _, team_steps = _run_strands_agent(
             worker,
@@ -2945,19 +2913,15 @@ def test_f8_team_owned_ssh_session_and_real_broker_authorize_capability(tmp_path
 
         # 2. Real SSHSessionBroker.authorize_capability against the SAME repository after hook spends:
         #    Give TeamLead lasting access + person-approved delegation for worker on a USER session.
-        service.grant_by_person(
+        grant_by_person(
+            service,
             OWNER,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
-                level=AccessLevel.WRITE,
-                lifetime=GrantLifetime.UNTIL_REVOKED,
-                for_person_id=OWNER.person_id,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                created_at_utc=NOW,
-            ),
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+            target=tool_target("fn:execution_control"),
+            level=AccessLevel.WRITE,
+            for_person_id=OWNER.person_id,
+            created_at_utc=NOW,
         )
         user_owner = OwnerScopeV1(scope_kind=OwnerScopeKind.USER, owner_id=OWNER.person_id, team_id=TEAM)
         lead_holder = AccessHolderV1(
@@ -3277,20 +3241,17 @@ async def test_f2_e2e_strands_ssh_tools_through_real_broker_http_spend_one_time_
         exec_repo.put_ssh_interaction(interact_act, bounds=bounds)
 
         # Lead holds task-bound write on fn:execution_control (needed by connect_activation).
-        service.grant_by_person(
+        grant_by_person(
+            service,
             OWNER,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
-                level=AccessLevel.WRITE,
-                lifetime=GrantLifetime.TASK,
-                task_id=lead.work_id,
-                for_person_id=OWNER.person_id,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                created_at_utc=NOW,
-            ),
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+            target=tool_target("fn:execution_control"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            task_id=lead.work_id,
+            for_person_id=OWNER.person_id,
+            created_at_utc=NOW,
         )
 
         # Start a real SecureToolBrokerService with a real BrokerAccessGate sharing the store.
@@ -3327,21 +3288,18 @@ async def test_f2_e2e_strands_ssh_tools_through_real_broker_http_spend_one_time_
         monkeypatch.setenv("SECURE_TOOL_BROKER_TOKEN", derive_caller_token(root_token, CALLER_MANAGER))
 
         def _give_worker_exec(uses: int) -> GrantV1:
-            return service.grant_by_person(
+            return grant_by_person(
+                service,
                 OWNER,
-                GrantV1(
-                    grant_id="new",
-                    team_id=TEAM,
-                    subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
-                    target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
-                    level=AccessLevel.WRITE,
-                    lifetime=GrantLifetime.ONE_TIME,
-                    task_id=worker.work_id,
-                    uses_remaining=uses,
-                    for_person_id=OWNER.person_id,
-                    granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                    created_at_utc=NOW,
-                ),
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+                target=tool_target("fn:execution_control"),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.ONE_TIME,
+                task_id=worker.work_id,
+                uses_remaining=uses,
+                for_person_id=OWNER.person_id,
+                created_at_utc=NOW,
             )
 
         async def _run_async(tools_list: list[Any], steps_spec: list[list[tuple[str, str, dict[str, Any]]]]):
@@ -3413,21 +3371,18 @@ async def test_f2_e2e_strands_ssh_tools_through_real_broker_http_spend_one_time_
             now=NOW,
         )
         g_up_exec = _give_worker_exec(1)
-        g_up_folder = service.grant_by_person(
+        g_up_folder = grant_by_person(
+            service,
             OWNER,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
-                target=TargetRefV1(kind=TargetKind.FOLDER, id="data/f2bundle"),
-                level=AccessLevel.READ,
-                lifetime=GrantLifetime.ONE_TIME,
-                task_id=worker.work_id,
-                uses_remaining=1,
-                for_person_id=OWNER.person_id,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                created_at_utc=NOW,
-            ),
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+            target=folder_target("data/f2bundle"),
+            level=AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=worker.work_id,
+            uses_remaining=1,
+            for_person_id=OWNER.person_id,
+            created_at_utc=NOW,
         )
         steps_upload = await _run_async(
             [exec_tools.upload_execution_ssh_bundle],
@@ -3548,34 +3503,27 @@ def test_c02_held_access_job_and_ssh_refused_with_person_one_time_grant_unspent(
         # 1. Lead holds lasting access, but MEMBER holds only a ONE_TIME grant on fn:execution_control.
         #    _PostConsumeStoreView projects the pending person one-time grant as spent, so
         #    ExecutionAccessGuard refuses before consumption and leaves MEMBER's grant unspent.
-        g_lead_lasting = service.grant_by_person(
+        g_lead_lasting = grant_by_person(
+            service,
             OWNER,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
-                level=AccessLevel.WRITE,
-                lifetime=GrantLifetime.UNTIL_REVOKED,
-                for_person_id=member.person_id,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                created_at_utc=NOW,
-            ),
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+            target=tool_target("fn:execution_control"),
+            level=AccessLevel.WRITE,
+            for_person_id=member.person_id,
+            created_at_utc=NOW,
         )
-        g_member_once = service.grant_by_person(
+        g_member_once = grant_by_person(
+            service,
             OWNER,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                subject=SubjectRefV1(kind=SubjectKind.USER, id=member.person_id),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
-                level=AccessLevel.WRITE,
-                lifetime=GrantLifetime.ONE_TIME,
-                task_id=lead.work_id,
-                uses_remaining=1,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                created_at_utc=NOW,
-            ),
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=member.person_id),
+            target=tool_target("fn:execution_control"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=lead.work_id,
+            uses_remaining=1,
+            created_at_utc=NOW,
         )
         _, steps_lasting_lead = _run_strands_agent(
             lead,
@@ -3618,20 +3566,17 @@ def test_c02_held_access_job_and_ssh_refused_with_person_one_time_grant_unspent(
         # 1b (F6). Adding a SECOND concurrent person ONE_TIME grant on fn:execution_control
         #          still refuses SSH held_access (both via hook and ExecutionAccessGuard.held_access)
         #          with zero uses spent on either grant.
-        g_member_once_2 = service.grant_by_person(
+        g_member_once_2 = grant_by_person(
+            service,
             OWNER,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                subject=SubjectRefV1(kind=SubjectKind.USER, id=member.person_id),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
-                level=AccessLevel.WRITE,
-                lifetime=GrantLifetime.ONE_TIME,
-                task_id=lead.work_id,
-                uses_remaining=1,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                created_at_utc=NOW + timedelta(seconds=1),
-            ),
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=member.person_id),
+            target=tool_target("fn:execution_control"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=lead.work_id,
+            uses_remaining=1,
+            created_at_utc=NOW + timedelta(seconds=1),
         )
         from runtime_hosting.authorization import ExecutionAccessGuard
 
@@ -3663,21 +3608,18 @@ def test_c02_held_access_job_and_ssh_refused_with_person_one_time_grant_unspent(
 
         # 2. Both lead and MEMBER hold ONE_TIME grants: still refused before spending, leaving BOTH unspent.
         repo.revoke(g_lead_lasting.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW)
-        g_lead_once = service.grant_by_person(
+        g_lead_once = grant_by_person(
+            service,
             OWNER,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
-                level=AccessLevel.WRITE,
-                lifetime=GrantLifetime.ONE_TIME,
-                task_id=lead.work_id,
-                uses_remaining=1,
-                for_person_id=member.person_id,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                created_at_utc=NOW,
-            ),
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+            target=tool_target("fn:execution_control"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=lead.work_id,
+            uses_remaining=1,
+            for_person_id=member.person_id,
+            created_at_utc=NOW,
         )
         _, steps_both_once = _run_strands_agent(
             lead,
@@ -3727,20 +3669,17 @@ def test_c03b_d15_person_one_time_share_through_hook_and_file_read(
 
     agent = env.make_agent(person=member)
     # D15 share: OWNER shares one of OWNER's files with MEMBER for one use (no agent grant).
-    share = env.service.grant_by_person(
+    share = grant_by_person(
+        env.service,
         OWNER,
-        GrantV1(
-            grant_id="new",
-            team_id=TEAM,
-            subject=SubjectRefV1(kind=SubjectKind.USER, id=member.person_id),
-            target=TargetRefV1(kind=TargetKind.FILE, id=f"{person_folder_id(OWNER.person_id)}/shared_note.txt"),
-            level=AccessLevel.READ,
-            lifetime=GrantLifetime.ONE_TIME,
-            task_id=agent.work_id,
-            uses_remaining=1,
-            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-            created_at_utc=NOW,
-        ),
+        team_id=TEAM,
+        subject=SubjectRefV1(kind=SubjectKind.USER, id=member.person_id),
+        target=TargetRefV1(kind=TargetKind.FILE, id=f"{person_folder_id(OWNER.person_id)}/shared_note.txt"),
+        level=AccessLevel.READ,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=agent.work_id,
+        uses_remaining=1,
+        created_at_utc=NOW,
     )
 
     with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
@@ -3772,35 +3711,29 @@ def test_f5_person_one_time_folder_grant_bundled_at_hook_unspent_when_move_refus
     person = SubjectRefV1(kind=SubjectKind.USER, id=member.person_id)
 
     for folder_id in ("data/inbox", "data/restricted"):
-        env.service.grant_by_person(
+        grant_by_person(
+            env.service,
             OWNER,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                subject=worker,
-                target=TargetRefV1(kind=TargetKind.FOLDER, id=folder_id),
-                level=AccessLevel.WRITE,
-                lifetime=GrantLifetime.TASK,
-                task_id=agent.work_id,
-                for_person_id=member.person_id,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                created_at_utc=NOW,
-            ),
-        )
-    person_once = env.service.grant_by_person(
-        OWNER,
-        GrantV1(
-            grant_id="new",
             team_id=TEAM,
-            subject=person,
-            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/inbox"),
+            subject=worker,
+            target=folder_target(folder_id),
             level=AccessLevel.WRITE,
-            lifetime=GrantLifetime.ONE_TIME,
+            lifetime=GrantLifetime.TASK,
             task_id=agent.work_id,
-            uses_remaining=1,
-            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            for_person_id=member.person_id,
             created_at_utc=NOW,
-        ),
+        )
+    person_once = grant_by_person(
+        env.service,
+        OWNER,
+        team_id=TEAM,
+        subject=person,
+        target=folder_target("data/inbox"),
+        level=AccessLevel.WRITE,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=agent.work_id,
+        uses_remaining=1,
+        created_at_utc=NOW,
     )
 
     src = env.data_dir / "bundle_src.txt"
@@ -4552,21 +4485,18 @@ async def test_e2e_strands_web_research_through_real_broker_http_spend_one_time_
         monkeypatch.setenv("SECURE_TOOL_BROKER_TOKEN", derive_caller_token(root_token, CALLER_MANAGER))
 
         def _give_worker(kind: TargetKind, target_id: str, uses: int, *, level: AccessLevel = AccessLevel.READ) -> GrantV1:
-            return service.grant_by_person(
+            return grant_by_person(
+                service,
                 OWNER,
-                GrantV1(
-                    grant_id="new",
-                    team_id=TEAM,
-                    subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
-                    target=TargetRefV1(kind=kind, id=target_id),
-                    level=level,
-                    lifetime=GrantLifetime.ONE_TIME,
-                    task_id=worker.work_id,
-                    uses_remaining=uses,
-                    for_person_id=OWNER.person_id,
-                    granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                    created_at_utc=NOW,
-                ),
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+                target=TargetRefV1(kind=kind, id=target_id),
+                level=level,
+                lifetime=GrantLifetime.ONE_TIME,
+                task_id=worker.work_id,
+                uses_remaining=uses,
+                for_person_id=OWNER.person_id,
+                created_at_utc=NOW,
             )
 
         def _revoke_all_worker_grants() -> None:
@@ -4686,19 +4616,15 @@ async def test_e2e_strands_web_research_through_real_broker_http_spend_one_time_
 
         _revoke_all_worker_grants()
         g_set_blk = _give_worker(TargetKind.TOOL_SET, INTERNET_SET, uses=2)
-        service.grant_by_person(
+        grant_by_person(
+            service,
             OWNER,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                kind=GrantKind.BLOCK,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="http:brave-search"),
-                level=AccessLevel.READ,
-                lifetime=GrantLifetime.UNTIL_REVOKED,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                created_at_utc=NOW,
-            ),
+            team_id=TEAM,
+            kind=GrantKind.BLOCK,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+            target=tool_target("http:brave-search"),
+            level=AccessLevel.READ,
+            created_at_utc=NOW,
         )
         res_blk = await _run_web(web_research_artifact_tools.brave_web_search_artifact, "a1-blk", {"query": "blocked"})
         assert res_blk["status"] == "error" and "access_denied" in _result_text(res_blk)
@@ -4868,22 +4794,19 @@ async def test_e2e_strands_set_up_tools_through_real_broker_http_and_resume_spen
             uses: int | None = 2,
             expires: datetime | None = None,
         ) -> GrantV1:
-            return service.grant_by_person(
+            return grant_by_person(
+                service,
                 OWNER,
-                GrantV1(
-                    grant_id="new",
-                    team_id=TEAM,
-                    subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
-                    target=TargetRefV1(kind=kind, id=target_id),
-                    level=level,
-                    lifetime=lifetime,
-                    task_id=lead.work_id if lifetime in {GrantLifetime.ONE_TIME, GrantLifetime.TASK} else None,
-                    uses_remaining=uses if lifetime is GrantLifetime.ONE_TIME else None,
-                    expires_at_utc=expires,
-                    for_person_id=OWNER.person_id,
-                    granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                    created_at_utc=_clock(),
-                ),
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+                target=TargetRefV1(kind=kind, id=target_id),
+                level=level,
+                lifetime=lifetime,
+                task_id=lead.work_id if lifetime in {GrantLifetime.ONE_TIME, GrantLifetime.TASK} else None,
+                uses_remaining=uses if lifetime is GrantLifetime.ONE_TIME else None,
+                expires_at_utc=expires,
+                for_person_id=OWNER.person_id,
+                created_at_utc=_clock(),
             )
 
         def _revoke_all_lead_grants() -> None:
@@ -4953,19 +4876,15 @@ async def test_e2e_strands_set_up_tools_through_real_broker_http_and_resume_spen
         http_responses.clear()
         g_fn_blk = _give_lead(TargetKind.TOOL, "fn:tool_setup", level=AccessLevel.WRITE, uses=2)
         _give_lead(TargetKind.TOOL, "procedure:tool_setup", level=AccessLevel.READ, uses=2)
-        service.grant_by_person(
+        grant_by_person(
+            service,
             OWNER,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                kind=GrantKind.BLOCK,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="procedure:tool_setup"),
-                level=AccessLevel.READ,
-                lifetime=GrantLifetime.UNTIL_REVOKED,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                created_at_utc=NOW,
-            ),
+            team_id=TEAM,
+            kind=GrantKind.BLOCK,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+            target=tool_target("procedure:tool_setup"),
+            level=AccessLevel.READ,
+            created_at_utc=NOW,
         )
         with task_work(lead.task_manager.current_task_id):
             set_agent_ref(lead)
@@ -5108,19 +5027,15 @@ async def test_e2e_strands_set_up_tools_through_real_broker_http_and_resume_spen
                 assert repo.get(g_exp2.grant_id).uses_remaining == 0
 
                 clock_now[0] = NOW + timedelta(minutes=10)
-                service.grant_by_person(
+                grant_by_person(
+                    service,
                     OWNER,
-                    GrantV1(
-                        grant_id="new",
-                        team_id=TEAM,
-                        kind=GrantKind.BLOCK,
-                        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
-                        target=TargetRefV1(kind=TargetKind.TOOL, id="procedure:tool_setup"),
-                        level=AccessLevel.READ,
-                        lifetime=GrantLifetime.UNTIL_REVOKED,
-                        granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                        created_at_utc=_clock(),
-                    ),
+                    team_id=TEAM,
+                    kind=GrantKind.BLOCK,
+                    subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+                    target=tool_target("procedure:tool_setup"),
+                    level=AccessLevel.READ,
+                    created_at_utc=_clock(),
                 )
                 run_repo = run_repository(lead)
                 for stored_run in run_repo.for_task(team_id=TEAM, task_id=lead.task_manager.current_task_id):

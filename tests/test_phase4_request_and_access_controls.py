@@ -21,7 +21,6 @@ import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-import uuid
 
 import pytest
 
@@ -46,7 +45,6 @@ from custom_messages.wire.frame import FrameRefused, body_model
 from custom_messages.wire.kinds import KINDS
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from storage.access_repository import AccessRepository
-from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger
 from storage.team_custody_repository import (
@@ -57,25 +55,21 @@ from team_services.access_decisions import TeamAccessDecisionService
 from team_services.ledger_facts import LEDGER_FACT_KIND
 from team_services.tasks import TASK_KINDS, TaskOperations
 from team_services.team_view import _derive_request_state
+from tests.shared_work_support import (
+    seed_custody_task,
+    sqlite_settings as _sqlite_settings,
+    uuid7_like as _uuid7_like,
+)
 from tests.test_protocol1_trust_kernel import example_identity
 
 INSTALL_EX = "install_example"
 TEAM_EX = "team_example"
 
 
-def _sqlite_settings(tmp_path: Path, name: str) -> StorageSettings:
-    return StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / name)))
-
-
 def _validate_reply(kind: str, payload: Any) -> None:
     adapter = KINDS[kind].reply_model
     assert adapter is not None
     adapter.validate_python(payload)
-
-
-def _uuid7_like() -> str:
-    raw = uuid.uuid4().hex
-    return f"{raw[0:8]}-{raw[8:12]}-7{raw[13:16]}-a{raw[17:20]}-{raw[20:32]}"
 
 
 def _lead_verified_frame(
@@ -158,79 +152,176 @@ def _seed_open_root_and_child(
     person_ref: str = "pref-a",
     now: datetime,
 ) -> None:
-    repo.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM_EX,
-            task_id=root_task_id,
-            root_task_id=root_task_id,
-            parent_task_id=None,
-            request_id=custody_request_id,
-            task_number=1,
-            origin="person",
-            requester_target="edge",
-            requester_id="edge-1",
-            target_kind="agent",
-            target_id="lead-1",
-            dispatch_message_id=_uuid7_like(),
-            person_ref=person_ref,
-            schedule_id=None,
-            objective_id=None,
-            delivery_ref="chat:1",
-            conversation_id="conv-1",
-            copy_expires_at=now + timedelta(hours=1),
-            authority_token=None,
-            now=now,
-        )
-    )
-    repo.process_claim(
+    seed_custody_task(
+        repo,
         team_id=TEAM_EX,
         task_id=root_task_id,
-        claimant_agent_id="lead-1",
+        root_task_id=root_task_id,
+        request_id=custody_request_id,
+        origin="person",
+        requester_target="edge",
+        requester_id="edge-1",
+        target_id="lead-1",
+        holder_agent_id="lead-1",
         claimant_runtime_id="lead-host-1",
-        claimant_agent_type="TeamArchitect",
-        claimant_roles=frozenset({"lead_host"}),
-        claimant_agent_types=frozenset({"TeamArchitect"}),
-        claimant_session_role="lead",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
+        dispatch_message_id=_uuid7_like(),
+        person_ref=person_ref,
+        delivery_ref="chat:1",
+        conversation_id="conv-1",
         now=now,
     )
     if child_task_id:
-        repo.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM_EX,
-                task_id=child_task_id,
-                root_task_id=root_task_id,
-                parent_task_id=root_task_id,
-                request_id=custody_request_id,
-                task_number=2,
-                origin="agent",
-                requester_target="agent",
-                requester_id="lead-1",
-                target_kind="pool",
-                target_id="ResearchAgent",
-                dispatch_message_id=_uuid7_like(),
-                person_ref=person_ref,
-                schedule_id=None,
-                objective_id=None,
-                delivery_ref=None,
-                conversation_id="conv-1",
-                copy_expires_at=now + timedelta(hours=1),
-                authority_token=None,
-                now=now,
-            )
-        )
-        repo.process_claim(
+        seed_custody_task(
+            repo,
             team_id=TEAM_EX,
             task_id=child_task_id,
-            claimant_agent_id="worker-1",
+            root_task_id=root_task_id,
+            parent_task_id=root_task_id,
+            request_id=custody_request_id,
+            task_number=2,
+            origin="agent",
+            requester_target="agent",
+            requester_id="lead-1",
+            target_kind="pool",
+            target_id="ResearchAgent",
+            holder_agent_id="worker-1",
             claimant_runtime_id="worker-host-1",
             claimant_agent_type="ResearchAgent",
             claimant_roles=frozenset({"worker_host"}),
-            claimant_agent_types=frozenset({"ResearchAgent"}),
             claimant_session_role="worker",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
+            dispatch_message_id=_uuid7_like(),
+            person_ref=person_ref,
+            conversation_id="conv-1",
             now=now,
         )
+
+
+def _handle_lead(ops: TaskOperations, kind: str, body: dict[str, Any], **frame_kwargs: Any) -> Any:
+    return ops.handle(_lead_verified_frame(kind=kind, body=body, **frame_kwargs))
+
+
+def _make_withdraw_stack(
+    tmp_path: Path,
+    db_name: str,
+    *,
+    now: datetime,
+    separate_access_db: str | None = None,
+) -> dict[str, Any]:
+    settings = _sqlite_settings(tmp_path, db_name)
+    custody_repo = TeamCustodyRepository(settings)
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"team_services:{TEAM_EX}")
+    access_settings = _sqlite_settings(tmp_path, separate_access_db) if separate_access_db else settings
+    access_repo = AccessRepository(access_settings)
+    ts_identity = example_identity("team-services-1", "test-services-key-1", 2)
+    cert_now = ts_identity.certificate.issued_at + timedelta(hours=1)
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js=None,
+        owner_scope=f"team_services:{TEAM_EX}",
+        identity_provider=lambda: ts_identity,
+        clock=lambda: cert_now,
+    )
+    access_decisions = TeamAccessDecisionService(
+        team_id=TEAM_EX,
+        access_repository=access_repo,
+        people=None,  # type: ignore[arg-type]
+        custody_repository=custody_repo,
+        outbox_fn=lambda: outbox,
+        installation_fn=lambda: INSTALL_EX,
+        replay_ledger=replay_ledger,
+    )
+    ops = _make_task_ops(custody_repo, access_repo=access_repo, access_decisions=access_decisions, now=now)
+    return {
+        "settings": settings,
+        "custody_repo": custody_repo,
+        "outbox_repo": outbox_repo,
+        "replay_ledger": replay_ledger,
+        "access_repo": access_repo,
+        "ts_identity": ts_identity,
+        "cert_now": cert_now,
+        "outbox": outbox,
+        "access_decisions": access_decisions,
+        "ops": ops,
+    }
+
+
+def _make_task_ops(
+    custody_repo: TeamCustodyRepository,
+    *,
+    now: datetime,
+    access_repo: AccessRepository | None = None,
+    access_decisions: TeamAccessDecisionService | None = None,
+) -> TaskOperations:
+    return TaskOperations(
+        team_id=TEAM_EX,
+        custody_repository=custody_repo,
+        custody_service=None,  # type: ignore[arg-type]
+        stopper=None,  # type: ignore[arg-type]
+        people=None,  # type: ignore[arg-type]
+        access_repository=access_repo,
+        access_decisions=access_decisions,
+        clock=lambda: now,
+    )
+
+
+def _mark_handed_back(custody_repo: TeamCustodyRepository, *task_ids: str) -> None:
+    from storage.team_custody_repository import STATE_HANDED_BACK
+
+    with custody_repo._connect() as conn:
+        conn.begin_write()
+        for tid in task_ids:
+            conn.execute(
+                """
+                UPDATE team_services_task_custody
+                SET state = ?,
+                    holder_agent_id = NULL,
+                    holder_runtime_id = NULL,
+                    holder_agent_type = NULL,
+                    holder_session_id = NULL
+                WHERE team_id = ? AND task_id = ?
+                """,
+                (STATE_HANDED_BACK, TEAM_EX, tid),
+            )
+        conn.commit()
+
+
+def _make_waiting_request(
+    access_repo: AccessRepository,
+    request_id: str,
+    *,
+    task_id: str,
+    work_id: str,
+    now: datetime,
+    person_id: str = "person-a",
+    subject_id: str = "worker-1",
+    requester_agent_id: str = "worker-1",
+    requester_agent_type: str = "ResearchAgent",
+    target_kind: TargetKind = TargetKind.TOOL,
+    target_id: str = "fn:web",
+    level: AccessLevel = AccessLevel.READ,
+    lifetime: GrantLifetime = GrantLifetime.TASK,
+    reason: str = "Need web search",
+    status: AccessRequestStatus = AccessRequestStatus.WAITING,
+) -> AccessRequestV1:
+    req = AccessRequestV1(
+        request_id=request_id,
+        team_id=TEAM_EX,
+        subject=SubjectRefV1(kind=SubjectKind.AGENT, id=subject_id),
+        requester_agent_id=requester_agent_id,
+        requester_agent_type=requester_agent_type,
+        task_id=task_id,
+        work_id=work_id,
+        person_id=person_id,
+        target=TargetRefV1(kind=target_kind, id=target_id),
+        level=level,
+        lifetime=lifetime,
+        reason=reason,
+        status=status,
+        created_at_utc=now,
+    )
+    access_repo.create_request(req)
+    return req
 
 
 @pytest.mark.asyncio
@@ -290,9 +381,7 @@ async def test_requests_pause_and_resume_update_team_view_state_enforce_ownershi
     # 1. Pause root-1 with matching root_task authority -> ok/paused, held=2, team_view='paused' (C03!)
     pause_body = {"request_id": "cmd-pause-1", "root_task_id": "root-1", "reason": "Waiting on budget review"}
     KINDS["requests.pause"].body_model.validate_python(pause_body)
-    pause_reply = await ops.handle(
-        _lead_verified_frame(kind="requests.pause", body=pause_body, token_root_task_id="root-1")
-    )
+    pause_reply = await _handle_lead(ops, "requests.pause", pause_body, token_root_task_id="root-1")
     _validate_reply("requests.pause", pause_reply)
     assert pause_reply == {"outcome": "ok", "state": "paused", "held": 2}
     assert synced_states[-1] == ("cust-req-1", "paused")
@@ -300,18 +389,12 @@ async def test_requests_pause_and_resume_update_team_view_state_enforce_ownershi
     assert root_row is not None and root_row.request_paused is True
 
     # 2. Idempotent retry with SAME request_id -> returns exact stored 'paused' (NOT 'already_paused')!
-    pause_retry = await ops.handle(
-        _lead_verified_frame(kind="requests.pause", body=pause_body, token_root_task_id="root-1")
-    )
+    pause_retry = await _handle_lead(ops, "requests.pause", pause_body, token_root_task_id="root-1")
     assert pause_retry == {"outcome": "ok", "state": "paused", "held": 2}
 
     # 3. Second pause with NEW request_id -> 'already_paused'
-    pause_again = await ops.handle(
-        _lead_verified_frame(
-            kind="requests.pause",
-            body={"request_id": "cmd-pause-2", "root_task_id": "root-1"},
-            token_root_task_id="root-1",
-        )
+    pause_again = await _handle_lead(
+        ops, "requests.pause", {"request_id": "cmd-pause-2", "root_task_id": "root-1"}, token_root_task_id="root-1"
     )
     _validate_reply("requests.pause", pause_again)
     assert pause_again == {"outcome": "ok", "state": "already_paused", "held": 2}
@@ -319,90 +402,67 @@ async def test_requests_pause_and_resume_update_team_view_state_enforce_ownershi
     # 4. Resume root-1 -> ok/resumed, team_view back to 'open'
     resume_body = {"request_id": "cmd-resume-1", "root_task_id": "root-1", "reason": "Budget approved"}
     KINDS["requests.resume"].body_model.validate_python(resume_body)
-    resume_reply = await ops.handle(
-        _lead_verified_frame(kind="requests.resume", body=resume_body, token_root_task_id="root-1")
-    )
+    resume_reply = await _handle_lead(ops, "requests.resume", resume_body, token_root_task_id="root-1")
     _validate_reply("requests.resume", resume_reply)
     assert resume_reply == {"outcome": "ok", "state": "resumed"}
     assert synced_states[-1] == ("cust-req-1", "open")
 
     # 5. Idempotent retry of resume with SAME request_id -> 'resumed'; new request_id -> 'not_paused'
-    assert (
-        await ops.handle(
-            _lead_verified_frame(kind="requests.resume", body=resume_body, token_root_task_id="root-1")
-        )
-        == {"outcome": "ok", "state": "resumed"}
-    )
-    resume_again = await ops.handle(
-        _lead_verified_frame(
-            kind="requests.resume",
-            body={"request_id": "cmd-resume-2", "root_task_id": "root-1"},
-            token_root_task_id="root-1",
-        )
+    assert await _handle_lead(ops, "requests.resume", resume_body, token_root_task_id="root-1") == {
+        "outcome": "ok",
+        "state": "resumed",
+    }
+    resume_again = await _handle_lead(
+        ops, "requests.resume", {"request_id": "cmd-resume-2", "root_task_id": "root-1"}, token_root_task_id="root-1"
     )
     _validate_reply("requests.resume", resume_again)
     assert resume_again == {"outcome": "ok", "state": "not_paused"}
 
     # 6. Own-request refusal: token for root-2 trying to pause/resume root-1 -> not_own_request!
-    not_own_pause = await ops.handle(
-        _lead_verified_frame(
-            kind="requests.pause",
-            body={"request_id": "cmd-other-1", "root_task_id": "root-1"},
-            token_root_task_id="root-2",
-        )
+    not_own_pause = await _handle_lead(
+        ops, "requests.pause", {"request_id": "cmd-other-1", "root_task_id": "root-1"}, token_root_task_id="root-2"
     )
     _validate_reply("requests.pause", not_own_pause)
     assert not_own_pause["outcome"] == "not_own_request"
 
-    not_own_resume = await ops.handle(
-        _lead_verified_frame(
-            kind="requests.resume",
-            body={"request_id": "cmd-other-2", "root_task_id": "root-1"},
-            token_root_task_id="root-2",
-        )
+    not_own_resume = await _handle_lead(
+        ops, "requests.resume", {"request_id": "cmd-other-2", "root_task_id": "root-1"}, token_root_task_id="root-2"
     )
     _validate_reply("requests.resume", not_own_resume)
     assert not_own_resume["outcome"] == "not_own_request"
 
     # 7. Closed request -> request_closed; unknown request -> not_found
-    closed_reply = await ops.handle(
-        _lead_verified_frame(
-            kind="requests.pause",
-            body={"request_id": "cmd-closed-1", "root_task_id": "root-closed"},
-            token_root_task_id="root-closed",
-        )
+    closed_reply = await _handle_lead(
+        ops,
+        "requests.pause",
+        {"request_id": "cmd-closed-1", "root_task_id": "root-closed"},
+        token_root_task_id="root-closed",
     )
     assert closed_reply["outcome"] == "request_closed"
 
-    missing_reply = await ops.handle(
-        _lead_verified_frame(
-            kind="requests.pause",
-            body={"request_id": "cmd-missing-1", "root_task_id": "root-missing"},
-            token_root_task_id="root-missing",
-        )
+    missing_reply = await _handle_lead(
+        ops,
+        "requests.pause",
+        {"request_id": "cmd-missing-1", "root_task_id": "root-missing"},
+        token_root_task_id="root-missing",
     )
     assert missing_reply["outcome"] == "not_found"
 
     # 8. Security: worker_host sender refused; missing root_task authority refused
     with pytest.raises(FrameRefused) as worker_exc:
-        await ops.handle(
-            _lead_verified_frame(
-                kind="requests.pause",
-                body={"request_id": "cmd-worker-1", "root_task_id": "root-1"},
-                roles=("worker_host",),
-                issuer_agent="worker-1",
-                session_role="worker",
-            )
+        await _handle_lead(
+            ops,
+            "requests.pause",
+            {"request_id": "cmd-worker-1", "root_task_id": "root-1"},
+            roles=("worker_host",),
+            issuer_agent="worker-1",
+            session_role="worker",
         )
     assert worker_exc.value.code == "wrong_sender"
 
     with pytest.raises(FrameRefused) as no_auth_exc:
-        await ops.handle(
-            _lead_verified_frame(
-                kind="requests.pause",
-                body={"request_id": "cmd-noauth-1", "root_task_id": "root-1"},
-                include_authority=False,
-            )
+        await _handle_lead(
+            ops, "requests.pause", {"request_id": "cmd-noauth-1", "root_task_id": "root-1"}, include_authority=False
         )
     assert no_auth_exc.value.code == "bad_authority"
 
@@ -411,21 +471,12 @@ async def test_requests_pause_and_resume_update_team_view_state_enforce_ownershi
 async def test_access_withdraw_enforces_root_ownership_idempotency_and_emits_decision_and_ledger_fact(
     tmp_path: Path,
 ) -> None:
-    settings = _sqlite_settings(tmp_path, "access_withdraw.db")
-    custody_repo = TeamCustodyRepository(settings)
-    outbox_repo = Protocol1DurableOutboxRepository(settings)
-    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"team_services:{TEAM_EX}")
-    access_repo = AccessRepository(settings)
-    ts_identity = example_identity("team-services-1", "test-services-key-1", 2)
-    cert_now = ts_identity.certificate.issued_at + timedelta(hours=1)
-    outbox = Protocol1DurableOutbox(
-        outbox_repo,
-        js=None,
-        owner_scope=f"team_services:{TEAM_EX}",
-        identity_provider=lambda: ts_identity,
-        clock=lambda: cert_now,
-    )
     now = datetime.now(timezone.utc)
+    env = _make_withdraw_stack(tmp_path, "access_withdraw.db", now=now)
+    custody_repo = env["custody_repo"]
+    outbox_repo = env["outbox_repo"]
+    access_repo = env["access_repo"]
+    ops = env["ops"]
     _seed_open_root_and_child(
         custody_repo,
         root_task_id="root-1",
@@ -441,56 +492,15 @@ async def test_access_withdraw_enforces_root_ownership_idempotency_and_emits_dec
         now=now,
     )
 
-    def _create_waiting_req(req_id: str, task_id: str, work_id: str) -> None:
-        access_repo.create_request(
-            AccessRequestV1(
-                request_id=req_id,
-                team_id=TEAM_EX,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT, id="worker-1"),
-                requester_agent_id="worker-1",
-                requester_agent_type="ResearchAgent",
-                task_id=task_id,
-                work_id=work_id,
-                person_id="person-a",
-                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:web"),
-                level=AccessLevel.READ,
-                lifetime=GrantLifetime.TASK,
-                reason="Need web search",
-                status=AccessRequestStatus.WAITING,
-                created_at_utc=now,
-            )
-        )
-
-    _create_waiting_req("areq-1", "child-1", "root-1")
-    _create_waiting_req("areq-2", "child-2", "root-2")
-
-    access_decisions = TeamAccessDecisionService(
-        team_id=TEAM_EX,
-        access_repository=access_repo,
-        people=None,  # type: ignore[arg-type]
-        custody_repository=custody_repo,
-        outbox_fn=lambda: outbox,
-        installation_fn=lambda: INSTALL_EX,
-        replay_ledger=replay_ledger,
-    )
-    ops = TaskOperations(
-        team_id=TEAM_EX,
-        custody_repository=custody_repo,
-        custody_service=None,  # type: ignore[arg-type]
-        stopper=None,  # type: ignore[arg-type]
-        people=None,  # type: ignore[arg-type]
-        access_repository=access_repo,
-        access_decisions=access_decisions,
-        clock=lambda: now,
-    )
+    _make_waiting_request(access_repo, "areq-1", task_id="child-1", work_id="root-1", now=now)
+    _make_waiting_request(access_repo, "areq-2", task_id="child-2", work_id="root-2", now=now)
 
     # 1. Cross-request withdrawal refused with not_own_request; areq-2 stays WAITING!
-    not_own = await ops.handle(
-        _lead_verified_frame(
-            kind="access.withdraw",
-            body={"request_id": "w-not-own", "access_request_id": "areq-2", "reason": "Wrong root"},
-            token_root_task_id="root-1",
-        )
+    not_own = await _handle_lead(
+        ops,
+        "access.withdraw",
+        {"request_id": "w-not-own", "access_request_id": "areq-2", "reason": "Wrong root"},
+        token_root_task_id="root-1",
     )
     _validate_reply("access.withdraw", not_own)
     assert not_own["outcome"] == "not_own_request"
@@ -498,12 +508,11 @@ async def test_access_withdraw_enforces_root_ownership_idempotency_and_emits_dec
     assert req2 is not None and req2.status is AccessRequestStatus.WAITING
 
     # 2. Unknown access_request_id -> not_found
-    missing = await ops.handle(
-        _lead_verified_frame(
-            kind="access.withdraw",
-            body={"request_id": "w-missing", "access_request_id": "areq-missing"},
-            token_root_task_id="root-1",
-        )
+    missing = await _handle_lead(
+        ops,
+        "access.withdraw",
+        {"request_id": "w-missing", "access_request_id": "areq-missing"},
+        token_root_task_id="root-1",
     )
     _validate_reply("access.withdraw", missing)
     assert missing["outcome"] == "not_found"
@@ -511,9 +520,7 @@ async def test_access_withdraw_enforces_root_ownership_idempotency_and_emits_dec
     # 3. Valid withdrawal by owning root-1 -> ok/withdrawn + atomic access.decision & ledger.fact!
     w_body = {"request_id": "w-ok-1", "access_request_id": "areq-1", "reason": "Subtask cancelled"}
     KINDS["access.withdraw"].body_model.validate_python(w_body)
-    w_reply = await ops.handle(
-        _lead_verified_frame(kind="access.withdraw", body=w_body, token_root_task_id="root-1")
-    )
+    w_reply = await _handle_lead(ops, "access.withdraw", w_body, token_root_task_id="root-1")
     _validate_reply("access.withdraw", w_reply)
     assert w_reply == {"outcome": "ok", "state": "withdrawn"}
 
@@ -549,19 +556,13 @@ async def test_access_withdraw_enforces_root_ownership_idempotency_and_emits_dec
     body_model(LEDGER_FACT_KIND)[0].validate_python(fact_frame["body"])
 
     # 4. Idempotent retry with SAME request_id -> cached ok/withdrawn, NO extra outbox entries!
-    w_retry = await ops.handle(
-        _lead_verified_frame(kind="access.withdraw", body=w_body, token_root_task_id="root-1")
-    )
+    w_retry = await _handle_lead(ops, "access.withdraw", w_body, token_root_task_id="root-1")
     assert w_retry == {"outcome": "ok", "state": "withdrawn"}
     assert len(outbox_repo.list_due(owner_scope=f"team_services:{TEAM_EX}", now_utc=now + timedelta(minutes=5))) == 3
 
     # 5. Second withdraw with NEW request_id -> ok/already_decided (decided_state='withdrawn')
-    w_again = await ops.handle(
-        _lead_verified_frame(
-            kind="access.withdraw",
-            body={"request_id": "w-ok-2", "access_request_id": "areq-1"},
-            token_root_task_id="root-1",
-        )
+    w_again = await _handle_lead(
+        ops, "access.withdraw", {"request_id": "w-ok-2", "access_request_id": "areq-1"}, token_root_task_id="root-1"
     )
     _validate_reply("access.withdraw", w_again)
     assert w_again == {"outcome": "ok", "state": "already_decided", "decided_state": "withdrawn"}
@@ -649,24 +650,15 @@ async def test_c34_access_withdraw_retry_before_once_final_and_deferred_handback
 
     from protocol1_durable.durable_receiver import DurableDelivery
     from storage.protocol1_replay_ledger import ReplayAdmission
-    from storage.team_custody_repository import STATE_HANDED_BACK
     from team_services.custody import TeamCustodyService
 
     now = datetime.now(timezone.utc)
-    settings = _sqlite_settings(tmp_path, "c34.db")
-    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"team_services:{TEAM_EX}")
-    outbox_repo = Protocol1DurableOutboxRepository(settings)
-    custody_repo = TeamCustodyRepository(settings)
-    access_repo = AccessRepository(_sqlite_settings(tmp_path, "c34_access.db"))
-    ts_identity = example_identity("team-services-1", "test-services-key-1", 2)
-    cert_now = ts_identity.certificate.issued_at + timedelta(hours=1)
-    outbox = Protocol1DurableOutbox(
-        outbox_repo,
-        js=None,
-        owner_scope=f"team_services:{TEAM_EX}",
-        identity_provider=lambda: ts_identity,
-        clock=lambda: cert_now,
-    )
+    env = _make_withdraw_stack(tmp_path, "c34.db", now=now, separate_access_db="c34_access.db")
+    outbox_repo = env["outbox_repo"]
+    custody_repo = env["custody_repo"]
+    access_repo = env["access_repo"]
+    outbox = env["outbox"]
+    ops = env["ops"]
 
     # Seed root-1 + child-1 (HELD by worker-1) and root-2 + child-2 (HANDED_BACK, no holder)
     _seed_open_root_and_child(
@@ -683,64 +675,10 @@ async def test_c34_access_withdraw_retry_before_once_final_and_deferred_handback
         custody_request_id="cust-c34-2",
         now=now,
     )
-    with custody_repo._connect() as conn:
-        conn.begin_write()
-        conn.execute(
-            """
-            UPDATE team_services_task_custody
-            SET state = ?,
-                holder_agent_id = NULL,
-                holder_runtime_id = NULL,
-                holder_agent_type = NULL,
-                holder_session_id = NULL
-            WHERE team_id = ? AND task_id = ?
-            """,
-            (STATE_HANDED_BACK, TEAM_EX, "child-2"),
-        )
-        conn.commit()
+    _mark_handed_back(custody_repo, "child-2")
 
-    def _create_req(req_id: str, task_id: str, work_id: str) -> None:
-        access_repo.create_request(
-            AccessRequestV1(
-                request_id=req_id,
-                team_id=TEAM_EX,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT, id="worker-1"),
-                requester_agent_id="worker-1",
-                requester_agent_type="ResearchAgent",
-                task_id=task_id,
-                work_id=work_id,
-                person_id="person-a",
-                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:web"),
-                level=AccessLevel.READ,
-                lifetime=GrantLifetime.TASK,
-                reason="Need web search",
-                status=AccessRequestStatus.WAITING,
-                created_at_utc=now,
-            )
-        )
-
-    _create_req("areq-retry", "child-1", "root-1")
-    _create_req("areq-handed-back", "child-2", "root-2")
-
-    access_decisions = TeamAccessDecisionService(
-        team_id=TEAM_EX,
-        access_repository=access_repo,
-        people=None,  # type: ignore[arg-type]
-        custody_repository=custody_repo,
-        outbox_fn=lambda: outbox,
-        installation_fn=lambda: INSTALL_EX,
-        replay_ledger=replay_ledger,
-    )
-    ops = TaskOperations(
-        team_id=TEAM_EX,
-        custody_repository=custody_repo,
-        custody_service=None,  # type: ignore[arg-type]
-        stopper=None,  # type: ignore[arg-type]
-        people=None,  # type: ignore[arg-type]
-        access_repository=access_repo,
-        access_decisions=access_decisions,
-        clock=lambda: now,
-    )
+    _make_waiting_request(access_repo, "areq-retry", task_id="child-1", work_id="root-1", now=now)
+    _make_waiting_request(access_repo, "areq-handed-back", task_id="child-2", work_id="root-2", now=now)
 
     # Scenario 1: Fail outbox enqueue_many ONCE during access.withdraw -> raises before once.final!
     orig_enqueue_many = outbox_repo.enqueue_many
@@ -755,38 +693,31 @@ async def test_c34_access_withdraw_retry_before_once_final_and_deferred_handback
     monkeypatch.setattr(outbox_repo, "enqueue_many", _flaky_enqueue_many)
     w_body = {"request_id": "w-c34-retry", "access_request_id": "areq-retry", "reason": "Stop"}
     with pytest.raises(RuntimeError, match="transient_outbox_io_error"):
-        await ops.handle(
-            _lead_verified_frame(kind="access.withdraw", body=w_body, token_root_task_id="root-1")
-        )
+        await _handle_lead(ops, "access.withdraw", w_body, token_root_task_id="root-1")
     # Access store was withdrawn, but NO outbox rows yet and once.final was NOT recorded!
     req_mid = access_repo.get_request("areq-retry")
     assert req_mid is not None and req_mid.status is AccessRequestStatus.WITHDRAWN
     assert outbox_repo.list_due(owner_scope=f"team_services:{TEAM_EX}", now_utc=now + timedelta(minutes=5)) == []
 
     # Retrying with the SAME request_id recovers delivery of BOTH frames and commits once.final!
-    reply_retry = await ops.handle(
-        _lead_verified_frame(kind="access.withdraw", body=w_body, token_root_task_id="root-1")
-    )
+    reply_retry = await _handle_lead(ops, "access.withdraw", w_body, token_root_task_id="root-1")
     assert reply_retry == {"outcome": "ok", "state": "withdrawn"}
     entries_s1 = outbox_repo.list_due(owner_scope=f"team_services:{TEAM_EX}", now_utc=now + timedelta(minutes=5))
     kinds_s1 = sorted(e.kind for e in entries_s1)
     assert kinds_s1 == ["access.decision", "access.review", LEDGER_FACT_KIND]
 
     # Third call with same request_id hits once.final -> zero duplicate entries!
-    reply_cached = await ops.handle(
-        _lead_verified_frame(kind="access.withdraw", body=w_body, token_root_task_id="root-1")
-    )
+    reply_cached = await _handle_lead(ops, "access.withdraw", w_body, token_root_task_id="root-1")
     assert reply_cached == {"outcome": "ok", "state": "withdrawn"}
     assert len(outbox_repo.list_due(owner_scope=f"team_services:{TEAM_EX}", now_utc=now + timedelta(minutes=5))) == 3
 
     # Scenario 2: Target task child-2 is HANDED_BACK -> ledger.fact commits now, access.decision
     # is persisted in team_services_pending_access_withdrawals and delivered on claim!
-    w2_reply = await ops.handle(
-        _lead_verified_frame(
-            kind="access.withdraw",
-            body={"request_id": "w-c34-hb", "access_request_id": "areq-handed-back", "reason": "No longer needed"},
-            token_root_task_id="root-2",
-        )
+    w2_reply = await _handle_lead(
+        ops,
+        "access.withdraw",
+        {"request_id": "w-c34-hb", "access_request_id": "areq-handed-back", "reason": "No longer needed"},
+        token_root_task_id="root-2",
     )
     assert w2_reply == {"outcome": "ok", "state": "withdrawn"}
     assert custody_repo.list_pending_access_withdrawals(TEAM_EX, "child-2") == ["areq-handed-back"]
@@ -959,23 +890,12 @@ async def test_c38_access_withdraw_raced_claim_between_lookup_and_pending_insert
     under begin_write(), inserts no pending row, and returns the new holder so deliver_lead_withdrawal
     immediately enqueues access.decision(withdrawn, by='lead') alongside ledger.fact."""
 
-    from storage.team_custody_repository import STATE_HANDED_BACK
-
     now = datetime.now(timezone.utc)
-    settings = _sqlite_settings(tmp_path, "c38.db")
-    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"team_services:{TEAM_EX}")
-    outbox_repo = Protocol1DurableOutboxRepository(settings)
-    custody_repo = TeamCustodyRepository(settings)
-    access_repo = AccessRepository(_sqlite_settings(tmp_path, "c38_access.db"))
-    ts_identity = example_identity("team-services-1", "test-services-key-1", 2)
-    cert_now = ts_identity.certificate.issued_at + timedelta(hours=1)
-    outbox = Protocol1DurableOutbox(
-        outbox_repo,
-        js=None,
-        owner_scope=f"team_services:{TEAM_EX}",
-        identity_provider=lambda: ts_identity,
-        clock=lambda: cert_now,
-    )
+    env = _make_withdraw_stack(tmp_path, "c38.db", now=now, separate_access_db="c38_access.db")
+    outbox_repo = env["outbox_repo"]
+    custody_repo = env["custody_repo"]
+    access_repo = env["access_repo"]
+    ops = env["ops"]
     _seed_open_root_and_child(
         custody_repo,
         root_task_id="root-c38",
@@ -983,60 +903,8 @@ async def test_c38_access_withdraw_raced_claim_between_lookup_and_pending_insert
         custody_request_id="cust-c38",
         now=now,
     )
-    with custody_repo._connect() as conn:
-        conn.begin_write()
-        conn.execute(
-            """
-            UPDATE team_services_task_custody
-            SET state = ?,
-                holder_agent_id = NULL,
-                holder_runtime_id = NULL,
-                holder_agent_type = NULL,
-                holder_session_id = NULL
-            WHERE team_id = ? AND task_id = ?
-            """,
-            (STATE_HANDED_BACK, TEAM_EX, "child-c38"),
-        )
-        conn.commit()
-
-    access_repo.create_request(
-        AccessRequestV1(
-            request_id="areq-c38",
-            team_id=TEAM_EX,
-            subject=SubjectRefV1(kind=SubjectKind.AGENT, id="worker-1"),
-            requester_agent_id="worker-1",
-            requester_agent_type="ResearchAgent",
-            task_id="child-c38",
-            work_id="root-c38",
-            person_id="person-a",
-            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:web"),
-            level=AccessLevel.READ,
-            lifetime=GrantLifetime.TASK,
-            reason="Need web search",
-            status=AccessRequestStatus.WAITING,
-            created_at_utc=now,
-        )
-    )
-
-    access_decisions = TeamAccessDecisionService(
-        team_id=TEAM_EX,
-        access_repository=access_repo,
-        people=None,  # type: ignore[arg-type]
-        custody_repository=custody_repo,
-        outbox_fn=lambda: outbox,
-        installation_fn=lambda: INSTALL_EX,
-        replay_ledger=replay_ledger,
-    )
-    ops = TaskOperations(
-        team_id=TEAM_EX,
-        custody_repository=custody_repo,
-        custody_service=None,  # type: ignore[arg-type]
-        stopper=None,  # type: ignore[arg-type]
-        people=None,  # type: ignore[arg-type]
-        access_repository=access_repo,
-        access_decisions=access_decisions,
-        clock=lambda: now,
-    )
+    _mark_handed_back(custody_repo, "child-c38")
+    _make_waiting_request(access_repo, "areq-c38", task_id="child-c38", work_id="root-c38", now=now)
 
     # Inject a racing claim right between DeferDelivery (_resolve_waiting_holder)
     # and record_pending_access_withdrawal!
@@ -1062,12 +930,11 @@ async def test_c38_access_withdraw_raced_claim_between_lookup_and_pending_insert
 
     monkeypatch.setattr(custody_repo, "record_pending_access_withdrawal", _raced_record_pending)
 
-    reply = await ops.handle(
-        _lead_verified_frame(
-            kind="access.withdraw",
-            body={"request_id": "w-c38", "access_request_id": "areq-c38", "reason": "Stop"},
-            token_root_task_id="root-c38",
-        )
+    reply = await _handle_lead(
+        ops,
+        "access.withdraw",
+        {"request_id": "w-c38", "access_request_id": "areq-c38", "reason": "Stop"},
+        token_root_task_id="root-c38",
     )
     assert reply == {"outcome": "ok", "state": "withdrawn"}
     assert race_injected["done"] is True
@@ -1099,22 +966,13 @@ async def test_c39_pending_access_withdrawals_deleted_on_terminal_transition_and
     orphaned rows are pruned and logged during TeamCustodyService.maintain(), and inserts against
     an already-terminal task are dropped and logged."""
 
-    from storage.team_custody_repository import STATE_CANCELLED, STATE_HANDED_BACK
+    from storage.team_custody_repository import STATE_CANCELLED
     from team_services.custody import TeamCustodyService
 
     now = datetime.now(timezone.utc)
-    settings = _sqlite_settings(tmp_path, "c39.db")
-    outbox_repo = Protocol1DurableOutboxRepository(settings)
-    custody_repo = TeamCustodyRepository(settings)
-    ts_identity = example_identity("team-services-1", "test-services-key-1", 2)
-    cert_now = ts_identity.certificate.issued_at + timedelta(hours=1)
-    outbox = Protocol1DurableOutbox(
-        outbox_repo,
-        js=None,
-        owner_scope=f"team_services:{TEAM_EX}",
-        identity_provider=lambda: ts_identity,
-        clock=lambda: cert_now,
-    )
+    env = _make_withdraw_stack(tmp_path, "c39.db", now=now)
+    custody_repo = env["custody_repo"]
+    outbox = env["outbox"]
 
     _seed_open_root_and_child(
         custody_repo,
@@ -1130,22 +988,7 @@ async def test_c39_pending_access_withdrawals_deleted_on_terminal_transition_and
         custody_request_id="cust-c39-b",
         now=now,
     )
-    with custody_repo._connect() as conn:
-        conn.begin_write()
-        for tid in ("child-c39-stop", "child-c39-sweep"):
-            conn.execute(
-                """
-                UPDATE team_services_task_custody
-                SET state = ?,
-                    holder_agent_id = NULL,
-                    holder_runtime_id = NULL,
-                    holder_agent_type = NULL,
-                    holder_session_id = NULL
-                WHERE team_id = ? AND task_id = ?
-                """,
-                (STATE_HANDED_BACK, TEAM_EX, tid),
-            )
-        conn.commit()
+    _mark_handed_back(custody_repo, "child-c39-stop", "child-c39-sweep")
 
     # Record pending rows while both tasks are HANDED_BACK
     assert (
@@ -1338,20 +1181,11 @@ async def test_f7_deliver_lead_withdrawal_raises_without_outbox_and_uses_store_a
     an outcome-store failure after successful withdrawal+delivery still returns ok/withdrawn."""
 
     now = datetime.now(timezone.utc)
-    settings = _sqlite_settings(tmp_path, "f7.db")
-    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"team_services:{TEAM_EX}")
-    outbox_repo = Protocol1DurableOutboxRepository(settings)
-    custody_repo = TeamCustodyRepository(settings)
-    access_repo = AccessRepository(_sqlite_settings(tmp_path, "f7_access.db"))
-    ts_identity = example_identity("team-services-1", "test-services-key-1", 2)
-    cert_now = ts_identity.certificate.issued_at + timedelta(hours=1)
-    outbox = Protocol1DurableOutbox(
-        outbox_repo,
-        js=None,
-        owner_scope=f"team_services:{TEAM_EX}",
-        identity_provider=lambda: ts_identity,
-        clock=lambda: cert_now,
-    )
+    env = _make_withdraw_stack(tmp_path, "f7.db", now=now, separate_access_db="f7_access.db")
+    replay_ledger = env["replay_ledger"]
+    custody_repo = env["custody_repo"]
+    access_repo = env["access_repo"]
+    ops_ok = env["ops"]
     _seed_open_root_and_child(
         custody_repo,
         root_task_id="root-f7",
@@ -1359,29 +1193,8 @@ async def test_f7_deliver_lead_withdrawal_raises_without_outbox_and_uses_store_a
         custody_request_id="cust-f7",
         now=now,
     )
-
-    def _seed_req(req_id: str) -> None:
-        access_repo.create_request(
-            AccessRequestV1(
-                request_id=req_id,
-                team_id=TEAM_EX,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT, id="worker-1"),
-                requester_agent_id="worker-1",
-                requester_agent_type="ResearchAgent",
-                task_id="child-f7",
-                work_id="root-f7",
-                person_id="person-a",
-                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:web"),
-                level=AccessLevel.READ,
-                lifetime=GrantLifetime.TASK,
-                reason="Need web search",
-                status=AccessRequestStatus.WAITING,
-                created_at_utc=now,
-            )
-        )
-
-    _seed_req("areq-f7-no-outbox")
-    _seed_req("areq-f7-store-applied")
+    _make_waiting_request(access_repo, "areq-f7-no-outbox", task_id="child-f7", work_id="root-f7", now=now)
+    _make_waiting_request(access_repo, "areq-f7-store-applied", task_id="child-f7", work_id="root-f7", now=now)
 
     # 1. Missing outbox raises RuntimeError instead of silently returning 0!
     no_outbox_decisions = TeamAccessDecisionService(
@@ -1393,55 +1206,27 @@ async def test_f7_deliver_lead_withdrawal_raises_without_outbox_and_uses_store_a
         installation_fn=lambda: INSTALL_EX,
         replay_ledger=replay_ledger,
     )
-    ops_no_outbox = TaskOperations(
-        team_id=TEAM_EX,
-        custody_repository=custody_repo,
-        custody_service=None,  # type: ignore[arg-type]
-        stopper=None,  # type: ignore[arg-type]
-        people=None,  # type: ignore[arg-type]
-        access_repository=access_repo,
-        access_decisions=no_outbox_decisions,
-        clock=lambda: now,
+    ops_no_outbox = _make_task_ops(
+        custody_repo, access_repo=access_repo, access_decisions=no_outbox_decisions, now=now
     )
     with pytest.raises(RuntimeError, match="outbox or installation is unavailable"):
-        await ops_no_outbox.handle(
-            _lead_verified_frame(
-                kind="access.withdraw",
-                body={"request_id": "w-f7-no-outbox", "access_request_id": "areq-f7-no-outbox"},
-                token_root_task_id="root-f7",
-            )
+        await _handle_lead(
+            ops_no_outbox,
+            "access.withdraw",
+            {"request_id": "w-f7-no-outbox", "access_request_id": "areq-f7-no-outbox"},
+            token_root_task_id="root-f7",
         )
 
     # 2. Outcome-store failure after successful withdrawal+delivery still returns ok/withdrawn via store_applied!
-    ok_decisions = TeamAccessDecisionService(
-        team_id=TEAM_EX,
-        access_repository=access_repo,
-        people=None,  # type: ignore[arg-type]
-        custody_repository=custody_repo,
-        outbox_fn=lambda: outbox,
-        installation_fn=lambda: INSTALL_EX,
-        replay_ledger=replay_ledger,
-    )
-    ops_ok = TaskOperations(
-        team_id=TEAM_EX,
-        custody_repository=custody_repo,
-        custody_service=None,  # type: ignore[arg-type]
-        stopper=None,  # type: ignore[arg-type]
-        people=None,  # type: ignore[arg-type]
-        access_repository=access_repo,
-        access_decisions=ok_decisions,
-        clock=lambda: now,
-    )
     monkeypatch.setattr(
         custody_repo,
         "save_command_outcome",
         lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("outcome_table_busy")),
     )
-    reply_applied = await ops_ok.handle(
-        _lead_verified_frame(
-            kind="access.withdraw",
-            body={"request_id": "w-f7-applied", "access_request_id": "areq-f7-store-applied"},
-            token_root_task_id="root-f7",
-        )
+    reply_applied = await _handle_lead(
+        ops_ok,
+        "access.withdraw",
+        {"request_id": "w-f7-applied", "access_request_id": "areq-f7-store-applied"},
+        token_root_task_id="root-f7",
     )
     assert reply_applied == {"outcome": "ok", "state": "withdrawn"}

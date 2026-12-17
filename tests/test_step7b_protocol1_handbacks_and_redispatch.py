@@ -11,6 +11,14 @@
 
 from __future__ import annotations
 
+from tests.protocol1_custody_support import (
+    make_task_request_body,
+    claim_delegated_task,
+    make_root_token,
+    open_standard_sessions,
+    send_team_work,
+)
+
 import asyncio
 import json
 import sqlite3
@@ -58,12 +66,11 @@ from custom_messages.contracts.worker_handback_v1 import (
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.frame import Receiver, verify_frame
-from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
+from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused
 from instance_upgrades.gateway_work import _UpgradeContext, _convert_worker_task_handbacks
 from storage.delegated_task_repository import DelegatedTaskRepository
-from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import ReplayStatus
 from storage.schedule_occurrences import ensure_occurrence_schema, occurrence_index_columns
 from storage.sql_dialect import SQLITE
 from storage.team_custody_repository import STATE_CLAIMED, STATE_HANDED_BACK, STATE_QUEUED
@@ -73,40 +80,17 @@ from storage.worker_handback_repository import (
     WorkerHandbackRepository,
 )
 from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
-from tests.test_step7b_protocol1_stops_and_steering import NOW, _make_agent
-from tests.test_step7b_team_services_withdrawal_and_custody_decide import _make_full_trust_env
+from tests.protocol1_custody_support import (
+    NOW,
+    delivery_from_raw as _delivery_from_raw,
+    make_agent as _make_agent,
+    make_full_trust_env as _make_full_trust_env,
+)
 
 register_protocol1_stop_executor_hook()
 register_protocol1_steering_hooks()
 register_protocol1_recovery_hooks()
 register_confirmation_timeout_handback_hook()
-
-
-def _delivery_from_raw(
-    env: dict[str, Any],
-    subj: str,
-    raw: bytes,
-    *,
-    receiver: Receiver,
-    scope: str,
-    now: datetime,
-) -> DurableDelivery:
-    verified = verify_frame(
-        raw,
-        arrived_on=subj,
-        receiver=receiver,
-        trust=env["store"],
-        now=now,
-        replay=lambda _k: None,
-        stored_at=now,
-    )
-    return DurableDelivery(
-        verified=verified,
-        admission=ReplayAdmission.from_verified(scope, verified, now=now),
-        message=SimpleNamespace(is_acked=False),
-        stored_at=now,
-        arrived_on=subj,
-    )
 
 
 def test_worker_task_handback_v1_removed_from_contracts_and_envelope() -> None:
@@ -158,15 +142,7 @@ def test_e2e_lease_loss_handback_to_redispatch_with_body_reassignment_and_prior_
     delegated_repo = DelegatedTaskRepository(storage_settings)
 
     async def _run() -> None:
-        await env["place_and_open_session"](
-            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
-        )
-        await env["place_and_open_session"](
-            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
-        )
-        await env["place_and_open_session"](
-            "worker_2", host_identity=env["w2_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w2"
-        )
+        await open_standard_sessions(env)
 
         lead_identity = env["lead_id"].with_session("lead_1", "s-lead")
         w1_identity = env["w1_id"].with_session("worker_1", "s-w1")
@@ -211,14 +187,7 @@ def test_e2e_lease_loss_handback_to_redispatch_with_body_reassignment_and_prior_
         worker._protocol1_work_bridge = worker_bridge
 
         # 1. Seed original delegated subtask in team_services, lead's TaskManager, delegated_repo, and worker_1.
-        auth = root_task_token(
-            env["gw_id"],
-            team=TEAM,
-            root_task_id="root_hb1",
-            request_id="req_hb1",
-            person_ref=env["alice_ref"],
-            issued=clock.now,
-        )
+        auth = make_root_token(env, "root_hb1", clock=clock, request_id="req_hb1")
         gw_ctx = GatewayContext(task_context=AuthorityTokenRecord.model_validate(auth))
         lead.task_manager.add_task("root_hb1", gateway_context=gw_ctx)
         sub_info = lead.task_manager.add_task(
@@ -248,36 +217,22 @@ def test_e2e_lease_loss_handback_to_redispatch_with_body_reassignment_and_prior_
             claimed_at=NOW,
         )
 
-        await env["work_inbox"].handle_delivery(
-            env["verify_to_team_work"](
-                env["lead_id"],
-                kind="task.request",
-                body={
-                    "task_id": "sub_hb1",
-                    "target": {"kind": "pool", "id": "Researcher"},
-                    "work": {
-                        "origin": "delegation",
-                        "root_task_id": "root_hb1",
-                        "parent_task_id": "root_hb1",
-                        "reply_to": {"target": "agent", "id": "lead_1"},
-                        "topology": "hub_and_spoke",
-                    },
-                    "instructions": "Collect Q4 benchmarks",
-                },
-                agent="lead_1",
-                session="s-lead",
-                authority=auth,
-            )
+        await send_team_work(
+            env,
+            "lead_id",
+            kind="task.request",
+            body=make_task_request_body(
+                "sub_hb1",
+                target_id="Researcher",
+                target_kind="pool",
+                root_task_id="root_hb1",
+                instructions="Collect Q4 benchmarks",
+            ),
+            agent="lead_1",
+            session="s-lead",
+            authority=auth,
         )
-        await env["work_inbox"].handle_delivery(
-            env["verify_to_team_work"](
-                env["w1_id"],
-                kind="task.claimed",
-                body={"claim_id": "clm_hb1", "task_id": "sub_hb1", "recovered": False},
-                agent="worker_1",
-                session="s-w1",
-            )
-        )
+        await claim_delegated_task(env, "sub_hb1", claim_id="clm_hb1")
         row_claimed = env["custody_repo"].get(TEAM, "sub_hb1")
         assert row_claimed is not None and row_claimed.state == STATE_CLAIMED and row_claimed.custody_token == 1
 
@@ -364,33 +319,29 @@ def test_e2e_lease_loss_handback_to_redispatch_with_body_reassignment_and_prior_
 
         # 5. team_services enforces prior-holder redispatch rule: wrong prior_holder is refused!
         with pytest.raises(DeliveryRefused) as bad_req_exc:
-            await env["work_inbox"].handle_delivery(
-                env["verify_to_team_work"](
-                    env["lead_id"],
-                    kind="task.request",
-                    body={
-                        "task_id": "sub_hb1",
-                        "target": {"kind": "pool", "id": "Researcher"},
-                        "work": {
-                            "origin": "delegation",
-                            "root_task_id": "root_hb1",
-                            "parent_task_id": "root_hb1",
-                            "reply_to": {"target": "agent", "id": "lead_1"},
-                            "topology": "hub_and_spoke",
-                        },
-                        "instructions": "Bad redispatch",
+            await send_team_work(
+                env,
+                "lead_id",
+                kind="task.request",
+                body=make_task_request_body(
+                    "sub_hb1",
+                    target_id="Researcher",
+                    target_kind="pool",
+                    root_task_id="root_hb1",
+                    instructions="Bad redispatch",
+                    extra={
                         "reassignment": {
                             "handback_id": expected_hb_id,
-                            "prior_holder": "worker_2",  # wrong prior holder!
+                            "prior_holder": "worker_2",
                             "prior_disposition": "interrupted",
                             "interruption_count": 1,
                             "actions": [],
-                        },
+                        }
                     },
-                    agent="lead_1",
-                    session="s-lead",
-                    authority=auth,
-                )
+                ),
+                agent="lead_1",
+                session="s-lead",
+                authority=auth,
             )
         assert bad_req_exc.value.reason == "not_holder"
 
@@ -467,12 +418,7 @@ def test_contract_drain_other_contract_handback_never_escalates_and_scheduled_sk
         conn.commit()
 
     async def _run() -> None:
-        await env["place_and_open_session"](
-            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
-        )
-        await env["place_and_open_session"](
-            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
-        )
+        await open_standard_sessions(env, w2=False)
         lead_identity = env["lead_id"].with_session("lead_1", "s-lead")
         w1_identity = env["w1_id"].with_session("worker_1", "s-w1")
 
@@ -897,12 +843,7 @@ def test_c21_locally_started_scheduled_worker_run_handback_signs_and_confirms_en
         await env["place_and_open_session"](
             "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead-1"
         )
-        await env["place_and_open_session"](
-            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
-        )
-        await env["place_and_open_session"](
-            "worker_2", host_identity=env["w2_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w2"
-        )
+        await open_standard_sessions(env, lead=False)
 
         lead_identity = env["lead_id"].with_session("lead_1", "s-lead-1")
         w1_identity = env["w1_id"].with_session("worker_1", "s-w1")
@@ -1541,15 +1482,7 @@ def test_c25_subtask_delegated_inside_scheduled_run_hands_back_and_confirms_on_s
     )
 
     async def _run() -> None:
-        await env["place_and_open_session"](
-            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
-        )
-        await env["place_and_open_session"](
-            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
-        )
-        await env["place_and_open_session"](
-            "worker_2", host_identity=env["w2_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w2"
-        )
+        await open_standard_sessions(env)
         lead_identity = env["lead_id"].with_session("lead_1", "s-lead")
         w1_identity = env["w1_id"].with_session("worker_1", "s-w1")
 
@@ -1648,36 +1581,22 @@ def test_c25_subtask_delegated_inside_scheduled_run_hands_back_and_confirms_on_s
             team_id=TEAM, task_id="sub_c25", worker_agent_id="worker_1", worker_agent_name="Researcher-1", claimed_at=NOW
         )
 
-        await env["work_inbox"].handle_delivery(
-            env["verify_to_team_work"](
-                env["lead_id"],
-                kind="task.request",
-                body={
-                    "task_id": "sub_c25",
-                    "target": {"kind": "pool", "id": "Researcher"},
-                    "work": {
-                        "origin": "delegation",
-                        "root_task_id": "root_c25",
-                        "parent_task_id": "root_c25",
-                        "reply_to": {"target": "agent", "id": "lead_1"},
-                        "topology": "hub_and_spoke",
-                    },
-                    "instructions": "Collect numbers for daily review",
-                },
-                agent="lead_1",
-                session="s-lead",
-                authority=auth,
-            )
+        await send_team_work(
+            env,
+            "lead_id",
+            kind="task.request",
+            body=make_task_request_body(
+                "sub_c25",
+                target_id="Researcher",
+                target_kind="pool",
+                root_task_id="root_c25",
+                instructions="Collect numbers for daily review",
+            ),
+            agent="lead_1",
+            session="s-lead",
+            authority=auth,
         )
-        await env["work_inbox"].handle_delivery(
-            env["verify_to_team_work"](
-                env["w1_id"],
-                kind="task.claimed",
-                body={"claim_id": "clm_c25_1", "task_id": "sub_c25", "recovered": False},
-                agent="worker_1",
-                session="s-w1",
-            )
-        )
+        await claim_delegated_task(env, "sub_c25", claim_id="clm_c25_1")
 
         worker_1.task_manager.add_task(
             "sub_c25",
@@ -1734,14 +1653,8 @@ def test_c25_subtask_delegated_inside_scheduled_run_hands_back_and_confirms_on_s
 
         # worker_2 claims sub_c25 -> team_services confirms custody (token=2) with the root-bound authority token!
         env["js"].published.clear()
-        await env["work_inbox"].handle_delivery(
-            env["verify_to_team_work"](
-                env["w2_id"],
-                kind="task.claimed",
-                body={"claim_id": "clm_c25_2", "task_id": "sub_c25", "recovered": False},
-                agent="worker_2",
-                session="s-w2",
-            )
+        await claim_delegated_task(
+            env, "sub_c25", claim_id="clm_c25_2", agent="worker_2", host_key="w2_id", session="s-w2"
         )
         claimed_row = env["custody_repo"].get(TEAM, "sub_c25")
         assert claimed_row is not None and claimed_row.state == STATE_CLAIMED and claimed_row.holder_agent_id == "worker_2"
@@ -1935,7 +1848,6 @@ def test_c27_closing_handback_never_redispatched_after_failed_custody_close_and_
     frames, retries task.stop to close custody, and settles to 'closed_unreconstructable'."""
 
     from custom_agents import worker_handback_runtime as whr
-    from custom_transport.protocol1.authority_tokens import root_task_token
     from storage.worker_handback_repository import (
         HANDBACK_STATUS_CLOSED_UNRECONSTRUCTABLE,
         HANDBACK_STATUS_CLOSING_UNRECONSTRUCTABLE,
@@ -1947,12 +1859,7 @@ def test_c27_closing_handback_never_redispatched_after_failed_custody_close_and_
     delegated_repo = DelegatedTaskRepository(storage_settings)
 
     async def _run() -> None:
-        await env["place_and_open_session"](
-            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
-        )
-        await env["place_and_open_session"](
-            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
-        )
+        await open_standard_sessions(env, w2=False)
         lead_identity = env["lead_id"].with_session("lead_1", "s-lead")
         w1_identity = env["w1_id"].with_session("worker_1", "s-w1")
 
@@ -1986,39 +1893,23 @@ def test_c27_closing_handback_never_redispatched_after_failed_custody_close_and_
             worker, worker_host, inbox_ready=lambda: True, on_admitted=lambda: None, clock=lambda: clock.now
         )
 
-        auth = root_task_token(
-            env["gw_id"], team=TEAM, root_task_id="root_d1", request_id="req_d1", person_ref=env["alice_ref"], issued=clock.now
+        auth = make_root_token(env, "root_d1", clock=clock, request_id="req_d1")
+        await send_team_work(
+            env,
+            "lead_id",
+            kind="task.request",
+            body=make_task_request_body(
+                "sub_d1",
+                target_id="Researcher",
+                target_kind="pool",
+                root_task_id="root_d1",
+                instructions="Collect numbers",
+            ),
+            agent="lead_1",
+            session="s-lead",
+            authority=auth,
         )
-        await env["work_inbox"].handle_delivery(
-            env["verify_to_team_work"](
-                env["lead_id"],
-                kind="task.request",
-                body={
-                    "task_id": "sub_d1",
-                    "target": {"kind": "pool", "id": "Researcher"},
-                    "work": {
-                        "origin": "delegation",
-                        "root_task_id": "root_d1",
-                        "parent_task_id": "root_d1",
-                        "reply_to": {"target": "agent", "id": "lead_1"},
-                        "topology": "hub_and_spoke",
-                    },
-                    "instructions": "Collect numbers",
-                },
-                agent="lead_1",
-                session="s-lead",
-                authority=auth,
-            )
-        )
-        await env["work_inbox"].handle_delivery(
-            env["verify_to_team_work"](
-                env["w1_id"],
-                kind="task.claimed",
-                body={"claim_id": "clm_d1", "task_id": "sub_d1", "recovered": False},
-                agent="worker_1",
-                session="s-w1",
-            )
-        )
+        await claim_delegated_task(env, "sub_d1", claim_id="clm_d1")
         worker.task_manager.add_task(
             "sub_d1",
             parent_task_id="root_d1",

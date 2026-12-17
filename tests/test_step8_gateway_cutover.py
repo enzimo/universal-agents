@@ -223,6 +223,68 @@ def _build_cutover_world(tmp_path: Path, *, mid_turn_steering_enabled: bool = Tr
     }
 
 
+def _start_running_task(
+    w: dict[str, Any],
+    session: Any,
+    *,
+    task_id: str,
+    correlation_id: str,
+    request_text: str = "Run task",
+) -> Any:
+    gateway: UserGateway = w["gateway"]
+    _seed_task(
+        w["custody_repo"],
+        task_id=task_id,
+        person_ref=w["alice_ref"],
+        now=NOW,
+        conversation_id=session.conversation_id,
+        delivery_ref=w["p1_gw"].delivery_refs.ref(session.session_key),
+        claim_by=("lead_1", LEAD_TYPE, "lead"),
+    )
+    gateway.state_store.record_request(
+        correlation_id=correlation_id,
+        session_key=session.session_key,
+        request_kind="interactive",
+        request_text=request_text,
+        conversation_id=session.conversation_id,
+        followup_to_task_id=None,
+        active_task_id=task_id,
+        run_state=RUN_STATE_RUNNING,
+    )
+    running = gateway.state_store.get_request(correlation_id)
+    assert running is not None
+    return running
+
+
+def _enqueue_held_guidance(
+    w: dict[str, Any],
+    session: Any,
+    running: Any,
+    *,
+    correlation_id: str,
+    text: str,
+    attachments: tuple[Any, ...] = (),
+    replied_message: Any = None,
+) -> Any:
+    gateway: UserGateway = w["gateway"]
+    held = gateway._thread_guidance.held_record(
+        correlation_id=correlation_id,
+        running=running,
+        text=text,
+        attachments=attachments,
+        replied_message=replied_message,
+    )
+    gateway._request_service.record_guidance(
+        correlation_id=correlation_id,
+        session_key=session.session_key,
+        request_text=text,
+        conversation_id=session.conversation_id,
+        target=running,
+        held=held,
+    )
+    return held
+
+
 @pytest.mark.asyncio
 async def test_gateway_stop_inventory_and_cancel_against_real_task_operations(tmp_path: Path) -> None:
     """A1 + C11: gateway /stop inventory and cancel run over signed svc.team.tasks.* against real TaskOperations."""
@@ -596,49 +658,14 @@ async def test_c30_invalid_guidance_settles_refused_without_blocking_later_guida
 
     w = _build_cutover_world(tmp_path)
     gateway: UserGateway = w["gateway"]
-    custody_repo: TeamCustodyRepository = w["custody_repo"]
     session = gateway.application.start_new_session()
-    now = NOW
-
-    _seed_task(
-        custody_repo,
-        task_id="task_live_c30",
-        person_ref=w["alice_ref"],
-        now=now,
-        conversation_id=session.conversation_id,
-        delivery_ref=w["p1_gw"].delivery_refs.ref(session.session_key),
-        claim_by=("lead_1", LEAD_TYPE, "lead"),
+    running = _start_running_task(
+        w, session, task_id="task_live_c30", correlation_id="corr_live_c30", request_text="Start task"
     )
-    gateway.state_store.record_request(
-        correlation_id="corr_live_c30",
-        session_key=session.session_key,
-        request_kind="interactive",
-        request_text="Start task",
-        conversation_id=session.conversation_id,
-        followup_to_task_id=None,
-        active_task_id="task_live_c30",
-        run_state=RUN_STATE_RUNNING,
-    )
-    running = gateway.state_store.get_request("corr_live_c30")
-    assert running is not None
 
     # 1) Overlong (>32768 chars) guidance settles immediately as refused, not held.
     overlong_text = "x" * 32769
-    held_overlong = gateway._thread_guidance.held_record(
-        correlation_id="corr_steer_overlong",
-        running=running,
-        text=overlong_text,
-        attachments=(),
-        replied_message=None,
-    )
-    gateway._request_service.record_guidance(
-        correlation_id="corr_steer_overlong",
-        session_key=session.session_key,
-        request_text=overlong_text,
-        conversation_id=session.conversation_id,
-        target=running,
-        held=held_overlong,
-    )
+    _enqueue_held_guidance(w, session, running, correlation_id="corr_steer_overlong", text=overlong_text)
     calls_before = len(w["adapter"].calls)
     overlong_reply = await gateway._thread_guidance.deliver("corr_steer_overlong")
     assert "too long" in overlong_reply.text.lower()
@@ -646,42 +673,14 @@ async def test_c30_invalid_guidance_settles_refused_without_blocking_later_guida
     assert len(w["adapter"].calls) == calls_before
 
     # 2) Empty guidance settles immediately as refused, not held.
-    held_empty = gateway._thread_guidance.held_record(
-        correlation_id="corr_steer_empty",
-        running=running,
-        text="",
-        attachments=(),
-        replied_message=None,
-    )
-    gateway._request_service.record_guidance(
-        correlation_id="corr_steer_empty",
-        session_key=session.session_key,
-        request_text="",
-        conversation_id=session.conversation_id,
-        target=running,
-        held=held_empty,
-    )
+    _enqueue_held_guidance(w, session, running, correlation_id="corr_steer_empty", text="")
     empty_reply = await gateway._thread_guidance.deliver("corr_steer_empty")
     assert "empty" in empty_reply.text.lower()
     assert gateway._request_service.get_held_guidance("corr_steer_empty") is None
     assert len(w["adapter"].calls) == calls_before
 
     # 3) Local ValueError from transport/frame validation settles as refused instead of holding forever.
-    held_local_err = gateway._thread_guidance.held_record(
-        correlation_id="corr_steer_local_err",
-        running=running,
-        text="Bad local field",
-        attachments=(),
-        replied_message=None,
-    )
-    gateway._request_service.record_guidance(
-        correlation_id="corr_steer_local_err",
-        session_key=session.session_key,
-        request_text="Bad local field",
-        conversation_id=session.conversation_id,
-        target=running,
-        held=held_local_err,
-    )
+    _enqueue_held_guidance(w, session, running, correlation_id="corr_steer_local_err", text="Bad local field")
     orig_cmd = w["adapter"].command
     w["adapter"].command = AsyncMock(side_effect=ValueError("bad wire field"))  # type: ignore[method-assign]
     try:
@@ -695,21 +694,7 @@ async def test_c30_invalid_guidance_settles_refused_without_blocking_later_guida
     #     final decision: the record stays held for retry, and settles once team_services answers.
     for code in ("invalid_body", "not_allowed", "wrong_sender"):
         corr_id = f"corr_steer_unsigned_{code}"
-        held_unsigned = gateway._thread_guidance.held_record(
-            correlation_id=corr_id,
-            running=running,
-            text=f"Unsigned header {code}",
-            attachments=(),
-            replied_message=None,
-        )
-        gateway._request_service.record_guidance(
-            correlation_id=corr_id,
-            session_key=session.session_key,
-            request_text=f"Unsigned header {code}",
-            conversation_id=session.conversation_id,
-            target=running,
-            held=held_unsigned,
-        )
+        _enqueue_held_guidance(w, session, running, correlation_id=corr_id, text=f"Unsigned header {code}")
         w["adapter"].command = AsyncMock(side_effect=TeamCommandRefused("tasks.steer", code))  # type: ignore[method-assign]
         try:
             unsigned_reply = await gateway._thread_guidance.deliver(corr_id)
@@ -723,20 +708,8 @@ async def test_c30_invalid_guidance_settles_refused_without_blocking_later_guida
         assert gateway._request_service.get_held_guidance(corr_id) is None
 
     # 3c) Transient TeamCommandRefused (handler_failed) also keeps the record held for retry.
-    held_handler_failed = gateway._thread_guidance.held_record(
-        correlation_id="corr_steer_handler_failed",
-        running=running,
-        text="Retry me after transient handler failure",
-        attachments=(),
-        replied_message=None,
-    )
-    gateway._request_service.record_guidance(
-        correlation_id="corr_steer_handler_failed",
-        session_key=session.session_key,
-        request_text="Retry me after transient handler failure",
-        conversation_id=session.conversation_id,
-        target=running,
-        held=held_handler_failed,
+    _enqueue_held_guidance(
+        w, session, running, correlation_id="corr_steer_handler_failed", text="Retry me after transient handler failure"
     )
     w["adapter"].command = AsyncMock(side_effect=TeamCommandRefused("tasks.steer", "handler_failed"))  # type: ignore[method-assign]
     try:
@@ -751,20 +724,8 @@ async def test_c30_invalid_guidance_settles_refused_without_blocking_later_guida
     assert gateway._request_service.get_held_guidance("corr_steer_handler_failed") is None
 
     # 4) Subsequent valid guidance in the same thread succeeds without being head-of-line blocked.
-    held_valid = gateway._thread_guidance.held_record(
-        correlation_id="corr_steer_valid_after_invalid",
-        running=running,
-        text="Proceed with the valid update",
-        attachments=(),
-        replied_message=None,
-    )
-    gateway._request_service.record_guidance(
-        correlation_id="corr_steer_valid_after_invalid",
-        session_key=session.session_key,
-        request_text="Proceed with the valid update",
-        conversation_id=session.conversation_id,
-        target=running,
-        held=held_valid,
+    _enqueue_held_guidance(
+        w, session, running, correlation_id="corr_steer_valid_after_invalid", text="Proceed with the valid update"
     )
     valid_reply = await gateway._thread_guidance.deliver("corr_steer_valid_after_invalid")
     assert valid_reply.text == "👍"
@@ -934,42 +895,10 @@ async def test_f16_thread_guidance_malformed_steering_json_and_in_flight_covers_
 
     # 2) _in_flight stays held across BOTH _attempt and _settle so a concurrent deliver() waits/dedupes.
     session = gateway.application.start_new_session()
-    _seed_task(
-        w["custody_repo"],
-        task_id="task_f16",
-        person_ref=w["alice_ref"],
-        now=NOW,
-        conversation_id=session.conversation_id,
-        delivery_ref=w["p1_gw"].delivery_refs.ref(session.session_key),
-        claim_by=("lead_1", LEAD_TYPE, "lead"),
+    running = _start_running_task(
+        w, session, task_id="task_f16", correlation_id="corr_run_f16", request_text="Run work"
     )
-    gateway.state_store.record_request(
-        correlation_id="corr_run_f16",
-        session_key=session.session_key,
-        request_kind="interactive",
-        request_text="Run work",
-        conversation_id=session.conversation_id,
-        followup_to_task_id=None,
-        active_task_id="task_f16",
-        run_state=RUN_STATE_RUNNING,
-    )
-    running = gateway.state_store.get_request("corr_run_f16")
-    assert running is not None
-    held = tg.held_record(
-        correlation_id="corr_steer_f16",
-        running=running,
-        text="Update approach",
-        attachments=(),
-        replied_message=None,
-    )
-    gateway._request_service.record_guidance(
-        correlation_id="corr_steer_f16",
-        session_key=session.session_key,
-        request_text="Update approach",
-        conversation_id=session.conversation_id,
-        target=running,
-        held=held,
-    )
+    _enqueue_held_guidance(w, session, running, correlation_id="corr_steer_f16", text="Update approach")
 
     entered_settle = asyncio.Event()
     release_settle = asyncio.Event()
@@ -1135,46 +1064,12 @@ async def test_unsigned_ua_refused_backs_off_alerts_and_signed_refusal_settles(
     gateway: UserGateway = w["gateway"]
     tg = gateway._thread_guidance
     session = gateway.application.start_new_session()
-    _seed_task(
-        w["custody_repo"],
-        task_id="task_unsigned_backoff",
-        person_ref=w["alice_ref"],
-        now=NOW,
-        conversation_id=session.conversation_id,
-        delivery_ref=w["p1_gw"].delivery_refs.ref(session.session_key),
-        claim_by=("lead_1", LEAD_TYPE, "lead"),
-    )
-    gateway.state_store.record_request(
-        correlation_id="corr_run_unsigned",
-        session_key=session.session_key,
-        request_kind="interactive",
-        request_text="Run task",
-        conversation_id=session.conversation_id,
-        followup_to_task_id=None,
-        active_task_id="task_unsigned_backoff",
-        run_state=RUN_STATE_RUNNING,
-    )
-    running = gateway.state_store.get_request("corr_run_unsigned")
-    assert running is not None
+    running = _start_running_task(w, session, task_id="task_unsigned_backoff", correlation_id="corr_run_unsigned")
 
     mono = {"now": 100.0}
     tg._monotonic = lambda: mono["now"]
 
-    held = tg.held_record(
-        correlation_id="corr_steer_backoff",
-        running=running,
-        text="Check the logs first",
-        attachments=(),
-        replied_message=None,
-    )
-    gateway._request_service.record_guidance(
-        correlation_id="corr_steer_backoff",
-        session_key=session.session_key,
-        request_text="Check the logs first",
-        conversation_id=session.conversation_id,
-        target=running,
-        held=held,
-    )
+    _enqueue_held_guidance(w, session, running, correlation_id="corr_steer_backoff", text="Check the logs first")
 
     emitted: list[Any] = []
     tg._event_output = AsyncMock(emit=AsyncMock(side_effect=emitted.append))
@@ -1256,41 +1151,9 @@ async def test_unsigned_ua_refused_backs_off_alerts_and_signed_refusal_settles(
     w_off = _build_cutover_world(tmp_path / "feature_off", mid_turn_steering_enabled=False)
     gw_off: UserGateway = w_off["gateway"]
     sess_off = gw_off.application.start_new_session()
-    _seed_task(
-        w_off["custody_repo"],
-        task_id="task_feature_off",
-        person_ref=w_off["alice_ref"],
-        now=NOW,
-        conversation_id=sess_off.conversation_id,
-        delivery_ref=w_off["p1_gw"].delivery_refs.ref(sess_off.session_key),
-        claim_by=("lead_1", LEAD_TYPE, "lead"),
-    )
-    gw_off.state_store.record_request(
-        correlation_id="corr_run_off",
-        session_key=sess_off.session_key,
-        request_kind="interactive",
-        request_text="Run task",
-        conversation_id=sess_off.conversation_id,
-        followup_to_task_id=None,
-        active_task_id="task_feature_off",
-        run_state=RUN_STATE_RUNNING,
-    )
-    running_off = gw_off.state_store.get_request("corr_run_off")
-    assert running_off is not None
-    held_off = gw_off._thread_guidance.held_record(
-        correlation_id="corr_steer_off",
-        running=running_off,
-        text="Steering when feature is off",
-        attachments=(),
-        replied_message=None,
-    )
-    gw_off._request_service.record_guidance(
-        correlation_id="corr_steer_off",
-        session_key=sess_off.session_key,
-        request_text="Steering when feature is off",
-        conversation_id=sess_off.conversation_id,
-        target=running_off,
-        held=held_off,
+    running_off = _start_running_task(w_off, sess_off, task_id="task_feature_off", correlation_id="corr_run_off")
+    _enqueue_held_guidance(
+        w_off, sess_off, running_off, correlation_id="corr_steer_off", text="Steering when feature is off"
     )
     off_reply = await gw_off._thread_guidance.deliver("corr_steer_off")
     assert "will be passed" not in off_reply.text.lower()
@@ -1306,20 +1169,8 @@ async def test_unsigned_ua_refused_backs_off_alerts_and_signed_refusal_settles(
 
     assert TRANSIENT_REFUSAL_CODES == frozenset({HANDLER_FAILED, *TEMPORARY_REFUSALS})
 
-    held_transient = tg.held_record(
-        correlation_id="corr_steer_handler_failed",
-        running=running,
-        text="Transient handler fault test",
-        attachments=(),
-        replied_message=None,
-    )
-    gateway._request_service.record_guidance(
-        correlation_id="corr_steer_handler_failed",
-        session_key=session.session_key,
-        request_text="Transient handler fault test",
-        conversation_id=session.conversation_id,
-        target=running,
-        held=held_transient,
+    _enqueue_held_guidance(
+        w, session, running, correlation_id="corr_steer_handler_failed", text="Transient handler fault test"
     )
     transient_cmd = AsyncMock(side_effect=TeamCommandRefused("tasks.steer", "handler_failed"))
     w["adapter"].command = transient_cmd  # type: ignore[method-assign]
@@ -1374,20 +1225,8 @@ async def test_unsigned_ua_refused_backs_off_alerts_and_signed_refusal_settles(
     assert gateway._request_service.get_held_guidance("corr_steer_handler_failed") is None
     assert "corr_steer_handler_failed" not in tg._transient_refusal_counts
 
-    held_unknown_key = tg.held_record(
-        correlation_id="corr_steer_unknown_key",
-        running=running,
-        text="Key rotation mismatch test",
-        attachments=(),
-        replied_message=None,
-    )
-    gateway._request_service.record_guidance(
-        correlation_id="corr_steer_unknown_key",
-        session_key=session.session_key,
-        request_text="Key rotation mismatch test",
-        conversation_id=session.conversation_id,
-        target=running,
-        held=held_unknown_key,
+    _enqueue_held_guidance(
+        w, session, running, correlation_id="corr_steer_unknown_key", text="Key rotation mismatch test"
     )
     unknown_key_cmd = AsyncMock(side_effect=TeamCommandRefused("tasks.steer", "unknown_key"))
     w["adapter"].command = unknown_key_cmd  # type: ignore[method-assign]
@@ -1429,27 +1268,7 @@ async def test_unsigned_refusal_two_held_messages_flow_when_request_finishes_or_
     gateway: UserGateway = w["gateway"]
     tg = gateway._thread_guidance
     session = gateway.application.start_new_session()
-    _seed_task(
-        w["custody_repo"],
-        task_id="task_two_held",
-        person_ref=w["alice_ref"],
-        now=NOW,
-        conversation_id=session.conversation_id,
-        delivery_ref=w["p1_gw"].delivery_refs.ref(session.session_key),
-        claim_by=("lead_1", LEAD_TYPE, "lead"),
-    )
-    gateway.state_store.record_request(
-        correlation_id="corr_run_two_held",
-        session_key=session.session_key,
-        request_kind="interactive",
-        request_text="Run task",
-        conversation_id=session.conversation_id,
-        followup_to_task_id=None,
-        active_task_id="task_two_held",
-        run_state=RUN_STATE_RUNNING,
-    )
-    running = gateway.state_store.get_request("corr_run_two_held")
-    assert running is not None
+    running = _start_running_task(w, session, task_id="task_two_held", correlation_id="corr_run_two_held")
 
     mono = {"now": 500.0}
     tg._monotonic = lambda: mono["now"]
@@ -1457,21 +1276,7 @@ async def test_unsigned_refusal_two_held_messages_flow_when_request_finishes_or_
     tg._event_output = AsyncMock(emit=AsyncMock(side_effect=emitted.append))
 
     for cid, text in (("corr_held_1", "First message"), ("corr_held_2", "Second message")):
-        held = tg.held_record(
-            correlation_id=cid,
-            running=running,
-            text=text,
-            attachments=(),
-            replied_message=None,
-        )
-        gateway._request_service.record_guidance(
-            correlation_id=cid,
-            session_key=session.session_key,
-            request_text=text,
-            conversation_id=session.conversation_id,
-            target=running,
-            held=held,
-        )
+        _enqueue_held_guidance(w, session, running, correlation_id=cid, text=text)
 
     mock_cmd = AsyncMock(side_effect=TeamCommandRefused("tasks.steer", "invalid_body"))
     orig_cmd = w["adapter"].command
@@ -1511,43 +1316,15 @@ async def test_unsigned_refusal_two_held_messages_flow_when_request_finishes_or_
 
     # Case 2: New running request where first held message recovers after backoff expires ->
     # both messages flow through in order on the same retry_held() pass.
-    _seed_task(
-        w["custody_repo"],
+    running2 = _start_running_task(
+        w,
+        session,
         task_id="task_two_held_recover",
-        person_ref=w["alice_ref"],
-        now=NOW,
-        conversation_id=session.conversation_id,
-        delivery_ref=w["p1_gw"].delivery_refs.ref(session.session_key),
-        claim_by=("lead_1", LEAD_TYPE, "lead"),
-    )
-    gateway.state_store.record_request(
         correlation_id="corr_run_two_recover",
-        session_key=session.session_key,
-        request_kind="interactive",
         request_text="Second run task",
-        conversation_id=session.conversation_id,
-        followup_to_task_id=None,
-        active_task_id="task_two_held_recover",
-        run_state=RUN_STATE_RUNNING,
     )
-    running2 = gateway.state_store.get_request("corr_run_two_recover")
-    assert running2 is not None
     for cid, text in (("corr_rec_1", "First recovered"), ("corr_rec_2", "Second recovered")):
-        held = tg.held_record(
-            correlation_id=cid,
-            running=running2,
-            text=text,
-            attachments=(),
-            replied_message=None,
-        )
-        gateway._request_service.record_guidance(
-            correlation_id=cid,
-            session_key=session.session_key,
-            request_text=text,
-            conversation_id=session.conversation_id,
-            target=running2,
-            held=held,
-        )
+        _enqueue_held_guidance(w, session, running2, correlation_id=cid, text=text)
     w["adapter"].command = AsyncMock(side_effect=TeamCommandRefused("tasks.steer", "invalid_body"))  # type: ignore[method-assign]
     try:
         await tg.deliver("corr_rec_1")
@@ -1586,42 +1363,8 @@ async def test_stuck_notice_survives_non_final_signed_reply_and_prunes_when_stal
     gateway: UserGateway = w["gateway"]
     tg = gateway._thread_guidance
     session = gateway.application.start_new_session()
-    _seed_task(
-        w["custody_repo"],
-        task_id="task_c19",
-        person_ref=w["alice_ref"],
-        now=NOW,
-        conversation_id=session.conversation_id,
-        delivery_ref=w["p1_gw"].delivery_refs.ref(session.session_key),
-        claim_by=("lead_1", LEAD_TYPE, "lead"),
-    )
-    gateway.state_store.record_request(
-        correlation_id="corr_run_c19",
-        session_key=session.session_key,
-        request_kind="interactive",
-        request_text="Run C19",
-        conversation_id=session.conversation_id,
-        followup_to_task_id=None,
-        active_task_id="task_c19",
-        run_state=RUN_STATE_RUNNING,
-    )
-    running = gateway.state_store.get_request("corr_run_c19")
-    assert running is not None
-    held = tg.held_record(
-        correlation_id="corr_steer_c19",
-        running=running,
-        text="Check the billing logs",
-        attachments=(),
-        replied_message=None,
-    )
-    gateway._request_service.record_guidance(
-        correlation_id="corr_steer_c19",
-        session_key=session.session_key,
-        request_text="Check the billing logs",
-        conversation_id=session.conversation_id,
-        target=running,
-        held=held,
-    )
+    running = _start_running_task(w, session, task_id="task_c19", correlation_id="corr_run_c19", request_text="Run C19")
+    _enqueue_held_guidance(w, session, running, correlation_id="corr_steer_c19", text="Check the billing logs")
 
     mono = {"now": 100.0}
     tg._monotonic = lambda: mono["now"]

@@ -58,6 +58,7 @@ from assistant_gateway.protocol1_work import (
 )
 from storage.gateway_state_repository import create_gateway_state_repository
 from assistant_gateway.team_view_tasks import GatewayTeamViewTasks
+from tests.gateway_test_support import EmptyAttachments, SimpleIdGen
 from custom_agents.agent_host import LEAD_HOST_ROLES
 from custom_agents.message_routing import (
     build_outgoing_meta,
@@ -148,31 +149,6 @@ ADA_NAME = "Ada Live"
 LEAD_RUNTIME = "lead-host-p4s2"
 WORKER_RUNTIME = "worker-host-p4s2"
 LOGGER = logging.getLogger("test.live_phase4_step2")
-
-
-class _EmptyAttachments:
-    def hydrate_user_notification(self, *_args: Any, **_kwargs: Any) -> Any:
-        return None
-
-    def stage_outbound_attachments(self, *_args: Any, **_kwargs: Any) -> list[Any]:
-        return []
-
-
-class _SimpleIdGen:
-    def __init__(self) -> None:
-        self._n = 0
-
-    def new_correlation_id(self) -> str:
-        self._n += 1
-        return f"corr_live_{self._n}"
-
-    def new_session_key(self) -> str:
-        self._n += 1
-        return f"sess_live_{self._n}"
-
-    def new_conversation_id(self) -> str:
-        self._n += 1
-        return f"conv_live_{self._n}"
 
 
 def _lead_profile(team: str = TEAM) -> HostProfile:
@@ -724,7 +700,7 @@ class _LivePhase4Cluster:
             sessions=gw_state_repo,
             delivery=delivery_service,
             presentation=GatewayDeliveryPresentation(),
-            attachments=_EmptyAttachments(),
+            attachments=EmptyAttachments(),
             delivery_refs=delivery_refs,
         )
         gw_received_envelopes: list[MessageEnvelope] = []
@@ -743,7 +719,7 @@ class _LivePhase4Cluster:
                 leftover_attempts=1,
                 leftover_retry_seconds=0.01,
             ),
-            id_generator=_SimpleIdGen(),
+            id_generator=SimpleIdGen("live"),
             logger=logging.getLogger("test.live_p4s2.gw_client"),
             on_unsolicited=_gw_unsolicited,
         )

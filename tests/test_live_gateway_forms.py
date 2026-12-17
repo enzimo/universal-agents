@@ -76,6 +76,7 @@ from assistant_gateway.protocol1_work import (
     build_credential_form_result_body,
     build_tool_setup_result_body,
 )
+from tests.gateway_test_support import EmptyAttachments, SimpleIdGen
 from custom_agents.protocol1_work import (
     AgentProtocol1WorkBridge,
     DecodedProtocol1CredentialFormResult,
@@ -166,23 +167,6 @@ LEAD2_SESSION_ID = "s-lead-forms-2"
 WORKER_SESSION_ID = "s-worker-forms-1"
 
 _LEGACY_CHAT_KEYS = {"session_key", "channel_name", "user_id", "chat_id", "thread_id", "reply_to_message_id"}
-
-
-class _SimpleIdGen:
-    def __init__(self) -> None:
-        self._n = 0
-
-    def new_correlation_id(self) -> str:
-        self._n += 1
-        return f"corr_forms_{self._n}"
-
-    def new_session_key(self) -> str:
-        self._n += 1
-        return f"sess_forms_{self._n}"
-
-    def new_conversation_id(self) -> str:
-        self._n += 1
-        return f"conv_forms_{self._n}"
 
 
 async def _wait_until(predicate: Any, *, timeout: float = 8.0) -> None:
@@ -470,12 +454,6 @@ def _make_client_blob_store(live: LiveHost, nc: Any) -> ClientBlobStore:
     )
 
 
-class _EmptyAttachments:
-    def resolve(self, _content: object, *, person_id: str | None) -> tuple[Any, ...]:
-        del person_id
-        return ()
-
-
 def _seed_gateway_alice_request(
     *,
     gw_settings: StorageSettings,
@@ -517,7 +495,7 @@ def _seed_gateway_alice_request(
         sessions=gw_repo,
         delivery=delivery_service,
         presentation=GatewayDeliveryPresentation(),
-        attachments=_EmptyAttachments(),
+        attachments=EmptyAttachments(),
         delivery_refs=delivery_refs,
     )
     return gw_repo, requests, projection, alice_ref
@@ -562,7 +540,7 @@ def _make_gateway_bridge(
             leftover_attempts=2,
             leftover_retry_seconds=0.01,
         ),
-        id_generator=_SimpleIdGen(),
+        id_generator=SimpleIdGen("forms"),
         logger=logging.getLogger(f"test.live.forms.{name}"),
         on_unsolicited=_on_gateway_envelope,
     )

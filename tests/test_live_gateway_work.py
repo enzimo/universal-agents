@@ -72,6 +72,7 @@ from ua_kernel.gateway_domain.request_state import (
     RUN_STATE_RUNNING,
 )
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
+from tests.gateway_test_support import EmptyAttachments, SimpleIdGen
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.protocol1_work import (
     AgentProtocol1WorkBridge,
@@ -181,29 +182,6 @@ ALICE_SESSION = "web:chat-alice-1"
 ADMIN_SESSION = "web:chat-admin-1"
 LEAD_AGENT_ID = "lead"
 LEAD_SESSION_ID = "s-lead-1"
-
-
-class _SimpleIdGen:
-    def __init__(self) -> None:
-        self._n = 0
-
-    def new_correlation_id(self) -> str:
-        self._n += 1
-        return f"corr_live_{self._n}"
-
-    def new_session_key(self) -> str:
-        self._n += 1
-        return f"sess_live_{self._n}"
-
-    def new_conversation_id(self) -> str:
-        self._n += 1
-        return f"conv_live_{self._n}"
-
-
-class _EmptyAttachments:
-    def resolve(self, _content: object, *, person_id: str | None) -> tuple[Any, ...]:
-        _ = person_id
-        return ()
 
 
 class _ImmediatePolicyProvider:
@@ -648,7 +626,7 @@ async def test_live_operator_chat_request_result_question_answer_notify_and_rece
                 leftover_attempts=2,
                 leftover_retry_seconds=0.01,
             ),
-            id_generator=_SimpleIdGen(),
+            id_generator=SimpleIdGen("live"),
             logger=logging.getLogger("test.live.gw.client"),
             on_unsolicited=_dispatch_unsolicited,
         )
@@ -1183,7 +1161,7 @@ async def test_live_operator_exhausted_deliveries_set_aside_and_admin_notice_del
             sessions=gw_state_repo,
             delivery=delivery_service,
             presentation=GatewayDeliveryPresentation(),
-            attachments=_EmptyAttachments(),
+            attachments=EmptyAttachments(),
             delivery_refs=delivery_refs,
         )
         admin_chat_envelopes: list[MessageEnvelope] = []
@@ -1202,7 +1180,7 @@ async def test_live_operator_exhausted_deliveries_set_aside_and_admin_notice_del
                 leftover_attempts=2,
                 leftover_retry_seconds=0.01,
             ),
-            id_generator=_SimpleIdGen(),
+            id_generator=SimpleIdGen("live"),
             logger=logging.getLogger("test.live.gw.dlq"),
             on_unsolicited=_on_admin_unsolicited,
         )

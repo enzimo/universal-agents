@@ -28,6 +28,7 @@ import base64
 import hashlib
 import json
 import logging
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,16 +45,20 @@ from assistant_gateway.application.manager_client import (
     GatewayManagerClientSettings,
 )
 from assistant_gateway.protocol1_work import decode_person_notify_envelope
-from custom_messages.contracts.access_v2 import AccessNoticeKind, PersonStanding, TeamPersonV1
+from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1, PersonStanding, TeamPersonV1
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.wire.encoding import b64url
 from custom_messages.wire.frame import HEADER_KIND, Receiver, VerifiedAuthority, VerifiedFrame, verify_frame
-from custom_messages.wire.kinds import MAX_FRAME_BYTES, PROTOCOL
+from custom_messages.wire.kinds import KINDS, MAX_FRAME_BYTES, PROTOCOL
 from custom_transport.protocol1.dead_letters import (
     JS_ERR_NO_MESSAGE_FOUND,
     JS_ERR_STREAM_NOT_FOUND,
+    MAX_DELIVERIES_ADVISORY_PREFIX,
+    MAX_DELIVERIES_ADVISORY_TYPE,
     DeadLetterSetter,
+    dlq_advisory_stream_name,
+    dlq_advisory_team_consumer_name,
     dlq_notice_consumer_name,
     dlq_notice_subject,
     dlq_raw_subject,
@@ -71,6 +76,7 @@ from team_services.dead_letters import (
     Protocol1AdminNoticeSender,
     TeamPersonDataOperations,
     TeamPersonDepartureService,
+    _DepartureRun,
     _VerifiedNoticeItem,
     format_dlq_admin_notice,
 )
@@ -314,6 +320,112 @@ def _verified_command(
     )
 
 
+def _make_dlq_env(
+    tmp_path: Path,
+    *,
+    db_name: str = "dlq.db",
+    persons: tuple[TeamPersonV1, ...] = (),
+    partition_count: Optional[int] = None,
+    with_chat: bool = True,
+    clock: Any = None,
+    **svc_kwargs: Any,
+) -> SimpleNamespace:
+    nc = DlqFakeNatsConnection()
+    ts_live, worker_live = _make_hosts(nc)
+    if partition_count is not None:
+        ts_live.trust.store.partition_count = partition_count
+    access = AccessRepository(_storage(tmp_path, db_name))
+    for person in persons:
+        access.record_person(person)
+    people = PeopleDirectory(access, TEAM)
+    chat = RecordingChatSender() if with_chat else None
+    service = DeadLetterService(
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        access_repository=access,
+        people=people,
+        chat_sender=chat,
+        clock=clock or (lambda: NOW),
+        **svc_kwargs,
+    )
+    return SimpleNamespace(
+        nc=nc, ts_live=ts_live, worker_live=worker_live, access=access, people=people, chat=chat, service=service
+    )
+
+
+def _person_payload(person_ref: str) -> bytes:
+    return json.dumps({"protocol": PROTOCOL, "authority": {"person": person_ref}, "body": {}}).encode()
+
+
+def _store_raw(
+    nc: DlqFakeNatsConnection,
+    copy_hex: str,
+    payload: bytes,
+    *,
+    runtime: str = "w1",
+    stored_time: str = "2026-10-22T04:30:00.000000000Z",
+    with_notice: bool = False,
+) -> int:
+    dlq_stream = dlq_stream_name(TEAM)
+    seq = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, runtime, copy_hex), payload, stored_time=stored_time)
+    if with_notice:
+        _store_in_stream(nc, dlq_stream, dlq_notice_subject(TEAM, runtime, copy_hex), b"{}", stored_time=stored_time)
+    return seq
+
+
+def _admin_notices(access: AccessRepository) -> list[Any]:
+    return access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))
+
+
+def _set_notice_consumer_info(nc: DlqFakeNatsConnection, stream_seq: int) -> None:
+    dlq_stream = dlq_stream_name(TEAM)
+    consumer_name = dlq_notice_consumer_name(TEAM)
+    nc.consumer_info_map[(dlq_stream, consumer_name)] = {
+        "name": consumer_name,
+        "config": {"filter_subject": f"ua.v1.{TEAM}.*.dlq.notice.*", "max_deliver": 20},
+        "delivered": {"stream_seq": stream_seq},
+        "ack_floor": {"stream_seq": 0},
+        "num_ack_pending": 0,
+    }
+
+
+def _delete_cmd(
+    request_id: str,
+    person: str = ALICE_REF,
+    *,
+    roles: tuple[str, ...] = ("gateway",),
+    actor: Optional[str] = ADMIN_REF,
+    delivery_refs: Optional[list[str]] = None,
+) -> VerifiedFrame:
+    body: dict[str, Any] = {"request_id": request_id, "person": person}
+    if delivery_refs is not None:
+        body["delivery_refs"] = delivery_refs
+    return _verified_command("team.delete_person_data", body, roles=roles, actor_person_ref=actor)
+
+
+def _owner_admin(display_name: Optional[str] = None) -> TeamPersonV1:
+    return _person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,), display_name=display_name)
+
+
+def _notify_frame_bytes(
+    message_id: str, notice_id: str, recipient: dict[str, Any], text: str, reason: dict[str, Any]
+) -> bytes:
+    return json.dumps(
+        {
+            "protocol": PROTOCOL,
+            "kind": "person.notify",
+            "message_id": message_id,
+            "body": {
+                "notice_id": notice_id,
+                "recipient": recipient,
+                "text": text,
+                "urgency": "normal",
+                "reason": reason,
+            },
+        }
+    ).encode("utf-8")
+
+
 # -- Notice watch: A5, C02, C03, C04 -------------------------------------------------------------
 
 
@@ -323,22 +435,12 @@ async def test_notice_watch_verifies_copies_handles_anomalies_and_deduplicates_a
 ) -> None:
     """A5 & C02: atomic Inbox + receipts, missing/mismatch/oversized/upgrade_old_format, crash-before-ack & changed batch."""
 
-    nc = DlqFakeNatsConnection()
-    ts_live, worker_live = _make_hosts(nc)
-    access = AccessRepository(_storage(tmp_path))
-    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,)))
-    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE))
-    people = PeopleDirectory(access, TEAM)
-    chat = RecordingChatSender()
-    service = DeadLetterService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        access_repository=access,
-        people=people,
-        chat_sender=chat,
-        clock=lambda: NOW,
+    env = _make_dlq_env(
+        tmp_path,
+        persons=(_owner_admin(), _person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE)),
         report_quiet_seconds=0.0,
     )
+    nc, worker_live, access, chat, service = env.nc, env.worker_live, env.access, env.chat, env.service
 
     # 1. Valid raw copy + missing raw copy + mismatched raw copy + oversized raw.stored=false + upgrade_old_format.
     _, d_ok = await _emit_set_aside_into_dlq(nc, worker_live, raw_bytes=json.dumps({"protocol": PROTOCOL, "kind": "task.request"}).encode(), original_seq=1)
@@ -346,31 +448,30 @@ async def test_notice_watch_verifies_copies_handles_anomalies_and_deduplicates_a
     _, d_mismatch = await _emit_set_aside_into_dlq(nc, worker_live, raw_bytes=b"original", original_seq=3, corrupt_raw=True)
     _, d_oversized = await _emit_set_aside_into_dlq(nc, worker_live, raw_bytes=b"z" * (MAX_FRAME_BYTES + 5), reason="too_large", original_seq=4)
     old_env = json.dumps({
-        "msg_meta": {
-            "msg_correlation_id": "req-old-9",
-            "gateway_context": {"canonical_user_id": ALICE_ID},
-        },
+        "msg_meta": {"msg_correlation_id": "req-old-9", "gateway_context": {"canonical_user_id": ALICE_ID}},
         "msg_content": {"message_class": "Task", "task_id": "task-old-9", "task_description": "Check quarterly budget"},
     }).encode("utf-8")
     _, d_old = await _emit_set_aside_into_dlq(nc, worker_live, raw_bytes=old_env, reason="upgrade_old_format", original_seq=5)
 
-    reported = await service.process_delivered_notices([d_ok, d_missing, d_mismatch, d_oversized, d_old])
-    assert reported == 5
+    assert await service.process_delivered_notices([d_ok, d_missing, d_mismatch, d_oversized, d_old]) == 5
     assert all(d.ack_calls == 1 for d in (d_ok, d_missing, d_mismatch, d_oversized, d_old))
 
-    notices = access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))
+    notices = _admin_notices(access)
     assert len(notices) == 1
     notice = notices[0][0]
     assert notice.kind is AccessNoticeKind.MESSAGES_SET_ASIDE
-    assert "raw copy is missing" in notice.summary
-    assert "did not match the notice's size or SHA-256" in notice.summary
-    assert "exceeded the frame limit" in notice.summary
-    # C21: Names the person, task id, and request id without copying personal prompt text into Inbox/chat.
-    assert f"for {ALICE_ID}" in notice.summary
-    assert "task-old-9" in notice.summary
-    assert "req-old-9" in notice.summary
+    for token in (
+        "raw copy is missing",
+        "did not match the notice's size or SHA-256",
+        "exceeded the frame limit",
+        f"for {ALICE_ID}",
+        "task-old-9",
+        "req-old-9",
+        "ask the named person to send any needed request again",
+    ):
+        assert token in notice.summary
+    # C21: Names person, task_id, and request_id without copying personal prompt text into Inbox or chat.
     assert "Check quarterly budget" not in notice.summary
-    assert "ask the named person to send any needed request again" in notice.summary
     assert len(chat.sent) == 1 and chat.sent[0]["reason"] == DEAD_LETTER_NOTICE_REASON
     assert "Check quarterly budget" not in chat.sent[0]["text"]
 
@@ -378,63 +479,40 @@ async def test_notice_watch_verifies_copies_handles_anomalies_and_deduplicates_a
     _, d_new = await _emit_set_aside_into_dlq(nc, worker_live, raw_bytes=b"brand-new", original_seq=6)
     d_ok_redeliv = FakeDelivery(data=d_ok.data, subject=d_ok.subject, stream=d_ok.metadata.stream, stream_seq=d_ok.metadata.sequence.stream)
     d_ok_redeliv.headers = dict(d_ok.headers)
-    reported2 = await service.process_delivered_notices([d_ok_redeliv, d_new])
-    assert reported2 == 1
+    assert await service.process_delivered_notices([d_ok_redeliv, d_new]) == 1
     assert d_ok_redeliv.ack_calls == 1 and d_new.ack_calls == 1
-    assert len(access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))) == 2
-    assert len(chat.sent) == 2
+    assert len(_admin_notices(access)) == 2 and len(chat.sent) == 2
 
     # 3. Duplicate twice-published notice is dropped and acked without alerting.
     d_dup = FakeDelivery(data=d_new.data, subject=d_new.subject, stream=d_new.metadata.stream, stream_seq=99)
     d_dup.headers = dict(d_new.headers)
-    assert await service.process_delivered_notices([d_dup]) == 0
-    assert d_dup.ack_calls == 1
-    assert len(chat.sent) == 2
+    assert await service.process_delivered_notices([d_dup]) == 0 and d_dup.ack_calls == 1 and len(chat.sent) == 2
 
     # 4. Recreated stream reusing seq=1 with a later stored_at_ns gets a fresh copy_id and IS reported (C09).
     _, d_recreated = await _emit_set_aside_into_dlq(
         nc, worker_live, raw_bytes=b"fresh-stream", original_seq=1, stored_at_ns=1_792_700_000_000_000_000
     )
-    assert await service.process_delivered_notices([d_recreated]) == 1
-    assert len(chat.sent) == 3
+    assert await service.process_delivered_notices([d_recreated]) == 1 and len(chat.sent) == 3
 
 
 @pytest.mark.asyncio
 async def test_c04_watch_deletes_departed_copy_immediately_and_hides_prompt_text(tmp_path: Path) -> None:
     """C04: A newly fetched raw copy naming a departed person is deleted immediately and its prompt is never shown."""
 
-    nc = DlqFakeNatsConnection()
-    ts_live, worker_live = _make_hosts(nc)
-    access = AccessRepository(_storage(tmp_path))
-    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,)))
-    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.REMOVED))
-    people = PeopleDirectory(access, TEAM)
-    chat = RecordingChatSender()
-    service = DeadLetterService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        access_repository=access,
-        people=people,
-        chat_sender=chat,
-        clock=lambda: NOW,
-    )
-
+    env = _make_dlq_env(tmp_path, persons=(_owner_admin(), _person(ALICE_ID, ALICE_REF, PersonStanding.REMOVED)))
     secret_prompt = "Alice confidential HR review text"
     old_env = json.dumps({
         "msg_meta": {"gateway_context": {"canonical_user_id": ALICE_ID}},
         "msg_content": {"message_class": "Task", "task_id": "task-alice-1", "task_description": secret_prompt},
     }).encode("utf-8")
     res, delivery = await _emit_set_aside_into_dlq(
-        nc, worker_live, raw_bytes=old_env, reason="upgrade_old_format", original_seq=10
+        env.nc, env.worker_live, raw_bytes=old_env, reason="upgrade_old_format", original_seq=10
     )
 
-    assert await service.process_delivered_notices([delivery]) == 1
-    # Raw copy was deleted from UA1_DLQ_<team> straight away.
-    dlq_stream = dlq_stream_name(TEAM)
-    assert not any(entry["subject"] == res.raw_subject for entry in nc.messages[dlq_stream].values())
-    notice = access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))[0][0]
-    assert secret_prompt not in notice.summary
-    assert "departed person" in notice.summary
+    assert await env.service.process_delivered_notices([delivery]) == 1
+    assert not any(entry["subject"] == res.raw_subject for entry in env.nc.messages[dlq_stream_name(TEAM)].values())
+    notice = _admin_notices(env.access)[0][0]
+    assert secret_prompt not in notice.summary and "departed person" in notice.summary
 
 
 @pytest.mark.asyncio
@@ -444,27 +522,16 @@ async def test_c03_invalid_notice_summarized_and_outage_holds_with_wpi_then_reco
 ) -> None:
     """C03: Permanently invalid notice is summarized with a receipt; reporting outage holds with +WPI until recovery."""
 
-    nc = DlqFakeNatsConnection()
-    ts_live, _worker_live = _make_hosts(nc)
-    access = AccessRepository(_storage(tmp_path))
-    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,)))
-    people = PeopleDirectory(access, TEAM)
-    chat = RecordingChatSender()
-    chat.fail_count = 3  # fail chat on first 3 attempts
-    service = DeadLetterService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        access_repository=access,
-        people=people,
-        chat_sender=chat,
-        clock=lambda: NOW,
+    env = _make_dlq_env(
+        tmp_path,
+        persons=(_owner_admin(),),
         ack_wait_seconds=0.06,
         initial_retry_seconds=0.04,
         max_retry_seconds=0.06,
     )
-
-    # Also fail DB writes on the first 3 attempts so BOTH channels fail and +WPI hold runs!
-    real_record = access.record_dlq_notice_report
+    # Also fail DB writes on the first 3 attempts so BOTH channels fail and +WPI hold runs.
+    env.chat.fail_count = 3
+    real_record = env.access.record_dlq_notice_report
     db_failures = {"remaining": 3}
 
     def flaky_record(*args: Any, **kwargs: Any) -> tuple[bool, int]:
@@ -473,28 +540,22 @@ async def test_c03_invalid_notice_summarized_and_outage_holds_with_wpi_then_reco
             raise RuntimeError("db temporarily down")
         return real_record(*args, **kwargs)
 
-    monkeypatch.setattr(access, "record_dlq_notice_report", flaky_record)
+    monkeypatch.setattr(env.access, "record_dlq_notice_report", flaky_record)
 
     bad_copy_id = "f" * 64
-    bad_subj = dlq_notice_subject(TEAM, "rogue-host-1", bad_copy_id)
     bad_delivery = FakeDelivery(
         data=b"not-valid-json-frame",
-        subject=bad_subj,
+        subject=dlq_notice_subject(TEAM, "rogue-host-1", bad_copy_id),
         stream=dlq_stream_name(TEAM),
         stream_seq=7,
         timestamp_ns=int(NOW.timestamp() * 1_000_000_000),
     )
+    assert await env.service.process_delivered_notices([bad_delivery]) == 1
+    assert bad_delivery.in_progress_calls >= 3 and bad_delivery.ack_calls == 1
 
-    reported = await service.process_delivered_notices([bad_delivery])
-    assert reported == 1
-    assert bad_delivery.in_progress_calls >= 3
-    assert bad_delivery.ack_calls == 1
-
-    notice = access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))[0][0]
-    assert "rogue-host-1" in notice.summary
-    assert bad_copy_id in notice.summary
-    assert "malformed" in notice.summary
-    assert ("rogue-host-1", bad_copy_id) in access.dlq_reported_copy_keys(TEAM, [("rogue-host-1", bad_copy_id)])
+    notice = _admin_notices(env.access)[0][0]
+    assert "rogue-host-1" in notice.summary and bad_copy_id in notice.summary and "malformed" in notice.summary
+    assert ("rogue-host-1", bad_copy_id) in env.access.dlq_reported_copy_keys(TEAM, [("rogue-host-1", bad_copy_id)])
 
 
 @pytest.mark.asyncio
@@ -503,41 +564,24 @@ async def test_c03_c10_recovery_scan_recovers_stranded_notices_resets_on_recreat
 ) -> None:
     """C03 & C10: UA1_DLQ recovery scan recovers crash-loop stranded notices, respects cursor, resets on recreated stream."""
 
-    nc = DlqFakeNatsConnection()
-    ts_live, worker_live = _make_hosts(nc)
-    access = AccessRepository(_storage(tmp_path))
-    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,)))
-    people = PeopleDirectory(access, TEAM)
-    chat = RecordingChatSender()
     current_time = [NOW]
-    service = DeadLetterService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        access_repository=access,
-        people=people,
-        chat_sender=chat,
+    env = _make_dlq_env(
+        tmp_path,
+        persons=(_owner_admin(),),
         clock=lambda: current_time[0],
         receipt_retention_seconds=2_592_060,
     )
+    nc, worker_live, access, chat, service = env.nc, env.worker_live, env.access, env.chat, env.service
 
     dlq_stream = dlq_stream_name(TEAM)
-    consumer_name = dlq_notice_consumer_name(TEAM)
     res, _ = await _emit_set_aside_into_dlq(nc, worker_live, raw_bytes=b"stranded-notice", original_seq=1)
     notice_seq = max(nc.messages[dlq_stream])
-    nc.consumer_info_map[(dlq_stream, consumer_name)] = {
-        "name": consumer_name,
-        "config": {"filter_subject": f"ua.v1.{TEAM}.*.dlq.notice.*", "max_deliver": 20},
-        "delivered": {"stream_seq": notice_seq},
-        "ack_floor": {"stream_seq": 0},
-        "num_ack_pending": 0,
-    }
+    _set_notice_consumer_info(nc, notice_seq)
 
-    # First recovery pass finds the stranded notice, reports it, and advances the cursor.
+    # First recovery pass finds the stranded notice and advances cursor; second pass is a no-op at cutoff.
     assert await service.recover_exhausted_notices() == 1
     assert access.get_dlq_scan_cursor(TEAM, dlq_stream)[0] == notice_seq
-    # Second pass does nothing because cursor is at cutoff.
-    assert await service.recover_exhausted_notices() == 0
-    assert len(chat.sent) == 1
+    assert await service.recover_exhausted_notices() == 0 and len(chat.sent) == 1
 
     # Simulate UA1_DLQ_<team> recreated: new created timestamp, sequences restart at 1, fresh timestamped copy_id.
     nc.streams[dlq_stream] = {"created": "2026-10-25T00:00:00Z"}
@@ -546,18 +590,15 @@ async def test_c03_c10_recovery_scan_recovers_stranded_notices_resets_on_recreat
         nc, worker_live, raw_bytes=b"after-recreate", original_seq=1, stored_at_ns=1_792_900_000_000_000_000
     )
     assert res2.copy_id != res.copy_id
-    new_seq = max(nc.messages[dlq_stream])
-    nc.consumer_info_map[(dlq_stream, consumer_name)]["delivered"]["stream_seq"] = new_seq
-    assert await service.recover_exhausted_notices() == 1
-    assert len(chat.sent) == 2
+    _set_notice_consumer_info(nc, max(nc.messages[dlq_stream]))
+    # The recreated stream resets the cursor; the next pass reports the new stranded notice.
+    assert await service.recover_exhausted_notices() == 1 and len(chat.sent) == 2
 
     # Pruning via maintain() keeps receipts within max_age_seconds (29d) and prunes older ones (31d).
     current_time[0] = NOW + timedelta(days=29)
-    report_29d = await service.maintain()
-    assert report_29d.receipts_pruned == 0
+    assert (await service.maintain()).receipts_pruned == 0
     current_time[0] = NOW + timedelta(days=31)
-    report_31d = await service.maintain()
-    assert report_31d.receipts_pruned == 2
+    assert (await service.maintain()).receipts_pruned == 2
 
 
 # -- CRIT-1 team sweep & shared raw-copy maintenance scan (A4, C01, C04, C08) --------------------
@@ -567,20 +608,8 @@ async def test_c03_c10_recovery_scan_recovers_stranded_notices_resets_on_recreat
 async def test_team_sweep_covers_partitions_pool_edge_and_spares_team_work(tmp_path: Path) -> None:
     """A4 & C08: team_services sweeps UA1_PART~*, UA1_POOL_WORK, UA1_EDGE_WORK, never UA1_TEAM_WORK."""
 
-    nc = DlqFakeNatsConnection()
-    ts_live, _worker_live = _make_hosts(nc)
-    # Use a small partition count via trust store for fast sweep verification.
-    ts_live.trust.store.partition_count = 2
-    access = AccessRepository(_storage(tmp_path))
-    service = DeadLetterService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        access_repository=access,
-        people=PeopleDirectory(access, TEAM),
-        clock=lambda: NOW,
-    )
-
-    streams = service.sweep_stream_names(ts_live)
+    env = _make_dlq_env(tmp_path, partition_count=2, with_chat=False)
+    streams = env.service.sweep_stream_names(env.ts_live)
     assert streams == (
         f"UA1_PART_{TEAM}~0",
         f"UA1_PART_{TEAM}~1",
@@ -590,11 +619,11 @@ async def test_team_sweep_covers_partitions_pool_edge_and_spares_team_work(tmp_p
     assert f"UA1_TEAM_WORK_{TEAM}" not in streams
 
     pool_stream = f"UA1_POOL_WORK_{TEAM}"
-    nc.streams[pool_stream] = {"created": "2026-10-22T04:00:00Z"}
-    nc.messages[pool_stream] = {
+    env.nc.streams[pool_stream] = {"created": "2026-10-22T04:00:00Z"}
+    env.nc.messages[pool_stream] = {
         1: {"subject": f"ua.v1.{TEAM}.lead-host-1.work.pool.worker", "data": b"stuck", "time": "2026-10-22T04:30:00Z"},
     }
-    nc.consumers[pool_stream] = [
+    env.nc.consumers[pool_stream] = [
         {
             "name": f"pool~{TEAM}~worker",
             "config": {"filter_subject": f"ua.v1.{TEAM}.*.work.pool.worker", "max_deliver": 20},
@@ -603,11 +632,8 @@ async def test_team_sweep_covers_partitions_pool_edge_and_spares_team_work(tmp_p
             "num_ack_pending": 0,
         }
     ]
-
-    summary = await service.sweep_work_streams()
-    assert summary.messages_swept == 1
-    assert summary.streams_failed == 0
-    assert nc.messages[pool_stream] == {}
+    summary = await env.service.sweep_work_streams()
+    assert summary.messages_swept == 1 and summary.streams_failed == 0 and env.nc.messages[pool_stream] == {}
 
 
 @pytest.mark.asyncio
@@ -617,46 +643,32 @@ async def test_c01_c04_shared_raw_copy_scan_deletes_orphans_and_departed_copies(
 ) -> None:
     """C01 & C04: scan_raw_copies deletes departed copies and old orphans while keeping young/paired copies."""
 
-    nc = DlqFakeNatsConnection()
-    ts_live, _worker_live = _make_hosts(nc)
-    access = AccessRepository(_storage(tmp_path))
-    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED))
-    access.record_person(_person(BOB_ID, BOB_REF, PersonStanding.ACTIVE))
-    service = DeadLetterService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        access_repository=access,
-        people=PeopleDirectory(access, TEAM),
-        clock=lambda: NOW,
+    env = _make_dlq_env(
+        tmp_path,
+        persons=(
+            _person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED),
+            _person(BOB_ID, BOB_REF, PersonStanding.ACTIVE),
+        ),
+        with_chat=False,
         orphan_grace_seconds=600,
     )
-
     dlq_stream = dlq_stream_name(TEAM)
     old_ts = (NOW - timedelta(seconds=1200)).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
     young_ts = (NOW - timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
 
-    # 1. Departed Alice's copy (even if young) -> deleted immediately.
-    alice_copy = json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode()
-    seq_alice = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "1" * 64), alice_copy, stored_time=young_ts)
-    # 2. Old orphan raw copy (no matching notice) -> deleted by C01.
-    bob_copy = json.dumps({"protocol": PROTOCOL, "authority": {"person": BOB_REF}, "body": {}}).encode()
-    seq_orphan = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "2" * 64), bob_copy, stored_time=old_ts)
-    # 3. Young orphan raw copy (within grace) -> kept.
-    seq_young = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "3" * 64), bob_copy, stored_time=young_ts)
-    # 4. Old raw copy WITH matching notice -> kept.
-    seq_paired = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "4" * 64), bob_copy, stored_time=old_ts)
-    _store_in_stream(nc, dlq_stream, dlq_notice_subject(TEAM, "w1", "4" * 64), b"{}", stored_time=old_ts)
+    # 1. Departed Alice's copy (even young) -> deleted; 2. Old orphan -> deleted; 3. Young orphan & 4. Old paired ->
+    # kept.
+    seq_alice = _store_raw(env.nc, "1" * 64, _person_payload(ALICE_REF), stored_time=young_ts)
+    seq_orphan = _store_raw(env.nc, "2" * 64, _person_payload(BOB_REF), stored_time=old_ts)
+    seq_young = _store_raw(env.nc, "3" * 64, _person_payload(BOB_REF), stored_time=young_ts)
+    seq_paired = _store_raw(env.nc, "4" * 64, _person_payload(BOB_REF), stored_time=old_ts, with_notice=True)
 
     with caplog.at_level(logging.WARNING):
-        report = await service.scan_raw_copies()
+        report = await env.service.scan_raw_copies()
 
-    assert report.copies_scanned == 4
-    assert report.departed_deleted == 1
-    assert report.orphans_deleted == 1
-    assert seq_alice not in nc.messages[dlq_stream]
-    assert seq_orphan not in nc.messages[dlq_stream]
-    assert seq_young in nc.messages[dlq_stream]
-    assert seq_paired in nc.messages[dlq_stream]
+    assert report.copies_scanned == 4 and report.departed_deleted == 1 and report.orphans_deleted == 1
+    assert seq_alice not in env.nc.messages[dlq_stream] and seq_orphan not in env.nc.messages[dlq_stream]
+    assert seq_young in env.nc.messages[dlq_stream] and seq_paired in env.nc.messages[dlq_stream]
     assert any("event=protocol1_dlq_orphan_raw_deleted" in r.getMessage() for r in caplog.records)
 
 
@@ -669,14 +681,16 @@ async def test_c04_c06_c11_unified_delete_person_data_auth_counts_and_single_con
 ) -> None:
     """A6, C04, C06, C11: authorization, blob+DLQ deletion, retry_later budget, single continuation joined on retry."""
 
-    nc = DlqFakeNatsConnection()
-    ts_live, _worker_live = _make_hosts(nc)
-    access = AccessRepository(_storage(tmp_path))
-    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,)))
-    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE))
-    access.record_person(_person(BOB_ID, BOB_REF, PersonStanding.ACTIVE))
-    people = PeopleDirectory(access, TEAM)
-
+    env = _make_dlq_env(
+        tmp_path,
+        persons=(
+            _owner_admin(),
+            _person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE),
+            _person(BOB_ID, BOB_REF, PersonStanding.ACTIVE),
+        ),
+        with_chat=False,
+    )
+    nc, ts_live, access, people, dlq_service = env.nc, env.ts_live, env.access, env.people, env.service
     blob_calls: list[str] = []
 
     class _FakeBlobs:
@@ -684,55 +698,34 @@ async def test_c04_c06_c11_unified_delete_person_data_auth_counts_and_single_con
             blob_calls.append(person_ref)
             return PersonDeleteResult(outcome="ok", owners_removed=2, blobs_deleted=1, blobs_kept=1)
 
-    dlq_service = DeadLetterService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        access_repository=access,
-        people=people,
-        clock=lambda: NOW,
-    )
     departure = TeamPersonDepartureService(
         team_id=TEAM,
         live_fn=lambda: ts_live,
         people=people,
-        blobs=_FakeBlobs(),  # type: ignore[arg-type]
-        delete_budget_seconds=10.0,
+        blobs=_FakeBlobs(),
+        delete_budget_seconds=10.0,  # type: ignore[arg-type]
     )
     ops = TeamPersonDataOperations(dead_letters=dlq_service, departure=departure, people=people)
 
     # 1. Refused while Alice is still active.
-    res_active = await ops.handle_delete_person_data(
-        _verified_command("team.delete_person_data", {"request_id": "r1", "person": ALICE_REF}, roles=("gateway",), actor_person_ref=ADMIN_REF)
-    )
-    assert res_active["outcome"] == "not_allowed"
+    assert (await ops.handle_delete_person_data(_delete_cmd("r1")))["outcome"] == "not_allowed"
 
-    # Disable Alice.
+    # Disable Alice; refused for non-admin member via gateway, worker_host, and lead_host.
     access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED))
-
-    # 2. Refused for non-admin member via gateway, worker_host, and lead_host.
-    res_member = await ops.handle_delete_person_data(
-        _verified_command("team.delete_person_data", {"request_id": "r2", "person": ALICE_REF}, roles=("gateway",), actor_person_ref=BOB_REF)
-    )
-    assert res_member["outcome"] == "not_allowed"
-    res_worker = await ops.handle_delete_person_data(
-        _verified_command("team.delete_person_data", {"request_id": "r3", "person": ALICE_REF}, roles=("worker_host",))
-    )
-    assert res_worker["outcome"] == "not_allowed"
-    res_lead = await ops.handle_delete_person_data(
-        _verified_command("team.delete_person_data", {"request_id": "r3b", "person": ALICE_REF}, roles=("lead_host",))
-    )
-    assert res_lead["outcome"] == "not_allowed"
+    for cmd in (
+        _delete_cmd("r2", actor=BOB_REF),
+        _delete_cmd("r3", roles=("worker_host",), actor=None),
+        _delete_cmd("r3b", roles=("lead_host",), actor=None),
+    ):
+        assert (await ops.handle_delete_person_data(cmd))["outcome"] == "not_allowed"
 
     # 3. Populate UA1_DLQ_<team> with Alice's protocol 1 copy, Alice's legacy copy, and Bob's copy.
     dlq_stream = dlq_stream_name(TEAM)
-    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "a" * 64), json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode())
-    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "b" * 64), json.dumps({"msg_meta": {"gateway_context": {"canonical_user_id": ALICE_ID}}}).encode())
-    seq_bob = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "c" * 64), json.dumps({"protocol": PROTOCOL, "authority": {"person": BOB_REF}, "body": {}}).encode())
+    _store_raw(nc, "a" * 64, _person_payload(ALICE_REF))
+    _store_raw(nc, "b" * 64, json.dumps({"msg_meta": {"gateway_context": {"canonical_user_id": ALICE_ID}}}).encode())
+    seq_bob = _store_raw(nc, "c" * 64, _person_payload(BOB_REF))
 
-    res_ok = await ops.handle_delete_person_data(
-        _verified_command("team.delete_person_data", {"request_id": "r4", "person": ALICE_REF}, roles=("gateway",), actor_person_ref=ADMIN_REF)
-    )
-    assert res_ok == {
+    assert await ops.handle_delete_person_data(_delete_cmd("r4")) == {
         "outcome": "ok",
         "owners_removed": 2,
         "blobs_deleted": 1,
@@ -746,19 +739,14 @@ async def test_c04_c06_c11_unified_delete_person_data_auth_counts_and_single_con
     blob_calls.clear()
     nc.messages[dlq_stream] = {}
     for idx in range(4):
-        copy_hex = f"{idx:064x}"
-        payload = (
-            json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode()
-            if idx % 2 == 0
-            else json.dumps({"protocol": PROTOCOL, "authority": {"person": BOB_REF}, "body": {}}).encode()
-        )
-        _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", copy_hex), payload)
+        _store_raw(nc, f"{idx:064x}", _person_payload(ALICE_REF if idx % 2 == 0 else BOB_REF))
 
+    # Pause continuation on seq >= 2; repeat call while running joins it without re-running blob deletion or starting
+    # a 2nd scan.
     gate = asyncio.Event()
     orig_request = nc.request
 
     async def gated_request(subject: str, payload: bytes = b"", *, timeout: float = 5.0) -> Any:
-        # Pause background continuation on seq >= 2 until test checks repeat-call join behavior.
         if subject == f"$JS.API.STREAM.MSG.GET.{dlq_stream}":
             req = json.loads(payload.decode("utf-8")) if payload else {}
             if int(req.get("seq", 1)) >= 2:
@@ -770,45 +758,29 @@ async def test_c04_c06_c11_unified_delete_person_data_auth_counts_and_single_con
         team_id=TEAM,
         live_fn=lambda: ts_live,
         people=people,
-        blobs=_FakeBlobs(),  # type: ignore[arg-type]
-        delete_budget_seconds=0.0,
+        blobs=_FakeBlobs(),
+        delete_budget_seconds=0.0,  # type: ignore[arg-type]
     )
     bounded_ops = TeamPersonDataOperations(dead_letters=dlq_service, departure=bounded, people=people)
 
-    first = await bounded_ops.handle_delete_person_data(
-        _verified_command("team.delete_person_data", {"request_id": "r5", "person": ALICE_REF}, roles=("gateway",), actor_person_ref=ADMIN_REF)
-    )
-    assert first["outcome"] == "retry_later"
-    assert first["owners_removed"] == 2
-    assert first["dlq_copies_deleted"] == 1
-    assert first["dlq_copies_kept"] == 0
-    assert bounded.active_continuation_count() == 1
-    assert len(blob_calls) == 1
+    first = await bounded_ops.handle_delete_person_data(_delete_cmd("r5"))
+    assert first["outcome"] == "retry_later" and first["owners_removed"] == 2
+    assert first["dlq_copies_deleted"] == 1 and first["dlq_copies_kept"] == 0
+    assert bounded.active_continuation_count() == 1 and len(blob_calls) == 1
 
-    # Repeat call while continuation is running joins it: does NOT re-run blob deletion or start a second scan!
-    repeat = await bounded_ops.handle_delete_person_data(
-        _verified_command("team.delete_person_data", {"request_id": "r6", "person": ALICE_REF}, roles=("gateway",), actor_person_ref=ADMIN_REF)
-    )
-    assert repeat["outcome"] == "retry_later"
-    assert len(blob_calls) == 1
-    assert bounded.active_continuation_count() == 1
+    repeat = await bounded_ops.handle_delete_person_data(_delete_cmd("r6"))
+    assert repeat["outcome"] == "retry_later" and len(blob_calls) == 1 and bounded.active_continuation_count() == 1
 
-    # Release continuation gate and wait for completion; entry is removed so a later departure scans fresh (C19).
+    # Release continuation gate: deletes remaining Alice copies, clears entry so next departure starts fresh (C19).
     gate.set()
     for _ in range(100):
         if bounded.active_continuation_count() == 0:
             break
         await asyncio.sleep(0.01)
-    assert bounded.active_continuation_count() == 0
-    # Continuation already deleted both of Alice's raw copies and left both of Bob's.
-    assert len(nc.messages[dlq_stream]) == 2
+    assert bounded.active_continuation_count() == 0 and len(nc.messages[dlq_stream]) == 2
 
-    # A new departure call after the continuation finishes starts fresh (re-runs blob deletion and DLQ scan).
-    fresh_after_finish = await bounded_ops.handle_delete_person_data(
-        _verified_command("team.delete_person_data", {"request_id": "r7", "person": ALICE_REF}, roles=("gateway",), actor_person_ref=ADMIN_REF)
-    )
-    assert len(blob_calls) == 2
-    assert fresh_after_finish["outcome"] in {"ok", "retry_later"}
+    fresh_after_finish = await bounded_ops.handle_delete_person_data(_delete_cmd("r7"))
+    assert len(blob_calls) == 2 and fresh_after_finish["outcome"] in {"ok", "retry_later"}
     for _ in range(100):
         if bounded.active_continuation_count() == 0:
             break
@@ -976,20 +948,21 @@ async def test_c05_protocol1_admin_notice_sender_reaches_gateway_manager_client_
 async def test_c19_concurrent_departure_calls_coalesce_and_finished_continuation_resets(tmp_path: Path) -> None:
     """C19: Concurrent gateway + manager calls coalesce onto one scan; finished/failed continuations do not stick."""
 
-    nc = DlqFakeNatsConnection()
-    ts_live, _worker_live = _make_hosts(nc)
-    access = AccessRepository(_storage(tmp_path))
-    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,)))
-    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED))
-    access.record_person(_person(BOB_ID, BOB_REF, PersonStanding.ACTIVE))
-    people = PeopleDirectory(access, TEAM)
-
+    env = _make_dlq_env(
+        tmp_path,
+        persons=(
+            _owner_admin(),
+            _person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED),
+            _person(BOB_ID, BOB_REF, PersonStanding.ACTIVE),
+        ),
+        with_chat=False,
+    )
+    nc, ts_live, people = env.nc, env.ts_live, env.people
     dlq_stream = dlq_stream_name(TEAM)
-    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "1" * 64), json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode())
-    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "2" * 64), json.dumps({"protocol": PROTOCOL, "authority": {"person": BOB_REF}, "body": {}}).encode())
+    _store_raw(nc, "1" * 64, _person_payload(ALICE_REF))
+    _store_raw(nc, "2" * 64, _person_payload(BOB_REF))
 
-    blob_started = asyncio.Event()
-    blob_release = asyncio.Event()
+    blob_started, blob_release = asyncio.Event(), asyncio.Event()
     blob_calls: list[str] = []
 
     class _SlowBlobs:
@@ -1003,8 +976,8 @@ async def test_c19_concurrent_departure_calls_coalesce_and_finished_continuation
         team_id=TEAM,
         live_fn=lambda: ts_live,
         people=people,
-        blobs=_SlowBlobs(),  # type: ignore[arg-type]
-        delete_budget_seconds=10.0,
+        blobs=_SlowBlobs(),
+        delete_budget_seconds=10.0,  # type: ignore[arg-type]
     )
 
     # 1. Two concurrent calls for the same person coalesce into ONE blob delete and ONE DLQ scan!
@@ -1014,21 +987,17 @@ async def test_c19_concurrent_departure_calls_coalesce_and_finished_continuation
     await asyncio.sleep(0.01)
     blob_release.set()
     r1, r2 = await asyncio.gather(task1, task2)
-    assert len(blob_calls) == 1
-    assert r1 == r2
-    assert r1.outcome == "ok"
+    assert len(blob_calls) == 1 and r1 == r2 and r1.outcome == "ok"
     assert r1.dlq_copies_deleted == 1 and r1.dlq_copies_kept == 1
 
-    # 2. A later departure (e.g. Alice restored & disabled again with a new copy) runs fresh!
-    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "3" * 64), json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode())
+    # 2. A later departure runs fresh!
+    _store_raw(nc, "3" * 64, _person_payload(ALICE_REF))
     r3 = await departure.delete_person_data(ALICE_REF)
-    assert len(blob_calls) == 2
-    assert r3.outcome == "ok"
-    assert r3.dlq_copies_deleted == 1 and r3.dlq_copies_kept == 1
+    assert len(blob_calls) == 2 and r3.outcome == "ok" and r3.dlq_copies_deleted == 1 and r3.dlq_copies_kept == 1
 
     # 3. Failed background continuation removes its entry so the next call retries cleanly instead of sticking on error.
-    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "4" * 64), json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode())
-    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "5" * 64), json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode())
+    _store_raw(nc, "4" * 64, _person_payload(ALICE_REF))
+    _store_raw(nc, "5" * 64, _person_payload(ALICE_REF))
     fail_second_get = {"fail": True}
     orig_req = nc.request
 
@@ -1045,21 +1014,18 @@ async def test_c19_concurrent_departure_calls_coalesce_and_finished_continuation
         team_id=TEAM,
         live_fn=lambda: ts_live,
         people=people,
-        blobs=_SlowBlobs(),  # type: ignore[arg-type]
-        delete_budget_seconds=0.0,
+        blobs=_SlowBlobs(),
+        delete_budget_seconds=0.0,  # type: ignore[arg-type]
     )
-    r_retry = await bounded.delete_person_data(ALICE_REF)
-    assert r_retry.outcome == "retry_later"
+    assert (await bounded.delete_person_data(ALICE_REF)).outcome == "retry_later"
     for _ in range(100):
         if bounded.active_continuation_count() == 0:
             break
         await asyncio.sleep(0.01)
     assert bounded.active_continuation_count() == 0
-    # Next call runs fresh (now with normal budget) and deletes remaining Alice copies!
     bounded._delete_budget_seconds = 10.0
     r_after_fail = await bounded.delete_person_data(ALICE_REF)
-    assert r_after_fail.outcome == "ok"
-    assert r_after_fail.dlq_copies_deleted == 2
+    assert r_after_fail.outcome == "ok" and r_after_fail.dlq_copies_deleted == 2
 
 
 @pytest.mark.asyncio
@@ -1070,71 +1036,43 @@ async def test_c20_incremental_raw_scan_skips_confirmed_pairs_and_batches_recove
     """C20: scan_raw_copies skips confirmed paired copies on later passes, re-walks on departed changes without
     re-checking notices, respects scan budget, and recover_exhausted_notices batches receipt lookups."""
 
-    nc = DlqFakeNatsConnection()
-    ts_live, worker_live = _make_hosts(nc)
-    access = AccessRepository(_storage(tmp_path))
-    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,)))
-    access.record_person(_person(BOB_ID, BOB_REF, PersonStanding.ACTIVE))
-    people = PeopleDirectory(access, TEAM)
-    service = DeadLetterService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        access_repository=access,
-        people=people,
-        chat_sender=RecordingChatSender(),
-        clock=lambda: NOW,
+    env = _make_dlq_env(
+        tmp_path,
+        persons=(_owner_admin(), _person(BOB_ID, BOB_REF, PersonStanding.ACTIVE)),
         orphan_grace_seconds=600,
         scan_budget_seconds=10.0,
     )
-
+    nc, worker_live, access, service = env.nc, env.worker_live, env.access, env.service
     dlq_stream = dlq_stream_name(TEAM)
     old_ts = (NOW - timedelta(seconds=1200)).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
-    bob_copy = json.dumps({"protocol": PROTOCOL, "authority": {"person": BOB_REF}, "body": {}}).encode()
-    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "a" * 64), bob_copy, stored_time=old_ts)
-    _store_in_stream(nc, dlq_stream, dlq_notice_subject(TEAM, "w1", "a" * 64), b"{}", stored_time=old_ts)
-    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "b" * 64), bob_copy, stored_time=old_ts)
-    _store_in_stream(nc, dlq_stream, dlq_notice_subject(TEAM, "w1", "b" * 64), b"{}", stored_time=old_ts)
+    _store_raw(nc, "a" * 64, _person_payload(BOB_REF), stored_time=old_ts, with_notice=True)
+    _store_raw(nc, "b" * 64, _person_payload(BOB_REF), stored_time=old_ts, with_notice=True)
 
-    # Pass 1 confirms both old paired copies.
+    # Pass 1 confirms both old paired copies; pass 2 with unchanged departed set does 0 reads and 0 notice lookups.
     rep1 = await service.scan_raw_copies()
-    assert rep1.copies_scanned == 2
-    assert rep1.orphans_deleted == 0
+    assert rep1.copies_scanned == 2 and rep1.orphans_deleted == 0
 
-    # Pass 2 with unchanged departed set does 0 raw copy reads and 0 notice lookups!
+    def _notice_gets() -> list[Any]:
+        return [
+            req for subj, req in nc.requests
+            if subj == f"$JS.API.STREAM.MSG.GET.{dlq_stream}" and isinstance(req, dict) and "last_by_subj" in req
+        ]
+
     nc.requests.clear()
-    rep2 = await service.scan_raw_copies()
-    assert rep2.copies_scanned == 0
-    notice_gets = [
-        req for subj, req in nc.requests
-        if subj == f"$JS.API.STREAM.MSG.GET.{dlq_stream}" and isinstance(req, dict) and "last_by_subj" in req
-    ]
-    assert notice_gets == []
+    assert (await service.scan_raw_copies()).copies_scanned == 0 and _notice_gets() == []
 
     # When Bob departs, scan_raw_copies re-walks older copies to delete Bob's copies without re-checking notices.
     access.record_person(_person(BOB_ID, BOB_REF, PersonStanding.DISABLED))
     nc.requests.clear()
     rep3 = await service.scan_raw_copies()
-    assert rep3.copies_scanned == 2
-    assert rep3.departed_deleted == 2
-    notice_gets_after_depart = [
-        req for subj, req in nc.requests
-        if subj == f"$JS.API.STREAM.MSG.GET.{dlq_stream}" and isinstance(req, dict) and "last_by_subj" in req
-    ]
-    assert notice_gets_after_depart == []
+    assert rep3.copies_scanned == 2 and rep3.departed_deleted == 2 and _notice_gets() == []
 
-    # Recovery scan batches dlq_reported_copy_keys into ONE DB lookup for a batch of 5 notices!
+    # Recovery scan batches dlq_reported_copy_keys into ONE 5-key lookup during collection + ONE in
+    # _report_recovered_batch.
     nc.messages[dlq_stream] = {}
     for seq_idx in range(1, 6):
         await _emit_set_aside_into_dlq(nc, worker_live, raw_bytes=f"msg-{seq_idx}".encode(), original_seq=seq_idx)
-    last_seq = max(nc.messages[dlq_stream])
-    consumer_name = dlq_notice_consumer_name(TEAM)
-    nc.consumer_info_map[(dlq_stream, consumer_name)] = {
-        "name": consumer_name,
-        "config": {"filter_subject": f"ua.v1.{TEAM}.*.dlq.notice.*", "max_deliver": 20},
-        "delivered": {"stream_seq": last_seq},
-        "ack_floor": {"stream_seq": 0},
-        "num_ack_pending": 0,
-    }
+    _set_notice_consumer_info(nc, max(nc.messages[dlq_stream]))
     lookup_batches: list[int] = []
     real_lookup = access.dlq_reported_copy_keys
 
@@ -1144,9 +1082,7 @@ async def test_c20_incremental_raw_scan_skips_confirmed_pairs_and_batches_recove
         return real_lookup(team_id, key_list)
 
     monkeypatch.setattr(access, "dlq_reported_copy_keys", counting_lookup)
-    assert await service.recover_exhausted_notices() == 5
-    # One batched lookup of 5 keys during collection + one batched lookup of 5 keys in _report_recovered_batch.
-    assert lookup_batches == [5, 5]
+    assert await service.recover_exhausted_notices() == 5 and lookup_batches == [5, 5]
 
 
 @pytest.mark.asyncio
@@ -1156,25 +1092,14 @@ async def test_c22_inbox_outage_with_chat_working_holds_and_avoids_duplicate_cha
 ) -> None:
     """C22: When Inbox store fails while chat works, batch holds with +WPI and does not resend chat on recovery."""
 
-    nc = DlqFakeNatsConnection()
-    ts_live, worker_live = _make_hosts(nc)
-    access = AccessRepository(_storage(tmp_path))
-    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,)))
-    people = PeopleDirectory(access, TEAM)
-    chat = RecordingChatSender()
-    service = DeadLetterService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        access_repository=access,
-        people=people,
-        chat_sender=chat,
-        clock=lambda: NOW,
+    env = _make_dlq_env(
+        tmp_path,
+        persons=(_owner_admin(),),
         ack_wait_seconds=0.06,
         initial_retry_seconds=0.02,
         max_retry_seconds=0.04,
     )
-
-    real_record = access.record_dlq_notice_report
+    real_record = env.access.record_dlq_notice_report
     db_failures = {"remaining": 2}
 
     def flaky_record(*args: Any, **kwargs: Any) -> tuple[bool, int]:
@@ -1183,32 +1108,19 @@ async def test_c22_inbox_outage_with_chat_working_holds_and_avoids_duplicate_cha
             raise RuntimeError("inbox db temporarily down")
         return real_record(*args, **kwargs)
 
-    monkeypatch.setattr(access, "record_dlq_notice_report", flaky_record)
+    monkeypatch.setattr(env.access, "record_dlq_notice_report", flaky_record)
 
-    res, delivery = await _emit_set_aside_into_dlq(nc, worker_live, raw_bytes=b"payload-c22", original_seq=1)
-    reported = await service.process_delivered_notices([delivery])
-
-    assert reported == 1
-    assert delivery.in_progress_calls >= 2
-    assert delivery.ack_calls == 1
-    assert len(chat.sent) == 1  # Chat sent ONCE on attempt 1, NOT repeated when Inbox recovered on attempt 3!
-    assert len(access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))) == 1
-    assert (worker_live.identity.runtime, res.copy_id) in access.dlq_reported_copy_keys(
-        TEAM, [(worker_live.identity.runtime, res.copy_id)]
+    res, delivery = await _emit_set_aside_into_dlq(env.nc, env.worker_live, raw_bytes=b"payload-c22", original_seq=1)
+    assert await env.service.process_delivered_notices([delivery]) == 1
+    assert delivery.in_progress_calls >= 2 and delivery.ack_calls == 1
+    assert len(env.chat.sent) == 1 and len(_admin_notices(env.access)) == 1
+    assert (env.worker_live.identity.runtime, res.copy_id) in env.access.dlq_reported_copy_keys(
+        TEAM, [(env.worker_live.identity.runtime, res.copy_id)]
     )
 
     # Subsequent recovery scan finds the receipt and sends no duplicate Inbox or chat notice.
-    dlq_stream = dlq_stream_name(TEAM)
-    consumer_name = dlq_notice_consumer_name(TEAM)
-    nc.consumer_info_map[(dlq_stream, consumer_name)] = {
-        "name": consumer_name,
-        "config": {"filter_subject": f"ua.v1.{TEAM}.*.dlq.notice.*", "max_deliver": 20},
-        "delivered": {"stream_seq": max(nc.messages[dlq_stream])},
-        "ack_floor": {"stream_seq": 0},
-        "num_ack_pending": 0,
-    }
-    assert await service.recover_exhausted_notices() == 0
-    assert len(chat.sent) == 1
+    _set_notice_consumer_info(env.nc, max(env.nc.messages[dlq_stream_name(TEAM)]))
+    assert await env.service.recover_exhausted_notices() == 0 and len(env.chat.sent) == 1
 
 
 @pytest.mark.asyncio
@@ -1217,72 +1129,63 @@ async def test_c23_budgeted_raw_scan_resumes_across_passes_with_departed_set(tmp
     deletes the departed person's last copy and advances _orphan_confirmed_seq, does not re-walk once finished,
     and restarts from first_seq only when the departed set changes again."""
 
-    nc = DlqFakeNatsConnection()
-    ts_live, _worker_live = _make_hosts(nc)
-    access = AccessRepository(_storage(tmp_path))
-    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,)))
-    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE))
-    access.record_person(_person(BOB_ID, BOB_REF, PersonStanding.DISABLED))
-    people = PeopleDirectory(access, TEAM)
-    service = DeadLetterService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        access_repository=access,
-        people=people,
-        chat_sender=RecordingChatSender(),
-        clock=lambda: NOW,
+    env = _make_dlq_env(
+        tmp_path,
+        persons=(
+            _owner_admin(),
+            _person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE),
+            _person(BOB_ID, BOB_REF, PersonStanding.DISABLED),
+        ),
         orphan_grace_seconds=600,
-        scan_budget_seconds=0.0,  # Ends each pass after 1 raw copy.
+        scan_budget_seconds=0.0,
     )
-
+    nc, access, service = env.nc, env.access, env.service
     dlq_stream = dlq_stream_name(TEAM)
     old_ts = (NOW - timedelta(seconds=1200)).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
-    alice_copy = json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode()
-    bob_copy = json.dumps({"protocol": PROTOCOL, "authority": {"person": BOB_REF}, "body": {}}).encode()
-    seq_alice_1 = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "a" * 64), alice_copy, stored_time=old_ts)
-    _store_in_stream(nc, dlq_stream, dlq_notice_subject(TEAM, "w1", "a" * 64), b"{}", stored_time=old_ts)
-    seq_orphan = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "b" * 64), alice_copy, stored_time=old_ts)
-    seq_bob = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "w1", "c" * 64), bob_copy, stored_time=old_ts)
-    _store_in_stream(nc, dlq_stream, dlq_notice_subject(TEAM, "w1", "c" * 64), b"{}", stored_time=old_ts)
+    seq_alice_1 = _store_raw(nc, "a" * 64, _person_payload(ALICE_REF), stored_time=old_ts, with_notice=True)
+    seq_orphan = _store_raw(nc, "b" * 64, _person_payload(ALICE_REF), stored_time=old_ts)
+    seq_bob = _store_raw(nc, "c" * 64, _person_payload(BOB_REF), stored_time=old_ts, with_notice=True)
 
     # Pass 1 scans copy 1 (Alice paired) and pauses at resume_seq > seq_alice_1 with Bob's departed set in progress.
     rep1 = await service.scan_raw_copies()
-    assert rep1.copies_scanned == 1 and rep1.budget_reached is True
-    assert rep1.departed_deleted == 0 and rep1.orphans_deleted == 0
-    assert service._orphan_confirmed_seq == seq_alice_1
-    assert service._raw_scan_resume_seq == seq_alice_1 + 1
+    assert (
+        rep1.copies_scanned == 1
+        and rep1.budget_reached is True
+        and rep1.departed_deleted == 0
+        and rep1.orphans_deleted == 0
+    )
+    assert service._orphan_confirmed_seq == seq_alice_1 and service._raw_scan_resume_seq == seq_alice_1 + 1
 
-    # Pass 2 resumes at copy 2 (orphan) and deletes it.
+    # Pass 2 resumes at copy 2 (orphan) and deletes it; pass 3 deletes copy 3 (Bob's) and hits budget before trailing
+    # notice.
     rep2 = await service.scan_raw_copies()
-    assert rep2.copies_scanned == 1 and rep2.budget_reached is True
-    assert rep2.orphans_deleted == 1 and rep2.departed_deleted == 0
-    assert service._orphan_confirmed_seq == seq_orphan
-    assert seq_orphan not in nc.messages[dlq_stream]
+    assert (
+        rep2.copies_scanned == 1
+        and rep2.budget_reached is True
+        and rep2.orphans_deleted == 1
+        and rep2.departed_deleted == 0
+    )
+    assert service._orphan_confirmed_seq == seq_orphan and seq_orphan not in nc.messages[dlq_stream]
 
-    # Pass 3 resumes at copy 3 (Bob's copy) and deletes it; trailing notice still sits at seq_bob + 1 so pass 3 hits budget.
     rep3 = await service.scan_raw_copies()
-    assert rep3.copies_scanned == 1 and rep3.departed_deleted == 1
-    assert seq_bob not in nc.messages[dlq_stream]
+    assert rep3.copies_scanned == 1 and rep3.departed_deleted == 1 and seq_bob not in nc.messages[dlq_stream]
     assert service._orphan_confirmed_seq == seq_bob
 
-    # Pass 4 reaches the end of the stream and records the completed departed set.
+    # Pass 4 reaches end of stream and records completed departed set; pass 5 (unchanged) skips full re-walk.
     rep4 = await service.scan_raw_copies()
     assert rep4.copies_scanned == 0 and rep4.budget_reached is False
-    assert service._raw_scan_resume_seq is None
-    assert service._departed_rewalk_targets is None
+    assert service._raw_scan_resume_seq is None and service._departed_rewalk_targets is None
     assert service._last_departed_targets == (frozenset({BOB_REF}), frozenset({BOB_ID}), frozenset())
 
-    # Pass 5 with the unchanged departed set does NOT restart a full re-walk!
     nc.requests.clear()
     rep5 = await service.scan_raw_copies()
     assert rep5.copies_scanned == 0 and rep5.budget_reached is False
     assert not any(subj == f"$JS.API.STREAM.MSG.GET.{dlq_stream}" for subj, _ in nc.requests)
 
-    # When Alice departs too (departed set changes), a new full re-walk starts from first_seq and deletes Alice's copy!
+    # When Alice departs too (departed set changes), a new full re-walk starts from first_seq and deletes Alice's copy.
     access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED))
     rep6 = await service.scan_raw_copies()
-    assert rep6.copies_scanned == 1 and rep6.departed_deleted == 1
-    assert seq_alice_1 not in nc.messages[dlq_stream]
+    assert rep6.copies_scanned == 1 and rep6.departed_deleted == 1 and seq_alice_1 not in nc.messages[dlq_stream]
 
 
 @pytest.mark.asyncio
@@ -1290,29 +1193,9 @@ async def test_f1_team_services_advisory_watch_and_near_expiry_inbox_warning(tmp
     """F1: DeadLetterService handles MAX_DELIVERIES advisories on busy consumers and posts idempotent
     administrators' Inbox warnings when a work stream's oldest message nears max_age."""
 
-    from custom_transport.protocol1.dead_letters import (
-        MAX_DELIVERIES_ADVISORY_PREFIX,
-        MAX_DELIVERIES_ADVISORY_TYPE,
-        dlq_advisory_stream_name,
-        dlq_advisory_team_consumer_name,
-    )
-    from tests.test_protocol1_dead_letters import FakeDelivery
-
-    nc = DlqFakeNatsConnection()
-    ts_live, _worker_live = _make_hosts(nc)
-    access = AccessRepository(_storage(tmp_path))
-    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,)))
-    people = PeopleDirectory(access, TEAM)
     now = datetime(2026, 10, 29, 0, 0, 0, tzinfo=timezone.utc)
-    service = DeadLetterService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        access_repository=access,
-        people=people,
-        chat_sender=RecordingChatSender(),
-        clock=lambda: now,
-        near_expiry_margin_seconds=86_400.0,
-    )
+    env = _make_dlq_env(tmp_path, persons=(_owner_admin(),), clock=lambda: now, near_expiry_margin_seconds=86_400.0)
+    nc, access, service = env.nc, env.access, env.service
 
     part_stream = f"UA1_PART_{TEAM}~0"
     max_age_ns = 604_860 * 1_000_000_000
@@ -1335,10 +1218,9 @@ async def test_f1_team_services_advisory_watch_and_near_expiry_inbox_warning(tmp
             "config": {"filter_subject": f"ua.v1.{TEAM}.*.work.agent.r1.0", "max_deliver": 20},
             "delivered": {"stream_seq": 2},
             "ack_floor": {"stream_seq": 0},
-            "num_ack_pending": 1,  # busy consumer: cutoff is 0
+            "num_ack_pending": 1,
         }
     ]
-
     orig_req = nc.request
 
     async def req_with_first_ts(subject: str, payload: bytes = b"", *, timeout: float = 5.0) -> Any:
@@ -1354,34 +1236,31 @@ async def test_f1_team_services_advisory_watch_and_near_expiry_inbox_warning(tmp
 
     nc.request = req_with_first_ts  # type: ignore[method-assign]
 
-    # 1. Idle cutoff sweep leaves busy consumer untouched, but emits ONE Inbox near-expiry notice naming stream & seq 1.
+    # 1. Idle cutoff sweep leaves busy consumer untouched, emitting ONE idempotent Inbox near-expiry notice for seq 1.
     summary1 = await service.sweep_work_streams()
-    assert summary1.messages_swept == 0
-    assert len(summary1.near_expiry) == 1
+    assert summary1.messages_swept == 0 and len(summary1.near_expiry) == 1
     assert summary1.near_expiry[0].stream == part_stream and summary1.near_expiry[0].first_seq == 1
-    notices = access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))
+    notices = _admin_notices(access)
     assert len(notices) == 1
     warn_notice, _ = notices[0]
     assert warn_notice.kind is AccessNoticeKind.QUEUED_MESSAGE_EXPIRING
     assert part_stream in warn_notice.title and "1" in warn_notice.title
     assert part_stream in warn_notice.summary and "1" in warn_notice.summary
 
-    # Repeat sweep does NOT duplicate the Inbox notice for the same (stream, first_seq, first_ts).
     await service.sweep_work_streams()
-    assert len(access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))) == 1
+    assert len(_admin_notices(access)) == 1
 
-    # 2. Advisory watch receives MAX_DELIVERIES for seq 1, sets it aside and deletes seq 1 while keeping seq 2!
-    adv_payload = json.dumps(
-        {
-            "type": MAX_DELIVERIES_ADVISORY_TYPE,
-            "id": "adv-busy-1",
-            "timestamp": "2026-10-29T00:00:00Z",
-            "stream": part_stream,
-            "consumer": "agent~r1",
-            "stream_seq": 1,
-            "deliveries": 20,
-        }
-    ).encode("utf-8")
+    # 2. Advisory watch handles MAX_DELIVERIES for seq 1 (keeping seq 2); duplicate advisory acks with no second DLQ
+    # copy.
+    adv_payload = json.dumps({
+        "type": MAX_DELIVERIES_ADVISORY_TYPE,
+        "id": "adv-busy-1",
+        "timestamp": "2026-10-29T00:00:00Z",
+        "stream": part_stream,
+        "consumer": "agent~r1",
+        "stream_seq": 1,
+        "deliveries": 20,
+    }).encode("utf-8")
     adv_msg = FakeDelivery(
         data=adv_payload,
         subject=f"{MAX_DELIVERIES_ADVISORY_PREFIX}.{part_stream}.agent~r1",
@@ -1395,11 +1274,8 @@ async def test_f1_team_services_advisory_watch_and_near_expiry_inbox_warning(tmp
         return adv_sub
 
     nc.jetstream().pull_subscribe_bind = _bind_adv  # type: ignore[attr-defined]
+    assert await service.poll_advisories_once() == 1 and adv_msg.ack_calls == 1 and set(nc.messages[part_stream]) == {2}
 
-    assert await service.poll_advisories_once() == 1
-    assert adv_msg.ack_calls == 1
-    assert set(nc.messages[part_stream]) == {2}
-    # Duplicate advisory for now-deleted seq 1 acks cleanly without publishing a second DLQ copy.
     adv_msg_dup = FakeDelivery(
         data=adv_payload,
         subject=f"{MAX_DELIVERIES_ADVISORY_PREFIX}.{part_stream}.agent~r1",
@@ -1408,8 +1284,7 @@ async def test_f1_team_services_advisory_watch_and_near_expiry_inbox_warning(tmp
     )
     adv_sub.fetch = AsyncMock(return_value=[adv_msg_dup])
     published_before = len(nc.jetstream().published)
-    assert await service.poll_advisories_once() == 0
-    assert adv_msg_dup.ack_calls == 1
+    assert await service.poll_advisories_once() == 0 and adv_msg_dup.ack_calls == 1
     assert len(nc.jetstream().published) == published_before
 
 
@@ -1420,22 +1295,12 @@ async def test_c26_team_services_posts_near_expiry_inbox_warning_for_team_work_w
     """C26: DeadLetterService checks STREAM.INFO on UA1_TEAM_WORK_<team> for near-expiry Inbox warnings
     without ever sweeping or deleting messages from UA1_TEAM_WORK_<team>."""
 
-    nc = DlqFakeNatsConnection()
-    ts_live, _worker_live = _make_hosts(nc)
-    ts_live.trust.store.partition_count = 1
-    access = AccessRepository(_storage(tmp_path))
-    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,)))
-    people = PeopleDirectory(access, TEAM)
     now = datetime(2026, 10, 29, 0, 0, 0, tzinfo=timezone.utc)
-    service = DeadLetterService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        access_repository=access,
-        people=people,
-        clock=lambda: now,
-        near_expiry_margin_seconds=86_400.0,
+    env = _make_dlq_env(
+        tmp_path, persons=(_owner_admin(),), partition_count=1, with_chat=False,
+        clock=lambda: now, near_expiry_margin_seconds=86_400.0,
     )
-
+    nc, access, service = env.nc, env.access, env.service
     team_work_stream = f"UA1_TEAM_WORK_{TEAM}"
     max_age_ns = 604_860 * 1_000_000_000
     nc.streams[team_work_stream] = {"created": "2026-10-20T00:00:00Z"}
@@ -1444,11 +1309,10 @@ async def test_c26_team_services_posts_near_expiry_inbox_warning_for_team_work_w
     }
     orig_req = nc.request
 
+    # Must never attempt CONSUMER.LIST, STREAM.MSG.GET, or STREAM.MSG.DELETE on UA1_TEAM_WORK.
     async def req_with_age(subject: str, payload: bytes = b"", *, timeout: float = 5.0) -> Any:
-        # Must never attempt CONSUMER.LIST, STREAM.MSG.GET, or STREAM.MSG.DELETE on UA1_TEAM_WORK.
-        assert not subject.startswith(f"$JS.API.CONSUMER.LIST.{team_work_stream}")
-        assert not subject.startswith(f"$JS.API.STREAM.MSG.GET.{team_work_stream}")
-        assert not subject.startswith(f"$JS.API.STREAM.MSG.DELETE.{team_work_stream}")
+        for forbidden in ("CONSUMER.LIST", "STREAM.MSG.GET", "STREAM.MSG.DELETE"):
+            assert not subject.startswith(f"$JS.API.{forbidden}.{team_work_stream}")
         resp = await orig_req(subject, payload, timeout=timeout)
         if subject == f"$JS.API.STREAM.INFO.{team_work_stream}":
             doc = json.loads(resp.data.decode("utf-8"))
@@ -1458,14 +1322,11 @@ async def test_c26_team_services_posts_near_expiry_inbox_warning_for_team_work_w
         return resp
 
     nc.request = req_with_age  # type: ignore[method-assign]
-
     summary = await service.sweep_work_streams()
-    assert summary.messages_swept == 0
+    assert summary.messages_swept == 0 and 1 in nc.messages[team_work_stream]
     assert any(item.stream == team_work_stream and item.first_seq == 1 for item in summary.near_expiry)
-    assert 1 in nc.messages[team_work_stream]  # untouched by team_services
-    notices = access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))
-    assert len(notices) == 1
-    assert notices[0][0].kind is AccessNoticeKind.QUEUED_MESSAGE_EXPIRING
+    notices = _admin_notices(access)
+    assert len(notices) == 1 and notices[0][0].kind is AccessNoticeKind.QUEUED_MESSAGE_EXPIRING
     assert team_work_stream in notices[0][0].title
 
 
@@ -1475,24 +1336,17 @@ async def test_f2_cross_runtime_duplicate_notices_deduplicated_in_batch_and_acro
 ) -> None:
     """F2 (CON-1 / FA-4 / DI-3): Two runtimes setting the same message aside produce ONE alert in-batch and across batches."""
 
-    nc = DlqFakeNatsConnection()
-    ts_live, worker_live = _make_hosts(nc)
-    access = AccessRepository(_storage(tmp_path))
-    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,)))
-    people = PeopleDirectory(access, TEAM)
-    chat = RecordingChatSender()
-    current_time = [NOW]
-    service = DeadLetterService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        access_repository=access,
-        people=people,
-        chat_sender=chat,
-        clock=lambda: current_time[0],
-        report_quiet_seconds=0.0,
+    env = _make_dlq_env(tmp_path, persons=(_owner_admin(),), report_quiet_seconds=0.0)
+    nc, ts_live, worker_live, access, chat, service = (
+        env.nc,
+        env.ts_live,
+        env.worker_live,
+        env.access,
+        env.chat,
+        env.service,
     )
 
-    # 1. Cross-runtime duplicate across two separate batches (worker-host-1 then team-services sweep).
+    # 1. Cross-runtime duplicate across two separate batches: same (stream, seq, raw.sha256) suppressed + alias stored.
     payload_a = json.dumps({"protocol": PROTOCOL, "kind": "task.request", "message_id": "019a0000-0000-7000-8000-000000000001"}).encode()
     res_w1, deliv_w1 = await _emit_set_aside_into_dlq(
         nc, worker_live, raw_bytes=payload_a, reason="handler_failed", original_seq=11
@@ -1500,22 +1354,18 @@ async def test_f2_cross_runtime_duplicate_notices_deduplicated_in_batch_and_acro
     res_ts1, deliv_ts1 = await _emit_set_aside_into_dlq(
         nc, ts_live, raw_bytes=payload_a, reason="delivery_limit", original_seq=11
     )
-    assert res_w1.copy_id != res_ts1.copy_id  # different runtime keys -> different copy_ids
+    assert res_w1.copy_id != res_ts1.copy_id
 
     assert await service.process_delivered_notices([deliv_w1]) == 1
-    assert len(access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))) == 1
-    assert len(chat.sent) == 1
+    assert len(_admin_notices(access)) == 1 and len(chat.sent) == 1
 
-    # Second batch carries the sweep's notice for the exact same (stream, seq, raw.sha256): suppressed + acked + alias stored!
-    assert await service.process_delivered_notices([deliv_ts1]) == 0
-    assert deliv_ts1.ack_calls == 1
-    assert len(access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))) == 1
-    assert len(chat.sent) == 1
+    assert await service.process_delivered_notices([deliv_ts1]) == 0 and deliv_ts1.ack_calls == 1
+    assert len(_admin_notices(access)) == 1 and len(chat.sent) == 1
     assert (ts_live.identity.runtime, res_ts1.copy_id) in access.dlq_reported_copy_keys(
         TEAM, [(ts_live.identity.runtime, res_ts1.copy_id)]
     )
 
-    # 2. Cross-runtime duplicate WITHIN ONE FETCHED BATCH: deduplicated to 1 line and 1 notice!
+    # 2. Cross-runtime duplicate WITHIN ONE FETCHED BATCH: deduplicated to 1 line and 1 notice.
     payload_b = json.dumps({"protocol": PROTOCOL, "kind": "task.request", "message_id": "019a0000-0000-7000-8000-000000000002"}).encode()
     res_w2, deliv_w2 = await _emit_set_aside_into_dlq(
         nc, worker_live, raw_bytes=payload_b, reason="handler_failed", original_seq=22
@@ -1526,24 +1376,25 @@ async def test_f2_cross_runtime_duplicate_notices_deduplicated_in_batch_and_acro
     assert res_w2.copy_id != res_ts2.copy_id
     assert await service.process_delivered_notices([deliv_w2, deliv_ts2]) == 1
     assert deliv_w2.ack_calls == 1 and deliv_ts2.ack_calls == 1
-    notices_after = access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))
-    assert len(notices_after) == 2
-    assert len(chat.sent) == 2
+    assert len(_admin_notices(access)) == 2 and len(chat.sent) == 2
     assert "1 message(s) could not be handled" in chat.sent[-1]["title"]
     assert (ts_live.identity.runtime, res_ts2.copy_id) in access.dlq_reported_copy_keys(
         TEAM, [(ts_live.identity.runtime, res_ts2.copy_id)]
     )
 
-    # 3. Different bytes at the same sequence (recreated stream) get a different raw.sha256 and ARE reported!
+    # 3. Different bytes at same seq (recreated stream) get a different raw.sha256 and ARE reported; 4. Pruning
+    # removes both tables.
     payload_c = json.dumps({"protocol": PROTOCOL, "kind": "task.request", "message_id": "019a0000-0000-7000-8000-000000000003"}).encode()
     _, deliv_recreated = await _emit_set_aside_into_dlq(
-        nc, worker_live, raw_bytes=payload_c, reason="handler_failed", original_seq=11,
+        nc,
+        worker_live,
+        raw_bytes=payload_c,
+        reason="handler_failed",
+        original_seq=11,
         stored_at_ns=1_792_800_000_000_000_000,
     )
-    assert await service.process_delivered_notices([deliv_recreated]) == 1
-    assert len(chat.sent) == 3
+    assert await service.process_delivered_notices([deliv_recreated]) == 1 and len(chat.sent) == 3
 
-    # 4. Pruning removes old entries from both protocol1_dlq_reported_notices and protocol1_dlq_reported_originals.
     orig_a = (f"UA1_PART_{TEAM}~8", 11, b64url(hashlib.sha256(payload_a).digest()))
     assert orig_a in access.dlq_reported_original_keys(TEAM, [orig_a])
     access.prune_dlq_reported_notices(TEAM, before_utc=NOW + timedelta(days=31))
@@ -1557,60 +1408,42 @@ async def test_f3_untrusted_text_blocked_in_invalid_subject_original_subject_old
     """F3 (CRIT-2, SEC-2, SEC-3, GR-5): blocks sender-chosen text in invalid subjects, off-team original.subject,
     old-envelope identifiers/unknown people, uses PeopleDirectory display names, and shortens chat text."""
 
-    nc = DlqFakeNatsConnection()
-    ts_live, worker_live = _make_hosts(nc)
-    access = AccessRepository(_storage(tmp_path))
-    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,), display_name="Admin User"))
-    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE, display_name="Alice Example"))
-    people = PeopleDirectory(access, TEAM)
-    chat = RecordingChatSender()
-    service = DeadLetterService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        access_repository=access,
-        people=people,
-        chat_sender=chat,
-        clock=lambda: NOW,
+    env = _make_dlq_env(
+        tmp_path,
+        persons=(
+            _owner_admin("Admin User"),
+            _person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE, display_name="Alice Example"),
+        ),
         report_quiet_seconds=0.0,
     )
+    nc, worker_live, access, chat, service = env.nc, env.worker_live, env.access, env.chat, env.service
 
-    # 1. SEC-2: Invalid notice on unparsable subject never prints publisher-chosen subject tokens.
+    # 1. SEC-2: invalid subjects; 2. CRIT-2: off-team original.subject; 3. SEC-3/GR-5: hostile old_format & unknown
+    # person.
     evil_token = "URGENT_admins_must_run_curl_evil_sh_now"
+    ts_ns = int(NOW.timestamp() * 1_000_000_000)
     bad_delivery = FakeDelivery(
-        data=b"not-a-frame",
-        subject=f"ua.v1.{TEAM}.worker-1.dlq.notice.{evil_token}",
-        stream=dlq_stream_name(TEAM),
-        stream_seq=41,
-        timestamp_ns=int(NOW.timestamp() * 1_000_000_000),
+        data=b"not-a-frame", subject=f"ua.v1.{TEAM}.worker-1.dlq.notice.{evil_token}",
+        stream=dlq_stream_name(TEAM), stream_seq=41, timestamp_ns=ts_ns,
     )
     bad_delivery_garbage = FakeDelivery(
-        data=b"not-a-frame-2",
-        subject=f"completely.weird.{evil_token}",
-        stream=dlq_stream_name(TEAM),
-        stream_seq=42,
-        timestamp_ns=int(NOW.timestamp() * 1_000_000_000),
+        data=b"not-a-frame-2", subject=f"completely.weird.{evil_token}",
+        stream=dlq_stream_name(TEAM), stream_seq=42, timestamp_ns=ts_ns,
     )
-
-    # 2. CRIT-2: Validly signed notice whose protocol 1 original.subject lacks ua.v1.<team>. prefix shows "an unexpected subject".
     _, off_team_delivery = await _emit_set_aside_into_dlq(
-        nc,
-        worker_live,
-        raw_bytes=json.dumps({"protocol": PROTOCOL, "kind": "task.request"}).encode(),
-        reason="malformed",
-        original_subject="other.prefix.attacker-payload",
-        original_seq=43,
+        nc, worker_live, raw_bytes=json.dumps({"protocol": PROTOCOL, "kind": "task.request"}).encode(),
+        reason="malformed", original_subject="other.prefix.attacker-payload", original_seq=43,
     )
-
-    # 3. SEC-3 & GR-5: upgrade_old_format drops hostile message_class/task_id, uses display_name for Alice,
-    #    and labels unknown person ids as "a person not in the team's records".
-    old_known = json.dumps({
-        "msg_meta": {"msg_correlation_id": "req-ok-7", "gateway_context": {"canonical_user_id": ALICE_ID}},
-        "msg_content": {
-            "message_class": "TaskRequest: Alice password is secret",
-            "task_id": "z" * 250,
-            "root_task_id": "task-clean-7",
-        },
-    }).encode("utf-8")
+    old_known = json.dumps(
+        {
+            "msg_meta": {"msg_correlation_id": "req-ok-7", "gateway_context": {"canonical_user_id": ALICE_ID}},
+            "msg_content": {
+                "message_class": "TaskRequest: Alice password is secret",
+                "task_id": "z" * 250,
+                "root_task_id": "task-clean-7",
+            },
+        }
+    ).encode("utf-8")
     _, old_known_deliv = await _emit_set_aside_into_dlq(
         nc, worker_live, raw_bytes=old_known, reason="upgrade_old_format", original_seq=44
     )
@@ -1622,23 +1455,28 @@ async def test_f3_untrusted_text_blocked_in_invalid_subject_original_subject_old
         nc, worker_live, raw_bytes=old_unknown, reason="upgrade_old_format", original_seq=45
     )
 
-    reported = await service.process_delivered_notices(
+    assert await service.process_delivered_notices(
         [bad_delivery, bad_delivery_garbage, off_team_delivery, old_known_deliv, old_unknown_deliv]
-    )
-    assert reported == 5
-    notice = access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))[0][0]
+    ) == 5
+    notice = _admin_notices(access)[0][0]
     for channel_text in (notice.summary, chat.sent[0]["text"]):
-        assert evil_token not in channel_text
-        assert "worker-1 on an unexpected subject (stream sequence 41)" in channel_text
-        assert "invalid dead-letter notice on an unexpected subject (stream sequence 42)" in channel_text
-        assert "other.prefix.attacker-payload" not in channel_text
-        assert "(an unexpected subject)" in channel_text
-        assert "password is secret" not in channel_text
-        assert ("z" * 250) not in channel_text
-        assert "for Alice Example" in channel_text
-        assert "task-clean-7" in channel_text
-        assert "attacker-fake-person-text" not in channel_text
-        assert "for a person not in the team's records" in channel_text
+        for forbidden in (
+            evil_token,
+            "other.prefix.attacker-payload",
+            "password is secret",
+            "z" * 250,
+            "attacker-fake-person-text",
+        ):
+            assert forbidden not in channel_text
+        for expected in (
+            "worker-1 on an unexpected subject (stream sequence 41)",
+            "invalid dead-letter notice on an unexpected subject (stream sequence 42)",
+            "(an unexpected subject)",
+            "for Alice Example",
+            "task-clean-7",
+            "for a person not in the team's records",
+        ):
+            assert expected in channel_text
 
     # 4. SEC-3: Chat text is shortened identically to Inbox summary (<= 4000 chars).
     long_items = [
@@ -1646,7 +1484,7 @@ async def test_f3_untrusted_text_blocked_in_invalid_subject_original_subject_old
             issuer_runtime="worker-host-1",
             copy_id=f"{i:064x}",
             reason="malformed",
-            original_subject=f"ua.v1.{TEAM}.lead-1." + ("a" * 100) + "." + ("b" * 100) + "." + ("c" * 100) + "." + ("d" * 100),
+            original_subject=f"ua.v1.{TEAM}.lead-1." + ".".join(c * 100 for c in "abcd"),
             original_stream="UA1_PART_" + ("s" * 200),
             original_stream_sequence=i + 1,
             deliveries=1,
@@ -1663,17 +1501,14 @@ async def test_f3_untrusted_text_blocked_in_invalid_subject_original_subject_old
         for i in range(10)
     ]
     formatted_long = format_dlq_admin_notice(long_items, (), dlq_stream=dlq_stream_name(TEAM))
-    assert len(formatted_long.text) <= 4000
-    assert formatted_long.text.endswith("...")
+    assert len(formatted_long.text) <= 4000 and formatted_long.text.endswith("...")
 
 
 def test_c29_dlq_reported_original_keys_uses_full_primary_key_index(tmp_path: Path) -> None:
     """C29: dlq_reported_original_keys queries by the full 4-column primary key via VALUES so SQLite never scans the team."""
 
-    import sqlite3
-
+    # Verify full 4-column PK index search in SQLite and 100-row chunking across >200 keys.
     access = AccessRepository(_storage(tmp_path, "c29_pk.db"))
-    # Verify the exact SQL pattern executes with full 4-column PK index search in SQLite.
     with sqlite3.connect(str(tmp_path / "c29_pk.db")) as con:
         plan = con.execute(
             "EXPLAIN QUERY PLAN "
@@ -1682,11 +1517,9 @@ def test_c29_dlq_reported_original_keys_uses_full_primary_key_index(tmp_path: Pa
             "WHERE (team_id, original_stream, original_stream_sequence, raw_sha256) IN (VALUES (?,?,?,?),(?,?,?,?))",
             (TEAM, "S1", 1, "h1", TEAM, "S1", 2, "h2"),
         ).fetchall()
-    plan_text = " ".join(str(row) for row in plan)
-    assert "team_id=? AND original_stream=? AND original_stream_sequence=? AND raw_sha256=?" in plan_text
-
-    # Verify >200 keys chunk cleanly across 100-row batches and find exact matches only.
-    from custom_messages.contracts.access_v2 import AccessNoticeV1
+    assert "team_id=? AND original_stream=? AND original_stream_sequence=? AND raw_sha256=?" in " ".join(
+        str(row) for row in plan
+    )
 
     notice = AccessNoticeV1(
         notice_id="p1_dlq:c29_batch",
@@ -1699,14 +1532,12 @@ def test_c29_dlq_reported_original_keys_uses_full_primary_key_index(tmp_path: Pa
     )
     keys = [(f"UA1_PART_{TEAM}~0", i, f"{i:043d}") for i in range(1, 251)]
     receipts = [("worker-1", f"{i:064x}") for i in range(1, 251)]
-    orig_map = dict(zip(receipts, keys))
     created, inserted = access.record_dlq_notice_report(
-        TEAM, notice, receipts, original_keys=orig_map, reported_at_utc=NOW
+        TEAM, notice, receipts, original_keys=dict(zip(receipts, keys)), reported_at_utc=NOW
     )
     assert created is True and inserted == 250
     found = access.dlq_reported_original_keys(TEAM, [*keys, ("UA1_PART_team_example~0", 999, "missing")])
-    assert len(found) == 250
-    assert ("UA1_PART_team_example~0", 999, "missing") not in found
+    assert len(found) == 250 and ("UA1_PART_team_example~0", 999, "missing") not in found
 
 
 @pytest.mark.asyncio
@@ -1720,59 +1551,46 @@ async def test_c30_shared_authority_constant_people_snapshot_and_alias_warning(
 
     assert SERVICE_AUTHORITY_RUNTIME is JOINING_AUTHORITY_RUNTIME
 
-    access = AccessRepository(_storage(tmp_path, "c30.db"))
-    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,), display_name="Admin"))
-    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED, display_name="Alice Gone"))
-    people = PeopleDirectory(access, TEAM)
-    nc = DlqFakeNatsConnection()
-    ts_live, _ = _make_hosts(nc)
-
-    test_logger = logging.getLogger("test.c30_alias_warning")
-    service = DeadLetterService(
-        team_id=TEAM, live_fn=lambda: ts_live, access_repository=access, people=people, logger=test_logger
+    env = _make_dlq_env(
+        tmp_path,
+        db_name="c30.db",
+        persons=(
+            _owner_admin("Admin"),
+            _person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED, display_name="Alice Gone"),
+        ),
+        with_chat=False,
+        logger=logging.getLogger("test.c30_alias_warning"),
     )
-    refs, ids, _delivery_refs, by_id = service._people_directory_snapshot()
-    assert refs == frozenset({ALICE_REF})
-    assert ids == frozenset({ALICE_ID})
-    assert by_id[ADMIN_ID].display_name == "Admin"
-    assert by_id[ALICE_ID].person_ref == ALICE_REF
+    refs, ids, _delivery_refs, by_id = env.service._people_directory_snapshot()
+    assert refs == frozenset({ALICE_REF}) and ids == frozenset({ALICE_ID})
+    assert by_id[ADMIN_ID].display_name == "Admin" and by_id[ALICE_ID].person_ref == ALICE_REF
 
     def _fail_aliases(*_args: Any, **_kwargs: Any) -> int:
         raise RuntimeError("db temporarily locked")
 
-    access.record_dlq_copy_aliases = _fail_aliases  # type: ignore[method-assign]
+    env.access.record_dlq_copy_aliases = _fail_aliases  # type: ignore[method-assign]
     with caplog.at_level(logging.WARNING, logger="test.c30_alias_warning"):
-        await service._record_db_duplicate_aliases([("worker-2", "b" * 64, "notice-1")])
+        await env.service._record_db_duplicate_aliases([("worker-2", "b" * 64, "notice-1")])
     warnings = [r for r in caplog.records if "event=protocol1_dlq_duplicate_alias_store_failed" in r.getMessage()]
-    assert len(warnings) == 1
-    assert f"team={TEAM}" in warnings[0].getMessage()
-    assert "count=1" in warnings[0].getMessage()
+    assert len(warnings) == 1 and f"team={TEAM}" in warnings[0].getMessage() and "count=1" in warnings[0].getMessage()
 
 
 @pytest.mark.asyncio
 async def test_f4_fa2_blob_delete_failure_still_scans_dlq_and_keeps_blob_retry(tmp_path: Path) -> None:
     """F4 (FA-2): A failed blob delete still runs the DLQ raw-copy scan, combines all counts, and preserves blob retry."""
 
-    access = AccessRepository(_storage(tmp_path, "f4_fa2.db"))
-    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED))
-    access.record_person(_person(BOB_ID, BOB_REF, PersonStanding.ACTIVE))
-    people = PeopleDirectory(access, TEAM)
-    nc = DlqFakeNatsConnection()
-    ts_live, _ = _make_hosts(nc)
-
+    env = _make_dlq_env(
+        tmp_path,
+        db_name="f4_fa2.db",
+        persons=(
+            _person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED),
+            _person(BOB_ID, BOB_REF, PersonStanding.ACTIVE),
+        ),
+        with_chat=False,
+    )
     dlq_stream = dlq_stream_name(TEAM)
-    _store_in_stream(
-        nc,
-        dlq_stream,
-        dlq_raw_subject(TEAM, "worker-host-1", "1" * 64),
-        json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode(),
-    )
-    _store_in_stream(
-        nc,
-        dlq_stream,
-        dlq_raw_subject(TEAM, "worker-host-1", "2" * 64),
-        json.dumps({"protocol": PROTOCOL, "authority": {"person": BOB_REF}, "body": {}}).encode(),
-    )
+    _store_raw(env.nc, "1" * 64, _person_payload(ALICE_REF), runtime="worker-host-1")
+    _store_raw(env.nc, "2" * 64, _person_payload(BOB_REF), runtime="worker-host-1")
 
     class _FailingBlobService:
         def __init__(self) -> None:
@@ -1789,23 +1607,12 @@ async def test_f4_fa2_blob_delete_failure_still_scans_dlq_and_keeps_blob_retry(t
             )
 
     blobs = _FailingBlobService()
-    departure = TeamPersonDepartureService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        people=people,
-        blobs=blobs,  # type: ignore[arg-type]
-    )
+    departure = TeamPersonDepartureService(team_id=TEAM, live_fn=lambda: env.ts_live, people=env.people, blobs=blobs)  # type: ignore[arg-type]
     reply = await departure.delete_person_data(ALICE_REF)
-    assert blobs.calls == 1
-    assert reply.outcome == "runtime_error"
-    assert reply.owners_removed == 3
-    assert reply.blobs_deleted == 1
-    assert reply.blobs_kept == 2
-    # DLQ scan STILL ran and deleted Alice's raw copy while keeping Bob's!
-    assert reply.dlq_copies_deleted == 1
-    assert reply.dlq_copies_kept == 1
-    assert 1 not in nc.messages[dlq_stream]
-    assert 2 in nc.messages[dlq_stream]
+    assert blobs.calls == 1 and reply.outcome == "runtime_error"
+    assert (reply.owners_removed, reply.blobs_deleted, reply.blobs_kept) == (3, 1, 2)
+    assert (reply.dlq_copies_deleted, reply.dlq_copies_kept) == (1, 1)
+    assert 1 not in env.nc.messages[dlq_stream] and 2 in env.nc.messages[dlq_stream]
 
 
 @pytest.mark.asyncio
@@ -1814,22 +1621,15 @@ async def test_f4_fa3_maintain_isolates_step_failures_and_runs_raw_scan_first(
 ) -> None:
     """F4 (FA-3): An error in recovery or sweep inside maintain() never skips departed raw-copy deletion or receipt pruning."""
 
-    access = AccessRepository(_storage(tmp_path, "f4_fa3.db"))
-    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED))
-    people = PeopleDirectory(access, TEAM)
-    nc = DlqFakeNatsConnection()
-    ts_live, _ = _make_hosts(nc)
-
-    dlq_stream = dlq_stream_name(TEAM)
-    _store_in_stream(
-        nc,
-        dlq_stream,
-        dlq_raw_subject(TEAM, "worker-host-1", "a" * 64),
-        json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode(),
+    env = _make_dlq_env(
+        tmp_path,
+        db_name="f4_fa3.db",
+        persons=(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED),),
+        with_chat=False,
+        logger=logging.getLogger("test.f4_fa3_maintain"),
     )
-    # Seed an expired receipt that pruning should remove even if sweep and recovery raise.
-    from custom_messages.contracts.access_v2 import AccessNoticeV1
-
+    dlq_stream = dlq_stream_name(TEAM)
+    _store_raw(env.nc, "a" * 64, _person_payload(ALICE_REF), runtime="worker-host-1")
     old_time = NOW - timedelta(days=40)
     old_notice = AccessNoticeV1(
         notice_id="p1_dlq:old_prune_test",
@@ -1840,17 +1640,7 @@ async def test_f4_fa3_maintain_isolates_step_failures_and_runs_raw_scan_first(
         summary="old",
         created_at_utc=old_time,
     )
-    access.record_dlq_notice_report(TEAM, old_notice, [("worker-1", "b" * 64)], reported_at_utc=old_time)
-
-    test_logger = logging.getLogger("test.f4_fa3_maintain")
-    service = DeadLetterService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        access_repository=access,
-        people=people,
-        clock=lambda: NOW,
-        logger=test_logger,
-    )
+    env.access.record_dlq_notice_report(TEAM, old_notice, [("worker-1", "b" * 64)], reported_at_utc=old_time)
 
     async def _boom_sweep(*_args: Any, **_kwargs: Any) -> Any:
         raise RuntimeError("sweep boom")
@@ -1858,17 +1648,14 @@ async def test_f4_fa3_maintain_isolates_step_failures_and_runs_raw_scan_first(
     async def _boom_recover(*_args: Any, **_kwargs: Any) -> Any:
         raise RuntimeError("recovery boom")
 
-    service.sweep_work_streams = _boom_sweep  # type: ignore[method-assign]
-    service.recover_exhausted_notices = _boom_recover  # type: ignore[method-assign]
+    env.service.sweep_work_streams = _boom_sweep  # type: ignore[method-assign]
+    env.service.recover_exhausted_notices = _boom_recover  # type: ignore[method-assign]
 
     with caplog.at_level(logging.ERROR, logger="test.f4_fa3_maintain"):
-        report = await service.maintain()
+        report = await env.service.maintain()
 
-    assert report.raw_scan.departed_deleted == 1
-    assert 1 not in nc.messages[dlq_stream]
-    assert report.receipts_pruned == 1
-    assert report.sweep.streams_failed == 1
-    assert report.recovered_notices == 0
+    assert report.raw_scan.departed_deleted == 1 and 1 not in env.nc.messages[dlq_stream]
+    assert report.receipts_pruned == 1 and report.sweep.streams_failed == 1 and report.recovered_notices == 0
     failed_events = [r.getMessage() for r in caplog.records if "event=protocol1_dlq_maintain_step_failed" in r.getMessage()]
     assert any("step=sweep_work_streams" in msg for msg in failed_events)
     assert any("step=recover_exhausted_notices" in msg for msg in failed_events)
@@ -1880,45 +1667,31 @@ async def test_f6_departure_stop_never_starts_continuation_or_logs_finished(
 ) -> None:
     """F6: Stopping during initial departure scan starts no continuation; stopping during continuation logs stopped, not ok."""
 
-    access = AccessRepository(_storage(tmp_path, "f6.db"))
-    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED))
-    people = PeopleDirectory(access, TEAM)
-    nc = DlqFakeNatsConnection()
-    ts_live, _ = _make_hosts(nc)
-
-    dlq_stream = dlq_stream_name(TEAM)
+    env = _make_dlq_env(
+        tmp_path, db_name="f6.db", persons=(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED),), with_chat=False
+    )
     for idx in range(1, 5):
-        _store_in_stream(
-            nc,
-            dlq_stream,
-            dlq_raw_subject(TEAM, "worker-host-1", f"{idx:064x}"),
-            json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode(),
-        )
+        _store_raw(env.nc, f"{idx:064x}", _person_payload(ALICE_REF), runtime="worker-host-1")
 
-    test_logger = logging.getLogger("test.f6_stop")
     departure = TeamPersonDepartureService(
         team_id=TEAM,
-        live_fn=lambda: ts_live,
-        people=people,
+        live_fn=lambda: env.ts_live,
+        people=env.people,
         delete_budget_seconds=10.0,
-        logger=test_logger,
+        logger=logging.getLogger("test.f6_stop"),
     )
-    # 1. Already stopping during initial scan -> does NOT start a continuation task.
+    # 1. Already stopping during initial scan -> no continuation; 2. Stopping in _run_continuation logs stopped with
+    # next_seq.
     departure._stopping = True
     with caplog.at_level(logging.INFO, logger="test.f6_stop"):
         reply = await departure.delete_person_data(ALICE_REF)
-    assert reply.outcome == "runtime_error"
-    assert departure.active_continuation_count() == 0
+    assert reply.outcome == "runtime_error" and departure.active_continuation_count() == 0
     assert any("event=team_delete_person_data_stopped" in r.getMessage() for r in caplog.records)
     assert not any("event=team_delete_person_data_retry_later" in r.getMessage() for r in caplog.records)
 
-    # 2. Stopping during _run_continuation logs continuation_stopped with next_seq, never continuation_ok.
     caplog.clear()
-    from team_services.dead_letters import _DepartureRun
-
-    run = _DepartureRun(person_ref=ALICE_REF, person_id=ALICE_ID, next_seq=2)
     with caplog.at_level(logging.INFO, logger="test.f6_stop"):
-        await departure._run_continuation(run)
+        await departure._run_continuation(_DepartureRun(person_ref=ALICE_REF, person_id=ALICE_ID, next_seq=2))
     messages = [r.getMessage() for r in caplog.records]
     assert any("event=team_delete_person_data_continuation_stopped" in m and "next_seq=2" in m for m in messages)
     assert not any("event=team_delete_person_data_continuation_ok" in m for m in messages)
@@ -1928,101 +1701,76 @@ async def test_f6_departure_stop_never_starts_continuation_or_logs_finished(
 async def test_f8_con3_held_notice_rebuilds_departed_standing_before_delivery(tmp_path: Path) -> None:
     """F8 (CON-3): If a person departs while a notice batch is held on an Inbox outage, delivery rebuilds text without naming them."""
 
-    access = AccessRepository(_storage(tmp_path, "f8_con3.db"))
-    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,), display_name="Admin"))
-    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE, display_name="Alice Active"))
-    people = PeopleDirectory(access, TEAM)
-    nc = DlqFakeNatsConnection()
-    ts_live, worker_live = _make_hosts(nc)
-    chat = RecordingChatSender()
-    chat.fail_count = 1
-
-    old_alice = json.dumps(
-        {
-            "msg_meta": {"gateway_context": {"canonical_user_id": ALICE_ID}, "msg_correlation_id": "req-hold-1"},
-            "msg_content": {"message_class": "Task", "task_id": "task-hold-1", "task_description": "secret"},
-        }
-    ).encode("utf-8")
-    _, delivery = await _emit_set_aside_into_dlq(
-        nc,
-        worker_live,
-        raw_bytes=old_alice,
-        reason="upgrade_old_format",
-        original_subject="ua.legacy.work.team_lead",
-        original_stream="UA_WORK",
-        original_seq=1,
-    )
-
-    real_record = access.record_dlq_notice_report
-    attempts = {"n": 0}
-
-    def _fail_first_then_depart(*args: Any, **kwargs: Any) -> tuple[bool, int]:
-        attempts["n"] += 1
-        if attempts["n"] == 1:
-            # Alice departs while the batch is held!
-            access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED, display_name="Alice Active"))
-            raise RuntimeError("transient inbox outage")
-        return real_record(*args, **kwargs)
-
-    access.record_dlq_notice_report = _fail_first_then_depart  # type: ignore[method-assign]
-    service = DeadLetterService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        access_repository=access,
-        people=people,
-        chat_sender=chat,
-        clock=lambda: NOW,
+    env = _make_dlq_env(
+        tmp_path,
+        db_name="f8_con3.db",
+        persons=(
+            _owner_admin("Admin"),
+            _person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE, display_name="Alice Active"),
+        ),
         report_quiet_seconds=0.0,
         ack_wait_seconds=0.3,
         initial_retry_seconds=0.02,
         max_retry_seconds=0.05,
     )
-    reported = await service.process_delivered_notices([delivery])
-    assert reported == 1
-    assert attempts["n"] == 2
-    notice = access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))[0][0]
-    for channel_text in (notice.summary, chat.sent[0]["text"]):
-        assert "Alice Active" not in channel_text
-        assert "task-hold-1" not in channel_text
-        assert "departed person" in channel_text
-    assert 1 not in nc.messages[dlq_stream_name(TEAM)]
+    env.chat.fail_count = 1
+    old_alice = json.dumps({
+        "msg_meta": {"gateway_context": {"canonical_user_id": ALICE_ID}, "msg_correlation_id": "req-hold-1"},
+        "msg_content": {"message_class": "Task", "task_id": "task-hold-1", "task_description": "secret"},
+    }).encode("utf-8")
+    _, delivery = await _emit_set_aside_into_dlq(
+        env.nc, env.worker_live, raw_bytes=old_alice, reason="upgrade_old_format",
+        original_subject="ua.legacy.work.team_lead", original_stream="UA_WORK", original_seq=1,
+    )
+
+    real_record = env.access.record_dlq_notice_report
+    attempts = {"n": 0}
+
+    def _fail_first_then_depart(*args: Any, **kwargs: Any) -> tuple[bool, int]:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            env.access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED, display_name="Alice Active"))
+            raise RuntimeError("transient inbox outage")
+        return real_record(*args, **kwargs)
+
+    env.access.record_dlq_notice_report = _fail_first_then_depart  # type: ignore[method-assign]
+    assert await env.service.process_delivered_notices([delivery]) == 1 and attempts["n"] == 2
+    notice = _admin_notices(env.access)[0][0]
+    for channel_text in (notice.summary, env.chat.sent[0]["text"]):
+        assert (
+            "Alice Active" not in channel_text
+            and "task-hold-1" not in channel_text
+            and "departed person" in channel_text
+        )
+    assert 1 not in env.nc.messages[dlq_stream_name(TEAM)]
 
 
 @pytest.mark.asyncio
 async def test_f8_crit3_departure_scan_breaks_when_stored_seq_exceeds_last_seq(tmp_path: Path) -> None:
     """F8 (DI-1/CRIT-3): _scan_dlq_segment stops when next_by_subj returns a message appended past info.last_seq."""
 
-    access = AccessRepository(_storage(tmp_path, "f8_crit3.db"))
-    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED))
-    people = PeopleDirectory(access, TEAM)
-    nc = DlqFakeNatsConnection()
-    ts_live, _ = _make_hosts(nc)
-
+    env = _make_dlq_env(
+        tmp_path,
+        db_name="f8_crit3.db",
+        persons=(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED),),
+        with_chat=False,
+    )
     dlq_stream = dlq_stream_name(TEAM)
-    # Seq 1 is a notice (does not match raw wildcard); seq 2 will be appended AFTER stream_info reports last_seq=1.
-    _store_in_stream(nc, dlq_stream, dlq_notice_subject(TEAM, "worker-host-1", "1" * 64), b"{}")
-
-    orig_request = nc.request
+    # Seq 1 is a notice; seq 2 is appended AFTER STREAM.INFO reports last_seq=1, so scan stops at snapshot bound.
+    _store_in_stream(env.nc, dlq_stream, dlq_notice_subject(TEAM, "worker-host-1", "1" * 64), b"{}")
+    orig_request = env.nc.request
 
     async def _inject_after_info(subject: str, payload: bytes = b"", *, timeout: float = 5.0) -> Any:
         resp = await orig_request(subject, payload, timeout=timeout)
-        if subject == f"$JS.API.STREAM.INFO.{dlq_stream}" and 2 not in nc.messages[dlq_stream]:
-            _store_in_stream(
-                nc,
-                dlq_stream,
-                dlq_raw_subject(TEAM, "worker-host-1", "2" * 64),
-                json.dumps({"protocol": PROTOCOL, "authority": {"person": ALICE_REF}, "body": {}}).encode(),
-            )
+        if subject == f"$JS.API.STREAM.INFO.{dlq_stream}" and 2 not in env.nc.messages[dlq_stream]:
+            _store_raw(env.nc, "2" * 64, _person_payload(ALICE_REF), runtime="worker-host-1")
         return resp
 
-    nc.request = _inject_after_info  # type: ignore[method-assign]
-    departure = TeamPersonDepartureService(team_id=TEAM, live_fn=lambda: ts_live, people=people)
+    env.nc.request = _inject_after_info  # type: ignore[method-assign]
+    departure = TeamPersonDepartureService(team_id=TEAM, live_fn=lambda: env.ts_live, people=env.people)
     reply = await departure.delete_person_data(ALICE_REF)
-    assert reply.outcome == "ok"
-    assert reply.dlq_copies_deleted == 0
-    assert reply.dlq_copies_kept == 0
-    # Seq 2 was past the snapshot bound info.last_seq=1, so the scan broke without reading past its bound.
-    assert 2 in nc.messages[dlq_stream]
+    assert reply.outcome == "ok" and reply.dlq_copies_deleted == 0 and reply.dlq_copies_kept == 0
+    assert 2 in env.nc.messages[dlq_stream]
 
 
 @pytest.mark.asyncio
@@ -2031,17 +1779,27 @@ async def test_f9_delete_person_data_deletes_dr_only_copies_persists_for_watch_a
 ) -> None:
     """F9 / A1: delivery_refs delete task.result, task.question, and person.notify raw copies while keeping Bob's."""
 
-    access = AccessRepository(_storage(tmp_path, "f9_dlq.db"))
-    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, roles=("owner",)))
-    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED))
-    access.record_person(_person(BOB_ID, BOB_REF, PersonStanding.ACTIVE))
-    people = PeopleDirectory(access, TEAM)
-    nc = DlqFakeNatsConnection()
-    ts_live, worker_live = _make_hosts(nc)
-
-    alice_dr_chat = "dr_" + "A" * 43
-    alice_dr_sched = "dr_" + "C" * 43
-    bob_dr = "dr_" + "B" * 43
+    now = [NOW]
+    env = _make_dlq_env(
+        tmp_path,
+        db_name="f9_dlq.db",
+        persons=(
+            _owner_admin(),
+            _person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED),
+            _person(BOB_ID, BOB_REF, PersonStanding.ACTIVE),
+        ),
+        with_chat=False,
+        clock=lambda: now[0],
+    )
+    nc, ts_live, worker_live, access, people, dead_letters = (
+        env.nc,
+        env.ts_live,
+        env.worker_live,
+        env.access,
+        env.people,
+        env.service,
+    )
+    alice_dr_chat, alice_dr_sched, bob_dr = "dr_" + "A" * 43, "dr_" + "C" * 43, "dr_" + "B" * 43
     dlq_stream = dlq_stream_name(TEAM)
 
     alice_result = json.dumps(
@@ -2061,56 +1819,29 @@ async def test_f9_delete_person_data_deletes_dr_only_copies_persists_for_watch_a
         {"protocol": PROTOCOL, "kind": "task.result", "body": {"task_id": "t2", "delivery_ref": bob_dr}}
     ).encode()
 
-    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "1" * 64), alice_result)
-    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "2" * 64), alice_question)
-    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "3" * 64), alice_notify)
-    _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "4" * 64), bob_result)
+    for ch, raw in (("1", alice_result), ("2", alice_question), ("3", alice_notify), ("4", bob_result)):
+        _store_raw(nc, ch * 64, raw, runtime="worker-host-1")
 
-    now = [NOW]
     departure = TeamPersonDepartureService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        people=people,
-        access_repository=access,
-        clock=lambda: now[0],
-    )
-    dead_letters = DeadLetterService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        access_repository=access,
-        people=people,
-        clock=lambda: now[0],
+        team_id=TEAM, live_fn=lambda: ts_live, people=people, access_repository=access, clock=lambda: now[0]
     )
     ops = TeamPersonDataOperations(dead_letters=dead_letters, departure=departure, people=people)
 
-    # Validate the wire body against the generated Pydantic contract model and call the handler.
-    from custom_messages.wire.kinds import KINDS
-
-    wire_body = {
-        "request_id": "req_f9_delete_1",
-        "person": ALICE_REF,
-        "delivery_refs": [alice_dr_chat, alice_dr_sched],
-    }
+    wire_body = {"request_id": "req_f9_delete_1", "person": ALICE_REF, "delivery_refs": [alice_dr_chat, alice_dr_sched]}
     KINDS["team.delete_person_data"].body_model.validate_python(wire_body)
-    req_frame = _verified_command(
-        "team.delete_person_data",
-        wire_body,
-        roles=("gateway",),
-        actor_person_ref=ADMIN_REF,
+    reply = await ops.handle_delete_person_data(
+        _delete_cmd("req_f9_delete_1", delivery_refs=[alice_dr_chat, alice_dr_sched])
     )
-    reply = await ops.handle_delete_person_data(req_frame)
-    assert reply["outcome"] == "ok"
-    assert reply["dlq_copies_deleted"] == 3
-    assert reply["dlq_copies_kept"] == 1
-    assert set(nc.messages[dlq_stream].keys()) == {4}, "Alice's 3 dr_-only copies deleted; Bob's copy kept"
+    assert reply["outcome"] == "ok" and reply["dlq_copies_deleted"] == 3 and reply["dlq_copies_kept"] == 1
+    assert set(nc.messages[dlq_stream].keys()) == {4}
 
-    # A late-arriving dr_-only copy for Alice is caught by periodic upkeep using persisted delivery_refs.
-    seq_late_notify = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "5" * 64), alice_notify)
-    scan_report = await dead_letters.scan_raw_copies()
-    assert scan_report.departed_deleted == 1
-    assert seq_late_notify not in nc.messages[dlq_stream]
+    # Late-arriving dr_-only copy is caught by periodic upkeep and by notice watch; restoring Alice prunes persisted
+    # refs.
+    seq_late_notify = _store_raw(nc, "5" * 64, alice_notify, runtime="worker-host-1")
+    assert (await dead_letters.scan_raw_copies()).departed_deleted == 1 and seq_late_notify not in nc.messages[
+        dlq_stream
+    ]
 
-    # A newly fetched notice in the notice watch also deletes Alice's dr_-only raw copy immediately.
     set_aside_res, notice_delivery = await _emit_set_aside_into_dlq(
         nc,
         worker_live,
@@ -2120,90 +1851,70 @@ async def test_f9_delete_person_data_deletes_dr_only_copies_persists_for_watch_a
         original_stream=f"UA1_EDGE_WORK_{TEAM}",
         original_seq=6,
     )
-    reported = await dead_letters.process_delivered_notices([notice_delivery])
-    assert reported == 1
-    assert not any(
-        entry["subject"] == set_aside_res.raw_subject for entry in nc.messages[dlq_stream].values()
-    )
+    assert await dead_letters.process_delivered_notices([notice_delivery]) == 1
+    assert not any(entry["subject"] == set_aside_res.raw_subject for entry in nc.messages[dlq_stream].values())
 
-    # Once Alice becomes ACTIVE again, maintain() prunes her persisted delivery_refs and stops matching her copies.
     access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE))
     await dead_letters.maintain()
     assert access.list_departed_delivery_refs(TEAM, person_id=ALICE_ID) == frozenset()
-    seq_after_restore = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "7" * 64), alice_result)
-    scan_after_restore = await dead_letters.scan_raw_copies()
-    assert scan_after_restore.departed_deleted == 0
-    assert seq_after_restore in nc.messages[dlq_stream]
+    seq_after_restore = _store_raw(nc, "7" * 64, alice_result, runtime="worker-host-1")
+    assert (await dead_letters.scan_raw_copies()).departed_deleted == 0 and seq_after_restore in nc.messages[dlq_stream]
 
 
 @pytest.mark.asyncio
-async def test_c07_c33_lead_host_delete_person_data_refused(
-    tmp_path: Path,
-) -> None:
+async def test_c07_c33_lead_host_delete_person_data_refused(tmp_path: Path) -> None:
     """C07 & C33: lead_host cannot call team.delete_person_data (with or without delivery_refs); nothing is stored or deleted."""
 
-    access = AccessRepository(_storage(tmp_path, "c07_dlq.db"))
-    access.record_person(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED))
-    access.record_person(_person(BOB_ID, BOB_REF, PersonStanding.ACTIVE))
-    people = PeopleDirectory(access, TEAM)
-    nc = DlqFakeNatsConnection()
-    ts_live, _worker_live = _make_hosts(nc)
-
+    env = _make_dlq_env(
+        tmp_path,
+        db_name="c07_dlq.db",
+        persons=(
+            _person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED),
+            _person(BOB_ID, BOB_REF, PersonStanding.ACTIVE),
+        ),
+        with_chat=False,
+    )
+    nc, ts_live, access, people, dead_letters = env.nc, env.ts_live, env.access, env.people, env.service
     bob_dr = "dr_" + "B" * 43
     dlq_stream = dlq_stream_name(TEAM)
-    bob_result = json.dumps(
-        {"protocol": PROTOCOL, "kind": "task.result", "body": {"task_id": "t_bob", "delivery_ref": bob_dr}}
-    ).encode()
-    alice_person_copy = json.dumps(
-        {"protocol": PROTOCOL, "kind": "task.request", "body": {"task_id": "t_alice", "person": ALICE_REF}}
-    ).encode()
-    seq_bob = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "a" * 64), bob_result)
-    seq_alice = _store_in_stream(nc, dlq_stream, dlq_raw_subject(TEAM, "worker-host-1", "b" * 64), alice_person_copy)
-
-    departure = TeamPersonDepartureService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        people=people,
-        access_repository=access,
-        clock=lambda: NOW,
+    seq_bob = _store_raw(
+        nc,
+        "a" * 64,
+        json.dumps(
+            {"protocol": PROTOCOL, "kind": "task.result", "body": {"task_id": "t_bob", "delivery_ref": bob_dr}}
+        ).encode(),
+        runtime="worker-host-1",
     )
-    dead_letters = DeadLetterService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        access_repository=access,
-        people=people,
-        clock=lambda: NOW,
+    seq_alice = _store_raw(
+        nc,
+        "b" * 64,
+        json.dumps(
+            {"protocol": PROTOCOL, "kind": "task.request", "body": {"task_id": "t_alice", "person": ALICE_REF}}
+        ).encode(),
+        runtime="worker-host-1",
+    )
+    departure = TeamPersonDepartureService(
+        team_id=TEAM, live_fn=lambda: ts_live, people=people, access_repository=access, clock=lambda: NOW
     )
     ops = TeamPersonDataOperations(dead_letters=dead_letters, departure=departure, people=people)
 
-    # A compromised/faulty lead_host trying to attach active Bob's delivery_ref to departed Alice is refused.
-    malicious_frame = _verified_command(
-        "team.delete_person_data",
-        {"request_id": "req_c07_bad", "person": ALICE_REF, "delivery_refs": [bob_dr]},
-        roles=("lead_host",),
-        actor_person_ref=None,
+    # Compromised lead_host cannot attach active Bob's delivery_ref to departed Alice or call gateway-only
+    # delete_person_data (C33).
+    reply = await ops.handle_delete_person_data(
+        _delete_cmd("req_c07_bad", roles=("lead_host",), actor=None, delivery_refs=[bob_dr])
     )
-    reply = await ops.handle_delete_person_data(malicious_frame)
-    assert reply["outcome"] == "not_allowed"
-    assert access.list_departed_delivery_refs(TEAM, person_id=ALICE_ID) == frozenset()
-    assert seq_bob in nc.messages[dlq_stream]
-    assert seq_alice in nc.messages[dlq_stream]
-
-    # Periodic upkeep also keeps Bob's dr_-only copy untouched.
-    scan = await dead_letters.scan_raw_copies()
-    assert scan.departed_deleted == 1  # only Alice's person_ref copy
-    assert seq_bob in nc.messages[dlq_stream]
-    assert seq_alice not in nc.messages[dlq_stream]
-
-    # C33: team.delete_person_data is gateway-only; even a person-only lead_host frame is refused.
-    lead_only_frame = _verified_command(
-        "team.delete_person_data",
-        {"request_id": "req_c33_lead", "person": ALICE_REF},
-        roles=("lead_host",),
-        actor_person_ref=None,
+    assert (
+        reply["outcome"] == "not_allowed"
+        and access.list_departed_delivery_refs(TEAM, person_id=ALICE_ID) == frozenset()
     )
-    lead_reply = await ops.handle_delete_person_data(lead_only_frame)
-    assert lead_reply["outcome"] == "not_allowed"
+    assert seq_bob in nc.messages[dlq_stream] and seq_alice in nc.messages[dlq_stream]
+
+    assert (await dead_letters.scan_raw_copies()).departed_deleted == 1
+    assert seq_bob in nc.messages[dlq_stream] and seq_alice not in nc.messages[dlq_stream]
+
+    assert (await ops.handle_delete_person_data(_delete_cmd("req_c33_lead", roles=("lead_host",), actor=None)))[
+        "outcome"
+    ] == "not_allowed"
     assert seq_bob in nc.messages[dlq_stream]
 
 
@@ -2214,24 +1925,12 @@ async def test_c18_team_services_sweep_warns_and_notifies_admins_on_consumerless
 ) -> None:
     """C18: team_services periodic sweep warns and alerts administrators when UA1_EDGE_WORK holds messages for an edge with no consumer."""
 
-    nc = DlqFakeNatsConnection()
-    ts_live, _worker_live = _make_hosts(nc)
-    ts_live.trust.store.partition_count = 1
-    access = AccessRepository(_storage(tmp_path, "c18_edge.db"))
-    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,)))
-    people = PeopleDirectory(access, TEAM)
-    service = DeadLetterService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        access_repository=access,
-        people=people,
-        clock=lambda: NOW,
-    )
-
+    env = _make_dlq_env(tmp_path, db_name="c18_edge.db", persons=(_owner_admin(),), partition_count=1, with_chat=False)
+    nc, access, service = env.nc, env.access, env.service
     edge_stream = f"UA1_EDGE_WORK_{TEAM}"
     nc.streams[edge_stream] = {"created": "2026-10-20T00:00:00Z"}
     nc.consumers[edge_stream] = [
-        {"name": f"edge~{TEAM}~telegram", "config": {"filter_subject": f"ua.v1.{TEAM}.*.work.edge.telegram"}},
+        {"name": f"edge~{TEAM}~telegram", "config": {"filter_subject": f"ua.v1.{TEAM}.*.work.edge.telegram"}}
     ]
     nc.messages[edge_stream] = {
         1: {"subject": f"ua.v1.{TEAM}.lead-host-1.work.edge.chat", "data": b"orphaned-1", "time": "2026-10-28T00:00:00Z"},
@@ -2255,23 +1954,20 @@ async def test_c18_team_services_sweep_warns_and_notifies_admins_on_consumerless
         return resp
 
     nc.request = req_with_subjects  # type: ignore[method-assign]
-
     with caplog.at_level(logging.WARNING):
         await service.sweep_work_streams()
 
-    assert "event=protocol1_dlq_orphaned_edge_messages" in caplog.text
-    assert "edge=chat" in caplog.text
-    assert "messages=2" in caplog.text
-    notices = access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))
-    assert len(notices) == 1
-    notice, _ = notices[0]
-    assert notice.kind is AccessNoticeKind.QUEUED_MESSAGE_EXPIRING
-    assert "chat" in notice.title
-    assert "2 message(s)" in notice.summary
+    assert (
+        "event=protocol1_dlq_orphaned_edge_messages" in caplog.text
+        and "edge=chat" in caplog.text
+        and "messages=2" in caplog.text
+    )
+    notices = _admin_notices(access)
+    assert len(notices) == 1 and notices[0][0].kind is AccessNoticeKind.QUEUED_MESSAGE_EXPIRING
+    assert "chat" in notices[0][0].title and "2 message(s)" in notices[0][0].summary
 
-    # Repeat sweep is idempotent (no duplicate notice for the same first_seq).
     await service.sweep_work_streams()
-    assert len(access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))) == 1
+    assert len(_admin_notices(access)) == 1
 
 
 @pytest.mark.asyncio
@@ -2283,100 +1979,41 @@ async def test_c36_dead_letter_service_suppresses_chat_for_set_aside_admin_notif
     and never sends a chat copy back out (breaking any feedback loop), while still sending chat
     copies for non-admin person.notify frames."""
 
-    nc = DlqFakeNatsConnection()
-    ts_live, worker_live = _make_hosts(nc)
-    access = AccessRepository(_storage(tmp_path, "c36_loop.db"))
-    access.record_person(_person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,)))
-    people = PeopleDirectory(access, TEAM)
-    chat = RecordingChatSender()
-    service = DeadLetterService(
-        team_id=TEAM,
-        live_fn=lambda: ts_live,
-        access_repository=access,
-        people=people,
-        chat_sender=chat,
-        clock=lambda: NOW,
-    )
+    env = _make_dlq_env(tmp_path, db_name="c36_loop.db", persons=(_owner_admin(),))
+    nc, worker_live, access, chat, service = env.nc, env.worker_live, env.access, env.chat, env.service
 
-    # 1. Set-aside administrators person.notify (messages_set_aside + lead work_stuck):
-    #    Inbox notice is stored, warning logged, chat_sender NOT called!
-    admin_dlq_frame = json.dumps(
-        {
-            "protocol": PROTOCOL,
-            "kind": "person.notify",
-            "message_id": "019a0000-0000-7000-8000-00000000c361",
-            "body": {
-                "notice_id": "p1_dlq:loop_test:slack",
-                "recipient": {"type": "administrators"},
-                "text": "1 message(s) could not be handled and were set aside",
-                "urgency": "normal",
-                "reason": {"source": "code", "code": "messages_set_aside"},
-            },
-        }
-    ).encode("utf-8")
-    lead_admin_frame = json.dumps(
-        {
-            "protocol": PROTOCOL,
-            "kind": "person.notify",
-            "message_id": "019a0000-0000-7000-8000-00000000c362",
-            "body": {
-                "notice_id": "lead_stuck_notice_1",
-                "recipient": {"type": "administrators"},
-                "text": "Work is stuck waiting on tool access",
-                "urgency": "normal",
-                "reason": {"source": "code", "code": "work_stuck"},
-            },
-        }
-    ).encode("utf-8")
+    # 1. Set-aside administrators person.notify (messages_set_aside + work_stuck): Inbox stored, chat suppressed to
+    # break loop.
+    admin_dlq_frame = _notify_frame_bytes(
+        "019a0000-0000-7000-8000-00000000c361", "p1_dlq:loop_test:slack", {"type": "administrators"},
+        "1 message(s) could not be handled and were set aside", {"source": "code", "code": "messages_set_aside"},
+    )
+    lead_admin_frame = _notify_frame_bytes(
+        "019a0000-0000-7000-8000-00000000c362", "lead_stuck_notice_1", {"type": "administrators"},
+        "Work is stuck waiting on tool access", {"source": "code", "code": "work_stuck"},
+    )
     _, deliv1 = await _emit_set_aside_into_dlq(
-        nc,
-        worker_live,
-        raw_bytes=admin_dlq_frame,
-        reason="handler_failed",
-        original_subject=f"ua.v1.{TEAM}.team-services-1.work.edge.slack",
-        original_seq=101,
+        nc, worker_live, raw_bytes=admin_dlq_frame, reason="handler_failed",
+        original_subject=f"ua.v1.{TEAM}.team-services-1.work.edge.slack", original_seq=101,
     )
     _, deliv2 = await _emit_set_aside_into_dlq(
-        nc,
-        worker_live,
-        raw_bytes=lead_admin_frame,
-        reason="handler_failed",
-        original_subject=f"ua.v1.{TEAM}.lead-host-1.work.edge.slack",
-        original_seq=102,
+        nc, worker_live, raw_bytes=lead_admin_frame, reason="handler_failed",
+        original_subject=f"ua.v1.{TEAM}.lead-host-1.work.edge.slack", original_seq=102,
     )
     with caplog.at_level(logging.WARNING):
-        reported = await service.process_delivered_notices([deliv1, deliv2])
-    assert reported == 2
-    assert deliv1.ack_calls == 1 and deliv2.ack_calls == 1
-    assert len(access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))) == 1
-    assert chat.sent == []
+        assert await service.process_delivered_notices([deliv1, deliv2]) == 2
+    assert deliv1.ack_calls == 1 and deliv2.ack_calls == 1 and len(_admin_notices(access)) == 1 and chat.sent == []
     assert "event=protocol1_dlq_admin_notify_chat_suppressed" in caplog.text
 
-    # 2. A normal non-admin person.notify (targeting a person's delivery_ref) STILL triggers chat_sender.
-    user_notify_frame = json.dumps(
-        {
-            "protocol": PROTOCOL,
-            "kind": "person.notify",
-            "message_id": "019a0000-0000-7000-8000-00000000c363",
-            "body": {
-                "notice_id": "user_notice_1",
-                "recipient": {"type": "delivery_ref", "delivery_ref": "dr_alice_0123456789abcdef"},
-                "text": "Your scheduled summary is ready",
-                "urgency": "normal",
-                "reason": {"source": "agent", "note": "scheduled_update"},
-            },
-        }
-    ).encode("utf-8")
-    _, deliv3 = await _emit_set_aside_into_dlq(
-        nc,
-        worker_live,
-        raw_bytes=user_notify_frame,
-        reason="handler_failed",
-        original_subject=f"ua.v1.{TEAM}.lead-host-1.work.edge.web",
-        original_seq=103,
+    # 2. Normal non-admin person.notify (delivery_ref) STILL triggers chat_sender.
+    user_notify_frame = _notify_frame_bytes(
+        "019a0000-0000-7000-8000-00000000c363", "user_notice_1",
+        {"type": "delivery_ref", "delivery_ref": "dr_alice_0123456789abcdef"},
+        "Your scheduled summary is ready", {"source": "agent", "note": "scheduled_update"},
     )
-    reported_user = await service.process_delivered_notices([deliv3])
-    assert reported_user == 1
-    assert deliv3.ack_calls == 1
-    assert len(chat.sent) == 1
-    assert len(access.notices_for(TEAM, person_id=ADMIN_ID, roles=(PERSON_ROLE_ADMIN,))) == 2
+    _, deliv3 = await _emit_set_aside_into_dlq(
+        nc, worker_live, raw_bytes=user_notify_frame, reason="handler_failed",
+        original_subject=f"ua.v1.{TEAM}.lead-host-1.work.edge.web", original_seq=103,
+    )
+    assert await service.process_delivered_notices([deliv3]) == 1 and deliv3.ack_calls == 1
+    assert len(chat.sent) == 1 and len(_admin_notices(access)) == 2
