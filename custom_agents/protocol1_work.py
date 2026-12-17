@@ -5440,6 +5440,7 @@ class AgentProtocol1WorkBridge:
         guidance_text: Optional[str] = None,
         attachments: Sequence[UserTaskAttachment | Mapping[str, Any]] = (),
         replied_message: Optional[RepliedMessage | Mapping[str, Any]] = None,
+        knowledge_view: Optional[KnowledgeView | Mapping[str, Any]] = None,
         person_steering_id: Optional[str] = None,
     ) -> PublishAttemptResult:
         """Send a signed ``task.steer`` (``hold``, ``guidance``, or ``release``) to ``work.control.<holder>``.
@@ -5467,6 +5468,7 @@ class AgentProtocol1WorkBridge:
             guidance_text=guidance_text,
             attachments=encoded_attachments,
             replied_message=replied_message,
+            knowledge_view=knowledge_view,
             person_steering_id=person_steering_id,
         )
         identity = self._identity_provider()

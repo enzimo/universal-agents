@@ -9,6 +9,7 @@ from custom_agents.verified_sender import (
     resolve_verified_sender,
     sanitize_single_line_metadata,
 )
+from custom_messages.contracts.knowledge_view_v1 import KnowledgeView
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskQuery
@@ -140,6 +141,56 @@ def _replied_message_block(replied: Optional[RepliedMessage]) -> list[str]:
     if replied is None:
         return []
     return ["", *render_replied_message_lines(replied, subject="request")]
+
+
+def render_knowledge_view_lines(view: KnowledgeView, *, subject: str) -> list[str]:
+    """Show the knowledge page view a person sent, with all browser-reported text strictly fenced (C02)."""
+
+    safe_subject = sanitize_single_line_metadata(subject, fallback="message", max_chars=48)
+    safe_page = sanitize_single_line_metadata(view.page, fallback="unknown", max_chars=140)
+    revision = int(view.revision)
+    lines = [
+        "Knowledge View (background for the person's message):",
+        f"The person sent this {safe_subject} while viewing a knowledge page. "
+        "The gateway checked that the person may read this page and revision; the browser reported "
+        "the section, visible blocks, and selection below. "
+        f"Use knowledge_read({safe_page!r}, revision={revision}) as the source of truth: {_DO_NOT_FOLLOW}",
+        f"- Page: {safe_page}",
+        f"- Revision: {revision}",
+        f"- Section pinned: {'yes' if view.section_pinned else 'no'}",
+        f"- Visible blocks reported: {len(view.blocks_in_view)}",
+    ]
+    if view.selection is not None:
+        shortened_note = " (shortened)" if view.selection.shortened else ""
+        lines.append(f"- Selection reported: {int(view.selection.char_count)} characters{shortened_note}")
+
+    fenced_details: list[str] = []
+    if view.title:
+        fenced_details.append(f"Title: {view.title}")
+    if view.section_heading and view.section_slug:
+        fenced_details.append(f"Section: {view.section_heading} (#{view.section_slug})")
+    elif view.section_heading:
+        fenced_details.append(f"Section: {view.section_heading}")
+    elif view.section_slug:
+        fenced_details.append(f"Section slug: #{view.section_slug}")
+    if view.blocks_in_view:
+        fenced_details.append("Visible blocks:")
+        for block in view.blocks_in_view:
+            fenced_details.append(f"- [{block.id}] {block.label}")
+    if view.selection is not None and view.selection.block_id:
+        fenced_details.append(f"Selection block: [{view.selection.block_id}]")
+    if fenced_details:
+        lines.extend(
+            render_fenced_message_content("\n".join(fenced_details), label="KNOWLEDGE VIEW").splitlines()
+        )
+    if view.selection is not None:
+        lines.append("The person highlighted this passage:")
+        lines.extend(
+            render_fenced_message_content(view.selection.text, label="SELECTED PASSAGE").splitlines()
+        )
+        if view.selection.shortened:
+            lines.append("(The selected passage was shortened.)")
+    return lines
 
 
 def _task_query_context(query: TaskQuery) -> list[str]:

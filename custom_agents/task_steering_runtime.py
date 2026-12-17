@@ -467,6 +467,7 @@ async def send_task_steer(
     guidance_text: Optional[str] = None,
     attachments: Sequence[UserTaskAttachment | Mapping[str, Any]] = (),
     replied_message: Optional[Any] = None,
+    knowledge_view: Optional[Any] = None,
     person_steering_id: Optional[str] = None,
 ) -> Any:
     """Send a signed protocol 1 ``task.steer`` (``hold``, ``guidance``, or ``release``) to ``holder_agent_id`` (A2)."""
@@ -483,6 +484,7 @@ async def send_task_steer(
         guidance_text=guidance_text,
         attachments=attachments,
         replied_message=replied_message,
+        knowledge_view=knowledge_view,
         person_steering_id=person_steering_id,
     )
 
@@ -1803,6 +1805,7 @@ async def apply_person_task_steer(
             conversation_id=conversation_id,
             guidance_text=text,
             replied_message=decoded.replied_message,
+            knowledge_view=getattr(decoded, "knowledge_view", None),
             idempotency_key=decoded.steer_id,
         )
         return await _take_interrupt_response(agent, task_info, answer, decoded.steer_id, channel) or "answer_refused"
@@ -1834,6 +1837,7 @@ async def apply_person_task_steer(
         conversation_id=conversation_id,
         guidance_text=text,
         replied_message=decoded.replied_message,
+        knowledge_view=getattr(decoded, "knowledge_view", None),
         status=TaskSteeringStatus.ACCEPTED,
         idempotency_key=decoded.steer_id,
     )
