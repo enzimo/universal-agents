@@ -1,4 +1,4 @@
-"""Pure, side-effect-free custody transition state machine (DS, Phase 3C A1).
+"""Pure, side-effect-free custody transition state machine.
 
 Separates deterministic claim, release/handback, and reassignment/handoff decision
 rules from SQL row locking, replay-ledger writes, and durable outbox insertion in

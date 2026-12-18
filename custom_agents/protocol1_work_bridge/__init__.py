@@ -1,4 +1,4 @@
-"""Decomposed collaborator classes for ``build_agent_protocol1_work_bridge`` (Phase 3C A2)."""
+"""Decomposed collaborator classes for ``build_agent_protocol1_work_bridge``."""
 
 from __future__ import annotations
 

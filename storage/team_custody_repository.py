@@ -2202,7 +2202,7 @@ class TeamCustodyRepository:
                     task_id,
                 ),
             )
-        else:  # refresh_holder_noop
+        elif plan.update_kind == "refresh_holder_noop":
             conn.execute(
                 f"""UPDATE {TEAM_CUSTODY_TABLE}
                     SET custody_sequence = {p},
@@ -2211,6 +2211,8 @@ class TeamCustodyRepository:
                     WHERE team_id = {p} AND task_id = {p}""",
                 (plan.next_custody_sequence, now_text, team_id, task_id),
             )
+        else:
+            raise AssertionError(f"Unhandled custody claim update_kind: {plan.update_kind!r}")
 
         if plan.delete_pending_access_withdrawals:
             self._delete_pending_access_withdrawals_on_conn(conn, team_id, task_id)
@@ -3229,7 +3231,7 @@ class TeamCustodyRepository:
                 self._finish_tx(conn, plan.tx)
                 return CustodyTransitionResult(plan.applied, updated, None, status)
 
-            if plan.action == "transition_edge_failed":
+            elif plan.action == "transition_edge_failed":
                 conn.execute(
                     f"""UPDATE {TEAM_CUSTODY_TABLE}
                         SET state = {p},
@@ -3271,39 +3273,41 @@ class TeamCustodyRepository:
                 )
                 self._finish_tx(conn, plan.tx)
                 return CustodyTransitionResult(plan.applied, updated, outbox_entry, status)
-
-            conn.execute(
-                f"""UPDATE {TEAM_CUSTODY_TABLE}
-                    SET state = {p},
-                        progress_state = {p},
-                        prior_holder_agent_id = {p},
-                        last_handback_id = {p},
-                        custody_token = {p},
-                        holder_agent_id = NULL,
-                        holder_runtime_id = NULL,
-                        holder_agent_type = NULL,
-                        holder_session_id = NULL,
-                        custody_window_json = NULL,
-                        from_checkpoint_json = {p},
-                        team_view_sequence = team_view_sequence + 1,
-                        team_view_dirty = 1,
-                        updated_at = {p}
-                    WHERE team_id = {p} AND task_id = {p}""",
-                (
-                    plan.next_state,
-                    plan.next_progress_state,
-                    plan.prior_holder_agent_id,
-                    normalized_handback_id,
-                    plan.next_custody_token,
-                    plan.next_from_checkpoint_json,
-                    now_text,
-                    team_id,
-                    task_id,
-                ),
-            )
-            updated = self._select_one(conn, team_id, task_id)
-            self._finish_tx(conn, plan.tx)
-            return CustodyTransitionResult(plan.applied, updated, None, status)
+            elif plan.action == "transition_handed_back":
+                conn.execute(
+                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                        SET state = {p},
+                            progress_state = {p},
+                            prior_holder_agent_id = {p},
+                            last_handback_id = {p},
+                            custody_token = {p},
+                            holder_agent_id = NULL,
+                            holder_runtime_id = NULL,
+                            holder_agent_type = NULL,
+                            holder_session_id = NULL,
+                            custody_window_json = NULL,
+                            from_checkpoint_json = {p},
+                            team_view_sequence = team_view_sequence + 1,
+                            team_view_dirty = 1,
+                            updated_at = {p}
+                        WHERE team_id = {p} AND task_id = {p}""",
+                    (
+                        plan.next_state,
+                        plan.next_progress_state,
+                        plan.prior_holder_agent_id,
+                        normalized_handback_id,
+                        plan.next_custody_token,
+                        plan.next_from_checkpoint_json,
+                        now_text,
+                        team_id,
+                        task_id,
+                    ),
+                )
+                updated = self._select_one(conn, team_id, task_id)
+                self._finish_tx(conn, plan.tx)
+                return CustodyTransitionResult(plan.applied, updated, None, status)
+            else:
+                raise AssertionError(f"Unhandled custody handback action: {plan.action!r}")
 
     def record_task_progress_or_account_copy(
         self,
@@ -4231,7 +4235,7 @@ class TeamCustodyRepository:
                     self.dialect,
                     {"outcome": "ok", "custody_token": plan.next_custody_token, "holder": plan.reply_holder},
                 )
-            else:
+            elif plan.action == "reassign_pool":
                 conn.execute(
                     f"""UPDATE {TEAM_CUSTODY_TABLE}
                         SET state = {p},
@@ -4279,6 +4283,8 @@ class TeamCustodyRepository:
                     self.dialect,
                     {"outcome": "ok", "custody_token": plan.next_custody_token},
                 )
+            else:
+                raise AssertionError(f"Unhandled custody reassign action: {plan.action!r}")
             self._finish_tx(conn, plan.tx)
             return CustodyDecideResult(
                 reply=reply,

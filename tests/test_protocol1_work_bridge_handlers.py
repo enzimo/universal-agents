@@ -1,4 +1,4 @@
-"""Unit tests for the decomposed Protocol 1 work bridge collaborator classes (Phase 3C A2, CP2a)."""
+"""Unit tests for the decomposed Protocol 1 work bridge collaborator classes."""
 
 from __future__ import annotations
 
@@ -803,7 +803,7 @@ async def test_control_handler_unattached_collaborators_fail_fast(tmp_path: Path
 
 
 def test_build_agent_protocol1_work_bridge_is_thin_composition_factory() -> None:
-    """Phase 3C A2 invariant: build_agent_protocol1_work_bridge stays <= 200 AST lines (C20)."""
+    """Keep build_agent_protocol1_work_bridge as a thin composition factory (<= 200 AST lines)."""
 
     src = (Path(__file__).resolve().parents[1] / "custom_agents" / "protocol1_work.py").read_text(
         encoding="utf-8"
@@ -928,7 +928,7 @@ async def test_access_decision_task_lock_uses_public_control_coordinator_and_war
 
 
 def test_message_envelope_audit_zero_wire_imports_and_v09_v010_roundtrip() -> None:
-    """Phase 3C A3 (Option 1): MessageEnvelope has zero wire-layer imports and opens v0.9/v0.10 persisted JSON."""
+    """MessageEnvelope has zero wire-layer imports and still reads envelopes stored by 0.9.x and 0.10.x."""
 
     repo_root = Path(__file__).resolve().parents[1]
     wire_dirs = (

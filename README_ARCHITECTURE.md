@@ -127,14 +127,14 @@ never imported by them) and ends with `assert_ports_wired(ProcessKind.*)` so any
 missing binding fails startup synchronously before NATS subscriptions, HTTP servers,
 or worker pools start (`tests/test_runtime_port_wiring.py`).
 
-### Core runtime decomposition (custody FSM, Protocol 1 work bridge, and `MessageEnvelope`)
+### Core runtime decomposition (custody state machine, Protocol 1 work bridge, and `MessageEnvelope`)
 
 Three core runtime boundaries are separated so state transitions, message routing,
 and persistence remain independently testable without SQL or NATS coupling:
 
 - **Pure custody transition state machine (`storage/team_custody_fsm.py`):**
   All claim, handback, and reassignment decision rules (fencing tokens, idempotent
-  replays, withdrawal/terminal/capacity refusals, takeover handoffs, and transaction
+  replays, withdrawal and terminal refusals, takeover handoffs, and transaction
   commit/rollback/replay directives) live as pure, side-effect-free functions
   (`decide_claim_transition`, `decide_handback_transition`,
   `decide_reassign_transition`) verified by exhaustive transition-table tests
@@ -143,7 +143,7 @@ and persistence remain independently testable without SQL or NATS coupling:
   SQLite/PostgreSQL transactions with unchanged table schemas and stored rows.
 - **Decomposed Protocol 1 work bridge (`custom_agents/protocol1_work_bridge/`):**
   `build_agent_protocol1_work_bridge()` in `custom_agents/protocol1_work.py` is a
-  thin composition factory (`<= 200` lines) wiring five cohesive DP3 collaborator
+  thin composition factory (`<= 200` lines) wiring five focused collaborator
   classes plus a pure leaf helper module:
   - `AgentBridgeHostContext` (`context.py`): host/repository/lock setup, read-only
     `blob_store`, topology/lead resolution, and bridge binding;
@@ -176,8 +176,8 @@ and persistence remain independently testable without SQL or NATS coupling:
   person-departure clean-up. `MessageEnvelope` stays intentionally as the
   in-process runtime message container across `assistant_gateway/` and `custom_agents/`
   and as the persisted JSON payload format in `agent_deferred_messages.messages_json`
-  and `gateway_deliveries.payload_json`, preserving forward-compatible in-place
-  upgrades across v0.9 and v0.10.x without schema churn.
+  and `gateway_deliveries.payload_json`, so the current release still reads envelopes
+  stored by 0.9.x and earlier 0.10.x releases without schema churn.
 
 ## How a request runs
 
@@ -9938,7 +9938,7 @@ frames, and adds zero-turn fixed-message reminders:
   `holder_agent_id` when `decisions_ahead` closes the root row (`decision_ahead_forwarded_at` /
   `decision_ahead_result_forwarded`) and accepts a matching late lead `completed`/`partial` root
   `task.result` copy idempotently without creating former-holder or late-work rows;
-  (2) the lead (`custom_agents/protocol1_work.py::_root_already_forwarded_by_decision_ahead`)
+  (2) the lead (`custom_agents/protocol1_work_bridge/helpers.py::root_already_forwarded_by_decision_ahead`)
   consults both durable root custody state and its paged `WorkLedger` (`decision_ahead_used`
   facts) before publishing a root `task.result`; and
   (3) the gateway (`gateway_requests` in `storage/gateway_state_repository.py` and

@@ -1,4 +1,4 @@
-"""Characterization and exhaustive transition-table tests for team custody transitions (Phase 3C A1, C03, C07-C09).
+"""Characterization and exhaustive transition-table tests for team custody transitions.
 
 These tests pin the exact full-row column deltas and every side table
 (``protocol1_replay_ledger``, ``protocol1_durable_outbox``, ``team_services_former_holders``,
@@ -2262,7 +2262,7 @@ def test_handback_seed_conflict_reselect_none_rolls_back_task_unknown(
 
 
 # ---------------------------------------------------------------------------
-# 4. Pure FSM exact transition-table tests (CP1b, A1, C10, C11)
+# 4. Pure state-machine exact transition-table tests
 # ---------------------------------------------------------------------------
 
 
@@ -2806,3 +2806,108 @@ def test_pure_fsm_reassign_exact_transition_table() -> None:
         claimed_row, ReassignInput("t", 2, "agent", "w2", False, expected_custody_sequence=4)
     )
     assert (seq_plan.action, seq_plan.tx, seq_plan.current_custody_sequence) == ("sequence_changed", "rollback", 5)
+
+
+def test_pure_fsm_module_has_no_io_clock_calls_or_mutable_globals() -> None:
+    """Enforce purity of storage/team_custody_fsm.py: stdlib value types only, zero clock/I/O calls, zero mutable globals."""
+    import ast
+    from pathlib import Path
+
+    fsm_path = Path(__file__).resolve().parents[1] / "storage" / "team_custody_fsm.py"
+    tree = ast.parse(fsm_path.read_text(encoding="utf-8"), filename=str(fsm_path))
+
+    allowed_imports = {"__future__", "dataclasses", "datetime", "typing"}
+    forbidden_calls = {"now", "utcnow", "today", "time", "monotonic", "perf_counter", "open", "print"}
+    mutable_ctors = {"dict", "list", "set", "defaultdict", "deque", "WeakKeyDictionary"}
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                assert root in allowed_imports, f"Disallowed import in team_custody_fsm.py:{node.lineno}: {alias.name}"
+        elif isinstance(node, ast.ImportFrom):
+            root = (node.module or "").split(".", 1)[0]
+            assert node.level == 0 and root in allowed_imports, (
+                f"Disallowed from-import in team_custody_fsm.py:{node.lineno}: {node.module}"
+            )
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute):
+                assert node.func.attr not in forbidden_calls, (
+                    f"Disallowed clock/I/O call .{node.func.attr}() at team_custody_fsm.py:{node.lineno}"
+                )
+            elif isinstance(node.func, ast.Name):
+                assert node.func.id not in forbidden_calls, (
+                    f"Disallowed call {node.func.id}() at team_custody_fsm.py:{node.lineno}"
+                )
+
+    for stmt in tree.body:
+        value: Optional[ast.expr] = None
+        target_name: Optional[str] = None
+        if isinstance(stmt, ast.Assign):
+            value = stmt.value
+            if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                target_name = stmt.targets[0].id
+        elif isinstance(stmt, ast.AnnAssign):
+            value = stmt.value
+            if isinstance(stmt.target, ast.Name):
+                target_name = stmt.target.id
+        if value is None:
+            continue
+        if target_name == "__all__" and isinstance(value, (ast.List, ast.Tuple)):
+            assert all(isinstance(el, ast.Constant) and isinstance(el.value, str) for el in value.elts)
+            continue
+        assert not isinstance(value, (ast.Dict, ast.List, ast.Set)), (
+            f"Mutable module-level container literal at team_custody_fsm.py:{stmt.lineno}"
+        )
+        if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+            assert value.func.id not in mutable_ctors, (
+                f"Mutable module-level container call {value.func.id}() at team_custody_fsm.py:{stmt.lineno}"
+            )
+
+
+def test_claim_plan_sql_dispatch_rejects_unknown_update_kind(tmp_path: Path) -> None:
+    """Verify _apply_claim_plan_sql raises AssertionError on an unhandled update_kind rather than falling through."""
+    from storage.config import SqliteStorageSettings, StorageSettings
+    from storage.team_custody_fsm import ClaimInput, ClaimTransitionPlan
+    from storage.team_custody_repository import TeamCustodyRepository
+
+    repo = TeamCustodyRepository(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "exhaust.db")))
+    )
+    bogus_plan = ClaimTransitionPlan(
+        decision="confirmed",
+        reason="",
+        update_kind="unexpected_kind",  # type: ignore[arg-type]
+        next_state=STATE_CLAIMED,
+        next_progress_state="running",
+        next_custody_token=1,
+        next_custody_sequence=1,
+        team_view_delete_after=None,
+        ended_at=None,
+        delete_pending_access_withdrawals=False,
+        deliver_pending_access_withdrawals=False,
+        former_holder=None,
+        outbox_kind="confirmed",
+        moved_reason=None,
+    )
+    claim_input = ClaimInput(
+        claimant_agent_id="worker_1",
+        claimant_runtime_id="host_1",
+        claimant_agent_type="coder",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"coder"}),
+        claimant_session_role="worker",
+        claimant_session_id="sess_1",
+        custody_window_json=None,
+        now_utc=NOW,
+    )
+    with pytest.raises(AssertionError, match="Unhandled custody claim update_kind"):
+        repo._apply_claim_plan_sql(
+            None,
+            team_id="team_a",
+            task_id="task_1",
+            row=_FakeCustodyRow(),  # type: ignore[arg-type]
+            claim_input=claim_input,
+            plan=bogus_plan,
+            now_text=NOW.isoformat(),
+        )

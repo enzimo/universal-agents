@@ -1620,7 +1620,7 @@ class GatewayProtocol1WorkBridge:
 
     @property
     def blob_store(self) -> Optional[BlobStore]:
-        """Read-only access to the Protocol 1 blob store bound to this gateway work bridge (Phase 3C A2)."""
+        """Read-only access to the Protocol 1 blob store bound to this gateway work bridge."""
 
         return self._blob_store
 

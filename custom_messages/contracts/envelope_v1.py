@@ -1,6 +1,6 @@
 """In-process runtime message containers (``CommsMessage`` / ``MessageEnvelope``).
 
-Audit status (Phase 3C):
+Usage boundary:
 - **Zero Protocol 1 NATS wire usage:** All inter-process NATS/JetStream frames use the typed
   ``contracts/messages/v1/`` bodies in ``custom_messages.wire.*``; ``MessageEnvelope`` is never
   transmitted as a wire contract. Dead-letter streams may still hold legacy ``MessageEnvelope``
@@ -9,8 +9,8 @@ Audit status (Phase 3C):
 - **Active in-process & local-persistence container:** ``MessageEnvelope`` remains the active
   in-process runtime message wrapper across ``assistant_gateway/`` and ``custom_agents/`` and
   the JSON format stored in ``agent_deferred_messages.messages_json`` and
-  ``gateway_deliveries.payload_json`` (preserving forward compatibility for v0.9 and v0.10.x
-  in-place upgrades).
+  ``gateway_deliveries.payload_json``, so the current release still reads envelopes stored by
+  0.9.x and earlier 0.10.x releases.
 """
 
 from typing import Annotated, Literal, Optional, Union
