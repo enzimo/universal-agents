@@ -187,8 +187,12 @@ and persistence remain independently testable without SQL or NATS coupling:
 Every production SQL table has one owning module in `storage/` for table creation and
 all literal writes; non-owner writes are limited to the four pinned exception kinds
 below (whose dynamic `DELETE` and departure hold-restore exceptions still delete from
-or restore into `completed_tasks`, `objectives`, `plans`, `conversation_*`,
-`execution_run_attempts`, and `memory_review_jobs`).
+or restore into tables owned by other modules, including `completed_tasks`,
+`objectives`, `plans`, `conversation_*`, `execution_run_attempts`, and
+`memory_review_jobs`, alongside `access_*`, `knowledge_*`, `pinned_memory_*`, and
+other tables; see `_ALLOWED_DYNAMIC_BULK_DELETER_TABLES` in
+`tests/test_runtime_architecture_boundaries.py` and `_HOLDABLE_TABLES` in
+`storage/person_departure_repository.py` for the full per-module lists).
 Multi-table workflows that must commit or roll back in one transaction — including
 manager row retention (`storage/manager_retention.py`), execution retention
 (`storage/execution_retention.py`), history clean-up
