@@ -695,13 +695,16 @@ class _RelationalKnowledgeRepository:
         terms: list[str],
         page_type: str = "",
         tag: str = "",
+        exclude_tags: tuple[str, ...] = (),
         limit: int,
         offset: int = 0,
         status: PageStatus = PageStatus.ACTIVE,
     ) -> list[SearchHit]:
         """Pages matching all ``terms`` (any term when that finds too few); recent pages without terms."""
 
-        where, params = self._visible_pages_filter(team_id, reader_person_id, spaces, page_type, tag, status)
+        where, params = self._visible_pages_filter(
+            team_id, reader_person_id, spaces, page_type, tag, status, exclude_tags=exclude_tags
+        )
         with self._connect() as conn:
             if not terms:
                 p = self._dialect.bind
@@ -728,6 +731,7 @@ class _RelationalKnowledgeRepository:
     def count_pages(
         self, *, team_id: str, reader_person_id: str, spaces: tuple[KnowledgeSpace, ...], terms: list[str],
         status: PageStatus = PageStatus.ACTIVE, page_type: str = "", tag: str = "",
+        exclude_tags: tuple[str, ...] = (),
     ) -> int:
         """How many pages ``search`` finds for these terms and filters, for paged lists (the Web Chat Knowledge page).
 
@@ -736,7 +740,9 @@ class _RelationalKnowledgeRepository:
         include every all-word match, so their count is the widened total).
         """
 
-        where, params = self._visible_pages_filter(team_id, reader_person_id, spaces, page_type, tag, status)
+        where, params = self._visible_pages_filter(
+            team_id, reader_person_id, spaces, page_type, tag, status, exclude_tags=exclude_tags
+        )
         with self._connect() as conn:
             if not terms:
                 row = conn.execute(f"SELECT COUNT(*) AS total FROM knowledge_pages p WHERE {where}", params).fetchone()
@@ -759,6 +765,8 @@ class _RelationalKnowledgeRepository:
         page_type: str,
         tag: str,
         status: PageStatus = PageStatus.ACTIVE,
+        *,
+        exclude_tags: tuple[str, ...] = (),
     ) -> tuple[str, tuple[Any, ...]]:
         """Pages of the requested status and spaces; personal pages only for their own person."""
 
@@ -790,7 +798,48 @@ class _RelationalKnowledgeRepository:
             # Tags are slugs (letters, digits, hyphens), so no LIKE wildcard can appear.
             clauses.append(f"p.tags_json LIKE {p}")
             params.append(f'%"{tag}"%')
+        for excluded_tag in exclude_tags:
+            if excluded_tag:
+                clauses.append(f"p.tags_json NOT LIKE {p}")
+                params.append(f'%"{excluded_tag}"%')
         return " AND ".join(clauses), tuple(params)
+
+    def list_personal_pages_by_slug_prefix(
+        self,
+        *,
+        team_id: str,
+        owner_person_id: str,
+        slug_prefix: str,
+        status: PageStatus = PageStatus.ACTIVE,
+        limit: int = 200,
+    ) -> list[KnowledgePage]:
+        """List one person's personal pages whose slug starts with ``slug_prefix``.
+
+        ``slug_prefix`` must be a normalized slug prefix (lowercase ASCII letters,
+        digits, and hyphens only) so it contains no SQL LIKE wildcards.
+        """
+        if not owner_person_id or not slug_prefix:
+            return []
+        p = self._dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM knowledge_pages
+                WHERE team_id = {p} AND space = {p} AND owner_person_id = {p}
+                  AND status = {p} AND slug LIKE {p}
+                ORDER BY slug ASC
+                LIMIT {p}
+                """,
+                (
+                    team_id,
+                    KnowledgeSpace.PERSONAL.value,
+                    owner_person_id,
+                    status.value,
+                    f"{slug_prefix}%",
+                    int(limit),
+                ),
+            ).fetchall()
+        return [self._page(row) for row in rows]
 
     def backlinks(self, page: KnowledgePage, *, reader_person_id: str, limit: int) -> list[KnowledgePage]:
         """Active pages the reader may see that link to ``page``."""

@@ -53,6 +53,7 @@ from custom_messages.records.knowledge import (
     CODE_EXISTS,
     CODE_INVALID,
     CODE_MERGED,
+    CODE_NOT_ALLOWED,
     CODE_NOT_FOUND,
     CODE_NOT_PENDING,
     CODE_REVIEW_REQUIRED,
@@ -94,6 +95,16 @@ from ua_kernel.knowledge.vocabulary import (
 from knowledge_base.component_fences import validate_ua_component_fences
 from runtime_settings.knowledge import KnowledgeSettings
 from ua_kernel.knowledge.limits import KnowledgeWriteLimits
+from visual_language.ask_conversation import (
+    ASK_CONVERSATION_PART_TAG,
+    ASK_CONVERSATION_TAG,
+    AskConversationMeta,
+    AskConversationValidationError,
+    SAVED_ASK_CONVERSATION_TAGS,
+    is_saved_ask_conversation_body,
+    resolve_ask_conversation_lenient,
+    validate_ask_conversation_front_matter,
+)
 from visual_language.components import ComponentValidationError
 from visual_language.design import DesignValidationError, validate_page_design
 
@@ -479,14 +490,7 @@ class KnowledgeService:
             )
         if base_revision and current is None:
             raise KnowledgeError(CODE_NOT_FOUND, f"There is no page named {key.reference()} to edit.")
-        if current is not None and current.revision != base_revision:
-            raise KnowledgeError(
-                CODE_CONFLICT,
-                f"{key.reference()} changed since you read it: it is at revision {current.revision}, not "
-                f"{base_revision}. Read it again, merge your change, and save with the new revision.",
-                {"page_id": current.page_id, "current_revision": current.revision},
-            )
-        page_draft = self._draft(draft, current)
+        page_draft = self._prepare_write_draft(key, current, draft, base_revision=base_revision)
         change_kind = ChangeKind.CREATE if current is None else (
             ChangeKind.RESTORE if current.status is PageStatus.ARCHIVED else ChangeKind.EDIT
         )
@@ -541,11 +545,238 @@ class KnowledgeService:
             {"page_id": target.page_id, "redirects_to": target.reference()},
         )
 
+    def _prepare_write_draft(
+        self,
+        key: PageKey,
+        current: Optional[KnowledgePage],
+        draft: DraftInput,
+        *,
+        base_revision: int,
+    ) -> PageDraft:
+        if current is not None and _is_saved_ask_page(current):
+            if current.status is not PageStatus.ARCHIVED:
+                raise KnowledgeError(
+                    CODE_NOT_ALLOWED,
+                    "Saved Ask conversation pages are read-only and cannot be edited. "
+                    "You can still archive this page.",
+                    {"page_id": current.page_id},
+                )
+            if current.revision != base_revision:
+                raise KnowledgeError(
+                    CODE_CONFLICT,
+                    f"{key.reference()} changed since you read it: it is at revision {current.revision}, not "
+                    f"{base_revision}. Read it again before restoring it.",
+                    {"page_id": current.page_id, "current_revision": current.revision},
+                )
+            return _saved_ask_unchanged_restore_draft(current, draft)
+        if current is not None and current.revision != base_revision:
+            raise KnowledgeError(
+                CODE_CONFLICT,
+                f"{key.reference()} changed since you read it: it is at revision {current.revision}, not "
+                f"{base_revision}. Read it again, merge your change, and save with the new revision.",
+                {"page_id": current.page_id, "current_revision": current.revision},
+            )
+        page_draft = self._draft(draft, current)
+        _require_no_saved_ask_metadata(page_draft, raw_body=draft.body or "")
+        return page_draft
+
+    def save_ask_conversation(
+        self,
+        actor: KnowledgeActor,
+        slug: str,
+        draft: DraftInput,
+        *,
+        command_outcome: Optional[CommandOutcome] = None,
+    ) -> WriteResult:
+        """Trusted save path for a signed-in person's Ask conversation page.
+
+        Always writes into ``actor.work_person_id``'s personal space, strictly
+        validates the ``ask_conversation:`` front-matter block and reserved tag,
+        replaces an existing saved page at the same slug when ``thread_id``
+        matches (returning unchanged pages without bumping revision), and
+        archives stale trailing parts when a split conversation shrinks (C02, C09).
+        """
+        self._require_enabled()
+        key = self._saved_ask_key(actor, slug, draft)
+        page_draft, meta = self._saved_ask_draft(draft)
+        self._require_not_blocked(
+            actor, _page_texts(key, page_draft), page_id="", action=WriteAction.CREATE
+        )
+        page, replaced = self._upsert_saved_ask_page(
+            actor, key, page_draft, meta, command_outcome=command_outcome
+        )
+        archived_trailing = 0
+        if meta.part is None or meta.part == 1:
+            archived_trailing = self._archive_stale_ask_conversation_parts(
+                actor,
+                base_slug=key.slug,
+                thread_id=meta.thread_id,
+                keep_part_count=meta.part_count if meta.part_count is not None else 1,
+            )
+        self._logger.info(
+            "Saved Ask conversation page. event=knowledge_ask_conversation_saved "
+            "team_id=%s page_id=%s slug=%s revision=%s replaced=%s archived_trailing_parts=%s",
+            actor.team_id,
+            page.page_id,
+            page.slug,
+            page.revision,
+            replaced,
+            archived_trailing,
+        )
+        return WriteResult(page=page)
+
+    def _saved_ask_key(self, actor: KnowledgeActor, slug: str, draft: DraftInput) -> PageKey:
+        if not actor.is_person or not actor.work_person_id:
+            raise KnowledgeError(
+                CODE_NOT_ALLOWED,
+                "Only a signed-in person's Ask conversation save can write a saved conversation page.",
+            )
+        raw_slug = (slug or "").strip()
+        normalized_slug = slugify(raw_slug)
+        if not normalized_slug or normalized_slug != raw_slug:
+            raise KnowledgeError(
+                CODE_INVALID,
+                "Saved Ask conversation page name must be a valid lowercase page slug.",
+            )
+        metadata = (normalized_slug, *(str(tag) for tag in draft.tags or ()))
+        self._require_not_blocked(actor, metadata, page_id="", action=WriteAction.CREATE)
+        key = PageKey(actor.team_id, KnowledgeSpace.PERSONAL, actor.work_person_id, normalized_slug)
+        redirect = self._repository.get_redirect_target(key)
+        if redirect is not None:
+            raise KnowledgeError(
+                CODE_MERGED,
+                f"{key.reference()} was merged into {redirect.reference()}, and its name now leads there.",
+                {"page_id": redirect.page_id, "redirects_to": redirect.reference()},
+            )
+        return key
+
+    def _upsert_saved_ask_page(
+        self,
+        actor: KnowledgeActor,
+        key: PageKey,
+        page_draft: PageDraft,
+        meta: AskConversationMeta,
+        *,
+        command_outcome: Optional[CommandOutcome],
+    ) -> tuple[KnowledgePage, bool]:
+        current = self._repository.get_page(key)
+        if current is None:
+            page = self._repository.apply_page_change(
+                self._change(
+                    key, 0, page_draft, PageStatus.ACTIVE, ChangeKind.CREATE,
+                    "Saved Ask conversation", actor,
+                ),
+                limits=None,
+                now=self._clock(),
+                command_outcome=command_outcome,
+            )
+            self._maybe_notify_revision_milestone(page)
+            return page, False
+        current_meta = resolve_ask_conversation_lenient(current.body)
+        if current_meta is None or current_meta.thread_id != meta.thread_id:
+            raise KnowledgeError(
+                CODE_EXISTS,
+                f"A different page already exists at {key.reference()}.",
+                {"page_id": current.page_id, "current_revision": current.revision},
+            )
+        if _page_matches_active_draft(current, page_draft):
+            return current, False
+        change_kind = (
+            ChangeKind.RESTORE if current.status is PageStatus.ARCHIVED else ChangeKind.EDIT
+        )
+        page = self._repository.apply_page_change(
+            self._change(
+                key, current.revision, page_draft, PageStatus.ACTIVE, change_kind,
+                "Updated saved Ask conversation", actor,
+            ),
+            limits=None,
+            now=self._clock(),
+            command_outcome=command_outcome,
+        )
+        self._maybe_notify_revision_milestone(page)
+        return page, True
+
+    def _saved_ask_draft(self, draft: DraftInput) -> tuple[PageDraft, AskConversationMeta]:
+        limits = self._limits
+        title = " ".join((draft.title or "").split())
+        body = (draft.body or "").strip()
+        summary = " ".join((draft.summary or "").split())
+        if not title:
+            raise KnowledgeError(CODE_INVALID, "A saved Ask conversation page needs a title.")
+        if not body:
+            raise KnowledgeError(CODE_INVALID, "A saved Ask conversation page needs text in its body.")
+        _check_draft_field_lengths(title=title, summary=summary, body=body, limits=limits)
+        try:
+            meta = validate_ask_conversation_front_matter(body)
+        except AskConversationValidationError as exc:
+            raise KnowledgeError(CODE_INVALID, str(exc)) from exc
+        _validate_draft_body_components(body)
+        tags = tuple(dict.fromkeys(tag for tag in (slugify(str(t)) for t in (draft.tags or ())) if tag))
+        if len(tags) > limits.max_tags:
+            raise KnowledgeError(CODE_INVALID, f"A page may have at most {limits.max_tags} tags.")
+        _validate_saved_ask_tags(tags, meta)
+        page_type = _page_type(draft.page_type) if draft.page_type else DEFAULT_PAGE_TYPE.value
+        return PageDraft(title=title, page_type=page_type, summary=summary, tags=tags, body=body), meta
+
+    def _archive_stale_ask_conversation_parts(
+        self,
+        actor: KnowledgeActor,
+        *,
+        base_slug: str,
+        thread_id: str,
+        keep_part_count: int,
+    ) -> int:
+        prefix = f"{base_slug}-part-"
+        candidates = self._repository.list_personal_pages_by_slug_prefix(
+            team_id=actor.team_id,
+            owner_person_id=actor.work_person_id,
+            slug_prefix=prefix,
+            status=PageStatus.ACTIVE,
+        )
+        archived_count = 0
+        for candidate in candidates:
+            suffix = candidate.slug[len(prefix) :]
+            if not suffix.isdigit():
+                continue
+            part_number = int(suffix)
+            if part_number <= keep_part_count:
+                continue
+            candidate_meta = resolve_ask_conversation_lenient(candidate.body)
+            if candidate_meta is None or candidate_meta.thread_id != thread_id:
+                continue
+            kept_draft = PageDraft(
+                candidate.title,
+                candidate.page_type,
+                candidate.summary,
+                candidate.tags,
+                candidate.body,
+            )
+            archived = self._repository.apply_page_change(
+                self._change(
+                    candidate.key,
+                    candidate.revision,
+                    kept_draft,
+                    PageStatus.ARCHIVED,
+                    ChangeKind.ARCHIVE,
+                    "Superseded by updated saved Ask conversation",
+                    actor,
+                ),
+                limits=None,
+                now=self._clock(),
+            )
+            self._maybe_notify_revision_milestone(archived)
+            archived_count += 1
+        return archived_count
+
     def add_note(
         self, actor: KnowledgeActor, reference: str, note: str, *, confirm_review: bool = False,
         command_outcome: Optional[CommandOutcome] = None,
     ) -> WriteResult:
         page = self._existing_page(actor, reference)
+        _require_not_saved_ask_page(
+            page,
+            detail="Saved Ask conversation pages are read-only and cannot receive notes.",
+        )
         text = (note or "").strip()
         if not text:
             raise KnowledgeError(CODE_INVALID, "The note is empty.")
@@ -732,6 +963,10 @@ class KnowledgeService:
         if contribution.kind is ContributionKind.NOTE:
             if current is None:
                 raise KnowledgeError(CODE_NOT_FOUND, f"{key.reference()} no longer exists; reject this note.")
+            _require_not_saved_ask_page(
+                current,
+                detail="Saved Ask conversation pages are read-only and cannot receive notes.",
+            )
             text = (contribution.body if note is None else note).strip()
             if not text:
                 raise KnowledgeError(CODE_INVALID, "The note is empty.")
@@ -772,7 +1007,13 @@ class KnowledgeService:
                 )
             page_draft = PageDraft(current.title, current.page_type, current.summary, current.tags, current.body)
         else:
+            if current is not None:
+                _require_not_saved_ask_page(
+                    current,
+                    detail="Saved Ask conversation pages are read-only and cannot be edited.",
+                )
             page_draft = self._draft(chosen, current if kind is not ChangeKind.CREATE else None)
+            _require_no_saved_ask_metadata(page_draft, raw_body=chosen.body or "")
         summary = PUBLISHED_AFTER_REVIEW[kind]
         self._require_not_blocked(
             actor, _page_texts(key, page_draft), page_id=current.page_id if current else ""
@@ -826,6 +1067,10 @@ class KnowledgeService:
         """Make an earlier revision current again, as a new revision."""
 
         page = self._existing_page(actor, reference)
+        _require_not_saved_ask_page(
+            page,
+            detail="Saved Ask conversation pages are read-only and cannot be reverted.",
+        )
         if self._needs_contribution(actor, page.key):
             raise KnowledgeError(
                 CODE_SCOPE,
@@ -843,6 +1088,7 @@ class KnowledgeService:
             snapshot.revision, snapshot.body, existing_bodies=(page.body,)
         )
         draft = PageDraft(snapshot.title, snapshot.page_type, snapshot.summary, snapshot.tags, snapshot.body)
+        _require_no_saved_ask_metadata(draft, raw_body=snapshot.body)
         self._require_not_blocked(actor, (draft.title, draft.summary, draft.body, summary), page_id=page.page_id)
         # A review explanation may contain private facts. Team history records
         # only the restored revision; personal history may keep its own reason.
@@ -895,6 +1141,14 @@ class KnowledgeService:
         self._require_not_blocked(actor, (source_reference, target_reference), page_id="", action=WriteAction.MERGE)
         source = self._existing_page(actor, source_reference)
         target = self._existing_page(actor, target_reference)
+        _require_not_saved_ask_page(
+            source,
+            detail="Saved Ask conversation pages are read-only and cannot be merged.",
+        )
+        _require_not_saved_ask_page(
+            target,
+            detail="Saved Ask conversation pages are read-only and cannot be merged.",
+        )
         self._require_mergeable(actor, source, target)
         for page, revision in ((target, base_revision), (source, source_revision)):
             if page.revision != int(revision):
@@ -911,6 +1165,7 @@ class KnowledgeService:
             target,
             extra_existing_bodies=(source.body,),
         )
+        _require_no_saved_ask_metadata(merged, raw_body=draft.body or "")
         review = self._check_content(
             actor, target.key, _page_texts(target.key, merged), page_id=target.page_id, action=WriteAction.MERGE
         )
@@ -963,6 +1218,10 @@ class KnowledgeService:
         """Stop agent edits to a page for ``minutes`` (1 to a week); notes still work. ``unfreeze`` lifts it."""
 
         page = self._existing_page(actor, reference)
+        _require_not_saved_ask_page(
+            page,
+            detail="Saved Ask conversation pages are already read-only and cannot be frozen.",
+        )
         if int(minutes) < 1:
             raise KnowledgeError(CODE_INVALID, "A freeze lasts at least one minute. Use unfreeze to lift a freeze.")
         until = utc_text(self._clock() + timedelta(minutes=min(int(minutes), MAX_FREEZE_MINUTES)))
@@ -972,6 +1231,10 @@ class KnowledgeService:
         """Let agents edit a frozen page again, for example once the pages they fought over are settled."""
 
         page = self._existing_page(actor, reference)
+        _require_not_saved_ask_page(
+            page,
+            detail="Saved Ask conversation pages are already read-only and cannot be unfrozen.",
+        )
         if not page.frozen_until_utc or page.frozen_until_utc <= utc_text(self._clock()):
             raise KnowledgeError(CODE_INVALID, f"{page.reference()} is not frozen.", {"page_id": page.page_id})
         return self._set_freeze(actor, page, None)
@@ -1148,6 +1411,9 @@ class KnowledgeService:
     def _personal_overlap(self, actor: KnowledgeActor, texts: tuple[str, ...]) -> bool:
         candidate = "\n".join(texts)
         private: list[str] = list(self._personal_texts(actor.work_person_id)) if self._personal_texts else []
+        # Exclude saved Ask conversation pages in the repository query so the
+        # 100-page window always compares real personal pages and quoting team
+        # pages in Ask never flags later team edits (C03).
         private.extend(
             hit.page.body
             for hit in self._repository.search(
@@ -1155,8 +1421,10 @@ class KnowledgeService:
                 reader_person_id=actor.work_person_id,
                 spaces=(KnowledgeSpace.PERSONAL,),
                 terms=[],
+                exclude_tags=SAVED_ASK_CONVERSATION_TAGS,
                 limit=_PERSONAL_PAGES_COMPARED,
             )
+            if hit.page.body and not is_saved_ask_conversation_body(hit.page.body)
         )
         return any(overlaps(candidate, text) for text in private if text)
 
@@ -1349,6 +1617,99 @@ def _validate_revert_body_components(
             f"Revision {revision} has an invalid visual block ({exc}). "
             "Edit the page instead to fix the block.",
         ) from exc
+
+
+def _has_saved_ask_tags(tags: Iterable[str]) -> bool:
+    return any(tag in SAVED_ASK_CONVERSATION_TAGS for tag in tags)
+
+
+def _is_saved_ask_page(page: KnowledgePage) -> bool:
+    return is_saved_ask_conversation_body(page.body) or _has_saved_ask_tags(page.tags)
+
+
+def _require_not_saved_ask_page(page: KnowledgePage, *, detail: str) -> None:
+    if _is_saved_ask_page(page):
+        raise KnowledgeError(CODE_NOT_ALLOWED, detail, {"page_id": page.page_id})
+
+
+def _require_no_saved_ask_metadata(draft: PageDraft, *, raw_body: str = "") -> None:
+    if is_saved_ask_conversation_body(draft.body) or (
+        raw_body and is_saved_ask_conversation_body(raw_body)
+    ):
+        raise KnowledgeError(
+            CODE_NOT_ALLOWED,
+            "Saved Ask conversation metadata can only be created when saving an Ask conversation.",
+        )
+    if _has_saved_ask_tags(draft.tags):
+        raise KnowledgeError(
+            CODE_NOT_ALLOWED,
+            f"The '{ASK_CONVERSATION_TAG}' and '{ASK_CONVERSATION_PART_TAG}' tags are reserved "
+            "for saved Ask conversations.",
+        )
+
+
+def _saved_ask_unchanged_restore_draft(current: KnowledgePage, draft: DraftInput) -> PageDraft:
+    """Allow restoring an archived saved Ask page only when every stored field stays identical (C05)."""
+    title = " ".join(draft.title.split()) if draft.title else current.title
+    body = draft.body.strip() if (draft.body or "").strip() else current.body
+    summary = (
+        " ".join(draft.summary.split())
+        if draft.summary is not None
+        else current.summary
+    )
+    page_type = (
+        draft.page_type.strip().lower()
+        if draft.page_type
+        else current.page_type
+    )
+    tags = (
+        tuple(dict.fromkeys(tag for tag in (slugify(str(t)) for t in draft.tags) if tag))
+        if draft.tags is not None
+        else current.tags
+    )
+    if (
+        title != current.title
+        or body != current.body
+        or summary != current.summary
+        or page_type != current.page_type
+        or tags != current.tags
+    ):
+        raise KnowledgeError(
+            CODE_NOT_ALLOWED,
+            "Saved Ask conversation pages are read-only and cannot be edited. "
+            "You can restore an archived conversation without changing its content.",
+            {"page_id": current.page_id},
+        )
+    return PageDraft(
+        title=current.title,
+        page_type=current.page_type,
+        summary=current.summary,
+        tags=current.tags,
+        body=current.body,
+    )
+
+
+def _page_matches_active_draft(current: KnowledgePage, page_draft: PageDraft) -> bool:
+    return (
+        current.status is PageStatus.ACTIVE
+        and current.title == page_draft.title
+        and current.page_type == page_draft.page_type
+        and current.summary == page_draft.summary
+        and current.tags == page_draft.tags
+        and current.body == page_draft.body
+    )
+
+
+def _validate_saved_ask_tags(tags: tuple[str, ...], meta: AskConversationMeta) -> None:
+    """Enforce C09: Part 1 carries ``ask-conversation``; Parts 2..N carry ``ask-conversation-part``."""
+    is_continuation = meta.part is not None and meta.part >= 2
+    expected = ASK_CONVERSATION_PART_TAG if is_continuation else ASK_CONVERSATION_TAG
+    forbidden = ASK_CONVERSATION_TAG if is_continuation else ASK_CONVERSATION_PART_TAG
+    if expected not in tags or forbidden in tags:
+        raise KnowledgeError(
+            CODE_INVALID,
+            f"Saved Ask conversation part must carry the '{expected}' tag and not '{forbidden}'.",
+        )
 
 
 def _space(value: str) -> Optional[KnowledgeSpace]:
