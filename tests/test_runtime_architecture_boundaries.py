@@ -1391,7 +1391,6 @@ _ALLOWED_UPGRADE_SQL_WRITERS = frozenset(
     }
 )
 FROZEN_MULTI_WRITER_SQL_TABLES: dict[str, frozenset[str]] = {
-    "agent_deferred_messages": frozenset({"storage.runtime_custody", "storage.runtime_state_repository"}),
     "completed_tasks": frozenset({"storage.history_cleanup_repository", "storage.task_archive_repository"}),
     "conversation_artifacts": frozenset({"storage.conversation_repository", "storage.history_cleanup_repository"}),
     "conversation_context_epochs": frozenset({"storage.conversation_repository", "storage.history_cleanup_repository"}),
@@ -1412,8 +1411,6 @@ FROZEN_MULTI_WRITER_SQL_TABLES: dict[str, frozenset[str]] = {
         "storage.manager_retention",
     }),
     "execution_run_attempts": frozenset({"storage.execution_control_repository", "storage.execution_retention"}),
-    "gateway_requests": frozenset({"storage.gateway_agent_trails", "storage.gateway_state_repository"}),
-    "gateway_sessions": frozenset({"storage.gateway_agent_trails", "storage.gateway_state_repository"}),
     "memory_review_jobs": frozenset({
         "storage.history_cleanup_repository",
         "storage.memory_review_cleanup_repository",

@@ -30,7 +30,8 @@ from .postgres_connection import (
     validate_postgres_connection,
 )
 from .runtime import describe_storage_capabilities, require_repository_backend
-from .runtime_custody import DeferredMessageClaim, check_deferred_message
+from .deferred_messages_sql import check_deferred_message
+from .runtime_custody import DeferredMessageClaim
 from .operation_outcomes import (
     CommandOutcome, StoredOutcome, ensure_outcome_table, purge_expired, save_refusal, stored_outcome,
 )

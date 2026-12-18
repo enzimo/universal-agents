@@ -21,6 +21,7 @@ from typing import Any
 
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
+from .gateway_state_repository import assign_unowned_gateway_rows_in_tx
 from .postgres_connection import PostgresConnection, connect_postgres, redact_postgres_dsn
 from .sqlite_connection import connect_sqlite
 from .table_columns import table_column_names
@@ -118,11 +119,13 @@ def _migrate_postgres_table(
 
 
 def _assign_owner(conn: Any, table: str, owner_canonical_user_id: str) -> OwnerMigrationTableResult:
-    cursor = conn.execute(
-        f"UPDATE {table} SET owner_canonical_user_id = {conn.dialect.bind} WHERE owner_canonical_user_id IS NULL",
-        (owner_canonical_user_id,),
+    updated_rows = assign_unowned_gateway_rows_in_tx(
+        conn,
+        conn.dialect,
+        table=table,
+        owner_canonical_user_id=owner_canonical_user_id,
     )
-    return OwnerMigrationTableResult(table=table, status="updated", updated_rows=max(0, int(cursor.rowcount)))
+    return OwnerMigrationTableResult(table=table, status="updated", updated_rows=updated_rows)
 
 
 def _sqlite_table_exists(conn: Any, table: str) -> bool:

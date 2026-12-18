@@ -1,4 +1,4 @@
-"""The gateway store's agent trail (storage.gateway_agent_trails, A2), on SQLite and real PostgreSQL.
+"""The gateway store's agent trail (storage.gateway_state_repository), on SQLite and real PostgreSQL.
 
 Each request keeps the agent types that worked on it, first recorded first;
 an agent names a request only by its task, and only a running interactive
@@ -210,7 +210,7 @@ def test_a_cleanup_that_overlaps_a_recording_writes_a_copy_that_includes_it() ->
     """C03: the recording holds its transaction open; the cleanup of the same thread waits for it and then
     rebuilds from the recording's committed requests, so the copy equals a rebuild made afterwards."""
 
-    from storage.gateway_agent_trails import rebuild_thread_trail, record_request_agent
+    from storage.gateway_state_repository import rebuild_thread_trail, record_request_agent
     from storage.postgres_connection import connect_postgres
     from storage.sql_dialect import POSTGRES
 

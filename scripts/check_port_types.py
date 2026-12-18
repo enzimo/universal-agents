@@ -51,6 +51,7 @@ STRICT_PORT_MYPY_TARGETS: tuple[str, ...] = (
     "storage/_ports.py",
     "storage/command_outcomes.py",
     "storage/coordination_check_queries.py",
+    "storage/deferred_messages_sql.py",
     "storage/ledger_facts.py",
     "storage/protocol1_durable_types.py",
     "storage/schedule_change_types.py",

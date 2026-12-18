@@ -19,7 +19,17 @@ from ua_kernel.gateway_domain.delivery import (
     DeliveryRecord,
     ScheduledTargetRecord,
 )
-from ua_kernel.gateway_domain.agent_trail import trail_agent
+from ua_kernel.gateway_domain.agent_trail import (
+    TRAIL_REQUESTS_READ,
+    AgentTrailUnreadable,
+    TrailAgent,
+    decode_request_agents,
+    encode_request_agents,
+    encode_thread_trail,
+    thread_trail,
+    trail_agent,
+    with_agent,
+)
 from ua_kernel.gateway_domain.history import ConversationCut, GatewayHistoryDeleted, GatewayHistoryScope
 from ua_kernel.gateway_domain.identity import (
     GatewayPersonRecordsDeleted,
@@ -100,7 +110,179 @@ from .schema_setup import begin_schema_setup
 from .sqlite_connection import connect_sqlite
 from .table_columns import ensure_column
 from .turn_attachments import relocate_steering_attachment
-from .gateway_agent_trails import rebuild_thread_trail, record_request_agent, would_record
+
+
+def _trail_row_lock(dialect: SqlDialect) -> str:
+    # SQLite has no row locks; the caller's BEGIN IMMEDIATE already serializes writers.
+    return " FOR UPDATE" if dialect is POSTGRES else ""
+
+
+def _decode_trail_agents(
+    raw: str | None,
+    correlation_id: str,
+    logger: logging.Logger,
+) -> tuple[TrailAgent, ...] | None:
+    try:
+        return decode_request_agents(raw)
+    except AgentTrailUnreadable as error:
+        logger.warning(
+            "A request's recorded agents are unreadable; the thread's trail leaves them out. "
+            "event=gateway_request_agents_unreadable correlation_id=%s error=%s",
+            correlation_id,
+            error,
+        )
+        return None
+
+
+def _trail_request_row(conn: Any, dialect: SqlDialect, active_task_id: str, *, lock: bool) -> Any:
+    """The person's request whose task is ``active_task_id``, or None."""
+
+    bind = dialect.bind
+    return conn.execute(
+        f"""
+        SELECT correlation_id, session_key, agent_types_json FROM gateway_requests
+        WHERE active_task_id = {bind} AND run_state IS NOT NULL
+        LIMIT 1{_trail_row_lock(dialect) if lock else ""}
+        """,
+        (active_task_id,),
+    ).fetchone()
+
+
+def would_record(conn: Any, dialect: SqlDialect, *, active_task_id: str, agent: TrailAgent) -> bool:
+    """Whether recording ``agent`` could change anything, read without locks; ``record_request_agent`` decides."""
+
+    row = _trail_request_row(conn, dialect, active_task_id, lock=False)
+    if row is None:
+        return False
+    try:
+        return with_agent(decode_request_agents(row["agent_types_json"]), agent) is not None
+    except AgentTrailUnreadable:
+        return True  # the locked path logs it
+
+
+def record_request_agent(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    active_task_id: str,
+    agent: TrailAgent,
+    logger: logging.Logger,
+    now: str,
+) -> str | None:
+    """Add ``agent`` to the person's request whose task is ``active_task_id``; return its session key when added.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL locks the ``gateway_requests`` row with ``FOR UPDATE`` first,
+    then locks the ``gateway_sessions`` row with ``FOR UPDATE`` inside
+    ``rebuild_thread_trail``, matching history cleanup's lock order with no
+    extra advisory lock.
+    """
+
+    bind = dialect.bind
+    row = _trail_request_row(conn, dialect, active_task_id, lock=True)
+    if row is None:
+        return None
+    agents = _decode_trail_agents(row["agent_types_json"], str(row["correlation_id"]), logger)
+    added = with_agent(agents, agent) if agents is not None else None
+    if added is None:
+        return None
+    conn.execute(
+        f"""
+        UPDATE gateway_requests SET agent_types_json = {bind}, first_agent_at = COALESCE(first_agent_at, {bind})
+        WHERE correlation_id = {bind}
+        """,
+        (encode_request_agents(added), now, row["correlation_id"]),
+    )
+    session_key = str(row["session_key"])
+    rebuild_thread_trail(conn, dialect, session_key, logger=logger)
+    return session_key
+
+
+def rebuild_thread_trail(conn: Any, dialect: SqlDialect, session_key: str, *, logger: logging.Logger) -> None:
+    """Recompute one thread's stored trail from its recorded requests inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL locks the ``gateway_sessions`` row with ``FOR UPDATE`` before
+    reading its requests, acquiring no extra advisory lock.
+    """
+
+    bind = dialect.bind
+    session = conn.execute(
+        f"SELECT session_key FROM gateway_sessions WHERE session_key = {bind}{_trail_row_lock(dialect)}",
+        (session_key,),
+    ).fetchone()
+    if session is None:
+        return
+    rows = conn.execute(
+        f"""
+        SELECT correlation_id, agent_types_json FROM gateway_requests
+        WHERE session_key = {bind} AND run_state IS NOT NULL AND agent_types_json IS NOT NULL
+        ORDER BY first_agent_at, correlation_id
+        """,
+        (session_key,),
+    ).fetchall()
+    # An unreadable list still counts as the person's turn; its agents are left out (logged).
+    recorded = [_decode_trail_agents(row["agent_types_json"], str(row["correlation_id"]), logger) or () for row in rows]
+    trail = thread_trail(list(reversed(recorded[-TRAIL_REQUESTS_READ:])), recorded)
+    conn.execute(
+        f"UPDATE gateway_sessions SET agent_trail_json = {bind} WHERE session_key = {bind}",
+        (encode_thread_trail(trail) if trail.entries else None, session_key),
+    )
+
+
+def assign_unowned_gateway_rows_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    table: str,
+    owner_canonical_user_id: str,
+) -> int:
+    """Assign rows with a NULL ``owner_canonical_user_id`` in one gateway-owned table inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here
+    and acquire no extra advisory lock.
+    """
+
+    bind = dialect.bind
+    if table == "gateway_sessions":
+        cursor = conn.execute(
+            f"UPDATE gateway_sessions SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL",
+            (owner_canonical_user_id,),
+        )
+    elif table == "gateway_session_conversations":
+        cursor = conn.execute(
+            f"UPDATE gateway_session_conversations SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL",
+            (owner_canonical_user_id,),
+        )
+    elif table == "gateway_requests":
+        cursor = conn.execute(
+            f"UPDATE gateway_requests SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL",
+            (owner_canonical_user_id,),
+        )
+    elif table == "gateway_deliveries":
+        cursor = conn.execute(
+            f"UPDATE gateway_deliveries SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL",
+            (owner_canonical_user_id,),
+        )
+    elif table == "gateway_attachments":
+        cursor = conn.execute(
+            f"UPDATE gateway_attachments SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL",
+            (owner_canonical_user_id,),
+        )
+    elif table == "gateway_questions":
+        cursor = conn.execute(
+            f"UPDATE gateway_questions SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL",
+            (owner_canonical_user_id,),
+        )
+    elif table == "gateway_scheduled_targets":
+        cursor = conn.execute(
+            f"UPDATE gateway_scheduled_targets SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL",
+            (owner_canonical_user_id,),
+        )
+    else:
+        raise ValueError(f"Unsupported gateway owner migration table: {table!r}")
+    return max(0, int(cursor.rowcount))
 
 
 def utc_now_iso() -> str:
@@ -1262,7 +1444,7 @@ class _RelationalGatewayStateRepository:
             ensure_column(conn, "gateway_sessions", "hidden_as", "TEXT", logger=self._logger)
             ensure_column(conn, "gateway_sessions", "hidden_until", "TEXT", logger=self._logger)
             # Web Chat's agent trail: a copy rebuilt from the thread's requests whenever their agents change
-            # (storage.gateway_agent_trails). Not carried by the team transfer, like the requests themselves.
+            # Web Chat's thread agent trail. Not carried by the team transfer, like the requests themselves.
             ensure_column(conn, "gateway_sessions", "agent_trail_json", "TEXT", logger=self._logger)
             ensure_column(
                 conn, "gateway_sessions", "hidden_at_sequence", "INTEGER", logger=self._logger
@@ -1319,7 +1501,7 @@ class _RelationalGatewayStateRepository:
             # Dedicated durable marker proving at most one terminal task.result is delivered for one root task (C01).
             ensure_column(conn, "gateway_requests", "answered_message_id", "TEXT", logger=self._logger)
             ensure_column(conn, "gateway_requests", "answered_at", "TEXT", logger=self._logger)
-            # Agents name a request by its task (storage.gateway_agent_trails.record_request_agent). Created after
+            # Agents name a request by its task (record_request_agent). Created after
             # the column's ensure_column, so a store from before active_task_id opens too.
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_gateway_requests_active_task ON gateway_requests(active_task_id)"
@@ -3397,9 +3579,9 @@ class _RelationalGatewayStateRepository:
         """Record that ``agent_type`` worked on the person's request of ``active_task_id`` (Web Chat's agent trail).
 
         The session key of the thread whose trail changed, or None when nothing changed: the type was already
-        recorded, or the id names no request of this gateway (storage.gateway_agent_trails). Raises
+        recorded, or the id names no request of this gateway. Raises
         ``ValueError`` for an agent type the stored list could not be read back with, before writing. A plain read
-        decides first, so an id that changes nothing never takes the write lock (review F15).
+        decides first, so an id that changes nothing never takes the write lock.
         """
 
         agent = trail_agent(agent_type, lead)
@@ -6192,7 +6374,7 @@ class _RelationalGatewayStateRepository:
 
     def _rebuild_agent_trails(self, conn: Any, scope: GatewayHistoryScope) -> None:
         """Rebuild the agent trail of each of the person's threads that has one, so deleted requests leave no
-        triangles (storage.gateway_agent_trails)."""
+        triangles."""
 
         bind = self._dialect.bind
         rows = conn.execute(
