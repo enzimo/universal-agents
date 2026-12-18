@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,8 @@ from storage.deferred_messages_sql import (
     replace_deferred_messages_recovery_in_tx,
     update_deferred_messages_row_in_tx,
 )
+from storage.durable_owner_scope_repository import DurableOwnerScopeRepository
+from storage.execution_control_repository import delete_run_attempts_in_tx
 from storage.gateway_state_repository import (
     SqliteGatewayStateRepository,
     assign_unowned_gateway_rows_in_tx,
@@ -31,13 +35,34 @@ from storage.multi_user_owner_migration import (
     GATEWAY_OWNER_TABLES,
     migrate_legacy_null_owner_rows,
 )
+from storage.objective_repository import (
+    SqliteObjectiveRepository,
+    delete_objective_record_in_tx,
+    rebind_objective_owner_in_tx,
+    update_objective_manager_scope_in_tx,
+)
+from storage.objective_work_repository import (
+    SqliteObjectiveWorkRepository,
+    delete_objective_work_record_in_tx,
+    rebind_objective_work_owner_in_tx,
+)
 from storage.person_departure_repository import PersonDepartureRepository
+from storage.plan_repository import (
+    SqlitePlanRepository,
+    delete_plan_record_in_tx,
+    rebind_plan_owner_in_tx,
+    update_plan_manager_scope_in_tx,
+)
 from storage.runtime_custody import DeferredMessageClaim, RuntimeCustodyLost
 from storage.runtime_state_repository import (
     SqliteRuntimeStateRepository,
     delete_retired_owner_snapshot_in_tx,
 )
-from storage.schedule_repository import RowWrite, SqliteScheduleRepository
+from storage.schedule_repository import (
+    RowWrite,
+    SqliteScheduleRepository,
+    apply_schedule_worker_target_in_tx,
+)
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.sqlite_connection import connect_sqlite
 from ua_kernel.gateway_domain.agent_trail import TrailAgent
@@ -415,8 +440,10 @@ def test_gateway_agent_trail_and_owner_migration_rollback_and_postgres_parity(
     ]
 
 
-def test_person_departure_hold_restore_only_restores_previously_held_rows(tmp_path: Path) -> None:
-    """Only rows held in person_held_rows for the matching (team_id, person_id) can be restored."""
+def test_person_departure_hold_restore_only_restores_previously_held_rows(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Only rows held in person_held_rows for matching (team_id, person_id) and holdable tables can be restored."""
 
     db_path = str(tmp_path / "departure.db")
     settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": db_path}})
@@ -497,6 +524,41 @@ def test_person_departure_hold_restore_only_restores_previously_held_rows(tmp_pa
     assert [r[0] for r in alice_links] == ["task-alice-1"]
     assert [r[0] for r in bob_links] == ["task-bob-1"]
 
+    # Plant a person_held_rows entry naming an existing non-holdable table and verify restore refuses it.
+    with connect_sqlite(db_path) as conn:
+        conn.begin_write()
+        conn.execute(
+            "INSERT INTO person_held_rows (held_row_id, team_id, person_id, position, source_table, row_json, held_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "held-rogue-1",
+                "team-1",
+                "alice",
+                0,
+                "person_departure_sweeps",
+                json.dumps(
+                    {
+                        "team_id": "team-rogue",
+                        "last_swept_at": now.isoformat(),
+                        "people_count": 99,
+                        "purged_count": 99,
+                        "problems_json": "[]",
+                        "skipped_reason": None,
+                    }
+                ),
+                now.isoformat(),
+            ),
+        )
+        conn.commit()
+    with caplog.at_level(logging.WARNING):
+        assert dep_repo.restore_person_records("team-1", "alice") == 0
+    assert "event=person_held_row_table_not_holdable" in caplog.text
+    with connect_sqlite(db_path) as conn:
+        assert (
+            conn.execute("SELECT COUNT(*) FROM person_departure_sweeps WHERE team_id = 'team-rogue'").fetchone()[0]
+            == 0
+        )
+
     # PostgreSQL SQL parity for delete_retired_owner_snapshot_in_tx.
     pg = _RecordingPostgresConn(scripted_results=[_RecordingResult(rowcount=2), _RecordingResult(rowcount=1)])
     assert (
@@ -509,3 +571,189 @@ def test_person_departure_hold_restore_only_restores_previously_held_rows(tmp_pa
         ("DELETE FROM active_task_runtime_records WHERE owner_agent_id = %s", ("agent-retired",)),
         ("DELETE FROM active_task_runtime WHERE owner_agent_id = %s AND team_id = %s", ("agent-retired", "team-1")),
     ]
+
+
+def test_capture_postgres_schema_cli_help_runs_from_repo_root() -> None:
+    """Running scripts/capture_postgres_schema.py directly from repo root must succeed (sys.path bootstrap)."""
+
+    repo_root = Path(__file__).resolve().parents[1]
+    res = subprocess.run(
+        [sys.executable, "scripts/capture_postgres_schema.py", "--help"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert res.returncode == 0, res.stderr
+
+
+def test_execution_schedule_and_owner_scope_in_tx_commands_rollback_and_postgres_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify PostgreSQL SQL parity and real SQLite post-write rollback for execution, schedule, and owner scope."""
+
+    # 1. PostgreSQL SQL parity for delete_run_attempts_in_tx.
+    pg_exec = _RecordingPostgresConn(scripted_results=[_RecordingResult(rowcount=2), _RecordingResult(rowcount=1)])
+    assert delete_run_attempts_in_tx(pg_exec, POSTGRES, ["r1", "r2", "r3"], chunk_size=2) == 3
+    assert pg_exec.statements == [
+        ("DELETE FROM execution_run_attempts WHERE run_id IN (%s, %s)", ("r1", "r2")),
+        ("DELETE FROM execution_run_attempts WHERE run_id IN (%s)", ("r3",)),
+    ]
+
+    # 2. PostgreSQL SQL parity for apply_schedule_worker_target_in_tx.
+    class _StubSchedule:
+        schedule_id = "sched-1"
+        claim_named_agent_type = "worker_a"
+        claim_agent_id = "agent-w1"
+        enabled = True
+
+        @staticmethod
+        def model_dump_json() -> str:
+            return '{"schedule_id":"sched-1"}'
+
+    pg_sched = _RecordingPostgresConn()
+    apply_schedule_worker_target_in_tx(pg_sched, POSTGRES, _StubSchedule())
+    assert pg_sched.statements == [
+        (
+            "UPDATE scheduled_messages SET claim_named_agent_type=%s,claim_agent_id=%s,schedule_json=%s,enabled=%s WHERE schedule_id=%s",
+            ("worker_a", "agent-w1", '{"schedule_id":"sched-1"}', 1, "sched-1"),
+        )
+    ]
+
+    # 3. PostgreSQL SQL parity for objective / plan / objective_work owner-scope commands.
+    pg_scope = _RecordingPostgresConn()
+    delete_objective_record_in_tx(pg_scope, POSTGRES, objective_record_id="old::obj-1")
+    rebind_objective_owner_in_tx(
+        pg_scope,
+        POSTGRES,
+        old_record_id="old::obj-1",
+        new_record_id="new::obj-1",
+        owner_agent_id="new",
+        objective_data_json="{}",
+    )
+    update_objective_manager_scope_in_tx(
+        pg_scope,
+        POSTGRES,
+        objective_id="obj-1",
+        owner_agent_id="new",
+        team_id="team-1",
+        owner_named_agent_type="lead",
+    )
+    delete_plan_record_in_tx(pg_scope, POSTGRES, plan_record_id="old::plan-1")
+    rebind_plan_owner_in_tx(
+        pg_scope,
+        POSTGRES,
+        old_record_id="old::plan-1",
+        new_record_id="new::plan-1",
+        owner_agent_id="new",
+        plan_data_json="{}",
+    )
+    update_plan_manager_scope_in_tx(
+        pg_scope,
+        POSTGRES,
+        objective_id="obj-1",
+        owner_agent_id="new",
+        team_id="team-1",
+        owner_named_agent_type="lead",
+    )
+    delete_objective_work_record_in_tx(
+        pg_scope, POSTGRES, table_name="objective_work_policies", record_id="old::pol-1"
+    )
+    rebind_objective_work_owner_in_tx(
+        pg_scope,
+        POSTGRES,
+        table_name="objective_work_sessions",
+        old_record_id="old::sess-1",
+        new_record_id="new::sess-1",
+        owner_agent_id="new",
+        data_json="{}",
+    )
+    assert pg_scope.statements == [
+        ("DELETE FROM objectives WHERE objective_record_id=%s", ("old::obj-1",)),
+        (
+            "UPDATE objectives SET objective_record_id=%s, owner_agent_id=%s, objective_data=%s WHERE objective_record_id=%s",
+            ("new::obj-1", "new", "{}", "old::obj-1"),
+        ),
+        (
+            "UPDATE objectives SET team_id=%s, owner_named_agent_type=%s WHERE objective_id=%s AND owner_agent_id=%s",
+            ("team-1", "lead", "obj-1", "new"),
+        ),
+        ("DELETE FROM plans WHERE plan_record_id=%s", ("old::plan-1",)),
+        (
+            "UPDATE plans SET plan_record_id=%s, owner_agent_id=%s, plan_data=%s WHERE plan_record_id=%s",
+            ("new::plan-1", "new", "{}", "old::plan-1"),
+        ),
+        (
+            "UPDATE plans SET team_id=%s, owner_named_agent_type=%s WHERE objective_id=%s AND owner_agent_id=%s",
+            ("team-1", "lead", "obj-1", "new"),
+        ),
+        ("DELETE FROM objective_work_policies WHERE policy_record_id=%s", ("old::pol-1",)),
+        (
+            "UPDATE objective_work_sessions SET session_record_id=%s, owner_agent_id=%s, session_data=%s WHERE session_record_id=%s",
+            ("new::sess-1", "new", "{}", "old::sess-1"),
+        ),
+    ]
+
+    # 4. Real SQLite rollback test for DurableOwnerScopeRepository: inject failure AFTER objectives
+    # rebind/scope update commits into the transaction, before plans update completes.
+    db_path = str(tmp_path / "scope.db")
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": db_path}})
+    obj_repo = SqliteObjectiveRepository(db_path)
+    plan_repo = SqlitePlanRepository(db_path)
+    SqliteObjectiveWorkRepository(db_path)
+    scope_repo = DurableOwnerScopeRepository(settings)
+
+    from custom_messages.records.objectives import ObjectiveRecord
+    from custom_messages.records.plans import PlanRecord
+
+    from ua_kernel.durable_owner_scope import MANAGER_SCOPE_PREFIX
+
+    obj = ObjectiveRecord(
+        objective_id="obj-adopt-1",
+        title="Adopt Objective",
+        desired_outcome="Ship cleanly",
+        why="Verify atomic adoption rollback",
+        horizon="finite",
+        owner_agent_id="runtime-old-1",
+        owner_agent_name="Old Lead",
+        team_id="team-1",
+        owner_named_agent_type="old_lead",
+        owner_canonical_user_id="alice",
+    )
+    obj_repo.insert_objective(obj)
+    plan = PlanRecord(
+        plan_id="plan-adopt-1",
+        objective_id="obj-adopt-1",
+        objective_title="Adopt Objective",
+        summary="Plan summary",
+        owner_agent_id="runtime-old-1",
+        owner_agent_name="Old Lead",
+        team_id="team-1",
+        owner_named_agent_type="old_lead",
+        owner_canonical_user_id="alice",
+    )
+    plan_repo.save_plan(plan)
+
+    from storage import durable_owner_scope_repository as dosr
+
+    def _fail_plan_scope(*_args: Any, **_kwargs: Any) -> int:
+        raise RuntimeError("injected plan scope failure after objective write")
+
+    monkeypatch.setattr(dosr, "update_plan_manager_scope_in_tx", _fail_plan_scope)
+    with pytest.raises(RuntimeError, match="injected plan scope failure"):
+        scope_repo.adopt_user_owned_objective(
+            objective_id="obj-adopt-1",
+            owner_canonical_user_id="alice",
+            team_id="team-1",
+            named_agent_type="new_lead",
+            durable_owner_agent_id=f"{MANAGER_SCOPE_PREFIX}:team-1:new_lead",
+            include_objective_work=True,
+        )
+
+    # Objective row MUST be rolled back to its original runtime-old-1 owner and old_lead scope.
+    with connect_sqlite(db_path) as conn:
+        row = conn.execute(
+            "SELECT objective_record_id, owner_agent_id, owner_named_agent_type FROM objectives WHERE objective_id = 'obj-adopt-1'"
+        ).fetchone()
+    assert tuple(row) == ("runtime-old-1::obj-adopt-1", "runtime-old-1", "old_lead")

@@ -456,3 +456,83 @@ def create_objective_work_repository(
     raise NotImplementedError(
         f"ObjectiveWorkRepository has no implementation for backend {settings.backend!r}."
     )
+
+
+_OBJECTIVE_WORK_DELETE_SQL_BY_TABLE: dict[str, str] = {
+    "objective_work_policies": "DELETE FROM objective_work_policies WHERE policy_record_id={bind}",
+    "objective_work_sessions": "DELETE FROM objective_work_sessions WHERE session_record_id={bind}",
+    "objective_work_checkpoints": "DELETE FROM objective_work_checkpoints WHERE checkpoint_record_id={bind}",
+    "objective_work_profile_proposals": "DELETE FROM objective_work_profile_proposals WHERE proposal_record_id={bind}",
+    "objective_work_installed_profiles": "DELETE FROM objective_work_installed_profiles WHERE profile_record_id={bind}",
+}
+
+_OBJECTIVE_WORK_REBIND_SQL_BY_TABLE: dict[str, str] = {
+    "objective_work_policies": (
+        "UPDATE objective_work_policies SET policy_record_id={bind}, owner_agent_id={bind}, "
+        "policy_data={bind} WHERE policy_record_id={bind}"
+    ),
+    "objective_work_sessions": (
+        "UPDATE objective_work_sessions SET session_record_id={bind}, owner_agent_id={bind}, "
+        "session_data={bind} WHERE session_record_id={bind}"
+    ),
+    "objective_work_checkpoints": (
+        "UPDATE objective_work_checkpoints SET checkpoint_record_id={bind}, owner_agent_id={bind}, "
+        "checkpoint_data={bind} WHERE checkpoint_record_id={bind}"
+    ),
+    "objective_work_profile_proposals": (
+        "UPDATE objective_work_profile_proposals SET proposal_record_id={bind}, owner_agent_id={bind}, "
+        "proposal_data={bind} WHERE proposal_record_id={bind}"
+    ),
+    "objective_work_installed_profiles": (
+        "UPDATE objective_work_installed_profiles SET profile_record_id={bind}, owner_agent_id={bind}, "
+        "profile_data={bind} WHERE profile_record_id={bind}"
+    ),
+}
+
+
+def delete_objective_work_record_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    table_name: str,
+    record_id: str,
+) -> int:
+    """Delete one superseded objective-work row by primary key inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here
+    and acquire no extra advisory lock.
+    """
+
+    template = _OBJECTIVE_WORK_DELETE_SQL_BY_TABLE.get(table_name)
+    if template is None:
+        raise ValueError(f"Unsupported objective work table: {table_name!r}")
+    cur = conn.execute(template.format(bind=dialect.bind), (record_id,))
+    return int(cur.rowcount or 0)
+
+
+def rebind_objective_work_owner_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    table_name: str,
+    old_record_id: str,
+    new_record_id: str,
+    owner_agent_id: str,
+    data_json: str,
+) -> int:
+    """Rebind one objective-work row to its durable owner key inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here
+    and acquire no extra advisory lock.
+    """
+
+    template = _OBJECTIVE_WORK_REBIND_SQL_BY_TABLE.get(table_name)
+    if template is None:
+        raise ValueError(f"Unsupported objective work table: {table_name!r}")
+    cur = conn.execute(
+        template.format(bind=dialect.bind),
+        (new_record_id, owner_agent_id, data_json, old_record_id),
+    )
+    return int(cur.rowcount or 0)

@@ -1246,3 +1246,71 @@ def create_objective_repository(
     raise NotImplementedError(
         f"ObjectiveRepository has no implementation for backend {storage_settings.backend!r}."
     )
+
+
+def delete_objective_record_in_tx(conn: Any, dialect: SqlDialect, *, objective_record_id: str) -> int:
+    """Delete one superseded ``objectives`` row by primary key inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here
+    and acquire no extra advisory lock.
+    """
+
+    cur = conn.execute(
+        f"DELETE FROM objectives WHERE objective_record_id={dialect.bind}",
+        (objective_record_id,),
+    )
+    return int(cur.rowcount or 0)
+
+
+def rebind_objective_owner_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    old_record_id: str,
+    new_record_id: str,
+    owner_agent_id: str,
+    objective_data_json: str,
+) -> int:
+    """Rebind one ``objectives`` row to its durable owner key inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here
+    and acquire no extra advisory lock.
+    """
+
+    bind = dialect.bind
+    cur = conn.execute(
+        f"UPDATE objectives SET objective_record_id={bind}, owner_agent_id={bind}, objective_data={bind} "
+        f"WHERE objective_record_id={bind}",
+        (new_record_id, owner_agent_id, objective_data_json, old_record_id),
+    )
+    return int(cur.rowcount or 0)
+
+
+def update_objective_manager_scope_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    objective_id: str,
+    owner_agent_id: str,
+    team_id: str,
+    owner_named_agent_type: str,
+) -> int:
+    """Update manager scope columns on an adopted ``objectives`` row inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here
+    and acquire no extra advisory lock.
+    """
+
+    bind = dialect.bind
+    cur = conn.execute(
+        f"""
+        UPDATE objectives
+        SET team_id={bind}, owner_named_agent_type={bind}
+        WHERE objective_id={bind} AND owner_agent_id={bind}
+        """,
+        (team_id, owner_named_agent_type, objective_id, owner_agent_id),
+    )
+    return int(cur.rowcount or 0)

@@ -822,6 +822,8 @@ def capture_tags(
 
 
 def _prepare_operator_script_process() -> None:
+    if str(_REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(_REPO_ROOT))
     from runtime_wiring import wire_operator_script_ports
 
     wire_operator_script_ports()

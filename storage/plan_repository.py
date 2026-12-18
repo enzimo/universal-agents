@@ -7,7 +7,7 @@ from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
 import logging
 import sqlite3
 from dataclasses import dataclass
-from typing import List, Optional, Protocol
+from typing import Any, List, Optional, Protocol
 
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 
@@ -351,3 +351,71 @@ def create_plan_repository(
     raise NotImplementedError(
         f"PlanRepository has no implementation for backend {storage_settings.backend!r}."
     )
+
+
+def delete_plan_record_in_tx(conn: Any, dialect: SqlDialect, *, plan_record_id: str) -> int:
+    """Delete one superseded ``plans`` row by primary key inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here
+    and acquire no extra advisory lock.
+    """
+
+    cur = conn.execute(
+        f"DELETE FROM plans WHERE plan_record_id={dialect.bind}",
+        (plan_record_id,),
+    )
+    return int(cur.rowcount or 0)
+
+
+def rebind_plan_owner_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    old_record_id: str,
+    new_record_id: str,
+    owner_agent_id: str,
+    plan_data_json: str,
+) -> int:
+    """Rebind one ``plans`` row to its durable owner key inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here
+    and acquire no extra advisory lock.
+    """
+
+    bind = dialect.bind
+    cur = conn.execute(
+        f"UPDATE plans SET plan_record_id={bind}, owner_agent_id={bind}, plan_data={bind} "
+        f"WHERE plan_record_id={bind}",
+        (new_record_id, owner_agent_id, plan_data_json, old_record_id),
+    )
+    return int(cur.rowcount or 0)
+
+
+def update_plan_manager_scope_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    objective_id: str,
+    owner_agent_id: str,
+    team_id: str,
+    owner_named_agent_type: str,
+) -> int:
+    """Update manager scope columns on adopted ``plans`` rows inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here
+    and acquire no extra advisory lock.
+    """
+
+    bind = dialect.bind
+    cur = conn.execute(
+        f"""
+        UPDATE plans
+        SET team_id={bind}, owner_named_agent_type={bind}
+        WHERE objective_id={bind} AND owner_agent_id={bind}
+        """,
+        (team_id, owner_named_agent_type, objective_id, owner_agent_id),
+    )
+    return int(cur.rowcount or 0)

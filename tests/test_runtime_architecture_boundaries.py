@@ -1384,6 +1384,10 @@ _SQL_DYN_WRITE_RE = re.compile(
     r"|\b(UPDATE)\s+[\"`]?\{DYNAMIC\}\s+SET\b",
     re.IGNORECASE,
 )
+_SQL_DYN_PREFIX_RE = re.compile(
+    r"\b(INSERT(?:\s+OR\s+\w+)?\s+INTO|DELETE\s+FROM|REPLACE\s+INTO|UPDATE)\s+[\"`]?(?:\{\}|%s)?\s*$",
+    re.IGNORECASE,
+)
 _SQL_CREATE_RE = re.compile(
     r"\bCREATE\s+(?:VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[\"`]?([A-Za-z_][A-Za-z0-9_]*)",
     re.IGNORECASE,
@@ -1415,16 +1419,12 @@ FROZEN_MULTI_WRITER_SQL_TABLES: dict[str, frozenset[str]] = {
         "storage.history_cleanup_repository",
         "storage.manager_retention",
     }),
-    "execution_run_attempts": frozenset({"storage.execution_control_repository", "storage.execution_retention"}),
     "memory_review_jobs": frozenset({
         "storage.history_cleanup_repository",
         "storage.memory_review_cleanup_repository",
         "storage.memory_review_repository",
         "storage.person_departure_repository",
     }),
-    "objectives": frozenset({"storage.durable_owner_scope_repository", "storage.objective_repository"}),
-    "plans": frozenset({"storage.durable_owner_scope_repository", "storage.plan_repository"}),
-    "scheduled_messages": frozenset({"storage.schedule_repository", "storage.schedule_worker_repository"}),
 }
 # Pre-existing multi-writer tables written via imported table-name constants outside the 15-table scope.
 # Shrink-only: no new table or writer may be added here.
@@ -1446,20 +1446,142 @@ _ALLOWED_DYNAMIC_BULK_DELETERS: frozenset[tuple[str, str, int]] = frozenset(
         ("storage.retention_runner", "DELETE", 2),
     }
 )
+# Exact shrink-only target table sets for each allowed dynamic bulk deleter.
+_ALLOWED_DYNAMIC_BULK_DELETER_TABLES: dict[str, frozenset[str]] = {
+    "storage.history_cleanup_repository": frozenset(
+        {
+            "case_memories",
+            "memory_episodes",
+            "task_handoff_events",
+            "task_state_snapshots",
+            "task_turn_deltas",
+        }
+    ),
+    "storage.manager_retention": frozenset(
+        {
+            "access_change_plans",
+            "access_events",
+            "access_grant_uses",
+            "access_grants",
+            "access_notice_reads",
+            "access_notices",
+            "access_request_claims",
+            "access_requests",
+            "access_workflow_events_v2",
+            "completed_tasks",
+            "conversation_context_epochs",
+            "conversation_thread_tags",
+            "task_state_snapshots",
+            "task_turn_deltas",
+        }
+    ),
+    "storage.person_departure_repository": frozenset(
+        {
+            "after_action_report_review_batches",
+            "after_action_report_reviews",
+            "change_cases",
+            "change_ledger",
+            "change_requests",
+            "change_reviews",
+            "completed_tasks",
+            "conversation_artifacts",
+            "conversation_context_epochs",
+            "conversation_task_links",
+            "conversation_thread_tags",
+            "conversation_threads",
+            "conversation_turn_tags",
+            "knowledge_contributions",
+            "knowledge_links",
+            "knowledge_notes",
+            "knowledge_pages",
+            "knowledge_redirects",
+            "knowledge_revisions",
+            "knowledge_write_events",
+            "knowledge_write_receipts",
+            "objective_control_operations",
+            "objective_work_checkpoints",
+            "objective_work_installed_profiles",
+            "objective_work_policies",
+            "objective_work_profile_proposals",
+            "objective_work_sessions",
+            "objectives",
+            "pinned_memory_fact_events",
+            "pinned_memory_facts_active",
+            "plans",
+            "protocol1_operation_outcomes",
+        }
+    ),
+    "storage.retention_runner": frozenset(
+        {
+            "access_events",
+            "access_grants",
+            "access_notices",
+            "access_requests",
+            "access_workflows_v2",
+            "activity_events",
+            "adapter_host_client_deliveries",
+            "adapter_host_client_inbox",
+            "after_action_report_review_batches",
+            "after_action_report_reviews",
+            "conversation_context_epochs",
+            "conversation_task_links",
+            "delegated_tasks",
+            "execution_run_attempts",
+            "gateway_credential_collections",
+            "gateway_deliveries",
+            "gateway_held_guidance",
+            "gateway_questions",
+            "gateway_tool_setups",
+            "gateway_user_events",
+            "gateway_user_link_codes",
+            "gateway_user_web_invites",
+            "gateway_user_web_tokens",
+            "knowledge_contributions",
+            "knowledge_notes",
+            "knowledge_write_events",
+            "memory_review_cleanup_events",
+            "memory_review_jobs",
+            "runtime_task_cancellations",
+            "state/execution_artifacts",
+            "task_state_snapshots",
+            "telemetry_actions",
+            "telemetry_spans",
+            "telemetry_turns",
+            "tool_setup_runs",
+            "work_claims",
+            "worker_task_handbacks",
+        }
+    ),
+}
 # Narrow single-site hold-restore exception for returning previously held departure rows.
 _ALLOWED_DYNAMIC_HOLD_RESTORERS: frozenset[tuple[str, str, int]] = frozenset(
     {
         ("storage.person_departure_repository", "INSERT", 1),
     }
 )
-# Temporary shrink-only pin for dynamic cross-table writes currently being routed to owning repositories.
-_FROZEN_DYNAMIC_CROSS_TABLE_WRITERS: frozenset[tuple[str, str, int]] = frozenset(
+_ALLOWED_DYNAMIC_HOLD_RESTORER_TABLES: frozenset[str] = frozenset(
     {
-        ("storage.durable_owner_scope_repository", "DELETE", 1),
-        ("storage.durable_owner_scope_repository", "UPDATE", 1),
+        "conversation_artifacts",
+        "conversation_context_epochs",
+        "conversation_task_links",
+        "conversation_thread_tags",
+        "conversation_threads",
+        "conversation_turn_tags",
+        "knowledge_contributions",
+        "knowledge_links",
+        "knowledge_notes",
+        "knowledge_pages",
+        "knowledge_redirects",
+        "knowledge_revisions",
+        "knowledge_write_events",
+        "pinned_memory_fact_events",
+        "pinned_memory_facts_active",
     }
 )
-# Modules whose unresolved dynamic SQL writes iterate strictly over tables created by that same module.
+# Dynamic cross-table non-deleter writes (driven to empty once durable_owner_scope_repository routes to owners).
+_FROZEN_DYNAMIC_CROSS_TABLE_WRITERS: frozenset[tuple[str, str, int]] = frozenset()
+# Modules whose unresolved dynamic SQL writes iterate strictly over tables created by that same module
+# (or companion schema module for change_ledger, or dynamic lease tables for db_locks).
 # Pinned by (module, verb, exact call-site count) so no module can silently grow dynamic SQL writes.
 _ALLOWED_OWN_TABLE_DYNAMIC_SQL_WRITERS: frozenset[tuple[str, str, int]] = frozenset(
     {
@@ -1476,6 +1598,10 @@ _ALLOWED_OWN_TABLE_DYNAMIC_SQL_WRITERS: frozenset[tuple[str, str, int]] = frozen
         ("storage.work_ledger_sql", "DELETE", 1),
     }
 )
+# Exact schema-owner companions for own-table dynamic writers whose CREATE TABLE statements live in a schema module.
+_OWN_TABLE_SCHEMA_COMPANIONS: dict[str, frozenset[str]] = {
+    "storage.change_ledger": frozenset({"storage.change_ledger_schema"}),
+}
 
 
 def _module_string_constants(tree: ast.AST) -> dict[str, str]:
@@ -1586,6 +1712,29 @@ def _find_sql_multi_writer_violations(
                         for match in _SQL_DYN_WRITE_RE.finditer(text):
                             verb = (match.group(1) or match.group(2)).split()[0].upper()
                             dynamic_writes[(module, verb)] += 1
+            elif (
+                not module.startswith("instance_upgrades.")
+                and isinstance(node, ast.BinOp)
+                and isinstance(node.op, (ast.Add, ast.Mod))
+                and isinstance(node.left, ast.Constant)
+                and isinstance(node.left.value, str)
+            ):
+                prefix_match = _SQL_DYN_PREFIX_RE.search(node.left.value)
+                if prefix_match is not None:
+                    verb = prefix_match.group(1).split()[0].upper()
+                    dynamic_writes[(module, verb)] += 1
+            elif (
+                not module.startswith("instance_upgrades.")
+                and isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "format"
+                and isinstance(node.func.value, ast.Constant)
+                and isinstance(node.func.value.value, str)
+            ):
+                prefix_match = _SQL_DYN_PREFIX_RE.search(node.func.value.value)
+                if prefix_match is not None:
+                    verb = prefix_match.group(1).split()[0].upper()
+                    dynamic_writes[(module, verb)] += 1
 
     prod_multi: dict[str, set[str]] = {}
     imported_multi: dict[str, set[str]] = {}
@@ -1681,6 +1830,188 @@ def test_single_writer_sql_table_ratchet() -> None:
         if dynamic_writes.get(key, 0) < expected_count
     }
     assert not stale_dynamic, f"Dynamic-target SQL write count shrank — tighten pin: {sorted(stale_dynamic.items())}"
+
+    # Verify target table sets for allowed dynamic bulk deleters and hold-restorer (shrink-only).
+    _assert_dynamic_writer_target_tables(trees, package_modules=package_modules)
+
+
+def _module_string_collection_constants(
+    tree: ast.AST,
+    resolved_strings: dict[str, str],
+    resolved_collections: dict[str, tuple[str, ...]],
+) -> dict[str, tuple[str, ...]]:
+    out: dict[str, tuple[str, ...]] = {}
+    if not isinstance(tree, ast.Module):
+        return out
+    for stmt in tree.body:
+        name: str | None = None
+        val: ast.AST | None = None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            name, val = stmt.targets[0].id, stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            name, val = stmt.target.id, stmt.value
+        if not name or val is None:
+            continue
+        if (
+            isinstance(val, ast.Call)
+            and isinstance(val.func, ast.Name)
+            and val.func.id in {"frozenset", "set", "tuple"}
+            and len(val.args) == 1
+        ):
+            val = val.args[0]
+        if not isinstance(val, (ast.Tuple, ast.List, ast.Set)):
+            continue
+        collected: list[str] = []
+        valid = True
+        for elt in val.elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                collected.append(elt.value)
+            elif isinstance(elt, ast.Name) and elt.id in resolved_strings:
+                collected.append(resolved_strings[elt.id])
+            elif (
+                isinstance(elt, ast.Starred)
+                and isinstance(elt.value, ast.Name)
+                and elt.value.id in resolved_collections
+            ):
+                collected.extend(resolved_collections[elt.value.id])
+            else:
+                valid = False
+                break
+        if valid and collected:
+            out[name] = tuple(collected)
+    return out
+
+
+def _assert_dynamic_writer_target_tables(
+    trees: dict[str, ast.AST],
+    *,
+    package_modules: set[str],
+) -> None:
+    local_str = {mod: _module_string_constants(tree) for mod, tree in trees.items()}
+    base_col = {mod: _module_string_collection_constants(tree, local_str[mod], {}) for mod, tree in trees.items()}
+
+    def _resolved_for(mod: str) -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
+        s = dict(local_str[mod])
+        c = dict(base_col[mod])
+        for node in ast.walk(trees[mod]):
+            if isinstance(node, ast.ImportFrom):
+                src = _resolve_import_from_module(mod, node, package_modules)
+                for alias in node.names:
+                    asname = alias.asname or alias.name
+                    if alias.name in local_str.get(src, {}):
+                        s[asname] = local_str[src][alias.name]
+                    if alias.name in base_col.get(src, {}):
+                        c[asname] = base_col[src][alias.name]
+        c.update(_module_string_collection_constants(trees[mod], s, c))
+        return s, c
+
+    # 1. Cross-table dynamic bulk deleters: collect target tables from each module's iteration source.
+    actual_bulk: dict[str, set[str]] = {}
+    _, hc_col = _resolved_for("storage.history_cleanup_repository")
+    actual_bulk["storage.history_cleanup_repository"] = set(hc_col.get("_MEMORY_GRAPH_TASK_TABLES", ()))
+
+    mr_tables: set[str] = set()
+    for node in ast.walk(trees["storage.manager_retention"]):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_delete_by_single_key"
+            and len(node.args) >= 3
+            and isinstance(node.args[2], ast.Constant)
+            and isinstance(node.args[2].value, str)
+        ):
+            mr_tables.add(node.args[2].value)
+    actual_bulk["storage.manager_retention"] = mr_tables
+
+    pd_str, pd_col = _resolved_for("storage.person_departure_repository")
+    pd_tables: set[str] = set(pd_col.get("KNOWLEDGE_PERSONAL_TABLES", ()))
+    for node in ast.walk(trees["storage.person_departure_repository"]):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_RecordSet"
+            and node.args
+        ):
+            arg0 = node.args[0]
+            if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                pd_tables.add(arg0.value)
+            elif isinstance(arg0, ast.Name) and arg0.id in pd_str:
+                pd_tables.add(pd_str[arg0.id])
+    actual_bulk["storage.person_departure_repository"] = pd_tables
+
+    rr_str, _ = _resolved_for("storage.retention_rules")
+    rr_tables: set[str] = set()
+    for node in ast.walk(trees["storage.retention_rules"]):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "RetentionRule":
+            for kw in node.keywords:
+                if kw.arg == "table":
+                    if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                        rr_tables.add(kw.value.value)
+                    elif isinstance(kw.value, ast.Name) and kw.value.id in rr_str:
+                        rr_tables.add(rr_str[kw.value.id])
+    actual_bulk["storage.retention_runner"] = rr_tables
+
+    for mod, expected_tables in sorted(_ALLOWED_DYNAMIC_BULK_DELETER_TABLES.items()):
+        _assert_shrink_only_set(
+            actual_bulk[mod],
+            expected_tables,
+            label=f"dynamic bulk-deleter target table for {mod}",
+        )
+
+    # 2. Hold-restorer target tables must match _HOLDABLE_TABLES exactly (shrink-only).
+    actual_holdable = set(pd_col.get("_HOLDABLE_TABLES", ()))
+    _assert_shrink_only_set(
+        actual_holdable,
+        _ALLOWED_DYNAMIC_HOLD_RESTORER_TABLES,
+        label="dynamic hold-restorer target table",
+    )
+
+    # 3. Verify own-table dynamic SQL writers only iterate tables they (or their schema companion) create.
+    creators_by_mod: dict[str, set[str]] = collections.defaultdict(set)
+    for mod, tree in trees.items():
+        lc = local_str[mod]
+        for node in ast.walk(tree):
+            text: str | None = None
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                text = node.value
+            elif isinstance(node, ast.JoinedStr):
+                text = "".join(
+                    p.value
+                    if isinstance(p, ast.Constant) and isinstance(p.value, str)
+                    else lc.get(p.value.id, " ")
+                    if isinstance(p, ast.FormattedValue) and isinstance(p.value, ast.Name)
+                    else " "
+                    for p in node.values
+                )
+            if text:
+                creators_by_mod[mod].update(_SQL_CREATE_RE.findall(text))
+    all_created_tables = set().union(*creators_by_mod.values())
+    own_dynamic_mods = {mod for mod, _, _ in _ALLOWED_OWN_TABLE_DYNAMIC_SQL_WRITERS} - {"storage.db_locks"}
+    for mod in sorted(own_dynamic_mods):
+        owned = set(creators_by_mod[mod])
+        for comp in _OWN_TABLE_SCHEMA_COMPANIONS.get(mod, ()):
+            owned.update(creators_by_mod[comp])
+        mod_str, mod_col = _resolved_for(mod)
+        # Check every table tuple / for-table-in-(...) literal in the module that names a created table
+        # actually belongs to `owned`.
+        foreign_loop_tables: set[str] = set()
+        for node in ast.walk(trees[mod]):
+            if isinstance(node, ast.For) and isinstance(node.target, ast.Name) and node.target.id == "table":
+                iter_node = node.iter
+                if isinstance(iter_node, (ast.Tuple, ast.List, ast.Set)):
+                    for elt in iter_node.elts:
+                        val = (
+                            elt.value
+                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                            else mod_str.get(elt.id)
+                            if isinstance(elt, ast.Name)
+                            else None
+                        )
+                        if val in all_created_tables and val not in owned:
+                            foreign_loop_tables.add(val)
+        assert not foreign_loop_tables, (
+            f"Own-table dynamic SQL writer {mod} iterates foreign table(s): {sorted(foreign_loop_tables)}"
+        )
 
 
 # Ratchet 5: Every production Strands @tool must be an exact key in
@@ -3530,6 +3861,22 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
     assert dynamic_writes == {
         ("custom_agents.sneaky_dyn", "UPDATE"): 1,
         ("custom_agents.sneaky_dyn", "DELETE"): 1,
+    }
+    # Also verify non-f-string dynamic SQL writes (+, .format, %) are caught.
+    non_fstring_trees = {
+        "custom_agents.sneaky_concat": ast.parse(
+            "def f(tbl):\n"
+            "    a = 'DELETE FROM ' + tbl + ' WHERE id = 1'\n"
+            "    b = 'UPDATE {} '.format(tbl)\n"
+            "    c = 'INSERT INTO %s' % tbl\n"
+            "    return a, b, c\n"
+        ),
+    }
+    _, _, _, non_fstring_dyn = _find_sql_multi_writer_violations(non_fstring_trees)
+    assert non_fstring_dyn == {
+        ("custom_agents.sneaky_concat", "DELETE"): 1,
+        ("custom_agents.sneaky_concat", "UPDATE"): 1,
+        ("custom_agents.sneaky_concat", "INSERT"): 1,
     }
     # Also verify pure imported-constant non-owner write lands in imported_multi when no literal non-owner exists
     imp_only_trees = {

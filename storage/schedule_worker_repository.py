@@ -13,6 +13,7 @@ from storage.schedule_occurrences import (
     ensure_occurrence_schema,
     occurrence_index_columns,
 )
+from storage.schedule_repository import apply_schedule_worker_target_in_tx
 
 import json
 import logging
@@ -425,19 +426,9 @@ class ScheduleWorkerRepository:
             return pending
 
     def _apply_target(self, conn: Any, schedule: ScheduledMessage) -> None:
-        p = self.dialect.bind
         # Preserve due time, claims, counts and memory. Only the guarded control
         # candidate is replaced; firing bookkeeping owns the other columns.
-        conn.execute(
-            f"UPDATE scheduled_messages SET claim_named_agent_type={p},claim_agent_id={p},schedule_json={p},enabled={p} WHERE schedule_id={p}",
-            (
-                schedule.claim_named_agent_type,
-                schedule.claim_agent_id,
-                schedule.model_dump_json(),
-                int(schedule.enabled),
-                schedule.schedule_id,
-            ),
-        )
+        apply_schedule_worker_target_in_tx(conn, self.dialect, schedule)
 
     def apply_pending(self, schedule_id: str, team_id: str) -> bool:
         p = self.dialect.bind

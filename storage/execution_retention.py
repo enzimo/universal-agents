@@ -44,6 +44,7 @@ from ua_kernel import safe_open
 from ua_kernel.artifact_locks import artifact_store_lock
 from custom_messages.contracts.execution_v1 import TERMINAL_RUN_ATTEMPT_STATUSES
 from storage.config import StorageSettings
+from storage.execution_control_repository import delete_run_attempts_in_tx
 from storage.retention_runner import (
     RetentionRuleContext,
     RetentionRuleHandler,
@@ -197,14 +198,7 @@ def _prune_execution_run_attempts(
         elif eligible_ids:
             with connect_for_retention(settings) as conn:
                 conn.begin_write()
-                for i in range(0, len(eligible_ids), 200):
-                    chunk = eligible_ids[i : i + 200]
-                    cur = conn.execute(
-                        f"DELETE FROM execution_run_attempts "
-                        f"WHERE run_id IN ({_placeholders(dialect, len(chunk))})",
-                        tuple(chunk),
-                    )
-                    total_rows += int(cur.rowcount or 0)
+                total_rows += delete_run_attempts_in_tx(conn, dialect, eligible_ids, chunk_size=200)
                 conn.commit()
         batches += 1
         if len(rows) < scan_limit:

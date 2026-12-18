@@ -1543,3 +1543,26 @@ def transfer_task_timer_claims(
             f"UPDATE scheduled_messages SET claim_agent_id={p},schedule_json={p},claimed_by_agent_id=NULL,claim_token=NULL,claim_expires_at=NULL,claimed_at=NULL WHERE schedule_id={p}",
             (replacement_agent_id, schedule.model_dump_json(), schedule.schedule_id),
         )
+
+
+def apply_schedule_worker_target_in_tx(conn: Any, dialect: SqlDialect, schedule: Any) -> None:
+    """Apply a schedule-worker binding's control-state target fields inside the caller's transaction.
+
+    Preserves due time, active claims, run counts, and schedule memory; only the
+    guarded control-state target columns are updated.
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers must already hold a ``FOR UPDATE`` row lock on the
+    target ``scheduled_messages`` row and acquire no extra advisory lock here.
+    """
+
+    p = dialect.bind
+    conn.execute(
+        f"UPDATE scheduled_messages SET claim_named_agent_type={p},claim_agent_id={p},schedule_json={p},enabled={p} WHERE schedule_id={p}",
+        (
+            schedule.claim_named_agent_type,
+            schedule.claim_agent_id,
+            schedule.model_dump_json(),
+            int(schedule.enabled),
+            schedule.schedule_id,
+        ),
+    )

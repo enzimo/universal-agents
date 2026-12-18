@@ -2823,4 +2823,35 @@ __all__ = [
     "SqliteExecutionControlRepository",
     "StaleExecutionFence",
     "create_execution_control_repository",
+    "delete_run_attempts_in_tx",
 ]
+
+
+def delete_run_attempts_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    run_ids: Sequence[str],
+    *,
+    chunk_size: int = 200,
+) -> int:
+    """Delete terminal ``execution_run_attempts`` rows by ``run_id`` inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here
+    and acquire no extra advisory lock.
+    """
+
+    ids = [str(run_id) for run_id in run_ids if run_id]
+    if not ids:
+        return 0
+    total = 0
+    step = max(1, int(chunk_size))
+    for i in range(0, len(ids), step):
+        chunk = ids[i : i + step]
+        placeholders = ", ".join(dialect.bind for _ in chunk)
+        cur = conn.execute(
+            f"DELETE FROM execution_run_attempts WHERE run_id IN ({placeholders})",
+            tuple(chunk),
+        )
+        total += int(cur.rowcount or 0)
+    return total

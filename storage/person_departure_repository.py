@@ -88,6 +88,23 @@ from storage.table_columns import table_column_names
 logger = logging.getLogger(__name__)
 
 _IDENTIFIER = re.compile(r"^[a-z_][a-z0-9_]*$")
+# Exact set of tables whose rows ``hold_person_records`` moves into ``person_held_rows``.
+# ``_restore_row`` refuses any ``source_table`` outside this set so the hold-restore
+# INSERT can never write into unheld tables.
+_HOLDABLE_TABLES: frozenset[str] = frozenset(
+    {
+        "pinned_memory_facts_active",
+        "pinned_memory_fact_events",
+        "conversation_task_links",
+        "conversation_context_epochs",
+        "conversation_thread_tags",
+        "conversation_turn_tags",
+        "conversation_artifacts",
+        "conversation_threads",
+        *KNOWLEDGE_PERSONAL_TABLES,
+        KNOWLEDGE_EVENTS_TABLE,
+    }
+)
 _BYTES_KEY = "$bytes"
 _DEPARTURE_LOCK_POLL_SECONDS = DEFAULT_LOCK_POLL_SECONDS
 _DEFAULT_DEPARTURE_LOCK_TIMEOUT_SECONDS = 15.0
@@ -577,6 +594,14 @@ class PersonDepartureRepository:
     def _restore_row(
         self, conn: Any, table: str, row: dict[str, Any], columns_by_table: dict[str, set[str]], person_id: str
     ) -> int:
+        if table not in _HOLDABLE_TABLES:
+            logger.warning(
+                "A held row named a table that departure hold never writes; the row was not restored. "
+                "event=person_held_row_table_not_holdable person_id=%s table=%s",
+                person_id,
+                table,
+            )
+            return 0
         if not _IDENTIFIER.fullmatch(table) or not self._table_exists(conn, table):
             logger.warning(
                 "A held row's table no longer exists, so the row was not restored. "
