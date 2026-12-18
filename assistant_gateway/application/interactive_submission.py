@@ -50,13 +50,14 @@ from assistant_gateway.application.transcript_service import (
     GatewayTranscriptService,
     TranscriptRequestRecord,
     gateway_response_from_transcript,
+    summarize_knowledge_view,
 )
 from ua_kernel.gateway_domain.transcript import (
     TRANSCRIPT_SOURCE_GATEWAY_RESPONSE,
     TRANSCRIPT_SOURCE_GUIDANCE_ANSWER,
     GatewayTranscriptMessage,
 )
-from ua_kernel.gateway_domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.sessions import SavedAskSessionLockedError, SessionRecord
 from ua_kernel.gateway_domain.request_state import (
     GUIDANCE_STATUS_HELD,
     REQUEST_KIND_INTERACTIVE,
@@ -190,6 +191,11 @@ class GatewayInteractiveSubmissionService:
                 request.route.chat_id,
             )
             return self._local_responses.create(text="Thread not found.")
+
+        if session.saved_knowledge_page is not None:
+            raise SavedAskSessionLockedError(
+                "This Ask conversation was saved to a knowledge page and can no longer receive messages."
+            )
 
         presentation = self._request_context.requester_presentation_for_session(
             session,
@@ -435,6 +441,7 @@ class GatewayInteractiveSubmissionService:
             text=request.text,
             attachments=request.attachments,
             request_record=request_record,
+            knowledge_view_summary=summarize_knowledge_view(request.knowledge_view),
         )
 
     def _response_for_concurrent_retry(

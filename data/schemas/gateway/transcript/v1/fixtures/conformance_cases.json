@@ -93,6 +93,38 @@
         "session_key": "website:web-chat:fixture",
         "session_sequence": 8
       }
+    },
+    {
+      "model": "WebTranscriptMessageV1",
+      "name": "user_message_with_knowledge_view_summary",
+      "payload": {
+        "attachments": [],
+        "client_request_id": "client_request_fixture_kv_1",
+        "content": "What does the rollback step say?",
+        "conversation_id": "conversation_fixture_1",
+        "correlation_id": "correlation_fixture_kv_1",
+        "created_at_utc": "2026-08-20T18:02:00Z",
+        "delivery_status": "accepted",
+        "event_sequence": 44,
+        "knowledge_view_summary": {
+          "block_count": 3,
+          "page": "team/release-process",
+          "revision": 7,
+          "schema_version": 1,
+          "section_heading": "Rollback",
+          "section_pinned": true,
+          "section_slug": "rollback",
+          "selection_char_count": 48,
+          "title": "Release Process"
+        },
+        "message_id": "message_fixture_kv_1",
+        "message_level": "normal",
+        "message_type": "user_message",
+        "role": "user",
+        "schema_version": 1,
+        "session_key": "website:web-chat:fixture",
+        "session_sequence": 9
+      }
     }
   ],
   "invalid": [
@@ -154,6 +186,35 @@
         "schema_version": 1,
         "session_key": "website:web-chat:fixture",
         "session_sequence": 1
+      }
+    },
+    {
+      "model": "WebTranscriptMessageV1",
+      "name": "knowledge_view_summary_forbids_selection_text",
+      "payload": {
+        "attachments": [],
+        "content": "What does this mean?",
+        "conversation_id": "conversation_fixture_1",
+        "correlation_id": null,
+        "created_at_utc": "2026-08-20T18:02:00Z",
+        "delivery_status": "accepted",
+        "event_sequence": 45,
+        "knowledge_view_summary": {
+          "block_count": 1,
+          "page": "team/release-process",
+          "revision": 7,
+          "schema_version": 1,
+          "selection_char_count": 12,
+          "selection_text": "never store highlighted text",
+          "title": "Release Process"
+        },
+        "message_id": "message_fixture_kv_bad_1",
+        "message_level": "normal",
+        "message_type": "user_message",
+        "role": "user",
+        "schema_version": 1,
+        "session_key": "website:web-chat:fixture",
+        "session_sequence": 10
       }
     }
   ]

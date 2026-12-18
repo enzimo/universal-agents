@@ -30,6 +30,7 @@ from ua_kernel.gateway_domain.request_state import (
     ToolSetupRecord,
 )
 from ua_kernel.gateway_domain.sessions import (
+    LockSavedAskSessionResult,
     ParallelSettingOutcome,
     SessionConversationListRecord,
     SessionConversationRecord,
@@ -119,6 +120,15 @@ class SessionRepository(Protocol):
         include_last_message: bool = False,
     ) -> list[WebChatThreadRecord]: ...
 
+    def list_archived_saved_ask_threads(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        channel_name: str,
+        chat_id: str,
+        limit: int,
+    ) -> list[WebChatThreadRecord]: ...
+
     def find_announced_access_review_sessions(
         self,
         *,
@@ -145,6 +155,7 @@ class SessionRepository(Protocol):
         chat_id: str,
         alias_prefix: str,
         include_archived: bool = True,
+        exclude_saved_ask: bool = False,
     ) -> SessionRecord | None: ...
 
     def resolve_session_reference(
@@ -213,6 +224,15 @@ class SessionRepository(Protocol):
     ) -> None: ...
 
     def set_session_status(self, session_key: str, status: str) -> bool: ...
+
+    def lock_saved_ask_session(
+        self,
+        session_key: str,
+        *,
+        saved_knowledge_page: str,
+    ) -> LockSavedAskSessionResult:
+        """Archive and permanently lock a Knowledge Ask thread linked to its saved page."""
+        ...
 
     def set_session_parallel(
         self, session_key: str, *, conversation_id: str, parallel_thread: bool

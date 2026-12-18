@@ -2017,6 +2017,56 @@ async def test_gateway_interactive_submission_clarification_and_guidance_carry_k
     assert steer_calls[0][0] == "tasks.steer"
     assert steer_calls[0][1]["knowledge_view"] == encode_knowledge_view(view)
 
+    # Both the new request and the steering guidance stored display-only view summaries in the transcript (A5).
+    stored_messages = store.transcript_repository.list_transcript_messages(
+        owner_canonical_user_id="person_alice",
+        session_key=web_session.session_key,
+        before_session_sequence=None,
+        limit=20,
+    )
+    user_messages = [m for m in stored_messages if m.role == "user"]
+    assert len(user_messages) == 2
+    for user_msg in user_messages:
+        assert user_msg.knowledge_view_summary is not None
+        assert user_msg.knowledge_view_summary.page == view.page
+        assert user_msg.knowledge_view_summary.revision == view.revision
+        assert user_msg.knowledge_view_summary.title == view.title
+        assert user_msg.knowledge_view_summary.section_heading == view.section_heading
+        assert user_msg.knowledge_view_summary.selection_char_count == view.selection.char_count
+
+    # Locking a saved Ask session refuses subsequent interactive submissions (A4).
+    from ua_kernel.gateway_domain.sessions import LockSavedAskSessionOutcome, SavedAskSessionLockedError
+
+    locked_session = store.session_repository.create_session(
+        session_key="web_chat:ask-locked",
+        conversation_id="conv_locked",
+        manager_agent_id="lead_1",
+        channel_name=DELIVERY_CHANNEL_WEBSITE,
+        user_id="person_alice",
+        chat_id="web-chat",
+        owner_canonical_user_id="person_alice",
+    )
+    lock_res = store.lock_saved_ask_session(
+        locked_session.session_key,
+        saved_knowledge_page="personal/ask-20261217-2100-locked",
+    )
+    assert lock_res.outcome is LockSavedAskSessionOutcome.LOCKED
+    with pytest.raises(SavedAskSessionLockedError):
+        await submission.submit(
+            GatewayInteractiveSubmissionRequest(
+                text="Should not send to locked Ask thread",
+                session_key=locked_session.session_key,
+                conversation_id=locked_session.conversation_id,
+                route=GatewayRequestRoute(
+                    channel_name=DELIVERY_CHANNEL_WEBSITE,
+                    user_id="person_alice",
+                    chat_id="web-chat",
+                    original_message_id="cid-locked",
+                    canonical_user_id="person_alice",
+                ),
+            )
+        )
+
     # 3. Non-Web-Chat channel drops knowledge_view (A5 defense in depth).
     tg_session = store.session_repository.create_session(
         session_key="telegram:chat-1",

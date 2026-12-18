@@ -2979,6 +2979,7 @@ async def test_web_chat_ask_knowledge_view_routes_and_cross_language_fixtures(
         cmd_json = await cmd_resp.json()
         assert cmd_json["knowledge_view_sent"] is False
         assert "knowledge_view" not in cmd_json
+        assert cmd_json["messages"][0]["knowledge_view_summary"] is None
         assert len(knowledge_calls) == 1
 
         # Route 3: Progress query "?" ignores knowledge_view and does NO knowledge read (C06).
@@ -3007,6 +3008,25 @@ async def test_web_chat_ask_knowledge_view_routes_and_cross_language_fixtures(
         assert ans_json["knowledge_view"]["title"] == "Canonical Release Process"
         assert len(knowledge_calls) == 2
         assert gateway.replies_to_pending[-1]["knowledge_view"] == dispatched_view
+        ans_summary = ans_json["messages"][0]["knowledge_view_summary"]
+        assert ans_summary is not None
+        assert ans_summary["page"] == "team/release-process"
+        assert ans_summary["revision"] == 4
+        assert ans_summary["title"] == "Canonical Release Process"
+        assert ans_summary["selection_char_count"] == len(
+            "Run the rollback playbook before reopening writes."
+        )
+        assert "Run the rollback playbook" not in json.dumps(ans_summary)
+        # Reloading the session transcript returns the stored display-only view summary (#360).
+        reloaded_resp = await client.get(
+            f"/api/web-chat/sessions/{session_key}/messages", headers=headers
+        )
+        assert reloaded_resp.status == 200
+        reloaded_json = await reloaded_resp.json()
+        reloaded_ans = next(
+            m for m in reloaded_json["messages"] if m.get("client_request_id") == "ask-ans-1"
+        )
+        assert reloaded_ans["knowledge_view_summary"] == ans_summary
 
         # Route 5: Multipart upload + knowledge_view JSON string succeeds and forwards view with files.
         async def _no_waiting(_sk: str) -> str | None:

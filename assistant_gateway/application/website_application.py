@@ -38,6 +38,7 @@ from assistant_gateway.application.procedures import ProcedureApplication
 from assistant_gateway.application.web_chat_threads import WebChatThread
 from assistant_gateway.application.route_context import GatewayRouteContextV1
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.contracts.knowledge_view_v1 import KnowledgeView
 from runtime_settings.appearance import ACCENT_SHARE_RANGE, DARK_INTEGER_RANGES
 
 
@@ -689,6 +690,36 @@ class WebTranscriptAttachmentV1(WebsiteContractV1):
     url: str = Field(min_length=1, max_length=2000)
 
 
+class WebSavedAskSessionLockOutcome(StrEnum):
+    """Application-facing result of locking and archiving a saved Ask thread."""
+
+    LOCKED = "locked"
+    ALREADY_LOCKED = "already_locked"
+    REQUEST_OPEN = "request_open"
+    NOT_FOUND = "not_found"
+
+
+@dataclass(frozen=True)
+class WebSavedAskSessionLockResult:
+    """Outcome of locking a saved Knowledge Ask thread, naming its saved page when locked."""
+
+    outcome: WebSavedAskSessionLockOutcome
+    saved_knowledge_page: str | None = None
+
+
+class WebTranscriptKnowledgeViewSummaryV1(WebsiteContractV1):
+    """Display-only Knowledge page view summary stored with a user transcript message."""
+
+    page: str = Field(min_length=1, max_length=240)
+    revision: int = Field(ge=1)
+    title: str = Field(min_length=1, max_length=240)
+    section_heading: str | None = Field(default=None, min_length=1, max_length=240)
+    section_slug: str | None = Field(default=None, min_length=1, max_length=128)
+    section_pinned: bool = False
+    block_count: int = Field(default=0, ge=0)
+    selection_char_count: int = Field(default=0, ge=0)
+
+
 class WebTranscriptMessageV1(WebsiteContractV1):
     """Server-authoritative Web Chat presentation message."""
 
@@ -706,6 +737,7 @@ class WebTranscriptMessageV1(WebsiteContractV1):
     message_level: str = Field(min_length=1, max_length=80)
     correlation_id: str | None = Field(default=None, max_length=240)
     attachments: tuple[WebTranscriptAttachmentV1, ...] = ()
+    knowledge_view_summary: WebTranscriptKnowledgeViewSummaryV1 | None = None
     delivery_status: str = Field(min_length=1, max_length=80)
     created_at_utc: datetime
 
@@ -1132,6 +1164,23 @@ class WebSessionApplication(Protocol):
     ) -> KnowledgeAskSessionResult:
         """Find, reopen if archived, or create the signed-in person's dedicated Knowledge Ask thread."""
 
+    def create_fresh_knowledge_ask_session(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        display_name: str | None = None,
+    ) -> GatewaySession:
+        """Start a brand-new active Knowledge Ask thread for the signed-in person."""
+
+    def lock_saved_ask_session(
+        self,
+        *,
+        session_key: str,
+        saved_knowledge_page: str,
+        owner_canonical_user_id: str,
+    ) -> WebSavedAskSessionLockResult:
+        """Archive and permanently lock an owner's saved Knowledge Ask thread."""
+
     def set_web_chat_session_parallel(
         self,
         *,
@@ -1242,6 +1291,7 @@ class WebTranscriptApplication(Protocol):
         client_request_id: str,
         user_text: str,
         attachments: Sequence[UserTaskAttachment] = (),
+        knowledge_view: KnowledgeView | None = None,
     ) -> tuple[WebTranscriptMessageV1, bool] | None:
         """Persist local input (with the files sent with it) and report whether this caller owns execution."""
 

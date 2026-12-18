@@ -49,6 +49,24 @@ class TranscriptAttachmentReference:
 
 
 @dataclass(frozen=True)
+class TranscriptKnowledgeViewSummary:
+    """Display-only summary of the Knowledge page view sent with a Web Chat message.
+
+    Stores page coordinates, title, section metadata, and counts only — never
+    highlighted selection text or block snippets.
+    """
+
+    page: str
+    revision: int
+    title: str
+    section_heading: str | None = None
+    section_slug: str | None = None
+    section_pinned: bool = False
+    block_count: int = 0
+    selection_char_count: int = 0
+
+
+@dataclass(frozen=True)
 class TranscriptAppendRequest:
     """Application-owned input for one idempotent transcript append."""
 
@@ -69,6 +87,7 @@ class TranscriptAppendRequest:
     attachment_references: tuple[TranscriptAttachmentReference, ...] = ()
     delivery_status: str = "presented"
     reply_to_message_id: str | None = None
+    knowledge_view_summary: TranscriptKnowledgeViewSummary | None = None
 
 
 @dataclass(frozen=True)
@@ -96,6 +115,7 @@ class GatewayTranscriptMessage:
     delivery_status: str
     reply_to_message_id: str | None
     created_at_utc: str
+    knowledge_view_summary: TranscriptKnowledgeViewSummary | None = None
 
 
 @dataclass(frozen=True)

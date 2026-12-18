@@ -29,6 +29,7 @@ from ua_kernel.gateway_domain.request_state import (
     RequestRecord,
 )
 from ua_kernel.gateway_domain.sessions import (
+    LockSavedAskSessionResult,
     SessionConversationListRecord,
     SessionConversationRecord,
     SessionListRecord,
@@ -350,6 +351,7 @@ class GatewayStateStore:
         chat_id: str,
         alias_prefix: str,
         include_archived: bool = True,
+        exclude_saved_ask: bool = False,
     ) -> Optional[SessionRecord]:
         return self._repository.find_web_chat_session_by_alias_prefix(
             owner_canonical_user_id=owner_canonical_user_id,
@@ -357,6 +359,22 @@ class GatewayStateStore:
             chat_id=chat_id,
             alias_prefix=alias_prefix,
             include_archived=include_archived,
+            exclude_saved_ask=exclude_saved_ask,
+        )
+
+    def list_archived_saved_ask_threads(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        channel_name: str,
+        chat_id: str,
+        limit: int,
+    ) -> list[WebChatThreadRecord]:
+        return self._repository.list_archived_saved_ask_threads(
+            owner_canonical_user_id=owner_canonical_user_id,
+            channel_name=channel_name,
+            chat_id=chat_id,
+            limit=limit,
         )
 
     def resolve_session_reference(
@@ -431,6 +449,17 @@ class GatewayStateStore:
 
     def set_session_status(self, session_key: str, status: str) -> bool:
         return self._repository.set_session_status(session_key, status)
+
+    def lock_saved_ask_session(
+        self,
+        session_key: str,
+        *,
+        saved_knowledge_page: str,
+    ) -> LockSavedAskSessionResult:
+        return self._repository.lock_saved_ask_session(
+            session_key,
+            saved_knowledge_page=saved_knowledge_page,
+        )
 
     def set_active_session_for_channel(
         self,

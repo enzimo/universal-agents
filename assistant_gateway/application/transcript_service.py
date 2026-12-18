@@ -42,6 +42,7 @@ from ua_kernel.gateway_domain.message_types import (
 )
 from ua_kernel.gateway_domain.request_state import HeldGuidanceRecord
 from ua_kernel.gateway_domain.sessions import SessionRecord
+from custom_messages.contracts.knowledge_view_v1 import KnowledgeView
 from ua_kernel.gateway_domain.transcript import (
     TRANSCRIPT_CHANNEL_WEBSITE,
     TRANSCRIPT_CHAT_WEB,
@@ -56,6 +57,7 @@ from ua_kernel.gateway_domain.transcript import (
     GatewayTranscriptMessage,
     TranscriptAppendRequest,
     TranscriptAttachmentReference,
+    TranscriptKnowledgeViewSummary,
     TranscriptStreamState,
 )
 from ua_kernel.gateway_domain.repositories import (
@@ -64,6 +66,29 @@ from ua_kernel.gateway_domain.repositories import (
     TranscriptRepository,
     TranscriptUnitOfWorkFactory,
 )
+
+
+def summarize_knowledge_view(
+    view: KnowledgeView | None,
+) -> TranscriptKnowledgeViewSummary | None:
+    """Build a display-only transcript summary from a validated ``KnowledgeView``.
+
+    Omits highlighted selection text and block snippets so transcripts never store
+    selected page content twice.
+    """
+
+    if view is None:
+        return None
+    return TranscriptKnowledgeViewSummary(
+        page=view.page,
+        revision=view.revision,
+        title=str(view.title or view.slug).strip() or view.slug,
+        section_heading=view.section_heading,
+        section_slug=view.section_slug,
+        section_pinned=bool(view.section_pinned),
+        block_count=len(view.blocks_in_view),
+        selection_char_count=view.selection.char_count if view.selection is not None else 0,
+    )
 
 
 class TranscriptTaskAttachmentInput(Protocol):
@@ -269,6 +294,7 @@ class GatewayTranscriptService:
         text: str,
         attachments: tuple[TranscriptTaskAttachmentInput, ...],
         request_record: TranscriptRequestRecord | None = None,
+        knowledge_view_summary: TranscriptKnowledgeViewSummary | None = None,
     ) -> GatewayTranscriptMessage | None:
         acceptance = self.accept_user_message_with_status(
             session=session,
@@ -277,6 +303,7 @@ class GatewayTranscriptService:
             text=text,
             attachments=attachments,
             request_record=request_record,
+            knowledge_view_summary=knowledge_view_summary,
         )
         return acceptance.message if acceptance is not None else None
 
@@ -289,6 +316,7 @@ class GatewayTranscriptService:
         text: str,
         attachments: tuple[TranscriptTaskAttachmentInput, ...],
         request_record: TranscriptRequestRecord | None = None,
+        knowledge_view_summary: TranscriptKnowledgeViewSummary | None = None,
     ) -> TranscriptAcceptance | None:
         """Persist an accepted Web Chat message, optionally with its request row."""
 
@@ -327,6 +355,7 @@ class GatewayTranscriptService:
             ),
             attachment_references=self._task_attachment_references(attachments),
             delivery_status="accepted",
+            knowledge_view_summary=knowledge_view_summary,
         )
         with self._unit_of_work_factory.transcript_unit_of_work() as unit_of_work:
             message = unit_of_work.transcript.append_transcript_message(append_request)

@@ -937,7 +937,7 @@ class WebsiteConversationHandlers:
             return response, tuple(
                 message for message in exchange if message is not None
             )
-        # An answer keeps its files on the person's message, as a request does.
+        # An answer keeps its files and view summary on the person's message, as a request does.
         acceptance = self.application.transcripts.record_local_user_message(
             owner_canonical_user_id=owner,
             session_key=session_key,
@@ -945,6 +945,7 @@ class WebsiteConversationHandlers:
             client_request_id=client_request_id,
             user_text=text,
             attachments=attachments,
+            knowledge_view=knowledge_view,
         )
         if acceptance is None:
             raise web.HTTPNotFound(text="Thread not found.")
