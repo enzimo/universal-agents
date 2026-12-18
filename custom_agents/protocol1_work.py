@@ -111,6 +111,7 @@ from custom_messages.wire.models import (
 from custom_messages.wire.partitions import agent_partition
 from custom_messages.wire.queues import QueueConsumer, agent_consumers, pool_consumer
 from custom_messages.wire.values import parse_timestamp
+from runtime_settings.cutoff_waiting_rules import resolve_cutoff_waiting_settings
 from custom_agents.prompt_context_sanitization import render_question_closed_summary
 from custom_agents.protocol1_control_work import (
     DecodedAccessDecision,
@@ -8658,10 +8659,9 @@ async def dispatch_agent_protocol1_outbound(
                 if isinstance(root_stmt, str) and root_stmt.strip():
                     propagated_intent_version = propagated_intent_version if propagated_intent_version is not None else 0
                     propagated_intent_text = normalize_intent_text(root_stmt)
-        from custom_agents._ports import SUBTASK_WATCHDOG_RUNTIME_PORT
         from custom_agents.work_ledger import resolve_delegation_deadline
 
-        _, _, default_cutoff_rule = SUBTASK_WATCHDOG_RUNTIME_PORT.require().resolve_cutoff_waiting_settings(agent)
+        _, _, default_cutoff_rule = resolve_cutoff_waiting_settings(agent)
         standin_ledger = bridge._work_ledger() if hasattr(bridge, "_work_ledger") else None
         resolved_deadline_at, resolved_deadline_rule, resolved_expected_offline = await asyncio.to_thread(
             resolve_delegation_deadline,
@@ -10056,7 +10056,6 @@ def build_agent_protocol1_work_bridge(
                 logger=agent_logger,
             )
         except DeliveryRefused:
-            from custom_agents._ports import PENDING_REPORT_RUNTIME_PORT
             from custom_agents.protocol1_late_work import handle_requester_late_work_arrival
 
             late_decision = await asyncio.to_thread(
@@ -10072,7 +10071,7 @@ def build_agent_protocol1_work_bridge(
                 receiver_agent_id=agent_id,
                 receiver_is_lead=is_lead,
                 now=clock(),
-                unreachable_overdue_seconds=PENDING_REPORT_RUNTIME_PORT.require().resolve_cutoff_waiting_settings(agent)[0],
+                unreachable_overdue_seconds=resolve_cutoff_waiting_settings(agent)[0],
                 logger=agent_logger,
             )
             if late_decision.action == "refuse_not_holder":
@@ -10488,7 +10487,6 @@ def build_agent_protocol1_work_bridge(
         except DeliveryRefused:
             if require_lead and not is_lead:
                 raise
-            from custom_agents._ports import PENDING_REPORT_RUNTIME_PORT
             from custom_agents.protocol1_late_work import handle_requester_late_work_arrival
 
             late_decision = await asyncio.to_thread(
@@ -10503,7 +10501,7 @@ def build_agent_protocol1_work_bridge(
                 receiver_agent_id=agent_id,
                 receiver_is_lead=is_lead,
                 now=clock(),
-                unreachable_overdue_seconds=PENDING_REPORT_RUNTIME_PORT.require().resolve_cutoff_waiting_settings(agent)[0],
+                unreachable_overdue_seconds=resolve_cutoff_waiting_settings(agent)[0],
                 logger=agent_logger,
             )
             if late_decision.action == "refuse_not_holder":

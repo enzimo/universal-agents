@@ -1403,7 +1403,6 @@ def check_task_probe_topology(
 
 
 __all__ = [
-    "DEFAULT_THREAD_TOPOLOGY",
     "KINDS",
     "REQUESTER_KINDS",
     "RoutingDecision",

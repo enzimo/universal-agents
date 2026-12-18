@@ -5,9 +5,10 @@ import threading
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
-from strands.agent.conversation_manager.conversation_manager import ConversationManager
+if TYPE_CHECKING:
+    from strands.agent.conversation_manager.conversation_manager import ConversationManager
 
 from custom_agents.context_engine.base import (
     AssembledContext,

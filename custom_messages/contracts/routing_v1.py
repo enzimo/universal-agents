@@ -390,15 +390,16 @@ class GatewayContext(BaseModel):
         ),
     )
     # The description still names the switch's old label (now Run
-    # concurrently): it is part of the frozen fingerprint of the team-transfer
-    # schedules section (schedules/6), and a wording change alone is not worth
-    # a new section version and conversion step.
+    # concurrently) and the old module path (now runtime_hosting.execution_lanes):
+    # it is part of the frozen fingerprint of the team-transfer schedules section
+    # (schedules/6 -> schedules/11), and a wording change alone is not worth a
+    # new section version and conversion step.
     parallel_thread: bool = Field(
         default=False,
         description=(
             "The request was sent in a thread the person started with Web Chat's Launch "
             "parallel thread: the team lead may run it at the same time as its other work "
-            "(runtime_hosting.execution_lanes). Scheduling only; it grants nothing."
+            "(custom_agents.execution_lanes). Scheduling only; it grants nothing."
         ),
     )
 

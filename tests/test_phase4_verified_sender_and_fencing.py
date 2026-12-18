@@ -34,7 +34,8 @@ from custom_agents.protocol1_routing import load_topology_contact_texts
 from custom_agents.strands_agent_builder import build_strands_parts
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import _guidance_block
-from storage.thread_records import DEFAULT_THREAD_TOPOLOGY, TaskThreadRecordRow
+from storage.thread_record_sql import TaskThreadRecordRow
+from storage.thread_records import DEFAULT_THREAD_TOPOLOGY
 from custom_agents.verified_sender import (
     VERIFIED_IDENTITY_START_MARKER,
     build_verified_sender_line_for_agent,

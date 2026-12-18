@@ -94,9 +94,9 @@ from custom_agents.structured_llm_messages import (
 )
 from custom_agents.task_manager import TaskManager
 from custom_agents.team_view_reader import TeamViewReader
+from storage.thread_record_sql import TaskThreadRecordRow
 from storage.thread_records import (
     DEFAULT_THREAD_TOPOLOGY,
-    TaskThreadRecordRow,
     ThreadRecordStore,
 )
 from custom_agents.turn_action_outbox_runtime import (

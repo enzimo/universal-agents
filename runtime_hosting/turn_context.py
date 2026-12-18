@@ -10,9 +10,13 @@ request's turn replayed another request's saved delegation as a child of the
 first request.
 
 Each module registers such a variable with ``turn_scoped`` where it defines
-it. ``detached_context`` gives background work a copy of the current context
-with all of them cleared; everything else, such as the agent reference tools
-read, is kept.
+it, except when the defining module sits in a lower architectural layer than
+``runtime_hosting`` (for example ``custom_agents.access_runtime``, DP5): in
+that case its DP4 consumer (``custom_agents.pending_work_runtime``, the sole
+caller of ``detached_context``) registers the exported ``ContextVar`` once at
+import time so the dependency stays downward. ``detached_context`` gives
+background work a copy of the current context with all of them cleared;
+everything else, such as the agent reference tools read, is kept.
 """
 
 from __future__ import annotations

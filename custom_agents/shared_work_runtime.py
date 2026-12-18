@@ -45,7 +45,6 @@ from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
 from ua_kernel.shared_work_text import (
     EXTERNAL_TEXT_NOTICE,
     SHARED_WORK_WAIT_ENDED_EVENT,
-    SHARED_WORK_WAIT_KIND,
     SHARED_WORK_WAIT_RESPONSE_KIND,
     SHARED_WORK_WAIT_STARTED_EVENT,
     sanitize_seen_note,
@@ -1227,8 +1226,6 @@ __all__ = [
     "MAX_WAIT_ENDED_DEFER_SECONDS",
     "OVERDUE_GRACE_SECONDS",
     "SHARED_WORK_WAIT_ENDED_EVENT",
-    "SHARED_WORK_WAIT_KIND",
-    "SHARED_WORK_WAIT_RESPONSE_KIND",
     "SHARED_WORK_WAIT_STARTED_EVENT",
     "clear_wait_pausing",
     "ends_by_of",

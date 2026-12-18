@@ -25,10 +25,10 @@ from custom_agents.structured_llm_messages import (
     ModelTaskQueryPayload,
     TaskQueryAction,
 )
+from storage.thread_record_sql import TaskThreadRecordRow
 from storage.thread_records import (
     DEFAULT_THREAD_TOPOLOGY,
     TaskThreadRecord,
-    TaskThreadRecordRow,
 )
 from custom_agents.tool_calling import CallToolHook
 from custom_agents.tool_index import ToolIndexHook, callable_functions

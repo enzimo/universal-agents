@@ -427,7 +427,6 @@ __all__ = [
     "ValidatedSSHHost",
     "default_ssh_host_resolver",
     "is_local_machine_address",
-    "normalize_ssh_hostname",
     "ssh_host_key_alias",
     "validate_ssh_host",
 ]

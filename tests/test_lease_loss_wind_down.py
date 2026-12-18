@@ -413,12 +413,14 @@ def test_winding_down_tells_the_agents_record_at_once() -> None:
         runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     agent.report_record_state = lambda: reported.append(agent_record_state(agent))
-    original = wind_down.start_owned_task
-    wind_down.start_owned_task = lambda *args, **kwargs: None
+    from custom_agents import pending_work_runtime
+
+    original = pending_work_runtime.start_owned_task
+    pending_work_runtime.start_owned_task = lambda *args, **kwargs: None
     try:
         wind_down.start_lease_loss_wind_down(agent, reason="stale_launch_lease")
     finally:
-        wind_down.start_owned_task = original
+        pending_work_runtime.start_owned_task = original
     assert reported == [("busy", False)]
 
 

@@ -1570,7 +1570,6 @@ async def handle_terminal_reply_task_closed(
 
 
 __all__ = [
-    "TerminalizationOutcome",
     "custody_coordinator_for_agent",
     "failure_reply_in_flight",
     "finish_terminal_task_after_custody_confirmed",
@@ -1589,5 +1588,4 @@ __all__ = [
     "saved_as_terminal",
     "seconds_until_next_terminalization_retry",
     "terminalized_despite_error",
-    "valid_custody_token",
 ]

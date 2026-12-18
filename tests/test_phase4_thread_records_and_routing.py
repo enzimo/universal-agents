@@ -26,6 +26,11 @@ from custom_agents.task_manager import (
     admit_task_with_replay,
     confirm_protocol1_custody,
 )
+from storage.thread_record_sql import (
+    TaskThreadDelegationRow,
+    TaskThreadQuestionRow,
+    TaskThreadRecordRow,
+)
 from storage.thread_records import (
     DEFAULT_THREAD_TOPOLOGY,
     DisallowedTopologyError,
@@ -33,9 +38,6 @@ from storage.thread_records import (
     LINK_STATUS_CLOSED,
     LINK_STATUS_OPEN,
     THREAD_STATUS_OPEN,
-    TaskThreadDelegationRow,
-    TaskThreadQuestionRow,
-    TaskThreadRecordRow,
     ThreadDelegationHolderUpdate,
     ThreadRecordChanges,
     ThreadRecordStore,

@@ -40,6 +40,8 @@ from custom_agents._coordination_ports import (
     WorkLedgerFactoryPort,
 )
 from custom_agents._task_runtime_ports import (
+    AgentStateStoreFactoryPort,
+    CommitFlushPort,
     PausedWaitResumePort,
     PendingReportRuntimePort,
     PendingWorkRuntimePort,
@@ -47,6 +49,7 @@ from custom_agents._task_runtime_ports import (
     ScheduledRunContextsPort,
     SchedulePermitsRuntimePort,
     StaleSchedulesPort,
+    StuckTasksRuntimePort,
     StuckWorkRuntimePort,
     TaskControlRuntimePort,
     TaskFailureReplyPort,
@@ -1582,11 +1585,67 @@ STUCK_WORK_RUNTIME_PORT: PortSlot[StuckWorkRuntimePort] = PortSlot(
         }
     ),
 )
+STUCK_TASKS_RUNTIME_PORT: PortSlot[StuckTasksRuntimePort] = PortSlot(
+    "custom_agents.stuck_tasks_runtime",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+AGENT_STATE_STORE_FACTORY_PORT: PortSlot[AgentStateStoreFactoryPort] = PortSlot(
+    "custom_agents.agent_state_store_factory",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+COMMIT_FLUSH_PORT: PortSlot[CommitFlushPort] = PortSlot(
+    "custom_agents.commit_flush",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
 
 __all__ = [
     "AGENT_LIVENESS_PORT",
     "AGENT_REQUESTS_PORT",
+    "AGENT_STATE_STORE_FACTORY_PORT",
     "BROKER_CREDENTIAL_METADATA_PORT",
+    "COMMIT_FLUSH_PORT",
     "CONTEXT_DUMP_MAINTENANCE_PORT",
     "CONVERSATION_ATTACHMENTS_PORT",
     "CONVERSATION_FINALIZE_PORT",
@@ -1630,6 +1689,7 @@ __all__ = [
     "SENT_FILES_PORT",
     "SKILL_CATALOG_RUNTIME_PORT",
     "STALE_SCHEDULES_PORT",
+    "STUCK_TASKS_RUNTIME_PORT",
     "STUCK_WORK_RUNTIME_PORT",
     "SUBTASK_WATCHDOG_RUNTIME_PORT",
     "TASK_CONTROL_RUNTIME_PORT",

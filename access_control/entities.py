@@ -382,9 +382,6 @@ def grant_links(grant: GrantV1) -> list[dict[str, Any]]:
 
 __all__ = [
     "agent_role_resolver",
-    "AGENT_ROLE_SYSTEM",
-    "AGENT_ROLE_TEAM_LEAD",
-    "AGENT_ROLE_WORKER",
     "AgentPrincipal",
     "BLOCK_POLICY_PREFIX",
     "FILE_BLOCK_POLICY_PREFIX",

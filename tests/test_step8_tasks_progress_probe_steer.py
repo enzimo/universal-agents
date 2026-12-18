@@ -58,8 +58,8 @@ from runtime_settings.requester_waits import (
 from custom_agents.task_steering_runtime import (
     ANSWER_TAKEN_LIVE,
     ANSWER_TAKEN_RECOVERY,
-    INTERRUPT_RESPONSE_RECOVERY_EVENT,
 )
+from runtime_settings.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
 from custom_messages.contracts.attachments_v1 import (
     AttachmentStorageRef,
     UserTaskAttachment,

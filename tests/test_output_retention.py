@@ -30,7 +30,7 @@ from custom_agents.saved_output_retention import (
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
 from old_file_cleanup import SECONDS_PER_DAY
-from runtime_hosting.builds import BUILD_LOCK_FILENAME
+from ua_kernel.instance_layout import BUILD_LOCK_FILENAME
 from ua_kernel.instance_layout import InstanceLayout
 from storage.config import resolve_storage_settings
 from storage.task_archive_repository import create_task_archive_repository

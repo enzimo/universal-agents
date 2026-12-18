@@ -93,7 +93,6 @@ def _endpoint_line(endpoint: ModelEndpointStatusV1) -> str:
 
 
 __all__ = [
-    "MODEL_KEY_COMMAND",
     "MODEL_KEY_METHOD",
     "MODEL_KEY_PROVIDER",
     "PERSONAL_KEY_METHOD",

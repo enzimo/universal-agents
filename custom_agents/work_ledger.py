@@ -26,7 +26,6 @@ from default_values import AGENT_DEFAULTS, MAX_UNREACHABLE_OVERDUE_SECONDS
 from storage.work_ledger_types import (
     LabelResolutionError,
     LedgerVisibilityScope,
-    ParsedLabelRef,
     ResolvedLabelRef,
     parse_label_ref,
 )
@@ -1922,8 +1921,6 @@ __all__ = [
     "LABEL_KIND_REPORT",
     "LABEL_KIND_SUBTASK",
     "LABEL_PREFIX_BY_KIND",
-    "LabelResolutionError",
-    "LedgerVisibilityScope",
     "MAX_CUTOFF_ABANDON_SECONDS",
     "MAX_SNAPSHOT_ASSUMPTIONS",
     "MAX_SNAPSHOT_DELEGATIONS",
@@ -1931,8 +1928,6 @@ __all__ = [
     "MAX_SNAPSHOT_HISTORY_SUMMARY",
     "MAX_SNAPSHOT_QUESTIONS",
     "OFFLINE_ROSTER_AVAILABILITIES",
-    "ParsedLabelRef",
-    "ResolvedLabelRef",
     "STANDIN_STATE_ABANDONED",
     "STANDIN_STATE_ACTIVE",
     "STANDIN_STATE_OFFLINE_AS_EXPECTED",

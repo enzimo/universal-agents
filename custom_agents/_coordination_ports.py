@@ -431,9 +431,7 @@ class Protocol1RoutingPort(Protocol):
 
 
 class SubtaskWatchdogRuntimePort(Protocol):
-    """Port implemented by ``custom_agents.subtask_watchdog_runtime`` (DP4) for cutoff settings and reconciliation."""
-
-    def resolve_cutoff_waiting_settings(self, agent: Any) -> tuple[int, int, str]: ...
+    """Port implemented by ``custom_agents.subtask_watchdog_runtime`` (DP4) for subtask failure reconciliation."""
 
     async def fail_subtask_and_reconcile_parent(
         self,

@@ -176,12 +176,12 @@ def _person_for(
     agent: Any, owner_agent_id: str, unfinished: list[Any], launches: Sequence[AgentLaunchV1]
 ) -> str | None:
     """Whom the replacement's start is recorded for: the dead start's owner, else a task's person."""
-    from custom_agents._ports import STUCK_WORK_RUNTIME_PORT
+    from custom_agents._ports import STUCK_TASKS_RUNTIME_PORT
 
     launch = latest_launch(agent, owner_agent_id, launches)
     if launch is not None and launch.owner_canonical_user_id:
         return str(launch.owner_canonical_user_id)
-    return STUCK_WORK_RUNTIME_PORT.require().resolve_person_for_unfinished_tasks(agent, unfinished)
+    return STUCK_TASKS_RUNTIME_PORT.require().resolve_person_for_unfinished_tasks(agent, unfinished)
 
 
 def _attempt_records(

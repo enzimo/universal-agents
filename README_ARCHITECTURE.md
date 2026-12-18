@@ -98,11 +98,34 @@ permanently bans all 122 migrated private names across code and tests
 (`test_removed_agent_context_private_names_are_not_referenced`), freezes remaining
 pre-existing dynamic/undeclared private attributes and dynamic-name lookups on owner
 receivers shrink-only (`test_dynamic_owner_private_attr_ratchet`), enforces canonical
-ownership for moved helpers (`custom_messages.contracts.attachment_paths`,
-`custom_agents.agent_coroutine_runtime`, `custom_agents.answer_files_helpers`), and
-keeps package and module import cycles strictly shrink-only. Static conformance of
-the real facades and holders is checked under `mypy --strict` in
-`tests/test_ua_kernel_agent_roles.py`.
+ownership for moved helpers (with zero non-owner imports or `__all__` re-exports in
+production or tests), and enforces **zero** package cycles, **zero** module cycles
+(`MAX_ALL_IMPORT_MODULE_SCCS == 0`), and **zero** upward cross-layer imports across
+the layer order in `tests/layer_order_map.py` (`FROZEN_UPWARD_DP_EDGES == frozenset()`).
+Static conformance of the real facades, holders, and cross-layer port adapters is
+checked under `mypy --strict` in `tests/test_ua_kernel_agent_roles.py` and
+`tests/port_conformance_check.py` (via `scripts/check_port_types.py`).
+
+### Cross-layer ports and fail-closed startup wiring
+
+Cross-layer dependencies flow strictly downward through narrow `typing.Protocol` ports
+(each capped at 10 combined members, zero private names, single implementer layer)
+backed by fail-closed `PortSlot` instances (`ua_kernel.port_slot.PortSlot`). Shared
+lower-stack ports live in `ua_kernel.ports`; consumer-layer ports live at the lowest
+layer that can name their concrete contract/storage/config types (`access_control`,
+`secure_tools._ports`, `custom_agents.context_engine._ports`, and DP9c modules
+`custom_agents.{_agent_service_ports,_coordination_ports,_task_runtime_ports,_ports}`).
+Pure stateless rules move downward directly (for example `storage.team_custody_rules`,
+`runtime_settings.cutoff_waiting_rules`, `ua_kernel.tool_action_keys`,
+`access_catalog.skill_manifest`) rather than sitting behind runtime ports, while
+mutable module state and OS-process execution never cross layers (enforced by AST
+guards across `ua_kernel/`, `custom_messages/`, and `FROZEN_OS_PROCESS_EXEC_MODULES`).
+
+Every process entry point binds its required adapters explicitly at startup through
+`runtime_wiring.bootstrap` (DPc composition root, above all library packages and
+never imported by them) and ends with `assert_ports_wired(ProcessKind.*)` so any
+missing binding fails startup synchronously before NATS subscriptions, HTTP servers,
+or worker pools start (`tests/test_runtime_port_wiring.py`).
 
 ## How a request runs
 

@@ -351,7 +351,6 @@ __all__ = [
     "ScheduleFacts",
     "StaleAction",
     "StaleCheckInputs",
-    "StaleFinding",
     "StaleScheduleReport",
     "check_schedules",
     "check_stale_schedules",

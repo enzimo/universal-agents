@@ -4720,7 +4720,8 @@ async def test_e2e_strands_set_up_tools_through_real_broker_http_and_resume_spen
 
     from access_catalog.catalog import CatalogSource
     from access_control.caller_tokens import CALLER_MANAGER, derive_caller_token
-    from access_control.standard_grants import TEAM_LEAD_RUNTIME_SET, standard_grants as real_standard_grants
+    from access_control.standard_grants import standard_grants as real_standard_grants
+    from ua_kernel.agent_constants import TEAM_LEAD_RUNTIME_SET
     from ua_kernel.agent_constants import INTERNET_SET
     from custom_agents.tool_setup_run_runtime import run_repository
     from custom_messages.records.tool_setup_runs import DONE, settle

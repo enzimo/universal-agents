@@ -584,7 +584,6 @@ class CallToolHook(HookProvider):
 __all__ = [
     "CALL_TOOL_EXCLUDED_FUNCTIONS",
     "CALL_TOOL_HOOK_ORDER",
-    "CALL_TOOL_NAME",
     "CALL_TOOL_TOOL_LOADING_FORWARDED",
     "CallToolHook",
 ]

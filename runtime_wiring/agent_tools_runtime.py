@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Any, Literal, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
-from strands.agent.conversation_manager.conversation_manager import ConversationManager
+if TYPE_CHECKING:
+    from strands.agent.conversation_manager.conversation_manager import ConversationManager
 
 from access_control._ports import EXECUTION_CONTROL_SERVICE_FACTORY_PORT
 from access_control.execution_control_port import (

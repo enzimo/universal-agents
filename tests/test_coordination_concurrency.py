@@ -45,12 +45,12 @@ from storage.change_ledger import (
     PlannedChange,
     RecordRef,
     check_change,
-    ensure_ledger_tables,
     open_request,
     record_change,
     save_review,
     work_writer,
 )
+from storage.change_ledger_schema import ensure_ledger_tables
 from storage.config import resolve_storage_settings
 from storage.coordination_repository import (
     WORK_CLAIMS_TABLE,

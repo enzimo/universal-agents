@@ -1840,7 +1840,6 @@ class CompositeSSHCredentialMaterialProvider:
 
 __all__ = [
     "CATALOG_BINDING_PREFIX",
-    "FORBIDDEN_EXTRA_SECRET_FIELDS",
     "MIN_EXACT_SCRUB_SECRET_LENGTH",
     "SSH_EPHEMERAL_DIR_PREFIX",
     "CatalogSSHCredentialMaterialProvider",

@@ -45,16 +45,9 @@ from ua_kernel.agent_constants import (
     AGENT_ROLE_SYSTEM,
     AGENT_ROLE_TEAM_LEAD,
     AGENT_ROLE_WORKER,
-    AGENT_RUNTIME_SET,
     INTERNET_SET,
-    KNOWLEDGE_PUBLISHING_SET,
     KNOWLEDGE_REVIEW_SET,
-    MCP_SERVERS_SET,
-    SANDBOXED_CODE_SET,
-    STANDARD_SET,
     STANDARD_TOOL_SETS_BY_ROLE,
-    SYSTEM_DUTIES_SET,
-    TEAM_LEAD_RUNTIME_SET,
 )
 from access_control.folders import STANDARD_SHARED_FOLDERS
 from ua_kernel.person_roles import PERSON_ROLE_MEMBER
@@ -132,16 +125,7 @@ def is_standard_grant(grant_id: str) -> bool:
 
 
 __all__ = [
-    "AGENT_RUNTIME_SET",
-    "INTERNET_SET",
     "INTERNET_TOOL_ID",
-    "KNOWLEDGE_PUBLISHING_SET",
-    "MCP_SERVERS_SET",
-    "SANDBOXED_CODE_SET",
-    "STANDARD_SET",
-    "STANDARD_TOOL_SETS_BY_ROLE",
-    "SYSTEM_DUTIES_SET",
-    "TEAM_LEAD_RUNTIME_SET",
     "is_standard_grant",
     "standard_grants",
 ]

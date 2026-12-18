@@ -247,5 +247,4 @@ class FilesystemArtifactStore:
 __all__ = [
     "ArtifactStore",
     "FilesystemArtifactStore",
-    "artifact_store_lock",
 ]

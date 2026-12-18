@@ -10,6 +10,8 @@ from datetime import datetime, timedelta
 from typing import Any, Optional
 
 from custom_agents._ports import (
+    AGENT_STATE_STORE_FACTORY_PORT,
+    COMMIT_FLUSH_PORT,
     PAUSED_WAIT_RESUME_PORT,
     PENDING_REPORT_RUNTIME_PORT,
     PENDING_WORK_RUNTIME_PORT,
@@ -17,6 +19,7 @@ from custom_agents._ports import (
     SCHEDULE_PERMITS_RUNTIME_PORT,
     SCHEDULED_RUN_CONTEXTS_PORT,
     STALE_SCHEDULES_PORT,
+    STUCK_TASKS_RUNTIME_PORT,
     STUCK_WORK_RUNTIME_PORT,
     TASK_CONTROL_RUNTIME_PORT,
     TASK_FAILURE_REPLY_PORT,
@@ -489,6 +492,8 @@ class _TaskStateTransitionsAdapter:
             **kwargs,
         )
 
+
+class _CommitFlushAdapter:
     async def flush_local_pause_commits(
         self,
         logger: logging.Logger,
@@ -568,11 +573,6 @@ class _PendingReportRuntimeAdapter:
             agent, task_id=task_id, guidance_text=guidance_text, **kwargs
         )
 
-    def resolve_cutoff_waiting_settings(self, agent: Any) -> tuple[int, int, str]:
-        from custom_agents import pending_report_runtime
-
-        return pending_report_runtime.resolve_cutoff_waiting_settings(agent)
-
 
 class _TaskOperationRuntimeAdapter:
     def submitting_task(self) -> Optional[asyncio.Task[Any]]:
@@ -580,6 +580,8 @@ class _TaskOperationRuntimeAdapter:
 
         return task_operation_runtime.submitting_task()
 
+
+class _AgentStateStoreFactoryAdapter:
     def create_agent_state_store(
         self,
         *,
@@ -1154,6 +1156,8 @@ class _StuckWorkRuntimeAdapter:
             agent, source, notice_after=notice_after, now=now, **kwargs
         )
 
+
+class _StuckTasksRuntimeAdapter:
     def resolve_person_for_unfinished_tasks(
         self,
         agent: Any,
@@ -1173,8 +1177,10 @@ _TASK_HUMAN_BLOCKERS_ADAPTER = _TaskHumanBlockersAdapter()
 _TASK_TERMINALIZATION_ADAPTER = _TaskTerminalizationAdapter()
 _TASK_FAILURE_REPLY_ADAPTER = _TaskFailureReplyAdapter()
 _TASK_STATE_TRANSITIONS_ADAPTER = _TaskStateTransitionsAdapter()
+_COMMIT_FLUSH_ADAPTER = _CommitFlushAdapter()
 _PENDING_REPORT_RUNTIME_ADAPTER = _PendingReportRuntimeAdapter()
 _TASK_OPERATION_RUNTIME_ADAPTER = _TaskOperationRuntimeAdapter()
+_AGENT_STATE_STORE_FACTORY_ADAPTER = _AgentStateStoreFactoryAdapter()
 _SCHEDULED_RUN_CONTEXTS_ADAPTER = _ScheduledRunContextsAdapter()
 _STALE_SCHEDULES_ADAPTER = _StaleSchedulesAdapter()
 _TIMED_WAIT_RUNTIME_ADAPTER = _TimedWaitRuntimeAdapter()
@@ -1185,6 +1191,7 @@ _PAUSED_WAIT_RESUME_ADAPTER = _PausedWaitResumeAdapter()
 _TASK_CONTROL_RUNTIME_ADAPTER = _TaskControlRuntimeAdapter()
 _SCHEDULE_CHANGES_RUNTIME_ADAPTER = _ScheduleChangesRuntimeAdapter()
 _STUCK_WORK_RUNTIME_ADAPTER = _StuckWorkRuntimeAdapter()
+_STUCK_TASKS_RUNTIME_ADAPTER = _StuckTasksRuntimeAdapter()
 
 TASK_RUNTIME_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
     PENDING_WORK_RUNTIME_PORT,
@@ -1192,8 +1199,10 @@ TASK_RUNTIME_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
     TASK_TERMINALIZATION_PORT,
     TASK_FAILURE_REPLY_PORT,
     TASK_STATE_TRANSITIONS_PORT,
+    COMMIT_FLUSH_PORT,
     PENDING_REPORT_RUNTIME_PORT,
     TASK_OPERATION_RUNTIME_PORT,
+    AGENT_STATE_STORE_FACTORY_PORT,
     SCHEDULED_RUN_CONTEXTS_PORT,
     STALE_SCHEDULES_PORT,
     TIMED_WAIT_RUNTIME_PORT,
@@ -1204,18 +1213,21 @@ TASK_RUNTIME_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
     TASK_CONTROL_RUNTIME_PORT,
     SCHEDULE_CHANGES_RUNTIME_PORT,
     STUCK_WORK_RUNTIME_PORT,
+    STUCK_TASKS_RUNTIME_PORT,
 )
 
 
 def wire_task_runtime_ports() -> None:
-    """Bind all CP6e DP4 task/schedule/pending-work runtime PortSlots."""
+    """Bind all CP6e/CP7 DP4 task/schedule/pending-work runtime PortSlots."""
     PENDING_WORK_RUNTIME_PORT.bind(_PENDING_WORK_RUNTIME_ADAPTER)
     TASK_HUMAN_BLOCKERS_PORT.bind(_TASK_HUMAN_BLOCKERS_ADAPTER)
     TASK_TERMINALIZATION_PORT.bind(_TASK_TERMINALIZATION_ADAPTER)
     TASK_FAILURE_REPLY_PORT.bind(_TASK_FAILURE_REPLY_ADAPTER)
     TASK_STATE_TRANSITIONS_PORT.bind(_TASK_STATE_TRANSITIONS_ADAPTER)
+    COMMIT_FLUSH_PORT.bind(_COMMIT_FLUSH_ADAPTER)
     PENDING_REPORT_RUNTIME_PORT.bind(_PENDING_REPORT_RUNTIME_ADAPTER)
     TASK_OPERATION_RUNTIME_PORT.bind(_TASK_OPERATION_RUNTIME_ADAPTER)
+    AGENT_STATE_STORE_FACTORY_PORT.bind(_AGENT_STATE_STORE_FACTORY_ADAPTER)
     SCHEDULED_RUN_CONTEXTS_PORT.bind(_SCHEDULED_RUN_CONTEXTS_ADAPTER)
     STALE_SCHEDULES_PORT.bind(_STALE_SCHEDULES_ADAPTER)
     TIMED_WAIT_RUNTIME_PORT.bind(_TIMED_WAIT_RUNTIME_ADAPTER)
@@ -1226,6 +1238,7 @@ def wire_task_runtime_ports() -> None:
     TASK_CONTROL_RUNTIME_PORT.bind(_TASK_CONTROL_RUNTIME_ADAPTER)
     SCHEDULE_CHANGES_RUNTIME_PORT.bind(_SCHEDULE_CHANGES_RUNTIME_ADAPTER)
     STUCK_WORK_RUNTIME_PORT.bind(_STUCK_WORK_RUNTIME_ADAPTER)
+    STUCK_TASKS_RUNTIME_PORT.bind(_STUCK_TASKS_RUNTIME_ADAPTER)
 
 
 __all__ = [

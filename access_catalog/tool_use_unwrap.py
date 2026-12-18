@@ -479,7 +479,6 @@ class StreamingToolUseUnwrapper:
 
 
 __all__ = [
-    "CALL_TOOL_NAME",
     "MAX_TOOL_NAME_CHARS",
     "NameResolver",
     "ORIGINAL_TOOL_USES_STATE_KEY",

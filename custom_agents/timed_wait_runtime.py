@@ -1050,8 +1050,6 @@ async def fail_timed_wait_outlasting_deadline(
 
 
 __all__ = [
-    "HopelessTimedWaitFailure",
-    "TimedWaitDecision",
     "UNREADABLE_TIMED_WAIT_MESSAGE",
     "check_schedule_next_run",
     "decide_timed_wait",

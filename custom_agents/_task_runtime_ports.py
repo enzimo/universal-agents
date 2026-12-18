@@ -1,8 +1,14 @@
-"""Cohesive DP9c port Protocols for DP4 task/schedule/pending-work runtime services (CP6e).
+"""Cohesive DP9c port Protocols for DP4 task/schedule/pending-work runtime services (CP6e/CP7).
 
 Lives at DP9c (below every consumer DP in ``custom_agents``, above ``ua_kernel``,
-``custom_messages``, ``storage``, and ``runtime_settings``) so every method carries
-its exact contract/storage/config return type with zero ``Any`` return erasure.
+``custom_messages``, ``storage``, and ``runtime_settings``) so methods carry concrete
+contract/storage/config/handle return types wherever the concrete DP4 function has one.
+Four methods intentionally keep ``Any`` return annotations because their concrete DP4
+implementations are themselves typed that way (``run_as_owned_task -> Any`` forwards an
+arbitrary coroutine result, ``sign_owner_escalation_for_protocol1 -> Any | None`` returns
+a dynamic authority-token record, ``finish_unarchived_terminal_tasks -> list[Any]``
+returns internal terminalization records, and ``admit_task_with_replay -> tuple[bool, Any]``
+mirrors ``task_manager.admit_task_with_replay``).
 """
 
 from __future__ import annotations
@@ -278,6 +284,10 @@ class TaskStateTransitionsPort(Protocol):
         front: bool | None = None,
     ) -> str: ...
 
+
+class CommitFlushPort(Protocol):
+    """Port implemented by ``custom_agents.commit_flushes`` (DP4) for local-pause WAL flushes."""
+
     async def flush_local_pause_commits(
         self,
         logger: logging.Logger,
@@ -369,8 +379,6 @@ class PendingReportRuntimePort(Protocol):
         steer_id: Optional[str] = None,
     ) -> list[ReworkMarker]: ...
 
-    def resolve_cutoff_waiting_settings(self, agent: Any) -> tuple[int, int, str]: ...
-
 
 class TaskOperationRuntimeHandle(Protocol):
     """Narrow structural handle over ``custom_agents.task_operation_runtime.TaskOperationRuntime``."""
@@ -454,9 +462,13 @@ class AgentStateStoreLivenessHandle(Protocol):
 
 
 class TaskOperationRuntimePort(Protocol):
-    """Port implemented by ``custom_agents.task_operation_runtime`` / ``agent_state_store`` (DP4)."""
+    """Port implemented by ``custom_agents.task_operation_runtime`` (DP4)."""
 
     def submitting_task(self) -> Optional[asyncio.Task[Any]]: ...
+
+
+class AgentStateStoreFactoryPort(Protocol):
+    """Port implemented by ``custom_agents.agent_state_store`` (DP4)."""
 
     def create_agent_state_store(
         self,
@@ -772,7 +784,7 @@ class ScheduleChangesRuntimePort(Protocol):
 
 
 class StuckWorkRuntimePort(Protocol):
-    """Port implemented by ``custom_agents.stuck_work`` / ``stuck_tasks`` (DP4)."""
+    """Port implemented by ``custom_agents.stuck_work`` (DP4)."""
 
     async def report_stuck_work(
         self,
@@ -784,6 +796,10 @@ class StuckWorkRuntimePort(Protocol):
         repository_factory: Callable[[Any], StuckWorkRepository] | None = None,
     ) -> None: ...
 
+
+class StuckTasksRuntimePort(Protocol):
+    """Port implemented by ``custom_agents.stuck_tasks`` (DP4)."""
+
     def resolve_person_for_unfinished_tasks(
         self,
         agent: Any,
@@ -792,7 +808,9 @@ class StuckWorkRuntimePort(Protocol):
 
 
 __all__ = [
+    "AgentStateStoreFactoryPort",
     "AgentStateStoreLivenessHandle",
+    "CommitFlushPort",
     "ObjectiveWorkSessionCoordinatorHandle",
     "PausedWaitResumePort",
     "PendingReportRuntimeHandle",
@@ -802,6 +820,7 @@ __all__ = [
     "SchedulePermitsRuntimePort",
     "ScheduledRunContextsPort",
     "StaleSchedulesPort",
+    "StuckTasksRuntimePort",
     "StuckWorkRuntimePort",
     "TaskControlRuntimePort",
     "TaskFailureReplyPort",

@@ -133,6 +133,8 @@ async def probe_live_named_agent_type(
 ) -> Optional[AgentStatus]:
     """Public entry point for probing a live named agent type or target agent name (C46)."""
 
+    if target_agent_name is None:
+        return await _probe_live_named_agent_type(agent, named_agent_type)
     return await _probe_live_named_agent_type(agent, named_agent_type, target_agent_name)
 
 

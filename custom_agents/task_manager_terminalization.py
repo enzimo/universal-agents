@@ -1697,7 +1697,6 @@ __all__ = [
     "MIN_FORCE_ARCHIVE_AGE_SECONDS",
     "MIN_SPACED_RETRY_INTERVAL_SECONDS",
     "TaskManagerTerminalizationMixin",
-    "TerminalizationOutcome",
     "TerminalizationResult",
     "run_fail_task_sync",
     "saved_as_terminal",

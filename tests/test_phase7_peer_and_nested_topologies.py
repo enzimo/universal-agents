@@ -29,8 +29,8 @@ from custom_agents.protocol1_routing import (
     render_topology_contact_paragraph,
 )
 from custom_agents.runtime_state_store import RuntimeStateStore
+from storage.thread_record_sql import TaskThreadRecordRow
 from storage.thread_records import (
-    TaskThreadRecordRow,
     ThreadRecordChanges,
     ThreadRecordStore,
     effective_step2_topology,

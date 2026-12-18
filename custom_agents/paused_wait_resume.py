@@ -534,7 +534,6 @@ async def fail_unreadable_wait_task(
 
 
 __all__ = [
-    "WaitLogSpec",
     "append_wait_history",
     "drop_paused_turn",
     "fail_unreadable_wait_task",

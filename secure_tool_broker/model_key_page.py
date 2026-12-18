@@ -1078,7 +1078,6 @@ _PRESET_SCRIPT = """
 
 __all__ = [
     "ADMIN_REQUIRED_MESSAGE",
-    "MODEL_KEY_COMMAND",
     "MODEL_KEY_PAGE_SECONDS",
     "NOT_ACTIVE_MESSAGE",
     "ModelKeyFlow",

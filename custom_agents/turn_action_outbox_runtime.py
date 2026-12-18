@@ -1671,10 +1671,8 @@ async def _execute_turn_action_record(
             )
             delegated_child_task_id = content.task_id
             # C03 / C11 / C17: Resolve work.deadline + expected_offline_until via single shared helper.
-            from custom_agents._ports import SUBTASK_WATCHDOG_RUNTIME_PORT
             from custom_agents.work_ledger import resolve_delegation_deadline, work_ledger_for_agent
-
-            resolve_cutoff_waiting_settings = SUBTASK_WATCHDOG_RUNTIME_PORT.require().resolve_cutoff_waiting_settings
+            from runtime_settings.cutoff_waiting_rules import resolve_cutoff_waiting_settings
 
             if isinstance(action, DelegateTaskAction):
                 if delegated_deadline_at is None and action.deadline_at:

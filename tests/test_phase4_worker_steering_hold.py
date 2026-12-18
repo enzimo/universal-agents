@@ -84,9 +84,9 @@ from custom_agents.task_steering_runtime import (
     _discard_task_steering_memory,
     consume_pending_proactive_guidance_message,
 )
+from storage.thread_record_sql import TaskThreadRecordRow
 from storage.thread_records import (
     DEFAULT_THREAD_TOPOLOGY,
-    TaskThreadRecordRow,
     ThreadRecordChanges,
 )
 from custom_agents.worker_steering_hold import (

@@ -136,6 +136,9 @@ class ScheduleWorkerPolicySpecV1(WorkerContract):
         return value
 
 
+# Note: the repair-guidance module now lives at runtime_settings.schedule_repair_guidance;
+# the class docstring below keeps its original wording because model_json_schema() is
+# fingerprinted by team-transfer schedules/11 and scheduled-workers/v1 schemas (C64).
 class ScheduleCapabilityRequirementV1(WorkerContract):
     """One tool a schedule needs: a tool catalog id and one of its operations.
 
@@ -146,7 +149,7 @@ class ScheduleCapabilityRequirementV1(WorkerContract):
     and capability ids such as ``builtin:web_research`` were removed (access
     plan Phase 7): a saved schedule that still names one is blocked with
     ``requirement_not_a_catalog_tool`` until TeamLead re-saves it
-    (``runtime_settings.schedule_repair_guidance``).
+    (``custom_agents.schedule_repair_guidance``).
     """
 
     capability_id: str = Field(min_length=1, max_length=240)

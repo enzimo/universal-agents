@@ -32,8 +32,8 @@ from custom_agents.protocol1_routing import (
     enforce_outbound_topology,
 )
 from custom_agents.runtime_state_store import RuntimeStateStore
+from storage.thread_record_sql import TaskThreadRecordRow
 from storage.thread_records import (
-    TaskThreadRecordRow,
     ThreadRecordChanges,
     ThreadRecordStore,
 )

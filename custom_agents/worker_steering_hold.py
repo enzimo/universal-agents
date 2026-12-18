@@ -1849,7 +1849,6 @@ __all__ = [
     "ActiveHoldSession",
     "GUIDANCE_ACCEPTED_EVENT",
     "GUIDANCE_APPLIED_EVENT",
-    "HOLD_ENDED_WITHOUT_WORD_NOTE",
     "STEERING_HOLD_APPLIED_EVENT",
     "STEERING_HOLD_TIMED_OUT_LOCALLY_EVENT",
     "STEERING_RELEASE_APPLIED_EVENT",
@@ -1874,6 +1873,5 @@ __all__ = [
     "schedule_hold_deadline_wakeup",
     "send_steering_seen_progress_best_effort",
     "send_worker_task_account_best_effort",
-    "tool_call_action_key",
     "wait_for_steering_hold_before_commit",
 ]

@@ -129,7 +129,7 @@ CONSUMER_MYPY_ERROR_BASELINE: dict[str, int] = {
     "custom_agents/strands_agent.py": 83,
     "custom_agents/strands_team.py": 6,
     "custom_agents/structured_llm_messages.py": 2,
-    "custom_agents/subtask_watchdog_runtime.py": 22,
+    "custom_agents/subtask_watchdog_runtime.py": 21,
     "custom_agents/task_message_runtime.py": 15,
     "custom_agents/task_steering_runtime.py": 1,
     "custom_agents/team_config_helpers.py": 3,

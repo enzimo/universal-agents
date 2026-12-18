@@ -78,7 +78,7 @@ from enum import StrEnum
 from functools import partial
 from typing import Any, Callable, Iterable, Optional, Sequence
 
-from custom_agents._ports import TASK_OPERATION_RUNTIME_PORT
+from custom_agents._ports import AGENT_STATE_STORE_FACTORY_PORT
 from custom_agents._task_runtime_ports import AgentStateStoreLivenessHandle
 from custom_agents.liveness_observation import heartbeat_checks_deferred
 from custom_messages.contracts.control_v1 import AgentStatus
@@ -199,7 +199,7 @@ def _state_store(agent: Any) -> AgentStateStoreLivenessHandle:
     existing: AgentStateStoreLivenessHandle | None = agent.stores.agent_state_store
     if existing is not None:
         return existing
-    return TASK_OPERATION_RUNTIME_PORT.require().create_agent_state_store(
+    return AGENT_STATE_STORE_FACTORY_PORT.require().create_agent_state_store(
         db_path=agent.task_manager.db_path,
         logger=agent.logger,
         storage_settings=agent.task_manager.storage_settings,

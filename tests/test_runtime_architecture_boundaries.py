@@ -2478,16 +2478,35 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "definition_source_of": "runtime_settings.schedule_definition_rules",
     "launch_definition_digest": "runtime_settings.schedule_definition_rules",
     "BUILD_LOCK_FILENAME": "ua_kernel.instance_layout",
+    "AGENT_RUNTIME_SET": "ua_kernel.agent_constants",
+    "TEAM_LEAD_RUNTIME_SET": "ua_kernel.agent_constants",
+    "SYSTEM_DUTIES_SET": "ua_kernel.agent_constants",
+    "STANDARD_SET": "ua_kernel.agent_constants",
+    "SANDBOXED_CODE_SET": "ua_kernel.agent_constants",
+    "MCP_SERVERS_SET": "ua_kernel.agent_constants",
+    "KNOWLEDGE_REVIEW_SET": "ua_kernel.agent_constants",
+    "KNOWLEDGE_PUBLISHING_SET": "ua_kernel.agent_constants",
+    "resolve_cutoff_waiting_settings": "runtime_settings.cutoff_waiting_rules",
+    "resolve_checkpoint_interval_seconds": "runtime_settings.cutoff_waiting_rules",
+    "resolve_cutoff_deadline_action": "runtime_settings.cutoff_waiting_rules",
 }
+
+
+def _module_name_from_relative(relative: str) -> str:
+    dotted = relative[:-3].replace("/", ".")
+    return dotted[:-9] if dotted.endswith(".__init__") else dotted
 
 
 def _find_moved_symbol_reimport_violations(
     trees_by_rel: dict[str, ast.AST],
     canonical_owners: dict[str, str],
+    *,
+    check_all_reexports: bool = True,
 ) -> list[str]:
-    """Fail if any file imports a moved symbol from a non-owner project module (no shims)."""
+    """Fail if any file imports a moved symbol from a non-owner module or re-exports it in ``__all__`` (no shims, C66)."""
     offenders: list[str] = []
     for relative, tree in sorted(trees_by_rel.items()):
+        mod_name = _module_name_from_relative(relative)
         for node in ast.walk(tree):
             if not isinstance(node, ast.ImportFrom) or not node.module or node.level:
                 continue
@@ -2497,16 +2516,48 @@ def _find_moved_symbol_reimport_violations(
                     offenders.append(
                         f"{relative}:{node.lineno} imports {alias.name} from {node.module} (owner: {owner})"
                     )
+        if check_all_reexports and isinstance(tree, ast.Module):
+            for stmt in tree.body:
+                val: ast.expr | None = None
+                if isinstance(stmt, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "__all__" for t in stmt.targets
+                ):
+                    val = stmt.value
+                elif (
+                    isinstance(stmt, ast.AnnAssign)
+                    and isinstance(stmt.target, ast.Name)
+                    and stmt.target.id == "__all__"
+                ):
+                    val = stmt.value
+                if isinstance(val, (ast.List, ast.Tuple)):
+                    for elt in val.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            owner = canonical_owners.get(elt.value)
+                            if owner is not None and mod_name != owner:
+                                offenders.append(
+                                    f"{relative}:{stmt.lineno} re-exports {elt.value} in __all__ (owner: {owner})"
+                                )
     return offenders
 
 
 def test_moved_symbols_are_imported_only_from_canonical_owners() -> None:
-    trees = {
+    prod_trees = {
         path.relative_to(REPO_ROOT).as_posix(): _parsed_ast(path)
         for path in _security_scoped_python_files()
     }
-    offenders = _find_moved_symbol_reimport_violations(trees, _CANONICAL_MOVED_SYMBOL_OWNERS)
-    assert offenders == [], f"Moved symbol(s) imported via non-owner shim: {offenders}"
+    offenders = _find_moved_symbol_reimport_violations(
+        prod_trees, _CANONICAL_MOVED_SYMBOL_OWNERS, check_all_reexports=True
+    )
+    test_trees = {
+        path.relative_to(REPO_ROOT).as_posix(): _parsed_ast(path)
+        for path in sorted((REPO_ROOT / "tests").rglob("*.py"))
+    }
+    offenders.extend(
+        _find_moved_symbol_reimport_violations(
+            test_trees, _CANONICAL_MOVED_SYMBOL_OWNERS, check_all_reexports=False
+        )
+    )
+    assert offenders == [], f"Moved symbol(s) imported or re-exported via non-owner shim: {offenders}"
 
     # C62: Verify critical moved classes/functions keep their docstrings intact.
     min_docstring_chars: dict[tuple[str, str], int] = {
@@ -2517,6 +2568,7 @@ def test_moved_symbols_are_imported_only_from_canonical_owners() -> None:
         ("ua_kernel.agent_request_errors", "AskBlocked"): 50,
         ("storage.team_custody_rules", "archived_task_request_cleanup_mode"): 400,
         ("storage.schedule_ids", "expected_scheduled_run_task_id"): 250,
+        ("runtime_settings.cutoff_waiting_rules", "resolve_cutoff_waiting_settings"): 150,
         ("storage.schedule_ids", "local_system_timer_spec"): 200,
         ("storage.task_records", "LeftOutDelegation"): 150,
         ("ua_kernel.task_errors", "ScheduleWriteConflict"): 50,
@@ -5329,8 +5381,21 @@ _DELETED_MODULE_REFERENCES: dict[str, str] = {
 }
 
 
+# C64: Narrow exemption for Pydantic model docstrings/descriptions fingerprinted by
+# data/schemas/team-transfer/section-contracts.json (schedules/11) and
+# data/schemas/scheduled-workers/v1/ScheduleWorkerBindingV1.schema.json. Changing those
+# description strings would force a spurious transfer format version bump without any wire
+# or schema change; adjacent # comments point readers to the moved module paths.
+_FINGERPRINTED_SCHEMA_DOCSTRING_EXEMPTIONS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("custom_messages/contracts/routing_v1.py", "custom_agents.execution_lanes"),
+        ("custom_messages/contracts/schedule_worker_v1.py", "custom_agents.schedule_repair_guidance"),
+    }
+)
+
+
 def test_no_stale_deleted_module_references() -> None:
-    """Docs, CI workflows, production code, and tests must not name deleted modules (C54, C56)."""
+    """Docs, CI workflows, production code, and tests must not name deleted modules (C54, C56, C64)."""
     patterns = [
         (re.compile(rf"(?<![A-Za-z0-9_/]){re.escape(dead_ref)}(?![A-Za-z0-9_])"), dead_ref, replacement)
         for dead_ref, replacement in _DELETED_MODULE_REFERENCES.items()
@@ -5363,6 +5428,8 @@ def test_no_stale_deleted_module_references() -> None:
             for lineno, line in enumerate(text.splitlines(), 1):
                 for pat, dead_ref, replacement in patterns:
                     if pat.search(line):
+                        if (rel, dead_ref) in _FINGERPRINTED_SCHEMA_DOCSTRING_EXEMPTIONS:
+                            continue
                         hits.append(f"{rel}:{lineno} names deleted module {dead_ref!r} (now {replacement!r})")
         if path.suffix == ".py" and "import " in text and any(name in text for name in deleted_basenames):
             tree = ast.parse(text, filename=rel)

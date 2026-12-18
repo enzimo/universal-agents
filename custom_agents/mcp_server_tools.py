@@ -449,7 +449,6 @@ def register_dynamic(agent: Any, registry: Any, tools: Iterable[Any], *, tool_id
 
 __all__ = [
     "LATER_RETRY_GAP",
-    "LoadFailure",
     "MCPServerTools",
     "RETRY_GAPS",
     "server_loader",

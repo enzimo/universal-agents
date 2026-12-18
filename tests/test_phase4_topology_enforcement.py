@@ -23,7 +23,6 @@ from custom_agents.agent_runtime_state import (
 )
 from custom_agents.live_controls import _may_probe_task
 from custom_agents.protocol1_routing import (
-    DEFAULT_THREAD_TOPOLOGY,
     KINDS,
     REQUESTER_KINDS,
     TOPOLOGIES,
@@ -39,11 +38,14 @@ from custom_agents.protocol1_routing import (
 from custom_agents.protocol1_work import AgentProtocol1WorkBridge, send_agent_outbound
 from custom_agents.runtime_state_store import RuntimeStateStore
 from custom_agents.task_manager import TaskManager
-from storage.thread_records import (
-    ResolvedTarget,
+from storage.thread_record_sql import (
     TaskThreadDelegationRow,
     TaskThreadQuestionRow,
     TaskThreadRecordRow,
+)
+from storage.thread_records import (
+    DEFAULT_THREAD_TOPOLOGY,
+    ResolvedTarget,
     ThreadRecordChanges,
     ThreadRecordStore,
 )

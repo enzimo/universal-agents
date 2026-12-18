@@ -73,7 +73,6 @@ from storage.schedule_change_types import (
     ScheduleChangeRequestV1,
     ScheduleRequest,
     ScheduleUpdateV1,
-    WorkerConfigurationRequestV1,
     request_binding,
 )
 from storage.schedule_changes import ScheduleWriter
@@ -521,18 +520,13 @@ def prepare_schedule_change(
 
 __all__ = [
     "CONFIGURE_WORKER_ACTION",
-    "NoScheduleChange",
-    "PreparedScheduleChange",
     "RECORD_DIGEST_KEY",
     "REPORT_KEY",
     "RESULT_FLAGS",
     "SCHEDULE_NOT_FOUND",
     "ScheduleAction",
-    "ScheduleChangeRequestV1",
-    "ScheduleNotFound",
     "ScheduleRequest",
     "ScheduleUpdateV1",
-    "WorkerConfigurationRequestV1",
     "owned_schedule",
     "prepare_schedule_change",
     "request_binding",

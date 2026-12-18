@@ -766,8 +766,6 @@ __all__ = [
     "CallKeyedClientArgs",
     "EndpointKey",
     "HttpModelKeyBroker",
-    "MODEL_KEY_COMMAND",
-    "ModelKeyError",
     "ModelKeyMissingError",
     "ModelKeyNotAllowedError",
     "saved_team_endpoints",

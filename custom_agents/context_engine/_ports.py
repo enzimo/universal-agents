@@ -8,9 +8,10 @@ returns Strands' concrete ``ConversationManager | None`` without importing Stran
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional, Protocol
+from typing import TYPE_CHECKING, Any, Optional, Protocol
 
-from strands.agent.conversation_manager.conversation_manager import ConversationManager
+if TYPE_CHECKING:
+    from strands.agent.conversation_manager.conversation_manager import ConversationManager
 
 from ua_kernel.port_slot import PortSlot
 from ua_kernel.ports.agent_tools_runtime import WorkspaceArtifactStorageHandle

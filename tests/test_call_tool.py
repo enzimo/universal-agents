@@ -43,7 +43,8 @@ from custom_agents.filtered_tool_result_context import (
 from custom_agents.runtime_guardrails import RuntimeGuardrailsPlugin
 from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor
 from access_catalog.tool_call_limits import ToolCallLimitCallbackHandler
-from custom_agents.tool_calling import CALL_TOOL_NAME, CallToolHook
+from custom_agents.tool_calling import CallToolHook
+from ua_kernel.tool_presentation_names import CALL_TOOL_NAME
 from custom_agents.tool_loading import LoadedTools, OnRequestToolHook
 from custom_agents.tool_script_runtime import check_call
 from access_catalog.tool_use_unwrap import (

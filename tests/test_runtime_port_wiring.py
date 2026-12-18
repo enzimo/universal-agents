@@ -1026,6 +1026,7 @@ def test_c60_detached_context_clears_active_action_telemetry_after_wiring(
     clear_all_port_slots: None,
 ) -> None:
     """Inverting access_runtime -> runtime_hosting.turn_context keeps detached_context() clearing telemetry."""
+    import custom_agents.pending_work_runtime  # noqa: F401 - single DP4 registration site (C67)
     from custom_agents.access_runtime import ACTIVE_ACTION_TELEMETRY_CONTEXT_VAR
     from runtime_hosting.turn_context import detached_context
     from runtime_wiring import wire_agent_ports

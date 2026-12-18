@@ -1105,7 +1105,6 @@ __all__ = [
     "EXECUTION_CONTROL_TOOL_ID",
     "FUNCTION_BACKING_BROKER_TOOLS",
     "FunctionBinding",
-    "MCP_SERVERS_TOOL_SET",
     "ToolCatalog",
     "UNLISTED_WEB_TOOL",
     "UNPARSED_COMMAND_OPERATION",

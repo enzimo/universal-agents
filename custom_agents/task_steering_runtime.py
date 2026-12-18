@@ -74,13 +74,16 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequ
 
 from strands.hooks import BeforeToolCallEvent, HookRegistry
 
-from custom_agents._ports import TASK_STATE_TRANSITIONS_PORT
+from custom_agents._ports import (
+    COMMIT_FLUSH_PORT,
+    PENDING_WORK_RUNTIME_PORT,
+    TASK_STATE_TRANSITIONS_PORT,
+)
 from custom_agents.conversation_attachments import (
     TaskAttachments,
     kept_message_files,
     sent_file_lines,
 )
-from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
 from custom_agents.prompt_context_sanitization import render_replied_message_lines
 from custom_agents.verified_sender import render_fenced_message_content
 from runtime_settings.requester_waits import (
@@ -1410,7 +1413,7 @@ async def send_interrupt_request_for_result(
     # requester message follows, so the send barrier may not flush the deferred
     # SQLite commits (decision 82) for hours. Flush once now so the saved pause
     # and WAITING survive a power loss.
-    await TASK_STATE_TRANSITIONS_PORT.require().flush_local_pause_commits(
+    await COMMIT_FLUSH_PORT.require().flush_local_pause_commits(
         logger,
         agent_id=str(agent.id),
         task_id=task.task_id,

@@ -805,11 +805,6 @@ class _Protocol1RoutingAdapter:
 
 
 class _SubtaskWatchdogRuntimeAdapter:
-    def resolve_cutoff_waiting_settings(self, agent: Any) -> tuple[int, int, str]:
-        from custom_agents.subtask_watchdog_runtime import resolve_cutoff_waiting_settings
-
-        return resolve_cutoff_waiting_settings(agent)
-
     async def fail_subtask_and_reconcile_parent(
         self,
         agent: Any,
@@ -1039,10 +1034,6 @@ def wire_agent_coordination_ports() -> None:
     MCP_HOSTING_ADMIN_FACTORY_PORT.bind(_MCP_HOSTING_ADMIN_FACTORY_ADAPTER)
     PEOPLE_DIRECTORY_LOOKUP_PORT.bind(_PEOPLE_DIRECTORY_LOOKUP_ADAPTER)
     SKILL_ACQUISITION_PORT.bind(_SKILL_ACQUISITION_ADAPTER)
-    from custom_agents.access_runtime import ACTIVE_ACTION_TELEMETRY_CONTEXT_VAR
-    from runtime_hosting.turn_context import turn_scoped
-
-    turn_scoped(ACTIVE_ACTION_TELEMETRY_CONTEXT_VAR, ())
     MODEL_ENDPOINTS_QUERY_PORT.bind(_MODEL_ENDPOINTS_QUERY_ADAPTER)
     PERSON_MODEL_BUNDLE_PORT.bind(_PERSON_MODEL_BUNDLE_ADAPTER)
     TURN_LOOP_DISPATCH_PORT.bind(_TURN_LOOP_DISPATCH_ADAPTER)
