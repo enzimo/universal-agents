@@ -29,7 +29,6 @@ import inspect
 import logging
 import threading
 import time
-import weakref
 from typing import Any, Awaitable, Callable, Optional
 
 from strands.hooks import BeforeModelCallEvent, HookProvider, HookRegistry
@@ -439,42 +438,40 @@ class ReconnectControlBarrier:
                 self._waiters.discard(waiter_entry)
 
 
-_BARRIERS: "weakref.WeakKeyDictionary[Any, ReconnectControlBarrier]" = weakref.WeakKeyDictionary()
-
-
 def get_reconnect_barrier(agent: Any, *, create: bool = True) -> Optional[ReconnectControlBarrier]:
-    """Return the per-agent ``ReconnectControlBarrier`` (creating lazily when ``create=True``) (C22)."""
+    """Return the per-agent ``ReconnectControlBarrier`` stored on ``agent.protocol1.reconnect_barrier`` (C22, C24)."""
 
     if agent is None:
         return None
     protocol1 = getattr(agent, "protocol1", None)
-    if protocol1 is not None:
-        direct = getattr(protocol1, "reconnect_barrier", None)
-        if isinstance(direct, ReconnectControlBarrier):
-            return direct
+    if protocol1 is None:
         if not create:
             return None
-        agent_id = str(getattr(agent, "id", None) or getattr(agent, "agent_id", None) or "agent")
-        barrier = ReconnectControlBarrier(agent_id=agent_id)
-        protocol1.reconnect_barrier = barrier
-        return barrier
-    existing = _BARRIERS.get(agent)
-    if existing is not None or not create:
-        return existing
+        raise TypeError(
+            "ReconnectControlBarrier requires an agent with a `protocol1` state holder "
+            "(AgentProtocol1Collaborators)."
+        )
+    direct = getattr(protocol1, "reconnect_barrier", None)
+    if isinstance(direct, ReconnectControlBarrier):
+        return direct
+    if not create:
+        return None
     agent_id = str(getattr(agent, "id", None) or getattr(agent, "agent_id", None) or "agent")
     barrier = ReconnectControlBarrier(agent_id=agent_id)
-    _BARRIERS[agent] = barrier
+    protocol1.reconnect_barrier = barrier
     return barrier
 
 
 def attach_reconnect_barrier(agent: Any, barrier: ReconnectControlBarrier) -> None:
-    """Explicitly bind ``barrier`` to ``agent`` (C22)."""
+    """Explicitly bind ``barrier`` to ``agent.protocol1.reconnect_barrier`` (C22, C24)."""
 
     protocol1 = getattr(agent, "protocol1", None)
-    if protocol1 is not None:
-        protocol1.reconnect_barrier = barrier
-        return
-    _BARRIERS[agent] = barrier
+    if protocol1 is None:
+        raise TypeError(
+            "attach_reconnect_barrier requires an agent with a `protocol1` state holder "
+            "(AgentProtocol1Collaborators)."
+        )
+    protocol1.reconnect_barrier = barrier
 
 
 def _read_agent_host_connected(agent: Any) -> Optional[bool]:

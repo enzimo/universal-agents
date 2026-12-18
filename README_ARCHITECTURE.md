@@ -170,7 +170,10 @@ and persistence remain independently testable without SQL or NATS coupling:
   Protocol 1 NATS/JetStream wire traffic uses typed `contracts/messages/v1/` bodies
   exclusively (`custom_messages.wire.*`); zero modules in `custom_transport/`,
   `protocol1_durable/`, `team_services/`, or `installation_authority/` import
-  `MessageEnvelope` (enforced by test). `MessageEnvelope` stays intentionally as the
+  `MessageEnvelope` (enforced by test). Dead-letter streams may still hold legacy
+  `MessageEnvelope` copies from earlier releases, and
+  `custom_transport.protocol1.dead_letters` reads them as raw dicts for
+  person-departure clean-up. `MessageEnvelope` stays intentionally as the
   in-process runtime message container across `assistant_gateway/` and `custom_agents/`
   and as the persisted JSON payload format in `agent_deferred_messages.messages_json`
   and `gateway_deliveries.payload_json`, preserving forward-compatible in-place

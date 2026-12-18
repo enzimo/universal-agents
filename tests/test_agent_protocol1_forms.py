@@ -982,11 +982,14 @@ async def test_non_lead_worker_bridge_refuses_credential_form_and_tool_setup_res
     js = _BindOnlyFakeJetStream()
     storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "worker.db")))
     worker_id = example_identity("worker-host-1", "test-worker-key-1", 3, {"researcher-2": "s-researcher-2-1"})
+    from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
+
     worker_agent = SimpleNamespace(
         id="researcher-2",
         name="Researcher",
         team_id=TEAM,
         is_team_lead=False,
+        protocol1=AgentProtocol1Collaborators(),
         deferred_inbox=SimpleNamespace(admit_with_replay=AsyncMock()),
         task_manager=SimpleNamespace(
             storage_settings=storage,

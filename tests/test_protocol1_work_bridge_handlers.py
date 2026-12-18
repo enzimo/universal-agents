@@ -820,11 +820,12 @@ def test_build_agent_protocol1_work_bridge_is_thin_composition_factory() -> None
 
 
 def test_reconnect_barrier_stores_on_protocol1_and_isolates_unhashable_agents() -> None:
-    """C22: Unhashable agents store reconnect barriers on protocol1.reconnect_barrier with no id()-keyed leak."""
+    """C22/C24: Reconnect barriers live solely on protocol1.reconnect_barrier with no module-level dict."""
 
     from custom_agents import protocol1_reconnect_barrier as rcb
 
     assert not hasattr(rcb, "_FALLBACK_BARRIERS")
+    assert not hasattr(rcb, "_BARRIERS")
 
     class _UnhashableAgent:
         __hash__ = None  # type: ignore[assignment]
@@ -847,12 +848,19 @@ def test_reconnect_barrier_stores_on_protocol1_and_isolates_unhashable_agents() 
     b2 = rcb.get_reconnect_barrier(second, create=True)
     assert b2 is not None and b2 is not b1
     assert second.protocol1.reconnect_barrier is b2
-    assert len(rcb._BARRIERS) == 0
 
     replacement = rcb.ReconnectControlBarrier(agent_id="agent_a")
     rcb.attach_reconnect_barrier(first, replacement)
     assert first.protocol1.reconnect_barrier is replacement
     assert rcb.get_reconnect_barrier(first, create=False) is replacement
+
+    # Objects without a protocol1 state holder return None on read and fail clearly on create/attach (C24).
+    bare = SimpleNamespace(id="bare_agent")
+    assert rcb.get_reconnect_barrier(bare, create=False) is None
+    with pytest.raises(TypeError, match="protocol1"):
+        rcb.get_reconnect_barrier(bare, create=True)
+    with pytest.raises(TypeError, match="protocol1"):
+        rcb.attach_reconnect_barrier(bare, replacement)
 
 
 @pytest.mark.asyncio

@@ -3,7 +3,9 @@
 Audit status (Phase 3C):
 - **Zero Protocol 1 NATS wire usage:** All inter-process NATS/JetStream frames use the typed
   ``contracts/messages/v1/`` bodies in ``custom_messages.wire.*``; ``MessageEnvelope`` is never
-  transmitted as a wire contract.
+  transmitted as a wire contract. Dead-letter streams may still hold legacy ``MessageEnvelope``
+  copies from earlier releases, and ``custom_transport.protocol1.dead_letters`` reads them as raw
+  dicts for person-departure clean-up.
 - **Active in-process & local-persistence container:** ``MessageEnvelope`` remains the active
   in-process runtime message wrapper across ``assistant_gateway/`` and ``custom_agents/`` and
   the JSON format stored in ``agent_deferred_messages.messages_json`` and

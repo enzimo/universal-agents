@@ -1167,6 +1167,8 @@ async def test_c58_build_agent_bridge_uses_host_blob_store_and_marshals_across_t
     try:
         chart_file = _alice_workspace_file(h, "two_loop.png", b"\x89PNG\r\n\x1a\ntwo-loop-bytes")
 
+        from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
+
         agent_stub = SimpleNamespace(
             id=LEAD_ID,
             team_id=TEAM,
@@ -1174,6 +1176,7 @@ async def test_c58_build_agent_bridge_uses_host_blob_store_and_marshals_across_t
             logger=logging.getLogger("test.work_blobs.c58"),
             instance_root=str(h["config"].instance_root),
             instance_config_path=str(Path(h["config"].instance_root) / "instance_config.yaml"),
+            protocol1=AgentProtocol1Collaborators(),
             task_manager=SimpleNamespace(
                 db_path=str(tmp_path / "shared.db"),
                 storage_settings=h["storage"],
