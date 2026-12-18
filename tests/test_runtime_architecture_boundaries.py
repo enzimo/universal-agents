@@ -5381,21 +5381,30 @@ _DELETED_MODULE_REFERENCES: dict[str, str] = {
 }
 
 
-# C64: Narrow exemption for Pydantic model docstrings/descriptions fingerprinted by
+# C64/C70: Exact-line exemption for Pydantic model docstrings/descriptions fingerprinted by
 # data/schemas/team-transfer/section-contracts.json (schedules/11) and
 # data/schemas/scheduled-workers/v1/ScheduleWorkerBindingV1.schema.json. Changing those
 # description strings would force a spurious transfer format version bump without any wire
-# or schema change; adjacent # comments point readers to the moved module paths.
-_FINGERPRINTED_SCHEMA_DOCSTRING_EXEMPTIONS: frozenset[tuple[str, str]] = frozenset(
+# or schema change; adjacent # comments point readers to the moved module paths. Each entry
+# must match exactly one line so new stale references or dead exemptions fail immediately.
+_FINGERPRINTED_SCHEMA_DOCSTRING_EXEMPTIONS: frozenset[tuple[str, str, str]] = frozenset(
     {
-        ("custom_messages/contracts/routing_v1.py", "custom_agents.execution_lanes"),
-        ("custom_messages/contracts/schedule_worker_v1.py", "custom_agents.schedule_repair_guidance"),
+        (
+            "custom_messages/contracts/routing_v1.py",
+            "custom_agents.execution_lanes",
+            '"(custom_agents.execution_lanes). Scheduling only; it grants nothing."',
+        ),
+        (
+            "custom_messages/contracts/schedule_worker_v1.py",
+            "custom_agents.schedule_repair_guidance",
+            "(``custom_agents.schedule_repair_guidance``).",
+        ),
     }
 )
 
 
 def test_no_stale_deleted_module_references() -> None:
-    """Docs, CI workflows, production code, and tests must not name deleted modules (C54, C56, C64)."""
+    """Docs, CI workflows, production code, and tests must not name deleted modules (C54, C56, C64, C70)."""
     patterns = [
         (re.compile(rf"(?<![A-Za-z0-9_/]){re.escape(dead_ref)}(?![A-Za-z0-9_])"), dead_ref, replacement)
         for dead_ref, replacement in _DELETED_MODULE_REFERENCES.items()
@@ -5419,6 +5428,9 @@ def test_no_stale_deleted_module_references() -> None:
         *(p for p in sorted((REPO_ROOT / "tests").rglob("*.py")) if p.resolve() not in excluded_tests),
     ]
     hits: list[str] = []
+    exemption_hits: dict[tuple[str, str, str], int] = {
+        exemption: 0 for exemption in _FINGERPRINTED_SCHEMA_DOCSTRING_EXEMPTIONS
+    }
     for path in targets:
         if not path.is_file():
             continue
@@ -5426,9 +5438,12 @@ def test_no_stale_deleted_module_references() -> None:
         text = path.read_text(encoding="utf-8")
         if any(dead_ref in text for dead_ref in _DELETED_MODULE_REFERENCES):
             for lineno, line in enumerate(text.splitlines(), 1):
+                stripped = line.strip()
                 for pat, dead_ref, replacement in patterns:
                     if pat.search(line):
-                        if (rel, dead_ref) in _FINGERPRINTED_SCHEMA_DOCSTRING_EXEMPTIONS:
+                        key = (rel, dead_ref, stripped)
+                        if key in exemption_hits:
+                            exemption_hits[key] += 1
                             continue
                         hits.append(f"{rel}:{lineno} names deleted module {dead_ref!r} (now {replacement!r})")
         if path.suffix == ".py" and "import " in text and any(name in text for name in deleted_basenames):
@@ -5444,4 +5459,9 @@ def test_no_stale_deleted_module_references() -> None:
                                 f"(now {replacement!r})"
                             )
     assert not hits, "Stale reference(s) to deleted module(s):\n" + "\n".join(hits[:40])
+    for exemption in sorted(_FINGERPRINTED_SCHEMA_DOCSTRING_EXEMPTIONS):
+        assert exemption_hits[exemption] == 1, (
+            f"Expected fingerprinted schema exemption {exemption!r} to match exactly 1 line, "
+            f"matched {exemption_hits[exemption]}"
+        )
 
