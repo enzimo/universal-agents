@@ -1620,7 +1620,7 @@ FROZEN_DYNAMIC_OWNER_PRIVATE_ATTR_SITES_BY_MODULE: dict[str, int] = {
     "custom_agents.person_model_runtime": 1,
     "custom_agents.protocol1_control_work": 2,
     "custom_agents.protocol1_reconnect_barrier": 2,
-    "custom_agents.protocol1_work": 10,
+    "custom_agents.protocol1_work": 9,
     "custom_agents.record_busy_enrichment": 1,
     "custom_agents.relayed_task_controls": 2,
     "custom_agents.runtime_configuration_context": 1,
@@ -1654,7 +1654,7 @@ FROZEN_DYNAMIC_OWNER_PRIVATE_ATTR_SITES_BY_MODULE: dict[str, int] = {
     "storage.tool_setup_run_repository": 2,
 }
 MAX_DYNAMIC_OWNER_PRIVATE_ATTR_NAMES = 76
-MAX_DYNAMIC_OWNER_PRIVATE_ATTR_SITES = 197
+MAX_DYNAMIC_OWNER_PRIVATE_ATTR_SITES = 196
 
 
 def _collect_owner_private_fields(trees_by_module: dict[str, ast.AST]) -> dict[str, set[str]]:

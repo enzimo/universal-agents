@@ -72,7 +72,7 @@ def test_host_context_resolves_scopes_blob_store_lead_id_and_topologies(
 ) -> None:
     fake_blob_store = object()
     monkeypatch.setattr(
-        "custom_agents.protocol1_work_bridge.context.blob_store_for_host",
+        "custom_agents.agent_requests.blob_store_for_host",
         lambda host, team: fake_blob_store,
     )
     agent, host = _make_agent_and_host(tmp_path, is_lead=False, named_agent_type="coder")
@@ -99,10 +99,31 @@ def test_host_context_resolves_scopes_blob_store_lead_id_and_topologies(
     # resolve_team_lead_id reads known_agents
     assert ctx.resolve_team_lead_id() == "lead_99"
 
-    # resolve_allowed_topologies prefers live bridge reader when host has none
-    fake_reader = SimpleNamespace(snapshot=lambda: SimpleNamespace(topologies=SimpleNamespace(allowed=["hub_and_spoke", "all_peers"])))
-    ctx.attach_bridge(SimpleNamespace(current_team_view_reader=lambda: fake_reader))
+    # resolve_allowed_topologies follows host.team_view_reader -> process_host().team_view_reader
+    # -> configured_allowed_topologies, and never calls snapshot() on TeamAgents (C13).
+    team_agents_shaped = SimpleNamespace(live=lambda: {}, agent=lambda _aid: None)
+    ctx.attach_bridge(SimpleNamespace(current_team_view_reader=lambda: team_agents_shaped))
+    monkeypatch.setattr("custom_agents.agent_requests.process_host", lambda: None)
+    assert tuple(ctx.resolve_allowed_topologies()) == ("hub_and_spoke",)
+
+    fake_proc_reader = SimpleNamespace(
+        snapshot=lambda: SimpleNamespace(topologies=SimpleNamespace(allowed=["hub_and_spoke", "all_peers"]))
+    )
+    monkeypatch.setattr(
+        "custom_agents.agent_requests.process_host",
+        lambda: SimpleNamespace(team_view_reader=fake_proc_reader),
+    )
     assert tuple(ctx.resolve_allowed_topologies()) == ("hub_and_spoke", "all_peers")
+
+    fake_host_reader = SimpleNamespace(
+        snapshot=lambda: SimpleNamespace(topologies=SimpleNamespace(allowed=["hub_and_spoke", "nested"]))
+    )
+    host.team_view_reader = fake_host_reader
+    assert tuple(ctx.resolve_allowed_topologies()) == ("hub_and_spoke", "nested")
+    # Guard against a reader lacking snapshot() even when attached to host.
+    host.team_view_reader = team_agents_shaped
+    assert tuple(ctx.resolve_allowed_topologies()) == ("hub_and_spoke",)
+    host.team_view_reader = None
 
     # identity_provider raises cleanly before join and returns HostIdentity once joined
     with pytest.raises(RuntimeError, match="has not joined yet"):
@@ -184,6 +205,7 @@ def test_agent_work_bridge_public_blob_store_reader_and_reconnect_barrier(tmp_pa
     from custom_agents.protocol1_work import create_agent_protocol1_work_bridge
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger
+    from ua_kernel.ports.agent_state import AgentProtocol1WorkBridgeHandle
 
     storage = _make_storage(tmp_path)
     fake_blobs: Any = object()
@@ -205,9 +227,41 @@ def test_agent_work_bridge_public_blob_store_reader_and_reconnect_barrier(tmp_pa
         blob_store=fake_blobs,
         team_view_reader_provider=lambda: fake_reader,
     )
-    assert bridge.blob_store is fake_blobs
+    handle: AgentProtocol1WorkBridgeHandle = bridge
+    assert handle.blob_store is fake_blobs
     with pytest.raises(AttributeError):
         bridge.blob_store = object()  # type: ignore[misc]
-    assert bridge.current_team_view_reader() is fake_reader
-    bridge.attach_reconnect_barrier(fake_barrier)
-    assert bridge._reconnect_barrier is fake_barrier
+    assert handle.outbox is not None
+    with pytest.raises(AttributeError):
+        bridge.outbox = object()  # type: ignore[misc]
+    assert handle.current_team_view_reader() is fake_reader
+    assert not hasattr(bridge, "_current_team_view_reader")
+    assert handle.reconnect_barrier is None
+    handle.attach_reconnect_barrier(fake_barrier)
+    assert handle.reconnect_barrier is fake_barrier
+    with pytest.raises(AttributeError):
+        bridge.reconnect_barrier = object()  # type: ignore[misc]
+
+
+def test_build_agent_protocol1_work_bridge_wires_context_and_outbound_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
+
+    fake_blobs: Any = object()
+    monkeypatch.setattr(
+        "custom_agents.agent_requests.blob_store_for_host",
+        lambda host, team: fake_blobs,
+    )
+    agent, host = _make_agent_and_host(tmp_path, is_lead=False, named_agent_type="coder")
+    bridge = build_agent_protocol1_work_bridge(
+        agent,
+        host,
+        inbox_ready=lambda: None,
+        on_admitted=lambda: None,
+        clock=lambda: NOW,
+    )
+    assert bridge.blob_store is fake_blobs
+    assert bridge.outbox is not None
+    assert bridge.reconnect_barrier is not None
+    assert bridge.custody_coordinator is not None

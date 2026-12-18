@@ -848,7 +848,7 @@ def build_verified_sender_line_for_agent(
     team_view_reader = getattr(agent, "_team_view_reader", None)
     if team_view_reader is None:
         bridge = agent.protocol1.work_bridge
-        getter = getattr(bridge, "_current_team_view_reader", None) if bridge is not None else None
+        getter = getattr(bridge, "current_team_view_reader", None) if bridge is not None else None
         if callable(getter):
             try:
                 team_view_reader = getter()

@@ -132,7 +132,6 @@ from custom_agents.protocol1_control_work import (
     verify_access_decision_sender_and_audience,
 )
 from custom_agents.protocol1_custody_runtime import (
-    PerTaskLockRegistry,
     Protocol1CustodyCoordinator,
 )
 from custom_agents.protocol1_delegation import (
@@ -2079,6 +2078,12 @@ class AgentProtocol1WorkBridge:
 
         return self._blob_store
 
+    @property
+    def reconnect_barrier(self) -> Optional[Any]:
+        """Read-only access to the shared ``ReconnectControlBarrier`` bound to this work bridge (C15)."""
+
+        return self._reconnect_barrier
+
     def attach_reconnect_barrier(self, barrier: Any) -> None:
         """Bind the shared ``ReconnectControlBarrier`` for this work bridge (C06)."""
 
@@ -2145,9 +2150,6 @@ class AgentProtocol1WorkBridge:
                 return None
         return None
 
-    def _current_team_view_reader(self) -> Any:
-        return self.current_team_view_reader()
-
     def _thread_record_store(self) -> Any:
         if self._runtime_state_store is None or not hasattr(
             self._runtime_state_store, "get_task_thread_record"
@@ -2213,7 +2215,7 @@ class AgentProtocol1WorkBridge:
             return "lead"
         if explicit == "worker":
             return "worker"
-        reader = self._current_team_view_reader()
+        reader = self.current_team_view_reader()
         if reader is not None and hasattr(reader, "roster_agent"):
             try:
                 entry = reader.roster_agent(self.agent_id)
@@ -2236,7 +2238,7 @@ class AgentProtocol1WorkBridge:
     def _current_team_lead_id(self) -> Optional[str]:
         """Resolve the current verified team lead id from TeamViewReader or provider (C20, C24)."""
 
-        reader = self._current_team_view_reader()
+        reader = self.current_team_view_reader()
         if reader is not None:
             snapshot_fn = getattr(reader, "snapshot", None)
             if callable(snapshot_fn):
@@ -2316,7 +2318,7 @@ class AgentProtocol1WorkBridge:
             correlation=correlation,
             thread_store=self._thread_record_store(),
             routing_context=routing_context,
-            team_view_reader=self._current_team_view_reader(),
+            team_view_reader=self.current_team_view_reader(),
             resolved_team_lead_id=self._current_team_lead_id(),
             task_info_lookup=self._task_info_lookup,
             custody_requester_matches=custody_requester_matches,
@@ -2464,7 +2466,7 @@ class AgentProtocol1WorkBridge:
             receiver_agent_id=self.agent_id,
             receiver_role=receiver_role,
             thread_store=self._thread_record_store(),
-            team_view_reader=self._current_team_view_reader(),
+            team_view_reader=self.current_team_view_reader(),
             team_custody_repo=self.team_custody_repo,
             team_id=self.team_id,
             logger=self._logger,
@@ -9193,95 +9195,31 @@ def build_agent_protocol1_work_bridge(
         agent.protocol1.agent_host = host
     except Exception:  # noqa: BLE001
         pass
-    from custom_agents._ports import GATEWAY_ATTACHMENT_READER_PORT
-    from runtime_settings.instance_config import GatewayInstanceConfig
-    from custom_agents.agent_requests import agent_blob_store, blob_store_for_host, host_loop_runner
+    from custom_agents.agent_requests import host_loop_runner
     from custom_agents.contract_drain_state import is_contract_draining
     from custom_agents.protocol1_custody_runtime import (
-        CONFIRMATION_TIMEOUT_REASON,
         verify_report_or_question_holder,
         verify_requester_task_claimed,
         verify_requester_task_result_holder,
     )
+    from custom_agents.protocol1_work_bridge import (
+        AgentBridgeHostContext,
+        AgentBridgeOutboundCoordinator,
+    )
     from custom_messages.contracts.routing_v1 import ManagerEscalationContext
-    from storage.access_repository import AccessRepository
-    from storage.delegated_task_repository import DelegatedTaskRepository
-    from storage.team_custody_repository import TeamCustodyRepository
 
-    team_id = str(getattr(agent, "team_id", "") or host.team)
-    agent_id = str(agent.id)
-    storage_settings = agent.task_manager.storage_settings
-    access_repo = AccessRepository(storage_settings)
-    team_custody_repo = TeamCustodyRepository(storage_settings)
-    delegated_repo = DelegatedTaskRepository(storage_settings)
-    is_lead = bool(getattr(agent, "is_team_lead", False))
-    # F8 (FA-2 / DI-3): Team leads use the durable role scope lead:<team> so replacement leads
-    # share one replay ledger across arbitrary restarts and gone-lead drains.
-    replay_scope = f"lead:{team_id}" if is_lead else f"agent:{team_id}:{agent_id}"
-    replay_ledger = Protocol1ReplayLedger(storage_settings, receiver_scope=replay_scope)
-    runtime_name = str(getattr(getattr(host, "profile", None), "runtime", "") or "").strip() or agent_id
-    outbox_scope = f"host:{team_id}:{runtime_name}"
-    agent_logger = (agent.logger or _LOGGER)
+    ctx = AgentBridgeHostContext(agent=agent, host=host, clock=clock)
+    outbound = AgentBridgeOutboundCoordinator(ctx, expired_handler=handle_agent_outbox_expired)
+    team_id = ctx.team_id
+    agent_id = ctx.agent_id
+    storage_settings = ctx.storage_settings
+    team_custody_repo = ctx.team_custody_repo
+    delegated_repo = ctx.delegated_repo
+    is_lead = ctx.is_lead
+    replay_ledger = ctx.replay_ledger
+    outbox_scope = ctx.outbox_scope
+    agent_logger = ctx.logger
     deferred_pool_root_tasks: set[str] = set()
-    bridge_holder: list[AgentProtocol1WorkBridge] = []
-
-    def _load_outgoing_attachment(
-        item: UserNotificationAttachment,
-        person_id: Optional[str],
-    ) -> tuple[bytes, str, str, str]:
-        config_path = getattr(agent, "instance_config_path", None)
-        if not config_path:
-            raise RuntimeError(
-                "Cannot load outgoing attachment bytes without instance_config_path on this agent."
-            )
-        config = GatewayInstanceConfig.load_for_process(config_path)
-        return GATEWAY_ATTACHMENT_READER_PORT.require().read_outgoing_attachment_bytes(
-            item,
-            config=config,
-            person_id=person_id,
-        )
-
-    def _identity_provider() -> HostIdentity:
-        msg_host = getattr(host, "host", None)
-        if msg_host is None or (hasattr(msg_host, "live") and msg_host.live is None):
-            raise RuntimeError(f"Agent process host {host.profile.runtime!r} has not joined yet.")
-        identity = getattr(msg_host, "identity", None)
-        if not isinstance(identity, HostIdentity):
-            raise RuntimeError(f"Agent process host {host.profile.runtime!r} has not joined yet.")
-        return identity
-
-    def _js_provider() -> Any:
-        msg_host = getattr(host, "host", None)
-        if msg_host is None or getattr(msg_host, "nc", None) is None:
-            return None
-        return jetstream_for_host(msg_host)
-
-    def _person_resolver(person_ref: str) -> Optional[str]:
-        person = access_repo.team_person_by_ref(team_id, person_ref)
-        return person.person_id if person is not None else None
-
-    async def _send_timeout_handback(tid: str, r_target: str, r_id: str) -> None:
-        if bridge_holder:
-            await bridge_holder[0].send_task_handback(
-                task_id=tid,
-                disposition="not_started",
-                reason=CONFIRMATION_TIMEOUT_REASON,
-                reply_target=r_target,
-                reply_id=r_id,
-                launch_id=getattr(agent.protocol1.worker_launch, "launch_id", None),
-            )
-
-    async def _send_compensating_handback(tid: str, r_target: str, r_id: str, token: int) -> None:
-        if bridge_holder:
-            await bridge_holder[0].send_task_handback(
-                task_id=tid,
-                disposition="not_started",
-                reason=CONFIRMATION_TIMEOUT_REASON,
-                reply_target=r_target,
-                reply_id=r_id,
-                custody_token=token,
-                launch_id=getattr(agent.protocol1.worker_launch, "launch_id", None),
-            )
 
     async def _on_before_custody_confirmed(tid: str) -> bool:
         """Finalize Decision 43 pool root tasks while ``awaiting_custody`` is still True (F22 / CON-8)."""
@@ -9374,7 +9312,7 @@ def build_agent_protocol1_work_bridge(
             SimpleNamespace(task=task, header=header, meta=meta)
         )
         if reply_target:
-            await _send_compensating_handback(task.task_id, reply_target, reply_id, custody_token)
+            await outbound.send_compensating_handback(task.task_id, reply_target, reply_id, custody_token)
 
     async def _on_terminal_result_task_closed(tid: str, refused_message_id: Optional[str]) -> bool:
         from custom_agents._ports import TASK_TERMINALIZATION_PORT
@@ -9420,22 +9358,20 @@ def build_agent_protocol1_work_bridge(
             agent, takeover, new_custody_token
         )
 
-    ack_wait = float(getattr(getattr(agent, "team_comms", None), "nats_ack_wait_seconds", 60.0) or 60.0)
-    shared_task_locks = PerTaskLockRegistry()
+    ack_wait = ctx.ack_wait_seconds
+    shared_task_locks = ctx.shared_task_locks
     control_coordinator = Protocol1ControlCoordinator(
         agent_id=agent_id,
         task_lock_registry=shared_task_locks,
         clock=clock,
         logger=agent_logger,
     )
-    def _lookup_custody_row(tid: str) -> Optional[Any]:
-        return team_custody_repo.get(team_id, tid)
 
     custody_coordinator = Protocol1CustodyCoordinator(
         agent_id=agent_id,
         task_manager=agent.task_manager,
-        on_timeout_handback=_send_timeout_handback,
-        on_compensating_handback=_send_compensating_handback,
+        on_timeout_handback=outbound.send_timeout_handback,
+        on_compensating_handback=outbound.send_compensating_handback,
         on_before_confirm=_on_before_custody_confirmed,
         on_confirmed=_on_custody_confirmed,
         on_dropped=_on_custody_dropped,
@@ -9448,7 +9384,7 @@ def build_agent_protocol1_work_bridge(
         on_adopted_task_draining=_on_adopted_task_draining_cb,
         on_terminal_custody_lost=_on_terminal_custody_lost,
         on_late_terminal_custody_confirmed=_on_late_terminal_custody_confirmed,
-        custody_row_lookup=_lookup_custody_row,
+        custody_row_lookup=ctx.lookup_custody_row,
         ack_wait_seconds=ack_wait,
         clock=clock,
         logger=agent_logger,
@@ -9583,7 +9519,7 @@ def build_agent_protocol1_work_bridge(
                                     agent,
                                     task_info=admitted_info,
                                     decoded=buffered_steer,
-                                    blob_store=resolved_blob_store,
+                                    blob_store=ctx.blob_store,
                                     logger=agent_logger,
                                 )
                             except DeliveryRefused as exc:
@@ -9939,7 +9875,7 @@ def build_agent_protocol1_work_bridge(
         if decoded.sender_kind == "team_services":
             return True
         asked_agent = str(getattr(parent_task_info.header, "from_agent_id", "") or "").strip()
-        resolved_lead = _resolve_team_lead_id()
+        resolved_lead = ctx.resolve_team_lead_id()
         if (
             decoded.sender_kind == "lead_host"
             and decoded.sender_agent_id
@@ -10077,7 +10013,7 @@ def build_agent_protocol1_work_bridge(
 
             late_decision = await asyncio.to_thread(
                 handle_requester_late_work_arrival,
-                work_ledger=bridge_holder[0]._work_ledger() if bridge_holder else None,
+                work_ledger=ctx.bridge._work_ledger() if ctx.bridge is not None else None,
                 team_custody_repo=team_custody_repo,
                 team_id=team_id,
                 task_id=decoded.task_id,
@@ -10160,8 +10096,8 @@ def build_agent_protocol1_work_bridge(
                 custody_rec is not None
                 and any(d.get("kind") == "forward_result_to_person" for d in custody_rec.decisions_ahead)
             )
-            if not has_forward_decision and bridge_holder and parent_task_id:
-                ledger = bridge_holder[0]._work_ledger()
+            if not has_forward_decision and ctx.bridge is not None and parent_task_id:
+                ledger = ctx.bridge._work_ledger()
                 if ledger is not None:
                     sub_lbl = await asyncio.to_thread(
                         ledger.get_label_by_record_id,
@@ -10217,8 +10153,8 @@ def build_agent_protocol1_work_bridge(
                         reason="awaiting_decision_ahead_verdict",
                     )
                 decision_ahead_deferrals.pop(decoded.task_id, None)
-                if bridge_holder and await _root_already_forwarded_by_decision_ahead(
-                    bridge_holder[0], owner_root_tid
+                if ctx.bridge is not None and await _root_already_forwarded_by_decision_ahead(
+                    ctx.bridge, owner_root_tid
                 ):
                     root_already_closed_by_da = True
                 else:
@@ -10234,8 +10170,8 @@ def build_agent_protocol1_work_bridge(
                     )
             else:
                 decision_ahead_deferrals.pop(decoded.task_id, None)
-        if bridge_holder:
-            await bridge_holder[0]._apply_registry_ledger_effect(
+        if ctx.bridge is not None:
+            await ctx.bridge._apply_registry_ledger_effect(
                 "task.result",
                 verified,
                 event_id=f"task.result:{decoded.task_id}:{verified.frame.message_id}",
@@ -10247,12 +10183,12 @@ def build_agent_protocol1_work_bridge(
             )
 
             await close_open_relays_for_subtask(
-                bridge=bridge_holder[0],
+                bridge=ctx.bridge,
                 subtask_id=decoded.task_id,
                 reason="request_ended",
             )
             await deliver_coordination_waits_for_subtask(
-                bridge=bridge_holder[0],
+                bridge=ctx.bridge,
                 subtask_id=decoded.task_id,
                 outcome_state=decoded.outcome_state,
                 verified=verified,
@@ -10344,11 +10280,11 @@ def build_agent_protocol1_work_bridge(
         runtime_store = getattr(agent.task_manager, "runtime_state_store", None)
         # C18: Deliver pending mediation answers BEFORE committing the claim replay so a
         # transient publish failure lets JetStream redelivery retry instead of losing the answer.
-        if authoritative_holder and bridge_holder:
+        if authoritative_holder and ctx.bridge is not None:
             from custom_agents.worker_mediation import deliver_pending_mediation_answers_for_subtask
 
             await deliver_pending_mediation_answers_for_subtask(
-                bridge=bridge_holder[0],
+                bridge=ctx.bridge,
                 subtask_id=decoded.task_id,
                 holder_agent_id=authoritative_holder,
             )
@@ -10508,7 +10444,7 @@ def build_agent_protocol1_work_bridge(
 
             late_decision = await asyncio.to_thread(
                 handle_requester_late_work_arrival,
-                work_ledger=bridge_holder[0]._work_ledger() if bridge_holder else None,
+                work_ledger=ctx.bridge._work_ledger() if ctx.bridge is not None else None,
                 team_custody_repo=team_custody_repo,
                 team_id=team_id,
                 task_id=decoded.task_id,
@@ -10553,7 +10489,7 @@ def build_agent_protocol1_work_bridge(
                     worker_task_id=decoded.task_id,
                     provenance=provenance,
                     team_custody_repo=team_custody_repo,
-                    person_resolver=_person_resolver,
+                    person_resolver=ctx.person_resolver,
                     base_meta=decoded.lessons_envelope.msg_meta or MessageMeta(),
                 )
                 res = handler(
@@ -10563,8 +10499,8 @@ def build_agent_protocol1_work_bridge(
                 )
                 if inspect.isawaitable(res):
                     await res
-            if bridge_holder:
-                await bridge_holder[0]._apply_registry_ledger_effect(
+            if ctx.bridge is not None:
+                await ctx.bridge._apply_registry_ledger_effect(
                     "task.report",
                     verified,
                     event_id=f"task.report:{decoded.report_id}",
@@ -10608,7 +10544,7 @@ def build_agent_protocol1_work_bridge(
             worker_task_id=decoded.task_id,
             provenance=provenance,
             team_custody_repo=team_custody_repo,
-            person_resolver=_person_resolver,
+            person_resolver=ctx.person_resolver,
             base_meta=base_meta,
         )
         report_envelope = MessageEnvelope(
@@ -10624,8 +10560,8 @@ def build_agent_protocol1_work_bridge(
             ),
             msg_meta=enriched_meta,
         )
-        if bridge_holder:
-            await bridge_holder[0]._apply_registry_ledger_effect(
+        if ctx.bridge is not None:
+            await ctx.bridge._apply_registry_ledger_effect(
                 "task.report",
                 verified,
                 event_id=f"task.report:{decoded.report_id}",
@@ -10709,8 +10645,8 @@ def build_agent_protocol1_work_bridge(
                     if existing_digest == replay_admission.frame_digest
                     else ReplayStatus.CONFLICT
                 )
-            if bridge_holder:
-                await bridge_holder[0].send_task_answer(
+            if ctx.bridge is not None:
+                await ctx.bridge.send_task_answer(
                     recipient_agent_id=decoded.sender_agent_id,
                     question_id=decoded.question_id,
                     task_id=decoded.task_id,
@@ -10727,8 +10663,8 @@ def build_agent_protocol1_work_bridge(
             return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
 
         if is_direct_task_query and decoded.task_query_envelope is not None:
-            if bridge_holder:
-                await bridge_holder[0]._apply_registry_ledger_effect(
+            if ctx.bridge is not None:
+                await ctx.bridge._apply_registry_ledger_effect(
                     "task.question",
                     verified,
                     event_id=f"task.question:{decoded.question_id}",
@@ -10794,7 +10730,7 @@ def build_agent_protocol1_work_bridge(
             worker_task_id=decoded.task_id,
             provenance=provenance,
             team_custody_repo=team_custody_repo,
-            person_resolver=_person_resolver,
+            person_resolver=ctx.person_resolver,
             base_meta=base_meta,
         )
         question_envelope = MessageEnvelope(
@@ -10810,8 +10746,8 @@ def build_agent_protocol1_work_bridge(
             ),
             msg_meta=enriched_meta,
         )
-        if bridge_holder:
-            await bridge_holder[0]._apply_registry_ledger_effect(
+        if ctx.bridge is not None:
+            await ctx.bridge._apply_registry_ledger_effect(
                 "task.question",
                 verified,
                 event_id=f"task.question:{decoded.question_id}",
@@ -10843,8 +10779,8 @@ def build_agent_protocol1_work_bridge(
             receiver_is_lead=is_lead,
             logger=agent_logger,
         )
-        if bridge_holder:
-            await bridge_holder[0]._apply_registry_ledger_effect(
+        if ctx.bridge is not None:
+            await ctx.bridge._apply_registry_ledger_effect(
                 "task.progress",
                 verified,
                 event_id=f"task.progress:{decoded.task_id}:{decoded.custody_token}:{decoded.sequence}",
@@ -10877,8 +10813,8 @@ def build_agent_protocol1_work_bridge(
             receiver_is_lead=is_lead,
             logger=agent_logger,
         )
-        if bridge_holder:
-            await bridge_holder[0]._apply_registry_ledger_effect(
+        if ctx.bridge is not None:
+            await ctx.bridge._apply_registry_ledger_effect(
                 "task.account",
                 verified,
                 event_id=f"task.account:{decoded.task_id}:{verified.frame.message_id}",
@@ -10984,12 +10920,12 @@ def build_agent_protocol1_work_bridge(
         *,
         reason: str = "request_ended",
     ) -> int:
-        if not bridge_holder or not is_lead or not rows:
+        if ctx.bridge is None or not is_lead or not rows:
             return 0
         closed_sent = 0
         for q_row in rows:
             try:
-                await bridge_holder[0].send_question_closed(
+                await ctx.bridge.send_question_closed(
                     question_id=str(q_row.question_id),
                     task_id=str(q_row.task_id),
                     reason=reason,
@@ -11040,7 +10976,7 @@ def build_agent_protocol1_work_bridge(
             agent=agent,
             team_custody_repo=team_custody_repo,
             team_id=team_id,
-            blob_store=resolved_blob_store,
+            blob_store=ctx.blob_store,
         )
         return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
 
@@ -11122,106 +11058,6 @@ def build_agent_protocol1_work_bridge(
             on_admitted()
         return status
 
-    resolved_blob_store = blob_store_for_host(host, team=team_id)
-    if resolved_blob_store is None:
-        resolved_blob_store = agent_blob_store(agent)
-
-    outbox_holder: list[Protocol1DurableOutbox] = []
-
-    def _lookup_live_agent(target_id: Optional[str]) -> Any:
-        hosted_map = getattr(host, "agents", None)
-        if isinstance(hosted_map, Mapping):
-            if target_id and target_id in hosted_map:
-                return getattr(hosted_map[target_id], "agent", None)
-            for item in hosted_map.values():
-                candidate = getattr(item, "agent", None)
-                if getattr(candidate, "is_team_lead", False):
-                    return candidate
-            return None
-        return agent
-
-    async def _on_expired(entry: DurableOutboxEntry) -> None:
-        await handle_agent_outbox_expired(
-            entry,
-            team_id=team_id,
-            outbox_provider=lambda: outbox_holder[0] if outbox_holder else None,
-            agent_lookup=_lookup_live_agent,
-            logger=agent_logger,
-        )
-
-    shared_host_outbox: Optional[Protocol1DurableOutbox] = None
-    owns_drainer = True
-    ensure_work_outbox = getattr(host, "ensure_work_outbox", None)
-    if callable(ensure_work_outbox):
-        shared_host_outbox = ensure_work_outbox(storage_settings, on_expired=_on_expired)
-        owns_drainer = False
-        if shared_host_outbox is not None:
-            outbox_holder.append(shared_host_outbox)
-
-    worker_pool_type: Optional[str] = None
-    pool_ready_fn: Optional[Callable[[], bool]] = None
-    if not is_lead:
-        raw_pool_type = str(getattr(agent, "named_agent_type", "") or "").strip()
-        if raw_pool_type:
-            worker_pool_type = raw_pool_type
-
-            def _pool_ready() -> bool:
-                if is_contract_draining(agent):
-                    return False
-                from custom_agents._ports import PROTOCOL1_WORK_HOOKS_PORT
-
-                return bool(PROTOCOL1_WORK_HOOKS_PORT.require().may_take_pool_task(agent))
-
-            pool_ready_fn = _pool_ready
-
-    async def _send_custody_decide_body(body: dict[str, Any], timeout: float) -> dict[str, Any]:
-        host_ask_team = getattr(host, "ask_team", None)
-        if callable(host_ask_team):
-            return dict(
-                await host_ask_team("custody.decide", body, sender_agent=agent_id, timeout=timeout)
-            )
-        inner_host = getattr(host, "host", None)
-        inner_ask_team = getattr(inner_host, "ask_team", None)
-        if callable(inner_ask_team):
-            return dict(
-                await inner_ask_team("custody.decide", body, sender_agent=agent_id, timeout=timeout)
-            )
-        from custom_agents.agent_requests import ask_team
-
-        return await ask_team(agent, "custody.decide", body, timeout=timeout)
-
-    async def _send_access_withdraw_body(
-        body: dict[str, Any],
-        authority: Optional[Mapping[str, Any]],
-        timeout: float,
-    ) -> dict[str, Any]:
-        host_ask_team = getattr(host, "ask_team", None)
-        if callable(host_ask_team):
-            return dict(
-                await host_ask_team(
-                    "access.withdraw",
-                    body,
-                    sender_agent=agent_id,
-                    authority=authority,
-                    timeout=timeout,
-                )
-            )
-        inner_host = getattr(host, "host", None)
-        inner_ask_team = getattr(inner_host, "ask_team", None)
-        if callable(inner_ask_team):
-            return dict(
-                await inner_ask_team(
-                    "access.withdraw",
-                    body,
-                    sender_agent=agent_id,
-                    authority=authority,
-                    timeout=timeout,
-                )
-            )
-        from custom_agents.agent_requests import ask_team
-
-        return await ask_team(agent, "access.withdraw", body, authority=authority, timeout=timeout)
-
     async def _adopt_approved_takeover(
         takeover: Any,
         new_custody_token: int,
@@ -11242,86 +11078,18 @@ def build_agent_protocol1_work_bridge(
             allow_while_draining=allow_while_draining,
         )
 
-    # C19: Load configured allowed_topologies once at bridge build time and log clearly on failure.
-    configured_allowed_topologies: tuple[str, ...] = ("hub_and_spoke",)
-    config_path = getattr(agent, "instance_config_path", None)
-    if config_path:
-        try:
-            cfg = GatewayInstanceConfig.load_for_process(config_path)
-            raw_topos = getattr(getattr(cfg, "agent", None), "allowed_topologies", None)
-            if raw_topos:
-                configured_allowed_topologies = tuple(
-                    dict.fromkeys(str(t).strip() for t in raw_topos if str(t).strip())
-                ) or ("hub_and_spoke",)
-        except Exception as exc:
-            agent_logger.warning(
-                "Could not load agent.allowed_topologies from instance config; falling back to ['hub_and_spoke'] (C19). "
-                "event=protocol1_allowed_topologies_config_fallback agent_id=%s config_path=%s error=%s",
-                agent_id,
-                config_path,
-                exc,
-            )
-
-    def _resolve_allowed_topologies() -> Sequence[str]:
-        from custom_agents.agent_requests import process_host
-
-        reader = getattr(host, "team_view_reader", None)
-        if reader is None:
-            reader = getattr(agent, "_team_view_reader", None)
-        if reader is None:
-            active_host = process_host()
-            reader = getattr(active_host, "team_view_reader", None) if active_host is not None else None
-        if reader is not None:
-            snap = reader.snapshot()
-            topo_entry = getattr(snap, "topologies", None)
-            if topo_entry is not None and getattr(topo_entry, "allowed", None):
-                return tuple(topo_entry.allowed)
-        return configured_allowed_topologies
-
-    def _resolve_team_view_reader() -> Any:
-        from custom_agents.agent_requests import team_view
-
-        return team_view()
-
-    def _resolve_team_lead_id() -> Optional[str]:
-        from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
-
-        known = getattr(getattr(agent, "known_agents", None), "agent_map", None)
-        if isinstance(known, Mapping):
-            for candidate_id, entry in sorted(known.items()):
-                if getattr(entry, "is_team_lead", False) or getattr(entry, "named_agent_type", None) == TEAM_ARCHITECT_AGENT_TYPE:
-                    cleaned = str(candidate_id).strip()
-                    if cleaned:
-                        return cleaned
-        team_agents = getattr(host, "team_agents", None)
-        if team_agents is not None and hasattr(team_agents, "live"):
-            try:
-                for item_id, item in sorted(team_agents.live().items()):
-                    if getattr(item, "is_lead", False) or getattr(item, "agent_type", None) == TEAM_ARCHITECT_AGENT_TYPE:
-                        cleaned = str(item_id).strip()
-                        if cleaned:
-                            return cleaned
-            except Exception as exc:
-                _LOGGER.warning(
-                    "[%s] Failed to read live team agents while resolving team lead id. "
-                    "event=protocol1_team_lead_id_lookup_failed source=team_agents error=%s",
-                    agent_id,
-                    exc,
-                )
-        return None
-
     bridge = create_agent_protocol1_work_bridge(
         team_id=team_id,
         agent_id=agent_id,
         outbox_repository=Protocol1DurableOutboxRepository(storage_settings),
         replay_ledger=replay_ledger,
-        js=_js_provider,
+        js=ctx.js_provider,
         owner_scope=outbox_scope,
-        identity_provider=_identity_provider,
+        identity_provider=ctx.identity_provider,
         on_task_request=_admit_request,
         agent_role="lead" if is_lead else "worker",
-        pool_agent_type=worker_pool_type,
-        pool_ready=pool_ready_fn,
+        pool_agent_type=ctx.worker_pool_type,
+        pool_ready=ctx.pool_ready_fn,
         custody_coordinator=custody_coordinator,
         control_coordinator=control_coordinator,
         team_custody_repo=team_custody_repo,
@@ -11345,41 +11113,40 @@ def build_agent_protocol1_work_bridge(
         validate_question_closed=_validate_question_closed,
         handlers_apply_ledger_effects=True,
         on_terminal_result_task_closed=_on_terminal_result_task_closed,
-        custody_decide_sender=_send_custody_decide_body,
-        access_withdraw_sender=_send_access_withdraw_body,
-        custody_row_lookup=_lookup_custody_row,
+        custody_decide_sender=outbound.send_custody_decide_body,
+        access_withdraw_sender=outbound.send_access_withdraw_body,
+        custody_row_lookup=ctx.lookup_custody_row,
         adopt_approved_takeover=_adopt_approved_takeover,
         inbox_ready=inbox_ready,
-        person_resolver=_person_resolver,
+        person_resolver=ctx.person_resolver,
         gone_agent_ids=gone_agent_ids,
         run_on_js_loop=host_loop_runner(host),
-        blob_store=resolved_blob_store,
-        outgoing_attachment_loader=_load_outgoing_attachment,
-        outbox=shared_host_outbox,
-        on_expired=_on_expired,
+        blob_store=ctx.blob_store,
+        outgoing_attachment_loader=outbound.load_outgoing_attachment,
+        outbox=outbound.shared_host_outbox,
+        on_expired=outbound.on_expired,
         on_stopped=on_stopped,
         on_started=on_started,
         is_closing=is_closing,
-        owns_outbox_drainer=owns_drainer,
-        allowed_topologies=configured_allowed_topologies,
-        allowed_topologies_provider=_resolve_allowed_topologies,
+        owns_outbox_drainer=outbound.owns_drainer,
+        allowed_topologies=ctx.configured_allowed_topologies,
+        allowed_topologies_provider=ctx.resolve_allowed_topologies,
         runtime_state_store=getattr(agent.task_manager, "runtime_state_store", None),
-        team_view_reader_provider=_resolve_team_view_reader,
-        team_lead_id_provider=_resolve_team_lead_id,
+        team_view_reader_provider=ctx.resolve_team_view_reader,
+        team_lead_id_provider=ctx.resolve_team_lead_id,
         task_info_lookup=getattr(agent.task_manager, "get_task_info", None),
         clock=clock,
         logger=agent_logger,
     )
-    bridge_holder.append(bridge)
+    ctx.attach_bridge(bridge)
     from custom_agents.protocol1_reconnect_barrier import attach_reconnect_barrier, get_reconnect_barrier
 
     shared_barrier = get_reconnect_barrier(agent, create=True)
     if shared_barrier is not None:
         shared_barrier.set_js_loop_runner(host_loop_runner(host))
         attach_reconnect_barrier(agent, shared_barrier)
-        bridge._reconnect_barrier = shared_barrier
-    if not outbox_holder:
-        outbox_holder.append(bridge._outbox)
+        bridge.attach_reconnect_barrier(shared_barrier)
+    outbound.attach_outbox(bridge.outbox)
     return bridge
 
 

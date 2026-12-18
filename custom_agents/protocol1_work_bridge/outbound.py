@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Optional
 
-from custom_agents.agent_requests import ask_team
+from custom_agents import agent_requests
 from custom_agents.protocol1_custody_runtime import CONFIRMATION_TIMEOUT_REASON
 from custom_agents.protocol1_work_bridge.context import AgentBridgeHostContext
 from custom_messages.contracts.delivery_v1 import UserNotificationAttachment
@@ -133,7 +133,7 @@ class AgentBridgeOutboundCoordinator:
                     timeout=timeout,
                 )
             )
-        return dict(await ask_team(self._ctx.agent, "custody.decide", body, timeout=timeout))
+        return await agent_requests.ask_team(self._ctx.agent, "custody.decide", body, timeout=timeout)
 
     async def send_access_withdraw_body(
         self,
@@ -166,14 +166,12 @@ class AgentBridgeOutboundCoordinator:
                     timeout=timeout,
                 )
             )
-        return dict(
-            await ask_team(
-                self._ctx.agent,
-                "access.withdraw",
-                body,
-                authority=authority,
-                timeout=timeout,
-            )
+        return await agent_requests.ask_team(
+            self._ctx.agent,
+            "access.withdraw",
+            body,
+            authority=authority,
+            timeout=timeout,
         )
 
     async def on_expired(self, entry: DurableOutboxEntry) -> None:

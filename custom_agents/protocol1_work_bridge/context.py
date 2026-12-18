@@ -7,7 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Optional
 
-from custom_agents.agent_requests import agent_blob_store, blob_store_for_host, process_host, team_view
+from custom_agents import agent_requests
 from custom_agents.contract_drain_state import is_contract_draining
 from custom_agents.protocol1_custody_runtime import PerTaskLockRegistry
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
@@ -88,9 +88,9 @@ class AgentBridgeHostContext:
             getattr(getattr(agent, "team_comms", None), "nats_ack_wait_seconds", 60.0) or 60.0
         )
 
-        resolved_blob_store = blob_store_for_host(host, team=self.team_id)
+        resolved_blob_store = agent_requests.blob_store_for_host(host, team=self.team_id)
         if resolved_blob_store is None:
-            resolved_blob_store = agent_blob_store(agent)
+            resolved_blob_store = agent_requests.agent_blob_store(agent)
         self._blob_store: Optional[Any] = resolved_blob_store
 
         self.configured_allowed_topologies: tuple[str, ...] = _load_configured_allowed_topologies(
@@ -180,18 +180,15 @@ class AgentBridgeHostContext:
         return self.agent
 
     def resolve_allowed_topologies(self) -> Sequence[str]:
-        """Resolve live allowed team topologies from ``UA1_TEAM_VIEW`` or configured defaults."""
+        """Resolve live allowed team topologies from ``UA1_TEAM_VIEW`` or configured defaults (C13)."""
 
         reader = getattr(self.host, "team_view_reader", None)
-        if reader is None and self._bridge is not None:
-            getter = getattr(self._bridge, "current_team_view_reader", None)
-            if callable(getter):
-                reader = getter()
         if reader is None:
-            active_host = process_host()
+            active_host = agent_requests.process_host()
             reader = getattr(active_host, "team_view_reader", None) if active_host is not None else None
-        if reader is not None:
-            snap = reader.snapshot()
+        snapshot_fn = getattr(reader, "snapshot", None) if reader is not None else None
+        if callable(snapshot_fn):
+            snap = snapshot_fn()
             topo_entry = getattr(snap, "topologies", None)
             if topo_entry is not None and getattr(topo_entry, "allowed", None):
                 return tuple(topo_entry.allowed)
@@ -200,7 +197,7 @@ class AgentBridgeHostContext:
     def resolve_team_view_reader(self) -> Any:
         """Return the process-global team view reader."""
 
-        return team_view()
+        return agent_requests.team_view()
 
     def resolve_team_lead_id(self) -> Optional[str]:
         """Resolve the current team lead agent ID from known agents or live host roster."""
