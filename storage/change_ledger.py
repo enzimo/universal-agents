@@ -115,7 +115,7 @@ from storage.change_ledger_schema import (
 from storage.config import StorageSettings
 from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
 from storage.read_only import repositories_are_read_only
-from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
+from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect, table_exists
 from storage.sqlite_connection import connect_sqlite
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 
@@ -498,14 +498,7 @@ def schedule_run_token_digest(context_id: str, permit: AuthorityTokenRecord) -> 
 
 
 def _table_exists_safe(conn: Any, dialect: SqlDialect, table_name: str) -> bool:
-    if dialect is POSTGRES:
-        row = conn.execute("SELECT to_regclass(%s)", (table_name,)).fetchone()
-        return row is not None and row[0] is not None
-    row = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (table_name,),
-    ).fetchone()
-    return row is not None
+    return table_exists(conn, dialect, table_name)
 
 
 def _parse_activity_timestamp(raw: str | None, fallback: datetime) -> datetime:

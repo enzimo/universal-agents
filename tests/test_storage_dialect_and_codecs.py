@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
+import os
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -24,20 +27,15 @@ from storage.row_codecs import (
     as_utc,
     chunks,
     iso_utc_fixed,
-    iso_utc_isoformat,
-    iso_utc_strict,
     json_dumps_compact,
     json_dumps_compact_unicode,
     json_dumps_sorted,
     json_loads_dict,
-    json_loads_list,
     opt_iso_utc_fixed,
-    opt_iso_utc_isoformat,
-    opt_parse_utc,
+    opt_parse_utc_naive_local,
     parse_utc,
-    parse_utc_optional,
-    utc_now,
-    utc_now_fixed,
+    parse_utc_naive_local,
+    parse_utc_str_optional,
     utc_now_iso,
 )
 from storage.sql_dialect import (
@@ -308,7 +306,7 @@ def test_dual_backend_store_sqlite_and_postgres_init(
 @pytest.mark.parametrize(
     ("dt", "expected_fixed", "expected_isoformat"),
     [
-        # Zero microseconds: isoformat() omits fractional seconds while fixed-width keeps .000000Z.
+        # Zero microseconds: fixed-width keeps .000000Z while isoformat omits fractional seconds.
         (
             datetime(2026, 3, 15, 12, 30, 45, tzinfo=timezone.utc),
             "2026-03-15T12:30:45.000000Z",
@@ -320,7 +318,7 @@ def test_dual_backend_store_sqlite_and_postgres_init(
             "2026-03-15T12:30:45.123456Z",
             "2026-03-15T12:30:45.123456+00:00",
         ),
-        # Naive datetime treated as UTC by iso_utc_fixed and iso_utc_isoformat.
+        # Naive datetime treated as UTC by as_utc / iso_utc_fixed.
         (
             datetime(2026, 3, 15, 12, 30, 45),
             "2026-03-15T12:30:45.000000Z",
@@ -341,56 +339,77 @@ def test_timestamp_codecs_byte_identity_and_format_separation(
 ) -> None:
     assert iso_utc_fixed(dt) == expected_fixed
     assert opt_iso_utc_fixed(dt) == expected_fixed
-    assert iso_utc_isoformat(dt) == expected_isoformat
-    assert opt_iso_utc_isoformat(dt) == expected_isoformat
-    assert iso_utc_fixed(dt) != iso_utc_isoformat(dt)
+    assert as_utc(dt).isoformat() == expected_isoformat
+    assert iso_utc_fixed(dt) != expected_isoformat
 
-    if dt.tzinfo is None:
-        with pytest.raises(ValueError, match="timezone-aware"):
-            iso_utc_strict(dt)
-    else:
-        assert iso_utc_strict(dt) == expected_isoformat
-
-    # Round-trip both formats through parse_utc and parse_utc_optional.
     expected_utc = as_utc(dt)
     assert parse_utc(expected_fixed) == expected_utc
     assert parse_utc(expected_isoformat) == expected_utc
-    assert parse_utc_optional(expected_fixed) == expected_utc
-    assert parse_utc_optional(expected_isoformat) == expected_utc
+    assert parse_utc_str_optional(expected_fixed) == expected_utc
+    assert parse_utc_str_optional(expected_isoformat) == expected_utc
 
 
 def test_timestamp_fixed_width_preserves_sql_lexicographical_ordering() -> None:
     zero_us = datetime(2026, 3, 15, 12, 30, 45, 0, tzinfo=timezone.utc)
     one_us = datetime(2026, 3, 15, 12, 30, 45, 1, tzinfo=timezone.utc)
     assert iso_utc_fixed(zero_us) < iso_utc_fixed(one_us)
-    # In contrast, variable-width isoformat puts '+' (0x2B) before '.' (0x2E),
-    # which is why repositories using SQL string ordering must keep fixed-width format.
     assert opt_iso_utc_fixed(None) is None
-    assert opt_iso_utc_isoformat(None) is None
-    assert utc_now().tzinfo == timezone.utc
     assert utc_now_iso().endswith("+00:00")
-    assert datetime.strptime(utc_now_fixed(), FIXED_UTC_FORMAT)
+    assert datetime.strptime(iso_utc_fixed(zero_us), FIXED_UTC_FORMAT)
 
 
-def test_timestamp_parse_edge_cases() -> None:
-    dt = datetime(2026, 3, 15, 12, 30, 45, tzinfo=timezone.utc)
-    assert parse_utc(dt) == dt
-    assert parse_utc("2026-03-15T12:30:45") == dt
-    assert opt_parse_utc(None) is None
-    assert opt_parse_utc("") is None
-    assert opt_parse_utc("   ") is None
-    assert opt_parse_utc("2026-03-15T12:30:45Z") == dt
+def test_timestamp_codecs_under_non_utc_timezone_preserve_naive_utc_vs_naive_local(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify naive-as-UTC vs naive-as-local separation and error handling under TZ=America/New_York."""
 
-    with pytest.raises(ValueError):
-        parse_utc("not-a-timestamp")
-    with pytest.raises(ValueError):
-        opt_parse_utc("not-a-timestamp")
+    old_tz = os.environ.get("TZ")
+    monkeypatch.setenv("TZ", "America/New_York")
+    if hasattr(time, "tzset"):
+        time.tzset()
+    try:
+        # 2026-03-15 is EDT (UTC-4): naive-as-local shifts 12:30:45 to 16:30:45+00:00,
+        # whereas naive-as-UTC keeps 12:30:45+00:00.
+        naive_str = "2026-03-15T12:30:45"
+        assert parse_utc(naive_str) == datetime(2026, 3, 15, 12, 30, 45, tzinfo=timezone.utc)
+        assert parse_utc_str_optional(naive_str) == datetime(2026, 3, 15, 12, 30, 45, tzinfo=timezone.utc)
+        assert parse_utc_naive_local(naive_str) == datetime(2026, 3, 15, 16, 30, 45, tzinfo=timezone.utc)
+        assert opt_parse_utc_naive_local(naive_str) == datetime(2026, 3, 15, 16, 30, 45, tzinfo=timezone.utc)
+        assert iso_utc_fixed(datetime(2026, 3, 15, 12, 30, 45)) == "2026-03-15T12:30:45.000000Z"
 
-    assert parse_utc_optional(None) is None
-    assert parse_utc_optional(12345) is None
-    assert parse_utc_optional("  ") is None
-    assert parse_utc_optional("not-a-timestamp") is None
-    assert parse_utc_optional(datetime(2026, 3, 15, 12, 30, 45)) == dt
+        # Empty/invalid input handling: strict parsers raise ValueError, optional string parser returns None.
+        assert opt_parse_utc_naive_local(None) is None
+        for bad in ("", "   ", "not-a-timestamp"):
+            with pytest.raises(ValueError):
+                parse_utc(bad)
+            with pytest.raises(ValueError):
+                parse_utc_naive_local(bad)
+            with pytest.raises(ValueError):
+                opt_parse_utc_naive_local(bad)
+            assert parse_utc_str_optional(bad) is None
+
+        # Non-strings return None from parse_utc_str_optional (matching execution/manager retention).
+        assert parse_utc_str_optional(None) is None
+        assert parse_utc_str_optional(12345) is None
+        assert parse_utc_str_optional(datetime(2026, 3, 15, 12, 30, 45)) is None
+
+        # Non-adopted helpers with distinct behavior stay untouched:
+        # knowledge_repository.utc_text reads naive datetime as local time;
+        # team_steering_sql._opt_parse_utc returns None for empty/non-str;
+        # work_ledger_sql._json_loads_list filters to mapping items only.
+        from storage import knowledge_repository, team_steering_sql, work_ledger_sql
+
+        assert knowledge_repository.utc_text(datetime(2026, 3, 15, 12, 30, 45)) == "2026-03-15T16:30:45.000000Z"
+        assert team_steering_sql._opt_parse_utc("") is None
+        assert team_steering_sql._opt_parse_utc(123) is None
+        assert work_ledger_sql._json_loads_list('[{"a": 1}, "skip", 2]') == [{"a": 1}]
+    finally:
+        if old_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old_tz
+        if hasattr(time, "tzset"):
+            time.tzset()
 
 
 def test_json_codecs_byte_identity_with_non_ascii_and_decode_fallbacks() -> None:
@@ -415,13 +434,7 @@ def test_json_codecs_byte_identity_with_non_ascii_and_decode_fallbacks() -> None
     assert json_loads_dict("{bad") == {}
     assert json_loads_dict("") == {}
     assert json_loads_dict(None) == {}
-
-    assert json_loads_list("[1, 2, 3]") == [1, 2, 3]
-    assert json_loads_list([1, 2]) == [1, 2]
-    assert json_loads_list('{"k": 1}') == []
-    assert json_loads_list("[bad") == []
-    assert json_loads_list("") == []
-    assert json_loads_list(None) == []
+    assert json_loads_dict(123) == {}
 
 
 def test_chunks_helper() -> None:
@@ -429,6 +442,81 @@ def test_chunks_helper() -> None:
     assert [list(c) for c in chunks([1, 2, 3, 4], size=2)] == [[1, 2], [3, 4]]
     assert [list(c) for c in chunks([], size=5)] == []
     assert [list(c) for c in chunks([1, 2], size=0)] == [[1], [2]]
+
+
+def test_adopted_dual_backend_stores_preserve_connection_settings() -> None:
+    from storage.access_workflow_repository import AccessWorkflowRepository
+    from storage.agent_launch_repository import AgentLaunchRepository
+    from storage.blob_index_repository import BlobIndexRepository
+    from storage.delegated_task_repository import DelegatedTaskRepository
+    from storage.history_cleanup_repository import HistoryCleanupRepository
+    from storage.person_departure_repository import PersonDepartureRepository
+    from storage.person_storage_usage_repository import PersonStorageUsageRepository
+    from storage.postgres_connection import (
+        BLOB_INDEX_WRITE_LOCK_KEY,
+        DELEGATED_TASKS_WRITE_LOCK_KEY,
+        PROTOCOL1_OUTBOX_WRITE_LOCK_KEY,
+    )
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from storage.schedule_worker_repository import ScheduleWorkerRepository
+    from storage.stuck_work_repository import StuckWorkRepository
+    from storage.tool_setup_run_repository import ToolSetupRunRepository
+    from storage.worker_handback_repository import WorkerHandbackRepository
+    from storage.worker_pool_repository import WorkerPoolRepository
+
+    expected: list[tuple[type[DualBackendStore], Any, bool, int | None]] = [
+        (AccessWorkflowRepository, sqlite3.Row, False, None),
+        (AgentLaunchRepository, sqlite3.Row, False, None),
+        (BlobIndexRepository, sqlite3.Row, False, BLOB_INDEX_WRITE_LOCK_KEY),
+        (DelegatedTaskRepository, sqlite3.Row, False, DELEGATED_TASKS_WRITE_LOCK_KEY),
+        (HistoryCleanupRepository, sqlite3.Row, False, None),
+        (PersonDepartureRepository, sqlite3.Row, False, None),
+        (PersonStorageUsageRepository, sqlite3.Row, True, None),
+        (Protocol1DurableOutboxRepository, sqlite3.Row, False, PROTOCOL1_OUTBOX_WRITE_LOCK_KEY),
+        (ScheduleWorkerRepository, sqlite3.Row, False, None),
+        (StuckWorkRepository, sqlite3.Row, False, None),
+        (ToolSetupRunRepository, sqlite3.Row, False, None),
+        (WorkerHandbackRepository, sqlite3.Row, False, None),
+        (WorkerPoolRepository, sqlite3.Row, False, None),
+    ]
+    for cls, row_factory, defer_flush, lock_key in expected:
+        assert issubclass(cls, DualBackendStore), cls.__name__
+        assert cls._sqlite_row_factory is row_factory, cls.__name__
+        assert cls._sqlite_defer_flush is defer_flush, cls.__name__
+        assert cls._postgres_write_lock_key == lock_key, cls.__name__
+
+
+def test_all_shared_storage_helper_exports_have_production_callers() -> None:
+    """Every public helper in sql_dialect, repository_base, and row_codecs must be used in production."""
+
+    import storage.repository_base as rb
+    import storage.row_codecs as rc
+    import storage.sql_dialect as sd
+
+    repo_root = Path(__file__).resolve().parents[1]
+    imported_by_mod: dict[str, set[str]] = {
+        "sql_dialect": set(),
+        "repository_base": set(),
+        "row_codecs": set(),
+    }
+    for path in (repo_root / "storage").glob("*.py"):
+        if path.stem in imported_by_mod:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                mod_tail = node.module.split(".")[-1]
+                if mod_tail in imported_by_mod:
+                    imported_by_mod[mod_tail].update(alias.name for alias in node.names)
+
+    for mod_name, mod_obj, internal_constants in (
+        ("sql_dialect", sd, set()),
+        ("repository_base", rb, set()),
+        ("row_codecs", rc, {"FIXED_UTC_FORMAT"}),
+    ):
+        exported = set(mod_obj.__all__) - internal_constants
+        unused = sorted(exported - imported_by_mod[mod_name])
+        assert not unused, f"Unused export(s) in storage.{mod_name}: {unused}"
 
 
 # -- Adopted twin repository connection settings and MRO invariants ------------

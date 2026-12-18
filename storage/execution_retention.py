@@ -36,7 +36,7 @@ import os
 import stat
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +53,7 @@ from storage.retention_runner import (
     storage_dialect,
     table_exists,
 )
+from storage.row_codecs import parse_utc_str_optional as _parse_iso_utc
 from storage.sql_dialect import SqlDialect
 
 logger = logging.getLogger(__name__)
@@ -103,22 +104,7 @@ def build_execution_retention_handlers(
 
 
 def _placeholders(dialect: SqlDialect, count: int) -> str:
-    return ", ".join([dialect.bind] * count)
-
-
-def _parse_iso_utc(raw: Any) -> datetime | None:
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    text = raw.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+    return dialect.placeholders(count)
 
 
 def _empty_outcome(ctx: RetentionRuleContext) -> RetentionRuleOutcome:

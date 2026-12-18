@@ -23,12 +23,9 @@ from .repository_base import (
     SqliteRepositoryMixin,
     create_backend_repository,
 )
+from .row_codecs import utc_now_iso
 from .schema_setup import begin_schema_setup
 from .table_columns import ensure_column
-
-
-def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _parse_utc_iso(value: Optional[str]) -> Optional[datetime]:

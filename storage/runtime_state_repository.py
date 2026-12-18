@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from storage.sql_dialect import POSTGRES, SqlDialect
+from storage.sql_dialect import SqlDialect, table_exists
 
 import logging
 import json
@@ -1933,16 +1933,7 @@ class _RelationalRuntimeStateRepository:
 
     @staticmethod
     def _table_exists_on_conn(conn: Any, dialect: SqlDialect, table_name: str) -> bool:
-        if dialect == POSTGRES:
-            row = conn.execute("SELECT to_regclass(%s)", (table_name,)).fetchone()
-            return row is not None and row[0] is not None
-        return (
-            conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-                (table_name,),
-            ).fetchone()
-            is not None
-        )
+        return table_exists(conn, dialect, table_name)
 
     def clear_task_runtime(
         self,

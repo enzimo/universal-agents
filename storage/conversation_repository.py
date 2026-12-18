@@ -40,6 +40,7 @@ from .repository_base import (
     SqliteRepositoryMixin,
     create_backend_repository,
 )
+from .row_codecs import utc_now_iso
 from .schema_setup import begin_schema_setup
 from .table_columns import ensure_column
 from .turn_attachments import (
@@ -57,10 +58,6 @@ from .turn_attachments import (
 
 # Maximum number of context epochs retained per conversation (newest kept).
 MAX_CONTEXT_EPOCHS_PER_CONVERSATION = 20
-
-
-def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _normalize_created_at_filter(

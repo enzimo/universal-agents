@@ -21,27 +21,25 @@ transaction advisory lock) serialize writes identically through ``conn.begin_wri
 
 from __future__ import annotations
 
-import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, Optional
 
 from storage.config import StorageSettings
-from storage.postgres_connection import (
-    BLOB_INDEX_WRITE_LOCK_KEY,
-    connect_postgres,
-    ensure_storage_parent_dir,
-)
+from storage.postgres_connection import BLOB_INDEX_WRITE_LOCK_KEY
 from storage.protocol1_replay_ledger import (
     ReplayAdmission,
     ReplayStatus,
     admit_once,
     ensure_replay_ledger_table,
 )
+from storage.repository_base import DualBackendStore
+from storage.row_codecs import (
+    iso_utc_fixed as _iso_utc,
+    parse_utc_naive_local as _parse_utc,
+)
 from storage.schema_setup import begin_schema_setup
-from storage.sql_dialect import POSTGRES, SQLITE
-from storage.sqlite_connection import connect_sqlite
 
 BlobOwnerKind = Literal["request", "agent"]
 PendingDeleteReason = Literal["expired", "person_departed"]
@@ -106,17 +104,6 @@ class RequestTaskEndResult:
     owners_updated: int = 0
 
 
-def _iso_utc(moment: datetime) -> str:
-    """Fixed-width UTC ISO-8601 timestamp so SQL string comparisons match chronological order."""
-
-    utc = moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment.astimezone(timezone.utc)
-    return utc.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
-def _parse_utc(raw: str) -> datetime:
-    return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).astimezone(timezone.utc)
-
-
 def _row_to_owner(row: Any) -> BlobOwnerRecord:
     return BlobOwnerRecord(
         team_id=str(row["team_id"]),
@@ -141,15 +128,16 @@ def _row_to_pending(row: Any) -> PendingBlobDelete:
     )
 
 
-class BlobIndexRepository:
+class BlobIndexRepository(DualBackendStore):
     """SQLite and PostgreSQL storage for ``protocol1_blob_owners`` and ``protocol1_blob_pending_deletes``."""
 
+    _postgres_write_lock_key = BLOB_INDEX_WRITE_LOCK_KEY
+
     def __init__(self, settings: StorageSettings) -> None:
-        self.settings = settings
-        self.dialect = POSTGRES if settings.postgres_dsn else SQLITE
-        if not settings.postgres_dsn and not settings.sqlite_path:
-            raise ValueError("The blob index requires configured storage.")
-        ensure_storage_parent_dir(settings.sqlite_path)
+        self._init_storage(
+            settings,
+            missing_storage_message="The blob index requires configured storage.",
+        )
         with self._connect() as conn:
             begin_schema_setup(conn, __name__)
             conn.execute(
@@ -200,11 +188,6 @@ class BlobIndexRepository:
             )
             ensure_replay_ledger_table(conn, self.dialect)
             conn.commit()
-
-    def _connect(self) -> Any:
-        if self.settings.postgres_dsn:
-            return connect_postgres(self.settings.postgres_dsn, write_lock_key=BLOB_INDEX_WRITE_LOCK_KEY)
-        return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row)
 
     def shares_storage(self, other: StorageSettings) -> bool:
         """Whether this repository and ``other`` point to the same SQLite or PostgreSQL store."""

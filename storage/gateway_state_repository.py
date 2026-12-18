@@ -11,7 +11,6 @@ import logging
 import sqlite3
 from contextvars import ContextVar, Token
 from dataclasses import asdict
-from datetime import datetime, timezone
 from typing import Any, Callable, Optional, Protocol, Sequence, cast
 
 from ua_kernel.gateway_domain.delivery import (
@@ -107,6 +106,7 @@ from .repository_base import (
     SqliteRepositoryMixin,
     create_backend_repository,
 )
+from .row_codecs import json_dumps_compact, json_dumps_sorted, utc_now_iso
 from .schema_setup import begin_schema_setup
 from .table_columns import ensure_column
 from .turn_attachments import relocate_steering_attachment
@@ -308,10 +308,6 @@ def assign_unowned_gateway_rows_in_tx(
     return max(0, int(cursor.rowcount))
 
 
-def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
 # The columns of a SessionRecord. Readers name them instead of SELECT *, so
 # list-only columns such as the thread placement never reach SessionRecord.
 _SESSION_COLUMNS = (
@@ -392,7 +388,7 @@ def _holder_required(
 
 
 def _json_dumps(value: Optional[dict[str, Any]]) -> str:
-    return json.dumps(value or {}, sort_keys=True)
+    return json_dumps_sorted(value or {})
 
 
 def _parse_pending_delivery_refs(value: Any) -> tuple[str, ...]:
@@ -410,11 +406,7 @@ def _parse_pending_delivery_refs(value: Any) -> tuple[str, ...]:
 def _transcript_attachment_json(
     references: tuple[TranscriptAttachmentReference, ...],
 ) -> str:
-    return json.dumps(
-        [asdict(reference) for reference in references],
-        separators=(",", ":"),
-        sort_keys=True,
-    )
+    return json_dumps_compact([asdict(reference) for reference in references])
 
 
 def _transcript_message_from_row(row: Any) -> GatewayTranscriptMessage:

@@ -19,6 +19,7 @@ from .repository_base import (
     SqliteRepositoryMixin,
     create_backend_repository,
 )
+from .row_codecs import chunks
 from .schema_setup import begin_schema_setup
 from .table_columns import ensure_column
 
@@ -478,12 +479,9 @@ def delete_completed_tasks_by_ids_in_tx(
     ids = [str(task_id) for task_id in dict.fromkeys(task_ids) if task_id]
     if not ids:
         return 0
-    bind = dialect.bind
     total = 0
-    step = max(1, int(batch_size))
-    for i in range(0, len(ids), step):
-        batch = ids[i : i + step]
-        marks = ", ".join(bind for _ in batch)
+    for batch in chunks(ids, batch_size):
+        marks = dialect.placeholders(len(batch))
         cur = conn.execute(
             f"DELETE FROM completed_tasks WHERE task_id IN ({marks})",
             tuple(batch),

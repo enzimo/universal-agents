@@ -9,7 +9,6 @@ import logging
 import sqlite3
 import threading
 from dataclasses import asdict
-from datetime import datetime, timezone
 from typing import Any, TypeVar
 
 from ua_kernel.adapter_host.domain import (
@@ -31,10 +30,7 @@ from storage.repository_base import (
     SqliteRepositoryMixin,
     create_backend_repository,
 )
-
-
-def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+from storage.row_codecs import utc_now_iso
 
 
 _RecordT = TypeVar("_RecordT")

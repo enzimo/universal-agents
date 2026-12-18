@@ -11,7 +11,6 @@ import logging
 import math
 from dataclasses import dataclass
 from collections.abc import Iterable, Iterator
-from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Protocol, Sequence
 
 from id_generation import new_id
@@ -29,6 +28,7 @@ from .postgres_connection import (
     redact_postgres_dsn,
 )
 from .repository_base import PostgresRepositoryMixin, SqliteRepositoryMixin
+from .row_codecs import json_dumps_sorted, utc_now_iso
 from .runtime import describe_storage_capabilities, require_repository_backend
 from .schema_setup import begin_schema_setup
 from .sqlite_connection import connect_sqlite
@@ -36,14 +36,8 @@ from .table_columns import ensure_column, table_column_names
 from .sqlite_vec_support import load_sqlite_vec, serialize_float32
 
 
-def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
 def _json_dumps(value: Optional[Dict[str, Any] | List[Any]]) -> str:
-    if value is None:
-        value = {}
-    return json.dumps(value, sort_keys=True)
+    return json_dumps_sorted({} if value is None else value)
 
 
 def _normalize_name(value: str) -> str:

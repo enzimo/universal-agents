@@ -20,17 +20,14 @@ from __future__ import annotations
 
 from storage.read_only import repositories_are_read_only
 
-import sqlite3
 from datetime import datetime, timezone
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from storage.config import StorageSettings
-from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
+from storage.repository_base import DualBackendStore
 from storage.schema_setup import begin_schema_setup
-from storage.sql_dialect import POSTGRES, SQLITE
-from storage.sqlite_connection import connect_sqlite
 
 TEAM_SCOPE = "*"
 IncidentKind = Literal["capacity", "provider_limited", "start_failed"]
@@ -126,15 +123,15 @@ class ProviderLimitEventV1(BaseModel):
     at_utc: datetime
 
 
-class WorkerPoolRepository:
+class WorkerPoolRepository(DualBackendStore):
     def __init__(self, settings: StorageSettings) -> None:
-        self.settings = settings
-        self.dialect = POSTGRES if settings.postgres_dsn else SQLITE
         if repositories_are_read_only():
+            self._init_storage(settings, missing_storage_message=None, ensure_parent_dir=False)
             return
-        if not settings.postgres_dsn and not settings.sqlite_path:
-            raise ValueError("Worker pool records require configured storage.")
-        ensure_storage_parent_dir(settings.sqlite_path)
+        self._init_storage(
+            settings,
+            missing_storage_message="Worker pool records require configured storage.",
+        )
         with self._connect() as conn:
             begin_schema_setup(conn, __name__)
             conn.execute("""CREATE TABLE IF NOT EXISTS worker_pool_limits (
@@ -161,11 +158,6 @@ class WorkerPoolRepository:
                 "ON worker_pool_events(team_id, agent_type, at)"
             )
             conn.commit()
-
-    def _connect(self) -> Any:
-        if self.settings.postgres_dsn:
-            return connect_postgres(self.settings.postgres_dsn)
-        return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row)
 
     # -- limits -----------------------------------------------------------------
 

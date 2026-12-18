@@ -25,26 +25,27 @@ transaction advisory lock) serialize writes identically through ``conn.begin_wri
 from __future__ import annotations
 
 import json
-import sqlite3
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Literal, Mapping, Optional, Sequence
 
 from storage.config import StorageSettings
-from storage.postgres_connection import (
-    PROTOCOL1_OUTBOX_WRITE_LOCK_KEY,
-    connect_postgres,
-    ensure_storage_parent_dir,
-)
+from storage.postgres_connection import PROTOCOL1_OUTBOX_WRITE_LOCK_KEY
 from storage.protocol1_replay_ledger import (
     ReplayAdmission,
     ReplayStatus,
     admit_once,
     ensure_replay_ledger_table,
 )
+from storage.repository_base import DualBackendStore
+from storage.row_codecs import (
+    iso_utc_fixed as _iso_utc,
+    opt_iso_utc_fixed as _opt_iso,
+    opt_parse_utc_naive_local as _opt_parse_utc,
+    parse_utc_naive_local as _parse_utc,
+)
 from storage.schema_setup import begin_schema_setup
-from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
-from storage.sqlite_connection import connect_sqlite
+from storage.sql_dialect import SqlDialect
 from storage.table_columns import ensure_column
 
 OutboxStatus = Literal["pending", "pending_sign", "retry_scheduled", "published", "expired"]
@@ -238,25 +239,6 @@ class NewDurableOutboxEntry:
     next_attempt_at_utc: Optional[datetime] = None
     status: OutboxStatus = STATUS_PENDING
     pending_sign_payload: Optional[Mapping[str, Any]] = None
-
-
-def _iso_utc(moment: datetime) -> str:
-    """Fixed-width UTC ISO-8601 timestamp so SQL string comparisons match chronological order."""
-
-    utc = moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment.astimezone(timezone.utc)
-    return utc.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
-def _opt_iso(moment: Optional[datetime]) -> Optional[str]:
-    return None if moment is None else _iso_utc(moment)
-
-
-def _parse_utc(raw: str) -> datetime:
-    return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).astimezone(timezone.utc)
-
-
-def _opt_parse_utc(raw: Any) -> Optional[datetime]:
-    return None if raw is None else _parse_utc(str(raw))
 
 
 def _decode_str_dict(raw: Any) -> dict[str, str]:
@@ -512,27 +494,20 @@ def insert_outbox_entry_in_tx(
     return _row_to_entry(row)
 
 
-class Protocol1DurableOutboxRepository:
+class Protocol1DurableOutboxRepository(DualBackendStore):
     """SQLite and PostgreSQL storage for ``protocol1_durable_outbox``."""
 
+    _postgres_write_lock_key = PROTOCOL1_OUTBOX_WRITE_LOCK_KEY
+
     def __init__(self, settings: StorageSettings) -> None:
-        self.settings = settings
-        self.dialect = POSTGRES if settings.postgres_dsn else SQLITE
-        if not settings.postgres_dsn and not settings.sqlite_path:
-            raise ValueError("The protocol 1 durable outbox requires configured storage.")
-        ensure_storage_parent_dir(settings.sqlite_path)
+        self._init_storage(
+            settings,
+            missing_storage_message="The protocol 1 durable outbox requires configured storage.",
+        )
         with self._connect() as conn:
             ensure_outbox_table(conn, self.dialect)
             ensure_replay_ledger_table(conn, self.dialect)
             conn.commit()
-
-    def _connect(self) -> Any:
-        if self.settings.postgres_dsn:
-            return connect_postgres(
-                self.settings.postgres_dsn,
-                write_lock_key=PROTOCOL1_OUTBOX_WRITE_LOCK_KEY,
-            )
-        return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row)
 
     def close(self) -> None:
         """No persistent connection is held open; provided for repository lifecycle symmetry."""

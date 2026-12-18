@@ -47,6 +47,7 @@ from storage.repository_base import (
     SqliteRepositoryMixin,
     create_backend_repository,
 )
+from storage.row_codecs import json_dumps_compact
 from storage.schema_setup import begin_schema_setup
 from storage.table_columns import ensure_column
 
@@ -395,9 +396,7 @@ class ExecutionControlRepository(Protocol):
 
 
 def _json(model: BaseModel) -> str:
-    return json.dumps(
-        model.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
-    )
+    return json_dumps_compact(model.model_dump(mode="json"))
 
 
 def _parse_datetime(value: Any) -> datetime:

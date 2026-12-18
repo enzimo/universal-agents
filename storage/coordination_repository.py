@@ -50,6 +50,7 @@ from storage.operation_outcomes import (
 )
 from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
 from storage.read_only import repositories_are_read_only
+from storage.row_codecs import parse_utc as _parse_utc_codec
 from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.sqlite_connection import connect_sqlite
@@ -234,13 +235,7 @@ class BusyClaimInfo:
 
 
 def parse_utc(raw: datetime | str) -> datetime:
-    if isinstance(raw, datetime):
-        parsed = raw
-    else:
-        parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+    return _parse_utc_codec(raw)
 
 
 def format_storage_utc(value: datetime | str) -> str:

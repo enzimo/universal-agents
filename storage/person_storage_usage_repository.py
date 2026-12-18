@@ -31,18 +31,15 @@ from __future__ import annotations
 
 import json
 import logging
-import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Any, Iterable, Mapping
+from typing import Iterable, Mapping
 
 from storage.config import StorageSettings
-from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
 from storage.read_only import repositories_are_read_only
+from storage.repository_base import DualBackendStore
 from storage.schema_setup import begin_schema_setup
-from storage.sql_dialect import POSTGRES, SQLITE
-from storage.sqlite_connection import connect_sqlite
 
 logger = logging.getLogger(__name__)
 
@@ -136,15 +133,19 @@ def _checked_team(bytes_by_kind: Mapping[str, int]) -> dict[str, int]:
     return {kind: int(bytes_by_kind.get(kind, 0)) for kind in TEAM_KINDS}
 
 
-class PersonStorageUsageRepository:
+class PersonStorageUsageRepository(DualBackendStore):
     """Per-person stored-data totals by side, and the steps announced (module docstring)."""
 
+    # A usage counter written with each task; in an agent process it is
+    # flushed before the agent's next send (storage.sqlite_connection,
+    # "Flushing before sending").
+    _sqlite_defer_flush = True
+
     def __init__(self, settings: StorageSettings) -> None:
-        self.settings = settings
-        self.dialect = POSTGRES if settings.postgres_dsn else SQLITE
         if repositories_are_read_only():
+            self._init_storage(settings, missing_storage_message=None, ensure_parent_dir=False)
             return
-        ensure_storage_parent_dir(settings.sqlite_path)
+        self._init_storage(settings, missing_storage_message=None)
         with self._connect() as conn:
             begin_schema_setup(conn, __name__)
             # BIGINT: sizes pass 2 GB, the limit of PostgreSQL's INTEGER.
@@ -167,14 +168,6 @@ class PersonStorageUsageRepository:
                 announced_step_bytes BIGINT NOT NULL DEFAULT 0, announcements INTEGER NOT NULL DEFAULT 0
             )""")
             conn.commit()
-
-    def _connect(self) -> Any:
-        if self.settings.postgres_dsn:
-            return connect_postgres(self.settings.postgres_dsn)
-        # A usage counter written with each task; in an agent process it is
-        # flushed before the agent's next send (storage.sqlite_connection,
-        # "Flushing before sending").
-        return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row, defer_flush=True)
 
     def record_side(
         self, team_id: str, side: StorageSide, usage: Mapping[str, Mapping[str, int]], *, measured_at: datetime,

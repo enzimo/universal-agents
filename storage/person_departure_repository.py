@@ -39,7 +39,6 @@ import contextlib
 import json
 import logging
 import re
-import sqlite3
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -80,10 +79,10 @@ from storage.config import StorageSettings
 from storage.coordination_repository import delete_person_coordination_records
 from storage.operation_outcomes import OUTCOME_PERSON_COLUMN, OUTCOMES_TABLE
 from storage.pinned_memory_repository import USERMEM_BANK
-from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
+from storage.postgres_connection import connect_postgres
+from storage.repository_base import DualBackendStore
 from storage.schema_setup import begin_schema_setup
-from storage.sql_dialect import POSTGRES, SQLITE
-from storage.sqlite_connection import connect_sqlite
+from storage.sql_dialect import POSTGRES, SQLITE, table_exists
 from storage.table_columns import table_column_names
 
 logger = logging.getLogger(__name__)
@@ -203,13 +202,11 @@ def _decode(value: Any) -> Any:
     return value
 
 
-class PersonDepartureRepository:
+class PersonDepartureRepository(DualBackendStore):
     """Holds, restores and deletes a departed person's records (module docstring)."""
 
     def __init__(self, settings: StorageSettings) -> None:
-        self.settings = settings
-        self.dialect = POSTGRES if settings.postgres_dsn else SQLITE
-        ensure_storage_parent_dir(settings.sqlite_path)
+        self._init_storage(settings, missing_storage_message=None)
         with self._connect() as conn:
             begin_schema_setup(conn, __name__)
             conn.execute("""CREATE TABLE IF NOT EXISTS person_departures (
@@ -237,11 +234,6 @@ class PersonDepartureRepository:
                 skipped_reason TEXT
             )""")
             conn.commit()
-
-    def _connect(self) -> Any:
-        if self.settings.postgres_dsn:
-            return connect_postgres(self.settings.postgres_dsn)
-        return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row)
 
     # -- the hold record ---------------------------------------------------------------
 
@@ -322,14 +314,7 @@ class PersonDepartureRepository:
     # -- which rows belong to the person -------------------------------------------------
 
     def _table_exists(self, conn: Any, table: str) -> bool:
-        p = self.dialect.bind
-        if self.dialect is POSTGRES:
-            # Resolve the same table the following unqualified query uses.
-            # Another instance's schema must not make a missing table look present.
-            sql = f"SELECT 1 FROM pg_catalog.pg_class WHERE oid=to_regclass({p}) AND relkind IN ('r', 'p')"
-        else:
-            sql = f"SELECT 1 FROM sqlite_master WHERE type='table' AND name={p}"
-        return conn.execute(sql, (table,)).fetchone() is not None
+        return table_exists(conn, self.dialect, table)
 
     def _ids(self, conn: Any, table: str, id_column: str, owner_column: str, person_id: str) -> tuple[str, ...]:
         if not self._table_exists(conn, table):

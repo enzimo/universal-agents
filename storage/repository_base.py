@@ -91,6 +91,7 @@ class DualBackendStore:
     """Shared base for single-class repositories backed by ``StorageSettings`` on SQLite or PostgreSQL."""
 
     _sqlite_row_factory: Any = sqlite3.Row
+    _sqlite_defer_flush: bool = False
     _postgres_write_lock_key: int | None = None
     settings: StorageSettings
     dialect: SqlDialect
@@ -99,12 +100,12 @@ class DualBackendStore:
         self,
         settings: StorageSettings,
         *,
-        missing_storage_message: str = "Storage repository requires configured SQLite or PostgreSQL storage.",
+        missing_storage_message: str | None = "Storage repository requires configured SQLite or PostgreSQL storage.",
         ensure_parent_dir: bool = True,
     ) -> None:
         self.settings = settings
         self.dialect = POSTGRES if settings.postgres_dsn else SQLITE
-        if not settings.postgres_dsn and not settings.sqlite_path:
+        if missing_storage_message is not None and not settings.postgres_dsn and not settings.sqlite_path:
             raise ValueError(missing_storage_message)
         if ensure_parent_dir and not settings.postgres_dsn:
             ensure_storage_parent_dir(settings.sqlite_path)
@@ -117,9 +118,12 @@ class DualBackendStore:
                     write_lock_key=self._postgres_write_lock_key,
                 )
             return connect_postgres(self.settings.postgres_dsn)
+        kwargs: dict[str, Any] = {}
         if self._sqlite_row_factory is not None:
-            return connect_sqlite(str(self.settings.sqlite_path), row_factory=self._sqlite_row_factory)
-        return connect_sqlite(str(self.settings.sqlite_path))
+            kwargs["row_factory"] = self._sqlite_row_factory
+        if self._sqlite_defer_flush:
+            kwargs["defer_flush"] = True
+        return connect_sqlite(str(self.settings.sqlite_path), **kwargs)
 
 
 def create_backend_repository(

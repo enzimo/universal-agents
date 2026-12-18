@@ -63,7 +63,7 @@ import logging
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Collection, Iterator, Mapping, Optional, Protocol
 
 from id_generation import new_id
@@ -99,6 +99,7 @@ from .repository_base import (
     SqliteRepositoryMixin,
     create_backend_repository,
 )
+from .row_codecs import json_dumps_sorted, utc_now_iso
 from .schema_setup import begin_schema_setup
 from .table_columns import ensure_column
 
@@ -181,12 +182,8 @@ def fact_text_sha256(fact_text: str) -> str:
     return hashlib.sha256(str(fact_text).encode("utf-8")).hexdigest()
 
 
-def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
 def _json_dumps(value: Any, *, default: Any) -> str:
-    return json.dumps(value if value is not None else default, sort_keys=True)
+    return json_dumps_sorted(value if value is not None else default)
 
 
 @dataclass(frozen=True)

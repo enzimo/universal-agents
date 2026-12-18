@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Sequence
-from datetime import datetime, timezone
 from typing import Any
 
 from ua_kernel.conversation_delivery_states import (
@@ -60,6 +59,7 @@ from storage.retention_runner import (
     storage_dialect,
     table_exists,
 )
+from storage.row_codecs import chunks, parse_utc_str_optional as _parse_iso_utc
 from storage.sql_dialect import SqlDialect
 from storage.worker_handback_repository import (
     HANDBACK_STATUS_CLOSED_CANCELLED,
@@ -151,22 +151,7 @@ def _bind(
 
 
 def _placeholders(dialect: SqlDialect, count: int) -> str:
-    return ", ".join([dialect.bind] * count)
-
-
-def _parse_iso_utc(raw: Any) -> datetime | None:
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    text = raw.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+    return dialect.placeholders(count)
 
 
 def _safe_json_dict(raw: Any) -> dict[str, Any] | None:
@@ -200,9 +185,7 @@ def _delete_by_single_key(
         return 0
     unique_keys = list(dict.fromkeys(keys))
     deleted = 0
-    chunk_size = 200
-    for i in range(0, len(unique_keys), chunk_size):
-        chunk = unique_keys[i : i + chunk_size]
+    for chunk in chunks(unique_keys, 200):
         cur = conn.execute(
             f"DELETE FROM {table} WHERE {column} IN ({_placeholders(dialect, len(chunk))})",
             tuple(chunk),

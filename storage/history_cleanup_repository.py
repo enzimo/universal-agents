@@ -35,7 +35,6 @@ import json
 import logging
 import os
 import stat
-import sqlite3
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from enum import StrEnum
@@ -50,10 +49,9 @@ from ua_kernel.safe_open import UnsafePath
 from storage.config import StorageSettings
 from storage.conversation_repository import prune_conversation_turns_for_cleanup_in_tx
 from storage.memory_review_repository import delete_memory_review_jobs_for_conversation_turns_in_tx
-from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
+from storage.repository_base import DualBackendStore
 from storage.schema_setup import begin_schema_setup
-from storage.sql_dialect import POSTGRES, SQLITE
-from storage.sqlite_connection import connect_sqlite
+from storage.sql_dialect import table_exists
 from storage.task_archive_repository import delete_completed_tasks_for_owner_in_tx
 
 logger = logging.getLogger(__name__)
@@ -330,13 +328,11 @@ def task_ids_to_delete(
     ]
 
 
-class HistoryCleanupRepository:
+class HistoryCleanupRepository(DualBackendStore):
     """Orders (module docstring) and the manager's records of one person's history."""
 
     def __init__(self, settings: StorageSettings) -> None:
-        self.settings = settings
-        self.dialect = POSTGRES if settings.postgres_dsn else SQLITE
-        ensure_storage_parent_dir(settings.sqlite_path)
+        self._init_storage(settings, missing_storage_message=None)
         with self._connect() as conn:
             begin_schema_setup(conn, __name__)
             conn.execute(f"""CREATE TABLE IF NOT EXISTS {ORDERS_TABLE} (
@@ -354,18 +350,8 @@ class HistoryCleanupRepository:
             )
             conn.commit()
 
-    def _connect(self) -> Any:
-        if self.settings.postgres_dsn:
-            return connect_postgres(self.settings.postgres_dsn)
-        return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row)
-
     def _table_exists(self, conn: Any, table: str) -> bool:
-        p = self.dialect.bind
-        if self.dialect is POSTGRES:
-            sql = f"SELECT 1 FROM pg_catalog.pg_class WHERE oid=to_regclass({p}) AND relkind IN ('r', 'p')"
-        else:
-            sql = f"SELECT 1 FROM sqlite_master WHERE type='table' AND name={p}"
-        return conn.execute(sql, (table,)).fetchone() is not None
+        return table_exists(conn, self.dialect, table)
 
     # -- orders ------------------------------------------------------------------------
 
@@ -599,11 +585,7 @@ class HistoryCleanupRepository:
         """The person's finished tasks: id, the task it was delegated from, when it finished, and its size."""
 
         p = self.dialect.bind
-        parent = (
-            "CAST(task_data AS JSONB) ->> 'parent_task_id'"
-            if self.dialect is POSTGRES
-            else "json_extract(task_data, '$.parent_task_id')"
-        )
+        parent = self.dialect.json_text_field("task_data", "parent_task_id")
         with self._connect() as conn:
             if not self._table_exists(conn, "completed_tasks"):
                 return []
@@ -667,7 +649,7 @@ class HistoryCleanupRepository:
         p = self.dialect.bind
         with self._connect() as conn:
             conn.begin_write()
-            lock = " FOR UPDATE" if self.dialect is POSTGRES else ""
+            lock = self.dialect.for_update
             row = conn.execute(
                 f"SELECT status, manager_result_json FROM {ORDERS_TABLE} WHERE order_id={p}{lock}", (plan.order_id,)
             ).fetchone()

@@ -2135,18 +2135,31 @@ def _collect_own_table_dynamic_targets(
         return False
 
     def _param_is_reassigned(fn_node: ast.FunctionDef, param_name: str) -> bool:
+        # Name-based check covering every Python binding/re-binding form inside the function:
+        # Store/Del Name contexts (Assign, AugAssign, AnnAssign, For, AsyncFor, With, AsyncWith,
+        # NamedExpr, Delete), except-as, import-as, match captures, global/nonlocal, and nested defs.
         for sub in ast.walk(fn_node):
-            if isinstance(sub, ast.Assign):
-                for target in sub.targets:
-                    if any(isinstance(t, ast.Name) and t.id == param_name for t in ast.walk(target)):
-                        return True
-            elif isinstance(sub, (ast.AugAssign, ast.AnnAssign)):
-                if any(isinstance(t, ast.Name) and t.id == param_name for t in ast.walk(sub.target)):
+            if sub is fn_node:
+                continue
+            if (
+                isinstance(sub, ast.Name)
+                and sub.id == param_name
+                and isinstance(sub.ctx, (ast.Store, ast.Del))
+            ):
+                return True
+            if isinstance(sub, ast.ExceptHandler) and sub.name == param_name:
+                return True
+            if isinstance(sub, ast.alias):
+                bound = sub.asname or sub.name.split(".", 1)[0]
+                if bound == param_name:
                     return True
-            elif isinstance(sub, ast.For):
-                if any(isinstance(t, ast.Name) and t.id == param_name for t in ast.walk(sub.target)):
-                    return True
-            elif isinstance(sub, ast.NamedExpr) and sub.target.id == param_name:
+            if isinstance(sub, (ast.MatchAs, ast.MatchStar)) and sub.name == param_name:
+                return True
+            if isinstance(sub, ast.MatchMapping) and sub.rest == param_name:
+                return True
+            if isinstance(sub, (ast.Global, ast.Nonlocal)) and param_name in sub.names:
+                return True
+            if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and sub.name == param_name:
                 return True
         return False
 
@@ -4329,6 +4342,42 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
             resolved_strings={},
             resolved_collections=reassigned_cols,
         )
+    # (e2b) rebinding a guarded table parameter via `with ... as table:` or `except ... as table:` must fail closed
+    for label, snippet in (
+        (
+            "with_as",
+            "class Repo:\n"
+            "    _ALLOWED = frozenset({'owned_t'})\n"
+            "    def _put(self, conn, *, table):\n"
+            "        if table not in self._ALLOWED:\n"
+            "            raise ValueError(table)\n"
+            "        with conn as table:\n"
+            "            pass\n"
+            "        conn.execute(f'INSERT INTO {table} (id) VALUES (1)')\n",
+        ),
+        (
+            "except_as",
+            "class Repo:\n"
+            "    _ALLOWED = frozenset({'owned_t'})\n"
+            "    def _put(self, conn, *, table):\n"
+            "        if table not in self._ALLOWED:\n"
+            "            raise ValueError(table)\n"
+            "        try:\n"
+            "            pass\n"
+            "        except Exception as table:\n"
+            "            pass\n"
+            "        conn.execute(f'INSERT INTO {table} (id) VALUES (1)')\n",
+        ),
+    ):
+        rebind_tree = ast.parse(snippet)
+        rebind_cols = _module_string_collection_constants(rebind_tree, {}, {})
+        with pytest.raises(AssertionError, match="reassigned in the function body"):
+            _collect_own_table_dynamic_targets(
+                f"storage.fake_rebind_{label}",
+                rebind_tree,
+                resolved_strings={},
+                resolved_collections=rebind_cols,
+            )
     # (e3) placing the guard AFTER the dynamic SQL execute must fail closed
     late_guard_tree = ast.parse(
         "class Repo:\n"

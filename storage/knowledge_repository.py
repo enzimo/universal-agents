@@ -138,6 +138,7 @@ from .repository_base import (
     SqliteRepositoryMixin,
     create_backend_repository,
 )
+from .row_codecs import chunks
 
 KnowledgeDatabaseRow = sqlite3.Row | DatabaseRow
 
@@ -2621,8 +2622,8 @@ def _require_transfer_table(table: str) -> None:
 
 
 def _id_chunks(values: list[str], size: int = 400) -> Iterator[list[str]]:
-    for index in range(0, len(values), size):
-        yield values[index : index + size]
+    for batch in chunks(values, size):
+        yield list(batch)
 
 
 def _page_values(

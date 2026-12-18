@@ -597,9 +597,6 @@ class _RelationalScheduleRepository:
             key = json.dumps([outcome.team_id, outcome.retry_key], separators=(",", ":"))
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"schedule_command:{key}",))
 
-    def _locked_row(self, conn: Any, schedule_id: str) -> Any:
-        raise NotImplementedError
-
     def _apply_write(self, conn: Any, schedule_id: str, write: RowWrite, *, existed: bool) -> None:
         unknown = sorted(set(write.columns) - set(SCHEDULE_COLUMNS))
         if unknown:
