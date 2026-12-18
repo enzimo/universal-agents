@@ -16,11 +16,8 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from secure_tool_broker import credential_catalog
-from secure_tool_broker.credential_catalog import (
-    CredentialOwnerScope,
-    collect_credential,
-    load_catalog,
-)
+from secure_tool_broker.credential_catalog import collect_credential, load_catalog
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_collection_form import (
     CREDENTIAL_EXPIRY_FORM_SCRIPT,
     CREDENTIAL_FORM_ID,

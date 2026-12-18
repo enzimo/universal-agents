@@ -54,7 +54,7 @@ from runtime_settings.code_sandbox_contract import (
 from secure_tool_broker._ports import CODE_SANDBOX_PORT
 from secure_tool_broker.cli_passthrough import CommandRefused, check_installed_command_line
 from secure_tool_broker.credential_catalog import resolve_secret_field
-from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_diagnostics import CREDENTIAL_EXPIRED
 from ua_kernel.redaction import redact_text
 from custom_messages.contracts.chat_commands import link_command

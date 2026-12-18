@@ -682,5 +682,54 @@ def test_cp5_protocol1_hooks_and_custom_tools_ports_fail_closed_and_dispatch_bef
     assert callable(EXTERNAL_SKILLS_SYNC_PORT.require().sync_external_skill_repositories)
 
 
+def test_cp6a_agent_service_ports_fail_closed_then_round_trip(
+    clear_all_port_slots: None,
+) -> None:
+    """CP6a DP6/DP8/DP12 agent-service PortSlots fail closed unwired and round-trip once wired."""
+    from custom_agents._ports import (
+        BROKER_CREDENTIAL_METADATA_PORT,
+        CONVERSATION_TURN_PORT,
+        OBSERVATION_TELEMETRY_PORT,
+    )
+    from runtime_wiring import wire_agent_ports
+
+    cp6a_slots = (
+        BROKER_CREDENTIAL_METADATA_PORT,
+        OBSERVATION_TELEMETRY_PORT,
+        CONVERSATION_TURN_PORT,
+    )
+    for slot in cp6a_slots:
+        with pytest.raises(UnwiredPortError):
+            slot.require()
+
+    wire_agent_ports()
+
+    # DP6 credential metadata port
+    assert callable(BROKER_CREDENTIAL_METADATA_PORT.require().read_credential_metadata_readonly)
+
+    # DP12 observation/telemetry port
+    obs = OBSERVATION_TELEMETRY_PORT.require()
+    trace_id, span_id = obs.current_trace_context()
+    assert trace_id is None or isinstance(trace_id, str)
+    assert span_id is None or isinstance(span_id, str)
+    with obs.start_runtime_span("cp6a_test_span", enabled=False):
+        pass
+    merged = obs.merge_context_debug_dump_config(None)
+    assert isinstance(merged, dict) and merged["enabled"] is False
+    assert callable(obs.create_terminal_reasoning_handler())
+    assert callable(obs.create_activity_phase_handler(emit_activity=lambda *a, **kw: None, task_id="task_cp6a"))
+
+    # DP8 conversation turn port
+    conv = CONVERSATION_TURN_PORT.require()
+    assert conv.is_unavailable_upload(object()) is False
+    assert callable(conv.task_attachments_inventory)
+    assert callable(conv.locate_upload)
+    assert callable(conv.resolve_agent_blob_store)
+    assert callable(conv.maybe_notify_conversation_summary_trimmed)
+    assert callable(conv.finalize_conversation_turn)
+    assert callable(conv.create_history_cleanup_service)
+
+
+
 
 

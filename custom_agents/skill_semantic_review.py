@@ -51,7 +51,8 @@ from ua_kernel.provider_errors import (
     iter_exception_chain,
 )
 from custom_agents.skill_repository import SkillTreeManifest, build_skill_tree_manifest
-from custom_agents.turn_registry import TurnEnded, run_on_turn_loop, turn_has_ended
+from custom_agents.turn_registry import run_on_turn_loop, turn_has_ended
+from ua_kernel.turn_errors import TurnEnded
 from custom_agents._ports import TURN_CONTEXT_PORT
 from runtime_settings.skill_assessment import MAX_INPUT_BYTES_CEILING, SkillSemanticReviewSettings
 

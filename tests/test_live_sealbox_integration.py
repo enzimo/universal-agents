@@ -18,10 +18,8 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from secure_tool_broker import credential_catalog
-from secure_tool_broker.credential_catalog_store import (
-    CredentialOwnerScope,
-    CredentialCatalogStore,
-)
+from secure_tool_broker.credential_catalog_store import CredentialCatalogStore
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_state_store import (
     read_credential_state,
     write_credential_state,

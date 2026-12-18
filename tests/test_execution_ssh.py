@@ -187,11 +187,9 @@ async def test_an_agreement_session_is_refused_once_authorization_is_on(tmp_path
 @pytest_asyncio.fixture
 async def lead(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest):
     use_signed_contexts(monkeypatch)
-    from custom_tools._ports import AGENT_TYPE_SOURCE_PORT
 
     monkeypatch.setattr(
-        AGENT_TYPE_SOURCE_PORT,
-        "_impl",
+        "custom_tools.agent_team_port.current_agent_type_map",
         lambda: {"TeamArchitect": {}, "CodeWritingAgent": {}, "WebResearchAgent": {}},
     )
     instance = execution_instance(tmp_path, authorization_enabled=getattr(request, "param", True))
@@ -274,11 +272,9 @@ async def test_ssh_target_enrollment_and_bounded_delegation_end_to_end_with_real
     )
 
     use_signed_contexts(monkeypatch)
-    from custom_tools._ports import AGENT_TYPE_SOURCE_PORT
 
     monkeypatch.setattr(
-        AGENT_TYPE_SOURCE_PORT,
-        "_impl",
+        "custom_tools.agent_team_port.current_agent_type_map",
         lambda: {"TeamArchitect": {}, "CodeWritingAgent": {}, "WebResearchAgent": {}},
     )
     instance = execution_instance(tmp_path, authorization_enabled=True)
@@ -745,11 +741,9 @@ def test_ssh_delegation_expiry_runs_from_approval_time_and_rechecks_lowered_cap(
     from custom_agents.execution_control_service import ExecutionControlService
 
     use_signed_contexts(monkeypatch)
-    from custom_tools._ports import AGENT_TYPE_SOURCE_PORT
 
     monkeypatch.setattr(
-        AGENT_TYPE_SOURCE_PORT,
-        "_impl",
+        "custom_tools.agent_team_port.current_agent_type_map",
         lambda: {"TeamArchitect": {}, "CodeWritingAgent": {}},
     )
     instance = execution_instance(tmp_path, authorization_enabled=False)
@@ -835,14 +829,12 @@ def test_ssh_target_enrollment_rejects_bad_credential_shapes_and_uses_readonly_c
         CatalogSourceRef,
         CredentialCatalog,
     )
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+    from ua_kernel.credential_scopes import CredentialOwnerScope
 
     use_signed_contexts(monkeypatch)
-    from custom_tools._ports import AGENT_TYPE_SOURCE_PORT
 
     monkeypatch.setattr(
-        AGENT_TYPE_SOURCE_PORT,
-        "_impl",
+        "custom_tools.agent_team_port.current_agent_type_map",
         lambda: {"TeamArchitect": {}, "CodeWritingAgent": {}},
     )
     instance = execution_instance(tmp_path, authorization_enabled=False)
@@ -1062,11 +1054,9 @@ def test_ssh_delegation_rejects_unknown_agent_types_invalid_targets_expired_sess
     )
 
     use_signed_contexts(monkeypatch)
-    from custom_tools._ports import AGENT_TYPE_SOURCE_PORT
 
     monkeypatch.setattr(
-        AGENT_TYPE_SOURCE_PORT,
-        "_impl",
+        "custom_tools.agent_team_port.current_agent_type_map",
         lambda: {"TeamArchitect": {}, "CodeWritingAgent": {}},
     )
     instance = execution_instance(tmp_path, authorization_enabled=False)
@@ -1716,9 +1706,9 @@ async def test_ssh_deleted_credential_at_apply_and_unreadable_catalog_report_cle
     from secure_tool_broker.credential_catalog import CredentialCatalog
     from secure_tool_broker.credential_catalog_store import (
         CredentialCatalogReadError,
-        CredentialOwnerScope,
         load_scope_readonly,
     )
+    from ua_kernel.credential_scopes import CredentialOwnerScope
 
     use_signed_contexts(monkeypatch)
     instance = execution_instance(tmp_path, authorization_enabled=True)
@@ -1866,6 +1856,7 @@ def test_ssh_delegation_uses_agent_type_port_and_refuses_when_unconfigured(
     from custom_agents.execution_changes import SSHInteractionChangeService
     from custom_agents.execution_control_service import ExecutionControlService
     from custom_tools._ports import AGENT_TYPE_SOURCE_PORT
+    from ua_kernel.ports.errors import UnwiredPortError
 
     use_signed_contexts(monkeypatch)
     instance = execution_instance(tmp_path, authorization_enabled=False)
@@ -1874,34 +1865,34 @@ def test_ssh_delegation_uses_agent_type_port_and_refuses_when_unconfigured(
     session = exec_service.create_ssh_session(target_id=SSH_TARGET_ID, agreement_confirmed=True)
 
     # Unconfigured agent-type source refuses delegation instead of scanning YAML files.
-    monkeypatch.setattr(AGENT_TYPE_SOURCE_PORT, "_impl", None)
-    with pytest.raises(RuntimeError, match="Agent types are not configured"):
-        SSHInteractionChangeService(lead).stage(
-            session_id=session.session_id,
-            reason="Delegate without configured port",
-            ttl_seconds=300,
-            delegated_agent_type="CodeWritingAgent",
-            allow_commands=True,
-        )
+    with AGENT_TYPE_SOURCE_PORT.override(None):
+        with pytest.raises(UnwiredPortError, match="custom_tools.agent_type_source"):
+            SSHInteractionChangeService(lead).stage(
+                session_id=session.session_id,
+                reason="Delegate without configured port",
+                ttl_seconds=300,
+                delegated_agent_type="CodeWritingAgent",
+                allow_commands=True,
+            )
 
     # Configured agent-type source is the single authority (accepts configured types, rejects others).
-    monkeypatch.setattr(AGENT_TYPE_SOURCE_PORT, "_impl", lambda: {"CustomOpsWorker": {}})
-    with pytest.raises(ValueError, match="Unknown agent type"):
-        SSHInteractionChangeService(lead).stage(
+    with AGENT_TYPE_SOURCE_PORT.override(lambda: {"CustomOpsWorker": {}}):
+        with pytest.raises(ValueError, match="Unknown agent type"):
+            SSHInteractionChangeService(lead).stage(
+                session_id=session.session_id,
+                reason="Builtin YAML type absent from configured port",
+                ttl_seconds=300,
+                delegated_agent_type="CodeWritingAgent",
+                allow_commands=True,
+            )
+        staged = SSHInteractionChangeService(lead).stage(
             session_id=session.session_id,
-            reason="Builtin YAML type absent from configured port",
+            reason="Configured specialist type",
             ttl_seconds=300,
-            delegated_agent_type="CodeWritingAgent",
+            delegated_agent_type="CustomOpsWorker",
             allow_commands=True,
         )
-    staged = SSHInteractionChangeService(lead).stage(
-        session_id=session.session_id,
-        reason="Configured specialist type",
-        ttl_seconds=300,
-        delegated_agent_type="CustomOpsWorker",
-        allow_commands=True,
-    )
-    assert staged["status"] == "staged"
+        assert staged["status"] == "staged"
 
 
 @needs_cedar
@@ -2270,7 +2261,7 @@ async def test_c71_manager_env_cannot_resolve_sealbox_secret_while_secure_broker
         CatalogSourceRef,
         CredentialCatalog,
     )
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+    from ua_kernel.credential_scopes import CredentialOwnerScope
 
     use_signed_contexts(monkeypatch)
     keygen_dir = tmp_path / "keys"
@@ -2496,13 +2487,11 @@ async def test_c72_two_threads_two_event_loops_revoke_and_shutdown(
         TargetKind,
         TargetRefV1,
     )
-    from custom_tools._ports import AGENT_TYPE_SOURCE_PORT
     from tests.change_approval_support import owner
 
     use_signed_contexts(monkeypatch)
     monkeypatch.setattr(
-        AGENT_TYPE_SOURCE_PORT,
-        "_impl",
+        "custom_tools.agent_team_port.current_agent_type_map",
         lambda: {"TeamArchitect": {}, "CodeWritingAgent": {}},
     )
 
@@ -2888,7 +2877,7 @@ async def test_c78_nonblocking_pty_write_limit_timeout_read_close_race_and_no_th
     import concurrent.futures
     import sys
     import time
-    from runtime_hosting.ssh import MAX_PTY_WRITE_BYTES
+    from ua_kernel.ssh_network import MAX_PTY_WRITE_BYTES
 
     # Stand-in ssh that puts stdin PTY into raw mode and stops reading, so PTY buffers fill up.
     stalled_ssh = tmp_path / "stalled-ssh"
@@ -3478,7 +3467,7 @@ async def test_c82_tightened_network_rules_and_removed_pinned_target_stop_live_w
         CatalogSourceRef,
         CredentialCatalog,
     )
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+    from ua_kernel.credential_scopes import CredentialOwnerScope
 
     use_signed_contexts(monkeypatch)
     extract_root = tmp_path / "c82_extract"
@@ -3753,12 +3742,8 @@ def test_c83_startup_revision_race_shared_strings_and_removed_unused_helper(
 
     from runtime_settings.instance_config import GatewayInstanceConfig
     import custom_tools.broker_execution_ssh as broker_client
-    from runtime_hosting.authorization import (
-        SSH_DISABLED_MESSAGE,
-        SSH_DISABLED_NEXT_STEP,
-        SSHDisabledError,
-        SSHSettingsUnusableError,
-    )
+    from runtime_hosting.authorization import SSH_DISABLED_NEXT_STEP, SSHSettingsUnusableError
+    from ua_kernel.ssh_network import SSH_DISABLED_MESSAGE, SSHDisabledError
     from ua_kernel.instance_layout import InstanceLayout
     from secure_tool_broker.execution_ssh import ExecutionSSHSettingsSource, classify_ssh_error
 
@@ -5330,7 +5315,6 @@ async def test_f1_single_task_grant_lifetime_task_allows_lead_and_delegated_work
 
     from custom_agents.execution_control_service import ExecutionControlService
     from custom_messages.contracts.access_v2 import AccessLevel, GrantLifetime
-    from custom_tools._ports import AGENT_TYPE_SOURCE_PORT
     from runtime_hosting.authorization import SSHCallerContext, SSHCapability
     from custom_messages.contracts.execution_v1 import (
         ChangeApprovalMode,
@@ -5343,8 +5327,7 @@ async def test_f1_single_task_grant_lifetime_task_allows_lead_and_delegated_work
 
     use_signed_contexts(monkeypatch)
     monkeypatch.setattr(
-        AGENT_TYPE_SOURCE_PORT,
-        "_impl",
+        "custom_tools.agent_team_port.current_agent_type_map",
         lambda: {"TeamArchitect": {}, "CodeWritingAgent": {}},
     )
     instance = execution_instance(tmp_path, authorization_enabled=True)

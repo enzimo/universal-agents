@@ -1,9 +1,9 @@
-"""An action of a turn that trusted code refuses for good (``TurnActionRefused``).
+"""Shared turn-lifecycle exceptions (``TurnActionRefused``, ``TurnEnded``).
 
-Why a refusal is terminal: the outbox's model recovery runs the task again with
-a recovery note, and each such turn records a new action batch. The recovery
-limit counts attempts per batch, so it never stopped a refusal that the next
-turn's same decision meets again: a task whose final answer the access
+Why ``TurnActionRefused`` is terminal: the outbox's model recovery runs the task
+again with a recovery note, and each such turn records a new action batch. The
+recovery limit counts attempts per batch, so it never stopped a refusal that
+the next turn's same decision meets again: a task whose final answer the access
 workflow refused kept running model turns for as long as the model kept
 answering the same way (found 2026-11-16 while fixing the held-answer stop).
 
@@ -15,7 +15,7 @@ ends the turn. Every place that runs a turn's actions ends the task through
 outbox's retry of an interrupted batch. The task fails, its conversation turn
 closes, and its requester reads ``requester_message``.
 
-Raise it only when another attempt would meet the same refusal
+Raise ``TurnActionRefused`` only when another attempt would meet the same refusal
 (``access_workflow_runtime.WorkflowCompletionRefused``).
 """
 
@@ -35,4 +35,11 @@ class TurnActionRefused(RuntimeError):
         return str(self)
 
 
-__all__ = ["TurnActionRefused"]
+class TurnEnded(RuntimeError):
+    """The bound task's model turn ended or was asked to stop (or none runs), so its work did not run to the end."""
+
+
+__all__ = [
+    "TurnActionRefused",
+    "TurnEnded",
+]

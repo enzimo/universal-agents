@@ -44,6 +44,8 @@ from ua_kernel.ports.tool_stop import ToolStopHandle
 from ua_kernel.ports.turn_context import TaskWork
 from ua_kernel.agent_roles import AgentContext, AgentPendingWorkHost
 
+from ua_kernel.turn_errors import TurnEnded
+
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
@@ -59,10 +61,6 @@ TURN_POLL_SECONDS = 0.25
 # that, so the stopped turn sees the thread return even when the work ignores
 # its cancellation; that case is logged here (turn_work_cancel_unconfirmed).
 TURN_WORK_CANCEL_GRACE_SECONDS = 5.0
-
-
-class TurnEnded(RuntimeError):
-    """The bound task's model turn ended or was asked to stop (or none runs), so its work did not run to the end."""
 
 
 def _report_state(agent: Any) -> None:
@@ -328,7 +326,6 @@ def pin_turn_strands(agent: AgentContext) -> Any:
 __all__ = [
     "TURN_POLL_SECONDS",
     "TURN_WORK_CANCEL_GRACE_SECONDS",
-    "TurnEnded",
     "end_turn",
     "executing_task_ids",
     "pin_turn_strands",

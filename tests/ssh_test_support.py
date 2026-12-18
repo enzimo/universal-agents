@@ -74,7 +74,7 @@ from secure_tool_broker.credential_catalog import (
     CatalogSourceRef,
     CredentialCatalog,
 )
-from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from storage.execution_control_repository import SqliteExecutionControlRepository
 from tests.broker_web_support import fake_sealbox
 from tests.change_approval_support import CEDAR_BINARY, owner, use_signed_contexts
@@ -845,12 +845,9 @@ def setup_cedar_ssh_e2e_world(
 ) -> SimpleNamespace:
     """Build the full real-Cedar SSH E2E fixture shared by tool and recipe-only tests."""
 
-    from custom_tools._ports import AGENT_TYPE_SOURCE_PORT
-
     use_signed_contexts(monkeypatch)
     monkeypatch.setattr(
-        AGENT_TYPE_SOURCE_PORT,
-        "_impl",
+        "custom_tools.agent_team_port.current_agent_type_map",
         lambda: dict(agent_types or {"TeamArchitect": {}, "CodeWritingAgent": {}, "WebResearchAgent": {}}),
     )
     _, client_priv, client_pub = generate_ed25519_keypair(tmp_path / "keys", name="client_ed25519")

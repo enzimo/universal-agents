@@ -23,12 +23,9 @@ from custom_agents.context_engine.thread_renderer import (
     BudgetedThreadContextRenderer,
     BudgetedThreadContextRendererConfig,
 )
-from custom_agents.conversation_attachments import (
-    CONVERSATION_ATTACHMENTS_SECTION,
-    TaskAttachments,
-    inventory_text,
-)
-from custom_agents.conversation_compaction.base import CompactionResult
+from custom_agents._ports import CONVERSATION_TURN_PORT
+from ua_kernel.ports.conversation import CONVERSATION_ATTACHMENTS_SECTION
+from ua_kernel.ports.conversation import CompactionResult
 from custom_agents.filtered_tool_result_context import (
     FilteredToolResultConversationManager,
     merge_inner_loop_context_config,
@@ -888,10 +885,11 @@ class DefaultContextEngine:
             )
             return ""
         listed_now = list(getattr(request.incoming_content, "attachments", None) or [])
-        return inventory_text(
-            TaskAttachments.for_task(
-                self.task_manager, task_info, self.conversation_store, is_team_lead=self.is_team_lead
-            ),
+        return CONVERSATION_TURN_PORT.require().task_attachments_inventory(
+            self.task_manager,
+            task_info,
+            self.conversation_store,
+            is_team_lead=self.is_team_lead,
             exclude_ids=[attachment.attachment_id for attachment in listed_now[:CURRENT_REQUEST_ATTACHMENT_LIMIT]],
         )
 

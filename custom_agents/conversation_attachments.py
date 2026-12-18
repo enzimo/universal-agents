@@ -183,9 +183,8 @@ logger = logging.getLogger(__name__)
 
 # The prompt section listing earlier files (``inventory_text``); its name in
 # context accounting and in ``overflow_recovery.degrade_sections`` is
-# ``CONVERSATION_ATTACHMENTS_SECTION``.
+# ``ua_kernel.ports.conversation.CONVERSATION_ATTACHMENTS_SECTION``.
 CONVERSATION_ATTACHMENTS_HEADING = "Conversation Attachments:"
-CONVERSATION_ATTACHMENTS_SECTION = "conversation_attachments"
 # The list's last line when earlier turns do not record all of their
 # requests' files (``attachments_recorded`` 0: saved before turns kept their
 # files, or some of their request files were not accepted at admission), so a
@@ -1336,7 +1335,6 @@ def _log_outside(
 
 __all__ = [
     "CONVERSATION_ATTACHMENTS_HEADING",
-    "CONVERSATION_ATTACHMENTS_SECTION",
     "DELEGATED_TASK_REASON",
     "ESCALATION_RESULT_MESSAGE_TYPE",
     "INVENTORY_LIMIT",

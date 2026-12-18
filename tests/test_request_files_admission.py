@@ -42,7 +42,6 @@ import pytest
 
 from custom_agents import task_message_runtime
 from custom_agents.conversation_attachments import (
-    CONVERSATION_ATTACHMENTS_SECTION,
     REQUEST_FILES_NOT_KEPT_EVENT,
     REQUEST_FILES_NOT_KEPT_KEY,
     REQUEST_FILES_NOT_KEPT_NOTE,
@@ -50,6 +49,7 @@ from custom_agents.conversation_attachments import (
     TaskAttachments,
     delegated_files,
 )
+from ua_kernel.ports.conversation import CONVERSATION_ATTACHMENTS_SECTION
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.routing_v1 import (

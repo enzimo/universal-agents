@@ -118,7 +118,7 @@ from custom_agents.memory_plugins.manager import MemoryPluginManager
 from runtime_settings.governance import MAX_RETENTION_DAYS
 from runtime_settings.memory import MemoryConfig
 from runtime_settings.timed_waits import TimedWaitLimits
-from custom_agents.agent_instructions import MESSAGE_FILL_NAME
+from ua_kernel.agent_constants import MESSAGE_FILL_NAME
 from custom_agents.agent_result_transformers import load_agent_result_transformer
 from custom_agents.agent_state_store import AgentStateStore
 from custom_agents.conversation_runtime import (
@@ -253,7 +253,7 @@ from custom_agents import delegation_runtime
 from custom_agents import subtask_watchdog_runtime
 from custom_agents import turn_action_outbox_runtime
 from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
-from custom_agents.turn_action_refusal import TurnActionRefused
+from ua_kernel.turn_errors import TurnActionRefused
 from custom_agents.turn_failure_runtime import fail_task_after_turn_error
 from custom_agents.task_wait_limit import MAX_WAITS_PER_TASK
 from custom_agents.task_steering_runtime import (

@@ -81,11 +81,8 @@ from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
 from custom_tools.providers.timed_waits import wait
 from custom_tools.runtime_context import set_agent_ref
 from id_generation import new_id
-from runtime_hosting.process_run import (
-    PROCESS_RUN_ID_ENV,
-    PROCESS_RUN_PROVEN_ENV,
-    current_process_identity,
-)
+from runtime_hosting.process_run import PROCESS_RUN_PROVEN_ENV, current_process_identity
+from ua_kernel.ssh_network import PROCESS_RUN_ID_ENV
 from runtime_settings.projection import _project_transport
 from runtime_settings.transport import TransportSettings
 from storage import resolve_storage_settings

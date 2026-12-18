@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from ua_kernel.port_slot import PortSlot
+from ua_kernel.ports.conversation import ConversationTurnPort
+from ua_kernel.ports.credentials import BrokerCredentialMetadataPort
 from ua_kernel.ports.errors import ProcessKind
 from ua_kernel.ports.folder_sandbox import FolderPolicyPort, SandboxWorkspaceIOPort
 from ua_kernel.ports.gateway_attachments import GatewayAttachmentReaderPort
 from ua_kernel.ports.model_runtime import ModelRuntimeRefreshPort
+from ua_kernel.ports.observation import ObservationTelemetryPort
 from ua_kernel.ports.protocol1_hooks import (
     Protocol1AccessDecisionPort,
     Protocol1RecoveryHooksPort,
@@ -347,11 +350,71 @@ PROTOCOL1_RECOVERY_HOOKS_PORT: PortSlot[Protocol1RecoveryHooksPort] = PortSlot(
     ),
 )
 
+BROKER_CREDENTIAL_METADATA_PORT: PortSlot[BrokerCredentialMetadataPort] = PortSlot(
+    "custom_agents.broker_credential_metadata",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
+OBSERVATION_TELEMETRY_PORT: PortSlot[ObservationTelemetryPort] = PortSlot(
+    "custom_agents.observation_telemetry",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
+CONVERSATION_TURN_PORT: PortSlot[ConversationTurnPort] = PortSlot(
+    "custom_agents.conversation_turn",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
 __all__ = [
+    "BROKER_CREDENTIAL_METADATA_PORT",
+    "CONVERSATION_TURN_PORT",
     "FOLDER_POLICY_PORT",
     "GATEWAY_ATTACHMENT_READER_PORT",
     "KNOWLEDGE_TOOL_PROVIDER_PORT",
     "MODEL_RUNTIME_REFRESH_PORT",
+    "OBSERVATION_TELEMETRY_PORT",
     "PROTOCOL1_ACCESS_DECISION_PORT",
     "PROTOCOL1_RECOVERY_HOOKS_PORT",
     "PROTOCOL1_TASK_STEERING_PORT",

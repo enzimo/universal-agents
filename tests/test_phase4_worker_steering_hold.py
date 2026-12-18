@@ -1188,19 +1188,19 @@ async def test_a3_c02_mid_turn_off_and_waiting_question_not_answered_by_person_s
 
     from custom_agents._ports import PROTOCOL1_TASK_STEERING_PORT
     from custom_agents.task_steering_runtime import (
-        _record_guidance_history,
-        _saved_proactive_guidance,
         mid_turn_steering_enabled,
+        record_guidance_history,
+        saved_proactive_guidance,
     )
 
-    prev_steering_impl = PROTOCOL1_TASK_STEERING_PORT._impl
-    PROTOCOL1_TASK_STEERING_PORT._impl = SimpleNamespace(
-        record_guidance_history=_record_guidance_history,
-        saved_proactive_guidance=_saved_proactive_guidance,
-        mid_turn_steering_enabled=mid_turn_steering_enabled,
-        apply_person_task_steer=_spy_person_guidance,
-    )
-    try:
+    with PROTOCOL1_TASK_STEERING_PORT.override(
+        SimpleNamespace(
+            record_guidance_history=record_guidance_history,
+            saved_proactive_guidance=saved_proactive_guidance,
+            mid_turn_steering_enabled=mid_turn_steering_enabled,
+            apply_person_task_steer=_spy_person_guidance,
+        )  # type: ignore[arg-type]
+    ):
         now = datetime.now(timezone.utc)
         await apply_protocol1_task_steer(
             worker,
@@ -1262,8 +1262,6 @@ async def test_a3_c02_mid_turn_off_and_waiting_question_not_answered_by_person_s
             await hooks.invoke_callbacks_async(ev)
             assert ev.cancel_tool
             assert "Actually drop EMEA from this table." in str(ev.cancel_tool)
-    finally:
-        PROTOCOL1_TASK_STEERING_PORT._impl = prev_steering_impl
 
 
 @pytest.mark.asyncio

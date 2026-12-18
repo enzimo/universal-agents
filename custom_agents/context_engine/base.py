@@ -6,7 +6,7 @@ from typing import Any, Optional, Protocol
 
 from strands.agent.conversation_manager.conversation_manager import ConversationManager
 
-from custom_agents.conversation_compaction.base import CompactionResult
+from ua_kernel.ports.conversation import CompactionResult
 from custom_messages.contracts.envelope_v1 import ContentType
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 

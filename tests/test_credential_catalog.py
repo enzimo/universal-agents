@@ -24,9 +24,7 @@ from secure_tool_broker.credential_catalog import (
     CredentialCatalog,
     CredentialWriteResult,
 )
-from secure_tool_broker.credential_catalog_store import (
-    CredentialOwnerScope,
-)
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.service import (
     SecureToolBrokerService,
     _render_manual_signup_action,

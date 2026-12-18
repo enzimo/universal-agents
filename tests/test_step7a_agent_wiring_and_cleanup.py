@@ -143,7 +143,6 @@ from tests.protocol1_custody_support import (
     claim_custody_record,
     make_new_custody_request,
     make_session_doc,
-    register_protocol1_test_hooks,
 )
 from tests.protocol1_receiver_support import example_identity
 from tests.scheduled_run_support import (
@@ -164,8 +163,6 @@ from tests.test_step7a_custody_runtime_and_bridge import (
     _FakeJetStream,
 )
 from tests.test_turn_action_outbox import _make_agent
-
-register_protocol1_test_hooks()
 
 NOW = datetime(2026, 12, 2, 10, 0, 0, tzinfo=timezone.utc)
 ALICE_REF = "p-alice11111111111111111"

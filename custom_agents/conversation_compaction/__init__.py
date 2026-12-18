@@ -3,7 +3,6 @@ from custom_agents.conversation_compaction.artifact_offloader import (
     RecursiveLargeTextArtifactOffloader,
 )
 from custom_agents.conversation_compaction.base import (
-    CompactionResult,
     ConversationCompactionConfig,
     ConversationCompactor,
 )
@@ -21,7 +20,6 @@ from custom_agents.conversation_compaction.synopsis import (
 )
 
 __all__ = [
-    "CompactionResult",
     "ConversationArtifactOffloader",
     "ConversationCompactionConfig",
     "ConversationCompactor",

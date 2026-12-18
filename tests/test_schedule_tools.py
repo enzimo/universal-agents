@@ -760,7 +760,7 @@ async def test_turn_action_install_refusal_logs_actual_outcome(tmp_path: Path, c
         ScheduleActionInstallRefused,
         create_schedule_from_turn_action,
     )
-    from custom_agents.turn_action_refusal import TurnActionRefused
+    from ua_kernel.turn_errors import TurnActionRefused
 
     db_path = str(tmp_path / "turn_action_refusal.db")
     agent = _FakeAgent(db_path)

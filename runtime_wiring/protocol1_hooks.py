@@ -74,20 +74,18 @@ class _Protocol1TaskSteeringAdapter:
         *,
         applied: bool = False,
     ) -> Awaitable[bool]:
-        from custom_agents.task_steering_runtime import _record_guidance_history
+        from custom_agents.task_steering_runtime import record_guidance_history
 
-        return _record_guidance_history(agent, task_id, steering, applied=applied)
+        return record_guidance_history(agent, task_id, steering, applied=applied)
 
     def saved_proactive_guidance(
         self,
         task_info: Any,
-        batch_exists: Callable[[str], bool] | None = None,
+        batch_exists: Callable[[str], bool] = lambda _batch_id: False,
     ) -> tuple[Mapping[str, Any], set[str]]:
-        from custom_agents.task_steering_runtime import _saved_proactive_guidance
+        from custom_agents.task_steering_runtime import saved_proactive_guidance
 
-        if batch_exists is None:
-            return _saved_proactive_guidance(task_info)
-        return _saved_proactive_guidance(task_info, batch_exists=batch_exists)
+        return saved_proactive_guidance(task_info, batch_exists=batch_exists)
 
     def mid_turn_steering_enabled(self, agent: Any) -> bool:
         from custom_agents.task_steering_runtime import mid_turn_steering_enabled
@@ -121,9 +119,9 @@ class _Protocol1ToolSetupExpiryAdapter:
         expired_result: Any,
         task_id: str,
     ) -> Awaitable[None]:
-        from custom_agents.tool_setup_run_runtime import _advance_expired_tool_setup_run
+        from custom_agents.tool_setup_run_runtime import advance_expired_tool_setup_run
 
-        return _advance_expired_tool_setup_run(owner_agent, expired_result, task_id)
+        return advance_expired_tool_setup_run(owner_agent, expired_result, task_id)
 
 
 class _Protocol1WorkHooksAdapter:

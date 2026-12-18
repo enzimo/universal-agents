@@ -21,7 +21,6 @@ from pathlib import Path
 import pytest
 
 from runtime_hosting.process_run import (
-    PROCESS_RUN_ID_ENV,
     PROCESS_RUN_PROVEN_ENV,
     ProcessIdentity,
     ProcessRunBusy,
@@ -31,6 +30,7 @@ from runtime_hosting.process_run import (
     process_start_ticks,
     recorded_process_state,
 )
+from ua_kernel.ssh_network import PROCESS_RUN_ID_ENV
 
 ROOT = Path(__file__).resolve().parents[1]
 GONE, ALIVE, UNKNOWN = (

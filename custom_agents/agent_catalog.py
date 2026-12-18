@@ -41,7 +41,7 @@ from custom_messages.contracts.schedule_worker_v1 import (
 from ua_kernel.ports.agent_catalog import AgentTypeCatalogSummary
 from access_catalog.tool_functions import functions_of_tool_sets, functions_of_tools
 from access_control.entities import AGENT_ROLE_SYSTEM, AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
-from access_control.system_agents import RELEASE_DEFINITION_ROOT
+from ua_kernel.agent_constants import RELEASE_DEFINITION_ROOT
 from access_control.standard_grants import INTERNET_SET, STANDARD_TOOL_SETS_BY_ROLE
 from custom_agents.default_tools import builtin_tool_catalog, default_tool_ids
 

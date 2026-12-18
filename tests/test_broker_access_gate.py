@@ -389,9 +389,9 @@ def _make_link(
     from secure_tool_broker.credential_catalog import CatalogCredential
     from secure_tool_broker.credential_catalog_store import (
         CredentialCatalogStore,
-        CredentialOwnerScope,
         resolve_catalog_db_path,
     )
+    from ua_kernel.credential_scopes import CredentialOwnerScope
 
     credential_key = f"key_{link_id}"
     scope = (

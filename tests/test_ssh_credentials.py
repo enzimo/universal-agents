@@ -61,7 +61,7 @@ from secure_tool_broker.credential_catalog import (
     CatalogSourceRef,
     CredentialCatalog,
 )
-from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_templates import (
     load_credential_templates,
     render_credential_template_request,

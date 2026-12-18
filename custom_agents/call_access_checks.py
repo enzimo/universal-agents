@@ -184,7 +184,7 @@ from custom_messages.contracts.execution_v1 import (
     SSHSecretRecipe,
     utc_now,
 )
-from runtime_hosting.ssh import MAX_PTY_WRITE_BYTES
+from ua_kernel.ssh_network import MAX_PTY_WRITE_BYTES
 from runtime_hosting.ssh_operations import validate_sudo_call_args
 from ua_kernel.instance_layout import (
     PERSON_PYTHON_ENVS_DIRNAME,

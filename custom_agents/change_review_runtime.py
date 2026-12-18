@@ -33,7 +33,7 @@ import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
@@ -61,9 +61,6 @@ from custom_messages.enums import (
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.change_cases import ChangeCaseRecord, ChangeCaseStore
 from storage.change_ledger import CaseState
-
-if TYPE_CHECKING:
-    from custom_agents.protocol1_control_work import DecodedAccessDecision
 
 logger = logging.getLogger(__name__)
 
@@ -154,7 +151,7 @@ def decision_response_from_case(case: ChangeCaseRecord) -> dict[str, Any]:
     return response
 
 
-def decision_response_from_wire(decision: DecodedAccessDecision, *, case_id: str) -> dict[str, Any]:
+def decision_response_from_wire(decision: Any, *, case_id: str) -> dict[str, Any]:
     """Build the exact same deterministic interrupt answer from a verified ``access.decision`` frame."""
 
     base: dict[str, Any] = {
@@ -275,7 +272,7 @@ def _already_resumed_change_review(task_info: Any, request_id: str) -> bool:
     return False
 
 
-def is_change_review_decision(agent: Any, decision: DecodedAccessDecision) -> bool:
+def is_change_review_decision(agent: Any, decision: Any) -> bool:
     """Whether ``decision`` belongs to a change review rather than an access request."""
 
     if decision.state in _CHANGE_DECISION_STATES:
@@ -310,7 +307,7 @@ def is_change_review_decision(agent: Any, decision: DecodedAccessDecision) -> bo
     return False
 
 
-def _load_case_for_decision(agent: Any, decision: DecodedAccessDecision) -> tuple[ChangeCaseRecord | None, str | None]:
+def _load_case_for_decision(agent: Any, decision: Any) -> tuple[ChangeCaseRecord | None, str | None]:
     """Load and validate a stored ``ChangeCaseRecord`` when the local DB has it.
 
     Returns ``(case, problem)``. When the local store has no row for
@@ -506,7 +503,7 @@ async def _resume_change_review_without_live_turn(
 async def handle_change_review_decision(
     agent: Any,
     *,
-    decision: DecodedAccessDecision,
+    decision: Any,
     pending_takeover_from_holder: str | None = None,
 ) -> str:
     """Resume the task waiting on a verified protocol 1 change-review ``access.decision``."""

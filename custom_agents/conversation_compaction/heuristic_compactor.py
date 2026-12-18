@@ -5,10 +5,10 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from custom_agents.conversation_compaction.base import (
-    CompactionResult,
     ConversationCompactionConfig,
     ConversationCompactor,
 )
+from ua_kernel.ports.conversation import CompactionResult
 from custom_agents.conversation_compaction.synopsis import (
     MAX_SYNOPSIS_LIST_ENTRIES,
     build_context_epoch_delta,

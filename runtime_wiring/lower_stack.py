@@ -241,7 +241,7 @@ class _BrokerCredentialResolutionAdapter:
             ResolvedCredentialField,
             resolve_secret_field,
         )
-        from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+        from ua_kernel.credential_scopes import CredentialOwnerScope
         from secure_tools.providers import ToolResult
 
         scope = (

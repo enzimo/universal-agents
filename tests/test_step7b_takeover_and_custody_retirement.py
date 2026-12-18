@@ -2680,15 +2680,6 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
 
         bridge.request_gone_agent_drains = _spy_drains
 
-        restored_work_calls: list[str] = []
-        from custom_agents._ports import PROTOCOL1_WORK_HOOKS_PORT
-
-        monkeypatch.setattr(
-            PROTOCOL1_WORK_HOOKS_PORT.require(),
-            "report_restored_work",
-            lambda ag: restored_work_calls.append(ag.id),
-        )
-
         await runtime_recovery.recover_runtime_after_restart(worker_2)
         assert worker_2.task_manager.get_task_info(parent) is None
         assert worker_2.task_manager.get_task_info(q_parent) is None
@@ -2820,12 +2811,23 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
         )
 
         # Post-adoption departed-target hook ran AND deferred messages + gone-lead inbox drain ran after owner settled!
-        assert len(restored_work_calls) >= 2
         assert taken_deferred_from == ["worker_1"]
         assert drains == [("worker_1",)]
         await coord.close()
 
-    asyncio.run(_run())
+    from custom_agents._ports import PROTOCOL1_WORK_HOOKS_PORT
+    from runtime_wiring.protocol1_hooks import _Protocol1WorkHooksAdapter
+
+    restored_work_calls_outer: list[str] = []
+
+    class _SpyWorkHooks(_Protocol1WorkHooksAdapter):
+        def report_restored_work(self, ag: Any) -> Any:
+            restored_work_calls_outer.append(ag.id)
+            return None
+
+    with PROTOCOL1_WORK_HOOKS_PORT.override(_SpyWorkHooks()):
+        asyncio.run(_run())
+    assert len(restored_work_calls_outer) >= 2
 
 
 def test_c37_probe_i_draining_refuses_takeover_idle_sees_pending_and_stuck_tasks_notices_delayed(

@@ -29,11 +29,8 @@ from access_control.entities import operation_id
 from custom_agents.access_runtime import ActingAgent, acting_agent, runtime_access
 from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeApprovalRecordV1
 from runtime_hosting.artifacts import FilesystemArtifactStore
-from runtime_hosting.authorization import (
-    ExecutionAccessGuard,
-    ExecutionAuthorizationDenied,
-    SSHDisabledError,
-)
+from runtime_hosting.authorization import ExecutionAccessGuard, ExecutionAuthorizationDenied
+from ua_kernel.ssh_network import SSHDisabledError
 from runtime_hosting.builds import DeterministicBuilder, OpenShellRustBuilder
 from custom_messages.contracts.execution_v1 import (
     AccessHolderV1,

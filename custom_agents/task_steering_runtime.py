@@ -112,7 +112,7 @@ from custom_agents._ports import TURN_CONTEXT_PORT
 from ua_kernel.ports.turn_context import TaskWork
 from runtime_hosting.agent_execution import current_lane
 from ua_kernel.ports.tool_stop import ToolStopHandle
-from custom_agents.turn_action_refusal import TurnActionRefused
+from ua_kernel.turn_errors import TurnActionRefused
 from custom_agents.turn_failure_runtime import UnroutableTaskInterruptError, settle_failed_turn
 from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
 from custom_agents.shared_work_text import (
@@ -164,7 +164,7 @@ from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
 
 logger = logging.getLogger(__name__)
 # ``details`` key of an accepted guidance's history entry that holds the whole
-# ``TaskSteering`` (``_record_guidance_history``); restart rebuilds pending
+# ``TaskSteering`` (``record_guidance_history``); restart rebuilds pending
 # guidance from it, and the upgrade notice reads the files releases before
 # 0.9.12 kept only there (``custom_agents.stuck_tasks``).
 GUIDANCE_STEERING_KEY = "steering"
@@ -432,7 +432,7 @@ def _record_interrupted_turn_resumed(
     )
 
 
-async def _record_guidance_history(
+async def record_guidance_history(
     agent: Any, task_id: str, steering: TaskSteering, *, applied: bool = False
 ) -> bool:
     text = steering.guidance_text or ""
@@ -546,14 +546,14 @@ def _message_was_taken(task_info: Any, steering: TaskSteering) -> bool:
     """Whether the task's history records this guidance or interrupt answer as taken.
 
     A guidance is taken once its own entry is written (its key is among
-    ``_saved_proactive_guidance``'s); an answer once its resumed turn or its
+    ``saved_proactive_guidance``'s); an answer once its resumed turn or its
     recovery guidance is recorded (``_ANSWER_TAKEN_EVENTS``). A refused
     resend of such a message is a duplicate that came too late, not a message
     lost after its files were kept.
     """
 
     if steering.steering_type == TaskSteeringType.PROACTIVE_GUIDANCE:
-        _pending, taken = _saved_proactive_guidance(task_info)
+        _pending, taken = saved_proactive_guidance(task_info)
         return (steering.idempotency_key or steering.steering_id) in taken
     return _answer_was_taken(task_info, steering.steering_id)
 
@@ -1453,7 +1453,7 @@ async def send_interrupt_request_for_result(
     return steering
 
 
-def _saved_proactive_guidance(
+def saved_proactive_guidance(
     task_info: Any, batch_exists: Callable[[str], bool] = lambda _batch_id: False,
 ) -> tuple[dict[str, TaskSteering], set[str]]:
     """Keep guidance until the turn that read it records a durable decision.
@@ -1496,7 +1496,7 @@ def _pending_guidance_state(manager: Any, task_id: str) -> tuple[dict[str, TaskS
     """
 
     info = manager.get_task_info(task_id)
-    pending, _seen = _saved_proactive_guidance(
+    pending, _seen = saved_proactive_guidance(
         info,
         lambda batch_id: manager.runtime_operations_coordinator.get_turn_action_batch(batch_id) is not None,
     )
@@ -1649,7 +1649,7 @@ async def _guidance_block(
     lines = []
     for item in guidance:
         if task_id:
-            if not await _record_guidance_history(agent, task_id, item, applied=True):
+            if not await record_guidance_history(agent, task_id, item, applied=True):
                 raise RuntimeCustodyLost(agent.id, CustodyStore.TASK_RUNTIME)
         lines.append(
             render_fenced_message_content(
@@ -1779,7 +1779,7 @@ async def apply_person_task_steer(
     channel = _task_steer_answer_channel(agent, keep_files, decoded.attachments)
     conversation_id = getattr(getattr(task_info, "meta", None), "conversation_id", None)
     seen = agent.turn_execution.processed_task_steering_ids
-    _saved, saved_keys = _saved_proactive_guidance(task_info)
+    _saved, saved_keys = saved_proactive_guidance(task_info)
     # Deduplicate already-taken answers before branching on answers_waiting_question /
     # mid_turn_steering_enabled so redeliveries after resume or restart do not trigger a
     # false refusal notice or re-apply the answer as proactive guidance (C13).
@@ -1832,7 +1832,7 @@ async def apply_person_task_steer(
         idempotency_key=decoded.steer_id,
     )
     accepted = await channel.keep_files(task_info, guidance)
-    if accepted is None or not await _record_guidance_history(agent, task_id, accepted, applied=False):
+    if accepted is None or not await record_guidance_history(agent, task_id, accepted, applied=False):
         await channel.refused(
             guidance,
             TaskSteeringStatus.STALE,

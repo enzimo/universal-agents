@@ -48,7 +48,7 @@ from custom_agents.task_terminalization_runtime import (
     run_fail_task,
     valid_custody_token,
 )
-from custom_agents.conversation_runtime import finalize_conversation_turn
+from custom_agents._ports import CONVERSATION_TURN_PORT
 from custom_agents.model_failover_runtime import ProviderFailoverRequeued
 from custom_agents.model_keys import tell_administrators_about_key_problem
 from custom_agents.pending_work_runtime import schedule_pending_work
@@ -63,7 +63,7 @@ from custom_agents.provider_limits import ProviderLimitExhausted
 from custom_agents.runtime_recovery import fail_recovered_executing_task
 from custom_agents.task_wait_limit import TaskWaitLimitReached
 from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
-from custom_agents.turn_action_refusal import TurnActionRefused
+from ua_kernel.turn_errors import TurnActionRefused
 from custom_messages.enums import ProgressState
 from custom_agents.execution_lanes import executing_parallel_task_ids, lane_for_task
 from runtime_hosting.agent_execution import MAIN_LANE
@@ -238,7 +238,7 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
             # Either another agent took the task over or it was already terminalized
             # concurrently (e.g. cancelled/completed): do not finalize or reply twice.
             return
-        await finalize_conversation_turn(
+        await CONVERSATION_TURN_PORT.require().finalize_conversation_turn(
             conversation_store=agent.stores.conversation_store,
             conversation_compactor=agent.stores.conversation_compactor,
             conversation_artifact_offloader=agent.stores.conversation_artifact_offloader,

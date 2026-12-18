@@ -1014,12 +1014,6 @@ def make_full_trust_env(tmp_path: Path, clock: _FakeClock) -> dict[str, Any]:
     }
 
 
-def register_protocol1_test_hooks() -> None:
-    """Register idempotent Protocol 1 stop/steering/recovery/handback hooks for unit tests."""
-
-
-
-
 def make_agent(
     *,
     agent_id: str,
@@ -1027,7 +1021,6 @@ def make_agent(
     storage_settings: StorageSettings,
     bridge: Optional[AgentProtocol1WorkBridge] = None,
 ) -> Any:
-    register_protocol1_test_hooks()
     tm = MiniTaskManager(storage_settings)
     return SimpleNamespace(
         id=agent_id,

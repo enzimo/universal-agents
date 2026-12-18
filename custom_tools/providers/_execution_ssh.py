@@ -69,15 +69,16 @@ from runtime_hosting.authorization import (
     SSH_DISABLED_NEXT_STEP,
     SSHCallerContext,
     SSHCapability,
-    SSHDisabledError,
     SSHSettingsUnusableError,
 )
+from ua_kernel.ssh_network import SSHDisabledError
 from custom_messages.contracts.execution_v1 import (
     InteractiveSessionV1,
     SSHSecretRecipe,
     TERMINAL_INTERACTIVE_SESSION_STATUSES,
 )
-from runtime_hosting.ssh import MAX_PTY_WRITE_BYTES, SSHSessionUnavailable
+from runtime_hosting.ssh import SSHSessionUnavailable
+from ua_kernel.ssh_network import MAX_PTY_WRITE_BYTES
 from runtime_hosting.ssh_credentials import InvalidSSHCredentialValueError
 from runtime_hosting.ssh_operations import (
     MAX_BUNDLE_FILES,

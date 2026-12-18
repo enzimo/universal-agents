@@ -210,7 +210,7 @@ def failing_agent(task_manager: TaskManager, monkeypatch) -> SimpleNamespace:
     agent.notify_context_after_turn = AsyncMock()
     agent.stores = AgentStoreRegistry()
     agent.team_id, agent.named_agent_type = "team", "ResearchAgent"
-    monkeypatch.setattr("custom_agents.turn_failure_runtime.finalize_conversation_turn", AsyncMock())
+    monkeypatch.setattr("custom_agents.conversation_runtime.finalize_conversation_turn", AsyncMock())
     return agent
 
 

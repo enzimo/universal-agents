@@ -45,10 +45,6 @@ import hashlib
 import logging
 from typing import Any, Mapping, Optional
 
-from custom_agents.context_debug_dump import (
-    merge_context_debug_dump_config,
-    prune_context_dumps,
-)
 from custom_agents.conversation_runtime import start_new_conversation
 from custom_agents.output_retention import (
     OutputRetentionResult,
@@ -56,7 +52,7 @@ from custom_agents.output_retention import (
     grace_notice,
     remove_old_outputs_and_record,
 )
-from custom_agents._ports import TEAM_IMPORT_REVIEW_CLEANUP_PORT
+from custom_agents._ports import OBSERVATION_TELEMETRY_PORT, TEAM_IMPORT_REVIEW_CLEANUP_PORT
 from custom_agents.scratch_retention import prune_scratch_folders
 from custom_agents.skill_installation import prune_expired_skill_staging
 from python_env_lifecycle import prune_request_environments
@@ -832,7 +828,8 @@ async def prune_context_dumps_for_maintenance(agent: Any, schedule_id: str) -> s
 
     from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
-    dump_config = merge_context_debug_dump_config(
+    observation = OBSERVATION_TELEMETRY_PORT.require()
+    dump_config = observation.merge_context_debug_dump_config(
         (getattr(agent, "debug", None) or {}).get("context_dump")
     )
     try:
@@ -850,7 +847,7 @@ async def prune_context_dumps_for_maintenance(agent: Any, schedule_id: str) -> s
         return "Context debug dump cleanup did not run because this runtime has no instance folder layout; report it."
     try:
         result = await asyncio.to_thread(
-            prune_context_dumps,
+            observation.prune_context_dumps,
             layout.diagnostics_dir / "context_dumps",
             retention_days=retention_days,
             logger=agent.logger,

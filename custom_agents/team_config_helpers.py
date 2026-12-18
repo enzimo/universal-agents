@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Iterable, Optional
 
-from custom_agents.agent_instructions import MESSAGE_FILL_NAME
+from ua_kernel.agent_constants import MESSAGE_FILL_NAME
 from custom_agents.default_tools import (
     DEFAULT_TOOLS_WITH_AUTHORIZATION,
     DEFAULT_TOOLS_WITHOUT_AUTHORIZATION,
@@ -12,7 +12,7 @@ from custom_agents.default_tools import (
 )
 from ua_kernel.provider_contract import dedupe_tools, tool_name
 from ua_kernel.access_tool_names import ACCESS_TOOL_NAMES
-from custom_agents.access_workflows import AUTHORIZATION_ONLY_WORKFLOW_TOOL_NAMES
+from ua_kernel.access_tool_names import AUTHORIZATION_ONLY_WORKFLOW_TOOL_NAMES
 from custom_agents.tool_presentation import INDEX_MECHANISM_TOOLS
 
 # Tools that make no sense with authorization off (decision D8, trusted

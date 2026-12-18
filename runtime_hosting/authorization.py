@@ -62,6 +62,9 @@ from custom_messages.contracts.execution_v1 import (
     SSHTargetStatus,
     utc_now,
 )
+from ua_kernel.ssh_network import (
+    SSH_SINGLE_REQUEST_ENDED_MESSAGE,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +73,6 @@ class ExecutionAuthorizationDenied(PermissionError):
     pass
 
 
-SSH_DISABLED_MESSAGE = "execution_control.ssh.enabled is false."
 SSH_DISABLED_NEXT_STEP = (
     "Ask an administrator or operator to set execution_control.ssh.enabled to true "
     "in instance_config.yaml before using brokered SSH."
@@ -85,13 +87,6 @@ def ssh_settings_unusable_next_step(config_path: str | None = None) -> str:
         f"Ask an administrator or operator to fix execution_control.ssh in {config_name} "
         "and save a valid configuration file, then retry."
     )
-
-
-class SSHDisabledError(RuntimeError):
-    """Raised when ``execution_control.ssh.enabled`` is false."""
-
-    def __init__(self, message: str = SSH_DISABLED_MESSAGE) -> None:
-        super().__init__(message)
 
 
 class SSHSettingsUnusableError(RuntimeError):
@@ -109,12 +104,6 @@ class SSHSettingsUnusableError(RuntimeError):
     @property
     def next_step(self) -> str:
         return ssh_settings_unusable_next_step(self.config_path)
-
-
-SSH_SINGLE_REQUEST_ENDED_MESSAGE = (
-    "This approval is for another request. Create a new session; "
-    "to keep its approval across messages, stage it with this_request_only=false."
-)
 
 
 class SSHCapability(StrEnum):
@@ -640,11 +629,8 @@ class ExecutionAccessGuard:
 __all__ = [
     "ExecutionAccessGuard",
     "ExecutionAuthorizationDenied",
-    "SSH_DISABLED_MESSAGE",
     "SSH_DISABLED_NEXT_STEP",
-    "SSHDisabledError",
     "SSHSettingsUnusableError",
-    "SSH_SINGLE_REQUEST_ENDED_MESSAGE",
     "SSHCallerContext",
     "SSHCapability",
     "ssh_settings_unusable_next_step",

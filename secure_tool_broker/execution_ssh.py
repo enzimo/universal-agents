@@ -49,15 +49,13 @@ from runtime_hosting.artifacts import FilesystemArtifactStore
 from runtime_hosting.authorization import (
     ExecutionAccessGuard,
     ExecutionAuthorizationDenied,
-    SSH_DISABLED_MESSAGE,
     SSH_DISABLED_NEXT_STEP,
     SSHCallerContext,
-    SSHDisabledError,
     SSHSettingsUnusableError,
 )
+from ua_kernel.ssh_network import SSH_DISABLED_MESSAGE, SSHDisabledError
 from custom_messages.contracts.execution_v1 import InteractiveSessionV1, OwnerScopeKind
 from runtime_hosting.ssh import (
-    MAX_PTY_WRITE_BYTES,
     CatalogSSHCredentialMaterialProvider,
     CompositeSSHCredentialMaterialProvider,
     ConfiguredSSHCredentialMaterialProvider,
@@ -68,6 +66,7 @@ from runtime_hosting.ssh import (
     SSHSettingsSyncOutcome,
     _await_shielded,
 )
+from ua_kernel.ssh_network import MAX_PTY_WRITE_BYTES
 from runtime_hosting.ssh_credentials import (
     InvalidSSHCredentialValueError,
     make_catalog_secret_resolver,

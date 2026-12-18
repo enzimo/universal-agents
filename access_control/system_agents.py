@@ -21,9 +21,10 @@ from typing import Any
 
 import yaml
 
+from ua_kernel.agent_constants import RELEASE_DEFINITION_ROOT
+
 logger = logging.getLogger(__name__)
 
-RELEASE_DEFINITION_ROOT = Path(__file__).resolve().parents[1] / "ua_definitions"
 _CATALOG_FILE = RELEASE_DEFINITION_ROOT / "agent_definitions" / "builtins.yaml"
 _BUNDLE_ROOT = RELEASE_DEFINITION_ROOT / "agent_bundles"
 SYSTEM_ACCESS_ROLE = "system"
@@ -63,4 +64,4 @@ def builtin_system_agent_types() -> frozenset[str]:
     return frozenset(found)
 
 
-__all__ = ["RELEASE_DEFINITION_ROOT", "SYSTEM_ACCESS_ROLE", "builtin_system_agent_types"]
+__all__ = ["SYSTEM_ACCESS_ROLE", "builtin_system_agent_types"]

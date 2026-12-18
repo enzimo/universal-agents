@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 from storage import sqlite_connection
 from secure_tool_broker.credential_expiry import format_utc_timestamp, is_expired
+from ua_kernel.credential_scopes import CredentialOwnerScope
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +24,6 @@ class CredentialCatalogReadError(RuntimeError):
     """Raised when an existing credential catalog database cannot be read."""
 
 
-_SCOPE_KINDS = {"user", "team", "system"}
 # How long a catalog statement waits for another writer's lock.
 _LOCK_WAIT_MS = 10_000
 DROPPED_DELETE_QUEUED_BY_FORM = "form"
@@ -36,41 +36,6 @@ VALID_DROPPED_DELETE_QUEUED_BY = frozenset(
         DROPPED_DELETE_QUEUED_BY_AGENT_CAPTURE,
     }
 )
-
-
-@dataclass(frozen=True)
-class CredentialOwnerScope:
-    """Who owns a catalog row: a person, the team, or the broker itself.
-
-    There is no default owner. Every catalog read and write names one, from the
-    signed tool context or an account link, so one person's credentials can
-    never land in another's rows by omission.
-    """
-
-    scope_kind: str
-    owner_id: str
-
-    def __post_init__(self) -> None:
-        kind = str(self.scope_kind or "").strip().lower()
-        owner = str(self.owner_id or "").strip()
-        if kind not in _SCOPE_KINDS:
-            raise ValueError(f"Unsupported credential scope: {kind or '<empty>'}")
-        if not owner or len(owner) > 192 or any(ord(char) < 32 or ord(char) == 127 for char in owner):
-            raise ValueError("credential owner_id must be a stable non-empty identifier without control characters")
-        object.__setattr__(self, "scope_kind", kind)
-        object.__setattr__(self, "owner_id", owner)
-
-    @classmethod
-    def user(cls, canonical_user_id: str) -> "CredentialOwnerScope":
-        return cls("user", canonical_user_id)
-
-    @classmethod
-    def team(cls, team_id: str) -> "CredentialOwnerScope":
-        return cls("team", team_id)
-
-    @classmethod
-    def system(cls, owner_id: str = "broker") -> "CredentialOwnerScope":
-        return cls("system", owner_id)
 
 
 @dataclass(frozen=True)
@@ -1011,7 +976,6 @@ __all__ = [
     "CatalogEntryRow",
     "CredentialCatalogReadError",
     "CredentialCatalogStore",
-    "CredentialOwnerScope",
     "DROPPED_DELETE_QUEUED_BY_AGENT_CAPTURE",
     "DROPPED_DELETE_QUEUED_BY_FORM",
     "DROPPED_DELETE_QUEUED_BY_TRANSFER_IMPORT",

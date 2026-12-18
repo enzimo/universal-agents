@@ -1643,7 +1643,7 @@ def outcome_for(agent: Any, run: ToolSetupRunV1) -> dict[str, Any]:
     return outcome(run, _names(agent, run))
 
 
-async def _advance_expired_tool_setup_run(
+async def advance_expired_tool_setup_run(
     owner_agent: Any,
     expired_result: ToolSetupResultV1,
     task_id: str,
@@ -1672,6 +1672,7 @@ __all__ = [
     "RUN_SAVE_ATTEMPTS",
     "UNREADABLE_SETUP_RUN_MESSAGE",
     "advance",
+    "advance_expired_tool_setup_run",
     "apply_page_result",
     "complete_access_steps",
     "complete_open_access_steps_for_task",

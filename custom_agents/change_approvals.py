@@ -213,14 +213,14 @@ class HistoryCleanupChanges:
         return change_id.startswith("history_cleanup_")
 
     def describe(self, agent: Any, change_id: str) -> ChangeProposalV1:
-        from custom_agents.history_cleanup import HistoryCleanupService
+        from custom_agents._ports import CONVERSATION_TURN_PORT
 
-        return HistoryCleanupService(agent).describe(change_id)
+        return CONVERSATION_TURN_PORT.require().create_history_cleanup_service(agent).describe(change_id)
 
     def apply(self, agent: Any, change_id: str, approval: ChangeApproval) -> dict[str, Any]:
-        from custom_agents.history_cleanup import HistoryCleanupService
+        from custom_agents._ports import CONVERSATION_TURN_PORT
 
-        return HistoryCleanupService(agent).apply(change_id, approval)
+        return CONVERSATION_TURN_PORT.require().create_history_cleanup_service(agent).apply(change_id, approval)
 
 
 async def _after_team_skill_change(agent: Any, result: dict[str, Any], verb: str, operation: Any) -> dict[str, Any]:

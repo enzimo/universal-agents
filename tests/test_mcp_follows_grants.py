@@ -94,7 +94,7 @@ from secure_tool_broker.credential_catalog import (
     CredentialCatalog,
     save_catalog,
 )
-from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from mcp_control.broker_config import BrokerMCPConfig
 from secure_tool_broker.mcp_runtime import BrokerMCPRuntime
 from secure_tool_broker.service import SecureToolBrokerService

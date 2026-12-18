@@ -1,12 +1,3 @@
-from enum import StrEnum
-
-
-class MESSAGE_FILL_NAME(StrEnum):
-    SELF_AGENT_STATUS = "{{self_agent_status}}"
-    AGENT_LIST = "{{agent_list}}"
-    TEAM_ID = "{{team_id_undefined}}"
-
-
 # Access guidance for every agent (access plan section 10). Removed with the
 # "## Access" section when authorization is off, where these tools do not exist.
 ACCESS_PROMPT_SECTION = "## Access"

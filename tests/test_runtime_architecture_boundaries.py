@@ -2277,6 +2277,21 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "ExternalSkillsSyncError": "ua_kernel.ports.skills",
     "ExternalSkillRepositoryResult": "ua_kernel.ports.skills",
     "ExternalSkillsSyncResult": "ua_kernel.ports.skills",
+    "TurnActionRefused": "ua_kernel.turn_errors",
+    "TurnEnded": "ua_kernel.turn_errors",
+    "CredentialOwnerScope": "ua_kernel.credential_scopes",
+    "PROCESS_RUN_ID_ENV": "ua_kernel.ssh_network",
+    "MAX_PTY_WRITE_BYTES": "ua_kernel.ssh_network",
+    "SSH_DISABLED_MESSAGE": "ua_kernel.ssh_network",
+    "SSHDisabledError": "ua_kernel.ssh_network",
+    "SSH_SINGLE_REQUEST_ENDED_MESSAGE": "ua_kernel.ssh_network",
+    "AUTHORIZATION_ONLY_WORKFLOW_TOOL_NAMES": "ua_kernel.access_tool_names",
+    "WORKFLOW_BATCH_TOOL_NAME": "ua_kernel.access_tool_names",
+    "RELEASE_DEFINITION_ROOT": "ua_kernel.agent_constants",
+    "MESSAGE_FILL_NAME": "ua_kernel.agent_constants",
+    "CompactionResult": "ua_kernel.ports.conversation",
+    "CONVERSATION_ATTACHMENTS_SECTION": "ua_kernel.ports.conversation",
+    "CONTEXT_DEBUG_DUMP_INVOCATION_KEY": "ua_kernel.ports.observation",
 }
 
 
@@ -4738,6 +4753,31 @@ def test_every_port_slot_is_registered_in_runtime_wiring() -> None:
     assert not reachability_gaps, "PortSlot required_for reachability gap(s):\n" + "\n".join(reachability_gaps)
     stale_allowlist = sorted(set(_PORT_SLOT_UNREACHABLE_ALLOWLIST) - used_allowlist)
     assert not stale_allowlist, f"Stale _PORT_SLOT_UNREACHABLE_ALLOWLIST entries — remove: {stale_allowlist}"
+
+
+def test_no_private_port_slot_impl_access_outside_port_slot() -> None:
+    """Forbid touching private PortSlot._impl outside ua_kernel/port_slot.py; use PortSlot.override() in tests (C44)."""
+    offenders: list[str] = []
+    for path in sorted(REPO_ROOT.rglob("*.py")):
+        if any(part in {".git", ".venv", "__pycache__", "target", "node_modules"} for part in path.parts):
+            continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        if rel in {"ua_kernel/port_slot.py", "tests/test_runtime_architecture_boundaries.py"}:
+            continue
+        tree = _parsed_ast(path)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr == "_impl":
+                offenders.append(f"{rel}:{node.lineno} accesses ._impl")
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "setattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value == "_impl"
+            ):
+                offenders.append(f"{rel}:{node.lineno} monkeypatches '_impl'")
+    assert offenders == [], "Use PortSlot.override() instead of accessing private _impl:\n" + "\n".join(offenders)
 
 
 def _script_module_map() -> dict[str, Path]:

@@ -623,14 +623,14 @@ async def test_apply_protocol1_task_steer_hold_refresh_release_and_c02_subtask_g
     # Intentionally turn mid-turn steering OFF to prove C02 still accepts session guidance on subtasks!
     from custom_agents._ports import PROTOCOL1_TASK_STEERING_PORT
 
-    prev_steering_impl = PROTOCOL1_TASK_STEERING_PORT._impl
-    PROTOCOL1_TASK_STEERING_PORT._impl = SimpleNamespace(
-        record_guidance_history=_rec_guidance,
-        saved_proactive_guidance=_saved_guidance,
-        mid_turn_steering_enabled=lambda _a: False,
-        apply_person_task_steer=_person_guidance,
-    )
-    try:
+    with PROTOCOL1_TASK_STEERING_PORT.override(
+        SimpleNamespace(
+            record_guidance_history=_rec_guidance,
+            saved_proactive_guidance=_saved_guidance,
+            mid_turn_steering_enabled=lambda _a: False,
+            apply_person_task_steer=_person_guidance,
+        )  # type: ignore[arg-type]
+    ):
         t0 = datetime.now(timezone.utc)
         # 1. Idle subtask hold emits immediate AND safe_point accounts!
         res1 = await apply_protocol1_task_steer(
@@ -875,8 +875,6 @@ async def test_apply_protocol1_task_steer_hold_refresh_release_and_c02_subtask_g
             and (e.details or {}).get("person_steering_id") == "ps_empty"
             for e in sub_info.task.execution_history
         )
-    finally:
-        PROTOCOL1_TASK_STEERING_PORT._impl = prev_steering_impl
 
 
 @pytest.mark.asyncio
@@ -930,9 +928,9 @@ async def test_handle_task_stop_wakes_held_worker_immediately_c09() -> None:
     )
     from custom_agents._ports import PROTOCOL1_TASK_STOP_PORT
 
-    prev_stop_impl = PROTOCOL1_TASK_STOP_PORT._impl
-    PROTOCOL1_TASK_STOP_PORT._impl = SimpleNamespace(stop_task_execution=_fake_stop_executor)
-    try:
+    with PROTOCOL1_TASK_STOP_PORT.override(
+        SimpleNamespace(stop_task_execution=_fake_stop_executor)  # type: ignore[arg-type]
+    ):
         outcome = await coord.handle_task_stop(
             DecodedTaskStop(
                 task_id="sub_stop_1",
@@ -953,5 +951,3 @@ async def test_handle_task_stop_wakes_held_worker_immediately_c09() -> None:
         assert outcome == "stopped"
         assert stopped_seen_inside_executor == [True]
         assert await asyncio.wait_for(wait_task, timeout=2.0) == "stopped"
-    finally:
-        PROTOCOL1_TASK_STOP_PORT._impl = prev_stop_impl

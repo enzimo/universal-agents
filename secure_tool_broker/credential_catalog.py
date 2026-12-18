@@ -73,7 +73,6 @@ from secure_tool_broker.credential_catalog_store import (
     DROPPED_DELETE_QUEUED_BY_FORM,
     CredentialCatalogReadError,
     CredentialCatalogStore,
-    CredentialOwnerScope,
     PendingCaptureNotice,
     PendingDroppedSealboxDelete,
     load_credential_readonly,
@@ -82,6 +81,7 @@ from secure_tool_broker.credential_catalog_store import (
     resolve_catalog_db_path,
     scan_all_credentials_readonly,
 )
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_state import (
     active_credential_owner_id,
     credential_owner_context,

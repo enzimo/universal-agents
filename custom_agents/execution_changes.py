@@ -50,7 +50,7 @@ from custom_messages.contracts.runtime_v1 import (
     AUTHORITY_MODE_PERSON_APPROVAL,
 )
 from id_generation import new_id
-from runtime_hosting.authorization import SSH_SINGLE_REQUEST_ENDED_MESSAGE, SSHDisabledError
+from ua_kernel.ssh_network import SSH_SINGLE_REQUEST_ENDED_MESSAGE, SSHDisabledError
 from custom_messages.contracts.execution_v1 import (
     AccessHolderV1,
     ActivationRecordV2,
@@ -84,9 +84,9 @@ from runtime_hosting.ssh_network import (
     SSHNetworkPolicy,
     validate_ssh_host,
 )
+from custom_agents._ports import BROKER_CREDENTIAL_METADATA_PORT
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from ua_kernel.instance_layout import RUNTIME_DIRNAME
-from secure_tool_broker.credential_catalog import read_credential_metadata_readonly
-from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
 
 logger = logging.getLogger(__name__)
 
@@ -257,7 +257,7 @@ class _ExecutionChanges:
     def _read_credential_metadata(
         self, credential_key: str, *, scope: CredentialOwnerScope
     ) -> dict[str, Any] | None:
-        return read_credential_metadata_readonly(
+        return BROKER_CREDENTIAL_METADATA_PORT.require().read_credential_metadata_readonly(
             credential_key,
             scope=scope,
             fallback_db_path=self.execution.config.credential_catalog_database_path,

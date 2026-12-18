@@ -43,7 +43,6 @@ from typing import TYPE_CHECKING, Any
 from custom_agents._ports import TURN_CONTEXT_PORT
 
 if TYPE_CHECKING:
-    from custom_agents.tool_loading import LoadedTools
     from ua_kernel.agent_roles import AgentContext
 
 
@@ -52,7 +51,7 @@ class StrandsParts:
     """One Strands agent with its loaded groups and tool-list sync (module docstring)."""
 
     agent: Any
-    loaded: LoadedTools
+    loaded: Any
     sync: Any
     generation: int = 0
     replace_before_next_turn: bool = False

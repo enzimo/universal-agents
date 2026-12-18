@@ -25,7 +25,7 @@ from custom_agents.schedule_store import (
     prepare_schedule_for_add,
     schedule_claim_scope_for_agent,
 )
-from custom_agents.turn_action_refusal import TurnActionRefused
+from ua_kernel.turn_errors import TurnActionRefused
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.enums import RequesterType

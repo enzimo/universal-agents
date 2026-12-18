@@ -199,9 +199,9 @@ def test_teamlead_goes_from_no_portainer_tool_to_boa_restarting_a_stack(world) -
     from secure_tool_broker.credential_catalog import CatalogCredential
     from secure_tool_broker.credential_catalog_store import (
         CredentialCatalogStore,
-        CredentialOwnerScope,
         resolve_catalog_db_path,
     )
+    from ua_kernel.credential_scopes import CredentialOwnerScope
 
     CredentialCatalogStore(resolve_catalog_db_path()).put_credential(
         CredentialOwnerScope.team(TEAM),
@@ -338,9 +338,9 @@ def test_tool_change_proposal_end_to_end_replaces_file_enforces_gate_and_outdate
     from secure_tool_broker.credential_catalog import CatalogCredential
     from secure_tool_broker.credential_catalog_store import (
         CredentialCatalogStore,
-        CredentialOwnerScope,
         resolve_catalog_db_path,
     )
+    from ua_kernel.credential_scopes import CredentialOwnerScope
 
     catalog_store = CredentialCatalogStore(resolve_catalog_db_path())
     for key in ("team_portainer", "team_portainer_gate"):

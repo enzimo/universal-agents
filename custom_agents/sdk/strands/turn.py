@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from custom_agents.turn_failure_runtime import UnroutableTaskInterruptError
 from custom_agents.task_wait_limit import TaskWaitLimitReached
-from custom_agents.turn_action_refusal import TurnActionRefused
+from ua_kernel.turn_errors import TurnActionRefused
 from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
 
 import asyncio
@@ -42,11 +42,6 @@ from pydantic import BaseModel, ValidationError
 from strands.agent.agent_result import AgentResult
 from strands.handlers.callback_handler import CompositeCallbackHandler
 
-from custom_agents.activity_callbacks import (
-    ActivityPhaseCallbackHandler,
-    TerminalReasoningCallbackHandler,
-    TerminalReasoningDiagnosticsCallbackHandler,
-)
 from custom_agents.tool_use_unwrap import NameResolver, StreamingToolUseUnwrapper
 from custom_agents.context_engine import (
     AssembledContext,
@@ -61,13 +56,12 @@ from custom_agents.context_recovery import (
     decide_provider_context_retry,
     max_total_recovery_attempts,
 )
-from custom_agents.context_debug_dump import ContextDebugDumpPlugin
 from custom_agents import model_failover_runtime
 from custom_agents.litellm_compatibility import (
     api_base_hostname,
     uses_litellm_compatible_schema,
 )
-from custom_agents.otel_runtime import start_runtime_span
+from ua_kernel.ports.observation import CONTEXT_DEBUG_DUMP_INVOCATION_KEY
 from ua_kernel.provider_errors import (
     ProviderConnectivityError,
     ProviderTimeoutError,
@@ -89,7 +83,11 @@ from custom_agents.structured_llm_messages import (
     ModelAgentTurnDecision,
     ModelWorkerTurnDecision,
 )
-from custom_agents._ports import TURN_CONTEXT_PORT
+from custom_agents._ports import (
+    CONVERSATION_TURN_PORT,
+    OBSERVATION_TELEMETRY_PORT,
+    TURN_CONTEXT_PORT,
+)
 from ua_kernel.ports.tool_stop import ToolStopHandle
 from custom_agents.tool_call_limits import (
     ToolCallLimitExceeded,
@@ -108,14 +106,6 @@ from custom_messages.contracts.envelope_v1 import (
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
-from custom_agents.conversation_attachments import (
-    UnavailableUpload,
-    UploadFolder,
-    locate_upload,
-)
-from custom_agents.conversation_runtime import (
-    maybe_notify_conversation_summary_trimmed,
-)
 from custom_messages.enums import ObjectiveWorkSessionStatus
 from custom_messages.enums import (
     MessageMetaType,
@@ -504,7 +494,7 @@ def _attachment_image_format(attachment: Any, path: Path) -> ImageFormat | None:
 
 async def _direct_image_input(
     attachment: UserTaskAttachment,
-    upload_folder: Optional[UploadFolder] = None,
+    upload_folder: Optional[Any] = None,
     *,
     task_id: str,
     conversation_id: Optional[str],
@@ -523,14 +513,15 @@ async def _direct_image_input(
     filename = attachment.filename or attachment_id or "image"
     content_type = _attachment_content_type(attachment)
     noted: dict[str, Any] = {"attachment_id": attachment_id, "filename": filename}
-    located = locate_upload(
+    conversation_port = CONVERSATION_TURN_PORT.require()
+    located = conversation_port.locate_upload(
         attachment,
         upload_folder,
         task_id=task_id,
         conversation_id=conversation_id,
         blob_store=blob_store,
     )
-    if isinstance(located, UnavailableUpload):
+    if conversation_port.is_unavailable_upload(located):
         return [], {**noted, "status": "skipped", "reason": located.reason}
     image_format = _attachment_image_format(attachment, located.path)
     if image_format is None:
@@ -828,7 +819,7 @@ class LLMTurnExecutor:
         settings: Callable[[], TurnRuntimeSettings],
         model: Callable[[], Agent | None],
         context: Callable[[], ContextEngine | None],
-        debug_dump: Callable[[], ContextDebugDumpPlugin | None],
+        debug_dump: Callable[[], Any],
         logger: logging.Logger,
         tasks: TurnTaskOperations,
         effects: TurnRuntimeEffects,
@@ -1110,12 +1101,10 @@ class LLMTurnExecutor:
         with SHA-256 and size verification (``_direct_image_input``).
         """
 
-        from custom_agents.conversation_attachments import resolve_agent_blob_store
-
         images = self._direct_images(msg_content)
         if not images:
             return [], []
-        blob_store, _loop = resolve_agent_blob_store(self.settings)
+        blob_store, _loop = CONVERSATION_TURN_PORT.require().resolve_agent_blob_store(self.settings)
         task_id = str(getattr(msg_content, "task_id", "") or "")
         blocks: list[ContentBlock] = []
         diagnostics: list[dict[str, Any]] = []
@@ -1650,7 +1639,7 @@ class LLMTurnExecutor:
         incoming_content = getattr(request, "incoming_content", None)
         incoming_meta = getattr(request, "incoming_meta", None)
         incoming_header = getattr(request, "incoming_header", None)
-        return await maybe_notify_conversation_summary_trimmed(
+        return await CONVERSATION_TURN_PORT.require().maybe_notify_conversation_summary_trimmed(
             conversation_store=conversation_store,
             conversation_id=getattr(incoming_meta, "conversation_id", None),
             compaction_result=compaction_result,
@@ -2579,7 +2568,7 @@ class LLMTurnExecutor:
                     "model_id": self.settings.model_id,
                     "expected_tool_name": turn.turn_decision_tool_name,
                 },
-                ContextDebugDumpPlugin.INVOCATION_CONTEXT_KEY: {
+                CONTEXT_DEBUG_DUMP_INVOCATION_KEY: {
                     "agent_id": self.settings.id,
                     "agent_name": self.settings.name,
                     "named_agent_type": self.settings.named_agent_type,
@@ -2695,10 +2684,11 @@ class LLMTurnExecutor:
                 model_diagnostics.get("model_config_params"), max_chars=800
             ),
         )
+        observation_port = OBSERVATION_TELEMETRY_PORT.require()
         if terminal_reasoning_enabled:
-            callbacks.append(TerminalReasoningCallbackHandler())
+            callbacks.append(observation_port.create_terminal_reasoning_handler())
             callbacks.append(
-                TerminalReasoningDiagnosticsCallbackHandler(
+                observation_port.create_terminal_reasoning_diagnostics_handler(
                     logger=self.logger,
                     agent_id=self.settings.id,
                     task_id=turn.active_task_id,
@@ -2708,7 +2698,7 @@ class LLMTurnExecutor:
         turn.first_token_tracker = _FirstTokenTracker()
         callbacks.append(turn.first_token_tracker)
         callbacks.append(
-            ActivityPhaseCallbackHandler(
+            observation_port.create_activity_phase_handler(
                 emit_activity=self.effects.emit_activity_event,
                 task_id=turn.active_task_id,
                 resolve_name=self.resolve_tool_name,
@@ -2874,7 +2864,8 @@ class LLMTurnExecutor:
     async def _invoke_model(self, turn: _TurnState) -> None:
         from custom_agents.telemetry_capture import snapshot_strands_metrics
 
-        with start_runtime_span(
+        observation_port = OBSERVATION_TELEMETRY_PORT.require()
+        with observation_port.start_runtime_span(
             "process_llm_interaction",
             enabled=self.settings.otel_enabled and self.settings.otel_enable_traces,
             attributes=turn.span_attributes,
@@ -2928,7 +2919,7 @@ class LLMTurnExecutor:
                     call_error_kind: Optional[str] = None
                     invocation_span_attrs = {**turn.span_attributes, "ua.turn_id": call_turn_id}
                     defer_failed_telemetry = False
-                    with start_runtime_span(
+                    with observation_port.start_runtime_span(
                         "llm_invocation",
                         enabled=self.settings.otel_enabled and self.settings.otel_enable_traces,
                         attributes=invocation_span_attrs,

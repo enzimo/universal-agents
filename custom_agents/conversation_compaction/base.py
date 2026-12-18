@@ -6,6 +6,7 @@ from typing import Any, Mapping, Optional
 from default_values import CONVERSATION_COMPACTION_DEFAULTS, LLM_DEFAULTS
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.output_retention import SavedOutputRetention
+from ua_kernel.ports.conversation import CompactionResult
 
 
 @dataclass
@@ -31,18 +32,6 @@ class ConversationCompactionConfig:
     # Tells which offloaded outputs the retention deleted (custom_agents.output_retention);
     # without it every artifact reference is shown as stored.
     saved_outputs: Optional[SavedOutputRetention] = None
-
-
-@dataclass
-class CompactionResult:
-    compacted: bool
-    token_estimate: int
-    prompt_context: str
-    context_epoch_id: Optional[str] = None
-    through_turn_index: Optional[int] = None
-    preserved_suffix_start_turn: Optional[int] = None
-    summary_trimmed: bool = False
-    summary_trim_already_warned: bool = False
 
 
 class ConversationCompactor(ABC):

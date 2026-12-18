@@ -69,10 +69,10 @@ from secure_tool_broker.credential_catalog import (
 )
 from secure_tool_broker.credential_catalog_store import (
     CredentialCatalogStore,
-    CredentialOwnerScope,
     SealboxTenantMapping,
     resolve_catalog_db_path,
 )
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_expiry import is_expired, parse_utc_timestamp
 from secure_tool_broker.credential_links import (
     active_links_for_credential,

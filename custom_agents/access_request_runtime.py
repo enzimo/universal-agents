@@ -48,7 +48,7 @@ import logging
 from datetime import datetime, timezone
 from functools import partial
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from access_control.requests import refused_when_applied_text
 from custom_agents.pending_work_runtime import schedule_pending_work
@@ -71,9 +71,6 @@ from custom_messages.enums import (
     TaskSteeringStatus,
     TaskSteeringType,
 )
-
-if TYPE_CHECKING:
-    from custom_agents.protocol1_control_work import DecodedAccessDecision
 
 logger = logging.getLogger(__name__)
 
@@ -287,7 +284,7 @@ async def _build_access_resume_directive(
     )
 
 
-def _decided_request_for_decision(agent: Any, decision: DecodedAccessDecision) -> AccessRequestV1 | None:
+def _decided_request_for_decision(agent: Any, decision: Any) -> AccessRequestV1 | None:
     """Load and verify the stored ``AccessRequestV1`` named by ``decision`` (trusting only the store)."""
 
     from custom_agents.access_runtime import AuthorizationOff, runtime_requests
@@ -423,7 +420,7 @@ async def _resume_live_interrupt(
 async def handle_access_decision(
     agent: Any,
     *,
-    decision: DecodedAccessDecision,
+    decision: Any,
     pending_takeover_from_holder: str | None = None,
 ) -> str:
     """Resume the task waiting on a verified protocol 1 ``access.decision`` (A3, C02, C04, Phase 4 Step 7 R2)."""

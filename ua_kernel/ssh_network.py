@@ -1,10 +1,25 @@
-"""Pure SSH hostname validation shared by runtime settings and SSH network enforcement."""
+"""Pure SSH hostname validation and shared execution/SSH contract constants."""
 
 from __future__ import annotations
 
 import re
 
 _HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+PROCESS_RUN_ID_ENV = "UA_PROCESS_RUN_ID"
+MAX_PTY_WRITE_BYTES = 65536
+SSH_DISABLED_MESSAGE = "execution_control.ssh.enabled is false."
+SSH_SINGLE_REQUEST_ENDED_MESSAGE = (
+    "This approval is for another request. Create a new session; "
+    "to keep its approval across messages, stage it with this_request_only=false."
+)
+
+
+class SSHDisabledError(RuntimeError):
+    """Raised when ``execution_control.ssh.enabled`` is false."""
+
+    def __init__(self, message: str = SSH_DISABLED_MESSAGE) -> None:
+        super().__init__(message)
 
 
 def normalize_ssh_hostname(raw_host: str) -> str:

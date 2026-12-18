@@ -18,30 +18,10 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from strands import Agent
 
-    from custom_agents.agent_host import AgentProcessHost
-    from custom_agents.agent_state_store import AgentStateStore
     from custom_agents.agent_team_runtime import LocalAgentTeamRuntime
-    from custom_agents.context_debug_dump import ContextDebugDumpPlugin
     from custom_agents.context_engine.base import ContextEngine
-    from custom_agents.conversation_compaction import ConversationCompactor
-    from custom_agents.conversation_store import ConversationStore
-    from custom_agents.conversation_summary import ConversationSummaryGenerator
-    from custom_agents.custody_loss import CustodyRelease
-    from custom_agents.execution_lanes_runtime import ParallelLanes
-    from custom_agents.lead_steering_runtime import LeadSteeringTurnCoordinator
-    from custom_agents.lease_loss_wind_down import LeaseLossWindDown
-    from custom_agents.liveness_observation import LivenessObservation
-    from custom_agents.mcp_server_tools import ServerFailures
-    from custom_agents.memory_review_store import MemoryReviewStore
     from custom_agents.person_model_runtime import PersonModelState
-    from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
-    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
-    from custom_agents.schedule_store import ScheduleStore
-    from custom_agents.skill_catalog_runtime import SkillCatalogRuntimeState
     from custom_agents.strands_parts import StrandsParts
-    from custom_agents.task_queue_notifications import QueuePressureNotifications
-    from custom_agents.task_steering_runtime import StrandsInterruptedTurnSession
-    from custom_agents.worker_steering_hold import WorkerHoldRegistry
     from custom_messages.contracts.task_v1 import TaskSteering
     from ua_kernel.ports.turn_context import TaskWork
     from runtime_hosting.agent_execution import AgentExecutionLanes
@@ -66,13 +46,13 @@ class _PydanticInstanceHolder:
 class AgentStoreRegistry(_PydanticInstanceHolder):
     """Persistence stores and repositories owned by a UniversalAgent instance."""
 
-    agent_state_store: AgentStateStore | None = None
-    schedule_store: ScheduleStore | None = None
-    conversation_store: ConversationStore | None = None
-    conversation_compactor: ConversationCompactor | None = None
+    agent_state_store: Any = None
+    schedule_store: Any = None
+    conversation_store: Any = None
+    conversation_compactor: Any = None
     conversation_artifact_offloader: Any = None
-    conversation_summary_generator: ConversationSummaryGenerator | None = None
-    memory_review_store: MemoryReviewStore | None = None
+    conversation_summary_generator: Any = None
+    memory_review_store: Any = None
     pinned_memory_repository: PinnedMemoryRepository | None = None
     knowledge_repository: KnowledgeRepository | None = None
     memory_graph_repository: MemoryGraphRepository | None = None
@@ -80,13 +60,13 @@ class AgentStoreRegistry(_PydanticInstanceHolder):
 
     def snapshot_llm_components(
         self,
-    ) -> tuple[ConversationCompactor | None, ConversationSummaryGenerator | None]:
+    ) -> tuple[Any, Any]:
         """Capture store-owned LLM components rebuilt on model/endpoint changes (C07)."""
         return (self.conversation_compactor, self.conversation_summary_generator)
 
     def restore_llm_components(
         self,
-        snapshot: tuple[ConversationCompactor | None, ConversationSummaryGenerator | None],
+        snapshot: tuple[Any, Any],
     ) -> None:
         """Restore store-owned LLM components after a failed model/endpoint rebuild (C07)."""
         self.conversation_compactor, self.conversation_summary_generator = snapshot
@@ -125,14 +105,14 @@ class AgentTurnExecutionState(_PydanticInstanceHolder):
     # parallel request (runtime_hosting.agent_execution, custom_agents.execution_lanes).
     execution_lanes: AgentExecutionLanes | None = None
     # The parallel lanes' Strands agents, workers and retries (custom_agents.execution_lanes_runtime).
-    parallel_lanes: ParallelLanes | None = None
-    interrupted_turn_sessions: dict[str, StrandsInterruptedTurnSession] = field(default_factory=dict)
+    parallel_lanes: Any = None
+    interrupted_turn_sessions: dict[str, Any] = field(default_factory=dict)
     pending_interrupt_responses: dict[str, TaskSteering] = field(default_factory=dict)
     pending_proactive_task_steering: dict[str, list[TaskSteering]] = field(default_factory=dict)
     processed_task_steering_ids: set[str] = field(default_factory=set)
     consumed_task_steering_ids: dict[str, set[str]] = field(default_factory=dict)
-    lead_steering_coordinator: LeadSteeringTurnCoordinator | None = None
-    worker_hold_registry: WorkerHoldRegistry | None = None
+    lead_steering_coordinator: Any = None
+    worker_hold_registry: Any = None
 
 
 @dataclass(slots=True, repr=False)
@@ -150,11 +130,11 @@ class AgentStrandsRuntimeState(_PydanticInstanceHolder):
     # A person's own model for the current turn (custom_agents.person_model_runtime).
     person_models: PersonModelState | None = None
     context_engine: ContextEngine | None = None
-    context_debug_dump_plugin: ContextDebugDumpPlugin | None = None
+    context_debug_dump_plugin: Any = None
     # MCP servers that failed to load, shared by all its Strands agents (mcp_server_tools.ServerFailures).
-    mcp_server_failures: ServerFailures | None = None
+    mcp_server_failures: Any = None
     skills_fingerprint: tuple[tuple[str, int, int], ...] | None = None
-    skill_catalog_runtime_state: SkillCatalogRuntimeState | None = None
+    skill_catalog_runtime_state: Any = None
     configured_model_provider: str | None = None
     configured_model_id: str | None = None
     persistent_model_capabilities: dict[str, Any] | None = None
@@ -167,7 +147,7 @@ class AgentStrandsRuntimeState(_PydanticInstanceHolder):
         Agent | None,
         StrandsParts | None,
         int,
-        ContextDebugDumpPlugin | None,
+        Any,
         tuple[tuple[str, int, int], ...] | None,
     ]:
         """Capture Strands runtime parts rebuilt on model/endpoint changes (C07)."""
@@ -189,7 +169,7 @@ class AgentStrandsRuntimeState(_PydanticInstanceHolder):
             Agent | None,
             StrandsParts | None,
             int,
-            ContextDebugDumpPlugin | None,
+            Any,
             tuple[tuple[str, int, int], ...] | None,
         ],
     ) -> None:
@@ -209,18 +189,18 @@ class AgentStrandsRuntimeState(_PydanticInstanceHolder):
 class AgentProtocol1Collaborators(_PydanticInstanceHolder):
     """Protocol 1 host, work bridge, custody, and local-team runtime collaborators."""
 
-    agent_host: AgentProcessHost | None = None
-    work_bridge: AgentProtocol1WorkBridge | None = None
-    custody_coordinator: Protocol1CustodyCoordinator | None = None
+    agent_host: Any = None
+    work_bridge: Any = None
+    custody_coordinator: Any = None
     # Saved work this agent released after another agent took it over
     # (custom_agents.custody_loss); set when the agent connects.
-    custody_release: CustodyRelease | None = None
+    custody_release: Any = None
     local_team_runtime: LocalAgentTeamRuntime | None = None
     worker_launch: Any = None
     worker_ready: bool = False
-    queue_pressure_notifications: QueuePressureNotifications | None = None
+    queue_pressure_notifications: Any = None
     # Set once this worker loses its launch lease; see lease_loss_wind_down.
-    lease_loss_wind_down: LeaseLossWindDown | None = None
+    lease_loss_wind_down: Any = None
 
 
 @dataclass(slots=True, repr=False)
@@ -248,7 +228,7 @@ class AgentWorkerPoolState(_PydanticInstanceHolder):
 class AgentRuntimeHousekeepingState(_PydanticInstanceHolder):
     """Liveness, team directory, periodic sweep, and stop-reason tracking state."""
 
-    liveness_observation: LivenessObservation | None = None
+    liveness_observation: Any = None
     agent_id_by_name: dict[str, str] = field(default_factory=dict)
     # Names two live agents share now, with their holders (custom_agents.team_directory).
     ambiguous_team_names: dict[str, tuple[str, ...]] = field(default_factory=dict)

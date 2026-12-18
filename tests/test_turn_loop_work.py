@@ -18,7 +18,8 @@ from typing import Any
 import pytest
 
 from custom_agents import turn_registry
-from custom_agents.turn_registry import TurnEnded, end_turn, run_on_turn_loop, start_turn
+from custom_agents.turn_registry import end_turn, run_on_turn_loop, start_turn
+from ua_kernel.turn_errors import TurnEnded
 from custom_tools.runtime_context import task_work
 from ua_kernel.ports.turn_context import TaskWork
 from tests.task_work_support import turn_agent

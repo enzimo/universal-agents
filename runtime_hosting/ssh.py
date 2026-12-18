@@ -31,11 +31,14 @@ from runtime_hosting.artifacts import ArtifactStore
 from runtime_hosting.authorization import (
     ExecutionAccessGuard,
     ExecutionAuthorizationDenied,
-    SSH_DISABLED_MESSAGE,
     SSHCallerContext,
     SSHCapability,
-    SSHDisabledError,
     SSHSettingsUnusableError,
+)
+from ua_kernel.ssh_network import (
+    MAX_PTY_WRITE_BYTES,
+    SSH_DISABLED_MESSAGE,
+    SSHDisabledError,
 )
 from custom_messages.contracts.execution_v1 import (
     ArtifactKind,
@@ -109,7 +112,6 @@ _DEFAULT_MAX_CONCURRENT_COMMANDS_PER_SESSION = 4
 _DEFAULT_MAX_CONCURRENT_COMMANDS_PER_BROKER = 16
 _MONITOR_MAX_CONSECUTIVE_FAILURES = 3
 _STDIN_WRITE_CHUNK_BYTES = 65_536
-MAX_PTY_WRITE_BYTES = 65_536
 _PTY_WRITE_CHUNK_BYTES = 8_192
 _DEFAULT_PTY_WRITE_TIMEOUT_SECONDS = 10.0
 _REMOTE_SIGNALLED_TERMINATION_NOTE = (
@@ -3716,7 +3718,6 @@ __all__ = [
     "CatalogSSHCredentialMaterialProvider",
     "CompositeSSHCredentialMaterialProvider",
     "ConfiguredSSHCredentialMaterialProvider",
-    "MAX_PTY_WRITE_BYTES",
     "PinnedSSHTargetKey",
     "SSHBundleUploadResult",
     "SSHCommandResult",

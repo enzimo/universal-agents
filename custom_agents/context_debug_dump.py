@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, ClassVar, Optional
 
 from ua_kernel import safe_open
+from ua_kernel.ports.observation import CONTEXT_DEBUG_DUMP_INVOCATION_KEY
 from ua_kernel.safe_open import UnsafePath
 from custom_agents.context_engine.base import AssembledContext, ContextAssemblyRequest
 from old_file_cleanup import (
@@ -948,7 +949,7 @@ class ContextDebugDumpWriter:
 class ContextDebugDumpPlugin:
     """Context-engine plugin that owns context debug dump lifecycle calls."""
 
-    INVOCATION_CONTEXT_KEY = "universal_agents.context_debug"
+    INVOCATION_CONTEXT_KEY = CONTEXT_DEBUG_DUMP_INVOCATION_KEY
 
     def __init__(
         self,

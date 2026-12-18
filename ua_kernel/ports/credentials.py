@@ -1,8 +1,12 @@
-"""Cross-layer port Protocol for broker-owned credential resolution (P33c)."""
+"""Cross-layer port Protocols for broker-owned credential resolution and metadata reads (P33c, CP6a)."""
 
 from __future__ import annotations
 
-from typing import Protocol
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Protocol
+
+from ua_kernel.credential_scopes import CredentialOwnerScope
 
 
 class BrokerCredentialResolutionPort(Protocol):
@@ -20,4 +24,20 @@ class BrokerCredentialResolutionPort(Protocol):
         """Resolve one SSH credential field for ``owner_scope_kind`` or return ``None`` when unset."""
 
 
-__all__ = ["BrokerCredentialResolutionPort"]
+class BrokerCredentialMetadataPort(Protocol):
+    """Port implemented by ``secure_tool_broker.credential_catalog`` (DP6) for metadata-only reads."""
+
+    def read_credential_metadata_readonly(
+        self,
+        credential_key: str,
+        *,
+        scope: CredentialOwnerScope,
+        fallback_db_path: Path | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None: ...
+
+
+__all__ = [
+    "BrokerCredentialMetadataPort",
+    "BrokerCredentialResolutionPort",
+]
