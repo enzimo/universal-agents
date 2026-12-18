@@ -57,6 +57,7 @@ STRICT_PORT_MYPY_TARGETS: tuple[str, ...] = (
     "storage/schedule_ids.py",
     "storage/stuck_work_types.py",
     "storage/task_activity_types.py",
+    "storage/team_custody_fsm.py",
     "storage/team_custody_rules.py",
     "storage/work_ledger_types.py",
     "runtime_settings/_ports.py",
