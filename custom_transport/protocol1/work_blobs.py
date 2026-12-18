@@ -21,12 +21,19 @@ from __future__ import annotations
 import hmac
 import json
 import re
+from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence
 
 from custom_messages.contracts.attachments_v1 import (
     AttachmentKind,
     AttachmentStorageRef,
     UserTaskAttachment,
+)
+from custom_messages.contracts.knowledge_view_v1 import (
+    KnowledgeView,
+    KnowledgeViewValidationError,
+    decode_knowledge_view,
+    encode_knowledge_view,
 )
 from custom_messages.contracts.replied_message_v1 import (
     RepliedMessage,
@@ -246,11 +253,31 @@ def _json_utf8_bytes(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
+@dataclass(frozen=True)
+class EncodedRootRequest:
+    """Result of encoding a root request inline or offloading it to ``work.root_request``."""
+
+    instructions: str
+    replied_message: Optional[RepliedMessage]
+    knowledge_view: Optional[KnowledgeView]
+    root_request_blob: Optional[dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class RootRequestBlobPayload:
+    """Verified payload restored from a ``work.root_request`` blob in ``UA1_BLOBS``."""
+
+    instructions: str
+    replied_message: Optional[dict[str, Any]]
+    knowledge_view: Optional[dict[str, Any]] = None
+
+
 def needs_root_request_blob(
     instructions: str,
     replied_message: Optional[RepliedMessage] = None,
     *,
     attachments: Sequence[Mapping[str, Any]] = (),
+    knowledge_view: Optional[KnowledgeView] = None,
 ) -> bool:
     """Whether a root request must offload to ``work.root_request`` (char limit or UTF-8 byte budget, F27)."""
 
@@ -260,6 +287,9 @@ def needs_root_request_blob(
     encoded_replied = encode_replied_message(replied_message)
     if encoded_replied is not None:
         total_bytes += _json_utf8_bytes(encoded_replied)
+    encoded_view = encode_knowledge_view(knowledge_view)
+    if encoded_view is not None:
+        total_bytes += _json_utf8_bytes(encoded_view)
     if attachments:
         total_bytes += _json_utf8_bytes(list(attachments))
     return total_bytes > INLINE_ROOT_REQUEST_MAX_JSON_BYTES
@@ -270,6 +300,7 @@ def needs_answer_text_blob(
     *,
     replied_message: Optional[RepliedMessage] = None,
     attachments: Sequence[Mapping[str, Any]] = (),
+    knowledge_view: Optional[KnowledgeView] = None,
 ) -> bool:
     """Whether a ``task.answer`` body text must offload to ``text_file`` (char limit or UTF-8 byte budget, F27)."""
 
@@ -281,6 +312,9 @@ def needs_answer_text_blob(
     encoded_replied = encode_replied_message(replied_message)
     if encoded_replied is not None:
         total_bytes += _json_utf8_bytes(encoded_replied)
+    encoded_view = encode_knowledge_view(knowledge_view)
+    if encoded_view is not None:
+        total_bytes += _json_utf8_bytes(encoded_view)
     if attachments:
         total_bytes += _json_utf8_bytes(list(attachments))
     return total_bytes > INLINE_ANSWER_MAX_JSON_BYTES
@@ -322,6 +356,7 @@ async def store_root_request_blob(
     owner: BlobOwner,
     instructions: str,
     replied_message: Optional[RepliedMessage] = None,
+    knowledge_view: Optional[KnowledgeView] = None,
 ) -> dict[str, Any]:
     """Store ``root_request.json`` in ``UA1_BLOBS`` and return its verified ``blob_ref`` (11A.5, C21)."""
 
@@ -329,10 +364,13 @@ async def store_root_request_blob(
         raise RuntimeError(
             "Storing work.root_request requires UA1_BLOBS, which is not configured on this host."
         )
-    blob_payload = {
+    blob_payload: dict[str, Any] = {
         "instructions": instructions,
         "replied_message": encode_replied_message(replied_message),
     }
+    encoded_view = encode_knowledge_view(knowledge_view)
+    if encoded_view is not None:
+        blob_payload["knowledge_view"] = encoded_view
     encoded_bytes = json.dumps(blob_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(encoded_bytes) > MAX_ROOT_REQUEST_BLOB_BYTES:
         raise BlobTooLarge(
@@ -353,17 +391,29 @@ async def encode_root_request_text(
     owner: BlobOwner,
     instructions: str,
     replied_message: Optional[RepliedMessage] = None,
+    knowledge_view: Optional[KnowledgeView] = None,
     attachments: Sequence[Mapping[str, Any]] = (),
-) -> tuple[str, Optional[RepliedMessage], Optional[dict[str, Any]]]:
+) -> EncodedRootRequest:
     """Keep root request inline when within char & UTF-8 byte budgets, else store full payload in ``UA1_BLOBS`` (F27)."""
 
-    if not needs_root_request_blob(instructions, replied_message, attachments=attachments):
-        return instructions, replied_message, None
+    if not needs_root_request_blob(
+        instructions,
+        replied_message,
+        attachments=attachments,
+        knowledge_view=knowledge_view,
+    ):
+        return EncodedRootRequest(
+            instructions=instructions,
+            replied_message=replied_message,
+            knowledge_view=knowledge_view,
+            root_request_blob=None,
+        )
     ref = await store_root_request_blob(
         blobs,
         owner=owner,
         instructions=instructions,
         replied_message=replied_message,
+        knowledge_view=knowledge_view,
     )
     inline_instructions = _truncate_utf8_with_suffix(
         instructions,
@@ -371,16 +421,32 @@ async def encode_root_request_text(
         max_bytes=OFFLOADED_PREVIEW_MAX_UTF8_BYTES,
         suffix=_ROOT_REQUEST_PREVIEW_SUFFIX,
     )
-    # Full replied_message is stored in root_request.json and restored on decode; omit inline copy
-    # so large multi-byte replied_message payloads never push the signed frame past MAX_FRAME_BYTES.
-    return inline_instructions, None, ref
+    # Full replied_message and knowledge_view are stored in root_request.json and restored on decode;
+    # omit inline copies so large multi-byte payloads never push the signed frame past MAX_FRAME_BYTES.
+    return EncodedRootRequest(
+        instructions=inline_instructions,
+        replied_message=None,
+        knowledge_view=None,
+        root_request_blob=ref,
+    )
+
+
+def _decode_blob_knowledge_view(raw_view: Any) -> Optional[dict[str, Any]]:
+    if raw_view is None:
+        return None
+    if not isinstance(raw_view, Mapping):
+        raise BlobCorrupted("work.root_request blob knowledge_view must be an object or null.")
+    try:
+        return encode_knowledge_view(decode_knowledge_view(raw_view))
+    except KnowledgeViewValidationError as exc:
+        raise BlobCorrupted(f"work.root_request blob knowledge_view is invalid: {exc}") from exc
 
 
 async def decode_root_request_blob(
     blobs: BlobStore,
     ref: Mapping[str, Any],
-) -> tuple[str, Optional[dict[str, Any]]]:
-    """Fetch, verify, and decode ``work.root_request`` back to ``(instructions, replied_message)``."""
+) -> RootRequestBlobPayload:
+    """Fetch, verify, and decode ``work.root_request`` back to ``RootRequestBlobPayload``."""
 
     raw = await fetch_verified_blob(
         blobs,
@@ -400,7 +466,12 @@ async def decode_root_request_blob(
     replied = parsed.get("replied_message")
     if replied is not None and not isinstance(replied, Mapping):
         raise BlobCorrupted("work.root_request blob replied_message must be an object or null.")
-    return instructions, (dict(replied) if isinstance(replied, Mapping) else None)
+    knowledge_view = _decode_blob_knowledge_view(parsed.get("knowledge_view"))
+    return RootRequestBlobPayload(
+        instructions=instructions,
+        replied_message=(dict(replied) if isinstance(replied, Mapping) else None),
+        knowledge_view=knowledge_view,
+    )
 
 
 async def encode_long_text_blob(
@@ -827,6 +898,7 @@ __all__ = [
     "INLINE_ROOT_REQUEST_MAX_JSON_BYTES",
     "INLINE_TEXT_MAX_CHARS",
     "MAX_ANSWER_TEXT_BLOB_BYTES",
+    "EncodedRootRequest",
     "MAX_CHECKPOINT_BLOB_BYTES",
     "MAX_OUTGOING_BLOB_BYTES",
     "MAX_ROOT_REQUEST_BLOB_BYTES",
@@ -834,6 +906,7 @@ __all__ = [
     "MAX_TEMPLATE_VARIANT_BLOB_BYTES",
     "MAX_TEMPLATE_VARIANT_JSON_DEPTH",
     "OFFLOADED_PREVIEW_MAX_UTF8_BYTES",
+    "RootRequestBlobPayload",
     "TEXT_PLAIN_MEDIA_TYPE",
     "attachment_to_blob_task_attachment",
     "blob_owner_from_authority",

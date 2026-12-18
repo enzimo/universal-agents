@@ -16,6 +16,7 @@ from assistant_gateway.application.transient_presentation import (
 
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.delivery_v1 import UserNotificationAttachment
+from custom_messages.contracts.knowledge_view_v1 import KnowledgeView
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.task_v1 import TaskQuery
 from id_generation import new_id
@@ -56,6 +57,7 @@ class GatewayApplicationResponse:
     attachments: tuple[UserNotificationAttachment, ...] = ()
     transcript_text: str | None = None
     transient_action: GatewayTransientAction | None = None
+    knowledge_view_sent: bool = False
 
 
 @dataclass(frozen=True)
@@ -220,6 +222,7 @@ class GatewayApplication(Protocol):
         task_query_id: str,
         response_text: str,
         replied_message: RepliedMessage | None = None,
+        knowledge_view: KnowledgeView | None = None,
         attachments: list[UserTaskAttachment] | None = None,
     ) -> GatewayApplicationResponse:
         """Answer the named question waiting in a chat, with the files the person sent with the answer."""
@@ -330,6 +333,7 @@ class GatewayApplication(Protocol):
         attachments: list[UserTaskAttachment] | None = None,
         query_handler: GatewayQueryHandler | None = None,
         replied_message: RepliedMessage | None = None,
+        knowledge_view: KnowledgeView | None = None,
     ) -> GatewayApplicationResponse:
         """Submit a normalized user message to the gateway application."""
 

@@ -25,7 +25,7 @@ from custom_agents.context_engine.thread_renderer import (
     BudgetedThreadContextRendererConfig,
 )
 from custom_agents._ports import CONVERSATION_ATTACHMENTS_PORT
-from custom_agents.context_engine._ports import FILTERED_TOOL_RESULT_CONTEXT_PORT
+from custom_agents._ports import FILTERED_TOOL_RESULT_CONTEXT_PORT
 from ua_kernel.ports.conversation import CONVERSATION_ATTACHMENTS_SECTION
 from ua_kernel.ports.conversation import CompactionResult
 from custom_agents.instance_delivery_context import build_instance_delivery_context

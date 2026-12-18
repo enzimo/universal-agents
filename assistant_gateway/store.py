@@ -342,6 +342,23 @@ class GatewayStateStore:
     def get_session_by_alias(self, session_alias: str) -> Optional[SessionRecord]:
         return self._repository.get_session_by_alias(session_alias)
 
+    def find_web_chat_session_by_alias_prefix(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        channel_name: str,
+        chat_id: str,
+        alias_prefix: str,
+        include_archived: bool = True,
+    ) -> Optional[SessionRecord]:
+        return self._repository.find_web_chat_session_by_alias_prefix(
+            owner_canonical_user_id=owner_canonical_user_id,
+            channel_name=channel_name,
+            chat_id=chat_id,
+            alias_prefix=alias_prefix,
+            include_archived=include_archived,
+        )
+
     def resolve_session_reference(
         self,
         reference: str,

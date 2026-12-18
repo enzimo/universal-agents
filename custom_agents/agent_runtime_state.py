@@ -137,6 +137,9 @@ class AgentTurnExecutionState(_PydanticInstanceHolder):
     pending_proactive_task_steering: dict[str, list[TaskSteering]] = field(default_factory=dict)
     processed_task_steering_ids: set[str] = field(default_factory=set)
     consumed_task_steering_ids: dict[str, set[str]] = field(default_factory=dict)
+    # Person steering sessions whose page view this turn's guidance block already
+    # showed, so the lead steering context does not repeat it (Protocol 1.4).
+    consumed_turn_guidance_view_sessions: dict[str, frozenset[str]] = field(default_factory=dict)
     lead_steering_coordinator: LeadSteeringCoordinatorHandle | None = None  # custom_agents.lead_steering_runtime.LeadSteeringTurnCoordinator
     worker_hold_registry: WorkerHoldRegistryHandle | None = None  # custom_agents.worker_steering_hold.WorkerHoldRegistry
 

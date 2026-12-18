@@ -15,6 +15,7 @@ from custom_agents._ports import (
     PROTOCOL1_WORK_HOOKS_PORT,
 )
 from ua_kernel.port_slot import PortSlot
+from ua_kernel.ports.errors import ProcessKind
 
 
 class _Protocol1TaskStopAdapter:
@@ -288,24 +289,25 @@ _PROTOCOL1_TOOL_SETUP_EXPIRY_ADAPTER = _Protocol1ToolSetupExpiryAdapter()
 _PROTOCOL1_WORK_HOOKS_ADAPTER = _Protocol1WorkHooksAdapter()
 _PROTOCOL1_RECOVERY_HOOKS_ADAPTER = _Protocol1RecoveryHooksAdapter()
 
-PROTOCOL1_HOOK_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
-    PROTOCOL1_TASK_STOP_PORT,
-    PROTOCOL1_ACCESS_DECISION_PORT,
-    PROTOCOL1_TASK_STEERING_PORT,
-    PROTOCOL1_TOOL_SETUP_EXPIRY_PORT,
-    PROTOCOL1_WORK_HOOKS_PORT,
-    PROTOCOL1_RECOVERY_HOOKS_PORT,
+_PROTOCOL1_HOOK_BINDINGS: tuple[tuple[PortSlot[Any], Any], ...] = (
+    (PROTOCOL1_TASK_STOP_PORT, _PROTOCOL1_TASK_STOP_ADAPTER),
+    (PROTOCOL1_ACCESS_DECISION_PORT, _PROTOCOL1_ACCESS_DECISION_ADAPTER),
+    (PROTOCOL1_TASK_STEERING_PORT, _PROTOCOL1_TASK_STEERING_ADAPTER),
+    (PROTOCOL1_TOOL_SETUP_EXPIRY_PORT, _PROTOCOL1_TOOL_SETUP_EXPIRY_ADAPTER),
+    (PROTOCOL1_WORK_HOOKS_PORT, _PROTOCOL1_WORK_HOOKS_ADAPTER),
+    (PROTOCOL1_RECOVERY_HOOKS_PORT, _PROTOCOL1_RECOVERY_HOOKS_ADAPTER),
+)
+
+PROTOCOL1_HOOK_PORT_SLOTS: tuple[PortSlot[Any], ...] = tuple(
+    slot for slot, _ in _PROTOCOL1_HOOK_BINDINGS
 )
 
 
-def wire_protocol1_hook_ports() -> None:
-    """Bind all relocated Protocol 1 hook PortSlots with stable singletons (A2, C07, CP5)."""
-    PROTOCOL1_TASK_STOP_PORT.bind(_PROTOCOL1_TASK_STOP_ADAPTER)
-    PROTOCOL1_ACCESS_DECISION_PORT.bind(_PROTOCOL1_ACCESS_DECISION_ADAPTER)
-    PROTOCOL1_TASK_STEERING_PORT.bind(_PROTOCOL1_TASK_STEERING_ADAPTER)
-    PROTOCOL1_TOOL_SETUP_EXPIRY_PORT.bind(_PROTOCOL1_TOOL_SETUP_EXPIRY_ADAPTER)
-    PROTOCOL1_WORK_HOOKS_PORT.bind(_PROTOCOL1_WORK_HOOKS_ADAPTER)
-    PROTOCOL1_RECOVERY_HOOKS_PORT.bind(_PROTOCOL1_RECOVERY_HOOKS_ADAPTER)
+def wire_protocol1_hook_ports(kind: ProcessKind | None = None) -> None:
+    """Bind relocated Protocol 1 hook PortSlots required for ``kind`` (A2, C07, CP5)."""
+    for slot, adapter in _PROTOCOL1_HOOK_BINDINGS:
+        if kind is None or kind in slot.required_for:
+            slot.bind(adapter)
 
 
 __all__ = [

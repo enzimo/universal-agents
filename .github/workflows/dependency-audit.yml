@@ -93,3 +93,24 @@ jobs:
       - name: Audit Photon sidecar production dependencies
         working-directory: assistant_gateway/interactive_apps/photon_sidecar
         run: npm audit --omit=dev --audit-level=moderate
+
+  knowledge-ui-audit:
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, Linux, X64, ua-light, ua-linux]
+    timeout-minutes: 30
+    steps:
+      - name: Require managed local runner
+        run: node -e "if (process.env.UA_CI_HOOK_VERSION !== '1' || process.env.UA_CI_PUBLIC_JOB_POLICY_VERSION !== '1' || process.env.UA_CI_BUILD_CACHE_VERSION !== '1') throw new Error('Install the reviewed CI cleanup hooks before running jobs')"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24.22.3"
+          package-manager-cache: false
+      - name: Install Knowledge UI production dependencies
+        working-directory: knowledge_ui
+        run: npm ci --omit=dev --no-audit --no-fund
+      - name: Audit Knowledge UI production dependencies
+        working-directory: knowledge_ui
+        run: npm audit --omit=dev --audit-level=moderate

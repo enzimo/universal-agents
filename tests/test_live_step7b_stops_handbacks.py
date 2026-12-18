@@ -53,11 +53,13 @@ from custom_agents.agent_runtime_state import (
 )
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.protocol1_control_work import (
-    STEERING_HOLD_APPLIED_EVENT,
-    STEERING_RELEASE_APPLIED_EVENT,
     DecodedTaskSteer,
     DecodedTaskStop,
     Protocol1ControlCoordinator,
+)
+from runtime_settings.requester_waits import (
+    STEERING_HOLD_APPLIED_EVENT,
+    STEERING_RELEASE_APPLIED_EVENT,
 )
 from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
 from custom_agents.protocol1_work import (

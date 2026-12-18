@@ -16,7 +16,8 @@ CONTRACT = Path(__file__).resolve().parents[1] / "contracts" / "messages" / "v1"
 
 
 def test_protocol_13_promotes_phase7_topologies_to_active() -> None:
-    assert kinds.PROTOCOL == "1.3"
+    major, minor = (int(part) for part in kinds.PROTOCOL.split(".", 1))
+    assert (major, minor) >= (1, 3)
     topologies_doc = yaml.safe_load((CONTRACT / "team-topologies.yaml").read_text(encoding="utf-8"))
     topos = topologies_doc["topologies"]
     assert topos["hub_and_spoke"]["status"] == "default"

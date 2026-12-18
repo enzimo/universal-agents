@@ -74,8 +74,8 @@ def _prepare_skills_mcp_process() -> None:
 
 def main() -> None:
     _prepare_skills_mcp_process()
-    # When run directly, use HTTP (sse) transport
-    run_tool_server(mcp, "sse", host=BIND_HOST, port=BIND_PORT)
+    # When run directly, use Streamable HTTP transport
+    run_tool_server(mcp, "streamable-http", host=BIND_HOST, port=BIND_PORT)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from custom_agents._agent_service_ports import (
     DefaultToolsCatalogPort,
+    FilteredToolResultContextPort,
     GeneratedAgentProvisioningPort,
     InternalImprovementSchedulePort,
     McpHostingAdminFactoryPort,
@@ -563,6 +564,7 @@ DEFAULT_TOOLS_CATALOG_PORT: PortSlot[DefaultToolsCatalogPort] = PortSlot(
         {
             ProcessKind.ADAPTER_HOST,
             ProcessKind.AGENT,
+            ProcessKind.AUTHORITY,
             ProcessKind.CLI,
             ProcessKind.EXECUTION_CONTROLLER,
             ProcessKind.GATEWAY,
@@ -1639,6 +1641,24 @@ COMMIT_FLUSH_PORT: PortSlot[CommitFlushPort] = PortSlot(
         }
     ),
 )
+FILTERED_TOOL_RESULT_CONTEXT_PORT: PortSlot[FilteredToolResultContextPort] = PortSlot(
+    "custom_agents.filtered_tool_result_context",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
 
 __all__ = [
     "AGENT_LIVENESS_PORT",
@@ -1654,6 +1674,7 @@ __all__ = [
     "DELEGATED_WORK_RUNTIME_PORT",
     "DELEGATION_PROBE_PORT",
     "EXECUTION_LANES_RUNTIME_PORT",
+    "FILTERED_TOOL_RESULT_CONTEXT_PORT",
     "FOLDER_POLICY_PORT",
     "GATEWAY_ATTACHMENT_READER_PORT",
     "GENERATED_AGENT_PROVISIONING_PORT",

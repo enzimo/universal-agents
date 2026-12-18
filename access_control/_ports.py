@@ -72,7 +72,6 @@ EXECUTION_CONTROL_SERVICE_FACTORY_PORT: PortSlot[ExecutionControlServiceFactoryP
         {
             ProcessKind.ADAPTER_HOST,
             ProcessKind.AGENT,
-            ProcessKind.BROKER,
             ProcessKind.CLI,
             ProcessKind.EXECUTION_CONTROLLER,
             ProcessKind.GATEWAY,
@@ -92,7 +91,6 @@ HISTORY_CLEANUP_PORT: PortSlot[HistoryCleanupPort] = PortSlot(
         {
             ProcessKind.ADAPTER_HOST,
             ProcessKind.AGENT,
-            ProcessKind.BROKER,
             ProcessKind.CLI,
             ProcessKind.EXECUTION_CONTROLLER,
             ProcessKind.GATEWAY,
@@ -112,7 +110,6 @@ RUNTIME_RESTART_SERVICE_PORT: PortSlot[RuntimeRestartServicePort] = PortSlot(
         {
             ProcessKind.ADAPTER_HOST,
             ProcessKind.AGENT,
-            ProcessKind.BROKER,
             ProcessKind.CLI,
             ProcessKind.EXECUTION_CONTROLLER,
             ProcessKind.GATEWAY,
@@ -132,7 +129,6 @@ RUNTIME_SETTINGS_SERVICE_PORT: PortSlot[RuntimeSettingsServicePort] = PortSlot(
         {
             ProcessKind.ADAPTER_HOST,
             ProcessKind.AGENT,
-            ProcessKind.BROKER,
             ProcessKind.CLI,
             ProcessKind.EXECUTION_CONTROLLER,
             ProcessKind.GATEWAY,
@@ -152,7 +148,6 @@ PEOPLE_DIRECTORY_LOOKUP_PORT: PortSlot[PeopleDirectoryLookupPort] = PortSlot(
         {
             ProcessKind.ADAPTER_HOST,
             ProcessKind.AGENT,
-            ProcessKind.BROKER,
             ProcessKind.CLI,
             ProcessKind.EXECUTION_CONTROLLER,
             ProcessKind.GATEWAY,
@@ -172,7 +167,6 @@ SKILL_ACQUISITION_PORT: PortSlot[SkillAcquisitionPort] = PortSlot(
         {
             ProcessKind.ADAPTER_HOST,
             ProcessKind.AGENT,
-            ProcessKind.BROKER,
             ProcessKind.CLI,
             ProcessKind.EXECUTION_CONTROLLER,
             ProcessKind.GATEWAY,

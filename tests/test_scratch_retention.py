@@ -13,7 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from storage.scratch_retention import SECONDS_PER_DAY, prune_scratch_folders
+from storage.scratch_retention import prune_scratch_folders
+from old_file_cleanup import SECONDS_PER_DAY
 from ua_kernel.instance_layout import InstanceLayout
 
 NOW = time.time()

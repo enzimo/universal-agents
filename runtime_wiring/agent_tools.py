@@ -33,6 +33,7 @@ from custom_tools._ports import (
 )
 from ua_kernel.instance_layout import InstanceLayout, WorkspaceScope
 from ua_kernel.port_slot import PortSlot
+from ua_kernel.ports.errors import ProcessKind
 from ua_kernel.ports.agent_catalog import AgentTypeCatalogSummary
 from ua_kernel.ports.folder_sandbox import FileWriteResultProtocol, PlannedFolderChecksView
 from ua_kernel.ports.sandbox import SandboxedCommandProtocol
@@ -505,7 +506,7 @@ class _ToolCatalogAdapter:
         payload: Mapping[str, Any],
         *,
         reason: str,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = 60.0,
     ) -> dict[str, Any]:
         from custom_tools import broker_execution_ssh
 
@@ -665,45 +666,36 @@ _TEAM_IMPORT_REVIEW_CLEANUP_ADAPTER = _TeamImportReviewCleanupAdapter()
 _RECORD_BUSY_ENRICHMENT_ADAPTER = _RecordBusyEnrichmentAdapter()
 _EXTERNAL_SKILLS_SYNC_ADAPTER = _ExternalSkillsSyncAdapter()
 
-AGENT_TOOLS_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
-    TURN_CONTEXT_PORT,
-    TOOL_CALL_SCOPE_PORT,
-    WORKSPACE_SCOPE_PORT,
-    TOOL_STOP_PORT,
-    FOLDER_POLICY_PORT,
-    SANDBOX_WORKSPACE_IO_PORT,
-    TOOL_CATALOG_PORT,
-    KNOWLEDGE_TOOL_PROVIDER_PORT,
-    GATEWAY_ATTACHMENT_READER_PORT,
-    TEAM_IMPORT_REVIEW_CLEANUP_PORT,
-    AGENT_CATALOG_LOOKUP_PORT,
-    AGENT_TYPE_SOURCE_PORT,
-    TOOLS_TURN_CONTEXT_PORT,
-    TOOLS_TOOL_STOP_PORT,
-    RECORD_BUSY_ENRICHMENT_PORT,
-    EXTERNAL_SKILLS_SYNC_PORT,
+_AGENT_TOOLS_BINDINGS: tuple[tuple[PortSlot[Any], Any], ...] = (
+    (TURN_CONTEXT_PORT, _TURN_CONTEXT_ADAPTER),
+    (TOOL_CALL_SCOPE_PORT, _TOOL_CALL_SCOPE_ADAPTER),
+    (WORKSPACE_SCOPE_PORT, _WORKSPACE_SCOPE_ADAPTER),
+    (TOOL_STOP_PORT, _TOOL_STOP_ADAPTER),
+    (FOLDER_POLICY_PORT, _FOLDER_POLICY_ADAPTER),
+    (SANDBOX_WORKSPACE_IO_PORT, _SANDBOX_WORKSPACE_IO_ADAPTER),
+    (TOOL_CATALOG_PORT, _TOOL_CATALOG_ADAPTER),
+    (KNOWLEDGE_TOOL_PROVIDER_PORT, _KNOWLEDGE_TOOL_PROVIDER_ADAPTER),
+    (GATEWAY_ATTACHMENT_READER_PORT, _GATEWAY_ATTACHMENT_READER_ADAPTER),
+    (TEAM_IMPORT_REVIEW_CLEANUP_PORT, _TEAM_IMPORT_REVIEW_CLEANUP_ADAPTER),
+    # Relocated from custom_agents/agent_catalog.py and custom_agents/strands_team.py (A2, C39).
+    (AGENT_CATALOG_LOOKUP_PORT, _lazy_lookup_agent_type_summary),
+    (AGENT_TYPE_SOURCE_PORT, _lazy_load_agent_type_map),
+    (TOOLS_TURN_CONTEXT_PORT, _TURN_CONTEXT_ADAPTER),
+    (TOOLS_TOOL_STOP_PORT, _TOOL_STOP_ADAPTER),
+    (RECORD_BUSY_ENRICHMENT_PORT, _RECORD_BUSY_ENRICHMENT_ADAPTER),
+    (EXTERNAL_SKILLS_SYNC_PORT, _EXTERNAL_SKILLS_SYNC_ADAPTER),
+)
+
+AGENT_TOOLS_PORT_SLOTS: tuple[PortSlot[Any], ...] = tuple(
+    slot for slot, _ in _AGENT_TOOLS_BINDINGS
 )
 
 
-def wire_agent_tools_ports() -> None:
-    """Bind all ``custom_agents`` <-> ``custom_tools``, CP4, and CP5 PortSlots."""
-    TURN_CONTEXT_PORT.bind(_TURN_CONTEXT_ADAPTER)
-    TOOL_CALL_SCOPE_PORT.bind(_TOOL_CALL_SCOPE_ADAPTER)
-    WORKSPACE_SCOPE_PORT.bind(_WORKSPACE_SCOPE_ADAPTER)
-    TOOL_STOP_PORT.bind(_TOOL_STOP_ADAPTER)
-    FOLDER_POLICY_PORT.bind(_FOLDER_POLICY_ADAPTER)
-    SANDBOX_WORKSPACE_IO_PORT.bind(_SANDBOX_WORKSPACE_IO_ADAPTER)
-    TOOL_CATALOG_PORT.bind(_TOOL_CATALOG_ADAPTER)
-    KNOWLEDGE_TOOL_PROVIDER_PORT.bind(_KNOWLEDGE_TOOL_PROVIDER_ADAPTER)
-    GATEWAY_ATTACHMENT_READER_PORT.bind(_GATEWAY_ATTACHMENT_READER_ADAPTER)
-    TEAM_IMPORT_REVIEW_CLEANUP_PORT.bind(_TEAM_IMPORT_REVIEW_CLEANUP_ADAPTER)
-    # Relocated from custom_agents/agent_catalog.py and custom_agents/strands_team.py (A2, C39).
-    AGENT_CATALOG_LOOKUP_PORT.bind(_lazy_lookup_agent_type_summary)
-    AGENT_TYPE_SOURCE_PORT.bind(_lazy_load_agent_type_map)
-    TOOLS_TURN_CONTEXT_PORT.bind(_TURN_CONTEXT_ADAPTER)
-    TOOLS_TOOL_STOP_PORT.bind(_TOOL_STOP_ADAPTER)
-    RECORD_BUSY_ENRICHMENT_PORT.bind(_RECORD_BUSY_ENRICHMENT_ADAPTER)
-    EXTERNAL_SKILLS_SYNC_PORT.bind(_EXTERNAL_SKILLS_SYNC_ADAPTER)
+def wire_agent_tools_ports(kind: ProcessKind | None = None) -> None:
+    """Bind ``custom_agents`` <-> ``custom_tools``, CP4, and CP5 PortSlots required for ``kind``."""
+    for slot, adapter in _AGENT_TOOLS_BINDINGS:
+        if kind is None or kind in slot.required_for:
+            slot.bind(adapter)
 
 
 __all__ = [

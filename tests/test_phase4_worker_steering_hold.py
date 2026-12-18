@@ -58,11 +58,10 @@ from custom_agents.agent_runtime_state import (
     AgentTurnExecutionState,
     AgentWorkerPoolState,
 )
-from custom_agents.protocol1_control_work import (
+from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
+from runtime_settings.requester_waits import (
     STEERING_HOLD_APPLIED_EVENT,
     STEERING_RELEASE_APPLIED_EVENT,
-    DecodedTaskSteer,
-    apply_protocol1_task_steer,
 )
 from custom_agents.protocol1_work import AgentProtocol1WorkBridge
 from custom_agents.runtime_recovery import _transition_recovered_tasks
@@ -85,18 +84,16 @@ from custom_agents.task_steering_runtime import (
     consume_pending_proactive_guidance_message,
 )
 from storage.thread_record_sql import TaskThreadRecordRow
-from storage.thread_records import (
-    DEFAULT_THREAD_TOPOLOGY,
-    ThreadRecordChanges,
-)
+from storage.thread_records import DEFAULT_THREAD_TOPOLOGY
+from storage.thread_record_sql import ThreadRecordChanges
 from custom_agents.worker_steering_hold import (
-    STEERING_HOLD_TIMED_OUT_LOCALLY_EVENT,
     WorkerHoldRegistry,
     WorkerSteeringHoldPlugin,
     attach_hold_registry_to_task_manager,
     get_worker_hold_registry,
     wait_for_steering_hold_before_commit,
 )
+from runtime_settings.requester_waits import STEERING_HOLD_TIMED_OUT_LOCALLY_EVENT
 from ua_kernel.agent_constants import HOLD_ENDED_WITHOUT_WORD_NOTE
 from custom_messages.contracts.access_v2 import (
     AccessLevel,

@@ -727,6 +727,7 @@ async def test_c21_short_person_request_materializes_root_request_blob_on_first_
 
     import base64
     import hashlib
+    import json
 
     from custom_agents.protocol1_work import dispatch_agent_protocol1_outbound
     from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader
@@ -802,8 +803,9 @@ async def test_c21_short_person_request_materializes_root_request_blob_on_first_
     assert put_calls == 1
     ref1 = sent_delegations[0]["root_request_blob_ref"]
     assert ref1 is not None
-    decoded_text, _ = await decode_root_request_blob(blobs, ref1)  # type: ignore[arg-type]
-    assert decoded_text == "Compare EU and US Q4 revenue."
+    decoded_root = await decode_root_request_blob(blobs, ref1)  # type: ignore[arg-type]
+    assert decoded_root.instructions == "Compare EU and US Q4 revenue."
+    assert decoded_root.knowledge_view is None
     assert root_meta.root_request_blob_ref == ref1
 
     # Second delegation reuses the cached root_request_blob_ref with ZERO extra blob uploads.
@@ -820,6 +822,57 @@ async def test_c21_short_person_request_materializes_root_request_blob_on_first_
     )
     assert put_calls == 1
     assert sent_delegations[1]["root_request_blob_ref"] == ref1
+
+    # C03/C38: materializing a short root task for delegation omits knowledge_view from root_request.json.
+    from custom_messages.contracts.knowledge_view_v1 import KnowledgeView, KnowledgeViewSelection
+
+    kv = KnowledgeView(
+        page="personal/private-notes",
+        revision=3,
+        title="Private Notes",
+        selection=KnowledgeViewSelection(text="Sensitive note", char_count=14, shortened=False),
+    )
+    root_kv_meta = MessageMeta(
+        gateway_context=GatewayContext(delivery_ref="dr_short_kv", canonical_user_id="alice")
+    )
+    root_kv_info = SimpleNamespace(
+        task=Task(
+            task_id="root-short-kv",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Check EU Q4 revenue.",
+            knowledge_view=kv,
+        ),
+        meta=root_kv_meta,
+    )
+    lead_kv = SimpleNamespace(
+        id="lead-1",
+        team_id="team-1",
+        is_team_lead=True,
+        protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
+        task_manager=SimpleNamespace(
+            get_task_info=lambda tid: root_kv_info if tid == "root-short-kv" else None,
+            runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda _tid: "root-short-kv"),
+        ),
+        named_agent_type_queue_map={"researcher": "team-1_researcher"},
+    )
+    sub_kv = Task(
+        task_id="sub-kv-1",
+        parent_task_id="root-short-kv",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Fetch EU numbers.",
+    )
+    assert await dispatch_agent_protocol1_outbound(
+        lead_kv,
+        envelope=SimpleNamespace(msg_content=sub_kv, msg_meta=MessageMeta(to_named_agent_type="researcher"), msg_header=sub_hdr),  # type: ignore[arg-type]
+        routing_key="team-1_researcher",
+    )
+    ref_kv = sent_delegations[-1]["root_request_blob_ref"]
+    assert ref_kv is not None
+    raw_kv_blob = json.loads((await blobs.get(ref_kv, max_bytes=1024 * 1024)).decode("utf-8"))
+    assert "knowledge_view" not in raw_kv_blob
+    decoded_kv_root = await decode_root_request_blob(blobs, ref_kv)  # type: ignore[arg-type]
+    assert decoded_kv_root.instructions == "Check EU Q4 revenue."
+    assert decoded_kv_root.knowledge_view is None
 
 
 def test_c22_oversized_delegation_and_open_forward_subtask_fail_during_turn_validation(

@@ -15,12 +15,12 @@ import pytest
 
 from access_control.authority_verifier import (
     AuthorityTokenVerifier,
-    IdentityRejected,
     REFUSAL_NO_TRUST_STORE,
     REFUSAL_UNKNOWN_ISSUER,
     get_process_verifier,
     set_process_verifier,
 )
+from ua_kernel.ports.identity import IdentityRejected
 from access_control.ownership import (
     request_context_id,
     sent_files_access,

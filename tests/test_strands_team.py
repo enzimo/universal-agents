@@ -23,8 +23,8 @@ def test_create_strands_agent_rejects_direct_mcp_without_instance_registry(
 ) -> None:
     runtime_profile = {
         "name": "skills_mcp",
-        "transport": "sse",
-        "server_url": "http://127.0.0.1:65535/sse",
+        "transport": "streamable_http",
+        "server_url": "http://127.0.0.1:65535/mcp",
         "tool_name_prefix": "skills_mcp",
         "include_tools": ["load_skill"],
     }

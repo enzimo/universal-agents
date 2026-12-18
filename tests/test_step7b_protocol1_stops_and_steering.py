@@ -19,14 +19,16 @@ import pytest
 from custom_agents.delegated_work_runtime import stop_delegated_task
 from custom_agents.orphaned_subtasks import stop_report_for_ended_parent
 from custom_agents.protocol1_control_work import (
-    STEERING_HOLD_APPLIED_EVENT,
-    STEERING_RELEASE_APPLIED_EVENT,
     Protocol1ControlCoordinator,
     build_task_steer_body,
     build_task_stop_body,
     decode_task_steer,
     decode_task_stop,
     deterministic_stop_id,
+)
+from runtime_settings.requester_waits import (
+    STEERING_HOLD_APPLIED_EVENT,
+    STEERING_RELEASE_APPLIED_EVENT,
 )
 from custom_agents.protocol1_custody_runtime import verify_requester_task_result_holder
 from custom_agents.protocol1_work import (

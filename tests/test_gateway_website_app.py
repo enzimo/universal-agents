@@ -185,7 +185,14 @@ class _FakeGateway:
         return self.waiting_question if session_key == "pending_session" else None
 
     async def reply_to_pending_query(
-        self, *, session_key: str, task_query_id: str, response_text: str, replied_message=None, attachments=None
+        self,
+        *,
+        session_key: str,
+        task_query_id: str,
+        response_text: str,
+        replied_message=None,
+        knowledge_view=None,
+        attachments=None,
     ):
         self.answer_attachments.append(list(attachments or []))
         self.replies_to_pending.append(
@@ -193,6 +200,7 @@ class _FakeGateway:
                 "session_key": session_key,
                 "task_query_id": task_query_id,
                 "response_text": response_text,
+                "knowledge_view": knowledge_view,
             }
         )
         return GatewayApplicationResponse(
@@ -200,6 +208,7 @@ class _FakeGateway:
             conversation_id="conv_pending",
             correlation_id="corr_pending",
             task_id="task_pending",
+            knowledge_view_sent=knowledge_view is not None,
         )
 
     async def send_user_message(self, text: str, **kwargs):
@@ -210,6 +219,7 @@ class _FakeGateway:
             correlation_id="corr_reply",
             task_id="task_reply",
             attachments=(),
+            knowledge_view_sent=kwargs.get("knowledge_view") is not None,
         )
 
     async def send_context_debug_dump_control(
@@ -1587,6 +1597,7 @@ async def test_internal_website_stop_passes_authenticated_canonical_user_id(
     config = _config(tmp_path)
     _enable_web_chat(config, monkeypatch)
     gateway = _FakeGateway()
+    gateway.delivery_repository = gateway.state_store.delivery_repository
     app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
 
     async with TestClient(TestServer(app.build_app())) as client:
@@ -2833,3 +2844,972 @@ async def test_web_chat_workspace_content_sandboxes_image_preview_but_keeps_pdf_
     assert pdf_resp.headers["Content-Disposition"] == "inline"
     assert pdf_resp.headers["X-Content-Type-Options"] == "nosniff"
     assert "Content-Security-Policy" not in pdf_resp.headers
+
+
+@pytest.mark.asyncio
+async def test_web_chat_ask_knowledge_view_routes_and_cross_language_fixtures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CP 4 (A5, C02, C06, C11, C12): all 5 Web Chat routes + cross-language fixture validation."""
+
+    from aiohttp import FormData
+    from assistant_gateway.application.website_application import (
+        WebChatThreadStatesV1,
+        WebTranscriptEventPageV1,
+        WebTranscriptMessageV1,
+    )
+    from custom_messages.contracts.control_v1 import (
+        KnowledgeCommandAction,
+        KnowledgeCommandPayload,
+        KnowledgeCommandResultPayload,
+        KnowledgeEditorPayload,
+        KnowledgePageDetailPayload,
+    )
+    from custom_messages.contracts.knowledge_view_v1 import KnowledgeView
+
+    fixture_path = Path(__file__).resolve().parent / "fixtures" / "knowledge_ask_wire.json"
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+
+    # C11: validate stored reply and event-stream page fixtures against real gateway Pydantic models.
+    reply_msg = WebTranscriptMessageV1.model_validate(fixture["stored_reply_with_citation"])
+    assert "/knowledge?space=team&page=release-process#rollback-steps" in reply_msg.content
+    event_page = fixture["event_stream_page"]
+    WebTranscriptEventPageV1.model_validate(
+        {
+            "schema_version": event_page["schema_version"],
+            "messages": event_page["messages"],
+            "next_cursor": event_page["next_cursor"],
+            "has_more": event_page["has_more"],
+        }
+    )
+    WebChatThreadStatesV1.model_validate(
+        {
+            "schema_version": event_page["schema_version"],
+            "threads_revision": event_page["threads_revision"],
+            "busy_session_keys": event_page["busy_session_keys"],
+            "open_request_session_keys": event_page["open_request_session_keys"],
+            "working": event_page["working"],
+            "coordination": event_page["coordination"],
+        }
+    )
+
+    config = _config(tmp_path)
+    _enable_web_chat(config, monkeypatch)
+    gateway = _FakeGateway()
+    gateway.delivery_repository = gateway.state_store.delivery_repository
+    knowledge_calls: list[tuple[str, KnowledgeCommandPayload]] = []
+
+    class _StubKnowledge:
+        enabled = True
+
+        async def run(self, context, payload: KnowledgeCommandPayload) -> KnowledgeCommandResultPayload:
+            knowledge_calls.append((str(context.canonical_user_id or ""), payload))
+            return KnowledgeCommandResultPayload(
+                action=KnowledgeCommandAction.READ,
+                page=KnowledgePageDetailPayload(
+                    space=payload.space,
+                    page=payload.page,
+                    title="Canonical Release Process",
+                    page_type="reference",
+                    summary="",
+                    tags=[],
+                    revision=6,
+                    status="active",
+                    updated_at_utc="2026-04-01T10:00:00Z",
+                    body="# Rollback steps\nRun the rollback playbook.",
+                    display_body="# Rollback steps\nRun the rollback playbook.",
+                    created_at_utc="2026-04-01T09:00:00Z",
+                    shown_revision=payload.revision,
+                    last_editor=KnowledgeEditorPayload(kind="person", label="You"),
+                ),
+            )
+
+    gateway.knowledge = _StubKnowledge()
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
+
+    async with TestClient(TestServer(app.build_app())) as client:
+        headers = await _signed_in(client)
+        created = await client.post("/api/web-chat/sessions", headers=headers)
+        assert created.status == 201
+        session_info = (await created.json())["session"]
+        session_key = session_info["session_key"]
+        conversation_id = session_info["conversation_id"]
+
+        # Route 1: New request using exact cross-language send_ask_request fixture shape.
+        assert set(fixture["send_ask_request"].keys()) == {
+            "session_key",
+            "client_request_id",
+            "message",
+            "knowledge_view",
+        }
+        ask_body = dict(fixture["send_ask_request"])
+        ask_body["session_key"] = session_key
+        resp = await client.post("/api/web-chat/chat", headers=headers, json=ask_body)
+        assert resp.status == 200
+        body = await resp.json()
+        assert body["knowledge_view_sent"] is True
+        # C02: Gateway replaced browser-supplied title with KnowledgeService.read title.
+        assert body["knowledge_view"]["title"] == "Canonical Release Process"
+        assert len(knowledge_calls) == 1
+        assert knowledge_calls[0][1].action is KnowledgeCommandAction.READ
+        assert knowledge_calls[0][1].space == "team"
+        assert knowledge_calls[0][1].page == "release-process"
+        assert knowledge_calls[0][1].revision == 4
+        dispatched_view = gateway.sent_user_messages[-1]["knowledge_view"]
+        assert isinstance(dispatched_view, KnowledgeView)
+        assert dispatched_view.page == "team/release-process"
+        assert dispatched_view.revision == 4
+        assert dispatched_view.title == "Canonical Release Process"
+        assert dispatched_view.selection is not None
+        assert dispatched_view.selection.text == "Run the rollback playbook before reopening writes."
+
+        # C12: Retry with identical client_request_id returns existing exchange WITHOUT calling KnowledgeService.read.
+        retry_resp = await client.post("/api/web-chat/chat", headers=headers, json=ask_body)
+        assert retry_resp.status == 200
+        assert len(knowledge_calls) == 1
+        assert len(gateway.sent_user_messages) == 1
+
+        # Route 2: Slash command ignores knowledge_view and does NO knowledge read (C06).
+        cmd_body = dict(ask_body)
+        cmd_body["client_request_id"] = "ask-cmd-1"
+        cmd_body["message"] = "/help"
+        cmd_resp = await client.post("/api/web-chat/chat", headers=headers, json=cmd_body)
+        assert cmd_resp.status == 200
+        cmd_json = await cmd_resp.json()
+        assert cmd_json["knowledge_view_sent"] is False
+        assert "knowledge_view" not in cmd_json
+        assert len(knowledge_calls) == 1
+
+        # Route 3: Progress query "?" ignores knowledge_view and does NO knowledge read (C06).
+        prog_body = dict(ask_body)
+        prog_body["client_request_id"] = "ask-prog-1"
+        prog_body["message"] = "?"
+        prog_resp = await client.post("/api/web-chat/chat", headers=headers, json=prog_body)
+        assert prog_resp.status == 200
+        prog_json = await prog_resp.json()
+        assert prog_json["knowledge_view_sent"] is False
+        assert gateway.sent_user_messages[-1].get("knowledge_view") is None
+        assert len(knowledge_calls) == 1
+
+        # Route 4: Answer to waiting question forwards canonical knowledge_view (C06).
+        async def _waiting(sk: str) -> str | None:
+            return "q-pending-1" if sk == session_key else None
+
+        gateway.waiting_question_id_for_session = _waiting  # type: ignore[assignment]
+        ans_body = dict(ask_body)
+        ans_body["client_request_id"] = "ask-ans-1"
+        ans_body["message"] = "This rollback paragraph"
+        ans_resp = await client.post("/api/web-chat/chat", headers=headers, json=ans_body)
+        assert ans_resp.status == 200
+        ans_json = await ans_resp.json()
+        assert ans_json["knowledge_view_sent"] is True
+        assert ans_json["knowledge_view"]["title"] == "Canonical Release Process"
+        assert len(knowledge_calls) == 2
+        assert gateway.replies_to_pending[-1]["knowledge_view"] == dispatched_view
+
+        # Route 5: Multipart upload + knowledge_view JSON string succeeds and forwards view with files.
+        async def _no_waiting(_sk: str) -> str | None:
+            return None
+
+        gateway.waiting_question_id_for_session = _no_waiting  # type: ignore[assignment]
+        form = FormData()
+        form.add_field("session_key", session_key)
+        form.add_field("conversation_id", conversation_id)
+        form.add_field("client_request_id", "ask-upload-1")
+        form.add_field("message", "Compare this file with the section")
+        form.add_field("knowledge_view", json.dumps(fixture["send_ask_request"]["knowledge_view"]))
+        form.add_field("file", b"notes", filename="notes.txt", content_type="text/plain")
+        mp_resp = await client.post("/api/web-chat/chat", headers=headers, data=form)
+        assert mp_resp.status == 200
+        mp_json = await mp_resp.json()
+        assert mp_json["knowledge_view_sent"] is True
+        assert len(knowledge_calls) == 3
+        assert gateway.sent_user_messages[-1]["knowledge_view"] == dispatched_view
+        assert len(gateway.sent_user_messages[-1]["attachments"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_web_chat_ask_knowledge_view_refusals_block_uploads_and_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """CP 4 (A5, C02, C12): invalid or unauthorized knowledge_view refuses cleanly before storing uploads or dispatching, without logging page text."""
+
+    import logging
+    from aiohttp import FormData
+    from assistant_gateway.application.knowledge_pages import GatewayKnowledgeRefused
+    from assistant_gateway.application.team_commands import TeamServicesNoAnswer
+
+    config = _config(tmp_path)
+    _enable_web_chat(config, monkeypatch)
+    gateway = _FakeGateway()
+    gateway.delivery_repository = gateway.state_store.delivery_repository
+    knowledge_calls: list[object] = []
+    next_behavior: dict[str, str] = {"mode": "ok"}
+
+    class _RefusingKnowledge:
+        @property
+        def enabled(self) -> bool:
+            return next_behavior.get("mode") != "disabled"
+
+        async def run(self, context, payload):
+            knowledge_calls.append(payload)
+            mode = next_behavior.get("mode")
+            if mode == "denied":
+                raise GatewayKnowledgeRefused("authorization_denied", "You do not have access to that page.")
+            if mode == "not_found":
+                raise GatewayKnowledgeRefused("not_found", "team/secret-page has no revision 9.")
+            if mode == "no_answer":
+                raise TeamServicesNoAnswer("timed out")
+            if mode == "wrong_revision":
+                from custom_messages.contracts.control_v1 import (
+                    KnowledgeCommandAction,
+                    KnowledgeCommandResultPayload,
+                    KnowledgeEditorPayload,
+                    KnowledgePageDetailPayload,
+                )
+                return KnowledgeCommandResultPayload(
+                    action=KnowledgeCommandAction.READ,
+                    page=KnowledgePageDetailPayload(
+                        space=payload.space,
+                        page=payload.page,
+                        title="Actual",
+                        page_type="reference",
+                        summary="",
+                        tags=[],
+                        revision=2,
+                        status="active",
+                        updated_at_utc="2026-04-01T10:00:00Z",
+                        body="body",
+                        display_body="body",
+                        created_at_utc="2026-04-01T09:00:00Z",
+                        shown_revision=2,
+                        last_editor=KnowledgeEditorPayload(kind="person", label="You"),
+                    ),
+                )
+            raise AssertionError(f"unexpected mode: {mode}")
+
+    gateway.knowledge = _RefusingKnowledge()
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
+    secret_selection = "PRIVATE_DIARY_SECRET_TEXT_DO_NOT_LOG"
+    secret_label = "PRIVATE_BLOCK_LABEL_DO_NOT_LOG"
+
+    def _uploads_count() -> int:
+        uploads_dir = config.instance_root_path / "runtime" / "attachments"
+        if not uploads_dir.exists():
+            return 0
+        return sum(1 for p in uploads_dir.rglob("*") if p.is_file())
+
+    async with TestClient(TestServer(app.build_app())) as client:
+        # 1. Unauthenticated request refused with 401 before touching knowledge or dispatch.
+        unauth = await client.post(
+            "/api/web-chat/chat",
+            json={
+                "session_key": "s",
+                "client_request_id": "unauth-1",
+                "message": "Hi",
+                "knowledge_view": {"page": "team/ops", "revision": 1},
+            },
+        )
+        assert unauth.status == 401
+        assert not knowledge_calls
+        assert not gateway.sent_user_messages
+
+        headers = await _signed_in(client)
+        created = await client.post("/api/web-chat/sessions", headers=headers)
+        session_info = (await created.json())["session"]
+        session_key = session_info["session_key"]
+        conversation_id = session_info["conversation_id"]
+
+        # 2. Malformed / out-of-bounds views WITH file upload are refused with 400 before storing files or calling KnowledgeService.
+        invalid_views = [
+            "not-an-object",
+            {"page": "team/ops", "revision": 1, "extra_field": "bad"},
+            {
+                "page": "personal/diary",
+                "revision": 1,
+                "blocks_in_view": [{"id": f"b{i}", "label": secret_label} for i in range(21)],
+            },
+            {
+                "page": "personal/diary",
+                "revision": 1,
+                "selection": {
+                    "text": secret_selection + ("x" * 4000),
+                    "char_count": 4050,
+                    "shortened": False,
+                },
+            },
+            {
+                "page": "personal/diary",
+                "revision": 1,
+                "selection": {
+                    "text": f"{secret_selection}\ud800",
+                    "char_count": len(secret_selection) + 1,
+                    "shortened": False,
+                },
+            },
+        ]
+        with caplog.at_level(logging.WARNING):
+            for idx, bad_view in enumerate(invalid_views):
+                form = FormData()
+                form.add_field("session_key", session_key)
+                form.add_field("conversation_id", conversation_id)
+                form.add_field("client_request_id", f"bad-view-{idx}")
+                form.add_field("message", "Explain this")
+                form.add_field("knowledge_view", json.dumps(bad_view, ensure_ascii=True))
+                form.add_field("file", b"secret-file", filename="evidence.txt", content_type="text/plain")
+                resp = await client.post("/api/web-chat/chat", headers=headers, data=form)
+                assert resp.status == 400, (idx, await resp.text())
+                assert (await resp.text()).strip()
+
+            assert not knowledge_calls
+            assert not gateway.sent_user_messages
+            assert _uploads_count() == 0
+
+            # 3. KnowledgeService refusals (403, 404, wrong revision 404, 503 disabled, 503 unavailable) block uploads & dispatch.
+            valid_personal_view = {
+                "page": "personal/diary",
+                "revision": 9,
+                "blocks_in_view": [{"id": "b1", "label": secret_label}],
+                "selection": {
+                    "text": secret_selection,
+                    "char_count": len(secret_selection),
+                    "shortened": False,
+                },
+            }
+            for mode, expected_status in (
+                ("denied", 403),
+                ("not_found", 404),
+                ("wrong_revision", 404),
+                ("disabled", 503),
+                ("no_answer", 503),
+            ):
+                next_behavior["mode"] = mode
+                form = FormData()
+                form.add_field("session_key", session_key)
+                form.add_field("conversation_id", conversation_id)
+                form.add_field("client_request_id", f"refused-{mode}")
+                form.add_field("message", "Explain this")
+                form.add_field("knowledge_view", json.dumps(valid_personal_view))
+                form.add_field("file", b"secret-file", filename="evidence.txt", content_type="text/plain")
+                resp = await client.post("/api/web-chat/chat", headers=headers, data=form)
+                assert resp.status == expected_status, (mode, resp.status, await resp.text())
+                assert (await resp.text()).strip()
+
+        assert not gateway.sent_user_messages
+        assert _uploads_count() == 0
+        # C02: refusal logs must never contain selection text or block label text.
+        assert secret_selection not in caplog.text
+        assert secret_label not in caplog.text
+        assert "event=web_chat_knowledge_view_invalid" in caplog.text
+        assert "event=web_chat_knowledge_view_refused" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_web_chat_ask_fixture_enforces_real_knowledge_service_permissions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CP 4 (A5): real KnowledgeService read checks allow the owner's readable page/revision and refuse another person's personal page or missing revision."""
+
+    from assistant_gateway.application.knowledge_pages import GatewayKnowledgeRefused
+    from custom_messages.contracts.control_v1 import (
+        KnowledgeCommandAction,
+        KnowledgeCommandPayload,
+        KnowledgeCommandResultPayload,
+        KnowledgeEditorPayload,
+        KnowledgePageDetailPayload,
+    )
+    from knowledge_base.service import DraftInput, KnowledgeActor, KnowledgeError, KnowledgeService
+    from runtime_settings.knowledge import KnowledgeSettings
+    from storage.knowledge_repository import SqliteKnowledgeRepository
+    from ua_kernel.knowledge.vocabulary import ActorKind
+
+    repo = SqliteKnowledgeRepository(str(tmp_path / "kb.db"))
+    kb = KnowledgeService(repo, settings=KnowledgeSettings())
+    alice = KnowledgeActor(
+        kind=ActorKind.PERSON,
+        actor_id="person_alice",
+        team_id="team_alpha",
+        work_person_id="person_alice",
+    )
+    bob = KnowledgeActor(
+        kind=ActorKind.PERSON,
+        actor_id="person_bob",
+        team_id="team_alpha",
+        work_person_id="person_bob",
+    )
+
+    # Seed team/release-process up to revision 4 and Alice's personal/diary at revision 1.
+    created_team = kb.write(
+        alice,
+        "team/release-process",
+        DraftInput(
+            title="Release Process (Server Title)",
+            body="# Rollback steps\nRun the rollback playbook before reopening writes.",
+        ),
+        base_revision=0,
+    )
+    for rev in range(1, 4):
+        kb.write(
+            alice,
+            "team/release-process",
+            DraftInput(
+                title="Release Process (Server Title)",
+                body=f"# Rollback steps\nRevision {rev + 1}: Run the rollback playbook before reopening writes.",
+            ),
+            base_revision=rev,
+        )
+    assert created_team.page is not None
+    assert created_team.page.slug == "release-process"
+    kb.write(
+        alice,
+        "personal/diary",
+        DraftInput(
+            title="Alice Private Diary",
+            body="Private note for Alice only.",
+        ),
+        base_revision=0,
+    )
+
+    class _RealKnowledgeAdapter:
+        enabled = True
+
+        async def run(self, context, payload: KnowledgeCommandPayload) -> KnowledgeCommandResultPayload:
+            person_id = str(context.canonical_user_id or "")
+            actor = KnowledgeActor(
+                kind=ActorKind.PERSON,
+                actor_id=person_id,
+                team_id="team_alpha",
+                work_person_id=person_id,
+            )
+            try:
+                view = kb.read(actor, f"{payload.space}/{payload.page}", revision=payload.revision)
+            except KnowledgeError as exc:
+                raise GatewayKnowledgeRefused(exc.code, exc.message) from exc
+            shown_rev = view.revision.revision if view.revision is not None else view.page.revision
+            shown_title = view.revision.title if view.revision is not None else view.page.title
+            shown_body = view.revision.body if view.revision is not None else view.page.body
+            return KnowledgeCommandResultPayload(
+                action=KnowledgeCommandAction.READ,
+                page=KnowledgePageDetailPayload(
+                    space=view.page.space.value,
+                    page=view.page.slug,
+                    title=shown_title,
+                    page_type=view.page.page_type,
+                    summary=view.page.summary,
+                    tags=list(view.page.tags),
+                    revision=view.page.revision,
+                    status=view.page.status.value,
+                    updated_at_utc=view.page.updated_at_utc,
+                    body=shown_body,
+                    display_body=shown_body,
+                    created_at_utc=view.page.created_at_utc,
+                    shown_revision=shown_rev,
+                    last_editor=KnowledgeEditorPayload(kind="person", label="You"),
+                ),
+            )
+
+    config = _config(tmp_path)
+    config.user.canonical_user_id = bob.work_person_id
+    _enable_web_chat(config, monkeypatch)
+    gateway = _FakeGateway()
+    gateway.knowledge = _RealKnowledgeAdapter()
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
+
+    fixture_path = Path(__file__).resolve().parent / "fixtures" / "knowledge_ask_wire.json"
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+
+    async with TestClient(TestServer(app.build_app())) as client:
+        headers = await _signed_in(client)
+        created = await client.post("/api/web-chat/sessions", headers=headers)
+        session_info = (await created.json())["session"]
+        session_key = session_info["session_key"]
+        conversation_id = session_info["conversation_id"]
+
+        # 1. Bob CAN read team/release-process at revision 4; server title replaces client title.
+        ok_body = dict(fixture["send_ask_request"])
+        ok_body["session_key"] = session_key
+        resp_ok = await client.post("/api/web-chat/chat", headers=headers, json=ok_body)
+        assert resp_ok.status == 200
+        ok_json = await resp_ok.json()
+        assert ok_json["knowledge_view_sent"] is True
+        assert ok_json["knowledge_view"]["title"] == "Release Process (Server Title)"
+        assert gateway.sent_user_messages[-1]["knowledge_view"].title == "Release Process (Server Title)"
+
+        # 2. Bob CANNOT read Alice's personal/diary page -> refused by real KnowledgeService, nothing dispatched.
+        personal_body = {
+            "session_key": session_key,
+            "conversation_id": conversation_id,
+            "client_request_id": "bob-reads-alice-diary",
+            "message": "Summarize this",
+            "knowledge_view": {"page": "personal/diary", "revision": 1},
+        }
+        resp_personal = await client.post("/api/web-chat/chat", headers=headers, json=personal_body)
+        assert resp_personal.status == 404
+        assert len(gateway.sent_user_messages) == 1
+
+        # 3. Bob CANNOT reference non-existent revision 99 of team/release-process -> 404, nothing dispatched.
+        bad_rev_body = {
+            "session_key": session_key,
+            "conversation_id": conversation_id,
+            "client_request_id": "bob-bad-rev",
+            "message": "Summarize rev 99",
+            "knowledge_view": {"page": "team/release-process", "revision": 99},
+        }
+        resp_bad_rev = await client.post("/api/web-chat/chat", headers=headers, json=bad_rev_body)
+        assert resp_bad_rev.status == 404
+        assert "revision 99" in (await resp_bad_rev.text())
+        assert len(gateway.sent_user_messages) == 1
+
+
+class _MultiUserKnowledgeStatefulFakeGateway(_StatefulFakeGateway):
+    """Multi-user real-store gateway test harness for Ask thread resolution (C49)."""
+
+    def __init__(
+        self,
+        state_store: GatewayStateStore,
+        tokens: dict[str, tuple[str, str]],
+        *,
+        knowledge_enabled: bool = True,
+    ) -> None:
+        super().__init__(state_store)
+        self._tokens = dict(tokens)
+        self.knowledge = SimpleNamespace(enabled=knowledge_enabled)
+
+    def resolve_web_user_token(self, raw_token: str):
+        entry = self._tokens.get(raw_token)
+        if entry is None:
+            return None
+        canonical_user_id, display_name = entry
+        return SimpleNamespace(
+            user=SimpleNamespace(
+                canonical_user_id=canonical_user_id,
+                display_name=display_name,
+            )
+        )
+
+
+async def _sign_in_browser_with_csrf(
+    client: TestClient,
+    token: str,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Sign in via /api/web-chat/auth and return (read_headers, write_headers)."""
+
+    auth = await client.post("/api/web-chat/auth", json={"token": token})
+    assert auth.status == 200, await auth.text()
+    auth_body = await auth.json()
+    cookie_val = auth.cookies["ua_web_chat_session"].value
+    # Clear the shared aiohttp cookie jar so explicit per-person Cookie headers stay isolated.
+    client.session.cookie_jar.clear()
+    csrf = auth_body["permission_csrf_token"]
+    origin = f"http://{client.host}:{client.port}"
+    read_headers = {"Cookie": f"ua_web_chat_session={cookie_val}"}
+    write_headers = {
+        **read_headers,
+        "Origin": origin,
+        "Sec-Fetch-Site": "same-origin",
+        "X-UA-Permission-CSRF": csrf,
+    }
+    return read_headers, write_headers
+
+
+@pytest.mark.asyncio
+async def test_knowledge_ask_thread_multi_person_archived_beyond_100_display_rename_and_collision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C49: real-store server-side Ask thread works per person, reopens archived, beats 100-row cap, keeps old name, and disambiguates collisions."""
+
+    from assistant_gateway.application.website_services import knowledge_ask_thread_code
+
+    config = _config(tmp_path)
+    _enable_web_chat(config, monkeypatch)
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    tokens = {
+        "tok_alice_1": ("user_alice_1", "Alice"),
+        "tok_alice_1_renamed": ("user_alice_1", "Alice Renamed"),
+        "tok_bob": ("user_bob", "Bob"),
+        "tok_alice_2": ("user_alice_2", "Alice"),
+    }
+    gateway = _MultiUserKnowledgeStatefulFakeGateway(store, tokens)
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
+
+    async with TestClient(TestServer(app.build_app())) as client:
+        alice1_read, alice1_write = await _sign_in_browser_with_csrf(client, "tok_alice_1")
+        bob_read, bob_write = await _sign_in_browser_with_csrf(client, "tok_bob")
+        alice2_read, alice2_write = await _sign_in_browser_with_csrf(client, "tok_alice_2")
+
+        # 1. Read-only GET before creation returns session=None and creates no rows.
+        pre_get = await client.get("/api/web-chat/knowledge/ask-thread", headers=alice1_read)
+        assert pre_get.status == 200
+        pre_body = await pre_get.json()
+        assert pre_body["session"] is None
+        assert pre_body["canonical_user_id"] == "user_alice_1"
+        assert store.list_sessions(owner_canonical_user_id="user_alice_1") == []
+
+        # 2. Person A (Alice 1) creates her Ask thread; spoofed body owner/display_name are ignored.
+        a1_post = await client.post(
+            "/api/web-chat/knowledge/ask-thread",
+            headers=alice1_write,
+            json={"owner_canonical_user_id": "user_bob", "display_name": "Spoofed"},
+        )
+        assert a1_post.status == 201
+        a1_body = await a1_post.json()
+        assert a1_body["created"] is True
+        assert a1_body["reopened"] is False
+        assert a1_body["canonical_user_id"] == "user_alice_1"
+        a1_key = a1_body["session"]["session_key"]
+        assert a1_body["session"]["session_alias"] == "Ask · Knowledge · Alice"
+        assert store.get_session(a1_key).owner_canonical_user_id == "user_alice_1"
+
+        # 3. Person B (Bob) creates his own Ask thread without conflicting with Alice 1.
+        bob_post = await client.post(
+            "/api/web-chat/knowledge/ask-thread",
+            headers=bob_write,
+            json={},
+        )
+        assert bob_post.status == 201
+        bob_body = await bob_post.json()
+        bob_key = bob_body["session"]["session_key"]
+        assert bob_key != a1_key
+        assert bob_body["session"]["session_alias"] == "Ask · Knowledge · Bob"
+        assert store.get_session(bob_key).owner_canonical_user_id == "user_bob"
+
+        # 4. Person C (Alice 2, same display name 'Alice') collides on base alias -> gets stable person code.
+        a2_post = await client.post(
+            "/api/web-chat/knowledge/ask-thread",
+            headers=alice2_write,
+            json={},
+        )
+        assert a2_post.status == 201
+        a2_body = await a2_post.json()
+        a2_key = a2_body["session"]["session_key"]
+        expected_a2_alias = f"Ask · Knowledge · Alice · {knowledge_ask_thread_code('user_alice_2')}"
+        assert a2_body["session"]["session_alias"] == expected_a2_alias
+        assert a2_key not in {a1_key, bob_key}
+
+        # Second call by Alice 2 reuses her exact suffixed thread.
+        a2_again = await client.post(
+            "/api/web-chat/knowledge/ask-thread",
+            headers=alice2_write,
+            json={},
+        )
+        assert a2_again.status == 200
+        a2_again_body = await a2_again.json()
+        assert a2_again_body["created"] is False
+        assert a2_again_body["session"]["session_key"] == a2_key
+        assert a2_again_body["session"]["session_alias"] == expected_a2_alias
+
+        # 5. Archiving Alice 1's Ask thread via the real archive route: GET sees None, POST reopens it.
+        archive_resp = await client.post(
+            f"/api/web-chat/sessions/{a1_key}/archive",
+            headers=alice1_read,
+        )
+        assert archive_resp.status == 200
+        assert store.get_session(a1_key).status == "archived"
+
+        after_archive_get = await client.get("/api/web-chat/knowledge/ask-thread", headers=alice1_read)
+        assert after_archive_get.status == 200
+        assert (await after_archive_get.json())["session"] is None
+
+        reopen_post = await client.post(
+            "/api/web-chat/knowledge/ask-thread",
+            headers=alice1_write,
+            json={},
+        )
+        assert reopen_post.status == 200
+        reopen_body = await reopen_post.json()
+        assert reopen_body["created"] is False
+        assert reopen_body["reopened"] is True
+        assert reopen_body["session"]["session_key"] == a1_key
+        assert reopen_body["session"]["session_alias"] == "Ask · Knowledge · Alice"
+        assert store.get_session(a1_key).status == "active"
+
+        # 6. Beyond the 100 most recent Web Chat threads: Bob adds 105 newer sessions; Ask still finds Bob's original thread.
+        for idx in range(105):
+            store.create_session(
+                session_key=f"website:web-chat:bob-extra-{idx:03d}",
+                conversation_id=f"conv-bob-extra-{idx:03d}",
+                manager_agent_id="manager_1",
+                channel_name="website",
+                user_id="user_bob",
+                chat_id="web-chat",
+                owner_canonical_user_id="user_bob",
+            )
+        bob_list = await client.get("/api/web-chat/sessions", headers=bob_read)
+        assert bob_list.status == 200
+        listed_keys = {item["session_key"] for item in (await bob_list.json())["sessions"]}
+        assert len(listed_keys) == 100
+        assert bob_key not in listed_keys
+
+        bob_get_after_100 = await client.get("/api/web-chat/knowledge/ask-thread", headers=bob_read)
+        assert bob_get_after_100.status == 200
+        assert (await bob_get_after_100.json())["session"]["session_key"] == bob_key
+
+        bob_post_after_100 = await client.post(
+            "/api/web-chat/knowledge/ask-thread",
+            headers=bob_write,
+            json={},
+        )
+        assert bob_post_after_100.status == 200
+        bob_post_after_100_body = await bob_post_after_100.json()
+        assert bob_post_after_100_body["created"] is False
+        assert bob_post_after_100_body["session"]["session_key"] == bob_key
+        assert bob_post_after_100_body["session"]["session_alias"] == "Ask · Knowledge · Bob"
+
+        # 7. Display name change: Alice 1 signs in as 'Alice Renamed' -> existing Ask thread keeps 'Ask · Knowledge · Alice'.
+        _, alice1_renamed_write = await _sign_in_browser_with_csrf(client, "tok_alice_1_renamed")
+        renamed_post = await client.post(
+            "/api/web-chat/knowledge/ask-thread",
+            headers=alice1_renamed_write,
+            json={},
+        )
+        assert renamed_post.status == 200
+        renamed_body = await renamed_post.json()
+        assert renamed_body["created"] is False
+        assert renamed_body["session"]["session_key"] == a1_key
+        assert renamed_body["session"]["session_alias"] == "Ask · Knowledge · Alice"
+
+        # GET for Alice 2 still returns only Alice 2's own thread.
+        a2_get = await client.get("/api/web-chat/knowledge/ask-thread", headers=alice2_read)
+        assert a2_get.status == 200
+        assert (await a2_get.json())["session"]["session_key"] == a2_key
+
+
+@pytest.mark.asyncio
+async def test_knowledge_ask_thread_concurrent_creates_adopt_one_thread_real_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C49: concurrent POSTs hitting SQLite UNIQUE(session_alias) converge cleanly with zero orphan rows."""
+
+    import asyncio
+    import threading
+    from assistant_gateway.application.website_services import knowledge_ask_thread_code
+
+    config = _config(tmp_path)
+    _enable_web_chat(config, monkeypatch)
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    tokens = {
+        "tok_alice": ("user_alice", "Alice"),
+        "tok_clara_1": ("user_clara_1", "Clara"),
+        "tok_clara_2": ("user_clara_2", "Clara"),
+    }
+    gateway = _MultiUserKnowledgeStatefulFakeGateway(store, tokens)
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
+
+    # Synchronize the first two concurrent create_session calls right before INSERT
+    # so both requests pass the pre-checks and genuinely race on SQLite's UNIQUE constraint.
+    from ua_kernel.gateway_domain.sessions import SessionAliasAlreadyExistsError
+
+    barrier_holder: dict[str, threading.Barrier | None] = {"barrier": threading.Barrier(2, timeout=5)}
+    barrier_lock = threading.Lock()
+    barrier_hits = {"count": 0}
+    alias_conflicts = {"count": 0}
+    real_create_session = store.session_repository.create_session
+
+    def _synchronized_create_session(*args, **kwargs):
+        with barrier_lock:
+            active_barrier = barrier_holder["barrier"]
+            should_wait = active_barrier is not None and barrier_hits["count"] < 2
+            if should_wait:
+                barrier_hits["count"] += 1
+        if should_wait and active_barrier is not None:
+            active_barrier.wait()
+        try:
+            return real_create_session(*args, **kwargs)
+        except SessionAliasAlreadyExistsError:
+            with barrier_lock:
+                alias_conflicts["count"] += 1
+            raise
+
+    monkeypatch.setattr(store.session_repository, "create_session", _synchronized_create_session)
+
+    async with TestClient(TestServer(app.build_app())) as client:
+        # Subcase A: same person (two tabs) racing on first Ask create -> adopt ONE thread, zero orphans.
+        _, tab1_headers = await _sign_in_browser_with_csrf(client, "tok_alice")
+        _, tab2_headers = await _sign_in_browser_with_csrf(client, "tok_alice")
+
+        r1, r2 = await asyncio.gather(
+            client.post("/api/web-chat/knowledge/ask-thread", headers=tab1_headers, json={}),
+            client.post("/api/web-chat/knowledge/ask-thread", headers=tab2_headers, json={}),
+        )
+        assert sorted([r1.status, r2.status]) == [200, 201]
+        assert alias_conflicts["count"] == 1
+        b1, b2 = await r1.json(), await r2.json()
+        assert b1["session"]["session_key"] == b2["session"]["session_key"]
+        assert b1["session"]["session_alias"] == "Ask · Knowledge · Alice"
+        assert b2["session"]["session_alias"] == "Ask · Knowledge · Alice"
+        assert sorted([b1["created"], b2["created"]]) == [False, True]
+        alice_rows = store.list_sessions(owner_canonical_user_id="user_alice")
+        assert len(alice_rows) == 1
+        assert alice_rows[0].session_key == b1["session"]["session_key"]
+
+        # Subcase B: two different people both named 'Clara' racing simultaneously -> one gets base name,
+        # the other hits SQLite UNIQUE conflict, re-reads own sessions (None), and creates coded suffix.
+        with barrier_lock:
+            barrier_holder["barrier"] = threading.Barrier(2, timeout=5)
+            barrier_hits["count"] = 0
+            alias_conflicts["count"] = 0
+
+        _, clara1_headers = await _sign_in_browser_with_csrf(client, "tok_clara_1")
+        _, clara2_headers = await _sign_in_browser_with_csrf(client, "tok_clara_2")
+
+        rc1, rc2 = await asyncio.gather(
+            client.post("/api/web-chat/knowledge/ask-thread", headers=clara1_headers, json={}),
+            client.post("/api/web-chat/knowledge/ask-thread", headers=clara2_headers, json={}),
+        )
+        assert rc1.status == 201
+        assert rc2.status == 201
+        assert alias_conflicts["count"] == 1
+        bc1, bc2 = await rc1.json(), await rc2.json()
+        assert bc1["session"]["session_key"] != bc2["session"]["session_key"]
+        aliases = {
+            "user_clara_1": bc1["session"]["session_alias"],
+            "user_clara_2": bc2["session"]["session_alias"],
+        }
+        assert "Ask · Knowledge · Clara" in aliases.values()
+        suffixed_user = next(u for u, a in aliases.items() if a != "Ask · Knowledge · Clara")
+        assert aliases[suffixed_user] == f"Ask · Knowledge · Clara · {knowledge_ask_thread_code(suffixed_user)}"
+        assert len(store.list_sessions(owner_canonical_user_id="user_clara_1")) == 1
+        assert len(store.list_sessions(owner_canonical_user_id="user_clara_2")) == 1
+
+
+@pytest.mark.asyncio
+async def test_knowledge_ask_thread_cannot_be_blocked_by_teammate_alias_squatting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F6: Renaming into the reserved 'Ask · Knowledge' prefix is refused, and pre-claiming every deterministic candidate still lets the victim create an Ask thread."""
+
+    from assistant_gateway.application.website_services import _knowledge_ask_alias_candidates
+
+    config = _config(tmp_path)
+    _enable_web_chat(config, monkeypatch)
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    gateway = _MultiUserKnowledgeStatefulFakeGateway(
+        store,
+        {
+            "tok_mallory": ("user_mallory", "Mallory"),
+            "tok_alice": ("user_alice", "Alice"),
+        },
+        knowledge_enabled=True,
+    )
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
+
+    async with TestClient(TestServer(app.build_app())) as client:
+        _, mallory_headers = await _sign_in_browser_with_csrf(client, "tok_mallory")
+        _, alice_headers = await _sign_in_browser_with_csrf(client, "tok_alice")
+
+        # 1. Mallory cannot manually rename a regular thread into the reserved Ask prefix.
+        created = await client.post("/api/web-chat/sessions", headers=mallory_headers, json={})
+        assert created.status in (200, 201)
+        mallory_key = (await created.json())["session"]["session_key"]
+
+        rename_resp = await client.patch(
+            f"/api/web-chat/sessions/{mallory_key}",
+            headers=mallory_headers,
+            json={"session_alias": "Ask · Knowledge · Alice"},
+        )
+        assert rename_resp.status == 400
+        assert "reserved" in (await rename_resp.text()).lower()
+
+        # 2. Even if every deterministic candidate for Alice is already owned by Mallory in the store,
+        # Alice's Ask thread creation falls back to an unpredictable code and succeeds.
+        candidates = _knowledge_ask_alias_candidates("user_alice", "Alice")
+        assert len(candidates) >= 11
+        for idx, candidate in enumerate(candidates):
+            store.create_session(
+                session_key=f"web:squat-{idx}",
+                conversation_id=f"conv-squat-{idx}",
+                channel_name="website",
+                user_id="user_mallory",
+                chat_id="web-chat",
+                thread_id=None,
+                manager_agent_id="team_architect",
+                owner_canonical_user_id="user_mallory",
+                session_alias=candidate,
+            )
+
+        alice_resp = await client.post(
+            "/api/web-chat/knowledge/ask-thread",
+            headers=alice_headers,
+            json={},
+        )
+        assert alice_resp.status == 201
+        alice_body = await alice_resp.json()
+        assert alice_body["created"] is True
+        alice_alias = alice_body["session"]["session_alias"]
+        assert alice_alias.startswith("Ask · Knowledge · Alice · ")
+        assert alice_alias not in candidates
+
+        # Subsequent GET and POST return Alice's existing Ask thread cleanly.
+        alice_get = await client.get("/api/web-chat/knowledge/ask-thread", headers=alice_headers)
+        assert alice_get.status == 200
+        assert (await alice_get.json())["session"]["session_key"] == alice_body["session"]["session_key"]
+
+
+@pytest.mark.asyncio
+async def test_knowledge_ask_thread_auth_csrf_origin_and_knowledge_off_enforcement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C49: /api/web-chat/knowledge/ask-thread enforces cookie auth, CSRF/Origin on POST, registered user, and knowledge.enabled."""
+
+    config = _config(tmp_path)
+    _enable_web_chat(config, monkeypatch)
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    gateway = _MultiUserKnowledgeStatefulFakeGateway(
+        store,
+        {"tok_alice": ("user_alice", "Alice")},
+        knowledge_enabled=True,
+    )
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
+
+    async with TestClient(TestServer(app.build_app())) as client:
+        # 1. Unauthenticated requests -> 401.
+        assert (await client.get("/api/web-chat/knowledge/ask-thread")).status == 401
+        assert (await client.post("/api/web-chat/knowledge/ask-thread", json={})).status == 401
+
+        read_headers, write_headers = await _sign_in_browser_with_csrf(client, "tok_alice")
+
+        # 2. Missing or wrong CSRF token on POST -> 403.
+        no_csrf = {k: v for k, v in write_headers.items() if k != "X-UA-Permission-CSRF"}
+        assert (await client.post("/api/web-chat/knowledge/ask-thread", headers=no_csrf, json={})).status == 403
+        bad_csrf = {**write_headers, "X-UA-Permission-CSRF": "wrong-token"}
+        assert (await client.post("/api/web-chat/knowledge/ask-thread", headers=bad_csrf, json={})).status == 403
+
+        # 3. Cross-origin POST -> 403.
+        bad_origin = {**write_headers, "Origin": "https://evil.example"}
+        assert (await client.post("/api/web-chat/knowledge/ask-thread", headers=bad_origin, json={})).status == 403
+
+        # 4. Non-cookie Authorization header -> 403.
+        auth_hdr = {**read_headers, "Authorization": "Bearer something"}
+        assert (await client.get("/api/web-chat/knowledge/ask-thread", headers=auth_hdr)).status == 403
+
+        # 5. Unbound (non-registered) bootstrap session -> 403.
+        config_unbound = _config(tmp_path / "unbound")
+        config_unbound.user.canonical_user_id = None
+        _enable_web_chat(config_unbound, monkeypatch)
+        unbound_app = InternalWebsiteInteractiveApp(config_unbound, gateway=gateway, bridge=SimpleNamespace())
+        async with TestClient(TestServer(unbound_app.build_app())) as unbound_client:
+            unbound_read, unbound_write = await _sign_in_browser_with_csrf(unbound_client, "uaweb_test_token")
+            assert (await unbound_client.get("/api/web-chat/knowledge/ask-thread", headers=unbound_read)).status == 403
+            assert (
+                await unbound_client.post("/api/web-chat/knowledge/ask-thread", headers=unbound_write, json={})
+            ).status == 403
+
+        # 6. Disabled knowledge base -> 503 knowledge_off.
+        gateway.knowledge.enabled = False
+        off_get = await client.get("/api/web-chat/knowledge/ask-thread", headers=read_headers)
+        assert off_get.status == 503
+        assert (await off_get.json())["error"]["code"] == "knowledge_off"
+        off_post = await client.post("/api/web-chat/knowledge/ask-thread", headers=write_headers, json={})
+        assert off_post.status == 503
+        assert (await off_post.json())["error"]["code"] == "knowledge_off"
+        assert store.list_sessions(owner_canonical_user_id="user_alice") == []
+
+

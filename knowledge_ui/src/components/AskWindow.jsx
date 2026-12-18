@@ -1,0 +1,1195 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import DOMPurify from "dompurify";
+import { formatFailureMessage } from "../api/session.mjs";
+import {
+  ASK_QUICK_ACTIONS,
+  clampFloatingWindowPosition,
+  findNewPageProposals,
+  formatSentStamp,
+  hasNewTerminalAskReply,
+  isDefinitePreAcceptanceRefusal,
+  mergeAskTimeline,
+  renderAskMessageHtml,
+  shouldKeepAskStreamOpen,
+} from "../workspace/askState.mjs";
+import { parseMessageCitations } from "../workspace/viewContext.mjs";
+
+function generateRequestId() {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return `kb-ask-${globalThis.crypto.randomUUID()}`;
+  }
+  return `kb-ask-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function safeDecode(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function getDocumentVisible() {
+  if (typeof document === "undefined") return true;
+  return document.visibilityState !== "hidden";
+}
+
+function AssistantMessageBody({
+  content,
+  currentSpace,
+  currentPage,
+  dompurify,
+  onNavigateCitation,
+  onOpenPage,
+}) {
+  const [missingNote, setMissingNote] = useState("");
+  const [citationStatus, setCitationStatus] = useState("");
+  const html = useMemo(
+    () => renderAskMessageHtml(content, { dompurify }),
+    [content, dompurify],
+  );
+  const citations = useMemo(
+    () => parseMessageCitations(content, { currentSpace, currentPage }),
+    [content, currentSpace, currentPage],
+  );
+
+  function handleCitationClick(citation) {
+    setMissingNote("");
+    if (citation.kind === "current_page") {
+      const found = onNavigateCitation?.(citation);
+      if (found === false) {
+        setMissingNote(`"${citation.label}" is not in this revision.`);
+        setCitationStatus("");
+      } else {
+        setCitationStatus(`Jumped to ${citation.label}.`);
+      }
+      return;
+    }
+    setCitationStatus(`Opened ${citation.label}.`);
+    onOpenPage?.(citation.space, citation.page, null, citation.fragment || "");
+  }
+
+  function handleRenderedLinkClick(event) {
+    const anchor = event.target?.closest?.("a");
+    if (!anchor) return;
+    const href = String(anchor.getAttribute("href") || "").trim();
+    if (!href) return;
+    if (href.startsWith("#") && href.length > 1) {
+      event.preventDefault();
+      handleCitationClick({
+        kind: "current_page",
+        label: anchor.textContent?.trim() || href.slice(1),
+        space: currentSpace,
+        page: currentPage,
+        fragment: safeDecode(href.slice(1)),
+        href,
+        quoteText: "",
+      });
+      return;
+    }
+    if (href.startsWith("/knowledge")) {
+      try {
+        const parsed = new URL(href, window.location.origin);
+        const space = (parsed.searchParams.get("space") || "").trim().toLowerCase();
+        const slug = (parsed.searchParams.get("page") || "").trim().toLowerCase();
+        const fragment = (parsed.hash || "").replace(/^#/, "");
+        if (space && slug) {
+          event.preventDefault();
+          const isCurrent = space === currentSpace && slug === currentPage;
+          handleCitationClick({
+            kind: isCurrent ? "current_page" : "other_page",
+            label: anchor.textContent?.trim() || slug,
+            space,
+            page: slug,
+            fragment: fragment ? safeDecode(fragment) : "",
+            href,
+            quoteText: "",
+          });
+        }
+      } catch {
+        // Leave normal anchor handling intact for malformed URLs.
+      }
+    }
+  }
+
+  return (
+    <>
+      <div
+        className="kb-ask-msg-html"
+        onClick={handleRenderedLinkClick}
+        dangerouslySetInnerHTML={{ __html: html }}
+      />
+      {citations.length > 0 ? (
+        <div className="kb-ask-cites" data-testid="ask-citations">
+          <span className="kb-ask-cites-label">Referenced:</span>
+          {citations.map((cite, idx) => (
+            <button
+              key={`${cite.kind}:${cite.space}/${cite.page}#${cite.fragment}:${idx}`}
+              type="button"
+              className="kb-ask-cite-chip"
+              data-testid="ask-citation-chip"
+              data-citation-kind={cite.kind}
+              data-citation-fragment={cite.fragment || ""}
+              onClick={() => handleCitationClick(cite)}
+            >
+              {cite.kind === "other_page" ? `${cite.label} ↗` : cite.label}
+            </button>
+          ))}
+        </div>
+      ) : null}
+      {missingNote ? (
+        <div className="kb-ask-inline-note" role="status" data-testid="ask-citation-missing">
+          {missingNote}
+        </div>
+      ) : null}
+      <div
+        className="kb-sr-only"
+        role="status"
+        aria-live="polite"
+        data-testid="ask-citation-status"
+      >
+        {citationStatus}
+      </div>
+    </>
+  );
+}
+
+export function AskWindow({
+  mode = "closed", // "closed" | "open" | "minimized"
+  docked = false,
+  page = null,
+  activeArticleRead = false,
+  shareView = true,
+  activeSectionSlug = "",
+  sectionTitles = {},
+  sectionPinned = false,
+  blocksInView = [],
+  selection = null,
+  knowledgeView = null,
+  apiClient,
+  onOpen,
+  onMinimize,
+  onClose,
+  onToggleDock,
+  onToggleShareView,
+  onTogglePinSection,
+  onClearSelection,
+  onNavigateCitation,
+  onOpenPage,
+  onOpenProposals,
+  onProposalsCountChanged,
+  dompurify = DOMPurify,
+}) {
+  const [timeline, setTimeline] = useState([]);
+  const [draft, setDraft] = useState("");
+  const [preparingSend, setPreparingSend] = useState(false);
+  const [expectingReply, setExpectingReply] = useState(false);
+  const [streamReconnectNonce, setStreamReconnectNonce] = useState(0);
+  const [askError, setAskError] = useState("");
+  const [showSentPreview, setShowSentPreview] = useState(false);
+  const [liveProgress, setLiveProgress] = useState(null);
+  const [pageVisible, setPageVisible] = useState(getDocumentVisible);
+  const [floatingPos, setFloatingPos] = useState(null);
+  const [dragging, setDragging] = useState(false);
+
+  const windowRef = useRef(null);
+  const pillRef = useRef(null);
+  const logRef = useRef(null);
+  const inputRef = useRef(null);
+  const dragStateRef = useRef(null);
+  const cursorRef = useRef("");
+  const askSessionKeyRef = useRef("");
+  const historyLoadedRef = useRef(false);
+  const lastPageKeyRef = useRef("");
+  const prevModeRef = useRef(mode);
+  const knownProposalIdsRef = useRef(new Set());
+  const knownMessageIdsRef = useRef(new Set());
+  const maxSeenSeqRef = useRef(0);
+  const waitingAfterSequenceRef = useRef(0);
+  const expectingReplyRef = useRef(false);
+  const liveProgressRef = useRef(null);
+  const inFlightRequestsRef = useRef(0);
+  const sentViewsByClientIdRef = useRef(new Map());
+  const sentViewsByMessageIdRef = useRef(new Map());
+  const activePageRef = useRef(page);
+  activePageRef.current = page;
+  expectingReplyRef.current = expectingReply;
+  liveProgressRef.current = liveProgress;
+
+  const recordSeenMessages = useCallback(messages => {
+    if (!Array.isArray(messages)) return;
+    for (const msg of messages) {
+      if (!msg || typeof msg !== "object") continue;
+      const msgId = String(msg.message_id || msg.id || "").trim();
+      if (msgId) knownMessageIdsRef.current.add(msgId);
+      const seq = Number(msg.session_sequence || msg.sessionSequence || 0) || 0;
+      if (seq > maxSeenSeqRef.current) {
+        maxSeenSeqRef.current = seq;
+      }
+    }
+  }, []);
+
+  const isOpen = mode === "open";
+  const isMinimized = mode === "minimized";
+
+  const activeSectionTitle = useMemo(() => {
+    if (!activeSectionSlug) return "";
+    if (sectionTitles && Object.prototype.hasOwnProperty.call(sectionTitles, activeSectionSlug)) {
+      return sectionTitles[activeSectionSlug] || activeSectionSlug;
+    }
+    return activeSectionSlug;
+  }, [activeSectionSlug, sectionTitles]);
+
+  const currentPageKey =
+    activeArticleRead && page ? `${page.space}/${page.page}` : "";
+  const currentRev = page ? Number(page.shown_revision || page.revision || 0) : 0;
+
+  // Track browser tab visibility so SSE closes when the tab is hidden (C09).
+  useEffect(() => {
+    if (typeof document === "undefined") return undefined;
+    const onVisibilityChange = () => {
+      setPageVisible(getDocumentVisible());
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
+
+  // Capture existing pending contribution IDs for the current page so Ask only
+  // adds proposal cards for new proposals created during this conversation.
+  const captureBaselineProposals = useCallback(async () => {
+    try {
+      const res = await apiClient.listContributions({ offset: 0 });
+      const items = Array.isArray(res?.contributions) ? res.contributions : [];
+      for (const item of items) {
+        const id = String(item?.contribution_id || item?.id || "").trim();
+        if (id) knownProposalIdsRef.current.add(id);
+      }
+    } catch {
+      // Non-fatal: proposal card detection simply skips if listing fails.
+    }
+  }, [apiClient]);
+
+  const checkForNewProposals = useCallback(async () => {
+    const activePage = activePageRef.current;
+    if (!activePage?.space || !activePage?.page) return;
+    try {
+      const res = await apiClient.listContributions({ offset: 0 });
+      const items = Array.isArray(res?.contributions) ? res.contributions : [];
+      const fresh = findNewPageProposals(knownProposalIdsRef.current, items, {
+        space: activePage.space,
+        pageSlug: activePage.page,
+      });
+      if (fresh.length === 0) return;
+      for (const prop of fresh) {
+        knownProposalIdsRef.current.add(prop.id);
+      }
+      setTimeline(prev => [
+        ...prev,
+        ...fresh.map(prop => ({
+          kind: "proposal",
+          id: `proposal:${prop.id}`,
+          proposal: prop,
+        })),
+      ]);
+      onProposalsCountChanged?.();
+    } catch {
+      // Non-fatal.
+    }
+  }, [apiClient, onProposalsCountChanged]);
+
+  // On open (including after closing and reopening or page reload), look up an
+  // existing 'Ask · Knowledge' thread without creating one (C09, C48), merge
+  // messages posted from Web Chat, and resume waiting if live progress is
+  // currently active (F1).
+  useEffect(() => {
+    if (mode === "closed") {
+      historyLoadedRef.current = false;
+      return undefined;
+    }
+    if (!isOpen) return undefined;
+    if (historyLoadedRef.current) return undefined;
+    let cancelled = false;
+    (async () => {
+      await captureBaselineProposals();
+      try {
+        const found = await apiClient.findAskSessionKey();
+        if (cancelled) return;
+        historyLoadedRef.current = true;
+        if (found?.eventCursor) {
+          cursorRef.current = found.eventCursor;
+        }
+        if (found?.sessionKey) {
+          askSessionKeyRef.current = found.sessionKey;
+          const [history, progressSnap] = await Promise.all([
+            apiClient.getAskMessages({ limit: 50, createIfMissing: false }),
+            apiClient
+              .getAskLiveProgress({ createIfMissing: false })
+              .catch(() => ({ active: false, steps: [] })),
+          ]);
+          if (cancelled) return;
+          if (history?.event_cursor) {
+            cursorRef.current = history.event_cursor;
+          }
+          if (Array.isArray(history?.messages) && history.messages.length > 0) {
+            recordSeenMessages(history.messages);
+            setTimeline(prev =>
+              mergeAskTimeline(prev, history.messages, {
+                sentViewsByClientId: sentViewsByClientIdRef.current,
+                sentViewsByMessageId: sentViewsByMessageIdRef.current,
+              }),
+            );
+          }
+          if (progressSnap?.active) {
+            waitingAfterSequenceRef.current = maxSeenSeqRef.current;
+            setLiveProgress(progressSnap);
+            setExpectingReply(true);
+          }
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setAskError(formatFailureMessage(err, "Could not load your Ask thread."));
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, mode, apiClient, captureBaselineProposals, recordSeenMessages]);
+
+  // Focus composer when opening Ask, and focus the minimized pill when minimizing (F10).
+  useEffect(() => {
+    const prev = prevModeRef.current;
+    prevModeRef.current = mode;
+    if (mode === "open") {
+      inputRef.current?.focus?.();
+    } else if (mode === "minimized" && prev === "open") {
+      pillRef.current?.focus?.();
+    }
+  }, [mode]);
+
+  // Insert a 'Now looking at <Page>' divider when navigating to another page
+  // while the Ask conversation already has messages.
+  useEffect(() => {
+    if (!currentPageKey || !page) return;
+    const previousKey = lastPageKeyRef.current;
+    lastPageKeyRef.current = currentPageKey;
+    if (!previousKey || previousKey === currentPageKey) return;
+    if (mode === "closed") return;
+    captureBaselineProposals();
+    setTimeline(prev => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      if (last?.kind === "divider" && last.pageKey === currentPageKey) return prev;
+      return [
+        ...prev,
+        {
+          kind: "divider",
+          id: `divider:${currentPageKey}:${Date.now()}`,
+          pageKey: currentPageKey,
+          label: `Now looking at ${page.title || page.page}`,
+        },
+      ];
+    });
+  }, [currentPageKey, page, mode, captureBaselineProposals]);
+
+  // Auto-scroll conversation log to the latest message/progress step.
+  useEffect(() => {
+    if (!isOpen || !logRef.current) return;
+    logRef.current.scrollTop = logRef.current.scrollHeight;
+  }, [timeline, liveProgress, isOpen]);
+
+  const applyIncomingMessages = useCallback(
+    incoming => {
+      if (!Array.isArray(incoming) || incoming.length === 0) return false;
+      const activeKey = askSessionKeyRef.current || apiClient.getAskSessionKey();
+      const matching = activeKey
+        ? incoming.filter(msg => !msg.session_key || msg.session_key === activeKey)
+        : incoming;
+      if (matching.length === 0) return false;
+
+      // F3: compute hasReply strictly from NEW terminal replies (excluding prior
+      // history and local guidance acknowledgements) before recording their IDs.
+      const hasReply = hasNewTerminalAskReply(matching, {
+        knownMessageIds: knownMessageIdsRef.current,
+        minSessionSequence: waitingAfterSequenceRef.current,
+      });
+      recordSeenMessages(matching);
+
+      setTimeline(prev =>
+        mergeAskTimeline(prev, matching, {
+          sentViewsByClientId: sentViewsByClientIdRef.current,
+          sentViewsByMessageId: sentViewsByMessageIdRef.current,
+        }),
+      );
+
+      if (hasReply) {
+        setExpectingReply(false);
+        setLiveProgress(null);
+        checkForNewProposals();
+      }
+      return hasReply;
+    },
+    [apiClient, checkForNewProposals, recordSeenMessages],
+  );
+
+  // Strict C09 SSE & live-progress lifecycle: open ONLY while Ask is open (not
+  // minimized), a reply is expected, and the tab is visible. Close immediately
+  // otherwise, and catch up from cursorRef on reopen or cursor_reset_required (F1, F3).
+  const streamShouldBeOpen = shouldKeepAskStreamOpen({
+    askOpen: isOpen,
+    minimized: isMinimized,
+    expectingReply,
+    pageVisible,
+  });
+
+  useEffect(() => {
+    if (!streamShouldBeOpen) {
+      return undefined;
+    }
+    let active = true;
+    let sawActiveProgress = false;
+
+    const catchUpMessages = async () => {
+      try {
+        const res = await apiClient.getAskMessages({ limit: 50, createIfMissing: false });
+        if (!active) return false;
+        if (res?.event_cursor) {
+          cursorRef.current = String(res.event_cursor);
+        }
+        if (Array.isArray(res?.messages) && res.messages.length > 0) {
+          return applyIncomingMessages(res.messages);
+        }
+      } catch {
+        // Non-fatal: SSE stream will still deliver upcoming events.
+      }
+      return false;
+    };
+
+    const subscription = apiClient.subscribeAskEvents({
+      afterCursor: cursorRef.current,
+      onPage: payload => {
+        if (!active) return;
+        if (payload?.next_cursor) {
+          cursorRef.current = String(payload.next_cursor);
+        }
+        if (Array.isArray(payload?.messages)) {
+          applyIncomingMessages(payload.messages);
+        }
+      },
+      onCursorReset: async payload => {
+        if (!active) return;
+        if (payload?.event_cursor) {
+          cursorRef.current = String(payload.event_cursor);
+        }
+        const gotReply = await catchUpMessages();
+        if (!active || gotReply || !expectingReplyRef.current) return;
+        // F3: resubscribe with the refreshed cursor after the old EventSource closed.
+        setStreamReconnectNonce(n => n + 1);
+      },
+    });
+
+    const pollProgress = async () => {
+      try {
+        const snap = await apiClient.getAskLiveProgress({ createIfMissing: false });
+        if (!active) return;
+        if (snap?.active) {
+          sawActiveProgress = true;
+          setLiveProgress(snap);
+        } else {
+          setLiveProgress(null);
+          if (sawActiveProgress && expectingReplyRef.current) {
+            sawActiveProgress = false;
+            await catchUpMessages();
+          }
+        }
+      } catch {
+        // Ignore transient progress poll errors.
+      }
+    };
+    pollProgress();
+    const quickPollTimer = setTimeout(pollProgress, 200);
+    const progressTimer = setInterval(pollProgress, 2000);
+
+    return () => {
+      active = false;
+      clearTimeout(quickPollTimer);
+      clearInterval(progressTimer);
+      subscription?.close?.();
+    };
+  }, [streamShouldBeOpen, streamReconnectNonce, apiClient, applyIncomingMessages]);
+
+  async function handleSend(
+    rawText,
+    { reuseClientRequestId = "", reuseKnowledgeView = undefined } = {},
+  ) {
+    const text = String(rawText ?? "").trim();
+    if (!text || preparingSend) return;
+    setAskError("");
+    setPreparingSend(true);
+    if (!reuseClientRequestId) {
+      setDraft("");
+    }
+
+    if (knownProposalIdsRef.current.size === 0) {
+      await captureBaselineProposals();
+    }
+
+    const clientRequestId = reuseClientRequestId || generateRequestId();
+    const outgoingView =
+      reuseKnowledgeView !== undefined
+        ? reuseKnowledgeView
+        : shareView && knowledgeView
+          ? knowledgeView
+          : null;
+
+    // F1: Resolve the Ask thread BEFORE dispatching POST /api/web-chat/chat so
+    // askSessionKeyRef is known immediately and live-progress + SSE can start
+    // while the real gateway holds the POST open until the final answer.
+    try {
+      const ensured = await apiClient.ensureAskSessionKey({ createIfMissing: true });
+      if (ensured?.sessionKey) {
+        askSessionKeyRef.current = ensured.sessionKey;
+      }
+      if (ensured?.eventCursor && !cursorRef.current) {
+        cursorRef.current = String(ensured.eventCursor);
+      }
+    } catch (err) {
+      setPreparingSend(false);
+      if (!reuseClientRequestId) {
+        setDraft(prev => (prev ? prev : text));
+      }
+      setAskError(formatFailureMessage(err, "Could not start your Ask thread."));
+      return;
+    }
+
+    if (!expectingReplyRef.current) {
+      waitingAfterSequenceRef.current = maxSeenSeqRef.current;
+    }
+
+    setTimeline(prev => {
+      const existingIdx = prev.findIndex(
+        entry => entry.kind === "message" && entry.clientRequestId === clientRequestId,
+      );
+      if (existingIdx >= 0) {
+        return prev.map((entry, idx) =>
+          idx === existingIdx
+            ? { ...entry, pending: true, uncertain: false, retryKnowledgeView: outgoingView }
+            : entry,
+        );
+      }
+      return [
+        ...prev,
+        {
+          kind: "message",
+          id: `client:${clientRequestId}`,
+          messageId: "",
+          clientRequestId,
+          role: "user",
+          content: text,
+          pending: true,
+          uncertain: false,
+          retryKnowledgeView: outgoingView,
+          sentKnowledgeView: null,
+        },
+      ];
+    });
+
+    // F1: Start live progress + SSE immediately and release the composer so
+    // follow-up guidance can be sent while the blocking chat POST is in flight.
+    setExpectingReply(true);
+    setPreparingSend(false);
+    inFlightRequestsRef.current += 1;
+
+    try {
+      const res = await apiClient.sendAskMessage({
+        message: text,
+        clientRequestId,
+        knowledgeView: outgoingView,
+      });
+      if (res?.session_key) {
+        askSessionKeyRef.current = res.session_key;
+      } else if (apiClient.getAskSessionKey()) {
+        askSessionKeyRef.current = apiClient.getAskSessionKey();
+      }
+
+      // C06: drive 'Sent with' stamp strictly from server knowledge_view_sent.
+      const confirmedView =
+        res?.knowledge_view_sent === true ? res.knowledge_view || outgoingView : null;
+      if (confirmedView) {
+        sentViewsByClientIdRef.current.set(clientRequestId, confirmedView);
+      }
+
+      const returnedMessages = Array.isArray(res?.messages) ? res.messages : [];
+      if (confirmedView) {
+        for (const msg of returnedMessages) {
+          if (msg?.role === "user" && msg?.message_id) {
+            sentViewsByMessageIdRef.current.set(String(msg.message_id), confirmedView);
+          }
+        }
+      }
+
+      const repliedImmediately = hasNewTerminalAskReply(returnedMessages, {
+        knownMessageIds: knownMessageIdsRef.current,
+        minSessionSequence: waitingAfterSequenceRef.current,
+      });
+      recordSeenMessages(returnedMessages);
+
+      if (returnedMessages.length > 0) {
+        setTimeline(prev =>
+          mergeAskTimeline(prev, returnedMessages, {
+            sentViewsByClientId: sentViewsByClientIdRef.current,
+            sentViewsByMessageId: sentViewsByMessageIdRef.current,
+          }),
+        );
+      } else {
+        setTimeline(prev =>
+          prev.map(entry =>
+            entry.kind === "message" && entry.clientRequestId === clientRequestId
+              ? { ...entry, pending: false, uncertain: false, sentKnowledgeView: confirmedView }
+              : entry,
+          ),
+        );
+      }
+
+      if (repliedImmediately) {
+        if (res?.event_cursor) {
+          cursorRef.current = String(res.event_cursor);
+        }
+        setExpectingReply(false);
+        setLiveProgress(null);
+        checkForNewProposals();
+      } else {
+        // Keep waiting (for example after mid-turn guidance ack or async gateway).
+        setExpectingReply(true);
+      }
+    } catch (err) {
+      if (isDefinitePreAcceptanceRefusal(err)) {
+        setTimeline(prev =>
+          prev.filter(
+            entry =>
+              !(
+                entry.kind === "message" &&
+                entry.clientRequestId === clientRequestId &&
+                entry.pending
+              ),
+          ),
+        );
+        if (!reuseClientRequestId) {
+          setDraft(prev => (prev ? prev : text));
+        }
+        setAskError(formatFailureMessage(err, "Could not send your question."));
+        if (inFlightRequestsRef.current <= 1 && !liveProgressRef.current?.active) {
+          setExpectingReply(false);
+          setLiveProgress(null);
+        }
+      } else {
+        // F1: 504 timeout or network interruption after possible acceptance.
+        // Keep the user's message in the timeline (never drop it or put it back
+        // into the draft), catch up via messages + live-progress, and keep SSE
+        // open if the turn is active or accepted.
+        let acceptedOrActive = false;
+        try {
+          const [history, progressSnap] = await Promise.all([
+            apiClient
+              .getAskMessages({ limit: 50, createIfMissing: false })
+              .catch(() => null),
+            apiClient
+              .getAskLiveProgress({ createIfMissing: false })
+              .catch(() => null),
+          ]);
+          if (history?.event_cursor) {
+            cursorRef.current = String(history.event_cursor);
+          }
+          const historyMessages = Array.isArray(history?.messages) ? history.messages : [];
+          const gotReply =
+            historyMessages.length > 0 ? applyIncomingMessages(historyMessages) : false;
+          if (gotReply) {
+            acceptedOrActive = true;
+          } else {
+            const acceptedInHistory = historyMessages.some(
+              msg => String(msg?.client_request_id || "") === clientRequestId,
+            );
+            if (progressSnap?.active) {
+              setLiveProgress(progressSnap);
+              acceptedOrActive = true;
+            }
+            if (acceptedInHistory || progressSnap?.active) {
+              acceptedOrActive = true;
+              setExpectingReply(true);
+              setStreamReconnectNonce(n => n + 1);
+            }
+          }
+        } catch {
+          // Fall through to uncertain-delivery retry state below.
+        }
+        if (!acceptedOrActive) {
+          setTimeline(prev =>
+            prev.map(entry =>
+              entry.kind === "message" && entry.clientRequestId === clientRequestId
+                ? { ...entry, pending: false, uncertain: true, retryKnowledgeView: outgoingView }
+                : entry,
+            ),
+          );
+          setAskError(
+            "Connection dropped before confirmation. Retry to resend without duplicating an accepted question.",
+          );
+          if (inFlightRequestsRef.current <= 1) {
+            setExpectingReply(false);
+            setLiveProgress(null);
+          }
+        }
+      }
+    } finally {
+      inFlightRequestsRef.current = Math.max(0, inFlightRequestsRef.current - 1);
+    }
+  }
+
+  // Header pointer drag (disabled while docked or clicking header buttons)
+  function handleHeaderPointerDown(event) {
+    if (docked) return;
+    if (event.target?.closest?.("button")) return;
+    const winEl = windowRef.current;
+    if (!winEl) return;
+    const rect = winEl.getBoundingClientRect();
+    dragStateRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originLeft: rect.left,
+      originTop: rect.top,
+      width: rect.width,
+      height: rect.height,
+    };
+    setDragging(true);
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+  }
+
+  function handleHeaderPointerMove(event) {
+    const drag = dragStateRef.current;
+    if (!drag) return;
+    const next = clampFloatingWindowPosition({
+      left: drag.originLeft + (event.clientX - drag.startX),
+      top: drag.originTop + (event.clientY - drag.startY),
+      width: drag.width,
+      height: drag.height,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+    });
+    setFloatingPos(next);
+  }
+
+  function handleHeaderPointerUp(event) {
+    if (!dragStateRef.current) return;
+    dragStateRef.current = null;
+    setDragging(false);
+    event.currentTarget.releasePointerCapture?.(event.pointerId);
+  }
+
+  if (mode === "closed") {
+    return null;
+  }
+
+  if (isMinimized) {
+    const pillContext = activeArticleRead
+      ? activeSectionTitle || page?.title || page?.page || ""
+      : "Knowledge";
+    return (
+      <button
+        ref={pillRef}
+        type="button"
+        className="kb-ask-pill"
+        data-testid="ask-pill"
+        onClick={onOpen}
+        aria-label={`Open Ask window (${pillContext})`}
+      >
+        <span className="kb-ask-avatar kb-ask-avatar-sm" aria-hidden="true">
+          TL
+        </span>
+        <span>
+          <strong>Ask</strong>
+          {pillContext ? <span className="kb-ask-pill-sec"> · {pillContext}</span> : null}
+          {expectingReply ? <span className="kb-ask-pill-busy"> · Working…</span> : null}
+        </span>
+      </button>
+    );
+  }
+
+  const floatingStyle =
+    !docked && floatingPos
+      ? { left: floatingPos.left, top: floatingPos.top, right: "auto", bottom: "auto" }
+      : undefined;
+
+  const progressSteps = Array.isArray(liveProgress?.steps) ? liveProgress.steps : [];
+
+  return (
+    <section
+      ref={windowRef}
+      className={`kb-ask-window${docked ? " is-docked" : ""}${dragging ? " is-dragging" : ""}`}
+      style={floatingStyle}
+      aria-label="Ask Team lead"
+      data-ask-window=""
+      data-ask-docked={docked ? "true" : "false"}
+      data-testid="ask-window"
+    >
+      <header
+        className="kb-ask-header"
+        data-testid="ask-drag-header"
+        onPointerDown={handleHeaderPointerDown}
+        onPointerMove={handleHeaderPointerMove}
+        onPointerUp={handleHeaderPointerUp}
+        onPointerCancel={handleHeaderPointerUp}
+      >
+        <span className="kb-ask-avatar" aria-hidden="true">
+          TL
+        </span>
+        <div className="kb-ask-who">
+          <strong>Team lead</strong>
+          <small>{expectingReply ? "Working on your question…" : "Ask · Knowledge"}</small>
+        </div>
+        <div className="kb-ask-header-actions">
+          <button
+            type="button"
+            className={`kb-ask-icon-btn${docked ? " is-active" : ""}`}
+            aria-pressed={docked}
+            title={docked ? "Docked to the side — click to float" : "Dock to the side"}
+            aria-label="Dock to the side"
+            data-testid="ask-dock-btn"
+            onClick={onToggleDock}
+          >
+            Dock
+          </button>
+          <button
+            type="button"
+            className="kb-ask-icon-btn"
+            title="Minimize (Esc)"
+            aria-label="Minimize Ask window"
+            data-testid="ask-minimize-btn"
+            onClick={onMinimize}
+          >
+            —
+          </button>
+          <button
+            type="button"
+            className="kb-ask-icon-btn"
+            title="Close"
+            aria-label="Close Ask window"
+            data-testid="ask-close-btn"
+            onClick={onClose}
+          >
+            ×
+          </button>
+        </div>
+      </header>
+
+      <div
+        className={`kb-ask-ctx${shareView ? "" : " is-off"}`}
+        data-testid="ask-context-strip"
+      >
+        <div className="kb-ask-ctx-row">
+          <span className="kb-ask-ctx-heading">The agent sees</span>
+          <span className="kb-ask-ctx-spacer" />
+          <button
+            type="button"
+            className={`kb-ask-ctx-link${showSentPreview ? " is-active" : ""}`}
+            aria-expanded={showSentPreview}
+            data-testid="ask-whats-sent-btn"
+            onClick={() => setShowSentPreview(v => !v)}
+          >
+            What&apos;s sent
+          </button>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={shareView}
+            className={`kb-ask-share-switch${shareView ? " is-on" : ""}`}
+            data-testid="ask-share-toggle"
+            onClick={onToggleShareView}
+          >
+            <span className="kb-ask-switch-track" aria-hidden="true" />
+            <span>Share my view</span>
+          </button>
+        </div>
+
+        <div className="kb-ask-chips">
+          {activeArticleRead && page ? (
+            <>
+              <span className="kb-ask-chip" data-testid="ask-chip-page">
+                <span className="kb-ask-chip-text">{page.title || page.page}</span>
+                {currentRev > 0 ? <span className="kb-ask-chip-meta">r{currentRev}</span> : null}
+              </span>
+
+              {activeSectionTitle ? (
+                <button
+                  type="button"
+                  className={`kb-ask-chip kb-ask-chip-btn${sectionPinned ? " is-pinned" : ""}`}
+                  disabled={!shareView}
+                  aria-pressed={sectionPinned}
+                  title={
+                    !shareView
+                      ? "View sharing is off"
+                      : sectionPinned
+                        ? "Pinned — click to follow your scrolling again"
+                        : "Follows your scrolling — click to pin"
+                  }
+                  data-testid="ask-chip-section"
+                  onClick={onTogglePinSection}
+                >
+                  <span className="kb-ask-chip-text">{activeSectionTitle}</span>
+                  <span className="kb-ask-chip-meta">{sectionPinned ? "Pinned" : "Pin"}</span>
+                </button>
+              ) : null}
+
+              {blocksInView.length > 0 ? (
+                <span className="kb-ask-chip" data-testid="ask-chip-blocks">
+                  <span className="kb-ask-chip-text">
+                    In view: {blocksInView.slice(0, 3).map(b => b.label).join(", ")}
+                    {blocksInView.length > 3 ? ` (+${blocksInView.length - 3})` : ""}
+                  </span>
+                </span>
+              ) : null}
+
+              {selection?.text ? (
+                <span className="kb-ask-chip kb-ask-chip-sel" data-testid="ask-chip-selection">
+                  <span className="kb-ask-chip-text">
+                    “{selection.text.length > 140 ? `${selection.text.slice(0, 139)}…` : selection.text}”
+                    {selection.shortened ? " (shortened)" : ""}
+                  </span>
+                  <button
+                    type="button"
+                    className="kb-ask-chip-remove"
+                    disabled={!shareView}
+                    aria-label="Remove selected passage"
+                    title="Remove selection"
+                    data-testid="ask-clear-selection-btn"
+                    onClick={() => {
+                      onClearSelection?.();
+                      inputRef.current?.focus?.();
+                    }}
+                  >
+                    ×
+                  </button>
+                </span>
+              ) : null}
+            </>
+          ) : (
+            <span className="kb-ask-chip" data-testid="ask-chip-page">
+              <span className="kb-ask-chip-text">No article open</span>
+            </span>
+          )}
+        </div>
+
+        {!shareView ? (
+          <div className="kb-ask-offnote" data-testid="ask-offnote">
+            View sharing is off: only your question is sent.
+          </div>
+        ) : null}
+
+        {showSentPreview ? (
+          <pre className="kb-ask-sent-preview" data-testid="ask-whats-sent-preview">
+            {shareView && knowledgeView
+              ? JSON.stringify(knowledgeView, null, 2)
+              : "// View sharing is off (no knowledge_view will be sent)"}
+          </pre>
+        ) : null}
+      </div>
+
+      <div
+        ref={logRef}
+        className="kb-ask-log"
+        role="log"
+        aria-live="polite"
+        aria-relevant="additions"
+        data-testid="ask-log"
+      >
+        {timeline.length === 0 ? (
+          <div className="kb-ask-empty">
+            Ask a question about{" "}
+            <strong>
+              {activeArticleRead && page ? page.title || page.page : "your Knowledge Base"}
+            </strong>
+            . Replies appear in your <strong>Ask · Knowledge</strong> Web Chat thread.
+          </div>
+        ) : null}
+
+        {timeline.map(entry => {
+          if (entry.kind === "divider") {
+            return (
+              <div key={entry.id} className="kb-ask-divider" data-testid="ask-page-divider">
+                <span>{entry.label}</span>
+              </div>
+            );
+          }
+
+          if (entry.kind === "proposal") {
+            const prop = entry.proposal;
+            return (
+              <div key={entry.id} className="kb-ask-proposal-card" data-testid="ask-proposal-card">
+                <div className="kb-ask-proposal-head">
+                  <strong>Proposed edit: {prop.title}</strong>
+                  <span>{prop.author}</span>
+                </div>
+                {prop.summary ? <p className="kb-ask-proposal-summary">{prop.summary}</p> : null}
+                <div className="kb-ask-proposal-actions">
+                  <button
+                    type="button"
+                    className="kb-btn kb-btn-primary kb-btn-sm"
+                    data-testid="ask-review-proposal-btn"
+                    onClick={() => onOpenProposals?.(prop.id)}
+                  >
+                    Review proposal
+                  </button>
+                </div>
+              </div>
+            );
+          }
+
+          if (entry.role === "user") {
+            const stamp = formatSentStamp(entry.sentKnowledgeView);
+            return (
+              <div key={entry.id} className="kb-ask-msg is-user" data-testid="ask-msg-user">
+                <div className="kb-ask-msg-col">
+                  <div className="kb-ask-bubble">{entry.content}</div>
+                  {stamp ? (
+                    <div className="kb-ask-stamp" data-testid="ask-sent-stamp">
+                      {stamp}
+                    </div>
+                  ) : null}
+                  {entry.uncertain ? (
+                    <div className="kb-ask-retry-row" data-testid="ask-retry-row">
+                      <span>Not confirmed</span>
+                      <button
+                        type="button"
+                        className="kb-ask-retry-btn"
+                        data-testid="ask-retry-btn"
+                        onClick={() =>
+                          handleSend(entry.content, {
+                            reuseClientRequestId: entry.clientRequestId,
+                            reuseKnowledgeView: entry.retryKnowledgeView ?? null,
+                          })
+                        }
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            );
+          }
+
+          if (entry.role === "system" && entry.messageType === "guidance") {
+            return (
+              <div key={entry.id} className="kb-ask-divider" data-testid="ask-msg-guidance">
+                <span>{entry.content}</span>
+              </div>
+            );
+          }
+
+          return (
+            <div key={entry.id} className="kb-ask-msg is-agent" data-testid="ask-msg-assistant">
+              <span className="kb-ask-avatar kb-ask-avatar-sm" aria-hidden="true">
+                TL
+              </span>
+              <div className="kb-ask-msg-body">
+                <div className="kb-ask-msg-name">Team lead</div>
+                <AssistantMessageBody
+                  content={entry.content}
+                  currentSpace={page?.space || ""}
+                  currentPage={page?.page || ""}
+                  dompurify={dompurify}
+                  onNavigateCitation={onNavigateCitation}
+                  onOpenPage={onOpenPage}
+                />
+              </div>
+            </div>
+          );
+        })}
+
+        <div
+          className={`kb-ask-progress${expectingReply ? "" : " is-idle"}`}
+          role="status"
+          aria-live="polite"
+          data-testid="ask-live-progress"
+        >
+          {expectingReply ? (
+            progressSteps.length > 0 ? (
+              <ul className="kb-ask-steps">
+                {progressSteps.map((step, idx) => (
+                  <li
+                    key={step.id || `step-${idx}`}
+                    className={idx < progressSteps.length - 1 ? "is-done" : "is-running"}
+                  >
+                    <span className="kb-ask-step-dot" aria-hidden="true" />
+                    <span>{step.summary || step.stage || "Working…"}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <div className="kb-ask-thinking">Waiting for Team lead…</div>
+            )
+          ) : null}
+        </div>
+
+        {askError ? (
+          <div className="kb-banner kb-banner-error" role="alert" data-testid="ask-error">
+            <span>{askError}</span>
+          </div>
+        ) : null}
+      </div>
+
+      <div className="kb-ask-quick" data-testid="ask-quick-actions">
+        {ASK_QUICK_ACTIONS.map(action => (
+          <button
+            key={action.id}
+            type="button"
+            className="kb-ask-quick-btn"
+            disabled={preparingSend}
+            data-testid={`ask-quick-${action.id}`}
+            onClick={() => handleSend(action.prompt)}
+          >
+            {action.label}
+          </button>
+        ))}
+      </div>
+
+      <form
+        className="kb-ask-form"
+        onSubmit={e => {
+          e.preventDefault();
+          handleSend(draft);
+        }}
+      >
+        <textarea
+          ref={inputRef}
+          rows={1}
+          className="kb-ask-input"
+          placeholder={
+            expectingReply
+              ? "Send follow-up guidance while Team lead works…"
+              : "Ask about what you're reading…"
+          }
+          aria-label="Ask a question"
+          data-testid="ask-input"
+          value={draft}
+          onChange={e => setDraft(e.target.value)}
+          onKeyDown={e => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              handleSend(draft);
+            }
+          }}
+        />
+        <button
+          type="submit"
+          className="kb-ask-send-btn"
+          disabled={preparingSend || !draft.trim()}
+          title="Send"
+          aria-label="Send question"
+          data-testid="ask-send-btn"
+        >
+          Send
+        </button>
+      </form>
+    </section>
+  );
+}

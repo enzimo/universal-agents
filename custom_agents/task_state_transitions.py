@@ -536,10 +536,10 @@ def clear_answered_blocker_with_resume_note(
     now_iso = moment.isoformat()
     if is_shared_work:
         from custom_agents.shared_work_runtime import (
-            SHARED_WORK_WAIT_ENDED_EVENT,
             format_wait_ended_resume_note,
             is_claim_already_expired,
         )
+        from ua_kernel.shared_work_text import SHARED_WORK_WAIT_ENDED_EVENT
 
         answer_map: Mapping[str, Any] = {}
         for _iid, resp in answers:

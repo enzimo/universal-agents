@@ -11,9 +11,10 @@ Exact phase order and execution boundaries:
    - ``nats_auth_inspect`` (``instance_upgrades.nats_auth_cleanup.inspect_early_nats_auth``):
      classifies bundled vs external NATS and refuses retired external NATS auth fail-closed
      before any disk mutation.
-   - ``protocol1_ids`` (``instance_upgrades.protocol1_ids``): verifies every persisted ID fits
-     Protocol 1 caps using ``allow_bundled_nats_auth_cleanup`` from ``nats_auth_inspect`` before
-     anything on disk changes.
+   - ``protocol1_ids`` (``instance_upgrades.protocol1_ids``): runs ``require_finished_import``
+     before ``check_due`` (refusing half-imported bundles before any ``team.env`` or config write),
+     then verifies every persisted ID fits Protocol 1 caps using ``allow_bundled_nats_auth_cleanup``
+     from ``nats_auth_inspect`` before anything on disk changes.
    - ``nats_auth_env_file_cleanup`` (``instance_upgrades.nats_auth_cleanup``): runs only after
      ``protocol1_ids`` passes and only for bundled NATS, removing retired NATS auth lines from
      ``team.env`` in place right before the configuration file upgrade.

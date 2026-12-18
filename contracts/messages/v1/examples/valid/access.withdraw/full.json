@@ -1,5 +1,5 @@
 {
-  "protocol": "1.3",
+  "protocol": "1.4",
   "kind": "access.withdraw",
   "message_id": "01928f3a-7b2c-74b7-8000-0000000004b7",
   "idempotency_key": "access.withdraw:XIH7_ZX4lQen2eaGBnlp4M5BExcF4sj0PFzkCrLmggo",
@@ -52,5 +52,5 @@
     "reason": "Example reason"
   },
   "body_digest": "5JtxIgUikYkbZALvSDdzPpsN7tK7s2JQsS6mDw4gLGQ",
-  "signature": "HIJSy6A1MjjqTf2QsCxxw5rkjlIFxRbsFP6Fhof4lqNllOqz8NYHSVNG5lZjHo3t-gmabsuXFJvxSL14ShdnDw"
+  "signature": "y5aL4xybZF6U_U7Y25sfmkfEqkA6KoDQrSWjIcKAzunURaYQg1VoBf6V2GHyjWhUXBrJ4aP-YFshzyZP1W03DA"
 }

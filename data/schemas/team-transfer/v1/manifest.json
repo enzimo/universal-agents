@@ -91,7 +91,7 @@
     {
       "filename": "GatewayInstanceConfig.schema.json",
       "model": "GatewayInstanceConfig",
-      "sha256": "9fee97349670c3e87067c46554af118051dfd1f5b3a8e44b3af9d7d5744013d9"
+      "sha256": "b5880406e114a7d28d4ae0219a1f5caeefeb4c22ff7da5fc3ff19aeb385f25d1"
     },
     {
       "filename": "AgentCatalogDocument.schema.json",
@@ -156,7 +156,7 @@
     {
       "filename": "ScheduledMessage.schema.json",
       "model": "ScheduledMessage",
-      "sha256": "3b2bcde7d064b37b8f2ca9d913eb1902f8b503f178ea406c2af4f8938eddbd8c"
+      "sha256": "2e0271c61d89b9fc630041b628d31da44ee5f18bb0560fc54d50bf00f3b0c797"
     },
     {
       "filename": "ScheduleWorkerBindingV1.schema.json",
@@ -186,7 +186,7 @@
     {
       "filename": "MCPConnectionRecordV1.schema.json",
       "model": "MCPConnectionRecordV1",
-      "sha256": "26b16cbe8eeced8c47ddc24989e13cb8efe9439a65a12913782612862c73630e"
+      "sha256": "aa09345e64e6d45a4eedf80f5395c015f7ef41966f978a23405fe9c0c06b763c"
     },
     {
       "filename": "MCPStaticBaselineV1.schema.json",
@@ -216,7 +216,7 @@
         "GatewayInstanceConfig"
       ],
       "record_model": "SettingV1",
-      "schema_version": 32
+      "schema_version": 33
     },
     {
       "name": "operator_secrets",
@@ -256,7 +256,7 @@
         "MCPOperationLevelsV1"
       ],
       "record_model": "McpRecordV1",
-      "schema_version": 1
+      "schema_version": 2
     },
     {
       "name": "procedures",
@@ -302,7 +302,7 @@
         "WorkerPoolLimitV1"
       ],
       "record_model": "ScheduleTransferRecordV2",
-      "schema_version": 11
+      "schema_version": 12
     },
     {
       "name": "pinned_memory",

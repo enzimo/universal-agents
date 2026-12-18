@@ -63,11 +63,8 @@ from access_control.data_folders import folder_roots_provider
 from access_control.decisions import AccessService, HandDownRefused, OperationCheck
 from access_control.entities import AgentPrincipal, PersonPrincipal, agent_role_resolver
 from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM, AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
-from access_control.authority_verifier import (
-    AuthorityTokenVerifier,
-    IdentityRejected,
-    get_process_verifier,
-)
+from access_control.authority_verifier import AuthorityTokenVerifier, get_process_verifier
+from ua_kernel.ports.identity import IdentityRejected
 from access_control.inbox import StoredAccessInbox
 from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, AccessRequests
 from custom_agents._ports import (

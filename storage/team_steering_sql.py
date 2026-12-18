@@ -4,8 +4,8 @@ Keeps ``storage/team_custody_repository.py`` focused by isolating the SQL schema
 row mappers, and atomic transactional operations for:
 
 - ``team_services_steering_sessions``: one durable row per accepted ``tasks.steer``
-  session (verbatim text, attachments, replied_message, hold/account-wait deadlines,
-  single-extension flag, and terminal state).
+  session (verbatim text, attachments, replied_message, knowledge_view,
+  hold/account-wait deadlines, single-extension flag, and terminal state).
 - ``team_services_steering_targets``: per-direct-subtask tracking for holds,
   ``decisions_ahead.forward_steering_to_holders`` dispatches, unreachable workers,
   all historical ``hold_steer_ids`` (supporting pre- and post-extension ``task.account``
@@ -17,6 +17,7 @@ row mappers, and atomic transactional operations for:
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Optional, Sequence
@@ -33,6 +34,9 @@ from storage.protocol1_durable_repository import (
 )
 from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import POSTGRES, SqlDialect
+from storage.table_columns import ensure_column
+
+_LOGGER = logging.getLogger(__name__)
 
 TEAM_STEERING_SESSIONS_TABLE = "team_services_steering_sessions"
 TEAM_STEERING_TARGETS_TABLE = "team_services_steering_targets"
@@ -66,7 +70,7 @@ _SESSION_COLUMNS = (
     "team_id, person_steering_id, root_task_id, request_id, lead_agent_id, person_ref, "
     "text, attachments_json, replied_message_json, state, holds_sent, direct_forwarded_count, "
     "account_wait_until, hold_until, extension_used, lead_notified_at, lead_message_id, "
-    "decided_at, decided_note, timed_out_at, created_at, updated_at"
+    "decided_at, decided_note, timed_out_at, created_at, updated_at, knowledge_view_json"
 )
 
 _TARGET_COLUMNS = (
@@ -179,6 +183,7 @@ class SteeringSessionRecord:
     timed_out_at: Optional[datetime]
     created_at: datetime
     updated_at: datetime
+    knowledge_view_json: Optional[str] = None
 
     @property
     def attachments(self) -> tuple[dict[str, Any], ...]:
@@ -190,6 +195,11 @@ class SteeringSessionRecord:
     @property
     def replied_message(self) -> Optional[dict[str, Any]]:
         parsed = _json_loads(self.replied_message_json)
+        return dict(parsed) if isinstance(parsed, Mapping) else None
+
+    @property
+    def knowledge_view(self) -> Optional[dict[str, Any]]:
+        parsed = _json_loads(self.knowledge_view_json)
         return dict(parsed) if isinstance(parsed, Mapping) else None
 
     @property
@@ -333,6 +343,7 @@ def _row_to_session(row: Any) -> SteeringSessionRecord:
         timed_out_at=_opt_parse_utc(row[19]),
         created_at=_parse_utc(str(row[20])),
         updated_at=_parse_utc(str(row[21])),
+        knowledge_view_json=row[22],
     )
 
 
@@ -401,9 +412,11 @@ def ensure_team_steering_schema(conn: Any, dialect: SqlDialect) -> None:
             timed_out_at TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
+            knowledge_view_json TEXT,
             PRIMARY KEY (team_id, person_steering_id)
         )"""
     )
+    ensure_column(conn, TEAM_STEERING_SESSIONS_TABLE, "knowledge_view_json", "TEXT", logger=_LOGGER)
     conn.execute(
         f"CREATE INDEX IF NOT EXISTS idx_{TEAM_STEERING_SESSIONS_TABLE}_root "
         f"ON {TEAM_STEERING_SESSIONS_TABLE}(team_id, root_task_id, created_at)"
@@ -736,6 +749,7 @@ def insert_steering_session_in_tx(
     text: str,
     attachments: Sequence[Mapping[str, Any]],
     replied_message: Optional[Mapping[str, Any]],
+    knowledge_view: Optional[Mapping[str, Any]] = None,
     plan: SteeringSessionPlan,
     now: datetime,
 ) -> tuple[Optional[DurableOutboxEntry], list[DurableOutboxEntry]]:
@@ -754,6 +768,7 @@ def insert_steering_session_in_tx(
 
     attachments_json = _json_dumps([dict(item) for item in attachments]) if attachments else None
     replied_json = _json_dumps(dict(replied_message)) if replied_message is not None else None
+    knowledge_view_json = _json_dumps(dict(knowledge_view)) if knowledge_view is not None else None
     lead_notified_text = now_text if lead_entry is not None else None
     lead_msg_id = lead_entry.message_id if lead_entry is not None else None
 
@@ -763,7 +778,7 @@ def insert_steering_session_in_tx(
                 {p}, {p}, {p}, {p}, {p}, {p},
                 {p}, {p}, {p}, {p}, {p}, {p},
                 {p}, {p}, 0, {p}, {p},
-                NULL, NULL, NULL, {p}, {p}
+                NULL, NULL, NULL, {p}, {p}, {p}
             )""",
         (
             team_id,
@@ -784,6 +799,7 @@ def insert_steering_session_in_tx(
             lead_msg_id,
             now_text,
             now_text,
+            knowledge_view_json,
         ),
     )
 

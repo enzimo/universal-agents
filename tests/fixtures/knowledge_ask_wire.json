@@ -1,0 +1,80 @@
+{
+  "send_ask_request": {
+    "session_key": "web_chat:ask-session-1",
+    "client_request_id": "ask-req-1",
+    "message": "Can you clarify the rollback steps?",
+    "knowledge_view": {
+      "page": "team/release-process",
+      "revision": 4,
+      "title": "Release Process",
+      "section_heading": "Rollback steps",
+      "section_slug": "rollback-steps",
+      "section_pinned": true,
+      "blocks_in_view": [
+        {
+          "id": "b-rollback-1",
+          "label": "Run the rollback playbook before reopening writes."
+        }
+      ],
+      "selection": {
+        "text": "Run the rollback playbook before reopening writes.",
+        "block_id": "b-rollback-1",
+        "char_count": 50,
+        "shortened": false
+      }
+    }
+  },
+  "stored_reply_with_citation": {
+    "schema_version": 1,
+    "message_id": "msg-ask-reply-1",
+    "client_request_id": null,
+    "access_request_id": null,
+    "session_key": "web_chat:ask-session-1",
+    "conversation_id": "conv-ask-1",
+    "session_sequence": 2,
+    "event_sequence": 12,
+    "role": "assistant",
+    "content": "Per [Rollback steps](/knowledge?space=team&page=release-process#rollback-steps), \"Run the rollback playbook before reopening writes.\" If the database schema changed, follow [Escalation](/knowledge?space=team&page=oncall-guide#escalation) first.",
+    "message_type": "response",
+    "message_level": "normal",
+    "correlation_id": "corr-ask-1",
+    "attachments": [],
+    "delivery_status": "delivered",
+    "created_at_utc": "2026-04-01T10:15:00Z"
+  },
+  "event_stream_page": {
+    "status": "ok",
+    "schema_version": 1,
+    "messages": [
+      {
+        "schema_version": 1,
+        "message_id": "msg-ask-reply-1",
+        "client_request_id": null,
+        "access_request_id": null,
+        "session_key": "web_chat:ask-session-1",
+        "conversation_id": "conv-ask-1",
+        "session_sequence": 2,
+        "event_sequence": 12,
+        "role": "assistant",
+        "content": "Per [Rollback steps](/knowledge?space=team&page=release-process#rollback-steps), \"Run the rollback playbook before reopening writes.\" If the database schema changed, follow [Escalation](/knowledge?space=team&page=oncall-guide#escalation) first.",
+        "message_type": "response",
+        "message_level": "normal",
+        "correlation_id": "corr-ask-1",
+        "attachments": [],
+        "delivery_status": "delivered",
+        "created_at_utc": "2026-04-01T10:15:00Z"
+      }
+    ],
+    "next_cursor": "12",
+    "has_more": false,
+    "threads_revision": "rev-ask-1",
+    "busy_session_keys": [],
+    "open_request_session_keys": [],
+    "working": [],
+    "coordination": [],
+    "team_activity": {
+      "members": []
+    },
+    "transient_actions": []
+  }
+}

@@ -1367,6 +1367,102 @@
       ],
       "additionalProperties": false
     },
+    "knowledge_view_block": {
+      "type": "object",
+      "description": "One visible section block on the knowledge page the person is viewing.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        }
+      },
+      "required": [
+        "id",
+        "label"
+      ],
+      "additionalProperties": false
+    },
+    "knowledge_view_selection": {
+      "type": "object",
+      "description": "Text the person highlighted on the knowledge page they are viewing.",
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "block_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$"
+        },
+        "char_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "shortened": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "text",
+        "char_count",
+        "shortened"
+      ],
+      "additionalProperties": false
+    },
+    "knowledge_view": {
+      "type": "object",
+      "description": "The knowledge page, revision, section, visible blocks and selection the person was looking at when they asked from /knowledge.",
+      "properties": {
+        "page": {
+          "type": "string",
+          "pattern": "^(team|personal)/[a-z0-9][a-z0-9-]{0,79}$"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000000
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "section_heading": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "section_slug": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,127}$"
+        },
+        "section_pinned": {
+          "type": "boolean"
+        },
+        "blocks_in_view": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/knowledge_view_block"
+          },
+          "maxItems": 20
+        },
+        "selection": {
+          "$ref": "#/$defs/knowledge_view_selection"
+        }
+      },
+      "required": [
+        "page",
+        "revision"
+      ],
+      "additionalProperties": false
+    },
     "failure": {
       "oneOf": [
         {

@@ -806,7 +806,7 @@ def test_cp6c_agent_tools_runtime_ports_fail_closed_then_round_trip(
         SKILL_CATALOG_RUNTIME_PORT,
         TOOL_SETUP_RUN_PORT,
     )
-    from custom_agents.context_engine._ports import FILTERED_TOOL_RESULT_CONTEXT_PORT
+    from custom_agents._ports import FILTERED_TOOL_RESULT_CONTEXT_PORT
     from custom_agents.skill_installation import SkillInstallScanEvidence
     from runtime_wiring import wire_agent_ports
 
@@ -1070,3 +1070,123 @@ print("OK", len(ProcessKind))
     )
     assert res.returncode == 0, f"Fresh-interpreter wiring check failed:\n{res.stdout}\n{res.stderr}"
     assert "OK " in res.stdout
+
+
+def test_execution_ssh_broker_port_and_adapter_preserve_concrete_defaults() -> None:
+    """F6: ToolCatalogPort and its runtime_wiring adapter must match call_execution_ssh_broker_sync defaults."""
+    import inspect
+
+    from custom_tools.broker_execution_ssh import call_execution_ssh_broker_sync
+    from runtime_wiring.agent_tools import _ToolCatalogAdapter
+    from ua_kernel.ports.tool_catalog import ToolCatalogPort
+
+    concrete_sig = inspect.signature(call_execution_ssh_broker_sync)
+    port_sig = inspect.signature(ToolCatalogPort.call_execution_ssh_broker_sync)
+    adapter_sig = inspect.signature(_ToolCatalogAdapter.call_execution_ssh_broker_sync)
+
+    assert concrete_sig.parameters["timeout_seconds"].default == 60.0
+    assert port_sig.parameters["timeout_seconds"].default == concrete_sig.parameters["timeout_seconds"].default
+    assert adapter_sig.parameters["timeout_seconds"].default == concrete_sig.parameters["timeout_seconds"].default
+    for param_name, concrete_param in concrete_sig.parameters.items():
+        if param_name in port_sig.parameters and concrete_param.default is not inspect.Parameter.empty:
+            assert port_sig.parameters[param_name].default == concrete_param.default, (
+                f"ToolCatalogPort.call_execution_ssh_broker_sync.{param_name} default drifted"
+            )
+            assert adapter_sig.parameters[param_name].default == concrete_param.default, (
+                f"_ToolCatalogAdapter.call_execution_ssh_broker_sync.{param_name} default drifted"
+            )
+
+
+def test_authority_wire_ports_reads_real_agent_catalog_in_fresh_interpreter(tmp_path: Path) -> None:
+    """C71: wire_authority_ports() keeps heavy upper-layer packages out at startup and serves catalog_agent_types() cleanly."""
+    import subprocess
+    import sys
+
+    from runtime_settings.instance_config import GatewayInstanceConfig
+
+    instance_root = tmp_path / "authority_instance"
+    instance_root.mkdir()
+    config = GatewayInstanceConfig.create(
+        instance_name="authority-catalog-test",
+        instance_root=str(instance_root),
+        team_id="team_auth",
+        timezone="UTC",
+    )
+    config_path = instance_root / "instance_config.yaml"
+    config.save(config_path)
+
+    probe = f"""
+import io
+import logging
+import sys
+from pathlib import Path
+
+from runtime_wiring.bootstrap import wire_authority_ports
+
+wire_authority_ports()
+
+# Heavy upper-layer packages and custom_agents.agent_catalog must remain unloaded at startup.
+forbidden_at_startup = (
+    "custom_agents.agent_catalog",
+    "custom_tools",
+    "assistant_gateway",
+    "team_services",
+    "strands",
+)
+loaded_at_startup = [
+    m for m in sys.modules
+    if any(m == pkg or m.startswith(pkg + ".") for pkg in forbidden_at_startup)
+]
+assert loaded_at_startup == [], f"Unexpected startup imports in AUTHORITY: {{loaded_at_startup}}"
+
+log_stream = io.StringIO()
+handler = logging.StreamHandler(log_stream)
+root_logger = logging.getLogger()
+root_logger.addHandler(handler)
+root_logger.setLevel(logging.DEBUG)
+
+from installation_authority.process import catalog_agent_types
+from runtime_settings.instance_config import GatewayInstanceConfig
+
+cfg = GatewayInstanceConfig.load(Path({str(config_path)!r}))
+agent_types = catalog_agent_types(cfg)
+logs = log_stream.getvalue()
+assert "authority_catalog_unreadable" not in logs, f"Catalog read logged failure: {{logs}}"
+assert "TeamArchitect" in agent_types, f"Missing TeamArchitect in {{sorted(agent_types)}}"
+assert "MemReviewAgent" in agent_types, f"Missing MemReviewAgent in {{sorted(agent_types)}}"
+assert "CodeWritingAgent" in agent_types, f"Missing CodeWritingAgent in {{sorted(agent_types)}}"
+assert len(agent_types) >= 10, f"Expected all release catalog types, got {{sorted(agent_types)}}"
+print("OK", len(agent_types))
+"""
+    res = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert res.returncode == 0, f"Fresh-interpreter authority catalog probe failed:\n{res.stdout}\n{res.stderr}"
+    assert "OK " in res.stdout
+
+
+def test_process_kind_wiring_groups_match_required_for_exactly() -> None:
+    """C72: Every slot required for ProcessKind K sits in a group K loads, and every loaded group has >=1 slot for K."""
+    from runtime_wiring.bootstrap import _GROUP_LOADERS_BY_KIND, _slots_for_kind, all_port_slots
+    from ua_kernel.ports.errors import ProcessKind
+
+    all_slots = all_port_slots()
+    for kind in ProcessKind:
+        loaded_names = {slot.name for slot in _slots_for_kind(kind)}
+        required_names = {slot.name for slot in all_slots if kind in slot.required_for}
+        missing_from_groups = sorted(required_names - loaded_names)
+        assert missing_from_groups == [], (
+            f"ProcessKind.{kind.name} requires slots outside its loaded wiring groups: {missing_from_groups}"
+        )
+
+        for loader in _GROUP_LOADERS_BY_KIND[kind]:
+            group_slots, _ = loader()
+            needed_in_group = [slot.name for slot in group_slots if kind in slot.required_for]
+            assert needed_in_group, (
+                f"ProcessKind.{kind.name} loads wiring group {loader.__name__} with zero slots required for it"
+            )

@@ -12,6 +12,7 @@ MCP_ACTIVE_CONNECTIONS_PORT: PortSlot[McpActiveConnectionsPort] = PortSlot(
         {
             ProcessKind.ADAPTER_HOST,
             ProcessKind.AGENT,
+            ProcessKind.AUTHORITY,
             ProcessKind.BROKER,
             ProcessKind.CLI,
             ProcessKind.EXECUTION_CONTROLLER,

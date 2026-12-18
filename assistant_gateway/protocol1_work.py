@@ -98,6 +98,10 @@ from custom_messages.contracts.credentials_v1 import (
 )
 from custom_messages.contracts.delivery_v1 import UserNotification, UserNotificationAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
+from custom_messages.contracts.knowledge_view_v1 import (
+    KnowledgeView,
+    encode_knowledge_view,
+)
 from custom_messages.contracts.replied_message_v1 import (
     RepliedMessage,
     encode_replied_message,
@@ -372,6 +376,7 @@ def build_task_request_body(
     parallel_thread: bool = False,
     topology: str = "hub_and_spoke",
     replied_message: Optional[RepliedMessage] = None,
+    knowledge_view: Optional[KnowledgeView] = None,
     attachments: Sequence[Mapping[str, Any]] = (),
     root_request_blob: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
@@ -383,6 +388,9 @@ def build_task_request_body(
         delivery_mode=delivery_mode,
         origin=origin,
     )
+    encoded_view = encode_knowledge_view(knowledge_view)
+    if encoded_view is not None and resolved_origin != "person_request":
+        raise ValueError("knowledge_view on task.request is allowed only when work.origin is person_request")
     work: dict[str, Any] = {
         "origin": resolved_origin,
         "reply_to": {"target": "edge", "id": reply_edge},
@@ -412,6 +420,8 @@ def build_task_request_body(
     encoded_replied = encode_replied_message(replied_message)
     if encoded_replied is not None:
         body["replied_message"] = encoded_replied
+    if encoded_view is not None:
+        body["knowledge_view"] = encoded_view
     if attachments:
         body["attachments"] = [dict(item) for item in attachments]
     return body
@@ -898,6 +908,7 @@ def build_task_answer_body(
     selected_choice_ids: Sequence[str] = (),
     decision: Optional[str] = None,
     replied_message: Optional[RepliedMessage] = None,
+    knowledge_view: Optional[KnowledgeView] = None,
 ) -> dict[str, Any]:
     """Build a protocol 1 ``task.answer`` body from a person's answer (no chat fields)."""
 
@@ -923,6 +934,9 @@ def build_task_answer_body(
     encoded_replied = encode_replied_message(replied_message)
     if encoded_replied is not None:
         body["replied_message"] = encoded_replied
+    encoded_view = encode_knowledge_view(knowledge_view)
+    if encoded_view is not None:
+        body["knowledge_view"] = encoded_view
     return body
 
 
@@ -1804,20 +1818,40 @@ class GatewayProtocol1WorkBridge:
             )
         instructions = dispatch.instructions
         replied_message = dispatch.replied_message
+        knowledge_view = dispatch.knowledge_view
         root_request_blob = dispatch.root_request_blob
+        if knowledge_view is not None:
+            _normalized_mode, resolved_origin = _validate_task_request_inputs(
+                delivery_ref=dispatch.delivery_ref,
+                reply_edge=reply_edge,
+                delivery_mode=dispatch.delivery_mode,
+                origin=dispatch.origin,
+            )
+            if resolved_origin != "person_request":
+                raise ValueError(
+                    "knowledge_view on task.request is allowed only when work.origin is person_request"
+                )
         if root_request_blob is None and needs_root_request_blob(
-            instructions, replied_message, attachments=wire_attachments
+            instructions,
+            replied_message,
+            attachments=wire_attachments,
+            knowledge_view=knowledge_view,
         ):
-            instructions, replied_message, root_request_blob = await self._run_pre_enqueue_blob_upload(
+            encoded_root = await self._run_pre_enqueue_blob_upload(
                 lambda: encode_root_request_text(
                     self._blob_store,
                     owner=owner,
                     instructions=instructions,
                     replied_message=replied_message,
+                    knowledge_view=knowledge_view,
                     attachments=wire_attachments,
                 ),
                 context="task.request root_request",
             )
+            instructions = encoded_root.instructions
+            replied_message = encoded_root.replied_message
+            knowledge_view = encoded_root.knowledge_view
+            root_request_blob = encoded_root.root_request_blob
         body = build_task_request_body(
             task_id=dispatch.task_id,
             instructions=instructions,
@@ -1831,6 +1865,7 @@ class GatewayProtocol1WorkBridge:
             time_zone=dispatch.time_zone,
             parallel_thread=dispatch.parallel_thread,
             replied_message=replied_message,
+            knowledge_view=knowledge_view,
             attachments=wire_attachments,
             root_request_blob=root_request_blob,
         )
@@ -2105,6 +2140,7 @@ class GatewayProtocol1WorkBridge:
             answer_text,
             replied_message=dispatch.replied_message,
             attachments=wire_attachments,
+            knowledge_view=dispatch.knowledge_view,
         ):
             assert answer_text is not None
             raw_answer_text = answer_text
@@ -2127,6 +2163,7 @@ class GatewayProtocol1WorkBridge:
             selected_choice_ids=dispatch.selected_choice_ids,
             decision=dispatch.decision,
             replied_message=dispatch.replied_message,
+            knowledge_view=dispatch.knowledge_view,
         )
         authority = root_task_token(
             identity,

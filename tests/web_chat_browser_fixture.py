@@ -71,6 +71,7 @@ DEFAULT_ASSET_ROOT = REPO_ROOT / "assistant_gateway" / "onboarding_web" / "asset
 CHAT_ASSET_FILENAME = "chat.html"
 WEB_CHAT_SESSION_COOKIE = "ua_web_chat_session"
 WEB_CHAT_PREVIEW_SESSION = "dev-preview-session"
+WEB_CHAT_PREVIEW_CSRF_TOKEN = "dev-preview-csrf-token"
 WEB_CHAT_APPEARANCE_ROUTE = "/api/web-chat/appearance"
 WEB_CHAT_PREVIEW_SESSION_KEY = "website:web-chat:dev"
 WEB_CHAT_PREVIEW_CONVERSATION_ID = "dev-preview"
@@ -596,7 +597,7 @@ class WebChatFixtureHandler(SimpleHTTPRequestHandler):
             "permanent_token_required": False,
             "permanent_token_status": "complete",
             "enrollment_label": "",
-            "permission_csrf_token": "dev-preview-csrf-token",
+            "permission_csrf_token": WEB_CHAT_PREVIEW_CSRF_TOKEN,
         }
 
     def _write_json(

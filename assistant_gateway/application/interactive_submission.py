@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol, runtime_checkable
 
 from access_control.ownership import request_context_id
@@ -69,6 +69,7 @@ from assistant_gateway.inbound_attachments import attachment_debug_summary
 from ua_kernel.gateway_domain.repositories import SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from assistant_gateway.application.ports import GatewayMessageServerReconnecting
+from custom_messages.contracts.knowledge_view_v1 import KnowledgeView
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE, GatewayContext
 from custom_messages.contracts.task_v1 import Task
@@ -96,6 +97,8 @@ class GatewayInteractiveSubmissionRequest:
     attachments: tuple[UserTaskAttachment, ...] = ()
     # The chat message this one replies to, for the agent (replied_message_v1).
     replied_message: RepliedMessage | None = None
+    # The /knowledge page view the signed-in person sent with this Web Chat message (knowledge_view_v1).
+    knowledge_view: KnowledgeView | None = None
 
 
 @dataclass(frozen=True)
@@ -201,6 +204,17 @@ class GatewayInteractiveSubmissionService:
             session,
             canonical_user_id=presentation.canonical_user_id,
         )
+        if request.knowledge_view is not None and (
+            not self._transcript.is_web_chat_route(session, resolved_route)
+            or not presentation.canonical_user_id
+        ):
+            self._logger.warning(
+                "Dropping knowledge_view on non-Web-Chat or unsigned interactive submission. "
+                "event=gateway_knowledge_view_non_web_chat_dropped session_key=%s channel_name=%s",
+                session.session_key,
+                resolved_route.channel_name or "-",
+            )
+            request = replace(request, knowledge_view=None)
         if self._transcript.is_web_chat_route(session, resolved_route):
             retry = self._transcript.find_retry_exchange(
                 session=session,
@@ -285,6 +299,7 @@ class GatewayInteractiveSubmissionService:
             text=request.text,
             attachments=request.attachments,
             replied_message=request.replied_message,
+            knowledge_view=request.knowledge_view,
         )
         accepted = self._accept_user_message(
             request=request,
@@ -339,6 +354,7 @@ class GatewayInteractiveSubmissionService:
             problem_statement=request.text.strip(),
             attachments=list(request.attachments),
             replied_message=request.replied_message,
+            knowledge_view=request.knowledge_view,
         )
         accepted = self._accept_user_message(
             request=request,
@@ -635,12 +651,15 @@ class GatewayInteractiveSubmissionService:
                 session.session_key,
                 manager_id,
             )
-            return await self._responses.await_terminal_response(
+            response = await self._responses.await_terminal_response(
                 correlation_id=correlation_id,
                 session_key=session.session_key,
                 query_handler=request.query_handler,
                 response_task_id=task.task_id,
             )
+            if task.knowledge_view is not None:
+                response = replace(response, knowledge_view_sent=True)
+            return response
 
     async def _publish_request(
         self,
@@ -686,6 +705,7 @@ class GatewayInteractiveSubmissionService:
                     time_zone=request_timezone,
                     parallel_thread=parallel_thread,
                     replied_message=task.replied_message,
+                    knowledge_view=task.knowledge_view,
                     source_attachments=source_attachments,
                 )
             )

@@ -12,7 +12,6 @@ OPERATOR_CONFIGURATION_APPROVER: Final[str] = "instance_config"
 
 class MCPConnectionTransport(StrEnum):
     STREAMABLE_HTTP = "streamable_http"
-    LEGACY_SSE = "legacy_sse"
     WEBSOCKET = "websocket"
     STDIO = "stdio"
 

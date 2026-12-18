@@ -22,9 +22,9 @@ from access_control.authority_verifier import (
     REFUSAL_PERMIT_NOT_ALLOWED,
     REFUSAL_PERSON_INACTIVE,
     AuthorityTokenVerifier,
-    IdentityRejected,
     use_process_verifier,
 )
+from ua_kernel.ports.identity import IdentityRejected
 from access_control.caller_tokens import CALLER_MANAGER, BrokerCaller
 from access_control.ownership import request_context_id, sent_files_access
 from access_control.task_identity import (

@@ -17,15 +17,12 @@ from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence
 
 from custom_messages.enums import MessageMetaType
 from storage.thread_record_sql import (
-    LINK_STATUS_CLOSED,
     LINK_STATUS_OPEN,
-    THREAD_STATUS_CLOSED,
     THREAD_STATUS_OPEN,
     TaskThreadDelegationRow,
     TaskThreadQuestionRow,
     TaskThreadRecordRow,
     ThreadAuthorityUpdate,
-    ThreadDelegationHolderUpdate,
     ThreadRecordChanges,
     ThreadRoutingContext,
 )
@@ -932,17 +929,9 @@ __all__ = [
     "DEFAULT_THREAD_TOPOLOGY",
     "DisallowedTopologyError",
     "InvalidThreadRecordError",
-    "LINK_STATUS_CLOSED",
-    "LINK_STATUS_OPEN",
     "ResolvedTarget",
-    "THREAD_STATUS_CLOSED",
-    "THREAD_STATUS_OPEN",
     "TaskThreadRecord",
-    "ThreadAuthorityUpdate",
-    "ThreadDelegationHolderUpdate",
-    "ThreadRecordChanges",
     "ThreadRecordStore",
-    "ThreadRoutingContext",
     "build_custody_confirmed_authority_changes",
     "build_subtask_thread_changes",
     "build_task_query_thread_changes",

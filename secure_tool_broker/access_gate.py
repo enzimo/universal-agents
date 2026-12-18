@@ -59,11 +59,8 @@ from access_control.cedar import CedarAccessClient
 from access_control.data_folders import folder_roots_provider
 from access_control.decisions import FILES_TOOL_ID, REASON_ACCESS_DENIED, AccessService
 from access_control.entities import AgentPrincipal, PersonPrincipal, agent_role_resolver
-from access_control.authority_verifier import (
-    AuthorityTokenVerifier,
-    IdentityRejected,
-    TrustProvider,
-)
+from access_control.authority_verifier import AuthorityTokenVerifier, TrustProvider
+from ua_kernel.ports.identity import IdentityRejected
 from access_control.task_identity import (
     ScheduleRunLookup,
     job_schedule_id,

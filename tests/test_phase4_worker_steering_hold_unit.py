@@ -27,20 +27,19 @@ from custom_agents.agent_runtime_state import (
     AgentTurnExecutionState,
     AgentWorkerPoolState,
 )
-from custom_agents.protocol1_control_work import (
+from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
+from runtime_settings.requester_waits import (
     STEERING_HOLD_APPLIED_EVENT,
     STEERING_RELEASE_APPLIED_EVENT,
-    DecodedTaskSteer,
-    apply_protocol1_task_steer,
 )
 from custom_agents.worker_steering_hold import (
-    STEERING_HOLD_TIMED_OUT_LOCALLY_EVENT,
     WorkerHoldRegistry,
     WorkerSteeringHoldPlugin,
     compute_local_hold_deadline,
     get_worker_hold_registry,
     is_outward_or_non_local_tool,
 )
+from runtime_settings.requester_waits import STEERING_HOLD_TIMED_OUT_LOCALLY_EVENT
 from ua_kernel.agent_constants import HOLD_ENDED_WITHOUT_WORD_NOTE
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry, TaskSteering

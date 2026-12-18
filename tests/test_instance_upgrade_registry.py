@@ -302,7 +302,7 @@ def test_fresh_install_post_authority_runs_in_process_and_pre_team_uses_cli_entr
     tmp_path: Path,
 ) -> None:
     """On a fresh 0.10 install, authority_tokens and gateway_work finish in-process; adapter_host_files uses cli_entrypoint."""
-    from docker.launch_headless import build_adapter_host_files_task
+    from docker.launch_headless import build_first_start_tasks
     from runtime_settings.security import removed_signing_key_env_names
 
     signing_key_var = removed_signing_key_env_names()[0]
@@ -365,9 +365,9 @@ def test_fresh_install_post_authority_runs_in_process_and_pre_team_uses_cli_entr
         str(config_path),
     )
 
-    task = build_adapter_host_files_task(config, config_path, inherited_env, python_executable="/usr/bin/python-test")
-    assert task is not None
-    label, command, _env = task
+    tasks = build_first_start_tasks(config, config_path, broker_env={}, gateway_env=inherited_env)
+    assert len(tasks) == 1
+    label, command, _env = tasks[0]
     assert label == "upgrade step for adapter-host files"
     assert command[3:7] == ["upgrade", "adapter-host-files", "--config", str(config_path)]
 
@@ -377,7 +377,7 @@ def test_fresh_install_post_authority_runs_in_process_and_pre_team_uses_cli_entr
     marker.write_text("done\n", encoding="utf-8")
     assert adapter_step.is_pending(ctx) is False
     assert adapter_step.run(ctx).status == "done"
-    assert build_adapter_host_files_task(config, config_path, inherited_env) is None
+    assert build_first_start_tasks(config, config_path, broker_env={}, gateway_env=inherited_env) == ()
 
 
 def test_legacy_09_fixture_authority_and_gateway_work_use_child_hooks_and_isolate_signing_keys(

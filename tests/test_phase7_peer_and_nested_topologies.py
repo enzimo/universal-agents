@@ -30,11 +30,8 @@ from custom_agents.protocol1_routing import (
 )
 from custom_agents.runtime_state_store import RuntimeStateStore
 from storage.thread_record_sql import TaskThreadRecordRow
-from storage.thread_records import (
-    ThreadRecordChanges,
-    ThreadRecordStore,
-    effective_step2_topology,
-)
+from storage.thread_records import ThreadRecordStore, effective_step2_topology
+from storage.thread_record_sql import ThreadRecordChanges
 from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import Receiver, body_model, verify_frame

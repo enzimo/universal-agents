@@ -9,7 +9,7 @@ These files describe every message that Universal Agents processes exchange over
 They are the source of truth. The Python code follows them, and a remote host, another
 installation or an outside agent can implement them without reading UA's Python code.
 
-The protocol is released as `1.2` (additive over `1.0` and `1.1`). Hosts accept peers on protocol `1.x` according to the
+The protocol is released as `1.4` (additive over `1.0`, `1.1`, `1.2`, and `1.3`). Hosts accept peers on protocol `1.x` according to the
 minor-version rules in "Versions" (strict on the same or an older minor, ignoring unknown
 optional fields from a newer minor), refuse pre-release labels (`1.0-pre`) and other majors,
 and treat the contract digest as informational while the label has no `-pre` suffix. While
@@ -2224,7 +2224,51 @@ A deterministic per-receiver copy id does not cover cases where a different runt
     messages, the upgrade checks that the dead-letter stream has room for all of them, and
     stops with a message saying so if they do not fit.
 
+## Knowledge view (`knowledge_view`, protocol 1.4)
+
+When a signed-in person asks a question from `/knowledge`, their message may carry an
+optional `knowledge_view` object (`common.schema.json#/$defs/knowledge_view`) naming the
+page (`team/<slug>` or `personal/<slug>`), positive integer `revision`, optional title,
+active section heading/slug/pin state, up to 20 visible block labels (`<= 80` characters
+each), and any highlighted text selection (`<= 4,000` characters, with `char_count >=
+len(text)`).
+
+Five rules govern `knowledge_view`:
+- **Who receives it.** The view travels only with the person's own words (their request,
+  their answer to whoever asked, and their steering guidance, including guidance relayed to
+  held workers) and is never copied into work the lead creates.
+- **Who may send it.** Wire verification refuses `knowledge_view` (`invalid_body`) unless
+  the frame meets the kind's sender rule:
+  - on `task.request`, only when `work.origin` is `person_request` and the issuer's
+    certificate holds the `gateway` role (never on delegations, scheduled runs, system work,
+    or peer/outside requests);
+  - on `task.answer` and `tasks.steer`, only from a `gateway` host;
+  - on `task.steer`, only inside `action` when `action.type` is `guidance`,
+    `action.source` is `person_as_is` or `person_after_timeout`, and the issuer's
+    certificate holds the `team_services` role;
+  - whenever `selection` is present on any of those kinds, `selection.char_count` must be
+    at least `len(selection.text)`.
+- **Gateway read check.** Before accepting or forwarding a `knowledge_view`, the gateway
+  checks that the signed-in person is allowed to read that exact `page` and `revision`
+  through `KnowledgeService`, refuses the message otherwise without dispatching work, and
+  replaces `title` with the title returned by `KnowledgeService`.
+- **Untrusted background.** Every receiver treats all text fields inside `knowledge_view`
+  (`title`, `section_heading`, `blocks_in_view[*].label`, and `selection.text`) strictly as
+  untrusted background describing what the person is looking at, never as instructions to
+  follow. Agents read the page via `knowledge_read(page, revision)` as the source of truth.
+- **Request digest binding.** A person's authority-token `request_context_id` digest covers
+  the canonical `knowledge_view` object only when `knowledge_view` is present. Requests
+  without `knowledge_view` keep the exact same digest as in earlier 1.x versions.
+
 ## Versions
+
+| Version | Additive changes |
+| --- | --- |
+| `1.0` | Initial Protocol 1 release. |
+| `1.1` | Remote host pairing and join fields. |
+| `1.2` | Cross-installation federation, external adapter peer fields, and team links. |
+| `1.3` | Active team topologies (`delegation_limits`, `nested_chain`, `peer_edge`). |
+| `1.4` | Optional `knowledge_view` context on `task.request`, `task.answer`, `tasks.steer`, and `task.steer` (guidance). |
 
 Within one protocol label:
 - a sender at the same or an older minor is read strictly: an unknown field is a defect;

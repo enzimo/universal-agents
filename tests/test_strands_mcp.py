@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
+import httpx2
 import pytest
 import yaml
 
@@ -74,7 +75,7 @@ async def test_pinned_network_backend_uses_only_attested_addresses() -> None:
     assert connected is sentinel
     assert calls == [("203.0.113.10", 443)]
 
-    with pytest.raises(mcp_transports.httpcore.ConnectError, match="unapproved origin"):
+    with pytest.raises(mcp_transports.httpcore2.ConnectError, match="unapproved origin"):
         await backend.connect_tcp("rebound.example.test", 443)
 
 
@@ -87,72 +88,48 @@ async def test_pinned_http_transport_rejects_cross_origin_redirect_target() -> N
         addresses=("203.0.113.10",),
     )
     try:
-        with pytest.raises(httpx.ConnectError, match="unapproved origin"):
+        with pytest.raises(httpx2.ConnectError, match="unapproved origin"):
             await transport.handle_async_request(
-                httpx.Request("GET", "https://other.example.test/mcp")
+                httpx2.Request("GET", "https://other.example.test/mcp")
             )
     finally:
         await transport.aclose()
 
 
-def test_pinned_sse_transport_uses_address_pinning_factory(monkeypatch) -> None:
+def test_pinned_streamable_http_transport_uses_address_pinning_factory(monkeypatch) -> None:
     observed = {}
     sentinel = object()
 
-    def fake_sse_client(url, **kwargs):
+    def fake_streamable_http(url, **kwargs):
         observed["url"] = url
         observed.update(kwargs)
         return sentinel
 
-    monkeypatch.setattr(mcp_transports, "_fail_fast_sse_client", fake_sse_client)
+    monkeypatch.setattr(mcp_transports, "_streamable_http_transport", fake_streamable_http)
     transport = mcp_transports.build_mcp_transport(
         {
-            "transport": "sse",
-            "server_url": "https://mcp.example.test/sse",
+            "transport": "streamable_http",
+            "server_url": "https://mcp.example.test/mcp",
             "mcp_pinned_addresses": ["203.0.113.10"],
         }
     )
 
     assert transport() is sentinel
-    assert observed["url"] == "https://mcp.example.test/sse"
+    assert observed["url"] == "https://mcp.example.test/mcp"
     assert observed["httpx_client_factory"] is not mcp_transports.create_mcp_http_client
 
 
-class _EndpointStream(httpx.AsyncByteStream):
-    """Keep a mock SSE connection open after advertising its POST endpoint."""
-
-    def __init__(self) -> None:
-        self._closed = asyncio.Event()
-
-    async def __aiter__(self):
-        yield b"event: endpoint\ndata: /messages/?session_id=test-session\n\n"
-        await self._closed.wait()
-
-    async def aclose(self) -> None:
-        self._closed.set()
+def test_legacy_sse_transport_is_refused() -> None:
+    with pytest.raises(ValueError, match="Legacy MCP SSE transport has been removed"):
+        mcp_transports.build_mcp_transport(
+            {
+                "transport": "sse",
+                "server_url": "https://mcp.example.test/sse",
+            }
+        )
 
 
-class _MockMcpSessionStream(httpx.AsyncByteStream):
-    def __init__(self, session_id: str) -> None:
-        self.session_id = session_id
-        self.messages: asyncio.Queue[bytes | None] = asyncio.Queue()
-
-    async def __aiter__(self):
-        yield (
-            f"event: endpoint\ndata: /messages/?session_id={self.session_id}\n\n"
-        ).encode()
-        while (message := await self.messages.get()) is not None:
-            yield message
-
-    async def aclose(self) -> None:
-        self.messages.put_nowait(None)
-
-    def respond(self, payload: dict) -> None:
-        message = f"event: message\ndata: {json.dumps(payload)}\n\n".encode()
-        self.messages.put_nowait(message)
-
-
-class _MockMcpSseService:
+class _MockMcpStreamableHttpService:
     def __init__(
         self,
         *,
@@ -163,36 +140,45 @@ class _MockMcpSseService:
         self.hang_tool_calls = hang_tool_calls
         self.tool_call_count = 0
         self.session_count = 0
-        self.sessions: dict[str, _MockMcpSessionStream] = {}
 
-    async def __call__(self, request: httpx.Request) -> httpx.Response:
+    async def __call__(self, request: httpx2.Request) -> httpx2.Response:
         if request.method == "GET":
-            self.session_count += 1
-            session_id = f"session-{self.session_count}"
-            stream = _MockMcpSessionStream(session_id)
-            self.sessions[session_id] = stream
-            return httpx.Response(
-                200,
-                headers={"content-type": "text/event-stream"},
-                stream=stream,
-            )
+            return httpx2.Response(405, request=request)
+        if request.method == "DELETE":
+            return httpx2.Response(200, request=request)
 
-        session_id = request.url.params["session_id"]
-        stream = self.sessions[session_id]
         message = json.loads(request.content)
         method = message.get("method")
+
+        if method == "initialize":
+            self.session_count += 1
+            session_id = f"session-{self.session_count}"
+            return httpx2.Response(
+                200,
+                headers={
+                    "content-type": "application/json",
+                    "mcp-session-id": session_id,
+                },
+                json=self._response_for(message),
+                request=request,
+            )
 
         if method == "tools/call":
             self.tool_call_count += 1
             if self.fail_first_tool_call and self.tool_call_count == 1:
-                return httpx.Response(504, request=request)
+                return httpx2.Response(504, request=request)
             if self.hang_tool_calls:
-                return httpx.Response(202, request=request)
+                await asyncio.Event().wait()
 
         response = self._response_for(message)
-        if response is not None:
-            stream.respond(response)
-        return httpx.Response(202, request=request)
+        if response is None:
+            return httpx2.Response(202, request=request)
+        return httpx2.Response(
+            200,
+            headers={"content-type": "application/json"},
+            json=response,
+            request=request,
+        )
 
     @staticmethod
     def _response_for(message: dict) -> dict | None:
@@ -200,6 +186,12 @@ class _MockMcpSseService:
         if request_id is None:
             return None
         method = message["method"]
+        if method == "server/discover":
+            return {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": -32601, "message": "Method not found"},
+            }
         if method == "initialize":
             return {
                 "jsonrpc": "2.0",
@@ -236,8 +228,8 @@ class _MockMcpSseService:
         raise AssertionError(f"Unexpected MCP method: {method}")
 
     def client_factory(self, **kwargs):
-        return httpx.AsyncClient(
-            transport=httpx.MockTransport(self),
+        return httpx2.AsyncClient(
+            transport=httpx2.MockTransport(self),
             **kwargs,
         )
 
@@ -454,7 +446,7 @@ def test_shipped_crawl4ai_mcp_server_takes_its_token_from_a_linked_account():
     assert servers == [
         {
             "name": "crawl4ai",
-            "transport": "sse",
+            "transport": "websocket",
             "server_url_env": "CRAWL4AI_MCP_SERVER_URL",
             # The token is the connection's linked account (/link mcp:crawl4ai team),
             # never an environment variable.

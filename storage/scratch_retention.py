@@ -31,7 +31,6 @@ from typing import ClassVar
 from ua_kernel import safe_open
 from ua_kernel.safe_open import UnsafePath
 from old_file_cleanup import (
-    SECONDS_PER_DAY,
     SKIPPED_NOT_FILE_OR_FOLDER,
     OldFilesRemoved,
     note_skipped,
@@ -148,7 +147,6 @@ def person_area_folders(workspaces_dir: Path, leaf: str, counts: OldFilesRemoved
 
 
 __all__ = [
-    "SECONDS_PER_DAY",
     "ScratchPruneResult",
     "person_area_folders",
     "prune_scratch_folders",

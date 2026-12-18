@@ -36,6 +36,10 @@ import math
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+from custom_messages.contracts.knowledge_view_v1 import (
+    KnowledgeViewValidationError,
+    encode_knowledge_view,
+)
 from custom_messages.contracts.routing_v1 import (
     PERSON_GUIDANCE_SOURCE,
     TIMEOUT_GUIDANCE_SOURCE,
@@ -287,12 +291,19 @@ class PersonSteeringService:
         text: str,
         attachments: Sequence[Mapping[str, Any]] = (),
         replied_message: Optional[Mapping[str, Any]] = None,
+        knowledge_view: Optional[Mapping[str, Any]] = None,
     ) -> NewDurableOutboxEntry:
         action: dict[str, Any] = {"type": GUIDANCE_ACTION, "source": source, "text": text}
         if attachments:
             action["attachments"] = [dict(item) for item in attachments]
         if replied_message is not None:
             action["replied_message"] = dict(replied_message)
+        if knowledge_view is not None:
+            if source not in {PERSON_GUIDANCE_SOURCE, TIMEOUT_GUIDANCE_SOURCE}:
+                raise ValueError(
+                    f"task.steer knowledge_view is allowed only for person_as_is or person_after_timeout, not {source!r}"
+                )
+            action["knowledge_view"] = dict(knowledge_view)
         return outbox.prepare_entry(
             kind=STEER_KIND,
             team=self._team_id,
@@ -388,6 +399,7 @@ class PersonSteeringService:
         text: str,
         attachments: Sequence[Mapping[str, Any]] = (),
         replied_message: Optional[Mapping[str, Any]] = None,
+        knowledge_view: Optional[Mapping[str, Any]] = None,
     ) -> NewDurableOutboxEntry:
         """Build a signed ``task.steer(guidance)`` outbox entry."""
 
@@ -403,6 +415,7 @@ class PersonSteeringService:
             text=text,
             attachments=attachments,
             replied_message=replied_message,
+            knowledge_view=knowledge_view,
         )
 
     def build_release_entry(
@@ -457,6 +470,7 @@ class PersonSteeringService:
             text=session.text,
             attachments=session.attachments,
             replied_message=session.replied_message,
+            knowledge_view=session.knowledge_view,
         )
 
     # -- accepting tasks.steer ----------------------------------------------------------
@@ -481,6 +495,21 @@ class PersonSteeringService:
         attachments = [wire_dump(item) for item in raw_attachments] if raw_attachments else []
         raw_replied = wire_optional(body.replied_message)
         replied_message = wire_dump(raw_replied) if raw_replied is not None else None
+        raw_knowledge_view = wire_optional(body.knowledge_view)
+        if raw_knowledge_view is not None:
+            try:
+                knowledge_view = encode_knowledge_view(raw_knowledge_view)
+            except KnowledgeViewValidationError:
+                self._logger.warning(
+                    "Refusing tasks.steer with invalid knowledge_view. "
+                    "event=tasks_steer_knowledge_view_invalid team=%s task_id=%s steer_id=%s",
+                    self._team_id,
+                    row.task_id,
+                    steer_id,
+                )
+                raise
+        else:
+            knowledge_view = None
         assert row.holder_agent_id is not None  # tasks.steer checked the task is claimed
         now = self._clock()
 
@@ -505,6 +534,7 @@ class PersonSteeringService:
                     text=text,
                     attachments=attachments,
                     replied_message=replied_message,
+                    knowledge_view=knowledge_view,
                 )
                 return SteeringSessionPlan(
                     create_session=False,
@@ -552,6 +582,7 @@ class PersonSteeringService:
                         text=text,
                         attachments=attachments,
                         replied_message=replied_message,
+                        knowledge_view=knowledge_view,
                     )
                     fact_entry = self._ledger_facts.prepare_entry(
                         outbox,
@@ -641,6 +672,7 @@ class PersonSteeringService:
                 text=text,
                 attachments=attachments,
                 replied_message=replied_message,
+                knowledge_view=knowledge_view,
             )
             has_unreachable = any(t.delivery_mode == TARGET_MODE_UNREACHABLE for t in targets)
             return SteeringSessionPlan(
@@ -668,6 +700,7 @@ class PersonSteeringService:
             text_excerpt=guidance_excerpt(text),
             attachments=attachments,
             replied_message=replied_message,
+            knowledge_view=knowledge_view,
             command_outcome=command_outcome,
             now=now,
             plan_builder=_plan,
@@ -770,6 +803,7 @@ class PersonSteeringService:
                     text=session.text,
                     attachments=session.attachments,
                     replied_message=session.replied_message,
+                    knowledge_view=session.knowledge_view,
                 )
                 return t_steer_id, entry
 

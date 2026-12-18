@@ -43,7 +43,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from access_control.authority_verifier import IdentityRejected
+from ua_kernel.ports.identity import IdentityRejected
 from access_control.task_identity import ReportedScheduleRun, reported_schedule_run
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.schedule_store import is_finishing

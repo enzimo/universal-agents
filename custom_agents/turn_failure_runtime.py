@@ -382,7 +382,6 @@ __all__ = [
     "MODEL_OUTPUT_LIMIT_MESSAGE",
     "ORPHANED_SLOT_MESSAGE",
     "TURN_HANDED_OFF",
-    "TaskWaitLimitReached",
     "UnroutableTaskInterruptError",
     "fail_task_after_turn_error",
     "release_orphaned_execution_slot",
