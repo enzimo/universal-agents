@@ -31,7 +31,8 @@ from assistant_gateway.application.session_service import (
 )
 from ua_kernel.gateway_domain.sessions import SessionRecord
 from custom_messages.contracts.routing_v1 import MessageHeader
-from assistant_gateway.application.team_commands import GatewayTeamCommandService, TeamServicesUnavailable
+from assistant_gateway.application.team_commands import GatewayTeamCommandService
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from custom_messages.contracts.schedule_v1 import (
     SYSTEM_SCHEDULE_CHANGE_KIND,
 )

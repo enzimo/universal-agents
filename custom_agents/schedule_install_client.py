@@ -313,8 +313,8 @@ def _is_retryable_no_answer(exc: Exception) -> bool:
 
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
         return True
-    from assistant_gateway.application.team_commands import TeamServicesUnavailable
     from custom_transport.protocol1.live import ServiceUnavailable
+    from ua_kernel.team_services_errors import TeamServicesUnavailable
 
     return isinstance(exc, (ServiceUnavailable, TeamServicesUnavailable))
 

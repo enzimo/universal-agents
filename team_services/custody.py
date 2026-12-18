@@ -74,17 +74,19 @@ from storage.team_custody_repository import (
     TeamTaskCustodyRecord,
     is_untransferred_legacy_migration,
 )
-from team_services.blobs import BlobService
-from team_services.decisions_ahead import (
+from custom_messages.decisions_ahead import (
     DECISION_FORWARD_PROGRESS,
     DECISION_FORWARD_RESULT,
     DecisionAheadValidationError,
+    validate_decisions_ahead,
+)
+from team_services.blobs import BlobService
+from team_services.decisions_ahead import (
     build_forwarded_progress_notify_body,
     build_forwarded_root_task_result_body,
     find_decision_ahead,
     parse_decisions_ahead,
     serialize_decisions_ahead,
-    validate_decisions_ahead,
 )
 from team_services.ledger_facts import (
     TeamLedgerFactPublisher,

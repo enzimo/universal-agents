@@ -890,7 +890,7 @@ async def test_schedule_install_client_resends_same_request_id_and_rereads_store
     from datetime import timedelta
 
     import custom_agents.schedule_install_client as install_client
-    from assistant_gateway.application.team_commands import TeamServicesUnavailable
+    from ua_kernel.team_services_errors import TeamServicesUnavailable
     from custom_agents.schedule_install_client import (
         extract_task_authority_token,
         install_schedule_via_team_services,

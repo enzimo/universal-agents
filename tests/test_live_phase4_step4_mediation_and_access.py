@@ -126,10 +126,8 @@ from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRe
 from team_services.access_decisions import TeamAccessDecisionService
 from team_services.access_requests import TeamAccessRequestService
 from team_services.custody import TeamCustodyService
-from team_services.decisions_ahead import (
-    serialize_decisions_ahead,
-    validate_decisions_ahead,
-)
+from team_services.decisions_ahead import serialize_decisions_ahead
+from custom_messages.decisions_ahead import validate_decisions_ahead
 from team_services.scheduler import FixedMessageScheduleRunner, SchedulerOperations
 from team_services.team_view import TeamViewTaskWriter
 from team_services.work_inbox import TeamWorkInbox

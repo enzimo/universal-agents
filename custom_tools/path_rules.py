@@ -732,8 +732,6 @@ __all__ = [
     "DataFoldersProvider",
     "PERSON_WORKSPACE_DENIED",
     "PROTECTED_RUNTIME_CONTROL_DENIED",
-    "PathPolicyError",
-    "PlannedFolderChecks",
     "SENSITIVE_PATH_DENIED",
     "TEAM_SKILL_READ_ONLY",
     "WORKSPACE_PATH_DENIED",

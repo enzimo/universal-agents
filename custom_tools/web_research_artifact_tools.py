@@ -49,7 +49,7 @@ from access_control.call_arg_rules.web_research import (
     BRAVE_SEARCH_BASE_URL,
     BRAVE_WEB_SEARCH_PATH,
 )
-from custom_tools.path_policy import PathPolicyError
+from ua_kernel.ports.folder_sandbox import PathPolicyError
 from custom_tools.research_identity import ResearchIdentity, research_identity
 from custom_messages.research_names import result_folder_name
 from custom_tools.runtime_context import get_agent_ref

@@ -470,7 +470,7 @@ def build_delegated_task_request_body(
             ver = max(0, int(intent_version)) if intent_version is not None and not isinstance(intent_version, bool) else 0
             work["intent"] = {"version": ver, "text": normalized_intent}
     if decisions_ahead:
-        from team_services.decisions_ahead import validate_decisions_ahead
+        from custom_messages.decisions_ahead import validate_decisions_ahead
 
         validated_decisions = validate_decisions_ahead(
             list(decisions_ahead),

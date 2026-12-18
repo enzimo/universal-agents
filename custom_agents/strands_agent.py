@@ -39,7 +39,7 @@ import os
 import re
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from typing import Any, AsyncIterator, Callable, Dict, List, Literal, Mapping, Optional, Tuple, Union
+from typing import Annotated, Any, AsyncIterator, Callable, Dict, List, Literal, Mapping, Optional, Tuple, Union
 
 import randomname
 from default_values import (
@@ -81,7 +81,7 @@ from ua_kernel.model_request_options import (
     MODEL_TUNING_FIELDS,
 )
 from env_secrets import get_env_with_file_fallback
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SkipValidation, TypeAdapter
 from strands import Agent
 from strands.agent.agent_result import AgentResult
 
@@ -332,6 +332,7 @@ from custom_messages.system_schedules import (
 )
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
 from custom_agents._ports import TOOL_CATALOG_PORT, TURN_CONTEXT_PORT
+from ua_kernel.ports.tool_catalog import TeamCommsHandle
 from custom_agents.strands_parts import StrandsParts, task_strands_messages, turn_strands_agent
 from custom_agents.tool_loading import LoadedTools
 from custom_agents.strands_agent_builder import build_strands_parts
@@ -527,7 +528,7 @@ class UniversalAgent(BaseModel):
     )
 
     # Communication utilities
-    team_comms: Any = Field(
+    team_comms: Annotated[TeamCommsHandle, SkipValidation] = Field(
         default_factory=lambda: TOOL_CATALOG_PORT.require().create_team_comms(),
         description="Team communications object",
     )
@@ -4297,7 +4298,7 @@ class UniversalAgent(BaseModel):
         return self.should_exit
 
     def ensure_nats_transport_adapter(self) -> NatsTransportAdapter:
-        adapter = self.team_comms._ensure_nats_adapter(self.team_id)
+        adapter = self.team_comms.ensure_nats_adapter(self.team_id)
         adapter.team_id = self.team_id or DEFAULT_TEAM_ID
         return adapter
 

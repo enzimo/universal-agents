@@ -139,7 +139,8 @@ from storage.pinned_memory_repository import (
 )
 from storage.runtime_state_repository import create_runtime_state_repository
 from storage.team_custody_repository import NewTaskCustodyRequest
-from team_services.decisions_ahead import serialize_decisions_ahead, validate_decisions_ahead
+from team_services.decisions_ahead import serialize_decisions_ahead
+from custom_messages.decisions_ahead import validate_decisions_ahead
 from tests.access_workflow_support import BINARY as CEDAR_BINARY
 from tests.test_live_delegation_custody import (
     ADMIN_ID,

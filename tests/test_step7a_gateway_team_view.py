@@ -32,7 +32,8 @@ from storage.protocol1_replay_ledger import ReplayStatus
 from storage.team_custody_repository import TeamCustodyRepository
 from ua_kernel.instance_layout import InstanceLayout
 from team_services.custody import TeamCustodyService
-from team_services.team_view import TEAM_VIEW_RECORD, TeamViewTaskWriter, team_view_task_body, team_view_task_key
+from team_services.team_view import TeamViewTaskWriter, team_view_task_body
+from custom_messages.team_view_keys import TEAM_VIEW_RECORD, team_view_task_key
 from tests.gateway_test_support import (
     seed_gateway_session,
     seed_gateway_session_and_request,

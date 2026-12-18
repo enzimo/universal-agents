@@ -62,8 +62,8 @@ from assistant_gateway.application.schedule_management import GatewayDeliveryRef
 from assistant_gateway.application.team_commands import (
     GatewayTeamCommandService,
     TeamCommandRefused,
-    TeamServicesUnavailable,
 )
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from ua_kernel.gateway_domain.sessions import SessionRecord
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.enums import (

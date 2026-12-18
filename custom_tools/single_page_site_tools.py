@@ -54,7 +54,7 @@ from access_control.call_arg_rules.knowledge_aar import (
     is_report_site_kind,
     normalize_site_kind,
 )
-from custom_tools.path_policy import PathPolicyError
+from ua_kernel.ports.folder_sandbox import PathPolicyError
 from custom_tools.runtime_context import bound_task_id, get_agent_ref
 from custom_tools.work_report import render_work_report_page, validate_stats
 from custom_tools.work_report.render_report import upgrade as upgrade_report_stats

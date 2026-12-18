@@ -30,8 +30,8 @@ from assistant_gateway.application.team_commands import (
     GatewayTeamCommandService,
     TeamCommandRefused,
     TeamServicesNoAnswer,
-    TeamServicesUnavailable,
 )
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from assistant_gateway.message_host import GatewayHostUnavailable
 from assistant_gateway.team_services_client import gateway_blob_store
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1

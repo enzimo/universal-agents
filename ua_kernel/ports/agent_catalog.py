@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -29,7 +29,14 @@ class AgentCatalogLookup(Protocol):
     ) -> AgentTypeCatalogSummary | None: ...
 
 
+class AgentTypeSource(Protocol):
+    """Callable source returning the team's current agent-type runtime configs (C39)."""
+
+    def __call__(self) -> Mapping[str, dict[str, Any]]: ...
+
+
 __all__ = [
     "AgentCatalogLookup",
     "AgentTypeCatalogSummary",
+    "AgentTypeSource",
 ]

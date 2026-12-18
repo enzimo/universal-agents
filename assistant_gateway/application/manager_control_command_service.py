@@ -353,7 +353,8 @@ class GatewayManagerControlCommandService:
         schedule_selection = _parse_schedule_control(command)
         if schedule_selection is not None:
             from assistant_gateway.application.schedule_management import ScheduleControlRefused
-            from assistant_gateway.application.team_commands import TeamCommandRefused, TeamServicesUnavailable
+            from assistant_gateway.application.team_commands import TeamCommandRefused
+            from ua_kernel.team_services_errors import TeamServicesUnavailable
 
             try:
                 return await self._execute_schedule_control(request, schedule_selection)

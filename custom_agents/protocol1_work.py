@@ -9280,7 +9280,7 @@ def build_agent_protocol1_work_bridge(
         agent.protocol1.agent_host = host
     except Exception:  # noqa: BLE001
         pass
-    from assistant_gateway.attachments import read_outgoing_attachment_bytes
+    from custom_agents._ports import GATEWAY_ATTACHMENT_READER_PORT
     from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.agent_requests import agent_blob_store, blob_store_for_host, host_loop_runner
     from custom_agents.contract_drain_state import is_contract_draining
@@ -9322,7 +9322,11 @@ def build_agent_protocol1_work_bridge(
                 "Cannot load outgoing attachment bytes without instance_config_path on this agent."
             )
         config = GatewayInstanceConfig.load_for_process(config_path)
-        return read_outgoing_attachment_bytes(item, config=config, person_id=person_id)
+        return GATEWAY_ATTACHMENT_READER_PORT.require().read_outgoing_attachment_bytes(
+            item,
+            config=config,
+            person_id=person_id,
+        )
 
     def _identity_provider() -> HostIdentity:
         msg_host = getattr(host, "host", None)

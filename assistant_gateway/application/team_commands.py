@@ -29,6 +29,8 @@ import asyncio
 import logging
 from typing import Any, Callable, Protocol
 
+from ua_kernel.team_services_errors import TeamServicesUnavailable
+
 # How many times one command is sent when no answer comes in time (module docstring).
 SEND_ATTEMPTS = 2
 # Commands that only read: when no answer comes, nothing can still be changed.
@@ -43,10 +45,6 @@ _READ_KINDS = frozenset({
 _COMMAND_ID_FIELD = {
     "tasks.steer": "steer_id",
 }
-
-
-class TeamServicesUnavailable(RuntimeError):
-    """The team services could not be asked, or did not answer; the message says what the person can do."""
 
 
 class TeamServicesNoAnswer(TeamServicesUnavailable):

@@ -59,10 +59,10 @@ class EndedGroup:
 
 
 class ToolStopHandle(Protocol):
-    """Turn-scoped tool-stop handle passed through ``TaskWork`` and Strands turns (<=10 members, C36)."""
+    """Turn-scoped tool-stop handle passed through ``TaskWork`` and Strands turns (<=10 members, C36, C38)."""
 
     @property
-    def agent_id(self) -> str: ...
+    def agent_id(self) -> str | None: ...
 
     @property
     def task_id(self) -> str | None: ...

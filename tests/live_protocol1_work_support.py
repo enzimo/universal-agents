@@ -762,8 +762,8 @@ async def start_live_gateway_protocol1_work(
             GatewayTeamCommandService,
             TeamCommandRefused,
             TeamServicesNoAnswer,
-            TeamServicesUnavailable,
         )
+        from ua_kernel.team_services_errors import TeamServicesUnavailable
         from custom_transport.protocol1.authority_tokens import (
             command_binding_id,
             command_token,

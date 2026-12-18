@@ -39,12 +39,8 @@ from storage.team_custody_repository import (
     TeamCustodyRepository,
 )
 from team_services.scheduler import SchedulerOperations
-from team_services.team_view import (
-    TEAM_VIEW_RECORD,
-    TeamViewWriter,
-    team_view_scheduled_occurrence_body,
-    team_view_task_key,
-)
+from team_services.team_view import TeamViewWriter, team_view_scheduled_occurrence_body
+from custom_messages.team_view_keys import TEAM_VIEW_RECORD, team_view_task_key
 from tests.test_phase4_team_view import (
     INSTALLATION,
     NOW,

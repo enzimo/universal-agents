@@ -121,7 +121,7 @@ if TYPE_CHECKING:
 
 def __getattr__(name: str) -> Any:
     if name == "OFFLINE_ROSTER_AVAILABILITIES":
-        from team_services.team_view import UNREACHABLE_ROSTER_AVAILABILITIES
+        from custom_messages.team_view_keys import UNREACHABLE_ROSTER_AVAILABILITIES
 
         return UNREACHABLE_ROSTER_AVAILABILITIES
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

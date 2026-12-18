@@ -169,7 +169,8 @@ from storage.protocol1_replay_ledger import (
 from storage.team_custody_repository import TeamCustodyRepository
 from team_services.custody import TeamCustodyService
 from team_services.sessions import SESSION_LIFETIME, session_key
-from team_services.team_view import TeamViewTaskWriter, team_view_task_key
+from team_services.team_view import TeamViewTaskWriter
+from custom_messages.team_view_keys import team_view_task_key
 from team_services.work_inbox import TeamWorkInbox
 from tests.gateway_test_support import SimpleIdGen
 from tests.test_live_message_contract import (

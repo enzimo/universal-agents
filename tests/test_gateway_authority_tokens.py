@@ -38,7 +38,7 @@ from assistant_gateway.application.request_context import (
 from assistant_gateway.application.task_progress import (
     GatewayTaskProgressRequest,
 )
-from assistant_gateway.application.team_commands import TeamServicesUnavailable
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.message_host import (

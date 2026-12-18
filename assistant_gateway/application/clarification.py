@@ -52,8 +52,8 @@ from assistant_gateway.application.session_service import (
 from assistant_gateway.application.team_commands import (
     GatewayTeamCommandService,
     TeamCommandRefused,
-    TeamServicesUnavailable,
 )
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from ua_kernel.gateway_domain.request_state import (
     PendingQueryRecord,
     PendingQueryStatus,

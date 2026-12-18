@@ -82,7 +82,8 @@ from storage.thread_record_sql import (
     upsert_thread_question_on_conn,
     upsert_thread_record_on_conn,
 )
-from team_services.team_view import TeamViewWriter, team_view_topologies_key
+from team_services.team_view import TeamViewWriter
+from custom_messages.team_view_keys import team_view_topologies_key
 from ua_kernel.transfer.format import SectionDocumentV1
 from team_transfer.sections import upgrade_records
 from team_transfer.settings import SettingsSection

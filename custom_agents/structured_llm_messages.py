@@ -985,7 +985,7 @@ class ModelScheduledMessagePayload(_ModelTurnSchemaBase):
         # The runtime names the new schedule before the outbox saves the action,
         # so running the saved action again finds the schedule it created
         # instead of creating a second one.
-        from team_services.decisions_ahead import normalize_model_decisions_ahead
+        from custom_messages.decisions_ahead import normalize_model_decisions_ahead
 
         normalized_decisions = (
             normalize_model_decisions_ahead(self.decisions_ahead) if self.decisions_ahead else None
@@ -1166,7 +1166,7 @@ class ModelDelegateTaskAction(_ModelTurnSchemaBase):
         return self
 
     def to_runtime_action(self) -> "DelegateTaskAction":
-        from team_services.decisions_ahead import normalize_model_decisions_ahead
+        from custom_messages.decisions_ahead import normalize_model_decisions_ahead
 
         target_named_agent_type = self.target_named_agent_type
         if self.manager_escalation is not None and not target_named_agent_type and not self.target_agent_name:
@@ -1951,7 +1951,7 @@ class DelegateTaskAction(BaseModel):
         if self.manager_escalation is not None and not self.target_named_agent_type and not self.target_agent_name:
             self.target_named_agent_type = TEAM_ARCHITECT_AGENT_TYPE
         if self.decisions_ahead is not None:
-            from team_services.decisions_ahead import normalize_model_decisions_ahead
+            from custom_messages.decisions_ahead import normalize_model_decisions_ahead
 
             normalized = normalize_model_decisions_ahead(self.decisions_ahead)
             self.decisions_ahead = normalized or None

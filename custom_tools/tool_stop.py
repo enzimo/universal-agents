@@ -60,9 +60,6 @@ from typing import Any
 
 from custom_tools.runtime_context import get_agent_ref
 from ua_kernel.ports.tool_stop import (
-    BACKGROUND_KILL_GRACE_SECONDS,
-    BACKGROUND_TERM_GRACE_SECONDS,
-    TOOL_STOP_GRACE_SECONDS,
     TOOL_STOP_STATE_KEY,
     EndedGroup,
     RunningToolCall,
@@ -354,12 +351,6 @@ def tracked_tool_call(tool_context: Any, tool_name: str) -> Iterator[ToolStop | 
 
 
 __all__ = [
-    "BACKGROUND_KILL_GRACE_SECONDS",
-    "BACKGROUND_TERM_GRACE_SECONDS",
-    "TOOL_STOP_GRACE_SECONDS",
-    "TOOL_STOP_STATE_KEY",
-    "EndedGroup",
-    "RunningToolCall",
     "ToolStop",
     "tool_stop_for",
     "tracked_tool_call",

@@ -20,7 +20,8 @@ from assistant_gateway.application.person_lifecycle import (
     GatewayPersonLifecycleSettings,
     HeldPersonData,
 )
-from assistant_gateway.application.team_commands import GatewayTeamCommandService, TeamServicesUnavailable
+from assistant_gateway.application.team_commands import GatewayTeamCommandService
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from assistant_gateway.person_departure import GatewayTeamData
 from custom_agents.person_departure_runtime import DepartureDependencies, settle_person_with_deps
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1

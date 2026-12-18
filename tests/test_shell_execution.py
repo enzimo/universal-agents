@@ -11,7 +11,8 @@ from custom_tools.non_interactive_shell import (
     _validate_command_path_tokens,
 )
 from custom_agents.code_access import REASON_NO_AGENT, embedded_commands
-from custom_tools.path_policy import WORKSPACE_PATH_DENIED, PathPolicyError
+from custom_tools.path_policy import WORKSPACE_PATH_DENIED
+from ua_kernel.ports.folder_sandbox import PathPolicyError
 from runtime_hosting.process_run import PROCESS_RUN_ID_ENV
 from tests.task_work_support import set_agent_ref
 from ua_kernel.instance_layout import InstanceLayout

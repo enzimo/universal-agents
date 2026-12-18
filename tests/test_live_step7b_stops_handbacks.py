@@ -108,7 +108,8 @@ from team_services.custody import (
 )
 from team_services.custody_operations import CustodyOperations
 from team_services.stream_withdrawal import StreamWithdrawalService
-from team_services.team_view import TeamViewTaskWriter, team_view_task_key
+from team_services.team_view import TeamViewTaskWriter
+from custom_messages.team_view_keys import team_view_task_key
 from team_services.work_inbox import TeamWorkInbox
 from tests.queue_limits_support import queue_limits
 from tests.test_live_delegation_custody import (

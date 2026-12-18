@@ -28,7 +28,7 @@ from custom_tools.file_change_ledger import (
     checked_write_text,
     file_refusal_result,
 )
-from custom_tools.path_policy import PathPolicyError
+from ua_kernel.ports.folder_sandbox import PathPolicyError
 from storage.change_ledger import ChangeRefused
 from custom_tools.runtime_context import get_agent_ref
 from runtime_settings.network import website_base_url

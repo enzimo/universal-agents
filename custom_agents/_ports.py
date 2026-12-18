@@ -5,7 +5,9 @@ from __future__ import annotations
 from ua_kernel.port_slot import PortSlot
 from ua_kernel.ports.errors import ProcessKind
 from ua_kernel.ports.folder_sandbox import FolderPolicyPort, SandboxWorkspaceIOPort
+from ua_kernel.ports.gateway_attachments import GatewayAttachmentReaderPort
 from ua_kernel.ports.model_runtime import ModelRuntimeRefreshPort
+from ua_kernel.ports.team_transfer import TeamImportReviewCleanupPort
 from ua_kernel.ports.tool_catalog import KnowledgeToolProviderPort, ToolCatalogPort
 from ua_kernel.ports.tool_stop import ToolStopPort
 from ua_kernel.ports.turn_context import (
@@ -185,11 +187,51 @@ KNOWLEDGE_TOOL_PROVIDER_PORT: PortSlot[KnowledgeToolProviderPort] = PortSlot(
     ),
 )
 
+GATEWAY_ATTACHMENT_READER_PORT: PortSlot[GatewayAttachmentReaderPort] = PortSlot(
+    "custom_agents.gateway_attachment_reader",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
+TEAM_IMPORT_REVIEW_CLEANUP_PORT: PortSlot[TeamImportReviewCleanupPort] = PortSlot(
+    "custom_agents.team_import_review_cleanup",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
 __all__ = [
     "FOLDER_POLICY_PORT",
+    "GATEWAY_ATTACHMENT_READER_PORT",
     "KNOWLEDGE_TOOL_PROVIDER_PORT",
     "MODEL_RUNTIME_REFRESH_PORT",
     "SANDBOX_WORKSPACE_IO_PORT",
+    "TEAM_IMPORT_REVIEW_CLEANUP_PORT",
     "TOOL_CALL_SCOPE_PORT",
     "TOOL_CATALOG_PORT",
     "TOOL_STOP_PORT",

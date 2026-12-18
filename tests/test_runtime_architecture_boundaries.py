@@ -1322,10 +1322,10 @@ def test_phase02_deleted_orphan_modules_stay_deleted() -> None:
 
 
 # Ratchet 2: Package-level SCC and 2-cycle caps (shrink-only, including nested */contracts/).
-MAX_TOP_LEVEL_PKG_SCC = 5
-MAX_TOP_LEVEL_PKG_TWO_CYCLES = 1
-MAX_ALL_IMPORT_PKG_SCC = 5
-MAX_ALL_IMPORT_PKG_TWO_CYCLES = 4
+MAX_TOP_LEVEL_PKG_SCC = 0
+MAX_TOP_LEVEL_PKG_TWO_CYCLES = 0
+MAX_ALL_IMPORT_PKG_SCC = 0
+MAX_ALL_IMPORT_PKG_TWO_CYCLES = 0
 
 
 def _package_cycle_metrics(module_graph: dict[str, set[str]]) -> tuple[int, int]:
@@ -2134,6 +2134,18 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "bundled_running_room": "custom_transport.bundled_nats_monitor",
     "TaskWork": "ua_kernel.ports.turn_context",
     "ActiveToolCall": "ua_kernel.ports.turn_context",
+    "TOOL_STOP_STATE_KEY": "ua_kernel.ports.tool_stop",
+    "TOOL_STOP_GRACE_SECONDS": "ua_kernel.ports.tool_stop",
+    "BACKGROUND_TERM_GRACE_SECONDS": "ua_kernel.ports.tool_stop",
+    "BACKGROUND_KILL_GRACE_SECONDS": "ua_kernel.ports.tool_stop",
+    "EndedGroup": "ua_kernel.ports.tool_stop",
+    "RunningToolCall": "ua_kernel.ports.tool_stop",
+    "PathPolicyError": "ua_kernel.ports.folder_sandbox",
+    "PlannedFolderChecks": "access_control.decisions",
+    "OpenShellSandboxError": "runtime_settings.openshell_naming",
+    "MCP_LOADS_ON_ITS_OWN": "ua_kernel.ports.tool_catalog",
+    "AgentTypeCatalogSummary": "ua_kernel.ports.agent_catalog",
+    "AgentCatalogLookup": "ua_kernel.ports.agent_catalog",
     "bundled_nats_store_dir": "ua_kernel.nats_service_config",
     "local_nats_enabled_from_env": "ua_kernel.nats_service_config",
     "resolve_nats_service_root": "ua_kernel.nats_service_config",
@@ -2234,6 +2246,30 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "build_runtime_config_from_instance_config": "config_loader",
     "load_runtime_config_file": "config_loader",
     "lead_memory_config": "config_loader",
+    "TEAM_VIEW_RECORD": "custom_messages.team_view_keys",
+    "TOPOLOGIES_KEY_ID": "custom_messages.team_view_keys",
+    "UNREACHABLE_ROSTER_AVAILABILITIES": "custom_messages.team_view_keys",
+    "team_view_roster_key": "custom_messages.team_view_keys",
+    "team_view_task_key": "custom_messages.team_view_keys",
+    "team_view_request_key": "custom_messages.team_view_keys",
+    "team_view_objective_key": "custom_messages.team_view_keys",
+    "team_view_topologies_key": "custom_messages.team_view_keys",
+    "DECISION_FORWARD_RESULT": "custom_messages.decisions_ahead",
+    "DECISION_FORWARD_PROGRESS": "custom_messages.decisions_ahead",
+    "DECISION_FORWARD_STEERING": "custom_messages.decisions_ahead",
+    "VALID_DECISION_AHEAD_KINDS": "custom_messages.decisions_ahead",
+    "MAX_DECISIONS_AHEAD": "custom_messages.decisions_ahead",
+    "DecisionAheadValidationError": "custom_messages.decisions_ahead",
+    "DecisionAheadEntry": "custom_messages.decisions_ahead",
+    "validate_decisions_ahead": "custom_messages.decisions_ahead",
+    "normalize_model_decisions_ahead": "custom_messages.decisions_ahead",
+    "DEFAULT_COORDINATION_TITLE": "storage.coordination_check_queries",
+    "DEFAULT_COORDINATION_REASON": "storage.coordination_check_queries",
+    "coordination_seen_claim_wire": "storage.coordination_check_queries",
+    "coordination_seen_note_wire": "storage.coordination_check_queries",
+    "request_titles_tx": "storage.coordination_check_queries",
+    "collect_check_resources_tx": "storage.coordination_check_queries",
+    "TeamServicesUnavailable": "ua_kernel.team_services_errors",
 }
 
 

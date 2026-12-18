@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Protocol
 
 import pytest
@@ -492,6 +493,7 @@ def test_cp3bc_tool_stop_folder_sandbox_and_catalog_ports_fail_closed_and_round_
         TOOL_CATALOG_PORT,
         TOOL_STOP_PORT,
     )
+    from custom_tools._ports import AGENT_CATALOG_LOOKUP_PORT, AGENT_TYPE_SOURCE_PORT
     from custom_tools.agent_catalog_port import lookup_agent_type
     from custom_tools.agent_team_port import current_agent_type_map
     from runtime_wiring import wire_agent_ports
@@ -502,9 +504,17 @@ def test_cp3bc_tool_stop_folder_sandbox_and_catalog_ports_fail_closed_and_round_
         SANDBOX_WORKSPACE_IO_PORT,
         TOOL_CATALOG_PORT,
         KNOWLEDGE_TOOL_PROVIDER_PORT,
+        AGENT_CATALOG_LOOKUP_PORT,
+        AGENT_TYPE_SOURCE_PORT,
     ):
         with pytest.raises(UnwiredPortError):
             slot.require()
+
+    # C39: Before wiring, both relocated catalog/team lookups fail closed with UnwiredPortError.
+    with pytest.raises(UnwiredPortError):
+        lookup_agent_type((), agent_type="__nonexistent_agent_type_cp3bc__")
+    with pytest.raises(UnwiredPortError):
+        current_agent_type_map()
 
     wire_agent_ports()
 
@@ -516,13 +526,78 @@ def test_cp3bc_tool_stop_folder_sandbox_and_catalog_ports_fail_closed_and_round_
     assert stop.is_requested() is True
     assert stop.reason == "test_stop"
 
+    # C38: Non-ToolStop handles raise TypeError on ToolStopPort process-control methods instead of AttributeError.
+    with pytest.raises(TypeError, match="Expected custom_tools.tool_stop.ToolStop"):
+        TOOL_STOP_PORT.require().live_process_groups(SimpleNamespace())  # type: ignore[arg-type]
+
     assert FOLDER_POLICY_PORT.require().is_same_or_child(Path("/a/b"), Path("/a")) is True
     assert FOLDER_POLICY_PORT.require().is_same_or_child(Path("/c/b"), Path("/a")) is False
     assert len(TOOL_CATALOG_PORT.require().all_provider_tools()) > 0
     assert KNOWLEDGE_TOOL_PROVIDER_PORT.require().knowledge_write_tool_name() == "knowledge_write"
 
-    # Relocated configure_agent_catalog_lookup and configure_agent_type_source hooks work after wire_agent_ports().
+    # C39: Relocated AGENT_CATALOG_LOOKUP_PORT and AGENT_TYPE_SOURCE_PORT work after wire_agent_ports().
     assert isinstance(current_agent_type_map(), dict)
     assert lookup_agent_type((), agent_type="__nonexistent_agent_type_cp3bc__") is None
+
+
+def test_cp4_gateway_attachment_and_team_import_cleanup_ports_fail_closed_and_round_trip(
+    clear_all_port_slots: None,
+    tmp_path: Path,
+) -> None:
+    """CP4 PortSlots fail closed when unwired and round-trip against gateway attachments and team_transfer."""
+    from custom_agents._ports import (
+        GATEWAY_ATTACHMENT_READER_PORT,
+        TEAM_IMPORT_REVIEW_CLEANUP_PORT,
+    )
+    from custom_messages.contracts.delivery_v1 import UserNotificationAttachment
+    from runtime_wiring import wire_agent_ports
+    from ua_kernel.instance_layout import InstanceLayout
+
+    for slot in (GATEWAY_ATTACHMENT_READER_PORT, TEAM_IMPORT_REVIEW_CLEANUP_PORT):
+        with pytest.raises(UnwiredPortError):
+            slot.require()
+
+    wire_agent_ports()
+
+    # TeamImportReviewCleanupPort round-trips against a fresh layout with zero review folders.
+    layout = InstanceLayout.at(tmp_path / "instance")
+    layout.workspaces_dir.mkdir(parents=True, exist_ok=True)
+    prune_result = TEAM_IMPORT_REVIEW_CLEANUP_PORT.require().prune_finished_team_import_reviews(layout)
+    assert prune_result.reviews_removed == 0
+    assert prune_result.files_removed == 0
+    assert prune_result.bytes_removed == 0
+    assert "removed 0 finished team-import review folders" in prune_result.instruction_sentence()
+
+    # GatewayAttachmentReaderPort reads a real workspace file safely and refuses paths outside workspaces.
+    team_dir = layout.workspaces_dir / "team"
+    team_dir.mkdir(parents=True, exist_ok=True)
+    report = team_dir / "summary.txt"
+    report.write_bytes(b"hello cp4")
+    fake_config = SimpleNamespace(
+        workspace_path=layout.workspaces_dir,
+        instance_root_path=layout.root,
+        manager_storage_settings=None,
+        manager=SimpleNamespace(team_id="test_team"),
+        broker_credentials_path=None,
+    )
+    data, filename, content_type, kind = GATEWAY_ATTACHMENT_READER_PORT.require().read_outgoing_attachment_bytes(
+        UserNotificationAttachment(path=str(report)),
+        config=fake_config,
+        person_id=None,
+    )
+    assert data == b"hello cp4"
+    assert filename == "summary.txt"
+    assert content_type == "text/plain"
+    assert kind == "document"
+
+    outside = tmp_path / "secret.txt"
+    outside.write_bytes(b"do not read")
+    with pytest.raises(ValueError):
+        GATEWAY_ATTACHMENT_READER_PORT.require().read_outgoing_attachment_bytes(
+            UserNotificationAttachment(path=str(outside)),
+            config=fake_config,
+            person_id=None,
+        )
+
 
 

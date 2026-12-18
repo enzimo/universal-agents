@@ -56,10 +56,10 @@ from custom_agents.output_retention import (
     grace_notice,
     remove_old_outputs_and_record,
 )
+from custom_agents._ports import TEAM_IMPORT_REVIEW_CLEANUP_PORT
 from custom_agents.scratch_retention import prune_scratch_folders
 from custom_agents.skill_installation import prune_expired_skill_staging
 from python_env_lifecycle import prune_request_environments
-from team_transfer.review_cleanup import prune_finished_team_import_reviews
 from custom_agents.scheduled_run_contexts import sign_system_run_async
 from default_values import AGENT_DEFAULTS, RETENTION_DEFAULTS, TOOL_POLICY_DEFAULTS
 from storage.config import SqliteStorageSettings, StorageSettings
@@ -921,7 +921,10 @@ async def prune_team_import_reviews_for_maintenance(agent: Any, schedule_id: str
             "report it."
         )
     try:
-        result = await asyncio.to_thread(prune_finished_team_import_reviews, layout)
+        result = await asyncio.to_thread(
+            TEAM_IMPORT_REVIEW_CLEANUP_PORT.require().prune_finished_team_import_reviews,
+            layout,
+        )
     except Exception:
         agent.logger.exception(
             "[%s] Team-import review cleanup failed. event=team_import_review_prune_failed schedule_id=%s",

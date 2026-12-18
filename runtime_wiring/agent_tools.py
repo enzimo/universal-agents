@@ -12,18 +12,28 @@ from typing import Any, cast
 
 from custom_agents._ports import (
     FOLDER_POLICY_PORT,
+    GATEWAY_ATTACHMENT_READER_PORT,
     KNOWLEDGE_TOOL_PROVIDER_PORT,
     SANDBOX_WORKSPACE_IO_PORT,
+    TEAM_IMPORT_REVIEW_CLEANUP_PORT,
     TOOL_CALL_SCOPE_PORT,
     TOOL_CATALOG_PORT,
     TOOL_STOP_PORT,
     TURN_CONTEXT_PORT,
     WORKSPACE_SCOPE_PORT,
 )
+from custom_tools._ports import AGENT_CATALOG_LOOKUP_PORT, AGENT_TYPE_SOURCE_PORT
 from ua_kernel.instance_layout import InstanceLayout, WorkspaceScope
 from ua_kernel.port_slot import PortSlot
 from ua_kernel.ports.agent_catalog import AgentTypeCatalogSummary
+from ua_kernel.ports.folder_sandbox import PlannedFolderChecksView
 from ua_kernel.ports.sandbox import SandboxedCommandProtocol
+from ua_kernel.ports.team_transfer import TeamImportReviewPruneResultView
+from ua_kernel.ports.tool_catalog import (
+    KnowledgeActorView,
+    KnowledgeServiceView,
+    TeamCommsHandle,
+)
 from ua_kernel.ports.tool_stop import EndedGroup, ToolStopHandle
 from ua_kernel.ports.turn_context import ActiveToolCall, TaskWork
 
@@ -159,29 +169,48 @@ class _WorkspaceScopeAdapter:
 
 
 class _ToolStopAdapter:
-    """Lazy-delegating DPc adapter for P16 ``ToolStopPort`` (DP7a ``custom_tools.tool_stop``)."""
+    """Lazy-delegating DPc adapter for P16 ``ToolStopPort`` (DP7a ``custom_tools.tool_stop``, C38)."""
 
     def create_tool_stop(self, agent_id: str, task_id: str | None) -> ToolStopHandle:
         from custom_tools import tool_stop
 
-        return cast(ToolStopHandle, tool_stop.ToolStop(agent_id=agent_id, task_id=task_id))
+        # Direct uncast return enforces static ToolStop -> ToolStopHandle conformance under mypy --strict (C38).
+        return tool_stop.ToolStop(agent_id=agent_id, task_id=task_id)
 
     def start_cleanup(
         self,
         tool_stop_handle: ToolStopHandle,
         cleanup: Callable[[], Coroutine[Any, Any, None]],
     ) -> asyncio.Task[None]:
-        return cast(asyncio.Task[None], cast(Any, tool_stop_handle).start_cleanup(cleanup))
+        from custom_tools import tool_stop
+
+        if not isinstance(tool_stop_handle, tool_stop.ToolStop):
+            raise TypeError(
+                f"Expected custom_tools.tool_stop.ToolStop, got {type(tool_stop_handle).__name__}"
+            )
+        return tool_stop_handle.start_cleanup(cleanup)
 
     def signal_process_groups(
         self,
         tool_stop_handle: ToolStopHandle,
         sig: signal.Signals,
     ) -> tuple[EndedGroup, ...]:
-        return cast(tuple[EndedGroup, ...], cast(Any, tool_stop_handle).signal_process_groups(sig))
+        from custom_tools import tool_stop
+
+        if not isinstance(tool_stop_handle, tool_stop.ToolStop):
+            raise TypeError(
+                f"Expected custom_tools.tool_stop.ToolStop, got {type(tool_stop_handle).__name__}"
+            )
+        return tool_stop_handle.signal_process_groups(sig)
 
     def live_process_groups(self, tool_stop_handle: ToolStopHandle) -> tuple[EndedGroup, ...]:
-        return cast(tuple[EndedGroup, ...], cast(Any, tool_stop_handle).live_process_groups())
+        from custom_tools import tool_stop
+
+        if not isinstance(tool_stop_handle, tool_stop.ToolStop):
+            raise TypeError(
+                f"Expected custom_tools.tool_stop.ToolStop, got {type(tool_stop_handle).__name__}"
+            )
+        return tool_stop_handle.live_process_groups()
 
 
 class _FolderPolicyAdapter:
@@ -306,15 +335,18 @@ class _FolderPolicyAdapter:
         layout: InstanceLayout | None,
         data_folders: tuple[Any, ...],
         shares_decided: bool = True,
-    ) -> Any:
+    ) -> PlannedFolderChecksView:
         from custom_tools import path_rules
 
-        return path_rules.plan_folder_checks_detailed(
-            raw_items,
-            scope=scope,
-            layout=layout,
-            data_folders=data_folders,
-            shares_decided=shares_decided,
+        return cast(
+            PlannedFolderChecksView,
+            path_rules.plan_folder_checks_detailed(
+                raw_items,
+                scope=scope,
+                layout=layout,
+                data_folders=data_folders,
+                shares_decided=shares_decided,
+            ),
         )
 
 
@@ -436,10 +468,10 @@ class _ToolCatalogAdapter:
 
         return tool_loading.skill_tools_fallback_note(agent, tool_ids)
 
-    def create_team_comms(self) -> Any:
+    def create_team_comms(self) -> TeamCommsHandle:
         from custom_tools import comms_tools
 
-        return comms_tools.TeamComms()
+        return cast(TeamCommsHandle, comms_tools.TeamComms())
 
     def build_runtime_pressure_snapshot(self, agent: Any, task_id: str) -> dict[str, Any]:
         from custom_tools.providers import diagnostics
@@ -481,20 +513,60 @@ class _ToolCatalogAdapter:
 class _KnowledgeToolProviderAdapter:
     """Lazy-delegating DPc adapter for P35d ``KnowledgeToolProviderPort`` (DP7a ``custom_tools.providers.knowledge``)."""
 
-    def knowledge_actor(self, agent: Any) -> Any:
+    def knowledge_actor(self, agent: Any) -> KnowledgeActorView:
         from custom_tools.providers import knowledge
 
-        return knowledge.knowledge_actor(agent)
+        return cast(KnowledgeActorView, knowledge.knowledge_actor(agent))
 
-    def knowledge_service(self, agent: Any) -> Any:
+    def knowledge_service(self, agent: Any) -> KnowledgeServiceView:
         from custom_tools.providers import knowledge
 
-        return knowledge.knowledge_service(agent)
+        return cast(KnowledgeServiceView, knowledge.knowledge_service(agent))
 
     def knowledge_write_tool_name(self) -> str:
         from custom_tools.providers import knowledge
 
         return str(knowledge.knowledge_write.tool_name)
+
+
+class _GatewayAttachmentReaderAdapter:
+    """Lazy-delegating DPc adapter for ``GatewayAttachmentReaderPort`` (DP1 ``assistant_gateway.attachments``)."""
+
+    def read_outgoing_attachment_bytes(
+        self,
+        attachment: Any,
+        *,
+        config: Any,
+        person_id: str | None,
+    ) -> tuple[bytes, str, str, str]:
+        from assistant_gateway import attachments
+
+        return attachments.read_outgoing_attachment_bytes(
+            attachment,
+            config=config,
+            person_id=person_id,
+        )
+
+
+class _TeamImportReviewCleanupAdapter:
+    """Lazy-delegating DPc adapter for ``TeamImportReviewCleanupPort`` (DP10 ``team_transfer.review_cleanup``)."""
+
+    def prune_finished_team_import_reviews(
+        self,
+        layout: InstanceLayout,
+        *,
+        retention_days: int | None = None,
+        now: float | None = None,
+    ) -> TeamImportReviewPruneResultView:
+        from team_transfer import review_cleanup
+
+        if retention_days is None:
+            return review_cleanup.prune_finished_team_import_reviews(layout, now=now)
+        return review_cleanup.prune_finished_team_import_reviews(
+            layout,
+            retention_days=retention_days,
+            now=now,
+        )
 
 
 def _lazy_lookup_agent_type_summary(
@@ -526,6 +598,8 @@ _FOLDER_POLICY_ADAPTER = _FolderPolicyAdapter()
 _SANDBOX_WORKSPACE_IO_ADAPTER = _SandboxWorkspaceIOAdapter()
 _TOOL_CATALOG_ADAPTER = _ToolCatalogAdapter()
 _KNOWLEDGE_TOOL_PROVIDER_ADAPTER = _KnowledgeToolProviderAdapter()
+_GATEWAY_ATTACHMENT_READER_ADAPTER = _GatewayAttachmentReaderAdapter()
+_TEAM_IMPORT_REVIEW_CLEANUP_ADAPTER = _TeamImportReviewCleanupAdapter()
 
 AGENT_TOOLS_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
     TURN_CONTEXT_PORT,
@@ -536,11 +610,15 @@ AGENT_TOOLS_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
     SANDBOX_WORKSPACE_IO_PORT,
     TOOL_CATALOG_PORT,
     KNOWLEDGE_TOOL_PROVIDER_PORT,
+    GATEWAY_ATTACHMENT_READER_PORT,
+    TEAM_IMPORT_REVIEW_CLEANUP_PORT,
+    AGENT_CATALOG_LOOKUP_PORT,
+    AGENT_TYPE_SOURCE_PORT,
 )
 
 
 def wire_agent_tools_ports() -> None:
-    """Bind all ``custom_agents`` -> ``custom_tools`` ports and relocated tool-catalog hooks."""
+    """Bind all ``custom_agents`` <-> ``custom_tools`` and CP4 cross-package PortSlots."""
     TURN_CONTEXT_PORT.bind(_TURN_CONTEXT_ADAPTER)
     TOOL_CALL_SCOPE_PORT.bind(_TOOL_CALL_SCOPE_ADAPTER)
     WORKSPACE_SCOPE_PORT.bind(_WORKSPACE_SCOPE_ADAPTER)
@@ -549,13 +627,11 @@ def wire_agent_tools_ports() -> None:
     SANDBOX_WORKSPACE_IO_PORT.bind(_SANDBOX_WORKSPACE_IO_ADAPTER)
     TOOL_CATALOG_PORT.bind(_TOOL_CATALOG_ADAPTER)
     KNOWLEDGE_TOOL_PROVIDER_PORT.bind(_KNOWLEDGE_TOOL_PROVIDER_ADAPTER)
-
-    # Relocated from custom_agents/agent_catalog.py and custom_agents/strands_team.py (A2).
-    from custom_tools.agent_catalog_port import configure_agent_catalog_lookup
-    from custom_tools.agent_team_port import configure_agent_type_source
-
-    configure_agent_catalog_lookup(_lazy_lookup_agent_type_summary)
-    configure_agent_type_source(_lazy_load_agent_type_map)
+    GATEWAY_ATTACHMENT_READER_PORT.bind(_GATEWAY_ATTACHMENT_READER_ADAPTER)
+    TEAM_IMPORT_REVIEW_CLEANUP_PORT.bind(_TEAM_IMPORT_REVIEW_CLEANUP_ADAPTER)
+    # Relocated from custom_agents/agent_catalog.py and custom_agents/strands_team.py (A2, C39).
+    AGENT_CATALOG_LOOKUP_PORT.bind(_lazy_lookup_agent_type_summary)
+    AGENT_TYPE_SOURCE_PORT.bind(_lazy_load_agent_type_map)
 
 
 __all__ = [

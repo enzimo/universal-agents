@@ -96,7 +96,7 @@ async def _resolve_holder_reachability(
     """
 
     from custom_agents.work_ledger import parse_utc_opt
-    from team_services.team_view import UNREACHABLE_ROSTER_AVAILABILITIES
+    from custom_messages.team_view_keys import UNREACHABLE_ROSTER_AVAILABILITIES
 
     cleaned = str(holder_agent_id or "").strip()
     if not cleaned:

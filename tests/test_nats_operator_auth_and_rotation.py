@@ -504,6 +504,9 @@ def test_c02_spawned_thread_worker_reuses_host_adapter_without_connecting_or_clo
 
                     self.team_comms = SimpleNamespace(
                         nats_adapter=None,
+                        ensure_nats_adapter=lambda *_a, **_kw: (_ for _ in ()).throw(
+                            AssertionError("worker must not create a new NatsTransportAdapter")
+                        ),
                         _ensure_nats_adapter=lambda *_a, **_kw: (_ for _ in ()).throw(
                             AssertionError("worker must not create a new NatsTransportAdapter")
                         ),

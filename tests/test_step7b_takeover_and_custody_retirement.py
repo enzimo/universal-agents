@@ -295,7 +295,7 @@ def test_a4_gone_holder_takeover_moves_custody_interrupts_former_holder_and_upda
         assert updated.custody_token == 2
         assert updated.custody_sequence == 3
 
-        from team_services.team_view import team_view_task_key
+        from custom_messages.team_view_keys import team_view_task_key
 
         tv = await env["records"].read_report("team_view", team_view_task_key(TEAM, task_id), now=clock.now)
         assert tv is not None

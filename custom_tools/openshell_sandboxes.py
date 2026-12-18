@@ -218,7 +218,6 @@ __all__ = [
     "ENV_SANDBOX_NAME",
     "ENV_UPLOAD_WORKSPACE",
     "ENV_WORKSPACE_MOUNT",
-    "OpenShellSandboxError",
     "create_arguments",
     "delete_person_sandbox",
     "ensure_sandbox",

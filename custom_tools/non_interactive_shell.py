@@ -34,7 +34,7 @@ from access_control.call_arg_rules.shell import (
     normalize_shell_commands as _normalize_commands,
     validate_shell_command as _validate_command,
 )
-from custom_tools.path_policy import PathPolicyError
+from ua_kernel.ports.folder_sandbox import PathPolicyError
 from custom_tools.path_rules import (
     lazy_data_folders,
     resolve_shell_work_dir_in_scope,
@@ -54,7 +54,8 @@ from custom_tools.code_sandbox import (
     sandbox_link_refusal_path,
 )
 from runtime_settings.code_sandbox_contract import CodeSandboxUnavailable
-from custom_tools.openshell_sandboxes import OpenShellSandboxError, ensure_sandbox, workspace_mount
+from custom_tools.openshell_sandboxes import ensure_sandbox, workspace_mount
+from runtime_settings.openshell_naming import OpenShellSandboxError
 from custom_tools.runtime_context import bound_task_id, get_agent_ref
 from runtime_hosting.process_run import PROCESS_RUN_ENV_PREFIX
 from runtime_settings.security import (

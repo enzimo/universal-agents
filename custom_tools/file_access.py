@@ -47,11 +47,8 @@ from access_control.folders import (
     check_spelling_below,
 )
 from ua_kernel.safe_open import UnsafePath
-from custom_tools.path_policy import (
-    PathPolicyError,
-    ensure_allowed_path,
-    readable_skill_dir,
-)
+from custom_tools.path_policy import ensure_allowed_path, readable_skill_dir
+from ua_kernel.ports.folder_sandbox import PathPolicyError
 from custom_tools.path_rules import collect_folder_checks, is_same_or_child, lazy_data_folders
 from custom_tools.runtime_context import get_agent_ref
 from custom_tools.workspace_scope import current_workspace_scope
@@ -553,7 +550,6 @@ __all__ = [
     "NOT_A_REGULAR_FILE",
     "PATH_SPELLING_MISMATCH",
     "PATH_SPELLING_UNVERIFIABLE",
-    "PathPolicyError",
     "SEVERAL_HARD_LINKS",
     "UNSAFE_PATH",
     "check_readable_paths",

@@ -90,7 +90,7 @@ from runtime_settings.agents import (
 from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.runtime_state_repository import create_runtime_state_repository
-from team_services.team_view import UNREACHABLE_ROSTER_AVAILABILITIES
+from custom_messages.team_view_keys import UNREACHABLE_ROSTER_AVAILABILITIES
 from team_transfer.sections import upgrade_records
 from team_transfer.settings import SettingsSection
 from tests.task_work_support import TurnHost, bind_task

@@ -83,7 +83,8 @@ from team_services.process import team_operations
 from team_services.stream_withdrawal import StreamWithdrawalService
 from team_services.task_activity import ACCESS_REQUESTS_BLOCKER, WAITING_BLOCKER, TaskActivityReader
 from team_services.tasks import TASK_KINDS, TaskOperations, TeamTaskStopper
-from team_services.team_view import TeamViewTaskWriter, team_view_task_key
+from team_services.team_view import TeamViewTaskWriter
+from custom_messages.team_view_keys import team_view_task_key
 from tests.message_contract_support import NOW as FIXTURE_NOW
 from tests.test_pinned_memory_stale_edits import BACKENDS
 from tests.test_pinned_memory_stale_edits import _storage as backend_storage

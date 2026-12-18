@@ -60,12 +60,8 @@ from custom_tools.broker_execution_ssh import (
     call_execution_ssh_broker,
 )
 from access_control.call_arg_rules.common import parse_json_string_list
-from custom_tools.file_access import (
-    FILE_TOO_LARGE,
-    NOT_A_FOLDER,
-    NOT_A_REGULAR_FILE,
-    PathPolicyError,
-)
+from custom_tools.file_access import FILE_TOO_LARGE, NOT_A_FOLDER, NOT_A_REGULAR_FILE
+from ua_kernel.ports.folder_sandbox import PathPolicyError
 from custom_tools.providers._runtime import _require_manager_tool
 from custom_tools.runtime_context import get_agent_ref
 from runtime_hosting.authorization import (

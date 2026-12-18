@@ -1,7 +1,7 @@
 """Host-side ``record_busy`` refusal enrichment (§7.4, §7.7, C37, C53, C56), §7.9 ``write_refused``
 recording, and Phase D writable-folder claims pre-check (``claims_seen``) for shell and Python.
 
-All privacy filtering reuses ``team_services.wire_helpers.coordination_seen_claim_wire`` and
+All privacy filtering reuses ``storage.coordination_check_queries.coordination_seen_claim_wire`` and
 ``coordination_seen_note_wire`` (the exact same formatter ``svc.team`` uses for ``shared_work.check``),
 and wire parsing reads the frozen ``shared_work.check.reply`` shape (``resources`` -> ``claims`` with
 nested ``holder`` and wire ``whose`` values ``this_request`` / ``same_person`` / ``another_member`` /
@@ -32,6 +32,7 @@ from custom_messages.enums import ChangeRefusal
 from custom_agents._ports import TOOL_CALL_SCOPE_PORT, TURN_CONTEXT_PORT
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings
+from storage.coordination_check_queries import collect_check_resources_tx
 from storage.coordination_repository import (
     MAX_LIST_ITEMS,
     coordination_tables_present,
@@ -39,7 +40,6 @@ from storage.coordination_repository import (
 from storage.postgres_connection import connect_postgres
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.sqlite_connection import connect_sqlite
-from team_services.wire_helpers import collect_check_resources_tx
 
 logger = logging.getLogger(__name__)
 
@@ -221,7 +221,7 @@ def _local_check_reply(
     """Read overlapping claims and active notes from local coordination storage (C53, C59).
 
     Delegates per-key querying, same-person title resolution, and §7.7 privacy formatting to
-    ``team_services.wire_helpers.collect_check_resources_tx``. Only claims and notes are
+    ``storage.coordination_check_queries.collect_check_resources_tx``. Only claims and notes are
     populated here; access checks are already enforced by the calling tool and ``can_wait``
     is left ``False`` (callers do not consume ``can_wait`` from this local lookup).
     """

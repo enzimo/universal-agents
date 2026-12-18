@@ -1241,7 +1241,7 @@ async def test_b6_query_agent_state_live_without_target_agent_and_roster_availab
         # 3. Even when stores.agent_state_store is None, query_agent_state(live="true") without target_agent
         # succeeds using the verified TeamViewReader roster, and skips offline roster entries (C28)!
         from custom_messages.wire.encoding import format_timestamp
-        from team_services.team_view import TEAM_VIEW_RECORD, team_view_roster_key
+        from custom_messages.team_view_keys import TEAM_VIEW_RECORD, team_view_roster_key
 
         offline_key = team_view_roster_key(env["writer"].team_id, "off_1")
         offline_doc = env["records"].signed(

@@ -507,6 +507,7 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     'custom_agents.workspace_prompt_context': 'DP2t',
     'custom_agents.xai_oauth_auth': 'DP2t',
     'custom_tools': 'DP7a',
+    'custom_tools._ports': 'DP7s',
     'custom_tools.action_inputs': 'DP7a',
     'custom_tools.agent_catalog_port': 'DP7a',
     'custom_tools.agent_team_port': 'DP7a',
@@ -754,7 +755,6 @@ FROZEN_UPWARD_DP_EDGES: frozenset[tuple[str, str]] = frozenset({
     ('custom_agents.internal_improvement_runtime', 'custom_agents.scheduled_run_contexts'),
     ('custom_agents.internal_improvement_runtime', 'custom_agents.scratch_retention'),
     ('custom_agents.internal_improvement_runtime', 'custom_agents.stale_schedules'),
-    ('custom_agents.internal_improvement_runtime', 'team_transfer.review_cleanup'),
     ('custom_agents.knowledge_curation_runtime', 'custom_agents.schedule_store'),
     ('custom_agents.label_intent', 'custom_agents.work_ledger'),
     ('custom_agents.lead_steering_runtime', 'custom_agents.pending_work_runtime'),
@@ -788,7 +788,6 @@ FROZEN_UPWARD_DP_EDGES: frozenset[tuple[str, str]] = frozenset({
     ('custom_agents.protocol1_control_work', 'custom_agents.task_terminalization_runtime'),
     ('custom_agents.protocol1_custody_runtime', 'custom_agents.task_manager'),
     ('custom_agents.protocol1_custody_runtime', 'custom_agents.task_manager_ports'),
-    ('custom_agents.protocol1_work', 'assistant_gateway.attachments'),
     ('custom_agents.protocol1_work', 'custom_agents.pending_report_runtime'),
     ('custom_agents.protocol1_work', 'custom_agents.pending_work_runtime'),
     ('custom_agents.protocol1_work', 'custom_agents.schedule_permits'),
@@ -844,7 +843,6 @@ FROZEN_UPWARD_DP_EDGES: frozenset[tuple[str, str]] = frozenset({
     ('custom_agents.status_findings', 'custom_agents.stale_schedules'),
     ('custom_agents.structured_llm_messages', 'custom_agents.protocol1_delegation'),
     ('custom_agents.structured_llm_messages', 'custom_agents.worker_mediation'),
-    ('custom_agents.structured_llm_messages', 'team_services.decisions_ahead'),
     ('custom_agents.subtask_watchdog_runtime', 'custom_agents.execution_lanes_runtime'),
     ('custom_agents.system_schedule_changes', 'custom_agents.schedule_changes'),
     ('custom_agents.system_schedule_changes', 'custom_agents.schedule_store'),
@@ -906,7 +904,6 @@ FROZEN_UPWARD_DP_EDGES: frozenset[tuple[str, str]] = frozenset({
     ('custom_agents.verified_sender', 'custom_agents.access_runtime'),
     ('custom_agents.verified_sender', 'custom_agents.protocol1_routing'),
     ('custom_agents.verified_sender', 'custom_agents.thread_records'),
-    ('custom_agents.work_ledger', 'team_services.team_view'),
     ('custom_agents.worker_handback_runtime', 'custom_agents.pending_work_runtime'),
     ('custom_agents.worker_handback_runtime', 'custom_agents.scheduled_run_contexts'),
     ('custom_agents.worker_interruption_escalation', 'custom_agents.subtask_watchdog_runtime'),
@@ -961,19 +958,8 @@ FROZEN_UPWARD_DP_EDGES: frozenset[tuple[str, str]] = frozenset({
     ('team_services.tasks', 'team_services.task_activity'),
 })
 
-# Shrink-only exact baseline of upward cross-package runtime edges (target: empty).
-FROZEN_UPWARD_PACKAGE_EDGES: frozenset[tuple[str, str]] = frozenset({
-    ('assistant_gateway.team_view_tasks', 'team_services.team_view'),
-    ('custom_agents.internal_improvement_runtime', 'team_transfer.review_cleanup'),
-    ('custom_agents.protocol1_delegation', 'team_services.decisions_ahead'),
-    ('custom_agents.protocol1_work', 'assistant_gateway.attachments'),
-    ('custom_agents.record_busy_enrichment', 'team_services.wire_helpers'),
-    ('custom_agents.schedule_install_client', 'assistant_gateway.application.team_commands'),
-    ('custom_agents.structured_llm_messages', 'team_services.decisions_ahead'),
-    ('custom_agents.subtask_watchdog_runtime', 'team_services.team_view'),
-    ('custom_agents.team_view_reader', 'team_services.team_view'),
-    ('custom_agents.work_ledger', 'team_services.team_view'),
-})
+# Shrink-only exact baseline of upward cross-package runtime edges (target: empty — achieved in CP4).
+FROZEN_UPWARD_PACKAGE_EDGES: frozenset[tuple[str, str]] = frozenset()
 
 # Shrink-only exact baseline of upward TYPE_CHECKING edges outside ua_kernel (target: empty).
 FROZEN_UPWARD_TYPE_CHECKING_EDGES: frozenset[tuple[str, str]] = frozenset({

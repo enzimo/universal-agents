@@ -18,7 +18,7 @@ from custom_agents.skill_installation import (
     verify_managed_skill_attestation,
 )
 from custom_agents import access_runtime
-from custom_tools.path_policy import PathPolicyError
+from ua_kernel.ports.folder_sandbox import PathPolicyError
 from tests.task_work_support import set_agent_ref
 from ua_kernel.instance_layout import InstanceLayout
 from tests.change_approval_support import agreement, run_apply_change, use_signed_contexts

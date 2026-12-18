@@ -780,7 +780,7 @@ def test_c02_call_tool_refuses_skills_mcp_and_turn_decision_without_renaming(
     assert "already in your tool list; call it directly" in _result_text(step["cid-skills"])
     assert "MCP server tool" in _result_text(step["cid-mcp"])
     # F5: the refusal does not send the model to use_tools, which loads no MCP server.
-    from custom_tools.providers.tool_loading import MCP_LOADS_ON_ITS_OWN
+    from ua_kernel.ports.tool_catalog import MCP_LOADS_ON_ITS_OWN
 
     assert MCP_LOADS_ON_ITS_OWN in _result_text(step["cid-mcp"]) and "Load its server with use_tools" not in _result_text(step["cid-mcp"])
     assert "call it directly, not through call_tool" in _result_text(step["cid-turn"])

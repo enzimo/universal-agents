@@ -25,7 +25,7 @@ from custom_messages.contracts.control_v1 import AGENT_STATUS_RUNTIME_ONLY_FIELD
 from custom_messages.enums import ControlType
 from custom_tools.agent_catalog_port import lookup_agent_type
 from custom_tools import file_access
-from custom_tools.path_policy import PathPolicyError
+from ua_kernel.ports.folder_sandbox import PathPolicyError
 from ua_kernel.instance_layout import InstanceLayout
 from custom_tools.agent_team_port import current_agent_type_map
 from ua_kernel.provider_contract import ToolProvider

@@ -3634,10 +3634,8 @@ def test_pre_enqueue_blob_upload_disconnect_translates_to_reconnecting_while_inl
     from nats.js.errors import NoStreamResponseError, ServiceUnavailableError
 
     from assistant_gateway.application.ports import GatewayMessageServerReconnecting
-    from assistant_gateway.application.team_commands import (
-        TeamServicesNoAnswer,
-        TeamServicesUnavailable,
-    )
+    from assistant_gateway.application.team_commands import TeamServicesNoAnswer
+    from ua_kernel.team_services_errors import TeamServicesUnavailable
     from custom_messages.contracts.attachments_v1 import UserTaskAttachment
     from custom_messages.wire.refusals import FrameRefused
     from custom_messages.wire.sizes import INLINE_TEXT_MAX_CHARS

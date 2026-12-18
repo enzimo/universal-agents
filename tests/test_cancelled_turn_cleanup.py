@@ -22,7 +22,7 @@ from custom_agents.sdk.strands.turn_tool_stop import TASK_STOPPED_REASON
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
-from custom_tools.tool_stop import TOOL_STOP_STATE_KEY
+from ua_kernel.ports.tool_stop import TOOL_STOP_STATE_KEY
 from tests.test_runtime_owner_boundaries import build_turn_owner
 from tests.turn_tool_stop_support import process_alive
 

@@ -105,14 +105,8 @@ from access_control.task_identity import (
     resolve_task_identity,
     resolve_task_identity_async,
 )
-from custom_agents.call_access_checks import (
-    PlannedFolderChecks,
-    execution_guard_check_for_call,
-    extra_operation_checks,
-    folder_check_plan_for_call,
-    has_execution_guard_check,
-    has_folder_checks,
-)
+from custom_agents.call_access_checks import execution_guard_check_for_call, extra_operation_checks, folder_check_plan_for_call, has_execution_guard_check, has_folder_checks
+from access_control.decisions import PlannedFolderChecks
 from custom_agents.tool_use_unwrap import original_tool_use_for
 from custom_messages.contracts.access_v2 import (
     AccessDecisionV1,

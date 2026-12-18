@@ -46,7 +46,7 @@ from custom_messages.contracts.access_v2 import (
 from custom_messages.contracts.delivery_v1 import UserNotificationAttachment
 from custom_tools import file_access
 from custom_tools.non_interactive_file_tools import file_read, file_write
-from custom_tools.path_policy import PathPolicyError
+from ua_kernel.ports.folder_sandbox import PathPolicyError
 from custom_tools.workspace_scope import configured_data_folders, current_workspace_scope
 from id_generation import new_id
 from ua_kernel.instance_layout import InstanceLayout

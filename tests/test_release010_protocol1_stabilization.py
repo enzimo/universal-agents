@@ -65,7 +65,7 @@ from storage.team_custody_repository import (
     TeamCustodyRepository,
 )
 from team_services.custody import TeamCustodyService
-from team_services.decisions_ahead import DECISION_FORWARD_RESULT
+from custom_messages.decisions_ahead import DECISION_FORWARD_RESULT
 from team_services.team_view import TeamViewWriter
 from tests.test_phase4_team_view import _setup_writer_env
 

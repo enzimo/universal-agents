@@ -63,8 +63,8 @@ from storage.team_steering_sql import (
     TARGET_MODE_HELD,
     TARGET_MODE_UNREACHABLE,
 )
+from custom_messages.decisions_ahead import DECISION_FORWARD_STEERING
 from team_services.decisions_ahead import (
-    DECISION_FORWARD_STEERING,
     find_decision_ahead,
     parse_decisions_ahead,
 )

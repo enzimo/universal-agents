@@ -356,7 +356,7 @@ def test_shared_work_keys_files_folders_and_data_folders(
     (ext_dir / "spec.md").write_text("hello", encoding="utf-8")
     df = DataFolder(name="docs", path=ext_dir, writable=True)
     monkeypatch.setattr("custom_tools.workspace_scope.task_person_id", lambda _agent: "alice")
-    monkeypatch.setattr("custom_agents.shared_work_keys.lazy_data_folders", lambda _agent: (lambda: (df,)))
+    monkeypatch.setattr("custom_tools.path_rules.lazy_data_folders", lambda _agent: (lambda: (df,)))
     agent = _make_agent(tmp_path, with_task_manager=False)
 
     team_dir = tmp_path / "workspaces" / "team"

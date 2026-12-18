@@ -57,7 +57,7 @@ from team_services.custody import CLOCK_SKEW_SECONDS, forwarded_stop_id
 from team_services.custody_operations import CustodyOperations
 from team_services.sessions import session_key
 from team_services.stream_withdrawal import StreamWithdrawalService, targets_for_withdrawal
-from team_services.team_view import team_view_task_key
+from custom_messages.team_view_keys import team_view_task_key
 from tests.protocol1_custody_support import (
     NOW,
     PARTITIONS,

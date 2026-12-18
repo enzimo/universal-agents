@@ -118,20 +118,22 @@ from storage.team_custody_repository import (
     TeamCustodyRepository,
     TeamTaskCustodyRecord,
 )
+from storage.coordination_check_queries import (
+    DEFAULT_COORDINATION_REASON as _FALLBACK_REASON,
+    DEFAULT_COORDINATION_TITLE as _FALLBACK_TITLE,
+    collect_check_resources_tx as _collect_check_resources_tx,
+    coordination_seen_claim_wire as _seen_claim_wire,
+    coordination_seen_note_wire as _seen_note_wire,
+    request_titles_tx as _request_titles_tx,
+)
 from team_services.outcomes import AnswerUnknown, CommandOnce
 from team_services.people import RootTaskCaller, resolve_root_task_caller
 from team_services.service import OperationFamily
 from team_services.task_activity import RootTree, TaskActivityReader, custody_progress_state
 from team_services.wire_helpers import (
-    DEFAULT_COORDINATION_REASON as _FALLBACK_REASON,
-    DEFAULT_COORDINATION_TITLE as _FALLBACK_TITLE,
-    collect_check_resources_tx as _collect_check_resources_tx,
     coordination_claim_wire as _claim_wire,
-    coordination_seen_claim_wire as _seen_claim_wire,
-    coordination_seen_note_wire as _seen_note_wire,
     coordination_wait_target_wire as _wait_target_wire,
     message_reply as _message_reply,
-    request_titles_tx as _request_titles_tx,
     short_text,
     utc as _utc,
 )

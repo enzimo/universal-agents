@@ -58,10 +58,8 @@ from assistant_gateway.application.delivery_projection import (
 )
 from assistant_gateway.application.manager_client import GatewayManagerClient
 from assistant_gateway.application.ports import GatewayMessageServerReconnecting
-from assistant_gateway.application.team_commands import (
-    TeamServicesNoAnswer,
-    TeamServicesUnavailable,
-)
+from assistant_gateway.application.team_commands import TeamServicesNoAnswer
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from ua_kernel.gateway_domain.protocol1_ports import (
     AccessDecisionPersonRefMissing,
     AdminNotifyNoTarget,

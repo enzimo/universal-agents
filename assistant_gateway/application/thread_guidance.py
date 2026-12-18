@@ -83,8 +83,8 @@ from assistant_gateway.application.team_commands import (
     TRANSIENT_REFUSAL_CODES,
     GatewayTeamCommandService,
     TeamCommandRefused,
-    TeamServicesUnavailable,
 )
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from ua_kernel.gateway_domain.message_types import TASK_STEERING_MESSAGE_TYPE
 from ua_kernel.gateway_domain.protocol1_ports import GatewayProtocol1WorkPort
 from ua_kernel.gateway_domain.request_state import (

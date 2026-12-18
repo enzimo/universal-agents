@@ -30,7 +30,7 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import VerifiedRecord
 from custom_transport.protocol1.state_records import StateRecords
-from team_services.team_view import TEAM_VIEW_RECORD, team_view_task_key
+from custom_messages.team_view_keys import TEAM_VIEW_RECORD, team_view_task_key
 
 _LOGGER = logging.getLogger(__name__)
 _DEFAULT_MAX_INACTIVE_SEQUENCES = 10_000

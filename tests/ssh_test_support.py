@@ -40,7 +40,6 @@ from custom_messages.contracts.access_v2 import (
     TargetKind,
     TargetRefV1,
 )
-from custom_tools import agent_team_port
 from custom_tools.runtime_context import set_agent_ref
 from runtime_hosting.authorization import ExecutionAccessGuard, SSHCallerContext
 from custom_messages.contracts.execution_v1 import (
@@ -846,10 +845,12 @@ def setup_cedar_ssh_e2e_world(
 ) -> SimpleNamespace:
     """Build the full real-Cedar SSH E2E fixture shared by tool and recipe-only tests."""
 
+    from custom_tools._ports import AGENT_TYPE_SOURCE_PORT
+
     use_signed_contexts(monkeypatch)
     monkeypatch.setattr(
-        agent_team_port,
-        "_agent_type_source",
+        AGENT_TYPE_SOURCE_PORT,
+        "_impl",
         lambda: dict(agent_types or {"TeamArchitect": {}, "CodeWritingAgent": {}, "WebResearchAgent": {}}),
     )
     _, client_priv, client_pub = generate_ed25519_keypair(tmp_path / "keys", name="client_ed25519")

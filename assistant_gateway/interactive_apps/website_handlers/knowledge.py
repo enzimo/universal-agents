@@ -34,11 +34,8 @@ from typing import Any, Mapping
 from aiohttp import web
 from pydantic import ValidationError
 
-from assistant_gateway.application.team_commands import (
-    TeamCommandRefused,
-    TeamServicesNoAnswer,
-    TeamServicesUnavailable,
-)
+from assistant_gateway.application.team_commands import TeamCommandRefused, TeamServicesNoAnswer
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from assistant_gateway.application.knowledge_pages import GatewayKnowledgeRefused
 from assistant_gateway.application.website_application import WebsiteGatewayApplication
 from assistant_gateway.interactive_apps.website_handlers.operations import WebsiteKnowledgeHandlersOperations

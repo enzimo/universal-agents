@@ -70,7 +70,8 @@ from team_services.custody import TeamCustodyService
 from team_services.dead_letters import TeamPersonDepartureService
 from team_services.scheduler import SchedulerOperations
 from team_services.schedules import ScheduleOperations
-from team_services.team_view import TeamViewTaskWriter, team_view_task_key
+from team_services.team_view import TeamViewTaskWriter
+from custom_messages.team_view_keys import team_view_task_key
 from team_services.work_inbox import TeamWorkInbox
 from tests.broker_access_support import (
     broker_gateway_identity,

@@ -2264,7 +2264,7 @@ def test_f7_checked_write_bytes_rejects_concurrent_replacement_before_check_chan
 
     from contextlib import contextmanager
     from custom_tools import file_change_ledger
-    from custom_tools.path_rules import PathPolicyError
+    from ua_kernel.ports.folder_sandbox import PathPolicyError
     from tests.broker_access_support import forget_task_context_keys
     from ua_kernel import safe_open
     from tests.task_work_support import set_agent_ref

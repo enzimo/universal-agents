@@ -24,6 +24,19 @@ class PathPolicyError(PermissionError):
         self.reason_code = reason_code
 
 
+class PlannedFolderChecksView(Protocol):
+    """Structural view of ``access_control.decisions.PlannedFolderChecks`` returned across ``FolderPolicyPort`` (C40)."""
+
+    @property
+    def checks(self) -> tuple[Any, ...]: ...
+
+    @property
+    def invalid_reason(self) -> str | None: ...
+
+    @property
+    def invalid_reason_code(self) -> str | None: ...
+
+
 class FolderPolicyPort(Protocol):
     """Workspace folder-resolution and folder-check planning port owned by ``custom_tools.path_rules`` (P18, DP7s)."""
 
@@ -90,7 +103,7 @@ class FolderPolicyPort(Protocol):
         layout: InstanceLayout | None,
         data_folders: tuple[Any, ...],
         shares_decided: bool = True,
-    ) -> Any: ...
+    ) -> PlannedFolderChecksView: ...
 
 
 class SandboxWorkspaceIOPort(Protocol):
@@ -146,5 +159,6 @@ class SandboxWorkspaceIOPort(Protocol):
 __all__ = [
     "FolderPolicyPort",
     "PathPolicyError",
+    "PlannedFolderChecksView",
     "SandboxWorkspaceIOPort",
 ]
