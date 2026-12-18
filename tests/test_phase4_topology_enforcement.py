@@ -43,12 +43,8 @@ from storage.thread_record_sql import (
     TaskThreadQuestionRow,
     TaskThreadRecordRow,
 )
-from storage.thread_records import (
-    DEFAULT_THREAD_TOPOLOGY,
-    ResolvedTarget,
-    ThreadRecordChanges,
-    ThreadRecordStore,
-)
+from storage.thread_records import DEFAULT_THREAD_TOPOLOGY, ResolvedTarget, ThreadRecordStore
+from storage.thread_record_sql import ThreadRecordChanges
 from custom_agents.turn_action_outbox_runtime import _schedule_turn_action_recovery
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,

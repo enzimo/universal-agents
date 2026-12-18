@@ -671,10 +671,10 @@ def test_a_lesson_from_a_persons_review_is_proposed_for_the_curator(world) -> No
 def test_a_lesson_is_refused_for_another_persons_review(world, caplog) -> None:
     from custom_agents.after_action_report_knowledge import (
         CODE_PERSON_MISMATCH,
-        KnowledgeLesson,
         LessonRefused,
         save_review_lesson,
     )
+    from access_control.call_arg_rules.knowledge_aar import KnowledgeLesson
     from custom_messages.records.reviews import AfterActionReportReviewRecord
 
     world.fired = set()

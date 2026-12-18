@@ -111,7 +111,7 @@ class ToolCatalogPort(Protocol):
         payload: Mapping[str, Any],
         *,
         reason: str,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = 60.0,
     ) -> dict[str, Any]: ...
 
     def current_agent_type_map(self) -> Mapping[str, dict[str, Any]]: ...

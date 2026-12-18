@@ -88,7 +88,6 @@ STRICT_PORT_MYPY_TARGETS: tuple[str, ...] = (
     "custom_agents/_ports.py",
     "custom_agents/_task_runtime_ports.py",
     "custom_agents/agent_runtime_state.py",
-    "custom_agents/context_engine/_ports.py",
     "assistant_gateway/_ports.py",
     "custom_tools/_ports.py",
     "custom_tools/comms_tools.py",

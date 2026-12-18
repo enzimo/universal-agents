@@ -426,7 +426,7 @@ def _verified_deferred_task_owner(
     for nobody.
     """
 
-    from access_control.authority_verifier import IdentityRejected
+    from ua_kernel.ports.identity import IdentityRejected
     from access_control.task_identity import ScheduleRunLookup, resolve_task_identity
 
     gateway_context = getattr(msg_meta, "gateway_context", None)

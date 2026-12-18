@@ -233,7 +233,6 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     "custom_agents.commit_flushes": "DP4",
     "custom_agents.context_debug_dump": "DP12",
     "custom_agents.context_engine": "DP2t",
-    "custom_agents.context_engine._ports": "DP2t",
     "custom_agents.context_engine.base": "DP2t",
     "custom_agents.context_engine.config": "DP2t",
     "custom_agents.context_engine.default": "DP2t",

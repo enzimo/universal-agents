@@ -366,10 +366,8 @@ async def _verify_handed_back_parent_context(
     person. Transient ``revocations_not_current`` errors defer for retry.
     """
 
-    from access_control.authority_verifier import (
-        IdentityRejected,
-        REFUSAL_REVOCATIONS_NOT_CURRENT,
-    )
+    from access_control.authority_verifier import REFUSAL_REVOCATIONS_NOT_CURRENT
+    from ua_kernel.ports.identity import IdentityRejected
     from access_control.ownership import (
         GATEWAY_ISSUER_ROLE,
         OwnershipDecision,

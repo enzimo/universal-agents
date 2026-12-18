@@ -8,8 +8,10 @@ consumer-layer ports.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Any
+
 from runtime_wiring.bootstrap import (
-    ALL_PORT_SLOTS,
+    all_port_slots,
     assert_ports_wired,
     clear_all_ports,
     missing_ports_for,
@@ -30,8 +32,21 @@ from runtime_wiring.bootstrap import (
     wire_upgrade_child_ports,
 )
 
+if TYPE_CHECKING:
+    from ua_kernel.port_slot import PortSlot
+
+    ALL_PORT_SLOTS: tuple[PortSlot[Any], ...]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "ALL_PORT_SLOTS":
+        return all_port_slots()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "ALL_PORT_SLOTS",
+    "all_port_slots",
     "assert_ports_wired",
     "clear_all_ports",
     "missing_ports_for",

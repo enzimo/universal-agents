@@ -808,7 +808,7 @@ def test_cp6c_agent_tools_runtime_ports_fail_closed_then_round_trip(
         SKILL_CATALOG_RUNTIME_PORT,
         TOOL_SETUP_RUN_PORT,
     )
-    from custom_agents.context_engine._ports import FILTERED_TOOL_RESULT_CONTEXT_PORT
+    from custom_agents._ports import FILTERED_TOOL_RESULT_CONTEXT_PORT
     from custom_agents.skill_installation import SkillInstallScanEvidence
     from runtime_wiring import wire_agent_ports
 
@@ -1072,3 +1072,28 @@ print("OK", len(ProcessKind))
     )
     assert res.returncode == 0, f"Fresh-interpreter wiring check failed:\n{res.stdout}\n{res.stderr}"
     assert "OK " in res.stdout
+
+
+def test_execution_ssh_broker_port_and_adapter_preserve_concrete_defaults() -> None:
+    """F6: ToolCatalogPort and its runtime_wiring adapter must match call_execution_ssh_broker_sync defaults."""
+    import inspect
+
+    from custom_tools.broker_execution_ssh import call_execution_ssh_broker_sync
+    from runtime_wiring.agent_tools import _ToolCatalogAdapter
+    from ua_kernel.ports.tool_catalog import ToolCatalogPort
+
+    concrete_sig = inspect.signature(call_execution_ssh_broker_sync)
+    port_sig = inspect.signature(ToolCatalogPort.call_execution_ssh_broker_sync)
+    adapter_sig = inspect.signature(_ToolCatalogAdapter.call_execution_ssh_broker_sync)
+
+    assert concrete_sig.parameters["timeout_seconds"].default == 60.0
+    assert port_sig.parameters["timeout_seconds"].default == concrete_sig.parameters["timeout_seconds"].default
+    assert adapter_sig.parameters["timeout_seconds"].default == concrete_sig.parameters["timeout_seconds"].default
+    for param_name, concrete_param in concrete_sig.parameters.items():
+        if param_name in port_sig.parameters and concrete_param.default is not inspect.Parameter.empty:
+            assert port_sig.parameters[param_name].default == concrete_param.default, (
+                f"ToolCatalogPort.call_execution_ssh_broker_sync.{param_name} default drifted"
+            )
+            assert adapter_sig.parameters[param_name].default == concrete_param.default, (
+                f"_ToolCatalogAdapter.call_execution_ssh_broker_sync.{param_name} default drifted"
+            )

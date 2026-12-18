@@ -364,11 +364,13 @@ def test_a_hosted_chat_file_moves_into_state_uploads_and_opens_by_id(instance: _
 
 
 def test_once_finished_it_does_not_run_again(instance: _Instance) -> None:
-    from docker.launch_headless import build_adapter_host_files_task
+    from docker.launch_headless import build_first_start_tasks
 
     config_path = instance.root / "instance_config.yaml"
     env = {"POSTGRES_DSN": "from the gateway's environment"}
-    name, command, step_env = build_adapter_host_files_task(instance.config(), config_path, env)
+    tasks = build_first_start_tasks(instance.config(), config_path, broker_env={}, gateway_env=env)
+    assert len(tasks) == 1
+    name, command, step_env = tasks[0]
     assert name == "upgrade step for adapter-host files"
     assert command[-4:] == ["upgrade", "adapter-host-files", "--config", str(config_path)]
     assert step_env is env
@@ -376,7 +378,7 @@ def test_once_finished_it_does_not_run_again(instance: _Instance) -> None:
     assert instance.run().finished
     _write(instance.transfer / "adapter_upload_late", b"written after the step")
 
-    assert build_adapter_host_files_task(instance.config(), config_path, env) is None
+    assert build_first_start_tasks(instance.config(), config_path, broker_env={}, gateway_env=env) == ()
     again = instance.run()
     assert again.already_done and again.counts == upgrade_module.UpgradeCounts()
 

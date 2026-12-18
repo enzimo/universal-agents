@@ -15,7 +15,8 @@ would never be deleted.
 
 When it runs. Once, at the first start of 0.10: the launcher runs
 ``assistant_cli upgrade adapter-host-files`` as a first-start step
-(``docker.launch_headless.build_adapter_host_files_task``) after the
+(the ``adapter_host_files`` ``UpgradePhase.PRE_TEAM_START`` step in
+``instance_upgrades.registry`` via ``docker.launch_headless.build_first_start_tasks``) after the
 credential import and before the gateway, the adapter host and the agents
 start, while ``InstanceLayout.adapter_host_files_upgrade_path`` is missing. So
 no other process on this host writes ``state/uploads``, the transfer folder or

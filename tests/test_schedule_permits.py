@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from access_control.authority_verifier import IdentityRejected
+from ua_kernel.ports.identity import IdentityRejected
 from access_control.caller_tokens import BrokerCaller, agent_caller_label
 from access_control.task_identity import ScheduleRunLookup, job_schedule_id, resolve_task_identity
 from custom_agents import access_runtime

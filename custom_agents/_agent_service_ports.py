@@ -7,9 +7,13 @@ its real contract/config/storage return type with zero ``Any`` return erasure.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Coroutine, Iterable, Mapping
 from contextlib import AbstractAsyncContextManager
-from typing import Any, Optional, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Optional, Protocol, TypeVar
+
+if TYPE_CHECKING:
+    from strands.agent.conversation_manager.conversation_manager import ConversationManager
 
 from custom_messages.contracts.model_keys_v1 import SavedEndpointsV1
 from custom_messages.contracts.person_settings_v1 import PersonModelProfileV1
@@ -17,6 +21,7 @@ from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.tool_catalog_view import ToolCatalogView
 from runtime_settings.schedule_workers import ScheduleWorkersConfig
 from ua_kernel.agent_roles import AgentContext, AgentPendingWorkHost
+from ua_kernel.ports.agent_tools_runtime import WorkspaceArtifactStorageHandle
 from ua_kernel.ports.turn_context import TaskWork
 from ua_kernel.telemetry_context import TelemetryContext
 
@@ -241,8 +246,24 @@ class WorkerLimitsQueryPort(Protocol):
     def current_worker_limits(self, agent: Any) -> ScheduleWorkersConfig: ...
 
 
+class FilteredToolResultContextPort(Protocol):
+    """Port implemented by ``custom_agents.filtered_tool_result_context`` (DP7a) for inner-loop context filtering."""
+
+    def merge_inner_loop_context_config(self, config: Optional[dict[str, Any]]) -> dict[str, Any]: ...
+
+    def create_filtered_tool_result_manager(
+        self,
+        *,
+        config: Optional[dict[str, Any]] = None,
+        storage: WorkspaceArtifactStorageHandle,
+        logger_: Optional[logging.Logger] = None,
+        model: Any = None,
+    ) -> ConversationManager | None: ...
+
+
 __all__ = [
     "DefaultToolsCatalogPort",
+    "FilteredToolResultContextPort",
     "GeneratedAgentProvisioningPort",
     "InternalImprovementSchedulePort",
     "LLMProfileHandle",

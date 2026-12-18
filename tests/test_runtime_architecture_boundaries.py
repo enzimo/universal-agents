@@ -455,16 +455,26 @@ _FROZEN_BROKER_TEAM_TRANSFER_MODULES: frozenset[str] = frozenset()
 
 
 def test_secure_broker_import_does_not_load_runtime_host_packages() -> None:
-    probe = f"""
+    strict_forbidden = (
+        "assistant_gateway",
+        "custom_agents",
+        "custom_tools",
+        "team_services",
+        "installation_authority",
+        "strands",
+    )
+    for label, startup_code in (
+        ("direct_import", "import secure_tool_broker.service"),
+        (
+            "cli_prepare_broker_process",
+            "import assistant_cli\nassistant_cli._prepare_broker_process()\nimport secure_tool_broker.service",
+        ),
+    ):
+        probe = f"""
 import sys
-import secure_tool_broker.service
+{startup_code}
 
-strict_forbidden = (
-    "assistant_gateway",
-    "custom_agents",
-    "custom_tools",
-    "strands",
-)
+strict_forbidden = {strict_forbidden!r}
 allowed_transfer = {sorted(_FROZEN_BROKER_TEAM_TRANSFER_MODULES)!r}
 loaded_strict = sorted(
     name
@@ -479,20 +489,18 @@ loaded_extra_transfer = sorted(
 )
 if loaded_strict or loaded_extra_transfer:
     raise SystemExit(
-        "broker import loaded forbidden modules: "
+        "{label} loaded forbidden modules: "
         + ", ".join(loaded_strict + loaded_extra_transfer)
     )
 """
-
-    completed = subprocess.run(
-        [sys.executable, "-c", probe],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    assert completed.returncode == 0, completed.stderr or completed.stdout
+        completed = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr or completed.stdout
 
 
 def test_tool_providers_do_not_import_catalog_composition() -> None:
@@ -2489,6 +2497,41 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "resolve_cutoff_waiting_settings": "runtime_settings.cutoff_waiting_rules",
     "resolve_checkpoint_interval_seconds": "runtime_settings.cutoff_waiting_rules",
     "resolve_cutoff_deadline_action": "runtime_settings.cutoff_waiting_rules",
+    "KnowledgeLesson": "access_control.call_arg_rules.knowledge_aar",
+    "lesson_problem": "access_control.call_arg_rules.knowledge_aar",
+    "CHANGE_REVIEW_DECISION_RESPONSE_KIND": "runtime_settings.task_blocker_rules",
+    "MAX_EXTERNAL_SKILL_REPOSITORIES": "ua_kernel.skill_urls",
+    "STEERING_HOLD_APPLIED_EVENT": "runtime_settings.requester_waits",
+    "STEERING_RELEASE_APPLIED_EVENT": "runtime_settings.requester_waits",
+    "CUSTODY_MOVED_REASSIGNED": "storage.task_manager_ports",
+    "CONFIGURE_WORKER_ACTION": "storage.schedule_change_types",
+    "RECORD_DIGEST_KEY": "storage.schedule_change_types",
+    "REPORT_KEY": "storage.schedule_change_types",
+    "RESULT_FLAGS": "storage.schedule_change_types",
+    "SCHEDULE_NOT_FOUND": "storage.schedule_change_types",
+    "ScheduleAction": "storage.schedule_change_types",
+    "ScheduleRequest": "storage.schedule_change_types",
+    "ScheduleUpdateV1": "storage.schedule_change_types",
+    "request_binding": "storage.schedule_change_types",
+    "SHARED_WORK_WAIT_ENDED_EVENT": "ua_kernel.shared_work_text",
+    "SHARED_WORK_WAIT_STARTED_EVENT": "ua_kernel.shared_work_text",
+    "StaleAction": "storage.stuck_work_types",
+    "RUNNING_STATES": "runtime_settings.requester_waits",
+    "last_started_at": "runtime_settings.requester_waits",
+    "TaskWaitLimitReached": "ua_kernel.task_wait_limit",
+    "STEERING_HOLD_TIMED_OUT_LOCALLY_EVENT": "runtime_settings.requester_waits",
+    "SYNTHETIC_REFUSAL_CLEAR_REASON": "runtime_settings.requester_waits",
+    "MCP_CONNECTION_RECORD_SCHEMA_VERSION": "ua_kernel.mcp_contracts",
+    "OPERATOR_CONFIGURATION_APPROVER": "ua_kernel.mcp_contracts",
+    "SECONDS_PER_DAY": "old_file_cleanup",
+    "LINK_STATUS_CLOSED": "storage.thread_record_sql",
+    "LINK_STATUS_OPEN": "storage.thread_record_sql",
+    "THREAD_STATUS_CLOSED": "storage.thread_record_sql",
+    "THREAD_STATUS_OPEN": "storage.thread_record_sql",
+    "ThreadAuthorityUpdate": "storage.thread_record_sql",
+    "ThreadDelegationHolderUpdate": "storage.thread_record_sql",
+    "ThreadRecordChanges": "storage.thread_record_sql",
+    "ThreadRoutingContext": "storage.thread_record_sql",
 }
 
 
@@ -2586,6 +2629,361 @@ def test_moved_symbols_are_imported_only_from_canonical_owners() -> None:
             f"Moved symbol {mod_name}.{sym_name} lost its docstring rationale "
             f"(got {len(found or '')} chars, expected >= {min_len})"
         )
+
+
+# Pre-existing first-party imported names re-exported in non-__init__ production modules'
+# __all__ lists (frozen shrink-only for F5 so no relocated symbol leaves a dead __all__
+# re-export behind, even if omitted from _CANONICAL_MOVED_SYMBOL_OWNERS).
+_PREEXISTING_IMPORTED_ALL_REEXPORTS: dict[str, frozenset[str]] = {
+    "access_catalog/catalog.py": frozenset(["CRAWL4AI_URL_SETTING"]),
+    "access_catalog/cli_tables.py": frozenset(["CommandLineRejected", "parse_command_line", "split_flag"]),
+    "access_control/authority_verifier.py": frozenset(
+        [
+            "GATEWAY_ISSUER_ROLE",
+            "ROOT_TASK_BINDING",
+            "SCHEDULER_ISSUER_ROLE",
+            "SCHEDULE_OWNER_PERMIT_PREFIX",
+            "SCHEDULE_PERMIT_PREFIX",
+            "SCHEDULE_RUN_CONTEXT_PREFIX",
+            "is_schedule_permit_binding",
+            "schedule_permit_binding_id",
+        ]
+    ),
+    "access_control/identity.py": frozenset(["IdentityRejected"]),
+    "access_control/people.py": frozenset(["PersonStanding"]),
+    "access_control/proposals.py": frozenset(
+        [
+            "ProposalFolderTargetRefused",
+            "ProposalRefused",
+            "check_tool_removal_conflicts",
+            "load_removable_tool_file",
+            "with_tool_removal_baselines",
+        ]
+    ),
+    "assistant_gateway/access_inbox.py": frozenset(["ACCESS_REVIEW_MESSAGE_TYPE"]),
+    "assistant_gateway/application/credential_workflow.py": frozenset(
+        [
+            "GatewayCredentialWorkflowSettings",
+            "REQUEST_STATUS_WAITING_FOR_CREDENTIAL",
+            "REQUEST_STATUS_WAITING_FOR_CREDENTIAL_RESULT",
+        ]
+    ),
+    "assistant_gateway/application/file_retention_page.py": frozenset(
+        ["MAX_RETENTION_DAYS", "MAX_STORAGE_WARNING_STEP_GB"]
+    ),
+    "assistant_gateway/application/secure_results.py": frozenset(["REQUEST_STATUS_WAITING_FOR_CREDENTIAL"]),
+    "assistant_gateway/gateway.py": frozenset(
+        [
+            "GatewayResponse",
+            "REQUEST_STATUS_WAITING_FOR_CREDENTIAL",
+            "REQUEST_STATUS_WAITING_FOR_CREDENTIAL_RESULT",
+        ]
+    ),
+    "assistant_gateway/interactive_apps/plugin_api.py": frozenset(
+        [
+            "ActivityContext",
+            "BaseInteractiveApp",
+            "INTERACTIVE_APP_PLUGIN_API_VERSION",
+            "InteractiveAppApplication",
+            "InteractiveAppBridge",
+            "InteractiveAppBuildContext",
+            "InteractiveAppCapability",
+            "InteractiveAppDependencyReport",
+            "InteractiveAppDescriptor",
+            "InteractiveAppOnboardingMetadata",
+        ]
+    ),
+    "assistant_gateway/protocol1_work.py": frozenset(
+        [
+            "AdminNotifyNoTarget",
+            "GatewayAccessResolvedDispatch",
+            "GatewayCredentialFormResultDispatch",
+            "GatewayDeliveryReceiptDispatch",
+            "GatewayDirectPublishResult",
+            "GatewayTaskAnswerDispatch",
+            "GatewayTaskRequestDispatch",
+            "GatewayToolSetupResultDispatch",
+            "TargetWorkerEndedError",
+            "deterministic_access_decision_id",
+        ]
+    ),
+    "assistant_gateway/storage_capacity.py": frozenset(["GROWTH_FINDING_PREFIX"]),
+    "custom_agents/conversation_attachments.py": frozenset(["INVENTORY_LIMIT"]),
+    "custom_agents/history_cleanup.py": frozenset(["MEMORIES_KEPT"]),
+    "custom_agents/installed_permissions.py": frozenset(
+        [
+            "INSTALLED_PERMISSION_SCHEMA_VERSION",
+            "InstalledPermissionDefinitionV1",
+            "PermissionCapabilityProposalStatus",
+            "PermissionCapabilityProposalV1",
+        ]
+    ),
+    "custom_agents/person_schedule_controls.py": frozenset(["PRIVATE_READ"]),
+    "custom_agents/pinned_memory_transfer.py": frozenset(["IMPORTED_FROM_KEY"]),
+    "custom_agents/protocol1_control_work.py": frozenset(["VALID_GUIDANCE_SOURCES"]),
+    "custom_agents/protocol1_routing.py": frozenset(["KINDS", "REQUESTER_KINDS", "TOPOLOGIES"]),
+    "custom_agents/schedule_readiness.py": frozenset(["NOT_IN_TOOL_CATALOG"]),
+    "custom_agents/skill_catalog_runtime.py": frozenset(["ManagedSkillCatalogChangedV1"]),
+    "custom_agents/task_terminalization_runtime.py": frozenset(["saved_as_terminal"]),
+    "custom_agents/tool_index.py": frozenset(["COMPACT_SIGNATURE_MAX_ENUM", "signature"]),
+    "custom_agents/tool_setup_run_runtime.py": frozenset(["run_repository"]),
+    "custom_agents/work_ledger.py": frozenset(
+        [
+            "LABEL_KIND_ATTACHMENT",
+            "LABEL_KIND_BY_PREFIX",
+            "LABEL_KIND_QUESTION",
+            "LABEL_KIND_REPORT",
+            "LABEL_KIND_SUBTASK",
+            "LABEL_PREFIX_BY_KIND",
+            "WorkLedgerApplyResult",
+            "WorkLedgerChanges",
+            "WorkLedgerDigestCursorUpdate",
+            "WorkLedgerEventAppend",
+            "WorkLedgerEventRow",
+            "WorkLedgerLabelAllocation",
+            "WorkLedgerLabelStateUpdate",
+            "WorkLedgerSnapshotRestore",
+            "WorkLedgerTaskClosure",
+            "WorkLedgerTaskRow",
+            "WorkLedgerTaskUpsert",
+            "WorkLedgerWaitClose",
+            "WorkLedgerWaitRow",
+            "WorkLedgerWaitUpsert",
+            "format_short_label",
+            "format_task_label",
+        ]
+    ),
+    "custom_agents/worker_pool_controller.py": frozenset(
+        [
+            "INCIDENT_CAPACITY",
+            "INCIDENT_PROVIDER_LIMITED",
+            "INCIDENT_START_FAILED",
+            "TEAM_SCOPE",
+            "protocol1_pool_queue_state",
+        ]
+    ),
+    "custom_agents/worker_pool_limits.py": frozenset(["TEAM_SCOPE"]),
+    "custom_messages/contracts/worker_handback_v1.py": frozenset(["DispatchedActionNoteV1"]),
+    "custom_messages/wire/frame.py": frozenset(
+        ["FrameRefused", "b64url", "b64url_decode", "body_digest", "format_timestamp"]
+    ),
+    "custom_tools/broker_web_requests.py": frozenset(
+        [
+            "REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED",
+            "REASON_ACCOUNT_LINK_MISSING",
+            "REASON_ACCOUNT_LINK_OUTDATED",
+            "REASON_GATE_LINK_MISSING",
+        ]
+    ),
+    "custom_tools/code_sandbox.py": frozenset(
+        [
+            "CODE_SANDBOX_MODES",
+            "CODE_SANDBOX_OFF",
+            "CODE_SANDBOX_REQUIRED",
+            "ENV_CODE_SANDBOX_EXTRA_READ_PATHS",
+            "ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS",
+            "ENV_CODE_SANDBOX_MODE",
+        ]
+    ),
+    "custom_tools/file_access.py": frozenset(["PATH_SPELLING_MISMATCH", "PATH_SPELLING_UNVERIFIABLE"]),
+    "custom_tools/openshell_sandboxes.py": frozenset(["ENV_SANDBOX_NAME", "sandbox_name"]),
+    "custom_tools/path_policy.py": frozenset(
+        [
+            "DATA_FOLDER_READ_ONLY",
+            "PERSON_WORKSPACE_DENIED",
+            "PROTECTED_RUNTIME_CONTROL_DENIED",
+            "SENSITIVE_PATH_DENIED",
+            "TEAM_SKILL_READ_ONLY",
+            "WORKSPACE_PATH_DENIED",
+            "in_other_persons_folder",
+        ]
+    ),
+    "custom_tools/path_rules.py": frozenset(["SENSITIVE_PATH_DENIED"]),
+    "custom_tools/providers/execution_control.py": frozenset(
+        [
+            "_ssh_caller",
+            "close_execution_ssh_session",
+            "create_execution_ssh_session",
+            "enroll_execution_ssh_key",
+            "get_execution_ssh_command",
+            "list_execution_ssh_sessions",
+            "list_execution_ssh_targets",
+            "open_execution_ssh_session",
+            "plan_execution_ssh_interaction",
+            "plan_execution_ssh_target",
+            "probe_execution_ssh_host_key",
+            "read_execution_ssh_session",
+            "resize_execution_ssh_session",
+            "run_execution_ssh_command",
+            "run_execution_ssh_sudo",
+            "upload_execution_ssh_bundle",
+            "write_execution_ssh_session",
+        ]
+    ),
+    "custom_tools/workspace_scope.py": frozenset(
+        ["configured_data_folders", "current_instance_layout", "workspaces_root"]
+    ),
+    "custom_transport/protocol1/authority_tokens.py": frozenset(
+        [
+            "ACCESS_REQUEST_BINDING",
+            "GATEWAY_ISSUER_ROLE",
+            "ROOT_TASK_BINDING",
+            "SCHEDULER_ISSUER_ROLE",
+            "SCHEDULE_OWNER_PERMIT_PREFIX",
+            "SCHEDULE_PERMIT_PREFIX",
+            "SCHEDULE_RUN_CONTEXT_PREFIX",
+            "SCHEDULE_UNVOUCHED_PERMIT_PREFIX",
+            "UNVOUCHED_RUN_CONTEXT_PREFIX",
+            "extract_token_issuer",
+            "is_schedule_permit_binding",
+            "is_unvouched_authority_binding",
+            "is_unvouched_permit_binding",
+            "schedule_permit_binding_id",
+        ]
+    ),
+    "custom_transport/protocol1/blobs.py": frozenset(
+        [
+            "BlobConcurrentWrite",
+            "BlobCorrupted",
+            "BlobDeleted",
+            "BlobError",
+            "BlobNotFound",
+            "BlobStoreFull",
+            "BlobSubjectListShifted",
+            "BlobTooLarge",
+            "BlobWriteTimedOut",
+            "sha256_unpadded",
+            "validate_sha256",
+        ]
+    ),
+    "custom_transport/protocol1/work_blobs.py": frozenset(
+        ["INLINE_TEXT_MAX_CHARS", "MAX_TASK_ATTACHMENT_BYTES", "canonical_sha256_b64url"]
+    ),
+    "knowledge_base/milestones.py": frozenset(["KNOWLEDGE_REVISION_MILESTONES", "LOWEST_REVISION_MILESTONE"]),
+    "runtime_hosting/ssh.py": frozenset(
+        [
+            "CatalogSSHCredentialMaterialProvider",
+            "CompositeSSHCredentialMaterialProvider",
+            "ConfiguredSSHCredentialMaterialProvider",
+            "SSHBundleUploadResult",
+            "SSHCommandResult",
+            "SSHCommandStatus",
+            "SSHCredentialMaterial",
+            "SSHCredentialMaterialProvider",
+            "SSHHostKeyProbeResult",
+            "SSHKeyEnrollResult",
+            "SessionSecretScrubber",
+            "StreamSecretScrubber",
+            "sweep_stale_ssh_ephemeral_dirs",
+        ]
+    ),
+    "secure_tool_broker/access_gate.py": frozenset(
+        [
+            "REASON_ACCESS_DENIED",
+            "REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED",
+            "REASON_ACCOUNT_LINK_MISSING",
+            "REASON_ACCOUNT_LINK_OUTDATED",
+            "REASON_COMMAND_LINE_REJECTED",
+            "REASON_GATE_LINK_MISSING",
+        ]
+    ),
+    "secure_tool_broker/credential_capture.py": frozenset(
+        ["CAPTURE_APPROVAL_SOURCE", "is_agent_captured_for_person"]
+    ),
+    "secure_tool_broker/credential_expiry.py": frozenset(
+        ["ACCOUNT_LINK_CREDENTIAL_EXPIRED", "CREDENTIAL_EXPIRED"]
+    ),
+    "storage/change_ledger.py": frozenset(["OPENED_BY_CONFLICT"]),
+    "storage/team_custody_repository.py": frozenset(
+        [
+            "FormerHolderRecord",
+            "IntentSetRefused",
+            "LATE_WORK_STATUS_ADOPTED",
+            "LATE_WORK_STATUS_EXPIRED",
+            "LATE_WORK_STATUS_PENDING",
+            "LATE_WORK_STATUS_REJECTED",
+            "LateWorkRecord",
+            "RequestIntentRecord",
+            "SteeringAccountIngestResult",
+            "SteeringDecisionDispatch",
+            "SteeringDecisionRefused",
+            "SteeringExpiryBatch",
+            "SteeringSessionPlan",
+            "SteeringSessionRecord",
+            "SteeringTargetRecord",
+            "TEAM_FORMER_HOLDERS_TABLE",
+            "TEAM_LATE_WORK_TABLE",
+            "TEAM_REQUEST_INTENTS_TABLE",
+            "TEAM_STEERING_SESSIONS_TABLE",
+            "TEAM_STEERING_TARGETS_TABLE",
+        ]
+    ),
+    "storage/team_steering_sql.py": frozenset(["INTENT_TEXT_MAX_CHARS", "normalize_intent_text"]),
+    "team_services/person_steering.py": frozenset(["PERSON_GUIDANCE_SOURCE", "TIMEOUT_GUIDANCE_SOURCE"]),
+    "team_transfer/service.py": frozenset(
+        ["DestinationChoices", "TransferError", "TransferFileError", "require_finished_import"]
+    ),
+}
+
+
+def test_no_new_imported_all_reexports_in_non_facade_modules() -> None:
+    """F5: Non-__init__ production modules must not list newly imported first-party names in __all__."""
+    first_party_roots = {
+        p.name if p.is_dir() else p.stem
+        for p in REPO_ROOT.iterdir()
+        if (p.is_dir() and (p / "__init__.py").exists())
+        or (p.is_file() and p.suffix == ".py" and not p.name.startswith("test_"))
+    } - {"tests", "scripts"}
+
+    unexpected: list[str] = []
+    stale_allowlist: list[str] = []
+    seen_by_file: dict[str, set[str]] = {}
+    for path in _security_scoped_python_files():
+        if path.name == "__init__.py" or path.name.endswith("_ports.py"):
+            continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        tree = _parsed_ast(path)
+        imported: set[str] = set()
+        defined: set[str] = set()
+        all_names: list[str] = []
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defined.add(stmt.name)
+            elif isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        if target.id == "__all__" and isinstance(stmt.value, (ast.List, ast.Tuple)):
+                            for elt in stmt.value.elts:
+                                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                    all_names.append(elt.value)
+                        else:
+                            defined.add(target.id)
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                if stmt.target.id == "__all__" and isinstance(stmt.value, (ast.List, ast.Tuple)):
+                    for elt in stmt.value.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            all_names.append(elt.value)
+                else:
+                    defined.add(stmt.target.id)
+            elif isinstance(stmt, ast.ImportFrom) and stmt.module and stmt.level == 0:
+                if stmt.module.split(".")[0] in first_party_roots:
+                    for alias in stmt.names:
+                        imported.add(alias.asname or alias.name)
+        reexported = {name for name in all_names if name in imported and name not in defined}
+        if reexported:
+            seen_by_file[rel] = reexported
+        allowed = _PREEXISTING_IMPORTED_ALL_REEXPORTS.get(rel, frozenset())
+        extra = sorted(reexported - allowed)
+        if extra:
+            unexpected.append(f"{rel}: {extra}")
+
+    for rel, allowed in sorted(_PREEXISTING_IMPORTED_ALL_REEXPORTS.items()):
+        missing = sorted(allowed - seen_by_file.get(rel, set()))
+        if missing:
+            stale_allowlist.append(f"{rel}: {missing}")
+
+    assert unexpected == [], f"Unexpected imported __all__ re-export(s) in non-facade modules: {unexpected}"
+    assert stale_allowlist == [], f"Shrink _PREEXISTING_IMPORTED_ALL_REEXPORTS by removing stale entries: {stale_allowlist}"
 
 
 def test_custom_transport_does_not_import_runtime_settings() -> None:
@@ -4492,7 +4890,7 @@ _PROCESS_KIND_REACHABILITY_SEEDS: dict[str, tuple[str, ...]] = {
     ),
     "ADAPTER_HOST": (
         "assistant_gateway.adapter_host",
-        "assistant_gateway.adapter_host_runtime",
+        "assistant_gateway.adapter_host.composition",
         "runtime_hosting.manifest_rendering",
     ),
     "BROKER": ("secure_tool_broker.service",),
@@ -4663,7 +5061,6 @@ def test_ua_kernel_ports_protocols_stay_narrow_and_public() -> None:
         "custom_agents/_agent_service_ports.py",
         "custom_agents/_coordination_ports.py",
         "custom_agents/_task_runtime_ports.py",
-        "custom_agents/context_engine/_ports.py",
         "custom_messages/contracts/tool_catalog_view.py",
         "secure_tools/_ports.py",
     )
@@ -5023,15 +5420,43 @@ def _extract_literal_process_kinds(expr: ast.expr) -> set[str] | None:
     return names
 
 
+def _ancestor_packages(module_name: str, graph: dict[str, set[str]]) -> tuple[str, ...]:
+    """Return every parent package module present in ``graph`` whose ``__init__.py`` Python runs first (F2)."""
+    parts = module_name.split(".")
+    ancestors: list[str] = []
+    for idx in range(1, len(parts)):
+        pkg = ".".join(parts[:idx])
+        if pkg in graph:
+            ancestors.append(pkg)
+    return tuple(ancestors)
+
+
+def _with_ancestor_package_edges(graph: dict[str, set[str]]) -> dict[str, set[str]]:
+    """Augment a module graph with implicit parent-package ``__init__.py`` edges for reachability checks (F2)."""
+    augmented: dict[str, set[str]] = {}
+    for mod, deps in graph.items():
+        expanded = set(deps)
+        expanded.update(_ancestor_packages(mod, graph))
+        for dep in deps:
+            expanded.update(_ancestor_packages(dep, graph))
+        expanded.discard(mod)
+        augmented[mod] = expanded
+    return augmented
+
+
 def _transitive_closure(graph: dict[str, set[str]], seeds: tuple[str, ...]) -> set[str]:
+    """Compute transitive import reachability including implicit parent-package ``__init__.py`` edges (F2, F3)."""
+    missing_seeds = sorted(seed for seed in seeds if seed not in graph)
+    assert not missing_seeds, f"Reachability seed module(s) do not exist in graph: {missing_seeds}"
+    reach_graph = _with_ancestor_package_edges(graph)
     visited: set[str] = set()
-    stack = [seed for seed in seeds if seed in graph]
+    stack = list(seeds)
     while stack:
         current = stack.pop()
         if current in visited:
             continue
         visited.add(current)
-        for nxt in graph.get(current, ()):
+        for nxt in reach_graph.get(current, ()):
             if nxt not in visited:
                 stack.append(nxt)
     return visited
@@ -5378,6 +5803,8 @@ _DELETED_MODULE_REFERENCES: dict[str, str] = {
     "custom_agents/output_retention.py": "custom_agents/saved_output_retention.py",
     "custom_agents.task_manager_ports": "storage.task_manager_ports",
     "custom_agents/task_manager_ports.py": "storage/task_manager_ports.py",
+    "custom_agents.context_engine._ports": "custom_agents._ports",
+    "custom_agents/context_engine/_ports.py": "custom_agents/_ports.py",
 }
 
 

@@ -9,23 +9,18 @@ from typing import TYPE_CHECKING, Any, Literal, Optional
 if TYPE_CHECKING:
     from strands.agent.conversation_manager.conversation_manager import ConversationManager
 
-from access_control._ports import EXECUTION_CONTROL_SERVICE_FACTORY_PORT
-from access_control.execution_control_port import (
-    ManagedExecutionControlHandle,
-    SSHExecutionControlHandle,
-)
 from custom_agents._ports import (
     DEFAULT_TOOLS_CATALOG_PORT,
     EXECUTION_LANES_RUNTIME_PORT,
+    FILTERED_TOOL_RESULT_CONTEXT_PORT,
     MCP_SERVER_LOADER_PORT,
     SENT_FILES_PORT,
     SKILL_CATALOG_RUNTIME_PORT,
     TOOL_SETUP_RUN_PORT,
 )
-from custom_agents.context_engine._ports import FILTERED_TOOL_RESULT_CONTEXT_PORT
 from custom_messages.contracts.tool_catalog_view import ToolCatalogView
-from runtime_settings.instance_config import GatewayInstanceConfig
 from ua_kernel.port_slot import PortSlot
+from ua_kernel.ports.errors import ProcessKind
 from ua_kernel.ports.agent_tools_runtime import (
     McpServerLoaderHandle,
     WorkspaceArtifactStorageHandle,
@@ -234,30 +229,6 @@ class _McpServerLoaderAdapter:
         return server_loader(agent)
 
 
-class _ExecutionControlServiceFactoryAdapter:
-    """Lazy-delegating DPc adapter for ``ExecutionControlServiceFactoryPort`` (DP7a ``custom_agents.execution_control_service``)."""
-
-    def create_managed_execution_control(
-        self,
-        agent: Any,
-        *,
-        config: GatewayInstanceConfig | None = None,
-    ) -> ManagedExecutionControlHandle:
-        from custom_agents.execution_control_service import ExecutionControlService
-
-        return ExecutionControlService(agent, config=config)
-
-    def create_ssh_execution_control(
-        self,
-        agent: Any,
-        *,
-        config: GatewayInstanceConfig | None = None,
-    ) -> SSHExecutionControlHandle:
-        from custom_agents.execution_control_service import ExecutionControlService
-
-        return ExecutionControlService(agent, config=config)
-
-
 _DEFAULT_TOOLS_CATALOG_ADAPTER = _DefaultToolsCatalogAdapter()
 _EXECUTION_LANES_RUNTIME_ADAPTER = _ExecutionLanesRuntimeAdapter()
 _TOOL_SETUP_RUN_ADAPTER = _ToolSetupRunAdapter()
@@ -265,30 +236,27 @@ _SKILL_CATALOG_RUNTIME_ADAPTER = _SkillCatalogRuntimeAdapter()
 _FILTERED_TOOL_RESULT_CONTEXT_ADAPTER = _FilteredToolResultContextAdapter()
 _SENT_FILES_ADAPTER = _SentFilesAdapter()
 _MCP_SERVER_LOADER_ADAPTER = _McpServerLoaderAdapter()
-_EXECUTION_CONTROL_SERVICE_FACTORY_ADAPTER = _ExecutionControlServiceFactoryAdapter()
 
-AGENT_TOOLS_RUNTIME_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
-    DEFAULT_TOOLS_CATALOG_PORT,
-    EXECUTION_LANES_RUNTIME_PORT,
-    TOOL_SETUP_RUN_PORT,
-    SKILL_CATALOG_RUNTIME_PORT,
-    FILTERED_TOOL_RESULT_CONTEXT_PORT,
-    SENT_FILES_PORT,
-    MCP_SERVER_LOADER_PORT,
-    EXECUTION_CONTROL_SERVICE_FACTORY_PORT,
+_AGENT_TOOLS_RUNTIME_BINDINGS: tuple[tuple[PortSlot[Any], Any], ...] = (
+    (DEFAULT_TOOLS_CATALOG_PORT, _DEFAULT_TOOLS_CATALOG_ADAPTER),
+    (EXECUTION_LANES_RUNTIME_PORT, _EXECUTION_LANES_RUNTIME_ADAPTER),
+    (TOOL_SETUP_RUN_PORT, _TOOL_SETUP_RUN_ADAPTER),
+    (SKILL_CATALOG_RUNTIME_PORT, _SKILL_CATALOG_RUNTIME_ADAPTER),
+    (FILTERED_TOOL_RESULT_CONTEXT_PORT, _FILTERED_TOOL_RESULT_CONTEXT_ADAPTER),
+    (SENT_FILES_PORT, _SENT_FILES_ADAPTER),
+    (MCP_SERVER_LOADER_PORT, _MCP_SERVER_LOADER_ADAPTER),
+)
+
+AGENT_TOOLS_RUNTIME_PORT_SLOTS: tuple[PortSlot[Any], ...] = tuple(
+    slot for slot, _ in _AGENT_TOOLS_RUNTIME_BINDINGS
 )
 
 
-def wire_agent_tools_runtime_ports() -> None:
-    """Bind all cohesive DP5/DP7a agent-tool runtime PortSlots with stable singletons."""
-    DEFAULT_TOOLS_CATALOG_PORT.bind(_DEFAULT_TOOLS_CATALOG_ADAPTER)
-    EXECUTION_LANES_RUNTIME_PORT.bind(_EXECUTION_LANES_RUNTIME_ADAPTER)
-    TOOL_SETUP_RUN_PORT.bind(_TOOL_SETUP_RUN_ADAPTER)
-    SKILL_CATALOG_RUNTIME_PORT.bind(_SKILL_CATALOG_RUNTIME_ADAPTER)
-    FILTERED_TOOL_RESULT_CONTEXT_PORT.bind(_FILTERED_TOOL_RESULT_CONTEXT_ADAPTER)
-    SENT_FILES_PORT.bind(_SENT_FILES_ADAPTER)
-    MCP_SERVER_LOADER_PORT.bind(_MCP_SERVER_LOADER_ADAPTER)
-    EXECUTION_CONTROL_SERVICE_FACTORY_PORT.bind(_EXECUTION_CONTROL_SERVICE_FACTORY_ADAPTER)
+def wire_agent_tools_runtime_ports(kind: ProcessKind | None = None) -> None:
+    """Bind cohesive DP5/DP7a agent-tool runtime PortSlots required for ``kind``."""
+    for slot, adapter in _AGENT_TOOLS_RUNTIME_BINDINGS:
+        if kind is None or kind in slot.required_for:
+            slot.bind(adapter)
 
 
 __all__ = [

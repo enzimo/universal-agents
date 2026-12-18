@@ -35,15 +35,17 @@ from storage.thread_records import (
     DEFAULT_THREAD_TOPOLOGY,
     DisallowedTopologyError,
     InvalidThreadRecordError,
+    ThreadRecordStore,
+    build_thread_record_from_protocol1_request,
+    effective_step2_topology,
+    verified_sender_role_from_frame,
+)
+from storage.thread_record_sql import (
     LINK_STATUS_CLOSED,
     LINK_STATUS_OPEN,
     THREAD_STATUS_OPEN,
     ThreadDelegationHolderUpdate,
     ThreadRecordChanges,
-    ThreadRecordStore,
-    build_thread_record_from_protocol1_request,
-    effective_step2_topology,
-    verified_sender_role_from_frame,
 )
 from custom_messages.contracts.envelope_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.runtime_snapshot_v3 import (

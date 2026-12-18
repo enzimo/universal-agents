@@ -66,8 +66,6 @@ from custom_agents.protocol1_delegation import (
     sanitize_wire_tool_id,
 )
 from runtime_settings.requester_waits import (
-    GUIDANCE_ACCEPTED_EVENT,
-    GUIDANCE_APPLIED_EVENT,
     GUIDANCE_TAKEN_EVENTS,
     STEERING_HOLD_APPLIED_EVENT,
     STEERING_HOLD_TIMED_OUT_LOCALLY_EVENT,
@@ -1847,12 +1845,6 @@ class WorkerSteeringHoldPlugin:
 
 __all__ = [
     "ActiveHoldSession",
-    "GUIDANCE_ACCEPTED_EVENT",
-    "GUIDANCE_APPLIED_EVENT",
-    "STEERING_HOLD_APPLIED_EVENT",
-    "STEERING_HOLD_TIMED_OUT_LOCALLY_EVENT",
-    "STEERING_RELEASE_APPLIED_EVENT",
-    "SYNTHETIC_REFUSAL_CLEAR_REASON",
     "WORKER_HOLD_AFTER_TOOL_ORDER",
     "WORKER_HOLD_BEFORE_MODEL_ORDER",
     "WORKER_HOLD_BEFORE_TOOL_ORDER",

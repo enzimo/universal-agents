@@ -41,10 +41,10 @@ from storage.thread_records import (
     ResolvedTarget,
     TaskThreadRecord,
     ThreadRecordStore,
-    ThreadRoutingContext,
     effective_step2_topology,
     verified_sender_role_from_frame,
 )
+from storage.thread_record_sql import ThreadRoutingContext
 from pydantic import MISSING
 
 from ua_kernel.shared_work_text import is_top_level_scheduled_or_system_work

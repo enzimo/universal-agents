@@ -30,7 +30,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from access_control.authority_verifier import IdentityRejected
+from ua_kernel.ports.identity import IdentityRejected
 from access_control.people_directory import PersonNow
 from custom_agents.agent_requests import ask_scheduler
 from ua_kernel.agent_request_errors import AgentUnreachable

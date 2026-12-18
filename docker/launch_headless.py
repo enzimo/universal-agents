@@ -969,62 +969,6 @@ def _run_upgrade_child(command: Sequence[str], env: Mapping[str, str]) -> int:
     return int(result.returncode)
 
 
-def prepare_authority_tokens_for_launch(
-    config: GatewayInstanceConfig,
-    config_path: Path,
-    inherited_env: dict[str, str],
-    *,
-    env_path: Path | None = None,
-    python_executable: str | None = None,
-    allow_unverifiable: bool = False,
-) -> Callable[[], None] | None:
-    """Delegate authority-token preparation to the ``authority_tokens`` registry step."""
-
-    from instance_upgrades.registry import default_upgrade_registry
-    from ua_kernel.ports.upgrades import UpgradeStepContext
-
-    result = default_upgrade_registry().step_by_id("authority_tokens").run(
-        UpgradeStepContext(
-            config=config,
-            config_path=config_path,
-            env_path=env_path,
-            inherited_env=inherited_env,
-            python_executable=python_executable,
-            cli_entrypoint=resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py"),
-            allow_unverifiable=allow_unverifiable,
-            run_child=_run_upgrade_child,
-            logger=LOGGER,
-        )
-    )
-    return result.hook
-
-
-def prepare_gateway_work_for_launch(
-    config: GatewayInstanceConfig,
-    config_path: Path,
-    inherited_env: dict[str, str],
-    *,
-    python_executable: str | None = None,
-) -> Callable[[], None] | None:
-    """Delegate gateway-work preparation to the ``gateway_work`` registry step."""
-
-    from instance_upgrades.registry import default_upgrade_registry
-    from ua_kernel.ports.upgrades import UpgradeStepContext
-
-    result = default_upgrade_registry().step_by_id("gateway_work").run(
-        UpgradeStepContext(
-            config=config,
-            config_path=config_path,
-            inherited_env=inherited_env,
-            python_executable=python_executable,
-            cli_entrypoint=resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py"),
-            run_child=_run_upgrade_child,
-            logger=LOGGER,
-        )
-    )
-    return result.hook
-
-
 def build_service_process_environments(
     *,
     runtime_env: Mapping[str, str],
@@ -1935,42 +1879,6 @@ def build_finish_import_task(
     )
 
 
-def build_adapter_host_files_task(
-    config: GatewayInstanceConfig,
-    config_path: Path,
-    env: Mapping[str, str],
-    *,
-    python_executable: str | None = None,
-) -> tuple[str, list[str], Mapping[str, str]] | None:
-    """Move files of chat apps the adapter host ran (0.9.13 and earlier) into ``state/uploads``, once.
-
-    Only while ``InstanceLayout.adapter_host_files_upgrade_path`` is missing
-    (``instance_upgrades.adapter_host_files``). It runs after the
-    credential import and before the gateway, the adapter host and the agents
-    start, so nothing else on this host writes the files or their records
-    while they move. ``env`` is the gateway's, the process that owns
-    ``state/uploads`` and the attachment records.
-    """
-
-    from instance_upgrades.registry import default_upgrade_registry
-    from ua_kernel.ports.upgrades import UpgradeStepContext
-
-    step = default_upgrade_registry().step_by_id("adapter_host_files")
-    result = step.run(
-        UpgradeStepContext(
-            config=config,
-            config_path=config_path,
-            gateway_env=env,
-            python_executable=python_executable,
-            cli_entrypoint=resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py"),
-            logger=LOGGER,
-        )
-    )
-    if result.child_command is None or result.child_label is None or result.child_env is None:
-        return None
-    return (result.child_label, list(result.child_command), result.child_env)
-
-
 def build_first_start_tasks(
     config: GatewayInstanceConfig,
     config_path: Path,
@@ -2535,7 +2443,8 @@ def run_supervised(
     before the manager, startup agents or gateway initialize, so their model
     and embedding keys are already stored (``build_finish_import_task``) and
     files of chat apps the adapter host ran are in ``state/uploads``
-    (``build_adapter_host_files_task``). Failure stops startup; the retained
+    (``UpgradePhase.PRE_TEAM_START`` / ``adapter_host_files`` via
+    ``build_first_start_tasks``). Failure stops startup; the retained
     handover or the missing marker retries at the next start.
 
     ``message_services``, the installation authority and the team services, are already

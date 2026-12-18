@@ -64,7 +64,6 @@ from custom_messages.contracts.access_v2 import AccessLevel, ChangeApprovalMode,
 from custom_messages.contracts.common_v1 import PrincipalDescriptorV1, PrincipalType
 from custom_messages.contracts.mcp_v1 import MCPDiscoveryRequestV1, MCPInvocationRequestV1
 from mcp_control.registry import (
-    OPERATOR_CONFIGURATION_APPROVER,
     MCPConnectionSource,
     MCPOperationDefinitionV1,
     brokered_mcp_server_config,
@@ -72,6 +71,7 @@ from mcp_control.registry import (
     resolve_record_source_config,
     validate_mcp_network_target,
 )
+from ua_kernel.mcp_contracts import OPERATOR_CONFIGURATION_APPROVER
 from ua_kernel.mcp_contracts import MCPConnectionLifecycle
 from mcp_control.broker_config import BrokerMCPConfig
 from secure_tool_broker.mcp_runtime import BrokerMCPRuntime

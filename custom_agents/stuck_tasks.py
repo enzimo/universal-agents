@@ -87,7 +87,8 @@ from typing import Any, Iterable
 
 from pydantic import ValidationError
 
-from access_control.authority_verifier import IdentityRejected, VerifiedTaskToken
+from access_control.authority_verifier import VerifiedTaskToken
+from ua_kernel.ports.identity import IdentityRejected
 from custom_agents.instance_delivery_context import configured_owner_route, has_delivery_ref
 from custom_agents.agent_liveness import LivenessPurpose, owner_liveness, retain_decisions
 from runtime_settings.timed_wait_rules import parse_utc

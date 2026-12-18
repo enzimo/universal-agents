@@ -1225,8 +1225,6 @@ __all__ = [
     "MAX_WAIT_ENDED_DEFERS",
     "MAX_WAIT_ENDED_DEFER_SECONDS",
     "OVERDUE_GRACE_SECONDS",
-    "SHARED_WORK_WAIT_ENDED_EVENT",
-    "SHARED_WORK_WAIT_STARTED_EVENT",
     "clear_wait_pausing",
     "ends_by_of",
     "find_started_shared_work_wait",

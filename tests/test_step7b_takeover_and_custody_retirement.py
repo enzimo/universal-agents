@@ -1414,9 +1414,9 @@ def test_c28_custody_moved_release_callbacks_per_reason_and_unconfirmed_skips_re
         CUSTODY_MOVED_ADOPTED_ELSEWHERE,
         CUSTODY_MOVED_CANCELLED,
         CUSTODY_MOVED_CLAIMED_ELSEWHERE,
-        CUSTODY_MOVED_REASSIGNED,
         CUSTODY_MOVED_WITHDRAWN,
     )
+    from storage.task_manager_ports import CUSTODY_MOVED_REASSIGNED
     from custom_agents.protocol1_delegation import DecodedCustodyMoved
 
     clock = _FakeClock(NOW)

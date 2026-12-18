@@ -41,7 +41,6 @@ from custom_messages.records.reviews import AfterActionReportReviewRecord
 from access_control.call_arg_rules.knowledge_aar import (
     KnowledgeLesson,
     aar_review_matches_person,
-    lesson_problem,
 )
 from custom_agents._ports import KNOWLEDGE_TOOL_PROVIDER_PORT
 from custom_messages.records.knowledge import (
@@ -131,9 +130,7 @@ def _decision_note(receipt: KnowledgeWriteReceipt) -> str:
 
 __all__ = [
     "CODE_PERSON_MISMATCH",
-    "KnowledgeLesson",
     "LESSON_CHANGE_SUMMARY",
     "LessonRefused",
-    "lesson_problem",
     "save_review_lesson",
 ]

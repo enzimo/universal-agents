@@ -113,7 +113,7 @@ Cross-layer dependencies flow strictly downward through narrow `typing.Protocol`
 backed by fail-closed `PortSlot` instances (`ua_kernel.port_slot.PortSlot`). Shared
 lower-stack ports live in `ua_kernel.ports`; consumer-layer ports live at the lowest
 layer that can name their concrete contract/storage/config types (`access_control`,
-`secure_tools._ports`, `custom_agents.context_engine._ports`, and DP9c modules
+`secure_tools._ports`, and DP9c modules
 `custom_agents.{_agent_service_ports,_coordination_ports,_task_runtime_ports,_ports}`).
 Pure stateless rules move downward directly (for example `storage.team_custody_rules`,
 `runtime_settings.cutoff_waiting_rules`, `ua_kernel.tool_action_keys`,
@@ -121,11 +121,12 @@ Pure stateless rules move downward directly (for example `storage.team_custody_r
 mutable module state and OS-process execution never cross layers (enforced by AST
 guards across `ua_kernel/`, `custom_messages/`, and `FROZEN_OS_PROCESS_EXEC_MODULES`).
 
-Every process entry point binds its required adapters explicitly at startup through
-`runtime_wiring.bootstrap` (DPc composition root, above all library packages and
-never imported by them) and ends with `assert_ports_wired(ProcessKind.*)` so any
-missing binding fails startup synchronously before NATS subscriptions, HTTP servers,
-or worker pools start (`tests/test_runtime_port_wiring.py`).
+Every process entry point binds its required adapters lazily per `ProcessKind` at
+startup through `runtime_wiring.bootstrap` (DPc composition root, above all library
+packages and never imported by them) and ends with `assert_ports_wired(ProcessKind.*)`
+so lower-stack processes never import upper-layer runtime packages and any missing
+binding fails startup synchronously before NATS subscriptions, HTTP servers, or worker
+pools start (`tests/test_runtime_port_wiring.py`).
 
 ## How a request runs
 

@@ -222,6 +222,8 @@ jobs:
             tests/test_phase04_protocol_features_inactive.py \
             tests/test_installation_authority_rules.py \
             tests/test_team_services_process.py
+      - name: Strict cross-layer port and wiring type conformance
+        run: python scripts/check_port_types.py
       - name: Cognitive complexity advisory for changed functions
         continue-on-error: true
         # A release candidate is compared with main: everything it would release.

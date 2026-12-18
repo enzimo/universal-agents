@@ -9,8 +9,6 @@ from typing import Any
 
 from access_catalog._ports import MCP_ACTIVE_CONNECTIONS_PORT
 from access_control._ports import MCP_RECORD_VALIDATION_PORT
-from custom_agents._ports import MODEL_RUNTIME_REFRESH_PORT
-from installation_authority._ports import INSTANCE_AGENT_CATALOG_PORT
 from runtime_hosting._ports import BROKER_CREDENTIAL_RESOLUTION_PORT
 from runtime_settings._ports import (
     ACCESS_CATALOG_PORT,
@@ -26,6 +24,7 @@ from storage._ports import AUTHORITY_VERIFIER_PORT
 from ua_kernel.instance_layout import InstanceLayout
 from ua_kernel.mcp_contracts import MCPConnectionLifecycle
 from ua_kernel.port_slot import PortSlot
+from ua_kernel.ports.errors import ProcessKind
 from ua_kernel.ports.config_providers import (
     ChannelSecretEntry,
     StartupAgentEntry,
@@ -62,20 +61,6 @@ class _AccessCatalogAdapter:
 
         catalog = load_catalog(None)
         return frozenset(catalog.functions) | frozenset(catalog.function_dispatchers)
-
-
-class _InstanceAgentCatalogAdapter:
-    """Lazy-delegating DPc adapter for P17 ``InstanceAgentCatalogPort``."""
-
-    def agent_types(
-        self,
-        instance_root: str,
-        definition_paths: Sequence[str],
-    ) -> Mapping[str, Any]:
-        from custom_agents.agent_catalog import instance_agent_catalog
-
-        catalog = instance_agent_catalog(instance_root, definition_paths)
-        return catalog.agent_types
 
 
 class _InteractiveAppsCatalogAdapter:
@@ -311,20 +296,10 @@ class _CodeSandboxAdapter:
         )
 
 
-class _ModelRuntimeRefreshAdapter:
-    """Lazy-delegating DPc adapter for P34b ``ModelRuntimeRefreshPort``."""
-
-    def refresh_team_endpoint(self, agent: Any) -> bool:
-        from custom_agents.endpoint_refresh import refresh_team_endpoint
-
-        return refresh_team_endpoint(agent)
-
-
 # Stable process-lifetime singletons so repeated wire_*_ports() calls pass the identical
 # object to strict PortSlot.bind() (C10, C13).
 _AUTHORITY_VERIFIER_ADAPTER = _AuthorityVerifierAdapter()
 _ACCESS_CATALOG_ADAPTER = _AccessCatalogAdapter()
-_INSTANCE_AGENT_CATALOG_ADAPTER = _InstanceAgentCatalogAdapter()
 _INTERACTIVE_APPS_CATALOG_ADAPTER = _InteractiveAppsCatalogAdapter()
 _TEAM_COMPOSITION_ADAPTER = _TeamCompositionAdapter()
 _TEAM_IMPORT_GUARD_ADAPTER = _TeamImportGuardAdapter()
@@ -335,39 +310,29 @@ _MCP_RECORD_VALIDATION_ADAPTER = _McpRecordValidationAdapter()
 _BROKER_CREDENTIAL_RESOLUTION_ADAPTER = _BrokerCredentialResolutionAdapter()
 _INSTALLED_CLI_RUNNER_ADAPTER = _InstalledCliRunnerAdapter()
 _CODE_SANDBOX_ADAPTER = _CodeSandboxAdapter()
-_MODEL_RUNTIME_REFRESH_ADAPTER = _ModelRuntimeRefreshAdapter()
 
-LOWER_STACK_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
-    AUTHORITY_VERIFIER_PORT,
-    ACCESS_CATALOG_PORT,
-    INSTANCE_AGENT_CATALOG_PORT,
-    INTERACTIVE_APPS_CATALOG_PORT,
-    TEAM_COMPOSITION_PORT,
-    TEAM_IMPORT_GUARD_PORT,
-    TEAM_TRANSFER_BROKER_PORT,
-    MCP_RECORD_PATHS_PORT,
-    MCP_ACTIVE_CONNECTIONS_PORT,
-    MCP_RECORD_VALIDATION_PORT,
-    BROKER_CREDENTIAL_RESOLUTION_PORT,
-    INSTALLED_CLI_RUNNER_PORT,
-    CODE_SANDBOX_PORT,
-    MODEL_RUNTIME_REFRESH_PORT,
+_LOWER_STACK_BINDINGS: tuple[tuple[PortSlot[Any], Any], ...] = (
+    (AUTHORITY_VERIFIER_PORT, _AUTHORITY_VERIFIER_ADAPTER),
+    (ACCESS_CATALOG_PORT, _ACCESS_CATALOG_ADAPTER),
+    (INTERACTIVE_APPS_CATALOG_PORT, _INTERACTIVE_APPS_CATALOG_ADAPTER),
+    (TEAM_COMPOSITION_PORT, _TEAM_COMPOSITION_ADAPTER),
+    (TEAM_IMPORT_GUARD_PORT, _TEAM_IMPORT_GUARD_ADAPTER),
+    (TEAM_TRANSFER_BROKER_PORT, _TEAM_TRANSFER_BROKER_ADAPTER),
+    (MCP_RECORD_PATHS_PORT, _MCP_RECORD_PATHS_ADAPTER),
+    (MCP_ACTIVE_CONNECTIONS_PORT, _MCP_ACTIVE_CONNECTIONS_ADAPTER),
+    (MCP_RECORD_VALIDATION_PORT, _MCP_RECORD_VALIDATION_ADAPTER),
+    (BROKER_CREDENTIAL_RESOLUTION_PORT, _BROKER_CREDENTIAL_RESOLUTION_ADAPTER),
+    (INSTALLED_CLI_RUNNER_PORT, _INSTALLED_CLI_RUNNER_ADAPTER),
+    (CODE_SANDBOX_PORT, _CODE_SANDBOX_ADAPTER),
+)
+
+LOWER_STACK_PORT_SLOTS: tuple[PortSlot[Any], ...] = tuple(
+    slot for slot, _ in _LOWER_STACK_BINDINGS
 )
 
 
-def wire_lower_stack_ports() -> None:
-    """Bind all lower-stack consumer ports with stable singletons."""
-    AUTHORITY_VERIFIER_PORT.bind(_AUTHORITY_VERIFIER_ADAPTER)
-    ACCESS_CATALOG_PORT.bind(_ACCESS_CATALOG_ADAPTER)
-    INSTANCE_AGENT_CATALOG_PORT.bind(_INSTANCE_AGENT_CATALOG_ADAPTER)
-    INTERACTIVE_APPS_CATALOG_PORT.bind(_INTERACTIVE_APPS_CATALOG_ADAPTER)
-    TEAM_COMPOSITION_PORT.bind(_TEAM_COMPOSITION_ADAPTER)
-    TEAM_IMPORT_GUARD_PORT.bind(_TEAM_IMPORT_GUARD_ADAPTER)
-    TEAM_TRANSFER_BROKER_PORT.bind(_TEAM_TRANSFER_BROKER_ADAPTER)
-    MCP_RECORD_PATHS_PORT.bind(_MCP_RECORD_PATHS_ADAPTER)
-    MCP_ACTIVE_CONNECTIONS_PORT.bind(_MCP_ACTIVE_CONNECTIONS_ADAPTER)
-    MCP_RECORD_VALIDATION_PORT.bind(_MCP_RECORD_VALIDATION_ADAPTER)
-    BROKER_CREDENTIAL_RESOLUTION_PORT.bind(_BROKER_CREDENTIAL_RESOLUTION_ADAPTER)
-    INSTALLED_CLI_RUNNER_PORT.bind(_INSTALLED_CLI_RUNNER_ADAPTER)
-    CODE_SANDBOX_PORT.bind(_CODE_SANDBOX_ADAPTER)
-    MODEL_RUNTIME_REFRESH_PORT.bind(_MODEL_RUNTIME_REFRESH_ADAPTER)
+def wire_lower_stack_ports(kind: ProcessKind | None = None) -> None:
+    """Bind lower-stack consumer ports required for ``kind`` (or all when ``kind`` is ``None``)."""
+    for slot, adapter in _LOWER_STACK_BINDINGS:
+        if kind is None or kind in slot.required_for:
+            slot.bind(adapter)

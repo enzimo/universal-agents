@@ -11,7 +11,8 @@ With ``semantic_review.mode: task_model`` the review fails closed:
   a running turn there is no model to use. A staging thread that outlived its
   stopped turn would otherwise review a person's skill with the team's model.
 - It runs on that turn's own event loop
-  (``custom_agents.turn_registry.run_on_turn_loop``), with the turn's model
+  (dispatched via ``TURN_LOOP_DISPATCH_PORT`` to
+  ``custom_agents.turn_registry.run_on_turn_loop``), with the turn's model
   object and per-call key binding, and it is cancelled when the turn stops.
 - Every way it can end without a full answer gives an ``incomplete`` report
   with one ``AssessmentReason`` (``_classify_failure``). Only ``mode: off``

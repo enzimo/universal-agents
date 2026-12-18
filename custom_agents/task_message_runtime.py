@@ -64,7 +64,7 @@ from runtime_settings.message_routing import (
 )
 from custom_agents.model_failover_runtime import ProviderFailoverRequeued
 from custom_agents.runtime_budget_policy import runtime_pause_identity
-from access_control.authority_verifier import IdentityRejected
+from ua_kernel.ports.identity import IdentityRejected
 from access_control.ownership import (
     OwnershipDecision,
     scheduler_request_access,

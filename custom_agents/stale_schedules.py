@@ -348,8 +348,6 @@ def check_stale_schedules(agent: Any, *, now: datetime | None = None) -> StaleSc
 
 __all__ = [
     "STALE_SCHEDULE_NOTICE_PREFIX",
-    "ScheduleFacts",
-    "StaleAction",
     "StaleCheckInputs",
     "StaleScheduleReport",
     "check_schedules",

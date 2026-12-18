@@ -9,6 +9,7 @@ from typing import Any, Optional
 
 from team_services._ports import TASK_ACTIVITY_READER_FACTORY_PORT
 from ua_kernel.port_slot import PortSlot
+from ua_kernel.ports.errors import ProcessKind
 from ua_kernel.ports.team_services import TaskActivityReaderProtocol
 
 
@@ -48,9 +49,10 @@ TEAM_SERVICES_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
 )
 
 
-def bind_team_services_ports() -> None:
-    """Bind all ``team_services`` PortSlots with stable singletons."""
-    TASK_ACTIVITY_READER_FACTORY_PORT.bind(_TASK_ACTIVITY_READER_FACTORY_ADAPTER)
+def bind_team_services_ports(kind: ProcessKind | None = None) -> None:
+    """Bind ``team_services`` PortSlots required for ``kind`` (or all when ``kind`` is ``None``)."""
+    if kind is None or kind in TASK_ACTIVITY_READER_FACTORY_PORT.required_for:
+        TASK_ACTIVITY_READER_FACTORY_PORT.bind(_TASK_ACTIVITY_READER_FACTORY_ADAPTER)
 
 
 __all__ = [

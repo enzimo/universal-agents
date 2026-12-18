@@ -1459,7 +1459,7 @@ def test_f4_f6_f9_lead_task_query_child_scope_inbound_q_label_and_resumed_reques
     4) query_scoped_ledger_events_on_conn enforces filter_scope even when task_id is specified.
     """
 
-    from access_control.authority_verifier import IdentityRejected
+    from ua_kernel.ports.identity import IdentityRejected
     from custom_agents.work_ledger_effects import build_ledger_effect_changes
     from storage.work_ledger_sql import WorkLedgerEventAppend
 

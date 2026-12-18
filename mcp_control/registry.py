@@ -1278,8 +1278,6 @@ def validate_mcp_network_target(
 
 
 __all__ = [
-    "MCP_CONNECTION_RECORD_SCHEMA_VERSION",
-    "OPERATOR_CONFIGURATION_APPROVER",
     "OPERATOR_CONFIGURED_MCP_SOURCES",
     "MCPConnectionDescriptorV1",
     "MCPConnectionPaths",

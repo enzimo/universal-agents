@@ -62,7 +62,6 @@ from custom_agents.shared_work_runtime import (
     MAX_WAIT_ENDED_DEFER_SECONDS,
     MAX_WAIT_ENDED_DEFERS,
     OVERDUE_GRACE_SECONDS,
-    SHARED_WORK_WAIT_ENDED_EVENT,
     finish_shared_work_wait,
     format_wait_ended_resume_note,
     format_wait_ended_tool_result,
@@ -74,6 +73,7 @@ from custom_agents.shared_work_runtime import (
     stage_shared_work_wait,
     wait_ended_already_recorded,
 )
+from ua_kernel.shared_work_text import SHARED_WORK_WAIT_ENDED_EVENT
 from ua_kernel.shared_work_text import SHARED_WORK_WAIT_RESPONSE_KIND
 from ua_kernel.shared_work_text import EXTERNAL_TEXT_NOTICE, sanitize_shared_work_reply
 from custom_agents.strands_parts import StrandsParts

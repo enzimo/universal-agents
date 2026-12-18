@@ -6,12 +6,8 @@ import logging
 from collections.abc import Coroutine, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Any, Optional, TypeVar, Union
 
-from access_catalog.skill_manifest import SkillScanResult
-from access_control._ports import PEOPLE_DIRECTORY_LOOKUP_PORT, SKILL_ACQUISITION_PORT
-from access_control.people_directory import PeopleDirectory
 from custom_agents._agent_service_ports import (
     LLMProfileHandle,
     PersonModelBundleHandle,
@@ -72,6 +68,7 @@ from storage.worker_pool_repository import WorkerPoolRepository
 from ua_kernel.agent_request_errors import AskBlocked, SessionlessAgent
 from ua_kernel.agent_roles import AgentContext, AgentPendingWorkHost
 from ua_kernel.port_slot import PortSlot
+from ua_kernel.ports.errors import ProcessKind
 from ua_kernel.ports.turn_context import TaskWork
 from ua_kernel.telemetry_context import TelemetryContext
 
@@ -241,13 +238,6 @@ class _McpHostingAdminFactoryAdapter:
         from custom_agents.providers.mcp_hosting import MCPHostingAdministration
 
         return MCPHostingAdministration(config)
-
-
-class _PeopleDirectoryLookupAdapter:
-    def people_directory(self, agent: Any) -> PeopleDirectory:
-        from custom_agents.task_context_runtime import people_directory
-
-        return people_directory(agent)
 
 
 class _ModelEndpointsQueryAdapter:
@@ -912,7 +902,6 @@ _TOOL_FUNCTIONS_CATALOG_ADAPTER = _ToolFunctionsCatalogAdapter()
 _VERIFIED_SENDER_ACCESS_ADAPTER = _VerifiedSenderAccessAdapter()
 _TOOL_TELEMETRY_CAPTURE_ADAPTER = _ToolTelemetryCaptureAdapter()
 _MCP_HOSTING_ADMIN_FACTORY_ADAPTER = _McpHostingAdminFactoryAdapter()
-_PEOPLE_DIRECTORY_LOOKUP_ADAPTER = _PeopleDirectoryLookupAdapter()
 _MODEL_ENDPOINTS_QUERY_ADAPTER = _ModelEndpointsQueryAdapter()
 _PERSON_MODEL_BUNDLE_ADAPTER = _PersonModelBundleAdapter()
 _TURN_LOOP_DISPATCH_ADAPTER = _TurnLoopDispatchAdapter()
@@ -933,52 +922,6 @@ _TASK_STEERING_STATE_ADAPTER = _TaskSteeringStateAdapter()
 _DELEGATION_PROBE_ADAPTER = _DelegationProbeAdapter()
 _HEARTBEAT_STORE_ADAPTER = _HeartbeatStoreAdapter()
 _WORKER_MEDIATION_ADAPTER = _WorkerMediationAdapter()
-class _SkillAcquisitionAdapter:
-    def clone_public_github_repository(
-        self,
-        repository_url: str,
-        destination: Path,
-        *,
-        timeout_seconds: int | None = None,
-        max_repository_bytes: int | None = None,
-    ) -> str:
-        from custom_agents import skill_repository
-
-        kwargs: dict[str, Any] = {}
-        if timeout_seconds is not None:
-            kwargs["timeout_seconds"] = timeout_seconds
-        if max_repository_bytes is not None:
-            kwargs["max_repository_bytes"] = max_repository_bytes
-        return skill_repository.clone_public_github_repository(
-            repository_url, destination, **kwargs
-        )
-
-    def scan_skill_with_skillspector(
-        self,
-        skill_root: Path,
-        *,
-        scanner_executable: str,
-        safe_max_score: int | None = None,
-        timeout_seconds: int | None = None,
-        max_output_bytes: int | None = None,
-    ) -> SkillScanResult:
-        from custom_agents import skill_repository
-
-        kwargs: dict[str, Any] = {}
-        if safe_max_score is not None:
-            kwargs["safe_max_score"] = safe_max_score
-        if timeout_seconds is not None:
-            kwargs["timeout_seconds"] = timeout_seconds
-        if max_output_bytes is not None:
-            kwargs["max_output_bytes"] = max_output_bytes
-        return skill_repository.scan_skill_with_skillspector(
-            skill_root,
-            scanner_executable=scanner_executable,
-            **kwargs,
-        )
-
-
-_SKILL_ACQUISITION_ADAPTER = _SkillAcquisitionAdapter()
 _AGENT_LIVENESS_ADAPTER = _AgentLivenessAdapter()
 _PROTOCOL1_DELEGATION_ADAPTER = _Protocol1DelegationAdapter()
 _CUSTODY_LOSS_ADAPTER = _CustodyLossAdapter()
@@ -988,80 +931,51 @@ _SUBTASK_WATCHDOG_RUNTIME_ADAPTER = _SubtaskWatchdogRuntimeAdapter()
 _TASK_RESUME_RUNTIME_ADAPTER = _TaskResumeRuntimeAdapter()
 _RUNTIME_RECOVERY_ADAPTER = _RuntimeRecoveryAdapter()
 
-AGENT_COORDINATION_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
-    TOOL_FUNCTIONS_CATALOG_PORT,
-    VERIFIED_SENDER_ACCESS_PORT,
-    TOOL_TELEMETRY_CAPTURE_PORT,
-    MCP_HOSTING_ADMIN_FACTORY_PORT,
-    PEOPLE_DIRECTORY_LOOKUP_PORT,
-    SKILL_ACQUISITION_PORT,
-    MODEL_ENDPOINTS_QUERY_PORT,
-    PERSON_MODEL_BUNDLE_PORT,
-    TURN_LOOP_DISPATCH_PORT,
-    GENERATED_AGENT_PROVISIONING_PORT,
-    INTERNAL_IMPROVEMENT_SCHEDULE_PORT,
-    MODEL_OVERRIDE_APPLIER_PORT,
-    WORKER_LIMITS_QUERY_PORT,
-    AGENT_REQUESTS_PORT,
-    PROTOCOL1_CONTROL_WORK_PORT,
-    TASK_CUSTODY_PORT,
-    WORKER_STEERING_HOLD_PORT,
-    WORKER_POOL_LIMITS_PORT,
-    POOL_INTAKE_COOLDOWN_PORT,
-    WORK_LEDGER_FACTORY_PORT,
-    DELEGATED_WORK_RUNTIME_PORT,
-    PROTOCOL1_WORK_PORT,
-    TASK_STEERING_STATE_PORT,
-    DELEGATION_PROBE_PORT,
-    HEARTBEAT_STORE_PORT,
-    WORKER_MEDIATION_PORT,
-    AGENT_LIVENESS_PORT,
-    PROTOCOL1_DELEGATION_PORT,
-    CUSTODY_LOSS_PORT,
-    WORKING_REQUESTS_PORT,
-    PROTOCOL1_ROUTING_PORT,
-    SUBTASK_WATCHDOG_RUNTIME_PORT,
-    TASK_RESUME_RUNTIME_PORT,
-    RUNTIME_RECOVERY_PORT,
+_AGENT_COORDINATION_BINDINGS: tuple[tuple[PortSlot[Any], Any], ...] = (
+    (TOOL_FUNCTIONS_CATALOG_PORT, _TOOL_FUNCTIONS_CATALOG_ADAPTER),
+    (VERIFIED_SENDER_ACCESS_PORT, _VERIFIED_SENDER_ACCESS_ADAPTER),
+    (TOOL_TELEMETRY_CAPTURE_PORT, _TOOL_TELEMETRY_CAPTURE_ADAPTER),
+    (MCP_HOSTING_ADMIN_FACTORY_PORT, _MCP_HOSTING_ADMIN_FACTORY_ADAPTER),
+    (MODEL_ENDPOINTS_QUERY_PORT, _MODEL_ENDPOINTS_QUERY_ADAPTER),
+    (PERSON_MODEL_BUNDLE_PORT, _PERSON_MODEL_BUNDLE_ADAPTER),
+    (TURN_LOOP_DISPATCH_PORT, _TURN_LOOP_DISPATCH_ADAPTER),
+    (GENERATED_AGENT_PROVISIONING_PORT, _GENERATED_AGENT_PROVISIONING_ADAPTER),
+    (INTERNAL_IMPROVEMENT_SCHEDULE_PORT, _INTERNAL_IMPROVEMENT_SCHEDULE_ADAPTER),
+    (MODEL_OVERRIDE_APPLIER_PORT, _MODEL_OVERRIDE_APPLIER_ADAPTER),
+    (WORKER_LIMITS_QUERY_PORT, _WORKER_LIMITS_QUERY_ADAPTER),
+    (AGENT_REQUESTS_PORT, _AGENT_REQUESTS_ADAPTER),
+    (PROTOCOL1_CONTROL_WORK_PORT, _PROTOCOL1_CONTROL_WORK_ADAPTER),
+    (TASK_CUSTODY_PORT, _TASK_CUSTODY_ADAPTER),
+    (WORKER_STEERING_HOLD_PORT, _WORKER_STEERING_HOLD_ADAPTER),
+    (WORKER_POOL_LIMITS_PORT, _WORKER_POOL_LIMITS_ADAPTER),
+    (POOL_INTAKE_COOLDOWN_PORT, _POOL_INTAKE_COOLDOWN_ADAPTER),
+    (WORK_LEDGER_FACTORY_PORT, _WORK_LEDGER_FACTORY_ADAPTER),
+    (DELEGATED_WORK_RUNTIME_PORT, _DELEGATED_WORK_RUNTIME_ADAPTER),
+    (PROTOCOL1_WORK_PORT, _PROTOCOL1_WORK_ADAPTER),
+    (TASK_STEERING_STATE_PORT, _TASK_STEERING_STATE_ADAPTER),
+    (DELEGATION_PROBE_PORT, _DELEGATION_PROBE_ADAPTER),
+    (HEARTBEAT_STORE_PORT, _HEARTBEAT_STORE_ADAPTER),
+    (WORKER_MEDIATION_PORT, _WORKER_MEDIATION_ADAPTER),
+    (AGENT_LIVENESS_PORT, _AGENT_LIVENESS_ADAPTER),
+    (PROTOCOL1_DELEGATION_PORT, _PROTOCOL1_DELEGATION_ADAPTER),
+    (CUSTODY_LOSS_PORT, _CUSTODY_LOSS_ADAPTER),
+    (WORKING_REQUESTS_PORT, _WORKING_REQUESTS_ADAPTER),
+    (PROTOCOL1_ROUTING_PORT, _PROTOCOL1_ROUTING_ADAPTER),
+    (SUBTASK_WATCHDOG_RUNTIME_PORT, _SUBTASK_WATCHDOG_RUNTIME_ADAPTER),
+    (TASK_RESUME_RUNTIME_PORT, _TASK_RESUME_RUNTIME_ADAPTER),
+    (RUNTIME_RECOVERY_PORT, _RUNTIME_RECOVERY_ADAPTER),
+)
+
+AGENT_COORDINATION_PORT_SLOTS: tuple[PortSlot[Any], ...] = tuple(
+    slot for slot, _ in _AGENT_COORDINATION_BINDINGS
 )
 
 
-def wire_agent_coordination_ports() -> None:
-    """Bind all CP6d DP5/DP2t/DP9s/DP3 agent service & coordination PortSlots."""
-    TOOL_FUNCTIONS_CATALOG_PORT.bind(_TOOL_FUNCTIONS_CATALOG_ADAPTER)
-    VERIFIED_SENDER_ACCESS_PORT.bind(_VERIFIED_SENDER_ACCESS_ADAPTER)
-    TOOL_TELEMETRY_CAPTURE_PORT.bind(_TOOL_TELEMETRY_CAPTURE_ADAPTER)
-    MCP_HOSTING_ADMIN_FACTORY_PORT.bind(_MCP_HOSTING_ADMIN_FACTORY_ADAPTER)
-    PEOPLE_DIRECTORY_LOOKUP_PORT.bind(_PEOPLE_DIRECTORY_LOOKUP_ADAPTER)
-    SKILL_ACQUISITION_PORT.bind(_SKILL_ACQUISITION_ADAPTER)
-    MODEL_ENDPOINTS_QUERY_PORT.bind(_MODEL_ENDPOINTS_QUERY_ADAPTER)
-    PERSON_MODEL_BUNDLE_PORT.bind(_PERSON_MODEL_BUNDLE_ADAPTER)
-    TURN_LOOP_DISPATCH_PORT.bind(_TURN_LOOP_DISPATCH_ADAPTER)
-    GENERATED_AGENT_PROVISIONING_PORT.bind(_GENERATED_AGENT_PROVISIONING_ADAPTER)
-    INTERNAL_IMPROVEMENT_SCHEDULE_PORT.bind(_INTERNAL_IMPROVEMENT_SCHEDULE_ADAPTER)
-    MODEL_OVERRIDE_APPLIER_PORT.bind(_MODEL_OVERRIDE_APPLIER_ADAPTER)
-    WORKER_LIMITS_QUERY_PORT.bind(_WORKER_LIMITS_QUERY_ADAPTER)
-    AGENT_REQUESTS_PORT.bind(_AGENT_REQUESTS_ADAPTER)
-    PROTOCOL1_CONTROL_WORK_PORT.bind(_PROTOCOL1_CONTROL_WORK_ADAPTER)
-    TASK_CUSTODY_PORT.bind(_TASK_CUSTODY_ADAPTER)
-    WORKER_STEERING_HOLD_PORT.bind(_WORKER_STEERING_HOLD_ADAPTER)
-    WORKER_POOL_LIMITS_PORT.bind(_WORKER_POOL_LIMITS_ADAPTER)
-    POOL_INTAKE_COOLDOWN_PORT.bind(_POOL_INTAKE_COOLDOWN_ADAPTER)
-    WORK_LEDGER_FACTORY_PORT.bind(_WORK_LEDGER_FACTORY_ADAPTER)
-    DELEGATED_WORK_RUNTIME_PORT.bind(_DELEGATED_WORK_RUNTIME_ADAPTER)
-    PROTOCOL1_WORK_PORT.bind(_PROTOCOL1_WORK_ADAPTER)
-    TASK_STEERING_STATE_PORT.bind(_TASK_STEERING_STATE_ADAPTER)
-    DELEGATION_PROBE_PORT.bind(_DELEGATION_PROBE_ADAPTER)
-    HEARTBEAT_STORE_PORT.bind(_HEARTBEAT_STORE_ADAPTER)
-    WORKER_MEDIATION_PORT.bind(_WORKER_MEDIATION_ADAPTER)
-    AGENT_LIVENESS_PORT.bind(_AGENT_LIVENESS_ADAPTER)
-    PROTOCOL1_DELEGATION_PORT.bind(_PROTOCOL1_DELEGATION_ADAPTER)
-    CUSTODY_LOSS_PORT.bind(_CUSTODY_LOSS_ADAPTER)
-    WORKING_REQUESTS_PORT.bind(_WORKING_REQUESTS_ADAPTER)
-    PROTOCOL1_ROUTING_PORT.bind(_PROTOCOL1_ROUTING_ADAPTER)
-    SUBTASK_WATCHDOG_RUNTIME_PORT.bind(_SUBTASK_WATCHDOG_RUNTIME_ADAPTER)
-    TASK_RESUME_RUNTIME_PORT.bind(_TASK_RESUME_RUNTIME_ADAPTER)
-    RUNTIME_RECOVERY_PORT.bind(_RUNTIME_RECOVERY_ADAPTER)
+def wire_agent_coordination_ports(kind: ProcessKind | None = None) -> None:
+    """Bind CP6d DP5/DP2t/DP9s/DP3 agent service & coordination PortSlots required for ``kind``."""
+    for slot, adapter in _AGENT_COORDINATION_BINDINGS:
+        if kind is None or kind in slot.required_for:
+            slot.bind(adapter)
 
 
 __all__ = [

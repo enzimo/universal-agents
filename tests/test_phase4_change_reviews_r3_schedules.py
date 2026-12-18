@@ -29,7 +29,7 @@ from typing import Any
 
 import pytest
 
-from access_control.authority_verifier import IdentityRejected
+from ua_kernel.ports.identity import IdentityRejected
 from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInboxSettings
 from assistant_gateway.access_setup import MembershipRoles
 from assistant_gateway.application.access_reviews import CHANGE_REVIEW_CHOICES

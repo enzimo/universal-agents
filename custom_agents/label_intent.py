@@ -85,7 +85,7 @@ def visibility_scope_for_agent(
 ) -> Optional[LedgerVisibilityScope]:
     """Build a fail-closed ``LedgerVisibilityScope`` from verified turn identity (F4, F9)."""
 
-    from access_control.authority_verifier import IdentityRejected
+    from ua_kernel.ports.identity import IdentityRejected
     from custom_agents.access_runtime import verified_person_id
     from custom_agents._ports import TURN_CONTEXT_PORT
 

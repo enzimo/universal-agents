@@ -25,7 +25,6 @@ from ua_kernel.ports.skills import (
     ExternalSkillsSyncResult,
 )
 from ua_kernel.skill_urls import (
-    MAX_EXTERNAL_SKILL_REPOSITORIES,
     normalize_external_skill_repository_urls,
 )
 
@@ -251,7 +250,6 @@ def sync_external_skill_repositories(
 
 __all__ = [
     "EXTERNAL_SKILLS_MANIFEST",
-    "MAX_EXTERNAL_SKILL_REPOSITORIES",
     "clone_external_skill_repository",
     "sync_external_skill_repositories",
 ]
