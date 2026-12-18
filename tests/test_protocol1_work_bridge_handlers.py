@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +14,7 @@ import pytest
 from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
 from custom_agents.protocol1_custody_runtime import CONFIRMATION_TIMEOUT_REASON
 from custom_agents.protocol1_work_bridge import (
+    AgentBridgeControlHandler,
     AgentBridgeHostContext,
     AgentBridgeInboundWorkHandler,
     AgentBridgeOutboundCoordinator,
@@ -562,6 +564,7 @@ async def test_inbound_work_handler_tracks_pool_roots_defers_wind_down_and_early
 def test_derive_escalation_provenance_meta_logs_warning_on_bad_authority_json(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    secret_marker = "SECRET_AUTHORITY_TOKEN_PAYLOAD_DO_NOT_LOG"
     agent = SimpleNamespace(
         task_manager=None,
         stores=SimpleNamespace(schedule_store=None),
@@ -573,7 +576,7 @@ def test_derive_escalation_provenance_meta_logs_warning_on_bad_authority_json(
             delivery_ref="ref_1",
             schedule_id=None,
             person_ref="pref_1",
-            authority_token_json="{not-valid-json",
+            authority_token_json=f'{{"token": "{secret_marker}", "kind": 5}}',
         )
     )
     with caplog.at_level(logging.WARNING):
@@ -592,3 +595,128 @@ def test_derive_escalation_provenance_meta_logs_warning_on_bad_authority_json(
     assert meta.gateway_context.canonical_user_id == "person_1"
     assert meta.gateway_context.task_context is None
     assert "event=protocol1_escalation_authority_parse_failed" in caplog.text
+    assert "error_type=ValidationError" in caplog.text
+    assert secret_marker not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_control_handler_stop_steer_custody_lifecycle_and_late_handback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent, host = _make_agent_and_host(tmp_path, is_lead=True, agent_id="lead_1")
+    fake_blobs: Any = object()
+    monkeypatch.setattr("custom_agents.agent_requests.blob_store_for_host", lambda _h, team: fake_blobs)
+
+    events: list[str] = []
+    sent_handbacks: list[dict[str, Any]] = []
+    sent_q_closed: list[dict[str, Any]] = []
+
+    async def _send_handback(**kwargs: Any) -> None:
+        sent_handbacks.append(kwargs)
+
+    async def _send_q_closed(**kwargs: Any) -> None:
+        sent_q_closed.append(kwargs)
+
+    agent.should_exit = None
+    ctx = AgentBridgeHostContext(agent=agent, host=host, clock=lambda: NOW)
+    ctx.attach_bridge(
+        SimpleNamespace(
+            send_task_handback=_send_handback,
+            send_question_closed=_send_q_closed,
+        )
+    )
+
+    async def _noop_expired(_entry: Any, **_kwargs: Any) -> None:
+        return None
+
+    outbound = AgentBridgeOutboundCoordinator(ctx, expired_handler=_noop_expired)
+    control = AgentBridgeControlHandler(ctx, outbound=outbound, on_admitted=lambda: events.append("admitted"))
+    setup = AgentBridgeSetupAndEscalationHandler(
+        ctx,
+        custody_coordinator=control.custody_coordinator,
+        on_admitted=lambda: events.append("admitted"),
+    )
+    inbound = AgentBridgeInboundWorkHandler(
+        ctx,
+        control_coordinator=control.control_coordinator,
+        custody_coordinator=control.custody_coordinator,
+        on_admitted=lambda: events.append("admitted"),
+        emit_claim_on_admit=True,
+    )
+    control.attach_collaborators(inbound=inbound, setup_escalation=setup)
+
+    # 1. handle_task_stop reads open inbound questions BEFORE handle_task_stop and emits question.closed after.
+    sample_row = SimpleNamespace(question_id="q_open_1", task_id="t_stop_1", peer_target="agent", peer_id="worker_1")
+
+    async def _read_open(task_id: str) -> list[Any]:
+        events.append(f"read_open:{task_id}")
+        return [sample_row]
+
+    async def _fake_handle_stop(decoded: Any, verified: Any, **kwargs: Any) -> None:
+        events.append(f"stop:{decoded.task_id}")
+
+    monkeypatch.setattr(setup, "read_open_inbound_questions_for_task", _read_open)
+    monkeypatch.setattr(control.control_coordinator, "handle_task_stop", _fake_handle_stop)
+
+    stop_decoded: Any = SimpleNamespace(task_id="t_stop_1")
+    stop_status = await control.handle_task_stop(
+        stop_decoded,
+        _make_verified(cert_roles=("gateway",)),
+        _make_replay_admission(ctx.replay_scope, "k_stop_1"),
+    )
+    assert stop_status is ReplayStatus.NEW
+    assert events == ["read_open:t_stop_1", "stop:t_stop_1"]
+    assert len(sent_q_closed) == 1
+    assert sent_q_closed[0]["question_id"] == "q_open_1"
+    assert sent_q_closed[0]["reason"] == "request_ended"
+
+    # 2. handle_task_steer forwards ctx.blob_store to control_coordinator.
+    steer_blobs: list[Any] = []
+
+    async def _fake_handle_steer(decoded: Any, verified: Any, **kwargs: Any) -> None:
+        steer_blobs.append(kwargs["blob_store"])
+
+    monkeypatch.setattr(control.control_coordinator, "handle_task_steer", _fake_handle_steer)
+    steer_status = await control.handle_task_steer(
+        SimpleNamespace(task_id="t_steer_1"),  # type: ignore[arg-type]
+        _make_verified(cert_roles=("gateway",)),
+        _make_replay_admission(ctx.replay_scope, "k_steer_1"),
+    )
+    assert steer_status is ReplayStatus.NEW
+    assert steer_blobs == [fake_blobs]
+
+    # 3. on_late_terminal_custody_confirmed falls back to compensating handback for non-cancel/non-failed state.
+    late_task = Task(task_id="t_late_1", task_type=MessageMetaType.REQUEST, problem_statement="late")
+    late_header = MessageHeader(
+        message_id="m_late",
+        from_agent_id="lead_99",
+        to_routing_path="lead_1",
+        response_routing_key="lead_99",
+        agent_signature="",
+    )
+    await control.on_late_terminal_custody_confirmed(
+        late_task,
+        late_header,
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        "done",
+        ProgressState.COMPLETED,
+        7,
+    )
+    assert len(sent_handbacks) == 1
+    assert sent_handbacks[0]["task_id"] == "t_late_1"
+    assert sent_handbacks[0]["custody_token"] == 7
+
+
+def test_build_agent_protocol1_work_bridge_is_thin_composition_factory() -> None:
+    """Phase 3C A2 invariant: build_agent_protocol1_work_bridge stays <= 200 AST lines."""
+
+    src = Path("custom_agents/protocol1_work.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    fn = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "build_agent_protocol1_work_bridge"
+    )
+    assert fn.end_lineno is not None
+    span = fn.end_lineno - fn.lineno + 1
+    assert span <= 200, f"build_agent_protocol1_work_bridge grew to {span} lines (limit 200)"

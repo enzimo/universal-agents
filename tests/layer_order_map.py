@@ -355,6 +355,7 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     "custom_agents.protocol1_work": "DP3",
     "custom_agents.protocol1_work_bridge": "DP3",
     "custom_agents.protocol1_work_bridge.context": "DP3",
+    "custom_agents.protocol1_work_bridge.control": "DP3",
     "custom_agents.protocol1_work_bridge.helpers": "DP3",
     "custom_agents.protocol1_work_bridge.inbound": "DP3",
     "custom_agents.protocol1_work_bridge.outbound": "DP3",

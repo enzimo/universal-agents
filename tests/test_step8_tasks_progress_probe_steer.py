@@ -1526,7 +1526,6 @@ def test_item1_admit_request_buffered_steer_replay_handles_defer_delivery_and_pr
 
     from datetime import timezone
 
-    from custom_agents import protocol1_work
     from custom_agents.protocol1_work import (
         DecodedProtocol1TaskRequest,
         build_agent_protocol1_work_bridge,
@@ -1639,7 +1638,9 @@ def test_item1_admit_request_buffered_steer_replay_handles_defer_delivery_and_pr
                 raise DeferDelivery(delay_seconds=1.0, reason="warming_up")
             applied_a.append(decoded.steer_id)
 
-        monkeypatch.setattr(protocol1_work, "apply_protocol1_task_steer", _apply_a)
+        import custom_agents.protocol1_work_bridge.inbound as protocol1_work_inbound
+
+        monkeypatch.setattr(protocol1_work_inbound, "apply_protocol1_task_steer", _apply_a)
         decoded_a, admission_a = _decoded_req("task_item1_defer")
         with caplog.at_level(logging.WARNING):
             status_a = await bridge_a._on_task_request(decoded_a, admission_a)
@@ -1664,7 +1665,7 @@ def test_item1_admit_request_buffered_steer_replay_handles_defer_delivery_and_pr
                 raise RuntimeError("boom_from_steer_replay")
             applied_b.append(decoded.steer_id)
 
-        monkeypatch.setattr(protocol1_work, "apply_protocol1_task_steer", _apply_b)
+        monkeypatch.setattr(protocol1_work_inbound, "apply_protocol1_task_steer", _apply_b)
         decoded_b, admission_b = _decoded_req("task_item1_err")
         with pytest.raises(RuntimeError, match="boom_from_steer_replay"):
             await bridge_b._on_task_request(decoded_b, admission_b)

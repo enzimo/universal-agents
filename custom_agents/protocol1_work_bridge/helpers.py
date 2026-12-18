@@ -176,13 +176,16 @@ def derive_escalation_provenance_meta(
             try:
                 gw_ctx.task_context = AuthorityTokenRecord.model_validate_json(custody_row.authority_token_json)
             except Exception as exc:  # noqa: BLE001 - preserve broad catch; fall through to schedule permit (C05)
+                error_count_fn = getattr(exc, "error_count", None)
+                error_count = error_count_fn() if callable(error_count_fn) else None
                 _LOGGER.warning(
                     "Could not parse authority_token_json from custody row while deriving escalation provenance; "
                     "falling back to schedule permit. event=protocol1_escalation_authority_parse_failed "
-                    "team_id=%s worker_task_id=%s error=%s",
+                    "team_id=%s worker_task_id=%s error_type=%s error_count=%s",
                     team_id,
                     worker_task_id,
-                    exc,
+                    type(exc).__name__,
+                    error_count,
                 )
 
     # 3. For scheduled runs (including local permit-backed worker schedules or scrubbed terminal

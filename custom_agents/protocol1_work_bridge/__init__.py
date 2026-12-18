@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from custom_agents.protocol1_work_bridge.context import AgentBridgeHostContext
+from custom_agents.protocol1_work_bridge.control import AgentBridgeControlHandler
 from custom_agents.protocol1_work_bridge.helpers import (
     derive_escalation_provenance_meta,
     root_already_forwarded_by_decision_ahead,
@@ -14,6 +15,7 @@ from custom_agents.protocol1_work_bridge.outbound import AgentBridgeOutboundCoor
 from custom_agents.protocol1_work_bridge.setup_escalation import AgentBridgeSetupAndEscalationHandler
 
 __all__ = [
+    "AgentBridgeControlHandler",
     "AgentBridgeHostContext",
     "AgentBridgeInboundWorkHandler",
     "AgentBridgeOutboundCoordinator",
