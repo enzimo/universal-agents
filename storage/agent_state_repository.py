@@ -2,30 +2,27 @@
 
 from __future__ import annotations
 
-from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
+from storage.sql_dialect import SqlDialect
 
 import json
 import logging
-import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Protocol
-
-from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 
 from custom_messages.contracts.control_v1 import AgentStatus
 
 from .config import StorageSettings
 from .postgres_connection import (
-    PostgresConnection,
-    connect_postgres,
     ensure_storage_parent_dir,
     redact_postgres_dsn,
-    validate_postgres_connection,
 )
-from .runtime import describe_storage_capabilities, require_repository_backend
+from .repository_base import (
+    PostgresRepositoryMixin,
+    SqliteRepositoryMixin,
+    create_backend_repository,
+)
 from .schema_setup import begin_schema_setup
-from .sqlite_connection import connect_sqlite
 from .table_columns import ensure_column
 
 
@@ -308,38 +305,17 @@ class _RelationalAgentStateRepository:
             return []
 
 
-class SqliteAgentStateRepository(_RelationalAgentStateRepository):
+class SqliteAgentStateRepository(SqliteRepositoryMixin, _RelationalAgentStateRepository):
     """SQLite lifecycle and database-specific operations."""
 
-    _dialect = SQLITE
-
-    def __init__(self, db_path: str, logger: Optional[logging.Logger] = None):
-        self._db_path = db_path
-        self._logger = logger or logging.getLogger(__name__)
-        self._init_schema()
+    # Status rows an agent rewrites every few seconds; in an agent process
+    # they are flushed before its next send (storage.sqlite_connection,
+    # "Flushing before sending").
+    _sqlite_defer_flush = True
 
 
-    def _connect(self) -> sqlite3.Connection:
-        # Status rows an agent rewrites every few seconds; in an agent process
-        # they are flushed before its next send (storage.sqlite_connection,
-        # "Flushing before sending").
-        return connect_sqlite(self._db_path, logger=self._logger, defer_flush=True)
-
-
-class PostgresAgentStateRepository(_RelationalAgentStateRepository):
+class PostgresAgentStateRepository(PostgresRepositoryMixin, _RelationalAgentStateRepository):
     """Postgres implementation of the agent-state repository."""
-
-    _dialect = POSTGRES
-
-    def __init__(self, dsn: str, logger: Optional[logging.Logger] = None):
-        self._dsn = dsn
-        self._db_path = ""
-        self._logger = logger or logging.getLogger(__name__)
-        validate_postgres_connection(self._dsn)
-        self._init_schema()
-
-    def _connect(self) -> PostgresConnection:
-        return connect_postgres(self._dsn)
 
 
 def create_agent_state_repository(
@@ -347,18 +323,13 @@ def create_agent_state_repository(
     *,
     logger: Optional[logging.Logger] = None,
 ) -> AgentStateRepository:
-    capabilities = describe_storage_capabilities(storage_settings)
-    require_repository_backend(
+    return create_backend_repository(
         storage_settings,
         repository_name="AgentStateRepository",
-        capability_supported=capabilities.supports_agent_state_repository,
-    )
-    if storage_settings.backend == STORAGE_BACKEND_SQLITE and storage_settings.sqlite_path:
-        return SqliteAgentStateRepository(storage_settings.sqlite_path, logger=logger)
-    if storage_settings.backend == STORAGE_BACKEND_POSTGRES and storage_settings.postgres_dsn:
-        return PostgresAgentStateRepository(storage_settings.postgres_dsn, logger=logger)
-    raise NotImplementedError(
-        f"AgentStateRepository has no implementation for backend {storage_settings.backend!r}."
+        sqlite_cls=SqliteAgentStateRepository,
+        postgres_cls=PostgresAgentStateRepository,
+        capability_attr="supports_agent_state_repository",
+        logger=logger,
     )
 
 

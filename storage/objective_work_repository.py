@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from storage.read_only import repositories_are_read_only
 
-from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
+from storage.sql_dialect import POSTGRES, SqlDialect
 
 import logging
 from typing import Any, List, Optional, Protocol
@@ -12,17 +12,17 @@ from typing import Any, List, Optional, Protocol
 from custom_messages.records.objectives import ObjectiveWorkCheckpoint, ObjectiveWorkInstalledProfile, ObjectiveWorkPolicy, ObjectiveWorkProfileProposal, ObjectiveWorkSession
 from custom_messages.enums import ObjectiveWorkInstalledProfileStatus
 
-from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
 from .postgres_connection import (
-    connect_postgres,
     ensure_storage_parent_dir,
     redact_postgres_dsn,
-    validate_postgres_connection,
 )
-from .runtime import describe_storage_capabilities, require_repository_backend
+from .repository_base import (
+    PostgresRepositoryMixin,
+    SqliteRepositoryMixin,
+    create_backend_repository,
+)
 from .schema_setup import begin_schema_setup
-from .sqlite_connection import connect_sqlite
 
 
 class ObjectiveWorkRepository(Protocol):
@@ -409,50 +409,103 @@ class _RelationalObjectiveWorkRepository:
         return [ObjectiveWorkInstalledProfile.model_validate_json(row[0]) for row in rows]
 
 
-class SqliteObjectiveWorkRepository(_RelationalObjectiveWorkRepository):
+class SqliteObjectiveWorkRepository(SqliteRepositoryMixin, _RelationalObjectiveWorkRepository):
     """SQLite lifecycle and database-specific operations."""
 
-    _dialect = SQLITE
 
-    def __init__(self, db_path: str, logger: Optional[logging.Logger] = None):
-        self._db_path = db_path
-        self._dsn: Optional[str] = None
-        self._logger = logger or logging.getLogger(__name__)
-        self._init_schema()
-
-
-    def _connect(self) -> Any:
-        return connect_sqlite(self._db_path, logger=self._logger)
-
-
-class PostgresObjectiveWorkRepository(_RelationalObjectiveWorkRepository):
-    _dialect = POSTGRES
-
-    def __init__(self, dsn: str, logger: Optional[logging.Logger] = None):
-        self._dsn = dsn
-        self._db_path = ""
-        self._logger = logger or logging.getLogger(__name__)
-        validate_postgres_connection(dsn)
-        self._init_schema()
-
-    def _connect(self) -> Any:
-        assert self._dsn is not None
-        return connect_postgres(self._dsn)
+class PostgresObjectiveWorkRepository(PostgresRepositoryMixin, _RelationalObjectiveWorkRepository):
+    """Postgres implementation for bounded Objective execution persistence."""
 
 
 def create_objective_work_repository(
     settings: StorageSettings, *, logger: Optional[logging.Logger] = None
 ) -> ObjectiveWorkRepository:
-    capabilities = describe_storage_capabilities(settings)
-    require_repository_backend(
+    return create_backend_repository(
         settings,
         repository_name="ObjectiveWorkRepository",
-        capability_supported=capabilities.supports_runtime_repositories,
+        sqlite_cls=SqliteObjectiveWorkRepository,
+        postgres_cls=PostgresObjectiveWorkRepository,
+        logger=logger,
     )
-    if settings.backend == STORAGE_BACKEND_SQLITE and settings.sqlite_path:
-        return SqliteObjectiveWorkRepository(settings.sqlite_path, logger=logger)
-    if settings.backend == STORAGE_BACKEND_POSTGRES and settings.postgres_dsn:
-        return PostgresObjectiveWorkRepository(settings.postgres_dsn, logger=logger)
-    raise NotImplementedError(
-        f"ObjectiveWorkRepository has no implementation for backend {settings.backend!r}."
+
+
+_OBJECTIVE_WORK_DELETE_SQL_BY_TABLE: dict[str, str] = {
+    "objective_work_policies": "DELETE FROM objective_work_policies WHERE policy_record_id={bind}",
+    "objective_work_sessions": "DELETE FROM objective_work_sessions WHERE session_record_id={bind}",
+    "objective_work_checkpoints": "DELETE FROM objective_work_checkpoints WHERE checkpoint_record_id={bind}",
+    "objective_work_profile_proposals": "DELETE FROM objective_work_profile_proposals WHERE proposal_record_id={bind}",
+    "objective_work_installed_profiles": "DELETE FROM objective_work_installed_profiles WHERE profile_record_id={bind}",
+}
+
+_OBJECTIVE_WORK_REBIND_SQL_BY_TABLE: dict[str, str] = {
+    "objective_work_policies": (
+        "UPDATE objective_work_policies SET policy_record_id={bind}, owner_agent_id={bind}, "
+        "policy_data={bind} WHERE policy_record_id={bind}"
+    ),
+    "objective_work_sessions": (
+        "UPDATE objective_work_sessions SET session_record_id={bind}, owner_agent_id={bind}, "
+        "session_data={bind} WHERE session_record_id={bind}"
+    ),
+    "objective_work_checkpoints": (
+        "UPDATE objective_work_checkpoints SET checkpoint_record_id={bind}, owner_agent_id={bind}, "
+        "checkpoint_data={bind} WHERE checkpoint_record_id={bind}"
+    ),
+    "objective_work_profile_proposals": (
+        "UPDATE objective_work_profile_proposals SET proposal_record_id={bind}, owner_agent_id={bind}, "
+        "proposal_data={bind} WHERE proposal_record_id={bind}"
+    ),
+    "objective_work_installed_profiles": (
+        "UPDATE objective_work_installed_profiles SET profile_record_id={bind}, owner_agent_id={bind}, "
+        "profile_data={bind} WHERE profile_record_id={bind}"
+    ),
+}
+
+
+def delete_objective_work_record_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    table_name: str,
+    record_id: str,
+) -> int:
+    """Delete one superseded objective-work row by primary key inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here.
+    Note: startup owner-scope reconciliation and orphaned-objective adoption
+    call this without ``ObjectiveRepository.objective_lifecycle_lock``.
+    """
+
+    template = _OBJECTIVE_WORK_DELETE_SQL_BY_TABLE.get(table_name)
+    if template is None:
+        raise ValueError(f"Unsupported objective work table: {table_name!r}")
+    cur = conn.execute(template.format(bind=dialect.bind), (record_id,))
+    return int(cur.rowcount or 0)
+
+
+def rebind_objective_work_owner_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    table_name: str,
+    old_record_id: str,
+    new_record_id: str,
+    owner_agent_id: str,
+    data_json: str,
+) -> int:
+    """Rebind one objective-work row to its durable owner key inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here.
+    Note: startup owner-scope reconciliation and orphaned-objective adoption
+    call this without ``ObjectiveRepository.objective_lifecycle_lock``.
+    """
+
+    template = _OBJECTIVE_WORK_REBIND_SQL_BY_TABLE.get(table_name)
+    if template is None:
+        raise ValueError(f"Unsupported objective work table: {table_name!r}")
+    cur = conn.execute(
+        template.format(bind=dialect.bind),
+        (new_record_id, owner_agent_id, data_json, old_record_id),
     )
+    return int(cur.rowcount or 0)

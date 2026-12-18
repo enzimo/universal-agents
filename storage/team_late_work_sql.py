@@ -27,10 +27,16 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any, Mapping, Optional
 
 from storage.schema_setup import begin_schema_setup
+from storage.row_codecs import (
+    as_utc as _utc,
+    iso_utc_fixed as _iso_utc,
+    opt_parse_utc_naive_local as _opt_parse_utc,
+    parse_utc_naive_local as _parse_utc,
+)
 from storage.sql_dialect import POSTGRES, SqlDialect
 
 TEAM_FORMER_HOLDERS_TABLE = "team_services_task_former_holders"
@@ -52,24 +58,6 @@ _LATE_WORK_COLUMNS = (
     "former_custody_token, outcome_state, body_json, status, received_at, "
     "decided_at, decided_by"
 )
-
-
-def _utc(moment: datetime) -> datetime:
-    if moment.tzinfo is None:
-        return moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc)
-
-
-def _iso_utc(moment: datetime) -> str:
-    return _utc(moment).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
-def _parse_utc(raw: str) -> datetime:
-    return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).astimezone(timezone.utc)
-
-
-def _opt_parse_utc(raw: Any) -> Optional[datetime]:
-    return None if raw is None else _parse_utc(str(raw))
 
 
 @dataclass(frozen=True)

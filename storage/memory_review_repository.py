@@ -2,34 +2,30 @@
 
 from __future__ import annotations
 
-from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
+from storage.sql_dialect import SqlDialect, begin_row_claim
 
 import json
 import logging
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Optional, Protocol
+from typing import Any, Optional, Protocol, Sequence
 
 from id_generation import new_id
 
-from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
 from .postgres_connection import (
     MEMORY_REVIEW_WRITE_LOCK_KEY,
-    PostgresConnection,
-    connect_postgres,
     ensure_storage_parent_dir,
-    validate_postgres_connection,
 )
-from .runtime import describe_storage_capabilities, require_repository_backend
+from .repository_base import (
+    PostgresRepositoryMixin,
+    SqliteRepositoryMixin,
+    create_backend_repository,
+)
+from .row_codecs import utc_now_iso
 from .schema_setup import begin_schema_setup
-from .sqlite_connection import connect_sqlite
 from .table_columns import ensure_column
-
-
-def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _parse_utc_iso(value: Optional[str]) -> Optional[datetime]:
@@ -176,6 +172,8 @@ class _RelationalMemoryReviewRepository:
 
 
     def _init_schema(self) -> None:
+        if self._dialect.is_sqlite:
+            ensure_storage_parent_dir(self._db_path)
         with self._connect() as conn:
             begin_schema_setup(conn, __name__)
             conn.execute(
@@ -717,212 +715,104 @@ class _RelationalMemoryReviewRepository:
         )
 
 
-class SqliteMemoryReviewRepository(_RelationalMemoryReviewRepository):
+    def claim_review_jobs_for_role(
+        self,
+        *,
+        owner_team_id: str,
+        owner_named_agent_type: str,
+        claimer_agent_id: str,
+        limit: int = 10,
+        claim_ttl_seconds: int = 300,
+    ) -> list[MemoryReviewJobRow]:
+        now = utc_now_iso()
+        claim_seconds = datetime.now(timezone.utc).timestamp() + max(1, claim_ttl_seconds)
+        claim_expires_at = datetime.fromtimestamp(claim_seconds, tz=timezone.utc).isoformat()
+        with self._connect() as conn:
+            begin_row_claim(conn, self._dialect)
+            rows = conn.execute(
+                f"""
+                SELECT review_job_id
+                FROM memory_review_jobs
+                WHERE owner_team_id = {self._dialect.bind}
+                  AND owner_named_agent_type = {self._dialect.bind}
+                  AND status = 'queued'
+                ORDER BY created_at ASC
+                LIMIT {self._dialect.bind}{self._dialect.for_update_skip_locked}
+                """,
+                (owner_team_id, owner_named_agent_type, limit),
+            ).fetchall()
+            claimed_ids = [str(row["review_job_id"]) for row in rows]
+            for review_job_id in claimed_ids:
+                conn.execute(
+                    f"""
+                    UPDATE memory_review_jobs
+                    SET status = 'claimed',
+                        claim_owner_agent_id = {self._dialect.bind},
+                        claim_expires_at = {self._dialect.bind},
+                        error_text = NULL,
+                        updated_at = {self._dialect.bind}
+                    WHERE review_job_id = {self._dialect.bind}
+                    """,
+                    (claimer_agent_id, claim_expires_at, now, review_job_id),
+                )
+            conn.commit()
+        return [row for row in (self.get_review_job(job_id) for job_id in claimed_ids) if row is not None]
+
+    def claim_review_job(
+        self,
+        review_job_id: str,
+        *,
+        owner_team_id: str,
+        owner_named_agent_type: str,
+        claimer_agent_id: str,
+        claim_ttl_seconds: int = 300,
+    ) -> Optional[MemoryReviewJobRow]:
+        """Claim queued work atomically. Expired ownership requires cleanup review, not replay."""
+        now = utc_now_iso()
+        claim_seconds = datetime.now(timezone.utc).timestamp() + max(1, claim_ttl_seconds)
+        claim_expires_at = datetime.fromtimestamp(claim_seconds, tz=timezone.utc).isoformat()
+        with self._connect() as conn:
+            begin_row_claim(conn, self._dialect)
+            row = conn.execute(
+                f"""
+                SELECT review_job_id
+                FROM memory_review_jobs
+                WHERE review_job_id = {self._dialect.bind}
+                  AND owner_team_id = {self._dialect.bind}
+                  AND owner_named_agent_type = {self._dialect.bind}
+                  AND status = 'queued'{self._dialect.for_update_skip_locked}
+                """,
+                (review_job_id, owner_team_id, owner_named_agent_type),
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return None
+            conn.execute(
+                f"""
+                UPDATE memory_review_jobs
+                SET status = 'claimed',
+                    claim_owner_agent_id = {self._dialect.bind},
+                    claim_expires_at = {self._dialect.bind},
+                    error_text = NULL,
+                    updated_at = {self._dialect.bind}
+                WHERE review_job_id = {self._dialect.bind}
+                """,
+                (claimer_agent_id, claim_expires_at, now, review_job_id),
+            )
+            conn.commit()
+        return self.get_review_job(review_job_id)
+
+
+class SqliteMemoryReviewRepository(SqliteRepositoryMixin, _RelationalMemoryReviewRepository):
     """SQLite lifecycle and database-specific operations."""
 
-    _dialect = SQLITE
-
-    def __init__(self, db_path: str, logger: Optional[logging.Logger] = None):
-        self._db_path = db_path
-        self._logger = logger or logging.getLogger(__name__)
-        ensure_storage_parent_dir(self._db_path)
-        self._init_schema()
+    _sqlite_row_factory = sqlite3.Row
 
 
-    def _connect(self) -> sqlite3.Connection:
-        return connect_sqlite(self._db_path, logger=self._logger, row_factory=sqlite3.Row)
-
-
-    def claim_review_jobs_for_role(
-        self,
-        *,
-        owner_team_id: str,
-        owner_named_agent_type: str,
-        claimer_agent_id: str,
-        limit: int = 10,
-        claim_ttl_seconds: int = 300,
-    ) -> list[MemoryReviewJobRow]:
-        now = utc_now_iso()
-        claim_seconds = datetime.now(timezone.utc).timestamp() + max(1, claim_ttl_seconds)
-        claim_expires_at = datetime.fromtimestamp(claim_seconds, tz=timezone.utc).isoformat()
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            rows = conn.execute(
-                f"""
-                SELECT review_job_id
-                FROM memory_review_jobs
-                WHERE owner_team_id = {self._dialect.bind}
-                  AND owner_named_agent_type = {self._dialect.bind}
-                  AND status = 'queued'
-                ORDER BY created_at ASC
-                LIMIT {self._dialect.bind}
-                """,
-                (owner_team_id, owner_named_agent_type, limit),
-            ).fetchall()
-            claimed_ids = [str(row["review_job_id"]) for row in rows]
-            for review_job_id in claimed_ids:
-                conn.execute(
-                    f"""
-                    UPDATE memory_review_jobs
-                    SET status = 'claimed',
-                        claim_owner_agent_id = {self._dialect.bind},
-                        claim_expires_at = {self._dialect.bind},
-                        error_text = NULL,
-                        updated_at = {self._dialect.bind}
-                    WHERE review_job_id = {self._dialect.bind}
-                    """,
-                    (claimer_agent_id, claim_expires_at, now, review_job_id),
-                )
-            conn.commit()
-        return [row for row in (self.get_review_job(job_id) for job_id in claimed_ids) if row is not None]
-
-
-    def claim_review_job(
-        self,
-        review_job_id: str,
-        *,
-        owner_team_id: str,
-        owner_named_agent_type: str,
-        claimer_agent_id: str,
-        claim_ttl_seconds: int = 300,
-    ) -> Optional[MemoryReviewJobRow]:
-        """Claim queued work. Expired ownership requires cleanup review, not replay."""
-        now = utc_now_iso()
-        claim_seconds = datetime.now(timezone.utc).timestamp() + max(1, claim_ttl_seconds)
-        claim_expires_at = datetime.fromtimestamp(claim_seconds, tz=timezone.utc).isoformat()
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                f"""
-                SELECT review_job_id
-                FROM memory_review_jobs
-                WHERE review_job_id = {self._dialect.bind}
-                  AND owner_team_id = {self._dialect.bind}
-                  AND owner_named_agent_type = {self._dialect.bind}
-                  AND status = 'queued'
-                """,
-                (review_job_id, owner_team_id, owner_named_agent_type),
-            ).fetchone()
-            if row is None:
-                conn.commit()
-                return None
-            conn.execute(
-                f"""
-                UPDATE memory_review_jobs
-                SET status = 'claimed',
-                    claim_owner_agent_id = {self._dialect.bind},
-                    claim_expires_at = {self._dialect.bind},
-                    error_text = NULL,
-                    updated_at = {self._dialect.bind}
-                WHERE review_job_id = {self._dialect.bind}
-                """,
-                (claimer_agent_id, claim_expires_at, now, review_job_id),
-            )
-            conn.commit()
-        return self.get_review_job(review_job_id)
-
-
-class PostgresMemoryReviewRepository(_RelationalMemoryReviewRepository):
+class PostgresMemoryReviewRepository(PostgresRepositoryMixin, _RelationalMemoryReviewRepository):
     """Postgres implementation for durable pinned-memory review jobs."""
 
-    _dialect = POSTGRES
-
-    def __init__(self, dsn: str, logger: Optional[logging.Logger] = None):
-        self._dsn = dsn
-        self._db_path = ""
-        self._logger = logger or logging.getLogger(__name__)
-        validate_postgres_connection(self._dsn)
-        self._init_schema()
-
-    def _connect(self) -> PostgresConnection:
-        return connect_postgres(self._dsn, write_lock_key=MEMORY_REVIEW_WRITE_LOCK_KEY)
-
-    def claim_review_jobs_for_role(
-        self,
-        *,
-        owner_team_id: str,
-        owner_named_agent_type: str,
-        claimer_agent_id: str,
-        limit: int = 10,
-        claim_ttl_seconds: int = 300,
-    ) -> list[MemoryReviewJobRow]:
-        now = utc_now_iso()
-        claim_seconds = datetime.now(timezone.utc).timestamp() + max(1, claim_ttl_seconds)
-        claim_expires_at = datetime.fromtimestamp(claim_seconds, tz=timezone.utc).isoformat()
-        with self._connect() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT review_job_id
-                FROM memory_review_jobs
-                WHERE owner_team_id = {self._dialect.bind}
-                  AND owner_named_agent_type = {self._dialect.bind}
-                  AND status = 'queued'
-                ORDER BY created_at ASC
-                LIMIT {self._dialect.bind}
-                FOR UPDATE SKIP LOCKED
-                """,
-                (owner_team_id, owner_named_agent_type, limit),
-            ).fetchall()
-            claimed_ids = [str(row["review_job_id"]) for row in rows]
-            for review_job_id in claimed_ids:
-                conn.execute(
-                    f"""
-                    UPDATE memory_review_jobs
-                    SET status = 'claimed',
-                        claim_owner_agent_id = {self._dialect.bind},
-                        claim_expires_at = {self._dialect.bind},
-                        error_text = NULL,
-                        updated_at = {self._dialect.bind}
-                    WHERE review_job_id = {self._dialect.bind}
-                    """,
-                    (claimer_agent_id, claim_expires_at, now, review_job_id),
-                )
-            conn.commit()
-        return [row for row in (self.get_review_job(job_id) for job_id in claimed_ids) if row is not None]
-
-    def claim_review_job(
-        self,
-        review_job_id: str,
-        *,
-        owner_team_id: str,
-        owner_named_agent_type: str,
-        claimer_agent_id: str,
-        claim_ttl_seconds: int = 300,
-    ) -> Optional[MemoryReviewJobRow]:
-        """Atomically claim one specific job without claiming unrelated role backlog."""
-        now = utc_now_iso()
-        claim_seconds = datetime.now(timezone.utc).timestamp() + max(1, claim_ttl_seconds)
-        claim_expires_at = datetime.fromtimestamp(claim_seconds, tz=timezone.utc).isoformat()
-        with self._connect() as conn:
-            row = conn.execute(
-                f"""
-                SELECT review_job_id
-                FROM memory_review_jobs
-                WHERE review_job_id = {self._dialect.bind}
-                  AND owner_team_id = {self._dialect.bind}
-                  AND owner_named_agent_type = {self._dialect.bind}
-                  AND status = 'queued'
-                FOR UPDATE SKIP LOCKED
-                """,
-                (review_job_id, owner_team_id, owner_named_agent_type),
-            ).fetchone()
-            if row is None:
-                conn.commit()
-                return None
-            conn.execute(
-                f"""
-                UPDATE memory_review_jobs
-                SET status = 'claimed',
-                    claim_owner_agent_id = {self._dialect.bind},
-                    claim_expires_at = {self._dialect.bind},
-                    error_text = NULL,
-                    updated_at = {self._dialect.bind}
-                WHERE review_job_id = {self._dialect.bind}
-                """,
-                (claimer_agent_id, claim_expires_at, now, review_job_id),
-            )
-            conn.commit()
-        return self.get_review_job(review_job_id)
+    _postgres_write_lock_key = MEMORY_REVIEW_WRITE_LOCK_KEY
 
 
 def create_memory_review_repository(
@@ -930,16 +820,108 @@ def create_memory_review_repository(
     *,
     logger: Optional[logging.Logger] = None,
 ) -> MemoryReviewRepository:
-    capabilities = describe_storage_capabilities(storage_settings)
-    require_repository_backend(
+    return create_backend_repository(
         storage_settings,
         repository_name="MemoryReviewRepository",
-        capability_supported=capabilities.supports_runtime_repositories,
+        sqlite_cls=SqliteMemoryReviewRepository,
+        postgres_cls=PostgresMemoryReviewRepository,
+        logger=logger,
     )
-    if storage_settings.backend == STORAGE_BACKEND_SQLITE and storage_settings.sqlite_path:
-        return SqliteMemoryReviewRepository(storage_settings.sqlite_path, logger=logger)
-    if storage_settings.backend == STORAGE_BACKEND_POSTGRES and storage_settings.postgres_dsn:
-        return PostgresMemoryReviewRepository(storage_settings.postgres_dsn, logger=logger)
-    raise NotImplementedError(
-        f"MemoryReviewRepository has no implementation for backend {storage_settings.backend!r}."
+
+
+def delete_memory_review_jobs_for_conversation_turns_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    conversation_id: str,
+    through_turn_index: int,
+) -> int:
+    """Delete ``memory_review_jobs`` rows for cleaned-up conversation turns inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here.
+    Note: ``MemoryReviewRepository`` serializes job creation via
+    ``MEMORY_REVIEW_WRITE_LOCK_KEY``; history cleanup runs without that
+    advisory lock, and no advisory lock is added here. History cleanup calls
+    this after deleting the conversation tables for the same turns.
+    """
+
+    p = dialect.bind
+    cur = conn.execute(
+        f"DELETE FROM memory_review_jobs WHERE conversation_id = {p} AND turn_index <= {p}",
+        (conversation_id, through_turn_index),
     )
+    return max(0, int(cur.rowcount or 0))
+
+
+def update_memory_review_job_status_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    review_job_id: str,
+    status: str,
+    error_text: str,
+    updated_at: str,
+) -> int:
+    """Update a ``memory_review_jobs`` row's status during review cleanup inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers (``MemoryReviewCleanupRepository.transaction``) hold
+    ``LOCK TABLE memory_review_jobs, memory_review_cleanup_events IN SHARE ROW
+    EXCLUSIVE MODE`` rather than ``MEMORY_REVIEW_WRITE_LOCK_KEY``, and no extra
+    advisory lock is acquired here.
+    """
+
+    p = dialect.bind
+    cur = conn.execute(
+        f"UPDATE memory_review_jobs SET status={p}, error_text={p}, updated_at={p} "
+        f"WHERE review_job_id={p} AND owner_team_id={p}",
+        (status, error_text, updated_at, review_job_id, team_id),
+    )
+    return max(0, int(cur.rowcount or 0))
+
+
+def delete_memory_review_job_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    review_job_id: str,
+) -> int:
+    """Delete one purged ``memory_review_jobs`` row inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers (``MemoryReviewCleanupRepository.transaction``) hold
+    ``LOCK TABLE memory_review_jobs, memory_review_cleanup_events IN SHARE ROW
+    EXCLUSIVE MODE`` rather than ``MEMORY_REVIEW_WRITE_LOCK_KEY``, and no extra
+    advisory lock is acquired here.
+    """
+
+    p = dialect.bind
+    cur = conn.execute(
+        f"DELETE FROM memory_review_jobs WHERE owner_team_id={p} AND review_job_id={p}",
+        (team_id, review_job_id),
+    )
+    return max(0, int(cur.rowcount or 0))
+
+
+def delete_memory_review_jobs_by_ids_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    review_job_ids: Sequence[str],
+) -> int:
+    """Delete ``memory_review_jobs`` rows matching ``review_job_ids`` inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here.
+    Note: ``PersonDepartureRepository.delete_memory_review_jobs`` runs without
+    ``MEMORY_REVIEW_WRITE_LOCK_KEY``; no extra advisory lock is acquired here.
+    """
+
+    p = dialect.bind
+    total = 0
+    for job_id in review_job_ids:
+        cur = conn.execute(f"DELETE FROM memory_review_jobs WHERE review_job_id={p}", (job_id,))
+        total += max(0, int(cur.rowcount or 0))
+    return total

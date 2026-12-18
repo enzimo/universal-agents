@@ -39,6 +39,10 @@ import json
 import logging
 from typing import Any, Mapping, Optional, Sequence
 
+from storage.row_codecs import (
+    json_dumps_compact_unicode as _json_dumps,
+    json_loads_dict as _json_loads_dict,
+)
 from storage.sql_dialect import POSTGRES, SqlDialect
 from storage.table_columns import ensure_column
 
@@ -109,22 +113,6 @@ _LABEL_OPEN_STATES_SQL = "('open', 'standin', 'waiting')"
 
 def _utc_now_iso(now: Optional[str] = None) -> str:
     return now or datetime.now(timezone.utc).isoformat()
-
-
-def _json_dumps(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-
-
-def _json_loads_dict(raw: Any) -> dict[str, Any]:
-    if not raw:
-        return {}
-    if isinstance(raw, dict):
-        return dict(raw)
-    try:
-        parsed = json.loads(str(raw))
-        return parsed if isinstance(parsed, dict) else {}
-    except (ValueError, TypeError):
-        return {}
 
 
 def _json_loads_list(raw: Any) -> list[dict[str, Any]]:

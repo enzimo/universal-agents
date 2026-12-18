@@ -1298,8 +1298,8 @@ def test_f2_postgres_dialect_database_row_hermetic_all_owners(
             return self._inner.commit()
 
         def execute(self, sql: str, params=()):
-            # Emulate PostgreSQL information_schema, %s binds, and FOR UPDATE on top of SQLite.
-            if "information_schema.tables" in sql:
+            # Emulate PostgreSQL pg_catalog/information_schema, %s binds, and FOR UPDATE on top of SQLite.
+            if "information_schema.tables" in sql or "pg_catalog.pg_class" in sql:
                 cur = self._inner.execute(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
                     tuple(params),

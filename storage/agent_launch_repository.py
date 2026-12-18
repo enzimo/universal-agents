@@ -6,7 +6,6 @@ reservation. A timeout never makes an unknown live process safe to replace.
 
 from __future__ import annotations
 
-import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -19,10 +18,9 @@ from custom_messages.contracts.schedule_worker_v1 import (
 )
 from dataclasses import dataclass
 from storage.config import StorageSettings
-from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
+from storage.repository_base import DualBackendStore
 from storage.schema_setup import begin_schema_setup
-from storage.sql_dialect import POSTGRES, SQLITE
-from storage.sqlite_connection import connect_sqlite
+from storage.sql_dialect import POSTGRES
 from storage.database_clock import database_now
 
 ACTIVE_LAUNCH_STATES = frozenset(
@@ -85,13 +83,12 @@ LAUNCH_CONFLICT_CODES = frozenset(
 )
 
 
-class AgentLaunchRepository:
+class AgentLaunchRepository(DualBackendStore):
     def __init__(self, settings: StorageSettings) -> None:
-        self.settings = settings
-        self.dialect = POSTGRES if settings.postgres_dsn else SQLITE
-        if not settings.postgres_dsn and not settings.sqlite_path:
-            raise ValueError("Launch custody requires configured storage.")
-        ensure_storage_parent_dir(settings.sqlite_path)
+        self._init_storage(
+            settings,
+            missing_storage_message="Launch custody requires configured storage.",
+        )
         with self._connect() as conn:
             begin_schema_setup(conn, __name__)
             conn.execute(
@@ -108,11 +105,6 @@ class AgentLaunchRepository:
                 "CREATE INDEX IF NOT EXISTS agent_launch_team_state ON agent_launches(team_id, state, created_at)"
             )
             conn.commit()
-
-    def _connect(self) -> Any:
-        if self.settings.postgres_dsn:
-            return connect_postgres(self.settings.postgres_dsn)
-        return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row)
 
     def _lock_team(self, conn: Any, team_id: str) -> None:
         p = self.dialect.bind

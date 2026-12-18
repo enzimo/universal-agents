@@ -45,7 +45,7 @@ from storage.retention_rules import (
     RetentionRule,
     RetentionSettingGroup,
 )
-from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
+from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect, table_exists as _dialect_table_exists
 from storage.sqlite_connection import (
     DEFAULT_INCREMENTAL_VACUUM_PAGES,
     connect_sqlite,
@@ -248,19 +248,7 @@ def connect_for_retention(
 def table_exists(conn: Any, dialect: SqlDialect, table_name: str) -> bool:
     """Return True when ``table_name`` exists on SQLite or PostgreSQL (current schema)."""
 
-    p = dialect.bind
-    if dialect == POSTGRES:
-        row = conn.execute(
-            f"SELECT 1 FROM information_schema.tables "
-            f"WHERE table_schema = current_schema() AND table_name = {p} LIMIT 1",
-            (table_name,),
-        ).fetchone()
-    else:
-        row = conn.execute(
-            f"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = {p} LIMIT 1",
-            (table_name,),
-        ).fetchone()
-    return row is not None
+    return _dialect_table_exists(conn, dialect, table_name)
 
 
 def column_exists(conn: Any, dialect: SqlDialect, table_name: str, column_name: str) -> bool:

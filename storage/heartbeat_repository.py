@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from storage.read_only import repositories_are_read_only
 
-from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
+from storage.sql_dialect import POSTGRES, SqlDialect
 
 import logging
 import sqlite3
@@ -27,8 +27,6 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timezone
 from typing import Any, Optional, Protocol
-
-from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 
 from custom_messages.enums import ChangeRefusal
 from storage.change_ledger import (
@@ -51,15 +49,15 @@ from storage.heartbeat_changes import (
 
 from .config import StorageSettings
 from .postgres_connection import (
-    PostgresConnection,
-    connect_postgres,
     ensure_storage_parent_dir,
     redact_postgres_dsn,
-    validate_postgres_connection,
 )
-from .runtime import describe_storage_capabilities, require_repository_backend
+from .repository_base import (
+    PostgresRepositoryMixin,
+    SqliteRepositoryMixin,
+    create_backend_repository,
+)
 from .schema_setup import begin_schema_setup
-from .sqlite_connection import connect_sqlite
 from .table_columns import ensure_column
 
 
@@ -744,35 +742,14 @@ class _RelationalHeartbeatRepository(ABC):
             conn.commit()
 
 
-class SqliteHeartbeatRepository(_RelationalHeartbeatRepository):
+class SqliteHeartbeatRepository(SqliteRepositoryMixin, _RelationalHeartbeatRepository):
     """SQLite lifecycle and database-specific operations."""
 
-    _dialect = SQLITE
-
-    def __init__(self, db_path: str, logger: Optional[logging.Logger] = None):
-        self._db_path = db_path
-        self._logger = logger or logging.getLogger(__name__)
-        self._init_schema()
+    _sqlite_row_factory = sqlite3.Row
 
 
-    def _connect(self) -> sqlite3.Connection:
-        return connect_sqlite(self._db_path, logger=self._logger, row_factory=sqlite3.Row)
-
-
-class PostgresHeartbeatRepository(_RelationalHeartbeatRepository):
+class PostgresHeartbeatRepository(PostgresRepositoryMixin, _RelationalHeartbeatRepository):
     """Postgres implementation for canonical heartbeat persistence."""
-
-    _dialect = POSTGRES
-
-    def __init__(self, dsn: str, logger: Optional[logging.Logger] = None):
-        self._dsn = dsn
-        self._db_path = ""
-        self._logger = logger or logging.getLogger(__name__)
-        validate_postgres_connection(self._dsn)
-        self._init_schema()
-
-    def _connect(self) -> PostgresConnection:
-        return connect_postgres(self._dsn)
 
 
 def create_heartbeat_repository(
@@ -780,16 +757,10 @@ def create_heartbeat_repository(
     *,
     logger: Optional[logging.Logger] = None,
 ) -> HeartbeatRepository:
-    capabilities = describe_storage_capabilities(storage_settings)
-    require_repository_backend(
+    return create_backend_repository(
         storage_settings,
         repository_name="HeartbeatRepository",
-        capability_supported=capabilities.supports_runtime_repositories,
-    )
-    if storage_settings.backend == STORAGE_BACKEND_SQLITE and storage_settings.sqlite_path:
-        return SqliteHeartbeatRepository(storage_settings.sqlite_path, logger=logger)
-    if storage_settings.backend == STORAGE_BACKEND_POSTGRES and storage_settings.postgres_dsn:
-        return PostgresHeartbeatRepository(storage_settings.postgres_dsn, logger=logger)
-    raise NotImplementedError(
-        f"HeartbeatRepository has no implementation for backend {storage_settings.backend!r}."
+        sqlite_cls=SqliteHeartbeatRepository,
+        postgres_cls=PostgresHeartbeatRepository,
+        logger=logger,
     )

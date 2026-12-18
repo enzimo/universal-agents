@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from storage.read_only import repositories_are_read_only
 
-from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
+from storage.sql_dialect import SqlDialect, begin_row_claim, is_integrity_error
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -37,18 +37,18 @@ from custom_messages.contracts.execution_v1 import (
     TERMINAL_INTERACTIVE_SESSION_STATUSES,
     TERMINAL_RUN_ATTEMPT_STATUSES,
 )
-from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings
 from storage.postgres_connection import (
-    PostgresConnection,
-    connect_postgres,
     ensure_storage_parent_dir,
     redact_postgres_dsn,
-    validate_postgres_connection,
 )
-from storage.runtime import describe_storage_capabilities, require_repository_backend
+from storage.repository_base import (
+    PostgresRepositoryMixin,
+    SqliteRepositoryMixin,
+    create_backend_repository,
+)
+from storage.row_codecs import json_dumps_compact
 from storage.schema_setup import begin_schema_setup
-from storage.sqlite_connection import connect_sqlite
 from storage.table_columns import ensure_column
 
 
@@ -396,9 +396,7 @@ class ExecutionControlRepository(Protocol):
 
 
 def _json(model: BaseModel) -> str:
-    return json.dumps(
-        model.model_dump(mode="json"), sort_keys=True, separators=(",", ":")
-    )
+    return json_dumps_compact(model.model_dump(mode="json"))
 
 
 def _parse_datetime(value: Any) -> datetime:
@@ -440,31 +438,21 @@ class _RelationalExecutionControlRepository:
     # and iterates rows in the order returned by SQL ORDER BY (never re-sorting
     # in Python, whose code-point order can differ from PostgreSQL collations).
 
-    @staticmethod
-    def _begin_claim(connection: Any) -> None:
-        raise NotImplementedError
-
-    @staticmethod
-    def _row_lock_suffix() -> str:
-        raise NotImplementedError
-
-    @staticmethod
-    def _row_share_lock_suffix() -> str:
-        raise NotImplementedError
+    @classmethod
+    def _begin_claim(cls, connection: Any) -> None:
+        begin_row_claim(connection, cls._dialect)
 
     @classmethod
     def _lock_clause(cls) -> str:
-        suffix = cls._row_lock_suffix()
-        return f" {suffix}" if suffix else ""
+        return cls._dialect.for_update
 
     @classmethod
     def _share_lock_clause(cls) -> str:
-        suffix = cls._row_share_lock_suffix()
-        return f" {suffix}" if suffix else ""
+        return cls._dialect.for_share
 
     @staticmethod
     def _is_integrity_error(exc: Exception) -> bool:
-        raise NotImplementedError
+        return is_integrity_error(exc)
 
     def _setup_schema(self, connection: Any) -> None:
         begin_schema_setup(connection, __name__)
@@ -507,15 +495,23 @@ class _RelationalExecutionControlRepository:
         )
         connection.commit()
 
-    def _initialize_schema(self) -> None:
+    def _init_schema(self) -> None:
         if repositories_are_read_only():
             return
-        ensure_storage_parent_dir(self._db_path)
+        if self._dialect.is_sqlite:
+            ensure_storage_parent_dir(self._db_path)
         with self._connect() as connection:
             self._setup_schema(connection)
-        self._logger.info(
-            "SQLite execution control repository initialized at %s", self._db_path
-        )
+        if self._dialect.is_postgres:
+            self._logger.info(
+                "Postgres execution control repository initialized at %s",
+                redact_postgres_dsn(self._dsn),
+            )
+        else:
+            self._logger.info(
+                "SQLite execution control repository initialized at %s",
+                self._db_path,
+            )
 
     def current_time_utc(self) -> datetime:
         """Return the persistence authority's clock for scheduling and leases."""
@@ -1251,6 +1247,14 @@ class _RelationalExecutionControlRepository:
                 (record.status.value, _json(record), record_id),
             )
 
+    _IMMUTABLE_TABLES: frozenset[str] = frozenset(
+        {
+            "execution_code_artifacts",
+            "execution_build_attestations",
+            "execution_revisions",
+        }
+    )
+
     def _put_immutable(
         self,
         *,
@@ -1260,6 +1264,8 @@ class _RelationalExecutionControlRepository:
         model: _ModelT,
         model_type: type[_ModelT],
     ) -> _ModelT:
+        if table not in self._IMMUTABLE_TABLES:
+            raise ValueError(f"Table {table!r} is not an allowed immutable execution table.")
         payload = _json(model)
         with self._connect() as connection:
             connection.execute(
@@ -2518,10 +2524,10 @@ class _RelationalExecutionControlRepository:
         return f"""
             SELECT record_json FROM execution_run_attempts
              WHERE team_id = {cls._dialect.bind}
-               AND status IN ({cls._dialect.bind}, {cls._dialect.bind}, {cls._dialect.bind}, {cls._dialect.bind})
+               AND status IN ({cls._dialect.placeholders(4)})
                AND (lease_owner IS NULL OR lease_expires_at_utc IS NULL OR lease_expires_at_utc <= {cls._dialect.bind})
              ORDER BY scheduled_for_utc, run_id
-             LIMIT 1
+             LIMIT 1{cls._dialect.for_update_skip_locked}
         """
 
     @staticmethod
@@ -2563,79 +2569,22 @@ class _RelationalExecutionControlRepository:
             raise StaleExecutionFence("Run attempt lease or fence is stale.")
 
 
-class SqliteExecutionControlRepository(_RelationalExecutionControlRepository):
+class SqliteExecutionControlRepository(SqliteRepositoryMixin, _RelationalExecutionControlRepository):
     """SQLite lifecycle and database-specific operations."""
 
-    _dialect = SQLITE
-
-    def __init__(self, db_path: str, logger: logging.Logger | None = None):
-        self._db_path = db_path
-        self._logger = logger or logging.getLogger(__name__)
-        self._initialize_schema()
-
-    def _connect(self) -> sqlite3.Connection | PostgresConnection:
-        return connect_sqlite(
-            self._db_path, logger=self._logger, row_factory=sqlite3.Row
-        )
-
-    @staticmethod
-    def _begin_claim(connection: Any) -> None:
-        connection.execute("BEGIN IMMEDIATE")
-
-    @staticmethod
-    def _row_lock_suffix() -> str:
-        return ""
-
-    @staticmethod
-    def _row_share_lock_suffix() -> str:
-        return ""
-
-    @staticmethod
-    def _is_integrity_error(exc: Exception) -> bool:
-        return isinstance(exc, sqlite3.IntegrityError)
+    _sqlite_row_factory = sqlite3.Row
 
 
-class PostgresExecutionControlRepository(_RelationalExecutionControlRepository):
+class PostgresExecutionControlRepository(PostgresRepositoryMixin, _RelationalExecutionControlRepository):
     """Postgres implementation for horizontally scaled execution controllers."""
 
-    _dialect = POSTGRES
-
     def __init__(self, dsn: str, logger: logging.Logger | None = None):
-        self._dsn = dsn
-        self._db_path = ""
-        self._logger = logger or logging.getLogger(__name__)
         if repositories_are_read_only():
+            self._dsn = dsn
+            self._db_path = ""
+            self._logger = logger or logging.getLogger(self.__class__.__module__)
             return
-        validate_postgres_connection(dsn)
-        with self._connect() as connection:
-            self._setup_schema(connection)
-        self._logger.info(
-            "Postgres execution control repository initialized at %s",
-            redact_postgres_dsn(dsn),
-        )
-
-    def _connect(self) -> PostgresConnection:
-        return connect_postgres(self._dsn)
-
-    @staticmethod
-    def _begin_claim(connection: Any) -> None:
-        del connection
-
-    @staticmethod
-    def _row_lock_suffix() -> str:
-        return "FOR UPDATE"
-
-    @staticmethod
-    def _row_share_lock_suffix() -> str:
-        return "FOR SHARE"
-
-    @classmethod
-    def _claim_select_sql(cls) -> str:
-        return f"{super()._claim_select_sql().rstrip()} FOR UPDATE SKIP LOCKED"
-
-    @staticmethod
-    def _is_integrity_error(exc: Exception) -> bool:
-        return exc.__class__.__name__ in {"IntegrityError", "UniqueViolation"}
+        super().__init__(dsn, logger=logger)
 
 
 def create_execution_control_repository(
@@ -2643,28 +2592,12 @@ def create_execution_control_repository(
     *,
     logger: logging.Logger | None = None,
 ) -> ExecutionControlRepository:
-    capabilities = describe_storage_capabilities(storage_settings)
-    require_repository_backend(
+    return create_backend_repository(
         storage_settings,
         repository_name="ExecutionControlRepository",
-        capability_supported=capabilities.supports_runtime_repositories,
-    )
-    if (
-        storage_settings.backend == STORAGE_BACKEND_SQLITE
-        and storage_settings.sqlite_path
-    ):
-        return SqliteExecutionControlRepository(
-            storage_settings.sqlite_path, logger=logger
-        )
-    if (
-        storage_settings.backend == STORAGE_BACKEND_POSTGRES
-        and storage_settings.postgres_dsn
-    ):
-        return PostgresExecutionControlRepository(
-            storage_settings.postgres_dsn, logger=logger
-        )
-    raise NotImplementedError(
-        f"ExecutionControlRepository has no implementation for backend {storage_settings.backend!r}."
+        sqlite_cls=SqliteExecutionControlRepository,
+        postgres_cls=PostgresExecutionControlRepository,
+        logger=logger,
     )
 
 
@@ -2823,4 +2756,35 @@ __all__ = [
     "SqliteExecutionControlRepository",
     "StaleExecutionFence",
     "create_execution_control_repository",
+    "delete_run_attempts_in_tx",
 ]
+
+
+def delete_run_attempts_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    run_ids: Sequence[str],
+    *,
+    chunk_size: int = 200,
+) -> int:
+    """Delete terminal ``execution_run_attempts`` rows by ``run_id`` inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here
+    and acquire no extra advisory lock.
+    """
+
+    ids = [str(run_id) for run_id in run_ids if run_id]
+    if not ids:
+        return 0
+    total = 0
+    step = max(1, int(chunk_size))
+    for i in range(0, len(ids), step):
+        chunk = ids[i : i + step]
+        placeholders = ", ".join(dialect.bind for _ in chunk)
+        cur = conn.execute(
+            f"DELETE FROM execution_run_attempts WHERE run_id IN ({placeholders})",
+            tuple(chunk),
+        )
+        total += int(cur.rowcount or 0)
+    return total

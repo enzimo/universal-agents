@@ -125,20 +125,20 @@ from storage.operation_outcomes import (
     save_refusal,
     stored_outcome,
 )
-from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
+from storage.sql_dialect import SqlDialect, pg_advisory_xact_lock
 
-from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
 from .postgres_connection import (
     KNOWLEDGE_WRITE_LOCK_KEY,
     DatabaseRow,
-    PostgresConnection,
-    connect_postgres,
     ensure_storage_parent_dir,
-    validate_postgres_connection,
 )
-from .runtime import describe_storage_capabilities, require_repository_backend
-from .sqlite_connection import connect_sqlite
+from .repository_base import (
+    PostgresRepositoryMixin,
+    SqliteRepositoryMixin,
+    create_backend_repository,
+)
+from .row_codecs import chunks
 
 KnowledgeDatabaseRow = sqlite3.Row | DatabaseRow
 
@@ -2622,8 +2622,8 @@ def _require_transfer_table(table: str) -> None:
 
 
 def _id_chunks(values: list[str], size: int = 400) -> Iterator[list[str]]:
-    for index in range(0, len(values), size):
-        yield values[index : index + size]
+    for batch in chunks(values, size):
+        yield list(batch)
 
 
 def _page_values(
@@ -2747,18 +2747,10 @@ def _contribution_actor(contribution: KnowledgeContribution) -> KnowledgeActor:
     )
 
 
-class SqliteKnowledgeRepository(_RelationalKnowledgeRepository):
+class SqliteKnowledgeRepository(SqliteRepositoryMixin, _RelationalKnowledgeRepository):
     """SQLite: FTS5 over the page rows (external content), kept in sync by triggers."""
 
-    _dialect = SQLITE
-
-    def __init__(self, db_path: str, logger: Optional[logging.Logger] = None):
-        self._db_path = db_path
-        self._logger = logger or logging.getLogger(__name__)
-        self._init_schema()
-
-    def _connect(self) -> sqlite3.Connection:
-        return connect_sqlite(self._db_path, logger=self._logger, row_factory=sqlite3.Row)
+    _sqlite_row_factory = sqlite3.Row
 
     def _search_index_statements(self) -> list[str]:
         columns = "title, summary, tags_json, body"
@@ -2823,23 +2815,11 @@ class SqliteKnowledgeRepository(_RelationalKnowledgeRepository):
         return int(row["total"])
 
 
-class PostgresKnowledgeRepository(_RelationalKnowledgeRepository):
+class PostgresKnowledgeRepository(PostgresRepositoryMixin, _RelationalKnowledgeRepository):
     """PostgreSQL: a ``tsvector`` side table kept in sync by a trigger, with a GIN index."""
 
-    _dialect = POSTGRES
-
-    def __init__(self, dsn: str, logger: Optional[logging.Logger] = None):
-        self._dsn = dsn
-        self._db_path = ""
-        self._logger = logger or logging.getLogger(__name__)
-        validate_postgres_connection(self._dsn)
-        self._init_schema()
-
-    def _connect(self) -> PostgresConnection:
-        return connect_postgres(self._dsn)
-
     def _take_write_lock(self, conn: Any) -> None:
-        conn.execute("SELECT pg_advisory_xact_lock(%s)", (KNOWLEDGE_WRITE_LOCK_KEY,))
+        pg_advisory_xact_lock(conn, self._dialect, KNOWLEDGE_WRITE_LOCK_KEY)
 
     def _begin_read_snapshot(self, conn: Any) -> None:
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -2927,14 +2907,10 @@ def create_knowledge_repository(
     *,
     logger: Optional[logging.Logger] = None,
 ) -> KnowledgeRepository:
-    capabilities = describe_storage_capabilities(storage_settings)
-    require_repository_backend(
+    return create_backend_repository(
         storage_settings,
         repository_name="KnowledgeRepository",
-        capability_supported=capabilities.supports_runtime_repositories,
+        sqlite_cls=SqliteKnowledgeRepository,
+        postgres_cls=PostgresKnowledgeRepository,
+        logger=logger,
     )
-    if storage_settings.backend == STORAGE_BACKEND_SQLITE and storage_settings.sqlite_path:
-        return SqliteKnowledgeRepository(storage_settings.sqlite_path, logger=logger)
-    if storage_settings.backend == STORAGE_BACKEND_POSTGRES and storage_settings.postgres_dsn:
-        return PostgresKnowledgeRepository(storage_settings.postgres_dsn, logger=logger)
-    raise NotImplementedError(f"KnowledgeRepository has no implementation for backend {storage_settings.backend!r}.")

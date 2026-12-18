@@ -12,7 +12,6 @@ the insert idempotent.
 from __future__ import annotations
 
 import logging
-import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
@@ -23,10 +22,8 @@ from custom_messages.contracts.worker_handback_v1 import (
     decode_worker_handback_record,
 )
 from storage.config import StorageSettings
-from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
+from storage.repository_base import DualBackendStore
 from storage.schema_setup import begin_schema_setup
-from storage.sql_dialect import POSTGRES, SQLITE
-from storage.sqlite_connection import connect_sqlite
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -74,13 +71,12 @@ HANDBACK_STATUSES = frozenset(
 )
 
 
-class WorkerHandbackRepository:
+class WorkerHandbackRepository(DualBackendStore):
     def __init__(self, settings: StorageSettings) -> None:
-        self.settings = settings
-        self.dialect = POSTGRES if settings.postgres_dsn else SQLITE
-        if not settings.postgres_dsn and not settings.sqlite_path:
-            raise ValueError("Worker handback records require configured storage.")
-        ensure_storage_parent_dir(settings.sqlite_path)
+        self._init_storage(
+            settings,
+            missing_storage_message="Worker handback records require configured storage.",
+        )
         with self._connect() as conn:
             begin_schema_setup(conn, __name__)
             conn.execute("""CREATE TABLE IF NOT EXISTS worker_task_handbacks (
@@ -99,11 +95,6 @@ class WorkerHandbackRepository:
                 "ON worker_task_handbacks(team_id, status, updated_at)"
             )
             conn.commit()
-
-    def _connect(self) -> Any:
-        if self.settings.postgres_dsn:
-            return connect_postgres(self.settings.postgres_dsn)
-        return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row)
 
     def record(
         self,

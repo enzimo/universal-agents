@@ -59,6 +59,14 @@ from storage.protocol1_replay_ledger import (
     lookup_replay,
     record_replay,
 )
+from storage.row_codecs import (
+    as_utc as _utc,
+    iso_utc_fixed as _iso_utc,
+    json_dumps_compact,
+    opt_iso_utc_fixed as _opt_iso,
+    opt_parse_utc_naive_local as _opt_parse_utc,
+    parse_utc_naive_local as _parse_utc,
+)
 from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.sqlite_connection import connect_sqlite
@@ -295,32 +303,10 @@ _SELECT_COLUMNS = """
 """
 
 
-def _utc(moment: datetime) -> datetime:
-    if moment.tzinfo is None:
-        return moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc)
-
-
-def _iso_utc(moment: datetime) -> str:
-    return _utc(moment).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
-def _opt_iso(moment: Optional[datetime]) -> Optional[str]:
-    return None if moment is None else _iso_utc(moment)
-
-
-def _parse_utc(raw: str) -> datetime:
-    return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).astimezone(timezone.utc)
-
-
-def _opt_parse_utc(raw: Any) -> Optional[datetime]:
-    return None if raw is None else _parse_utc(str(raw))
-
-
 def _json_dumps(value: Optional[Mapping[str, Any]]) -> Optional[str]:
     if value is None:
         return None
-    return json.dumps(dict(value), sort_keys=True, separators=(",", ":"))
+    return json_dumps_compact(dict(value))
 
 
 @dataclass(frozen=True)

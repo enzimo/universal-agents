@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
+from storage.sql_dialect import SqlDialect
 
 import hashlib
 import heapq
@@ -11,7 +11,6 @@ import logging
 import math
 from dataclasses import dataclass
 from collections.abc import Iterable, Iterator
-from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Protocol, Sequence
 
 from id_generation import new_id
@@ -25,12 +24,11 @@ except ImportError:  # pragma: no cover - depends on platform packaging
 
 from .config import StorageSettings
 from .postgres_connection import (
-    PostgresConnection,
-    connect_postgres,
     ensure_storage_parent_dir,
     redact_postgres_dsn,
-    validate_postgres_connection,
 )
+from .repository_base import PostgresRepositoryMixin, SqliteRepositoryMixin
+from .row_codecs import json_dumps_sorted, utc_now_iso
 from .runtime import describe_storage_capabilities, require_repository_backend
 from .schema_setup import begin_schema_setup
 from .sqlite_connection import connect_sqlite
@@ -38,14 +36,8 @@ from .table_columns import ensure_column, table_column_names
 from .sqlite_vec_support import load_sqlite_vec, serialize_float32
 
 
-def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
 def _json_dumps(value: Optional[Dict[str, Any] | List[Any]]) -> str:
-    if value is None:
-        value = {}
-    return json.dumps(value, sort_keys=True)
+    return json_dumps_sorted({} if value is None else value)
 
 
 def _normalize_name(value: str) -> str:
@@ -561,6 +553,8 @@ class _RelationalMemoryGraphRepository:
         self._rename_or_copy_column(conn, "memory_claims", "valid_from", "valid_from_utc", "TEXT")
         self._rename_or_copy_column(conn, "memory_claims", "invalid_after", "invalid_after_utc", "TEXT")
 
+    _MIGRATABLE_TABLES: frozenset[str] = frozenset({"memory_claims"})
+
     def _rename_or_copy_column(
         self,
         conn: sqlite3.Connection,
@@ -569,6 +563,8 @@ class _RelationalMemoryGraphRepository:
         new_column: str,
         definition: str,
     ) -> None:
+        if table not in self._MIGRATABLE_TABLES:
+            raise ValueError(f"Table {table!r} is not an allowed memory graph migration table.")
         columns = table_column_names(conn, table)
         if old_column not in columns:
             return
@@ -2800,10 +2796,8 @@ class _RelationalMemoryGraphRepository:
         )
 
 
-class SqliteMemoryGraphRepository(_RelationalMemoryGraphRepository):
+class SqliteMemoryGraphRepository(SqliteRepositoryMixin, _RelationalMemoryGraphRepository):
     """SQLite lifecycle and database-specific operations."""
-
-    _dialect = SQLITE
 
     def __init__(
         self,
@@ -2814,14 +2808,11 @@ class SqliteMemoryGraphRepository(_RelationalMemoryGraphRepository):
         vector_provider: str = SQLITE_VEC_PROVIDER,
         vector_require_extension: bool = True,
     ):
-        self._db_path = db_path
-        self._logger = logger or logging.getLogger(__name__)
         self._sqlite_vector_enabled = bool(vector_enabled)
         self._sqlite_vector_provider = str(vector_provider or SQLITE_VEC_PROVIDER).strip()
         self._sqlite_vector_require_extension = bool(vector_require_extension)
         self._sqlite_vec_version: Optional[str] = None
-        self._init_schema()
-
+        super().__init__(db_path, logger=logger)
 
     def _connect(self) -> sqlite3.Connection:
         return connect_sqlite(
@@ -2899,24 +2890,15 @@ class SqliteMemoryGraphRepository(_RelationalMemoryGraphRepository):
         )
 
 
-class PostgresMemoryGraphRepository(_RelationalMemoryGraphRepository):
+class PostgresMemoryGraphRepository(PostgresRepositoryMixin, _RelationalMemoryGraphRepository):
     """Postgres implementation for scoped memory graph persistence."""
 
-    _dialect = POSTGRES
-
     def __init__(self, dsn: str, logger: Optional[logging.Logger] = None):
-        self._dsn = dsn
-        self._db_path = ""
-        self._logger = logger or logging.getLogger(__name__)
         self._sqlite_vector_enabled = False
         self._sqlite_vector_provider = SQLITE_VEC_PROVIDER
         self._sqlite_vector_require_extension = False
         self._sqlite_vec_version = None
-        validate_postgres_connection(self._dsn)
-        self._init_schema()
-
-    def _connect(self) -> PostgresConnection:
-        return connect_postgres(self._dsn)
+        super().__init__(dsn, logger=logger)
 
     def search_entities_by_embedding(
         self,

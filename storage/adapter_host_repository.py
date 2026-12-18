@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 from storage.schema_setup import begin_schema_setup
-from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
+from storage.sql_dialect import SqlDialect
 
 import logging
 import sqlite3
 import threading
 from dataclasses import asdict
-from datetime import datetime, timezone
 from typing import Any, TypeVar
 
 from ua_kernel.adapter_host.domain import (
@@ -21,20 +20,17 @@ from ua_kernel.adapter_host.domain import (
     AdapterUploadRecord,
 )
 from ua_kernel.adapter_host.repository import AdapterHostRepository, AdapterHostRepositoryConflict
-from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings
 from storage.postgres_connection import (
     PostgresConnection,
-    connect_postgres,
     ensure_storage_parent_dir,
-    validate_postgres_connection,
 )
-from storage.runtime import describe_storage_capabilities, require_repository_backend
-from storage.sqlite_connection import connect_sqlite
-
-
-def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+from storage.repository_base import (
+    PostgresRepositoryMixin,
+    SqliteRepositoryMixin,
+    create_backend_repository,
+)
+from storage.row_codecs import utc_now_iso
 
 
 _RecordT = TypeVar("_RecordT")
@@ -992,41 +988,22 @@ class _RelationalAdapterHostRepository(AdapterHostRepository):
         return {"inbox": inbox, "outbox": outbox, "uploads": uploads}
 
 
-class SqliteAdapterHostRepository(_RelationalAdapterHostRepository):
+class SqliteAdapterHostRepository(SqliteRepositoryMixin, _RelationalAdapterHostRepository):
     """SQLite lifecycle and database-specific operations."""
 
-    _dialect = SQLITE
+    _sqlite_row_factory = sqlite3.Row
 
     def __init__(self, db_path: str, logger: logging.Logger | None = None) -> None:
-        self._db_path = db_path
-        self._logger = logger or logging.getLogger(__name__)
         self._lock = threading.RLock()
-        self._init_schema()
+        super().__init__(db_path, logger=logger)
 
 
-    def _connect(self) -> sqlite3.Connection | PostgresConnection:
-        return connect_sqlite(
-            self._db_path,
-            logger=self._logger,
-            row_factory=sqlite3.Row,
-        )
-
-
-class PostgresAdapterHostRepository(_RelationalAdapterHostRepository):
+class PostgresAdapterHostRepository(PostgresRepositoryMixin, _RelationalAdapterHostRepository):
     """Postgres implementation using the repository layer's SQL compatibility."""
 
-    _dialect = POSTGRES
-
     def __init__(self, dsn: str, logger: logging.Logger | None = None) -> None:
-        self._dsn = dsn
-        self._db_path = ""
-        self._logger = logger or logging.getLogger(__name__)
         self._lock = threading.RLock()
-        validate_postgres_connection(dsn)
-        self._init_schema()
-
-    def _connect(self) -> PostgresConnection:
-        return connect_postgres(self._dsn)
+        super().__init__(dsn, logger=logger)
 
 
 def create_adapter_host_repository(
@@ -1034,26 +1011,12 @@ def create_adapter_host_repository(
     *,
     logger: logging.Logger | None = None,
 ) -> AdapterHostRepository:
-    capabilities = describe_storage_capabilities(storage_settings)
-    require_repository_backend(
+    return create_backend_repository(
         storage_settings,
         repository_name="AdapterHostRepository",
-        capability_supported=capabilities.supports_runtime_repositories,
-    )
-    if (
-        storage_settings.backend == STORAGE_BACKEND_SQLITE
-        and storage_settings.sqlite_path
-    ):
-        return SqliteAdapterHostRepository(storage_settings.sqlite_path, logger=logger)
-    if (
-        storage_settings.backend == STORAGE_BACKEND_POSTGRES
-        and storage_settings.postgres_dsn
-    ):
-        return PostgresAdapterHostRepository(
-            storage_settings.postgres_dsn, logger=logger
-        )
-    raise NotImplementedError(
-        f"AdapterHostRepository has no implementation for backend {storage_settings.backend!r}."
+        sqlite_cls=SqliteAdapterHostRepository,
+        postgres_cls=PostgresAdapterHostRepository,
+        logger=logger,
     )
 
 

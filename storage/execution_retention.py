@@ -36,7 +36,7 @@ import os
 import stat
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +44,7 @@ from ua_kernel import safe_open
 from ua_kernel.artifact_locks import artifact_store_lock
 from custom_messages.contracts.execution_v1 import TERMINAL_RUN_ATTEMPT_STATUSES
 from storage.config import StorageSettings
+from storage.execution_control_repository import delete_run_attempts_in_tx
 from storage.retention_runner import (
     RetentionRuleContext,
     RetentionRuleHandler,
@@ -52,6 +53,7 @@ from storage.retention_runner import (
     storage_dialect,
     table_exists,
 )
+from storage.row_codecs import parse_utc_str_optional as _parse_iso_utc
 from storage.sql_dialect import SqlDialect
 
 logger = logging.getLogger(__name__)
@@ -102,22 +104,7 @@ def build_execution_retention_handlers(
 
 
 def _placeholders(dialect: SqlDialect, count: int) -> str:
-    return ", ".join([dialect.bind] * count)
-
-
-def _parse_iso_utc(raw: Any) -> datetime | None:
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    text = raw.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+    return dialect.placeholders(count)
 
 
 def _empty_outcome(ctx: RetentionRuleContext) -> RetentionRuleOutcome:
@@ -197,14 +184,7 @@ def _prune_execution_run_attempts(
         elif eligible_ids:
             with connect_for_retention(settings) as conn:
                 conn.begin_write()
-                for i in range(0, len(eligible_ids), 200):
-                    chunk = eligible_ids[i : i + 200]
-                    cur = conn.execute(
-                        f"DELETE FROM execution_run_attempts "
-                        f"WHERE run_id IN ({_placeholders(dialect, len(chunk))})",
-                        tuple(chunk),
-                    )
-                    total_rows += int(cur.rowcount or 0)
+                total_rows += delete_run_attempts_in_tx(conn, dialect, eligible_ids, chunk_size=200)
                 conn.commit()
         batches += 1
         if len(rows) < scan_limit:

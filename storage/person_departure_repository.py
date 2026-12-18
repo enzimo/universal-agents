@@ -39,7 +39,6 @@ import contextlib
 import json
 import logging
 import re
-import sqlite3
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -68,6 +67,7 @@ from storage.knowledge_repository import (
     KNOWLEDGE_RECEIPTS_PERSON_COLUMN,
     KNOWLEDGE_RECEIPTS_TABLE,
 )
+from storage.memory_review_repository import delete_memory_review_jobs_by_ids_in_tx
 from storage.change_ledger_schema import (
     CHANGE_CASES_TABLE,
     CHANGE_LEDGER_TABLE,
@@ -79,15 +79,32 @@ from storage.config import StorageSettings
 from storage.coordination_repository import delete_person_coordination_records
 from storage.operation_outcomes import OUTCOME_PERSON_COLUMN, OUTCOMES_TABLE
 from storage.pinned_memory_repository import USERMEM_BANK
-from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
+from storage.postgres_connection import connect_postgres
+from storage.repository_base import DualBackendStore
 from storage.schema_setup import begin_schema_setup
-from storage.sql_dialect import POSTGRES, SQLITE
-from storage.sqlite_connection import connect_sqlite
+from storage.sql_dialect import POSTGRES, SQLITE, table_exists
 from storage.table_columns import table_column_names
 
 logger = logging.getLogger(__name__)
 
 _IDENTIFIER = re.compile(r"^[a-z_][a-z0-9_]*$")
+# Exact set of tables whose rows ``hold_person_records`` moves into ``person_held_rows``.
+# ``_restore_row`` refuses any ``source_table`` outside this set so the hold-restore
+# INSERT can never write into unheld tables.
+_HOLDABLE_TABLES: frozenset[str] = frozenset(
+    {
+        "pinned_memory_facts_active",
+        "pinned_memory_fact_events",
+        "conversation_task_links",
+        "conversation_context_epochs",
+        "conversation_thread_tags",
+        "conversation_turn_tags",
+        "conversation_artifacts",
+        "conversation_threads",
+        *KNOWLEDGE_PERSONAL_TABLES,
+        KNOWLEDGE_EVENTS_TABLE,
+    }
+)
 _BYTES_KEY = "$bytes"
 _DEPARTURE_LOCK_POLL_SECONDS = DEFAULT_LOCK_POLL_SECONDS
 _DEFAULT_DEPARTURE_LOCK_TIMEOUT_SECONDS = 15.0
@@ -185,13 +202,11 @@ def _decode(value: Any) -> Any:
     return value
 
 
-class PersonDepartureRepository:
+class PersonDepartureRepository(DualBackendStore):
     """Holds, restores and deletes a departed person's records (module docstring)."""
 
     def __init__(self, settings: StorageSettings) -> None:
-        self.settings = settings
-        self.dialect = POSTGRES if settings.postgres_dsn else SQLITE
-        ensure_storage_parent_dir(settings.sqlite_path)
+        self._init_storage(settings, missing_storage_message=None)
         with self._connect() as conn:
             begin_schema_setup(conn, __name__)
             conn.execute("""CREATE TABLE IF NOT EXISTS person_departures (
@@ -219,11 +234,6 @@ class PersonDepartureRepository:
                 skipped_reason TEXT
             )""")
             conn.commit()
-
-    def _connect(self) -> Any:
-        if self.settings.postgres_dsn:
-            return connect_postgres(self.settings.postgres_dsn)
-        return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row)
 
     # -- the hold record ---------------------------------------------------------------
 
@@ -304,14 +314,7 @@ class PersonDepartureRepository:
     # -- which rows belong to the person -------------------------------------------------
 
     def _table_exists(self, conn: Any, table: str) -> bool:
-        p = self.dialect.bind
-        if self.dialect is POSTGRES:
-            # Resolve the same table the following unqualified query uses.
-            # Another instance's schema must not make a missing table look present.
-            sql = f"SELECT 1 FROM pg_catalog.pg_class WHERE oid=to_regclass({p}) AND relkind IN ('r', 'p')"
-        else:
-            sql = f"SELECT 1 FROM sqlite_master WHERE type='table' AND name={p}"
-        return conn.execute(sql, (table,)).fetchone() is not None
+        return table_exists(conn, self.dialect, table)
 
     def _ids(self, conn: Any, table: str, id_column: str, owner_column: str, person_id: str) -> tuple[str, ...]:
         if not self._table_exists(conn, table):
@@ -490,15 +493,13 @@ class PersonDepartureRepository:
     def delete_memory_review_jobs(self, person_id: str) -> int:
         """Delete memory-review jobs made for the person (``source_payload_json.canonical_user_id``)."""
 
-        p = self.dialect.bind
         with self._connect() as conn:
             if not self._table_exists(conn, "memory_review_jobs"):
                 return 0
             conn.begin_write()
             rows = conn.execute("SELECT review_job_id, source_payload_json FROM memory_review_jobs").fetchall()
-            job_ids = [row[0] for row in rows if _payload_person(row[1]) == person_id]
-            for job_id in job_ids:
-                conn.execute(f"DELETE FROM memory_review_jobs WHERE review_job_id={p}", (job_id,))
+            job_ids = [str(row[0]) for row in rows if _payload_person(row[1]) == person_id]
+            delete_memory_review_jobs_by_ids_in_tx(conn, self.dialect, job_ids)
             conn.commit()
         return len(job_ids)
 
@@ -553,30 +554,58 @@ class PersonDepartureRepository:
 
         A row whose key exists again is kept as it is now (logged), and a
         column the table no longer has is dropped (logged): the schema may
-        have changed while the rows were held.
+        have changed while the rows were held. A row whose ``source_table`` is
+        not in ``_HOLDABLE_TABLES`` is refused and left in ``person_held_rows``
+        so it is never silently discarded.
         """
 
         p = self.dialect.bind
+        lock = " FOR UPDATE" if self.dialect is POSTGRES else ""
         restored = 0
         with self._connect() as conn:
             conn.begin_write()
-            # Deleted and returned in one statement (see ``_take``), so a row
-            # held meanwhile is never deleted without being restored.
             rows = conn.execute(
-                f"DELETE FROM person_held_rows WHERE team_id={p} AND person_id={p} "
-                "RETURNING position, source_table, row_json",
+                f"SELECT held_row_id, position, source_table, row_json FROM person_held_rows "
+                f"WHERE team_id={p} AND person_id={p} ORDER BY position{lock}",
                 (team_id, person_id),
             ).fetchall()
             columns_by_table: dict[str, set[str]] = {}
-            # By position: a PostgreSQL row iterates over its column names.
-            for row in sorted(rows, key=lambda row: int(row[0])):
-                restored += self._restore_row(conn, str(row[1]), json.loads(row[2]), columns_by_table, person_id)
+            consumed_ids: list[str] = []
+            # Index columns numerically (rows are ordered by SQL ORDER BY position; PostgreSQL rows iterate over column names).
+            for row in rows:
+                held_row_id = str(row[0])
+                source_table = str(row[2])
+                if source_table not in _HOLDABLE_TABLES:
+                    logger.warning(
+                        "A held row named a table that departure hold never writes; the row was kept held. "
+                        "event=person_held_row_table_not_holdable person_id=%s table=%s",
+                        person_id,
+                        source_table,
+                    )
+                    continue
+                restored += self._restore_row(
+                    conn, source_table, json.loads(row[3]), columns_by_table, person_id
+                )
+                consumed_ids.append(held_row_id)
+            for held_row_id in consumed_ids:
+                conn.execute(
+                    f"DELETE FROM person_held_rows WHERE held_row_id={p}",
+                    (held_row_id,),
+                )
             conn.commit()
         return restored
 
     def _restore_row(
         self, conn: Any, table: str, row: dict[str, Any], columns_by_table: dict[str, set[str]], person_id: str
     ) -> int:
+        if table not in _HOLDABLE_TABLES:
+            logger.warning(
+                "A held row named a table that departure hold never writes; the row was not restored. "
+                "event=person_held_row_table_not_holdable person_id=%s table=%s",
+                person_id,
+                table,
+            )
+            return 0
         if not _IDENTIFIER.fullmatch(table) or not self._table_exists(conn, table):
             logger.warning(
                 "A held row's table no longer exists, so the row was not restored. "

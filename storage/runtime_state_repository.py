@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
+from storage.sql_dialect import SqlDialect, table_exists
 
 import logging
 import json
@@ -39,20 +39,29 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Collection, List, Optional, Protocol, Sequence
 
-from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
-
 from .config import StorageSettings
 from .postgres_connection import (
     PostgresConnection,
-    connect_postgres,
     ensure_storage_parent_dir,
     redact_postgres_dsn,
-    validate_postgres_connection,
 )
-from .runtime import describe_storage_capabilities, require_repository_backend
+from .repository_base import (
+    PostgresRepositoryMixin,
+    SqliteRepositoryMixin,
+    create_backend_repository,
+)
+from .deferred_messages_sql import (
+    check_deferred_message,
+    delete_deferred_messages_row_in_tx,
+    ensure_deferred_messages_schema,
+    insert_deferred_messages_row_in_tx,
+    locked_deferred_messages_in_tx,
+    replace_deferred_messages_recovery_in_tx,
+    update_deferred_messages_row_in_tx,
+)
 from .runtime_custody import (
     CustodyStore, DeferredMessageClaim, RuntimeCustodyLost, RuntimeRecoveryConflict,
-    check_deferred_message, deferred_message_id,
+    deferred_message_id,
 )
 from .schema_setup import begin_schema_setup
 from .sqlite_connection import connect_sqlite
@@ -731,10 +740,7 @@ class _RelationalRuntimeStateRepository:
     def commit_task_runtime_recovery(
         self, *, sources: Sequence[TaskRuntimeSnapshotRow], replacement: TaskRuntimeSnapshotRow,
     ) -> None:
-        self._commit_recovery(
-            table="active_task_runtime", payload_column="runtime_state_json",
-            sources=sources, replacement=replacement,
-        )
+        self._commit_task_runtime_recovery(sources=sources, replacement=replacement)
 
     def commit_incremental_task_adoption(
         self,
@@ -846,7 +852,7 @@ class _RelationalRuntimeStateRepository:
                     )
 
                 if remaining_source is None or remaining_parts is None:
-                    self._delete_rows_with_connection(conn, "active_task_runtime", [source.owner_agent_id])
+                    self._delete_task_runtime_rows_with_connection(conn, [source.owner_agent_id])
                 else:
                     conn.execute(
                         f"""UPDATE active_task_runtime
@@ -1006,15 +1012,36 @@ class _RelationalRuntimeStateRepository:
     def commit_deferred_messages_recovery(
         self, *, sources: Sequence[DeferredMessageSnapshotRow], replacement: DeferredMessageSnapshotRow,
     ) -> None:
-        self._commit_recovery(
-            table="agent_deferred_messages", payload_column="messages_json",
-            sources=sources, replacement=replacement,
-        )
+        expected = {row.owner_agent_id: self._snapshot_values(row) for row in sources}
+        if not expected or len(expected) != len(sources):
+            raise ValueError("Recovery requires distinct source owners.")
+        try:
+            with self._connect() as conn:
+                self._begin_recovery(conn)
+                replace_deferred_messages_recovery_in_tx(
+                    conn,
+                    self._dialect,
+                    expected=expected,
+                    replacement_values=self._snapshot_values(replacement),
+                )
+                conn.commit()
+        except Exception:
+            self._logger.exception(
+                "Runtime recovery transfer did not commit",
+                extra={
+                    "event": "runtime_recovery_commit_failed",
+                    "state_table": "agent_deferred_messages",
+                    "source_owner_ids": sorted(expected),
+                    "destination_owner_id": replacement.owner_agent_id,
+                },
+            )
+            raise
 
-    def _commit_recovery(
-        self, *, table: str, payload_column: str,
-        sources: Sequence[TaskRuntimeSnapshotRow | DeferredMessageSnapshotRow],
-        replacement: TaskRuntimeSnapshotRow | DeferredMessageSnapshotRow,
+    def _commit_task_runtime_recovery(
+        self,
+        *,
+        sources: Sequence[TaskRuntimeSnapshotRow],
+        replacement: TaskRuntimeSnapshotRow,
     ) -> None:
         """Compare the read versions and replace custody in one transaction.
 
@@ -1027,96 +1054,99 @@ class _RelationalRuntimeStateRepository:
             raise ValueError("Recovery requires distinct source owners.")
         owners = sorted(set(expected) | {replacement.owner_agent_id})
         placeholders = ",".join(f"{self._dialect.bind}" for _ in owners)
-        columns = f"owner_agent_id, owner_agent_name, team_id, owner_named_agent_type, {payload_column}, updated_at"
-        parts = split_snapshot(decode_runtime_snapshot(replacement.runtime_state_json)) if isinstance(replacement, TaskRuntimeSnapshotRow) else None
+        columns = "owner_agent_id, owner_agent_name, team_id, owner_named_agent_type, runtime_state_json, updated_at"
+        parts = split_snapshot(decode_runtime_snapshot(replacement.runtime_state_json))
         try:
             with self._connect() as conn:
                 self._begin_recovery(conn)
                 rows = conn.execute(
-                    f"SELECT {columns} FROM {table} WHERE owner_agent_id IN ({placeholders}) "
+                    f"SELECT {columns} FROM active_task_runtime WHERE owner_agent_id IN ({placeholders}) "
                     f"ORDER BY owner_agent_id{self._recovery_lock_clause}",
                     owners,
                 ).fetchall()
-                current = {row[0]: tuple(row[index] for index in range(6)) for row in rows}
-                if parts is not None:
-                    read_rows = self._read_task_rows(conn, f"SELECT {columns} FROM {table} WHERE owner_agent_id IN ({placeholders})", owners)
-                    current = {row.owner_agent_id: self._snapshot_values(row) for row in read_rows}
+                read_rows = self._read_task_rows(
+                    conn,
+                    f"SELECT {columns} FROM active_task_runtime WHERE owner_agent_id IN ({placeholders})",
+                    owners,
+                )
+                current = {row.owner_agent_id: self._snapshot_values(row) for row in read_rows}
                 if current != expected:
                     raise RuntimeRecoveryConflict("Runtime recovery source or destination changed.")
-                self._delete_rows_with_connection(conn, table, list(expected))
-                values = (*self._snapshot_values(replacement)[:5], datetime.now(timezone.utc).isoformat())
-                if parts is not None:
-                    values = (*values[:4], parts.header_json, values[5])
+                self._delete_task_runtime_rows_with_connection(conn, list(expected))
+                values = (*self._snapshot_values(replacement)[:4], parts.header_json, datetime.now(timezone.utc).isoformat())
                 # INSERT, not UPSERT: a concurrently created destination must
                 # abort this transfer instead of overwriting accepted work.
-                conn.execute(f"INSERT INTO {table} ({columns}) VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind})", values)
-                if parts is not None:
-                    self._write_task_records(
-                        conn, replacement.owner_agent_id, parts.records, replace_all=True, team_id=replacement.team_id,
-                    )
-                    self._transfer_task_custody(conn, sources=list(expected), replacement=replacement, records=parts.records)
-                    ScheduleWorkerRepository.transfer_custody(
-                        conn, self._dialect, sources=tuple(expected),
-                        replacement_agent_id=replacement.owner_agent_id,
-                        team_id=replacement.team_id,
-                        task_ids=tuple(key for section, key in parts.records if section == "tasks"),
-                    )
-                    from storage.schedule_repository import transfer_task_timer_claims
+                conn.execute(
+                    f"INSERT INTO active_task_runtime ({columns}) VALUES "
+                    f"({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind})",
+                    values,
+                )
+                self._write_task_records(
+                    conn, replacement.owner_agent_id, parts.records, replace_all=True, team_id=replacement.team_id,
+                )
+                self._transfer_task_custody(conn, sources=list(expected), replacement=replacement, records=parts.records)
+                ScheduleWorkerRepository.transfer_custody(
+                    conn, self._dialect, sources=tuple(expected),
+                    replacement_agent_id=replacement.owner_agent_id,
+                    team_id=replacement.team_id,
+                    task_ids=tuple(key for section, key in parts.records if section == "tasks"),
+                )
+                from storage.schedule_repository import transfer_task_timer_claims
 
-                    transfer_task_timer_claims(
-                        conn, self._dialect, sources=tuple(expected),
-                        replacement_agent_id=replacement.owner_agent_id, team_id=replacement.team_id,
-                        task_ids=tuple(key for section, key in parts.records if section == "tasks"),
+                transfer_task_timer_claims(
+                    conn, self._dialect, sources=tuple(expected),
+                    replacement_agent_id=replacement.owner_agent_id, team_id=replacement.team_id,
+                    task_ids=tuple(key for section, key in parts.records if section == "tasks"),
+                )
+                transfer_thread_records_on_conn(
+                    conn, self._dialect, sources=tuple(expected),
+                    replacement_agent_id=replacement.owner_agent_id, team_id=replacement.team_id,
+                    task_ids=tuple(key for section, key in parts.records if section == "tasks"),
+                )
+                if replacement.team_id:
+                    kept_task_ids = {key for section, key in parts.records if section == "tasks"}
+                    transfer_work_ledger_on_conn(
+                        conn,
+                        self._dialect,
+                        team_id=replacement.team_id,
+                        source_owner_agent_ids=tuple(expected),
+                        target_owner_agent_id=replacement.owner_agent_id,
+                        task_ids=tuple(sorted(kept_task_ids)),
                     )
-                    transfer_thread_records_on_conn(
-                        conn, self._dialect, sources=tuple(expected),
-                        replacement_agent_id=replacement.owner_agent_id, team_id=replacement.team_id,
-                        task_ids=tuple(key for section, key in parts.records if section == "tasks"),
+                    if replacement.owner_agent_id in expected:
+                        raw_self_header = next(
+                            (str(r[4]) for r in rows if str(r[0]) == replacement.owner_agent_id),
+                            None,
+                        )
+                        if raw_self_header:
+                            prev_self_ids = set(parse_storage_header(raw_self_header)["task_order"])
+                            dropped_self_ids = prev_self_ids - kept_task_ids
+                            if dropped_self_ids:
+                                close_work_ledger_tasks_on_conn(
+                                    conn,
+                                    self._dialect,
+                                    team_id=replacement.team_id,
+                                    owner_agent_id=replacement.owner_agent_id,
+                                    task_ids=sorted(dropped_self_ids),
+                                    terminal_state="abandoned",
+                                )
+                    self._close_terminal_snapshot_tasks_on_conn(
+                        conn,
+                        team_id=replacement.team_id,
+                        owner_agent_id=replacement.owner_agent_id,
+                        records=parts.records,
                     )
-                    if replacement.team_id:
-                        kept_task_ids = {key for section, key in parts.records if section == "tasks"}
-                        transfer_work_ledger_on_conn(
-                            conn,
-                            self._dialect,
-                            team_id=replacement.team_id,
-                            source_owner_agent_ids=tuple(expected),
-                            target_owner_agent_id=replacement.owner_agent_id,
-                            task_ids=tuple(sorted(kept_task_ids)),
-                        )
-                        if replacement.owner_agent_id in expected:
-                            raw_self_header = next(
-                                (str(r[4]) for r in rows if str(r[0]) == replacement.owner_agent_id),
-                                None,
-                            )
-                            if raw_self_header:
-                                prev_self_ids = set(parse_storage_header(raw_self_header)["task_order"])
-                                dropped_self_ids = prev_self_ids - kept_task_ids
-                                if dropped_self_ids:
-                                    close_work_ledger_tasks_on_conn(
-                                        conn,
-                                        self._dialect,
-                                        team_id=replacement.team_id,
-                                        owner_agent_id=replacement.owner_agent_id,
-                                        task_ids=sorted(dropped_self_ids),
-                                        terminal_state="abandoned",
-                                    )
-                        self._close_terminal_snapshot_tasks_on_conn(
-                            conn,
-                            team_id=replacement.team_id,
-                            owner_agent_id=replacement.owner_agent_id,
-                            records=parts.records,
-                        )
-                    retired_sources = [owner for owner in expected if owner != replacement.owner_agent_id]
-                    if retired_sources:
-                        delete_thread_records_for_owners_on_conn(conn, self._dialect, retired_sources)
-                        delete_work_ledger_for_owners_on_conn(
-                            conn, self._dialect, retired_sources, delete_counters=True
-                        )
+                retired_sources = [owner for owner in expected if owner != replacement.owner_agent_id]
+                if retired_sources:
+                    delete_thread_records_for_owners_on_conn(conn, self._dialect, retired_sources)
+                    delete_work_ledger_for_owners_on_conn(
+                        conn, self._dialect, retired_sources, delete_counters=True
+                    )
                 conn.commit()
         except Exception:
             self._logger.exception(
                 "Runtime recovery transfer did not commit",
-                extra={"event": "runtime_recovery_commit_failed", "state_table": table,
+                extra={"event": "runtime_recovery_commit_failed", "state_table": "active_task_runtime",
                        "source_owner_ids": sorted(expected), "destination_owner_id": replacement.owner_agent_id},
             )
             raise
@@ -1256,31 +1286,7 @@ class _RelationalRuntimeStateRepository:
                     ON active_task_runtime(team_id, owner_named_agent_type, updated_at DESC)
                     """
                 )
-                conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS agent_deferred_messages (
-                        owner_agent_id TEXT PRIMARY KEY,
-                        owner_agent_name TEXT,
-                        team_id TEXT,
-                        owner_named_agent_type TEXT,
-                        messages_json TEXT NOT NULL,
-                        updated_at TEXT
-                    )
-                    """
-                )
-                ensure_column(conn, "agent_deferred_messages", "team_id", "TEXT", logger=self._logger)
-                conn.execute(
-                    """
-                    CREATE INDEX IF NOT EXISTS idx_agent_deferred_messages_team
-                    ON agent_deferred_messages(team_id, updated_at DESC)
-                    """
-                )
-                conn.execute(
-                    """
-                    CREATE INDEX IF NOT EXISTS idx_agent_deferred_messages_team_type
-                    ON agent_deferred_messages(team_id, owner_named_agent_type, updated_at DESC)
-                    """
-                )
+                ensure_deferred_messages_schema(conn, logger=self._logger)
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS runtime_task_cancellations (
@@ -1927,16 +1933,7 @@ class _RelationalRuntimeStateRepository:
 
     @staticmethod
     def _table_exists_on_conn(conn: Any, dialect: SqlDialect, table_name: str) -> bool:
-        if dialect == POSTGRES:
-            row = conn.execute("SELECT to_regclass(%s)", (table_name,)).fetchone()
-            return row is not None and row[0] is not None
-        return (
-            conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-                (table_name,),
-            ).fetchone()
-            is not None
-        )
+        return table_exists(conn, dialect, table_name)
 
     def clear_task_runtime(
         self,
@@ -1945,8 +1942,7 @@ class _RelationalRuntimeStateRepository:
         team_id: Optional[str] = None,
         work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> None:
-        self._delete_rows(
-            "active_task_runtime",
+        self._delete_task_runtime_rows(
             [owner_agent_id],
             "active task runtime",
             team_id=team_id,
@@ -2345,25 +2341,6 @@ class _RelationalRuntimeStateRepository:
             recoverable_pauses=tuple(pauses),
         )
 
-    def _locked_deferred_messages(self, conn: Any, owner_agent_id: str) -> Optional[list[Any]]:
-        """The owner's deferred messages, locked for this transaction; None without a row."""
-        row = conn.execute(
-            f"SELECT messages_json FROM agent_deferred_messages WHERE owner_agent_id = {self._dialect.bind}{self._recovery_lock_clause}",
-            (owner_agent_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        messages = json.loads(row[0])
-        if not isinstance(messages, list):
-            raise ValueError("Deferred snapshot must contain a message list.")
-        return messages
-
-    def _write_deferred_messages(self, conn: Any, owner_agent_id: str, messages: list[Any]) -> None:
-        conn.execute(
-            f"UPDATE agent_deferred_messages SET messages_json = {self._dialect.bind}, updated_at = {self._dialect.bind} WHERE owner_agent_id = {self._dialect.bind}",
-            (json.dumps(messages), datetime.now(timezone.utc).isoformat(), owner_agent_id),
-        )
-
     def _write_deferred_message(
         self,
         *,
@@ -2383,20 +2360,25 @@ class _RelationalRuntimeStateRepository:
                 self._begin_recovery(conn)
 
                 def _apply(tx_conn: Any) -> None:
-                    messages = self._locked_deferred_messages(tx_conn, owner_agent_id)
+                    messages = locked_deferred_messages_in_tx(tx_conn, self._dialect, owner_agent_id)
                     if messages is None and expect_existing:
                         raise RuntimeCustodyLost(owner_agent_id, CustodyStore.DEFERRED_MESSAGES)
                     if messages is None:
-                        tx_conn.execute(
-                            f"""INSERT INTO agent_deferred_messages
-                                (owner_agent_id, owner_agent_name, team_id, owner_named_agent_type, messages_json, updated_at)
-                            VALUES ({", ".join([self._dialect.bind] * 6)})""",
-                            (owner_agent_id, owner_agent_name, team_id, owner_named_agent_type,
-                             json.dumps([envelope]), datetime.now(timezone.utc).isoformat()),
+                        insert_deferred_messages_row_in_tx(
+                            tx_conn,
+                            self._dialect,
+                            owner_agent_id=owner_agent_id,
+                            owner_agent_name=owner_agent_name,
+                            team_id=team_id,
+                            owner_named_agent_type=owner_named_agent_type,
+                            messages=[envelope],
                         )
                     elif all(deferred_message_id(item) != message_id for item in messages):
-                        self._write_deferred_messages(
-                            tx_conn, owner_agent_id, [envelope, *messages] if first else [*messages, envelope]
+                        update_deferred_messages_row_in_tx(
+                            tx_conn,
+                            self._dialect,
+                            owner_agent_id=owner_agent_id,
+                            messages=[envelope, *messages] if first else [*messages, envelope],
                         )
 
                 if replay_admission is not None:
@@ -2475,19 +2457,23 @@ class _RelationalRuntimeStateRepository:
     ) -> None:
         """Remove the named messages from the owner's deferred row; delete the row once it is empty."""
         drop = set(message_ids)
-        bind = self._dialect.bind
         try:
             with self._connect() as conn:
                 self._begin_recovery(conn)
-                messages = self._locked_deferred_messages(conn, owner_agent_id)
+                messages = locked_deferred_messages_in_tx(conn, self._dialect, owner_agent_id)
                 if messages is None and expect_existing:
                     raise RuntimeCustodyLost(owner_agent_id, CustodyStore.DEFERRED_MESSAGES)
                 if messages is not None:
                     remaining = [item for item in messages if deferred_message_id(item) not in drop]
                     if remaining:
-                        self._write_deferred_messages(conn, owner_agent_id, remaining)
+                        update_deferred_messages_row_in_tx(
+                            conn,
+                            self._dialect,
+                            owner_agent_id=owner_agent_id,
+                            messages=remaining,
+                        )
                     else:
-                        conn.execute(f"DELETE FROM agent_deferred_messages WHERE owner_agent_id = {bind}", (owner_agent_id,))
+                        delete_deferred_messages_row_in_tx(conn, self._dialect, owner_agent_id)
                 conn.commit()
         except RuntimeCustodyLost as lost:
             self._log_custody_refused(lost)
@@ -2757,9 +2743,8 @@ class _RelationalRuntimeStateRepository:
             self._logger.error(f"Failed to load deferred message rows: {exc}")
             raise
 
-    def _delete_rows(
+    def _delete_task_runtime_rows(
         self,
-        table: str,
         owner_agent_ids: List[str],
         description: str,
         *,
@@ -2774,50 +2759,48 @@ class _RelationalRuntimeStateRepository:
                 self._begin_recovery(conn)
                 placeholders = ",".join(self._dialect.bind for _ in unique_owner_ids)
                 locked = conn.execute(
-                    f"SELECT owner_agent_id, team_id FROM {table} WHERE owner_agent_id IN ({placeholders}) ORDER BY owner_agent_id{self._recovery_lock_clause}",
+                    f"SELECT owner_agent_id, team_id FROM active_task_runtime WHERE owner_agent_id IN ({placeholders}) ORDER BY owner_agent_id{self._recovery_lock_clause}",
                     sorted(unique_owner_ids),
                 ).fetchall()
                 resolved_team_id = team_id or next(
                     (str(r[1]) for r in locked if len(r) > 1 and r[1]), None
                 )
-                self._delete_rows_with_connection(conn, table, unique_owner_ids)
-                if table == "active_task_runtime":
-                    if work_ledger_changes is not None and not work_ledger_changes.is_empty:
-                        if resolved_team_id and len(unique_owner_ids) == 1:
-                            # C20: Apply final-task ledger changes (e.g. R labels, explicit handed_back
-                            # closures, ledger.fact events) BEFORE blanket open-row closure.
-                            apply_work_ledger_changes_on_conn(
-                                conn,
-                                self._dialect,
-                                team_id=resolved_team_id,
-                                owner_agent_id=unique_owner_ids[0],
-                                changes=work_ledger_changes,
-                            )
-                        else:
-                            self._logger.warning(
-                                "Dropped work_ledger_changes during clear_task_runtime because team_id was missing "
-                                "or multiple owners were cleared together. "
-                                "event=work_ledger_clear_changes_dropped owners=%s team_id=%s",
-                                unique_owner_ids,
-                                resolved_team_id or "-",
-                            )
-                    delete_thread_records_for_owners_on_conn(conn, self._dialect, unique_owner_ids)
-                    delete_work_ledger_for_owners_on_conn(conn, self._dialect, unique_owner_ids)
+                self._delete_task_runtime_rows_with_connection(conn, unique_owner_ids)
+                if work_ledger_changes is not None and not work_ledger_changes.is_empty:
+                    if resolved_team_id and len(unique_owner_ids) == 1:
+                        # Apply final-task ledger changes (e.g. R labels, explicit handed_back
+                        # closures, ledger.fact events) BEFORE blanket open-row closure.
+                        apply_work_ledger_changes_on_conn(
+                            conn,
+                            self._dialect,
+                            team_id=resolved_team_id,
+                            owner_agent_id=unique_owner_ids[0],
+                            changes=work_ledger_changes,
+                        )
+                    else:
+                        self._logger.warning(
+                            "Dropped work_ledger_changes during clear_task_runtime because team_id was missing "
+                            "or multiple owners were cleared together. "
+                            "event=work_ledger_clear_changes_dropped owners=%s team_id=%s",
+                            unique_owner_ids,
+                            resolved_team_id or "-",
+                        )
+                delete_thread_records_for_owners_on_conn(conn, self._dialect, unique_owner_ids)
+                delete_work_ledger_for_owners_on_conn(conn, self._dialect, unique_owner_ids)
                 conn.commit()
         except Exception:
             self._logger.exception("Failed to delete runtime state", extra={"state_kind": description})
             raise
 
     @staticmethod
-    def _delete_rows_with_connection(conn: Any, table: str, owner_agent_ids: List[str]) -> None:
+    def _delete_task_runtime_rows_with_connection(conn: Any, owner_agent_ids: List[str]) -> None:
         unique_owner_ids = [owner_id for owner_id in dict.fromkeys(owner_agent_ids) if owner_id]
         if not unique_owner_ids:
             return
         placeholders = ",".join([f"{conn.dialect.bind}"] * len(unique_owner_ids))
-        if table == "active_task_runtime":
-            conn.execute(f"DELETE FROM active_task_runtime_records WHERE owner_agent_id IN ({placeholders})", unique_owner_ids)
+        conn.execute(f"DELETE FROM active_task_runtime_records WHERE owner_agent_id IN ({placeholders})", unique_owner_ids)
         conn.execute(
-            f"DELETE FROM {table} WHERE owner_agent_id IN ({placeholders})",
+            f"DELETE FROM active_task_runtime WHERE owner_agent_id IN ({placeholders})",
             unique_owner_ids,
         )
 
@@ -3600,10 +3583,14 @@ class _RelationalRuntimeStateRepository:
             )
 
 
-class SqliteRuntimeStateRepository(_RelationalRuntimeStateRepository):
+class SqliteRuntimeStateRepository(SqliteRepositoryMixin, _RelationalRuntimeStateRepository):
     """SQLite lifecycle and database-specific operations."""
 
-    _dialect = SQLITE
+    # An agent's task runtime is written many times per task and acted on
+    # outside the agent only through what it sends, so in an agent process
+    # its commits are flushed before each send (storage.sqlite_connection,
+    # "Flushing before sending").
+    _sqlite_defer_flush = True
 
     def __init__(
         self,
@@ -3612,33 +3599,20 @@ class SqliteRuntimeStateRepository(_RelationalRuntimeStateRepository):
         *,
         authority_verifier: Any = None,
     ):
-        self._db_path = db_path
-        self._logger = logger or logging.getLogger(__name__)
         self._authority_verifier = authority_verifier
-        self._init_schema()
-
-
-    def _connect(self) -> sqlite3.Connection:
-        # An agent's task runtime is written many times per task and acted on
-        # outside the agent only through what it sends, so in an agent process
-        # its commits are flushed before each send (storage.sqlite_connection,
-        # "Flushing before sending").
-        return connect_sqlite(self._db_path, logger=self._logger, defer_flush=True)
+        super().__init__(db_path, logger=logger)
 
     def _connect_durable(self) -> sqlite3.Connection:
         # Stable agent identities are rare writes that must be durable on disk
         # immediately (synchronous=FULL) before any session or recovery runs.
         return connect_sqlite(self._db_path, logger=self._logger, defer_flush=False)
 
-
     def _begin_recovery(self, conn: sqlite3.Connection | PostgresConnection) -> None:
         conn.execute("BEGIN IMMEDIATE")
 
 
-class PostgresRuntimeStateRepository(_RelationalRuntimeStateRepository):
+class PostgresRuntimeStateRepository(PostgresRepositoryMixin, _RelationalRuntimeStateRepository):
     """Postgres implementation for runtime snapshot persistence."""
-
-    _dialect = POSTGRES
 
     _recovery_lock_clause = " FOR UPDATE"
 
@@ -3654,15 +3628,8 @@ class PostgresRuntimeStateRepository(_RelationalRuntimeStateRepository):
         *,
         authority_verifier: Any = None,
     ):
-        self._dsn = dsn
-        self._db_path = ""
-        self._logger = logger or logging.getLogger(__name__)
         self._authority_verifier = authority_verifier
-        validate_postgres_connection(self._dsn)
-        self._init_schema()
-
-    def _connect(self) -> PostgresConnection:
-        return connect_postgres(self._dsn)
+        super().__init__(dsn, logger=logger)
 
 
 def create_runtime_state_repository(
@@ -3671,24 +3638,41 @@ def create_runtime_state_repository(
     logger: Optional[logging.Logger] = None,
     authority_verifier: Any = None,
 ) -> RuntimeStateRepository:
-    capabilities = describe_storage_capabilities(storage_settings)
-    require_repository_backend(
+    return create_backend_repository(
         storage_settings,
         repository_name="RuntimeStateRepository",
-        capability_supported=capabilities.supports_runtime_repositories,
+        sqlite_cls=SqliteRuntimeStateRepository,
+        postgres_cls=PostgresRuntimeStateRepository,
+        logger=logger,
+        authority_verifier=authority_verifier,
     )
-    if storage_settings.backend == STORAGE_BACKEND_SQLITE and storage_settings.sqlite_path:
-        return SqliteRuntimeStateRepository(
-            storage_settings.sqlite_path,
-            logger=logger,
-            authority_verifier=authority_verifier,
+
+
+def delete_retired_owner_snapshot_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    owner_agent_id: str,
+    team_id: str,
+    delete_records: bool,
+) -> int:
+    """Delete an archived owner's ``active_task_runtime`` (and optional record) rows inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers must already hold ``LOCK TABLE ... IN EXCLUSIVE MODE``
+    (or equivalent row locks) on ``active_task_runtime`` (and
+    ``active_task_runtime_records`` when ``delete_records`` is True) and
+    acquire no extra advisory lock here.
+    """
+
+    bind = dialect.bind
+    if delete_records:
+        conn.execute(
+            f"DELETE FROM active_task_runtime_records WHERE owner_agent_id = {bind}",
+            (owner_agent_id,),
         )
-    if storage_settings.backend == STORAGE_BACKEND_POSTGRES and storage_settings.postgres_dsn:
-        return PostgresRuntimeStateRepository(
-            storage_settings.postgres_dsn,
-            logger=logger,
-            authority_verifier=authority_verifier,
-        )
-    raise NotImplementedError(
-        f"RuntimeStateRepository has no implementation for backend {storage_settings.backend!r}."
+    deleted = conn.execute(
+        f"DELETE FROM active_task_runtime WHERE owner_agent_id = {bind} AND team_id = {bind}",
+        (owner_agent_id, team_id),
     )
+    return int(deleted.rowcount or 0)
