@@ -1345,3 +1345,221 @@ def test_c38_lease_renewal_transient_sqlite_error_retries_and_does_not_fail_sett
         # Lease was released cleanly in finally.
         with dep_repo.person_departure_lock(TEAM, "usr_c38", timeout_seconds=0.1, lease_seconds=5.0) as fresh:
             assert dep_repo.is_person_departure_lease_held(fresh) is True
+
+
+def test_people_set_standing_saved_ask_pages_disable_remove_retry_and_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lead intervention 0017: disable keeps saved Ask pages; removal permanently deletes them (revisions + notes), keeps other personal pages held, retry is a no-op, restore does not bring saved Ask pages back, and transient failure never holds saved Ask pages."""
+
+    import sqlite3
+
+    from assistant_gateway.application.person_lifecycle import _work_lines
+    from custom_messages.contracts.control_v1 import PersonWorkOutcomeV1
+    from custom_messages.records.knowledge import KnowledgeActor
+    from knowledge_base.service import DraftInput, KnowledgeService
+    from runtime_settings.knowledge import KnowledgeSettings
+    from storage.knowledge_repository import create_knowledge_repository
+    from ua_kernel.knowledge.vocabulary import ActorKind
+    from visual_language.ask_conversation import (
+        ASK_CONVERSATION_TAG,
+        AskConversationMeta,
+        render_ask_conversation_front_matter,
+    )
+
+    with backend_storage("sqlite", tmp_path) as storage:
+        env = _standing_env(storage, tmp_path / "inst_saved_ask")
+        ops: PersonStandingOperations = env["ops"]
+        dep_repo: PersonDepartureRepository = env["dep_repo"]
+        access_repo: AccessRepository = env["access_repo"]
+        now: datetime = env["clock"]()
+        alice_id = "usr_alice"
+        bob_id = "usr_bob"
+
+        repo = create_knowledge_repository(storage)
+        svc = KnowledgeService(repo, settings=KnowledgeSettings(enabled=True))
+
+        def _actor(pid: str) -> KnowledgeActor:
+            return KnowledgeActor(
+                team_id=TEAM,
+                kind=ActorKind.PERSON,
+                actor_id=pid,
+                display_name=pid,
+                work_person_id=pid,
+            )
+
+        def _seed_ask(pid: str, slug: str, thread_id: str, title: str, token: str, *, archive: bool = False) -> Any:
+            meta = AskConversationMeta(
+                thread_id=thread_id,
+                conversation_id=f"conv_{thread_id}",
+                started_at="2026-12-17T21:00:00Z",
+                ended_at="2026-12-17T21:05:00Z",
+                message_count=2,
+                thread_name="Ask · Knowledge",
+            )
+            body = render_ask_conversation_front_matter(meta) + f"## You · 2026-12-17 21:00 UTC\n\n{token}\n"
+            saved = svc.save_ask_conversation(
+                _actor(pid),
+                slug,
+                DraftInput(title=title, tags=[ASK_CONVERSATION_TAG], body=body),
+            ).page
+            assert saved is not None
+            if archive:
+                svc.archive(_actor(pid), saved.reference(), base_revision=saved.revision, reason="test archive")
+            return saved
+
+        # Seed ordinary personal page + active & archived saved Ask pages for Alice, plus saved Ask for Bob.
+        ordinary = svc.write(
+            _actor(alice_id),
+            "personal/my-handbook",
+            DraftInput(title="My handbook", body="Personal notes about alpineorchard."),
+        ).page
+        assert ordinary is not None
+        ask_active = _seed_ask(
+            alice_id,
+            "ask-20261217-2100-active-a1b2c3",
+            "a1b2c3d4e5f6",
+            "Alice active Ask",
+            "memberaskactive",
+        )
+        ask_archived = _seed_ask(
+            alice_id,
+            "ask-20261217-2105-archived-b2c3d4",
+            "b2c3d4e5f607",
+            "Alice archived Ask",
+            "memberaskarchived",
+            archive=True,
+        )
+        other_ask = _seed_ask(
+            bob_id,
+            "ask-20261217-2110-other-c3d4e5",
+            "c3d4e5f60708",
+            "Bob Ask",
+            "otherasktoken",
+        )
+
+        # Seed a note row on ask_active to verify notes are permanently deleted.
+        with sqlite3.connect(storage.sqlite_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO knowledge_notes (
+                    note_id, page_id, team_id, space, owner_person_id, body, status,
+                    actor_kind, actor_id, actor_agent_type, actor_display_name,
+                    work_person_id, task_id, work_id, contribution_id, created_at_utc
+                ) VALUES (?, ?, ?, 'personal', ?, 'saved ask note', 'open',
+                          'person', ?, '', 'Alice', ?, '', '', '', '2026-12-17T21:05:00Z')
+                """,
+                ("note_member_ask_1", ask_active.page_id, TEAM, alice_id, alice_id, alice_id),
+            )
+            conn.commit()
+
+        alice_ref = env["alice_ref"]
+        admin_ref = env["admin_ref"]
+
+        # 1. Disable keeps saved Ask pages untouched (matching chat transcripts).
+        _set_person_standing(access_repo, person_id=alice_id, standing=PersonStanding.DISABLED, now=now + timedelta(seconds=1))
+        disable_frame = env["verify_cmd"](
+            PEOPLE_SET_STANDING_KIND,
+            {"request_id": "req_disable_saved_ask", "person": alice_ref, "expected_standing": "disabled"},
+            person_ref=admin_ref,
+        )
+        disable_reply = asyncio.run(ops.handle(disable_frame))
+        assert disable_reply["outcome"] == "ok"
+        assert disable_reply["saved_ask_pages_deleted"] == 0
+        assert repo.get_page_by_id(ask_active.page_id) is not None
+        assert repo.get_page_by_id(ask_archived.page_id) is not None
+
+        # 2. Transient failure during removal must NOT move saved Ask pages into person_held_rows.
+        _set_person_standing(access_repo, person_id=alice_id, standing=PersonStanding.REMOVED, now=now + timedelta(seconds=2))
+        dep_repo.record_hold(TEAM, alice_id, at=now + timedelta(seconds=2), hold_until=now + timedelta(days=7))
+
+        orig_delete = KnowledgeService.permanently_delete_saved_ask_pages
+        fail_once = {"fail": True}
+
+        def _flaky_delete(self: KnowledgeService, **kwargs: Any) -> Any:
+            if fail_once["fail"]:
+                fail_once["fail"] = False
+                raise RuntimeError("transient knowledge db error")
+            return orig_delete(self, **kwargs)
+
+        monkeypatch.setattr(KnowledgeService, "permanently_delete_saved_ask_pages", _flaky_delete)
+
+        flaky_frame = env["verify_cmd"](
+            PEOPLE_SET_STANDING_KIND,
+            {"request_id": "req_remove_saved_ask_flaky", "person": alice_ref, "expected_standing": "removed"},
+            person_ref=admin_ref,
+        )
+        flaky_reply = asyncio.run(ops.handle(flaky_frame))
+        assert flaky_reply["outcome"] == "ok"
+        assert flaky_reply["state"] == "settled_with_problems"
+        assert any("saved Ask conversation pages" in p for p in flaky_reply["problems"])
+        with sqlite3.connect(storage.sqlite_path) as conn:
+            held_ask = conn.execute(
+                "SELECT COUNT(*) FROM person_held_rows WHERE team_id=? AND person_id=? AND row_json LIKE ?",
+                (TEAM, alice_id, "%memberask%"),
+            ).fetchone()[0]
+        assert held_ask == 0
+
+        # 3. Retry removal succeeds: permanently deletes both saved Ask pages, revisions & notes,
+        # holds ordinary personal page, leaves Bob's saved Ask page untouched.
+        remove_frame = env["verify_cmd"](
+            PEOPLE_SET_STANDING_KIND,
+            {"request_id": "req_remove_saved_ask_ok", "person": alice_ref, "expected_standing": "removed"},
+            person_ref=admin_ref,
+        )
+        remove_reply = asyncio.run(ops.handle(remove_frame))
+        assert remove_reply["outcome"] == "ok"
+        assert remove_reply["state"] == "settled"
+        assert remove_reply["saved_ask_pages_deleted"] == 2
+
+        work_text = "\n".join(
+            _work_lines(
+                PersonWorkOutcomeV1(
+                    standing=PersonStanding.REMOVED,
+                    saved_ask_pages_deleted=remove_reply["saved_ask_pages_deleted"],
+                    held_record_count=remove_reply["held_record_count"],
+                ),
+                removed=True,
+                withdrawn=0,
+            )
+        )
+        assert "2 saved Ask conversation page(s)" in work_text
+
+        with sqlite3.connect(storage.sqlite_path) as conn:
+            for deleted_page in (ask_active, ask_archived):
+                assert conn.execute("SELECT COUNT(*) FROM knowledge_pages WHERE page_id=?", (deleted_page.page_id,)).fetchone()[0] == 0
+                assert conn.execute("SELECT COUNT(*) FROM knowledge_revisions WHERE page_id=?", (deleted_page.page_id,)).fetchone()[0] == 0
+                assert conn.execute("SELECT COUNT(*) FROM knowledge_notes WHERE page_id=?", (deleted_page.page_id,)).fetchone()[0] == 0
+            assert conn.execute(
+                "SELECT COUNT(*) FROM person_held_rows WHERE team_id=? AND person_id=? AND row_json LIKE ?",
+                (TEAM, alice_id, "%memberask%"),
+            ).fetchone()[0] == 0
+        # Bob's saved Ask page stays intact.
+        assert repo.get_page_by_id(other_ask.page_id) is not None
+
+        # 4. Repeating removal sweep is a no-op.
+        retry_frame = env["verify_cmd"](
+            PEOPLE_SET_STANDING_KIND,
+            {"request_id": "req_remove_saved_ask_repeat", "person": alice_ref, "expected_standing": "removed"},
+            person_ref=admin_ref,
+        )
+        retry_reply = asyncio.run(ops.handle(retry_frame))
+        assert retry_reply["outcome"] == "ok"
+        assert retry_reply["saved_ask_pages_deleted"] == 0
+        assert retry_reply["problems"] == []
+
+        # 5. Restoring the person brings back their ordinary personal page, NEVER their saved Ask pages.
+        dep_repo.mark_restored(TEAM, alice_id, at=now + timedelta(seconds=10))
+        _set_person_standing(access_repo, person_id=alice_id, standing=PersonStanding.ACTIVE, now=now + timedelta(seconds=10))
+        restore_frame = env["verify_cmd"](
+            PEOPLE_SET_STANDING_KIND,
+            {"request_id": "req_restore_saved_ask", "person": alice_ref, "expected_standing": "active"},
+            person_ref=admin_ref,
+        )
+        restore_reply = asyncio.run(ops.handle(restore_frame))
+        assert restore_reply["outcome"] == "ok"
+        assert restore_reply["restored_record_count"] > 0
+        assert [h.page.reference() for h in svc.search(_actor(alice_id), query="alpineorchard")] == ["personal/my-handbook"]
+        assert svc.search(_actor(alice_id), query="memberaskactive") == []
+        assert svc.search(_actor(alice_id), query="memberaskarchived") == []
+        assert svc.list_person_saved_ask_pages(team_id=TEAM, owner_person_id=alice_id) == []

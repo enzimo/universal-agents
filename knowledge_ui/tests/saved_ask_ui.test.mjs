@@ -329,7 +329,7 @@ test("AskWindow New conversation, History list, busy disable, refusal preservati
         };
       },
       listAskHistory: async () => ({
-        total: 1,
+        total: 2,
         items: [
           {
             space: "personal",
@@ -344,6 +344,20 @@ test("AskWindow New conversation, History list, busy disable, refusal preservati
             part: null,
             part_count: null,
             last_page_title: "Home",
+          },
+          {
+            space: "personal",
+            page: "ask-20261217-2000-long-review-123456",
+            page_ref: "personal/ask-20261217-2000-long-review-123456",
+            url: "/knowledge?space=personal&page=ask-20261217-2000-long-review-123456",
+            title: "Long architecture review (Part 1 of 3)",
+            started_at: "2026-12-17T20:00:00Z",
+            ended_at: "2026-12-17T20:45:00Z",
+            updated_at_utc: "2026-12-17T20:45:00Z",
+            message_count: 14,
+            part: 1,
+            part_count: 3,
+            last_page_title: "Reliability targets",
           },
         ],
       }),
@@ -406,14 +420,37 @@ test("AskWindow New conversation, History list, busy disable, refusal preservati
       /Conversation saved to your personal Knowledge Base/,
     );
 
-    // History button opens saved conversations list; clicking opens the saved page.
+    // History button opens saved conversations list; rows stay native buttons inside list items (C37).
     await act(async () => {
       doc.querySelector('[data-testid="ask-history-btn"]').click();
     });
-    const historyItem = doc.querySelector('[data-testid="ask-history-item"]');
-    assert.ok(historyItem, "Expected saved conversation row in History panel");
+    const historyList = doc.querySelector('[data-testid="ask-history-list"]');
+    assert.ok(historyList, "Expected History list element");
+    assert.equal(historyList.tagName, "UL", "History list should be a semantic <ul>");
+    const listItems = Array.from(historyList.querySelectorAll(":scope > li"));
+    assert.equal(listItems.length, 2, "Expected two <li> rows inside the History list");
+    const historyButtons = listItems.map(li => li.querySelector('button[type="button"]'));
+    assert.equal(historyButtons.filter(Boolean).length, 2, "Each History <li> should contain a button");
+    for (const btn of historyButtons) {
+      assert.equal(
+        btn.getAttribute("role"),
+        null,
+        "History row button must keep its native button role (no role=listitem override)",
+      );
+    }
+
+    const [historyItem, splitHistoryItem] = historyButtons;
     assert.match(historyItem.textContent, /Original question/);
     assert.match(historyItem.textContent, /2 messages/);
+
+    // C37: 3-part row strips trailing '(Part 1 of 3)' from title and shows '3 parts' once in meta.
+    const splitTitle = splitHistoryItem.querySelector(".kb-ask-history-title").textContent;
+    const splitMeta = splitHistoryItem.querySelector(".kb-ask-history-meta").textContent;
+    assert.equal(splitTitle, "Long architecture review");
+    assert.match(splitMeta, /14 messages/);
+    assert.match(splitMeta, /3 parts/);
+    assert.doesNotMatch(splitHistoryItem.textContent, /Part 1/i);
+
     await act(async () => {
       historyItem.click();
     });

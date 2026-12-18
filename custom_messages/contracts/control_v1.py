@@ -764,6 +764,7 @@ class PersonWorkOutcomeV1(BaseModel):
     schedules_deleted: int = Field(default=0, ge=0)
     team_schedules_moved: List[MovedTeamScheduleV1] = Field(default_factory=list)
     memory_review_jobs_deleted: int = Field(default=0, ge=0)
+    saved_ask_pages_deleted: int = Field(default=0, ge=0)
     held_record_count: int = Field(default=0, ge=0)
     restored_record_count: int = Field(default=0, ge=0)
     sandbox_deleted: bool = False

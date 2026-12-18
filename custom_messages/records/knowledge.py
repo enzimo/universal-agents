@@ -332,6 +332,20 @@ class PageMerge:
     refuse_frozen: bool  # agents' merges respect freezes; people's do not
 
 
+@dataclass(frozen=True)
+class DeletedSavedAskPages:
+    """Counts and identifiers of saved Ask conversation pages permanently deleted."""
+
+    pages_deleted: int = 0
+    revisions_deleted: int = 0
+    notes_deleted: int = 0
+    links_deleted: int = 0
+    redirects_deleted: int = 0
+    events_deleted: int = 0
+    page_ids: tuple[str, ...] = ()
+    slugs: tuple[str, ...] = ()
+
+
 @dataclass(eq=False)
 class KnowledgeError(Exception):
     """A refused knowledge operation, explained for the agent or person.

@@ -65,6 +65,11 @@ from custom_messages.contracts.access_v2 import (
 )
 from custom_messages.enums import ScheduleManagementClass
 from id_generation import new_id
+from knowledge_base.service import (
+    KnowledgeService,
+    SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP,
+)
+from runtime_settings.knowledge import KnowledgeSettings
 from storage.access_repository import AccessRepository
 from storage.config import StorageSettings
 from storage.history_cleanup_repository import (
@@ -74,6 +79,7 @@ from storage.history_cleanup_repository import (
     HistoryCleanupPlanV1,
     HistoryCleanupRepository,
     OrderStatus,
+    SavedAskPageSelectionV1,
     TaskRow,
     TurnRow,
     remove_recorded_files,
@@ -82,6 +88,11 @@ from storage.history_cleanup_repository import (
     task_family,
     task_ids_to_delete,
 )
+from storage.knowledge_repository import (
+    create_knowledge_repository,
+    knowledge_pages_table_exists,
+)
+from visual_language.ask_conversation import resolve_ask_conversation_lenient
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +131,35 @@ def cleanup_store(agent: Any) -> HistoryCleanupRepository:
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _parse_utc(value: str) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _knowledge_service(agent: Any) -> KnowledgeService | None:
+    """Open KnowledgeService for saved Ask page selection/deletion when the knowledge store exists."""
+
+    stores = getattr(agent, "stores", None)
+    repo = getattr(stores, "knowledge_repository", None)
+    if repo is None:
+        task_manager = getattr(agent, "task_manager", None)
+        storage = getattr(task_manager, "storage_settings", None)
+        if storage is None or not knowledge_pages_table_exists(storage):
+            return None
+        repo = create_knowledge_repository(storage)
+    return KnowledgeService(repo, settings=KnowledgeSettings(enabled=True), clock=_now)
 
 
 def _day(value: str) -> str:
@@ -262,10 +302,17 @@ def history_overview(agent: Any, *, limit: int = 20) -> dict[str, Any]:
     listed = _conversation_rows(turns)
     shown = max(1, min(int(limit or 20), 100))
     current = _current_conversations(agent)
+    knowledge = _knowledge_service(agent)
+    saved_ask_pages = (
+        knowledge.list_person_saved_ask_pages(team_id=str(actor.agent.team_id), owner_person_id=person_id)
+        if knowledge is not None
+        else []
+    )
     return {
         "conversations_total": len(listed),
         "turns_total": len(turns),
         "conversation_size": size_words(sum(turn.chars for turn in turns)),
+        "saved_ask_pages_total": len(saved_ask_pages),
         "finished_tasks_total": len(tasks),
         "finished_task_size": size_words(sum(task.chars for task in tasks)),
         "by_age": [_older_than(days, now, turns, tasks, listed) for days in OVERVIEW_AGE_DAYS],
@@ -282,7 +329,8 @@ def history_overview(agent: Any, *, limit: int = 20) -> dict[str, Any]:
         "more_conversations": max(len(listed) - shown, 0),
         "note": (
             "Sizes are the text of each turn; the chat transcripts hold about the same text and are deleted "
-            "with their conversation. " + MEMORIES_KEPT
+            "with their conversation. Matching saved Ask conversation pages in your personal Knowledge Base are "
+            "permanently deleted too (every revision and note). " + MEMORIES_KEPT
         ),
     }
 
@@ -364,6 +412,66 @@ def _task_selection(
     return task_ids_to_delete(person_tasks, limit_at=plan.limit_at, roots=roots, excluded_roots=excluded_tasks), family
 
 
+def _saved_ask_selection(
+    agent: Any,
+    plan: HistoryCleanupPlanV1,
+    *,
+    selections: Iterable[ConversationSelectionV1],
+) -> tuple[list[SavedAskPageSelectionV1], dict[str, str]]:
+    """The person's saved Ask conversation pages this plan deletes, with live titles for preview."""
+
+    if not plan.deletes_conversations:
+        return [], {}
+    service = _knowledge_service(agent)
+    if service is None:
+        return [], {}
+    pages = service.list_person_saved_ask_pages(
+        team_id=plan.team_id,
+        owner_person_id=plan.person_id,
+    )
+    if not pages:
+        return [], {}
+
+    whole_conversation_ids = {item.conversation_id for item in selections if item.whole}
+    excluded_ids = set(plan.excluded_conversation_ids)
+    kept_ids = set(plan.gateway_kept_conversation_ids)
+    limit_dt = _parse_utc(plan.limit_at)
+
+    chosen: list[SavedAskPageSelectionV1] = []
+    titles: dict[str, str] = {}
+    for page in pages:
+        meta = resolve_ask_conversation_lenient(page.body)
+        conv_id = meta.conversation_id if meta is not None else ""
+        ended_at = (meta.ended_at if meta is not None else "") or page.updated_at_utc
+        if conv_id and conv_id in excluded_ids:
+            continue
+        if plan.named_conversation_ids:
+            matched = bool(conv_id and conv_id in whole_conversation_ids)
+        else:
+            if conv_id and conv_id in kept_ids:
+                continue
+            ended_dt = _parse_utc(ended_at)
+            matched = bool(
+                (conv_id and conv_id in whole_conversation_ids)
+                or (ended_dt is not None and limit_dt is not None and ended_dt < limit_dt)
+            )
+        if not matched:
+            continue
+        chosen.append(
+            SavedAskPageSelectionV1(
+                page_id=page.page_id,
+                conversation_id=conv_id,
+                ended_at=ended_at,
+                part=meta.part if meta is not None else None,
+                part_count=meta.part_count if meta is not None else None,
+            )
+        )
+        titles[page.page_id] = page.title
+
+    chosen.sort(key=lambda item: (item.ended_at, item.page_id), reverse=True)
+    return chosen, titles
+
+
 def stage_history_cleanup(
     agent: Any, *, what: str, older_than: str = "", conversation_ids: Iterable[str] = ()
 ) -> dict[str, Any]:
@@ -426,9 +534,11 @@ def stage_history_cleanup(
         }
     )
     tasks, _family = _task_selection(store, draft, selections=selections)
+    saved_ask_selections, saved_ask_titles = _saved_ask_selection(agent, draft, selections=selections)
     artifacts = store.artifact_rows(selections, selected_at=selected_at) if draft.deletes_conversations else []
     plan = draft.model_copy(
         update={
+            "saved_ask_pages": tuple(saved_ask_selections),
             "task_count": len(tasks),
             "task_chars": sum(task.chars for task in tasks),
             "artifact_count": len(artifacts),
@@ -436,7 +546,9 @@ def stage_history_cleanup(
     )
     # An age-based clean-up of chats always has something to do: the gateway
     # may hold older chat messages outside the manager's conversations.
-    chats = plan.deletes_conversations and bool(plan.conversations or (plan.older_than and not named))
+    chats = plan.deletes_conversations and bool(
+        plan.conversations or plan.saved_ask_pages or (plan.older_than and not named)
+    )
     if not chats and not (plan.deletes_tasks and plan.task_count):
         return {"status": "nothing_to_delete", "message": "Nothing of this person's history matches; nothing was staged."}
     plan = plan.model_copy(update={"plan_digest": model_digest(plan)})
@@ -444,11 +556,12 @@ def stage_history_cleanup(
     titles = store.conversation_titles(person_id, [item.conversation_id for item in plan.conversations])
     logger.info(
         "Staged a history clean-up. event=history_cleanup_staged order_id=%s person_id=%s what=%s conversations=%d "
-        "tasks=%d older_than=%s",
+        "saved_ask_pages=%d tasks=%d older_than=%s",
         plan.order_id,
         person_id,
         plan.what,
         len(plan.conversations),
+        len(plan.saved_ask_pages),
         plan.task_count,
         plan.older_than,
     )
@@ -457,7 +570,7 @@ def stage_history_cleanup(
         "status": "staged",
         "change_id": plan.order_id,
         "title": _proposal_title(plan),
-        "effect": list(effect_lines(plan, titles)),
+        "effect": list(effect_lines(plan, titles, saved_ask_titles=saved_ask_titles)),
         "left_out_conversations": list(plan.excluded_conversation_ids),
         "next_step": (
             "Call apply_change(change_id, reason). If the person let you clean up their history without asking, "
@@ -480,6 +593,8 @@ def _summary(plan: HistoryCleanupPlanV1) -> str:
     parts: list[str] = []
     if plan.deletes_conversations and plan.conversations:
         parts.append(_plural(len(plan.conversations), "conversation"))
+    if plan.deletes_conversations and plan.saved_ask_pages:
+        parts.append(_plural(len(plan.saved_ask_pages), "saved Ask conversation page"))
     if plan.deletes_conversations and plan.older_than and not plan.named_conversation_ids:
         parts.append(f"chat messages from before {plan.older_than.isoformat()}")
     if plan.deletes_tasks and plan.task_count:
@@ -531,12 +646,48 @@ def _task_line(plan: HistoryCleanupPlanV1) -> str:
     )
 
 
-def effect_lines(plan: HistoryCleanupPlanV1, titles: dict[str, str] | None) -> tuple[str, ...]:
-    """What the review card says; with ``titles`` None, the lines kept once the request is decided."""
+def _saved_ask_lines(
+    plan: HistoryCleanupPlanV1, saved_ask_titles: dict[str, str] | None
+) -> list[str]:
+    """One line per saved Ask conversation page (up to ``LISTED_CONVERSATIONS``), by title or id."""
+
+    lines = [
+        f"Permanently deletes {_plural(len(plan.saved_ask_pages), 'saved Ask conversation page')} "
+        "(every revision and note):"
+    ]
+    for item in plan.saved_ask_pages[:LISTED_CONVERSATIONS]:
+        name = (
+            f"“{_title(saved_ask_titles.get(item.page_id, ''))}”"
+            if saved_ask_titles is not None
+            else f"Saved Ask page {item.page_id}"
+        )
+        details: list[str] = []
+        day = _day(item.ended_at)
+        if day:
+            details.append(day)
+        if item.part and item.part_count and item.part_count > 1:
+            details.append(f"part {item.part} of {item.part_count}")
+        suffix = f" ({', '.join(details)})" if details else ""
+        lines.append(f"{name}{suffix}.")
+    rest = plan.saved_ask_pages[LISTED_CONVERSATIONS:]
+    if rest:
+        lines.append(f"…and {_plural(len(rest), 'more saved Ask conversation page')}.")
+    return lines
+
+
+def effect_lines(
+    plan: HistoryCleanupPlanV1,
+    titles: dict[str, str] | None,
+    *,
+    saved_ask_titles: dict[str, str] | None = None,
+) -> tuple[str, ...]:
+    """What the review card says; with titles None, the lines kept once the request is decided."""
 
     lines: list[str] = []
     if plan.deletes_conversations and plan.conversations:
         lines += _conversation_lines(plan, titles)
+    if plan.deletes_conversations and plan.saved_ask_pages:
+        lines += _saved_ask_lines(plan, saved_ask_titles)
     if plan.deletes_conversations and plan.older_than and not plan.named_conversation_ids:
         lines.append(
             f"Also deletes your other chat messages from before {plan.older_than.isoformat()}, including the "
@@ -590,8 +741,8 @@ class HistoryCleanupService:
             raise PermissionError("Authorization was turned on or off after staging. Stage the clean-up again.")
         return order
 
-    def _verify_current(self, plan: HistoryCleanupPlanV1) -> None:
-        """The same turns would be deleted now (before review and again when applying)."""
+    def _verify_current(self, plan: HistoryCleanupPlanV1) -> dict[str, str]:
+        """The same turns and saved Ask pages would be deleted now (before review and again when applying)."""
 
         selections, _left_out = _selection(
             self.store,
@@ -602,12 +753,18 @@ class HistoryCleanupService:
             excluded=plan.excluded_conversation_ids,
         )
         tasks, _family = _task_selection(self.store, plan, selections=selections)
-        if tuple(selections) != plan.conversations or len(tasks) != plan.task_count:
+        saved_ask, saved_ask_titles = _saved_ask_selection(self.agent, plan, selections=selections)
+        if (
+            tuple(selections) != plan.conversations
+            or len(tasks) != plan.task_count
+            or tuple(saved_ask) != plan.saved_ask_pages
+        ):
             raise PermissionError(_STALE)
+        return saved_ask_titles
 
     def describe(self, change_id: str) -> ChangeProposalV1:
         plan = self._load(change_id).plan
-        self._verify_current(plan)
+        saved_ask_titles = self._verify_current(plan)
         titles = self.store.conversation_titles(plan.person_id, [item.conversation_id for item in plan.conversations])
         return ChangeProposalV1(
             kind=HISTORY_CLEANUP_CHANGE_KIND,
@@ -615,8 +772,8 @@ class HistoryCleanupService:
             plan_digest=plan.plan_digest,
             title=_proposal_title(plan),
             summary=_summary(plan),
-            effect=effect_lines(plan, titles),
-            effect_after_decision=effect_lines(plan, None),
+            effect=effect_lines(plan, titles, saved_ask_titles=saved_ask_titles),
+            effect_after_decision=effect_lines(plan, None, saved_ask_titles=None),
             owner_person_id=plan.person_id,
         )
 
@@ -638,13 +795,18 @@ class HistoryCleanupService:
         stored = self.store.get(plan.order_id)
         assert stored is not None
         result = carry_out_manager_part(self.agent, stored)
+        saved_ask_note = (
+            f" Permanently deleted {_plural(int(result['saved_ask_pages']), 'saved Ask conversation page')}."
+            if result.get("saved_ask_pages")
+            else ""
+        )
         return {
             "status": "applied",
             "change_id": plan.order_id,
             "deleted": result,
             "message": (
-                "Deleted from the task history. The chat transcripts are deleted by the gateway within a few "
-                "seconds, and the person gets an Inbox notice with what was deleted. " + MEMORIES_KEPT
+                f"Deleted from the task history.{saved_ask_note} The chat transcripts are deleted by the gateway "
+                "within a few seconds, and the person gets an Inbox notice with what was deleted. " + MEMORIES_KEPT
             ),
         }
 
@@ -706,6 +868,7 @@ def carry_out_manager_part(agent: Any, order: HistoryCleanupOrder) -> dict[str, 
     files, size, failed = remove_recorded_files(_artifacts_dir(agent), order.artifact_paths)
     if failed:
         raise OSError(f"{failed} conversation artifact files could not be removed; the clean-up will retry.")
+    saved_ask_counts = _delete_saved_ask_pages(agent, store, plan, saved)
     _forget_vectors(agent, saved.manager_result.get("case_memory_ids", []))
     _end_task_grants(agent, set(saved.manager_result.get("task_grant_ids", [])))
     result = {
@@ -713,6 +876,9 @@ def carry_out_manager_part(agent: Any, order: HistoryCleanupOrder) -> dict[str, 
         "conversations_partly": sum(1 for item in plan.conversations if not item.whole) if plan.deletes_conversations else 0,
         "turns": counts.get("conversation_task_links", 0),
         "turn_chars": sum(item.text_chars for item in plan.conversations) if plan.deletes_conversations else 0,
+        "saved_ask_pages": saved_ask_counts["pages"],
+        "saved_ask_revisions": saved_ask_counts["revisions"],
+        "saved_ask_notes": saved_ask_counts["notes"],
         "finished_tasks": counts.get("completed_tasks", 0),
         "finished_task_chars": saved.manager_result["finished_task_chars"],
         "artifact_files": len(order.artifact_paths),
@@ -724,14 +890,59 @@ def carry_out_manager_part(agent: Any, order: HistoryCleanupOrder) -> dict[str, 
         _record_event(agent, order, result)
         logger.info(
             "Deleted the manager's part of a history clean-up. event=history_cleanup_manager_done order_id=%s "
-            "person_id=%s turns=%d finished_tasks=%d artifact_files=%d",
+            "person_id=%s turns=%d saved_ask_pages=%d finished_tasks=%d artifact_files=%d",
             plan.order_id,
             plan.person_id,
             result["turns"],
+            result["saved_ask_pages"],
             result["finished_tasks"],
             files,
         )
     return result
+
+
+def _delete_saved_ask_pages(
+    agent: Any,
+    store: HistoryCleanupRepository,
+    plan: HistoryCleanupPlanV1,
+    saved: HistoryCleanupOrder,
+) -> dict[str, int]:
+    """Permanently delete the exact saved Ask pages in ``plan``, journaling counts for retries."""
+
+    if not plan.deletes_conversations or not plan.saved_ask_pages:
+        return {"pages": 0, "revisions": 0, "notes": 0}
+    recorded = saved.manager_result.get("saved_ask_deleted")
+    if isinstance(recorded, dict):
+        return {
+            "pages": int(recorded.get("pages") or 0),
+            "revisions": int(recorded.get("revisions") or 0),
+            "notes": int(recorded.get("notes") or 0),
+        }
+    if "saved_ask_pages" in saved.manager_result:
+        return {
+            "pages": int(saved.manager_result.get("saved_ask_pages") or 0),
+            "revisions": int(saved.manager_result.get("saved_ask_revisions") or 0),
+            "notes": int(saved.manager_result.get("saved_ask_notes") or 0),
+        }
+    service = _knowledge_service(agent)
+    if service is None:
+        raise RuntimeError(
+            "The knowledge store is unavailable; the clean-up will retry its pending saved Ask page deletion."
+        )
+    deleted = service.permanently_delete_saved_ask_pages(
+        team_id=plan.team_id,
+        owner_person_id=plan.person_id,
+        reason=SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP,
+        page_ids=[item.page_id for item in plan.saved_ask_pages],
+    )
+    return store.record_saved_ask_deleted(
+        plan.order_id,
+        saved_ask_deleted={
+            "pages": deleted.pages_deleted,
+            "revisions": deleted.revisions_deleted,
+            "notes": deleted.notes_deleted,
+        },
+    )
 
 
 def _forget_vectors(agent: Any, case_memory_ids: list[str]) -> None:

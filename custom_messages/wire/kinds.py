@@ -9,7 +9,7 @@ PROTOCOL = '1.5'
 # The digest of the contract these files were generated from: informational for released
 # labels, and compared with a peer's while the label ends in -pre (README, "Versions").
 # Generated files are not contract sources, so naming it here does not change it.
-CONTRACT_SHA256 = 'f8b75280b9467d9a62ecb9f7f35513eec115f1c9d61f78bb9c04b25ec5e3de93'
+CONTRACT_SHA256 = '5928882440cc757b060631b31e1df03cfde8501441d27189da0d9442b33beb3b'
 SIGNING_DOMAIN = 'universal-agents/message-frame/v1'
 STATE_SIGNING_DOMAIN = 'universal-agents/state-record/v1'
 AUTHORITY_TOKEN_DOMAIN = 'universal-agents/authority-token/v1'
@@ -2799,7 +2799,7 @@ KINDS: dict[str, KindSpec] = {
         wakes_model='never',
         rendering='none',
         body_shape={'properties': {'request_id': None, 'person': None, 'expected_standing': None}},
-        reply_shape={'one_of': 'outcome', 'variants': {'ok': {'properties': {'outcome': None, 'state': None, 'standing': None, 'tasks_stopped': None, 'team_schedules_moved': {'items': {'properties': {'schedule_id': None, 'schedule_name': None, 'new_owner': None}}}, 'problems': {'items': None}, 'task_records_deleted': None, 'objectives_stopped': None, 'objectives_deleted': None, 'schedules_deleted': None, 'memory_review_jobs_deleted': None, 'held_record_count': None, 'restored_record_count': None, 'sandbox_deleted': None}}, 'administrator_required': {'properties': {'outcome': None, 'message': None}}, 'runtime_error': {'properties': {'outcome': None, 'message': None}}}},
+        reply_shape={'one_of': 'outcome', 'variants': {'ok': {'properties': {'outcome': None, 'state': None, 'standing': None, 'tasks_stopped': None, 'team_schedules_moved': {'items': {'properties': {'schedule_id': None, 'schedule_name': None, 'new_owner': None}}}, 'problems': {'items': None}, 'task_records_deleted': None, 'objectives_stopped': None, 'objectives_deleted': None, 'schedules_deleted': None, 'memory_review_jobs_deleted': None, 'saved_ask_pages_deleted': None, 'held_record_count': None, 'restored_record_count': None, 'sandbox_deleted': None}}, 'administrator_required': {'properties': {'outcome': None, 'message': None}}, 'runtime_error': {'properties': {'outcome': None, 'message': None}}}},
         verification='standard',
     ),
     'person.notify': KindSpec(

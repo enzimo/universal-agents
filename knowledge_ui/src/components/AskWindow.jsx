@@ -44,10 +44,22 @@ function extractPersonalPageSlug(pageRef) {
   return "";
 }
 
+const HISTORY_PART_TITLE_SUFFIX_RE = /\s*\(Part\s+\d+\s+of\s+\d+\)\s*$/i;
+
 function formatMessageCountLabel(count) {
   const num = Number(count || 0);
   if (!Number.isFinite(num) || num <= 0) return "";
   return `${num} ${num === 1 ? "message" : "messages"}`;
+}
+
+function formatHistoryTitle(item) {
+  const raw = String(item?.title || item?.page || "").trim();
+  if (!raw) return "";
+  if (Number(item?.part_count || 0) > 1) {
+    const stripped = raw.replace(HISTORY_PART_TITLE_SUFFIX_RE, "").trim();
+    if (stripped) return stripped;
+  }
+  return raw;
 }
 
 function AssistantMessageBody({
@@ -1199,42 +1211,38 @@ export function AskWindow({
               No saved Ask conversations yet. Press <strong>New conversation</strong> after a chat to save it as a read-only personal page.
             </div>
           ) : (
-            <div className="kb-ask-history-list" role="list" data-testid="ask-history-list">
+            <ul className="kb-ask-history-list" data-testid="ask-history-list">
               {historyItems.map(item => {
                 const whenIso = item.ended_at || item.updated_at_utc || item.started_at || "";
                 const whenLabel = whenIso ? formatLocalTime(whenIso) : "";
                 const countLabel = formatMessageCountLabel(item.message_count);
-                const partLabel =
-                  item.part_count > 1
-                    ? item.part
-                      ? `Part ${item.part} of ${item.part_count}`
-                      : `${item.part_count} parts`
-                    : "";
+                const partCount = Number(item.part_count || 0);
+                const partLabel = partCount > 1 ? `${partCount} parts` : "";
+                const titleLabel = formatHistoryTitle(item);
+                const trailingMeta = [countLabel, partLabel, item.last_page_title].filter(Boolean);
                 return (
-                  <button
-                    key={`${item.space || "personal"}/${item.page}`}
-                    type="button"
-                    role="listitem"
-                    className="kb-ask-history-item"
-                    data-testid="ask-history-item"
-                    data-page-slug={item.page}
-                    onClick={() => {
-                      setHistoryOpen(false);
-                      onOpenPage?.(item.space || "personal", item.page, null);
-                    }}
-                  >
-                    <span className="kb-ask-history-title">{item.title || item.page}</span>
-                    <span className="kb-ask-history-meta">
-                      {whenLabel ? <time dateTime={whenIso}>{whenLabel}</time> : null}
-                      {whenLabel && countLabel ? " · " : ""}
-                      {countLabel}
-                      {partLabel ? ` · ${partLabel}` : ""}
-                      {item.last_page_title ? ` · ${item.last_page_title}` : ""}
-                    </span>
-                  </button>
+                  <li key={`${item.space || "personal"}/${item.page}`}>
+                    <button
+                      type="button"
+                      className="kb-ask-history-item"
+                      data-testid="ask-history-item"
+                      data-page-slug={item.page}
+                      onClick={() => {
+                        setHistoryOpen(false);
+                        onOpenPage?.(item.space || "personal", item.page, null);
+                      }}
+                    >
+                      <span className="kb-ask-history-title">{titleLabel}</span>
+                      <span className="kb-ask-history-meta">
+                        {whenLabel ? <time dateTime={whenIso}>{whenLabel}</time> : null}
+                        {whenLabel && trailingMeta.length > 0 ? " · " : ""}
+                        {trailingMeta.join(" · ")}
+                      </span>
+                    </button>
+                  </li>
                 );
               })}
-            </div>
+            </ul>
           )}
         </div>
       ) : (

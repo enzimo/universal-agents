@@ -437,3 +437,17 @@ def test_person_removal_keeps_pending_cleanup_upload_paths(gateway, tmp_path: Pa
     removed = repo.forget_person_records(ALICE)
     assert str(files["upload"]) in removed.attachment_paths
     assert repo.history_cleanup_order_ids() == ()
+
+
+def test_notice_text_reports_deleted_saved_ask_conversation_pages(tmp_path: Path) -> None:
+    """C13: the Inbox clean-up notice reports permanently deleted saved Ask conversation pages."""
+
+    from ua_kernel.gateway_domain.history import GatewayHistoryDeleted
+
+    store, order_id, _storage = _order(tmp_path, mode=ChangeApprovalMode.PERSON_APPROVAL.value, grant_id=None)
+    order = store.get(order_id)
+    assert order is not None
+    order.manager_result["saved_ask_pages"] = 2
+    title, summary = notice_text(order, GatewayHistoryDeleted())
+    assert title == "TeamLead deleted part of your chat history"
+    assert "2 saved Ask conversation pages" in summary

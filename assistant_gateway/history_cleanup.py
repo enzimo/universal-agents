@@ -108,6 +108,9 @@ def notice_text(order: HistoryCleanupOrder, deleted: GatewayHistoryDeleted) -> t
         parts.append(f"{_count(whole + partly, 'conversation')} ({detail})")
     if deleted.transcript_messages:
         parts.append(f"{_count(deleted.transcript_messages, 'chat message')} ({size_words(deleted.transcript_chars)})")
+    if manager.get("saved_ask_pages"):
+        saved_pages = int(manager["saved_ask_pages"])
+        parts.append(f"{_count(saved_pages, 'saved Ask conversation page')}")
     if manager.get("finished_tasks"):
         tasks = int(manager["finished_tasks"])
         parts.append(f"{_count(tasks, 'finished task')} ({size_words(int(manager.get('finished_task_chars') or 0))})")

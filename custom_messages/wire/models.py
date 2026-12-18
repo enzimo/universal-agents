@@ -4833,6 +4833,7 @@ class PeopleSetStandingReplyOk(WireModel):
     objectives_deleted: Union[Count, MISSING] = Field(default=MISSING)
     schedules_deleted: Union[Count, MISSING] = Field(default=MISSING)
     memory_review_jobs_deleted: Union[Count, MISSING] = Field(default=MISSING)
+    saved_ask_pages_deleted: Union[Count, MISSING] = Field(default=MISSING)
     held_record_count: Union[Count, MISSING] = Field(default=MISSING)
     restored_record_count: Union[Count, MISSING] = Field(default=MISSING)
     sandbox_deleted: Union[bool, MISSING] = Field(default=MISSING)

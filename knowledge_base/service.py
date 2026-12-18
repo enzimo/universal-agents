@@ -35,7 +35,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional, Sequence
 
 from access_control.ownership import (
     PRIVATE_READ,
@@ -47,6 +47,7 @@ from id_generation import new_id
 from custom_messages.records.knowledge import (
     ConfirmedChange,
     ActivityReport,
+    DeletedSavedAskPages,
     PageProblems,
     CODE_CONFLICT,
     CODE_DISABLED,
@@ -636,6 +637,68 @@ class KnowledgeService:
             archived_trailing,
         )
         return WriteResult(page=page)
+
+    def list_person_saved_ask_pages(
+        self,
+        *,
+        team_id: str,
+        owner_person_id: str,
+    ) -> list[KnowledgePage]:
+        """List all saved Ask conversation pages (active and archived) in one person's personal space.
+
+        Narrow runtime helper for history clean-up planning and person removal.
+        """
+        cleaned_team = str(team_id or "").strip()
+        cleaned_owner = str(owner_person_id or "").strip()
+        if not cleaned_team or not cleaned_owner:
+            raise KnowledgeError(
+                CODE_NOT_ALLOWED,
+                "Listing saved Ask conversation pages requires a team and owner person.",
+            )
+        return self._repository.list_personal_saved_ask_pages(
+            team_id=cleaned_team,
+            owner_person_id=cleaned_owner,
+        )
+
+    def permanently_delete_saved_ask_pages(
+        self,
+        *,
+        team_id: str,
+        owner_person_id: str,
+        reason: str,
+        page_ids: Optional[Sequence[str]] = None,
+    ) -> DeletedSavedAskPages:
+        """Permanently delete a person's saved Ask conversation pages (revisions, notes, links, events).
+
+        Narrow deletion path reserved exclusively for ``history_cleanup`` (bounded strictly by
+        ``page_ids`` from an approved clean-up plan) and ``person_removal`` (all saved Ask pages
+        of the removed person). Never exposed to agent tools or ordinary page operations.
+        """
+        cleaned_reason = str(reason or "").strip()
+        if cleaned_reason not in SAVED_ASK_PERMANENT_DELETE_REASONS:
+            raise KnowledgeError(
+                CODE_NOT_ALLOWED,
+                "Permanent deletion of saved Ask conversation pages is only allowed for history clean-up or person removal.",
+            )
+        cleaned_team = str(team_id or "").strip()
+        cleaned_owner = str(owner_person_id or "").strip()
+        if not cleaned_team or not cleaned_owner:
+            raise KnowledgeError(
+                CODE_NOT_ALLOWED,
+                "Permanent deletion of saved Ask conversation pages requires a team and owner person.",
+            )
+        if cleaned_reason == SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP and page_ids is None:
+            raise KnowledgeError(
+                CODE_NOT_ALLOWED,
+                "History clean-up deletion must name the exact saved Ask conversation page IDs in the plan.",
+            )
+        return self._repository.permanently_delete_saved_ask_pages(
+            team_id=cleaned_team,
+            owner_person_id=cleaned_owner,
+            page_ids=page_ids,
+            now=self._clock(),
+            reason=cleaned_reason,
+        )
 
     def _saved_ask_key(self, actor: KnowledgeActor, slug: str, draft: DraftInput) -> PageKey:
         if not actor.is_person or not actor.work_person_id:
@@ -1808,7 +1871,14 @@ def _kind_label(kind: str) -> str:
     return _KIND_LABELS.get(kind, kind.replace("_", " "))
 
 
+SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP = "history_cleanup"
+SAVED_ASK_DELETE_REASON_PERSON_REMOVAL = "person_removal"
+SAVED_ASK_PERMANENT_DELETE_REASONS = frozenset(
+    {SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP, SAVED_ASK_DELETE_REASON_PERSON_REMOVAL}
+)
+
 __all__ = [
+    "DeletedSavedAskPages",
     "DraftInput",
     "KnowledgeService",
     "MAX_FREEZE_MINUTES",
@@ -1817,6 +1887,9 @@ __all__ = [
     "PUBLISHED_WITH_ADVANCE_APPROVAL",
     "PageLink",
     "PageView",
+    "SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP",
+    "SAVED_ASK_DELETE_REASON_PERSON_REMOVAL",
+    "SAVED_ASK_PERMANENT_DELETE_REASONS",
     "WriteResult",
 ]
 

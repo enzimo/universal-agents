@@ -122,6 +122,21 @@ class ConversationSelectionV1(BaseModel):
     keep_correlation_id: str | None = None
 
 
+class SavedAskPageSelectionV1(BaseModel):
+    """One saved Ask conversation page selected for permanent deletion by a clean-up plan.
+
+    Keeps only opaque identifiers, dates, and part numbers (never page titles or slugs).
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    page_id: str
+    conversation_id: str = ""
+    ended_at: str = ""
+    part: int | None = None
+    part_count: int | None = None
+
+
 class HistoryCleanupPlanV1(BaseModel):
     """One staged clean-up of one person's history (see the module docstring)."""
 
@@ -151,6 +166,7 @@ class HistoryCleanupPlanV1(BaseModel):
     # question can predate the cutoff although their manager turn does not.
     gateway_kept_conversation_ids: tuple[str, ...] = ()
     conversations: tuple[ConversationSelectionV1, ...] = ()
+    saved_ask_pages: tuple[SavedAskPageSelectionV1, ...] = ()
     task_count: int = 0
     task_chars: int = 0
     artifact_count: int = 0
@@ -466,6 +482,41 @@ class HistoryCleanupRepository:
             at=at,
             manager_result_json=json.dumps(result, sort_keys=True),
         )
+
+    def record_saved_ask_deleted(self, order_id: str, *, saved_ask_deleted: dict[str, int]) -> dict[str, int]:
+        """Journal the saved Ask page deletion counts on an in-progress order; returns the recorded counts."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            conn.begin_write()
+            lock = " FOR UPDATE" if self.dialect is POSTGRES else ""
+            row = conn.execute(
+                f"SELECT status, manager_result_json FROM {ORDERS_TABLE} WHERE order_id={p}{lock}",
+                (order_id,),
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return dict(saved_ask_deleted)
+            saved = json.loads(row["manager_result_json"] or "{}")
+            existing = saved.get("saved_ask_deleted")
+            if isinstance(existing, dict):
+                conn.commit()
+                return {key: int(value or 0) for key, value in existing.items()}
+            if row["status"] != OrderStatus.DELETING.value:
+                conn.commit()
+                return dict(saved_ask_deleted)
+            recorded = {
+                "pages": max(0, int(saved_ask_deleted.get("pages") or 0)),
+                "revisions": max(0, int(saved_ask_deleted.get("revisions") or 0)),
+                "notes": max(0, int(saved_ask_deleted.get("notes") or 0)),
+            }
+            saved["saved_ask_deleted"] = recorded
+            conn.execute(
+                f"UPDATE {ORDERS_TABLE} SET manager_result_json={p} WHERE order_id={p}",
+                (json.dumps(saved, sort_keys=True), order_id),
+            )
+            conn.commit()
+            return recorded
 
     def finish_gateway_part(self, order_id: str, *, result: dict[str, Any], at: datetime) -> bool:
         return self._move(
@@ -919,6 +970,7 @@ __all__ = [
     "ORDER_RETENTION",
     "remove_recorded_files",
     "OrderStatus",
+    "SavedAskPageSelectionV1",
     "TaskRow",
     "TurnRow",
     "select_conversation_turns",

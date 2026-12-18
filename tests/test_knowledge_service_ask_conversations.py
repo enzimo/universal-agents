@@ -591,3 +591,225 @@ def test_saved_ask_page_normalizes_crlf_so_browser_lf_restore_succeeds(svc: Know
     assert restored is not None
     assert restored.status is PageStatus.ACTIVE
     assert restored.body == saved.body
+
+
+def test_permanent_delete_saved_ask_pages_clears_revisions_notes_links_and_fts(tmp_path) -> None:
+    """Narrow permanent delete removes saved Ask pages (active + archived), revisions, notes, links, events, and FTS."""
+
+    import sqlite3
+    from knowledge_base.service import (
+        SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP,
+        SAVED_ASK_DELETE_REASON_PERSON_REMOVAL,
+    )
+
+    clock = _AdvancingClock()
+    with knowledge_storage("sqlite", tmp_path) as settings:
+        repo = create_knowledge_repository(settings)
+        service = KnowledgeService(repo, settings=KnowledgeSettings(), clock=clock)
+        alice = person("alice")
+        bob = person("bob")
+
+        service.write(alice, "team/handbook", DraftInput(title="Handbook", body="Team handbook text."))
+        alice_ordinary = service.write(
+            alice,
+            "personal/my-notes",
+            DraftInput(title="My notes", body="Ordinary personal note about zephyrordinary."),
+        ).page
+        assert alice_ordinary is not None
+
+        # Create a 3-revision saved Ask page (save, archive, restore -> 3 revisions) plus an archived second saved Ask page.
+        saved_one = service.save_ask_conversation(
+            alice,
+            "ask-20261217-2100-rollback-a1b2c3",
+            _saved_draft(
+                thread_id="a1b2c3d4e5f6",
+                title="Rollback question",
+                body_text="## You\n\nExplain zephyralpha with [[team/handbook]].\n",
+            ),
+        ).page
+        assert saved_one is not None
+        service.archive(alice, saved_one.reference(), base_revision=saved_one.revision, reason="test archive")
+        archived_one = service.read(alice, saved_one.reference()).page
+        service.write(
+            alice,
+            saved_one.reference(),
+            DraftInput(
+                title=archived_one.title,
+                summary=archived_one.summary,
+                tags=list(archived_one.tags),
+                body=archived_one.body,
+            ),
+            base_revision=archived_one.revision,
+        )
+
+        saved_two = service.save_ask_conversation(
+            alice,
+            "ask-20261217-2110-second-b2c3d4",
+            _saved_draft(
+                thread_id="b2c3d4e5f607",
+                title="Second question",
+                body_text="## You\n\nExplain zephyrbeta.\n",
+            ),
+        ).page
+        assert saved_two is not None
+        service.archive(alice, saved_two.reference(), base_revision=saved_two.revision, reason="test archive")
+
+        bob_saved = service.save_ask_conversation(
+            bob,
+            "ask-20261217-2120-bob-c3d4e5",
+            _saved_draft(
+                thread_id="c3d4e5f60708",
+                title="Bob question",
+                body_text="## You\n\nExplain zephyrbob.\n",
+            ),
+        ).page
+        assert bob_saved is not None
+
+        # Seed a legacy note row on saved_one to prove notes are permanently deleted too.
+        with sqlite3.connect(settings.sqlite_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO knowledge_notes (
+                    note_id, page_id, team_id, space, owner_person_id, body, status,
+                    actor_kind, actor_id, actor_agent_type, actor_display_name,
+                    work_person_id, task_id, work_id, contribution_id, created_at_utc
+                ) VALUES (?, ?, ?, 'personal', ?, 'legacy note', 'open',
+                          'person', ?, '', 'Alice', ?, '', '', '', '2026-12-17T21:05:00Z')
+                """,
+                ("note_saved_1", saved_one.page_id, alice.team_id, alice.work_person_id, alice.actor_id, alice.work_person_id),
+            )
+            conn.commit()
+
+        listed = service.list_person_saved_ask_pages(team_id=alice.team_id, owner_person_id=alice.work_person_id)
+        assert {p.page_id for p in listed} == {saved_one.page_id, saved_two.page_id}
+
+        # Delete only saved_one via history_cleanup reason.
+        deleted = service.permanently_delete_saved_ask_pages(
+            team_id=alice.team_id,
+            owner_person_id=alice.work_person_id,
+            reason=SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP,
+            page_ids=[saved_one.page_id],
+        )
+        assert deleted.pages_deleted == 1
+        assert deleted.revisions_deleted == 3
+        assert deleted.notes_deleted == 1
+        assert deleted.links_deleted >= 1
+        assert deleted.page_ids == (saved_one.page_id,)
+
+        # FTS search and all child tables are cleared for saved_one.
+        assert service.search(alice, query="zephyralpha") == []
+        assert repo.get_page_by_id(saved_one.page_id) is None
+        with sqlite3.connect(settings.sqlite_path) as conn:
+            for table in (
+                "knowledge_pages",
+                "knowledge_revisions",
+                "knowledge_notes",
+                "knowledge_links",
+                "knowledge_write_events",
+            ):
+                count = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE page_id = ?", (saved_one.page_id,)).fetchone()[0]
+                assert count == 0, f"Expected 0 remaining rows in {table}"
+
+        # Retry is idempotent (0 deleted).
+        retry = service.permanently_delete_saved_ask_pages(
+            team_id=alice.team_id,
+            owner_person_id=alice.work_person_id,
+            reason=SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP,
+            page_ids=[saved_one.page_id],
+        )
+        assert retry.pages_deleted == 0
+
+        # saved_two (archived), alice's ordinary page, team handbook, and bob's saved page are untouched.
+        assert repo.get_page_by_id(saved_two.page_id) is not None
+        assert repo.get_page_by_id(alice_ordinary.page_id) is not None
+        assert repo.get_page_by_id(bob_saved.page_id) is not None
+
+        # Person removal deletes all remaining saved Ask pages of alice (including archived saved_two)
+        # while keeping alice's ordinary personal page and bob's saved page untouched.
+        removed = service.permanently_delete_saved_ask_pages(
+            team_id=alice.team_id,
+            owner_person_id=alice.work_person_id,
+            reason=SAVED_ASK_DELETE_REASON_PERSON_REMOVAL,
+        )
+        assert removed.pages_deleted == 1
+        assert removed.page_ids == (saved_two.page_id,)
+        assert repo.get_page_by_id(saved_two.page_id) is None
+        assert repo.get_page_by_id(alice_ordinary.page_id) is not None
+        assert repo.get_page_by_id(bob_saved.page_id) is not None
+        assert service.search(alice, query="zephyrordinary") != []
+        assert service.search(bob, query="zephyrbob") != []
+
+        # Second person_removal sweep is a no-op.
+        removed_again = service.permanently_delete_saved_ask_pages(
+            team_id=alice.team_id,
+            owner_person_id=alice.work_person_id,
+            reason=SAVED_ASK_DELETE_REASON_PERSON_REMOVAL,
+        )
+        assert removed_again.pages_deleted == 0
+
+
+def test_permanent_delete_saved_ask_pages_refuses_ordinary_team_other_person_and_invalid_reasons(
+    svc: KnowledgeService,
+) -> None:
+    """Narrow permanent delete fails closed on non-saved pages, other people's pages, team pages, and bad reasons."""
+
+    from knowledge_base.service import SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP
+
+    alice = person("alice")
+    bob = person("bob")
+
+    team_page = svc.write(alice, "team/guide", DraftInput(title="Guide", body="Team guide.")).page
+    ordinary = svc.write(alice, "personal/notes", DraftInput(title="Notes", body="Ordinary note.")).page
+    bob_saved = svc.save_ask_conversation(
+        bob,
+        "ask-20261217-2130-bob-d4e5f6",
+        _saved_draft(thread_id="d4e5f6070809", title="Bob chat"),
+    ).page
+    assert team_page and ordinary and bob_saved
+
+    # Invalid reason refused.
+    with pytest.raises(KnowledgeError) as exc_reason:
+        svc.permanently_delete_saved_ask_pages(
+            team_id=alice.team_id,
+            owner_person_id=alice.work_person_id,
+            reason="manual_delete",
+            page_ids=[ordinary.page_id],
+        )
+    assert exc_reason.value.code == CODE_NOT_ALLOWED
+
+    # history_cleanup requires explicit page_ids (never unbounded).
+    with pytest.raises(KnowledgeError) as exc_unbounded:
+        svc.permanently_delete_saved_ask_pages(
+            team_id=alice.team_id,
+            owner_person_id=alice.work_person_id,
+            reason=SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP,
+            page_ids=None,
+        )
+    assert exc_unbounded.value.code == CODE_NOT_ALLOWED
+
+    # Refuses ordinary personal page, team page, and another person's saved Ask page.
+    for forbidden_id in (ordinary.page_id, team_page.page_id, bob_saved.page_id):
+        with pytest.raises(KnowledgeError) as exc_target:
+            svc.permanently_delete_saved_ask_pages(
+                team_id=alice.team_id,
+                owner_person_id=alice.work_person_id,
+                reason=SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP,
+                page_ids=[forbidden_id],
+            )
+        assert exc_target.value.code == CODE_NOT_ALLOWED
+
+    # Nothing was deleted.
+    assert svc.read(alice, "team/guide").page.page_id == team_page.page_id
+    assert svc.read(alice, "personal/notes").page.page_id == ordinary.page_id
+    assert svc.read(bob, bob_saved.reference()).page.page_id == bob_saved.page_id
+
+
+def test_permanent_delete_saved_ask_pages_not_exposed_in_agent_tools_or_wire_kinds() -> None:
+    """Permanent saved-Ask deletion must never be exposed as an agent tool or wire command."""
+
+    from custom_tools.providers import knowledge as knowledge_tools
+    from team_services.knowledge import KNOWLEDGE_KINDS
+
+    assert not any("delete" in kind or "purge" in kind for kind in KNOWLEDGE_KINDS)
+    tool_names = {getattr(fn, "__name__", "") for fn in knowledge_tools.PROVIDER.tools}
+    assert not any("delete" in name or "purge" in name for name in tool_names)
