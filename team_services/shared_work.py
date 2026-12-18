@@ -28,7 +28,8 @@ import logging
 from typing import Any, Callable, Mapping, Optional, Sequence, cast
 
 from access_control.decisions import AccessService
-from access_control.entities import AGENT_ROLE_WORKER, AgentPrincipal, PersonPrincipal
+from access_control.entities import AgentPrincipal, PersonPrincipal
+from ua_kernel.agent_constants import AGENT_ROLE_WORKER
 from access_control.folders import (
     FolderIdError,
     is_person_folder,
@@ -118,23 +119,25 @@ from storage.team_custody_repository import (
     TeamCustodyRepository,
     TeamTaskCustodyRecord,
 )
-from team_services.outcomes import AnswerUnknown, CommandOnce
-from team_services.people import RootTaskCaller, resolve_root_task_caller
-from team_services.service import OperationFamily
-from team_services.task_activity import RootTree, TaskActivityReader, custody_progress_state
-from team_services.wire_helpers import (
+from storage.coordination_check_queries import (
     DEFAULT_COORDINATION_REASON as _FALLBACK_REASON,
     DEFAULT_COORDINATION_TITLE as _FALLBACK_TITLE,
     collect_check_resources_tx as _collect_check_resources_tx,
-    coordination_claim_wire as _claim_wire,
     coordination_seen_claim_wire as _seen_claim_wire,
     coordination_seen_note_wire as _seen_note_wire,
-    coordination_wait_target_wire as _wait_target_wire,
-    message_reply as _message_reply,
     request_titles_tx as _request_titles_tx,
-    short_text,
-    utc as _utc,
 )
+from storage.command_outcomes import AnswerUnknown, CommandOnce
+from team_services.people import RootTaskCaller, resolve_root_task_caller
+from storage.protocol1_durable_types import OperationFamily
+from storage.task_activity_types import TaskActivityReaderHandle
+from storage.task_activity_types import RootTree, custody_progress_state
+from team_services.wire_helpers import (
+    coordination_claim_wire as _claim_wire,
+    coordination_wait_target_wire as _wait_target_wire,
+)
+from custom_messages.wire_helpers import message_reply as _message_reply
+from custom_messages.wire_text import short_text, utc as _utc
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -423,7 +426,7 @@ class SharedWorkOperations:
         *,
         access_service: Optional[AccessService] = None,
         access_service_fn: Optional[Callable[[], Optional[AccessService]]] = None,
-        activity: Optional[TaskActivityReader] = None,
+        activity: Optional[TaskActivityReaderHandle] = None,
         sensitive_content: Optional[SensitiveContentRules] = None,
         outbox_fn: Optional[Callable[[], Optional[Protocol1DurableOutbox]]] = None,
         installation_fn: Optional[Callable[[], Optional[str]]] = None,

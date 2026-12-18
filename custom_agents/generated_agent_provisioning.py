@@ -32,7 +32,7 @@ from pydantic import (
 from access_catalog.catalog import ToolCatalog
 from access_control.changes import ChangeApproval
 from custom_agents.access_runtime import ActingAgent, acting_agent, runtime_access
-from custom_agents.default_tools import builtin_tool_catalog
+from access_catalog.default_tools import builtin_tool_catalog
 from custom_agents.governance.authorized_operations import (
     FilePlanStore,
     GovernanceAuditEvent,
@@ -47,11 +47,11 @@ from custom_messages.contracts.runtime_v1 import (
     AUTHORITY_MODE_PERSON_APPROVAL,
     TEAM_ARCHITECT_AGENT_TYPE,
 )
-from custom_agents.generated_agent_runtime import (
+from custom_agents._ports import GENERATED_AGENT_PROVISIONING_PORT
+from custom_agents.team_composition import (
     GENERATED_AGENT_TEMPLATE_NAME,
     MAX_GENERATED_DEFAULT_TOOLS,
     GeneratedAgentProvisioningRecordV1,
-    apply_generated_agent_provisioning,
 )
 from custom_messages.contracts.common_v1 import canonical_contract_json, utc_now
 from custom_agents.team_composition import (
@@ -60,9 +60,9 @@ from custom_agents.team_composition import (
     load_team_composition,
     resolve_team_composition_path,
     validate_agent_type_name,
-    validate_stored_agent_type_name,
     write_generated_agent_bundle,
 )
+from custom_agents.team_composition import validate_stored_agent_type_name
 from id_generation import new_id, new_id_suffix, operational_id
 
 
@@ -327,10 +327,10 @@ class GeneratedAgentProvisioningService:
                 f"Generated agent definition already exists: {final_path}"
             )
 
-        from custom_tools.agent_catalog_port import lookup_agent_type
+        from custom_agents.agent_catalog import lookup_agent_type_summary
 
         if (
-            lookup_agent_type(
+            lookup_agent_type_summary(
                 (),
                 agent_type=normalized_type,
                 include_configured=True,
@@ -821,9 +821,9 @@ class GeneratedAgentProvisioningService:
         catalog_path: Path,
         manifest_path: Path,
     ) -> None:
-        from custom_tools.agent_catalog_port import lookup_agent_type
+        from custom_agents.agent_catalog import lookup_agent_type_summary
 
-        definition = lookup_agent_type(
+        definition = lookup_agent_type_summary(
             [catalog_path],
             agent_type=plan.agent_type,
             include_configured=True,
@@ -842,7 +842,7 @@ class GeneratedAgentProvisioningService:
             }
         )
         runtime_config["provisioning_record_path"] = str(manifest_path)
-        apply_generated_agent_provisioning(runtime_config)
+        GENERATED_AGENT_PROVISIONING_PORT.require().apply_generated_agent_provisioning(runtime_config)
 
     @staticmethod
     def _record_matches_bundle(

@@ -52,10 +52,10 @@ from secure_tool_broker.credential_catalog import (
 )
 from secure_tool_broker.credential_catalog_store import (
     CredentialCatalogStore,
-    CredentialOwnerScope,
     PendingCaptureNotice,
     resolve_catalog_db_path,
 )
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_expiry import (
     CredentialExpiryError,
     capture_expiry_window,
@@ -73,7 +73,7 @@ from ua_kernel.broker_defaults import (
 )
 from secure_tool_broker.sealbox_cli import safe_key_component
 from secure_tool_broker.task_files import LocatedTaskFile, TaskFileRejected, locate_task_file
-from secure_tools.chat_commands import LINK_COMMAND, link_command
+from custom_messages.contracts.chat_commands import LINK_COMMAND, link_command
 from ua_kernel.chat_commands import ACCOUNTS_COMMAND
 from secure_tools.providers import ToolContext, ToolResult
 

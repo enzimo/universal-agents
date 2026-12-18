@@ -2562,7 +2562,7 @@ class _RelationalConversationRepository:
         ``cutoff`` is an ISO 8601 UTC time in the same form as ``created_at``
         (``utc_now_iso``), so the text comparison orders them by time.
         Returns the files the records named, for the caller to delete
-        (``custom_agents.output_retention``): the record goes first, so a file
+        (``custom_agents.saved_output_retention``): the record goes first, so a file
         that cannot be removed is left without a record, which the cleanup
         removes by its age later, never a record without its file. The turns
         that mention an artifact keep its summary.

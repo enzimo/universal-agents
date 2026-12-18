@@ -1,9 +1,9 @@
 """Remove old files below an opened folder, never following a link.
 
 The trusted cleanups that keep folders from growing forever share these walks:
-people's and agents' scratch folders (``custom_agents.scratch_retention``),
+people's and agents' scratch folders (``storage.scratch_retention``),
 the gateway's chat uploads (``assistant_gateway.upload_retention``), saved
-tool outputs (``custom_agents.output_retention``) and the files of a removed
+tool outputs (``custom_agents.saved_output_retention``) and the files of a removed
 person's held conversation artifacts (``remove_listed_file``).
 
 Agents' code can write scratch folders and may plant links in them, so no

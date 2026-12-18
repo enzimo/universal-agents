@@ -28,7 +28,8 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 
-from access_control.authority_verifier import AuthorityTokenVerifier, IdentityRejected, get_process_verifier
+from access_control.authority_verifier import AuthorityTokenVerifier, get_process_verifier
+from ua_kernel.ports.identity import IdentityRejected
 from custom_messages.contracts.access_v2 import SCHEDULE_RUN_ID_PREFIX, ScheduleRunIdentityV1
 from custom_messages.contracts.routing_v1 import PERSON_GATEWAY_FIELDS
 from custom_messages.wire.authority_bindings import (

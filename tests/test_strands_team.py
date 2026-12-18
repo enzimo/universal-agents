@@ -3,7 +3,7 @@ from custom_tools.providers.access import ACCESS_TOOLS
 from unittest.mock import MagicMock, patch
 
 from custom_agents.access_runtime import AccessDecisionHook
-from custom_agents.agent_instructions import (
+from ua_kernel.agent_instructions import (
     ACCESS_PROMPT_RULE,
     shared_agent_base_prompt,
 )

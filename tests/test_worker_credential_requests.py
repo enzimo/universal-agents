@@ -19,7 +19,7 @@ import pytest
 from pydantic import ValidationError
 
 from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
-from custom_agents.message_routing import requester_bound_primary_route
+from runtime_settings.message_routing import requester_bound_primary_route
 from custom_agents.structured_llm_messages import (
     CompatibleWorkerTurnDecision,
     ModelWorkerTurnDecision,

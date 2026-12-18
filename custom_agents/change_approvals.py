@@ -25,14 +25,14 @@ class RuntimeSettingsChanges:
         return change_id.startswith("settings_change_")
 
     def describe(self, agent: Any, change_id: str) -> ChangeProposalV1:
-        from custom_agents.runtime_settings_service import RuntimeSettingsService
+        from access_control._ports import RUNTIME_SETTINGS_SERVICE_PORT
 
-        return RuntimeSettingsService(agent).describe(change_id)
+        return RUNTIME_SETTINGS_SERVICE_PORT.require().create_runtime_settings_service(agent).describe(change_id)
 
     def apply(self, agent: Any, change_id: str, approval: ChangeApproval) -> dict[str, Any]:
-        from custom_agents.runtime_settings_service import RuntimeSettingsService
+        from access_control._ports import RUNTIME_SETTINGS_SERVICE_PORT
 
-        return RuntimeSettingsService(agent).apply(change_id, approval)
+        return RUNTIME_SETTINGS_SERVICE_PORT.require().create_runtime_settings_service(agent).apply(change_id, approval)
 
 
 class RuntimeRestartChanges:
@@ -42,14 +42,14 @@ class RuntimeRestartChanges:
         return change_id.startswith("runtime_restart_")
 
     def describe(self, agent: Any, change_id: str) -> ChangeProposalV1:
-        from custom_agents.runtime_restart_service import RuntimeRestartService
+        from access_control._ports import RUNTIME_RESTART_SERVICE_PORT
 
-        return RuntimeRestartService(agent).describe(change_id)
+        return RUNTIME_RESTART_SERVICE_PORT.require().create_runtime_restart_service(agent).describe(change_id)
 
     def apply(self, agent: Any, change_id: str, approval: ChangeApproval) -> dict[str, Any]:
-        from custom_agents.runtime_restart_service import RuntimeRestartService
+        from access_control._ports import RUNTIME_RESTART_SERVICE_PORT
 
-        return RuntimeRestartService(agent).apply(change_id, approval)
+        return RUNTIME_RESTART_SERVICE_PORT.require().create_runtime_restart_service(agent).apply(change_id, approval)
 
 
 class GeneratedAgentChanges:
@@ -213,14 +213,14 @@ class HistoryCleanupChanges:
         return change_id.startswith("history_cleanup_")
 
     def describe(self, agent: Any, change_id: str) -> ChangeProposalV1:
-        from custom_agents.history_cleanup import HistoryCleanupService
+        from access_control._ports import HISTORY_CLEANUP_PORT
 
-        return HistoryCleanupService(agent).describe(change_id)
+        return HISTORY_CLEANUP_PORT.require().create_history_cleanup_service(agent).describe(change_id)
 
     def apply(self, agent: Any, change_id: str, approval: ChangeApproval) -> dict[str, Any]:
-        from custom_agents.history_cleanup import HistoryCleanupService
+        from access_control._ports import HISTORY_CLEANUP_PORT
 
-        return HistoryCleanupService(agent).apply(change_id, approval)
+        return HISTORY_CLEANUP_PORT.require().create_history_cleanup_service(agent).apply(change_id, approval)
 
 
 async def _after_team_skill_change(agent: Any, result: dict[str, Any], verb: str, operation: Any) -> dict[str, Any]:

@@ -442,7 +442,7 @@ async def deliver_gateway_protocol1_edge_frame(
 
     from custom_messages.wire.frame import Receiver, verify_frame
     from protocol1_durable.durable_outbox import sign_durable_frame
-    from protocol1_durable.durable_receiver import DurableDelivery
+    from storage.protocol1_durable_types import DurableDelivery
     from storage.protocol1_replay_ledger import ReplayAdmission
 
     now = issued_at or datetime.now(timezone.utc)

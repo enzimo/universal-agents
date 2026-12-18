@@ -70,7 +70,11 @@ from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from access_control.people import team_work_owner
 from access_control.people_directory import PeopleDirectory, PersonNow
 from ua_kernel.safe_open import UnsafePath
-from custom_agents.heartbeat_store import HeartbeatStore, is_heartbeat_launcher
+from ua_kernel.ports.team_services import (
+    HeartbeatStoreDepartureHandle,
+    ScheduleStoreLookupHandle,
+)
+from access_control.schedule_ownership import is_heartbeat_launcher
 from storage.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
@@ -78,19 +82,16 @@ from storage.schedule_permits import (
     effective_system_schedule_kind,
     is_system_managed_schedule,
 )
-from custom_agents.schedule_store import ScheduleStore, owner_canonical_user_id_for_schedule
-from custom_agents.task_context_runtime import people_directory
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
+from access_control._ports import PEOPLE_DIRECTORY_LOOKUP_PORT
 from custom_messages.contracts.access_v2 import AccessNoticeKind, PersonStanding
 from custom_messages.contracts.control_v1 import (
     MovedTeamScheduleV1,
     PersonWorkOutcomeV1,
 )
 from custom_messages.system_schedules import is_person_system_schedule
-from custom_tools.openshell_sandboxes import (
-    ENV_SANDBOX_NAME,
-    OpenShellSandboxError,
-    delete_person_sandbox,
-)
+from custom_agents._ports import SANDBOX_WORKSPACE_IO_PORT
+from runtime_settings.openshell_naming import ENV_SANDBOX_NAME, OpenShellSandboxError
 from env_secrets import PROCESS_OPENSHELL_CLI, environment_for
 from id_generation import new_id
 from ua_kernel.instance_layout import InstanceLayout
@@ -136,8 +137,8 @@ class DepartureDependencies:
     actor_principal_id: str
     people: PeopleDirectory
     departures: PersonDepartureRepository
-    schedule_store: ScheduleStore
-    heartbeat_store: HeartbeatStore
+    schedule_store: ScheduleStoreLookupHandle
+    heartbeat_store: HeartbeatStoreDepartureHandle
     layout: Optional[InstanceLayout]
     security_layer_mode: str
     stop_person_tasks: Callable[[str, str, str], Awaitable[tuple[int, list[str]]]]
@@ -677,7 +678,9 @@ def _delete_sandbox_with_deps(
     try:
         # SEC-3: strip team_services secrets (NATS_*, POSTGRES_DSN, etc.) before invoking openshell CLI.
         cli_env = environment_for(PROCESS_OPENSHELL_CLI, active_env)
-        outcome.sandbox_deleted = delete_person_sandbox(openshell, person_id, cli_env)
+        outcome.sandbox_deleted = SANDBOX_WORKSPACE_IO_PORT.require().delete_person_sandbox(
+            openshell, person_id, cli_env
+        )
     except (OpenShellSandboxError, OSError) as exc:
         logger.error(
             "Could not delete a removed person's OpenShell sandbox. event=person_departure_sandbox_delete_failed "
@@ -898,7 +901,7 @@ async def read_latest_departure_sweep_summary(agent: Any, *, when: str) -> str:
         )
     if record is None:
         try:
-            synced = await asyncio.to_thread(people_directory(agent).synced)
+            synced = await asyncio.to_thread(PEOPLE_DIRECTORY_LOOKUP_PORT.require().people_directory(agent).synced)
         except Exception:
             synced = False
         if not synced:

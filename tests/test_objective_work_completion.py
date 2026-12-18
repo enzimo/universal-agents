@@ -249,10 +249,8 @@ async def test_a4_completion_succeeds_past_500_checkpoints_and_rejects_cross_obj
 
     from datetime import datetime, timedelta, timezone
 
-    from custom_agents.objective_work_completion import (
-        ObjectiveWorkCompletionError,
-        prepare_objective_work_completion,
-    )
+    from custom_agents.objective_work_completion import prepare_objective_work_completion
+    from custom_messages.contracts.objective_errors import ObjectiveWorkCompletionError
 
     agent, info, session, checkpoint = _checkpointed_timer(tmp_path)
     manager = agent.task_manager

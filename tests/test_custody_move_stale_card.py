@@ -30,7 +30,8 @@ import pytest
 from access_catalog.catalog import load_catalog
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService, HandDownRefused
-from access_control.entities import AGENT_ROLE_WORKER, AgentPrincipal, PersonPrincipal
+from access_control.entities import AgentPrincipal, PersonPrincipal
+from ua_kernel.agent_constants import AGENT_ROLE_WORKER
 from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, AccessRequests
 from custom_agents import access_request_runtime, access_runtime, tool_setup_run_runtime
 from custom_agents.access_workflows import (
@@ -44,17 +45,16 @@ from custom_agents.access_workflows import (
 from custom_agents.protocol1_custody_runtime import (
     CUSTODY_MOVED_ADOPTED_ELSEWHERE,
     CUSTODY_MOVED_CANCELLED,
-    CUSTODY_MOVED_REASSIGNED,
     CUSTODY_MOVED_WITHDRAWN,
     Protocol1CustodyCoordinator,
 )
+from storage.task_manager_ports import CUSTODY_MOVED_REASSIGNED
 from custom_agents.protocol1_delegation import DecodedCustodyMoved
 from custom_agents.task_human_interaction_blockers import (
-    ACCESS_REQUEST_BLOCKER,
-    SETUP_RUN_BLOCKER,
     get_human_interaction_blocker,
     record_human_interaction_blocker,
 )
+from runtime_settings.task_blocker_rules import ACCESS_REQUEST_BLOCKER, SETUP_RUN_BLOCKER
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
@@ -2414,7 +2414,7 @@ async def test_f5_adopted_setup_run_blocker_rebinds_waiting_access_requests_on_c
     """F5: an adopted set_up_tools task (SETUP_RUN_BLOCKER) rebinds its waiting PIECE_ACCESS request on confirm so task end withdraws it."""
     from strands.interrupt import InterruptException
 
-    from custom_agents.task_human_interaction_blockers import SETUP_RUN_BLOCKER
+    from runtime_settings.task_blocker_rules import SETUP_RUN_BLOCKER
     from custom_messages.contracts.routing_v1 import GatewayContext
     from custom_messages.enums import ProgressState
     from custom_tools.providers.tool_setup import set_up_tools
@@ -2853,8 +2853,8 @@ async def test_f12_custody_confirmed_callback_declared_on_task_manager_and_runs_
     tmp_path: Path,
 ) -> None:
     """F12: lifecycle_callbacks is declared on TaskManager and fires custody-confirmed hooks only when awaiting_custody first clears."""
-    from custom_agents.task_manager_ports import add_task_custody_confirmed_callback
-    from custom_agents.task_runtime_state import TaskLifecycleCallbackRegistry
+    from storage.task_manager_ports import add_task_custody_confirmed_callback
+    from storage.task_runtime_state import TaskLifecycleCallbackRegistry
 
     async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
         return True
@@ -2964,7 +2964,7 @@ def test_c12_missing_callback_and_predecessor_lookup_guards_log_warnings(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """C12: Missing lifecycle_callbacks or store.waiting_for_task_id logs a warning instead of skipping silently."""
-    from custom_agents.task_manager_ports import add_task_custody_confirmed_callback
+    from storage.task_manager_ports import add_task_custody_confirmed_callback
 
     with caplog.at_level(logging.WARNING):
         add_task_custody_confirmed_callback(SimpleNamespace(agent_id="agent-stub"), lambda _tid: None)

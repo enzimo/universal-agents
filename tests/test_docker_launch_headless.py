@@ -201,7 +201,7 @@ def test_build_process_env_drops_a_store_folder_from_team_env_and_keeps_the_inhe
 ) -> None:
     """Only the start of the bundled NATS server sets it; under the bundle it arrives inherited."""
 
-    from docker.nats_service import BUNDLED_NATS_STORE_DIR_ENV
+    from ua_kernel.nats_service_config import BUNDLED_NATS_STORE_DIR_ENV
 
     config = _make_config(tmp_path)
     env_file = tmp_path / "team.env"
@@ -1043,7 +1043,11 @@ def test_the_gateway_gets_the_bundled_store_folder_and_keeps_it_across_an_in_app
     """Under the bundle the folder is inherited; otherwise this launcher's own NATS start sets it."""
 
     import docker.launch_headless as lh
-    from docker.nats_service import BUNDLED_NATS_STORE_DIR_ENV, bundled_nats_store_dir, local_nats_url
+    from ua_kernel.nats_service_config import (
+        BUNDLED_NATS_STORE_DIR_ENV,
+        bundled_nats_store_dir,
+        local_nats_url,
+    )
 
     store = tmp_path / "nats" / "data"
     if started_by == "bundle":

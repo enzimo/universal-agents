@@ -25,15 +25,12 @@ from unittest.mock import AsyncMock
 import pytest
 
 from custom_agents import commit_flushes, task_steering_runtime
-from custom_agents import timed_waits as timed_waits_rules
+from runtime_settings import timed_wait_rules as timed_waits_rules
 from custom_agents.agent_runtime_state import AgentTurnExecutionState
-from custom_agents.task_human_interaction_blockers import (
-    ACCESS_REQUEST_BLOCKER,
-    TIMED_WAIT_BLOCKER,
-    get_human_interaction_blocker,
-)
+from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
+from runtime_settings.task_blocker_rules import ACCESS_REQUEST_BLOCKER, TIMED_WAIT_BLOCKER
 from custom_agents.task_manager import TaskManager
-from custom_agents.timed_waits import TIMED_WAIT_KIND, WAIT_TOOL_NAME
+from runtime_settings.timed_wait_rules import TIMED_WAIT_KIND, WAIT_TOOL_NAME
 from custom_agents.tool_setup_run_runtime import run_repository
 from custom_messages.records.tool_setup_runs import TOOL_SETUP_RUN_KIND, RunPieceV1, ToolSetupRunV1
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta

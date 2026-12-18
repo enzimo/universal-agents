@@ -81,7 +81,7 @@ holders rather than private fields on the facade classes:
   `worker_pool_state` (`AgentWorkerPoolState`), and `runtime_housekeeping`
   (`AgentRuntimeHousekeepingState`), excluded from `repr()` and `model_dump()`
   so logs and serialized payloads never leak clients or stores.
-- `TaskManager` (`custom_agents.task_runtime_state`): `lifecycle_callbacks`
+- `TaskManager` (`storage.task_runtime_state`): `lifecycle_callbacks`
   (`TaskLifecycleCallbackRegistry`, isolating callback errors across archive,
   custody-confirmed, terminal, and release hooks) and `archived_lineage`
   (`ArchivedLineageCache`, an in-process bounded cache that survives snapshot
@@ -98,11 +98,37 @@ permanently bans all 122 migrated private names across code and tests
 (`test_removed_agent_context_private_names_are_not_referenced`), freezes remaining
 pre-existing dynamic/undeclared private attributes and dynamic-name lookups on owner
 receivers shrink-only (`test_dynamic_owner_private_attr_ratchet`), enforces canonical
-ownership for moved helpers (`custom_messages.contracts.attachment_paths`,
-`custom_agents.agent_coroutine_runtime`, `custom_agents.answer_files_helpers`), and
-keeps package and module import cycles strictly shrink-only. Static conformance of
-the real facades and holders is checked under `mypy --strict` in
-`tests/test_ua_kernel_agent_roles.py`.
+ownership for moved helpers (with zero non-owner imports or `__all__` re-exports in
+production or tests), and enforces **zero** package cycles, **zero** module cycles
+(`MAX_ALL_IMPORT_MODULE_SCCS == 0`), and **zero** upward cross-layer imports across
+the layer order in `tests/layer_order_map.py` (`FROZEN_UPWARD_DP_EDGES == frozenset()`).
+Static conformance of the real facades, holders, and cross-layer port adapters is
+checked under `mypy --strict` in `tests/test_ua_kernel_agent_roles.py` and
+`tests/port_conformance_check.py` (via `scripts/check_port_types.py`).
+
+### Cross-layer ports and fail-closed startup wiring
+
+Cross-layer dependencies flow strictly downward through narrow `typing.Protocol` ports
+(each capped at 10 combined members, zero private names, single implementer layer)
+backed by fail-closed `PortSlot` instances (`ua_kernel.port_slot.PortSlot`). Shared
+lower-stack ports live in `ua_kernel.ports`; consumer-layer ports live at the lowest
+layer that can name their concrete contract/storage/config types (`access_control`,
+`secure_tools._ports`, and DP9c modules
+`custom_agents.{_agent_service_ports,_coordination_ports,_task_runtime_ports,_ports}`).
+Pure stateless rules move downward directly (for example `storage.team_custody_rules`,
+`runtime_settings.cutoff_waiting_rules`, `ua_kernel.tool_action_keys`,
+`access_catalog.skill_manifest`) rather than sitting behind runtime ports, while
+mutable module state and OS-process execution never cross layers (enforced by AST
+guards across `ua_kernel/`, `custom_messages/`, and `FROZEN_OS_PROCESS_EXEC_MODULES`).
+
+Every process entry point binds its required adapters lazily per `ProcessKind` at
+startup through `runtime_wiring.bootstrap` (DPc composition root, above all library
+packages and never imported by them) and ends with `assert_ports_wired(ProcessKind.*)`
+so the broker stays isolated from upper-layer packages, the installation authority
+keeps heavy upper-layer packages out at startup (loading `custom_agents.agent_catalog`
+lazily only on catalog reads), and any missing binding fails startup synchronously
+before NATS subscriptions, HTTP servers, or worker pools start
+(`tests/test_runtime_port_wiring.py`).
 
 ## How a request runs
 
@@ -175,7 +201,7 @@ requests to answer directly or limit agents, and explains when no suitable
 specialist can take the work.
 
 This policy lives in `ua_definitions/agent_definitions/prompts/team_architect.md`.
-The shared action instructions in `custom_agents/agent_instructions.py` allow
+The shared action instructions in `ua_kernel/agent_instructions.py` allow
 several independent delegation actions in one turn. The action outbox publishes
 them sequentially, while workers can run them in parallel. Delegation keeps the
 lead focused on coordination; it does not require duplicating specialists'
@@ -720,7 +746,7 @@ change saved during the person-setup check is not missed. Messages carry no
 setting, the thread keeps its conversation and model history either way, and
 new threads (New Chat, `/new`) start with it on. The
 team lead runs each such request in an execution lane of its own
-(`custom_agents.execution_lanes` decides the lane,
+(`runtime_hosting.execution_lanes` decides the lane,
 `custom_agents.execution_lanes_runtime` runs the lanes,
 `runtime_hosting.agent_execution` allows one turn per lane): its
 turns run at the same time as the main lane's and other parallel lanes', up to
@@ -814,7 +840,7 @@ How the lanes run, and what they share (`custom_agents.execution_lanes_runtime`)
   busy, the team lead still claims the schedules set up in a parallel thread,
   so their runs start on time beside other work (owner, 2026-10-29). The
   schedule row records this (`scheduled_messages.parallel_thread`, from
-  `custom_agents.execution_lanes.schedule_runs_in_parallel_lane`, the same
+  `runtime_hosting.execution_lanes.schedule_runs_in_parallel_lane`, the same
   rule as the lane choice for running requests), and
   `scheduled_runtime._schedule_claim_scope` limits the claim to such rows. At
   the limit of four, such a run waits in the queue like any other parallel
@@ -884,7 +910,7 @@ with what a team-written agent definition declares
 (`custom_agents.schedule_definition_identity`): code releases never pause a
 schedule, while an edited team definition pauses it until the owner reviews the
 differences and TeamLead re-saves. A schedule's saved fingerprint
-(`custom_agents.schedule_execution_identity`) covers its task, owner, target and
+(`access_control.schedule_execution_identity`) covers its task, owner, target and
 delivery but not its run notes, which runs write themselves; paths that change a
 schedule with the authority a re-save needs (the owner's own edit, an approved
 change, the gateway moving a maintenance schedule to the person's current chat)
@@ -1602,7 +1628,7 @@ knowledge base), plus task history:
   from executable metadata without assigning an owner or rewriting the row.
 - Task history and execution digests store progress, delegation, failures, and
   recovery decisions. A task record belongs to the person its task verifiably
-  works for (`owner_person_id` in `custom_agents/task_records.py`), decided
+  works for (`owner_person_id` in `storage/task_records.py`), decided
   once when the task is admitted from its signed context or schedule run
   identity and kept in the runtime snapshot; work for no person has no owner.
   Subtasks and the plan step, recovery and Objective tasks the manager makes
@@ -2056,7 +2082,7 @@ fallback paths are logged rather than hidden.
 
 Task-scoped records (resume notes, pause records, tool-call overrides, blockers,
 Plan and Objective links, outbox and mailbox records) have one owner:
-`TASK_SCOPED_FIELDS` in `custom_agents/task_runtime_state.py` names the tasks
+`TASK_SCOPED_FIELDS` in `storage/task_runtime_state.py` names the tasks
 each entry belongs to. Removing a task forgets its entries through that table,
 also when a task leaves without ending (a lease-loss handback), and restore
 keeps a saved entry by the same rule, taking a task's entries only from the
@@ -2110,7 +2136,7 @@ slot. Every path that runs a turn (the queue, a turn resumed after a sign-in or
 access decision, a resume with a directive) therefore ends a failed turn
 through `custom_agents.turn_failure_runtime`, and so does the outbox's retry
 of an interrupted batch when an action is refused for good
-(`custom_agents.turn_action_refusal`). A turn whose final answer the runtime
+(`ua_kernel.turn_errors`). A turn whose final answer the runtime
 held back returns a request naming its own task; the end-of-turn handling
 (`task_message_runtime._keep_held_answer_state`) leaves the task in the state
 its hold saved (waiting for delegated work, a question or a runtime plan;
@@ -2154,7 +2180,7 @@ A turn reads the note left for its task's next turn (an access decision, a
 delegation decision, a restart notice) and the requester's partial tool-call
 limit when it starts. They are released when the turn's decision is recorded,
 in the same save as its outbox batch (`TurnStartNotes` in
-`custom_agents/task_runtime_state.py`); a result saved outside the outbox (a
+`storage/task_runtime_state.py`); a result saved outside the outbox (a
 budget pause, a work-session yield) releases them when the turn returns. A turn
 that pauses for an approval keeps them until the resumed turn's decision is
 recorded. A cancel, failover or failure before the decision is recorded keeps
@@ -2186,7 +2212,7 @@ Copied child history stays available as history, but does not count as the
 parent's own work notes or waits.
 
 As a backstop, one task may send something out and wait for it at most five
-times (`MAX_WAITS_PER_TASK` in `custom_agents/task_wait_limit.py`): a
+times (`MAX_WAITS_PER_TASK` in `ua_kernel/task_wait_limit.py`): a
 delegation, an escalation, a question or a credential form. A turn that would
 start a sixth wait is refused before it sends anything, and the task fails with
 a plain explanation; for a scheduled run the person also gets a chat message.
@@ -2203,7 +2229,7 @@ settings format.
 Any agent task, including a scheduled job run, can pause itself for a fixed
 number of whole minutes and continue in the same task when the timer ends.
 The feature uses two catalog tools (`custom_tools/providers/timed_waits.py`,
-pure rules in `custom_agents/timed_waits.py`, runtime in
+pure rules in `runtime_settings/timed_wait_rules.py`, runtime in
 `custom_agents/timed_wait_runtime.py`):
 
 - `wait(minutes, reason)` is catalog tool `fn:wait` in the standard
@@ -2579,11 +2605,11 @@ internal-improvement maintenance schedule fires, trusted code in the manager
 deletes files there older than `tool_policy.scratch_retention_days` (21 by
 default, 0 turns it off) from every person's and the agents' `scratch/`,
 walking folders without following links, and gives InternalImprovementAgent
-the counts (`custom_agents/scratch_retention.py`).
+the counts (`storage/scratch_retention.py`).
 
 In the same step it deletes saved tool outputs written longer ago than
 `tool_policy.output_retention_days` (90 by default, 0 turns it off;
-`custom_agents/output_retention.py`). One period covers four kinds, all
+`custom_agents/saved_output_retention.py`). One period covers four kinds, all
 copies of what a tool returned that the tool can produce again: oversized tool
 results in `state/tool_results/` (a folder per result, `manifest.json`
 deleted first), long tool output offloaded from conversations (each
@@ -2904,7 +2930,7 @@ after a person approved the agent's `request_access`, and each run is logged
 (`event=code_unconfined_run`). Deterministic execution jobs on a profile that
 runs on the controller host (`local` backend) need the same access, lasting
 beyond one task, at activation and before every run
-(`runtime_hosting/authorization.py` `require_host_execution`). With
+(`access_control/execution_authorization.py` `require_host_execution`). With
 authorization off, the task's folders, data folders and the network are open,
 and only the operator's `security_layer.code_execution.sandbox: off` runs code
 unconfined.
@@ -3144,7 +3170,7 @@ every required check into one `AccessService.decide_all` call through
 `custom_agents/call_access_checks.py` (using Strands'
 `selected_tool._metadata.validate_input` — logging
 `event=backing_check_input_unvalidated` when a non-`None` tool lacks it — and
-shared `custom_tools/call_arg_rules.py`, `assistant_gateway/attachments.py`, and
+shared `access_control/call_arg_rules/`, `assistant_gateway/attachments.py`, and
 `custom_tools/path_rules.py` helpers so `code:unconfined`, `fn:knowledge`, and
 `broker_claimable=True` backing broker checks are added only after the same
 cheap input and state checks the tool runs first, running the real
@@ -4244,7 +4270,7 @@ membership, so slow identity or account storage cannot stop the other chats
 that share the gateway's event loop. The `/accounts` command and its
 share/private wording are named once in `ua_kernel.chat_commands`, while
 `/link`, `/setup`, `/auth model me`, and `/upgrade` are named in
-`secure_tools.chat_commands` (which uses account-link enums from
+`custom_messages.contracts.chat_commands` (which uses account-link enums from
 `custom_messages`); the gateway, the broker, and the agents' runtime build
 their hints from these two modules. Everything that
 picks or reports an account asks the same `TeamAccountSharing`: the broker's
@@ -5403,7 +5429,7 @@ Jobs and SSH sessions use the same access model. They are
 decision hook; each activation (`ActivationRecordV2`) records who held access
 (agent, verified person and roles, catalog operation) and how it was approved
 (`ChangeApprovalRecordV1`). Before every run, service reconcile and SSH call,
-`runtime_hosting/authorization.py` rebuilds the exact resource from trusted
+`access_control/execution_authorization.py` rebuilds the exact resource from trusted
 records and decides again with the access service: held access must still be
 held (only access that outlives the creating task counts for jobs, which run
 unattended), so revoking a grant stops the next run. Managed services and
@@ -5425,14 +5451,14 @@ deleted so models emit only typed turn actions (`delegate_task`, `task_response`
 `task_query`, `schedule_message`, `secure_credential_collection_request`,
 `signup_automation_request`, `noop`).
 Every admitted task writes a durable per-task thread record
-(`custom_agents.thread_records`, `storage.thread_record_sql`, SQLite
+(`storage.thread_records`, `storage.thread_record_sql`, SQLite
 `synchronous=FULL` + PostgreSQL compatible) with verified requester, requester
 role, opaque `person_ref`, `delivery_ref`, `root_task_id`, `parent_task_id`,
 `origin`, authority binding, `topology` (default `hub_and_spoke`, configured via
 `agent.allowed_topologies` and published to `UA1_TEAM_VIEW_<team>`),
 `intent_version`, and indexed delegations/questions. Non-named reply and question
 routes resolve deterministically from the thread record without unverified name
-fallbacks (`custom_agents.message_routing` fails with `OutgoingRoutingError`
+fallbacks (`runtime_settings.message_routing` fails with `OutgoingRoutingError`
 instead of guessing from `from_agent_name` or leaving `NULL_ROUTE`).
 Registry-driven routing and 3-layer `hub_and_spoke` topology enforcement
 (`custom_agents.protocol1_routing`, backed by `custom_messages.wire.kinds.KINDS`
@@ -6043,7 +6069,7 @@ and address the warning instead. A schedule update that saves an expiration
 in the past succeeds and reports that the expired schedule was removed.
 
 Agent definitions are declarative and list the tools a type works with as tool
-catalog ids or tool set ids (`default_tools`, `custom_agents/default_tools.py`);
+catalog ids or tool set ids (`default_tools`, `access_catalog/default_tools.py`);
 the catalog maps them to reviewed callables (`access_catalog/tool_functions.py`).
 YAML and model output cannot register arbitrary imports, commands, endpoints,
 or credentials as trusted tools. Default tools grant nothing. With
@@ -6128,7 +6154,7 @@ when unheld); an active `StructuredOutputTool` turn decision is rewritten in
 place so Strands `extract_result` captures it instead of derailing on a refusal;
 `describe_tools` and `find_tools` forward directly; recursion into `call_tool`
 and `use_tools` stays refused. While streaming tool inputs,
-`StreamingToolUseUnwrapper` (`custom_agents/tool_use_unwrap.py`) caches partial
+`StreamingToolUseUnwrapper` (`access_catalog/tool_use_unwrap.py`) caches partial
 target extraction per `toolUseId` in O(1) and parses JSON once at completion so
 large inputs do not stall the event loop and repeated `"name"` keys report only
 the function that runs. Direct calls by name to indexed functions also run
@@ -6148,7 +6174,7 @@ that only some requests need lives in bundled skills under
 (`long-horizon-plan-execution`, `team-settings-and-channels`,
 `team-capabilities-and-integrations`, and `scheduled-specialist-coverage`). Every-task
 rules—safety, access, approvals, `apply_change`, refusal handling, and never-do
-rules—stay in the always-sent prompts (`custom_agents/agent_instructions.py`,
+rules—stay in the always-sent prompts (`ua_kernel/agent_instructions.py`,
 `ua_definitions/agent_definitions/prompts/team_architect.md`) with one-line
 pointers telling agents when to open each skill. `ToolIndexHook` replaces only its
 own block in the current system prompt so `AgentSkills`'s `<available_skills>` menu
@@ -6253,7 +6279,7 @@ folder with `manifest.json` naming its agent, team and task, because
 `inspect_tool_result_artifact` is the only way an agent reads it back.
 Saved results, research results and offloaded conversation outputs are
 deleted after `tool_policy.output_retention_days`
-(`custom_agents/output_retention.py`). Their readers never retry or make up a
+(`custom_agents/saved_output_retention.py`). Their readers never retry or make up a
 deleted one, and call an output deleted only when the retention deleted it:
 the two inspection tools answer `deleted_by_retention` with `retryable: false`
 and a plain note when the result folder's name dates it before the period and
@@ -6638,7 +6664,7 @@ is never sent to another.
   and text, including through SDK wrappers. They never enter provider
   overload, connectivity, timeout, key-rejection or failover classification.
   Exception traversal also recognizes Strands' `original_exception` field;
-  the shared base type lives in the dependency-free `model_key_errors` module
+  the shared base type lives in the dependency-free `ua_kernel.provider_errors` module
   because model keys already import provider-error helpers.
 - **Why.** Keys used to come only from `team.env`: changing one meant a
   container restart, an expired key could only be fixed on the host, and a
@@ -6894,7 +6920,7 @@ expressed as a reading of 100 at the line so `StorageLevels.track_one` applies
 unchanged. The problem (`storage_message_room_now:<entered at>`) reads the room
 the server runs with and what its streams store from one reply of its loopback
 monitoring endpoint (`/varz` `jetstream.config.max_storage` and
-`jetstream.stats.storage`, `docker.nats_service.bundled_running_room`, read
+`jetstream.stats.storage`, `custom_transport.bundled_nats_monitor.bundled_running_room`, read
 under one deadline, at most 1 MiB, following no redirect), because only a
 start of the whole instance changes that room: freeing space does not end the
 problem, and a team-wide restart keeps the server running. When the streams
@@ -6913,7 +6939,7 @@ the problem instead of announcing it again. The check runs only where a
 launcher started the bundled server: `start_local_nats` puts the store folder
 in `TEAM_BUNDLED_NATS_STORE_DIR` for the processes it starts, the bundle drops
 a value the container supplied and `build_process_env` one from `team.env`,
-and `bundled_nats_store_dir` accepts it only beside the bundled server's own
+and `ua_kernel.nats_service_config.bundled_nats_store_dir` accepts it only beside the bundled server's own
 address in both `NATS_URL` and `NATS_SERVERS` (otherwise it is ignored with a
 warning). This is a hand-off to child processes, not a setting: the launcher's
 start of the server is the one place that knows the server is the bundled one
@@ -8170,7 +8196,7 @@ finish-import | export-requested`; guide: `user_docs_source/team-transfer.md`).
   names to a single folder name and file paths to relative paths inside their
   skill, and verifies reviewed installs in memory against their attested tree
   digest without writing or deleting on disk
-  (`custom_agents.skill_repository.build_skill_tree_manifest_from_files`,
+  (`access_catalog.skill_manifest.build_skill_tree_manifest_from_files`,
   `custom_agents.skill_installation.verify_managed_skill_attestation_digest`).
   These checks run before the unfinished-import marker is written. During apply,
   after the marker is written, each skill is staged and checked in a sibling
@@ -8862,7 +8888,7 @@ They serve the team's addresses (`svc.team` and `svc.scheduler`) and answer:
   `.undo` (`team_services.memory`), which the gateway sent the team lead's process as a
   durable `ManagerMemoryCommand` until phase 2. They run the same memory service on the
   same database, with the team lead's memory settings (its agent type's overrides
-  included, `runtime_settings.runtime_config.lead_memory_config`), in a worker thread so
+  included, `config_loader.lead_memory_config`), in a worker thread so
   the lock and upkeep keep running. Memory commands run side by side (at most 16 at once,
   `LiveHost.serve`): the store's write lock and the stored outcomes order them, and a slow
   database must not hold up the session renewals queued behind them. The person comes
@@ -9629,7 +9655,7 @@ lock, before changing anything, and stores the reply under the team and the comm
 retry key (the frame's idempotency key) in the same transaction as the change
 (`CommandOutcome`, passed to the memory, knowledge and conversation stores' writes). A repeat is looked
 up first, so it gets its stored reply even if its body would no longer pass the checks;
-the knowledge and topic commands look again after a failure (`team_services.outcomes`), which
+the knowledge and topic commands look again after a failure (`storage.command_outcomes`), which
 finds a change whose commit's acknowledgement was lost. Every final
 refusal is stored too, in a transaction of its own (a refused person, refused access, a
 wrong command, a change the store refused), except outcomes that ask for a retry
@@ -9650,7 +9676,7 @@ built from the receipt after the commit, on the first try and every retry alike;
 gets the same outcome for the same records, shown as they are then. When the reply
 cannot be built, the change is already made, so the request is answered
 `handler_failed` (result unknown), never as refused
-(`team_services.outcomes.AnswerUnknown`). The table is created when a store that uses it opens, so an older database gets
+(`storage.command_outcomes.AnswerUnknown`). The table is created when a store that uses it opens, so an older database gets
 it at its first start on this version.
 
 **People's commands from the gateway** (`assistant_gateway.application.team_commands`):
@@ -9944,7 +9970,7 @@ counters persist transactionally with task state and survive restarts and handba
 - **Registry-driven ledger effects and `ledger.fact`:** `custom_agents.work_ledger_effects` maps
   every wire message kind in `KINDS` to a deterministic effect (`WorkLedgerChanges`), ensuring
   inbound and outbound frames keep labels, waits, and recent events aligned with runtime state.
-  `team_services.ledger_facts` (`TeamLedgerFactPublisher`) commits durable signed `ledger.fact`
+  `storage.ledger_facts` (`TeamLedgerFactPublisher`) commits durable signed `ledger.fact`
   frames atomically with custody and access-withdrawal transactions on `work.control.<agent>`.
   Receiving agents apply `ledger.fact` atomically with replay admission via
   `Protocol1ControlCoordinator.handle_ledger_fact` without waking the model (`wakes_model: never`).
@@ -10259,14 +10285,14 @@ frames, and adds zero-turn fixed-message reminders:
   live `claims` and `waiting_for` per task, and covered agent/scheduled/system record mutations
   propagate `ChangeRefusal.RECORD_BUSY` (while exempting direct `ChangeWriterKind.PERSON` actions)
   and `record_removed` wakes.
-- **Agent `shared_work` tool, waits, covered-write enrichment, Phase D `claims_seen`, and UI (`custom_tools.providers.shared_work`, `custom_agents.shared_work_runtime`, `custom_agents.shared_work_keys`, `custom_agents.shared_work_context`, `custom_agents.shared_work_text`, `custom_agents.record_busy_enrichment`, `custom_agents.protocol1_control_work`, `assistant_gateway.application.website_tasks`, `assistant_gateway/onboarding_web/assets/task_controls.js`):**
+- **Agent `shared_work` tool, waits, covered-write enrichment, Phase D `claims_seen`, and UI (`custom_tools.providers.shared_work`, `custom_agents.shared_work_runtime`, `custom_agents.shared_work_keys`, `custom_agents.shared_work_context`, `ua_kernel.shared_work_text`, `custom_agents.record_busy_enrichment`, `custom_agents.protocol1_control_work`, `assistant_gateway.application.website_tasks`, `assistant_gateway/onboarding_web/assets/task_controls.js`):**
   Agents use `shared_work` (catalog tool `fn:shared_work`, read/write levels in
   `ua_definitions/access/tools/functions.yaml`) with trusted resource-key derivation
   (`custom_agents.shared_work_keys`, never probing the filesystem before authorization), durable
   `WaitReason.SHARED_WORK_WAIT` waits that wake via `work.control.<agent>` even while an agent's
   work inbox is busy, prompt context and periodic renewal reminders
   (`custom_agents.shared_work_context`), quoted external text sanitization
-  (`custom_agents.shared_work_text`), host-side `shared_work.check` enrichment for
+  (`ua_kernel.shared_work_text`), host-side `shared_work.check` enrichment for
   `ChangeRefusal.RECORD_BUSY` across file/knowledge/memory/schedule/objective/heartbeat write
   tools (`custom_agents.record_busy_enrichment`), and Phase D pre-execution checks on `shell` and
   `python_env` (`check_writable_folder_claims`, pausing once with
@@ -10579,7 +10605,7 @@ direct database connections or widening trust boundaries:
   `peer_edge` enforces `can_answer == "peer"`, `input`/`coordination` purposes
   only, unique `finding_refs` digests, and matching agent types under
   `same_type_peers`.
-- **3-layer routing, peer recorder, and nested custody (`custom_agents/nested_delegation.py`, `custom_agents/thread_records.py`, `custom_agents/protocol1_routing.py`, `team_services/peer_exchanges.py`, `team_services/custody.py`):**
+- **3-layer routing, peer recorder, and nested custody (`custom_agents/nested_delegation.py`, `storage/thread_records.py`, `custom_agents/protocol1_routing.py`, `team_services/peer_exchanges.py`, `team_services/custody.py`):**
   - Layer 1 (`render_topology_contact_paragraph`) renders the active topology's
     contact rules from `team-topologies.yaml` (falling back safely to
     `hub_and_spoke` only for unknown topology names).

@@ -115,6 +115,7 @@ from custom_messages.wire.models import (
 from custom_messages.wire.partitions import agent_partition
 from custom_messages.wire.queues import QueueConsumer, agent_consumers, pool_consumer
 from custom_messages.wire.values import parse_timestamp
+from runtime_settings.cutoff_waiting_rules import resolve_cutoff_waiting_settings
 from custom_agents.prompt_context_sanitization import render_question_closed_summary
 from custom_agents.protocol1_control_work import (
     DecodedAccessDecision,
@@ -139,7 +140,6 @@ from custom_agents.protocol1_custody_runtime import (
     Protocol1CustodyCoordinator,
 )
 from custom_agents.protocol1_delegation import (
-    LONG_TEXT_MAX,
     DecodedAgentTaskQuestion,
     DecodedCustodyConfirmed,
     DecodedCustodyMoved,
@@ -175,6 +175,7 @@ from custom_agents.protocol1_delegation import (
     decode_task_report,
     verify_task_request_target,
 )
+from ua_kernel.agent_constants import LONG_TEXT_MAX
 from custom_transport.base import FetchPolicy
 from custom_transport.protocol1.blobs import (
     BlobCorrupted,
@@ -187,21 +188,16 @@ from custom_transport.protocol1.contract_files import transport as contract_tran
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from protocol1_durable.durable_outbox import (
     ExpiredCallback,
-    IdempotentOutboxEntry,
     OUTBOX_BACKOFF_SECONDS,
     Protocol1DurableOutbox,
     PublishAttemptResult,
     REASON_PENDING_SIGN_UNRECOVERABLE,
     jetstream_for_host,
 )
+from storage.protocol1_durable_types import IdempotentOutboxEntry
 from custom_transport.nats_pull import delivery_count
-from protocol1_durable.durable_receiver import (
-    DeferDelivery,
-    DeliveryRefused,
-    DurableConsumerSpec,
-    DurableDelivery,
-    Protocol1DurableReceiver,
-)
+from protocol1_durable.durable_receiver import DurableConsumerSpec, Protocol1DurableReceiver
+from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.knowledge_blobs import BlobStore
 from custom_transport.protocol1.live import utc_now
@@ -700,7 +696,7 @@ def decode_task_request_envelope(
         canonical_user_id=canonical_user_id,
         scheduled_job_id=scheduled_job_id,
     )
-    from custom_agents.protocol1_routing import is_top_level_scheduled_or_system_work
+    from ua_kernel.shared_work_text import is_top_level_scheduled_or_system_work
 
     sender_is_gateway, issuer_agent = _verified_sender_gateway_info(verified)
     sender_id = issuer_agent if issuer_agent is not None else verified.frame.issuer.runtime
@@ -2190,7 +2186,7 @@ class AgentProtocol1WorkBridge:
             self._runtime_state_store, "get_task_thread_record"
         ):
             return None
-        from custom_agents.thread_records import ThreadRecordStore
+        from storage.thread_records import ThreadRecordStore
 
         return ThreadRecordStore(
             self._runtime_state_store,
@@ -3045,7 +3041,7 @@ class AgentProtocol1WorkBridge:
                 exc,
             )
             raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
-        from custom_agents.thread_records import (
+        from storage.thread_records import (
             DisallowedTopologyError,
             InvalidThreadRecordError,
             build_thread_record_from_protocol1_request,
@@ -6898,155 +6894,56 @@ PoolRootFinalizer = Callable[[Any, str], Awaitable[bool]]
 ConfirmationTimeoutHandbackHandler = Callable[..., Awaitable[Any]]
 Protocol1TaskHandbackHandler = Callable[..., Awaitable[Any]]
 PoolReadyChecker = Callable[[Any], bool]
-_EXPIRED_TOOL_SETUP_HANDLER: Optional[ExpiredToolSetupHandler] = None
-_EXPIRED_DELEGATION_HANDLER: Optional[ExpiredDelegationHandler] = None
-_POOL_ROOT_FINALIZER: Optional[PoolRootFinalizer] = None
-_CONFIRMATION_TIMEOUT_HANDBACK_HANDLER: Optional[ConfirmationTimeoutHandbackHandler] = None
-_PROTOCOL1_TASK_HANDBACK_HANDLER: Optional[Protocol1TaskHandbackHandler] = None
-_POOL_READY_CHECKER: Optional[PoolReadyChecker] = None
-_FAIL_STALE_AFTER_CONFIRM_HANDLER: Optional[Callable[[Any, str], Awaitable[bool]]] = None
-_ADOPT_APPROVED_TAKEOVER_HANDLER: Optional[Callable[..., Awaitable[str]]] = None
-_TAKEOVER_SETTLED_HANDLER: Optional[Callable[[Any, Any, str], Awaitable[None]]] = None
-_ADOPTED_TASK_GONE_HANDLER: Optional[Callable[[Any, Any, int], Awaitable[None]]] = None
-_ADOPTED_TASK_DRAINING_HANDLER: Optional[Callable[[Any, Any, int], Awaitable[str]]] = None
-_CONFIRMED_REDISPATCH_TAKEOVER_HANDLER: Optional[Callable[[Any, str], Awaitable[bool]]] = None
-
-
-def register_expired_tool_setup_handler(handler: Optional[ExpiredToolSetupHandler]) -> None:
-    """Register the higher-layer setup-run handler invoked when an outbound ``tool.setup.request`` expires."""
-
-    global _EXPIRED_TOOL_SETUP_HANDLER
-    _EXPIRED_TOOL_SETUP_HANDLER = handler
-
-
-def register_expired_delegation_handler(handler: Optional[ExpiredDelegationHandler]) -> None:
-    """Register the higher-layer handler invoked when an outbound delegated ``task.request`` expires."""
-
-    global _EXPIRED_DELEGATION_HANDLER
-    _EXPIRED_DELEGATION_HANDLER = handler
-
-
-def register_pool_root_finalizer(handler: Optional[PoolRootFinalizer]) -> None:
-    """Register the higher-layer finalizer invoked after a pool root task receives ``custody.confirmed``."""
-
-    global _POOL_ROOT_FINALIZER
-    _POOL_ROOT_FINALIZER = handler
-
-
-def register_confirmation_timeout_handback_handler(
-    handler: Optional[ConfirmationTimeoutHandbackHandler],
-) -> None:
-    """Register the higher-layer handler invoked when a requester receives a confirmation-timeout handback."""
-
-    global _CONFIRMATION_TIMEOUT_HANDBACK_HANDLER
-    _CONFIRMATION_TIMEOUT_HANDBACK_HANDLER = handler
-
-
-def register_protocol1_task_handback_handler(
-    handler: Optional[Protocol1TaskHandbackHandler],
-) -> None:
-    """Register the higher-layer handler invoked for lease-loss / drain protocol 1 ``task.handback`` frames."""
-
-    global _PROTOCOL1_TASK_HANDBACK_HANDLER
-    _PROTOCOL1_TASK_HANDBACK_HANDLER = handler
-
-
-def register_confirmed_redispatch_takeover_handler(
-    handler: Optional[Callable[[Any, str], Awaitable[bool]]],
-) -> None:
-    """Register the higher-layer handler that moves a rerun's ``schedule_occurrences`` receipt after ``custody.confirmed`` (FA-6)."""
-
-    global _CONFIRMED_REDISPATCH_TAKEOVER_HANDLER
-    _CONFIRMED_REDISPATCH_TAKEOVER_HANDLER = handler
-
-
-def register_pool_ready_checker(checker: Optional[PoolReadyChecker]) -> None:
-    """Register the higher-layer predicate determining whether a worker may pull from its pool consumer."""
-
-    global _POOL_READY_CHECKER
-    _POOL_READY_CHECKER = checker
-
-
-def register_protocol1_recovery_handlers(
-    *,
-    fail_stale_after_confirm: Optional[Callable[[Any, str], Awaitable[bool]]],
-    adopt_approved_takeover: Optional[Callable[..., Awaitable[str]]],
-    on_takeover_settled: Optional[Callable[[Any, Any, str], Awaitable[None]]] = None,
-    on_adopted_task_gone: Optional[Callable[[Any, Any, int], Awaitable[None]]] = None,
-    on_adopted_task_draining: Optional[Callable[[Any, Any, int], Awaitable[str]]] = None,
-) -> None:
-    """Register higher-layer ``runtime_recovery`` callbacks for custody confirmation and pre-adoption takeover (C36, C44)."""
-
-    global _FAIL_STALE_AFTER_CONFIRM_HANDLER, _ADOPT_APPROVED_TAKEOVER_HANDLER
-    global _TAKEOVER_SETTLED_HANDLER, _ADOPTED_TASK_GONE_HANDLER, _ADOPTED_TASK_DRAINING_HANDLER
-    _FAIL_STALE_AFTER_CONFIRM_HANDLER = fail_stale_after_confirm
-    _ADOPT_APPROVED_TAKEOVER_HANDLER = adopt_approved_takeover
-    _TAKEOVER_SETTLED_HANDLER = on_takeover_settled
-    _ADOPTED_TASK_GONE_HANDLER = on_adopted_task_gone
-    _ADOPTED_TASK_DRAINING_HANDLER = on_adopted_task_draining
-
-
 def _resolve_expired_tool_setup_handler() -> ExpiredToolSetupHandler:
-    """Return the registered setup-run expiry handler, raising a retryable error if unregistered (F7)."""
+    """Return the wired setup-run expiry handler, raising ``UnwiredPortError`` (``RuntimeError``) if unwired (F7, C07)."""
 
-    handler = _EXPIRED_TOOL_SETUP_HANDLER
-    if handler is None:
-        raise RuntimeError(
-            "Expired tool.setup.request handler is not registered yet; deferring expiry recovery for retry."
-        )
-    return handler
+    from custom_agents._ports import PROTOCOL1_TOOL_SETUP_EXPIRY_PORT
+
+    return PROTOCOL1_TOOL_SETUP_EXPIRY_PORT.require().fail_unpublished_tool_setup_request
 
 
 def _resolve_expired_delegation_handler() -> ExpiredDelegationHandler:
-    """Return the registered delegated ``task.request`` expiry handler, raising a retryable error if unregistered."""
+    """Return the wired delegated ``task.request`` expiry handler, raising ``UnwiredPortError`` if unwired."""
 
-    handler = _EXPIRED_DELEGATION_HANDLER
-    if handler is None:
-        raise RuntimeError(
-            "Expired delegated task.request handler is not registered yet; deferring expiry recovery for retry."
-        )
-    return handler
+    from custom_agents._ports import PROTOCOL1_WORK_HOOKS_PORT
+
+    return PROTOCOL1_WORK_HOOKS_PORT.require().end_unpublished_delegation
 
 
 def _resolve_pool_root_finalizer() -> PoolRootFinalizer:
-    """Return the registered confirmed pool root-task finalizer."""
+    """Return the wired confirmed pool root-task finalizer."""
 
-    handler = _POOL_ROOT_FINALIZER
-    if handler is None:
-        raise RuntimeError("Confirmed pool root-task finalizer is not registered yet.")
-    return handler
+    from custom_agents._ports import PROTOCOL1_WORK_HOOKS_PORT
+
+    return PROTOCOL1_WORK_HOOKS_PORT.require().finalize_pool_root_task
 
 
 def _resolve_confirmation_timeout_handback_handler() -> ConfirmationTimeoutHandbackHandler:
-    """Return the registered protocol 1 confirmation-timeout handback handler."""
+    """Return the wired protocol 1 confirmation-timeout handback handler."""
 
-    handler = _CONFIRMATION_TIMEOUT_HANDBACK_HANDLER
-    if handler is None:
-        raise RuntimeError("Protocol 1 confirmation-timeout handback handler is not registered yet.")
-    return handler
+    from custom_agents._ports import PROTOCOL1_WORK_HOOKS_PORT
+
+    return PROTOCOL1_WORK_HOOKS_PORT.require().handle_confirmation_timeout_handback
 
 
 def _resolve_protocol1_task_handback_handler() -> Protocol1TaskHandbackHandler:
-    """Return the registered protocol 1 lease-loss / drain ``task.handback`` handler."""
+    """Return the wired protocol 1 lease-loss / drain ``task.handback`` handler."""
 
-    handler = _PROTOCOL1_TASK_HANDBACK_HANDLER
-    if handler is None:
-        raise RuntimeError("Protocol 1 task.handback handler is not registered yet.")
-    return handler
+    from custom_agents._ports import PROTOCOL1_WORK_HOOKS_PORT
+
+    return PROTOCOL1_WORK_HOOKS_PORT.require().handle_protocol1_task_handback
 
 
 def _resolve_fail_stale_after_confirm_handler() -> Callable[[Any, str], Awaitable[bool]]:
-    handler = _FAIL_STALE_AFTER_CONFIRM_HANDLER
-    if handler is None:
-        raise RuntimeError("Protocol 1 fail-stale-after-confirm handler is not registered yet.")
-    return handler
+    from custom_agents._ports import PROTOCOL1_RECOVERY_HOOKS_PORT
+
+    return PROTOCOL1_RECOVERY_HOOKS_PORT.require().fail_stale_after_confirm
 
 
 def _resolve_adopt_approved_takeover_handler() -> Callable[..., Awaitable[str]]:
-    handler = _ADOPT_APPROVED_TAKEOVER_HANDLER
-    if handler is None:
-        raise RuntimeError("Protocol 1 adopt-approved-takeover handler is not registered yet.")
-    return handler
+    from custom_agents._ports import PROTOCOL1_RECOVERY_HOOKS_PORT
+
+    return PROTOCOL1_RECOVERY_HOOKS_PORT.require().adopt_approved_takeover
 
 
 async def _run_task_manager_op(
@@ -7244,9 +7141,9 @@ async def _fail_expired_credential_form_request(
         if callable(admit):
             await admit(synthetic_envelope)
             if hasattr(owner_agent, "pending_work") and hasattr(owner_agent, "should_exit"):
-                from custom_agents.pending_work_runtime import schedule_pending_work
+                from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
 
-                schedule_pending_work(owner_agent)
+                PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(owner_agent)
             return
         handle_result = getattr(owner_agent, "handle_secure_credential_collection_result", None)
         if callable(handle_result):
@@ -7386,14 +7283,14 @@ async def _fail_expired_delegated_task_request(
             resume_parent = getattr(owner_agent, "resume_parent_task_if_ready", None)
             if callable(resume_parent):
                 if hasattr(owner_agent, "pending_work") and hasattr(owner_agent, "should_exit"):
-                    from custom_agents.pending_work_runtime import start_owned_task
+                    from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
 
                     async def _run_parent_resume() -> None:
                         result = resume_parent(parent_task_id)
                         if inspect.isawaitable(result):
                             await result
 
-                    start_owned_task(
+                    PENDING_WORK_RUNTIME_PORT.require().start_owned_task(
                         owner_agent,
                         _run_parent_resume,
                         name=f"expired-delegation-resume:{parent_task_id}",
@@ -7403,9 +7300,9 @@ async def _fail_expired_delegated_task_request(
                     if inspect.isawaitable(result):
                         await result
             elif hasattr(owner_agent, "pending_work") and hasattr(owner_agent, "should_exit"):
-                from custom_agents.pending_work_runtime import schedule_pending_work
+                from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
 
-                schedule_pending_work(owner_agent)
+                PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(owner_agent)
 
     try:
         await _run_on_owner_agent_loop(
@@ -8461,9 +8358,9 @@ async def _resolve_delegated_task_authority(
         ) or task.task_id
         permit_matches_schedule = not permit_schedule_id or permit_schedule_id == sched_id
         if is_owner_permit and sched_id and permit_matches_schedule and getattr(agent, "is_team_lead", False):
-            from custom_agents.scheduled_run_contexts import sign_owner_escalation_for_protocol1
+            from custom_agents._ports import SCHEDULED_RUN_CONTEXTS_PORT
 
-            signed_meta = await sign_owner_escalation_for_protocol1(
+            signed_meta = await SCHEDULED_RUN_CONTEXTS_PORT.require().sign_owner_escalation_for_protocol1(
                 agent,
                 meta,
                 schedule_id=sched_id,
@@ -8824,7 +8721,6 @@ async def dispatch_agent_protocol1_outbound(
                 if isinstance(root_stmt, str) and root_stmt.strip():
                     propagated_intent_version = propagated_intent_version if propagated_intent_version is not None else 0
                     propagated_intent_text = normalize_intent_text(root_stmt)
-        from custom_agents.subtask_watchdog_runtime import resolve_cutoff_waiting_settings
         from custom_agents.work_ledger import resolve_delegation_deadline
 
         _, _, default_cutoff_rule = resolve_cutoff_waiting_settings(agent)
@@ -9302,7 +9198,7 @@ def _derive_escalation_provenance_meta(
         schedule_store = agent.stores.schedule_store
         schedule = schedule_store.get_scheduled_message(sched_id) if schedule_store is not None else None
         if schedule is not None and gw_ctx.task_context is None and gw_ctx.schedule_run is None:
-            from custom_agents.schedule_permits import attach_run_permit
+            from custom_agents._ports import SCHEDULE_PERMITS_RUNTIME_PORT
             from custom_messages.contracts.routing_v1 import PERSON_GATEWAY_FIELDS
 
             stored_ctx = getattr(getattr(schedule, "payload_meta", None), "gateway_context", None)
@@ -9312,7 +9208,7 @@ def _derive_escalation_provenance_meta(
                 for field_name in PERSON_GATEWAY_FIELDS:
                     if getattr(gw_ctx, field_name, None) is None:
                         setattr(gw_ctx, field_name, getattr(stored_ctx, field_name, None))
-            attach_run_permit(
+            SCHEDULE_PERMITS_RUNTIME_PORT.require().attach_run_permit(
                 agent,
                 meta,
                 schedule_id=sched_id,
@@ -9342,7 +9238,7 @@ def build_agent_protocol1_work_bridge(
         agent.protocol1.agent_host = host
     except Exception:  # noqa: BLE001
         pass
-    from assistant_gateway.attachments import read_outgoing_attachment_bytes
+    from custom_agents._ports import GATEWAY_ATTACHMENT_READER_PORT
     from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.agent_requests import agent_blob_store, blob_store_for_host, host_loop_runner
     from custom_agents.contract_drain_state import is_contract_draining
@@ -9384,7 +9280,11 @@ def build_agent_protocol1_work_bridge(
                 "Cannot load outgoing attachment bytes without instance_config_path on this agent."
             )
         config = GatewayInstanceConfig.load_for_process(config_path)
-        return read_outgoing_attachment_bytes(item, config=config, person_id=person_id)
+        return GATEWAY_ATTACHMENT_READER_PORT.require().read_outgoing_attachment_bytes(
+            item,
+            config=config,
+            person_id=person_id,
+        )
 
     def _identity_provider() -> HostIdentity:
         msg_host = getattr(host, "host", None)
@@ -9454,19 +9354,17 @@ def build_agent_protocol1_work_bridge(
                 return False
         # FA-6: Apply deferred schedule_occurrences takeover only once custody is confirmed so
         # claim-race losers never mutate schedule_occurrences.agent_id before custody.confirmed.
-        takeover_handler = _CONFIRMED_REDISPATCH_TAKEOVER_HANDLER
-        if takeover_handler is not None:
-            if not await takeover_handler(agent, tid):
-                return False
+        from custom_agents._ports import PROTOCOL1_WORK_HOOKS_PORT
+
+        if not await PROTOCOL1_WORK_HOOKS_PORT.require().apply_confirmed_redispatch_takeover(agent, tid):
+            return False
         return True
 
     async def _on_custody_confirmed(tid: str) -> None:
-        from custom_agents.task_terminalization_runtime import (
-            finish_terminal_task_after_custody_confirmed,
-        )
+        from custom_agents._ports import TASK_TERMINALIZATION_PORT
 
         deferred_pool_root_tasks.discard(tid)
-        finished_terminal = await finish_terminal_task_after_custody_confirmed(agent, tid)
+        finished_terminal = await TASK_TERMINALIZATION_PORT.require().finish_terminal_task_after_custody_confirmed(agent, tid)
         fail_stale = _resolve_fail_stale_after_confirm_handler()
         failed_stale = False if finished_terminal else await fail_stale(agent, tid)
         refresh = getattr(agent, "refresh_self_agent_state", None)
@@ -9477,9 +9375,9 @@ def build_agent_protocol1_work_bridge(
             on_admitted()
 
     async def _on_terminal_custody_lost(tid: str, outcome: str) -> bool:
-        from custom_agents.task_terminalization_runtime import finish_terminal_task_without_reply
+        from custom_agents._ports import TASK_TERMINALIZATION_PORT
 
-        return await finish_terminal_task_without_reply(agent, tid, outcome=outcome)
+        return await TASK_TERMINALIZATION_PORT.require().finish_terminal_task_without_reply(agent, tid, outcome=outcome)
 
     async def _on_late_terminal_custody_confirmed(
         task: Any,
@@ -9493,13 +9391,13 @@ def build_agent_protocol1_work_bridge(
 
         if terminal_state == ProgressState.CANCELLED:
             from custom_agents.control_runtime import send_task_cancel_response
-            from custom_agents.task_terminalization_runtime import mark_requester_notified_best_effort
+            from custom_agents._ports import TASK_FAILURE_REPLY_PORT
 
             await send_task_cancel_response(
                 agent, task, header, meta, reason, custody_token=custody_token
             )
             control_coordinator.record_task_stopped(task.task_id, response_sent=True)
-            await mark_requester_notified_best_effort(
+            await TASK_FAILURE_REPLY_PORT.require().mark_requester_notified_best_effort(
                 agent,
                 agent.task_manager,
                 task.task_id,
@@ -9524,9 +9422,9 @@ def build_agent_protocol1_work_bridge(
             await _send_compensating_handback(task.task_id, reply_target, reply_id, custody_token)
 
     async def _on_terminal_result_task_closed(tid: str, refused_message_id: Optional[str]) -> bool:
-        from custom_agents.task_terminalization_runtime import handle_terminal_reply_task_closed
+        from custom_agents._ports import TASK_TERMINALIZATION_PORT
 
-        return await handle_terminal_reply_task_closed(
+        return await TASK_TERMINALIZATION_PORT.require().handle_terminal_reply_task_closed(
             agent, tid, refused_message_id=refused_message_id
         )
 
@@ -9542,29 +9440,30 @@ def build_agent_protocol1_work_bridge(
         deferred_pool_root_tasks.discard(tid)
         # Decision 51 / C39: Drop held outward actions on this holder's WorkLedger as soon as
         # custody moves away so at most one outward effect can occur.
-        from custom_agents.pending_report_runtime import drop_held_actions_for_custody_loss
+        from custom_agents._ports import PENDING_REPORT_RUNTIME_PORT
 
-        drop_held_actions_for_custody_loss(agent, tid, reason=reason)
+        PENDING_REPORT_RUNTIME_PORT.require().drop_held_actions_for_custody_loss(agent, tid, reason=reason)
         refresh = getattr(agent, "refresh_self_agent_state", None)
         if callable(refresh):
             should_exit = agent.should_exit
             await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
 
     async def _on_takeover_settled_cb(takeover: Any, outcome: str) -> None:
-        handler = _TAKEOVER_SETTLED_HANDLER
-        if handler is not None:
-            await handler(agent, takeover, outcome)
+        from custom_agents._ports import PROTOCOL1_RECOVERY_HOOKS_PORT
+
+        await PROTOCOL1_RECOVERY_HOOKS_PORT.require().on_takeover_settled(agent, takeover, outcome)
 
     async def _on_adopted_task_gone_cb(takeover: Any, new_custody_token: int) -> None:
-        handler = _ADOPTED_TASK_GONE_HANDLER
-        if handler is not None:
-            await handler(agent, takeover, new_custody_token)
+        from custom_agents._ports import PROTOCOL1_RECOVERY_HOOKS_PORT
+
+        await PROTOCOL1_RECOVERY_HOOKS_PORT.require().on_adopted_task_gone(agent, takeover, new_custody_token)
 
     async def _on_adopted_task_draining_cb(takeover: Any, new_custody_token: int) -> str:
-        handler = _ADOPTED_TASK_DRAINING_HANDLER
-        if handler is not None:
-            return await handler(agent, takeover, new_custody_token)
-        return "handed_back"
+        from custom_agents._ports import PROTOCOL1_RECOVERY_HOOKS_PORT
+
+        return await PROTOCOL1_RECOVERY_HOOKS_PORT.require().on_adopted_task_draining(
+            agent, takeover, new_custody_token
+        )
 
     ack_wait = float(getattr(getattr(agent, "team_comms", None), "nats_ack_wait_seconds", 60.0) or 60.0)
     shared_task_locks = PerTaskLockRegistry()
@@ -10219,7 +10118,6 @@ def build_agent_protocol1_work_bridge(
                 logger=agent_logger,
             )
         except DeliveryRefused:
-            from custom_agents.pending_report_runtime import resolve_cutoff_waiting_settings
             from custom_agents.protocol1_late_work import handle_requester_late_work_arrival
 
             late_decision = await asyncio.to_thread(
@@ -10406,11 +10304,9 @@ def build_agent_protocol1_work_bridge(
                 custody_repo=team_custody_repo,
             )
         if root_already_closed_by_da and owner_root_tid:
-            from custom_agents.task_terminalization_runtime import (
-                silent_complete_root_for_decision_ahead,
-            )
+            from custom_agents._ports import TASK_TERMINALIZATION_PORT
 
-            await silent_complete_root_for_decision_ahead(
+            await TASK_TERMINALIZATION_PORT.require().silent_complete_root_for_decision_ahead(
                 agent,
                 root_task_id=owner_root_tid,
                 now_iso=clock().isoformat(),
@@ -10653,7 +10549,6 @@ def build_agent_protocol1_work_bridge(
         except DeliveryRefused:
             if require_lead and not is_lead:
                 raise
-            from custom_agents.pending_report_runtime import resolve_cutoff_waiting_settings
             from custom_agents.protocol1_late_work import handle_requester_late_work_arrival
 
             late_decision = await asyncio.to_thread(
@@ -11216,9 +11111,7 @@ def build_agent_protocol1_work_bridge(
         replay_admission: ReplayAdmission,
         taken_over_from_agent_id: Optional[str] = None,
     ) -> ReplayStatus:
-        from custom_agents.task_terminalization_runtime import (
-            silent_complete_root_for_decision_ahead,
-        )
+        from custom_agents._ports import TASK_TERMINALIZATION_PORT
 
         status: ReplayStatus = await control_coordinator.handle_ledger_fact(
             agent,
@@ -11226,7 +11119,7 @@ def build_agent_protocol1_work_bridge(
             verified=verified,
             replay_admission=replay_admission,
             taken_over_from_agent_id=taken_over_from_agent_id,
-            on_decision_ahead_root_closed=lambda root_tid: silent_complete_root_for_decision_ahead(
+            on_decision_ahead_root_closed=lambda root_tid: TASK_TERMINALIZATION_PORT.require().silent_complete_root_for_decision_ahead(
                 agent,
                 root_task_id=root_tid,
                 now_iso=clock().isoformat(),
@@ -11320,8 +11213,9 @@ def build_agent_protocol1_work_bridge(
             def _pool_ready() -> bool:
                 if is_contract_draining(agent):
                     return False
-                checker = _POOL_READY_CHECKER
-                return bool(checker(agent)) if checker is not None else bool(inbox_ready())
+                from custom_agents._ports import PROTOCOL1_WORK_HOOKS_PORT
+
+                return bool(PROTOCOL1_WORK_HOOKS_PORT.require().may_take_pool_task(agent))
 
             pool_ready_fn = _pool_ready
 

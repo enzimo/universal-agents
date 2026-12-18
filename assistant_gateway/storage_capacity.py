@@ -79,7 +79,7 @@ more findings:
   streams set their whole limits aside on top.
 - **The problem** (key ``message_room_now``): the room the server runs with
   now, read from its loopback monitoring endpoint (``/varz``,
-  ``docker.nats_service.bundled_running_room``), is at or below what its
+  ``custom_transport.bundled_nats_monitor.bundled_running_room``), is at or below what its
   streams set aside, so it refuses new streams already. When what its streams
   store, read from the same reply, is more than that room, it refuses every new
   message too, and the problem says that first, under its own title. Freeing
@@ -105,7 +105,7 @@ would refuse every message both findings name that condition
 the warning beside it, in place of saying that removing messages does not help.
 
 Only the bundled server gets them. The launchers name it by handing the gateway
-its store folder (``docker.nats_service.bundled_nats_store_dir``, accepted only
+its store folder (``ua_kernel.nats_service_config.bundled_nats_store_dir``, accepted only
 beside the bundled server's own address); without that the gateway logs once
 that the room is not checked. An external server's store is on a disk the
 gateway cannot measure, so an external server without an account limit gets no
@@ -153,8 +153,7 @@ from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND
 from storage.config import StorageSettings
 
 if TYPE_CHECKING:
-    # Only for its type: the launcher's module is imported when the bundled server is checked.
-    from docker.nats_service import RunningRoom
+    from custom_transport.bundled_nats_monitor import RunningRoom
 
 logger = logging.getLogger(__name__)
 
@@ -282,7 +281,7 @@ class MessageStorage:
 class BundledMessageStore:
     """The bundled NATS server's store, present only when the instance runs that server.
 
-    ``folder`` is the server's store folder (``docker.nats_service.bundled_nats_store_dir``);
+    ``folder`` is the server's store folder (``ua_kernel.nats_service_config.bundled_nats_store_dir``);
     the room check measures only the disk holding it. ``team_set_aside`` is what one team's
     work and dead-letter streams set aside at this instance's settings
     (``custom_messages.wire.queues.streams_set_aside``), for the advice.
@@ -708,7 +707,7 @@ class StorageCapacity:
     the room check (``MessageRoom``) measures the disk holding its store with
     ``measure_store`` (``store_disk``), and reads the room the server runs with, and what its
     streams store, from its monitoring endpoint with ``read_running_room``
-    (``docker.nats_service.bundled_running_room``).
+    (``custom_transport.bundled_nats_monitor.bundled_running_room``).
     """
 
     def __init__(
@@ -902,9 +901,7 @@ class StorageCapacity:
 
 
 def _bundled_running_room() -> RunningRoom:
-    # Imported here: the gateway needs the launcher's module only on an instance that runs the
-    # bundled server, as team_transfer does.
-    from docker.nats_service import bundled_running_room
+    from custom_transport.bundled_nats_monitor import bundled_running_room
 
     return bundled_running_room()
 
@@ -1440,7 +1437,7 @@ def build_storage_capacity(config: Any, env: Mapping[str, str] | None = None) ->
 
     ``env`` is the gateway's environment (``os.environ`` unless a test gives one): when the
     launcher started the bundled NATS server it names that server's store folder
-    (``docker.nats_service.bundled_nats_store_dir``), and only then is the server's room checked.
+    (``ua_kernel.nats_service_config.bundled_nats_store_dir``), and only then is the server's room checked.
     """
 
     def stores() -> list[tuple[str, StorageSettings]]:
@@ -1487,7 +1484,7 @@ def _bundled_message_store(config: Any, env: Mapping[str, str]) -> BundledMessag
     """
 
     # Imported here: the launcher's module is needed only to read its hand-off.
-    from docker.nats_service import BUNDLED_NATS_STORE_DIR_ENV, bundled_nats_store_dir
+    from ua_kernel.nats_service_config import BUNDLED_NATS_STORE_DIR_ENV, bundled_nats_store_dir
 
     folder = bundled_nats_store_dir(env, logger=logger)
     if folder is None:

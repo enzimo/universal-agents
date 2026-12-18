@@ -39,7 +39,7 @@ from custom_transport.protocol1.blobs import BlobOwner
 from custom_transport.protocol1.work_blobs import encode_template_variant_blob
 import protocol1_durable.durable_outbox as durable_outbox_mod
 from protocol1_durable.durable_outbox import sign_durable_frame
-from protocol1_durable.durable_receiver import DeliveryRefused
+from storage.protocol1_durable_types import DeliveryRefused
 from tests.gateway_test_support import (
     InMemoryBlobStore as _InMemoryBlobStore,
     deliver_edge_frame,
@@ -835,7 +835,7 @@ async def test_gateway_refuses_worker_host_forged_form_and_setup_requests(tmp_pa
     await receiver.stop(drain_holds=False)
     assert stack["unsolicited"] == []
     # Also verify direct bridge handler raises DeliveryRefused("not_holder") for worker_host (defense in depth).
-    from protocol1_durable.durable_receiver import DurableDelivery
+    from storage.protocol1_durable_types import DurableDelivery
     from storage.protocol1_replay_ledger import ReplayAdmission
 
     worker_frame = sign_edge_frame(

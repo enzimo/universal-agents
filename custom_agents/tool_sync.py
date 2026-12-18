@@ -67,7 +67,7 @@ from strands.hooks import BeforeModelCallEvent, HookRegistry
 
 from access_catalog.tool_functions import functions_of_tool_sets, functions_of_tools, mcp_tool_ids, tool_ids_of_grants
 from access_control.identity import IdentityRejected
-from access_control.standard_grants import INTERNET_SET, STANDARD_TOOL_SETS_BY_ROLE
+from ua_kernel.agent_constants import INTERNET_SET, STANDARD_TOOL_SETS_BY_ROLE
 from custom_agents.access_runtime import agent_principal, authorization_enabled, runtime_access, task_access
 from custom_agents.mcp_server_tools import MCPServerTools
 from custom_agents.providers.mcp_connections import CONFIGURED_CONNECTION_IDS, shown_without_authorization
@@ -85,9 +85,9 @@ TOOL_SYNC_HOOK_ORDER = -100.0  # before other model-call hooks look at the tool 
 def provider_tools() -> dict[str, Any]:
     """Every trusted function tool, by name."""
 
-    from custom_tools.registry import ALL_PROVIDER_TOOLS
+    from custom_agents._ports import TOOL_CATALOG_PORT
 
-    return {tool_name(tool): tool for tool in ALL_PROVIDER_TOOLS}
+    return {tool_name(tool): tool for tool in TOOL_CATALOG_PORT.require().all_provider_tools()}
 
 
 def standard_functions(agent: Any) -> set[str]:

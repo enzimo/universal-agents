@@ -30,8 +30,8 @@ from assistant_gateway.application.team_commands import (
     PersonCopyNotCurrent,
     TeamCommandRefused,
     TeamServicesNoAnswer,
-    TeamServicesUnavailable,
 )
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from assistant_gateway.interactive_apps.website_handlers.knowledge import (
     CHANGE_UNKNOWN_TEXT,
     READ_FAILED_TEXT,

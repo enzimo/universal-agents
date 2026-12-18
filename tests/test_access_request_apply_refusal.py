@@ -24,12 +24,8 @@ from ua_kernel import safe_open
 from access_control.account_sharing import TeamAccountSharing
 from access_control.data_folders import protected_locations
 from access_control.decisions import HandDownRefused
-from access_control.entities import (
-    AGENT_ROLE_TEAM_LEAD,
-    AGENT_ROLE_WORKER,
-    AgentPrincipal,
-    PersonPrincipal,
-)
+from access_control.entities import AgentPrincipal, PersonPrincipal
+from ua_kernel.agent_constants import AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
 from access_control.folders import (
     FolderTargetUnverifiableError,
     check_folder_target,

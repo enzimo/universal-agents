@@ -22,8 +22,9 @@ from custom_agents.context_recovery import (
     min_reduction_tokens,
 )
 from custom_agents.token_estimation import count_message_tokens, count_text_tokens, truncate_to_token_budget
-from custom_agents.tool_result_offloader import SAVED_RESULT_MESSAGE, TaskAwareWorkspaceStorage
-from custom_agents.tool_use_unwrap import unwrap_tool_use
+from custom_agents.tool_result_offloader import SAVED_RESULT_MESSAGE
+from ua_kernel.ports.agent_tools_runtime import WorkspaceArtifactStorageHandle
+from access_catalog.tool_use_unwrap import unwrap_tool_use
 
 logger = logging.getLogger(__name__)
 
@@ -112,7 +113,7 @@ class FilteredToolResultConversationManager(ConversationManager):
         self,
         *,
         config: Optional[Dict[str, Any]] = None,
-        storage: TaskAwareWorkspaceStorage,
+        storage: WorkspaceArtifactStorageHandle,
         logger_: Optional[logging.Logger] = None,
         model: Any = None,
     ) -> None:
@@ -883,9 +884,9 @@ class FilteredToolResultConversationManager(ConversationManager):
 
     @staticmethod
     def _tool_name_for(messages: list[dict[str, Any]], tool_use_id: str) -> str:
-        from custom_tools.runtime_context import get_agent_ref
+        from custom_agents._ports import TURN_CONTEXT_PORT
 
-        runtime_agent = get_agent_ref()
+        runtime_agent = TURN_CONTEXT_PORT.require().get_agent_ref()
         resolve_name = None
         if runtime_agent is not None:
             from custom_agents.tool_loading import group_target_resolver

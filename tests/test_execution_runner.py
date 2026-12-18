@@ -12,7 +12,7 @@ from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
 from custom_messages.contracts.access_v2 import ChangeApprovalMode
 from runtime_hosting.artifacts import FilesystemArtifactStore
-from runtime_hosting.authorization import ExecutionAccessGuard
+from access_control.execution_authorization import ExecutionAccessGuard
 from runtime_hosting.builds import DeterministicBuilder
 from runtime_hosting.execution_adapters import (
     ExecutionAdapterError,

@@ -2,7 +2,7 @@
 
 Agent definition YAML is intentionally declarative. It names the tools a type
 works with as tool catalog ids or tool set ids (``default_tools``; see
-``custom_agents.default_tools`` for what they mean in each authorization
+``access_catalog.default_tools`` for what they mean in each authorization
 mode); it cannot import Python callables. An agent's hydrated ``tools`` are
 the Strands functions of its role's standard tool sets plus those of its
 default tools (``access_catalog.tool_functions``). Access is decided on every
@@ -20,7 +20,7 @@ from typing import Any, Iterable, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from custom_agents.agent_instructions import (
+from ua_kernel.agent_instructions import (
     shared_agent_base_prompt,
     team_backstory_hubnspoke,
 )
@@ -38,15 +38,11 @@ from custom_messages.contracts.schedule_worker_v1 import (
     DEFINITION_SOURCE_TEAM,
     AgentDefinitionSource,
 )
-from custom_tools.agent_catalog_port import (
-    AgentTypeCatalogSummary,
-    configure_agent_catalog_lookup,
-)
-from access_catalog.tool_functions import functions_of_tool_sets, functions_of_tools
-from access_control.entities import AGENT_ROLE_SYSTEM, AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
-from access_control.system_agents import RELEASE_DEFINITION_ROOT
-from access_control.standard_grants import INTERNET_SET, STANDARD_TOOL_SETS_BY_ROLE
-from custom_agents.default_tools import builtin_tool_catalog, default_tool_ids
+from ua_kernel.ports.agent_catalog import AgentTypeCatalogSummary
+from custom_agents._ports import DEFAULT_TOOLS_CATALOG_PORT, TOOL_FUNCTIONS_CATALOG_PORT
+from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM, AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
+from ua_kernel.agent_constants import RELEASE_DEFINITION_ROOT
+from ua_kernel.agent_constants import INTERNET_SET, STANDARD_TOOL_SETS_BY_ROLE
 
 
 # Definitions under this folder ship with the installed code and change only
@@ -537,14 +533,16 @@ def _hydrate_tools(agent_type: str, role: str, default_tools: Iterable[str]) -> 
     (``custom_agents.tool_sync.startup_tools``).
     """
 
+    from custom_agents._ports import TOOL_CATALOG_PORT
     from ua_kernel.provider_contract import tool_name
-    from custom_tools.registry import ALL_PROVIDER_TOOLS
 
-    catalog = builtin_tool_catalog()
-    names = functions_of_tool_sets(
+    default_tools_port = DEFAULT_TOOLS_CATALOG_PORT.require()
+    tool_functions_port = TOOL_FUNCTIONS_CATALOG_PORT.require()
+    catalog = default_tools_port.builtin_tool_catalog()
+    names = tool_functions_port.functions_of_tool_sets(
         catalog, (*STANDARD_TOOL_SETS_BY_ROLE.get(role, ()), INTERNET_SET)
-    ) | functions_of_tools(catalog, default_tool_ids(agent_type, default_tools, catalog))
-    provider = {tool_name(tool): tool for tool in ALL_PROVIDER_TOOLS}
+    ) | tool_functions_port.functions_of_tools(catalog, default_tools_port.default_tool_ids(agent_type, default_tools, catalog))
+    provider = {tool_name(tool): tool for tool in TOOL_CATALOG_PORT.require().all_provider_tools()}
     return tuple(provider[name] for name in sorted(names) if name in provider)
 
 
@@ -822,7 +820,8 @@ def load_agent_catalog(
                 )
             team_templates[normalized_template_name] = template
 
-    catalog = builtin_tool_catalog()
+    default_tools_port = DEFAULT_TOOLS_CATALOG_PORT.require()
+    catalog = default_tools_port.builtin_tool_catalog()
     hydrated: dict[str, HydratedAgentDefinition] = {}
     for agent_type, (
         prompt_source_path,
@@ -831,7 +830,7 @@ def load_agent_catalog(
     ) in agent_documents.items():
         # Validate default_tools against the static tool catalog immediately on load
         # (without importing custom_tools.registry or strands; Strands callables hydrate lazily on .tools).
-        default_tool_ids(agent_type, definition.default_tools, catalog)
+        default_tools_port.default_tool_ids(agent_type, definition.default_tools, catalog)
         own_prompt = _own_prompt(definition, catalog_path=prompt_source_path)
         access_role = _access_role(agent_type, definition, source_path)
         hydrated[agent_type] = HydratedAgentDefinition(
@@ -926,11 +925,11 @@ def get_default_team_templates(
     ).team_templates
 
 
-def _lookup_agent_type_summary(
+def lookup_agent_type_summary(
     additional_paths: Iterable[str | Path],
     *,
     agent_type: str,
-    include_configured: bool,
+    include_configured: bool = True,
 ) -> AgentTypeCatalogSummary | None:
     catalog = load_agent_catalog(
         additional_paths,
@@ -948,10 +947,3 @@ def _lookup_agent_type_summary(
         default_tools=definition.default_tools,
         runtime_config=definition.to_runtime_config(),
     )
-
-
-# The catalog is the composition root for trusted tool hydration. Installing its
-# narrow metadata adapter here preserves that direction without a tool back-import.
-configure_agent_catalog_lookup(
-    _lookup_agent_type_summary,
-)

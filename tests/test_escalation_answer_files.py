@@ -55,7 +55,6 @@ import pytest
 
 from custom_agents import (
     task_message_runtime,
-    task_steering_runtime,
     turn_action_outbox_runtime,
 )
 from custom_agents.answer_files_helpers import (
@@ -150,8 +149,7 @@ def _keys(monkeypatch: pytest.MonkeyPatch):
 @pytest.fixture(autouse=True)
 def _no_background_work(monkeypatch: pytest.MonkeyPatch):
     # Each test plays the model turns itself.
-    monkeypatch.setattr(task_message_runtime, "schedule_pending_work", lambda _agent: None)
-    monkeypatch.setattr(task_steering_runtime, "schedule_pending_work", lambda _agent: None)
+    monkeypatch.setattr("custom_agents.pending_work_runtime.schedule_pending_work", lambda _agent: None)
 
 
 @pytest.fixture

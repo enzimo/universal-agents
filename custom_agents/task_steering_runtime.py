@@ -74,20 +74,23 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequ
 
 from strands.hooks import BeforeToolCallEvent, HookRegistry
 
-from custom_agents.commit_flushes import flush_local_pause_commits
+from custom_agents._ports import (
+    COMMIT_FLUSH_PORT,
+    PENDING_WORK_RUNTIME_PORT,
+    TASK_STATE_TRANSITIONS_PORT,
+)
 from custom_agents.conversation_attachments import (
     TaskAttachments,
     kept_message_files,
     sent_file_lines,
 )
-from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.prompt_context_sanitization import (
     render_knowledge_view_lines,
     render_message_background_lines,
     render_replied_message_lines,
 )
 from custom_agents.verified_sender import render_fenced_message_content
-from custom_agents.requester_waits import (
+from runtime_settings.requester_waits import (
     ANSWER_TAKEN_EVENTS,
     GUIDANCE_ACCEPTED_EVENT,
     GUIDANCE_APPLIED_EVENT,
@@ -99,7 +102,10 @@ from custom_agents.requester_waits import (
     waits_on_requester,
 )
 from custom_agents.conversation_runtime import record_turn_attachments
-from custom_agents.provider_error_runtime import ProviderTimeoutError, is_provider_timeout_error
+from ua_kernel.provider_errors import (
+    ProviderTimeoutError,
+    classify_provider_error,
+)
 from custom_agents.sdk.strands.paused_tool_calls import PausedToolCalls, call_paused
 from custom_agents.sdk.strands.turn import late_guidance_instruction
 from custom_agents.sdk.strands.turn_tool_stop import (
@@ -107,32 +113,24 @@ from custom_agents.sdk.strands.turn_tool_stop import (
     invoke_with_tool_stop,
     stop_tool_calls,
 )
-from custom_agents.task_runtime_state import TurnStartNotes
-from custom_agents.execution_lanes import is_parallel_lane
-from custom_tools.runtime_context import TaskWork, bound_task_id, current_task_work, task_work
+from storage.task_runtime_state import TurnStartNotes
+from runtime_hosting.execution_lanes import is_parallel_lane
+from custom_agents._ports import TURN_CONTEXT_PORT
+from ua_kernel.ports.turn_context import TaskWork
 from runtime_hosting.agent_execution import current_lane
-from custom_tools.tool_stop import ToolStop
-from custom_agents.turn_action_refusal import TurnActionRefused
+from ua_kernel.ports.tool_stop import ToolStopHandle
+from ua_kernel.turn_errors import TurnActionRefused
 from custom_agents.turn_failure_runtime import UnroutableTaskInterruptError, settle_failed_turn
-from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
-from custom_agents.shared_work_text import (
-    SHARED_WORK_WAIT_KIND,
-    SHARED_WORK_WAIT_RESPONSE_KIND,
-)
-from custom_agents.timed_waits import TIMED_WAIT_KIND, TIMED_WAIT_RESPONSE_KIND
+from ua_kernel.turn_errors import TurnActionRecoveryScheduled
+from ua_kernel.shared_work_text import SHARED_WORK_WAIT_KIND, SHARED_WORK_WAIT_RESPONSE_KIND
+from runtime_settings.timed_wait_rules import TIMED_WAIT_KIND, TIMED_WAIT_RESPONSE_KIND
 from custom_messages.contracts.task_v1 import entry_written_by_this_task
 from custom_messages.records.tool_setup_runs import (
     TOOL_SETUP_RUN_KIND,
     TOOL_SETUP_RUN_RESPONSE_KIND,
 )
-from custom_agents.task_human_interaction_blockers import (
-    ACCESS_REQUEST_BLOCKER,
-    CHANGE_REVIEW_BLOCKER,
-    clear_answered_blocker,
-    clear_human_interaction_blocker,
-    record_human_interaction_blocker,
-)
-from custom_agents.task_state_transitions import clear_answered_blocker_with_resume_note
+from custom_agents._ports import TASK_HUMAN_BLOCKERS_PORT
+from runtime_settings.task_blocker_rules import ACCESS_REQUEST_BLOCKER, CHANGE_REVIEW_BLOCKER
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.routing_v1 import (
     MessageHeader,
@@ -164,12 +162,12 @@ from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
 
 logger = logging.getLogger(__name__)
 # ``details`` key of an accepted guidance's history entry that holds the whole
-# ``TaskSteering`` (``_record_guidance_history``); restart rebuilds pending
+# ``TaskSteering`` (``record_guidance_history``); restart rebuilds pending
 # guidance from it, and the upgrade notice reads the files releases before
 # 0.9.12 kept only there (``custom_agents.stuck_tasks``).
 GUIDANCE_STEERING_KEY = "steering"
 # History events that record an interrupt answer as taken live in
-# ``custom_agents.requester_waits`` so the holder and team services agree on when a
+# ``runtime_settings.requester_waits`` so the holder and team services agree on when a
 # requester wait ends (C13).
 _ANSWER_TAKEN_EVENTS = ANSWER_TAKEN_EVENTS
 
@@ -239,16 +237,16 @@ def ensure_fresh_strands_agent_for_new_turn(
     whether it was.
     """
 
-    work = current_task_work()
+    work = TURN_CONTEXT_PORT.require().current_task_work()
     if work is None or work.task_id != task_id:
         raise RuntimeError("A turn took its Strands agent outside its task's work record (runtime_context.task_work).")
     lane = current_lane()
     if is_parallel_lane(lane):
         # A parallel request's turn calls its lane's own agent, built afresh
         # when an interrupt still holds the old one (execution_lanes_runtime.strands_parts_for_lane).
-        from custom_agents.execution_lanes_runtime import strands_parts_for_lane
+        from custom_agents._ports import EXECUTION_LANES_RUNTIME_PORT
 
-        work.strands = strands_parts_for_lane(agent, lane)
+        work.strands = EXECUTION_LANES_RUNTIME_PORT.require().strands_parts_for_lane(agent, lane)
         return False
     current = agent.strands_runtime.strands_parts
     session_owners = _session_holders(agent, current)
@@ -294,7 +292,7 @@ async def discard_task_steering_state(
     task_manager = getattr(agent, "task_manager", None)
     if task_manager is not None:
         await task_manager.operations_runtime.run(
-            partial(clear_human_interaction_blocker, task_manager), task_id
+            partial(TASK_HUMAN_BLOCKERS_PORT.require().clear_human_interaction_blocker, task_manager), task_id
         )
     return _discard_task_steering_memory(agent, task_id=task_id, reason=reason)
 
@@ -359,7 +357,7 @@ def _register_terminal_task_steering_cleanup(agent: Any) -> None:
         def callback(task_id: str, state: ProgressState, _timestamp: str) -> None:
             # This callback is inside the synchronous task transaction owner.
             # Persist the blocker there, then hand SDK session state to its loop.
-            clear_human_interaction_blocker(agent.task_manager, task_id)
+            TASK_HUMAN_BLOCKERS_PORT.require().clear_human_interaction_blocker(agent.task_manager, task_id)
             cleanup = partial(
                 _discard_task_steering_memory,
                 agent,
@@ -433,7 +431,7 @@ def _record_interrupted_turn_resumed(
     )
 
 
-async def _record_guidance_history(
+async def record_guidance_history(
     agent: Any, task_id: str, steering: TaskSteering, *, applied: bool = False
 ) -> bool:
     text = steering.guidance_text or ""
@@ -549,14 +547,14 @@ def _message_was_taken(task_info: Any, steering: TaskSteering) -> bool:
     """Whether the task's history records this guidance or interrupt answer as taken.
 
     A guidance is taken once its own entry is written (its key is among
-    ``_saved_proactive_guidance``'s); an answer once its resumed turn or its
+    ``saved_proactive_guidance``'s); an answer once its resumed turn or its
     recovery guidance is recorded (``_ANSWER_TAKEN_EVENTS``). A refused
     resend of such a message is a duplicate that came too late, not a message
     lost after its files were kept.
     """
 
     if steering.steering_type == TaskSteeringType.PROACTIVE_GUIDANCE:
-        _pending, taken = _saved_proactive_guidance(task_info)
+        _pending, taken = saved_proactive_guidance(task_info)
         return (steering.idempotency_key or steering.steering_id) in taken
     return _answer_was_taken(task_info, steering.steering_id)
 
@@ -675,7 +673,7 @@ async def _take_interrupt_response(
         await channel.accepted(steering, "Interrupt response accepted for live Strands resume.")
         # The Core NATS subscription must remain free to answer status and
         # stop requests while the resumed SDK turn runs.
-        schedule_pending_work(agent)
+        PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
         return ANSWER_TAKEN_LIVE
 
     if not restart_allowed:
@@ -695,7 +693,7 @@ async def _take_interrupt_response(
         if item.get("interrupt_id") or item.get("interruptId")
     ]
     await agent.task_manager.operations_runtime.run(
-        partial(clear_answered_blocker, agent.task_manager),
+        partial(TASK_HUMAN_BLOCKERS_PORT.require().clear_answered_blocker, agent.task_manager),
         task_id,
         _structured_answers(steering),
         answered_interrupt_ids=answered_ids,
@@ -728,7 +726,7 @@ async def _take_interrupt_response(
     )
     agent.turn_execution.processed_task_steering_ids.add(dedupe_key)
     await channel.accepted(steering, "Interrupt response accepted as durable recovery guidance.")
-    schedule_pending_work(agent)
+    PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
     return ANSWER_TAKEN_RECOVERY
 
 
@@ -866,12 +864,12 @@ async def _answer_not_taken(agent: Any, task_id: str, steering: TaskSteering, *,
     from custom_agents.shared_work_runtime import (
         resume_without_paused_turn as resume_shared_work_wait_without_paused_turn,
     )
-    from custom_agents.timed_wait_runtime import resume_without_paused_turn as resume_timed_wait_without_paused_turn
-    from custom_agents.tool_setup_run_runtime import resume_without_paused_turn
+    from custom_agents._ports import TOOL_SETUP_RUN_PORT
+    from custom_agents._ports import TIMED_WAIT_RUNTIME_PORT
 
-    if await resume_without_paused_turn(agent, task_id, steering, why=why):
+    if await TOOL_SETUP_RUN_PORT.require().resume_without_paused_turn(agent, task_id, steering, why=why):
         return
-    if await resume_timed_wait_without_paused_turn(agent, task_id, steering, why=why):
+    if await TIMED_WAIT_RUNTIME_PORT.require().resume_without_paused_turn(agent, task_id, steering, why=why):
         return
     await resume_shared_work_wait_without_paused_turn(agent, task_id, steering, why=why)
 
@@ -883,7 +881,7 @@ async def resume_interrupted_task_turn(agent: Any, task_id: str) -> Optional[Any
     and calls the paused turn's own Strands agent (``StrandsInterruptedTurnSession.strands``).
     """
 
-    with task_work(task_id) as work:
+    with TURN_CONTEXT_PORT.require().task_work(task_id) as work:
         return await _resume_interrupted_task_turn(agent, task_id, work)
 
 
@@ -902,7 +900,7 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
     if task_info is None:
         agent.turn_execution.interrupted_turn_sessions.pop(task_id, None)
         await agent.task_manager.operations_runtime.run(
-            partial(clear_human_interaction_blocker, agent.task_manager), task_id
+            partial(TASK_HUMAN_BLOCKERS_PORT.require().clear_human_interaction_blocker, agent.task_manager), task_id
         )
         return None
 
@@ -944,7 +942,7 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
         existing_start_notes.trailing_resume_directives if existing_start_notes is not None else ()
     )
     _cleared, timed_wait_note = await agent.task_manager.operations_runtime.run(
-        partial(clear_answered_blocker_with_resume_note, agent.task_manager),
+        partial(TASK_STATE_TRANSITIONS_PORT.require().clear_answered_blocker_with_resume_note, agent.task_manager),
         task_id,
         _structured_answers(steering),
         resumed_interrupt_ids=[item.interrupt_id for item in session.interrupts],
@@ -1013,7 +1011,7 @@ def _as_provider_timeout(error: Exception) -> Exception:
     backup job that timed out" read as a model timeout).
     """
 
-    if isinstance(error, (ProviderTimeoutError, TurnActionRefused)) or not is_provider_timeout_error(error):
+    if isinstance(error, (ProviderTimeoutError, TurnActionRefused)) or not classify_provider_error(error).timeout:
         return error
     timeout = ProviderTimeoutError()
     timeout.__cause__ = error
@@ -1021,7 +1019,7 @@ def _as_provider_timeout(error: Exception) -> Exception:
 
 
 async def _call_until_guidance_read(
-    agent: Any, session: StrandsInterruptedTurnSession, prompt: Any, tool_stop: ToolStop
+    agent: Any, session: StrandsInterruptedTurnSession, prompt: Any, tool_stop: ToolStopHandle
 ) -> Any:
     """Call the paused turn's Strands agent, and again while guidance is unread after a call that did not pause.
 
@@ -1086,7 +1084,7 @@ async def _run_resumed_turn(
     steering: TaskSteering,
     task_info: Any,
     response_blocks: list[dict[str, Any]],
-    tool_stop: ToolStop,
+    tool_stop: ToolStopHandle,
 ) -> Optional[Any]:
     """Answer the SDK interrupt, then apply the turn's decision (or its work session's yield) to the task."""
 
@@ -1244,7 +1242,7 @@ async def send_interrupt_request_for_result(
     persisted and flushed locally, and nothing is published to a requester.
     """
 
-    work = current_task_work()
+    work = TURN_CONTEXT_PORT.require().current_task_work()
     if work is None or work.strands is None or work.task_id != task.task_id:
         raise RuntimeError("A turn paused outside its task's work record (runtime_context.task_work).")
     strands = work.strands
@@ -1309,7 +1307,7 @@ async def send_interrupt_request_for_result(
         assert isinstance(access_interrupt.reason, dict)
         waited_ids = access_interrupt_request_ids(access_interrupt.reason)
         await agent.task_manager.operations_runtime.run(
-            partial(record_human_interaction_blocker, agent.task_manager),
+            partial(TASK_HUMAN_BLOCKERS_PORT.require().record_human_interaction_blocker, agent.task_manager),
             task.task_id,
             {
                 "kind": ACCESS_REQUEST_BLOCKER,
@@ -1327,7 +1325,7 @@ async def send_interrupt_request_for_result(
         assert isinstance(cr_interrupt.reason, dict)
         cr_request_id = change_review_interrupt_request_id(cr_interrupt.reason)
         await agent.task_manager.operations_runtime.run(
-            partial(record_human_interaction_blocker, agent.task_manager),
+            partial(TASK_HUMAN_BLOCKERS_PORT.require().record_human_interaction_blocker, agent.task_manager),
             task.task_id,
             {
                 "kind": CHANGE_REVIEW_BLOCKER,
@@ -1344,12 +1342,12 @@ async def send_interrupt_request_for_result(
         # Stage setup runs (blocker record and run.interrupt_id) BEFORE
         # ProgressState.WAITING is persisted, matching access requests and
         # timed waits so a crash around WAITING never leaves an unblocked task.
-        from custom_agents.tool_setup_run_runtime import stage_run
+        from custom_agents._ports import TOOL_SETUP_RUN_PORT
 
         for setup_run in setup_runs:
             assert isinstance(setup_run.reason, dict)
             staged_setup_run_ids.append(
-                await stage_run(
+                await TOOL_SETUP_RUN_PORT.require().stage_run(
                     agent,
                     task_id=task.task_id,
                     interrupt_id=setup_run.interrupt_id,
@@ -1362,7 +1360,7 @@ async def send_interrupt_request_for_result(
         # Stage timed waits (charge and blocker record) BEFORE ProgressState.WAITING
         # is persisted, just like access requests above, so a crash right after
         # WAITING can never leave a waiting task without its wait record.
-        from custom_agents.timed_wait_runtime import stage_timed_wait
+        from custom_agents._ports import TIMED_WAIT_RUNTIME_PORT
 
         deferred_by = (
             "tool_setup_run"
@@ -1373,7 +1371,7 @@ async def send_interrupt_request_for_result(
         for timed_wait in timed_waits:
             assert isinstance(timed_wait.reason, dict)
             timed_wait_decisions.append(
-                await stage_timed_wait(
+                await TIMED_WAIT_RUNTIME_PORT.require().stage_timed_wait(
                     agent,
                     task_id=task.task_id,
                     interrupt_id=timed_wait.interrupt_id,
@@ -1424,7 +1422,7 @@ async def send_interrupt_request_for_result(
     # requester message follows, so the send barrier may not flush the deferred
     # SQLite commits (decision 82) for hours. Flush once now so the saved pause
     # and WAITING survive a power loss.
-    await flush_local_pause_commits(
+    await COMMIT_FLUSH_PORT.require().flush_local_pause_commits(
         logger,
         agent_id=str(agent.id),
         task_id=task.task_id,
@@ -1442,14 +1440,14 @@ async def send_interrupt_request_for_result(
         await resume_live_change_review_interrupt_if_decided(agent, task.task_id)
     for run_id in staged_setup_run_ids:
         # set_up_tools paused the turn (now waiting); trusted code announces the workflow and opens its pages.
-        from custom_agents.tool_setup_run_runtime import start_run
+        from custom_agents._ports import TOOL_SETUP_RUN_PORT
 
-        await start_run(agent, task_id=task.task_id, run_id=run_id)
+        await TOOL_SETUP_RUN_PORT.require().start_run(agent, task_id=task.task_id, run_id=run_id)
     if timed_wait_decisions:
-        from custom_agents.timed_wait_runtime import finish_timed_wait
+        from custom_agents._ports import TIMED_WAIT_RUNTIME_PORT
 
         for decision in timed_wait_decisions:
-            await finish_timed_wait(agent, decision)
+            await TIMED_WAIT_RUNTIME_PORT.require().finish_timed_wait(agent, decision)
     if staged_shared_work_wait_ids:
         from custom_agents.shared_work_runtime import finish_shared_work_wait
 
@@ -1458,7 +1456,7 @@ async def send_interrupt_request_for_result(
     return steering
 
 
-def _saved_proactive_guidance(
+def saved_proactive_guidance(
     task_info: Any, batch_exists: Callable[[str], bool] = lambda _batch_id: False,
 ) -> tuple[dict[str, TaskSteering], set[str]]:
     """Keep guidance until the turn that read it records a durable decision.
@@ -1501,7 +1499,7 @@ def _pending_guidance_state(manager: Any, task_id: str) -> tuple[dict[str, TaskS
     """
 
     info = manager.get_task_info(task_id)
-    pending, _seen = _saved_proactive_guidance(
+    pending, _seen = saved_proactive_guidance(
         info,
         lambda batch_id: manager.runtime_operations_coordinator.get_turn_action_batch(batch_id) is not None,
     )
@@ -1580,7 +1578,7 @@ class RuntimeSteeringPlugin:
         resumed = self._paused_calls.start(event)
         agent = self.runtime_agent
         # The task of the turn this tool call belongs to (runtime_context.task_work).
-        task_id = bound_task_id()
+        task_id = TURN_CONTEXT_PORT.require().bound_task_id()
         if not mid_turn_steering_enabled(agent):
             # C02: Even when mid-turn steering is disabled on a worker, session steering
             # (from team_services hold/decision or timeout fallback) must still be delivered.
@@ -1664,7 +1662,7 @@ async def _guidance_block(
     lines = []
     for item in guidance:
         if task_id:
-            if not await _record_guidance_history(agent, task_id, item, applied=True):
+            if not await record_guidance_history(agent, task_id, item, applied=True):
                 raise RuntimeCustodyLost(agent.id, CustodyStore.TASK_RUNTIME)
         lines.append(
             render_fenced_message_content(
@@ -1747,7 +1745,7 @@ def _task_steer_answer_channel(agent: Any, keep_files: ProtocolFilesKeeper, raw_
         task_info: Any = None,
         kept_now: Sequence[UserTaskAttachment] = (),
     ) -> None:
-        from protocol1_durable.durable_receiver import DeliveryRefused
+        from storage.protocol1_durable_types import DeliveryRefused
 
         _warn_files_kept_for_refused_message(agent, task_info, steering, kept_now)
         agent.logger.warning(
@@ -1786,7 +1784,7 @@ async def apply_person_task_steer(
 
     # Imported here: the gateway's command-line runs import this module and must not load
     # the protocol 1 wire models (tests/test_gateway_message_host.py).
-    from protocol1_durable.durable_receiver import DeliveryRefused
+    from storage.protocol1_durable_types import DeliveryRefused
 
     task_id = task_info.task.task_id
     text = (decoded.guidance_text or "").strip()
@@ -1795,7 +1793,7 @@ async def apply_person_task_steer(
     channel = _task_steer_answer_channel(agent, keep_files, decoded.attachments)
     conversation_id = getattr(getattr(task_info, "meta", None), "conversation_id", None)
     seen = agent.turn_execution.processed_task_steering_ids
-    _saved, saved_keys = _saved_proactive_guidance(task_info)
+    _saved, saved_keys = saved_proactive_guidance(task_info)
     # Deduplicate already-taken answers before branching on answers_waiting_question /
     # mid_turn_steering_enabled so redeliveries after resume or restart do not trigger a
     # false refusal notice or re-apply the answer as proactive guidance (C13).
@@ -1852,7 +1850,7 @@ async def apply_person_task_steer(
         guidance_source=getattr(decoded, "guidance_source", None),
     )
     accepted = await channel.keep_files(task_info, guidance)
-    if accepted is None or not await _record_guidance_history(agent, task_id, accepted, applied=False):
+    if accepted is None or not await record_guidance_history(agent, task_id, accepted, applied=False):
         await channel.refused(
             guidance,
             TaskSteeringStatus.STALE,
@@ -1864,18 +1862,5 @@ async def apply_person_task_steer(
     assert accepted is not None
     seen.add(decoded.steer_id)
     agent.turn_execution.pending_proactive_task_steering.setdefault(task_id, []).append(accepted)
-    schedule_pending_work(agent)
+    PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
     return "guidance_applied"
-
-
-def register_protocol1_steering_hooks() -> None:
-    """Register guidance hooks for protocol 1 ``task.steer`` handling without a module cycle (C36, C45)."""
-
-    from custom_agents.protocol1_control_work import register_task_steering_hooks
-
-    register_task_steering_hooks(
-        record_guidance_history=_record_guidance_history,
-        saved_proactive_guidance=_saved_proactive_guidance,
-        mid_turn_steering_enabled=mid_turn_steering_enabled,
-        person_guidance=apply_person_task_steer,
-    )

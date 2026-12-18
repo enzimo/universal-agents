@@ -147,7 +147,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, BinaryIO, Optional
 
-from access_control.authority_verifier import IdentityRejected
+from ua_kernel.ports.identity import IdentityRejected
 from access_control.ownership import (
     OwnershipDecision,
     answer_context_id,
@@ -177,15 +177,15 @@ from custom_transport.protocol1.blob_errors import (
     validate_sha256,
 )
 from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.ports.conversation import UnavailableUpload
 from storage.turn_attachments import INVENTORY_LIMIT, TurnAttachment, attachment_summary
 
 logger = logging.getLogger(__name__)
 
 # The prompt section listing earlier files (``inventory_text``); its name in
 # context accounting and in ``overflow_recovery.degrade_sections`` is
-# ``CONVERSATION_ATTACHMENTS_SECTION``.
+# ``ua_kernel.ports.conversation.CONVERSATION_ATTACHMENTS_SECTION``.
 CONVERSATION_ATTACHMENTS_HEADING = "Conversation Attachments:"
-CONVERSATION_ATTACHMENTS_SECTION = "conversation_attachments"
 # The list's last line when earlier turns do not record all of their
 # requests' files (``attachments_recorded`` 0: saved before turns kept their
 # files, or some of their request files were not accepted at admission), so a
@@ -824,7 +824,7 @@ class UploadFolder:
         ``workspace_dir`` that ``infer_instance_root`` reads.
         """
 
-        from custom_agents.runtime_paths import infer_instance_root
+        from runtime_settings.runtime_paths import infer_instance_root
 
         return cls.for_instance(infer_instance_root(agent))
 
@@ -881,7 +881,9 @@ def points_into_upload_folder(attachment: UserTaskAttachment, upload_folder: Opt
 def resolve_agent_blob_store(agent: Any) -> tuple[Optional[Any], Optional[asyncio.AbstractEventLoop]]:
     """Return ``(blob_store, running_loop)`` for an agent or ``TurnRuntimeSettings``."""
 
-    from custom_agents.agent_requests import agent_blob_store, process_host
+    from custom_agents._ports import AGENT_REQUESTS_PORT
+
+    requests_port = AGENT_REQUESTS_PORT.require()
 
     protocol1 = getattr(agent, "protocol1", None)
     store = (
@@ -889,8 +891,8 @@ def resolve_agent_blob_store(agent: Any) -> tuple[Optional[Any], Optional[asynci
         or (getattr(protocol1.work_bridge, "_blob_store", None) if protocol1 is not None else None)
     )
     if store is None:
-        store = agent_blob_store(agent)
-    host = process_host()
+        store = requests_port.agent_blob_store(agent)
+    host = requests_port.process_host()
     turn_execution = getattr(agent, "turn_execution", None)
     candidates = (
         getattr(host, "loop", None) if host is not None else None,
@@ -996,14 +998,6 @@ class LocatedUpload:
         data = self.read_bytes(max_bytes=max_bytes)
         with io.BytesIO(data) as opened:
             yield opened
-
-
-@dataclass(frozen=True)
-class UnavailableUpload:
-    """Why an upload cannot be read here (``UPLOAD_*``), with a plain explanation for the model."""
-
-    reason: str
-    message: str
 
 
 def locate_upload(
@@ -1336,7 +1330,6 @@ def _log_outside(
 
 __all__ = [
     "CONVERSATION_ATTACHMENTS_HEADING",
-    "CONVERSATION_ATTACHMENTS_SECTION",
     "DELEGATED_TASK_REASON",
     "ESCALATION_RESULT_MESSAGE_TYPE",
     "INVENTORY_LIMIT",
@@ -1362,7 +1355,6 @@ __all__ = [
     "LocatedUpload",
     "RequestLink",
     "TaskAttachments",
-    "UnavailableUpload",
     "UploadFolder",
     "admit_request_files",
     "answer_files_check",

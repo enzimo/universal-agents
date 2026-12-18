@@ -760,7 +760,7 @@ async def test_turn_action_install_refusal_logs_actual_outcome(tmp_path: Path, c
         ScheduleActionInstallRefused,
         create_schedule_from_turn_action,
     )
-    from custom_agents.turn_action_refusal import TurnActionRefused
+    from ua_kernel.turn_errors import TurnActionRefused
 
     db_path = str(tmp_path / "turn_action_refusal.db")
     agent = _FakeAgent(db_path)
@@ -890,7 +890,7 @@ async def test_schedule_install_client_resends_same_request_id_and_rereads_store
     from datetime import timedelta
 
     import custom_agents.schedule_install_client as install_client
-    from assistant_gateway.application.team_commands import TeamServicesUnavailable
+    from ua_kernel.team_services_errors import TeamServicesUnavailable
     from custom_agents.schedule_install_client import (
         extract_task_authority_token,
         install_schedule_via_team_services,
@@ -1016,10 +1016,8 @@ async def test_schedule_install_client_separate_installs_get_distinct_request_id
         extract_task_authority_token,
         install_schedule_via_team_services,
     )
-    from custom_agents.schedule_installation import (
-        create_schedule_from_turn_action,
-        turn_action_install_request_id,
-    )
+    from custom_agents.schedule_installation import create_schedule_from_turn_action
+    from storage.schedule_change_types import turn_action_install_request_id
     from custom_agents.schedule_store import schedule_record_digest
     from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
     from team_services.schedules import ScheduleOperations

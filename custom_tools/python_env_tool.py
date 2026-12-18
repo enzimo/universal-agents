@@ -15,20 +15,20 @@ from typing import Any, Mapping, Optional
 from strands import tool
 from strands.types.tools import ToolContext
 
-from custom_tools import file_access
+import custom_tools.file_access as file_access
 from custom_tools.file_change_ledger import (
     checked_remove_env_tree,
     checked_write_text,
     file_refusal_result,
 )
 from storage.change_ledger import ChangeRefused
-from custom_tools.call_arg_rules import (
+from access_control.call_arg_rules.common import parse_bool_arg
+from access_control.call_arg_rules.python_env import (
     DEFAULT_PYTHON_CODE_PATH as DEFAULT_CODE_PATH,
     PYTHON_ENV_ACTIONS,
     normalize_python_env_action,
     normalize_python_env_args as _normalize_args,
     normalize_python_env_packages as _normalize_packages,
-    parse_bool_arg,
     parse_python_env_command,
     resolve_python_env_slug,
 )
@@ -40,8 +40,12 @@ from custom_tools.path_rules import (
     lazy_data_folders,
     resolve_python_env_path_in_scope,
 )
-from custom_tools.runtime_context import get_agent_ref
-from custom_tools.tool_stop import ToolStop, tracked_tool_call
+from custom_tools._ports import (
+    RECORD_BUSY_ENRICHMENT_PORT,
+    TOOLS_TOOL_STOP_PORT,
+    TOOLS_TURN_CONTEXT_PORT,
+)
+from ua_kernel.ports.tool_stop import ToolStopHandle
 from custom_tools.workspace_scope import (
     current_instance_layout,
     current_workspace_scope,
@@ -98,7 +102,7 @@ def _safe_env_name(env_name: str | None) -> str:
     if not str(env_name or "").strip():
         from custom_agents.access_runtime import verified_context_id
 
-        agent = get_agent_ref()
+        agent = TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
         context_id = verified_context_id(agent) if agent is not None else None
     return resolve_python_env_slug(env_name, context_id=context_id)
 
@@ -109,7 +113,7 @@ def _env_dir(env_name: str | None) -> Path:
 
 
 def _resolve_env_path(env_dir: Path, raw_path: str | None, *, default: str, for_write: bool = False) -> Path:
-    agent = get_agent_ref()
+    agent = TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
     return resolve_python_env_path_in_scope(
         env_dir,
         raw_path,
@@ -240,7 +244,7 @@ def inspect_python_source(
     resolved from it.
     """
 
-    agent = get_agent_ref()
+    agent = TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
     return inspect_python_source_in_scope(
         source,
         path=path,
@@ -271,7 +275,7 @@ def _create_env(
     request_default: bool,
     python_executable: str | None,
     recreate: bool,
-    tool_stop: ToolStop | None,
+    tool_stop: ToolStopHandle | None,
 ) -> dict[str, Any]:
     if recreate:
         file_access.remove_tree(env_dir)
@@ -304,7 +308,7 @@ def _create_env(
 
 
 def _install_packages(
-    env_dir: Path, packages: Any, *, timeout: int | None, unconfined: bool, tool_stop: ToolStop | None
+    env_dir: Path, packages: Any, *, timeout: int | None, unconfined: bool, tool_stop: ToolStopHandle | None
 ) -> dict[str, Any]:
     package_args = _normalize_packages(packages)
     if not package_args:
@@ -343,7 +347,7 @@ def _run(
     work_dir: str | None,
     timeout: int | None,
     unconfined: bool,
-    tool_stop: ToolStop | None,
+    tool_stop: ToolStopHandle | None,
 ) -> dict[str, Any]:
     run_work_dir = _resolve_env_path(env_dir, work_dir, default=".", for_write=False)
     inspection = None
@@ -485,7 +489,7 @@ def python_env(
     # The call counts as running until its commands end, keeps its task (and
     # person) throughout, and its commands stop when the task stops
     # (custom_tools.tool_stop). Nothing runs once the task was stopped.
-    with tracked_tool_call(tool_context, PYTHON_ENV_TOOL_NAME) as tool_stop:
+    with TOOLS_TOOL_STOP_PORT.require().tracked_tool_call(tool_context, PYTHON_ENV_TOOL_NAME) as tool_stop:
         if tool_stop is not None and tool_stop.is_requested():
             return _tool_result("error", "python_env did not run because the task was stopped.")
         return _python_env_action(
@@ -525,7 +529,7 @@ def _python_env_action(
     reason: Optional[str],
     unconfined: bool,
     claims_seen: bool = False,
-    tool_stop: ToolStop | None,
+    tool_stop: ToolStopHandle | None,
 ) -> dict[str, Any]:
     """Carry out one python_env action; its commands stop with ``tool_stop``."""
 
@@ -540,12 +544,11 @@ def _python_env_action(
 
         if normalized_action in {"run", "install"} and not parse_bool_arg(claims_seen, default=False):
             from custom_agents.code_access import CODE_PYTHON_TOOL_ID
-            from custom_agents.record_busy_enrichment import check_writable_folder_claims
             from custom_tools.path_rules import configured_data_folders
 
-            agent = get_agent_ref()
+            agent = TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
             scope = current_workspace_scope(agent) if agent is not None else current_workspace_scope()
-            claim_hold = check_writable_folder_claims(
+            claim_hold = RECORD_BUSY_ENRICHMENT_PORT.require().check_writable_folder_claims(
                 agent,
                 scope,
                 tool_id=CODE_PYTHON_TOOL_ID,
@@ -601,7 +604,7 @@ def _python_env_in_directory(
     content: Optional[str], code: Optional[str], command: Optional[str],
     packages: Optional[list[str] | str], args: Optional[list[str] | str], work_dir: Optional[str],
     timeout: Optional[int], python_executable: Optional[str], recreate: bool, reason: Optional[str],
-    unconfined: bool, tool_stop: ToolStop | None,
+    unconfined: bool, tool_stop: ToolStopHandle | None,
 ) -> dict[str, Any]:
     """One action while the environment's use/cleanup lock is held."""
 

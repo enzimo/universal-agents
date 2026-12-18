@@ -4,7 +4,7 @@
 Until phase 2 the gateway sent these to the team lead's process as a durable
 ``ManagerMemoryCommand``; they now run here, with no model, on the same database and the
 same service (``custom_agents.pinned_memory_runtime.PinnedMemoryService``) with the team
-lead's memory settings (``runtime_settings.runtime_config.lead_memory_config``), so what
+lead's memory settings (``config_loader.lead_memory_config``), so what
 a command does is unchanged (plan 13B.4). What changed:
 
 - **Who acts** comes from the command's authority token only (``team_services.people``),
@@ -90,8 +90,8 @@ from storage.pinned_memory_repository import (
     PinnedMemoryWriteResult,
 )
 from team_services.people import CommandPerson, command_person
-from team_services.service import OperationFamily
-from team_services.wire_helpers import record_busy_reply
+from storage.protocol1_durable_types import OperationFamily
+from custom_messages.wire_helpers import record_busy_reply
 
 # The reply model of memory.show, which checks one carried fact.
 _FACT_REPLY = body_model("memory.show.reply")[0]

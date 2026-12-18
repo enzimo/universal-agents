@@ -1,6 +1,6 @@
 """Run the team lead's parallel requests in execution lanes of their own.
 
-Which lane a task belongs to is decided in ``custom_agents.execution_lanes``;
+Which lane a task belongs to is decided in ``runtime_hosting.execution_lanes``;
 ``runtime_hosting.agent_execution.AgentExecutionLanes`` lets one turn run at a
 time per lane. This module runs the lanes:
 
@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, Optional
 
-from custom_agents.execution_lanes import (
+from runtime_hosting.execution_lanes import (
     MAX_PARALLEL_LANES,
     is_parallel_lane,
     lane_for_task,

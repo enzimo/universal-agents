@@ -289,7 +289,7 @@ def test_schedules_follow_the_new_id_with_the_maintenance_schedule_and_another_t
         internal_improvement_task_id,
     )
     from custom_agents.local_schedule_policy import local_schedule_service_id
-    from custom_agents.schedule_execution_identity import execution_digest
+    from access_control.schedule_execution_identity import execution_digest
     from custom_messages.contracts.routing_v1 import MessageHeader
     from tests.test_team_transfer_schedules import _schedule
 
@@ -409,7 +409,7 @@ def test_a_schedule_the_rename_cannot_read_keeps_the_exported_id_and_is_logged(
 
 
 def _hosted(team_id: str, server_name: str = "echo", lifecycle: str = "stopped") -> Any:
-    from mcp_control.hosting import MCPHostedServerDefinitionV1
+    from custom_messages.contracts.mcp_hosting_v1 import MCPHostedServerDefinitionV1
 
     return MCPHostedServerDefinitionV1.build(
         server_name=server_name, purpose="Return an attested copy of reviewed arguments.",
@@ -424,13 +424,13 @@ def _hosted(team_id: str, server_name: str = "echo", lifecycle: str = "stopped")
 def _connection(team_id: str, name: str, *, source: Any = None, locator: str | None = None) -> Any:
     from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeApprovalRecordV1
     from mcp_control.registry import (
-        MCPConnectionLifecycle,
         MCPConnectionRecordV1,
         MCPConnectionSource,
         MCPOperationDefinitionV1,
         _new_record,
         descriptor_from_server_config,
     )
+    from ua_kernel.mcp_contracts import MCPConnectionLifecycle
 
     descriptor = descriptor_from_server_config(
         {"name": name, "transport": "streamable_http", "server_url": f"https://{name}.example.test/mcp"},
@@ -451,7 +451,7 @@ def _mcp_record(kind: str, record_id: str, model: Any, **fields: Any) -> dict[st
 
 
 def test_mcp_servers_follow_the_new_id_with_their_digests_and_the_hosted_servers_id(caplog: pytest.LogCaptureFixture) -> None:
-    from mcp_control.hosting import MCPHostedServerDefinitionV1, hosted_source_locator
+    from custom_messages.contracts.mcp_hosting_v1 import MCPHostedServerDefinitionV1, hosted_source_locator
     from mcp_control.registry import MCPConnectionRecordV1, MCPConnectionSource
 
     hosted, other_hosted = _hosted(OLD), _hosted(OTHER, "other_echo")
@@ -644,10 +644,8 @@ def test_objectives_imported_under_a_new_id_are_the_new_team_leads(tmp_path: Pat
 
 
 def test_a_specialist_imported_under_a_new_id_names_the_new_team_and_passes_the_runtimes_check(tmp_path: Path) -> None:
-    from custom_agents.generated_agent_runtime import (
-        GeneratedAgentProvisioningRecordV1,
-        apply_generated_agent_provisioning,
-    )
+    from custom_agents.generated_agent_runtime import apply_generated_agent_provisioning
+    from custom_agents.team_composition import GeneratedAgentProvisioningRecordV1
     from tests.test_team_transfer_control import SECTIONS, _old_instance, _specialist
 
     config_path, config = _old_instance(tmp_path)
@@ -703,13 +701,14 @@ def test_mcp_servers_and_procedures_imported_under_a_new_id_are_the_new_teams(tm
     from custom_agents.installed_permissions import InstalledPermissionService, resolve_installed_permission_paths
     from custom_agents.providers.mcp_connections import MCPConnectionAdministration
     from custom_agents.providers.mcp_hosting import MCPHostingAdministration
-    from mcp_control.hosting import MCPHostedServerStore, hosted_source_locator, resolve_mcp_hosting_paths
+    from mcp_control.hosting import MCPHostedServerStore, resolve_mcp_hosting_paths
+    from custom_messages.contracts.mcp_hosting_v1 import hosted_source_locator
     from mcp_control.registry import (
-        MCPConnectionLifecycle,
         MCPConnectionStore,
         reconcile_instance_mcp_connections,
         resolve_mcp_connection_paths,
     )
+    from ua_kernel.mcp_contracts import MCPConnectionLifecycle
     from ua_kernel.instance_layout import InstanceLayout
     from team_transfer.integrations import McpSection, ProceduresSection
     from team_transfer.settings import SettingsSection
@@ -795,7 +794,7 @@ def test_schedules_imported_under_a_new_id_are_the_new_teams_and_its_runtime_fin
         internal_improvement_schedule_name,
     )
     from custom_agents.local_schedule_policy import local_schedule_service_id
-    from custom_agents.schedule_execution_identity import execution_digest
+    from access_control.schedule_execution_identity import execution_digest
     from storage.schedule_permits import (
         ScheduleMutationAuthorityMode,
         ScheduleMutationOperation,

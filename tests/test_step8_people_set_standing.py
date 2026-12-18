@@ -848,7 +848,7 @@ def test_openshell_mode_reports_missing_env_or_cli_loudly_and_launcher_wires_env
             return True
 
         monkeypatch.setattr("custom_agents.person_departure_runtime.shutil.which", lambda _cmd: "/usr/local/bin/openshell")
-        monkeypatch.setattr("custom_agents.person_departure_runtime.delete_person_sandbox", _fake_delete_sandbox)
+        monkeypatch.setattr("custom_tools.openshell_sandboxes.delete_person_sandbox", _fake_delete_sandbox)
         reply_c = asyncio.run(
             env_b["ops"].handle(
                 env_b["verify_cmd"](
@@ -1231,7 +1231,7 @@ def test_f11_openshell_sandbox_deletion_strips_team_services_secrets(
         return True
 
     monkeypatch.setattr("custom_agents.person_departure_runtime.shutil.which", lambda _cmd: "/usr/local/bin/openshell")
-    monkeypatch.setattr("custom_agents.person_departure_runtime.delete_person_sandbox", _capture_delete)
+    monkeypatch.setattr("custom_tools.openshell_sandboxes.delete_person_sandbox", _capture_delete)
 
     with backend_storage("sqlite", tmp_path) as storage:
         env = _standing_env(

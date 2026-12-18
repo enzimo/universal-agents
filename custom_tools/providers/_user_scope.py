@@ -7,7 +7,7 @@ from access_control.ownership import (
     private_access,
 )
 import logging
-from typing import TYPE_CHECKING, Any, Optional
+from typing import Any, Optional
 
 from custom_agents.change_writers import agent_change_writer
 from custom_agents.pinned_memory_runtime import (
@@ -21,14 +21,12 @@ from custom_tools.runtime_context import (
     active_task_context as _active_task_context,
 )
 
-if TYPE_CHECKING:
-    from custom_agents.strands_agent import UniversalAgent
 
 
 logger = logging.getLogger(__name__)
 
 
-def _pinned_memory_service_for_agent(agent: "UniversalAgent") -> PinnedMemoryService:
+def _pinned_memory_service_for_agent(agent: Any) -> PinnedMemoryService:
     repository = agent.stores.pinned_memory_repository
     if repository is None:
         raise ValueError("Pinned memory repository is not initialized.")
@@ -41,7 +39,7 @@ def _pinned_memory_service_for_agent(agent: "UniversalAgent") -> PinnedMemorySer
 
 
 def _pinned_memory_context_for_agent(
-    agent: "UniversalAgent",
+    agent: Any,
     *,
     canonical_user_id: str = "",
 ) -> PinnedMemoryRequestContext:
@@ -69,7 +67,7 @@ def _pinned_memory_context_for_agent(
     )
 
 
-def _verified_owner(agent: "UniversalAgent") -> Optional[str]:
+def _verified_owner(agent: Any) -> Optional[str]:
     """The person the agent's current task works for, from its signed context only."""
 
     from custom_agents.access_runtime import verified_person_id
@@ -78,7 +76,7 @@ def _verified_owner(agent: "UniversalAgent") -> Optional[str]:
 
 
 def _private_user_scope(
-    agent: "UniversalAgent",
+    agent: Any,
     explicit_canonical_user_id: str = "",
     *,
     resource_name: str,
@@ -115,19 +113,19 @@ def _pinned_memory_scope_denial_payload(denial: dict[str, Any]) -> dict[str, Any
     return {"ok": False, "error_code": error, "message": message, "error": message}
 
 
-def _conversation_store_for_agent(agent: "UniversalAgent") -> Any:
+def _conversation_store_for_agent(agent: Any) -> Any:
     store = agent.stores.conversation_store
     if store is None:
         raise ValueError("ConversationStore is not initialized.")
     return store
 
 
-def _current_private_history_owner(agent: "UniversalAgent") -> Optional[str]:
+def _current_private_history_owner(agent: Any) -> Optional[str]:
     return _verified_owner(agent)
 
 
 def _conversation_owner_denial(
-    agent: "UniversalAgent",
+    agent: Any,
     *,
     conversation_id: str,
     action: str = PRIVATE_READ,

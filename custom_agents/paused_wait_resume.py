@@ -24,7 +24,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any
@@ -50,16 +49,9 @@ from custom_agents.task_terminalization_runtime import (
 from custom_messages.contracts.task_v1 import TaskSteering
 from custom_messages.enums import ProgressState, TaskHistoryImportance, TaskHistoryType
 from storage.runtime_custody import RuntimeCustodyLost
+from storage.task_records import WaitLogSpec
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class WaitLogSpec:
-    """Logging names for one kind of locally-ended wait (setup run or timed wait)."""
-
-    label: str
-    dropped_event: str
 
 
 def utc_now_iso() -> str:
@@ -542,7 +534,6 @@ async def fail_unreadable_wait_task(
 
 
 __all__ = [
-    "WaitLogSpec",
     "append_wait_history",
     "drop_paused_turn",
     "fail_unreadable_wait_task",

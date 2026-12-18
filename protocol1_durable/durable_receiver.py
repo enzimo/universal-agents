@@ -47,7 +47,7 @@ import logging
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Final, Literal, Optional
+from typing import Any, Callable, Final, Optional
 
 from pydantic import MISSING
 
@@ -76,6 +76,12 @@ from custom_transport.protocol1.dead_letters import (
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.live import LiveHost
 from custom_transport.send_barrier import before_send
+from storage.protocol1_durable_types import (
+    DeferDelivery,
+    DeliveryRefused,
+    DurableDelivery,
+    DurableHandler,
+)
 from storage.protocol1_replay_ledger import (
     Protocol1ReplayLedger,
     ReplayAdmission,
@@ -83,14 +89,6 @@ from storage.protocol1_replay_ledger import (
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-DeliveryRefusalReason = Literal[
-    "edge_not_allowed",
-    "not_holder",
-    "stale_custody",
-    "task_unknown",
-    "task_closed",
-]
 
 DEFAULT_REVOCATIONS_PAUSE_SECONDS: Final = 5.0
 _MIN_WPI_HEARTBEAT_SECONDS: Final = 0.02
@@ -120,54 +118,6 @@ _DLQ_REFUSAL_REASONS: Final[frozenset[str]] = frozenset(
         "access_denied",
     }
 )
-
-
-class DeliveryRefused(Exception):
-    """Semantic/application delivery refusal raised by a handler to emit ``delivery.refused``."""
-
-    def __init__(
-        self,
-        reason: DeliveryRefusalReason,
-        *,
-        task_id: Optional[str] = None,
-        current_custody_token: Optional[int] = None,
-        reply_edge: Optional[str] = None,
-        detail: str = "",
-        notify_team_services: bool = False,
-    ) -> None:
-        super().__init__(detail or reason)
-        self.reason: DeliveryRefusalReason = reason
-        self.task_id = task_id
-        self.current_custody_token = current_custody_token
-        self.reply_edge = reply_edge
-        self.detail = detail
-        self.notify_team_services = bool(notify_team_services)
-
-
-class DeferDelivery(Exception):
-    """Typed short-delay NAK raised by a handler when a prerequisite has not yet committed."""
-
-    def __init__(
-        self,
-        delay_seconds: float = 0.25,
-        *,
-        reason: str = "",
-        progressive: bool = True,
-        max_delay_seconds: float = 30.0,
-    ) -> None:
-        super().__init__(reason or f"defer delivery {delay_seconds}s")
-        self.delay_seconds = max(0.01, float(delay_seconds))
-        self.reason = reason
-        self.progressive = bool(progressive)
-        self.max_delay_seconds = max(self.delay_seconds, float(max_delay_seconds))
-
-    def delay_for_delivery(self, delivered: Optional[int]) -> float:
-        """Compute the NAK delay for attempt ``delivered`` (1-indexed), scaling exponentially when enabled (F12)."""
-
-        if not self.progressive or delivered is None or delivered <= 1:
-            return self.delay_seconds
-        exponent = min(16, int(delivered) - 1)
-        return min(self.max_delay_seconds, self.delay_seconds * (2.0**exponent))
 
 
 @dataclass(frozen=True)
@@ -217,20 +167,6 @@ class DurableConsumerSpec:
     def durable_name(self) -> str:
         """Duck-typed attribute expected by ``PullRunner``."""
         return self.consumer
-
-
-@dataclass(frozen=True)
-class DurableDelivery:
-    """One verified durable frame handed to a domain handler along with its ``ReplayAdmission``."""
-
-    verified: VerifiedFrame
-    admission: ReplayAdmission
-    message: Any
-    stored_at: datetime
-    arrived_on: str
-
-
-DurableHandler = Callable[[DurableDelivery], Awaitable[ReplayStatus]]
 
 
 def _stored_at_utc(message: Any, *, fallback: datetime) -> datetime:
@@ -1042,11 +978,6 @@ class Protocol1DurableReceiver:
 
 __all__ = [
     "DEFAULT_REVOCATIONS_PAUSE_SECONDS",
-    "DeferDelivery",
-    "DeliveryRefusalReason",
-    "DeliveryRefused",
     "DurableConsumerSpec",
-    "DurableDelivery",
-    "DurableHandler",
     "Protocol1DurableReceiver",
 ]

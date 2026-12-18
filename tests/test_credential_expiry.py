@@ -21,12 +21,12 @@ from custom_messages.wire import models as wire_models
 from secure_tool_broker import credential_catalog
 from secure_tool_broker.credential_catalog import (
     CatalogCredential,
-    CredentialOwnerScope,
     collect_credential,
     execute_credential_catalog_action,
     load_catalog,
     register_existing_source,
 )
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_expiry import (
     CREDENTIAL_EXPIRED,
     CREDENTIAL_EXPIRY_FORM_ONLY,

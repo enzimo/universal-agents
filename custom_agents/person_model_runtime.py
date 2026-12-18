@@ -15,7 +15,7 @@ How a turn uses it, without touching the agent's own model settings:
 - **One turn's choice.** The person's model belongs to the turn, in its work
   record (``custom_tools.runtime_context.TaskWork.person_model``), never to
   the agent: an agent may run several turns at once for different people
-  (``custom_agents.execution_lanes``), and each must use its own person's
+  (``runtime_hosting.execution_lanes``), and each must use its own person's
   model, key and context window. The built models are cached per agent
   (``PersonModelState``).
 - **Choosing it.** ``select_turn_model`` runs at the start of a turn, once the
@@ -64,10 +64,9 @@ from strands.hooks import BeforeModelCallEvent, HookProvider, HookRegistry
 
 from access_control.person_settings import PersonSettings
 from access_control.task_identity import resolve_task_identity
-from custom_agents.model_keys import ModelKeyError
 from custom_messages.contracts.person_settings_v1 import PersonModelProfileV1
-from custom_messages.endpoints import EndpointKind
-from model_providers.endpoints import display_host
+from custom_messages.endpoints import EndpointKind, display_host
+from ua_kernel.provider_errors import ModelKeyError
 from runtime_hosting.turn_context import turn_scoped
 from storage.access_repository import AccessRepository
 from storage.config import StorageSettings
@@ -270,7 +269,7 @@ def bundle_for_person(agent: Any, person_id: str | None) -> PersonModelBundle | 
 
 
 def _build_bundle(agent: Any, person_id: str, profile: PersonModelProfileV1) -> PersonModelBundle:
-    from custom_agents.runtime_paths import infer_instance_root
+    from runtime_settings.runtime_paths import infer_instance_root
     from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
 
     provider = factory_provider(profile.kind)
@@ -311,9 +310,9 @@ def _build_bundle(agent: Any, person_id: str, profile: PersonModelProfileV1) -> 
 def select_turn_model(agent: Any, task_id: str | None) -> PersonModelBundle | None:
     """Choose the model for the turn of ``task_id`` (module docstring) and record it in the turn's work."""
 
-    from custom_tools.runtime_context import current_task_work
+    from custom_agents._ports import TURN_CONTEXT_PORT
 
-    work = current_task_work()
+    work = TURN_CONTEXT_PORT.require().current_task_work()
     if work is None or work.task_id != task_id:
         raise RuntimeError("A turn chose its model outside its task's work record (runtime_context.task_work).")
     bundle = bundle_for_person(agent, person_for_task(agent, task_id))
@@ -358,9 +357,9 @@ def active_bundle(agent: Any) -> PersonModelBundle | None:
     also starts without the turn's record (``runtime_hosting.turn_context``).
     """
 
-    from custom_tools.runtime_context import current_task_work
+    from custom_agents._ports import TURN_CONTEXT_PORT
 
-    work = current_task_work()
+    work = TURN_CONTEXT_PORT.require().current_task_work()
     if work is None or work.handling_finished:
         return None
     bundle: PersonModelBundle | None = work.person_model
@@ -430,9 +429,9 @@ _SUMMARY_MODEL: contextvars.ContextVar[Any] = turn_scoped(contextvars.ContextVar
 def summaries_with_person_model(meta: Any) -> Iterator[None]:
     """While finalizing a conversation turn, summaries use the model of the person the task works for."""
 
-    from custom_tools.runtime_context import get_agent_ref
+    from custom_agents._ports import TURN_CONTEXT_PORT
 
-    agent = get_agent_ref()
+    agent = TURN_CONTEXT_PORT.require().get_agent_ref()
     model = summary_model_for(agent, meta) if agent is not None and meta is not None else None
     token = _SUMMARY_MODEL.set(model)
     try:
@@ -447,9 +446,9 @@ def current_summary_model() -> Any | None:
     model = _SUMMARY_MODEL.get()
     if model is not None:
         return model
-    from custom_tools.runtime_context import get_agent_ref
+    from custom_agents._ports import TURN_CONTEXT_PORT
 
-    agent = get_agent_ref()
+    agent = TURN_CONTEXT_PORT.require().get_agent_ref()
     bundle = active_bundle(agent) if agent is not None else None
     return bundle.model if bundle is not None else None
 
@@ -486,9 +485,9 @@ class PersonModelHook(HookProvider):
         registry.add_callback(BeforeModelCallEvent, self._before_model_call, order=PERSON_MODEL_HOOK_ORDER)
 
     def _before_model_call(self, event: BeforeModelCallEvent) -> None:
-        from custom_tools.runtime_context import current_task_work
+        from custom_agents._ports import TURN_CONTEXT_PORT
 
-        work = current_task_work()
+        work = TURN_CONTEXT_PORT.require().current_task_work()
         if work is not None:
             # A resumed interrupted turn did not run select_turn_model again.
             person = person_for_task(self._agent, work.task_id)

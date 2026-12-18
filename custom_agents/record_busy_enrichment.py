@@ -1,7 +1,7 @@
 """Host-side ``record_busy`` refusal enrichment (§7.4, §7.7, C37, C53, C56), §7.9 ``write_refused``
 recording, and Phase D writable-folder claims pre-check (``claims_seen``) for shell and Python.
 
-All privacy filtering reuses ``team_services.wire_helpers.coordination_seen_claim_wire`` and
+All privacy filtering reuses ``storage.coordination_check_queries.coordination_seen_claim_wire`` and
 ``coordination_seen_note_wire`` (the exact same formatter ``svc.team`` uses for ``shared_work.check``),
 and wire parsing reads the frozen ``shared_work.check.reply`` shape (``resources`` -> ``claims`` with
 nested ``holder`` and wire ``whose`` values ``this_request`` / ``same_person`` / ``another_member`` /
@@ -22,16 +22,13 @@ from custom_agents.agent_requests import ask_team
 from custom_agents.change_writers import resolve_coordination_root_task_id, verified_work
 from custom_agents.shared_work_context import record_coordination_write_refused
 from custom_agents.shared_work_keys import file_path_to_resource_key
-from custom_agents.shared_work_text import (
-    EXTERNAL_TEXT_NOTICE,
-    sanitize_seen_claim,
-    sanitize_seen_note,
-)
+from ua_kernel.shared_work_text import EXTERNAL_TEXT_NOTICE, sanitize_seen_claim, sanitize_seen_note
 from custom_agents.task_authority import resolve_active_root_task_authority
 from custom_messages.enums import ChangeRefusal
-from custom_tools.runtime_context import active_tool_call, bound_task_id
+from custom_agents._ports import TOOL_CALL_SCOPE_PORT, TURN_CONTEXT_PORT
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings
+from storage.coordination_check_queries import collect_check_resources_tx
 from storage.coordination_repository import (
     MAX_LIST_ITEMS,
     coordination_tables_present,
@@ -39,7 +36,6 @@ from storage.coordination_repository import (
 from storage.postgres_connection import connect_postgres
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.sqlite_connection import connect_sqlite
-from team_services.wire_helpers import collect_check_resources_tx
 
 logger = logging.getLogger(__name__)
 
@@ -61,10 +57,10 @@ _OTHER_MEMBER_NOTE_TEXT = "another team member's request left a note"
 def _active_task_id(agent: Any, explicit_task_id: Optional[str] = None) -> str:
     if explicit_task_id and str(explicit_task_id).strip():
         return str(explicit_task_id).strip()
-    call = active_tool_call()
+    call = TOOL_CALL_SCOPE_PORT.require().active_tool_call()
     if call is not None and call.task_id:
         return str(call.task_id).strip()
-    tid = bound_task_id()
+    tid = TURN_CONTEXT_PORT.require().bound_task_id()
     if tid:
         return str(tid).strip()
     return resolve_coordination_root_task_id(agent)
@@ -221,7 +217,7 @@ def _local_check_reply(
     """Read overlapping claims and active notes from local coordination storage (C53, C59).
 
     Delegates per-key querying, same-person title resolution, and §7.7 privacy formatting to
-    ``team_services.wire_helpers.collect_check_resources_tx``. Only claims and notes are
+    ``storage.coordination_check_queries.collect_check_resources_tx``. Only claims and notes are
     populated here; access checks are already enforced by the calling tool and ``can_wait``
     is left ``False`` (callers do not consume ``can_wait`` from this local lookup).
     """

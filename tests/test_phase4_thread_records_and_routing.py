@@ -26,22 +26,26 @@ from custom_agents.task_manager import (
     admit_task_with_replay,
     confirm_protocol1_custody,
 )
-from custom_agents.thread_records import (
-    DEFAULT_THREAD_TOPOLOGY,
-    DisallowedTopologyError,
-    InvalidThreadRecordError,
-    LINK_STATUS_CLOSED,
-    LINK_STATUS_OPEN,
-    THREAD_STATUS_OPEN,
+from storage.thread_record_sql import (
     TaskThreadDelegationRow,
     TaskThreadQuestionRow,
     TaskThreadRecordRow,
-    ThreadDelegationHolderUpdate,
-    ThreadRecordChanges,
+)
+from storage.thread_records import (
+    DEFAULT_THREAD_TOPOLOGY,
+    DisallowedTopologyError,
+    InvalidThreadRecordError,
     ThreadRecordStore,
     build_thread_record_from_protocol1_request,
     effective_step2_topology,
     verified_sender_role_from_frame,
+)
+from storage.thread_record_sql import (
+    LINK_STATUS_CLOSED,
+    LINK_STATUS_OPEN,
+    THREAD_STATUS_OPEN,
+    ThreadDelegationHolderUpdate,
+    ThreadRecordChanges,
 )
 from custom_messages.contracts.envelope_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.runtime_snapshot_v3 import (
@@ -51,7 +55,7 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
 from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
 from custom_messages.wire.encoding import format_timestamp
-from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
+from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 from default_values import AGENT_DEFAULTS
 from runtime_settings.agents import AgentRuntimeDefaultsSettings, AgentRuntimeOverrideSettings
 from storage import sqlite_connection as sqlite_conn_mod
@@ -82,7 +86,8 @@ from storage.thread_record_sql import (
     upsert_thread_question_on_conn,
     upsert_thread_record_on_conn,
 )
-from team_services.team_view import TeamViewWriter, team_view_topologies_key
+from team_services.team_view import TeamViewWriter
+from custom_messages.team_view_keys import team_view_topologies_key
 from ua_kernel.transfer.format import SectionDocumentV1
 from team_transfer.sections import upgrade_records
 from team_transfer.settings import SettingsSection
@@ -508,7 +513,7 @@ def test_thread_record_builder_refuses_disallowed_topologies_and_missing_fields(
         )
 
     # C14: TaskThreadRecord.person_route has no fallback_edge parameter and raises without a verified edge.
-    from custom_agents.thread_records import TaskThreadRecord
+    from storage.thread_records import TaskThreadRecord
 
     assert "fallback_edge" not in inspect.signature(TaskThreadRecord.person_route).parameters
     deleg_frame, deleg_decoded = _fake_verified_request_frame(
@@ -2111,7 +2116,7 @@ def test_f4_commit_incremental_task_adoption_cleans_retired_and_emptied_source_t
 def test_thread_record_from_request_does_not_stringify_missing_issuer_agent() -> None:
     """Host-only issuer frames (agent=MISSING) fall back to issuer.runtime in topology errors."""
     from types import SimpleNamespace
-    from custom_agents.thread_records import (
+    from storage.thread_records import (
         DisallowedTopologyError,
         build_thread_record_from_protocol1_request,
     )

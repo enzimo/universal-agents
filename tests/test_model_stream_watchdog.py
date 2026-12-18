@@ -27,10 +27,9 @@ from custom_agents.model_stream_watchdog import (
     ModelStreamLimits,
     watch_model_stream,
 )
-from custom_agents.provider_error_runtime import (
+from ua_kernel.provider_errors import (
     ModelStreamTimeoutError,
-    is_provider_failover_eligible_error,
-    is_provider_timeout_error,
+    classify_provider_error,
 )
 from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
 
@@ -82,8 +81,9 @@ async def test_stalled_stream_ends_at_idle_limit_and_is_a_provider_timeout(caplo
     assert 0.25 < time.monotonic() - started < 2.0
     assert raised.value.limit == "idle" and raised.value.events_received == 1
     assert source.closed, "The provider stream must be closed so its connection is released."
-    assert is_provider_timeout_error(raised.value)
-    assert is_provider_failover_eligible_error(raised.value)
+    classified = classify_provider_error(raised.value)
+    assert classified.timeout
+    assert classified.failover_eligible
     assert "413" not in str(raised.value)
     log = [record.getMessage() for record in caplog.records]
     assert any("event=model_stream_timeout limit=idle" in line and "model_id=gpt-test" in line
@@ -106,7 +106,7 @@ async def test_http_read_timeout_inside_the_stream_is_reported_as_a_timeout(then
 
     assert raised.value.limit == "read"
     assert isinstance(raised.value.__cause__, error_cls)
-    assert is_provider_timeout_error(raised.value)
+    assert classify_provider_error(raised.value).timeout
 
 
 @pytest.mark.asyncio

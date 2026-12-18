@@ -25,12 +25,16 @@ import threading
 from collections.abc import Mapping
 from typing import Any
 
-from custom_tools.code_sandbox import tool_script_sandbox_refusal
+from custom_agents._ports import SANDBOX_WORKSPACE_IO_PORT
 from runtime_settings.tool_presentation_contract import (
     DEFAULT_TOOL_PRESENTATION,
     TOOL_PRESENTATION_FULL_DEFINITIONS,
     TOOL_PRESENTATION_INDEX_AND_SCRIPTS,
     TOOL_PRESENTATIONS,
+)
+from ua_kernel.tool_presentation_names import (
+    INDEX_MECHANISM_TOOLS,
+    NOTIFY_USER_NAME,
 )
 
 logger = logging.getLogger(__name__)
@@ -88,7 +92,7 @@ def scripts_enabled(agent: Any) -> bool:
 
     if presentation(agent) != TOOL_PRESENTATION_INDEX_AND_SCRIPTS:
         return False
-    refusal = tool_script_sandbox_refusal()
+    refusal = SANDBOX_WORKSPACE_IO_PORT.require().tool_script_sandbox_refusal()
     if refusal is not None:
         _log_scripts_unavailable_once(refusal)
         return False
@@ -96,12 +100,6 @@ def scripts_enabled(agent: Any) -> bool:
 
 
 TOOL_SCRIPTS_TOOL_ID = "fn:tool_scripts"
-CALL_TOOL_NAME = "call_tool"
-DESCRIBE_TOOLS_NAME = "describe_tools"
-NOTIFY_USER_NAME = "notify_user"
-# Index-setup helpers kept available whenever a non-empty operator allowlist is used with the tool index,
-# and withheld in full_definitions where every shown tool already carries its full schema.
-INDEX_MECHANISM_TOOLS = frozenset({CALL_TOOL_NAME, DESCRIBE_TOOLS_NAME})
 
 def _lookup_thread_record(agent: Any, effective_tid: str) -> Any:
     """Resolve the active task's ``TaskThreadRecord`` via bridge ``_thread_record_store()`` or runtime store."""
@@ -177,8 +175,8 @@ def _resolve_active_task_topology(
     """Resolve ``(origin, parent_task_id, topology)`` for ``agent``'s active task from its thread record (C11, C17)."""
 
     from custom_agents.protocol1_routing import resolve_local_execution_task_id
-    from custom_agents.thread_records import DEFAULT_THREAD_TOPOLOGY, effective_step2_topology
-    from custom_tools.runtime_context import active_task_context
+    from storage.thread_records import DEFAULT_THREAD_TOPOLOGY, effective_step2_topology
+    from custom_agents._ports import TURN_CONTEXT_PORT
 
     resolved_origin = str(origin or "").strip().lower() or None
     resolved_parent = str(parent_task_id or "").strip() or None
@@ -190,7 +188,7 @@ def _resolve_active_task_topology(
             effective_step2_topology(resolved_topology or DEFAULT_THREAD_TOPOLOGY),
         )
 
-    active_tid, _active_meta = active_task_context(agent)
+    active_tid, _active_meta = TURN_CONTEXT_PORT.require().active_task_context(agent)
     effective_tid = str(task_id or active_tid or "").strip() or None
     tm = getattr(agent, "task_manager", None)
     task_info_lookup = getattr(tm, "get_task_info", None) if tm is not None else None
@@ -277,7 +275,7 @@ def topology_withheld_functions(
         topology=topology,
         parent_task_id=parent_task_id,
     )
-    from custom_agents.protocol1_routing import is_top_level_scheduled_or_system_work
+    from ua_kernel.shared_work_text import is_top_level_scheduled_or_system_work
     from custom_messages.wire.topology import PERSON, edge_allowed
 
     if is_top_level_scheduled_or_system_work(resolved_origin, resolved_parent):
@@ -361,10 +359,6 @@ def on_request_groups(agent: Any, catalog: Any) -> Mapping[str, frozenset[str]]:
 
 
 __all__ = [
-    "CALL_TOOL_NAME",
-    "DESCRIBE_TOOLS_NAME",
-    "INDEX_MECHANISM_TOOLS",
-    "NOTIFY_USER_NAME",
     "index_enabled",
     "on_request_groups",
     "presentation",

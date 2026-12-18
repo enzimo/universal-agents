@@ -53,7 +53,7 @@ if TYPE_CHECKING:
 # `assistant_cli.py --help` and lightweight subcommands stay fast and light (Phase 1.4 / C11).
 _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
     "BROKER_APPEARANCE_ENV": ("secure_tool_broker.auth_pages", "BROKER_APPEARANCE_ENV"),
-    "BrokerMCPConfig": ("secure_tool_broker.mcp_config", "BrokerMCPConfig"),
+    "BrokerMCPConfig": ("mcp_control.broker_config", "BrokerMCPConfig"),
     "ChannelBridge": ("assistant_gateway.channel_bridge", "ChannelBridge"),
     "ChannelInboundMessage": ("assistant_gateway.translation", "ChannelInboundMessage"),
     "DEFAULT_SECURE_TOOL_BROKER_BIND_PORT": ("ua_kernel.broker_defaults", "DEFAULT_BIND_PORT"),
@@ -2663,12 +2663,12 @@ def _resolve_xai_oauth_command_settings(
 
 def _xai_oauth_login(args: argparse.Namespace) -> None:
     from custom_agents.xai_oauth_auth import (
-        DEFAULT_XAI_OAUTH_MODEL,
         XAIOAuthError,
         poll_xai_device_token,
         request_xai_device_authorization,
         save_xai_oauth_device_tokens,
     )
+    from ua_kernel.model_request_options import DEFAULT_XAI_OAUTH_MODEL
 
     if float(args.timeout) <= 0:
         raise SystemExit("--timeout must be greater than zero.")
@@ -2980,6 +2980,69 @@ def _resolve_instance_config_path(config_path: str | None) -> str:
     )
 
 
+def _prepare_upgrade_child_process() -> None:
+    """Wire all runtime ports required by ``assistant_cli upgrade <step>`` children."""
+    from runtime_wiring import wire_upgrade_child_ports
+
+    wire_upgrade_child_ports()
+
+
+def _prepare_team_transfer_process() -> None:
+    """Wire all runtime ports required by ``assistant_cli team ...`` commands (C15)."""
+    from runtime_wiring import wire_team_transfer_ports
+
+    wire_team_transfer_ports()
+
+
+def _prepare_gateway_process() -> None:
+    """Wire all runtime ports required by the gateway process before connecting."""
+    from runtime_wiring import wire_gateway_ports
+
+    wire_gateway_ports()
+
+
+def _prepare_adapter_host_process() -> None:
+    """Wire all runtime ports required by the adapter host process before starting."""
+    from runtime_wiring import wire_adapter_host_ports
+
+    wire_adapter_host_ports()
+
+
+def _prepare_authority_process() -> None:
+    """Wire all runtime ports required by the installation authority process before serving."""
+    from runtime_wiring import wire_authority_ports
+
+    wire_authority_ports()
+
+
+def _prepare_team_services_process() -> None:
+    """Wire all runtime ports required by the team services process before serving."""
+    from runtime_wiring import wire_team_services_ports
+
+    wire_team_services_ports()
+
+
+def _prepare_broker_process() -> None:
+    """Wire all runtime ports required by the secure tool broker process before serving."""
+    from runtime_wiring import wire_broker_ports
+
+    wire_broker_ports()
+
+
+def _prepare_execution_controller_process() -> None:
+    """Wire all runtime ports required by the execution controller process before serving."""
+    from runtime_wiring import wire_execution_controller_ports
+
+    wire_execution_controller_ports()
+
+
+def _prepare_cli_process() -> None:
+    """Wire all runtime ports required by general CLI commands after argument parsing."""
+    from runtime_wiring import wire_cli_ports
+
+    wire_cli_ports()
+
+
 def _upgrade_authority_tokens(args: argparse.Namespace) -> None:
     """``upgrade authority-tokens`` (``instance_upgrades.authority_tokens``).
 
@@ -2992,6 +3055,7 @@ def _upgrade_authority_tokens(args: argparse.Namespace) -> None:
     ``--allow-unverifiable`` is passed), or on any storage/authority error.
     """
 
+    _prepare_upgrade_child_process()
     from instance_upgrades.authority_tokens import (
         MissingLegacyVerifyKeysError,
         upgrade_authority_tokens,
@@ -3039,6 +3103,7 @@ def _upgrade_gateway_work(args: argparse.Namespace) -> None:
     consumers, and deletes both legacy ``<prefix>_WORK`` and ``<prefix>_DEAD_LETTER`` streams.
     """
 
+    _prepare_upgrade_child_process()
     from instance_upgrades.gateway_work import (
         DeadLetterRoomInsufficientError,
         upgrade_gateway_work,
@@ -3104,6 +3169,7 @@ def _upgrade_adapter_host_files(args: argparse.Namespace) -> None:
     that name another folder.
     """
 
+    _prepare_upgrade_child_process()
     from instance_upgrades.adapter_host_files import FolderProblem, upgrade_adapter_host_files
 
     config = _lazy("GatewayInstanceConfig").load_for_process(args.config)
@@ -4500,6 +4566,7 @@ async def _run_gateway_services(
     include_apps: list[str] | None,
     disable_apps: bool,
 ) -> None:
+    _prepare_gateway_process()
     config = _load_gateway_instance_config(config_path, env_path=env_path)
     _use_gateway_broker_token()
     startup_notices = _consume_headless_startup_notices()
@@ -4609,6 +4676,7 @@ async def _run_adapter_host_service(
     *,
     env_path: str | None = None,
 ) -> None:
+    _prepare_adapter_host_process()
     config = _load_gateway_instance_config(config_path, env_path=env_path)
     if not config.interactive_apps.adapter_host.enabled:
         raise SystemExit(
@@ -4803,12 +4871,14 @@ def _run_telemetry_cli(
 async def _run_installation_authority_service(
     config_path: str, *, env_path: str | None = None
 ) -> None:
+    _prepare_authority_process()
     from installation_authority.process import run_installation_authority
 
     await run_installation_authority(_load_gateway_instance_config(config_path, env_path=env_path))
 
 
 async def _run_team_services_service(config_path: str, *, env_path: str | None = None) -> None:
+    _prepare_team_services_process()
     from team_services.process import run_team_services
 
     await run_team_services(_load_gateway_instance_config(config_path, env_path=env_path))
@@ -4822,6 +4892,7 @@ async def _run_secure_tool_broker_service(
     host: str | None = None,
     port: int | None = None,
 ) -> None:
+    _prepare_broker_process()
     original_broker_state_env = {
         key: os.environ.get(key) for key in _lazy("BROKER_CREDENTIAL_STATE_ENV_KEYS")
     }
@@ -5148,6 +5219,7 @@ async def _run_execution_controller_service(
     *,
     env_path: str | None = None,
 ) -> None:
+    _prepare_execution_controller_process()
     from runtime_hosting.controller_service import run_execution_controller
 
     config = _load_gateway_instance_config(config_path, env_path=env_path)
@@ -5746,10 +5818,10 @@ def _mcp_operation_levels(args: argparse.Namespace) -> None:
 
     from mcp_control.operation_levels import confirm_operation_levels
     from mcp_control.registry import (
-        MCPConnectionLifecycle,
         MCPConnectionStore,
         resolve_mcp_connection_paths,
     )
+    from ua_kernel.mcp_contracts import MCPConnectionLifecycle
 
     config = _lazy("GatewayInstanceConfig").load(args.config)
     store = MCPConnectionStore(resolve_mcp_connection_paths(config.instance_root_path))
@@ -6621,9 +6693,26 @@ def _nats_external_account_setup(args: argparse.Namespace) -> None:
     )
 
 
+_DEDICATED_PROCESS_COMMANDS: frozenset[str] = frozenset(
+    {
+        "run-gateway",
+        "run-app",
+        "run-adapter-host",
+        "run-installation-authority",
+        "run-team-services",
+        "run-secure-tool-broker",
+        "run-execution-controller",
+        "upgrade",
+        "team",
+    }
+)
+
+
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
+    if args.command not in _DEDICATED_PROCESS_COMMANDS:
+        _prepare_cli_process()
 
     if args.command == "onboard":
         _onboard(args)
@@ -6658,6 +6747,7 @@ def main() -> None:
         run_memory_command(args)
         return
     if args.command == "team":
+        _prepare_team_transfer_process()
         from team_transfer.cli import run_team_command
 
         _load_cli_env_file(getattr(args, "env", None))

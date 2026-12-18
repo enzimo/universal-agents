@@ -43,10 +43,8 @@ from custom_agents.agent_runtime_state import (
     AgentTurnExecutionState,
 )
 from custom_agents.runtime_recovery import recover_runtime_after_restart
-from custom_agents.task_human_interaction_blockers import (
-    answer_held,
-    get_human_interaction_blocker,
-)
+from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
+from runtime_settings.task_blocker_rules import answer_held
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import (
     AccessProposalV1,
@@ -690,7 +688,7 @@ async def test_c06_reused_setup_request_resumes_immediately_after_crash_when_wai
 ) -> None:
     """C06(a): request_access reusing a WAITING request from a crashed set_up_tools run resumes immediately on notice."""
 
-    from custom_agents.task_human_interaction_blockers import ACCESS_REQUEST_BLOCKER
+    from runtime_settings.task_blocker_rules import ACCESS_REQUEST_BLOCKER
     from custom_tools.providers.access import request_access
 
     lead = lead_agent(tmp_path)
@@ -731,10 +729,8 @@ async def test_c06_reused_request_from_stopped_setup_run_resumes_immediately_via
 ) -> None:
     """C06(b): request_access reusing a still-WAITING request from a stopped setup run resumes immediately on notice."""
 
-    from custom_agents.task_human_interaction_blockers import (
-        ACCESS_REQUEST_BLOCKER,
-        clear_human_interaction_blocker,
-    )
+    from custom_agents.task_human_interaction_blockers import clear_human_interaction_blocker
+    from runtime_settings.task_blocker_rules import ACCESS_REQUEST_BLOCKER
     from custom_messages.records.tool_setup_runs import RUN_STOPPED
     from custom_tools.providers.access import request_access
 

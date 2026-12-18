@@ -73,7 +73,7 @@ from custom_transport.protocol1.live import build_frame
 from custom_transport.protocol1.state_records import StateRecords
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from protocol1_durable.durable_receiver import DurableDelivery
+from storage.protocol1_durable_types import DurableDelivery
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
@@ -1014,24 +1014,6 @@ def make_full_trust_env(tmp_path: Path, clock: _FakeClock) -> dict[str, Any]:
     }
 
 
-def register_protocol1_test_hooks() -> None:
-    """Register idempotent Protocol 1 stop/steering/recovery/handback hooks for unit tests."""
-
-    from custom_agents.control_runtime import register_protocol1_stop_executor_hook
-    from custom_agents.runtime_recovery import register_protocol1_recovery_hooks
-    from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
-    from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
-    from custom_agents.worker_handback_runtime import (
-        register_confirmation_timeout_handback_hook,
-    )
-
-    register_protocol1_stop_executor_hook()
-    register_protocol1_steering_hooks()
-    register_protocol1_recovery_hooks()
-    register_confirmation_timeout_handback_hook()
-    register_pool_root_finalizer_hook()
-
-
 def make_agent(
     *,
     agent_id: str,
@@ -1039,7 +1021,6 @@ def make_agent(
     storage_settings: StorageSettings,
     bridge: Optional[AgentProtocol1WorkBridge] = None,
 ) -> Any:
-    register_protocol1_test_hooks()
     tm = MiniTaskManager(storage_settings)
     return SimpleNamespace(
         id=agent_id,

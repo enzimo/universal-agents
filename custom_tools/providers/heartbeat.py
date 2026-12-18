@@ -11,7 +11,7 @@ conversation resets do not change the version.
 
 import json
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from strands import tool
 
@@ -39,8 +39,6 @@ from id_generation import (
     operational_id,
 )
 
-if TYPE_CHECKING:
-    from custom_agents.strands_agent import UniversalAgent
 
 
 from custom_tools.providers._configuration import (
@@ -58,7 +56,7 @@ from custom_tools.providers._user_scope import _private_user_scope
 logger = logging.getLogger(__name__)
 
 
-def _heartbeat_item_in_view(agent: "UniversalAgent", item: HeartbeatItemRecord, *, action: str) -> bool:
+def _heartbeat_item_in_view(agent: Any, item: HeartbeatItemRecord, *, action: str) -> bool:
     """An existing link decides whose work this item may read or change."""
 
     return not item.objective_id or _objective_in_view(agent, item.objective_id, action=action)
@@ -108,21 +106,21 @@ def _refused(refusal: ChangeRefused) -> dict[str, Any]:
     )
 
 
-def _heartbeat_writer(agent: "UniversalAgent") -> HeartbeatWriter | None:
+def _heartbeat_writer(agent: Any) -> HeartbeatWriter | None:
     team_id = str(getattr(agent, "team_id", "") or "").strip()
     if not team_id:
         return None
     return HeartbeatWriter(team_id=team_id, writer=agent_change_writer(agent))
 
 
-def _heartbeat_store(agent: "UniversalAgent") -> HeartbeatStore:
+def _heartbeat_store(agent: Any) -> HeartbeatStore:
     return HeartbeatStore(
         db_path=agent.task_manager.db_path,
         storage_settings=agent.task_manager.storage_settings,
     )
 
 
-def _heartbeat_runtime_state(agent: "UniversalAgent", source_id: str) -> dict[str, Any]:
+def _heartbeat_runtime_state(agent: Any, source_id: str) -> dict[str, Any]:
     state: dict[str, Any] = {
         "source_id": source_id,
         "config_available": False,

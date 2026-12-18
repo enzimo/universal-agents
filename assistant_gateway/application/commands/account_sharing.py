@@ -34,7 +34,7 @@ from assistant_gateway.application.commands.context import (
     GatewayCommandActorResolver,
     resolve_actor_canonical_user_id,
 )
-from secure_tools.chat_commands import SETUP_COMMAND
+from custom_messages.contracts.chat_commands import SETUP_COMMAND
 from ua_kernel.chat_commands import (
     ACCOUNTS_COMMAND,
     ACCOUNTS_MODEL_SUBJECT,

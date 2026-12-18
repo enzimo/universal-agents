@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from custom_agents import agent_requests, live_controls
-from custom_agents.agent_requests import AgentUnreachable
+from ua_kernel.agent_request_errors import AgentUnreachable
 from custom_agents.agent_runtime_state import AgentRuntimeHousekeepingState
 from custom_agents.subtask_watchdog_runtime import _probe_subtask_task_status
 from custom_messages.contracts.control_v1 import AgentStatus

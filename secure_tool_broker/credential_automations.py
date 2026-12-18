@@ -9,7 +9,7 @@ from secure_tool_broker.credential_catalog import (
     sealbox_record_expiry,
     sealbox_record_queued_for_deletion,
 )
-from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_diagnostics import CREDENTIAL_EXPIRED
 from secure_tool_broker.credential_expiry import is_expired
 from secure_tool_broker.credential_sources import (

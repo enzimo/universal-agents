@@ -97,7 +97,7 @@ async def _run(args: dict[str, str]) -> None:
         _PowerLossWaitModel,
     )
 
-    from custom_agents import timed_waits as timed_waits_rules
+    from runtime_settings import timed_wait_rules as timed_waits_rules
     from custom_agents.task_human_interaction_blockers import (
         get_human_interaction_blocker,
     )

@@ -48,8 +48,8 @@ from custom_messages.contracts.mcp_v1 import (
     MCPInvocationResponseV1,
     MCP_TOOL_USE_ID_MAX_LENGTH,
 )
-from custom_tools.runtime_context import active_schedule_run, active_signed_task_context, get_agent_ref
-from mcp_control.hosting import HostedMCPStartError
+from custom_agents._ports import TURN_CONTEXT_PORT
+from custom_messages.contracts.mcp_hosting_v1 import HostedMCPStartError
 
 
 LOGGER = logging.getLogger(__name__)
@@ -274,7 +274,7 @@ class BrokeredMCPClient(MCPClient):
         try:
             from custom_agents.access_runtime import acting_agent
 
-            agent = get_agent_ref()
+            agent = TURN_CONTEXT_PORT.require().get_agent_ref()
             if agent is None:
                 raise PermissionError(
                     "Brokered MCP invocation has no runtime agent context."
@@ -301,8 +301,8 @@ class BrokeredMCPClient(MCPClient):
                     roles=(actor.agent.role,),
                     named_agent_type=actor.agent.agent_type,
                 ),
-                task_context=active_signed_task_context(agent),
-                schedule_run=active_schedule_run(agent),
+                task_context=TURN_CONTEXT_PORT.require().active_signed_task_context(agent),
+                schedule_run=TURN_CONTEXT_PORT.require().active_schedule_run(agent),
             )
             raw_body = await self._post(
                 "invoke",

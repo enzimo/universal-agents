@@ -344,9 +344,9 @@ def test_resolved_runtime_import_cycles_cannot_return(
 
 # Ratchet 1: top-level module graph must stay strictly acyclic (0 SCCs), and
 # lazy-import module cycles (including nested */contracts/ packages) cannot grow.
-MAX_ALL_IMPORT_MODULE_SCCS = 1
-MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 83
-MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 83
+MAX_ALL_IMPORT_MODULE_SCCS = 0
+MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 0
+MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 0
 
 
 def _assert_shrink_only_counts(
@@ -450,27 +450,31 @@ def test_old_permission_system_paths_stay_deleted() -> None:
     assert [path for path in OLD_PERMISSION_SYSTEM_PATHS if (REPO_ROOT / path).exists()] == []
 
 
-# Remaining team_transfer modules still loaded via secure_tool_broker.credential_transfer_api
-# (SECTION_UPGRADES mutable registry). Pure transfer codecs live in ua_kernel.transfer.
-_FROZEN_BROKER_TEAM_TRANSFER_MODULES = frozenset(
-    {
-        "team_transfer",
-        "team_transfer.sections",
-    }
-)
+# All broker -> team_transfer imports are now eliminated via TeamTransferBrokerPort (CP1c).
+_FROZEN_BROKER_TEAM_TRANSFER_MODULES: frozenset[str] = frozenset()
 
 
 def test_secure_broker_import_does_not_load_runtime_host_packages() -> None:
-    probe = f"""
+    strict_forbidden = (
+        "assistant_gateway",
+        "custom_agents",
+        "custom_tools",
+        "team_services",
+        "installation_authority",
+        "strands",
+    )
+    for label, startup_code in (
+        ("direct_import", "import secure_tool_broker.service"),
+        (
+            "cli_prepare_broker_process",
+            "import assistant_cli\nassistant_cli._prepare_broker_process()\nimport secure_tool_broker.service",
+        ),
+    ):
+        probe = f"""
 import sys
-import secure_tool_broker.service
+{startup_code}
 
-strict_forbidden = (
-    "assistant_gateway",
-    "custom_agents",
-    "custom_tools",
-    "strands",
-)
+strict_forbidden = {strict_forbidden!r}
 allowed_transfer = {sorted(_FROZEN_BROKER_TEAM_TRANSFER_MODULES)!r}
 loaded_strict = sorted(
     name
@@ -485,20 +489,18 @@ loaded_extra_transfer = sorted(
 )
 if loaded_strict or loaded_extra_transfer:
     raise SystemExit(
-        "broker import loaded forbidden modules: "
+        "{label} loaded forbidden modules: "
         + ", ".join(loaded_strict + loaded_extra_transfer)
     )
 """
-
-    completed = subprocess.run(
-        [sys.executable, "-c", probe],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    assert completed.returncode == 0, completed.stderr or completed.stdout
+        completed = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr or completed.stdout
 
 
 def test_tool_providers_do_not_import_catalog_composition() -> None:
@@ -571,14 +573,8 @@ def test_standalone_capability_canaries_load_catalog_composition_root() -> None:
     assert violations == []
 
 
-# Remaining broker imports of team_transfer (mutable SECTION_UPGRADES and section registry).
-# Pure transfer codecs and export request models live in ua_kernel.transfer.
-_FROZEN_BROKER_TEAM_TRANSFER_IMPORTS = frozenset(
-    {
-        ("secure_tool_broker/credential_transfer_api.py", "team_transfer.sections"),
-        ("secure_tool_broker/team_export_page.py", "team_transfer.registry"),
-    }
-)
+# All broker -> team_transfer imports are now eliminated via TeamTransferBrokerPort (CP1c).
+_FROZEN_BROKER_TEAM_TRANSFER_IMPORTS: frozenset[tuple[str, str]] = frozenset()
 _FROZEN_GATEWAY_TEAM_TRANSFER_IMPORTS: frozenset[tuple[str, str]] = frozenset()
 
 
@@ -1334,10 +1330,10 @@ def test_phase02_deleted_orphan_modules_stay_deleted() -> None:
 
 
 # Ratchet 2: Package-level SCC and 2-cycle caps (shrink-only, including nested */contracts/).
-MAX_TOP_LEVEL_PKG_SCC = 17
-MAX_TOP_LEVEL_PKG_TWO_CYCLES = 11
-MAX_ALL_IMPORT_PKG_SCC = 20
-MAX_ALL_IMPORT_PKG_TWO_CYCLES = 22
+MAX_TOP_LEVEL_PKG_SCC = 0
+MAX_TOP_LEVEL_PKG_TWO_CYCLES = 0
+MAX_ALL_IMPORT_PKG_SCC = 0
+MAX_ALL_IMPORT_PKG_TWO_CYCLES = 0
 
 
 def _package_cycle_metrics(module_graph: dict[str, set[str]]) -> tuple[int, int]:
@@ -1899,7 +1895,6 @@ FROZEN_SILENT_BROAD_EXCEPTS_BY_FILE: dict[str, int] = {
     "custom_agents/context_debug_dump.py": 4,
     "custom_agents/context_engine/default.py": 1,
     "custom_agents/lead_steering_context.py": 5,
-    "custom_agents/message_routing.py": 1,
     "custom_agents/model_failover_runtime.py": 1,
     "custom_agents/openai_codex_auth.py": 1,
     "custom_agents/openai_codex_models.py": 3,
@@ -1938,7 +1933,6 @@ FROZEN_SILENT_BROAD_EXCEPTS_BY_FILE: dict[str, int] = {
     "team_services/custody_operations.py": 1,
     "team_services/tasks.py": 1,
     "team_services/team_view.py": 2,
-    "team_services/wire_helpers.py": 1,
     "team_transfer/control.py": 2,
 }
 
@@ -2124,6 +2118,45 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "ACCOUNTS_PRIVATE": "ua_kernel.chat_commands",
     "ACCOUNTS_SHARE": "ua_kernel.chat_commands",
     "accounts_command": "ua_kernel.chat_commands",
+    "LINK_COMMAND": "custom_messages.contracts.chat_commands",
+    "SETUP_COMMAND": "custom_messages.contracts.chat_commands",
+    "MODEL_KEY_COMMAND": "custom_messages.contracts.chat_commands",
+    "OWN_MODEL_COMMAND": "custom_messages.contracts.chat_commands",
+    "UPGRADE_COMMAND": "custom_messages.contracts.chat_commands",
+    "link_command": "custom_messages.contracts.chat_commands",
+    "MCPConnectionLifecycle": "ua_kernel.mcp_contracts",
+    "MCPConnectionTransport": "ua_kernel.mcp_contracts",
+    "CodeSandboxUnavailable": "runtime_settings.code_sandbox_contract",
+    "REASON_CODE_SANDBOX_UNAVAILABLE": "runtime_settings.code_sandbox_contract",
+    "wait_readable": "ua_kernel.fd_wait",
+    "BrokerMCPConfig": "mcp_control.broker_config",
+    "display_host": "custom_messages.endpoints",
+    "normalize_model_provider": "ua_kernel.model_request_options",
+    "normalize_openai_codex_provider": "ua_kernel.model_request_options",
+    "is_openai_codex_provider": "ua_kernel.model_request_options",
+    "ModelKeyError": "ua_kernel.provider_errors",
+    "classify_provider_error": "ua_kernel.provider_errors",
+    "RunningRoom": "custom_transport.bundled_nats_monitor",
+    "bundled_running_room": "custom_transport.bundled_nats_monitor",
+    "TaskWork": "ua_kernel.ports.turn_context",
+    "ActiveToolCall": "ua_kernel.ports.turn_context",
+    "TOOL_STOP_STATE_KEY": "ua_kernel.ports.tool_stop",
+    "TOOL_STOP_GRACE_SECONDS": "ua_kernel.ports.tool_stop",
+    "BACKGROUND_TERM_GRACE_SECONDS": "ua_kernel.ports.tool_stop",
+    "BACKGROUND_KILL_GRACE_SECONDS": "ua_kernel.ports.tool_stop",
+    "EndedGroup": "ua_kernel.ports.tool_stop",
+    "RunningToolCall": "ua_kernel.ports.tool_stop",
+    "PathPolicyError": "ua_kernel.ports.folder_sandbox",
+    "PlannedFolderChecks": "access_control.decisions",
+    "OpenShellSandboxError": "runtime_settings.openshell_naming",
+    "MCP_LOADS_ON_ITS_OWN": "ua_kernel.ports.tool_catalog",
+    "AgentTypeCatalogSummary": "ua_kernel.ports.agent_catalog",
+    "AgentCatalogLookup": "ua_kernel.ports.agent_catalog",
+    "bundled_nats_store_dir": "ua_kernel.nats_service_config",
+    "local_nats_enabled_from_env": "ua_kernel.nats_service_config",
+    "resolve_nats_service_root": "ua_kernel.nats_service_config",
+    "BUNDLED_NATS_STORE_DIR_ENV": "ua_kernel.nats_service_config",
+    "LOCAL_NATS_ENABLED_ENV": "ua_kernel.nats_service_config",
     "atomic_write_bytes": "ua_kernel.atomic_io",
     "sha256_bytes": "ua_kernel.atomic_io",
     "TEAM_SERVICES_RUNTIME": "custom_transport.protocol1.host_runtime",
@@ -2187,10 +2220,10 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "RequestState": "storage.change_ledger_schema",
     "ledger_table_statements": "storage.change_ledger_schema",
     "ensure_ledger_tables": "storage.change_ledger_schema",
-    "is_result_folder_name": "custom_tools.research_names",
-    "result_folder_name": "custom_tools.research_names",
-    "task_folder_name": "custom_tools.research_names",
-    "safe_slug": "custom_tools.research_names",
+    "is_result_folder_name": "custom_messages.research_names",
+    "result_folder_name": "custom_messages.research_names",
+    "task_folder_name": "custom_messages.research_names",
+    "safe_slug": "custom_messages.research_names",
     "ACCESS_TOOL_NAMES": "ua_kernel.access_tool_names",
     "security_layer_mode": "runtime_settings.security",
     "website_base_url": "runtime_settings.network",
@@ -2204,16 +2237,319 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "recorded_files": "custom_agents.answer_files_helpers",
     "result_with_answer_files": "custom_agents.answer_files_helpers",
     "written_by_this_task": "custom_agents.answer_files_helpers",
+    "MODEL_CAPABILITY_FIELDS": "ua_kernel.model_request_options",
+    "MODEL_TOOL_LIMIT_FIELD": "ua_kernel.model_request_options",
+    "MODEL_TUNING_FIELDS": "ua_kernel.model_request_options",
+    "DEFAULT_MAX_TOOLS_PER_REQUEST": "ua_kernel.model_request_options",
+    "is_xai_oauth_provider": "ua_kernel.model_request_options",
+    "normalize_xai_oauth_provider": "ua_kernel.model_request_options",
+    "resolve_xai_oauth_model_id": "ua_kernel.model_request_options",
+    "normalize_ssh_hostname": "ua_kernel.ssh_network",
+    "normalize_mcp_private_hosts": "ua_kernel.mcp_contracts",
+    "validate_github_repository_url": "ua_kernel.skill_urls",
+    "normalize_external_skill_repository_urls": "ua_kernel.skill_urls",
+    "normalize_memory_config": "runtime_settings.memory_config",
+    "build_runtime_config_from_instance_config": "config_loader",
+    "load_runtime_config_file": "config_loader",
+    "lead_memory_config": "config_loader",
+    "TEAM_VIEW_RECORD": "custom_messages.team_view_keys",
+    "TOPOLOGIES_KEY_ID": "custom_messages.team_view_keys",
+    "UNREACHABLE_ROSTER_AVAILABILITIES": "custom_messages.team_view_keys",
+    "team_view_roster_key": "custom_messages.team_view_keys",
+    "team_view_task_key": "custom_messages.team_view_keys",
+    "team_view_request_key": "custom_messages.team_view_keys",
+    "team_view_objective_key": "custom_messages.team_view_keys",
+    "team_view_topologies_key": "custom_messages.team_view_keys",
+    "DECISION_FORWARD_RESULT": "custom_messages.decisions_ahead",
+    "DECISION_FORWARD_PROGRESS": "custom_messages.decisions_ahead",
+    "DECISION_FORWARD_STEERING": "custom_messages.decisions_ahead",
+    "VALID_DECISION_AHEAD_KINDS": "custom_messages.decisions_ahead",
+    "MAX_DECISIONS_AHEAD": "custom_messages.decisions_ahead",
+    "DecisionAheadValidationError": "custom_messages.decisions_ahead",
+    "DecisionAheadEntry": "custom_messages.decisions_ahead",
+    "validate_decisions_ahead": "custom_messages.decisions_ahead",
+    "normalize_model_decisions_ahead": "custom_messages.decisions_ahead",
+    "DEFAULT_COORDINATION_TITLE": "storage.coordination_check_queries",
+    "DEFAULT_COORDINATION_REASON": "storage.coordination_check_queries",
+    "coordination_seen_claim_wire": "storage.coordination_check_queries",
+    "coordination_seen_note_wire": "storage.coordination_check_queries",
+    "request_titles_tx": "storage.coordination_check_queries",
+    "collect_check_resources_tx": "storage.coordination_check_queries",
+    "TeamServicesUnavailable": "ua_kernel.team_services_errors",
+    "AGENT_ID_RE": "custom_messages.wire_text",
+    "DEFAULT_MESSAGE_MAX_CHARS": "custom_messages.wire_text",
+    "short_text": "custom_messages.wire_text",
+    "utc": "custom_messages.wire_text",
+    "ExternalSkillsSyncError": "ua_kernel.ports.skills",
+    "ExternalSkillRepositoryResult": "ua_kernel.ports.skills",
+    "ExternalSkillsSyncResult": "ua_kernel.ports.skills",
+    "TurnActionRefused": "ua_kernel.turn_errors",
+    "TurnEnded": "ua_kernel.turn_errors",
+    "CredentialOwnerScope": "ua_kernel.credential_scopes",
+    "PROCESS_RUN_ID_ENV": "ua_kernel.execution_constants",
+    "MAX_PTY_WRITE_BYTES": "ua_kernel.ssh_network",
+    "SSH_DISABLED_MESSAGE": "ua_kernel.ssh_network",
+    "SSHDisabledError": "ua_kernel.ssh_network",
+    "SSH_SINGLE_REQUEST_ENDED_MESSAGE": "ua_kernel.ssh_network",
+    "AUTHORIZATION_ONLY_WORKFLOW_TOOL_NAMES": "ua_kernel.access_tool_names",
+    "WORKFLOW_BATCH_TOOL_NAME": "ua_kernel.access_tool_names",
+    "RELEASE_DEFINITION_ROOT": "ua_kernel.agent_constants",
+    "MESSAGE_FILL_NAME": "ua_kernel.agent_constants",
+    "CompactionResult": "ua_kernel.ports.conversation",
+    "CONVERSATION_ATTACHMENTS_SECTION": "ua_kernel.ports.conversation",
+    "CONTEXT_DEBUG_DUMP_INVOCATION_KEY": "ua_kernel.ports.observation",
+    "AGENT_TYPE_RE": "custom_messages.wire_helpers",
+    "DEFAULT_EMPTY_MESSAGE_FALLBACK": "custom_messages.wire_helpers",
+    "RECORD_ID_RE": "custom_messages.wire_helpers",
+    "message_reply": "custom_messages.wire_helpers",
+    "record_busy_reply": "custom_messages.wire_helpers",
+    "valid_agent_id": "custom_messages.wire_helpers",
+    "valid_agent_type": "custom_messages.wire_helpers",
+    "valid_record_id": "custom_messages.wire_helpers",
+    "OperationFamily": "storage.protocol1_durable_types",
+    "DeliveryRefusalReason": "storage.protocol1_durable_types",
+    "DeliveryRefused": "storage.protocol1_durable_types",
+    "DeferDelivery": "storage.protocol1_durable_types",
+    "DurableDelivery": "storage.protocol1_durable_types",
+    "DurableHandler": "storage.protocol1_durable_types",
+    "IdempotentOutboxEntry": "storage.protocol1_durable_types",
+    "AnswerUnknown": "storage.command_outcomes",
+    "CommandOnce": "storage.command_outcomes",
+    "TeamLedgerFactPublisher": "storage.ledger_facts",
+    "LEDGER_FACT_KIND": "storage.ledger_facts",
+    "normalize_fact_id": "storage.ledger_facts",
+    "build_ledger_fact_body": "storage.ledger_facts",
+    "RootActivity": "storage.task_activity_types",
+    "RootTree": "storage.task_activity_types",
+    "VALID_PROGRESS_STATES": "storage.task_activity_types",
+    "custody_progress_state": "storage.task_activity_types",
+    "SHARED_WORK_WAIT_KIND": "ua_kernel.shared_work_text",
+    "SHARED_WORK_WAIT_RESPONSE_KIND": "ua_kernel.shared_work_text",
+    "quote_external_text": "ua_kernel.shared_work_text",
+    "TIMED_WAIT_KIND": "runtime_settings.timed_wait_rules",
+    "wait_status_summary": "runtime_settings.timed_wait_rules",
+    "ACCESS_REQUEST_BLOCKER": "runtime_settings.task_blocker_rules",
+    "CHANGE_REVIEW_BLOCKER": "runtime_settings.task_blocker_rules",
+    "SETUP_RUN_BLOCKER": "runtime_settings.task_blocker_rules",
+    "TIMED_WAIT_BLOCKER": "runtime_settings.task_blocker_rules",
+    "SHARED_WORK_WAIT_BLOCKER": "runtime_settings.task_blocker_rules",
+    "ANSWER_HELD_AT_KEY": "runtime_settings.task_blocker_rules",
+    "ANSWER_HELD_BY_KEY": "runtime_settings.task_blocker_rules",
+    "PAUSE_BLOCKER_FALLBACK": "runtime_settings.task_blocker_rules",
+    "ACCESS_REQUESTS_BLOCKER": "runtime_settings.task_blocker_rules",
+    "REQUIRED_INPUT_BLOCKER": "runtime_settings.task_blocker_rules",
+    "WAITING_BLOCKER": "runtime_settings.task_blocker_rules",
+    "blocker_request_ids": "runtime_settings.task_blocker_rules",
+    "is_timed_wait_blocker": "runtime_settings.task_blocker_rules",
+    "answer_held": "runtime_settings.task_blocker_rules",
+    "owner_canonical_user_id_for_schedule": "access_control.schedule_ownership",
+    "schedule_owned_by": "access_control.schedule_ownership",
+    "is_heartbeat_launcher": "access_control.schedule_ownership",
+    "CALL_TOOL_NAME": "ua_kernel.tool_presentation_names",
+    "DESCRIBE_TOOLS_NAME": "ua_kernel.tool_presentation_names",
+    "NOTIFY_USER_NAME": "ua_kernel.tool_presentation_names",
+    "INDEX_MECHANISM_TOOLS": "ua_kernel.tool_presentation_names",
+    "SKILL_TOOLS_METADATA_KEY": "ua_kernel.skill_metadata",
+    "declared_skill_tool_ids": "ua_kernel.skill_metadata",
+    "LoadFailure": "ua_kernel.mcp_contracts",
+    "EXECUTION_TOOL_ID": "ua_kernel.execution_constants",
+    "DEFAULT_TOOLS_WITH_AUTHORIZATION": "ua_kernel.agent_constants",
+    "DEFAULT_TOOLS_WITHOUT_AUTHORIZATION": "ua_kernel.agent_constants",
+    "DEFAULT_SAFE_MAX_SCORE": "access_catalog.skill_manifest",
+    "MAX_REPOSITORY_BYTES": "access_catalog.skill_manifest",
+    "SCANNER_TIMEOUT_SECONDS": "access_catalog.skill_manifest",
+    "SkillRepositoryError": "access_catalog.skill_manifest",
+    "SkillSelectionRequired": "access_catalog.skill_manifest",
+    "SkillScanRejected": "access_catalog.skill_manifest",
+    "SkillCandidate": "access_catalog.skill_manifest",
+    "SkillTreeEntry": "access_catalog.skill_manifest",
+    "SkillTreeManifest": "access_catalog.skill_manifest",
+    "SkillScanResult": "access_catalog.skill_manifest",
+    "StreamingToolUseUnwrapper": "access_catalog.tool_use_unwrap",
+    "unwrap_tool_use": "access_catalog.tool_use_unwrap",
+    "ToolCallLimitExceeded": "access_catalog.tool_call_limits",
+    "ToolCallLimitCallbackHandler": "access_catalog.tool_call_limits",
+    "compact_debug_preview": "access_catalog.tool_call_limits",
+    "lane_for_task": "runtime_hosting.execution_lanes",
+    "is_parallel_lane": "runtime_hosting.execution_lanes",
+    "root_of_lane": "runtime_hosting.execution_lanes",
+    "builtin_tool_catalog": "access_catalog.default_tools",
+    "default_tool_ids": "access_catalog.default_tools",
+    "default_tool_labels": "access_catalog.default_tools",
+    "UnavailableUpload": "ua_kernel.ports.conversation",
+    "SSHNetworkPolicy": "access_control.ssh_network",
+    "LocalAddressChecker": "access_control.ssh_network",
+    "SSHHostResolver": "access_control.ssh_network",
+    "validate_ssh_host": "access_control.ssh_network",
+    "ExecutionAccessGuard": "access_control.execution_authorization",
+    "ExecutionAuthorizationDenied": "access_control.execution_authorization",
+    "SSHCallerContext": "access_control.execution_authorization",
+    "SSHCapability": "access_control.execution_authorization",
+    "FORBIDDEN_EXTRA_SECRET_FIELDS": "ua_kernel.ssh_network",
+    "SUDO_RECIPE_REQUIRED_FIELD": "access_control.call_arg_rules.ssh_sudo",
+    "ValidatedSudoCallArgs": "access_control.call_arg_rules.ssh_sudo",
+    "validate_tailscale_up_params": "access_control.call_arg_rules.ssh_sudo",
+    "validate_sudo_secret_recipe_params": "access_control.call_arg_rules.ssh_sudo",
+    "validate_sudo_call_args": "access_control.call_arg_rules.ssh_sudo",
+    "HostedMCPBehavior": "custom_messages.contracts.mcp_hosting_v1",
+    "HostedMCPLifecycle": "custom_messages.contracts.mcp_hosting_v1",
+    "HostedMCPToolDefinitionV1": "custom_messages.contracts.mcp_hosting_v1",
+    "MCPHostedServerDefinitionV1": "custom_messages.contracts.mcp_hosting_v1",
+    "HostedMCPStartFailureV1": "custom_messages.contracts.mcp_hosting_v1",
+    "HostedMCPStartError": "custom_messages.contracts.mcp_hosting_v1",
+    "hosted_source_locator": "custom_messages.contracts.mcp_hosting_v1",
+    "hosted_server_id_of": "custom_messages.contracts.mcp_hosting_v1",
+    "start_failure_sentence": "custom_messages.contracts.mcp_hosting_v1",
+    "shared_agent_base_prompt": "ua_kernel.agent_instructions",
+    "team_backstory_hubnspoke": "ua_kernel.agent_instructions",
+    "strip_access_prompt": "ua_kernel.agent_instructions",
+    "GENERATED_AGENT_RECORD_SCHEMA_VERSION": "custom_agents.team_composition",
+    "MAX_GENERATED_DEFAULT_TOOLS": "custom_agents.team_composition",
+    "GENERATED_AGENT_TEMPLATE_NAME": "custom_agents.team_composition",
+    "GeneratedAgentProvisioningRecordV1": "custom_agents.team_composition",
+    "validate_stored_agent_type_name": "custom_agents.team_composition",
+    "BrokerNotConfigured": "custom_messages.contracts.model_key_errors",
+    "BrokerUnreachable": "custom_messages.contracts.model_key_errors",
+    "ModelKeyRejectedError": "custom_messages.contracts.model_key_errors",
+    "rejection_message": "custom_messages.contracts.model_key_errors",
+    "TurnActionRecoveryScheduled": "ua_kernel.turn_errors",
+    "AGENT_ROLE_SYSTEM": "ua_kernel.agent_constants",
+    "AGENT_ROLE_TEAM_LEAD": "ua_kernel.agent_constants",
+    "AGENT_ROLE_WORKER": "ua_kernel.agent_constants",
+    "INTERNET_SET": "ua_kernel.agent_constants",
+    "STANDARD_TOOL_SETS_BY_ROLE": "ua_kernel.agent_constants",
+    "HOLD_ENDED_WITHOUT_WORD_NOTE": "ua_kernel.agent_constants",
+    "ARCHIVE_CLEANUP_NONE": "storage.team_custody_rules",
+    "ARCHIVE_CLEANUP_TASK_ENDED": "storage.team_custody_rules",
+    "ARCHIVE_CLEANUP_TASK_MOVED": "storage.team_custody_rules",
+    "archived_task_request_cleanup_mode": "storage.team_custody_rules",
+    "tool_call_action_key": "ua_kernel.tool_action_keys",
+    "MCP_SERVERS_TOOL_SET": "ua_kernel.agent_constants",
+    "LONG_TEXT_MAX": "ua_kernel.agent_constants",
+    "AgentUnreachable": "ua_kernel.agent_request_errors",
+    "AskBlocked": "ua_kernel.agent_request_errors",
+    "SessionlessAgent": "ua_kernel.agent_request_errors",
+    "TelemetryContext": "ua_kernel.telemetry_context",
+    "SUBTASK_COORDINATION_SUMMARY_EVENT": "ua_kernel.shared_work_text",
+    "extract_coordination_events_from_task": "ua_kernel.shared_work_text",
+    "render_coordination_events_line": "ua_kernel.shared_work_text",
+    "is_top_level_scheduled_or_system_work": "ua_kernel.shared_work_text",
+    "ParsedLabelRef": "storage.work_ledger_types",
+    "parse_label_ref": "storage.work_ledger_types",
+    "LedgerVisibilityScope": "storage.work_ledger_types",
+    "LabelResolutionError": "storage.work_ledger_types",
+    "ResolvedLabelRef": "storage.work_ledger_types",
+    "INTERRUPT_RESPONSE_RECOVERY_EVENT": "runtime_settings.requester_waits",
+    "waits_on_requester": "runtime_settings.requester_waits",
+    "saved_task_waits_on_requester": "runtime_settings.requester_waits",
+    "DEFAULT_THREAD_TOPOLOGY": "storage.thread_records",
+    "TaskThreadRecordRow": "storage.thread_record_sql",
+    "TaskThreadDelegationRow": "storage.thread_record_sql",
+    "TaskThreadQuestionRow": "storage.thread_record_sql",
+    "build_outgoing_meta": "runtime_settings.message_routing",
+    "resolve_outgoing_routing": "runtime_settings.message_routing",
+    "resolve_requester_routing_key": "runtime_settings.message_routing",
+    "AgentStopping": "ua_kernel.task_errors",
+    "RuntimeBatchInterrupted": "ua_kernel.task_errors",
+    "TaskRemovalNotAllowed": "ua_kernel.task_errors",
+    "ScheduleWriteConflict": "ua_kernel.task_errors",
+    "ScheduleNotFound": "ua_kernel.task_errors",
+    "NoScheduleChange": "ua_kernel.task_errors",
+    "ObjectiveWorkCompletionError": "custom_messages.contracts.objective_errors",
+    "FinishedTaskSummary": "custom_messages.contracts.task_control_v1",
+    "TaskControlCommand": "custom_messages.contracts.task_control_v1",
+    "LeftOutDelegation": "storage.task_records",
+    "WaitLogSpec": "storage.task_records",
+    "TerminalizationOutcome": "storage.task_records",
+    "ReworkMarker": "storage.task_records",
+    "HopelessTimedWaitFailure": "storage.task_records",
+    "TimedWaitDecision": "storage.task_records",
+    "CUSTODY_WINDOW_EXPIRED_HOLD_NOTE": "storage.team_custody_rules",
+    "valid_custody_token": "storage.team_custody_rules",
+    "derive_protocol1_custody_confirmation_from_row": "storage.team_custody_rules",
+    "task_response_root_task_id": "custom_messages.wire_helpers",
+    "task_query_response_root_task_id": "custom_messages.wire_helpers",
+    "PreparedScheduleChange": "storage.schedule_change_types",
+    "ScheduleChangeRequestV1": "storage.schedule_change_types",
+    "WorkerConfigurationRequestV1": "storage.schedule_change_types",
+    "turn_action_install_request_id": "storage.schedule_change_types",
+    "ChatRoute": "storage.stuck_work_types",
+    "Recovery": "storage.stuck_work_types",
+    "StuckFinding": "storage.stuck_work_types",
+    "StuckMessage": "storage.stuck_work_types",
+    "StaleFinding": "storage.stuck_work_types",
+    "expected_scheduled_run_task_id": "storage.schedule_ids",
+    "local_system_timer_spec": "storage.schedule_ids",
+    "is_memory_review_timer": "storage.schedule_ids",
+    "supports_local_worker": "storage.schedule_ids",
+    "definition_is_current": "runtime_settings.schedule_definition_rules",
+    "definition_source_of": "runtime_settings.schedule_definition_rules",
+    "launch_definition_digest": "runtime_settings.schedule_definition_rules",
+    "BUILD_LOCK_FILENAME": "ua_kernel.instance_layout",
+    "AGENT_RUNTIME_SET": "ua_kernel.agent_constants",
+    "TEAM_LEAD_RUNTIME_SET": "ua_kernel.agent_constants",
+    "SYSTEM_DUTIES_SET": "ua_kernel.agent_constants",
+    "STANDARD_SET": "ua_kernel.agent_constants",
+    "SANDBOXED_CODE_SET": "ua_kernel.agent_constants",
+    "MCP_SERVERS_SET": "ua_kernel.agent_constants",
+    "KNOWLEDGE_REVIEW_SET": "ua_kernel.agent_constants",
+    "KNOWLEDGE_PUBLISHING_SET": "ua_kernel.agent_constants",
+    "resolve_cutoff_waiting_settings": "runtime_settings.cutoff_waiting_rules",
+    "resolve_checkpoint_interval_seconds": "runtime_settings.cutoff_waiting_rules",
+    "resolve_cutoff_deadline_action": "runtime_settings.cutoff_waiting_rules",
+    "KnowledgeLesson": "access_control.call_arg_rules.knowledge_aar",
+    "lesson_problem": "access_control.call_arg_rules.knowledge_aar",
+    "CHANGE_REVIEW_DECISION_RESPONSE_KIND": "runtime_settings.task_blocker_rules",
+    "MAX_EXTERNAL_SKILL_REPOSITORIES": "ua_kernel.skill_urls",
+    "STEERING_HOLD_APPLIED_EVENT": "runtime_settings.requester_waits",
+    "STEERING_RELEASE_APPLIED_EVENT": "runtime_settings.requester_waits",
+    "CUSTODY_MOVED_REASSIGNED": "storage.task_manager_ports",
+    "CONFIGURE_WORKER_ACTION": "storage.schedule_change_types",
+    "RECORD_DIGEST_KEY": "storage.schedule_change_types",
+    "REPORT_KEY": "storage.schedule_change_types",
+    "RESULT_FLAGS": "storage.schedule_change_types",
+    "SCHEDULE_NOT_FOUND": "storage.schedule_change_types",
+    "ScheduleAction": "storage.schedule_change_types",
+    "ScheduleRequest": "storage.schedule_change_types",
+    "ScheduleUpdateV1": "storage.schedule_change_types",
+    "request_binding": "storage.schedule_change_types",
+    "SHARED_WORK_WAIT_ENDED_EVENT": "ua_kernel.shared_work_text",
+    "SHARED_WORK_WAIT_STARTED_EVENT": "ua_kernel.shared_work_text",
+    "StaleAction": "storage.stuck_work_types",
+    "RUNNING_STATES": "runtime_settings.requester_waits",
+    "last_started_at": "runtime_settings.requester_waits",
+    "TaskWaitLimitReached": "ua_kernel.task_wait_limit",
+    "STEERING_HOLD_TIMED_OUT_LOCALLY_EVENT": "runtime_settings.requester_waits",
+    "SYNTHETIC_REFUSAL_CLEAR_REASON": "runtime_settings.requester_waits",
+    "MCP_CONNECTION_RECORD_SCHEMA_VERSION": "ua_kernel.mcp_contracts",
+    "OPERATOR_CONFIGURATION_APPROVER": "ua_kernel.mcp_contracts",
+    "SECONDS_PER_DAY": "old_file_cleanup",
+    "LINK_STATUS_CLOSED": "storage.thread_record_sql",
+    "LINK_STATUS_OPEN": "storage.thread_record_sql",
+    "THREAD_STATUS_CLOSED": "storage.thread_record_sql",
+    "THREAD_STATUS_OPEN": "storage.thread_record_sql",
+    "ThreadAuthorityUpdate": "storage.thread_record_sql",
+    "ThreadDelegationHolderUpdate": "storage.thread_record_sql",
+    "ThreadRecordChanges": "storage.thread_record_sql",
+    "ThreadRoutingContext": "storage.thread_record_sql",
 }
+
+
+def _module_name_from_relative(relative: str) -> str:
+    dotted = relative[:-3].replace("/", ".")
+    return dotted[:-9] if dotted.endswith(".__init__") else dotted
 
 
 def _find_moved_symbol_reimport_violations(
     trees_by_rel: dict[str, ast.AST],
     canonical_owners: dict[str, str],
+    *,
+    check_all_reexports: bool = True,
 ) -> list[str]:
-    """Fail if any file imports a moved symbol from a non-owner project module (no shims)."""
+    """Fail if any file imports a moved symbol from a non-owner module or re-exports it in ``__all__`` (no shims, C66)."""
     offenders: list[str] = []
     for relative, tree in sorted(trees_by_rel.items()):
+        mod_name = _module_name_from_relative(relative)
         for node in ast.walk(tree):
             if not isinstance(node, ast.ImportFrom) or not node.module or node.level:
                 continue
@@ -2223,16 +2559,434 @@ def _find_moved_symbol_reimport_violations(
                     offenders.append(
                         f"{relative}:{node.lineno} imports {alias.name} from {node.module} (owner: {owner})"
                     )
+        if check_all_reexports and isinstance(tree, ast.Module):
+            for stmt in tree.body:
+                val: ast.expr | None = None
+                if isinstance(stmt, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "__all__" for t in stmt.targets
+                ):
+                    val = stmt.value
+                elif (
+                    isinstance(stmt, ast.AnnAssign)
+                    and isinstance(stmt.target, ast.Name)
+                    and stmt.target.id == "__all__"
+                ):
+                    val = stmt.value
+                if isinstance(val, (ast.List, ast.Tuple)):
+                    for elt in val.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            owner = canonical_owners.get(elt.value)
+                            if owner is not None and mod_name != owner:
+                                offenders.append(
+                                    f"{relative}:{stmt.lineno} re-exports {elt.value} in __all__ (owner: {owner})"
+                                )
     return offenders
 
 
 def test_moved_symbols_are_imported_only_from_canonical_owners() -> None:
-    trees = {
+    prod_trees = {
         path.relative_to(REPO_ROOT).as_posix(): _parsed_ast(path)
         for path in _security_scoped_python_files()
     }
-    offenders = _find_moved_symbol_reimport_violations(trees, _CANONICAL_MOVED_SYMBOL_OWNERS)
-    assert offenders == [], f"Moved symbol(s) imported via non-owner shim: {offenders}"
+    offenders = _find_moved_symbol_reimport_violations(
+        prod_trees, _CANONICAL_MOVED_SYMBOL_OWNERS, check_all_reexports=True
+    )
+    test_trees = {
+        path.relative_to(REPO_ROOT).as_posix(): _parsed_ast(path)
+        for path in sorted((REPO_ROOT / "tests").rglob("*.py"))
+    }
+    offenders.extend(
+        _find_moved_symbol_reimport_violations(
+            test_trees, _CANONICAL_MOVED_SYMBOL_OWNERS, check_all_reexports=False
+        )
+    )
+    assert offenders == [], f"Moved symbol(s) imported or re-exported via non-owner shim: {offenders}"
+
+    # C62: Verify critical moved classes/functions keep their docstrings intact.
+    min_docstring_chars: dict[tuple[str, str], int] = {
+        ("custom_messages.contracts.mcp_hosting_v1", "HostedMCPStartError"): 400,
+        ("custom_messages.contracts.mcp_hosting_v1", "HostedMCPStartFailureV1"): 200,
+        ("custom_messages.contracts.mcp_hosting_v1", "start_failure_sentence"): 150,
+        ("ua_kernel.agent_request_errors", "SessionlessAgent"): 200,
+        ("ua_kernel.agent_request_errors", "AskBlocked"): 50,
+        ("storage.team_custody_rules", "archived_task_request_cleanup_mode"): 400,
+        ("storage.schedule_ids", "expected_scheduled_run_task_id"): 250,
+        ("runtime_settings.cutoff_waiting_rules", "resolve_cutoff_waiting_settings"): 150,
+        ("storage.schedule_ids", "local_system_timer_spec"): 200,
+        ("storage.task_records", "LeftOutDelegation"): 150,
+        ("ua_kernel.task_errors", "ScheduleWriteConflict"): 50,
+        ("custom_messages.contracts.objective_errors", "ObjectiveWorkCompletionError"): 50,
+    }
+    for (mod_name, sym_name), min_len in sorted(min_docstring_chars.items()):
+        mod_path = REPO_ROOT / (mod_name.replace(".", "/") + ".py")
+        tree = _parsed_ast(mod_path)
+        found = None
+        for node in tree.body:
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == sym_name:
+                found = ast.get_docstring(node) or ""
+                break
+        assert found is not None and len(found) >= min_len, (
+            f"Moved symbol {mod_name}.{sym_name} lost its docstring rationale "
+            f"(got {len(found or '')} chars, expected >= {min_len})"
+        )
+
+
+# Pre-existing first-party imported names re-exported in non-__init__ production modules'
+# __all__ lists (frozen shrink-only for F5 so no relocated symbol leaves a dead __all__
+# re-export behind, even if omitted from _CANONICAL_MOVED_SYMBOL_OWNERS).
+_PREEXISTING_IMPORTED_ALL_REEXPORTS: dict[str, frozenset[str]] = {
+    "access_catalog/catalog.py": frozenset(["CRAWL4AI_URL_SETTING"]),
+    "access_catalog/cli_tables.py": frozenset(["CommandLineRejected", "parse_command_line", "split_flag"]),
+    "access_control/authority_verifier.py": frozenset(
+        [
+            "GATEWAY_ISSUER_ROLE",
+            "ROOT_TASK_BINDING",
+            "SCHEDULER_ISSUER_ROLE",
+            "SCHEDULE_OWNER_PERMIT_PREFIX",
+            "SCHEDULE_PERMIT_PREFIX",
+            "SCHEDULE_RUN_CONTEXT_PREFIX",
+            "is_schedule_permit_binding",
+            "schedule_permit_binding_id",
+        ]
+    ),
+    "access_control/identity.py": frozenset(["IdentityRejected"]),
+    "access_control/people.py": frozenset(["PersonStanding"]),
+    "access_control/proposals.py": frozenset(
+        [
+            "ProposalFolderTargetRefused",
+            "ProposalRefused",
+            "check_tool_removal_conflicts",
+            "load_removable_tool_file",
+            "with_tool_removal_baselines",
+        ]
+    ),
+    "assistant_gateway/access_inbox.py": frozenset(["ACCESS_REVIEW_MESSAGE_TYPE"]),
+    "assistant_gateway/application/credential_workflow.py": frozenset(
+        [
+            "GatewayCredentialWorkflowSettings",
+            "REQUEST_STATUS_WAITING_FOR_CREDENTIAL",
+            "REQUEST_STATUS_WAITING_FOR_CREDENTIAL_RESULT",
+        ]
+    ),
+    "assistant_gateway/application/file_retention_page.py": frozenset(
+        ["MAX_RETENTION_DAYS", "MAX_STORAGE_WARNING_STEP_GB"]
+    ),
+    "assistant_gateway/application/secure_results.py": frozenset(["REQUEST_STATUS_WAITING_FOR_CREDENTIAL"]),
+    "assistant_gateway/gateway.py": frozenset(
+        [
+            "GatewayResponse",
+            "REQUEST_STATUS_WAITING_FOR_CREDENTIAL",
+            "REQUEST_STATUS_WAITING_FOR_CREDENTIAL_RESULT",
+        ]
+    ),
+    "assistant_gateway/interactive_apps/plugin_api.py": frozenset(
+        [
+            "ActivityContext",
+            "BaseInteractiveApp",
+            "INTERACTIVE_APP_PLUGIN_API_VERSION",
+            "InteractiveAppApplication",
+            "InteractiveAppBridge",
+            "InteractiveAppBuildContext",
+            "InteractiveAppCapability",
+            "InteractiveAppDependencyReport",
+            "InteractiveAppDescriptor",
+            "InteractiveAppOnboardingMetadata",
+        ]
+    ),
+    "assistant_gateway/protocol1_work.py": frozenset(
+        [
+            "AdminNotifyNoTarget",
+            "GatewayAccessResolvedDispatch",
+            "GatewayCredentialFormResultDispatch",
+            "GatewayDeliveryReceiptDispatch",
+            "GatewayDirectPublishResult",
+            "GatewayTaskAnswerDispatch",
+            "GatewayTaskRequestDispatch",
+            "GatewayToolSetupResultDispatch",
+            "TargetWorkerEndedError",
+            "deterministic_access_decision_id",
+        ]
+    ),
+    "assistant_gateway/storage_capacity.py": frozenset(["GROWTH_FINDING_PREFIX"]),
+    "custom_agents/conversation_attachments.py": frozenset(["INVENTORY_LIMIT"]),
+    "custom_agents/history_cleanup.py": frozenset(["MEMORIES_KEPT"]),
+    "custom_agents/installed_permissions.py": frozenset(
+        [
+            "INSTALLED_PERMISSION_SCHEMA_VERSION",
+            "InstalledPermissionDefinitionV1",
+            "PermissionCapabilityProposalStatus",
+            "PermissionCapabilityProposalV1",
+        ]
+    ),
+    "custom_agents/person_schedule_controls.py": frozenset(["PRIVATE_READ"]),
+    "custom_agents/pinned_memory_transfer.py": frozenset(["IMPORTED_FROM_KEY"]),
+    "custom_agents/protocol1_control_work.py": frozenset(["VALID_GUIDANCE_SOURCES"]),
+    "custom_agents/protocol1_routing.py": frozenset(["KINDS", "REQUESTER_KINDS", "TOPOLOGIES"]),
+    "custom_agents/schedule_readiness.py": frozenset(["NOT_IN_TOOL_CATALOG"]),
+    "custom_agents/skill_catalog_runtime.py": frozenset(["ManagedSkillCatalogChangedV1"]),
+    "custom_agents/task_terminalization_runtime.py": frozenset(["saved_as_terminal"]),
+    "custom_agents/tool_index.py": frozenset(["COMPACT_SIGNATURE_MAX_ENUM", "signature"]),
+    "custom_agents/tool_setup_run_runtime.py": frozenset(["run_repository"]),
+    "custom_agents/work_ledger.py": frozenset(
+        [
+            "LABEL_KIND_ATTACHMENT",
+            "LABEL_KIND_BY_PREFIX",
+            "LABEL_KIND_QUESTION",
+            "LABEL_KIND_REPORT",
+            "LABEL_KIND_SUBTASK",
+            "LABEL_PREFIX_BY_KIND",
+            "WorkLedgerApplyResult",
+            "WorkLedgerChanges",
+            "WorkLedgerDigestCursorUpdate",
+            "WorkLedgerEventAppend",
+            "WorkLedgerEventRow",
+            "WorkLedgerLabelAllocation",
+            "WorkLedgerLabelStateUpdate",
+            "WorkLedgerSnapshotRestore",
+            "WorkLedgerTaskClosure",
+            "WorkLedgerTaskRow",
+            "WorkLedgerTaskUpsert",
+            "WorkLedgerWaitClose",
+            "WorkLedgerWaitRow",
+            "WorkLedgerWaitUpsert",
+            "format_short_label",
+            "format_task_label",
+        ]
+    ),
+    "custom_agents/worker_pool_controller.py": frozenset(
+        [
+            "INCIDENT_CAPACITY",
+            "INCIDENT_PROVIDER_LIMITED",
+            "INCIDENT_START_FAILED",
+            "TEAM_SCOPE",
+            "protocol1_pool_queue_state",
+        ]
+    ),
+    "custom_agents/worker_pool_limits.py": frozenset(["TEAM_SCOPE"]),
+    "custom_messages/contracts/worker_handback_v1.py": frozenset(["DispatchedActionNoteV1"]),
+    "custom_messages/wire/frame.py": frozenset(
+        ["FrameRefused", "b64url", "b64url_decode", "body_digest", "format_timestamp"]
+    ),
+    "custom_tools/broker_web_requests.py": frozenset(
+        [
+            "REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED",
+            "REASON_ACCOUNT_LINK_MISSING",
+            "REASON_ACCOUNT_LINK_OUTDATED",
+            "REASON_GATE_LINK_MISSING",
+        ]
+    ),
+    "custom_tools/code_sandbox.py": frozenset(
+        [
+            "CODE_SANDBOX_MODES",
+            "CODE_SANDBOX_OFF",
+            "CODE_SANDBOX_REQUIRED",
+            "ENV_CODE_SANDBOX_EXTRA_READ_PATHS",
+            "ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS",
+            "ENV_CODE_SANDBOX_MODE",
+        ]
+    ),
+    "custom_tools/file_access.py": frozenset(["PATH_SPELLING_MISMATCH", "PATH_SPELLING_UNVERIFIABLE"]),
+    "custom_tools/openshell_sandboxes.py": frozenset(["ENV_SANDBOX_NAME", "sandbox_name"]),
+    "custom_tools/path_policy.py": frozenset(
+        [
+            "DATA_FOLDER_READ_ONLY",
+            "PERSON_WORKSPACE_DENIED",
+            "PROTECTED_RUNTIME_CONTROL_DENIED",
+            "SENSITIVE_PATH_DENIED",
+            "TEAM_SKILL_READ_ONLY",
+            "WORKSPACE_PATH_DENIED",
+            "in_other_persons_folder",
+        ]
+    ),
+    "custom_tools/path_rules.py": frozenset(["SENSITIVE_PATH_DENIED"]),
+    "custom_tools/providers/execution_control.py": frozenset(
+        [
+            "_ssh_caller",
+            "close_execution_ssh_session",
+            "create_execution_ssh_session",
+            "enroll_execution_ssh_key",
+            "get_execution_ssh_command",
+            "list_execution_ssh_sessions",
+            "list_execution_ssh_targets",
+            "open_execution_ssh_session",
+            "plan_execution_ssh_interaction",
+            "plan_execution_ssh_target",
+            "probe_execution_ssh_host_key",
+            "read_execution_ssh_session",
+            "resize_execution_ssh_session",
+            "run_execution_ssh_command",
+            "run_execution_ssh_sudo",
+            "upload_execution_ssh_bundle",
+            "write_execution_ssh_session",
+        ]
+    ),
+    "custom_tools/workspace_scope.py": frozenset(
+        ["configured_data_folders", "current_instance_layout", "workspaces_root"]
+    ),
+    "custom_transport/protocol1/authority_tokens.py": frozenset(
+        [
+            "ACCESS_REQUEST_BINDING",
+            "GATEWAY_ISSUER_ROLE",
+            "ROOT_TASK_BINDING",
+            "SCHEDULER_ISSUER_ROLE",
+            "SCHEDULE_OWNER_PERMIT_PREFIX",
+            "SCHEDULE_PERMIT_PREFIX",
+            "SCHEDULE_RUN_CONTEXT_PREFIX",
+            "SCHEDULE_UNVOUCHED_PERMIT_PREFIX",
+            "UNVOUCHED_RUN_CONTEXT_PREFIX",
+            "extract_token_issuer",
+            "is_schedule_permit_binding",
+            "is_unvouched_authority_binding",
+            "is_unvouched_permit_binding",
+            "schedule_permit_binding_id",
+        ]
+    ),
+    "custom_transport/protocol1/blobs.py": frozenset(
+        [
+            "BlobConcurrentWrite",
+            "BlobCorrupted",
+            "BlobDeleted",
+            "BlobError",
+            "BlobNotFound",
+            "BlobStoreFull",
+            "BlobSubjectListShifted",
+            "BlobTooLarge",
+            "BlobWriteTimedOut",
+            "sha256_unpadded",
+            "validate_sha256",
+        ]
+    ),
+    "custom_transport/protocol1/work_blobs.py": frozenset(
+        ["INLINE_TEXT_MAX_CHARS", "MAX_TASK_ATTACHMENT_BYTES", "canonical_sha256_b64url"]
+    ),
+    "knowledge_base/exporter.py": frozenset(
+        ["ExportCancelledError", "ExportSizeLimitError", "KnowledgeExportError"]
+    ),
+    "knowledge_base/milestones.py": frozenset(["KNOWLEDGE_REVISION_MILESTONES", "LOWEST_REVISION_MILESTONE"]),
+    "runtime_hosting/ssh.py": frozenset(
+        [
+            "CatalogSSHCredentialMaterialProvider",
+            "CompositeSSHCredentialMaterialProvider",
+            "ConfiguredSSHCredentialMaterialProvider",
+            "SSHBundleUploadResult",
+            "SSHCommandResult",
+            "SSHCommandStatus",
+            "SSHCredentialMaterial",
+            "SSHCredentialMaterialProvider",
+            "SSHHostKeyProbeResult",
+            "SSHKeyEnrollResult",
+            "SessionSecretScrubber",
+            "StreamSecretScrubber",
+            "sweep_stale_ssh_ephemeral_dirs",
+        ]
+    ),
+    "secure_tool_broker/access_gate.py": frozenset(
+        [
+            "REASON_ACCESS_DENIED",
+            "REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED",
+            "REASON_ACCOUNT_LINK_MISSING",
+            "REASON_ACCOUNT_LINK_OUTDATED",
+            "REASON_COMMAND_LINE_REJECTED",
+            "REASON_GATE_LINK_MISSING",
+        ]
+    ),
+    "secure_tool_broker/credential_capture.py": frozenset(
+        ["CAPTURE_APPROVAL_SOURCE", "is_agent_captured_for_person"]
+    ),
+    "secure_tool_broker/credential_expiry.py": frozenset(
+        ["ACCOUNT_LINK_CREDENTIAL_EXPIRED", "CREDENTIAL_EXPIRED"]
+    ),
+    "storage/change_ledger.py": frozenset(["OPENED_BY_CONFLICT"]),
+    "storage/team_custody_repository.py": frozenset(
+        [
+            "FormerHolderRecord",
+            "IntentSetRefused",
+            "LATE_WORK_STATUS_ADOPTED",
+            "LATE_WORK_STATUS_EXPIRED",
+            "LATE_WORK_STATUS_PENDING",
+            "LATE_WORK_STATUS_REJECTED",
+            "LateWorkRecord",
+            "RequestIntentRecord",
+            "SteeringAccountIngestResult",
+            "SteeringDecisionDispatch",
+            "SteeringDecisionRefused",
+            "SteeringExpiryBatch",
+            "SteeringSessionPlan",
+            "SteeringSessionRecord",
+            "SteeringTargetRecord",
+            "TEAM_FORMER_HOLDERS_TABLE",
+            "TEAM_LATE_WORK_TABLE",
+            "TEAM_REQUEST_INTENTS_TABLE",
+            "TEAM_STEERING_SESSIONS_TABLE",
+            "TEAM_STEERING_TARGETS_TABLE",
+        ]
+    ),
+    "storage/team_steering_sql.py": frozenset(["INTENT_TEXT_MAX_CHARS", "normalize_intent_text"]),
+    "team_services/person_steering.py": frozenset(["PERSON_GUIDANCE_SOURCE", "TIMEOUT_GUIDANCE_SOURCE"]),
+    "team_transfer/service.py": frozenset(
+        ["DestinationChoices", "TransferError", "TransferFileError", "require_finished_import"]
+    ),
+}
+
+
+def test_no_new_imported_all_reexports_in_non_facade_modules() -> None:
+    """F5: Non-__init__ production modules must not list newly imported first-party names in __all__."""
+    first_party_roots = {
+        p.name if p.is_dir() else p.stem
+        for p in REPO_ROOT.iterdir()
+        if (p.is_dir() and (p / "__init__.py").exists())
+        or (p.is_file() and p.suffix == ".py" and not p.name.startswith("test_"))
+    } - {"tests", "scripts"}
+
+    unexpected: list[str] = []
+    stale_allowlist: list[str] = []
+    seen_by_file: dict[str, set[str]] = {}
+    for path in _security_scoped_python_files():
+        if path.name == "__init__.py" or path.name.endswith("_ports.py"):
+            continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        tree = _parsed_ast(path)
+        imported: set[str] = set()
+        defined: set[str] = set()
+        all_names: list[str] = []
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                defined.add(stmt.name)
+            elif isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        if target.id == "__all__" and isinstance(stmt.value, (ast.List, ast.Tuple)):
+                            for elt in stmt.value.elts:
+                                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                    all_names.append(elt.value)
+                        else:
+                            defined.add(target.id)
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                if stmt.target.id == "__all__" and isinstance(stmt.value, (ast.List, ast.Tuple)):
+                    for elt in stmt.value.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            all_names.append(elt.value)
+                else:
+                    defined.add(stmt.target.id)
+            elif isinstance(stmt, ast.ImportFrom) and stmt.module and stmt.level == 0:
+                if stmt.module.split(".")[0] in first_party_roots:
+                    for alias in stmt.names:
+                        imported.add(alias.asname or alias.name)
+        reexported = {name for name in all_names if name in imported and name not in defined}
+        if reexported:
+            seen_by_file[rel] = reexported
+        allowed = _PREEXISTING_IMPORTED_ALL_REEXPORTS.get(rel, frozenset())
+        extra = sorted(reexported - allowed)
+        if extra:
+            unexpected.append(f"{rel}: {extra}")
+
+    for rel, allowed in sorted(_PREEXISTING_IMPORTED_ALL_REEXPORTS.items()):
+        missing = sorted(allowed - seen_by_file.get(rel, set()))
+        if missing:
+            stale_allowlist.append(f"{rel}: {missing}")
+
+    assert unexpected == [], f"Unexpected imported __all__ re-export(s) in non-facade modules: {unexpected}"
+    assert stale_allowlist == [], f"Shrink _PREEXISTING_IMPORTED_ALL_REEXPORTS by removing stale entries: {stale_allowlist}"
 
 
 def test_custom_transport_does_not_import_runtime_settings() -> None:
@@ -2283,14 +3037,11 @@ def test_storage_does_not_import_runtime_hosting() -> None:
     assert violations == [], f"storage imports runtime_hosting: {violations}"
 
 
-# Remaining storage imports into access_control, runtime_settings, and custom_transport
-# (frozen shrink-only). storage.change_ledger -> access_control.authority_verifier uses the
-# process-wide verifier and stays pinned until Phase 3 injects a verifier port.
+# Remaining storage imports into access_control, runtime_settings, and custom_transport.
+# All access_control and runtime_settings imports are gone (P33a + ua_kernel defaults);
+# only downward custom_transport (DT < DS) remains pinned.
 _FROZEN_STORAGE_UPWARD_IMPORTS: frozenset[tuple[str, str]] = frozenset(
     {
-        ("storage.agent_launch_repository", "runtime_settings.schedule_workers"),
-        ("storage.agent_launch_repository", "runtime_settings.worker_pools"),
-        ("storage.change_ledger", "access_control.authority_verifier"),
         ("storage.protocol1_replay_ledger", "custom_transport.protocol1.replay"),
     }
 )
@@ -2319,25 +3070,16 @@ def test_storage_remaining_upward_imports_are_pinned_shrink_only() -> None:
     assert stale == [], f"Stale _FROZEN_STORAGE_UPWARD_IMPORTS entries — remove: {stale}"
 
 
+# All upward runtime_settings imports into higher packages (access_catalog, assistant_gateway,
+# config_loader, custom_agents, mcp_control, runtime_hosting, team_transfer) are gone; only
+# downward storage (DS < DP9c) imports remain in this pin.
 _FROZEN_RUNTIME_SETTINGS_UPWARD_IMPORTS: frozenset[tuple[str, str]] = frozenset(
     {
-        ("runtime_settings.agents", "access_catalog.catalog"),
-        ("runtime_settings.approval_cutover", "mcp_control.registry"),
         ("runtime_settings.approval_cutover", "storage.config"),
         ("runtime_settings.approval_cutover", "storage.schedule_worker_repository"),
-        ("runtime_settings.configuration", "runtime_hosting.manifest_rendering"),
-        ("runtime_settings.configuration", "runtime_hosting.manifests"),
-        ("runtime_settings.execution", "runtime_hosting.ssh_network"),
-        ("runtime_settings.instance_config", "custom_agents.team_composition"),
         ("runtime_settings.instance_config", "storage.config"),
         ("runtime_settings.instance_config", "storage.postgres_connection"),
-        ("runtime_settings.instance_config", "team_transfer.runtime_guard"),
-        ("runtime_settings.instance_secrets", "assistant_gateway.interactive_apps.builtin_registry"),
-        ("runtime_settings.instance_secrets", "assistant_gateway.interactive_apps.catalog"),
-        ("runtime_settings.mcp", "mcp_control.registry"),
         ("runtime_settings.projection", "storage.config"),
-        ("runtime_settings.runtime_config", "custom_agents.memory_plugins.config"),
-        ("runtime_settings.workspace", "custom_agents.external_skills"),
     }
 )
 # Packages and root modules runtime_settings may import freely; every other
@@ -3826,7 +4568,7 @@ _FROZEN_UNRELATED_PRIVATE_NAME_USES: frozenset[tuple[str, str, str]] = frozenset
         ("assistant_gateway/gateway.py", "<str>", "_joined"),
         ("custom_agents/pending_report_runtime.py", "<str>", "_started_at"),
         ("custom_agents/protocol1_work.py", "<str>", "_logger"),
-        ("custom_agents/task_records.py", "instance", "_logger"),
+        ("storage/task_records.py", "instance", "_logger"),
         ("storage/objective_repository.py", "<str>", "_db_path"),
         ("team_services/custody.py", "self", "_schedule_store"),
         ("team_services/objectives.py", "self", "_schedule_store"),
@@ -4056,3 +4798,1257 @@ def test_removed_agent_context_private_names_are_not_referenced() -> None:
     )
     stale = sorted(_FROZEN_UNRELATED_PRIVATE_NAME_USES - seen_allowed)
     assert not stale, f"Stale _FROZEN_UNRELATED_PRIVATE_NAME_USES entries — remove: {stale}"
+
+
+# ---------------------------------------------------------------------------
+# Phase 3B: Cross-layer port Protocol AST guard, layer-order ratchet,
+# TYPE_CHECKING guard, dynamic-import guard, and runtime_wiring isolation
+# ---------------------------------------------------------------------------
+
+_MAX_UA_KERNEL_PORT_PROTOCOL_MEMBERS = 10
+_WIRED_OPERATOR_SCRIPTS: tuple[str, ...] = (
+    "scripts.check_skill_tool_names",
+    "scripts.export_gateway_transcript_contract",
+    "scripts.export_knowledge",
+    "scripts.export_team_transfer_schemas",
+    "scripts.launch_agent_type",
+    "scripts.measure_tool_context",
+    "scripts.measure_turn_decision_schemas",
+    "scripts.migrate_legacy_single_user_owner",
+    "scripts.reset_agent_storage",
+    "scripts.retire_runtime_snapshots",
+    "scripts.upgrade_local_schedules",
+    "scripts.validate_agent_catalog",
+    "scripts.verify_runtime_install",
+)
+_ALLOWED_RUNTIME_WIRING_IMPORTERS: frozenset[str] = frozenset(
+    {
+        "assistant_cli",
+        "docker.launch_headless",
+        "docker.run_bundle",
+        "mcp.skills_mcp",
+        "strands_main",
+        *_WIRED_OPERATOR_SCRIPTS,
+    }
+)
+_FROZEN_LIBRARY_DYNAMIC_IMPORT_SITES: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("assistant_gateway/interactive_apps/__init__.py", "import_module"),
+        ("assistant_gateway/interactive_apps/builtin_registry.py", "import_module"),
+        ("custom_agents/agent_result_transformers.py", "import_module"),
+        ("custom_agents/litellm_runtime.py", "import_module"),
+        ("custom_messages/schema.py", "import_module"),
+        ("storage/__init__.py", "import_module"),
+    }
+)
+_DYNAMIC_IMPORT_TARGET_FUNCS: frozenset[str] = frozenset(
+    {
+        "import_module",
+        "__import__",
+        "spec_from_file_location",
+        "module_from_spec",
+        "run_module",
+        "run_path",
+        "resolve_name",
+    }
+)
+_DYNAMIC_IMPORT_TARGET_MODULES: frozenset[str] = frozenset(
+    {
+        "importlib",
+        "importlib.util",
+        "builtins",
+        "runpy",
+        "pkgutil",
+    }
+)
+# Explicit entry-point -> (prepare_helper, expected_wire_fn, ProcessKind) table (C08, C13, C14, C15).
+_REQUIRED_ENTRY_POINT_WIRING: tuple[tuple[str, str, str, str, str], ...] = (
+    ("strands_main", "run_with_args", "_prepare_agent_process", "wire_agent_ports", "AGENT"),
+    ("assistant_cli", "_run_gateway_services", "_prepare_gateway_process", "wire_gateway_ports", "GATEWAY"),
+    ("assistant_cli", "_run_adapter_host_service", "_prepare_adapter_host_process", "wire_adapter_host_ports", "ADAPTER_HOST"),
+    ("assistant_cli", "_run_secure_tool_broker_service", "_prepare_broker_process", "wire_broker_ports", "BROKER"),
+    ("assistant_cli", "_run_team_services_service", "_prepare_team_services_process", "wire_team_services_ports", "TEAM_SERVICES"),
+    ("assistant_cli", "_run_installation_authority_service", "_prepare_authority_process", "wire_authority_ports", "AUTHORITY"),
+    ("assistant_cli", "_run_execution_controller_service", "_prepare_execution_controller_process", "wire_execution_controller_ports", "EXECUTION_CONTROLLER"),
+    ("assistant_cli", "_upgrade_authority_tokens", "_prepare_upgrade_child_process", "wire_upgrade_child_ports", "UPGRADE_CHILD"),
+    ("assistant_cli", "_upgrade_gateway_work", "_prepare_upgrade_child_process", "wire_upgrade_child_ports", "UPGRADE_CHILD"),
+    ("assistant_cli", "_upgrade_adapter_host_files", "_prepare_upgrade_child_process", "wire_upgrade_child_ports", "UPGRADE_CHILD"),
+    ("assistant_cli", "main", "_prepare_cli_process", "wire_cli_ports", "CLI"),
+    ("assistant_cli", "main", "_prepare_team_transfer_process", "wire_team_transfer_ports", "TEAM_TRANSFER"),
+    ("docker.launch_headless", "main", "_prepare_launcher_process", "wire_launcher_ports", "LAUNCHER"),
+    ("docker.run_bundle", "main", "_prepare_bundle_launcher_process", "wire_launcher_ports", "LAUNCHER"),
+    ("mcp.skills_mcp", "main", "_prepare_skills_mcp_process", "wire_mcp_server_ports", "MCP_SERVER"),
+    *(
+        (script_mod, "main", "_prepare_operator_script_process", "wire_operator_script_ports", "OPERATOR_SCRIPT")
+        for script_mod in _WIRED_OPERATOR_SCRIPTS
+    ),
+)
+# Entry module closure seeds per ProcessKind reflecting every module the real process loads (C09, C14, C15).
+_PROCESS_KIND_REACHABILITY_SEEDS: dict[str, tuple[str, ...]] = {
+    "AGENT": ("strands_main",),
+    "GATEWAY": (
+        "assistant_gateway.gateway",
+        "assistant_gateway.bootstrap",
+        "assistant_gateway.interactive_apps",
+        "assistant_gateway.onboarding_web.server",
+    ),
+    "ADAPTER_HOST": (
+        "assistant_gateway.adapter_host",
+        "assistant_gateway.adapter_host.composition",
+        "runtime_hosting.manifest_rendering",
+    ),
+    "BROKER": ("secure_tool_broker.service",),
+    "TEAM_SERVICES": ("team_services.process",),
+    "AUTHORITY": ("installation_authority.process",),
+    "EXECUTION_CONTROLLER": ("runtime_hosting.controller_service",),
+    "UPGRADE_CHILD": (
+        "instance_upgrades.authority_tokens",
+        "instance_upgrades.gateway_work",
+        "instance_upgrades.adapter_host_files",
+    ),
+    "TEAM_TRANSFER": ("team_transfer.cli",),
+    "MCP_SERVER": ("mcp.skills_mcp",),
+    "LAUNCHER": ("docker.launch_headless", "docker.run_bundle", "docker.message_hosts"),
+    "CLI": ("assistant_cli",),
+    "OPERATOR_SCRIPT": _WIRED_OPERATOR_SCRIPTS,
+}
+# Standalone scripts/*.py with __main__ verified to reach ZERO PortSlot-declaring modules (C16).
+_STANDALONE_SCRIPT_MAIN_ALLOWLIST: dict[str, str] = {
+    "scripts.build_user_docs": "Static docs builder; reaches no PortSlot.",
+    "scripts.capture_postgres_schema": "Schema snapshot helper; reaches no PortSlot.",
+    "scripts.check_knowledge_bundle": "Static knowledge UI bundle manifest check; stdlib only.",
+    "scripts.check_mcp_sdk_compat": "MCP SDK compatibility check; reaches no PortSlot.",
+    "scripts.check_personal_details": "Repo personal-details linter; stdlib only.",
+    "scripts.check_port_types": "Strict mypy runner for ports and wiring; stdlib only.",
+    "scripts.check_vendored_rust": "Rust vendor checksum check; stdlib only.",
+    "scripts.export_access_record_schemas": "JSON schema exporter for contract models; reaches no PortSlot.",
+    "scripts.export_adapter_host_contract": "Contract exporter; reaches no PortSlot.",
+    "scripts.export_mcp_schemas": "MCP contract schema exporter; reaches no PortSlot.",
+    "scripts.export_message_contract": "Message contract exporter; stdlib/yaml only.",
+    "scripts.export_runtime_contract_schemas": "Runtime contract schema exporter; reaches no PortSlot.",
+    "scripts.export_runtime_manifest_schemas": "Runtime manifest schema exporter; reaches no PortSlot.",
+    "scripts.export_secret_env_docs": "Secret env doc generator; reaches no PortSlot.",
+    "scripts.export_xurl_credential": "Local xurl credential converter; reaches no PortSlot.",
+    "scripts.generate_gog_command_table": "CLI command table generator; stdlib only.",
+    "scripts.generate_internal_credentials": "Internal credential generator; reaches no PortSlot.",
+    "scripts.nightly_release": "Release automation script; stdlib only.",
+    "scripts.propose_desktop_compatibility": "Release compatibility script; stdlib only.",
+    "scripts.release_versions": "Release version helper; stdlib only.",
+    "scripts.report_cognitive_complexity": "Complexity reporter; stdlib only.",
+    "scripts.retire_memory_plugins": "Standalone SQLite/YAML migration helper; stdlib/yaml only.",
+    "scripts.summarize_local_schedule_upgrade": "Upgrade log summarizer; stdlib only.",
+    "scripts.summarize_tool_presentation_report": "Benchmark report summarizer; stdlib only.",
+    "scripts.sync_hub_cli_skills": "Skill sync helper; stdlib only.",
+    "scripts.sync_setup_guide_renderer": "Setup-guide renderer sync; stdlib only.",
+    "scripts.sync_work_report_renderer": "Work-report renderer sync; stdlib only.",
+    "scripts.upgrade_schema_fixture": "SQLite schema fixture upgrader; reaches no PortSlot.",
+    "scripts.validate_release_tag": "Release tag validator; stdlib only.",
+    "scripts.write_nats_mapping_config": "NATS mapping YAML writer; reaches no PortSlot.",
+}
+# Standalone __main__ / python -m library children verified to reach ZERO PortSlot-declaring modules (C14).
+_STANDALONE_MAIN_MODULE_ALLOWLIST: dict[str, str] = {
+    "assistant_gateway.onboarding_web.provider_process": "Isolated provider probe child; reaches no PortSlot.",
+    "custom_tools.code_sandbox_exec": "Runs with -I -S in sandbox; stdlib only.",
+    "custom_tools.tool_script_runner": "Runs with -I -S in sandbox; stdlib only.",
+    "custom_tools.work_report.render_report": "Standalone HTML renderer; reaches no PortSlot.",
+    "docker.distrust_compromised_roots": "Image-build stdlib-only CA root verifier.",
+    "env_secrets": "CLI env-secret helper; touches only ua_kernel/stdlib.",
+    "internal_credentials": "Standalone credential generator; stdlib only.",
+    "mcp.noop_mcp": "No-op MCP probe server; touches only mcp_control.sdk_compat.",
+    "mcp_control.managed_server": "Managed MCP proxy process; reaches no PortSlot.",
+    "model_providers.diagnose": "Standalone provider diagnostics CLI; reaches no PortSlot.",
+    "runtime_hosting._ssh_askpass_helper": "SSH_ASKPASS helper script; stdlib only.",
+}
+# Explicit allowlist for (slot_name, ProcessKind_name) pairs where a module is imported
+# transitively by a process kind whose code paths never call that slot, with rationale (C09).
+_PORT_SLOT_UNREACHABLE_ALLOWLIST: dict[tuple[str, str], str] = {}
+# Explicit shrink-only allowlist for (slot_name, ProcessKind_name) pairs reachable ONLY via
+# a bound runtime_wiring adapter's lazy method imports where the process never invokes the
+# code path that calls that slot (C71).
+_BROKER_TRANSFER_REGISTRY_RATIONALE = (
+    "Reached only via _TeamTransferBrokerAdapter.transfer_sections() importing "
+    "team_transfer.registry.TRANSFER_SECTIONS to read (name, encrypted) section metadata; "
+    "the broker never runs non-credential team-transfer export/import hooks."
+)
+_AUTHORITY_LAZY_STRANDS_TOOLS_RATIONALE = (
+    "Reached only via HydratedAgentDefinition.tools lazy Strands hydration in "
+    "custom_agents.agent_catalog; installation_authority.process.catalog_agent_types "
+    "reads catalog.agent_types keys only and never hydrates Strands tool callables."
+)
+_ADAPTER_REACHABLE_PORT_SLOT_ALLOWLIST: dict[tuple[str, str], str] = {
+    ("custom_agents.tool_catalog", "AUTHORITY"): _AUTHORITY_LAZY_STRANDS_TOOLS_RATIONALE,
+    ("custom_agents.tool_functions_catalog", "AUTHORITY"): _AUTHORITY_LAZY_STRANDS_TOOLS_RATIONALE,
+    ("access_control.skill_acquisition", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.agent_requests", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.context_dump_maintenance", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.default_tools_catalog", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.delegation_probe", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.folder_policy", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.pending_work_runtime", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.person_model_bundle", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.protocol1_control_work", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.protocol1_work", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.sandbox_workspace_io", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.schedule_permits_runtime", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.scheduled_run_contexts", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.stale_schedules", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.task_custody", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.task_human_blockers", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.task_state_transitions", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.team_import_review_cleanup", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.tool_call_scope", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.tool_catalog", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.tool_functions_catalog", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.tool_telemetry_capture", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.turn_context", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.turn_loop_dispatch", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.verified_sender_access", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.worker_pool_limits", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.worker_steering_hold", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.workspace_scope", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+}
+
+
+def _collect_type_checking_imports(tree: ast.AST, *, pkg: str) -> list[str]:
+    """Collect project imports inside ``if TYPE_CHECKING:`` blocks."""
+    imported: list[str] = []
+
+    def visit(node: ast.AST, *, in_tc: bool = False) -> None:
+        if isinstance(node, ast.If) and (
+            (isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING")
+            or (isinstance(node.test, ast.Attribute) and node.test.attr == "TYPE_CHECKING")
+        ):
+            for child in node.body:
+                visit(child, in_tc=True)
+            for child in node.orelse:
+                visit(child, in_tc=in_tc)
+            return
+        if in_tc:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported.append(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                base = node.module or ""
+                if node.level:
+                    parts = pkg.split(".") if pkg else []
+                    up = node.level - 1
+                    if up:
+                        parts = parts[:-up] if up <= len(parts) else []
+                    base = ".".join([*parts, *([base] if base else [])])
+                if base:
+                    imported.append(base)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            imported.append(f"{base}.{alias.name}")
+        for child in ast.iter_child_nodes(node):
+            visit(child, in_tc=in_tc)
+
+    visit(tree)
+    return imported
+
+
+def _find_module_level_mutable_state_violations(
+    tree: ast.Module,
+    rel_path: str,
+) -> list[str]:
+    """Reject module-level ContextVars, Locks, PortSlot instances, and mutable containers in ua_kernel/ports."""
+    violations: list[str] = []
+    forbidden_ctors = frozenset(
+        {"ContextVar", "Lock", "RLock", "Event", "Semaphore", "PortSlot", "dict", "list", "set"}
+    )
+    for stmt in tree.body:
+        value: ast.expr | None = None
+        target_name: str | None = None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            target_name = stmt.targets[0].id
+            value = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            target_name = stmt.target.id
+            value = stmt.value
+        if target_name is None or value is None or target_name == "__all__":
+            continue
+        if isinstance(value, (ast.Dict, ast.List, ast.Set)):
+            violations.append(
+                f"{rel_path}:{stmt.lineno} module-level mutable container {target_name}"
+            )
+        elif isinstance(value, ast.Call):
+            fn = ast.unparse(value.func).rsplit(".", 1)[-1]
+            if fn in forbidden_ctors:
+                violations.append(
+                    f"{rel_path}:{stmt.lineno} module-level mutable object {target_name} = {fn}(...)"
+                )
+    return violations
+
+
+def test_ua_kernel_ports_protocols_stay_narrow_and_public() -> None:
+    """Every Protocol in ua_kernel/ports/ has <=10 members, zero private names, zero upward imports, and zero state."""
+    ports_dir = REPO_ROOT / "ua_kernel" / "ports"
+    assert ports_dir.is_dir(), "ua_kernel/ports/ package missing"
+    trees_by_rel = {
+        path.relative_to(REPO_ROOT).as_posix(): _parsed_ast(path)
+        for path in sorted(ports_dir.rglob("*.py"))
+    }
+    violations = _find_ua_kernel_agent_role_protocol_violations(trees_by_rel)
+    assert violations == [], "ua_kernel/ports Protocol violation(s):\n" + "\n".join(violations)
+
+    state_violations: list[str] = []
+    for rel, tree in sorted(trees_by_rel.items()):
+        state_violations.extend(_find_module_level_mutable_state_violations(tree, rel))
+    port_slot_path = REPO_ROOT / "ua_kernel" / "port_slot.py"
+    assert port_slot_path.is_file(), "ua_kernel/port_slot.py missing"
+    state_violations.extend(
+        _find_module_level_mutable_state_violations(_parsed_ast(port_slot_path), "ua_kernel/port_slot.py")
+    )
+    assert state_violations == [], "Mutable module state in ua_kernel ports/slot:\n" + "\n".join(
+        state_violations
+    )
+
+    # Consumer-layer port-Protocol modules obey the same A1 <=10 member & zero-private-name cap.
+    consumer_port_protocol_files = (
+        "access_control/_ports.py",
+        "access_control/execution_control_port.py",
+        "access_control/change_service_ports.py",
+        "custom_agents/_agent_service_ports.py",
+        "custom_agents/_coordination_ports.py",
+        "custom_agents/_task_runtime_ports.py",
+        "custom_messages/contracts/tool_catalog_view.py",
+        "secure_tools/_ports.py",
+    )
+    consumer_trees = {
+        rel: _parsed_ast(REPO_ROOT / rel) for rel in consumer_port_protocol_files
+    }
+    consumer_violations = _find_ua_kernel_agent_role_protocol_violations(consumer_trees)
+    assert consumer_violations == [], "Consumer-layer port Protocol violation(s):\n" + "\n".join(
+        consumer_violations
+    )
+
+    # C60: Enforce shrink-only lower-layer mutable-state ceiling across ALL ua_kernel/** and custom_messages/**.
+    frozen_lower_layer_mutable_state: dict[str, int] = {
+        "custom_messages/contracts/access_v2.py": 3,
+        "custom_messages/contracts/control_v1.py": 2,
+        "custom_messages/endpoints.py": 1,
+        "custom_messages/wire/kinds.py": 6,
+        "custom_messages/wire/models.py": 1,
+        "custom_messages/wire/queues.py": 8,
+        "custom_messages/wire/trust.py": 1,
+        "ua_kernel/auth_methods.py": 1,
+        "ua_kernel/conversation_delivery_states.py": 1,
+        "ua_kernel/instance_layout.py": 2,
+        "ua_kernel/knowledge/sensitive_content.py": 1,
+        "ua_kernel/provider_errors.py": 1,
+        "ua_kernel/transfer/titles.py": 3,
+    }
+    observed_lower_mutable: dict[str, int] = {}
+    for pkg in ("ua_kernel", "custom_messages"):
+        for path in sorted((REPO_ROOT / pkg).rglob("*.py")):
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            hits = _find_module_level_mutable_state_violations(_parsed_ast(path), rel)
+            if hits:
+                observed_lower_mutable[rel] = len(hits)
+    _assert_shrink_only_counts(
+        observed_lower_mutable,
+        frozen_lower_layer_mutable_state,
+        label="lower-layer (ua_kernel/custom_messages) module-level mutable state",
+    )
+
+    # C60: Pin every OS-process-exec module to its exact architectural DP layer (no cross-layer moves).
+    from tests.layer_order_map import EXPLICIT_MODULE_DP, SINGLE_DP_PACKAGE_MAP
+
+    pinned_os_exec_dps: dict[str, str] = {
+        "access_control.cedar": "DP5",
+        "assistant_gateway.interactive_apps.photon": "DP1",
+        "assistant_gateway.onboarding_web.provider_process": "DP1",
+        "assistant_gateway.onboarding_web.server": "DP1",
+        "custom_agents.skill_repository": "DP7a",
+        "custom_agents.tool_script_runtime": "DP7a",
+        "custom_tools.code_sandbox": "DP7s",
+        "custom_tools.code_sandbox_exec": "DP7s",
+        "custom_tools.non_interactive_shell": "DP7s",
+        "custom_tools.openshell_sandboxes": "DP7s",
+        "custom_tools.shell_execution": "DP7s",
+        "docker.distrust_compromised_roots": "DPc",
+        "docker.launch_headless": "DPc",
+        "docker.message_hosts": "DPc",
+        "docker.nats_service": "DP9s",
+        "docker.run_bundle": "DPc",
+        "instance_upgrades.gateway_work": "DP10",
+        "runtime_hosting.builds": "DP7s",
+        "runtime_hosting.execution_adapters": "DP7s",
+        "runtime_hosting.kubernetes": "DP7s",
+        "runtime_hosting.ssh": "DP7s",
+        "runtime_hosting.ssh_credentials": "DP7s",
+        "runtime_hosting.ssh_operations": "DP7s",
+        "secure_tool_broker.auth_flows": "DP6",
+        "secure_tool_broker.bitwarden_cli": "DP6",
+        "secure_tool_broker.cli_process": "DP6",
+        "secure_tool_broker.credential_catalog": "DP6",
+        "secure_tool_broker.credential_sources.bitwarden": "DP6",
+        "secure_tool_broker.credential_sources.keepass": "DP6",
+        "secure_tool_broker.credential_sources.onepassword": "DP6",
+        "secure_tool_broker.credential_sources.vault": "DP6",
+        "secure_tool_broker.credential_state_store": "DP6",
+        "secure_tool_broker.executors": "DP6",
+        "secure_tool_broker.google_workspace": "DP6",
+        "secure_tool_broker.installed_clis": "DP6",
+        "secure_tool_broker.mcp_hosting_runtime": "DP6",
+        "secure_tool_broker.sealbox_cli": "DP6",
+    }
+    assert set(pinned_os_exec_dps) == set(FROZEN_OS_PROCESS_EXEC_MODULES), (
+        "OS-process-exec DP pin map out of sync with FROZEN_OS_PROCESS_EXEC_MODULES"
+    )
+    os_exec_dp_drifts: list[str] = []
+    for mod, expected_dp in sorted(pinned_os_exec_dps.items()):
+        actual_dp = EXPLICIT_MODULE_DP.get(mod) or SINGLE_DP_PACKAGE_MAP.get(mod.split(".")[0], "UNKNOWN")
+        if actual_dp != expected_dp:
+            os_exec_dp_drifts.append(f"{mod}: expected {expected_dp}, got {actual_dp}")
+    assert not os_exec_dp_drifts, "OS process execution moved across DP layers:\n" + "\n".join(os_exec_dp_drifts)
+
+
+def test_cross_layer_edges_respect_layer_order() -> None:
+    """Enforce exhaustive explicit DP mapping, 19-DP order, 45-package order, and TYPE_CHECKING order (C05)."""
+    from tests.layer_order_map import (
+        DP_LAYER_INDEX,
+        EXPLICIT_MODULE_DP,
+        FROZEN_UPWARD_DP_EDGES,
+        FROZEN_UPWARD_PACKAGE_EDGES,
+        FROZEN_UPWARD_TYPE_CHECKING_EDGES,
+        MULTI_DP_PACKAGES,
+        PACKAGE_LAYER_INDEX,
+        SINGLE_DP_PACKAGE_MAP,
+    )
+
+    modules = _production_module_map()
+
+    # 1. Exhaustive mapping: no unlisted production module, no stale explicit entry, no unknown DP/package.
+    stale_explicit = sorted(set(EXPLICIT_MODULE_DP) - set(modules))
+    assert not stale_explicit, f"Stale EXPLICIT_MODULE_DP entries — remove: {stale_explicit}"
+
+    unmapped_modules: list[str] = []
+    unmapped_packages: set[str] = set()
+    module_dp: dict[str, str] = {}
+    for mod in sorted(modules):
+        top = mod.split(".", 1)[0]
+        if top not in PACKAGE_LAYER_INDEX:
+            unmapped_packages.add(top)
+        if mod in EXPLICIT_MODULE_DP:
+            dp = EXPLICIT_MODULE_DP[mod]
+        elif top in MULTI_DP_PACKAGES:
+            unmapped_modules.append(mod)
+            continue
+        elif top in SINGLE_DP_PACKAGE_MAP:
+            dp = SINGLE_DP_PACKAGE_MAP[top]
+        else:
+            unmapped_modules.append(mod)
+            continue
+        assert dp in DP_LAYER_INDEX, f"Unknown DP {dp!r} for module {mod!r}"
+        module_dp[mod] = dp
+
+    assert not unmapped_packages, f"Top-level package(s) missing from PACKAGE_LAYER_ORDER: {sorted(unmapped_packages)}"
+    assert not unmapped_modules, (
+        "Production module(s) missing from EXPLICIT_MODULE_DP / SINGLE_DP_PACKAGE_MAP "
+        f"(no silent prefix fallback allowed): {unmapped_modules}"
+    )
+
+    # 2. Runtime cross-DP and cross-package upward edges (exact shrink-only toward 0).
+    graph = _runtime_module_graph()
+    actual_up_dp: set[tuple[str, str]] = set()
+    actual_up_pkg: set[tuple[str, str]] = set()
+    for src, targets in graph.items():
+        src_dp = module_dp[src]
+        src_pkg = src.split(".", 1)[0]
+        for dst in targets:
+            dst_dp = module_dp[dst]
+            dst_pkg = dst.split(".", 1)[0]
+            if src_dp != dst_dp and DP_LAYER_INDEX[dst_dp] > DP_LAYER_INDEX[src_dp]:
+                actual_up_dp.add((src, dst))
+            if src_pkg != dst_pkg and PACKAGE_LAYER_INDEX[dst_pkg] > PACKAGE_LAYER_INDEX[src_pkg]:
+                actual_up_pkg.add((src, dst))
+
+    new_up_dp = sorted(actual_up_dp - FROZEN_UPWARD_DP_EDGES)
+    assert not new_up_dp, f"New upward cross-DP edge(s) introduced: {new_up_dp[:25]}"
+    resolved_up_dp = sorted(FROZEN_UPWARD_DP_EDGES - actual_up_dp)
+    assert not resolved_up_dp, (
+        f"Resolved upward cross-DP edge(s) — shrink FROZEN_UPWARD_DP_EDGES ({len(resolved_up_dp)}): "
+        f"{resolved_up_dp[:25]}"
+    )
+
+    new_up_pkg = sorted(actual_up_pkg - FROZEN_UPWARD_PACKAGE_EDGES)
+    assert not new_up_pkg, f"New upward cross-package edge(s) introduced: {new_up_pkg[:25]}"
+    resolved_up_pkg = sorted(FROZEN_UPWARD_PACKAGE_EDGES - actual_up_pkg)
+    assert not resolved_up_pkg, (
+        f"Resolved upward cross-package edge(s) — shrink FROZEN_UPWARD_PACKAGE_EDGES ({len(resolved_up_pkg)}): "
+        f"{resolved_up_pkg[:25]}"
+    )
+
+    # 3. TYPE_CHECKING upward imports: strictly 0 in ua_kernel, shrink-only elsewhere.
+    ua_kernel_tc_violations: list[tuple[str, str]] = []
+    actual_up_tc: set[tuple[str, str]] = set()
+    for mod, path in sorted(modules.items()):
+        pkg = mod if path.name == "__init__.py" else (mod.rsplit(".", 1)[0] if "." in mod else "")
+        src_dp = module_dp[mod]
+        src_pkg = mod.split(".", 1)[0]
+        for imported in _collect_type_checking_imports(_parsed_ast(path), pkg=pkg):
+            target = _resolve_known_module(imported, modules)
+            if not target or target == mod:
+                continue
+            dst_dp = module_dp[target]
+            dst_pkg = target.split(".", 1)[0]
+            is_upward = (src_dp != dst_dp and DP_LAYER_INDEX[dst_dp] > DP_LAYER_INDEX[src_dp]) or (
+                src_pkg != dst_pkg and PACKAGE_LAYER_INDEX[dst_pkg] > PACKAGE_LAYER_INDEX[src_pkg]
+            )
+            if not is_upward:
+                continue
+            if src_pkg == "ua_kernel":
+                ua_kernel_tc_violations.append((mod, target))
+            else:
+                actual_up_tc.add((mod, target))
+
+    assert not ua_kernel_tc_violations, f"ua_kernel has upward TYPE_CHECKING import(s): {ua_kernel_tc_violations}"
+    new_up_tc = sorted(actual_up_tc - FROZEN_UPWARD_TYPE_CHECKING_EDGES)
+    assert not new_up_tc, f"New upward TYPE_CHECKING edge(s) introduced: {new_up_tc[:25]}"
+    resolved_up_tc = sorted(FROZEN_UPWARD_TYPE_CHECKING_EDGES - actual_up_tc)
+    assert not resolved_up_tc, (
+        f"Resolved upward TYPE_CHECKING edge(s) — shrink FROZEN_UPWARD_TYPE_CHECKING_EDGES: {resolved_up_tc[:25]}"
+    )
+
+
+def _find_dynamic_import_uses(tree: ast.Module) -> set[str]:
+    """Find calls or references to dynamic import helpers, tracking import aliases (C11)."""
+    fn_aliases: dict[str, str] = {"__import__": "__import__"}
+    mod_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in _DYNAMIC_IMPORT_TARGET_MODULES or alias.name.startswith("importlib."):
+                    mod_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if node.module in _DYNAMIC_IMPORT_TARGET_MODULES or node.module.startswith("importlib"):
+                for alias in node.names:
+                    if alias.name in _DYNAMIC_IMPORT_TARGET_FUNCS:
+                        fn_aliases[alias.asname or alias.name] = alias.name
+                    elif alias.name == "util" and node.module == "importlib":
+                        mod_aliases.add(alias.asname or alias.name)
+
+    hits: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in fn_aliases:
+                hits.add(fn_aliases[node.func.id])
+            elif isinstance(node.func, ast.Attribute) and node.func.attr in _DYNAMIC_IMPORT_TARGET_FUNCS:
+                base = ast.unparse(node.func.value)
+                if (
+                    base in mod_aliases
+                    or base in _DYNAMIC_IMPORT_TARGET_MODULES
+                    or any(base.startswith(ma + ".") for ma in mod_aliases)
+                ):
+                    hits.add(node.func.attr)
+        elif isinstance(node, ast.Attribute) and node.attr in _DYNAMIC_IMPORT_TARGET_FUNCS:
+            base = ast.unparse(node.value)
+            if (
+                base in mod_aliases
+                or base in _DYNAMIC_IMPORT_TARGET_MODULES
+                or any(base.startswith(ma + ".") for ma in mod_aliases)
+            ):
+                hits.add(node.attr)
+        elif isinstance(node, ast.Name) and node.id in fn_aliases and isinstance(node.ctx, ast.Load):
+            hits.add(fn_aliases[node.id])
+    return hits
+
+
+def test_dynamic_imports_are_confined_to_entry_points_and_allowlist() -> None:
+    """Forbid unapproved dynamic-import helpers in non-DPc library packages, alias-aware (C05, C11)."""
+    from tests.layer_order_map import EXPLICIT_MODULE_DP, SINGLE_DP_PACKAGE_MAP
+
+    seen_library: set[tuple[str, str]] = set()
+    for mod, path in sorted(_production_module_map().items()):
+        dp = EXPLICIT_MODULE_DP.get(mod) or SINGLE_DP_PACKAGE_MAP.get(mod.split(".", 1)[0])
+        if dp == "DPc":
+            continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        for target_fn in _find_dynamic_import_uses(_parsed_ast(path)):
+            seen_library.add((rel, target_fn))
+    new_sites = sorted(seen_library - _FROZEN_LIBRARY_DYNAMIC_IMPORT_SITES)
+    assert not new_sites, f"New dynamic import site(s) outside DPc entry points: {new_sites}"
+    stale_sites = sorted(_FROZEN_LIBRARY_DYNAMIC_IMPORT_SITES - seen_library)
+    assert not stale_sites, f"Stale _FROZEN_LIBRARY_DYNAMIC_IMPORT_SITES entries — remove: {stale_sites}"
+
+
+def test_runtime_wiring_has_zero_library_importers() -> None:
+    """Only DPc entry points may import runtime_wiring, and runtime_wiring must never import docker (C05)."""
+    graph = _runtime_module_graph()
+    offenders: list[tuple[str, str]] = []
+    docker_edges: list[tuple[str, str]] = []
+    for src, targets in sorted(graph.items()):
+        if src == "runtime_wiring" or src.startswith("runtime_wiring."):
+            for dst in sorted(targets):
+                if dst == "docker" or dst.startswith("docker."):
+                    docker_edges.append((src, dst))
+            continue
+        if src in _ALLOWED_RUNTIME_WIRING_IMPORTERS:
+            continue
+        for dst in sorted(targets):
+            if dst == "runtime_wiring" or dst.startswith("runtime_wiring."):
+                offenders.append((src, dst))
+    assert not offenders, f"Library module(s) import runtime_wiring: {offenders}"
+    assert not docker_edges, f"runtime_wiring imports docker (creates cycle with launchers): {docker_edges}"
+
+
+def test_dpc_overrides_have_only_entry_point_importers() -> None:
+    """Every DPc-mapped module inside a non-DPc package has zero non-DPc importers (C12)."""
+    from tests.layer_order_map import EXPLICIT_MODULE_DP, SINGLE_DP_PACKAGE_MAP
+
+    graph = _runtime_module_graph()
+    dpc_entry_pkgs = frozenset({"assistant_cli", "runtime_wiring", "strands_main", "vulture_whitelist"})
+    offenders: list[tuple[str, str]] = []
+    for mod, dp in sorted(EXPLICIT_MODULE_DP.items()):
+        if dp != "DPc":
+            continue
+        if mod.split(".", 1)[0] in dpc_entry_pkgs:
+            continue
+        for src, targets in sorted(graph.items()):
+            if mod not in targets:
+                continue
+            src_dp = EXPLICIT_MODULE_DP.get(src) or SINGLE_DP_PACKAGE_MAP.get(src.split(".", 1)[0])
+            if src_dp != "DPc":
+                offenders.append((src, mod))
+    assert not offenders, f"Non-DPc module(s) import DPc entry-point override(s): {offenders}"
+
+
+def _resolve_port_slot_aliases(tree: ast.Module) -> tuple[set[str], set[str]]:
+    """Return (direct_PortSlot_aliases, module_aliases_for_port_slot) in a module (C09)."""
+    direct: set[str] = set()
+    mod_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "ua_kernel.port_slot":
+                    mod_aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "ua_kernel.port_slot":
+            for alias in node.names:
+                if alias.name == "PortSlot":
+                    direct.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "ua_kernel":
+            for alias in node.names:
+                if alias.name == "port_slot":
+                    mod_aliases.add(alias.asname or alias.name)
+    return direct, mod_aliases
+
+
+def _is_port_slot_call(call: ast.Call, direct: set[str], mod_aliases: set[str]) -> bool:
+    func = call.func
+    if isinstance(func, ast.Subscript):
+        func = func.value
+    if isinstance(func, ast.Name) and func.id in direct:
+        return True
+    if isinstance(func, ast.Attribute) and func.attr == "PortSlot":
+        base = ast.unparse(func.value)
+        if base in mod_aliases or base == "ua_kernel.port_slot":
+            return True
+    return False
+
+
+def _extract_literal_process_kinds(expr: ast.expr) -> set[str] | None:
+    """Extract ProcessKind member names from a literal frozenset({ProcessKind.X, ...}) expression."""
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "frozenset"
+        and len(expr.args) == 1
+        and isinstance(expr.args[0], (ast.Set, ast.Tuple, ast.List))
+    ):
+        elts = expr.args[0].elts
+    elif isinstance(expr, (ast.Set, ast.Tuple, ast.List)):
+        elts = expr.elts
+    else:
+        return None
+    names: set[str] = set()
+    for elt in elts:
+        if isinstance(elt, ast.Attribute) and isinstance(elt.value, ast.Name) and elt.value.id == "ProcessKind":
+            names.add(elt.attr)
+        else:
+            return None
+    return names
+
+
+def _ancestor_packages(module_name: str, graph: dict[str, set[str]]) -> tuple[str, ...]:
+    """Return every parent package module present in ``graph`` whose ``__init__.py`` Python runs first (F2)."""
+    parts = module_name.split(".")
+    ancestors: list[str] = []
+    for idx in range(1, len(parts)):
+        pkg = ".".join(parts[:idx])
+        if pkg in graph:
+            ancestors.append(pkg)
+    return tuple(ancestors)
+
+
+def _with_ancestor_package_edges(graph: dict[str, set[str]]) -> dict[str, set[str]]:
+    """Augment a module graph with implicit parent-package ``__init__.py`` edges for reachability checks (F2)."""
+    augmented: dict[str, set[str]] = {}
+    for mod, deps in graph.items():
+        expanded = set(deps)
+        expanded.update(_ancestor_packages(mod, graph))
+        for dep in deps:
+            expanded.update(_ancestor_packages(dep, graph))
+        expanded.discard(mod)
+        augmented[mod] = expanded
+    return augmented
+
+
+def _transitive_closure(graph: dict[str, set[str]], seeds: tuple[str, ...]) -> set[str]:
+    """Compute transitive import reachability including implicit parent-package ``__init__.py`` edges (F2, F3)."""
+    missing_seeds = sorted(seed for seed in seeds if seed not in graph)
+    assert not missing_seeds, f"Reachability seed module(s) do not exist in graph: {missing_seeds}"
+    reach_graph = _with_ancestor_package_edges(graph)
+    visited: set[str] = set()
+    stack = list(seeds)
+    while stack:
+        current = stack.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        for nxt in reach_graph.get(current, ()):
+            if nxt not in visited:
+                stack.append(nxt)
+    return visited
+
+
+def test_every_port_slot_is_registered_in_runtime_wiring() -> None:
+    """Enforce alias-aware PortSlot module-scope declaration, non-empty required_for, registration, and reachability (C01, C09, C71)."""
+    import inspect
+
+    from runtime_wiring import ALL_PORT_SLOTS
+    from runtime_wiring.bootstrap import _ALL_GROUP_LOADERS
+
+    declared_slots: dict[str, tuple[str, set[str]]] = {}
+    slot_var_by_name: dict[str, tuple[str, str]] = {}
+    nested_violations: list[str] = []
+
+    for mod, path in sorted(_production_module_map().items()):
+        if mod == "ua_kernel.port_slot":
+            continue
+        tree = _parsed_ast(path)
+        direct, mod_aliases = _resolve_port_slot_aliases(tree)
+        if not direct and not mod_aliases:
+            continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+
+        top_level_calls: set[int] = set()
+        for stmt in tree.body:
+            target_name: str | None = None
+            value: ast.expr | None = None
+            if isinstance(stmt, ast.Assign):
+                value = stmt.value
+                if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    target_name = stmt.targets[0].id
+            elif isinstance(stmt, ast.AnnAssign):
+                value = stmt.value
+                if isinstance(stmt.target, ast.Name):
+                    target_name = stmt.target.id
+            if not isinstance(value, ast.Call) or not _is_port_slot_call(value, direct, mod_aliases):
+                continue
+            top_level_calls.add(id(value))
+            slot_name: str | None = None
+            if value.args and isinstance(value.args[0], ast.Constant) and isinstance(value.args[0].value, str):
+                slot_name = value.args[0].value
+            required_kinds: set[str] | None = None
+            for kw in value.keywords:
+                if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                    slot_name = kw.value.value
+                elif kw.arg == "required_for":
+                    required_kinds = _extract_literal_process_kinds(kw.value)
+            assert slot_name, f"{rel}:{stmt.lineno} PortSlot missing string literal name"
+            assert required_kinds, (
+                f"{rel}:{stmt.lineno} PortSlot {slot_name!r} must specify a non-empty literal "
+                "frozenset({ProcessKind.X, ...}) for required_for"
+            )
+            assert slot_name not in declared_slots, f"Duplicate PortSlot name {slot_name!r}"
+            declared_slots[slot_name] = (mod, required_kinds)
+            if target_name is not None:
+                slot_var_by_name[slot_name] = (mod, target_name)
+
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and id(node) not in top_level_calls
+                and _is_port_slot_call(node, direct, mod_aliases)
+            ):
+                nested_violations.append(f"{rel}:{node.lineno} PortSlot constructed outside module scope")
+
+    assert not nested_violations, "PortSlot construction outside module scope:\n" + "\n".join(nested_violations)
+
+    registered_names = {slot.name for slot in ALL_PORT_SLOTS}
+    assert len(registered_names) == len(ALL_PORT_SLOTS), "Duplicate PortSlot entry in ALL_PORT_SLOTS"
+    missing = sorted(set(declared_slots) - registered_names)
+    assert not missing, f"PortSlot(s) missing from runtime_wiring.bootstrap.ALL_PORT_SLOTS: {missing}"
+    stale = sorted(registered_names - set(declared_slots))
+    assert not stale, f"Stale PortSlot(s) in runtime_wiring.bootstrap.ALL_PORT_SLOTS: {stale}"
+
+    # Reachability check (C09, C16, C20): any process kind whose transitive import closure reaches a
+    # slot-declaring module must appear in that slot's required_for (or explicit allowlist).
+    modules = _production_module_map()
+    script_modules = _script_module_map()
+    graph_with_scripts = _graph_with_scripts(modules, script_modules, _runtime_module_graph())
+    reachability_gaps: list[str] = []
+    used_allowlist: set[tuple[str, str]] = set()
+    for kind_name, seeds in sorted(_PROCESS_KIND_REACHABILITY_SEEDS.items()):
+        closure = _transitive_closure(graph_with_scripts, seeds)
+        for slot_name, (slot_mod, declared_kinds) in sorted(declared_slots.items()):
+            if slot_mod not in closure or kind_name in declared_kinds:
+                continue
+            if (slot_name, kind_name) in _PORT_SLOT_UNREACHABLE_ALLOWLIST:
+                used_allowlist.add((slot_name, kind_name))
+                continue
+            reachability_gaps.append(
+                f"ProcessKind.{kind_name} transitively imports {slot_mod} which declares "
+                f"PortSlot {slot_name!r}, but {kind_name} is missing from required_for"
+            )
+    assert not reachability_gaps, "PortSlot required_for reachability gap(s):\n" + "\n".join(reachability_gaps)
+    stale_allowlist = sorted(set(_PORT_SLOT_UNREACHABLE_ALLOWLIST) - used_allowlist)
+    assert not stale_allowlist, f"Stale _PORT_SLOT_UNREACHABLE_ALLOWLIST entries — remove: {stale_allowlist}"
+
+    # Adapter-following per-slot reachability check (C71): for every slot bound for kind K,
+    # also follow the project modules its runtime_wiring adapter imports lazily inside its
+    # methods. Any PortSlot referenced/required inside that expanded closure must list K in
+    # required_for or appear in _ADAPTER_REACHABLE_PORT_SLOT_ALLOWLIST with a rationale.
+    for loader in _ALL_GROUP_LOADERS:
+        _, binder = loader()
+        binder(None)
+
+    defs_cache: dict[Path, dict[str, ast.AST]] = {}
+    slot_to_adapter_imports: dict[str, set[str]] = {}
+    for slot in ALL_PORT_SLOTS:
+        impl = slot.require()
+        obj = impl if inspect.isfunction(impl) or inspect.isclass(impl) else type(impl)
+        src_file = inspect.getsourcefile(obj)
+        assert src_file is not None, f"Could not locate source file for adapter of {slot.name!r}"
+        src_path = Path(src_file).resolve()
+        if src_path not in defs_cache:
+            wtree = _parsed_ast(src_path)
+            defs_cache[src_path] = {
+                stmt.name: stmt
+                for stmt in wtree.body
+                if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+        adapter_node = defs_cache[src_path][obj.__name__]
+        adapter_mods: set[str] = set()
+        for node in ast.walk(adapter_node):
+            if isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                if node.module in modules:
+                    adapter_mods.add(node.module)
+                for alias in node.names:
+                    sub = f"{node.module}.{alias.name}"
+                    if sub in modules:
+                        adapter_mods.add(sub)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in modules:
+                        adapter_mods.add(alias.name)
+        slot_to_adapter_imports[slot.name] = adapter_mods
+
+    by_decl_and_var = {v: k for k, v in slot_var_by_name.items()}
+    by_var_only: dict[str, list[str]] = {}
+    for sname, (_dmod, vname) in slot_var_by_name.items():
+        by_var_only.setdefault(vname, []).append(sname)
+
+    mod_used_slots: dict[str, set[str]] = {}
+    for mod, path in {**modules, **script_modules}.items():
+        tree = _parsed_ast(path)
+        used: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                for alias in node.names:
+                    hit = by_decl_and_var.get((node.module, alias.name))
+                    if hit:
+                        used.add(hit)
+                    elif node.module in ("ua_kernel.ports", "custom_agents._ports"):
+                        for cand in by_var_only.get(alias.name, ()):
+                            if slot_var_by_name[cand][0].startswith(node.module):
+                                used.add(cand)
+            elif isinstance(node, ast.Attribute) and node.attr == "require":
+                if isinstance(node.value, ast.Name) and node.value.id in by_var_only:
+                    for cand in by_var_only[node.value.id]:
+                        if slot_var_by_name[cand][0] == mod:
+                            used.add(cand)
+                elif isinstance(node.value, ast.Attribute) and node.value.attr in by_var_only:
+                    for cand in by_var_only[node.value.attr]:
+                        used.add(cand)
+        if used:
+            mod_used_slots[mod] = used
+
+    adapter_gaps: list[str] = []
+    used_adapter_allowlist: set[tuple[str, str]] = set()
+    for kind_name, seeds in sorted(_PROCESS_KIND_REACHABILITY_SEEDS.items()):
+        expanded_seeds: set[str] = set(seeds)
+        for slot_name, (_slot_mod, declared_kinds) in declared_slots.items():
+            if kind_name in declared_kinds:
+                expanded_seeds.update(slot_to_adapter_imports[slot_name])
+        expanded_closure = _transitive_closure(graph_with_scripts, tuple(sorted(expanded_seeds)))
+        referenced_slots: set[str] = set()
+        for reached_mod in expanded_closure:
+            referenced_slots.update(mod_used_slots.get(reached_mod, ()))
+        for slot_name in sorted(referenced_slots):
+            _slot_mod, declared_kinds = declared_slots[slot_name]
+            if kind_name in declared_kinds:
+                continue
+            if (slot_name, kind_name) in _ADAPTER_REACHABLE_PORT_SLOT_ALLOWLIST:
+                used_adapter_allowlist.add((slot_name, kind_name))
+                continue
+            adapter_gaps.append(
+                f"ProcessKind.{kind_name} reaches PortSlot {slot_name!r} through bound adapter "
+                f"method imports, but {kind_name} is missing from required_for"
+            )
+    assert not adapter_gaps, (
+        "Adapter-following PortSlot required_for reachability gap(s):\n" + "\n".join(adapter_gaps)
+    )
+    stale_adapter_allowlist = sorted(set(_ADAPTER_REACHABLE_PORT_SLOT_ALLOWLIST) - used_adapter_allowlist)
+    assert not stale_adapter_allowlist, (
+        f"Stale _ADAPTER_REACHABLE_PORT_SLOT_ALLOWLIST entries — remove: {stale_adapter_allowlist}"
+    )
+
+
+def test_no_private_port_slot_impl_access_outside_port_slot() -> None:
+    """Forbid touching private PortSlot._impl outside ua_kernel/port_slot.py; use PortSlot.override() in tests (C44)."""
+    offenders: list[str] = []
+    for path in sorted(REPO_ROOT.rglob("*.py")):
+        if any(part in {".git", ".venv", "__pycache__", "target", "node_modules"} for part in path.parts):
+            continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        if rel in {"ua_kernel/port_slot.py", "tests/test_runtime_architecture_boundaries.py"}:
+            continue
+        tree = _parsed_ast(path)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr == "_impl":
+                offenders.append(f"{rel}:{node.lineno} accesses ._impl")
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "setattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and node.args[1].value == "_impl"
+            ):
+                offenders.append(f"{rel}:{node.lineno} monkeypatches '_impl'")
+    assert offenders == [], "Use PortSlot.override() instead of accessing private _impl:\n" + "\n".join(offenders)
+
+
+def _script_module_map() -> dict[str, Path]:
+    """Return ``scripts.<stem> -> Path`` for tracked/unignored top-level Python scripts."""
+    scripts_dir = REPO_ROOT / "scripts"
+    return {
+        f"scripts.{path.stem}": path
+        for path in _project_python_files()
+        if path.parent == scripts_dir and path.name != "__init__.py"
+    }
+
+
+def _graph_with_scripts(
+    modules: dict[str, Path],
+    script_modules: dict[str, Path],
+    runtime_graph: dict[str, set[str]],
+) -> dict[str, set[str]]:
+    """Extend ``runtime_graph`` with ``scripts.*`` nodes, preserving script-to-script edges (C20)."""
+    all_modules = {**modules, **script_modules}
+    combined = dict(runtime_graph)
+    for smod, spath in script_modules.items():
+        imps = _collect_imports_from_tree(_parsed_ast(spath), pkg="scripts", include_lazy=True)
+        combined[smod] = {
+            target for imp in imps if (target := _resolve_known_module(imp, all_modules))
+        }
+    return combined
+
+
+def _find_allowlisted_main_slot_leaks(
+    graph: dict[str, set[str]],
+    allowlisted: tuple[str, ...],
+    slot_modules: set[str],
+) -> list[str]:
+    """Return any allowlisted __main__ module or script whose transitive closure reaches a PortSlot module."""
+    leaks: list[str] = []
+    for mod in sorted(allowlisted):
+        closure = _transitive_closure(graph, (mod,))
+        reached = sorted(closure & slot_modules)
+        if reached:
+            leaks.append(f"{mod} transitively reaches PortSlot module(s): {reached}")
+    return leaks
+
+
+def test_process_entry_points_wire_ports_before_serving() -> None:
+    """Every real process entry point (including wired operator scripts) must wire ports before serving (C08, C16)."""
+    modules = {**_production_module_map(), **_script_module_map()}
+    for mod_name, entry_fn_name, prepare_fn_name, expected_wire_fn, _kind_name in _REQUIRED_ENTRY_POINT_WIRING:
+        assert mod_name in modules, f"Entry-point module {mod_name!r} missing"
+        tree = _parsed_ast(modules[mod_name])
+        funcs = {
+            node.name: node
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        assert prepare_fn_name in funcs, f"{mod_name}.{prepare_fn_name} missing"
+        assert entry_fn_name in funcs, f"{mod_name}.{entry_fn_name} missing"
+
+        # 1. Verify prepare helper calls expected wire_<kind>_ports().
+        prepare_calls = {
+            ast.unparse(sub.func).rsplit(".", 1)[-1]
+            for sub in ast.walk(funcs[prepare_fn_name])
+            if isinstance(sub, ast.Call)
+        }
+        assert expected_wire_fn in prepare_calls, (
+            f"{mod_name}.{prepare_fn_name} does not call {expected_wire_fn}()"
+        )
+
+        # 2. Verify entry function calls prepare_fn_name before any await, service start, or subcommand dispatch.
+        entry_node = funcs[entry_fn_name]
+        body = list(entry_node.body)
+        if (
+            body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
+            body = body[1:]
+
+        prepare_stmt_idx: int | None = None
+        for idx, stmt in enumerate(body):
+            called = {
+                ast.unparse(sub.func).rsplit(".", 1)[-1]
+                for sub in ast.walk(stmt)
+                if isinstance(sub, ast.Call)
+            }
+            if prepare_fn_name in called:
+                prepare_stmt_idx = idx
+                break
+        assert prepare_stmt_idx is not None, (
+            f"{mod_name}.{entry_fn_name} never calls {prepare_fn_name}()"
+        )
+        # No await, loop, or service-launch statement may precede the prepare call.
+        for earlier in body[:prepare_stmt_idx]:
+            for sub in ast.walk(earlier):
+                assert not isinstance(sub, ast.Await), (
+                    f"{mod_name}.{entry_fn_name} awaits before calling {prepare_fn_name}()"
+                )
+        # For assistant_cli.main, _prepare_cli_process runs immediately after parse_args(),
+        # and _prepare_team_transfer_process runs in the dedicated `team` branch before dispatch.
+        if (mod_name, entry_fn_name, prepare_fn_name) == ("assistant_cli", "main", "_prepare_cli_process"):
+            assert prepare_stmt_idx <= 2, (
+                f"assistant_cli.main must call _prepare_cli_process() immediately after parse_args() "
+                f"(found at statement index {prepare_stmt_idx})"
+            )
+        elif (mod_name, entry_fn_name, prepare_fn_name) == ("assistant_cli", "main", "_prepare_team_transfer_process"):
+            assert prepare_stmt_idx >= 2
+        else:
+            assert prepare_stmt_idx == 0, (
+                f"{mod_name}.{entry_fn_name} must call {prepare_fn_name}() as its first statement "
+                f"(found at statement index {prepare_stmt_idx})"
+            )
+
+
+def _has_main_block(tree: ast.Module) -> bool:
+    for node in tree.body:
+        if not isinstance(node, ast.If):
+            continue
+        rendered = ast.unparse(node.test)
+        if "__name__" in rendered and "__main__" in rendered:
+            return True
+    return False
+
+
+def test_all_main_and_spawned_children_are_wired_or_allowlisted() -> None:
+    """Every __main__ production module and operator script is either DPc-wired or proven to reach zero PortSlots (C14, C16)."""
+    modules = _production_module_map()
+    script_modules = _script_module_map()
+    wired_modules = {entry[0] for entry in _REQUIRED_ENTRY_POINT_WIRING}
+    main_modules = {mod for mod, path in modules.items() if _has_main_block(_parsed_ast(path))}
+    script_main_modules = {
+        mod for mod, path in script_modules.items() if _has_main_block(_parsed_ast(path))
+    }
+
+    # Collect modules declaring at least one PortSlot.
+    slot_modules: set[str] = set()
+    for mod, path in modules.items():
+        if mod == "ua_kernel.port_slot":
+            continue
+        tree = _parsed_ast(path)
+        direct, mod_aliases = _resolve_port_slot_aliases(tree)
+        if not direct and not mod_aliases:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and _is_port_slot_call(node, direct, mod_aliases):
+                slot_modules.add(mod)
+                break
+
+    unaccounted = sorted(main_modules - wired_modules - set(_STANDALONE_MAIN_MODULE_ALLOWLIST))
+    assert not unaccounted, (
+        "Production __main__ module(s) neither wired in _REQUIRED_ENTRY_POINT_WIRING nor in "
+        f"_STANDALONE_MAIN_MODULE_ALLOWLIST: {unaccounted}"
+    )
+    stale = sorted(set(_STANDALONE_MAIN_MODULE_ALLOWLIST) - main_modules)
+    assert not stale, f"Stale _STANDALONE_MAIN_MODULE_ALLOWLIST entries — remove: {stale}"
+
+    unaccounted_scripts = sorted(
+        script_main_modules - wired_modules - set(_STANDALONE_SCRIPT_MAIN_ALLOWLIST)
+    )
+    assert not unaccounted_scripts, (
+        "Operator script __main__ module(s) neither wired in _REQUIRED_ENTRY_POINT_WIRING nor in "
+        f"_STANDALONE_SCRIPT_MAIN_ALLOWLIST: {unaccounted_scripts}"
+    )
+    stale_scripts = sorted(set(_STANDALONE_SCRIPT_MAIN_ALLOWLIST) - script_main_modules)
+    assert not stale_scripts, f"Stale _STANDALONE_SCRIPT_MAIN_ALLOWLIST entries — remove: {stale_scripts}"
+
+    graph_with_scripts = _graph_with_scripts(modules, script_modules, _runtime_module_graph())
+    slot_leaks = _find_allowlisted_main_slot_leaks(
+        graph_with_scripts,
+        (*_STANDALONE_MAIN_MODULE_ALLOWLIST, *_STANDALONE_SCRIPT_MAIN_ALLOWLIST),
+        slot_modules,
+    )
+    assert not slot_leaks, (
+        "Allowlisted standalone __main__ / operator script reaches PortSlot module(s) without wiring:\n"
+        + "\n".join(slot_leaks)
+    )
+
+
+_DELETED_MODULE_REFERENCES: dict[str, str] = {
+    "custom_agents.turn_action_refusal": "ua_kernel.turn_errors",
+    "custom_agents/turn_action_refusal.py": "ua_kernel/turn_errors.py",
+    "custom_agents.timed_waits": "runtime_settings.timed_wait_rules",
+    "custom_agents/timed_waits.py": "runtime_settings/timed_wait_rules.py",
+    "custom_agents.shared_work_text": "ua_kernel.shared_work_text",
+    "custom_agents/shared_work_text.py": "ua_kernel/shared_work_text.py",
+    "custom_agents.default_tools": "access_catalog.default_tools",
+    "custom_agents/default_tools.py": "access_catalog/default_tools.py",
+    "access_catalog.skill_repository": "access_catalog.skill_manifest",
+    "access_catalog/skill_repository.py": "access_catalog/skill_manifest.py",
+    "ua_kernel.ports.skill_repository": "access_catalog.skill_manifest",
+    "ua_kernel/ports/skill_repository.py": "access_catalog/skill_manifest.py",
+    "ua_kernel.ports.installed_cli": "secure_tools._ports",
+    "ua_kernel/ports/installed_cli.py": "secure_tools/_ports.py",
+    "custom_agents.execution_lanes": "runtime_hosting.execution_lanes",
+    "custom_agents/execution_lanes.py": "runtime_hosting/execution_lanes.py",
+    "custom_agents.tool_use_unwrap": "access_catalog.tool_use_unwrap",
+    "custom_agents/tool_use_unwrap.py": "access_catalog/tool_use_unwrap.py",
+    "custom_agents.tool_call_limits": "access_catalog.tool_call_limits",
+    "custom_agents/tool_call_limits.py": "access_catalog/tool_call_limits.py",
+    "team_services.outcomes": "storage.command_outcomes",
+    "team_services/outcomes.py": "storage/command_outcomes.py",
+    "team_services.ledger_facts": "storage.ledger_facts",
+    "team_services/ledger_facts.py": "storage/ledger_facts.py",
+    "runtime_hosting.ssh_network": "access_control.ssh_network",
+    "runtime_hosting/ssh_network.py": "access_control/ssh_network.py",
+    "runtime_hosting.authorization": "access_control.execution_authorization",
+    "runtime_hosting/authorization.py": "access_control/execution_authorization.py",
+    "custom_agents.agent_instructions": "ua_kernel.agent_instructions",
+    "custom_agents/agent_instructions.py": "ua_kernel/agent_instructions.py",
+    "custom_agents.requester_waits": "runtime_settings.requester_waits",
+    "custom_agents/requester_waits.py": "runtime_settings/requester_waits.py",
+    "custom_agents.thread_records": "storage.thread_records",
+    "custom_agents/thread_records.py": "storage/thread_records.py",
+    "custom_agents.message_routing": "runtime_settings.message_routing",
+    "custom_agents/message_routing.py": "runtime_settings/message_routing.py",
+    "custom_messages.contracts.generated_agent_v1": "custom_agents.team_composition",
+    "custom_messages/contracts/generated_agent_v1.py": "custom_agents/team_composition.py",
+    "custom_agents.task_records": "storage.task_records",
+    "custom_agents/task_records.py": "storage/task_records.py",
+    "custom_agents.task_runtime_state": "storage.task_runtime_state",
+    "custom_agents/task_runtime_state.py": "storage/task_runtime_state.py",
+    "custom_agents.task_wait_limit": "ua_kernel.task_wait_limit",
+    "custom_agents/task_wait_limit.py": "ua_kernel/task_wait_limit.py",
+    "custom_agents.scratch_retention": "storage.scratch_retention",
+    "custom_agents/scratch_retention.py": "storage/scratch_retention.py",
+    "custom_agents.schedule_repair_guidance": "runtime_settings.schedule_repair_guidance",
+    "custom_agents/schedule_repair_guidance.py": "runtime_settings/schedule_repair_guidance.py",
+    "custom_agents.schedule_execution_identity": "access_control.schedule_execution_identity",
+    "custom_agents/schedule_execution_identity.py": "access_control/schedule_execution_identity.py",
+    "custom_agents.runtime_paths": "runtime_settings.runtime_paths",
+    "custom_agents/runtime_paths.py": "runtime_settings/runtime_paths.py",
+    "custom_agents.output_retention": "custom_agents.saved_output_retention",
+    "custom_agents/output_retention.py": "custom_agents/saved_output_retention.py",
+    "custom_agents.task_manager_ports": "storage.task_manager_ports",
+    "custom_agents/task_manager_ports.py": "storage/task_manager_ports.py",
+    "custom_agents.context_engine._ports": "custom_agents._ports",
+    "custom_agents/context_engine/_ports.py": "custom_agents/_ports.py",
+}
+
+
+# C64/C70: Exact-line exemption for Pydantic model docstrings/descriptions fingerprinted by
+# data/schemas/team-transfer/section-contracts.json (schedules/11) and
+# data/schemas/scheduled-workers/v1/ScheduleWorkerBindingV1.schema.json. Changing those
+# description strings would force a spurious transfer format version bump without any wire
+# or schema change; adjacent # comments point readers to the moved module paths. Each entry
+# must match exactly one line so new stale references or dead exemptions fail immediately.
+_FINGERPRINTED_SCHEMA_DOCSTRING_EXEMPTIONS: frozenset[tuple[str, str, str]] = frozenset(
+    {
+        (
+            "custom_messages/contracts/routing_v1.py",
+            "custom_agents.execution_lanes",
+            '"(custom_agents.execution_lanes). Scheduling only; it grants nothing."',
+        ),
+        (
+            "custom_messages/contracts/schedule_worker_v1.py",
+            "custom_agents.schedule_repair_guidance",
+            "(``custom_agents.schedule_repair_guidance``).",
+        ),
+    }
+)
+
+
+def test_no_stale_deleted_module_references() -> None:
+    """Docs, CI workflows, production code, and tests must not name deleted modules (C54, C56, C64, C70)."""
+    patterns = [
+        (re.compile(rf"(?<![A-Za-z0-9_/]){re.escape(dead_ref)}(?![A-Za-z0-9_])"), dead_ref, replacement)
+        for dead_ref, replacement in _DELETED_MODULE_REFERENCES.items()
+    ]
+    deleted_from_imports = {
+        tuple(dead_ref.rsplit(".", 1)): (dead_ref, replacement)
+        for dead_ref, replacement in _DELETED_MODULE_REFERENCES.items()
+        if "/" not in dead_ref and "." in dead_ref
+    }
+    deleted_basenames = {mod_name for _, mod_name in deleted_from_imports}
+    excluded_tests = {
+        (REPO_ROOT / "tests" / "test_runtime_architecture_boundaries.py").resolve(),
+        (REPO_ROOT / "tests" / "layer_order_map.py").resolve(),
+    }
+    targets = [
+        REPO_ROOT / "README_ARCHITECTURE.md",
+        REPO_ROOT / "AGENTS.md",
+        *sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")),
+        *sorted((REPO_ROOT / "docs").rglob("*.md")),
+        *_production_python_files(),
+        *(p for p in sorted((REPO_ROOT / "tests").rglob("*.py")) if p.resolve() not in excluded_tests),
+    ]
+    hits: list[str] = []
+    exemption_hits: dict[tuple[str, str, str], int] = {
+        exemption: 0 for exemption in _FINGERPRINTED_SCHEMA_DOCSTRING_EXEMPTIONS
+    }
+    for path in targets:
+        if not path.is_file():
+            continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        text = path.read_text(encoding="utf-8")
+        if any(dead_ref in text for dead_ref in _DELETED_MODULE_REFERENCES):
+            for lineno, line in enumerate(text.splitlines(), 1):
+                stripped = line.strip()
+                for pat, dead_ref, replacement in patterns:
+                    if pat.search(line):
+                        key = (rel, dead_ref, stripped)
+                        if key in exemption_hits:
+                            exemption_hits[key] += 1
+                            continue
+                        hits.append(f"{rel}:{lineno} names deleted module {dead_ref!r} (now {replacement!r})")
+        if path.suffix == ".py" and "import " in text and any(name in text for name in deleted_basenames):
+            tree = ast.parse(text, filename=rel)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    for alias in node.names:
+                        match = deleted_from_imports.get((node.module, alias.name))
+                        if match is not None:
+                            dead_ref, replacement = match
+                            hits.append(
+                                f"{rel}:{node.lineno} imports deleted module {dead_ref!r} "
+                                f"(now {replacement!r})"
+                            )
+    assert not hits, "Stale reference(s) to deleted module(s):\n" + "\n".join(hits[:40])
+    for exemption in sorted(_FINGERPRINTED_SCHEMA_DOCSTRING_EXEMPTIONS):
+        assert exemption_hits[exemption] == 1, (
+            f"Expected fingerprinted schema exemption {exemption!r} to match exactly 1 line, "
+            f"matched {exemption_hits[exemption]}"
+        )
+

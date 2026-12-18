@@ -58,14 +58,8 @@ from access_control.account_sharing import TeamAccountSharing
 from access_control.data_folders import DataFolderRegistry
 from access_control.decisions import HandDownRefused
 from access_control.grant_entries import EntryKey, entry_key, lasting_order
-from access_control.entities import (
-    AGENT_ROLE_SYSTEM,
-    AGENT_ROLE_TEAM_LEAD,
-    AGENT_ROLE_WORKER,
-    PersonPrincipal,
-    agent_type_id,
-    role_id,
-)
+from access_control.entities import PersonPrincipal, agent_type_id, role_id
+from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM, AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
 from access_control.operator_commands import list_grants, parse_subject, parse_target_text
 from ua_kernel.person_roles import is_administrator
 from access_control.requests import LEVEL_WORDS, AccessRequests
@@ -82,7 +76,7 @@ from assistant_gateway.application.access_map_ports import (
 from assistant_gateway.file_sharing import GatewayFileSharing, share_view
 from custom_agents.history_cleanup import HISTORY_CLEANUP_TOOL_ID
 from ua_kernel.auth_methods import tool_sign_in
-from secure_tools.chat_commands import link_command
+from custom_messages.contracts.chat_commands import link_command
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccountLinkV1,

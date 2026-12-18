@@ -27,7 +27,7 @@ from custom_messages.contracts.model_keys_v1 import (
     StoredKeyState,
 )
 
-from secure_tools.chat_commands import MODEL_KEY_COMMAND
+from custom_messages.contracts.chat_commands import MODEL_KEY_COMMAND
 
 LOGGER = logging.getLogger(__name__)
 
@@ -93,7 +93,6 @@ def _endpoint_line(endpoint: ModelEndpointStatusV1) -> str:
 
 
 __all__ = [
-    "MODEL_KEY_COMMAND",
     "MODEL_KEY_METHOD",
     "MODEL_KEY_PROVIDER",
     "PERSONAL_KEY_METHOD",

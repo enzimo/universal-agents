@@ -56,7 +56,10 @@ from strands.types.tools import ToolContext
 from access_control.identity import IdentityRejected
 from ua_kernel.person_roles import is_administrator
 from custom_messages.contracts.access_v2 import AccessLevel, AccessRequestStatus, TargetKind, TargetRefV1
-from custom_tools.call_arg_rules import normalize_tool_setup_ids, parse_tool_setup_level
+from access_control.call_arg_rules.tool_setup import (
+    normalize_tool_setup_ids,
+    parse_tool_setup_level,
+)
 from ua_kernel.provider_contract import ToolProvider
 from custom_tools.runtime_context import get_agent_ref
 

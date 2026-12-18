@@ -627,7 +627,7 @@ class ActivationRecordV2(BaseModel):
 
     - ``held_access``: the agent and its person held the operation's level; the
       runtime decides again before each use, so revoking a grant stops later
-      runs (``runtime_hosting.authorization``);
+      runs (``access_control.execution_authorization``);
     - ``person_approval``: a person approved this exact change in the Inbox
       (``access_request_id``); the record itself is the authority;
     - ``agreement``: authorization was off and the person agreed in the

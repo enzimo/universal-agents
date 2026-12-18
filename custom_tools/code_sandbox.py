@@ -52,6 +52,7 @@ from runtime_settings.code_sandbox_contract import (
     CODE_SANDBOX_MODES,
     CODE_SANDBOX_OFF,
     CODE_SANDBOX_REQUIRED,
+    CodeSandboxUnavailable,
     ENV_CODE_SANDBOX_EXTRA_READ_PATHS,
     ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS,
     ENV_CODE_SANDBOX_MODE,
@@ -61,7 +62,6 @@ logger = logging.getLogger(__name__)
 
 CODE_SANDBOX_KIND_LANDLOCK = "landlock"
 
-REASON_CODE_SANDBOX_UNAVAILABLE = "code_sandbox_unavailable"
 # One command run outside the sandbox on an approved code:unconfined grant.
 CODE_SANDBOX_UNCONFINED = "unconfined"
 # Landlock can limit TCP from this ABI on (code_sandbox_exec.NETWORK_ABI).
@@ -112,12 +112,6 @@ _HELPER_NAME = "code_sandbox_exec"
 _status_logged = False
 _socket_block_cache: bool | None = None
 _status_lock = threading.Lock()
-
-
-class CodeSandboxUnavailable(RuntimeError):
-    """The sandbox is required but cannot be applied on this system."""
-
-    reason_code = REASON_CODE_SANDBOX_UNAVAILABLE
 
 
 @dataclass(frozen=True)
@@ -651,11 +645,9 @@ __all__ = [
     "CODE_SANDBOX_OFF",
     "CODE_SANDBOX_REQUIRED",
     "CodeSandboxStatus",
-    "CodeSandboxUnavailable",
     "ENV_CODE_SANDBOX_EXTRA_READ_PATHS",
     "ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS",
     "ENV_CODE_SANDBOX_MODE",
-    "REASON_CODE_SANDBOX_UNAVAILABLE",
     "SANDBOX_FAILURE_EXIT_CODE",
     "SANDBOX_LINK_REFUSAL_PREFIX",
     "SandboxedCommand",

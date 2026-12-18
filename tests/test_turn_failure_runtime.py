@@ -101,7 +101,7 @@ def test_provider_connectivity_error_preserves_documented_message_and_oauth_stay
     """PR #256: ProviderConnectivityError passes through intact while OAuth errors stay sanitized."""
 
     from custom_agents.openai_codex_auth import OpenAICodexAuthError
-    from custom_agents.provider_error_runtime import ProviderConnectivityError
+    from ua_kernel.provider_errors import ProviderConnectivityError
     from custom_agents.turn_failure_runtime import (
         INTERNAL_FAULT_MESSAGE_WITH_TASK,
         task_runtime_error_message,

@@ -38,8 +38,8 @@ from pydantic import ValidationError
 from assistant_gateway.application.team_commands import (
     TeamCommandRefused,
     TeamServicesNoAnswer,
-    TeamServicesUnavailable,
 )
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from assistant_gateway.application.knowledge_health import (
     HISTORY_NOT_SUPPORTED_TEXT,
     GatewayKnowledgeHealthAndExport,

@@ -20,10 +20,10 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 from secure_tool_broker.credential_catalog_store import (
     CredentialCatalogStore,
-    CredentialOwnerScope,
     SealboxTenantMapping,
     resolve_catalog_db_path,
 )
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.sealbox_cli import (
     chmod_private_file,
     first_json_value,

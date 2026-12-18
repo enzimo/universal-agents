@@ -871,16 +871,14 @@ def test_decide_all_backing_check_row_selection_and_broker_claim_under_postgres(
     from access_control.cedar import CedarAccessClient
     from access_control.decisions import AccessService, OperationCheck
     from access_control.entities import AgentPrincipal, PersonPrincipal
-    from access_control.standard_grants import (
-        INTERNET_SET,
-        TEAM_LEAD_RUNTIME_SET,
-        standard_grants as real_standard_grants,
-    )
-    from custom_tools.call_arg_rules import (
-        EXA_SEARCH_URL,
+    from access_control.standard_grants import standard_grants as real_standard_grants
+    from ua_kernel.agent_constants import TEAM_LEAD_RUNTIME_SET
+    from ua_kernel.agent_constants import INTERNET_SET
+    from access_control.call_arg_rules.tool_setup import (
         TOOL_SETUP_BROKER_ACTION,
         TOOL_SETUP_BROKER_PROVIDER,
     )
+    from access_control.call_arg_rules.web_research import EXA_SEARCH_URL
 
     binary = Path(__file__).resolve().parents[1] / "target" / "debug" / "ua-cedar-authorizer"
     if not binary.exists():

@@ -27,22 +27,17 @@ from model_providers.endpoints import (
 from default_values import LLM_DEFAULTS
 from ua_kernel.model_request_options import (
     LITELLM_API_MODE_RESPONSES,
+    OPENAI_CODEX_PROVIDER,
+    XAI_OAUTH_PROVIDER,
     is_reasoning_summary_responses_transport,
     normalize_litellm_api_mode,
+    normalize_model_provider,
     normalize_reasoning_summary,
-)
-from custom_agents.openai_codex_auth import (
-    OPENAI_CODEX_PROVIDER,
-    is_openai_codex_provider,
-    normalize_openai_codex_provider,
-    resolve_openai_codex_credentials,
-)
-from custom_agents.xai_oauth_auth import (
-    XAI_OAUTH_PROVIDER,
-    is_xai_oauth_provider,
-    make_xai_oauth_api_key_provider,
-    normalize_xai_oauth_provider,
     resolve_xai_oauth_model_id,
+)
+from custom_agents.openai_codex_auth import resolve_openai_codex_credentials
+from custom_agents.xai_oauth_auth import (
+    make_xai_oauth_api_key_provider,
     resolve_xai_oauth_settings,
 )
 
@@ -459,16 +454,6 @@ _PROVIDER_MODEL_BUILDERS = {
     OPENAI_CODEX_PROVIDER: _build_openai_codex_model,
     XAI_OAUTH_PROVIDER: _build_xai_oauth_model,
 }
-
-
-def normalize_model_provider(provider: Any) -> str:
-    normalized = normalize_openai_codex_provider(provider)
-    if is_openai_codex_provider(normalized):
-        return OPENAI_CODEX_PROVIDER
-    normalized = normalize_xai_oauth_provider(normalized)
-    if is_xai_oauth_provider(normalized):
-        return XAI_OAUTH_PROVIDER
-    return str(normalized or "").strip().lower()
 
 
 def uses_openai_reasoning_responses_adapter(

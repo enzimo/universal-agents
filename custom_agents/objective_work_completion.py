@@ -5,12 +5,9 @@ from functools import partial
 from typing import Any
 
 from custom_agents.schedule_observations import record_run_observation
-from custom_agents.schedule_store import (
-    OwnerGuard,
-    ScheduleStore,
-    ScheduleWriteConflict,
-    owner_canonical_user_id_for_schedule,
-)
+from custom_agents.schedule_store import OwnerGuard, ScheduleStore
+from ua_kernel.task_errors import ScheduleWriteConflict
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_agents.structured_llm_messages import (
     StructuredAgentTurnDecision,
     StructuredTaskPayload,
@@ -20,31 +17,11 @@ from custom_messages.contracts.routing_v1 import MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage, ScheduleTaskMemory
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType, SystemScheduleKind
+from custom_messages.contracts.objective_errors import ObjectiveWorkCompletionError
 from custom_messages.records.objectives import (
     ObjectiveWorkCheckpoint,
     ObjectiveWorkSession,
 )
-
-
-class ObjectiveWorkCompletionError(RuntimeError):
-    """A saved session cannot be finalized safely; preserve its durable work."""
-
-    def __init__(
-        self,
-        reason: str,
-        detail: str,
-        session: ObjectiveWorkSession,
-        schedule_id: str | None = None,
-    ) -> None:
-        self.reason = reason
-        self.session_id = session.session_id
-        self.objective_id = session.objective_id
-        self.schedule_id = schedule_id
-        super().__init__(
-            f"This Objective work session could not be finalized: {detail} "
-            "Saved checkpoints were kept. "
-            "Review the Objective's work policy and recurring schedule before resuming it."
-        )
 
 
 def _owned_session_schedule(

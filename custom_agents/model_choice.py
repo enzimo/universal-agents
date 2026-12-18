@@ -105,7 +105,7 @@ def is_model_choice(changes: Sequence[PlannedChange]) -> bool:
 
 
 def _normalized(provider: Any) -> str:
-    from custom_agents.strands_model_factory import normalize_model_provider
+    from ua_kernel.model_request_options import normalize_model_provider
 
     return normalize_model_provider(provider) if str(provider or "").strip() else ""
 

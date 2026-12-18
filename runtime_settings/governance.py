@@ -36,12 +36,12 @@ class ToolPolicySettings(BaseModel):
     """Tool settings that are not access (access is given with grants)."""
 
     # Trusted maintenance deletes files older than this from every scratch/
-    # folder (custom_agents.scratch_retention); 0 turns the cleanup off.
+    # folder (storage.scratch_retention); 0 turns the cleanup off.
     scratch_retention_days: int = Field(
         default=TOOL_POLICY_DEFAULTS.scratch_retention_days.value, ge=0
     )
     # Trusted maintenance deletes saved tool outputs written longer ago than
-    # this (custom_agents.output_retention); 0 turns the cleanup off.
+    # this (custom_agents.saved_output_retention); 0 turns the cleanup off.
     output_retention_days: int = Field(
         default=TOOL_POLICY_DEFAULTS.output_retention_days.value, ge=0, le=MAX_RETENTION_DAYS
     )

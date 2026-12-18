@@ -40,13 +40,14 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from access_catalog.catalog import MCP_SERVERS_TOOL_SET
-from access_control.entities import (
+from access_control.entities import agent_type_id, role_id
+from ua_kernel.agent_constants import (
     AGENT_ROLE_SYSTEM,
     AGENT_ROLE_TEAM_LEAD,
     AGENT_ROLE_WORKER,
-    agent_type_id,
-    role_id,
+    INTERNET_SET,
+    KNOWLEDGE_REVIEW_SET,
+    STANDARD_TOOL_SETS_BY_ROLE,
 )
 from access_control.folders import STANDARD_SHARED_FOLDERS
 from ua_kernel.person_roles import PERSON_ROLE_MEMBER
@@ -60,45 +61,8 @@ from custom_messages.contracts.access_v2 import (
     TargetRefV1,
 )
 
-AGENT_RUNTIME_SET = "agent_runtime"
-TEAM_LEAD_RUNTIME_SET = "team_lead_runtime"
-SYSTEM_DUTIES_SET = "system_duties"
-INTERNET_SET = "internet"
-STANDARD_SET = "standard"
-# Shell and Python in the sandbox, never unconfined (owner's decision
-# 2026-09-25): members hold it so they can authorize it for their own work,
-# and the Trusted starter profile gives it to TeamLead.
-SANDBOXED_CODE_SET = "sandboxed_code"
-# Installed MCP servers (access plan 7d): members hold them like other team
-# tools. Installing a server is an administrator's decision; once installed,
-# a person still authorizes agents for their own work (grants on mcp:<name>,
-# decision D13), and which credential a call uses comes from account links
-# (the person's own first, then the team's), never from this set.
-MCP_SERVERS_SET = MCP_SERVERS_TOOL_SET
-# Publishing or rejecting a person's proposed team knowledge changes
-# (fn:knowledge_curation): only the curator's agent type and people hold it
-# (owner's decision 2026-10-10). Other system duties do not authorize publication.
-KNOWLEDGE_REVIEW_SET = "knowledge_review"
-# Advance approval for team knowledge changes (fn:knowledge_publish): members
-# hold it so they can give it to agents for their own work; no agent role or
-# type holds it by default (owner's decision 2026-12-08).
-KNOWLEDGE_PUBLISHING_SET = "knowledge_publishing"
 # The tool that opens the network for sandboxed code (custom_agents.code_access).
 INTERNET_TOOL_ID = "fn:internet"
-STANDARD_TOOL_SETS_BY_ROLE: dict[str, tuple[str, ...]] = {
-    AGENT_ROLE_WORKER: (AGENT_RUNTIME_SET,),
-    AGENT_ROLE_TEAM_LEAD: (AGENT_RUNTIME_SET, TEAM_LEAD_RUNTIME_SET),
-    # Built-in system agents (MemReviewAgent, InternalImprovementAgent) also
-    # hold sandboxed code (access plan 7c): building team CLIs and skills is
-    # InternalImprovementAgent's job, and with no person behind a task the
-    # sandbox reaches only the shared agents/ and team/ folders. In work for a
-    # person the person side still applies, as for every agent.
-    AGENT_ROLE_SYSTEM: (AGENT_RUNTIME_SET, SYSTEM_DUTIES_SET, SANDBOXED_CODE_SET),
-    PERSON_ROLE_MEMBER: (
-        AGENT_RUNTIME_SET, TEAM_LEAD_RUNTIME_SET, STANDARD_SET, SANDBOXED_CODE_SET, MCP_SERVERS_SET, KNOWLEDGE_REVIEW_SET,
-        KNOWLEDGE_PUBLISHING_SET,
-    ),
-}
 STANDARD_TOOL_SETS_BY_AGENT_TYPE: dict[str, tuple[str, ...]] = {
     KNOWLEDGE_CURATOR_AGENT_TYPE: (KNOWLEDGE_REVIEW_SET,),
 }
@@ -161,16 +125,7 @@ def is_standard_grant(grant_id: str) -> bool:
 
 
 __all__ = [
-    "AGENT_RUNTIME_SET",
-    "INTERNET_SET",
     "INTERNET_TOOL_ID",
-    "KNOWLEDGE_PUBLISHING_SET",
-    "MCP_SERVERS_SET",
-    "SANDBOXED_CODE_SET",
-    "STANDARD_SET",
-    "STANDARD_TOOL_SETS_BY_ROLE",
-    "SYSTEM_DUTIES_SET",
-    "TEAM_LEAD_RUNTIME_SET",
     "is_standard_grant",
     "standard_grants",
 ]

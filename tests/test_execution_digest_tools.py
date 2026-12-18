@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.task_manager import TaskManager
-from custom_agents.task_records import ReportedWorkIdentity
+from storage.task_records import ReportedWorkIdentity
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
     MessageHeader,

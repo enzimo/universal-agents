@@ -99,6 +99,8 @@ def test_agent_catalog_import_and_load_do_not_import_tool_registry_until_tools_r
 
     script = (
         "import json, sys\n"
+        "from runtime_wiring import wire_cli_ports\n"
+        "wire_cli_ports()\n"
         "from custom_agents.agent_catalog import load_agent_catalog\n"
         "after_import = {\n"
         "    'custom_tools.registry': 'custom_tools.registry' in sys.modules,\n"

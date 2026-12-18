@@ -14,7 +14,7 @@ from custom_messages.contracts.access_v2 import (
     AccountLinkV1,
     LinkOwnerKind,
 )
-from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+from ua_kernel.credential_scopes import CredentialOwnerScope
 
 
 def tool_display_name(gate: Any, tool_id: str) -> str:

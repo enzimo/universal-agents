@@ -39,7 +39,7 @@ from custom_messages.contracts.access_v2 import (
     TargetRefV1,
 )
 from custom_messages.wire.encoding import format_timestamp
-from protocol1_durable.durable_outbox import Protocol1DurableOutbox
+from storage.protocol1_durable_types import DurableOutboxHandle
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.protocol1_durable_repository import NewDurableOutboxEntry
 from storage.team_custody_repository import (
@@ -371,7 +371,7 @@ class TaskAccessListNotifier:
         team_id: str,
         custody_repository: TeamCustodyRepository,
         builder: TaskAccessListBuilder,
-        outbox_fn: Callable[[], Optional[Protocol1DurableOutbox]],
+        outbox_fn: Callable[[], Optional[DurableOutboxHandle]],
         installation_fn: Callable[[], Optional[str]],
         clock: Optional[Callable[[], datetime]] = None,
         logger: logging.Logger = _LOGGER,

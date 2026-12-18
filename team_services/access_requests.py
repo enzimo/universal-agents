@@ -25,12 +25,8 @@ import logging
 from typing import Any, Callable, Mapping, Optional, cast
 
 from access_control.decisions import FolderTargetRefused, HandDownRefused
-from access_control.entities import (
-    AGENT_ROLE_TEAM_LEAD,
-    AGENT_ROLE_WORKER,
-    AgentPrincipal,
-    PersonPrincipal,
-)
+from access_control.entities import AgentPrincipal, PersonPrincipal
+from ua_kernel.agent_constants import AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
 from access_control.folders import FolderIdError
 from access_control.people_directory import PeopleDirectory
 from access_control.requests import AccessRequests, RequestOutcome
@@ -45,12 +41,8 @@ from custom_messages.contracts.access_v2 import (
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import VerifiedFrame, body_model
 from custom_messages.wire.refusals import FrameRefused
-from protocol1_durable.durable_outbox import Protocol1DurableOutbox
-from protocol1_durable.durable_receiver import (
-    DeferDelivery,
-    DeliveryRefused,
-    DurableDelivery,
-)
+from storage.protocol1_durable_types import DurableOutboxHandle
+from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused, DurableDelivery
 from storage.protocol1_durable_repository import NewDurableOutboxEntry
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
 from storage.team_custody_repository import (
@@ -59,13 +51,13 @@ from storage.team_custody_repository import (
     TeamTaskCustodyRecord,
 )
 from team_services.access_decisions import parse_lead_withdraw_note
-from team_services.ledger_facts import (
+from storage.ledger_facts import (
     TeamLedgerFactPublisher,
     access_decided_fact,
     access_requested_fact,
     normalize_fact_id,
 )
-from team_services.wire_helpers import valid_agent_id, valid_record_id
+from custom_messages.wire_helpers import valid_agent_id, valid_record_id
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -175,7 +167,7 @@ class TeamAccessRequestService:
         requests_fn: Callable[[], Optional[AccessRequests]],
         people: PeopleDirectory,
         custody_repository: TeamCustodyRepository,
-        outbox_fn: Callable[[], Optional[Protocol1DurableOutbox]],
+        outbox_fn: Callable[[], Optional[DurableOutboxHandle]],
         installation_fn: Callable[[], Optional[str]],
         replay_ledger: Protocol1ReplayLedger,
         authorization_enabled_fn: Callable[[], bool] = lambda: True,
@@ -264,7 +256,7 @@ class TeamAccessRequestService:
         self,
         stored_req: AccessRequestV1,
         *,
-        outbox: Protocol1DurableOutbox,
+        outbox: DurableOutboxHandle,
         installation: str,
         task_id: str,
         sender_agent_id: str,
@@ -803,7 +795,7 @@ class TeamAccessRequestService:
         self,
         delivery: DurableDelivery,
         *,
-        outbox: Protocol1DurableOutbox,
+        outbox: DurableOutboxHandle,
         installation: str,
         request_id: str,
         task_id: str,

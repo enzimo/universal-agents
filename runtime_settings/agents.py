@@ -193,13 +193,12 @@ def _tool_function_names() -> frozenset[str]:
     """The built-in tool functions an operator's allow and block lists can name (the release's tool catalog).
 
     MCP server tools are not filtered by these lists (custom_agents.tool_sync).
-    Imported here, not at module load: the catalog reads runtime settings.
+    Resolved through the wired ``ACCESS_CATALOG_PORT`` (P17a).
     """
 
-    from access_catalog.catalog import load_catalog
+    from runtime_settings._ports import ACCESS_CATALOG_PORT
 
-    catalog = load_catalog(None)
-    return frozenset(catalog.functions) | frozenset(catalog.function_dispatchers)
+    return ACCESS_CATALOG_PORT.require().builtin_tool_function_names()
 
 
 def check_tool_names(field: str, names: Optional[list[str]]) -> Optional[list[str]]:

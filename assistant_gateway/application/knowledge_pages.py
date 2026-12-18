@@ -37,8 +37,8 @@ from assistant_gateway.application.team_commands import (
     GatewayTeamCommandService,
     TeamCommandRefused,
     TeamServicesNoAnswer,
-    TeamServicesUnavailable,
 )
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from visual_language.design import DesignValidationError, validate_page_design
 from custom_messages.contracts.control_v1 import (
     KNOWLEDGE_READ_ACTIONS,

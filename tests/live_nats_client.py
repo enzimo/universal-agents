@@ -44,7 +44,7 @@ def _load_live_nats_env() -> None:
 
 def resolve_live_transport_settings() -> TransportSettings:
     """Resolve one transport for all participants using production precedence."""
-    from runtime_settings.runtime_config import load_runtime_config_file
+    from config_loader import load_runtime_config_file
     from config_loader import load_config
 
     _load_live_nats_env()

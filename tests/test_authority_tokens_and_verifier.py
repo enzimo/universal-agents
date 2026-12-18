@@ -15,7 +15,6 @@ from nats.js.errors import KeyNotFoundError
 
 from access_control.authority_verifier import (
     AuthorityTokenVerifier,
-    IdentityRejected,
     REFUSAL_BAD_SIGNATURE,
     REFUSAL_EXPIRED,
     REFUSAL_MALFORMED,
@@ -31,6 +30,7 @@ from access_control.authority_verifier import (
     REFUSAL_WRONG_ISSUER,
     REFUSAL_WRONG_TEAM,
 )
+from ua_kernel.ports.identity import IdentityRejected
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import sign_authority_token

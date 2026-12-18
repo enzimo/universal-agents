@@ -54,7 +54,7 @@ from custom_messages.contracts.worker_handback_v1 import (
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.values import parse_timestamp
-from protocol1_durable.durable_receiver import DeliveryRefused
+from storage.protocol1_durable_types import DeliveryRefused
 from id_generation import new_id
 from storage.agent_launch_repository import AgentLaunchRepository
 from storage.team_custody_repository import SCHEDULE_OCCURRENCE_REQUESTER, STATE_HANDED_BACK
@@ -500,12 +500,12 @@ async def _ensure_scheduled_redispatch_authority(
             closing_status=HANDBACK_STATUS_CLOSED_SCHEDULE_INACTIVE,
         )
 
-    from custom_agents.scheduled_run_contexts import sign_handback_redispatch_for_protocol1
+    from custom_agents._ports import SCHEDULED_RUN_CONTEXTS_PORT
     from custom_agents.task_context_runtime import run_owner
 
     updated_meta = meta.model_copy(deep=True)
     owner = await asyncio.to_thread(run_owner, agent, updated_meta)
-    ok, failure_reason = await sign_handback_redispatch_for_protocol1(
+    ok, failure_reason = await SCHEDULED_RUN_CONTEXTS_PORT.require().sign_handback_redispatch_for_protocol1(
         agent,
         updated_meta,
         schedule_id=schedule_id,
@@ -905,7 +905,7 @@ async def _process_safely(
     *,
     delegated_already_requeued: bool = False,
 ) -> None:
-    from protocol1_durable.durable_receiver import DeferDelivery
+    from storage.protocol1_durable_types import DeferDelivery
 
     async with _handback_lock(agent, handback.handback_id):
         try:
@@ -1705,14 +1705,14 @@ async def handle_protocol1_confirmation_timeout_handback(
         if callable(resume_parent):
             if hasattr(agent, "pending_work") and hasattr(agent, "should_exit"):
                 import inspect
-                from custom_agents.pending_work_runtime import start_owned_task
+                from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
 
                 async def _run_resume() -> None:
                     res = resume_parent(parent_task_id)
                     if inspect.isawaitable(res):
                         await res
 
-                start_owned_task(
+                PENDING_WORK_RUNTIME_PORT.require().start_owned_task(
                     agent,
                     _run_resume,
                     name=f"handback-cap-resume:{parent_task_id}",
@@ -1832,21 +1832,4 @@ async def handle_protocol1_confirmation_timeout_handback(
         next_attempt,
     )
     return "redispatched"
-
-
-def register_confirmation_timeout_handback_hook() -> None:
-    """Register protocol 1 handback handlers (one-way import into ``protocol1_work``)."""
-
-    from custom_agents.protocol1_work import (
-        register_confirmation_timeout_handback_handler,
-        register_confirmed_redispatch_takeover_handler,
-        register_protocol1_task_handback_handler,
-    )
-
-    register_confirmation_timeout_handback_handler(handle_protocol1_confirmation_timeout_handback)
-    register_protocol1_task_handback_handler(handle_protocol1_task_handback)
-    register_confirmed_redispatch_takeover_handler(apply_confirmed_redispatch_takeover)
-
-
-register_confirmation_timeout_handback_hook()
 

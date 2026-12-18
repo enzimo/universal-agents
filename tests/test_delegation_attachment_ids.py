@@ -47,7 +47,7 @@ import pytest
 import pytest_asyncio
 from pydantic import TypeAdapter
 
-from custom_agents.strands_agent import TurnActionRecoveryScheduled
+from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 from custom_agents.structured_llm_messages import (
     CompatibleModelAgentTurnDecision,
     CompatibleWorkerTurnDecision,

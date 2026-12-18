@@ -5,10 +5,12 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 usage() {
     cat <<'EOF'
-Usage: scripts/run_tests.sh [fast|upgrade|upgrade-postgres|live|live-nats|external|full|collect] [pytest arguments...]
+Usage: scripts/run_tests.sh [fast|port-types|upgrade|upgrade-postgres|live|live-nats|external|full|collect] [pytest arguments...]
 
 Profiles:
-  fast              Hermetic tests that do not require live or external services (default).
+  fast              Strict port-type conformance check plus hermetic tests that do not
+                    require live or external services (default).
+  port-types        Run scripts/check_port_types.py (mypy --strict port/wiring check).
   upgrade           The fast tests on databases that start with the previous minor version's
                     tables, as after an in-place upgrade (tests/upgrade_schemas.py).
   upgrade-postgres  Live PostgreSQL in-place upgrade tests starting from the previous minor
@@ -35,17 +37,31 @@ if [[ $# -gt 0 ]]; then
     shift
 fi
 
+if [[ -n "${PYTHON:-}" ]]; then
+    python_command=("${PYTHON}")
+elif [[ -x "${ROOT_DIR}/.venv/bin/python" ]]; then
+    python_command=("${ROOT_DIR}/.venv/bin/python")
+else
+    python_command=(python3)
+fi
+
 if [[ -n "${PYTEST:-}" ]]; then
     pytest_command=("${PYTEST}")
 elif [[ -x "${ROOT_DIR}/.venv/bin/pytest" ]]; then
     pytest_command=("${ROOT_DIR}/.venv/bin/pytest")
 else
-    pytest_command=("${PYTHON:-python3}" -m pytest)
+    pytest_command=("${python_command[@]}" -m pytest)
 fi
 
+run_port_types=false
 case "${profile}" in
     fast)
+        run_port_types=true
         profile_args=(-m "not live and not external")
+        ;;
+    port-types)
+        cd "${ROOT_DIR}"
+        exec "${python_command[@]}" scripts/check_port_types.py "$@"
         ;;
     upgrade)
         profile_args=(-m "not live and not external" --upgrade-from "${UPGRADE_FROM}")
@@ -79,6 +95,9 @@ case "${profile}" in
 esac
 
 cd "${ROOT_DIR}"
+if [[ "${run_port_types}" == true ]]; then
+    "${python_command[@]}" scripts/check_port_types.py
+fi
 if [[ ${#profile_args[@]} -gt 0 ]]; then
     exec "${pytest_command[@]}" "${profile_args[@]}" "$@"
 fi

@@ -2,7 +2,7 @@
 
 Each running turn calls a Strands agent of its own: the agent's main one, or
 one built for a turn that runs beside it (a parallel thread's lane,
-``custom_agents.execution_lanes``). The hooks are built per Strands agent and
+``runtime_hosting.execution_lanes``). The hooks are built per Strands agent and
 find their task from the turn's work record, never from agent-wide state.
 
 Kept outside ``UniversalAgent``, whose size is capped
@@ -16,7 +16,7 @@ from __future__ import annotations
 import inspect
 from typing import Any, Dict, Optional
 
-from custom_agents.runtime_paths import agent_layout
+from runtime_settings.runtime_paths import agent_layout
 from custom_agents.context_debug_dump import register_context_debug_model_observer
 from custom_agents.person_model_runtime import PersonModelHook
 from custom_agents.protocol1_reconnect_barrier import ReconnectControlBarrierPlugin

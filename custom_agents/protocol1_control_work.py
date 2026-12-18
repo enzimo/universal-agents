@@ -70,14 +70,14 @@ from datetime import datetime, timezone
 from typing import Annotated, Any, Awaitable, Callable, Mapping, Optional, Protocol, Sequence, get_args, get_origin
 
 from custom_agents.conversation_attachments import task_files_details
-from custom_agents.requester_waits import (
+from runtime_settings.requester_waits import (
     ANSWER_TAKEN_EVENTS,
     GUIDANCE_TAKEN_EVENTS,
     STEERING_HOLD_APPLIED_EVENT,
     STEERING_RELEASE_APPLIED_EVENT,
     SYNTHETIC_REFUSAL_CLEAR_REASON,
 )
-from custom_agents.task_human_interaction_blockers import clear_stale_access_blocker
+from custom_agents._ports import TASK_HUMAN_BLOCKERS_PORT
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.knowledge_view_v1 import (
     KnowledgeView,
@@ -124,7 +124,7 @@ from custom_transport.protocol1.blobs import (
     BlobTooLarge,
 )
 from protocol1_durable.durable_outbox import PublishAttemptResult
-from protocol1_durable.durable_receiver import DeliveryRefused
+from storage.protocol1_durable_types import DeliveryRefused
 from custom_transport.protocol1.knowledge_blobs import BlobStore
 from custom_transport.protocol1.live import utc_now
 from custom_transport.protocol1.work_blobs import (
@@ -1256,69 +1256,22 @@ PersonGuidanceFn = Callable[..., Awaitable[str]]
 # ``access_request_runtime.handle_access_decision``: protocol 1 ``access.decision`` on ``work.control.<agent>``.
 AccessDecisionExecutor = Callable[..., Awaitable[str]]
 
-_TASK_STOP_EXECUTOR: Optional[TaskStopExecutor] = None
-_RECORD_GUIDANCE_HISTORY_FN: Optional[RecordGuidanceHistoryFn] = None
-_SAVED_PROACTIVE_GUIDANCE_FN: Optional[SavedProactiveGuidanceFn] = None
-_MID_TURN_STEERING_ENABLED_FN: Optional[MidTurnSteeringEnabledFn] = None
-_PERSON_GUIDANCE_FN: Optional[PersonGuidanceFn] = None
-_ACCESS_DECISION_HANDLER: Optional[AccessDecisionExecutor] = None
-
-
-def register_task_stop_executor(handler: Optional[TaskStopExecutor]) -> None:
-    """Register the higher-layer ``stop_task_execution`` handler invoked by ``handle_task_stop``."""
-
-    global _TASK_STOP_EXECUTOR
-    _TASK_STOP_EXECUTOR = handler
-
-
-def register_access_decision_handler(handler: Optional[AccessDecisionExecutor]) -> None:
-    """Register the higher-layer ``handle_access_decision`` handler without a module cycle."""
-
-    global _ACCESS_DECISION_HANDLER
-    _ACCESS_DECISION_HANDLER = handler
-
-
-def register_task_steering_hooks(
-    *,
-    record_guidance_history: Optional[RecordGuidanceHistoryFn],
-    saved_proactive_guidance: Optional[SavedProactiveGuidanceFn],
-    mid_turn_steering_enabled: Optional[MidTurnSteeringEnabledFn],
-    person_guidance: Optional[PersonGuidanceFn],
-) -> None:
-    """Register higher-layer steering hooks invoked by ``apply_protocol1_task_steer``."""
-
-    global _RECORD_GUIDANCE_HISTORY_FN, _SAVED_PROACTIVE_GUIDANCE_FN, _MID_TURN_STEERING_ENABLED_FN
-    global _PERSON_GUIDANCE_FN
-    _RECORD_GUIDANCE_HISTORY_FN = record_guidance_history
-    _SAVED_PROACTIVE_GUIDANCE_FN = saved_proactive_guidance
-    _MID_TURN_STEERING_ENABLED_FN = mid_turn_steering_enabled
-    _PERSON_GUIDANCE_FN = person_guidance
-
-
 def _resolve_person_guidance_hook() -> PersonGuidanceFn:
-    if _PERSON_GUIDANCE_FN is None:
-        raise RuntimeError(
-            "Protocol 1 person guidance hook is not registered yet; deferring steer application for retry."
-        )
-    return _PERSON_GUIDANCE_FN
+    from custom_agents._ports import PROTOCOL1_TASK_STEERING_PORT
+
+    return PROTOCOL1_TASK_STEERING_PORT.require().apply_person_task_steer
 
 
 def _resolve_task_stop_executor() -> TaskStopExecutor:
-    handler = _TASK_STOP_EXECUTOR
-    if handler is None:
-        raise RuntimeError(
-            "Protocol 1 task.stop executor is not registered yet; deferring stop execution for retry."
-        )
-    return handler
+    from custom_agents._ports import PROTOCOL1_TASK_STOP_PORT
+
+    return PROTOCOL1_TASK_STOP_PORT.require().stop_task_execution
 
 
 def _resolve_access_decision_handler() -> AccessDecisionExecutor:
-    handler = _ACCESS_DECISION_HANDLER
-    if handler is None:
-        raise RuntimeError(
-            "Protocol 1 access.decision handler is not registered yet; deferring decision handling for retry."
-        )
-    return handler
+    from custom_agents._ports import PROTOCOL1_ACCESS_DECISION_PORT
+
+    return PROTOCOL1_ACCESS_DECISION_PORT.require().handle_access_decision
 
 
 def pending_takeover_from_holder(
@@ -1356,21 +1309,20 @@ async def _clear_stale_access_blocker(agent: Any, task_id: str) -> None:
     manager = getattr(agent, "task_manager", None)
     if manager is None:
         return
-    await _run_tm_op(manager, functools.partial(clear_stale_access_blocker, manager), task_id)
+    await _run_tm_op(manager, functools.partial(TASK_HUMAN_BLOCKERS_PORT.require().clear_stale_access_blocker, manager), task_id)
 
 
 def _resolve_task_steering_hooks() -> tuple[
     RecordGuidanceHistoryFn, SavedProactiveGuidanceFn, MidTurnSteeringEnabledFn
 ]:
-    if (
-        _RECORD_GUIDANCE_HISTORY_FN is None
-        or _SAVED_PROACTIVE_GUIDANCE_FN is None
-        or _MID_TURN_STEERING_ENABLED_FN is None
-    ):
-        raise RuntimeError(
-            "Protocol 1 task.steer hooks are not registered yet; deferring steer application for retry."
-        )
-    return _RECORD_GUIDANCE_HISTORY_FN, _SAVED_PROACTIVE_GUIDANCE_FN, _MID_TURN_STEERING_ENABLED_FN
+    from custom_agents._ports import PROTOCOL1_TASK_STEERING_PORT
+
+    hooks = PROTOCOL1_TASK_STEERING_PORT.require()
+    return (
+        hooks.record_guidance_history,
+        hooks.saved_proactive_guidance,
+        hooks.mid_turn_steering_enabled,
+    )
 
 
 def can_send_team_stop(agent: Any) -> bool:
@@ -1526,7 +1478,7 @@ async def _apply_steer_release(
 ) -> str:
     """Apply a verified ``task.steer(release)``, waking any held worker and sending ``steering_seen`` (C04, C09)."""
 
-    from custom_agents.pending_work_runtime import schedule_pending_work
+    from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
     from custom_agents.worker_steering_hold import (
         get_worker_hold_registry,
         send_steering_seen_progress_best_effort,
@@ -1572,7 +1524,7 @@ async def _apply_steer_release(
         summary="Steering hold released",
         logger=logger,
     )
-    schedule_pending_work(agent)
+    PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
     return "release_recorded"
 
 
@@ -1629,13 +1581,13 @@ async def apply_protocol1_task_steer(
       ``UA1_BLOBS`` attachments, queues guidance, emits ``steering_seen``, and wakes work.
     """
 
-    from custom_agents.pending_work_runtime import schedule_pending_work
+    from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
     from custom_agents.worker_steering_hold import (
         get_worker_hold_registry,
         send_steering_seen_progress_best_effort,
     )
 
-    _record_guidance_history, _saved_proactive_guidance, mid_turn_steering_enabled = (
+    record_guidance_history, saved_proactive_guidance, mid_turn_steering_enabled = (
         _resolve_task_steering_hooks()
     )
 
@@ -1740,10 +1692,10 @@ async def apply_protocol1_task_steer(
             await _record_hold_cleared_on_refusal(agent, task_id=task_id, decoded=decoded)
         raise DeliveryRefused("task_unknown", task_id=task_id)
     seen = agent.turn_execution.processed_task_steering_ids
-    _saved, saved_keys = _saved_proactive_guidance(task_info)
+    _saved, saved_keys = saved_proactive_guidance(task_info)
     if decoded.steer_id in seen or decoded.steer_id in saved_keys:
         if _clear_matching_hold():
-            schedule_pending_work(agent)
+            PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
         return "duplicate_guidance"
 
     try:
@@ -1773,7 +1725,7 @@ async def apply_protocol1_task_steer(
         person_steering_id=decoded.person_steering_id,
         guidance_source=decoded.guidance_source,
     )
-    recorded = await _record_guidance_history(agent, task_id, steering, applied=False)
+    recorded = await record_guidance_history(agent, task_id, steering, applied=False)
     if not recorded:
         if _clear_matching_hold():
             await _record_hold_cleared_on_refusal(agent, task_id=task_id, decoded=decoded)
@@ -1784,9 +1736,9 @@ async def apply_protocol1_task_steer(
     # expose the prior holder's checkpoint for fetching from UA1_BLOBS.
     if is_reassignment_checkpoint_steer and decoded.attachments:
         try:
-            from custom_agents.pending_report_runtime import get_pending_report_runtime
+            from custom_agents._ports import PENDING_REPORT_RUNTIME_PORT
 
-            cp_runtime = get_pending_report_runtime(agent)
+            cp_runtime = PENDING_REPORT_RUNTIME_PORT.require().get_pending_report_runtime(agent)
             if cp_runtime is not None:
                 for raw_att in decoded.attachments:
                     if not isinstance(raw_att, Mapping):
@@ -1820,9 +1772,9 @@ async def apply_protocol1_task_steer(
     # C23 + C30: Mark any declared assumptions referenced by this guidance for dependent rework.
     # Best-effort so a transient storage error never aborts hold release or steering_seen confirmation.
     try:
-        from custom_agents.pending_report_runtime import mark_steering_corrected_assumptions
+        from custom_agents._ports import PENDING_REPORT_RUNTIME_PORT
 
-        mark_steering_corrected_assumptions(
+        PENDING_REPORT_RUNTIME_PORT.require().mark_steering_corrected_assumptions(
             agent,
             task_id=task_id,
             guidance_text=text,
@@ -1847,7 +1799,7 @@ async def apply_protocol1_task_steer(
         summary="Steering guidance received",
         logger=logger,
     )
-    schedule_pending_work(agent)
+    PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
     return "guidance_applied"
 
 
@@ -2086,15 +2038,11 @@ class Protocol1ControlCoordinator:
                         decoded.task_id,
                     )
                     if archived is None or _archived_is_cancelled(archived):
-                        from custom_agents.task_terminalization_runtime import (
-                            _in_flight_failure_replies,
-                            failure_reply_in_flight,
-                            mark_requester_notified_best_effort,
-                        )
+                        from custom_agents._ports import TASK_FAILURE_REPLY_PORT
 
-                        if decoded.task_id in _in_flight_failure_replies(agent):
+                        if decoded.task_id in TASK_FAILURE_REPLY_PORT.require().in_flight_failure_replies(agent):
                             return "already_stopped"
-                        with failure_reply_in_flight(agent, decoded.task_id):
+                        with TASK_FAILURE_REPLY_PORT.require().failure_reply_in_flight(agent, decoded.task_id):
                             sent = await send_compensating_cancelled_result(
                                 agent,
                                 row=row,
@@ -2113,7 +2061,7 @@ class Protocol1ControlCoordinator:
                                     decoded.task_id,
                                 )
                                 if current_info is not None:
-                                    await mark_requester_notified_best_effort(
+                                    await TASK_FAILURE_REPLY_PORT.require().mark_requester_notified_best_effort(
                                         agent,
                                         agent.task_manager,
                                         decoded.task_id,
@@ -2140,14 +2088,10 @@ class Protocol1ControlCoordinator:
                 if is_terminal:
                     sent = False
                     if _task_obj_is_cancelled(task_info):
-                        from custom_agents.task_terminalization_runtime import (
-                            _in_flight_failure_replies,
-                            failure_reply_in_flight,
-                            mark_requester_notified_best_effort,
-                        )
+                        from custom_agents._ports import TASK_FAILURE_REPLY_PORT
 
-                        if decoded.task_id not in _in_flight_failure_replies(agent):
-                            with failure_reply_in_flight(agent, decoded.task_id):
+                        if decoded.task_id not in TASK_FAILURE_REPLY_PORT.require().in_flight_failure_replies(agent):
+                            with TASK_FAILURE_REPLY_PORT.require().failure_reply_in_flight(agent, decoded.task_id):
                                 sent = await send_compensating_cancelled_result(
                                     agent,
                                     row=row,
@@ -2160,7 +2104,7 @@ class Protocol1ControlCoordinator:
                                     coordinator = agent.protocol1.custody_coordinator
                                     if coordinator is not None:
                                         coordinator.clear_unconfirmed_stop_reply(decoded.task_id)
-                                    await mark_requester_notified_best_effort(
+                                    await TASK_FAILURE_REPLY_PORT.require().mark_requester_notified_best_effort(
                                         agent,
                                         agent.task_manager,
                                         decoded.task_id,
@@ -2227,11 +2171,9 @@ class Protocol1ControlCoordinator:
                             if sent:
                                 if coordinator is not None:
                                     coordinator.clear_unconfirmed_stop_reply(decoded.task_id)
-                                from custom_agents.task_terminalization_runtime import (
-                                    mark_requester_notified_best_effort,
-                                )
+                                from custom_agents._ports import TASK_FAILURE_REPLY_PORT
 
-                                await mark_requester_notified_best_effort(
+                                await TASK_FAILURE_REPLY_PORT.require().mark_requester_notified_best_effort(
                                     agent,
                                     agent.task_manager,
                                     decoded.task_id,
@@ -2363,7 +2305,7 @@ class Protocol1ControlCoordinator:
             if task_info is None:
                 if pending_from_holder is not None:
                     # C43: Keep protocol 1 task.steer durable in JetStream until pre-adoption takeover settles!
-                    from protocol1_durable.durable_receiver import DeferDelivery
+                    from storage.protocol1_durable_types import DeferDelivery
 
                     raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
                 archived = await _run_tm_op(
@@ -2381,7 +2323,7 @@ class Protocol1ControlCoordinator:
                     # CON-7: keep person_as_is task.steer durable in JetStream rather than buffering/ACKing
                     # early so refusal propagation (delivery.refused -> person.notify) and subtask-forwarding
                     # DeferDelivery stay on the durable control receiver path.
-                    from protocol1_durable.durable_receiver import DeferDelivery
+                    from storage.protocol1_durable_types import DeferDelivery
 
                     raise DeferDelivery(delay_seconds=0.5, reason="person_steer_task_not_admitted")
                 self._buffer_early_steer(decoded)
@@ -2478,7 +2420,7 @@ class Protocol1ControlCoordinator:
                 and pending_from_holder is not None
                 and row.holder_agent_id == pending_from_holder
             ):
-                from protocol1_durable.durable_receiver import DeferDelivery
+                from storage.protocol1_durable_types import DeferDelivery
 
                 self._logger.info(
                     "Deferring access.decision while custody takeover against previous holder is in flight. "
@@ -2817,8 +2759,6 @@ __all__ = [
     "EarlyStopEntry",
     "PHASE4_CHANGE_DECISION_STATES",
     "Protocol1ControlCoordinator",
-    "STEERING_HOLD_APPLIED_EVENT",
-    "STEERING_RELEASE_APPLIED_EVENT",
     "VALID_ACCESS_DECISION_STATES",
     "VALID_GUIDANCE_SOURCES",
     "VALID_STEER_ACTIONS",
@@ -2834,7 +2774,6 @@ __all__ = [
     "deterministic_stop_id",
     "get_team_custody_repository",
     "normalize_control_id",
-    "register_access_decision_handler",
     "send_compensating_cancelled_result",
     "send_protocol1_task_steer",
     "send_protocol1_task_stop",

@@ -50,27 +50,17 @@ from custom_agents.governance.authorized_operations import (
     model_digest,
 )
 from custom_agents.governance.runtime_adapters import LoggingGovernanceAuditSink
-from custom_agents.runtime_paths import resolve_runtime_instance_root
-from custom_agents.schedule_changes import (
-    CONFIGURE_WORKER_ACTION,
-    REPORT_KEY,
-    RESULT_FLAGS,
-    SCHEDULE_NOT_FOUND,
-    NoScheduleChange,
-    PreparedScheduleChange,
-    ScheduleChangeRequestV1,
-    ScheduleNotFound,
-    ScheduleRequest,
-    WorkerConfigurationRequestV1,
-    prepare_schedule_change,
-)
+from runtime_settings.runtime_paths import resolve_runtime_instance_root
+from custom_agents._ports import SCHEDULE_CHANGES_RUNTIME_PORT
+from storage.schedule_change_types import CONFIGURE_WORKER_ACTION, REPORT_KEY, RESULT_FLAGS, SCHEDULE_NOT_FOUND, PreparedScheduleChange, ScheduleChangeRequestV1, ScheduleRequest, WorkerConfigurationRequestV1
+from ua_kernel.task_errors import NoScheduleChange, ScheduleNotFound
 from storage.schedule_permits import (
     ScheduleMutationOperation,
     authority_mode_for_approval,
     build_schedule_mutation_permit,
     effective_system_schedule_kind,
 )
-from custom_agents.schedule_store import ScheduleWriteConflict
+from ua_kernel.task_errors import ScheduleWriteConflict
 from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeProposalV1, summary_line
 from custom_messages.contracts.common_v1 import utc_now
 from custom_messages.contracts.runtime_v1 import (
@@ -159,7 +149,9 @@ def change_schedule(
     team_id = str(getattr(agent, "team_id", "") or "").strip()
     writer = ScheduleWriter(team_id=team_id, writer=agent_change_writer(agent)) if team_id else None
     try:
-        prepared = prepare_schedule_change(_store(agent), request, person_id=person_id, change_writer=writer)
+        prepared = SCHEDULE_CHANGES_RUNTIME_PORT.require().prepare_schedule_change(
+            _store(agent), request, person_id=person_id, change_writer=writer
+        )
     except ScheduleNotFound:
         return {"schedule_id": request.schedule_id, flag: False, "error": SCHEDULE_NOT_FOUND}
     except NoScheduleChange:
@@ -176,9 +168,7 @@ def configure_worker(
 ) -> dict[str, Any]:
     """Save which worker type runs one of the person's schedules, and its startup policy."""
 
-    from custom_agents.schedule_worker_service import ScheduleWorkerService
-
-    prepared = ScheduleWorkerService(agent).prepare_configuration(request)
+    prepared = SCHEDULE_CHANGES_RUNTIME_PORT.require().prepare_worker_configuration(agent, request)
     return _authorized_commit(agent, prepared, request, approval=approval, plan=plan)
 
 
@@ -357,11 +347,9 @@ class SystemScheduleChangeService:
     def _prepare(self, plan: SystemScheduleChangePlan) -> PreparedScheduleChange:
         request = plan.request
         if isinstance(request, WorkerConfigurationRequestV1):
-            from custom_agents.schedule_worker_service import ScheduleWorkerService
-
-            return ScheduleWorkerService(self.agent).prepare_configuration(request)
+            return SCHEDULE_CHANGES_RUNTIME_PORT.require().prepare_worker_configuration(self.agent, request)
         try:
-            return prepare_schedule_change(
+            return SCHEDULE_CHANGES_RUNTIME_PORT.require().prepare_schedule_change(
                 _store(self.agent), request, person_id=verified_person_id(self.agent)
             )
         except ScheduleNotFound as exc:

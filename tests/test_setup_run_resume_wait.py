@@ -34,12 +34,11 @@ from custom_agents.agent_runtime_state import (
     AgentWorkerPoolState,
 )
 from custom_agents.task_human_interaction_blockers import (
-    ACCESS_REQUEST_BLOCKER,
-    answer_held,
     clear_answered_blocker,
     get_human_interaction_blocker,
     record_human_interaction_blocker,
 )
+from runtime_settings.task_blocker_rules import ACCESS_REQUEST_BLOCKER, answer_held
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import resume_interrupted_task_turn
 from custom_agents.tool_setup_run_runtime import run_repository
@@ -603,7 +602,7 @@ async def test_a_draining_agents_scheduler_pass_still_runs_setup_run_recovery(mo
     async def nothing(_agent):
         return None
 
-    monkeypatch.setattr(scheduled_runtime, "resume_ended_setup_runs", recover)
+    monkeypatch.setattr("custom_agents.tool_setup_run_runtime.resume_ended_setup_runs", recover)
     monkeypatch.setattr(scheduled_runtime, "resume_decided_access_waits", nothing)
     monkeypatch.setattr(scheduled_runtime, "take_over_orphaned_work", nothing)
     monkeypatch.setattr(scheduled_runtime, "report_stuck_tasks", nothing)
@@ -2051,7 +2050,7 @@ async def test_c24_recovery_does_not_rebind_request_when_custody_lost_before_reb
         return custody_calls["n"] == 1
 
     monkeypatch.setattr(tool_setup_run_runtime, "holds_task_custody", _custody_lost_mid_recovery)
-    monkeypatch.setattr(access_runtime, "holds_task_custody", _custody_lost_mid_recovery)
+    monkeypatch.setattr("custom_agents.task_custody.holds_task_custody", _custody_lost_mid_recovery)
 
     await tool_setup_run_runtime.resume_ended_setup_runs(lead2, now=PASS, at_start=True)
     assert custody_calls["n"] >= 2

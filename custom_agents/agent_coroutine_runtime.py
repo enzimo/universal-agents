@@ -7,11 +7,8 @@ import concurrent.futures
 import logging
 from typing import Any, NoReturn
 
-from custom_agents.pending_work_runtime import (
-    AgentStopping,
-    _on_event_loop_thread,
-    run_as_owned_task,
-)
+from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
+from ua_kernel.task_errors import AgentStopping
 from ua_kernel.agent_roles import AgentPendingWorkHost
 
 logger = logging.getLogger(__name__)
@@ -49,13 +46,13 @@ def run_agent_coroutine(
     running agent loop, is refused: the send could only run unowned, or on a
     private loop without the agent's connection.
     """
-    if _on_event_loop_thread():
+    if PENDING_WORK_RUNTIME_PORT.require().on_event_loop_thread():
         _refuse_tool_send(agent, coroutine, "event_loop_thread")
     runtime_loop = agent.turn_execution.runtime_loop
     if runtime_loop is None or not runtime_loop.is_running():
         _refuse_tool_send(agent, coroutine, "agent_not_running")
     future = asyncio.run_coroutine_threadsafe(
-        run_as_owned_task(agent, coroutine, name=f"tool-send:{getattr(agent, 'id', None)}"),
+        PENDING_WORK_RUNTIME_PORT.require().run_as_owned_task(agent, coroutine, name=f"tool-send:{getattr(agent, 'id', None)}"),
         runtime_loop,
     )
     # The tool shows these errors' text to the model, so each says why plainly

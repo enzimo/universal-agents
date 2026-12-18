@@ -3,7 +3,7 @@
 - Trusted resource-key builder (custom_agents.shared_work_keys)
 - Real root-task & delegated-subtask authority resolution (C35, custom_agents.task_authority)
 - Concrete JSON schema & key descriptor docs (C36)
-- Shared external-text quoting replacing raw fields in place (C37, custom_agents.shared_work_text)
+- Shared external-text quoting replacing raw fields in place (C37, ua_kernel.shared_work_text)
 - C38: step_tool_call_id + replay guard prevent repeated toolUseId across steps from reusing ended waits
 - C39: narrow defer budget releases unwanted grants before max_deliveries; held fallback timeout is
   replaced by incoming claim_granted (or unwanted grant released)
@@ -62,8 +62,6 @@ from custom_agents.shared_work_runtime import (
     MAX_WAIT_ENDED_DEFER_SECONDS,
     MAX_WAIT_ENDED_DEFERS,
     OVERDUE_GRACE_SECONDS,
-    SHARED_WORK_WAIT_ENDED_EVENT,
-    SHARED_WORK_WAIT_RESPONSE_KIND,
     finish_shared_work_wait,
     format_wait_ended_resume_note,
     format_wait_ended_tool_result,
@@ -75,16 +73,17 @@ from custom_agents.shared_work_runtime import (
     stage_shared_work_wait,
     wait_ended_already_recorded,
 )
-from custom_agents.shared_work_text import (
-    EXTERNAL_TEXT_NOTICE,
-    sanitize_shared_work_reply,
-)
+from ua_kernel.shared_work_text import SHARED_WORK_WAIT_ENDED_EVENT
+from ua_kernel.shared_work_text import SHARED_WORK_WAIT_RESPONSE_KIND
+from ua_kernel.shared_work_text import EXTERNAL_TEXT_NOTICE, sanitize_shared_work_reply
 from custom_agents.strands_parts import StrandsParts
 from custom_agents.task_human_interaction_blockers import (
-    SHARED_WORK_WAIT_BLOCKER,
     get_human_interaction_blocker,
-    is_shared_work_wait_blocker,
     record_human_interaction_blocker,
+)
+from runtime_settings.task_blocker_rules import (
+    SHARED_WORK_WAIT_BLOCKER,
+    is_shared_work_wait_blocker,
 )
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import (
@@ -112,7 +111,7 @@ from custom_tools.providers.shared_work import (
     shared_work,
 )
 from custom_tools.runtime_context import set_agent_ref, task_work
-from protocol1_durable.durable_receiver import DeferDelivery, DurableDelivery
+from storage.protocol1_durable_types import DeferDelivery, DurableDelivery
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_replay_ledger import (
     Protocol1ReplayLedger,
@@ -356,7 +355,7 @@ def test_shared_work_keys_files_folders_and_data_folders(
     (ext_dir / "spec.md").write_text("hello", encoding="utf-8")
     df = DataFolder(name="docs", path=ext_dir, writable=True)
     monkeypatch.setattr("custom_tools.workspace_scope.task_person_id", lambda _agent: "alice")
-    monkeypatch.setattr("custom_agents.shared_work_keys.lazy_data_folders", lambda _agent: (lambda: (df,)))
+    monkeypatch.setattr("custom_tools.path_rules.lazy_data_folders", lambda _agent: (lambda: (df,)))
     agent = _make_agent(tmp_path, with_task_manager=False)
 
     team_dir = tmp_path / "workspaces" / "team"
@@ -1825,7 +1824,7 @@ def test_cp12_count_line_60s_cache_lead_held_up_resumed_turn_and_prompt_fragment
     """§7.2 + §7.9: Count line wording, person filter, system-work empty, 60s cache (local & remote),
     lead held-up workers addendum, DefaultContextEngine section, resumed-turn text, and prompt fragment."""
 
-    from custom_agents.agent_instructions import shared_agent_base_prompt
+    from ua_kernel.agent_instructions import shared_agent_base_prompt
     from custom_agents.context_engine.base import ContextAssemblyRequest
     from custom_agents.context_engine.default import (
         ContextEngineAdapters,
@@ -2127,11 +2126,13 @@ def test_cp12_task_result_coordination_exception_only_all_six_events_wire_roundt
     from custom_agents.protocol1_work import build_task_result_body
     from custom_agents.shared_work_context import (
         build_task_result_coordination,
-        extract_coordination_events_from_task,
         record_claim_lifecycle,
         record_coordination_note_left,
         record_coordination_wait_refused,
         record_coordination_write_refused,
+    )
+    from ua_kernel.shared_work_text import (
+        extract_coordination_events_from_task,
         render_coordination_events_line,
     )
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
@@ -2834,7 +2835,7 @@ def test_c54_handle_task_response_appends_coordination_without_erasing_lead_subt
 
     from custom_agents.protocol1_delegation import decode_task_result_body_to_envelope
     from custom_agents.protocol1_work import build_task_result_body
-    from custom_agents.shared_work_context import SUBTASK_COORDINATION_SUMMARY_EVENT
+    from ua_kernel.shared_work_text import SUBTASK_COORDINATION_SUMMARY_EVENT
     from custom_agents.task_message_runtime import _handle_task_response
 
     agent = _make_agent(tmp_path)
@@ -3134,10 +3135,7 @@ def test_c57_shared_work_tool_check_reply_quotes_same_person_note_title() -> Non
     """C57: sanitize_shared_work_reply quotes same_person note titles (collapsing newlines) and
     keeps another_member notes minimal via the single shared quoter."""
 
-    from custom_agents.shared_work_text import (
-        EXTERNAL_TEXT_NOTICE,
-        sanitize_shared_work_reply,
-    )
+    from ua_kernel.shared_work_text import EXTERNAL_TEXT_NOTICE, sanitize_shared_work_reply
     from custom_messages.wire.frame import body_model
 
     adapter = body_model("shared_work.check.reply")[0]
@@ -3325,7 +3323,7 @@ def test_pr298_f4_f10_f11_f13_agent_regressions(tmp_path: Path, monkeypatch: pyt
         format_wait_ended_resume_note,
         format_wait_ended_tool_result,
     )
-    from custom_agents.shared_work_text import EXTERNAL_TEXT_NOTICE
+    from ua_kernel.shared_work_text import EXTERNAL_TEXT_NOTICE
 
     # F4: resolve_resource_key on canonical file:... keys MUST NOT probe disk for users/<other>/...
     ws = tmp_path / "ws"

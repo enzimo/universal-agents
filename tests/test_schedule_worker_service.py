@@ -23,7 +23,7 @@ from custom_agents.agent_runtime_state import (
     AgentTurnExecutionState,
     AgentWorkerPoolState,
 )
-from custom_agents.schedule_changes import WorkerConfigurationRequestV1
+from storage.schedule_change_types import WorkerConfigurationRequestV1
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.schedule_worker_controller import ScheduleWorkerController
 from custom_agents.schedule_worker_service import ScheduleWorkerService

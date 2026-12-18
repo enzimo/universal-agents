@@ -59,29 +59,26 @@ from custom_tools.broker_execution_ssh import (
     ExecutionSSHBrokerError,
     call_execution_ssh_broker,
 )
-from custom_tools.call_arg_rules import parse_json_string_list
-from custom_tools.file_access import (
-    FILE_TOO_LARGE,
-    NOT_A_FOLDER,
-    NOT_A_REGULAR_FILE,
-    PathPolicyError,
-)
+from access_control.call_arg_rules.common import parse_json_string_list
+from custom_tools.file_access import FILE_TOO_LARGE, NOT_A_FOLDER, NOT_A_REGULAR_FILE
+from ua_kernel.ports.folder_sandbox import PathPolicyError
 from custom_tools.providers._runtime import _require_manager_tool
 from custom_tools.runtime_context import get_agent_ref
-from runtime_hosting.authorization import (
+from access_control.execution_authorization import (
     ExecutionAuthorizationDenied,
     SSH_DISABLED_NEXT_STEP,
     SSHCallerContext,
     SSHCapability,
-    SSHDisabledError,
     SSHSettingsUnusableError,
 )
+from ua_kernel.ssh_network import SSHDisabledError
 from custom_messages.contracts.execution_v1 import (
     InteractiveSessionV1,
     SSHSecretRecipe,
     TERMINAL_INTERACTIVE_SESSION_STATUSES,
 )
-from runtime_hosting.ssh import MAX_PTY_WRITE_BYTES, SSHSessionUnavailable
+from runtime_hosting.ssh import SSHSessionUnavailable
+from ua_kernel.ssh_network import MAX_PTY_WRITE_BYTES
 from runtime_hosting.ssh_credentials import InvalidSSHCredentialValueError
 from runtime_hosting.ssh_operations import (
     MAX_BUNDLE_FILES,

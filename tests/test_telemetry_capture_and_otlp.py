@@ -46,10 +46,9 @@ from custom_agents.otel_runtime import (
     shutdown_strands_otel,
 )
 from custom_agents.task_manager import TaskManager
-from custom_agents.task_records import TaskInfo
+from storage.task_records import TaskInfo
 from custom_agents.telemetry_capture import (
     TelemetryCaptureSettings,
-    TelemetryContext,
     build_action_record,
     build_telemetry_redaction_rules,
     build_turn_record,
@@ -63,6 +62,7 @@ from custom_agents.telemetry_capture import (
     resolve_telemetry_visibility,
     snapshot_strands_metrics,
 )
+from ua_kernel.telemetry_context import TelemetryContext
 from custom_messages.contracts.activity_v1 import TaskActivityEvent
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
@@ -1887,10 +1887,8 @@ async def test_f7_failover_requeue_emits_telemetry_uses_selection_reason_and_doe
         ProviderFailoverRequeued,
     )
     from custom_agents.sdk.strands.turn import LLMTurnExecutor, _TurnState
-    from custom_agents.telemetry_capture import (
-        TelemetryCaptureSettings,
-        TelemetryContext,
-    )
+    from custom_agents.telemetry_capture import TelemetryCaptureSettings
+    from ua_kernel.telemetry_context import TelemetryContext
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 
     emitted: list[dict] = []

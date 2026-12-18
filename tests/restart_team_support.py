@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, Optional
 
-from custom_agents.agent_requests import AskBlocked, SessionlessAgent
+from ua_kernel.agent_request_errors import AskBlocked, SessionlessAgent
 from custom_agents.live_controls import status_reply
 from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.enums import MessageMetaType

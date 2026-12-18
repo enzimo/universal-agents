@@ -19,8 +19,8 @@ from assistant_gateway.application.team_commands import (
     GatewayTeamCommandService,
     TeamCommandRefused,
     TeamServicesNoAnswer,
-    TeamServicesUnavailable,
 )
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from assistant_gateway.message_host import GatewayHostUnavailable
 from assistant_gateway.team_services_client import MessageHostTeamServices
 from custom_transport.protocol1.live import NO_ANSWER_IN_TIME, NO_RESPONDERS, RequestRefused, ServiceUnavailable

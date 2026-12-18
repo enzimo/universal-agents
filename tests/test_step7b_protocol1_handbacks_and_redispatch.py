@@ -22,7 +22,6 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from custom_agents.control_runtime import register_protocol1_stop_executor_hook
 from custom_agents.lease_loss_wind_down import (
     LeaseLossWindDown,
     _handed_back,
@@ -33,12 +32,7 @@ from custom_agents.protocol1_work import (
     build_agent_protocol1_work_bridge,
     decode_task_request_envelope,
 )
-from custom_agents.runtime_recovery import register_protocol1_recovery_hooks
 from custom_agents.schedule_store import ScheduleStore
-from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
-from custom_agents.worker_handback_runtime import (
-    register_confirmation_timeout_handback_hook,
-)
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.redispatch_v1 import DispatchedActionNoteV1
 from custom_messages.contracts.routing_v1 import (
@@ -69,7 +63,7 @@ from instance_upgrades.gateway_work import (
     _convert_worker_task_handbacks,
     _UpgradeContext,
 )
-from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused
+from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused
 from storage.delegated_task_repository import DelegatedTaskRepository
 from storage.protocol1_replay_ledger import ReplayStatus
 from storage.schedule_occurrences import (
@@ -100,10 +94,6 @@ from tests.protocol1_custody_support import make_agent as _make_agent
 from tests.protocol1_custody_support import make_full_trust_env as _make_full_trust_env
 from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
 
-register_protocol1_stop_executor_hook()
-register_protocol1_steering_hooks()
-register_protocol1_recovery_hooks()
-register_confirmation_timeout_handback_hook()
 
 
 def test_worker_task_handback_v1_removed_from_contracts_and_envelope() -> None:
@@ -2017,7 +2007,7 @@ def test_c27_misrouted_handback_on_worker_refuses_delivery_and_unauthorized_clos
         _close_handback_custody,
         handle_protocol1_task_handback,
     )
-    from protocol1_durable.durable_receiver import DeliveryRefused
+    from storage.protocol1_durable_types import DeliveryRefused
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path / "c27_misrouted", clock)

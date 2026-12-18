@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import dateparser
 from default_values import AGENT_DEFAULTS
 
-from custom_agents.memory_plugins.config import (
+from runtime_settings.memory_config import (
     bank_agent_write_tools_enabled,
     fact_summary_max_chars,
     normalize_memory_config,

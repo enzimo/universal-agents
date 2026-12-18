@@ -9,20 +9,20 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
-from custom_tools.runtime_context import bound_task_id
+from custom_agents._ports import TURN_CONTEXT_PORT
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Optional
 
-from custom_agents.agent_requests import AgentUnreachable
+from ua_kernel.agent_request_errors import AgentUnreachable
 from custom_agents.conversation_attachments import (
     AttachmentSelectionError,
     TaskAttachments,
     delegated_files,
     step_request,
 )
-from custom_agents.message_routing import construct_header
-from custom_agents.task_manager import TaskInfo
+from runtime_settings.message_routing import construct_header
+from storage.task_records import TaskInfo
 from custom_agents.task_transport import (
     task_request_transport_copy,
     task_response_history_transport_copy,
@@ -126,8 +126,20 @@ async def _record_delegation_subtask_abort(
         )
 
 
+async def probe_live_named_agent_type(
+    agent: Any,
+    named_agent_type: Optional[str],
+    target_agent_name: Optional[str] = None,
+) -> Optional[AgentStatus]:
+    """Public entry point for probing a live named agent type or target agent name (C46)."""
+
+    if target_agent_name is None:
+        return await _probe_live_named_agent_type(agent, named_agent_type)
+    return await _probe_live_named_agent_type(agent, named_agent_type, target_agent_name)
+
+
 async def _probe_live_named_agent_type(
-    self,
+    self: Any,
     named_agent_type: Optional[str],
     target_agent_name: Optional[str] = None,
 ) -> Optional[AgentStatus]:
@@ -281,7 +293,7 @@ async def _create_subtask_request(
             abort is recorded first and no subtask exists; the outbox's model
             recovery shows the message, which lists the ids it may use.
     """
-    parent_task_id = bound_task_id()
+    parent_task_id = TURN_CONTEXT_PORT.require().bound_task_id()
     if not parent_task_id:
         self.logger.error(
             f"[{self.id}] Cannot create subtask: No current parent task in progress."

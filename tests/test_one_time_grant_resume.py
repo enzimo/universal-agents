@@ -49,7 +49,7 @@ from custom_agents.agent_runtime_state import (
     AgentTurnExecutionState,
     AgentWorkerPoolState,
 )
-from custom_agents.default_tools import builtin_tool_catalog
+from access_catalog.default_tools import builtin_tool_catalog
 from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor
 from custom_messages.contracts.access_v2 import (
     AccessLevel,

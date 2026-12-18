@@ -42,16 +42,10 @@ from access_control.authority_verifier import (
 )
 from access_control.ownership import request_context_id
 from custom_agents import runtime_recovery
-from custom_agents.control_runtime import register_protocol1_stop_executor_hook
 from custom_agents.custody_loss import install_custody_listeners
 from custom_agents.protocol1_custody_runtime import PendingCustodyTakeover
 from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
 from custom_agents.task_manager import TaskManager
-from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
-from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
-from custom_agents.worker_handback_runtime import (
-    register_confirmation_timeout_handback_hook,
-)
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
     MessageHeader,
@@ -89,11 +83,6 @@ from tests.protocol1_custody_support import make_full_trust_env as _make_full_tr
 from tests.protocol1_custody_support import make_real_agent as _real_agent
 from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
 
-register_protocol1_stop_executor_hook()
-register_protocol1_steering_hooks()
-runtime_recovery.register_protocol1_recovery_hooks()
-register_confirmation_timeout_handback_hook()
-register_pool_root_finalizer_hook()
 
 
 def test_a4_gone_holder_takeover_moves_custody_interrupts_former_holder_and_updates_team_view(
@@ -295,7 +284,7 @@ def test_a4_gone_holder_takeover_moves_custody_interrupts_former_holder_and_upda
         assert updated.custody_token == 2
         assert updated.custody_sequence == 3
 
-        from team_services.team_view import team_view_task_key
+        from custom_messages.team_view_keys import team_view_task_key
 
         tv = await env["records"].read_report("team_view", team_view_task_key(TEAM, task_id), now=clock.now)
         assert tv is not None
@@ -1425,9 +1414,9 @@ def test_c28_custody_moved_release_callbacks_per_reason_and_unconfirmed_skips_re
         CUSTODY_MOVED_ADOPTED_ELSEWHERE,
         CUSTODY_MOVED_CANCELLED,
         CUSTODY_MOVED_CLAIMED_ELSEWHERE,
-        CUSTODY_MOVED_REASSIGNED,
         CUSTODY_MOVED_WITHDRAWN,
     )
+    from storage.task_manager_ports import CUSTODY_MOVED_REASSIGNED
     from custom_agents.protocol1_delegation import DecodedCustodyMoved
 
     clock = _FakeClock(NOW)
@@ -2600,11 +2589,9 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
         _handle_task_query_message,
         _handle_task_response,
     )
-    from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
     from custom_messages.contracts.task_v1 import TaskAnswer, TaskQuery
     from custom_messages.enums import ProgressState, RequesterType
 
-    register_protocol1_steering_hooks()
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path / "c35_probe_h", clock)
@@ -2693,13 +2680,6 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
 
         bridge.request_gone_agent_drains = _spy_drains
 
-        restored_work_calls: list[str] = []
-        monkeypatch.setattr(
-            runtime_recovery,
-            "_REPORT_RESTORED_WORK_HOOK",
-            lambda ag: restored_work_calls.append(ag.id),
-        )
-
         await runtime_recovery.recover_runtime_after_restart(worker_2)
         assert worker_2.task_manager.get_task_info(parent) is None
         assert worker_2.task_manager.get_task_info(q_parent) is None
@@ -2710,7 +2690,7 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
 
         # C43: Protocol 1 deliveries (task.result, gateway task.answer, task.steer) raise DeferDelivery
         # in the bridge so they remain durable in JetStream while takeover is pending.
-        from protocol1_durable.durable_receiver import DeferDelivery
+        from storage.protocol1_durable_types import DeferDelivery
 
         answer_delivery = lead_to_worker_delivery(
             env,
@@ -2831,12 +2811,23 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
         )
 
         # Post-adoption departed-target hook ran AND deferred messages + gone-lead inbox drain ran after owner settled!
-        assert len(restored_work_calls) >= 2
         assert taken_deferred_from == ["worker_1"]
         assert drains == [("worker_1",)]
         await coord.close()
 
-    asyncio.run(_run())
+    from custom_agents._ports import PROTOCOL1_WORK_HOOKS_PORT
+    from runtime_wiring.protocol1_hooks import _Protocol1WorkHooksAdapter
+
+    restored_work_calls_outer: list[str] = []
+
+    class _SpyWorkHooks(_Protocol1WorkHooksAdapter):
+        def report_restored_work(self, ag: Any) -> Any:
+            restored_work_calls_outer.append(ag.id)
+            return None
+
+    with PROTOCOL1_WORK_HOOKS_PORT.override(_SpyWorkHooks()):
+        asyncio.run(_run())
+    assert len(restored_work_calls_outer) >= 2
 
 
 def test_c37_probe_i_draining_refuses_takeover_idle_sees_pending_and_stuck_tasks_notices_delayed(
@@ -3351,7 +3342,7 @@ def test_c43_probe_q_gateway_answer_defers_durably_across_second_restart_and_tas
 
     from custom_messages.contracts.task_v1 import TaskQuery
     from custom_messages.enums import ProgressState
-    from protocol1_durable.durable_receiver import DeferDelivery
+    from storage.protocol1_durable_types import DeferDelivery
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path / "c43_probe_q", clock)

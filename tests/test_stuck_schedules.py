@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from custom_agents.agent_runtime_state import AgentStoreRegistry
-from custom_agents.schedule_repair_guidance import (
+from runtime_settings.schedule_repair_guidance import (
     SCHEDULE_EXECUTION_CHANGED,
 )
 from custom_agents.schedule_store import ScheduleStore

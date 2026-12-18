@@ -12,7 +12,7 @@ import logging
 from collections.abc import Mapping
 from typing import Any, Optional
 
-from custom_tools.runtime_context import active_task_context, bound_task_id
+from custom_agents._ports import TURN_CONTEXT_PORT
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -43,7 +43,7 @@ def extract_authority_token_from_meta(
 def active_bound_root_task_id(agent: Any) -> Optional[str]:
     """Return the root task ID for the active bound turn, or None when no task is bound."""
 
-    current = bound_task_id()
+    current = TURN_CONTEXT_PORT.require().bound_task_id()
     if not current:
         return None
     tm = getattr(agent, "task_manager", None)
@@ -111,7 +111,7 @@ def resolve_active_root_task_authority(
     if matched is not None:
         return matched
 
-    _active_tid, active_meta = active_task_context(agent)
+    _active_tid, active_meta = TURN_CONTEXT_PORT.require().active_task_context(agent)
     token = extract_authority_token_from_meta(active_meta, allow_schedule_permit=False)
     matched = match_root_task_authority(token, expected_root_task_id=expected_root)
     if matched is not None:

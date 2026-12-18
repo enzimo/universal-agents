@@ -55,7 +55,8 @@ from custom_agents.providers.mcp_connections import MCPConnectionAdministration
 from custom_agents.providers.mcp_hosting import MCPHostingAdministration
 from custom_messages.contracts.access_v2 import SubjectKind, SubjectRefV1
 from custom_messages.contracts.common_v1 import contract_sha256
-from mcp_control.registry import MCPConnectionLifecycle, MCPConnectionRecordV1
+from mcp_control.registry import MCPConnectionRecordV1
+from ua_kernel.mcp_contracts import MCPConnectionLifecycle
 
 logger = logging.getLogger(__name__)
 

@@ -39,11 +39,7 @@ from custom_messages.wire.frame import FrameRefused
 from custom_messages.wire.models import MISSING
 from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from protocol1_durable.durable_receiver import (
-    DeferDelivery,
-    DeliveryRefused,
-    DurableDelivery,
-)
+from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.state_records import require_record_key
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.access_repository import AccessRepository
@@ -70,7 +66,8 @@ from team_services.custody import TeamCustodyService
 from team_services.dead_letters import TeamPersonDepartureService
 from team_services.scheduler import SchedulerOperations
 from team_services.schedules import ScheduleOperations
-from team_services.team_view import TeamViewTaskWriter, team_view_task_key
+from team_services.team_view import TeamViewTaskWriter
+from custom_messages.team_view_keys import team_view_task_key
 from team_services.work_inbox import TeamWorkInbox
 from tests.broker_access_support import (
     broker_gateway_identity,
@@ -1334,7 +1331,7 @@ def test_scheduler_run_context_sign_root_task_id_and_claim_purpose_authorization
             )
 
         # 1. Standard claim checks and binds root_task_id against the claimed occurrence's deterministic id.
-        from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
+        from storage.schedule_ids import expected_scheduled_run_task_id
 
         claimed_sched = store.get_scheduled_message("sched_user_1")
         assert claimed_sched is not None

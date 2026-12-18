@@ -26,7 +26,8 @@ from typing import Any, Optional
 
 from pydantic import MISSING
 
-from custom_agents.runtime_task_controls import TaskControlCommand, TaskRemovalNotAllowed
+from custom_messages.contracts.task_control_v1 import TaskControlCommand
+from ua_kernel.task_errors import TaskRemovalNotAllowed
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import VerifiedFrame, wire_optional
 from custom_messages.wire.models import (
@@ -102,7 +103,7 @@ async def _task_control(agent: Any, action: str, body: WireModel, person: Any) -
         _runtime_work_root_summary,
         _runtime_work_roots,
     )
-    from custom_agents.runtime_task_controls import apply_task_control
+    from custom_agents._ports import TASK_CONTROL_RUNTIME_PORT
 
     reason = wire_optional(getattr(body, "reason", MISSING))
     command = TaskControlCommand(
@@ -116,7 +117,7 @@ async def _task_control(agent: Any, action: str, body: WireModel, person: Any) -
     )
     response = command.model_copy(deep=True)
     response.roots, response.cancellation_receipts = [], []
-    await apply_task_control(agent, command, response, person=person, list_roots=_runtime_work_roots,
+    await TASK_CONTROL_RUNTIME_PORT.require().apply_task_control(agent, command, response, person=person, list_roots=_runtime_work_roots,
                              summarize_root=_runtime_work_root_summary, cancel_roots=_cancel_runtime_work_roots)
     return response
 
@@ -154,7 +155,7 @@ async def tasks_list(agent: Any, verified: VerifiedFrame) -> dict[str, Any]:
 async def tasks_list_finished(agent: Any, verified: VerifiedFrame) -> dict[str, Any]:
     from functools import partial
 
-    from custom_agents.runtime_task_controls import finished_task_inventory
+    from custom_agents._ports import TASK_CONTROL_RUNTIME_PORT
 
     person, reason = relayed_person(agent, verified)
     if person is None:
@@ -163,7 +164,7 @@ async def tasks_list_finished(agent: Any, verified: VerifiedFrame) -> dict[str, 
     command = TaskControlCommand(action="list_finished_tasks", scope="user", task_offset=int(body.offset),
                                         task_limit=min(TASKS_PAGE_MAX, int(body.limit)))
     finished, total = await agent.task_manager.operations_runtime.run(
-        partial(finished_task_inventory, agent, person=person), command)
+        partial(TASK_CONTROL_RUNTIME_PORT.require().finished_task_inventory, agent, person=person), command)
     tasks = []
     for item in finished:
         row: dict[str, Any] = {"task_id": item.task_id, "state": item.state,

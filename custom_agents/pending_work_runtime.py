@@ -31,7 +31,7 @@ message, scheduler enqueues and outbox retries each started their own drain).
   (``runtime_hosting.turn_context.detached_context``): each piece of work
   binds its own task. Before, a drain started inside one request's turn kept
   that request bound and replayed another request's saved actions as its own.
-- Parallel requests run in lanes of their own (``custom_agents.execution_lanes``).
+- Parallel requests run in lanes of their own (``runtime_hosting.execution_lanes``).
   Every wake-up also runs the retained pass that starts a worker for each
   parallel lane with work waiting (``execution_lanes_runtime.start_parallel_lanes``),
   so a parallel request starts while the main lane runs a turn. A lane's
@@ -53,16 +53,18 @@ from collections.abc import Callable, Coroutine
 from typing import Any
 
 from runtime_hosting.agent_execution import MAIN_LANE
-from runtime_hosting.turn_context import detached_context
+from custom_agents.access_runtime import ACTIVE_ACTION_TELEMETRY_CONTEXT_VAR
+from runtime_hosting.turn_context import detached_context, turn_scoped
 from ua_kernel.agent_roles import AgentPendingWorkHost
+from ua_kernel.task_errors import AgentStopping
+
+# Register DP5 action-telemetry ContextVar from DP4 so detached_context() clears it
+# without introducing an upward DP5 -> DP7s import or moving _TURN_SCOPED across layers.
+turn_scoped(ACTIVE_ACTION_TELEMETRY_CONTEXT_VAR, ())
 
 
 FAILURE_RETRY_FIRST_SECONDS = 5.0
 FAILURE_RETRY_MAX_SECONDS = 300.0
-
-
-class AgentStopping(RuntimeError):
-    """Work was refused because the agent is stopping."""
 
 
 def schedule_pending_work(agent: AgentPendingWorkHost) -> None:
@@ -245,12 +247,17 @@ def wake_scheduler(agent: AgentPendingWorkHost) -> None:
     runtime_loop.call_soon_threadsafe(wake.set)
 
 
-def _on_event_loop_thread() -> bool:
+def on_event_loop_thread() -> bool:
+    """Return True when called on a thread with a running asyncio event loop."""
+
     try:
         asyncio.get_running_loop()
     except RuntimeError:
         return False
     return True
+
+
+_on_event_loop_thread = on_event_loop_thread
 
 
 def wake_pending_work_after(agent: AgentPendingWorkHost, delay_seconds: float) -> asyncio.TimerHandle | None:

@@ -12,13 +12,12 @@ from pathlib import Path
 
 import pytest
 
-import custom_agents.skill_installation as skill_installation
 from custom_agents.skill_installation import (
     SkillInstallationService,
     verify_managed_skill_attestation,
 )
 from custom_agents import access_runtime
-from custom_tools.path_policy import PathPolicyError
+from ua_kernel.ports.folder_sandbox import PathPolicyError
 from tests.task_work_support import set_agent_ref
 from ua_kernel.instance_layout import InstanceLayout
 from tests.change_approval_support import agreement, run_apply_change, use_signed_contexts
@@ -42,8 +41,7 @@ def lead(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     layout.ensure_directories()
     agent.skills_dir = str(layout.skills_dir)
     monkeypatch.setattr(
-        skill_installation,
-        "scan_skill_with_skillspector",
+        "custom_agents.skill_repository.scan_skill_with_skillspector",
         lambda *args, **kwargs: _safe_scan_result(),
     )
     set_agent_ref(agent)

@@ -82,9 +82,16 @@ def endpoint_address(url: object) -> str:
     return f"{scheme}://{host}{suffix}"
 
 
+def display_host(address: str) -> str:
+    """The host (and port) people see for an address: ``bifrost.example.com``."""
+
+    return str(address or "").split("://", 1)[-1]
+
+
 __all__ = [
     "EndpointKind",
     "InvalidEndpointAddress",
     "checked_endpoint_url",
+    "display_host",
     "endpoint_address",
 ]

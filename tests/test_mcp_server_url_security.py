@@ -23,15 +23,14 @@ from custom_tools.runtime_context import set_agent_ref
 from mcp_control import transports as mcp_transports
 from mcp_control.registry import (
     MCPConnectionDescriptorV1,
-    MCPConnectionLifecycle,
     MCPConnectionRecordV1,
     MCPConnectionSource,
-    MCPConnectionTransport,
     descriptor_from_server_config,
     reconcile_instance_mcp_connections,
     validate_mcp_network_target,
 )
-from secure_tool_broker.mcp_config import BrokerMCPConfig
+from ua_kernel.mcp_contracts import MCPConnectionLifecycle, MCPConnectionTransport
+from mcp_control.broker_config import BrokerMCPConfig
 from secure_tool_broker.mcp_runtime import BrokerMCPRuntime, _materialize_operator_environment
 from tests.broker_access_support import open_gate
 from tests.change_approval_support import change_agent, use_signed_contexts

@@ -7,13 +7,8 @@ import pytest
 from tests.data_folder_support import agent_with_data_folders, sqlite_storage
 
 from custom_tools.non_interactive_shell import _build_env, _execute_single_command
-from custom_tools.path_policy import (
-    DATA_FOLDER_READ_ONLY,
-    PROTECTED_RUNTIME_CONTROL_DENIED,
-    WORKSPACE_PATH_DENIED,
-    PathPolicyError,
-    ensure_allowed_path,
-)
+from custom_tools.path_policy import DATA_FOLDER_READ_ONLY, PROTECTED_RUNTIME_CONTROL_DENIED, WORKSPACE_PATH_DENIED, ensure_allowed_path
+from ua_kernel.ports.folder_sandbox import PathPolicyError
 from tests.task_work_support import set_agent_ref
 from ua_kernel.instance_layout import InstanceLayout
 

@@ -6,7 +6,7 @@ from typing import Any, Optional
 
 from custom_agents.context_engine.base import ContextAssemblyRequest, ContextSection
 from custom_agents.memory_plugins.base import MemoryHydrationSection, MemoryPluginContext, VerifiedPersonOf
-from custom_agents.memory_plugins.config import normalize_memory_config, plugin_settings
+from runtime_settings.memory_config import normalize_memory_config, plugin_settings
 from custom_agents.memory_plugins.maintenance import (
     DomainTopicTaggerPlugin,
     FactSummaryReviewPlugin,

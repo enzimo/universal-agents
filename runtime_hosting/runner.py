@@ -10,7 +10,7 @@ import secrets
 
 from runtime_hosting.blocking_io import BlockingIOLane
 
-from runtime_hosting.authorization import (
+from access_control.execution_authorization import (
     ExecutionAccessGuard,
     ExecutionAuthorizationDenied,
 )

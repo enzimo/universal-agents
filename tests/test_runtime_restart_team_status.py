@@ -25,7 +25,8 @@ from pydantic import ValidationError
 
 import custom_agents.runtime_restart_service as restart
 from custom_agents.agent_host import WITHOUT_SESSION_REASONS
-from custom_agents.agent_requests import AgentUnreachable, AskBlocked, SessionlessAgent, configure_process_host
+from custom_agents.agent_requests import configure_process_host
+from ua_kernel.agent_request_errors import AgentUnreachable, AskBlocked, SessionlessAgent
 from custom_agents.runtime_restart_service import (
     RuntimeRestartPlan,
     _outside_approval,

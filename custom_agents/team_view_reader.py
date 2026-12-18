@@ -36,7 +36,7 @@ from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import VerifiedRecord
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.state_records import StateRecords, require_record_key
-from team_services.team_view import (
+from custom_messages.team_view_keys import (
     TEAM_VIEW_RECORD,
     team_view_objective_key,
     team_view_request_key,

@@ -24,10 +24,8 @@ from custom_messages.contracts.execution_v1 import (
 )
 
 
-# Held while a Rust build uses its content-addressed build folder. The saved
-# output cleanup (custom_agents.output_retention) takes it too before it deletes
-# an old build folder, lock file included.
-BUILD_LOCK_FILENAME = ".build.lock"
+from ua_kernel.instance_layout import BUILD_LOCK_FILENAME
+
 # Attempts to lock a build folder that a cleanup deleted while this build waited.
 BUILD_LOCK_ATTEMPTS = 3
 

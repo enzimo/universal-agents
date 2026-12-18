@@ -25,7 +25,7 @@ class TaskSnapshotRecord(SnapshotRecord):
     header: MessageHeader
     meta: MessageMeta
     # The person the task verifiably works for, decided at admission
-    # (``custom_agents.task_records.TaskInfo``); null for work for nobody.
+    # (``storage.task_records.TaskInfo``); null for work for nobody.
     # Required so a restored task never re-derives it from ``meta``.
     owner_person_id: Optional[str]
     # Protocol 1 team_services custody state (Step 7a). When protocol1_custody is True,

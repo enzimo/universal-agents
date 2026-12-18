@@ -20,14 +20,10 @@ from custom_agents.agent_instantiation_service import (
     log_failed_start,
     refusal_code,
 )
-from custom_agents.schedule_definition_identity import (
-    definition_changes,
-    definition_is_current,
-    launch_definition_digest,
-    refresh_definition_record,
-)
-from custom_agents.schedule_execution_identity import execution_digest
-from custom_agents.schedule_repair_guidance import (
+from custom_agents.schedule_definition_identity import refresh_definition_record
+from runtime_settings.schedule_definition_rules import definition_changes, definition_is_current, launch_definition_digest
+from access_control.schedule_execution_identity import execution_digest
+from runtime_settings.schedule_repair_guidance import (
     AGENT_DEFINITION_CHANGED,
     EXISTING_WORKER_NOT_CLAIMING,
     KNOWN_CAPABILITY_BLOCKER,
@@ -611,7 +607,7 @@ class ScheduleWorkerController:
                 return
         ttl = rules.idle_ttl_seconds
         if ttl is None:
-            from custom_agents.runtime_paths import agent_team_composition_path
+            from runtime_settings.runtime_paths import agent_team_composition_path
             from custom_agents.team_composition import (
                 ephemeral_idle_ttl_for_agent_type,
                 load_team_composition,

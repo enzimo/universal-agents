@@ -189,10 +189,10 @@ async def _cancel_task(agent: Any, handback: WorkerHandbackRecord, reason: str) 
     parent_id = await manager.operations_runtime.run(manager.get_parent_task_id, task_id)
     subtask = await manager.operations_runtime.run(manager.get_task_info, task_id)
     if parent_id is not None and subtask is not None:
-        from custom_agents import subtask_watchdog_runtime
+        from custom_agents._ports import SUBTASK_WATCHDOG_RUNTIME_PORT
 
         # The lead's own delegation: fail it so the parent turn resumes.
-        await subtask_watchdog_runtime._fail_subtask_and_reconcile_parent(
+        await SUBTASK_WATCHDOG_RUNTIME_PORT.require().fail_subtask_and_reconcile_parent(
             agent,
             parent_task_id=parent_id,
             subtask_info=subtask,
@@ -366,10 +366,8 @@ async def _verify_handed_back_parent_context(
     person. Transient ``revocations_not_current`` errors defer for retry.
     """
 
-    from access_control.authority_verifier import (
-        IdentityRejected,
-        REFUSAL_REVOCATIONS_NOT_CURRENT,
-    )
+    from access_control.authority_verifier import REFUSAL_REVOCATIONS_NOT_CURRENT
+    from ua_kernel.ports.identity import IdentityRejected
     from access_control.ownership import (
         GATEWAY_ISSUER_ROLE,
         OwnershipDecision,
@@ -399,10 +397,8 @@ async def _verify_handed_back_parent_context(
         )
     except IdentityRejected as exc:
         if exc.code == REFUSAL_REVOCATIONS_NOT_CURRENT:
-            from protocol1_durable.durable_receiver import (
-                DEFAULT_REVOCATIONS_PAUSE_SECONDS,
-                DeferDelivery,
-            )
+            from protocol1_durable.durable_receiver import DEFAULT_REVOCATIONS_PAUSE_SECONDS
+            from storage.protocol1_durable_types import DeferDelivery
 
             raise DeferDelivery(
                 delay_seconds=DEFAULT_REVOCATIONS_PAUSE_SECONDS,

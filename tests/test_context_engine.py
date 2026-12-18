@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from custom_agents.task_records import TaskInfo
+from storage.task_records import TaskInfo
 from custom_agents.context_engine import (
     ContextAssemblyRequest,
     ContextBudgetExceededError,

@@ -54,7 +54,7 @@ def local_worker_statuses(team_id: str) -> tuple[LocalWorkerStatus, ...]:
     """Read local readiness only. Remote NATS announcements cannot populate this registry."""
     with _LOCAL_WORKERS_LOCK:
         workers = list(_LOCAL_WORKERS.values())
-    from custom_agents.pool_intake import provider_cooldown_active
+    from custom_agents._ports import POOL_INTAKE_COOLDOWN_PORT
 
     return tuple(
         LocalWorkerStatus(
@@ -63,7 +63,7 @@ def local_worker_statuses(team_id: str) -> tuple[LocalWorkerStatus, ...]:
             not agent.paused and not agent.is_executing,
             idle=_holds_no_task(agent),
             draining=bool(agent.worker_pool_state.draining),
-            cooling_down=provider_cooldown_active(agent),
+            cooling_down=POOL_INTAKE_COOLDOWN_PORT.require().provider_cooldown_active(agent),
             launched=agent.protocol1.worker_launch is not None,
         )
         for agent in workers

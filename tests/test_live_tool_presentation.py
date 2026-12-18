@@ -36,7 +36,7 @@ import pytest
 from dotenv import dotenv_values
 from strands.hooks import AfterToolCallEvent, BeforeModelCallEvent, BeforeToolCallEvent, HookProvider, HookRegistry
 
-from custom_agents.tool_presentation import CALL_TOOL_NAME
+from ua_kernel.tool_presentation_names import CALL_TOOL_NAME
 from runtime_settings.tool_presentation_contract import TOOL_PRESENTATIONS
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -275,7 +275,7 @@ class Watch(HookProvider):
     def _after_tool(self, event: AfterToolCallEvent) -> None:
         from custom_tools.tool_script_context import in_tool_script
 
-        from custom_agents.tool_use_unwrap import resolve_tool_use
+        from access_catalog.tool_use_unwrap import resolve_tool_use
 
         result = event.result or {}
         ok = _call_ok(result)

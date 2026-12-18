@@ -24,12 +24,12 @@ import logging
 import re
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from custom_agents.thread_records import (
-    DEFAULT_THREAD_TOPOLOGY,
+from storage.thread_record_sql import (
     TaskThreadDelegationRow,
     TaskThreadQuestionRow,
     TaskThreadRecordRow,
 )
+from storage.thread_records import DEFAULT_THREAD_TOPOLOGY
 from custom_messages.enums import MessageMetaType, RequesterType
 
 _LOGGER = logging.getLogger(__name__)
@@ -549,7 +549,7 @@ def resolve_verified_sender(
     #    and any stale copied header issuer kind (which on real Protocol 1 sends is the issuing agent host's id,
     #    or on a stored schedule may reflect the turn that created the schedule, C23/C25).
     if thread_record is not None and is_initial_request:
-        from custom_agents.protocol1_routing import is_top_level_scheduled_or_system_work
+        from ua_kernel.shared_work_text import is_top_level_scheduled_or_system_work
 
         if is_top_level_scheduled_or_system_work(origin, thread_record.parent_task_id):
             return _format_scheduled_or_system_sender(
@@ -733,9 +733,9 @@ def _cached_people_directory_for_agent(
         return None
     people_store: Any = None
     try:
-        from custom_agents.access_runtime import runtime_access
+        from custom_agents._ports import VERIFIED_SENDER_ACCESS_PORT
 
-        access = runtime_access(agent)
+        access = VERIFIED_SENDER_ACCESS_PORT.require().runtime_access(agent)
         if access.service is not None and getattr(access.service, "store", None) is not None:
             people_store = access.service.store
         elif access.schedule_runs is not None and getattr(access.schedule_runs, "people", None) is not None:
@@ -865,9 +865,9 @@ def build_verified_sender_line_for_agent(
     verified_person_id: Optional[str] = None
     if meta is not None:
         try:
-            from custom_agents.access_runtime import verified_meta_person_id
+            from custom_agents._ports import VERIFIED_SENDER_ACCESS_PORT
 
-            verified_person_id = verified_meta_person_id(agent, meta)
+            verified_person_id = VERIFIED_SENDER_ACCESS_PORT.require().verified_meta_person_id(agent, meta)
         except Exception as exc:
             active_logger.warning(
                 "[%s] Failed to verify person identity for verified sender line. "
@@ -923,9 +923,9 @@ def render_agent_self_identity_block(
     safe_type = sanitize_single_line_metadata(agent_type, fallback="Agent", max_chars=120)
     safe_team = sanitize_single_line_metadata(team_id, fallback="-", max_chars=120)
     safe_id = sanitize_single_line_metadata(agent_id, fallback="-", max_chars=120)
-    from custom_agents.protocol1_routing import render_topology_contact_paragraph
+    from custom_agents._ports import PROTOCOL1_ROUTING_PORT
 
-    contact_paragraph = render_topology_contact_paragraph(
+    contact_paragraph = PROTOCOL1_ROUTING_PORT.require().render_topology_contact_paragraph(
         norm_role,
         topology=topology,
         allowed_topologies=allowed_topologies,

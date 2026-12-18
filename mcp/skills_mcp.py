@@ -65,6 +65,18 @@ async def load_skill(params: LoadSkillInput) -> str:
         return json.dumps({"error": str(exc)}, indent=2)
 
 
-if __name__ == "__main__":
+def _prepare_skills_mcp_process() -> None:
+    """Wire runtime ports required by the standalone skills MCP server before serving."""
+    from runtime_wiring import wire_mcp_server_ports
+
+    wire_mcp_server_ports()
+
+
+def main() -> None:
+    _prepare_skills_mcp_process()
     # When run directly, use Streamable HTTP transport
     run_tool_server(mcp, "streamable-http", host=BIND_HOST, port=BIND_PORT)
+
+
+if __name__ == "__main__":
+    main()

@@ -7,13 +7,12 @@ from dataclasses import dataclass
 import re
 
 from mcp_control.registry import (
-    MCPConnectionLifecycle,
     MCPConnectionSource,
     MCPConnectionStore,
-    MCPConnectionTransport,
     _new_record,
     descriptor_from_server_config,
 )
+from ua_kernel.mcp_contracts import MCPConnectionLifecycle, MCPConnectionTransport
 from custom_messages.contracts.execution_v1 import ManagedServiceV1, ServiceKind
 
 

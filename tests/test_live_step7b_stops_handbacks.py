@@ -53,11 +53,13 @@ from custom_agents.agent_runtime_state import (
 )
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.protocol1_control_work import (
-    STEERING_HOLD_APPLIED_EVENT,
-    STEERING_RELEASE_APPLIED_EVENT,
     DecodedTaskSteer,
     DecodedTaskStop,
     Protocol1ControlCoordinator,
+)
+from runtime_settings.requester_waits import (
+    STEERING_HOLD_APPLIED_EVENT,
+    STEERING_RELEASE_APPLIED_EVENT,
 )
 from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
 from custom_agents.protocol1_work import (
@@ -108,7 +110,8 @@ from team_services.custody import (
 )
 from team_services.custody_operations import CustodyOperations
 from team_services.stream_withdrawal import StreamWithdrawalService
-from team_services.team_view import TeamViewTaskWriter, team_view_task_key
+from team_services.team_view import TeamViewTaskWriter
+from custom_messages.team_view_keys import team_view_task_key
 from team_services.work_inbox import TeamWorkInbox
 from tests.queue_limits_support import queue_limits
 from tests.test_live_delegation_custody import (
@@ -393,9 +396,7 @@ async def test_live_step7b_task_stop_reaches_holder_immediately_behind_queued_in
             ack_wait_seconds=15.0,
             on_confirmed=lambda tid: worker_confirmed.append(tid),
         )
-        from custom_agents.control_runtime import register_protocol1_stop_executor_hook
 
-        register_protocol1_stop_executor_hook()
         worker_control = Protocol1ControlCoordinator(
             agent_id=WORKER1_AGENT_ID,
             task_lock_registry=worker_coord.task_lock_registry,
@@ -881,11 +882,7 @@ async def test_live_step7b_task_steer_guidance_blob_replied_message_hold_and_rel
             ack_wait_seconds=15.0,
             on_confirmed=lambda tid: worker_confirmed.append(tid),
         )
-        from custom_agents.task_steering_runtime import (
-            register_protocol1_steering_hooks,
-        )
 
-        register_protocol1_steering_hooks()
         worker_control = Protocol1ControlCoordinator(agent_id=WORKER1_AGENT_ID)
         worker_agent_stub = SimpleNamespace(
             id=WORKER1_AGENT_ID,
@@ -1270,11 +1267,7 @@ async def test_live_step7b_lease_loss_handback_and_lead_redispatch_with_reassign
             turn_execution=AgentTurnExecutionState(runtime_loop=None),
             _team_custody_repository=custody_repo,
         )
-        from custom_agents.worker_handback_runtime import (
-            register_confirmation_timeout_handback_hook,
-        )
 
-        register_confirmation_timeout_handback_hook()
         lead_bridge = build_agent_protocol1_work_bridge(
             lead_agent,
             lead_host_stub,

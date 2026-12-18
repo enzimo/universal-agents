@@ -28,16 +28,16 @@ from custom_agents.conversation_attachments import (
     AttachmentSelectionError,
     LocatedUpload,
     TaskAttachments,
-    UnavailableUpload,
     has_valid_blob_ref,
     keep_upload_files,
     locate_upload,
     points_into_upload_folder,
     task_files_details,
 )
+from ua_kernel.ports.conversation import UnavailableUpload
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.task_manager import TaskManager, TaskResultUpdate
-from custom_agents.task_records import TaskInfo
+from storage.task_records import TaskInfo
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry

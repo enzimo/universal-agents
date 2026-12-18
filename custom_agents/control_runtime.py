@@ -9,20 +9,20 @@ from typing import Any, Dict, Optional
 from weakref import WeakValueDictionary
 
 from custom_agents.turn_registry import running_turn_works
-from custom_agents.message_routing import (
+from runtime_settings.message_routing import (
     build_outgoing_meta,
     construct_header,
     resolve_outgoing_routing,
     resolve_requester_routing_key,
 )
 from custom_agents.sdk.strands.turn_tool_stop import TASK_STOPPED_REASON
-from custom_agents.task_manager import TaskInfo
-from custom_agents.task_steering_runtime import discard_task_steering_state
-from custom_agents.task_terminalization_runtime import (
-    failure_reply_in_flight,
-    mark_requester_notified_best_effort,
-    run_cancel_task,
+from storage.task_records import TaskInfo
+from custom_agents._ports import (
+    DELEGATED_WORK_RUNTIME_PORT,
+    PROTOCOL1_WORK_PORT,
+    TASK_STEERING_STATE_PORT,
 )
+from custom_agents._ports import TASK_FAILURE_REPLY_PORT, TASK_TERMINALIZATION_PORT
 from custom_messages.contracts.control_v1 import (
     ControlInstruction,
     SystemStatusMessage,
@@ -36,8 +36,8 @@ from custom_messages.enums import (
     TaskHistoryImportance,
     TaskHistoryType,
 )
-from custom_tools.runtime_context import TaskWork
-from custom_tools.tool_stop import (
+from ua_kernel.ports.turn_context import TaskWork
+from ua_kernel.ports.tool_stop import (
     BACKGROUND_KILL_GRACE_SECONDS,
     BACKGROUND_TERM_GRACE_SECONDS,
     TOOL_STOP_GRACE_SECONDS,
@@ -217,9 +217,7 @@ async def send_task_cancel_response(
         logger=agent.logger,
         agent_id=agent.id,
     )
-    from custom_agents.protocol1_work import send_agent_outbound
-
-    await send_agent_outbound(
+    await PROTOCOL1_WORK_PORT.require().send_agent_outbound(
         agent,
         message=MessageEnvelope(
             msg_content=cancelled_task,
@@ -247,9 +245,7 @@ async def request_subtask_stop(
     that had already ended (no parent link left) still took that path.
     """
 
-    from custom_agents.delegated_work_runtime import stop_delegated_task
-
-    return await stop_delegated_task(
+    return await DELEGATED_WORK_RUNTIME_PORT.require().stop_delegated_task(
         agent,
         parent_task_id=parent_task_id,
         subtask_info=subtask_info,
@@ -329,7 +325,7 @@ async def _record_graph_stop_history(
     cascade_to_subtasks: bool,
 ) -> None:
     for item in graph:
-        await discard_task_steering_state(
+        await TASK_STEERING_STATE_PORT.require().discard_task_steering_state(
             agent,
             task_id=item.task.task_id,
             reason="stop_control",
@@ -364,7 +360,7 @@ async def _terminalize_cancelled_graph(
         key=lambda candidate: candidate.task.task_id == root_task_id,
     ):
         is_root = item.task.task_id == root_task_id
-        outcome = await run_cancel_task(
+        outcome = await TASK_TERMINALIZATION_PORT.require().run_cancel_task(
             agent,
             item.task.task_id,
             reason,
@@ -417,7 +413,7 @@ async def cancel_task_tree_locally(
     defer_root = send_response if defer_requester_notification is None else bool(defer_requester_notification)
     # Hold failure_reply_in_flight across the entire cancel -> reply -> mark_notified
     # window so non-spaced or spaced recovery sweeps cannot emit a second reply (C03).
-    in_flight_guard = failure_reply_in_flight(agent, task_id) if send_response else nullcontext()
+    in_flight_guard = TASK_FAILURE_REPLY_PORT.require().failure_reply_in_flight(agent, task_id) if send_response else nullcontext()
     with in_flight_guard:
         key = (id(agent), task_id)
         lock = _CANCELLATION_LOCKS.setdefault(key, asyncio.Lock())
@@ -466,7 +462,7 @@ async def cancel_task_tree_locally(
                 agent.task_manager.get_task_info, task_id
             )
             if remaining_info is not None and remaining_info.state == ProgressState.CANCELLED:
-                await mark_requester_notified_best_effort(
+                await TASK_FAILURE_REPLY_PORT.require().mark_requester_notified_best_effort(
                     agent,
                     agent.task_manager,
                     task_id,
@@ -582,7 +578,7 @@ async def _interrupt_active_execution(
 ) -> Optional[TaskWork]:
     """Stop the running turns that belong to the graph; wait, bounded, until they ended.
 
-    Several turns may run at once (``custom_agents.execution_lanes``); only
+    Several turns may run at once (``runtime_hosting.execution_lanes``); only
     those working on the graph's tasks are stopped, found by their own work
     records (``custom_agents.turn_registry.running_turn_works``), never through an
     agent-wide current task. Each turn's commands are asked to stop before
@@ -700,7 +696,7 @@ async def stop_task_execution(
             )
     # Hold failure_reply_in_flight across interrupt + local cancellation + reply so a
     # non-spaced sweep cannot race between handle_interrupted_turn and stop_task_execution (C03).
-    in_flight_guard = failure_reply_in_flight(agent, task_id) if send_response else nullcontext()
+    in_flight_guard = TASK_FAILURE_REPLY_PORT.require().failure_reply_in_flight(agent, task_id) if send_response else nullcontext()
     try:
         with in_flight_guard:
             stopped = await _interrupt_active_execution(
@@ -774,11 +770,3 @@ async def stop_task_execution(
                     agent.runtime_housekeeping.stop_reply_owner_counts[graph_task_id] = remaining
                 else:
                     agent.runtime_housekeeping.stop_reply_owner_counts.pop(graph_task_id, None)
-
-
-def register_protocol1_stop_executor_hook() -> None:
-    """Register ``stop_task_execution`` for protocol 1 ``task.stop`` handling without a module cycle (C36, C45)."""
-
-    from custom_agents.protocol1_control_work import register_task_stop_executor
-
-    register_task_stop_executor(stop_task_execution)

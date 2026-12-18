@@ -36,9 +36,11 @@ from team_services.custody import TeamCustodyService
 from team_services.objectives import ObjectiveOperations
 from team_services.team_view import (
     OPEN_OBJECTIVE_TEAM_VIEW_STATES,
-    TEAM_VIEW_RECORD,
     TeamViewWriter,
     roster_availability_for_agent_state,
+)
+from custom_messages.team_view_keys import (
+    TEAM_VIEW_RECORD,
     team_view_objective_key,
     team_view_request_key,
     team_view_roster_key,
@@ -1495,7 +1497,7 @@ async def test_a3_c09_gateway_offline_cached_status_fallback_and_frozen_freshnes
         GatewayTaskProgressService,
         GatewayTaskProgressSettings,
     )
-    from assistant_gateway.application.team_commands import TeamServicesUnavailable
+    from ua_kernel.team_services_errors import TeamServicesUnavailable
     from ua_kernel.gateway_domain.sessions import SessionRecord
     from assistant_gateway.team_view_tasks import GatewayTeamViewTasks
 
@@ -2457,7 +2459,7 @@ async def test_f7_gateway_offline_fallback_checks_active_person_and_handles_reso
         GatewayTaskProgressService,
         GatewayTaskProgressSettings,
     )
-    from assistant_gateway.application.team_commands import TeamServicesUnavailable
+    from ua_kernel.team_services_errors import TeamServicesUnavailable
     from ua_kernel.gateway_domain.sessions import SessionRecord
     from assistant_gateway.team_view_tasks import GatewayTeamViewTasks
 

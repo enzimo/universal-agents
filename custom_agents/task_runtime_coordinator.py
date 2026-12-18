@@ -11,7 +11,7 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
     TaskRuntimeLeaseRecord,
     RuntimeMailboxEventRecord,
 )
-from custom_agents.task_records import TaskInfo
+from storage.task_records import TaskInfo
 from custom_messages.enums import ProgressState
 from custom_agents.task_manager_runtime_operations import RuntimeOperationsCoordinator
 from custom_agents.task_runtime_ports import RuntimeMailboxDispatch
@@ -21,10 +21,7 @@ from default_values import AGENT_DEFAULTS
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task, TaskQuery
-
-
-class RuntimeBatchInterrupted(RuntimeError):
-    """Raised when a preemptive runtime event interrupts an ordered action batch."""
+from ua_kernel.task_errors import RuntimeBatchInterrupted
 
 
 class TaskRuntimeCoordinator:
@@ -694,18 +691,6 @@ class TaskRuntimeCoordinator:
         except (TypeError, ValueError):
             retention = 86400.0
         return self.runtime.prune_runtime_mailbox_events(retention_seconds=retention)
-
-
-def task_response_root_task_id(
-    resolve_root: Callable[[Optional[str]], Optional[str]], task: Task
-) -> Optional[str]:
-    return resolve_root(task.parent_task_id or task.task_id)
-
-
-def task_query_response_root_task_id(
-    resolve_root: Callable[[Optional[str]], Optional[str]], query: TaskQuery
-) -> Optional[str]:
-    return resolve_root(query.parent_task_id)
 
 
 def scheduled_message_root_task_id(

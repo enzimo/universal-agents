@@ -17,24 +17,22 @@ from typing import Any
 from aiohttp import web
 from pydantic import BaseModel, ConfigDict, Field
 
+from secure_tool_broker._ports import TEAM_TRANSFER_BROKER_PORT
 from secure_tool_broker.credential_transfer import (
     CredentialOutcomeV1,
     credential_index,
     export_credentials,
     import_credentials,
     renamed_credential_owners,
-    upgrade_v2_to_v3,
 )
 from ua_kernel.broker_defaults import CREDENTIAL_TRANSFER_EXPORT_ROUTE, CREDENTIAL_TRANSFER_IMPORT_ROUTE
-from team_transfer.sections import SECTION_UPGRADES
 
 BROKER_CREDENTIALS_SECTION = "broker_credentials"
 # When this changes, register the conversion from the previous release's
-# version (team_transfer.sections.SECTION_UPGRADES) in this module too: the
-# broker reads the records here (decrypt_records) and does not import
-# team_transfer.broker_credentials.
+# version in ``team_transfer.broker_credentials`` (``SECTION_UPGRADES``): the
+# broker invokes the upgrade through ``TEAM_TRANSFER_BROKER_PORT`` without
+# importing ``team_transfer`` directly.
 BROKER_CREDENTIALS_SCHEMA_VERSION = 3
-SECTION_UPGRADES[(BROKER_CREDENTIALS_SECTION, 2, BROKER_CREDENTIALS_SCHEMA_VERSION)] = upgrade_v2_to_v3
 
 
 class _Model(BaseModel):
@@ -99,7 +97,6 @@ def decrypt_records(request: CredentialImportRequestV1) -> list[dict[str, Any]]:
 
     from ua_kernel.transfer.crypto import decrypt_with_key
     from ua_kernel.transfer.format import SectionDocumentV1
-    from team_transfer.sections import upgrade_records
     from ua_kernel.team_ids import TeamIds
 
     plaintext = decrypt_with_key(base64.b64decode(request.ciphertext_b64, validate=True), _key(request.encryption_key_b64))
@@ -110,7 +107,11 @@ def decrypt_records(request: CredentialImportRequestV1) -> list[dict[str, Any]]:
             f"not {document.section} version {document.schema_version}."
         )
     team_ids = TeamIds(request.source_team_id or request.team_id, request.team_id)
-    return renamed_credential_owners(upgrade_records(document, BROKER_CREDENTIALS_SCHEMA_VERSION), team_ids)
+    upgraded = TEAM_TRANSFER_BROKER_PORT.require().upgrade_broker_credential_records(
+        document,
+        BROKER_CREDENTIALS_SCHEMA_VERSION,
+    )
+    return renamed_credential_owners(upgraded, team_ids)
 
 
 async def _payload(request: web.Request) -> Any:

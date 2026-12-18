@@ -52,7 +52,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from access_catalog.catalog import ToolCatalog, load_catalog, mcp_tool_id
-from custom_agents.tool_loading import SKILL_TOOLS_METADATA_KEY
+from ua_kernel.skill_metadata import SKILL_TOOLS_METADATA_KEY
 from ua_kernel.provider_contract import tool_name
 
 SKILL_FILE = "SKILL.md"
@@ -264,7 +264,14 @@ def check(roots: Iterable[Path]) -> list[Finding]:
     return [finding for folder in skill_folders(roots) for finding in check_skill(folder, catalog, known)]
 
 
+def _prepare_operator_script_process() -> None:
+    from runtime_wiring import wire_operator_script_ports
+
+    wire_operator_script_ports()
+
+
 def main(argv: list[str]) -> int:
+    _prepare_operator_script_process()
     logging.basicConfig(level=logging.WARNING)
     roots = [Path(arg) for arg in argv]
     if not roots or any(not root.exists() for root in roots):

@@ -18,22 +18,11 @@ from uuid import uuid4
 
 import pytest
 
-from custom_agents.schedule_changes import (
-    ScheduleChangeRequestV1,
-    ScheduleUpdateV1,
-    prepare_schedule_change,
-)
+from custom_agents.schedule_changes import prepare_schedule_change
+from storage.schedule_change_types import ScheduleChangeRequestV1, ScheduleUpdateV1
 from storage.schedule_permits import SystemScheduleMutationDenied
-from custom_agents.schedule_store import (
-    SCHEDULE_CHANGED,
-    SCHEDULE_OWNER_CHANGED,
-    AdvanceOutcome,
-    OwnerGuard,
-    ScheduleStore,
-    ScheduleWriteConflict,
-    compute_next_fire_at,
-    schedule_record_digest,
-)
+from custom_agents.schedule_store import SCHEDULE_CHANGED, SCHEDULE_OWNER_CHANGED, AdvanceOutcome, OwnerGuard, ScheduleStore, compute_next_fire_at, schedule_record_digest
+from ua_kernel.task_errors import ScheduleWriteConflict
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage, ScheduleTaskMemory
 from custom_messages.contracts.task_v1 import Task

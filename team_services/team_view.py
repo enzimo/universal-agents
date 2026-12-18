@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import logging
 import re
@@ -38,7 +37,16 @@ from typing import Any, Callable, Mapping, Optional
 
 from access_control.people_directory import PeopleDirectory
 from custom_messages.records.objectives import ObjectiveRecord
-from custom_messages.wire.encoding import b64url, format_timestamp
+from custom_messages.team_view_keys import (
+    TEAM_VIEW_RECORD,
+    team_view_objective_key,
+    team_view_request_key,
+    team_view_roster_key,
+    team_view_task_key,
+    team_view_topologies_key,
+)
+from custom_messages.wire.encoding import format_timestamp
+from custom_messages.wire_text import AGENT_ID_RE as _AGENT_ID_RE, utc as _utc
 from custom_transport.protocol1.state_records import StateRecords, rising_sequence
 from custom_transport.protocol1.team_agents import READER_STOPPED, TeamAgent, TeamAgents
 from storage.objective_repository import ObjectiveRepository
@@ -49,38 +57,22 @@ from storage.team_custody_repository import (
     TeamTaskCustodyRecord,
     is_untransferred_legacy_migration,
 )
-from team_services.service import OperationFamily
-from team_services.wire_helpers import AGENT_TYPE_RE as _AGENT_TYPE_RE
+from storage.protocol1_durable_types import OperationFamily
+from custom_messages.wire_helpers import AGENT_TYPE_RE as _AGENT_TYPE_RE
 
 _LOGGER = logging.getLogger(__name__)
-TEAM_VIEW_RECORD = "team_view"
-TOPOLOGIES_KEY_ID = "current"
 DEFAULT_TOPOLOGY = "hub_and_spoke"
 DEFAULT_ALLOWED_TOPOLOGIES: tuple[str, ...] = (DEFAULT_TOPOLOGY,)
 VALID_TOPOLOGIES = frozenset({"hub_and_spoke", "same_type_peers", "all_peers", "nested"})
 VALID_ROSTER_ROLES = frozenset({"lead", "worker"})
 VALID_ROSTER_AVAILABILITIES = frozenset({"available", "busy", "paused", "exiting", "offline"})
-UNREACHABLE_ROSTER_AVAILABILITIES = frozenset({"offline", "exiting"})
 VALID_REQUEST_STATES = frozenset({"open", "held", "paused", "closing"})
 OPEN_OBJECTIVE_TEAM_VIEW_STATES = frozenset({"proposed", "active", "paused", "blocked"})
 DEFAULT_OBJECTIVE_SYNC_INTERVAL_SECONDS = 2.0
 DEFAULT_MAX_OBJECTIVE_WRITES_PER_PASS = 100
 
-_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 _PERSON_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
-_STATE_KEY_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-
-
-def _utc(moment: datetime) -> datetime:
-    if moment.tzinfo is None:
-        return moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc)
-
-
-def _validate_team_id(team_id: str) -> None:
-    if not team_id or "." in team_id or not _STATE_KEY_TOKEN_RE.fullmatch(team_id):
-        raise ValueError(f"Invalid team_id for team_view key: {team_id!r}")
 
 
 def _parse_iso_timestamp(raw: Optional[str], fallback: datetime) -> datetime:
@@ -91,52 +83,6 @@ def _parse_iso_timestamp(raw: Optional[str], fallback: datetime) -> datetime:
         except ValueError:
             pass
     return _utc(fallback)
-
-
-def team_view_roster_key(team_id: str, agent_id: str) -> str:
-    """KV-safe three-part key for a roster entry in ``UA1_TEAM_VIEW_<team>``."""
-
-    _validate_team_id(team_id)
-    if not agent_id or not _AGENT_ID_RE.fullmatch(agent_id):
-        raise ValueError(f"Invalid agent_id for team_view roster key: {agent_id!r}")
-    return f"{team_id}.roster.{agent_id}"
-
-
-def team_view_task_key(team_id: str, task_id: str) -> str:
-    """Deterministic, collision-free, KV-safe key for one task entry in ``UA1_TEAM_VIEW_<team>``."""
-
-    _validate_team_id(team_id)
-    if not task_id:
-        raise ValueError("task_id must be non-empty for team_view key")
-    digest = b64url(hashlib.sha256(task_id.encode("utf-8")).digest())
-    return f"{team_id}.task.{digest}"
-
-
-def team_view_request_key(team_id: str, request_id: str) -> str:
-    """Deterministic, collision-free, KV-safe key for one request entry in ``UA1_TEAM_VIEW_<team>``."""
-
-    _validate_team_id(team_id)
-    if not request_id:
-        raise ValueError("request_id must be non-empty for team_view key")
-    digest = b64url(hashlib.sha256(request_id.encode("utf-8")).digest())
-    return f"{team_id}.request.{digest}"
-
-
-def team_view_objective_key(team_id: str, objective_id: str) -> str:
-    """Deterministic, collision-free, KV-safe key for one objective entry in ``UA1_TEAM_VIEW_<team>``."""
-
-    _validate_team_id(team_id)
-    if not objective_id:
-        raise ValueError("objective_id must be non-empty for team_view key")
-    digest = b64url(hashlib.sha256(objective_id.encode("utf-8")).digest())
-    return f"{team_id}.objective.{digest}"
-
-
-def team_view_topologies_key(team_id: str) -> str:
-    """KV-safe key for the team's topologies policy entry in ``UA1_TEAM_VIEW_<team>``."""
-
-    _validate_team_id(team_id)
-    return f"{team_id}.topologies.{TOPOLOGIES_KEY_ID}"
 
 
 def roster_availability_for_agent_state(
@@ -2236,8 +2182,6 @@ __all__ = [
     "DEFAULT_OBJECTIVE_SYNC_INTERVAL_SECONDS",
     "DEFAULT_TOPOLOGY",
     "OPEN_OBJECTIVE_TEAM_VIEW_STATES",
-    "TEAM_VIEW_RECORD",
-    "TOPOLOGIES_KEY_ID",
     "TeamViewTaskWriter",
     "TeamViewWriter",
     "VALID_REQUEST_STATES",
@@ -2246,13 +2190,8 @@ __all__ = [
     "VALID_TOPOLOGIES",
     "roster_availability_for_agent_state",
     "team_view_objective_body",
-    "team_view_objective_key",
     "team_view_request_body",
-    "team_view_request_key",
     "team_view_roster_body",
-    "team_view_roster_key",
     "team_view_task_body",
-    "team_view_task_key",
     "team_view_topologies_body",
-    "team_view_topologies_key",
 ]

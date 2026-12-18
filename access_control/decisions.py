@@ -56,9 +56,6 @@ from ua_kernel.person_roles import is_administrator
 from access_control.standard_grants import is_standard_grant, standard_grants
 from access_control.stale_blocks import decided_grant
 from access_control.entities import (
-    AGENT_ROLE_SYSTEM,
-    AGENT_ROLE_TEAM_LEAD,
-    AGENT_ROLE_WORKER,
     BLOCK_POLICY_PREFIX,
     FILE_BLOCK_POLICY_PREFIX,
     agent_role_resolver,
@@ -72,6 +69,7 @@ from access_control.entities import (
     target_uid,
     uid,
 )
+from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM, AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
 from custom_messages.contracts.access_v2 import (
     LIFETIME_RANK,
     TASK_BOUND_LIFETIMES,
@@ -113,7 +111,7 @@ FILES_TOOL_ID = "fn:files"
 REASON_ACCESS_DENIED = "access_denied"
 # Running code outside any sandbox (decision D9): the code sandbox launcher
 # (custom_agents.code_access) and jobs on a host-execution profile
-# (runtime_hosting.authorization) decide this operation at full.
+# (access_control.execution_authorization) decide this operation at full.
 UNCONFINED_EXECUTION_TOOL_ID = "code:unconfined"
 UNCONFINED_EXECUTION_OPERATION = "run"
 # Ids of the per-decision copies of what people shared with the task's person.
@@ -148,6 +146,15 @@ class FolderCheck:
     is_file: bool
     level: AccessLevel
     hand_on_for_task: bool = False
+
+
+@dataclass(frozen=True)
+class PlannedFolderChecks:
+    """Normalized ``FolderCheck`` items for valid paths plus the first local path-policy/syntax failure."""
+
+    checks: tuple[FolderCheck, ...] = ()
+    invalid_reason: str | None = None
+    invalid_reason_code: str | None = None
 
 
 class MissingEvaluatedGrantsError(RuntimeError):
@@ -3461,6 +3468,7 @@ __all__ = [
     "AccessDenied",
     "AccessService",
     "FolderCheck",
+    "PlannedFolderChecks",
     "FolderTargetRefused",
     "HandDownBlockedInside",
     "HandDownDiskCheck",

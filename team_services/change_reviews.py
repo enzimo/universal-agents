@@ -38,15 +38,16 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import FrameRefused, VerifiedFrame, body_model, expected_idempotency_key
 from custom_messages.wire.kinds import KINDS
 from custom_transport.protocol1.blobs import BlobOwner, sha256_unpadded
-from protocol1_durable.durable_outbox import IdempotentOutboxEntry, Protocol1DurableOutbox
-from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
+from storage.protocol1_durable_types import DurableOutboxHandle
+from storage.protocol1_durable_types import IdempotentOutboxEntry
+from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused, DurableDelivery
 from storage.change_cases import ChangeCaseRecord, ChangeCaseStore
 from storage.change_ledger import CaseState
 from storage.protocol1_durable_repository import NewDurableOutboxEntry
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
 from storage.team_custody_repository import STATE_CLAIMED, TeamCustodyRepository, TeamTaskCustodyRecord
-from team_services.blobs import BlobService
-from team_services.wire_helpers import valid_record_id
+from ua_kernel.ports.team_services import BlobServiceHandle
+from custom_messages.wire_helpers import valid_record_id
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -253,10 +254,10 @@ class TeamChangeReviewService:
         cases: ChangeCaseStore,
         people: PeopleDirectory,
         custody_repository: TeamCustodyRepository,
-        outbox_fn: Callable[[], Optional[Protocol1DurableOutbox]],
+        outbox_fn: Callable[[], Optional[DurableOutboxHandle]],
         installation_fn: Callable[[], Optional[str]],
         replay_ledger: Protocol1ReplayLedger,
-        blobs: Optional[BlobService] = None,
+        blobs: Optional[BlobServiceHandle] = None,
         stopper: Any = None,
         edges_fn: Callable[[], Sequence[str]] = lambda: (),
         expiry_for_case: Optional[Callable[[ChangeCaseRecord, Optional[str], datetime], datetime]] = None,
@@ -319,7 +320,7 @@ class TeamChangeReviewService:
 
     def _prepare_review_entry(
         self,
-        outbox: Protocol1DurableOutbox,
+        outbox: DurableOutboxHandle,
         *,
         installation: str,
         edge_id: str,
@@ -351,7 +352,7 @@ class TeamChangeReviewService:
         self,
         delivery: DurableDelivery,
         *,
-        outbox: Protocol1DurableOutbox,
+        outbox: DurableOutboxHandle,
         installation: str,
         request_id: str,
         task_id: str,
@@ -386,7 +387,7 @@ class TeamChangeReviewService:
         self,
         delivery: DurableDelivery,
         *,
-        outbox: Protocol1DurableOutbox,
+        outbox: DurableOutboxHandle,
         installation: str,
         edge_id: str,
         request_id: str,

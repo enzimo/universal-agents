@@ -37,7 +37,7 @@ from custom_messages.contracts.access_v2 import (
     SignInService,
 )
 from secure_tool_broker.credential_catalog import delete_credential, load_catalog
-from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_state import remove_person_credentials_folder
 from secure_tool_broker.credential_state_store import (
     STATE_FOUND,

@@ -58,11 +58,7 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.frame import body_model
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox
-from protocol1_durable.durable_receiver import (
-    DeferDelivery,
-    DeliveryRefused,
-    DurableDelivery,
-)
+from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused, DurableDelivery
 from storage.config import StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
@@ -73,14 +69,16 @@ from storage.team_custody_repository import (
 )
 from team_services.custody import TeamCustodyService
 from team_services.decisions_ahead import (
+    DEFAULT_FORWARDED_RESULT_NOTE,
+    parse_decisions_ahead,
+    serialize_decisions_ahead,
+)
+from custom_messages.decisions_ahead import (
     DECISION_FORWARD_PROGRESS,
     DECISION_FORWARD_RESULT,
     DECISION_FORWARD_STEERING,
-    DEFAULT_FORWARDED_RESULT_NOTE,
     DecisionAheadValidationError,
     normalize_model_decisions_ahead,
-    parse_decisions_ahead,
-    serialize_decisions_ahead,
     validate_decisions_ahead,
 )
 from team_services.people import CommandPerson, InstallActorCheck

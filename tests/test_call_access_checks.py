@@ -52,7 +52,7 @@ from custom_agents.call_access_checks import (
     folder_checks_for_call,
     has_folder_checks,
 )
-from custom_agents.default_tools import builtin_tool_catalog
+from access_catalog.default_tools import builtin_tool_catalog
 from custom_agents.execution_control_service import ExecutionControlService
 from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor
 from custom_messages.contracts.access_v2 import (
@@ -2017,7 +2017,7 @@ def test_structural_folder_planners_and_c12_c13_invariants() -> None:
 
     # C16: shared validate_sudo_call_args is used by both broker and planner; no private import.
     from custom_messages.contracts.execution_v1 import SSHSecretRecipe
-    from runtime_hosting.ssh_operations import validate_sudo_call_args
+    from access_control.call_arg_rules.ssh_sudo import validate_sudo_call_args
 
     assert not hasattr(call_access_checks, "_RECIPE_REQUIRED_FIELD")
     validated_cmd = validate_sudo_call_args(command="systemctl status foo")
@@ -2864,7 +2864,7 @@ def test_f8_team_owned_ssh_session_and_real_broker_authorize_capability(tmp_path
     from access_catalog.catalog import CatalogSource
     from custom_tools.providers import execution_control as exec_tools
     from custom_tools.runtime_context import task_work
-    from runtime_hosting.authorization import (
+    from access_control.execution_authorization import (
         ExecutionAccessGuard,
         ExecutionAuthorizationDenied,
         SSHCallerContext,
@@ -3076,7 +3076,7 @@ def test_f9_observe_in_tool_decisions_logs_consumed_warning(caplog: pytest.LogCa
     """F9: observe_in_tool_decisions warns with outcome=consumed when an in-tool decision spends a grant the hook did not."""
 
     from custom_messages.contracts.access_v2 import AccessDecisionV1
-    from custom_tools.runtime_context import ActiveToolCall
+    from ua_kernel.ports.turn_context import ActiveToolCall
 
     active = ActiveToolCall(
         task_id="task-1",
@@ -3611,7 +3611,7 @@ def test_c02_held_access_job_and_ssh_refused_with_person_one_time_grant_unspent(
             uses_remaining=1,
             created_at_utc=NOW + timedelta(seconds=1),
         )
-        from runtime_hosting.authorization import ExecutionAccessGuard
+        from access_control.execution_authorization import ExecutionAccessGuard
 
         direct_guard = ExecutionAccessGuard(
             authorization_enabled=True,
@@ -3996,12 +3996,12 @@ def test_attach_active_call_operation_id_for_ssh_web_and_tool_setup_only(
 
     from custom_tools import broker_execution_ssh, broker_web_requests, tool_setup_check
     from custom_tools.runtime_context import (
-        ActiveToolCall,
         begin_active_tool_call,
         end_active_tool_call,
         task_work,
     )
     from custom_tools.secure_cli_tool import trusted_broker_context
+    from ua_kernel.ports.turn_context import ActiveToolCall
 
     lead = env.make_agent(agent_type=LEAD_TYPE, lead=True, task_id="task-ctx-1")
     # Set canonical_user_id on gateway_context so trusted_broker_context(allow_system_work=False) succeeds.
@@ -4105,9 +4105,9 @@ def _make_linked_account(
     from secure_tool_broker.credential_catalog import CatalogCredential
     from secure_tool_broker.credential_catalog_store import (
         CredentialCatalogStore,
-        CredentialOwnerScope,
         resolve_catalog_db_path,
     )
+    from ua_kernel.credential_scopes import CredentialOwnerScope
 
     credential_key = f"key_{link_id}"
     scope = (
@@ -4394,7 +4394,8 @@ async def test_e2e_strands_web_research_through_real_broker_http_spend_one_time_
 
     from access_catalog.catalog import CatalogSource
     from access_control.caller_tokens import CALLER_MANAGER, derive_caller_token
-    from access_control.standard_grants import INTERNET_SET, standard_grants as real_standard_grants
+    from access_control.standard_grants import standard_grants as real_standard_grants
+    from ua_kernel.agent_constants import INTERNET_SET
     from custom_tools import exa_tools, web_research_artifact_tools, web_service_tools
     from custom_tools.runtime_context import task_work
     from secure_tool_broker import service as broker_service_mod
@@ -4719,11 +4720,9 @@ async def test_e2e_strands_set_up_tools_through_real_broker_http_and_resume_spen
 
     from access_catalog.catalog import CatalogSource
     from access_control.caller_tokens import CALLER_MANAGER, derive_caller_token
-    from access_control.standard_grants import (
-        INTERNET_SET,
-        TEAM_LEAD_RUNTIME_SET,
-        standard_grants as real_standard_grants,
-    )
+    from access_control.standard_grants import standard_grants as real_standard_grants
+    from ua_kernel.agent_constants import TEAM_LEAD_RUNTIME_SET
+    from ua_kernel.agent_constants import INTERNET_SET
     from custom_agents.tool_setup_run_runtime import run_repository
     from custom_messages.records.tool_setup_runs import DONE, settle
     from custom_tools.providers.tool_setup import set_up_tools
@@ -5207,11 +5206,11 @@ def test_f2_f4_shared_backing_definitions_and_malformed_ipv6_screenshot_url(
     )
     from config_loader import Config
     from custom_tools import web_service_tools
-    from custom_tools.call_arg_rules import (
+    from access_control.call_arg_rules.tool_setup import (
         TOOL_SETUP_BROKER_ACTION,
         TOOL_SETUP_BROKER_PROVIDER,
-        screenshot_reaches_broker,
     )
+    from access_control.call_arg_rules.web_research import screenshot_reaches_broker
     from runtime_settings.services import configured_crawl4ai_base_url
     from secure_tool_broker import access_gate as gate_mod
 

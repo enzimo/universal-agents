@@ -23,22 +23,15 @@ another of the person's requests, is refused with ``changed_since_read``
 import json
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, Optional
+from typing import Any, Optional
 
 from pydantic import ValidationError
 from strands import tool
 
 from custom_agents.change_followups import after_saved_change
-from custom_agents.schedule_changes import (
-    RECORD_DIGEST_KEY,
-    REPORT_KEY,
-    RESULT_FLAGS,
-    SCHEDULE_NOT_FOUND,
-    ScheduleChangeRequestV1,
-    ScheduleNotFound,
-    ScheduleUpdateV1,
-    owned_schedule,
-)
+from custom_agents.schedule_changes import owned_schedule
+from storage.schedule_change_types import RECORD_DIGEST_KEY, REPORT_KEY, RESULT_FLAGS, SCHEDULE_NOT_FOUND, ScheduleChangeRequestV1, ScheduleUpdateV1
+from ua_kernel.task_errors import ScheduleNotFound
 from custom_agents.schedule_conversation_context import (
     ensure_dedicated_schedule_conversation,
 )
@@ -60,13 +53,9 @@ from custom_agents.schedule_observations import (
     SCHEDULE_FAILURE_OUTCOMES,
     record_run_observation,
 )
-from custom_agents.schedule_store import (
-    OwnerGuard,
-    ScheduleStore,
-    ScheduleWriteConflict,
-    owner_canonical_user_id_for_schedule,
-    schedule_record_digest,
-)
+from custom_agents.schedule_store import OwnerGuard, ScheduleStore, schedule_record_digest
+from ua_kernel.task_errors import ScheduleWriteConflict
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_agents.system_schedule_changes import STATUS_APPROVAL_REQUIRED, change_schedule
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import (
@@ -92,7 +81,7 @@ from custom_messages.enums import (
 from ua_kernel.provider_contract import ToolProvider
 from custom_tools.tool_results import failed
 from custom_agents.pending_work_runtime import wake_scheduler
-from custom_tools.call_arg_rules import parse_bool_arg
+from access_control.call_arg_rules.common import parse_bool_arg
 from custom_agents.agent_coroutine_runtime import run_agent_coroutine
 from custom_tools.providers._runtime import (
     _get_current_task_info,
@@ -115,8 +104,6 @@ from custom_tools.schedule_inspection import ScheduleView, compact_schedule, lis
 from id_generation import new_id
 from storage.change_ledger import ChangeRefused
 
-if TYPE_CHECKING:
-    from custom_agents.strands_agent import UniversalAgent
 
 logger = logging.getLogger(__name__)
 _SCHEDULED_JOBS = "Scheduled jobs"
@@ -131,7 +118,7 @@ _OWN_SCHEDULE_ONLY = {
 }
 
 
-def _system_work_schedule_id(agent: "UniversalAgent", schedule_id: str, *, action: str) -> tuple[bool, Optional[str]]:
+def _system_work_schedule_id(agent: Any, schedule_id: str, *, action: str) -> tuple[bool, Optional[str]]:
     """Whether the task is system work, and the schedule id it may touch (None if refused).
 
     System work is a task whose verified signed context names no person. It
@@ -160,7 +147,7 @@ def _system_work_schedule_id(agent: "UniversalAgent", schedule_id: str, *, actio
 
 
 def _schedule_view(
-    agent: "UniversalAgent", *, resource_name: str, schedule_id: str = "", action: str = PRIVATE_READ
+    agent: Any, *, resource_name: str, schedule_id: str = "", action: str = PRIVATE_READ
 ) -> tuple[Optional[ScheduleView], Optional[dict[str, Any]]]:
     """The schedules this task may see or record, or the result refusing it.
 
@@ -178,7 +165,7 @@ def _schedule_view(
 
 
 def _owned_or_denial(
-    agent: "UniversalAgent", store: ScheduleStore, schedule_id: str, *, flag: str
+    agent: Any, store: ScheduleStore, schedule_id: str, *, flag: str
 ) -> tuple[Optional[ScheduledMessage], Optional[dict[str, Any]]]:
     """The schedule whose run this task records, or the result refusing it.
 
@@ -203,7 +190,7 @@ def _validation_message(exc: ValidationError) -> str:
     return message.removeprefix("Value error, ")
 
 
-def _request_change(agent: "UniversalAgent", *, action: str, tool_name: str, **request: Any) -> str | dict[str, Any]:
+def _request_change(agent: Any, *, action: str, tool_name: str, **request: Any) -> str | dict[str, Any]:
     """Build the change request a tool describes and run it; bad inputs are a failed result."""
 
     schedule_id = str(request.pop("schedule_id", "") or "").strip()
@@ -223,7 +210,7 @@ def _add_saved_version(store: ScheduleStore, payload: dict[str, Any], schedule_i
 
 
 def _run_change(
-    agent: "UniversalAgent", request: ScheduleChangeRequestV1, *, action: str
+    agent: Any, request: ScheduleChangeRequestV1, *, action: str
 ) -> str | dict[str, Any]:
     """Apply (or stage) one change and tell TeamArchitect about an applied one.
 
@@ -326,7 +313,7 @@ def _apply_schedule_state_update(
     return changes
 
 
-def _resolve_active_schedule_id(agent: "UniversalAgent", schedule_id: str = "") -> str:
+def _resolve_active_schedule_id(agent: Any, schedule_id: str = "") -> str:
     resolved = str(schedule_id or "").strip()
     if resolved:
         return resolved
@@ -343,7 +330,7 @@ def _resolve_active_schedule_id(agent: "UniversalAgent", schedule_id: str = "") 
 
 
 def _report_schedule_mutation_to_manager(
-    agent: "UniversalAgent",
+    agent: Any,
     *,
     action: str,
     schedule_id: str,
@@ -477,7 +464,7 @@ def _report_schedule_mutation_to_manager(
 
 
 def _build_schedule_payload_meta(
-    agent: "UniversalAgent",
+    agent: Any,
     schedule_id: str,
     objective_id: Optional[str] = None,
     task_info: Any = None,

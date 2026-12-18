@@ -1551,7 +1551,7 @@ def test_c22_delete_retry_after_deleted_commit_before_command_once_save(
         )
 
         # Simulate crash right after _finish_deletion_locked commits DELETED, before CommandOnce persists the reply.
-        from team_services.outcomes import CommandOnce
+        from storage.command_outcomes import CommandOnce
 
         orig_store = CommandOnce.store_applied
         crashed = {"done": False}
@@ -1636,7 +1636,7 @@ def test_f5_objective_control_retries_all_five_actions_and_guards_deleted_summar
 ) -> None:
     """F5 / COR-1 / CON-2: all 5 control actions converge on retry before CommandOnce, second-pass delete overwrites deletion_operation_id, stop_by_objective error is retryable, and DELETED summary is protected."""
 
-    from team_services.outcomes import CommandOnce
+    from storage.command_outcomes import CommandOnce
 
     with backend_storage(backend, tmp_path) as storage:
         env = _objective_env(storage, tmp_path)

@@ -950,7 +950,7 @@ def test_summary_trimmed_notice_suppressed_for_silent_system_scheduled_and_missi
     import asyncio
     import logging
 
-    from custom_agents.conversation_compaction.base import CompactionResult
+    from ua_kernel.ports.conversation import CompactionResult
     from custom_agents.conversation_runtime import maybe_notify_conversation_summary_trimmed
     from custom_messages.enums import RequesterType
 
@@ -1032,7 +1032,7 @@ def test_summary_trimmed_notice_concurrent_dedup_operations_runtime_and_failure_
     import asyncio
     import logging
 
-    from custom_agents.conversation_compaction.base import CompactionResult
+    from ua_kernel.ports.conversation import CompactionResult
     from custom_agents.conversation_runtime import maybe_notify_conversation_summary_trimmed
 
     store, _ = _store(tmp_path)
@@ -1151,7 +1151,7 @@ def test_turn_overflow_compaction_helper_notifies_once_via_turn_executor(tmp_pat
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
-    from custom_agents.conversation_compaction.base import CompactionResult
+    from ua_kernel.ports.conversation import CompactionResult
     from custom_agents.task_operation_runtime import TaskOperationRuntime
     from custom_messages.contracts.notification_v1 import (
         CONVERSATION_SUMMARY_TRIMMED_NOTIFICATION_REASON,

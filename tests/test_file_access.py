@@ -15,11 +15,8 @@ from pathlib import Path
 import pytest
 
 from custom_tools import file_access
-from custom_tools.path_policy import (
-    PERSON_WORKSPACE_DENIED,
-    PROTECTED_RUNTIME_CONTROL_DENIED,
-    PathPolicyError,
-)
+from custom_tools.path_policy import PERSON_WORKSPACE_DENIED, PROTECTED_RUNTIME_CONTROL_DENIED
+from ua_kernel.ports.folder_sandbox import PathPolicyError
 from ua_kernel.instance_layout import InstanceLayout
 from tests.test_workspace_scope_policy import as_person
 from tests.test_workspace_scope_policy import layout as _scope_layout

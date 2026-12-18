@@ -37,13 +37,13 @@ import pytest
 from access_catalog.catalog import load_catalog
 from access_control.authority_verifier import (
     AuthorityTokenVerifier,
-    IdentityRejected,
     REFUSAL_BAD_SIGNATURE,
     REFUSAL_EXPIRED,
     REFUSAL_REVOKED_ISSUER,
     REFUSAL_WRONG_TEAM,
     use_process_verifier,
 )
+from ua_kernel.ports.identity import IdentityRejected
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
 from access_control.entities import PersonPrincipal

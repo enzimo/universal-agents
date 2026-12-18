@@ -13,7 +13,7 @@ from pydantic import ValidationError
 import yaml
 
 from access_catalog.catalog import load_catalog
-from custom_agents.message_routing import (
+from runtime_settings.message_routing import (
     OutgoingRoutingError,
     build_outgoing_meta,
     construct_header,

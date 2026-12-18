@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from custom_agents.agent_runtime_state import parse_iso_timestamp
-from custom_agents.execution_lanes_runtime import lane_of
+from custom_agents._ports import EXECUTION_LANES_RUNTIME_PORT
 from custom_agents.strands_parts import task_strands_messages
-from custom_tools.runtime_context import task_work
+from custom_agents._ports import TURN_CONTEXT_PORT
 from custom_messages.records.task_results import TaskResultUpdate
 
 import asyncio
@@ -17,20 +17,13 @@ from typing import Any, List, Mapping, Optional, Sequence
 from default_values import MAX_UNREACHABLE_OVERDUE_SECONDS
 
 from custom_agents.control_runtime import handle_interrupted_turn
-from custom_agents.pending_report_runtime import (
-    resolve_cutoff_waiting_settings as resolve_cutoff_waiting_settings,
-)
+from runtime_settings.cutoff_waiting_rules import resolve_cutoff_waiting_settings
 from custom_agents.turn_failure_runtime import settle_failed_turn
 from custom_agents.conversation_runtime import finalize_conversation_turn
 from custom_agents.pending_work_runtime import schedule_pending_work
-from custom_agents.task_terminalization_runtime import (
-    failure_reply_in_flight,
-    mark_requester_notified_best_effort,
-    mark_turn_finalized_best_effort,
-    run_fail_task,
-    valid_custody_token,
-)
-from custom_agents.task_manager import TaskInfo
+from custom_agents.task_terminalization_runtime import failure_reply_in_flight, mark_requester_notified_best_effort, mark_turn_finalized_best_effort, run_fail_task
+from storage.team_custody_rules import valid_custody_token
+from storage.task_records import TaskInfo
 from storage.delegated_task_repository import DELEGATED_QUEUED, DELEGATED_RUNNING
 from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskStatus
 from id_generation import new_id
@@ -96,7 +89,7 @@ async def _resolve_holder_reachability(
     """
 
     from custom_agents.work_ledger import parse_utc_opt
-    from team_services.team_view import UNREACHABLE_ROSTER_AVAILABILITIES
+    from custom_messages.team_view_keys import UNREACHABLE_ROSTER_AVAILABILITIES
 
     cleaned = str(holder_agent_id or "").strip()
     if not cleaned:
@@ -479,7 +472,7 @@ async def evaluate_subtask_standins(
                     parent_task_id,
                 )
             continue
-        if lanes.lane_busy(await lane_of(agent, parent_task_id)):
+        if lanes.lane_busy(await EXECUTION_LANES_RUNTIME_PORT.require().lane_of(agent, parent_task_id)):
             continue
         directive_items = [(lbl, sid, h, st, rs) for lbl, sid, h, st, rs, _ in items]
         all_reasons = list(dict.fromkeys(r for _, _, _, _, rs, _ in items for r in rs))
@@ -563,7 +556,7 @@ async def evaluate_subtask_standins(
 async def resume_parent_task_if_ready(self: Any, parent_task_id: str) -> None:
     """Resume the parent once its subtasks finished, as that task's handling (``runtime_context.task_work``)."""
 
-    with task_work(parent_task_id):
+    with TURN_CONTEXT_PORT.require().task_work(parent_task_id):
         await _resume_parent_task_when_ready(self, parent_task_id)
 
 
@@ -718,6 +711,31 @@ async def _resume_parent_task_when_ready(self: Any, parent_task_id: str) -> None
 
             await maybe_run_post_steering_turn_check(self, parent_task_id)
         await self.refresh_self_agent_state()
+
+
+async def fail_subtask_and_reconcile_parent(
+    agent: Any,
+    *,
+    parent_task_id: str,
+    subtask_info: TaskInfo,
+    error_message: str,
+    resume_parent: bool = False,
+    synthetic_context: Optional[str] = None,
+    from_runtime_mailbox: bool = False,
+    runtime_event_id: Optional[str] = None,
+) -> None:
+    """Public wrapper around ``_fail_subtask_and_reconcile_parent`` for port wiring (C46)."""
+
+    await _fail_subtask_and_reconcile_parent(
+        agent,
+        parent_task_id=parent_task_id,
+        subtask_info=subtask_info,
+        error_message=error_message,
+        resume_parent=resume_parent,
+        synthetic_context=synthetic_context,
+        from_runtime_mailbox=from_runtime_mailbox,
+        runtime_event_id=runtime_event_id,
+    )
 
 
 async def _fail_subtask_and_reconcile_parent(
@@ -903,6 +921,21 @@ async def _fail_subtask_and_reconcile_parent(
         )
 
 
+async def prepare_local_task_finalization_before_dispatch(
+    agent: Any,
+    *,
+    incoming_task: Task,
+    outgoing_task: Task,
+) -> bool:
+    """Public wrapper around ``_prepare_local_task_finalization_before_dispatch`` for port wiring (C46)."""
+
+    return await _prepare_local_task_finalization_before_dispatch(
+        agent,
+        incoming_task=incoming_task,
+        outgoing_task=outgoing_task,
+    )
+
+
 async def _prepare_local_task_finalization_before_dispatch(
     self,
     *,
@@ -979,6 +1012,21 @@ async def _prepare_local_task_finalization_before_dispatch(
         details={"action": "enter_finalizing_plan"},
     )
     return True
+
+
+async def complete_local_task_finalization_after_dispatch(
+    agent: Any,
+    *,
+    task_id: str,
+    after_action_report_sent: bool = False,
+) -> bool:
+    """Public wrapper around ``_complete_local_task_finalization_after_dispatch`` for port wiring (C46)."""
+
+    return await _complete_local_task_finalization_after_dispatch(
+        agent,
+        task_id=task_id,
+        after_action_report_sent=after_action_report_sent,
+    )
 
 
 async def _complete_local_task_finalization_after_dispatch(
@@ -1115,7 +1163,7 @@ def _probe_targets(agent: Any, view: Any, subtask_info: TaskInfo,
 def _probe_reply_failed(agent: Any, task_id: str, target: str, reply: Any) -> bool:
     """Whether a target's reply is an error, logged with the ids; ``TaskProbeNotPossible`` when this side cannot ask."""
 
-    from custom_agents.agent_requests import AgentUnreachable
+    from ua_kernel.agent_request_errors import AgentUnreachable
     from custom_transport.protocol1.live import RequestRefused, ServiceUnavailable
 
     if isinstance(reply, AgentUnreachable):
@@ -1563,8 +1611,10 @@ async def _recover_stalled_subtasks(self) -> None:
             continue
         # The parent's execution lane runs a turn now; a later pass looks
         # again. Other requests' lanes are not held back by it
-        # (custom_agents.execution_lanes).
-        if self.turn_execution.execution_lanes.lane_busy(await lane_of(self, parent_task_id)):
+        # (runtime_hosting.execution_lanes).
+        if self.turn_execution.execution_lanes.lane_busy(
+            await EXECUTION_LANES_RUNTIME_PORT.require().lane_of(self, parent_task_id)
+        ):
             continue
         waiting_in_queue, claimed_at = await _queue_tracking(self, holders, subtask_info)
         if waiting_in_queue:

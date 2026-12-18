@@ -36,7 +36,7 @@ from custom_tools.providers.custody import decide_late_work, reassign_subtask_cu
 from custom_tools.runtime_context import set_agent_ref
 from custom_transport.protocol1.authority_tokens import command_token, root_task_token
 from custom_transport.protocol1.live import build_frame
-from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
+from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_replay_ledger import ReplayAdmission
 from storage.runtime_state_repository import create_runtime_state_repository
@@ -1841,16 +1841,14 @@ def test_r2_6_reassign_from_checkpoint_delivered_and_loaded_by_taking_over_worke
     task.steer(guidance) carrying the checkpoint blob_ref to the taking-over worker, which verifies
     it against UA1_BLOBS, persists WorkLedger.checkpoint_ref, and renders it in Your Work."""
 
-    from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
 
-    register_protocol1_steering_hooks()
     from custom_agents.pending_report_runtime import PendingReportRuntime
     from custom_agents.protocol1_control_work import (
         apply_protocol1_task_steer,
         decode_task_steer,
     )
     from custom_agents.task_manager import TaskManager
-    from custom_agents.work_ledger import LedgerVisibilityScope
+    from storage.work_ledger_types import LedgerVisibilityScope
     from custom_agents.work_ledger_digest import build_work_ledger_digest
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
     from custom_messages.contracts.task_v1 import Task

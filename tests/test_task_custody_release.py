@@ -26,7 +26,7 @@ from custom_agents.control_runtime import consume_handback_interrupt
 from custom_agents.custody_loss import custody_moved, install_custody_listeners
 from custom_agents.sdk.strands.turn_tool_stop import CUSTODY_LOST_REASON
 from custom_agents.turn_failure_runtime import fail_task_after_turn_error
-from custom_tools.runtime_context import TaskWork
+from ua_kernel.ports.turn_context import TaskWork
 
 
 def _agent(running_task_id: str | None, held: set[str]) -> SimpleNamespace:
@@ -85,7 +85,7 @@ def test_a_released_task_withdraws_its_access_requests_but_keeps_the_request_acc
     The request this agent's run waited on is withdrawn; access bound to the person's
     request stays, because the task goes on with its new holder."""
     from custom_agents import access_runtime
-    from custom_agents.task_manager_ports import CUSTODY_MOVED_REASSIGNED
+    from storage.task_manager_ports import CUSTODY_MOVED_REASSIGNED
 
     withdrawn: list[tuple[str, str, str | None]] = []
     service = SimpleNamespace(

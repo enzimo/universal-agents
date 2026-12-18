@@ -150,7 +150,14 @@ def format_report(rows: list[SchemaMeasurement]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _prepare_operator_script_process() -> None:
+    from runtime_wiring import wire_operator_script_ports
+
+    wire_operator_script_ports()
+
+
 def main(argv: list[str] | None = None) -> int:
+    _prepare_operator_script_process()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--json",

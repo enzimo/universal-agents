@@ -40,6 +40,7 @@ from ua_kernel.instance_layout import (
 from runtime_settings.openshell_naming import (
     DEFAULT_SANDBOX_PREFIX,
     ENV_SANDBOX_NAME,
+    OpenShellSandboxError,
     is_instance_sandbox,
     sandbox_name,
 )
@@ -63,10 +64,6 @@ _TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
 
 _ready: set[str] = set()
 _ready_lock = threading.Lock()
-
-
-class OpenShellSandboxError(RuntimeError):
-    """The person's OpenShell sandbox could not be found or created."""
 
 
 def workspace_mount(env: Mapping[str, str]) -> str:
@@ -221,7 +218,6 @@ __all__ = [
     "ENV_SANDBOX_NAME",
     "ENV_UPLOAD_WORKSPACE",
     "ENV_WORKSPACE_MOUNT",
-    "OpenShellSandboxError",
     "create_arguments",
     "delete_person_sandbox",
     "ensure_sandbox",

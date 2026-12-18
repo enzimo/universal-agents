@@ -14,7 +14,7 @@ import os
 import uuid
 from typing import Any
 
-from custom_agents.runtime_paths import agent_layout
+from runtime_settings.runtime_paths import agent_layout
 from custom_agents.runtime_setting_registry import MAX_SOUL_BYTES
 
 logger = logging.getLogger(__name__)

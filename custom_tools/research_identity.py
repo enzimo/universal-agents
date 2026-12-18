@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from custom_tools.research_names import NO_ACTIVE_TASK, task_folder_name
+from custom_messages.research_names import NO_ACTIVE_TASK, task_folder_name
 from custom_tools.runtime_context import active_task_context, get_agent_ref
 from custom_tools.workspace_scope import current_workspace_scope
 from ua_kernel.instance_layout import PERSON_RESEARCH_DIRNAME

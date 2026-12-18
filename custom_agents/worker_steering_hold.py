@@ -31,6 +31,9 @@ Implements the worker side of ``11A.4`` intent-driven steering:
 
 from __future__ import annotations
 
+from ua_kernel.agent_constants import HOLD_ENDED_WITHOUT_WORD_NOTE
+from ua_kernel.tool_action_keys import tool_call_action_key
+
 import asyncio
 import contextlib
 import functools
@@ -55,19 +58,14 @@ from access_catalog.catalog import (
     load_catalog,
 )
 from custom_messages.contracts.access_v2 import AccessLevel
-from custom_agents.pending_report_runtime import (
-    CUSTODY_WINDOW_EXPIRED_HOLD_NOTE,
-    get_pending_report_runtime,
-    is_task_custody_window_expired,
-)
+from custom_agents._ports import PENDING_REPORT_RUNTIME_PORT
+from storage.team_custody_rules import CUSTODY_WINDOW_EXPIRED_HOLD_NOTE
 from custom_agents.protocol1_delegation import (
     SHORT_TEXT_MAX,
     sanitize_action_type,
     sanitize_wire_tool_id,
 )
-from custom_agents.requester_waits import (
-    GUIDANCE_ACCEPTED_EVENT,
-    GUIDANCE_APPLIED_EVENT,
+from runtime_settings.requester_waits import (
     GUIDANCE_TAKEN_EVENTS,
     STEERING_HOLD_APPLIED_EVENT,
     STEERING_HOLD_TIMED_OUT_LOCALLY_EVENT,
@@ -77,7 +75,7 @@ from custom_agents.requester_waits import (
 from custom_messages.enums import TaskHistoryImportance, TaskHistoryType
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.values import parse_timestamp
-from custom_tools.runtime_context import bound_task_id
+from custom_agents._ports import TURN_CONTEXT_PORT
 from custom_transport.protocol1.live import utc_now
 from default_values import AGENT_DEFAULTS, MAX_STEERING_HOLD_SECONDS
 
@@ -129,11 +127,6 @@ def extract_last_steering_seen_from_history(history: Sequence[Any]) -> Optional[
             if candidate_sid and not _is_synthetic_refusal_clear(details, candidate_sid):
                 return candidate_sid
     return None
-
-HOLD_ENDED_WITHOUT_WORD_NOTE = (
-    "Hold ended without word from the team lead; continuing local read-only work only "
-    "while holding outward and state-changing actions until steering or release arrives."
-)
 
 # Function tool families that reach outside local read-only state even when their
 # catalog entry is marked READ.
@@ -391,7 +384,7 @@ def is_custody_window_held_tool(
             return action not in _CUSTODY_WINDOW_ALLOWED_TASK_QUEUE_ACTIONS
         return True
     if resolution.tool_id in _CUSTODY_WINDOW_SANDBOXED_CODE_TOOL_IDS:
-        from custom_tools.call_arg_rules import parse_bool_arg
+        from access_control.call_arg_rules.common import parse_bool_arg
         from runtime_settings.security import security_layer_mode as _security_layer_mode
         from runtime_settings.security import SECURITY_LAYER_MODE_OPENSHELL
 
@@ -1255,10 +1248,10 @@ async def send_steering_seen_progress_best_effort(
     custody_token = int(getattr(task_info, "custody_token", 0) or 0)
     reply_target, reply_id = _reply_target_for_task(task_info)
     row = None
-    from custom_agents.protocol1_control_work import get_team_custody_repository
+    from custom_agents._ports import PROTOCOL1_CONTROL_WORK_PORT
 
     team_id = str(getattr(agent, "team_id", "") or "").strip()
-    repo = get_team_custody_repository(agent)
+    repo = PROTOCOL1_CONTROL_WORK_PORT.require().get_team_custody_repository(agent)
     if repo is not None and team_id:
         try:
             row = await asyncio.to_thread(repo.get, team_id, task_id)
@@ -1431,9 +1424,9 @@ def schedule_hold_deadline_wakeup(
         if registry.is_actively_held(task_id):
             return
         with contextlib.suppress(Exception):
-            from custom_agents.pending_work_runtime import schedule_pending_work
+            from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
 
-            schedule_pending_work(agent)
+            PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
 
     handle = loop.call_later(delay, _on_deadline)
     registry.register_deadline_handle(task_id, handle)
@@ -1555,17 +1548,6 @@ def mark_turn_ended_and_flush_safe_point(
     registry.track_background_task(flush_task)
 
 
-def tool_call_action_key(event: Any) -> str:
-    """Return a stable action identifier shared between ``BeforeToolCallEvent`` and ``AfterToolCallEvent``."""
-
-    tool_use = getattr(event, "tool_use", None)
-    if isinstance(tool_use, Mapping):
-        tool_use_id = str(tool_use.get("toolUseId") or "").strip()
-        if tool_use_id:
-            return tool_use_id
-    return f"call:{id(tool_use)}"
-
-
 def record_post_access_tool_begin(
     agent: Any,
     *,
@@ -1593,7 +1575,7 @@ def record_post_access_tool_begin(
         return False
     registry = get_worker_hold_registry(agent)
     registry.begin_tool(task_id, call_key, tool_name, outward=True)
-    runtime = get_pending_report_runtime(agent)
+    runtime = PENDING_REPORT_RUNTIME_PORT.require().get_pending_report_runtime(agent)
     if runtime is not None and runtime.ledger.get_task(task_id) is not None:
         try:
             runtime.begin_in_flight_outward_action(
@@ -1628,7 +1610,7 @@ def record_post_access_tool_end(
         return
     registry = get_worker_hold_registry(agent)
     registry.end_tool(task_id, call_key)
-    runtime = get_pending_report_runtime(agent)
+    runtime = PENDING_REPORT_RUNTIME_PORT.require().get_pending_report_runtime(agent)
     if runtime is not None:
         outcome = "cancelled" if cancelled else ("completed" if succeeded else "outcome_unknown")
         try:
@@ -1736,7 +1718,7 @@ class WorkerSteeringHoldPlugin:
         selected_tool = getattr(event, "selected_tool", None)
         if isinstance(selected_tool, StructuredOutputTool):
             return
-        task_id = bound_task_id()
+        task_id = TURN_CONTEXT_PORT.require().bound_task_id()
         if not task_id:
             return
         tool_name = str(event.tool_use.get("name") or "").strip()
@@ -1750,7 +1732,7 @@ class WorkerSteeringHoldPlugin:
             selected_tool=selected_tool,
         )
         steering_held = self._registry.should_hold_outward_actions(task_id)
-        window_expired = is_task_custody_window_expired(
+        window_expired = PENDING_REPORT_RUNTIME_PORT.require().is_task_custody_window_expired(
             self.runtime_agent,
             task_id,
             now=self._registry._clock(),
@@ -1784,7 +1766,7 @@ class WorkerSteeringHoldPlugin:
                 action_type=tool_name or "tool",
                 summary=hold_summary,
             )
-            pending_runtime = get_pending_report_runtime(self.runtime_agent)
+            pending_runtime = PENDING_REPORT_RUNTIME_PORT.require().get_pending_report_runtime(self.runtime_agent)
             if pending_runtime is not None and pending_runtime.ledger.get_task(task_id) is not None:
                 with contextlib.suppress(Exception):
                     pending_runtime.record_held_action(
@@ -1826,7 +1808,7 @@ class WorkerSteeringHoldPlugin:
             self._registry.begin_tool(task_id, call_key, tool_name, outward=False)
 
     async def after_tool_call(self, event: AfterToolCallEvent) -> None:
-        task_id = bound_task_id()
+        task_id = TURN_CONTEXT_PORT.require().bound_task_id()
         if not task_id:
             return
         call_key = tool_call_action_key(event)
@@ -1840,7 +1822,7 @@ class WorkerSteeringHoldPlugin:
 
     async def before_model_call(self, event: BeforeModelCallEvent) -> None:
         _ = event
-        task_id = bound_task_id()
+        task_id = TURN_CONTEXT_PORT.require().bound_task_id()
         if not task_id:
             return
         while True:
@@ -1863,13 +1845,6 @@ class WorkerSteeringHoldPlugin:
 
 __all__ = [
     "ActiveHoldSession",
-    "GUIDANCE_ACCEPTED_EVENT",
-    "GUIDANCE_APPLIED_EVENT",
-    "HOLD_ENDED_WITHOUT_WORD_NOTE",
-    "STEERING_HOLD_APPLIED_EVENT",
-    "STEERING_HOLD_TIMED_OUT_LOCALLY_EVENT",
-    "STEERING_RELEASE_APPLIED_EVENT",
-    "SYNTHETIC_REFUSAL_CLEAR_REASON",
     "WORKER_HOLD_AFTER_TOOL_ORDER",
     "WORKER_HOLD_BEFORE_MODEL_ORDER",
     "WORKER_HOLD_BEFORE_TOOL_ORDER",
@@ -1890,6 +1865,5 @@ __all__ = [
     "schedule_hold_deadline_wakeup",
     "send_steering_seen_progress_best_effort",
     "send_worker_task_account_best_effort",
-    "tool_call_action_key",
     "wait_for_steering_hold_before_commit",
 ]

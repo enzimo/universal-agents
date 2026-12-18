@@ -18,10 +18,8 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from secure_tool_broker import credential_catalog
-from secure_tool_broker.credential_catalog_store import (
-    CredentialOwnerScope,
-    CredentialCatalogStore,
-)
+from secure_tool_broker.credential_catalog_store import CredentialCatalogStore
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_state_store import (
     read_credential_state,
     write_credential_state,
@@ -1038,7 +1036,8 @@ def test_live_sealbox_temporary_credential_expiry_overwrite_fallback_and_janitor
     from types import SimpleNamespace
     from access_catalog.catalog import CatalogSource
     from access_control.account_sharing import TeamAccountSharing
-    from access_control.entities import AGENT_ROLE_SYSTEM, role_id
+    from access_control.entities import role_id
+    from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM
     from custom_messages.contracts.access_v2 import (
         AccessLevel,
         AccessNoticeKind,
@@ -1275,7 +1274,8 @@ async def test_live_sealbox_capture_file_account_link_expiry_and_janitor(
 
     from access_catalog.catalog import CatalogSource
     from access_control.account_sharing import TeamAccountSharing
-    from access_control.entities import AGENT_ROLE_SYSTEM, role_id
+    from access_control.entities import role_id
+    from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM
     from custom_messages.contracts.access_v2 import (
         AccessLevel,
         AccessNoticeKind,

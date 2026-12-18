@@ -24,11 +24,11 @@ from access_control.people_directory import PeopleDirectory
 from custom_agents.person_schedule_controls import (
     apply_person_schedule_change,
     person_schedule_permit,
-    schedule_owned_by,
     schedule_worker_assignment,
 )
+from access_control.schedule_ownership import schedule_owned_by
 from custom_agents.schedule_conversation_context import schedule_conversation_seed_task_id
-from custom_agents.schedule_execution_identity import follow_authorized_change
+from access_control.schedule_execution_identity import follow_authorized_change
 from storage.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
@@ -36,19 +36,9 @@ from storage.schedule_permits import (
     build_schedule_mutation_permit,
     is_system_managed_schedule,
 )
-from custom_agents.schedule_store import (
-    SCHEDULE_INSTALLED,
-    SCHEDULE_REFRESHED,
-    SCHEDULE_REPLACED,
-    ScheduleInstallRefused,
-    ScheduleInstallResult,
-    ScheduleStore,
-    ScheduleWriteConflict,
-    compute_next_fire_at,
-    owner_canonical_user_id_for_schedule,
-    schedule_record_digest,
-    schedule_stopped_reason,
-)
+from custom_agents.schedule_store import SCHEDULE_INSTALLED, SCHEDULE_REFRESHED, SCHEDULE_REPLACED, ScheduleInstallRefused, ScheduleInstallResult, ScheduleStore, compute_next_fire_at, schedule_record_digest, schedule_stopped_reason
+from ua_kernel.task_errors import ScheduleWriteConflict
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import (
     SYSTEM_SCHEDULE_CHANGE_KIND,
@@ -93,14 +83,14 @@ from storage.operation_outcomes import CommandOutcome
 from storage.schedule_changes import ScheduleWriter
 from storage.runtime_state_repository import RuntimeStateRepository, create_runtime_state_repository
 from storage.team_custody_repository import TeamCustodyRepository
-from team_services.decisions_ahead import (
+from custom_messages.decisions_ahead import (
     DecisionAheadValidationError,
     validate_decisions_ahead,
 )
-from team_services.outcomes import CommandOnce
+from storage.command_outcomes import CommandOnce
 from team_services.people import CommandPerson, InstallActorCheck, command_person, schedule_install_actor
-from team_services.service import OperationFamily
-from team_services.wire_helpers import record_busy_reply
+from storage.protocol1_durable_types import OperationFamily
+from custom_messages.wire_helpers import record_busy_reply
 
 SCHEDULE_KINDS = (
     "schedules.list",

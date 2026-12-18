@@ -89,13 +89,8 @@ from typing import Any, Mapping, Sequence
 from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.contracts.schedule_worker_v1 import AgentLaunchV1
-from custom_agents.agent_liveness import (
-    LivenessPurpose,
-    latest_launch,
-    owner_liveness,
-    parse_utc,
-    retain_decisions,
-)
+from custom_agents.agent_liveness import LivenessPurpose, latest_launch, owner_liveness, retain_decisions
+from runtime_settings.timed_wait_rules import parse_utc
 from custom_agents.stable_agent_identity import (
     MAX_TAKEOVER_ATTEMPTS,
     TAKEOVER_RETRY_DELAYS_SECONDS,
@@ -181,13 +176,12 @@ def _person_for(
     agent: Any, owner_agent_id: str, unfinished: list[Any], launches: Sequence[AgentLaunchV1]
 ) -> str | None:
     """Whom the replacement's start is recorded for: the dead start's owner, else a task's person."""
-    from custom_agents.stuck_tasks import StuckTasks, stuck_task_settings
+    from custom_agents._ports import STUCK_TASKS_RUNTIME_PORT
 
     launch = latest_launch(agent, owner_agent_id, launches)
     if launch is not None and launch.owner_canonical_user_id:
         return str(launch.owner_canonical_user_id)
-    people = StuckTasks(agent, stuck_task_settings(agent))
-    return next((person for person in (people.person_of(r.meta) for r in unfinished) if person), None)
+    return STUCK_TASKS_RUNTIME_PORT.require().resolve_person_for_unfinished_tasks(agent, unfinished)
 
 
 def _attempt_records(

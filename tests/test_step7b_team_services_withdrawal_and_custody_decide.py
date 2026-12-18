@@ -40,7 +40,7 @@ from custom_messages.wire.partitions import agent_partition
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import AuthorityKey, TrustStore, sign_state
 from custom_transport.protocol1.authority_tokens import command_token, root_task_token
-from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
+from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.live import build_frame
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
@@ -57,7 +57,7 @@ from team_services.custody import CLOCK_SKEW_SECONDS, forwarded_stop_id
 from team_services.custody_operations import CustodyOperations
 from team_services.sessions import session_key
 from team_services.stream_withdrawal import StreamWithdrawalService, targets_for_withdrawal
-from team_services.team_view import team_view_task_key
+from custom_messages.team_view_keys import team_view_task_key
 from tests.protocol1_custody_support import (
     NOW,
     PARTITIONS,

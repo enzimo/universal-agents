@@ -70,7 +70,6 @@ from secure_tool_broker.credential_catalog import (
     CatalogCredential,
     CatalogCredentialField,
     CatalogSourceRef,
-    CredentialOwnerScope,
     collect_credential,
     get_credential_metadata,
     linked_credential_expired,
@@ -79,6 +78,7 @@ from secure_tool_broker.credential_catalog import (
     register_existing_source,
     resolve_secret_field,
 )
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_expiry import (
     CREDENTIAL_EXPIRED,
     CREDENTIAL_EXPIRY_INVALID,

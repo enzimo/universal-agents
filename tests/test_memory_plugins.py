@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from custom_agents.context_engine import ContextAssemblyRequest
-from custom_agents.memory_plugins.config import (
+from runtime_settings.memory_config import (
     normalize_memory_config,
 )
 from custom_agents.memory_plugins.manager import MemoryPluginManager
@@ -109,7 +109,7 @@ def test_fact_summary_defaults_are_consistent_across_schemas_and_example(tmp_pat
     import yaml
 
     from runtime_settings.instance_config import GatewayInstanceConfig, dump_instance_config_yaml
-    from custom_agents.memory_plugins.config import DEFAULT_MEMORY_CONFIG
+    from runtime_settings.memory_config import DEFAULT_MEMORY_CONFIG
     from default_values import AGENT_DEFAULTS
     from ua_kernel.memory_defaults import (
         DEFAULT_FACT_SUMMARY_MAX_CHARS,

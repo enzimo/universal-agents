@@ -34,14 +34,19 @@ import json
 import logging
 from pathlib import Path
 import re
-from typing import Any, Literal, Mapping, Self
+from typing import Any, Generic, Literal, Mapping, Self, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from access_catalog.catalog import change_operation
+from access_control._ports import EXECUTION_CONTROL_SERVICE_FACTORY_PORT
 from access_control.changes import ChangeApproval
 from access_control.entities import operation_id
-from custom_agents.execution_control_service import EXECUTION_TOOL_ID, ExecutionControlService
+from access_control.execution_control_port import (
+    ManagedExecutionControlHandle,
+    SSHExecutionControlHandle,
+)
+from ua_kernel.execution_constants import EXECUTION_TOOL_ID
 from custom_agents.governance.authorized_operations import FilePlanStore, GovernanceAuditEvent, model_digest
 from custom_agents.governance.runtime_adapters import LoggingGovernanceAuditSink
 from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeProposalV1, summary_line
@@ -50,7 +55,7 @@ from custom_messages.contracts.runtime_v1 import (
     AUTHORITY_MODE_PERSON_APPROVAL,
 )
 from id_generation import new_id
-from runtime_hosting.authorization import SSH_SINGLE_REQUEST_ENDED_MESSAGE, SSHDisabledError
+from ua_kernel.ssh_network import SSH_SINGLE_REQUEST_ENDED_MESSAGE, SSHDisabledError
 from custom_messages.contracts.execution_v1 import (
     AccessHolderV1,
     ActivationRecordV2,
@@ -78,15 +83,15 @@ from custom_messages.contracts.execution_v1 import (
     validate_ssh_host_syntax,
     validate_ssh_username,
 )
-from runtime_hosting.ssh_network import (
+from access_control.ssh_network import (
     LocalAddressChecker,
     SSHHostResolver,
     SSHNetworkPolicy,
     validate_ssh_host,
 )
+from custom_agents._ports import BROKER_CREDENTIAL_METADATA_PORT
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from ua_kernel.instance_layout import RUNTIME_DIRNAME
-from secure_tool_broker.credential_catalog import read_credential_metadata_readonly
-from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
 
 logger = logging.getLogger(__name__)
 
@@ -238,16 +243,32 @@ class SSHInteractionChangePlan(_ExecutionChangePlan):
         return self
 
 
-class _ExecutionChanges:
+_ExecutionHandleT = TypeVar(
+    "_ExecutionHandleT",
+    bound=ManagedExecutionControlHandle | SSHExecutionControlHandle,
+)
+
+
+class _ExecutionChanges(Generic[_ExecutionHandleT]):
     """Shared staging, binding and approval steps of the two execution change kinds."""
 
     kind: str
     label: str
 
-    def __init__(self, agent: Any, *, execution: ExecutionControlService | None = None) -> None:
+    def __init__(
+        self,
+        agent: Any,
+        *,
+        execution: _ExecutionHandleT | None = None,
+    ) -> None:
         self.agent = agent
-        self.execution = execution if execution is not None else ExecutionControlService(agent)
+        self.execution: _ExecutionHandleT = (
+            execution if execution is not None else self._default_execution(agent)
+        )
         self.audit = LoggingGovernanceAuditSink()
+
+    def _default_execution(self, agent: Any) -> _ExecutionHandleT:
+        raise NotImplementedError
 
     def _plans_dir(self, name: str) -> Path:
         path = self.execution.config.layout.root / RUNTIME_DIRNAME / "execution-changes" / name
@@ -257,7 +278,7 @@ class _ExecutionChanges:
     def _read_credential_metadata(
         self, credential_key: str, *, scope: CredentialOwnerScope
     ) -> dict[str, Any] | None:
-        return read_credential_metadata_readonly(
+        return BROKER_CREDENTIAL_METADATA_PORT.require().read_credential_metadata_readonly(
             credential_key,
             scope=scope,
             fallback_db_path=self.execution.config.credential_catalog_database_path,
@@ -385,11 +406,14 @@ class _ExecutionChanges:
         )
 
 
-class ManagedServiceChangeService(_ExecutionChanges):
+class ManagedServiceChangeService(_ExecutionChanges[ManagedExecutionControlHandle]):
     """Create a managed service, or change its desired state, once a person approves."""
 
     kind = MANAGED_SERVICE_CHANGE_KIND
     label = "managed service change"
+
+    def _default_execution(self, agent: Any) -> ManagedExecutionControlHandle:
+        return EXECUTION_CONTROL_SERVICE_FACTORY_PORT.require().create_managed_execution_control(agent)
 
     def _plan_store(self) -> FilePlanStore[ManagedServiceChangePlan]:
         return FilePlanStore(
@@ -669,9 +693,9 @@ def _credential_owner_label(agent: Any, config: Any, scope: OwnerScopeV1) -> str
 
     if scope.scope_kind == OwnerScopeKind.TEAM:
         return "the team"
-    from custom_tools.runtime_context import active_task_context
+    from custom_agents._ports import TURN_CONTEXT_PORT
 
-    _task_id, meta = active_task_context(agent)
+    _task_id, meta = TURN_CONTEXT_PORT.require().active_task_context(agent)
     requester_type = getattr(meta, "requester_type", None)
     requester_kind = str(getattr(requester_type, "value", requester_type) or "").strip().lower()
     if requester_kind == "user":
@@ -758,17 +782,20 @@ def _require_metadata_value(
     return value
 
 
-class SSHTargetEnrollChangeService(_ExecutionChanges):
+class SSHTargetEnrollChangeService(_ExecutionChanges[SSHExecutionControlHandle]):
     """Stage and enroll a pinned, Sealbox-backed SSH target after administrator approval."""
 
     kind = SSH_TARGET_ENROLL_CHANGE_KIND
     label = "SSH target enrollment change"
 
+    def _default_execution(self, agent: Any) -> SSHExecutionControlHandle:
+        return EXECUTION_CONTROL_SERVICE_FACTORY_PORT.require().create_ssh_execution_control(agent)
+
     def __init__(
         self,
         agent: Any,
         *,
-        execution: ExecutionControlService | None = None,
+        execution: SSHExecutionControlHandle | None = None,
         resolver: SSHHostResolver | None = None,
         local_address_checker: LocalAddressChecker | None = None,
         host_key_prober: Callable[[str, int, int], Mapping[str, Any] | Any] | None = None,
@@ -794,9 +821,9 @@ class SSHTargetEnrollChangeService(_ExecutionChanges):
             else:
                 public_key = str(getattr(raw, "host_key_public_key", "") or "").strip()
         else:
-            from custom_tools.broker_execution_ssh import call_execution_ssh_broker_sync
+            from custom_agents._ports import TOOL_CATALOG_PORT
 
-            probed = call_execution_ssh_broker_sync(
+            probed = TOOL_CATALOG_PORT.require().call_execution_ssh_broker_sync(
                 "probe_execution_ssh_host_key",
                 {"host": host, "port": port, "timeout_seconds": timeout_seconds},
                 reason=f"Probe SSH host key for {host}:{port} before staging enrollment.",
@@ -1227,16 +1254,23 @@ class SSHTargetEnrollChangeService(_ExecutionChanges):
         }
 
 
-class SSHInteractionChangeService(_ExecutionChanges):
+class SSHInteractionChangeService(_ExecutionChanges[SSHExecutionControlHandle]):
     """Approve time-bounded SSH capabilities and optional single-request worker delegation for one session."""
 
     kind = SSH_INTERACTION_CHANGE_KIND
     label = "SSH delegation change"
 
-    def _known_agent_types(self) -> frozenset[str]:
-        from custom_tools.agent_team_port import current_agent_type_map
+    def _default_execution(self, agent: Any) -> SSHExecutionControlHandle:
+        return EXECUTION_CONTROL_SERVICE_FACTORY_PORT.require().create_ssh_execution_control(agent)
 
-        return frozenset(str(key).strip() for key in current_agent_type_map() if str(key).strip())
+    def _known_agent_types(self) -> frozenset[str]:
+        from custom_agents._ports import TOOL_CATALOG_PORT
+
+        return frozenset(
+            str(key).strip()
+            for key in TOOL_CATALOG_PORT.require().current_agent_type_map()
+            if str(key).strip()
+        )
 
     def _plan_store(self) -> FilePlanStore[SSHInteractionChangePlan]:
         return FilePlanStore(

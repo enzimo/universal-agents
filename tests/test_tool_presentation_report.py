@@ -16,7 +16,7 @@ from unittest.mock import patch
 import pytest
 from strands import Skill
 
-from custom_agents.tool_loading import declared_skill_tool_ids
+from ua_kernel.skill_metadata import declared_skill_tool_ids
 from scripts.summarize_tool_presentation_report import COUNTED, main, summarize
 from tests.test_live_tool_presentation import (
     CEDAR_BINARY,

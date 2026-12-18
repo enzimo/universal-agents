@@ -12,7 +12,7 @@ these tools in the objectives provider.
 import json
 import logging
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Literal, Optional
+from typing import Any, Literal, Optional
 
 from strands import tool
 
@@ -57,8 +57,6 @@ from id_generation import (
 )
 from storage.change_ledger import ChangeRefused
 
-if TYPE_CHECKING:
-    from custom_agents.strands_agent import UniversalAgent
 
 
 from custom_tools.providers._objective_profile_export import export_profile
@@ -83,7 +81,7 @@ _NO_OBJECTIVE = {"error": "No objective could be resolved from the supplied cont
 
 
 def _build_objective_work_schedule(
-    agent: "UniversalAgent",
+    agent: Any,
     *,
     current: Any,
     policy: Any,
@@ -141,7 +139,7 @@ def _require_matching_objective_work_schedule(
 
 
 def _objective_work_schedule_permit(
-    agent: "UniversalAgent",
+    agent: Any,
     *,
     schedule: Any,
     operation: ScheduleMutationOperation,
@@ -166,7 +164,7 @@ def _objective_work_schedule_permit(
 
 
 def _rollback_objective_work_schedule(
-    agent: "UniversalAgent",
+    agent: Any,
     *,
     store: Any,
     schedule_id: str,
@@ -208,7 +206,7 @@ def _rollback_objective_work_schedule(
 
 
 def _install_objective_work_schedule(
-    agent: "UniversalAgent",
+    agent: Any,
     *,
     current: Any,
     policy: Any,
@@ -307,7 +305,7 @@ def _install_objective_work_schedule(
 
 
 def _restore_or_disable_objective_work_policy(
-    agent: "UniversalAgent",
+    agent: Any,
     *,
     policy: Any,
     previous_policy: Any,
@@ -581,7 +579,7 @@ def propose_objective_work_profile(
         return json.dumps({"error": str(exc)})
 
 
-def _profile_objective_in_view(agent: "UniversalAgent", proposal: ObjectiveWorkProfileProposal) -> bool:
+def _profile_objective_in_view(agent: Any, proposal: ObjectiveWorkProfileProposal) -> bool:
     """Reusable profiles are personal; one-time profiles need current Objective authority."""
 
     if proposal.scope == ObjectiveWorkProfileScope.REUSABLE:

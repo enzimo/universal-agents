@@ -12,11 +12,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any, Optional
 
-from assistant_gateway.application.team_commands import (
-    TeamCommandRefused,
-    TeamServicesNoAnswer,
-    TeamServicesUnavailable,
-)
+from assistant_gateway.application.team_commands import TeamCommandRefused, TeamServicesNoAnswer
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 
 if TYPE_CHECKING:
     from assistant_gateway.message_host import GatewayMessageHost
