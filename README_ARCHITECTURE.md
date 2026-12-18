@@ -762,7 +762,8 @@ may only use index lookups. The copy is a pure function of the requests
 whenever a request's agents change and after history cleanup, under the store's write
 lock (BEGIN IMMEDIATE on SQLite) and with the session row locked `FOR UPDATE` on
 PostgreSQL before the requests are read, so two writers of one thread take turns and
-neither writes a copy made before the other's change (`storage.gateway_agent_trails`).
+neither writes a copy made before the other's change (`storage.gateway_state_repository`
+`record_request_agent` and `rebuild_thread_trail`).
 Who works now is not stored: each list and live read matches the live records against
 the running request of each thread that page lists (`GatewayRequestAgents.working`), so a
 page only ever sees its own person's threads; a failure there leaves the stored trails and

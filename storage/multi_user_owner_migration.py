@@ -21,21 +21,10 @@ from typing import Any
 
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
-from .gateway_state_repository import assign_unowned_gateway_rows_in_tx
+from .gateway_state_repository import GATEWAY_OWNER_TABLES, assign_unowned_gateway_rows_in_tx
 from .postgres_connection import PostgresConnection, connect_postgres, redact_postgres_dsn
 from .sqlite_connection import connect_sqlite
 from .table_columns import table_column_names
-
-
-GATEWAY_OWNER_TABLES: tuple[str, ...] = (
-    "gateway_sessions",
-    "gateway_session_conversations",
-    "gateway_requests",
-    "gateway_deliveries",
-    "gateway_attachments",
-    "gateway_questions",
-    "gateway_scheduled_targets",
-)
 
 
 logger = logging.getLogger(__name__)

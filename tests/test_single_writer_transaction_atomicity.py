@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from storage.config import resolve_storage_settings
+from storage.conversation_repository import SqliteConversationRepository
 from storage.deferred_messages_sql import (
     check_deferred_message,
     delete_deferred_messages_row_in_tx,
@@ -30,8 +31,12 @@ from storage.multi_user_owner_migration import (
     GATEWAY_OWNER_TABLES,
     migrate_legacy_null_owner_rows,
 )
+from storage.person_departure_repository import PersonDepartureRepository
 from storage.runtime_custody import DeferredMessageClaim, RuntimeCustodyLost
-from storage.runtime_state_repository import SqliteRuntimeStateRepository
+from storage.runtime_state_repository import (
+    SqliteRuntimeStateRepository,
+    delete_retired_owner_snapshot_in_tx,
+)
 from storage.schedule_repository import RowWrite, SqliteScheduleRepository
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.sqlite_connection import connect_sqlite
@@ -146,10 +151,20 @@ def test_deferred_messages_in_tx_forbids_tx_control_and_matches_postgres_sql(tmp
         delete_deferred_messages_row_in_tx(wrapped, SQLITE, "agent-2")
         conn.commit()
 
-    # Verify PostgreSQL dialect SQL uses %s binds and FOR UPDATE without touching transaction boundaries.
+    # Verify PostgreSQL dialect SQL uses %s binds, FOR UPDATE, ORDER BY, and plain INSERT
+    # across every deferred_messages_sql helper without touching transaction boundaries.
     pg = _RecordingPostgresConn(
         scripted_results=[
             _RecordingResult(rows=[(json.dumps([envelope]),)]),
+            _RecordingResult(rowcount=1),
+            _RecordingResult(rows=[(json.dumps([envelope]),)]),
+            _RecordingResult(rowcount=1),
+            _RecordingResult(rowcount=1),
+            _RecordingResult(rowcount=1),
+            _RecordingResult(
+                rows=[("agent-1", "Agent One", "team-1", "worker", json.dumps([envelope]), now)]
+            ),
+            _RecordingResult(rowcount=1),
             _RecordingResult(rowcount=1),
         ]
     )
@@ -160,6 +175,26 @@ def test_deferred_messages_in_tx_forbids_tx_control_and_matches_postgres_sql(tmp
         consume=True,
         logger=logging.getLogger(__name__),
     )
+    assert locked_deferred_messages_in_tx(pg, POSTGRES, "agent-1") == [envelope]
+    insert_deferred_messages_row_in_tx(
+        pg,
+        POSTGRES,
+        owner_agent_id="agent-1",
+        owner_agent_name="Agent One",
+        team_id="team-1",
+        owner_named_agent_type="worker",
+        messages=[envelope],
+        updated_at=now,
+    )
+    update_deferred_messages_row_in_tx(pg, POSTGRES, owner_agent_id="agent-1", messages=[], updated_at=now)
+    delete_deferred_messages_row_in_tx(pg, POSTGRES, "agent-1")
+    replace_deferred_messages_recovery_in_tx(
+        pg,
+        POSTGRES,
+        expected={"agent-1": ("agent-1", "Agent One", "team-1", "worker", json.dumps([envelope]), now)},
+        replacement_values=("agent-2", "Agent Two", "team-1", "worker", json.dumps([envelope]), now),
+        updated_at=now,
+    )
     assert pg.statements[0] == (
         "SELECT messages_json FROM agent_deferred_messages WHERE owner_agent_id = %s FOR UPDATE",
         ("agent-1",),
@@ -169,6 +204,37 @@ def test_deferred_messages_in_tx_forbids_tx_control_and_matches_postgres_sql(tmp
     )
     assert pg.statements[1][1][0] == "[]"
     assert pg.statements[1][1][2] == "agent-1"
+    assert pg.statements[2] == (
+        "SELECT messages_json FROM agent_deferred_messages WHERE owner_agent_id = %s FOR UPDATE",
+        ("agent-1",),
+    )
+    assert pg.statements[3] == (
+        "INSERT INTO agent_deferred_messages (owner_agent_id, owner_agent_name, team_id, owner_named_agent_type, messages_json, updated_at) VALUES (%s, %s, %s, %s, %s, %s)",
+        ("agent-1", "Agent One", "team-1", "worker", json.dumps([envelope]), now),
+    )
+    assert pg.statements[4] == (
+        "UPDATE agent_deferred_messages SET messages_json = %s, updated_at = %s WHERE owner_agent_id = %s",
+        ("[]", now, "agent-1"),
+    )
+    assert pg.statements[5] == (
+        "DELETE FROM agent_deferred_messages WHERE owner_agent_id = %s",
+        ("agent-1",),
+    )
+    # Recovery path: ordered FOR UPDATE lock over source + destination, DELETE source, plain INSERT (no ON CONFLICT).
+    assert pg.statements[6] == (
+        "SELECT owner_agent_id, owner_agent_name, team_id, owner_named_agent_type, messages_json, updated_at "
+        "FROM agent_deferred_messages WHERE owner_agent_id IN (%s,%s) ORDER BY owner_agent_id FOR UPDATE",
+        ("agent-1", "agent-2"),
+    )
+    assert pg.statements[7] == (
+        "DELETE FROM agent_deferred_messages WHERE owner_agent_id IN (%s)",
+        ("agent-1",),
+    )
+    assert pg.statements[8] == (
+        "INSERT INTO agent_deferred_messages (owner_agent_id, owner_agent_name, team_id, owner_named_agent_type, messages_json, updated_at) VALUES (%s, %s, %s, %s, %s, %s)",
+        ("agent-2", "Agent Two", "team-1", "worker", json.dumps([envelope]), now),
+    )
+    assert "ON CONFLICT" not in pg.statements[8][0].upper()
 
 
 def test_schedule_mutation_rolls_back_deferred_message_consumption_on_mid_tx_error(tmp_path: Path) -> None:
@@ -296,6 +362,49 @@ def test_gateway_agent_trail_and_owner_migration_rollback_and_postgres_parity(
         assert conn.execute("SELECT owner_canonical_user_id FROM gateway_sessions WHERE session_key = 'sess-1'").fetchone()[0] == "admin-1"
         assert conn.execute("SELECT owner_canonical_user_id FROM gateway_requests WHERE correlation_id = 'corr-1'").fetchone()[0] == "admin-1"
 
+    # PostgreSQL SQL parity for record_request_agent + rebuild_thread_trail lock order:
+    # gateway_requests row FOR UPDATE first, UPDATE gateway_requests, then gateway_sessions row FOR UPDATE,
+    # SELECT recorded requests, UPDATE gateway_sessions.
+    pg_trail = _RecordingPostgresConn(
+        scripted_results=[
+            _RecordingResult(rows=[{"correlation_id": "corr-1", "session_key": "sess-1", "agent_types_json": None}]),
+            _RecordingResult(rowcount=1),
+            _RecordingResult(rows=[{"session_key": "sess-1"}]),
+            _RecordingResult(
+                rows=[{"correlation_id": "corr-1", "agent_types_json": json.dumps([{"type": "lead", "lead": True}])}]
+            ),
+            _RecordingResult(rowcount=1),
+        ]
+    )
+    assert (
+        record_request_agent(
+            pg_trail,
+            POSTGRES,
+            active_task_id="task-1",
+            agent=TrailAgent("lead", True),
+            logger=logging.getLogger(__name__),
+            now=now,
+        )
+        == "sess-1"
+    )
+    assert pg_trail.statements[0] == (
+        "SELECT correlation_id, session_key, agent_types_json FROM gateway_requests WHERE active_task_id = %s AND run_state IS NOT NULL LIMIT 1 FOR UPDATE",
+        ("task-1",),
+    )
+    assert pg_trail.statements[1][0] == (
+        "UPDATE gateway_requests SET agent_types_json = %s, first_agent_at = COALESCE(first_agent_at, %s) WHERE correlation_id = %s"
+    )
+    assert pg_trail.statements[2] == (
+        "SELECT session_key FROM gateway_sessions WHERE session_key = %s FOR UPDATE",
+        ("sess-1",),
+    )
+    assert pg_trail.statements[3] == (
+        "SELECT correlation_id, agent_types_json FROM gateway_requests WHERE session_key = %s AND run_state IS NOT NULL AND agent_types_json IS NOT NULL ORDER BY first_agent_at, correlation_id",
+        ("sess-1",),
+    )
+    assert pg_trail.statements[4][0] == "UPDATE gateway_sessions SET agent_trail_json = %s WHERE session_key = %s"
+    assert pg_trail.statements[4][1][1] == "sess-1"
+
     # PostgreSQL SQL parity for assign_unowned_gateway_rows_in_tx across all 7 gateway tables.
     pg = _RecordingPostgresConn()
     for table in GATEWAY_OWNER_TABLES:
@@ -303,4 +412,100 @@ def test_gateway_agent_trail_and_owner_migration_rollback_and_postgres_parity(
     assert pg.statements == [
         (f"UPDATE {table} SET owner_canonical_user_id = %s WHERE owner_canonical_user_id IS NULL", ("admin-1",))
         for table in GATEWAY_OWNER_TABLES
+    ]
+
+
+def test_person_departure_hold_restore_only_restores_previously_held_rows(tmp_path: Path) -> None:
+    """Only rows held in person_held_rows for the matching (team_id, person_id) can be restored."""
+
+    db_path = str(tmp_path / "departure.db")
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": db_path}})
+    conv_repo = SqliteConversationRepository(db_path, artifacts_dir=tmp_path / "artifacts")
+    dep_repo = PersonDepartureRepository(settings)
+    now = datetime(2026, 1, 2, 12, 0, 0, tzinfo=timezone.utc)
+
+    conv_repo.ensure_thread(
+        conversation_id="conv-alice",
+        root_task_id="task-alice-1",
+        owner_agent_id="agent-1",
+        owner_agent_name="Agent One",
+        requester_name="Alice",
+        requester_id="alice",
+        team_id="team-1",
+        owner_canonical_user_id="alice",
+        subject_preview="Alice question",
+    )
+    conv_repo.append_turn(
+        conversation_id="conv-alice",
+        task_id="task-alice-1",
+        followup_to_task_id=None,
+        owner_agent_id="agent-1",
+        requester_name="Alice",
+        requester_id="alice",
+        correlation_id="corr-alice",
+        problem_text="Alice question",
+        owner_canonical_user_id="alice",
+    )
+    conv_repo.ensure_thread(
+        conversation_id="conv-bob",
+        root_task_id="task-bob-1",
+        owner_agent_id="agent-1",
+        owner_agent_name="Agent One",
+        requester_name="Bob",
+        requester_id="bob",
+        team_id="team-1",
+        owner_canonical_user_id="bob",
+        subject_preview="Bob question",
+    )
+    conv_repo.append_turn(
+        conversation_id="conv-bob",
+        task_id="task-bob-1",
+        followup_to_task_id=None,
+        owner_agent_id="agent-1",
+        requester_name="Bob",
+        requester_id="bob",
+        correlation_id="corr-bob",
+        problem_text="Bob question",
+        owner_canonical_user_id="bob",
+    )
+
+    # Restoring before holding inserts nothing.
+    assert dep_repo.restore_person_records("team-1", "alice") == 0
+
+    held_count = dep_repo.hold_person_records("team-1", "alice", at=now)
+    assert held_count >= 2
+    assert dep_repo.held_row_count("team-1", "alice") == held_count
+
+    # Restoring for another person or another team restores nothing and leaves Alice's held rows intact.
+    assert dep_repo.restore_person_records("team-1", "bob") == 0
+    assert dep_repo.restore_person_records("team-other", "alice") == 0
+    assert dep_repo.held_row_count("team-1", "alice") == held_count
+
+    # Restoring Alice's held rows brings back only her previously held rows and empties the holding table.
+    restored = dep_repo.restore_person_records("team-1", "alice")
+    assert restored == held_count
+    assert dep_repo.held_row_count("team-1", "alice") == 0
+    assert dep_repo.restore_person_records("team-1", "alice") == 0
+
+    with connect_sqlite(db_path) as conn:
+        alice_links = conn.execute(
+            "SELECT task_id FROM conversation_task_links WHERE conversation_id = 'conv-alice'"
+        ).fetchall()
+        bob_links = conn.execute(
+            "SELECT task_id FROM conversation_task_links WHERE conversation_id = 'conv-bob'"
+        ).fetchall()
+    assert [r[0] for r in alice_links] == ["task-alice-1"]
+    assert [r[0] for r in bob_links] == ["task-bob-1"]
+
+    # PostgreSQL SQL parity for delete_retired_owner_snapshot_in_tx.
+    pg = _RecordingPostgresConn(scripted_results=[_RecordingResult(rowcount=2), _RecordingResult(rowcount=1)])
+    assert (
+        delete_retired_owner_snapshot_in_tx(
+            pg, POSTGRES, owner_agent_id="agent-retired", team_id="team-1", delete_records=True
+        )
+        == 1
+    )
+    assert pg.statements == [
+        ("DELETE FROM active_task_runtime_records WHERE owner_agent_id = %s", ("agent-retired",)),
+        ("DELETE FROM active_task_runtime WHERE owner_agent_id = %s AND team_id = %s", ("agent-retired", "team-1")),
     ]

@@ -111,6 +111,26 @@ from .sqlite_connection import connect_sqlite
 from .table_columns import ensure_column
 from .turn_attachments import relocate_steering_attachment
 
+# Web Chat agent-trail persistence invariants:
+# 1. Request membership: every request admitted as a thread's request carries a
+#    non-null ``run_state`` (running, then finished), and nothing else does.
+#    ``GatewayRequestService.record`` rewrites ``request_kind`` and ``created_at``
+#    on the request's row for answers, setup pages, and credential forms, so
+#    matching by ``active_task_id`` and ``run_state IS NOT NULL`` keeps all
+#    person requests included regardless of kind, including late agent records
+#    arriving after the request finished. ``first_agent_at`` is written once
+#    when the first agent is recorded and never overwritten.
+# 2. Lock ordering and deadlock freedom: SQLite callers hold ``BEGIN IMMEDIATE``;
+#    PostgreSQL ``record_request_agent`` locks the ``gateway_requests`` row
+#    ``FOR UPDATE`` first and then locks the ``gateway_sessions`` row
+#    ``FOR UPDATE`` inside ``rebuild_thread_trail``. History cleanup deletes
+#    requests before rebuilding sessions, and recording holds no prior locks,
+#    so the two paths take locks in the same order and cannot deadlock; a
+#    request deleted first by cleanup is simply not found.
+# 3. Rebuild cost: ``rebuild_thread_trail`` reads every recorded request of the
+#    thread via the session index, running only when a new agent type is added
+#    or after cleanup, never on thread-list page reads.
+
 
 def _trail_row_lock(dialect: SqlDialect) -> str:
     # SQLite has no row locks; the caller's BEGIN IMMEDIATE already serializes writers.
@@ -230,6 +250,43 @@ def rebuild_thread_trail(conn: Any, dialect: SqlDialect, session_key: str, *, lo
     )
 
 
+GATEWAY_OWNER_TABLES: tuple[str, ...] = (
+    "gateway_sessions",
+    "gateway_session_conversations",
+    "gateway_requests",
+    "gateway_deliveries",
+    "gateway_attachments",
+    "gateway_questions",
+    "gateway_scheduled_targets",
+)
+
+# Literal per-table SQL templates so static single-writer checks inspect every
+# target directly while keeping dispatch concise.
+_GATEWAY_OWNER_UPDATE_SQL_BY_TABLE: dict[str, str] = {
+    "gateway_sessions": (
+        "UPDATE gateway_sessions SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL"
+    ),
+    "gateway_session_conversations": (
+        "UPDATE gateway_session_conversations SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL"
+    ),
+    "gateway_requests": (
+        "UPDATE gateway_requests SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL"
+    ),
+    "gateway_deliveries": (
+        "UPDATE gateway_deliveries SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL"
+    ),
+    "gateway_attachments": (
+        "UPDATE gateway_attachments SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL"
+    ),
+    "gateway_questions": (
+        "UPDATE gateway_questions SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL"
+    ),
+    "gateway_scheduled_targets": (
+        "UPDATE gateway_scheduled_targets SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL"
+    ),
+}
+
+
 def assign_unowned_gateway_rows_in_tx(
     conn: Any,
     dialect: SqlDialect,
@@ -244,44 +301,10 @@ def assign_unowned_gateway_rows_in_tx(
     and acquire no extra advisory lock.
     """
 
-    bind = dialect.bind
-    if table == "gateway_sessions":
-        cursor = conn.execute(
-            f"UPDATE gateway_sessions SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL",
-            (owner_canonical_user_id,),
-        )
-    elif table == "gateway_session_conversations":
-        cursor = conn.execute(
-            f"UPDATE gateway_session_conversations SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL",
-            (owner_canonical_user_id,),
-        )
-    elif table == "gateway_requests":
-        cursor = conn.execute(
-            f"UPDATE gateway_requests SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL",
-            (owner_canonical_user_id,),
-        )
-    elif table == "gateway_deliveries":
-        cursor = conn.execute(
-            f"UPDATE gateway_deliveries SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL",
-            (owner_canonical_user_id,),
-        )
-    elif table == "gateway_attachments":
-        cursor = conn.execute(
-            f"UPDATE gateway_attachments SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL",
-            (owner_canonical_user_id,),
-        )
-    elif table == "gateway_questions":
-        cursor = conn.execute(
-            f"UPDATE gateway_questions SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL",
-            (owner_canonical_user_id,),
-        )
-    elif table == "gateway_scheduled_targets":
-        cursor = conn.execute(
-            f"UPDATE gateway_scheduled_targets SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL",
-            (owner_canonical_user_id,),
-        )
-    else:
+    template = _GATEWAY_OWNER_UPDATE_SQL_BY_TABLE.get(table)
+    if template is None:
         raise ValueError(f"Unsupported gateway owner migration table: {table!r}")
+    cursor = conn.execute(template.format(bind=dialect.bind), (owner_canonical_user_id,))
     return max(0, int(cursor.rowcount))
 
 

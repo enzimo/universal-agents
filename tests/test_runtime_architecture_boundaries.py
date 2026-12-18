@@ -1379,6 +1379,11 @@ _SQL_WRITE_RE = re.compile(
     r"\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|UPDATE|DELETE\s+FROM|REPLACE\s+INTO)\s+[\"`]?([A-Za-z_][A-Za-z0-9_]*)",
     re.IGNORECASE,
 )
+_SQL_DYN_WRITE_RE = re.compile(
+    r"\b(INSERT(?:\s+OR\s+\w+)?\s+INTO|DELETE\s+FROM|REPLACE\s+INTO)\s+[\"`]?\{DYNAMIC\}"
+    r"|\b(UPDATE)\s+[\"`]?\{DYNAMIC\}\s+SET\b",
+    re.IGNORECASE,
+)
 _SQL_CREATE_RE = re.compile(
     r"\bCREATE\s+(?:VIRTUAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[\"`]?([A-Za-z_][A-Za-z0-9_]*)",
     re.IGNORECASE,
@@ -1421,67 +1426,261 @@ FROZEN_MULTI_WRITER_SQL_TABLES: dict[str, frozenset[str]] = {
     "plans": frozenset({"storage.durable_owner_scope_repository", "storage.plan_repository"}),
     "scheduled_messages": frozenset({"storage.schedule_repository", "storage.schedule_worker_repository"}),
 }
+# Pre-existing multi-writer tables written via imported table-name constants outside the 15-table scope.
+# Shrink-only: no new table or writer may be added here.
+FROZEN_IMPORTED_CONST_MULTI_WRITER_TABLES: dict[str, frozenset[str]] = {
+    "change_requests": frozenset({"storage.change_ledger", "storage.coordination_repository"}),
+    "coordination_pending_wait_ends": frozenset({"storage.coordination_repository", "team_services.shared_work"}),
+    "protocol1_operation_outcomes": frozenset({"storage.operation_outcomes", "storage.relayed_command_outcomes"}),
+    "resource_notes": frozenset({"storage.coordination_repository", "team_services.shared_work"}),
+    "work_claim_resources": frozenset({"storage.coordination_repository", "team_services.shared_work"}),
+    "work_claims": frozenset({"storage.coordination_repository", "team_services.shared_work"}),
+    "work_waits": frozenset({"storage.coordination_repository", "team_services.shared_work"}),
+}
+# Narrow DELETE-only dynamic bulk-deleter exception, pinned by (module, "DELETE", exact call-site count).
+_ALLOWED_DYNAMIC_BULK_DELETERS: frozenset[tuple[str, str, int]] = frozenset(
+    {
+        ("storage.history_cleanup_repository", "DELETE", 2),
+        ("storage.manager_retention", "DELETE", 1),
+        ("storage.person_departure_repository", "DELETE", 2),
+        ("storage.retention_runner", "DELETE", 2),
+    }
+)
+# Narrow single-site hold-restore exception for returning previously held departure rows.
+_ALLOWED_DYNAMIC_HOLD_RESTORERS: frozenset[tuple[str, str, int]] = frozenset(
+    {
+        ("storage.person_departure_repository", "INSERT", 1),
+    }
+)
+# Temporary shrink-only pin for dynamic cross-table writes currently being routed to owning repositories.
+_FROZEN_DYNAMIC_CROSS_TABLE_WRITERS: frozenset[tuple[str, str, int]] = frozenset(
+    {
+        ("storage.durable_owner_scope_repository", "DELETE", 1),
+        ("storage.durable_owner_scope_repository", "UPDATE", 1),
+    }
+)
+# Modules whose unresolved dynamic SQL writes iterate strictly over tables created by that same module.
+# Pinned by (module, verb, exact call-site count) so no module can silently grow dynamic SQL writes.
+_ALLOWED_OWN_TABLE_DYNAMIC_SQL_WRITERS: frozenset[tuple[str, str, int]] = frozenset(
+    {
+        ("storage.change_ledger", "DELETE", 2),
+        ("storage.db_locks", "DELETE", 2),
+        ("storage.db_locks", "INSERT", 1),
+        ("storage.db_locks", "UPDATE", 1),
+        ("storage.execution_control_repository", "INSERT", 1),
+        ("storage.gateway_state_repository", "DELETE", 3),
+        ("storage.gateway_state_repository", "UPDATE", 1),
+        ("storage.knowledge_repository", "INSERT", 1),
+        ("storage.memory_graph_repository", "UPDATE", 1),
+        ("storage.thread_record_sql", "DELETE", 1),
+        ("storage.work_ledger_sql", "DELETE", 1),
+    }
+)
 
 
-def _sql_strings(tree: ast.AST) -> list[str]:
-    out: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            out.append(node.value)
-        elif isinstance(node, ast.JoinedStr):
-            out.append("".join(v.value if isinstance(v, ast.Constant) else " ? " for v in node.values))
-    return out
+def _module_string_constants(tree: ast.AST) -> dict[str, str]:
+    constants: dict[str, str] = {}
+    if not isinstance(tree, ast.Module):
+        return constants
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        constants[target.id] = stmt.value.value
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        ):
+            constants[stmt.target.id] = stmt.value.value
+    return constants
+
+
+def _resolve_import_from_module(
+    current_module: str,
+    node: ast.ImportFrom,
+    package_modules: set[str],
+) -> str:
+    if node.level == 0:
+        return node.module or ""
+    parts = current_module.split(".")
+    base = parts if current_module in package_modules else parts[:-1]
+    up = node.level - 1
+    if up > len(base):
+        return ""
+    prefix = base[: len(base) - up]
+    if node.module:
+        prefix.extend(node.module.split("."))
+    return ".".join(prefix)
 
 
 def _find_sql_multi_writer_violations(
     trees_by_module: dict[str, ast.AST],
-) -> tuple[dict[str, set[str]], set[str]]:
-    creators: dict[str, set[str]] = collections.defaultdict(set)
-    writers: dict[str, set[str]] = collections.defaultdict(set)
-    for module, tree in trees_by_module.items():
-        for text in _sql_strings(tree):
-            for tbl in _SQL_CREATE_RE.findall(text):
-                creators[tbl].add(module)
-            if not re.search(r"\b(INSERT|UPDATE|DELETE|REPLACE)\b", text):
-                continue
-            for tbl in _SQL_WRITE_RE.findall(text):
-                if tbl.upper() in _SQL_NOT_TABLES:
+    *,
+    package_modules: set[str] | None = None,
+) -> tuple[dict[str, set[str]], dict[str, set[str]], set[str], dict[tuple[str, str], int]]:
+    pkg_mods = package_modules or set()
+    local_consts = {mod: _module_string_constants(tree) for mod, tree in trees_by_module.items()}
+    imported_consts: dict[str, dict[str, str]] = {}
+    for mod, tree in trees_by_module.items():
+        ic: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                src_mod = _resolve_import_from_module(mod, node, pkg_mods)
+                src_consts = local_consts.get(src_mod)
+                if not src_consts:
                     continue
-                writers[tbl].add(module)
+                for alias in node.names:
+                    if alias.name in src_consts:
+                        ic[alias.asname or alias.name] = src_consts[alias.name]
+        imported_consts[mod] = ic
+
+    creators: dict[str, set[str]] = collections.defaultdict(set)
+    literal_writers: dict[str, set[str]] = collections.defaultdict(set)
+    imported_writers: dict[str, set[str]] = collections.defaultdict(set)
+    dynamic_writes: collections.Counter[tuple[str, str]] = collections.Counter()
+
+    for module, tree in trees_by_module.items():
+        lc = local_consts[module]
+        ic = imported_consts[module]
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                text = node.value
+                for tbl in _SQL_CREATE_RE.findall(text):
+                    creators[tbl].add(module)
+                if re.search(r"\b(INSERT|UPDATE|DELETE|REPLACE)\b", text):
+                    for tbl in _SQL_WRITE_RE.findall(text):
+                        if tbl.upper() not in _SQL_NOT_TABLES:
+                            literal_writers[tbl].add(module)
+            elif isinstance(node, ast.JoinedStr):
+                parts: list[str] = []
+                used_imported_tbls: set[str] = set()
+                for part in node.values:
+                    if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                        parts.append(part.value)
+                    elif isinstance(part, ast.FormattedValue) and isinstance(part.value, ast.Name):
+                        name = part.value.id
+                        if name in lc:
+                            parts.append(lc[name])
+                        elif name in ic:
+                            parts.append(ic[name])
+                            used_imported_tbls.add(ic[name])
+                        else:
+                            parts.append("{DYNAMIC}")
+                    else:
+                        parts.append("{DYNAMIC}")
+                text = "".join(parts)
+                for tbl in _SQL_CREATE_RE.findall(text):
+                    creators[tbl].add(module)
+                if re.search(r"\b(INSERT|UPDATE|DELETE|REPLACE)\b", text, re.IGNORECASE):
+                    for tbl in _SQL_WRITE_RE.findall(text):
+                        if tbl.upper() in _SQL_NOT_TABLES:
+                            continue
+                        if tbl in used_imported_tbls:
+                            imported_writers[tbl].add(module)
+                        else:
+                            literal_writers[tbl].add(module)
+                    if not module.startswith("instance_upgrades."):
+                        for match in _SQL_DYN_WRITE_RE.finditer(text):
+                            verb = (match.group(1) or match.group(2)).split()[0].upper()
+                            dynamic_writes[(module, verb)] += 1
+
     prod_multi: dict[str, set[str]] = {}
+    imported_multi: dict[str, set[str]] = {}
     upgrade_writers: set[str] = set()
-    for tbl, mods in writers.items():
+    all_tables = set(literal_writers) | set(imported_writers)
+    for tbl in all_tables:
         if tbl not in creators:
             continue
-        for mod in mods:
+        all_mods = literal_writers[tbl] | imported_writers[tbl]
+        for mod in all_mods:
             if mod.startswith("instance_upgrades.") and mod not in creators[tbl]:
                 upgrade_writers.add(mod)
-        prod_mods = {mod for mod in mods if not mod.startswith("instance_upgrades.")}
-        if len(prod_mods) > 1:
-            prod_multi[tbl] = prod_mods
-    return prod_multi, upgrade_writers
+        prod_lit = {mod for mod in literal_writers[tbl] if not mod.startswith("instance_upgrades.")}
+        prod_imp = {mod for mod in imported_writers[tbl] if not mod.startswith("instance_upgrades.")}
+        prod_all = prod_lit | prod_imp
+        if len(prod_all) > 1:
+            if len(prod_lit) > 1 or not (prod_imp - creators[tbl]):
+                prod_multi[tbl] = prod_all
+            else:
+                imported_multi[tbl] = prod_all
+    return prod_multi, imported_multi, upgrade_writers, dict(dynamic_writes)
+
+
+def _assert_table_writer_registry_exact(
+    actual: dict[str, set[str]],
+    baseline: dict[str, frozenset[str]],
+    *,
+    label: str,
+) -> None:
+    new_tables = set(actual) - set(baseline)
+    assert not new_tables, f"New {label} table(s): { {t: sorted(actual[t]) for t in sorted(new_tables)} }"
+    extra_writers = {
+        tbl: sorted(mods - baseline[tbl])
+        for tbl, mods in actual.items()
+        if mods - baseline[tbl]
+    }
+    assert not extra_writers, f"New writer(s) added to {label}: {extra_writers}"
+    stale_tables = sorted(set(baseline) - set(actual))
+    assert not stale_tables, f"Resolved {label} table(s) — remove from baseline: {stale_tables}"
+    stale_writers = {
+        tbl: sorted(baseline[tbl] - actual[tbl])
+        for tbl in sorted(baseline)
+        if baseline[tbl] - actual[tbl]
+    }
+    assert not stale_writers, f"Stale writer(s) in {label} — remove: {stale_writers}"
 
 
 def test_single_writer_sql_table_ratchet() -> None:
-    trees = {mod: _parsed_ast(path) for mod, path in _production_module_map().items()}
-    prod_multi, upgrade_writers = _find_sql_multi_writer_violations(trees)
+    mod_map = _production_module_map()
+    trees = {mod: _parsed_ast(path) for mod, path in mod_map.items()}
+    package_modules = {mod for mod, path in mod_map.items() if path.name == "__init__.py"}
+    prod_multi, imported_multi, upgrade_writers, dynamic_writes = _find_sql_multi_writer_violations(
+        trees,
+        package_modules=package_modules,
+    )
     _assert_shrink_only_set(upgrade_writers, _ALLOWED_UPGRADE_SQL_WRITERS, label="instance_upgrades SQL writer")
-    new_tables = set(prod_multi) - set(FROZEN_MULTI_WRITER_SQL_TABLES)
-    assert not new_tables, f"New multi-writer SQL table(s): { {t: sorted(prod_multi[t]) for t in sorted(new_tables)} }"
-    extra_writers = {
-        tbl: sorted(mods - FROZEN_MULTI_WRITER_SQL_TABLES[tbl])
-        for tbl, mods in prod_multi.items()
-        if mods - FROZEN_MULTI_WRITER_SQL_TABLES[tbl]
+    _assert_table_writer_registry_exact(
+        prod_multi,
+        FROZEN_MULTI_WRITER_SQL_TABLES,
+        label="FROZEN_MULTI_WRITER_SQL_TABLES",
+    )
+    _assert_table_writer_registry_exact(
+        imported_multi,
+        FROZEN_IMPORTED_CONST_MULTI_WRITER_TABLES,
+        label="FROZEN_IMPORTED_CONST_MULTI_WRITER_TABLES",
+    )
+    # Enforce DELETE-only invariant on _ALLOWED_DYNAMIC_BULK_DELETERS.
+    non_delete_bulk = [entry for entry in _ALLOWED_DYNAMIC_BULK_DELETERS if entry[1] != "DELETE"]
+    assert not non_delete_bulk, f"_ALLOWED_DYNAMIC_BULK_DELETERS must be DELETE-only: {non_delete_bulk}"
+
+    allowed_dynamic_entries = (
+        _ALLOWED_DYNAMIC_BULK_DELETERS
+        | _ALLOWED_DYNAMIC_HOLD_RESTORERS
+        | _FROZEN_DYNAMIC_CROSS_TABLE_WRITERS
+        | _ALLOWED_OWN_TABLE_DYNAMIC_SQL_WRITERS
+    )
+    expected_dynamic = {(mod, verb): count for mod, verb, count in allowed_dynamic_entries}
+    assert len(expected_dynamic) == len(allowed_dynamic_entries), "Overlapping dynamic SQL writer pin entries"
+
+    unexpected_dynamic = {
+        key: count for key, count in dynamic_writes.items() if key not in expected_dynamic
     }
-    assert not extra_writers, f"New writer(s) added to frozen SQL table(s): {extra_writers}"
-    stale_tables = sorted(set(FROZEN_MULTI_WRITER_SQL_TABLES) - set(prod_multi))
-    assert not stale_tables, f"Frozen SQL multi-writer table(s) resolved — remove from baseline: {stale_tables}"
-    stale_writers = {
-        tbl: sorted(FROZEN_MULTI_WRITER_SQL_TABLES[tbl] - prod_multi[tbl])
-        for tbl in sorted(FROZEN_MULTI_WRITER_SQL_TABLES)
-        if FROZEN_MULTI_WRITER_SQL_TABLES[tbl] - prod_multi[tbl]
+    assert not unexpected_dynamic, f"Unexpected dynamic-target SQL write(s): {sorted(unexpected_dynamic.items())}"
+    grew_dynamic = {
+        key: (count, expected_dynamic[key])
+        for key, count in dynamic_writes.items()
+        if key in expected_dynamic and count > expected_dynamic[key]
     }
-    assert not stale_writers, f"Stale writer(s) in FROZEN_MULTI_WRITER_SQL_TABLES — remove: {stale_writers}"
+    assert not grew_dynamic, f"Dynamic-target SQL write count grew: {sorted(grew_dynamic.items())}"
+    stale_dynamic = {
+        key: (dynamic_writes.get(key, 0), expected_count)
+        for key, expected_count in expected_dynamic.items()
+        if dynamic_writes.get(key, 0) < expected_count
+    }
+    assert not stale_dynamic, f"Dynamic-target SQL write count shrank — tighten pin: {sorted(stale_dynamic.items())}"
 
 
 # Ratchet 5: Every production Strands @tool must be an exact key in
@@ -3309,13 +3508,37 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
     assert _find_raw_nats_handle_violations(bad_nats, "custom_agents/sneaky.py")
     assert _find_nats_subscription_violations(bad_nats, "custom_agents/sneaky.py")
 
-    # 2. Single-writer SQL ratchet catches a second writer to a created table
+    # 2. Single-writer SQL ratchet catches literal, imported-constant, and dynamic-target non-owner writes
     sql_trees = {
-        "storage.alpha": ast.parse("SQL = 'CREATE TABLE foo_items (id TEXT); INSERT INTO foo_items VALUES (1)'\n"),
-        "custom_agents.sneaky": ast.parse("SQL = 'UPDATE foo_items SET id = 2'\n"),
+        "storage.alpha": ast.parse(
+            "FOO_TABLE = 'foo_items'\n"
+            "SQL = f'CREATE TABLE {FOO_TABLE} (id TEXT); INSERT INTO {FOO_TABLE} VALUES (1)'\n"
+        ),
+        "custom_agents.sneaky_lit": ast.parse("SQL = 'UPDATE foo_items SET id = 2'\n"),
+        "custom_agents.sneaky_imp": ast.parse(
+            "from storage.alpha import FOO_TABLE\nSQL = f'DELETE FROM {FOO_TABLE} WHERE id = 1'\n"
+        ),
+        "custom_agents.sneaky_dyn": ast.parse(
+            "def f(tbl):\n    return f'UPDATE {tbl} SET id = 2', f'DELETE FROM {tbl} WHERE id = 1'\n"
+        ),
     }
-    prod_multi, _ = _find_sql_multi_writer_violations(sql_trees)
-    assert "foo_items" in prod_multi and "custom_agents.sneaky" in prod_multi["foo_items"]
+    prod_multi, imported_multi, _, dynamic_writes = _find_sql_multi_writer_violations(sql_trees)
+    assert "foo_items" in prod_multi and "custom_agents.sneaky_lit" in prod_multi["foo_items"]
+    assert "custom_agents.sneaky_imp" in prod_multi["foo_items"] or "custom_agents.sneaky_imp" in imported_multi.get(
+        "foo_items", set()
+    )
+    assert dynamic_writes == {
+        ("custom_agents.sneaky_dyn", "UPDATE"): 1,
+        ("custom_agents.sneaky_dyn", "DELETE"): 1,
+    }
+    # Also verify pure imported-constant non-owner write lands in imported_multi when no literal non-owner exists
+    imp_only_trees = {
+        "storage.alpha": sql_trees["storage.alpha"],
+        "custom_agents.sneaky_imp": sql_trees["custom_agents.sneaky_imp"],
+    }
+    prod_only, imp_only, _, _ = _find_sql_multi_writer_violations(imp_only_trees)
+    assert prod_only == {}
+    assert imp_only == {"foo_items": {"storage.alpha", "custom_agents.sneaky_imp"}}
 
     # 3. Uncatalogued Strands @tool catches both unusual names, common words like 'status', and aliased @strands_tool
     real_catalog = _load_catalog_function_names(REPO_ROOT / "ua_definitions" / "access" / "tools" / "functions.yaml")
@@ -4800,6 +5023,7 @@ def test_removed_agent_context_private_names_are_not_referenced() -> None:
 
 _MAX_UA_KERNEL_PORT_PROTOCOL_MEMBERS = 10
 _WIRED_OPERATOR_SCRIPTS: tuple[str, ...] = (
+    "scripts.capture_postgres_schema",
     "scripts.check_skill_tool_names",
     "scripts.export_gateway_transcript_contract",
     "scripts.export_knowledge",
@@ -4908,7 +5132,6 @@ _PROCESS_KIND_REACHABILITY_SEEDS: dict[str, tuple[str, ...]] = {
 # Standalone scripts/*.py with __main__ verified to reach ZERO PortSlot-declaring modules (C16).
 _STANDALONE_SCRIPT_MAIN_ALLOWLIST: dict[str, str] = {
     "scripts.build_user_docs": "Static docs builder; reaches no PortSlot.",
-    "scripts.capture_postgres_schema": "Schema snapshot helper; reaches no PortSlot.",
     "scripts.check_knowledge_bundle": "Static knowledge UI bundle manifest check; stdlib only.",
     "scripts.check_mcp_sdk_compat": "MCP SDK compatibility check; reaches no PortSlot.",
     "scripts.check_personal_details": "Repo personal-details linter; stdlib only.",

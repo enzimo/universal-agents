@@ -3684,3 +3684,33 @@ def create_runtime_state_repository(
     raise NotImplementedError(
         f"RuntimeStateRepository has no implementation for backend {storage_settings.backend!r}."
     )
+
+
+def delete_retired_owner_snapshot_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    owner_agent_id: str,
+    team_id: str,
+    delete_records: bool,
+) -> int:
+    """Delete an archived owner's ``active_task_runtime`` (and optional record) rows inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers must already hold ``LOCK TABLE ... IN EXCLUSIVE MODE``
+    (or equivalent row locks) on ``active_task_runtime`` (and
+    ``active_task_runtime_records`` when ``delete_records`` is True) and
+    acquire no extra advisory lock here.
+    """
+
+    bind = dialect.bind
+    if delete_records:
+        conn.execute(
+            f"DELETE FROM active_task_runtime_records WHERE owner_agent_id = {bind}",
+            (owner_agent_id,),
+        )
+    deleted = conn.execute(
+        f"DELETE FROM active_task_runtime WHERE owner_agent_id = {bind} AND team_id = {bind}",
+        (owner_agent_id, team_id),
+    )
+    return int(deleted.rowcount or 0)

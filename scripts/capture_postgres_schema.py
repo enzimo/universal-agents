@@ -821,7 +821,14 @@ def capture_tags(
     return merged
 
 
+def _prepare_operator_script_process() -> None:
+    from runtime_wiring import wire_operator_script_ports
+
+    wire_operator_script_ports()
+
+
 def main(argv: list[str] | None = None) -> int:
+    _prepare_operator_script_process()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     cap = sub.add_parser("capture", help="capture PostgreSQL DDL from git tags oldest-first")

@@ -20,6 +20,7 @@ from storage.config import StorageSettings
 from storage.postgres_connection import connect_postgres
 from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
 from storage.runtime_snapshot_layout import assemble_snapshot
+from storage.runtime_state_repository import delete_retired_owner_snapshot_in_tx
 from storage.schema_setup import begin_schema_setup
 from storage.sqlite_connection import connect_sqlite
 from storage.team_custody_repository import TeamCustodyRepository
@@ -156,16 +157,14 @@ def _archive_row(
         raise RuntimeError(
             "Runtime snapshot archive verification failed; active snapshots were retained."
         )
-    if has_records:
-        conn.execute(
-            f"DELETE FROM {RECORD_TABLE} WHERE owner_agent_id = {bind}",
-            (row["owner_agent_id"],),
-        )
-    deleted = conn.execute(
-        f"DELETE FROM {OWNER_TABLE} WHERE owner_agent_id = {bind} AND team_id = {bind}",
-        (row["owner_agent_id"], row["team_id"]),
+    deleted_count = delete_retired_owner_snapshot_in_tx(
+        conn,
+        conn.dialect,
+        owner_agent_id=row["owner_agent_id"],
+        team_id=row["team_id"],
+        delete_records=has_records,
     )
-    if deleted.rowcount != 1:
+    if deleted_count != 1:
         raise RuntimeError(
             "Runtime snapshot retirement failed; transaction rolled back."
         )

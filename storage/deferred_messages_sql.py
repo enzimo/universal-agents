@@ -182,6 +182,8 @@ def check_deferred_message(
 ) -> None:
     """Verify deferred-message custody inside the caller's transaction, optionally consuming the message.
 
+    The row stays after its last message leaves: an incoming admission may
+    still expect it. The inbox deletes an empty row with its checked removal.
     Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
     PostgreSQL locks the ``agent_deferred_messages`` row with ``FOR UPDATE`` and
     acquires no extra advisory lock. Callers that also touch ``scheduled_messages``
