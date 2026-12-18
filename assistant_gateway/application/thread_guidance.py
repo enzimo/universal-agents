@@ -60,7 +60,7 @@ import functools
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
 
@@ -96,6 +96,11 @@ from ua_kernel.gateway_domain.request_state import (
 from ua_kernel.gateway_domain.repositories import SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.control_v1 import AgentStatus
+from custom_messages.contracts.knowledge_view_v1 import (
+    KnowledgeView,
+    KnowledgeViewValidationError,
+    encode_knowledge_view,
+)
 from custom_messages.contracts.replied_message_v1 import (
     REPLIED_MESSAGE_AUTHOR_NAME_MAX_CHARS,
     REPLIED_MESSAGE_MAX_CHARS,
@@ -197,17 +202,20 @@ def _tasks_steer_limits() -> tuple[int, int]:
     return int(properties["text"]["maxLength"]), int(properties["attachments"]["maxItems"])
 
 
-def _validate_steer_payload(steering: TaskSteering) -> tuple[str | None, dict[str, Any] | None]:
+def _validate_steer_payload(
+    steering: TaskSteering,
+) -> tuple[str | None, dict[str, Any] | None, dict[str, Any] | None]:
     """Validate protocol 1 ``tasks.steer`` bounds before sending so invalid guidance settles as refused."""
 
     max_text_chars, max_attachments = _tasks_steer_limits()
     text = str(steering.guidance_text or "")
     if not text:
-        return "Mid-turn guidance cannot be empty, so this message was not sent.", None
+        return "Mid-turn guidance cannot be empty, so this message was not sent.", None, None
     if len(text) > max_text_chars:
         return (
             f"Mid-turn guidance is too long ({len(text)} characters; maximum is "
             f"{max_text_chars}), so this message was not sent.",
+            None,
             None,
         )
     if len(steering.attachments) > max_attachments:
@@ -215,36 +223,46 @@ def _validate_steer_payload(steering: TaskSteering) -> tuple[str | None, dict[st
             f"Mid-turn guidance cannot include more than {max_attachments} "
             "attachments, so this message was not sent.",
             None,
-        )
-    if steering.replied_message is None:
-        return None, None
-    replied = steering.replied_message
-    if replied.author not in VALID_REPLIED_MESSAGE_AUTHORS:
-        return "The replied message author is not supported, so this guidance was not sent.", None
-    if not replied.text or len(replied.text) > REPLIED_MESSAGE_MAX_CHARS:
-        return (
-            f"The replied message text exceeds the {REPLIED_MESSAGE_MAX_CHARS}-character limit, "
-            "so this guidance was not sent.",
             None,
         )
-    if replied.author_name and len(replied.author_name) > REPLIED_MESSAGE_AUTHOR_NAME_MAX_CHARS:
-        return (
-            f"The replied message author name exceeds {REPLIED_MESSAGE_AUTHOR_NAME_MAX_CHARS} characters, "
-            "so this guidance was not sent.",
-            None,
-        )
-    if replied.quoted_text and len(replied.quoted_text) > REPLIED_MESSAGE_MAX_CHARS:
-        return (
-            f"The quoted message text exceeds the {REPLIED_MESSAGE_MAX_CHARS}-character limit, "
-            "so this guidance was not sent.",
-            None,
-        )
-    encoded = encode_replied_message(replied)
-    if encoded is None:
-        return "The replied message could not be encoded, so this guidance was not sent.", None
-    if replied.sent_at and "sent_at" not in encoded:
-        return "The replied message timestamp could not be read, so this guidance was not sent.", None
-    return None, encoded
+    encoded_replied: dict[str, Any] | None = None
+    if steering.replied_message is not None:
+        replied = steering.replied_message
+        if replied.author not in VALID_REPLIED_MESSAGE_AUTHORS:
+            return "The replied message author is not supported, so this guidance was not sent.", None, None
+        if not replied.text or len(replied.text) > REPLIED_MESSAGE_MAX_CHARS:
+            return (
+                f"The replied message text exceeds the {REPLIED_MESSAGE_MAX_CHARS}-character limit, "
+                "so this guidance was not sent.",
+                None,
+                None,
+            )
+        if replied.author_name and len(replied.author_name) > REPLIED_MESSAGE_AUTHOR_NAME_MAX_CHARS:
+            return (
+                f"The replied message author name exceeds {REPLIED_MESSAGE_AUTHOR_NAME_MAX_CHARS} characters, "
+                "so this guidance was not sent.",
+                None,
+                None,
+            )
+        if replied.quoted_text and len(replied.quoted_text) > REPLIED_MESSAGE_MAX_CHARS:
+            return (
+                f"The quoted message text exceeds the {REPLIED_MESSAGE_MAX_CHARS}-character limit, "
+                "so this guidance was not sent.",
+                None,
+                None,
+            )
+        encoded_replied = encode_replied_message(replied)
+        if encoded_replied is None:
+            return "The replied message could not be encoded, so this guidance was not sent.", None, None
+        if replied.sent_at and "sent_at" not in encoded_replied:
+            return "The replied message timestamp could not be read, so this guidance was not sent.", None, None
+    encoded_view: dict[str, Any] | None = None
+    if steering.knowledge_view is not None:
+        try:
+            encoded_view = encode_knowledge_view(steering.knowledge_view)
+        except KnowledgeViewValidationError as exc:
+            return f"{exc} This guidance was not sent.", None, None
+    return None, encoded_replied, encoded_view
 
 
 class GatewayThreadGuidance:
@@ -301,6 +319,7 @@ class GatewayThreadGuidance:
         text: str,
         attachments: tuple[UserTaskAttachment, ...],
         replied_message: RepliedMessage | None,
+        knowledge_view: KnowledgeView | None = None,
     ) -> HeldGuidanceRecord:
         """The held copy of one message for ``running``; the caller saves it with the message."""
 
@@ -310,6 +329,7 @@ class GatewayThreadGuidance:
             guidance_text=text,
             attachments=list(attachments),
             replied_message=replied_message,
+            knowledge_view=knowledge_view,
             idempotency_key=correlation_id,
         )
         return HeldGuidanceRecord(
@@ -532,7 +552,7 @@ class GatewayThreadGuidance:
                 status_value=TaskSteeringStatus.REJECTED.value,
             )
 
-        validation_error, encoded_replied = _validate_steer_payload(steering)
+        validation_error, encoded_replied, encoded_knowledge_view = _validate_steer_payload(steering)
         if validation_error is not None:
             self._logger.warning(
                 "Held guidance failed protocol 1 bounds validation; settling as refused. "
@@ -597,6 +617,8 @@ class GatewayThreadGuidance:
             body["attachments"] = wire_attachments
         if encoded_replied is not None:
             body["replied_message"] = encoded_replied
+        if encoded_knowledge_view is not None:
+            body["knowledge_view"] = encoded_knowledge_view
 
         if self._before_send_steer is not None and held.conversation_id:
             # Phase 4 Step 7 R2 (C06): Withdraw open change reviews in this thread BEFORE passing
@@ -834,14 +856,26 @@ class GatewayThreadGuidance:
             )
 
     def _reply(self, held: HeldGuidanceRecord, attempt: _Attempt) -> GatewayResponse:
+        has_view = False
+        try:
+            has_view = TaskSteering.model_validate_json(held.steering_json).knowledge_view is not None
+        except (ValidationError, ValueError):
+            has_view = False
+        view_sent = has_view and attempt.outcome in {
+            GuidanceDelivery.ACCEPTED,
+            GuidanceDelivery.NOT_STARTED,
+            GuidanceDelivery.UNCONFIRMED,
+            GuidanceDelivery.NO_LEAD,
+        }
         if attempt.outcome == GuidanceDelivery.ACCEPTED:
-            return self._local_responses.create(
+            response = self._local_responses.create(
                 text=ACCEPTED_TEXT,
                 message_type=GUIDANCE_MESSAGE_TYPE,
                 correlation_id=held.correlation_id,
                 conversation_id=held.conversation_id,
                 task_id=attempt.target_task_id,
             )
+            return replace(response, knowledge_view_sent=view_sent) if view_sent else response
         if attempt.outcome == GuidanceDelivery.REFUSED:
             return self._local_responses.create(
                 text=str(attempt.message or "Mid-turn guidance was not applied."),
@@ -851,13 +885,14 @@ class GatewayThreadGuidance:
                 task_id=attempt.target_task_id,
             )
         text = _HELD_REPLIES.get(attempt.outcome, REQUEST_FINISHED_TEXT)
-        return self._local_responses.create(
+        response = self._local_responses.create(
             text=text,
             message_type=GUIDANCE_MESSAGE_TYPE,
             correlation_id=held.correlation_id,
             conversation_id=held.conversation_id,
             task_id=attempt.target_task_id,
         )
+        return replace(response, knowledge_view_sent=view_sent) if view_sent else response
 
     # Retries ----------------------------------------------------------------
 

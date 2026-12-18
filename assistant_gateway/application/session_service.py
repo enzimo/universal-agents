@@ -51,9 +51,11 @@ class GatewaySessionService:
         manager_agent_id: str | None,
         owner_canonical_user_id: str | None,
         route: GatewaySessionRoute = GatewaySessionRoute(),
+        session_alias: str | None = None,
     ) -> SessionRecord:
         return self._repository.create_session(
             session_key=self._id_generator.new_session_key(),
+            session_alias=session_alias,
             conversation_id=self._id_generator.new_conversation_id(),
             manager_agent_id=manager_agent_id,
             channel_name=route.channel_name,

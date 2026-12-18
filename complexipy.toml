@@ -16,6 +16,7 @@ paths = [
     "team_transfer",
     "team_services",
     "ua_kernel",
+    "visual_language",
     "assistant_cli.py",
     "config_backup_retention.py",
     "config_loader.py",

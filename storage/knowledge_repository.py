@@ -67,6 +67,7 @@ from custom_messages.records.knowledge import (
     KnowledgeActor,
     KnowledgeContribution,
     KnowledgeError,
+    KnowledgeExportSnapshot,
     KnowledgeNote,
     KnowledgePage,
     KnowledgeRevision,
@@ -322,6 +323,17 @@ class KnowledgeRepository(Protocol):
 
     def import_rows(self, table: str, rows: list[dict[str, Any]]) -> int: ...
 
+    def export_snapshot(
+        self,
+        *,
+        team_id: str,
+        spaces: tuple[KnowledgeSpace, ...],
+        owner_person_id: str = "",
+        include_archived: bool = False,
+        include_notes: bool = True,
+        include_history: bool = False,
+    ) -> KnowledgeExportSnapshot: ...
+
 
 class _RelationalKnowledgeRepository:
     """SQL shared by both databases; subclasses supply connections and search."""
@@ -549,6 +561,20 @@ class _RelationalKnowledgeRepository:
 
     def _take_write_lock(self, conn: Any) -> None:
         """SQLite's ``BEGIN IMMEDIATE`` already serializes writers."""
+
+    def _begin_read_snapshot(self, conn: Any) -> None:
+        """Start a single-snapshot read transaction without taking any write lock."""
+
+        conn.execute("BEGIN DEFERRED")
+
+    @contextmanager
+    def _read_snapshot(self) -> Iterator[Any]:
+        with self._connect() as conn:
+            self._begin_read_snapshot(conn)
+            try:
+                yield conn
+            finally:
+                conn.rollback()
 
     @contextmanager
     def _write(self) -> Iterator[Any]:
@@ -2258,6 +2284,174 @@ class _RelationalKnowledgeRepository:
             rows = conn.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
         return [dict(row) for row in rows]
 
+    def export_snapshot(
+        self,
+        *,
+        team_id: str,
+        spaces: tuple[KnowledgeSpace, ...],
+        owner_person_id: str = "",
+        include_archived: bool = False,
+        include_notes: bool = True,
+        include_history: bool = False,
+    ) -> KnowledgeExportSnapshot:
+        """Read pages, open notes, revisions, and redirects for export in one consistent read transaction."""
+
+        if not team_id.strip():
+            raise ValueError("team_id is required to export knowledge pages.")
+        unique_spaces = tuple(dict.fromkeys(spaces))
+        if not unique_spaces:
+            raise ValueError("At least one knowledge space must be selected for export.")
+        if KnowledgeSpace.PERSONAL in unique_spaces and not owner_person_id.strip():
+            raise ValueError("owner_person_id is required when exporting personal knowledge pages.")
+
+        scope_sql, scope_params = self._export_scope_clause(
+            alias="p",
+            team_id=team_id,
+            spaces=unique_spaces,
+            owner_person_id=owner_person_id,
+        )
+        p = self._dialect.bind
+        if include_archived:
+            # Match _visible_pages_filter: merged sources are archived records whose
+            # names now redirect to another page rather than standalone pages.
+            status_sql = (
+                " AND NOT EXISTS ("
+                "SELECT 1 FROM knowledge_redirects r "
+                "WHERE r.team_id = p.team_id AND r.space = p.space "
+                "AND r.owner_person_id = p.owner_person_id AND r.from_slug = p.slug"
+                ")"
+            )
+            page_params = scope_params
+        else:
+            status_sql = f" AND p.status = {p}"
+            page_params = (*scope_params, PageStatus.ACTIVE.value)
+
+        with self._read_snapshot() as conn:
+            page_rows = conn.execute(
+                f"""
+                SELECT p.* FROM knowledge_pages p
+                WHERE {scope_sql}{status_sql}
+                ORDER BY p.space ASC, p.status ASC, p.slug ASC
+                """,
+                page_params,
+            ).fetchall()
+            pages = tuple(self._page(row) for row in page_rows)
+            page_ids = [page.page_id for page in pages]
+            notes_by_page_id = (
+                self._export_notes_by_page(conn, team_id, page_ids) if include_notes and page_ids else {}
+            )
+            revisions_by_page_id = (
+                self._export_revisions_by_page(conn, team_id, page_ids)
+                if include_history and page_ids
+                else {}
+            )
+            redirects = self._export_redirects(
+                conn,
+                team_id=team_id,
+                spaces=unique_spaces,
+                owner_person_id=owner_person_id,
+            )
+        return KnowledgeExportSnapshot(
+            team_id=team_id,
+            pages=pages,
+            notes_by_page_id=notes_by_page_id,
+            revisions_by_page_id=revisions_by_page_id,
+            redirects=redirects,
+        )
+
+    def _export_scope_clause(
+        self,
+        *,
+        alias: str,
+        team_id: str,
+        spaces: tuple[KnowledgeSpace, ...],
+        owner_person_id: str,
+    ) -> tuple[str, tuple[Any, ...]]:
+        p = self._dialect.bind
+        prefix = f"{alias}." if alias else ""
+        clauses: list[str] = []
+        params: list[Any] = [team_id]
+        if KnowledgeSpace.TEAM in spaces:
+            clauses.append(f"({prefix}space = {p} AND {prefix}owner_person_id = {p})")
+            params.extend([KnowledgeSpace.TEAM.value, ""])
+        if KnowledgeSpace.PERSONAL in spaces:
+            clauses.append(f"({prefix}space = {p} AND {prefix}owner_person_id = {p})")
+            params.extend([KnowledgeSpace.PERSONAL.value, owner_person_id])
+        return f"{prefix}team_id = {p} AND ({' OR '.join(clauses)})", tuple(params)
+
+    def _export_notes_by_page(
+        self, conn: Any, team_id: str, page_ids: list[str]
+    ) -> dict[str, tuple[KnowledgeNote, ...]]:
+        p = self._dialect.bind
+        grouped: dict[str, list[KnowledgeNote]] = {}
+        for chunk in _id_chunks(page_ids):
+            placeholders = ", ".join([p] * len(chunk))
+            rows = conn.execute(
+                f"""
+                SELECT * FROM knowledge_notes
+                WHERE team_id = {p} AND status = {p} AND page_id IN ({placeholders})
+                ORDER BY page_id ASC, created_at_utc ASC, note_id ASC
+                """,
+                (team_id, NoteStatus.OPEN.value, *chunk),
+            ).fetchall()
+            for row in rows:
+                note = self._note(row)
+                grouped.setdefault(note.page_id, []).append(note)
+        return {page_id: tuple(items) for page_id, items in grouped.items()}
+
+    def _export_revisions_by_page(
+        self, conn: Any, team_id: str, page_ids: list[str]
+    ) -> dict[str, tuple[KnowledgeRevision, ...]]:
+        p = self._dialect.bind
+        grouped: dict[str, list[KnowledgeRevision]] = {}
+        for chunk in _id_chunks(page_ids):
+            placeholders = ", ".join([p] * len(chunk))
+            rows = conn.execute(
+                f"""
+                SELECT * FROM knowledge_revisions
+                WHERE team_id = {p} AND page_id IN ({placeholders})
+                ORDER BY page_id ASC, revision ASC
+                """,
+                (team_id, *chunk),
+            ).fetchall()
+            for row in rows:
+                rev = self._revision(row)
+                grouped.setdefault(rev.page_id, []).append(rev)
+        return {page_id: tuple(items) for page_id, items in grouped.items()}
+
+    def _export_redirects(
+        self,
+        conn: Any,
+        *,
+        team_id: str,
+        spaces: tuple[KnowledgeSpace, ...],
+        owner_person_id: str,
+    ) -> dict[tuple[KnowledgeSpace, str], tuple[KnowledgeSpace, str]]:
+        scope_sql, scope_params = self._export_scope_clause(
+            alias="r",
+            team_id=team_id,
+            spaces=spaces,
+            owner_person_id=owner_person_id,
+        )
+        rows = conn.execute(
+            f"""
+            SELECT r.space AS from_space, r.from_slug AS from_slug,
+                   p.space AS to_space, p.slug AS to_slug
+            FROM knowledge_redirects r
+            JOIN knowledge_pages p ON p.page_id = r.to_page_id
+            WHERE {scope_sql}
+            ORDER BY r.space ASC, r.from_slug ASC
+            """,
+            scope_params,
+        ).fetchall()
+        return {
+            (KnowledgeSpace(str(row["from_space"])), str(row["from_slug"])): (
+                KnowledgeSpace(str(row["to_space"])),
+                str(row["to_slug"]),
+            )
+            for row in rows
+        }
+
     def import_rows(self, table: str, rows: list[dict[str, Any]]) -> int:
         """Insert transferred rows, keeping ids; rows already present are left as they are."""
 
@@ -2425,6 +2619,11 @@ def knowledge_row_converters() -> dict[str, Any]:
 def _require_transfer_table(table: str) -> None:
     if table not in KNOWLEDGE_TRANSFER_TABLES:
         raise ValueError(f"{table!r} is not a knowledge table the transfer carries.")
+
+
+def _id_chunks(values: list[str], size: int = 400) -> Iterator[list[str]]:
+    for index in range(0, len(values), size):
+        yield values[index : index + size]
 
 
 def _page_values(
@@ -2641,6 +2840,9 @@ class PostgresKnowledgeRepository(_RelationalKnowledgeRepository):
 
     def _take_write_lock(self, conn: Any) -> None:
         conn.execute("SELECT pg_advisory_xact_lock(%s)", (KNOWLEDGE_WRITE_LOCK_KEY,))
+
+    def _begin_read_snapshot(self, conn: Any) -> None:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
 
     def _search_index_statements(self) -> list[str]:
         return [

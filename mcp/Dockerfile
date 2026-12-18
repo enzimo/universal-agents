@@ -28,7 +28,7 @@ COPY mcp/skills_mcp.py .
 COPY custom_agents/skill_templates/ .skills/
 RUN python -c "import skills_mcp"
 
-# Standard MCP port if HTTP/SSE transport is used instead of stdio
+# Standard MCP port if Streamable HTTP transport is used instead of stdio
 EXPOSE 8000
 
 # The default transport for MCP servers is stdio

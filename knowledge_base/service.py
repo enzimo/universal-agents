@@ -80,6 +80,8 @@ from storage.knowledge_repository import utc_text
 from ua_kernel.knowledge.vocabulary import (
     CONTRIBUTION_ID_PREFIX,
     DEFAULT_PAGE_TYPE,
+    DEFAULT_STALE_DAYS,
+    OPEN_NOTES_READ_LIMIT,
     ChangeKind,
     ContributionKind,
     ContributionStatus,
@@ -89,8 +91,11 @@ from ua_kernel.knowledge.vocabulary import (
     PageType,
     WriteAction,
 )
+from knowledge_base.component_fences import validate_ua_component_fences
 from runtime_settings.knowledge import KnowledgeSettings
 from ua_kernel.knowledge.limits import KnowledgeWriteLimits
+from visual_language.components import ComponentValidationError
+from visual_language.design import DesignValidationError, validate_page_design
 
 if TYPE_CHECKING:
     from storage.knowledge_repository import KnowledgeRepository
@@ -116,7 +121,7 @@ PUBLISHED_WITH_ADVANCE_APPROVAL: dict[ChangeKind, str] = {
 # The longest freeze a curator or person may set (a week).
 MAX_FREEZE_MINUTES = 7 * 24 * 60
 _PERSONAL_PAGES_COMPARED = 100
-_NOTES_SHOWN = 5
+_NOTES_SHOWN = OPEN_NOTES_READ_LIMIT
 _BACKLINKS_SHOWN = 20
 _CONTRIBUTIONS_SHOWN = 20
 # One page of the Web Chat Knowledge list (``browse``).
@@ -583,6 +588,8 @@ class KnowledgeService:
             raise KnowledgeError(CODE_INVALID, "Say why the page should be archived.")
         # The reason goes into the page's history, so it is checked like page text.
         review = self._check_content(actor, page.key, (summary,), page_id=page.page_id, action=WriteAction.ARCHIVE)
+        # Archiving changes status only and keeps the stored body untouched, so
+        # older pages with legacy or invalid design front matter stay archivable (C07).
         draft = PageDraft(page.title, page.page_type, page.summary, page.tags, page.body)
         direct_summary = self._direct_summary(actor, page.key, review, ChangeKind.ARCHIVE, summary, page_id=page.page_id)
         if direct_summary is None:
@@ -831,6 +838,10 @@ class KnowledgeService:
         summary = " ".join((reason or "").split())[: self._limits.max_summary_chars]
         if not summary:
             raise KnowledgeError(CODE_INVALID, "Say why the page is reverted.")
+        _validate_revert_body_design(snapshot.revision, snapshot.body)
+        _validate_revert_body_components(
+            snapshot.revision, snapshot.body, existing_bodies=(page.body,)
+        )
         draft = PageDraft(snapshot.title, snapshot.page_type, snapshot.summary, snapshot.tags, snapshot.body)
         self._require_not_blocked(actor, (draft.title, draft.summary, draft.body, summary), page_id=page.page_id)
         # A review explanation may contain private facts. Team history records
@@ -895,7 +906,11 @@ class KnowledgeService:
                 )
         if not (draft.body or "").strip():
             raise KnowledgeError(CODE_INVALID, "Send the merged text of both pages as body.")
-        merged = self._draft(DraftInput(title=draft.title, body=draft.body, summary=draft.summary), target)
+        merged = self._draft(
+            DraftInput(title=draft.title, body=draft.body, summary=draft.summary),
+            target,
+            extra_existing_bodies=(source.body,),
+        )
         review = self._check_content(
             actor, target.key, _page_texts(target.key, merged), page_id=target.page_id, action=WriteAction.MERGE
         )
@@ -1011,9 +1026,9 @@ class KnowledgeService:
             team_id=actor.team_id, since=now - timedelta(hours=min(max(int(hours or 24), 1), 24 * 30)), now=now, limit=20
         )
 
-    def problems(self, actor: KnowledgeActor, *, stale_days: int = 180) -> PageProblems:
+    def problems(self, actor: KnowledgeActor, *, stale_days: int = DEFAULT_STALE_DAYS) -> PageProblems:
         self._require_enabled()
-        stale_before = self._clock() - timedelta(days=min(max(int(stale_days or 180), 1), 3650))
+        stale_before = self._clock() - timedelta(days=min(max(int(stale_days or DEFAULT_STALE_DAYS), 1), 3650))
         return self._repository.page_problems(team_id=actor.team_id, stale_before=stale_before, limit=50)
 
     # -- rules -------------------------------------------------------------------------
@@ -1167,9 +1182,16 @@ class KnowledgeService:
             )
         raise KnowledgeError(CODE_REVIEW_REQUIRED, message, {"review_kinds": list(review)})
 
-    def _draft(self, draft: DraftInput, current: Optional[KnowledgePage]) -> PageDraft:
+    def _draft(
+        self,
+        draft: DraftInput,
+        current: Optional[KnowledgePage],
+        *,
+        extra_existing_bodies: tuple[str, ...] = (),
+    ) -> PageDraft:
         limits = self._limits
         title = " ".join((draft.title or (current.title if current else "")).split())
+        body_supplied = bool((draft.body or "").strip())
         body = (draft.body or (current.body if current else "")).strip()
         raw_summary = draft.summary if draft.summary is not None else (current.summary if current else "")
         summary = " ".join(raw_summary.split())
@@ -1177,17 +1199,11 @@ class KnowledgeService:
             raise KnowledgeError(CODE_INVALID, "A new page needs a title.")
         if not body:
             raise KnowledgeError(CODE_INVALID, "A page needs text in its body.")
-        for label, value, maximum in (
-            ("title", title, limits.max_title_chars),
-            ("summary", summary, limits.max_summary_chars),
-            ("body", body, limits.max_body_chars),
-        ):
-            if len(value) > maximum:
-                raise KnowledgeError(
-                    CODE_INVALID,
-                    f"The {label} has {len(value)} characters; the limit is {maximum}. "
-                    + ("Split the page into smaller linked pages." if label == "body" else "Shorten it."),
-                )
+        _check_draft_field_lengths(title=title, summary=summary, body=body, limits=limits)
+        if body_supplied:
+            _validate_draft_body_design(body)
+            existing_bodies = ((current.body,) if current is not None else ()) + extra_existing_bodies
+            _validate_draft_body_components(body, existing_bodies=existing_bodies)
         raw_tags = draft.tags if draft.tags is not None else (list(current.tags) if current else [])
         tags = tuple(dict.fromkeys(tag for tag in (slugify(str(t)) for t in raw_tags) if tag))
         if len(tags) > limits.max_tags:
@@ -1266,6 +1282,73 @@ class KnowledgeService:
         )
         receipt = self._write_receipt(actor, write_key)
         return WriteResult(page=current, contribution=stored, review_kinds=review, receipt=receipt)
+
+
+def _body_too_long_hint(body: str) -> str:
+    if "data:image/" in body.lower():
+        return (
+            "Embedded images count toward the page limit. "
+            "Use a smaller image or split the page into smaller linked pages."
+        )
+    return "Split the page into smaller linked pages."
+
+
+def _check_draft_field_lengths(
+    *, title: str, summary: str, body: str, limits: KnowledgeWriteLimits
+) -> None:
+    for label, value, maximum in (
+        ("title", title, limits.max_title_chars),
+        ("summary", summary, limits.max_summary_chars),
+        ("body", body, limits.max_body_chars),
+    ):
+        if len(value) > maximum:
+            hint = _body_too_long_hint(value) if label == "body" else "Shorten it."
+            raise KnowledgeError(
+                CODE_INVALID,
+                f"The {label} has {len(value)} characters; the limit is {maximum}. {hint}",
+            )
+
+
+def _validate_draft_body_design(body: str) -> None:
+    try:
+        validate_page_design(body)
+    except DesignValidationError as exc:
+        raise KnowledgeError(CODE_INVALID, str(exc)) from exc
+
+
+def _validate_draft_body_components(
+    body: str, *, existing_bodies: tuple[str, ...] = ()
+) -> None:
+    try:
+        validate_ua_component_fences(body, existing_bodies=existing_bodies)
+    except ComponentValidationError as exc:
+        raise KnowledgeError(CODE_INVALID, str(exc)) from exc
+
+
+def _validate_revert_body_design(revision: int, body: str) -> None:
+    """Refuse reverting to an earlier revision whose ``design:`` block is invalid (C07, C28)."""
+    try:
+        validate_page_design(body)
+    except DesignValidationError as exc:
+        raise KnowledgeError(
+            CODE_INVALID,
+            f"Revision {revision} has an invalid page design ({exc}). "
+            "Edit the page instead to fix its design block.",
+        ) from exc
+
+
+def _validate_revert_body_components(
+    revision: int, body: str, *, existing_bodies: tuple[str, ...] = ()
+) -> None:
+    """Refuse reverting to an earlier revision that introduces an invalid ``ua-*`` block (C47)."""
+    try:
+        validate_ua_component_fences(body, existing_bodies=existing_bodies)
+    except ComponentValidationError as exc:
+        raise KnowledgeError(
+            CODE_INVALID,
+            f"Revision {revision} has an invalid visual block ({exc}). "
+            "Edit the page instead to fix the block.",
+        ) from exc
 
 
 def _space(value: str) -> Optional[KnowledgeSpace]:

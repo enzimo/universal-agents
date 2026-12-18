@@ -42,6 +42,9 @@ from runtime_settings.appearance import ACCENT_SHARE_RANGE, DARK_INTEGER_RANGES
 
 
 WEB_CHAT_CHAT_ID = "web-chat"
+WEB_CHAT_SESSION_ALIAS_MAX_CHARS = 80
+KNOWLEDGE_ASK_THREAD_PREFIX = "Ask · Knowledge"
+KNOWLEDGE_ASK_THREAD_SEPARATOR = " · "
 
 
 class WebsiteContractV1(BaseModel):
@@ -386,7 +389,6 @@ class WebMCPConnectionV1(WebsiteContractV1):
     operation_count: int = Field(ge=0)
     operations: tuple[str, ...] = ()
     credential_mode: Literal["none", "operator_configured", "linked_account"]
-    legacy_sse: bool
     # Listed in the operator's configuration when the MCP registry was created.
     from_operator_configuration: bool
     approval: ChangeApprovalRecordV1 | None = None  # how an active connection was approved
@@ -945,6 +947,19 @@ class GatewaySessionAliasConflict(ValueError):
     """Raised when a requested session alias is owned by another session."""
 
 
+class GatewayReservedSessionAliasError(ValueError):
+    """Raised when a caller manually tries to rename a thread into a reserved prefix."""
+
+
+@dataclass(frozen=True)
+class KnowledgeAskSessionResult:
+    """Result of resolving or creating a signed-in person's Knowledge Ask thread."""
+
+    session: GatewaySession
+    created: bool
+    reopened: bool
+
+
 class WebChatThreadAction(StrEnum):
     """A change to where a Web Chat thread sits in the person's list (``thread_action``)."""
 
@@ -1101,6 +1116,21 @@ class WebSessionApplication(Protocol):
         owner_canonical_user_id: str | None,
     ) -> GatewaySession | None:
         """Rename a visible Web Chat session or return ``None`` when absent."""
+
+    def find_knowledge_ask_session(
+        self,
+        *,
+        owner_canonical_user_id: str,
+    ) -> GatewaySession | None:
+        """Find the signed-in person's active Knowledge Ask thread without creating or reopening one."""
+
+    def find_or_create_knowledge_ask_session(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        display_name: str | None = None,
+    ) -> KnowledgeAskSessionResult:
+        """Find, reopen if archived, or create the signed-in person's dedicated Knowledge Ask thread."""
 
     def set_web_chat_session_parallel(
         self,

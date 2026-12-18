@@ -222,3 +222,7 @@ class SessionConversationListRecord:
     updated_at: str
     latest_request_text: str | None
     owner_canonical_user_id: str | None = None
+
+
+class SessionAliasAlreadyExistsError(ValueError):
+    """Raised when persisting a session with an alias already taken in ``gateway_sessions``."""

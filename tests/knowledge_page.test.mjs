@@ -896,7 +896,7 @@ test("an old Knowledge 401 cannot sign out a later authenticated session", async
     let resolveBody;
     if (pending === "json") {
       const response = refusal(401, "expired_session", "Old session expired");
-      response.json = () => new Promise(resolve => { resolveBody = resolve; });
+      response.text = () => new Promise(resolve => { resolveBody = value => resolve(JSON.stringify(value)); });
       oldRequest.respond(response);
       await settle();
     }
@@ -1196,7 +1196,7 @@ test("a decision parsed after sign-out cannot refresh or change the next person'
   click(buttonNamed(f.nodes["knowledge-viewer-tools"], "Confirm withdraw"));
   let finishBody;
   const response = jsonResponse({ status: "ok" });
-  response.json = () => new Promise(resolve => { finishBody = resolve; });
+  response.text = () => new Promise(resolve => { finishBody = value => resolve(JSON.stringify(value)); });
   await answer(f.requests, `${KNOWLEDGE_API}/contributions/kb_contrib_1/withdraw`, response);
   assert.equal(typeof finishBody, "function");
   f.page.clear();
@@ -1238,4 +1238,33 @@ test("lookups of the conversation asked at the same time share one request and c
   assert.equal(openRequests(f.requests).length, 2);
   old.catch(() => {});
   fresh.catch(() => {});
+});
+
+test("classic Knowledge view renders gateway display_body without front matter while preserving raw body in the editor", async () => {
+  const f = fixture();
+  const designedBody = "---\ntitle: 🚀 Launch plan\ntags:\n- a\n- b\ndesign:\n  style: atlas\n---\n\nDeploy on **Tuesdays**.";
+  await openDeploys(f, { body: designedBody, display_body: "Deploy on **Tuesdays**." });
+
+  assert.deepEqual(f.rendered, ["Deploy on **Tuesdays**."]);
+  const viewer = f.nodes["knowledge-viewer"].textContent;
+  assert.match(viewer, /Deploy on \*\*Tuesdays\*\*\./);
+  assert.doesNotMatch(viewer, /style:\s*atlas/);
+  assert.doesNotMatch(viewer, /Launch plan/);
+
+  click(buttonNamed(f.nodes["knowledge-viewer-tools"], "Edit"));
+  const editor = byClass(f.nodes["knowledge-viewer"], "knowledge-editor")[0];
+  const textarea = byTag(editor, "textarea")[0];
+  assert.ok(textarea, "Edit opens the inline editor textarea");
+  assert.equal(textarea.value, designedBody, "Editor keeps design: front matter verbatim");
+  f.page.clear();
+});
+
+test("classic Knowledge view honors an empty display_body instead of falling back to raw front matter", async () => {
+  const f = fixture();
+  const frontMatterOnly = "---\ndesign:\n  style: blueprint\n---";
+  await openDeploys(f, { body: frontMatterOnly, display_body: "" });
+
+  assert.deepEqual(f.rendered, [""]);
+  assert.doesNotMatch(f.nodes["knowledge-viewer"].textContent, /style:\s*blueprint/);
+  f.page.clear();
 });

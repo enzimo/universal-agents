@@ -81,6 +81,7 @@ from custom_tools.providers import tool_loading
 from custom_tools.providers.capabilities import mcp_connections
 from custom_tools.registry import ALL_PROVIDER_TOOLS
 from tests.task_work_support import bind_task, install_test_tool_sync, set_agent_ref
+from mcp_control import sdk_compat
 from mcp_control.registry import (
     MCPConnectionStore,
     resolve_mcp_connection_paths,
@@ -128,7 +129,7 @@ class FakeServer:
 
     async def list_tools(self) -> list[Any]:
         return [
-            SimpleNamespace(name=name, description=f"{name} tickets", inputSchema={"type": "object"}, outputSchema=None)
+            sdk_compat.tool_definition(name=name, description=f"{name} tickets", input_schema={"type": "object"})
             for name in ("search", "purge_index")
         ]
 

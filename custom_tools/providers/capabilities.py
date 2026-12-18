@@ -118,7 +118,6 @@ def _record_connection(agent: Any, fields: Dict[str, Any]) -> Any:
     record = MCPConnectionAdministration.for_instance_config(config).propose_by_agent(
         agent,
         target_agent_types=targets,
-        allow_legacy_sse=bool(config.mcp.legacy_sse.enabled),
         **fields,
     )
     if record.lifecycle is MCPConnectionLifecycle.ACTIVE:

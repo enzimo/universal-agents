@@ -50,6 +50,7 @@ from pydantic import BaseModel, Field, JsonValue
 
 from ua_kernel.transfer.format import TransferModel
 from team_transfer.sections import (
+    SECTION_UPGRADES,
     TEAM_ID_RENAMES,
     ExportSource,
     ImportContext,
@@ -89,7 +90,10 @@ def _documents(models: Any) -> list[dict[str, Any]]:
 
 class McpSection:
     name: ClassVar[str] = "mcp"
-    schema_version: ClassVar[int] = 1
+    # 2: legacy_sse left MCPConnectionTransport (retired MCP SSE transport); v1 records pass
+    # through so streamable_http, websocket and stdio connections import normally while any
+    # legacy_sse record is refused during planning with guidance to switch transports.
+    schema_version: ClassVar[int] = 2
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = McpRecordV1
@@ -412,6 +416,13 @@ def _renamed_procedures(records: SectionRecords, team_ids: TeamIds) -> SectionRe
     return renamed
 
 
+def _upgraded_mcp_v1_to_v2(records: SectionRecords) -> SectionRecords:
+    """Pass v1 MCP records through to v2 validation; retired legacy_sse records are refused during planning."""
+
+    return list(records)
+
+
+SECTION_UPGRADES[(McpSection.name, 1, McpSection.schema_version)] = _upgraded_mcp_v1_to_v2
 TEAM_ID_RENAMES[McpSection.name] = _renamed_mcp
 TEAM_ID_RENAMES[ProceduresSection.name] = _renamed_procedures
 

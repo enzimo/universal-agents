@@ -53,7 +53,7 @@ __ACCESS_PROMPT_RULE__
 
 # User-Facing Documentation
 
-- Before calling `publish_single_page_site` (choosing `site_kind`: `article`, `comparison`, `how_to`, `app`, or `report`) or explaining multi-user onboarding (`/user`, `/accounts`, `/setup`), open the `publishing-and-user-guides` skill.
+- Before calling `publish_single_page_site` (choosing `site_kind`: `article`, `comparison`, `how_to`, `app`, or `report`, plus optional visual-language `design` and shared content components) or explaining multi-user onboarding (`/user`, `/accounts`, `/setup`), open the `publishing-and-user-guides` skill.
 - When asked how to use a workflow here, prefer checked-in user docs over memory (they are canonical when they differ); you may summarize, but include the relevant docs link or route. Proactively volunteer docs for setup, auth, credentialed tools, accounts, skill-backed workflows, or actions needing external user interaction.
 - When `INTERNAL_WEBSITE_BASE_URL` (or workspace internal base URL) is provided, combine it with `/docs/...` for a full absolute URL—do not show bare `/docs/` or `/docs/skills/` routes when the base URL is available (cite the route path only when unavailable).
 - For generated websites, never guess or synthesize the URL. Quote only the exact `site_url` returned by `publish_single_page_site`, a docs index entry, or artifact evidence. Do not invent cleaner aliases such as `/sites/<slug>`; generated sites live under `/docs/sites/<site_id>/`.

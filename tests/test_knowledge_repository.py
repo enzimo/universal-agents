@@ -206,3 +206,120 @@ def test_transfer_rows_round_trip_with_ids(store, tmp_path):
     copied = KnowledgeService(target, settings=KnowledgeSettings())
     assert [hit.page.reference() for hit in copied.search(agent("x"), query="ci")] == ["team/ci"]
     assert copied.read(agent("w", person="alice"), "personal/mine").page.space is KnowledgeSpace.PERSONAL
+
+
+def test_export_snapshot_enforces_space_person_and_redirect_isolation(store):
+    from ua_kernel.knowledge.vocabulary import NoteStatus
+    from tests.knowledge_support import TEAM
+
+    clock = Clock()
+    svc = service(store, clock=clock)
+    alice = person("alice")
+    bob = person("bob")
+
+    # Team active page (2 revisions + open & resolved note), archived page, and merged team redirect.
+    release = svc.write(alice, "team/release", draft("Release v1.", title="Release")).page
+    clock.advance(minutes=5)
+    release = svc.write(alice, "team/release", draft("Release v2.", title="Release"), base_revision=release.revision).page
+    svc.add_note(alice, "team/release", "Open team note.")
+    closed = svc.add_note(alice, "team/release", "Resolved team note.").note
+    assert closed is not None
+    store.resolve_note(closed.note_id, team_id=TEAM, status=NoteStatus.RESOLVED, actor=alice, now=clock())
+
+    retired = svc.write(alice, "team/retired", draft("Old guide.", title="Retired")).page
+    svc.archive(alice, "team/retired", base_revision=retired.revision, reason="Replaced")
+
+    legacy_team = svc.write(alice, "team/old-release", draft("Legacy.", title="Old release")).page
+    svc.merge(
+        alice,
+        "team/old-release",
+        "team/release",
+        draft("Release v3.", title="Release"),
+        base_revision=release.revision,
+        source_revision=legacy_team.revision,
+    )
+
+    # Two people both merge a personal page with the same source slug to different targets.
+    alice_target = svc.write(alice, "personal/alice-plan", draft("Alice plan.", title="Alice Plan")).page
+    alice_old = svc.write(alice, "personal/old-plan", draft("Alice old.", title="Old Plan")).page
+    svc.merge(
+        alice,
+        "personal/old-plan",
+        "personal/alice-plan",
+        draft("Alice merged plan.", title="Alice Plan"),
+        base_revision=alice_target.revision,
+        source_revision=alice_old.revision,
+    )
+    svc.add_note(alice, "personal/alice-plan", "Alice private note.")
+
+    bob_target = svc.write(bob, "personal/bob-plan", draft("Bob plan.", title="Bob Plan")).page
+    bob_old = svc.write(bob, "personal/old-plan", draft("Bob old.", title="Old Plan")).page
+    svc.merge(
+        bob,
+        "personal/old-plan",
+        "personal/bob-plan",
+        draft("Bob merged plan.", title="Bob Plan"),
+        base_revision=bob_target.revision,
+        source_revision=bob_old.revision,
+    )
+    svc.add_note(bob, "personal/bob-plan", "Bob private note.")
+
+    # Alice snapshot with archived, notes, and history: gets team + Alice only, no Bob, no merged source pages.
+    alice_snap = store.export_snapshot(
+        team_id=TEAM,
+        spaces=(KnowledgeSpace.TEAM, KnowledgeSpace.PERSONAL),
+        owner_person_id="alice",
+        include_archived=True,
+        include_notes=True,
+        include_history=True,
+    )
+    alice_refs = {(p.space, p.slug) for p in alice_snap.pages}
+    assert alice_refs == {
+        (KnowledgeSpace.TEAM, "release"),
+        (KnowledgeSpace.TEAM, "retired"),
+        (KnowledgeSpace.PERSONAL, "alice-plan"),
+    }
+    assert (KnowledgeSpace.TEAM, "old-release") not in alice_refs
+    assert (KnowledgeSpace.PERSONAL, "old-plan") not in alice_refs
+    assert (KnowledgeSpace.PERSONAL, "bob-plan") not in alice_refs
+    assert alice_snap.redirects == {
+        (KnowledgeSpace.TEAM, "old-release"): (KnowledgeSpace.TEAM, "release"),
+        (KnowledgeSpace.PERSONAL, "old-plan"): (KnowledgeSpace.PERSONAL, "alice-plan"),
+    }
+    release_page = next(p for p in alice_snap.pages if p.slug == "release")
+    assert [n.body for n in alice_snap.notes_by_page_id[release_page.page_id]] == ["Open team note."]
+    assert [r.revision for r in alice_snap.revisions_by_page_id[release_page.page_id]] == [1, 2, 3]
+    alice_personal_page = next(p for p in alice_snap.pages if p.slug == "alice-plan")
+    assert [n.body for n in alice_snap.notes_by_page_id[alice_personal_page.page_id]] == ["Alice private note."]
+    assert bob_target.page_id not in alice_snap.notes_by_page_id
+    assert bob_target.page_id not in alice_snap.revisions_by_page_id
+
+    # Bob personal-only snapshot: sees ONLY Bob's personal redirect and page, never Alice's.
+    bob_snap = store.export_snapshot(
+        team_id=TEAM,
+        spaces=(KnowledgeSpace.PERSONAL,),
+        owner_person_id="bob",
+        include_archived=True,
+        include_notes=True,
+        include_history=False,
+    )
+    assert [(p.space, p.slug) for p in bob_snap.pages] == [(KnowledgeSpace.PERSONAL, "bob-plan")]
+    assert bob_snap.redirects == {
+        (KnowledgeSpace.PERSONAL, "old-plan"): (KnowledgeSpace.PERSONAL, "bob-plan"),
+    }
+    assert bob_snap.revisions_by_page_id == {}
+
+    # Team-only active snapshot excludes archived pages and all personal redirects.
+    team_snap = store.export_snapshot(
+        team_id=TEAM,
+        spaces=(KnowledgeSpace.TEAM,),
+        include_archived=False,
+        include_notes=False,
+        include_history=False,
+    )
+    assert [(p.space, p.slug) for p in team_snap.pages] == [(KnowledgeSpace.TEAM, "release")]
+    assert team_snap.redirects == {
+        (KnowledgeSpace.TEAM, "old-release"): (KnowledgeSpace.TEAM, "release"),
+    }
+    assert team_snap.notes_by_page_id == {}
+    assert team_snap.revisions_by_page_id == {}

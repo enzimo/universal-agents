@@ -277,9 +277,19 @@ def knowledge_write(
     published later. Never include passwords, keys, tokens or identity
     numbers, and keep the person's private details out of team pages.
 
+    Visual design and structured blocks: pages may start with a YAML front-matter
+    ``design:`` mapping (``style``, ``accent``, ``cover``, ``type``, ``layout``)
+    and may include fenced `` ```ua-<component> `` blocks with a YAML body for
+    structured elements: ``callout``, ``infobox``, ``figure``, ``pullquote``,
+    ``stats``, ``cards``, ``steps``, ``timeline``, ``comparison``, or
+    ``checklist`` (for example `` ```ua-callout `` with ``tone``, ``title``, and
+    ``body``, or `` ```ua-infobox `` with ``title`` and ``rows``). Unknown
+    names or invalid fields in added or changed ``ua-*`` blocks are refused on
+    write.
+
     Args:
         page: "team/<page-name>" or "personal/<page-name>", such as "team/github-release-process".
-        body: The page text in Markdown. Link other pages with [[page-name]] or [[team/page-name]].
+        body: The page text in Markdown (with optional leading ``design:`` front matter and ``ua-<component>`` YAML fences). Link other pages with [[page-name]] or [[team/page-name]].
         title: The page title (required to create).
         summary: One sentence saying what the page covers; omit to keep it, or "" to clear it.
         page_type: concept, how-to, decision, lesson, reference (default) or source.

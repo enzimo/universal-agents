@@ -252,7 +252,6 @@
     "MCPConnectionTransport": {
       "enum": [
         "streamable_http",
-        "legacy_sse",
         "websocket",
         "stdio"
       ],

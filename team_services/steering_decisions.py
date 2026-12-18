@@ -11,7 +11,7 @@ Serves the lead's steering and request-intent commands on ``svc.team`` without w
     (C03, C04, C13).
   - ``decided``: enforces coverage of every open claimed direct held subtask (C08), dispatches
     per-task ``guidance(source="lead")``, verbatim ``person_as_is`` (copying the original
-    person steering text, attachments, and replied_message from the session), ``release``, or
+    person steering text, attachments, replied_message, and knowledge_view from the session), ``release``, or
     ``stop`` (via the shared custody stop transition), and closes the session atomically.
 - **``intent.set``:** Authorizes the lead on its own root request, enforces optimistic
   concurrency against ``seen_version`` (implicit version 0 when no row exists per C06),
@@ -441,6 +441,7 @@ class SteeringDecisionService:
                     text=session.text,
                     attachments=session.attachments,
                     replied_message=session.replied_message,
+                    knowledge_view=session.knowledge_view,
                 )
             elif action_type == "release":
                 entry = self._person_steering.build_release_entry(

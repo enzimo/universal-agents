@@ -175,10 +175,36 @@ jobs:
         working-directory: assistant_gateway/interactive_apps/photon_sidecar
         run: npm ci --no-audit --no-fund
       - name: Test browser page lifecycle
-        run: node --test tests/browser_lifecycle.test.mjs tests/access_inbox.test.mjs tests/access_map.test.mjs tests/chat_links.test.mjs tests/chat_delivery.test.mjs tests/chat_attachments.test.mjs tests/workflow_page.test.mjs tests/config_editor.test.mjs tests/knowledge_page.test.mjs tests/team_transfer_review.test.mjs tests/chat_thread_list.test.mjs tests/chat_thread_menu.test.mjs tests/chat_thread_preview.test.mjs tests/chat_thread_status.test.mjs tests/agent_trail.test.mjs tests/broker_card_bridge.test.mjs tests/broker_card.test.mjs
+        run: node --test tests/browser_lifecycle.test.mjs tests/access_inbox.test.mjs tests/access_map.test.mjs tests/chat_links.test.mjs tests/chat_delivery.test.mjs tests/chat_attachments.test.mjs tests/workflow_page.test.mjs tests/config_editor.test.mjs tests/knowledge_page.test.mjs tests/settings_support.test.mjs tests/team_transfer_review.test.mjs tests/chat_thread_list.test.mjs tests/chat_thread_menu.test.mjs tests/chat_thread_preview.test.mjs tests/chat_thread_status.test.mjs tests/agent_trail.test.mjs tests/broker_card_bridge.test.mjs tests/broker_card.test.mjs
       - name: Test Photon sidecar
         working-directory: assistant_gateway/interactive_apps/photon_sidecar
         run: npm test
+
+  knowledge-ui:
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, Linux, X64, ua-light, ua-linux]
+    timeout-minutes: 30
+    steps:
+      - name: Require managed local runner
+        run: node -e "if (process.env.UA_CI_HOOK_VERSION !== '1' || process.env.UA_CI_PUBLIC_JOB_POLICY_VERSION !== '1' || process.env.UA_CI_BUILD_CACHE_VERSION !== '1') throw new Error('Install the reviewed CI cleanup hooks before running jobs')"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "24.22.3"
+          package-manager-cache: false
+      - name: Install Knowledge UI dependencies
+        working-directory: knowledge_ui
+        run: npm ci --no-audit --no-fund
+      - name: Test Knowledge UI
+        working-directory: knowledge_ui
+        run: npm test
+      - name: Verify committed Knowledge UI bundle is up to date
+        run: |
+          npm --prefix knowledge_ui run build
+          git diff --exit-code -- assistant_gateway/onboarding_web/assets/knowledge_app knowledge_ui/bundle-manifest.json
+          test -z "$(git status --porcelain -- assistant_gateway/onboarding_web/assets/knowledge_app knowledge_ui/bundle-manifest.json)"
 
   nats-live:
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)

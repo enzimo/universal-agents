@@ -563,13 +563,12 @@ async def test_mcp_runtime_refuses_expired_credential_and_discards_cached_client
     config.user.canonical_user_id = PERSON_ID
     config.authorization.enabled = False
     config.mcp.static_reconciliation.upgrade_mode = "grandfather_current"
-    config.mcp.legacy_sse.enabled = True
     config.mcp.network_policy.allow_loopback = True
     config.agent.external_mcp_servers = [
         {
             "name": "demo",
-            "transport": "sse",
-            "server_url": "http://127.0.0.1:19999/mcp/sse",
+            "transport": "streamable_http",
+            "server_url": "http://127.0.0.1:19999/mcp",
             "credential_injections": [
                 {
                     "target_kind": "header",

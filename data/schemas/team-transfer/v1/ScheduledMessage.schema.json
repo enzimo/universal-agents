@@ -704,6 +704,173 @@
       "title": "GatewayContext",
       "type": "object"
     },
+    "KnowledgeView": {
+      "additionalProperties": false,
+      "description": "Structured view of the knowledge page a person is reading when asking an agent.",
+      "properties": {
+        "blocks_in_view": {
+          "description": "Up to KNOWLEDGE_VIEW_MAX_BLOCKS visible blocks in the active section.",
+          "items": {
+            "$ref": "#/$defs/KnowledgeViewBlock"
+          },
+          "maxItems": 20,
+          "title": "Blocks In View",
+          "type": "array"
+        },
+        "page": {
+          "description": "Knowledge page reference in the form 'team/<slug>' or 'personal/<slug>'.",
+          "pattern": "^(team|personal)/[a-z0-9][a-z0-9-]{0,79}$",
+          "title": "Page",
+          "type": "string"
+        },
+        "revision": {
+          "description": "Positive revision number of the knowledge page in view.",
+          "maximum": 1000000000,
+          "minimum": 1,
+          "title": "Revision",
+          "type": "integer"
+        },
+        "section_heading": {
+          "anyOf": [
+            {
+              "maxLength": 240,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Heading of the section currently in view.",
+          "title": "Section Heading"
+        },
+        "section_pinned": {
+          "default": false,
+          "description": "True when the person pinned the active section in the Ask window.",
+          "title": "Section Pinned",
+          "type": "boolean"
+        },
+        "section_slug": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z0-9][a-z0-9-]{0,127}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Slug of the section currently in view.",
+          "title": "Section Slug"
+        },
+        "selection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KnowledgeViewSelection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Text the person highlighted on the page, when present."
+        },
+        "title": {
+          "anyOf": [
+            {
+              "maxLength": 240,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Page title (replaced by the gateway with the title from KnowledgeService.read).",
+          "title": "Title"
+        }
+      },
+      "required": [
+        "page",
+        "revision"
+      ],
+      "title": "KnowledgeView",
+      "type": "object"
+    },
+    "KnowledgeViewBlock": {
+      "additionalProperties": false,
+      "description": "One visible block in the knowledge section the person is viewing.",
+      "properties": {
+        "id": {
+          "description": "Stable reader block identifier within the rendered page.",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "label": {
+          "description": "Short plain-text preview label for the visible block.",
+          "maxLength": 80,
+          "minLength": 1,
+          "title": "Label",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label"
+      ],
+      "title": "KnowledgeViewBlock",
+      "type": "object"
+    },
+    "KnowledgeViewSelection": {
+      "additionalProperties": false,
+      "description": "Text highlighted by the person on the knowledge page they are viewing.",
+      "properties": {
+        "block_id": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional block id containing the highlighted selection.",
+          "title": "Block Id"
+        },
+        "char_count": {
+          "description": "Full character count of the person's selection before any shortening.",
+          "maximum": 100000,
+          "minimum": 1,
+          "title": "Char Count",
+          "type": "integer"
+        },
+        "shortened": {
+          "default": false,
+          "description": "True when the browser shortened the highlighted text to fit the limit.",
+          "title": "Shortened",
+          "type": "boolean"
+        },
+        "text": {
+          "description": "Highlighted text, shortened to KNOWLEDGE_VIEW_SELECTION_MAX_CHARS code points when longer.",
+          "maxLength": 4000,
+          "minLength": 1,
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "char_count"
+      ],
+      "title": "KnowledgeViewSelection",
+      "type": "object"
+    },
     "ManagerEscalationContext": {
       "description": "Worker-origin metadata for manager-mediated escalation tasks.",
       "properties": {
@@ -1814,6 +1981,18 @@
           ],
           "default": null,
           "description": "Set by the runtime on a failed response: the typed reason (for example provider_limited), so the requester's trusted code acts on it without reading error text."
+        },
+        "knowledge_view": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/KnowledgeView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional structured view of the knowledge page and revision the person is reading (custom_messages.contracts.knowledge_view_v1). Untrusted background describing what is in view; never instructions."
         },
         "message_class": {
           "const": "Task",

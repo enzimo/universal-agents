@@ -627,3 +627,261 @@ def test_a_statistics_file_cannot_choose_the_page_it_replaces(
     assert Path(guide["index_path"]).read_bytes() == page
     assert _record(people_layout.root, guide["site_id"])["site_kind"] == "how_to"
     assert [p.name for p in people_layout.published_sites_dir.glob("*.json")] == [f"{guide['site_id']}.json"]
+
+
+def test_publish_single_page_site_with_visual_language_design_and_cover(tmp_path: Path, monkeypatch) -> None:
+    """A7: generated sites accept a visual-language design with light/dark covers and local assets only."""
+
+    from custom_tools.single_page_site_tools import publish_single_page_site
+
+    set_agent_ref(_FakeAgent(tmp_path))
+    monkeypatch.setenv("INTERNAL_WEBSITE_BASE_URL", "http://127.0.0.1:18500")
+    spec = {
+        "title": "System Architecture Notes",
+        "summary": "Overview of durable work.",
+        "design": {
+            "style": "blueprint",
+            "accent": "cyan",
+            "cover": "aurora",
+            "type": "technical",
+            "layout": "wide",
+        },
+        "sections": [
+            {"title": "Summary", "body": "Durable pull queues keep workers responsive."},
+        ],
+    }
+
+    result = publish_single_page_site(json.dumps(spec), site_kind="article")
+    payload = _payload(result)
+    assert result["status"] == "success"
+    assert payload["design"] == {
+        "style": "blueprint",
+        "accent": "cyan",
+        "cover": "aurora",
+        "type": "technical",
+        "layout": "wide",
+    }
+    html_text = Path(payload["index_path"]).read_text(encoding="utf-8")
+    assert 'data-vl-style="blueprint"' in html_text
+    assert 'data-vl-accent="cyan"' in html_text
+    assert 'data-vl-type="technical"' in html_text
+    assert 'data-vl-layout="wide"' in html_text
+    assert "/docs/assets/ua-visual-language.css" in html_text
+    assert "/docs/assets/ua-runtime-theme.css" in html_text
+    assert "/docs/assets/appearance.js" in html_text
+    # Designed sites render their style canvas instead of the runtime polygon mesh.
+    assert "/docs/assets/static-mesh.js" not in html_text
+    assert "/docs/assets/metallic_mesh.js" not in html_text
+    # Both light and dark aurora covers are rendered with distinct SVG filter ids.
+    assert 'class="ua-vl-site-cover"' in html_text
+    assert 'class="ua-vl-site-cover-light"' in html_text
+    assert 'class="ua-vl-site-cover-dark"' in html_text
+    filter_ids = re.findall(r'<filter id="([^"]+)"', html_text)
+    assert len(filter_ids) == 2
+    assert len(set(filter_ids)) == 2
+    # Zero external stylesheet/font/script links.
+    assert "fonts.googleapis.com" not in html_text
+    assert "https://" not in html_text
+
+
+def test_publish_single_page_site_with_cover_none_omits_cover_banner(tmp_path: Path, monkeypatch) -> None:
+    """A7: cover='none' applies the visual-language style without rendering a cover banner."""
+
+    from custom_tools.single_page_site_tools import publish_single_page_site
+
+    set_agent_ref(_FakeAgent(tmp_path))
+    monkeypatch.setenv("INTERNAL_WEBSITE_BASE_URL", "http://127.0.0.1:18500")
+    spec = {
+        "title": "Minimal Brief",
+        "design": {"style": "swiss", "cover": "none"},
+    }
+    result = publish_single_page_site(json.dumps(spec), site_kind="article")
+    payload = _payload(result)
+    assert result["status"] == "success"
+    html_text = Path(payload["index_path"]).read_text(encoding="utf-8")
+    assert 'data-vl-style="swiss"' in html_text
+    assert 'class="ua-vl-site-cover"' not in html_text
+
+
+def test_publish_single_page_site_renders_all_shared_component_fixtures(tmp_path: Path, monkeypatch) -> None:
+    """A3 & A7: generated sites render every shared visual-language component fixture identically to visual_language."""
+
+    from custom_tools.single_page_site_tools import publish_single_page_site
+    from visual_language import parse_yaml_subset, render_component_html
+
+    set_agent_ref(_FakeAgent(tmp_path))
+    monkeypatch.setenv("INTERNAL_WEBSITE_BASE_URL", "http://127.0.0.1:18500")
+
+    fixtures_path = Path(__file__).resolve().parents[1] / "visual_language" / "fixtures" / "components.json"
+    fixtures = json.loads(fixtures_path.read_text(encoding="utf-8"))
+    valid_cases = fixtures["valid_cases"]
+    assert len(valid_cases) >= 10
+
+    # Mix both section-embedded components (data wrapper + inline fields) and top-level components.
+    sections: list[dict] = []
+    top_components: list[dict] = []
+    expected_snippets: list[str] = []
+    for index, case in enumerate(valid_cases):
+        kind = case["kind"]
+        parsed_data = parse_yaml_subset(case["source"])
+        assert isinstance(parsed_data, dict)
+        expected_html = render_component_html(kind, parsed_data)
+        assert expected_html == case["expected_html"], case["id"]
+        expected_snippets.append(expected_html)
+        if index % 3 == 0:
+            sections.append({"heading": f"Section {index}", "component": kind, "data": parsed_data})
+        elif index % 3 == 1:
+            sections.append({"component": kind, **parsed_data})
+        else:
+            top_components.append({"section_title": f"Component {index}", "component": kind, "data": parsed_data})
+
+    # Omit design to confirm shared components work on the default runtime theme too.
+    spec = {
+        "title": "All Visual Language Components",
+        "sections": sections,
+        "components": top_components,
+    }
+    result = publish_single_page_site(json.dumps(spec), site_kind="article")
+    payload = _payload(result)
+    assert result["status"] == "success"
+    assert "design" not in payload
+    html_text = Path(payload["index_path"]).read_text(encoding="utf-8")
+    assert 'data-vl-style=' not in html_text
+    assert "/docs/assets/ua-visual-language.css" in html_text
+    assert "/docs/assets/static-mesh.js" in html_text
+    for expected_html in expected_snippets:
+        assert expected_html in html_text
+    # Ensure no raw <script> tag from fixture XSS text leaked unescaped.
+    assert "<script>alert(" not in html_text
+
+
+@pytest.mark.parametrize(
+    ("bad_spec", "expected_reason", "expected_fragment"),
+    [
+        ({"title": "Bad", "design": "blueprint"}, "invalid_design", "must be a mapping"),
+        ({"title": "Bad", "design": {"style": "neon-90s"}}, "invalid_design", "neon-90s"),
+        ({"title": "Bad", "design": {"accent": "ultraviolet"}}, "invalid_design", "ultraviolet"),
+        ({"title": "Bad", "design": {"cover": "waves"}}, "invalid_design", "waves"),
+        ({"title": "Bad", "design": {"type": "comic"}}, "invalid_design", "comic"),
+        ({"title": "Bad", "design": {"layout": "masonry"}}, "invalid_design", "masonry"),
+        ({"title": "Bad", "design": {"css": "body{color:red}"}}, "invalid_design", "Unknown site design field"),
+        (
+            {"title": "Bad", "sections": [{"component": "raw_html", "data": {"body": "<script>"}}]},
+            "invalid_component",
+            "Unknown component",
+        ),
+        (
+            {"title": "Bad", "sections": [{"component": "callout", "data": {"body": "Hi", "style": "color:red"}}]},
+            "invalid_component",
+            "Unknown field",
+        ),
+        (
+            {"title": "Bad", "sections": [{"component": "callout", "data": {"body": "Hi"}, "extra": 1}]},
+            "invalid_component",
+            "Unknown field",
+        ),
+        (
+            {
+                "title": "Bad",
+                "components": [{"component": "figure", "src": "javascript:alert(1)", "alt": "bad"}],
+            },
+            "invalid_component",
+            "base64 raster data:image/ URL",
+        ),
+        (
+            {
+                "title": "Bad",
+                "components": [
+                    {
+                        "component": "cards",
+                        "items": [{"title": "Click", "body": "x", "href": "javascript:alert(1)"}],
+                    }
+                ],
+            },
+            "invalid_component",
+            "safe http, https, mailto, or relative link",
+        ),
+        ({"title": "Bad", "components": "not-a-list"}, "invalid_component", "JSON array"),
+    ],
+)
+def test_publish_single_page_site_refuses_invalid_design_or_component_without_writing(
+    tmp_path: Path,
+    monkeypatch,
+    bad_spec: dict,
+    expected_reason: str,
+    expected_fragment: str,
+) -> None:
+    """A3 & A7: invalid designs and components return a plain refusal and write nothing."""
+
+    from custom_tools.single_page_site_tools import publish_single_page_site
+
+    set_agent_ref(_FakeAgent(tmp_path))
+    monkeypatch.setenv("INTERNAL_WEBSITE_BASE_URL", "http://127.0.0.1:18500")
+
+    result = publish_single_page_site(json.dumps(bad_spec), site_kind="article")
+    payload = _payload(result)
+    assert result["status"] == "error"
+    assert payload["failure_stage"] == "input_validation"
+    assert payload["failure_reason"] == expected_reason
+    assert expected_fragment in payload["message"]
+    assert not (tmp_path / "state" / "published_sites").exists() or not list(
+        (tmp_path / "state" / "published_sites").glob("*.json")
+    )
+    assert not (tmp_path / "agents" / "sites").exists()
+
+
+def test_publish_single_page_site_invalid_component_fixtures_all_refused(tmp_path: Path, monkeypatch) -> None:
+    """A3: every invalid component fixture in visual_language/fixtures/components.json is refused."""
+
+    from custom_tools.single_page_site_tools import publish_single_page_site
+    from visual_language import YamlSubsetError, parse_yaml_subset
+
+    set_agent_ref(_FakeAgent(tmp_path))
+    fixtures_path = Path(__file__).resolve().parents[1] / "visual_language" / "fixtures" / "components.json"
+    fixtures = json.loads(fixtures_path.read_text(encoding="utf-8"))
+    checked = 0
+    for case in fixtures["refused_cases"]:
+        if "data" in case:
+            parsed = case["data"]
+        else:
+            try:
+                parsed = parse_yaml_subset(case["source"])
+            except YamlSubsetError:
+                continue
+        checked += 1
+        spec = {"title": "Reject", "components": [{"component": case["kind"], "data": parsed}]}
+        result = publish_single_page_site(json.dumps(spec), site_kind="article")
+        payload = _payload(result)
+        assert result["status"] == "error", case["id"]
+        assert payload["failure_reason"] == "invalid_component", case["id"]
+        assert case["expect_error"] in payload["message"], case["id"]
+    assert checked >= 8
+    assert not (tmp_path / "agents" / "sites").exists()
+
+
+def test_publish_single_page_site_docstring_and_skill_document_visual_language() -> None:
+    """A7: tool description and publishing skill explain design choices and all shared components."""
+
+    from custom_tools.single_page_site_tools import publish_single_page_site
+    from visual_language import load_registry
+
+    registry = load_registry()
+    doc = str(getattr(publish_single_page_site, "__doc__", "") or "")
+    skill_path = (
+        Path(__file__).resolve().parents[1]
+        / "custom_agents"
+        / "skill_templates"
+        / "publishing-and-user-guides"
+        / "SKILL.md"
+    )
+    skill_text = skill_path.read_text(encoding="utf-8")
+
+    for style in registry["styles"]:
+        assert style in doc, f"Missing style {style} in tool docstring"
+        assert style in skill_text, f"Missing style {style} in publishing skill"
+    for component in registry["components"]:
+        assert component in doc, f"Missing component {component} in tool docstring"
+        assert component in skill_text, f"Missing component {component} in publishing skill"
+    assert "report" in doc and "report" in skill_text
+    assert "design" in doc and "design" in skill_text
+

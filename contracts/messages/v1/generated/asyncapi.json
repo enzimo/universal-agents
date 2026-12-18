@@ -7200,7 +7200,7 @@
   "defaultContentType": "application/json",
   "info": {
     "title": "Universal Agents messages",
-    "version": "1.3"
+    "version": "1.4"
   },
   "operations": {
     "receive_access_decision_agent": {

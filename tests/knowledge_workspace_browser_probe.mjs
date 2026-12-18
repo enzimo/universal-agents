@@ -1,0 +1,1570 @@
+#!/usr/bin/env node
+/**
+ * Real Chromium Playwright browser probe for the standalone Quiet/Notion-style
+ * Knowledge workspace (`/knowledge`) served by the test-only fixture
+ * `tests/knowledge_browser_fixture.py`.
+ *
+ * Covers Acceptance Criterion A4 plus the TipTap visual editor runtime checks
+ * (C78–C98):
+ * - Zero external network requests, console errors, page errors, or CSP violations
+ * - Unauthenticated boot gate -> Web Chat sign-in -> `/knowledge` workspace
+ * - Local KaTeX math and sanitized Mermaid diagram rendering
+ * - Sticky Table of Contents and Wikipedia-style `[[wikilink]]` hover preview card
+ * - Clickable red link creating a missing page pre-filled with slug/title
+ * - Quiet/Notion TipTap editor: `/` slash menu, `[[` wikilink autocomplete,
+ *   Raw Markdown source toggle, KaTeX editor previews (C80), soft line ends (C78),
+ *   caret stability in source fields (C79), refusal recovery + Undo (C81),
+ *   stable always-mounted table controls with zero mouse-down shift & real drag
+ *   selection (C82/C96), real drag + Ctrl+C/Ctrl+V table cell paste (C92/C98),
+ *   HTML inline code paste preserving `__init__` and backticks (C97), and save
+ * - Cmd/Ctrl+K quick switcher and visual revision diff viewer
+ * - Theme switching (Paper -> Ink dark Mermaid re-render -> Warm Sepia -> High Contrast)
+ *   and typography/width controls
+ * - Wiki Health dashboard
+ * - Export ZIP downloads (Markdown vault and offline static HTML) validated with zipfile
+ * - Classic `/webchat?view=knowledge` parity and cross-link to `/knowledge`
+ *
+ * Run it through pytest, which starts the fixture on a free port, runs this probe
+ * against it and fails on any route the fixture does not serve:
+ *   RUN_CHROMIUM_TESTS=1 .venv/bin/pytest tests/test_knowledge_workspace_browser.py
+ *
+ * Usage when a fixture is already running:
+ *   node tests/knowledge_workspace_browser_probe.mjs <base-url> [<screenshots-dir>]
+ */
+
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const require = createRequire(import.meta.url);
+const { chromium } = require("playwright");
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+function resolvePythonBin() {
+  const venvPy = path.join(REPO_ROOT, ".venv", "bin", "python");
+  return fs.existsSync(venvPy) ? venvPy : "python3";
+}
+
+function inspectZipBytes(zipBuffer, readEntries = []) {
+  const py = resolvePythonBin();
+  const tmpFile = path.join(os.tmpdir(), `ua-kb-export-check-${process.pid}-${Date.now()}.zip`);
+  fs.writeFileSync(tmpFile, zipBuffer);
+  try {
+    const out = execFileSync(
+      py,
+      [
+        "-c",
+        [
+          "import json, sys, zipfile",
+          "wanted = json.loads(sys.argv[2])",
+          "with zipfile.ZipFile(sys.argv[1], 'r') as zf:",
+          "    bad = zf.testzip()",
+          "    names = zf.namelist()",
+          "    entries = {n: zf.read(n).decode('utf-8', 'replace') for n in wanted if n in names}",
+          "    print(json.dumps({'bad': bad, 'names': names, 'entries': entries}))",
+        ].join("\n"),
+        tmpFile,
+        JSON.stringify(readEntries),
+      ],
+      { encoding: "utf8" },
+    );
+    return JSON.parse(out);
+  } finally {
+    fs.rmSync(tmpFile, { force: true });
+  }
+}
+
+async function selectSubstringInArticle(page, needle, subNeedle = null) {
+  const selected = await page.evaluate(
+    ({ target, sub }) => {
+      const root = document.querySelector('[data-testid="article-body"]');
+      if (!root) return false;
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        const idx = node.nodeValue.indexOf(target);
+        if (idx !== -1) {
+          const start = sub ? idx + target.indexOf(sub) : idx;
+          const len = sub ? sub.length : target.length;
+          const range = document.createRange();
+          range.setStart(node, start);
+          range.setEnd(node, start + len);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+          root.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+          return true;
+        }
+      }
+      return false;
+    },
+    { target: needle, sub: subNeedle },
+  );
+  assert.equal(selected, true, `Could not select "${subNeedle || needle}" in article body`);
+}
+
+async function placeCaretInText(page, needle, offsetFromStart) {
+  const placed = await page.evaluate(
+    ({ target, offset }) => {
+      const root = document.querySelector('[data-testid="tiptap-editor-content"]');
+      if (!root) return false;
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        const idx = node.nodeValue.indexOf(target);
+        if (idx !== -1) {
+          const range = document.createRange();
+          const pos = Math.min(node.nodeValue.length, Math.max(0, idx + offset));
+          range.setStart(node, pos);
+          range.collapse(true);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+          return true;
+        }
+      }
+      return false;
+    },
+    { target: needle, offset: offsetFromStart },
+  );
+  assert.equal(placed, true, `Could not place caret at "${needle}" + ${offsetFromStart}`);
+}
+
+async function selectSubstringInEditor(page, needle, subNeedle = null) {
+  const selected = await page.evaluate(
+    ({ target, sub }) => {
+      const root = document.querySelector('[data-testid="tiptap-editor-content"]');
+      if (!root) return false;
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        const idx = node.nodeValue.indexOf(target);
+        if (idx !== -1) {
+          const start = sub ? idx + target.indexOf(sub) : idx;
+          const len = sub ? sub.length : target.length;
+          const range = document.createRange();
+          range.setStart(node, start);
+          range.setEnd(node, start + len);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+          return true;
+        }
+      }
+      return false;
+    },
+    { target: needle, sub: subNeedle },
+  );
+  assert.equal(selected, true, `Could not select "${subNeedle || needle}" in "${needle}"`);
+}
+
+async function getSubstringRectInEditor(page, needle, subNeedle) {
+  const rect = await page.evaluate(
+    ({ target, sub }) => {
+      const root = document.querySelector('[data-testid="tiptap-editor-content"]');
+      if (!root) return null;
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        const idx = node.nodeValue.indexOf(target);
+        if (idx !== -1) {
+          const start = idx + target.indexOf(sub);
+          const range = document.createRange();
+          range.setStart(node, start);
+          range.setEnd(node, start + sub.length);
+          const r = range.getBoundingClientRect();
+          return { x: r.left, y: r.top, width: r.width, height: r.height };
+        }
+      }
+      return null;
+    },
+    { target: needle, sub: subNeedle },
+  );
+  assert.ok(rect && rect.width > 0, `Could not measure "${subNeedle}" in "${needle}"`);
+  return rect;
+}
+
+/**
+ * Measure rendered WCAG 2.1 contrast ratios in Chromium for F2 / F11 / C53:
+ * Ask bubble, Send button, Ask avatar, Ask & Preferences switch thumbs (on/off),
+ * and the active article canvas's visual-language link/accent pairs.
+ */
+async function assertRenderedContrast(page, modeLabel, minRatio) {
+  // Wait briefly for CSS color transitions on switches to settle.
+  await page.waitForTimeout(240);
+  const results = await page.evaluate(() => {
+    function parseRgb(raw) {
+      const m = String(raw || "").match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?\s*\)/);
+      if (!m) return null;
+      return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
+    }
+    function composite(fg, bg) {
+      const a = fg[3];
+      return [
+        Math.round(fg[0] * a + bg[0] * (1 - a)),
+        Math.round(fg[1] * a + bg[1] * (1 - a)),
+        Math.round(fg[2] * a + bg[2] * (1 - a)),
+        1,
+      ];
+    }
+    function lum(rgb) {
+      const [r, g, b] = rgb.slice(0, 3).map(c => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+    function ratio(fg, bg) {
+      const la = lum(fg);
+      const lb = lum(bg);
+      return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+    }
+    function resolveVarColor(el, propName, backdrop = [255, 255, 255, 1]) {
+      const probe = document.createElement("span");
+      probe.style.color = `var(${propName})`;
+      probe.style.display = "none";
+      el.appendChild(probe);
+      const computed = getComputedStyle(probe).color;
+      probe.remove();
+      const parsed = parseRgb(computed);
+      return parsed ? composite(parsed, backdrop) : null;
+    }
+
+    const pairs = [];
+    const checkEl = (name, selector) => {
+      const el = document.querySelector(selector);
+      if (!el) {
+        pairs.push({ name, missing: true });
+        return;
+      }
+      const st = getComputedStyle(el);
+      const fg = parseRgb(st.color);
+      const bg = parseRgb(st.backgroundColor);
+      pairs.push({ name, ratio: fg && bg ? ratio(fg, bg) : 0, fg: st.color, bg: st.backgroundColor });
+    };
+    const checkSwitchThumb = (name, trackSelector) => {
+      const track = document.querySelector(trackSelector);
+      if (!track) {
+        pairs.push({ name, missing: true });
+        return;
+      }
+      const trackBg = parseRgb(getComputedStyle(track).backgroundColor);
+      const thumbBg = parseRgb(getComputedStyle(track, "::after").backgroundColor);
+      pairs.push({
+        name,
+        ratio: thumbBg && trackBg ? ratio(thumbBg, trackBg) : 0,
+        fg: getComputedStyle(track, "::after").backgroundColor,
+        bg: getComputedStyle(track).backgroundColor,
+      });
+    };
+
+    checkEl("ask-user-bubble", ".kb-ask-bubble");
+    checkEl("ask-send-btn", '[data-testid="ask-send-btn"]');
+    checkEl("ask-avatar", ".kb-ask-avatar");
+    checkSwitchThumb("ask-share-switch-on", ".kb-ask-share-switch.is-on .kb-ask-switch-track");
+    checkSwitchThumb("pref-switch-on", '[data-testid="pref-toggle-sidebar"] .kb-pref-switch-track');
+    checkSwitchThumb("pref-switch-off", '[data-testid="pref-toggle-rail"] .kb-pref-switch-track');
+
+    const canvas = document.querySelector('[data-testid="article-canvas"]');
+    if (canvas) {
+      const vlBg = resolveVarColor(canvas, "--vl-bg");
+      const vlSurface = resolveVarColor(canvas, "--vl-surface", vlBg || [255, 255, 255, 1]);
+      const vlAcc = resolveVarColor(canvas, "--vl-acc");
+      const vlOnAcc = resolveVarColor(canvas, "--vl-on-acc");
+      const vlLink = resolveVarColor(canvas, "--vl-link");
+      if (vlOnAcc && vlAcc) {
+        pairs.push({ name: "canvas-vl-on-acc-on-acc", ratio: ratio(vlOnAcc, vlAcc) });
+      }
+      if (vlLink && vlBg) {
+        pairs.push({ name: "canvas-vl-link-on-bg", ratio: ratio(vlLink, vlBg) });
+      }
+      if (vlLink && vlSurface) {
+        pairs.push({ name: "canvas-vl-link-on-surface", ratio: ratio(vlLink, vlSurface) });
+      }
+    }
+    return pairs;
+  });
+
+  for (const item of results) {
+    assert.equal(item.missing, undefined, `Contrast check [${modeLabel}]: missing element for ${item.name}`);
+    assert.ok(
+      item.ratio >= minRatio,
+      `Contrast check [${modeLabel}] failed for ${item.name}: ${item.ratio.toFixed(2)}:1 < ${minRatio}:1 (fg=${item.fg}, bg=${item.bg})`,
+    );
+  }
+}
+
+async function main() {
+  const baseUrl = process.argv[2];
+  if (!baseUrl) {
+    throw new Error("Usage: node tests/knowledge_workspace_browser_probe.mjs <base-url> [<screenshots-dir>]");
+  }
+  const shotsDir = process.argv[3] ? path.resolve(process.argv[3]) : "";
+  if (shotsDir) {
+    fs.mkdirSync(shotsDir, { recursive: true });
+  }
+  const savedScreenshots = [];
+  async function saveShot(page, filename) {
+    if (!shotsDir) return;
+    const outPath = path.join(shotsDir, filename);
+    await page.screenshot({ path: outPath });
+    const stat = fs.statSync(outPath);
+    assert.ok(stat.size > 0, `Saved screenshot ${filename} was empty`);
+    savedScreenshots.push(filename);
+  }
+
+  const preview = { baseUrl: baseUrl.replace(/\/+$/, "") };
+  const browser = await chromium.launch({ headless: true });
+
+  const consoleErrors = [];
+  const pageErrors = [];
+  const cspViolations = [];
+  const externalRequests = [];
+  const checks = [];
+
+  try {
+    const context = await browser.newContext({
+      viewport: { width: 1400, height: 920 },
+      acceptDownloads: true,
+    });
+    const page = await context.newPage();
+
+    page.on("request", req => {
+      const url = req.url();
+      if (!url.startsWith(preview.baseUrl) && !url.startsWith("data:") && !url.startsWith("blob:")) {
+        externalRequests.push(url);
+      }
+    });
+    page.on("console", msg => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    page.on("pageerror", err => pageErrors.push(String(err)));
+    await page.addInitScript(() => {
+      window.__cspViolations = [];
+      window.addEventListener("securitypolicyviolation", e => {
+        window.__cspViolations.push(`${e.violatedDirective}: ${e.blockedURI}`);
+      });
+    });
+
+    // --- 1. Unauthenticated boot gate, sign-in, and /knowledge rich rendering ---
+    await page.goto(`${preview.baseUrl}/knowledge`, { waitUntil: "load" });
+    await page.waitForSelector('[data-testid="boot-gate"][data-boot-status="unauthenticated"]');
+    // Clear the expected 401 console error from the unauthenticated session probe before signing in.
+    consoleErrors.length = 0;
+
+    const authStatus = await page.evaluate(async () => {
+      const resp = await fetch("/api/web-chat/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: "preview-token" }),
+      });
+      return resp.status;
+    });
+    assert.equal(authStatus, 200, "Expected preview Web Chat sign-in to succeed");
+
+    await page.goto(`${preview.baseUrl}/knowledge`, { waitUntil: "load" });
+    await page.waitForSelector('[data-testid="article-reader"]');
+    assert.equal(await page.locator('[data-testid="article-title"]').innerText(), "Home");
+
+    // Verify KaTeX math (inline + block fraction) and sanitized Mermaid SVG.
+    const katexCount = await page.locator('[data-testid="article-body"] .katex').count();
+    const fracCount = await page.locator('[data-testid="article-body"] .mfrac, [data-testid="article-body"] .frac-line').count();
+    assert.ok(katexCount >= 2, `Expected >= 2 KaTeX formulas in article, got ${katexCount}`);
+    assert.ok(fracCount > 0, "Expected KaTeX fraction layout in article block math");
+
+    await page.waitForSelector('[data-testid="article-body"] svg');
+    const mermaidCheck = await page.evaluate(() => {
+      const svg = document.querySelector('[data-testid="article-body"] svg');
+      if (!svg) return null;
+      const html = svg.outerHTML;
+      return {
+        hasNodes: svg.querySelectorAll("g, path").length > 0,
+        hasUnsafeTags: Boolean(svg.querySelector("script, foreignObject, iframe, object, embed")),
+        hasInlineHandler: /\son[a-z]+\s*=/i.test(html),
+      };
+    });
+    assert.ok(mermaidCheck?.hasNodes, "Expected rendered Mermaid SVG elements");
+    assert.equal(mermaidCheck.hasUnsafeTags, false, "Mermaid SVG contained forbidden tags");
+    assert.equal(mermaidCheck.hasInlineHandler, false, "Mermaid SVG contained inline event handlers");
+
+    assert.ok((await page.locator('[data-testid="article-body"] .hljs-keyword, [data-testid="article-body"] .hljs').count()) > 0, "Expected syntax-highlighted code block");
+    assert.ok((await page.locator('[data-testid="article-body"] blockquote[data-callout]').count()) > 0, "Expected rendered callout");
+    checks.push("A4.1: Sign-in, /knowledge boot, local KaTeX math, sanitized Mermaid SVG, callout, and highlighted code");
+
+    // --- 2. Sticky TOC & Wikipedia-style hover link preview (C99.1) ---
+    const tocLinks = page.locator('[data-testid="toc-rail"] button.kb-toc-link');
+    const tocCount = await tocLinks.count();
+    assert.ok(tocCount >= 4, `Expected >= 4 sticky TOC entries, got ${tocCount}`);
+    const tocText = await page.locator('[data-testid="toc-rail"]').innerText();
+    assert.ok(tocText.includes("Reliability targets") && tocText.includes("Team roster"), `Unexpected TOC text: ${tocText}`);
+
+    // Verify sticky positioning + active heading tracking on scroll, then TOC click scrolls back up.
+    await page.evaluate(() => window.scrollTo(0, 1200));
+    await page.waitForFunction(() => {
+      const title = document.querySelector('[data-testid="article-title"]');
+      const active = document.querySelector('[data-testid="toc-rail"] button.kb-toc-link.is-active');
+      return title && title.getBoundingClientRect().top < -200 && active && active.textContent.trim() === "Team roster";
+    });
+    const stickyMetrics = await page.evaluate(() => {
+      const rail = document.querySelector('[data-testid="toc-rail"]');
+      const title = document.querySelector('[data-testid="article-title"]');
+      const active = document.querySelector('[data-testid="toc-rail"] button.kb-toc-link.is-active');
+      return {
+        railTop: rail ? rail.getBoundingClientRect().top : -1,
+        titleTop: title ? title.getBoundingClientRect().top : 0,
+        viewportHeight: window.innerHeight,
+        activeText: active ? active.textContent.trim() : "",
+      };
+    });
+    assert.ok(
+      stickyMetrics.titleTop < -200,
+      `Expected article title scrolled above viewport, got top=${stickyMetrics.titleTop}`,
+    );
+    assert.ok(
+      stickyMetrics.railTop >= -1 && stickyMetrics.railTop < stickyMetrics.viewportHeight / 2,
+      `Expected sticky TOC rail to remain at top of viewport after scroll, got top=${stickyMetrics.railTop}`,
+    );
+    assert.equal(stickyMetrics.activeText, "Team roster");
+
+    await tocLinks.filter({ hasText: "Shipping software" }).first().click();
+    await page.waitForFunction(() => {
+      const target = document.querySelector('[data-testid="article-body"] h2[data-heading-slug="shipping-software"]');
+      if (!target) return false;
+      const top = target.getBoundingClientRect().top;
+      return top >= -20 && top <= 160;
+    });
+
+    const existingLink = page.locator('[data-testid="article-body"] [data-wikilink-slug="release-process"][data-wikilink-exists="true"]').first();
+    await existingLink.scrollIntoViewIfNeeded();
+    await existingLink.hover();
+    await page.waitForSelector('[data-testid="hover-preview-card"]');
+    const previewCardText = await page.locator('[data-testid="hover-preview-card"]').innerText();
+    assert.ok(
+      previewCardText.includes("How we tag, test and publish a release."),
+      `Expected hover preview summary for Release process, got: ${previewCardText}`,
+    );
+    await page.mouse.move(10, 10);
+    await page.waitForSelector('[data-testid="hover-preview-card"]', { state: "detached" });
+    checks.push("A4.2: Sticky TOC positioning/navigation and [[wikilink]] hover preview card");
+
+    // --- 2b. Wiki Health before red-link creation reports [[rollback-plan]], frozen pages, and open notes (C99.3) ---
+    await page.click('[data-testid="nav-health"]');
+    await page.waitForSelector('[data-testid="wiki-health-view"] .kb-health-grid');
+    const preHealthText = await page.locator('[data-testid="wiki-health-view"]').innerText();
+    assert.ok(
+      preHealthText.includes("[[rollback-plan]]") && preHealthText.includes("Home"),
+      `Expected broken link [[rollback-plan]] referenced in Home before creation, got: ${preHealthText}`,
+    );
+    assert.ok(
+      preHealthText.includes("On-call handbook"),
+      `Expected frozen page 'On-call handbook' in Wiki Health, got: ${preHealthText}`,
+    );
+    assert.ok(
+      preHealthText.includes("Release process"),
+      `Expected open-notes page 'Release process' in Wiki Health, got: ${preHealthText}`,
+    );
+    assert.equal(await page.locator('[data-testid="wiki-health-view"] [role="alert"]').count(), 0);
+    await page.locator('[data-testid="knowledge-workspace"] button', { hasText: "Home" }).first().click();
+    await page.locator('[data-testid="article-title"]', { hasText: "Home" }).waitFor();
+
+    // --- 3. Clickable red link opens New Page pre-filled and creates missing page ---
+    const redLink = page.locator('[data-testid="article-body"] [data-wikilink-slug="rollback-plan"][data-wikilink-exists="false"]').first();
+    await redLink.click();
+    await page.waitForSelector('[data-testid="page-editor"]');
+    assert.equal(await page.locator('[data-testid="editor-slug-input"]').inputValue(), "rollback-plan");
+    assert.equal(await page.locator('[data-testid="editor-title-input"]').inputValue(), "Rollback plan");
+    await page.locator('[data-testid="tiptap-editor-content"]').click();
+    await page.keyboard.type("Revert the release tag and notify [[on-call-handbook]].");
+    await page.waitForTimeout(300);
+    await page.click('[data-testid="save-page-btn"]');
+    await page.waitForSelector('[data-testid="article-reader"]');
+    assert.equal(await page.locator('[data-testid="article-title"]').innerText(), "Rollback plan");
+    assert.ok((await page.locator('[data-testid="article-body"]').innerText()).includes("Revert the release tag"));
+    checks.push("A4.3: Clickable red link created [[rollback-plan]] cleanly");
+
+    // --- 4. Open Home in Quiet/Notion TipTap editor: C96 stability, C98 real drag/copy/paste, C97 HTML code paste, / menu, [[ autocomplete, C79, C81, Raw Markdown toggle ---
+    await page.locator('[data-testid="knowledge-workspace"] button', { hasText: "Home" }).first().click();
+    await page.locator('[data-testid="article-title"]', { hasText: "Home" }).waitFor();
+
+    await page.click('[data-testid="edit-page-btn"]');
+    await page.waitForSelector('[data-testid="tiptap-editor-content"]');
+
+    // C80: Editor formula previews have KaTeX layout classes.
+    assert.ok((await page.locator('[data-testid="editor-math-block"] .katex').count()) > 0);
+    assert.ok((await page.locator('[data-testid="editor-math-inline"] .katex').count()) > 0);
+    assert.ok((await page.locator('[data-testid="editor-math-block"] .mfrac, [data-testid="editor-math-block"] .frac-line').count()) > 0);
+
+    // C82/C96/C100: Table bar is always mounted in visual mode, explains disabled state inline
+    // (no native tooltip dependency), and causes ZERO layout shift on mousedown.
+    const tableBar = page.locator(".kb-ed-table-bar");
+    await tableBar.waitFor({ state: "visible" });
+    const addRowBtn = tableBar.locator("button", { hasText: "+ Row" });
+    const delRowBtn = tableBar.locator("button", { hasText: "- Row" });
+    const tableHint = tableBar.locator('[data-testid="table-bar-hint"]');
+    assert.equal(await addRowBtn.isDisabled(), true, "Expected '+ Row' disabled outside table");
+    assert.equal(await delRowBtn.isDisabled(), true, "Expected '- Row' disabled outside table");
+    assert.equal(await addRowBtn.getAttribute("title"), null, "Disabled table buttons should not rely on native title tooltips");
+    assert.equal((await tableHint.innerText()).trim(), "Place the cursor in a table");
+
+    const annCell = page.locator('[data-testid="tiptap-editor-content"] td', { hasText: "Ann Smith" }).first();
+    await annCell.scrollIntoViewIfNeeded();
+    const beforeBox = await annCell.boundingBox();
+    assert.ok(beforeBox, "Expected Ann Smith cell bounding box");
+    await page.mouse.move(beforeBox.x + 12, beforeBox.y + beforeBox.height / 2);
+    await page.mouse.down();
+    await page.waitForTimeout(100);
+    const duringBox = await annCell.boundingBox();
+    assert.ok(duringBox, "Expected Ann Smith cell bounding box while mouse is down");
+    assert.ok(
+      Math.abs(duringBox.y - beforeBox.y) < 0.5,
+      `C96 regression: table cell moved on mousedown from y=${beforeBox.y} to y=${duringBox.y}`,
+    );
+    await page.mouse.up();
+
+    // Verify table header disables '- Row' with inline hint, body row enables it, and block inserts stay disabled in cells.
+    await page.locator('[data-testid="tiptap-editor-content"] th').first().click();
+    await page.waitForTimeout(60);
+    assert.equal(await addRowBtn.isDisabled(), false, "Expected '+ Row' enabled in table header");
+    assert.equal(await delRowBtn.isDisabled(), true, "Expected '- Row' disabled in table header");
+    assert.equal((await tableHint.innerText()).trim(), "Header row cannot be removed");
+    await annCell.click();
+    await page.waitForTimeout(60);
+    assert.equal(await delRowBtn.isDisabled(), false, "Expected '- Row' enabled in table body row");
+    const calloutBtn = page.locator('[role="toolbar"][aria-label="Markdown formatting"] button', { hasText: "Callout" });
+    const blockHint = page.locator('[data-testid="block-insert-hint"]');
+    assert.equal(await calloutBtn.isDisabled(), true, "Expected Callout button disabled inside a table cell");
+    assert.equal(await calloutBtn.getAttribute("aria-describedby"), "kb-block-insert-hint");
+    assert.equal(await calloutBtn.getAttribute("title"), "Insert callout");
+    assert.equal(await blockHint.isVisible(), true, "Expected inline block-insert hint visible inside table cell");
+    assert.equal((await blockHint.innerText()).trim(), "Block formatting cannot be placed inside a table cell.");
+
+    // Move cursor outside the table, then drag over the word "Smith" in the table cell -> must select exactly "Smith".
+    await placeCaretInText(page, "API latency", 0);
+    await page.waitForTimeout(80);
+    assert.equal(await addRowBtn.isDisabled(), true, "Expected table controls disabled after leaving table");
+    assert.equal(await blockHint.isVisible(), false, "Expected inline block-insert hint hidden outside table cell");
+    await annCell.scrollIntoViewIfNeeded();
+    const smithRect = await getSubstringRectInEditor(page, "Ann Smith", "Smith");
+    await page.mouse.move(smithRect.x + 1, smithRect.y + smithRect.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(smithRect.x + smithRect.width - 1, smithRect.y + smithRect.height / 2, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(60);
+    const draggedWord = await page.evaluate(() => window.getSelection()?.toString().trim() || "");
+    assert.equal(draggedWord, "Smith", `C96 regression: expected drag to select "Smith", got "${draggedWord}"`);
+
+    // C98.2: Real mouse drag across two cells (Ann Smith -> Lead engineer), Ctrl+C, click Bob Jones, Ctrl+V.
+    const roleCell = page.locator('[data-testid="tiptap-editor-content"] td', { hasText: "Lead engineer" }).first();
+    const bobCell = page.locator('[data-testid="tiptap-editor-content"] td', { hasText: "Bob Jones" }).first();
+    const annBox = await annCell.boundingBox();
+    const roleBox = await roleCell.boundingBox();
+    await page.mouse.move(annBox.x + 10, annBox.y + annBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(roleBox.x + roleBox.width - 10, roleBox.y + roleBox.height / 2, { steps: 8 });
+    await page.mouse.up();
+    await page.waitForTimeout(60);
+    await page.keyboard.press("Control+c");
+    await page.waitForTimeout(60);
+    await bobCell.click();
+    await page.waitForTimeout(60);
+    await page.keyboard.press("Control+v");
+    await page.waitForTimeout(120);
+    const tableRowsAfterCopyPaste = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('[data-testid="tiptap-editor-content"] tbody tr, [data-testid="tiptap-editor-content"] table tr')).map(tr =>
+        Array.from(tr.querySelectorAll("th, td")).map(c => c.innerText.trim()),
+      ),
+    );
+    assert.deepEqual(
+      tableRowsAfterCopyPaste,
+      [
+        ["Name", "Role"],
+        ["Ann Smith", "Lead engineer"],
+        ["Ann Smith", "Lead engineer"],
+      ],
+      `Expected real Ctrl+C / Ctrl+V cell paste to overwrite Bob's row, got ${JSON.stringify(tableRowsAfterCopyPaste)}`,
+    );
+    assert.equal(await page.locator('[data-testid="fidelity-notice-banner"]').count(), 0);
+    checks.push("C80/C82/C96/C98: Zero mouse-down layout shift, accurate drag selection, and real drag+Ctrl+C/Ctrl+V cell paste");
+
+    // C97: Pasted HTML inline code preserves underscores and backticks verbatim.
+    await placeCaretInText(page, "API latency", "API latency".length);
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    await page.evaluate(() => {
+      const target = document.querySelector('[data-testid="tiptap-editor-content"]');
+      const dt = new DataTransfer();
+      dt.setData(
+        "text/html",
+        "<p>Python calls <code>__init__</code> when <code>__name__ == '__main__'</code>; shell: <code>echo `date`</code>.</p>",
+      );
+      target.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+    });
+    await page.waitForTimeout(100);
+    assert.equal(await page.locator('[data-testid="fidelity-notice-banner"]').count(), 0);
+
+    // A4: `/` slash insert menu and `[[` wikilink autocomplete.
+    await page.keyboard.press("Enter");
+    await page.keyboard.type("/callout");
+    await page.waitForSelector('[data-testid="slash-menu"]');
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(80);
+    assert.ok((await page.locator('[data-testid="editor-callout"]').count()) >= 2, "Expected /callout slash insert to create a callout");
+
+    await page.keyboard.type("Slash callout note with ");
+    await page.keyboard.type("[[ci-pip");
+    await page.waitForSelector('[data-testid="wikilink-menu"]');
+    await page.locator('[data-testid="wikilink-menu"] button', { hasText: "CI pipeline" }).first().click();
+    await page.waitForTimeout(80);
+
+    // C79: Caret stability mid-string in Mermaid source field.
+    const mermaidEditBtn = page.locator('[data-testid="editor-mermaid-block"] button', { hasText: "Edit source" }).first();
+    await mermaidEditBtn.scrollIntoViewIfNeeded();
+    await mermaidEditBtn.click();
+    const mermaidArea = page.locator('textarea[aria-label="Mermaid diagram source"]').first();
+    await mermaidArea.click();
+    await mermaidArea.evaluate(el => el.setSelectionRange(8, 8));
+    await page.keyboard.press("Backspace");
+    await page.waitForTimeout(80);
+    await page.keyboard.press("Backspace");
+    await page.waitForTimeout(80);
+    await page.keyboard.type("LR", { delay: 80 });
+    assert.ok((await mermaidArea.inputValue()).startsWith("graph LR\n"), "Mermaid caret jumped during mid-string edit");
+
+    // C81: Refused edit marks draft dirty (Cancel prompts) and recovers via Undo button.
+    await selectSubstringInEditor(page, "Slash callout note with ", "w");
+    await page.keyboard.press("Control+b");
+    await page.waitForTimeout(320);
+    // Bold on a letter inside a word works; bold on a trailing punctuation mark in the footnote triggers refusal cleanly.
+    await page.keyboard.press("Control+z");
+    await selectSubstringInEditor(page, "offline HTML.", ".");
+    await page.keyboard.press("Control+b");
+    await page.waitForSelector('[data-testid="codec-error-banner"]');
+    let confirmPrompted = false;
+    page.once("dialog", async dialog => {
+      confirmPrompted = true;
+      await dialog.dismiss();
+    });
+    await page.locator('[data-testid="page-editor"] button', { hasText: "Cancel" }).click();
+    await page.waitForTimeout(80);
+    assert.equal(confirmPrompted, true, "Cancel closed refused visual edit without asking");
+    await page.click('[data-testid="codec-error-undo-btn"]');
+    await page.waitForSelector('[data-testid="codec-error-banner"]', { state: "detached" });
+
+    // A4: Raw Markdown source toggle round-trip and save.
+    await page.click('[data-testid="toggle-raw-markdown"]');
+    await page.waitForSelector('[data-testid="raw-markdown-textarea"]');
+    const rawMd = await page.locator('[data-testid="raw-markdown-textarea"]').inputValue();
+    assert.ok(
+      rawMd.includes("Python calls `__init__` when `__name__ == '__main__'`; shell: `` echo `date` ``."),
+      `C97 regression in Raw Markdown:\n${rawMd}`,
+    );
+    assert.ok(rawMd.includes("[[ci-pipeline]]"), `Expected [[ci-pipeline]] from autocomplete in Raw Markdown:\n${rawMd}`);
+    assert.ok(rawMd.includes("graph LR"), "Expected edited Mermaid source in Raw Markdown");
+
+    await page.click('[data-testid="toggle-raw-markdown"]');
+    await page.waitForSelector('[data-testid="tiptap-editor-content"]');
+    await page.click('[data-testid="save-page-btn"]');
+    await page.waitForSelector('[data-testid="article-reader"]');
+    assert.ok((await page.locator('[data-testid="article-body"]').innerText()).includes("__init__"));
+    checks.push("A4.4/C79/C81/C97: TipTap / menu, [[ autocomplete, HTML code paste, caret stability, Undo recovery, Raw Markdown toggle, and save");
+
+    // --- 5. Cmd/Ctrl+K command palette, Visual Revision Diff (F5), Edit->Create reset (F4), and archived historical Restore guard (F2) ---
+    await page.keyboard.press("Control+k");
+    await page.waitForSelector('[data-testid="command-palette"]');
+    await page.locator('[data-testid="palette-input"]').fill("Release process");
+    await page.locator('[data-testid="command-palette"] button[role="option"]', { hasText: "Release process" }).first().waitFor();
+    await page.keyboard.press("Enter");
+    await page.locator('[data-testid="article-title"]', { hasText: "Release process" }).waitFor();
+
+    await page.click('[data-testid="history-btn"]');
+    await page.waitForSelector('[data-testid="revision-diff-view"]');
+    await page.waitForSelector('[data-testid="visual-diff"]');
+    assert.ok((await page.locator('[data-testid="visual-diff"] .kb-diff-add').count()) > 0, "Expected added lines in visual revision diff");
+    assert.ok((await page.locator('[data-testid="visual-diff"] .kb-diff-del').count()) > 0, "Expected removed lines in visual revision diff");
+
+    // F5: Read historical r1, then reopen History & Diff -> must diff r1 against current r4, not against r1 itself.
+    await page.locator('[data-testid="revision-diff-view"] button', { hasText: "Read r1" }).click();
+    await page.locator('[data-testid="article-reader"]', { hasText: "Viewing historical revision r1" }).waitFor();
+    await page.click('[data-testid="history-btn"]');
+    await page.waitForSelector('[data-testid="revision-diff-view"]');
+    await page.waitForSelector('[data-testid="visual-diff"] .kb-diff-add');
+    assert.ok((await page.locator('[data-testid="visual-diff"] .kb-diff-add').count()) > 0, "F5 regression: historical History & Diff lost added lines vs current r4");
+    await page.locator('[data-testid="revision-diff-view"] button', { hasText: "Back to article" }).click();
+    await page.locator('[data-testid="edit-page-btn"]').waitFor();
+
+    // F6 / C111: Entering Edit on Release process must not re-fetch the page (subMode excluded from readPage effect).
+    let releaseReadOnEdit = 0;
+    const onReleaseRead = req => {
+      if (
+        req.method() === "GET" &&
+        req.url().includes("/api/web-chat/knowledge/pages/team/release-process?")
+      ) {
+        releaseReadOnEdit += 1;
+      }
+    };
+    page.on("request", onReleaseRead);
+    await page.click('[data-testid="edit-page-btn"]');
+    await page.waitForSelector('[data-testid="editor-title-input"]');
+    await page.waitForTimeout(150);
+    page.off("request", onReleaseRead);
+    assert.equal(
+      releaseReadOnEdit,
+      0,
+      `F6 regression: opening Edit triggered ${releaseReadOnEdit} extra readPage request(s)`,
+    );
+
+    // F4: Switching directly from Edit mode on Release process to New page mounts a clean empty editor.
+    assert.equal(await page.locator('[data-testid="editor-title-input"]').inputValue(), "Release process");
+    await page.click('[data-testid="new-page-btn"]');
+    await page.waitForSelector('[data-testid="editor-slug-input"]');
+    assert.equal(await page.locator('[data-testid="editor-title-input"]').inputValue(), "", "F4 regression: previous title leaked into New page editor");
+    assert.equal(
+      (await page.locator('[data-testid="tiptap-editor-content"]').innerText()).trim(),
+      "",
+      "F4 regression: previous page body leaked into New page editor",
+    );
+    await page.locator('[data-testid="page-editor"] button', { hasText: "Cancel" }).click();
+    await page.waitForSelector('[data-testid="article-reader"]');
+
+    // F6 / C111: Delayed editor save and archive completions stay guarded when navigating away,
+    // while re-clicking the same active page during archive still applies the archived result.
+    await page.locator('[data-testid="knowledge-workspace"] button', { hasText: "Rollback plan" }).first().click();
+    await page.locator('[data-testid="article-title"]', { hasText: "Rollback plan" }).waitFor();
+
+    // (a) Delayed save while navigating away to Home must not yank the user back to Rollback plan.
+    const rollbackSaveUrl = "**/api/web-chat/knowledge/pages/team/rollback-plan/save";
+    await page.route(rollbackSaveUrl, async route => {
+      await new Promise(r => setTimeout(r, 350));
+      await route.continue();
+    });
+    await page.click('[data-testid="edit-page-btn"]');
+    await page.waitForSelector('[data-testid="tiptap-editor-content"]');
+    await page.locator('[data-testid="tiptap-editor-content"]').click();
+    await page.keyboard.type(" Verify checkpoints.");
+    const delayedSaveResp = page.waitForResponse(r => r.url().includes("/pages/team/rollback-plan/save"));
+    await page.click('[data-testid="save-page-btn"]');
+    page.once("dialog", async dialog => {
+      await dialog.accept();
+    });
+    await page.locator('[data-testid="knowledge-workspace"] button', { hasText: "Home" }).first().click();
+    await page.locator('[data-testid="article-title"]', { hasText: "Home" }).waitFor();
+    await delayedSaveResp;
+    await page.waitForTimeout(150);
+    await page.unroute(rollbackSaveUrl);
+    assert.equal(
+      await page.locator('[data-testid="article-title"]').innerText(),
+      "Home",
+      "C111 regression: late editor save yanked reader away from Home",
+    );
+    assert.ok(page.url().includes("page=home"), `Expected URL to remain on Home, got ${page.url()}`);
+
+    // (b) Delayed archive while navigating away to Home must leave Home untouched.
+    await page.locator('[data-testid="knowledge-workspace"] button', { hasText: "Rollback plan" }).first().click();
+    await page.locator('[data-testid="article-title"]', { hasText: "Rollback plan" }).waitFor();
+    const rollbackArchiveUrl = "**/api/web-chat/knowledge/pages/team/rollback-plan/archive";
+    await page.route(rollbackArchiveUrl, async route => {
+      await new Promise(r => setTimeout(r, 350));
+      await route.continue();
+    });
+    await page.click('[data-testid="archive-page-btn"]');
+    const delayedArchiveAwayResp = page.waitForResponse(r => r.url().includes("/pages/team/rollback-plan/archive"));
+    await page.click('[data-testid="archive-page-btn"]');
+    await page.locator('[data-testid="knowledge-workspace"] button', { hasText: "Home" }).first().click();
+    await page.locator('[data-testid="article-title"]', { hasText: "Home" }).waitFor();
+    await delayedArchiveAwayResp;
+    await page.waitForTimeout(150);
+    await page.unroute(rollbackArchiveUrl);
+    assert.equal(
+      await page.locator('[data-testid="article-title"]').innerText(),
+      "Home",
+      "F6 regression: late archive overwrote Home",
+    );
+    assert.ok(page.url().includes("page=home"), `Expected URL to remain on Home after late archive, got ${page.url()}`);
+    assert.equal(
+      await page.locator('[data-testid="article-reader"]').innerText().then(t => t.includes("This page is archived.")),
+      false,
+      "F6 regression: Home rendered archived banner from Rollback plan",
+    );
+
+    // Restore Rollback plan so Wiki Health sees [[rollback-plan]] resolved, and verify C111(2):
+    // clicking the same open page in the sidebar during a delayed archive still shows the archived result.
+    await page.goto(`${preview.baseUrl}/knowledge?space=team&page=rollback-plan`, { waitUntil: "load" });
+    await page.waitForSelector('[data-testid="restore-page-btn"]');
+    await page.click('[data-testid="restore-page-btn"]');
+    await page.waitForSelector('[data-testid="edit-page-btn"]');
+
+    await page.route(rollbackArchiveUrl, async route => {
+      await new Promise(r => setTimeout(r, 350));
+      await route.continue();
+    });
+    await page.click('[data-testid="archive-page-btn"]');
+    const delayedArchiveSameResp = page.waitForResponse(r => r.url().includes("/pages/team/rollback-plan/archive"));
+    await page.click('[data-testid="archive-page-btn"]');
+    await page.locator('[data-testid="knowledge-workspace"] button', { hasText: "Rollback plan" }).first().click();
+    await delayedArchiveSameResp;
+    await page.waitForSelector('[data-testid="restore-page-btn"]');
+    await page.unroute(rollbackArchiveUrl);
+    await page.click('[data-testid="restore-page-btn"]');
+    await page.waitForSelector('[data-testid="edit-page-btn"]');
+
+    // F2: Archived page shows Restore on current revision, and hides Restore on historical revision r1.
+    await page.goto(`${preview.baseUrl}/knowledge?space=team&page=retired-runbook`, { waitUntil: "load" });
+    await page.waitForSelector('[data-testid="article-reader"]');
+    assert.equal(await page.locator('[data-testid="restore-page-btn"]').count(), 1, "Expected Restore button on current revision of archived page");
+    await page.goto(`${preview.baseUrl}/knowledge?space=team&page=retired-runbook&revision=1`, { waitUntil: "load" });
+    await page.waitForSelector('[data-testid="article-reader"]');
+    assert.ok(
+      (await page.locator('[data-testid="article-reader"]').innerText()).includes("Viewing historical revision r1"),
+      "Expected historical banner on archived r1",
+    );
+    assert.equal(await page.locator('[data-testid="restore-page-btn"]').count(), 0, "F2 regression: Restore button must be hidden on historical view of archived page");
+
+    checks.push("A4.5/F2/F4/F5/F6: Ctrl+K switcher, visual revision diff, clean Edit->Create reset, Edit/save/archive race guards, and archived historical Restore guard");
+
+    // --- 6. Phase 2 Reading preferences, shortcuts, Page designs (Light & Dark), and reader overrides (A1, A2, A6) ---
+    await page.locator('[data-testid="knowledge-workspace"] button', { hasText: "Home" }).first().click();
+    await page.locator('[data-testid="article-title"]', { hasText: "Home" }).waitFor();
+
+    // Default reading preferences: Wide width, Light mode, Sidebar open.
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-width")), "wide");
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-color-mode")), "light");
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-sidebar")), "on");
+
+    // F13: Per-heading 'Ask' button is a sibling inside .kb-section-heading-row (never a child of <h2>),
+    // stays hidden at rest (opacity 0), reveals on heading hover and keyboard focus.
+    const headingButtonChildCount = await page.evaluate(
+      () => document.querySelectorAll('[data-testid="article-body"] h2 button').length,
+    );
+    assert.equal(headingButtonChildCount, 0, "F13 regression: Ask button must not be a child of <h2>");
+    await page.mouse.move(10, 10);
+    const headingAskBtn = page.locator('[data-testid="section-ask-btn-shipping-software"]');
+    await headingAskBtn.waitFor({ state: "attached" });
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="section-ask-btn-shipping-software"]');
+      return btn && parseFloat(getComputedStyle(btn).opacity) === 0;
+    });
+    await saveShot(page, "01-wide-default.png");
+
+    await page.locator('[data-testid="article-body"] h2[data-heading-slug="shipping-software"]').hover();
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="section-ask-btn-shipping-software"]');
+      return btn && parseFloat(getComputedStyle(btn).opacity) >= 0.95;
+    });
+    await page.mouse.move(10, 10);
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="section-ask-btn-shipping-software"]');
+      return btn && parseFloat(getComputedStyle(btn).opacity) === 0;
+    });
+    await headingAskBtn.focus();
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="section-ask-btn-shipping-software"]');
+      return btn && document.activeElement === btn && parseFloat(getComputedStyle(btn).opacity) >= 0.95;
+    });
+    await headingAskBtn.evaluate(el => el.blur());
+
+    // Keyboard shortcuts: W cycles Wide -> Full, [ hides sidebar, and typing in an input does NOT trigger shortcuts.
+    await page.keyboard.press("w");
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-width")), "full");
+    await page.keyboard.press("[");
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-sidebar")), "off");
+    await saveShot(page, "02-full-width-no-sidebar.png");
+    await page.keyboard.press("[");
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-sidebar")), "on");
+
+    const searchInput = page.locator('.kb-sidebar input[type="search"], .kb-sidebar input[placeholder*="Filter"]').first();
+    if ((await searchInput.count()) > 0) {
+      await searchInput.focus();
+      await page.keyboard.type("w[");
+      assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-width")), "full");
+      assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-sidebar")), "on");
+      await searchInput.fill("");
+      await searchInput.blur();
+    }
+
+    // Reading preferences popover: width back to Wide, Dark mode (re-renders Mermaid), High contrast, back to Light.
+    await page.click('[data-testid="prefs-trigger-btn"]');
+    await page.waitForSelector('[data-testid="prefs-popover"]');
+    await page.click('[data-testid="pref-width-wide"]');
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-width")), "wide");
+    await page.click('[data-testid="pref-mode-dark"]');
+    await page.waitForFunction(() => {
+      const pathEl = document.querySelector(
+        '[data-testid="article-body"] svg path.flowchart-link, [data-testid="article-body"] svg .edgePath path',
+      );
+      return (
+        document.documentElement.getAttribute("data-color-mode") === "dark" &&
+        Boolean(pathEl && getComputedStyle(pathEl).stroke && getComputedStyle(pathEl).stroke !== "rgb(0, 0, 0)")
+      );
+    });
+    await page.click('[data-testid="pref-toggle-high-contrast"]');
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-vl-contrast")), "high");
+    await page.click('[data-testid="pref-toggle-high-contrast"]');
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-vl-contrast")), "normal");
+    await page.click('[data-testid="pref-mode-light"]');
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-color-mode")), "light");
+    await page.keyboard.press("Escape");
+    await page.waitForSelector('[data-testid="prefs-popover"]', { state: "detached" });
+
+    // Design panel: F10 focus moves into panel on open and restores on close; switch styles in Light and Dark.
+    await page.locator('[data-testid="design-panel-btn"]').focus();
+    await page.keyboard.press("Enter");
+    await page.waitForSelector('[data-testid="design-panel"]');
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+      "design-panel-close",
+      "F10 regression: opening DesignPanel must move focus into the dialog",
+    );
+    await page.click('[data-testid="design-style-editorial"]');
+    assert.equal(await page.locator('[data-testid="article-canvas"]').getAttribute("data-vl-style"), "editorial");
+    assert.ok(
+      (await page.locator('[data-testid="design-yaml-preview"]').innerText()).includes("style: editorial"),
+      "Expected Design panel YAML preview to reflect Editorial style",
+    );
+
+    await page.click('[data-testid="design-style-blueprint"]');
+    assert.equal(await page.locator('[data-testid="article-canvas"]').getAttribute("data-vl-style"), "blueprint");
+    await page.waitForSelector('[data-testid="article-cover"] svg');
+    const lightBlueprintBg = await page.evaluate(() =>
+      getComputedStyle(document.querySelector('[data-testid="article-canvas"]')).backgroundColor,
+    );
+    await saveShot(page, "03-design-panel-light.png");
+
+    await page.click('[data-testid="design-mode-dark"]');
+    await page.waitForFunction(() => document.documentElement.getAttribute("data-color-mode") === "dark");
+    const darkBlueprintBg = await page.evaluate(() =>
+      getComputedStyle(document.querySelector('[data-testid="article-canvas"]')).backgroundColor,
+    );
+    assert.notEqual(
+      darkBlueprintBg,
+      lightBlueprintBg,
+      `Expected Blueprint dark navy background to differ from light whiteprint (${lightBlueprintBg})`,
+    );
+    await saveShot(page, "04-design-panel-dark.png");
+
+    await page.click('[data-testid="design-mode-light"]');
+    await page.waitForFunction(() => document.documentElement.getAttribute("data-color-mode") === "light");
+    await page.click('[data-testid="design-save-btn"]');
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="design-save-btn"]');
+      return btn && btn.disabled === true && btn.textContent.trim() === "Save design";
+    });
+    await page.click('[data-testid="design-panel-close"]');
+    await page.waitForSelector('[data-testid="design-panel"]', { state: "detached" });
+    await page.waitForFunction(
+      () => document.activeElement?.getAttribute("data-testid") === "design-panel-btn",
+    );
+
+    assert.equal(await page.locator('[data-testid="article-canvas"]').getAttribute("data-vl-style"), "blueprint");
+    const bodyAfterDesignSave = await page.locator('[data-testid="article-body"]').innerText();
+    assert.ok(
+      !bodyAfterDesignSave.includes("style: blueprint") && !bodyAfterDesignSave.includes("design:"),
+      `Front-matter design block leaked into rendered article body: ${bodyAfterDesignSave}`,
+    );
+
+    // Turning Page designs off in Reading preferences overrides the saved Blueprint design.
+    await page.click('[data-testid="prefs-trigger-btn"]');
+    await page.waitForSelector('[data-testid="prefs-popover"]');
+    await page.click('[data-testid="pref-toggle-designs"]');
+    assert.equal(await page.locator('[data-testid="article-canvas"]').getAttribute("data-vl-style"), null);
+    assert.equal(await page.locator('[data-testid="article-cover"]').count(), 0);
+    await page.click('[data-testid="pref-toggle-designs"]');
+    assert.equal(await page.locator('[data-testid="article-canvas"]').getAttribute("data-vl-style"), "blueprint");
+    await page.keyboard.press("Escape");
+    await page.waitForSelector('[data-testid="prefs-popover"]', { state: "detached" });
+    checks.push("A6.1: Reading preferences (Wide default, Full + hidden sidebar shortcuts, Dark Mermaid, High contrast) and Design panel (Light/Dark Blueprint save + designs-off override)");
+
+    // --- 6b. Phase 2 Ask window: selection chip, What's sent preview, drag/dock/minimize, sent knowledge_view, SSE reply + citation chip + proposal card + page divider (A6) ---
+    await page.locator('[data-testid="article-body"] section[data-kb-section="reliability-targets"]').scrollIntoViewIfNeeded();
+    await selectSubstringInArticle(page, "API latency stays within");
+    await page.waitForSelector('[data-testid="selection-ask-bar"]');
+    await page.click('[data-testid="selection-ask-btn"]');
+    await page.waitForSelector('[data-testid="ask-window"]');
+
+    assert.ok((await page.locator('[data-testid="ask-chip-page"]').innerText()).includes("Home"));
+    assert.ok((await page.locator('[data-testid="ask-chip-section"]').innerText()).includes("Reliability targets"));
+    assert.ok(
+      (await page.locator('[data-testid="ask-chip-selection"]').innerText()).includes("API latency stays within"),
+      "Expected selection chip in Ask window",
+    );
+    assert.equal(
+      await page.locator('[data-testid="article-body"] section[data-kb-section="reliability-targets"]').getAttribute("data-kb-in-context"),
+      "true",
+      "Expected Reliability targets section marked in context",
+    );
+
+    // Open 'What's sent' preview and verify exact JSON knowledge_view contents (and clean demo-style block labels).
+    const blocksChipText = await page.locator('[data-testid="ask-chip-blocks"]').innerText();
+    assert.ok(
+      !blocksChipText.includes("\\le") && !blocksChipText.includes("\\text") && !blocksChipText.includes("_{"),
+      `Expected no raw LaTeX in In view chip, got: ${blocksChipText}`,
+    );
+    assert.ok(
+      blocksChipText.includes("p99 ≤ 120 ms"),
+      `Expected humanized inline math in In view chip, got: ${blocksChipText}`,
+    );
+
+    await page.click('[data-testid="ask-whats-sent-btn"]');
+    await page.waitForSelector('[data-testid="ask-whats-sent-preview"]');
+    const previewJson = JSON.parse(await page.locator('[data-testid="ask-whats-sent-preview"]').innerText());
+    assert.equal(previewJson.page, "team/home");
+    assert.ok(Number.isInteger(previewJson.revision) && previewJson.revision >= 1);
+    assert.equal(previewJson.section_slug, "reliability-targets");
+    assert.equal(previewJson.section_heading, "Reliability targets");
+    assert.ok(Array.isArray(previewJson.blocks_in_view) && previewJson.blocks_in_view.length > 0);
+    const sentBlockLabels = previewJson.blocks_in_view.map(b => b.label);
+    for (const lbl of sentBlockLabels) {
+      assert.ok(
+        !lbl.includes("\\le") && !lbl.includes("\\text") && !lbl.includes("_{"),
+        `Expected no raw LaTeX in knowledge_view block label, got: ${lbl}`,
+      );
+    }
+    assert.ok(
+      sentBlockLabels.includes("Equation (1)"),
+      `Expected 'Equation (1)' in blocks_in_view, got: ${JSON.stringify(sentBlockLabels)}`,
+    );
+    assert.ok(
+      sentBlockLabels.includes("Diagram"),
+      `Expected 'Diagram' in blocks_in_view, got: ${JSON.stringify(sentBlockLabels)}`,
+    );
+    assert.ok(
+      sentBlockLabels.includes("Code"),
+      `Expected 'Code' in blocks_in_view, got: ${JSON.stringify(sentBlockLabels)}`,
+    );
+    assert.equal(previewJson.selection?.text, "API latency stays within");
+    await saveShot(page, "05-ask-window-selection-preview.png");
+    await page.click('[data-testid="ask-whats-sent-btn"]');
+    await page.waitForSelector('[data-testid="ask-whats-sent-preview"]', { state: "detached" });
+
+    // Drag the Ask window by its header and confirm its floating coordinates move.
+    const askWinBeforeDrag = await page.locator('[data-testid="ask-window"]').boundingBox();
+    const askHeaderBox = await page.locator('[data-testid="ask-drag-header"]').boundingBox();
+    assert.ok(askWinBeforeDrag && askHeaderBox, "Expected Ask window and header bounding boxes");
+    await page.mouse.move(askHeaderBox.x + 60, askHeaderBox.y + askHeaderBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(askHeaderBox.x - 80, askHeaderBox.y - 40, { steps: 6 });
+    await page.mouse.up();
+    const askWinAfterDrag = await page.locator('[data-testid="ask-window"]').boundingBox();
+    assert.ok(
+      Math.abs(askWinAfterDrag.x - askWinBeforeDrag.x) > 40 ||
+        Math.abs(askWinAfterDrag.y - askWinBeforeDrag.y) > 20,
+      `Expected Ask window drag to move window: before=${JSON.stringify(askWinBeforeDrag)}, after=${JSON.stringify(askWinAfterDrag)}`,
+    );
+
+    // Dock to the side, verify F16 static ARIA label + 24px selection remove target + F12 log live region.
+    const askA11y = await page.evaluate(() => {
+      const log = document.querySelector('[data-testid="ask-log"]');
+      const clearBtn = document.querySelector('[data-testid="ask-clear-selection-btn"]');
+      const rect = clearBtn ? clearBtn.getBoundingClientRect() : null;
+      return {
+        logRole: log?.getAttribute("role"),
+        logLive: log?.getAttribute("aria-live"),
+        clearW: rect ? Math.round(rect.width) : 0,
+        clearH: rect ? Math.round(rect.height) : 0,
+      };
+    });
+    assert.equal(askA11y.logRole, "log", "F12 regression: ask-log must have role=log");
+    assert.equal(askA11y.logLive, "polite", "F12 regression: ask-log must have aria-live=polite");
+    assert.ok(askA11y.clearW >= 24 && askA11y.clearH >= 24, `F16 regression: ask-clear-selection-btn too small (${askA11y.clearW}x${askA11y.clearH})`);
+
+    await page.click('[data-testid="ask-dock-btn"]');
+    assert.equal(await page.locator('[data-testid="ask-window"]').getAttribute("data-ask-docked"), "true");
+    assert.equal(await page.locator('[data-testid="ask-dock-btn"]').getAttribute("aria-label"), "Dock to the side");
+    assert.equal(await page.locator('[data-testid="ask-dock-btn"]').getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator('[data-testid="knowledge-workspace"]').getAttribute("data-ask-docked"), "true");
+    await saveShot(page, "06-ask-window-docked.png");
+    await page.click('[data-testid="ask-dock-btn"]');
+    assert.equal(await page.locator('[data-testid="ask-window"]').getAttribute("data-ask-docked"), "false");
+
+    // Minimize via Escape -> F10 focus moves to pill -> click pill to reopen.
+    await page.locator('[data-testid="ask-drag-header"]').click();
+    await page.keyboard.press("Escape");
+    await page.waitForSelector('[data-testid="ask-pill"]');
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+      "ask-pill",
+      "F10 regression: minimizing Ask must move focus to ask-pill",
+    );
+    assert.ok(
+      (await page.locator('[data-testid="ask-pill"]').innerText()).includes("Reliability targets"),
+      "Expected minimized Ask pill to display active section",
+    );
+    await page.click('[data-testid="ask-pill"]');
+    await page.waitForSelector('[data-testid="ask-window"]');
+
+    // F1: Send a question against the blocking POST /api/web-chat/chat fixture; verify live progress
+    // renders WHILE the POST is still pending AND composer accepts mid-turn follow-up guidance.
+    const sentAskBodies = [];
+    const onAskChatReq = req => {
+      if (req.method() === "POST" && req.url().includes("/api/web-chat/chat")) {
+        try {
+          sentAskBodies.push(JSON.parse(req.postData() || "{}"));
+        } catch {
+          // Ignore non-JSON bodies.
+        }
+      }
+    };
+    page.on("request", onAskChatReq);
+    let firstPostFinished = false;
+    const firstPostRespPromise = page
+      .waitForResponse(
+        r =>
+          r.request().method() === "POST" &&
+          r.url().includes("/api/web-chat/chat") &&
+          (r.request().postData() || "").includes("Explain this latency target"),
+      )
+      .then(r => {
+        firstPostFinished = true;
+        return r;
+      });
+    await page.fill('[data-testid="ask-input"]', "Explain this latency target");
+    await page.click('[data-testid="ask-send-btn"]');
+    await page.waitForFunction(() => {
+      const prog = document.querySelector('[data-testid="ask-live-progress"]');
+      return prog && !prog.classList.contains("is-idle") && prog.textContent.includes("Reading team/home");
+    });
+    assert.equal(
+      firstPostFinished,
+      false,
+      "F1 regression: live progress must render while blocking POST /api/web-chat/chat is still pending",
+    );
+    // Mid-turn follow-up guidance while the first POST is still blocked.
+    await page.fill('[data-testid="ask-input"]', "Focus on p99 specifically");
+    await page.click('[data-testid="ask-send-btn"]');
+    await firstPostRespPromise;
+    await page.waitForSelector('[data-testid="ask-sent-stamp"]');
+    await page.waitForSelector('[data-testid="ask-msg-assistant"]');
+    assert.equal(sentAskBodies.length, 2, "Expected initial POST + mid-turn follow-up guidance POST");
+    assert.notEqual(
+      sentAskBodies[0].session_key,
+      "website:web-chat:dev",
+      "Ask must use its own dedicated Web Chat thread, never the first general thread",
+    );
+    assert.equal(sentAskBodies[0].knowledge_view?.page, "team/home");
+    assert.equal(sentAskBodies[0].knowledge_view?.section_slug, "reliability-targets");
+    assert.equal(sentAskBodies[0].knowledge_view?.selection?.text, "API latency stays within");
+    assert.equal(sentAskBodies[1].message, "Focus on p99 specifically");
+    assert.equal(sentAskBodies[1].knowledge_view?.page, "team/home");
+
+    // Verify reply cites using TeamLead's page-qualified /knowledge?space=...&page=...#slug form (C50)
+    // and clicking the current-page citation chip scrolls to and flashes the cited passage.
+    const replyHrefs = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('[data-testid="ask-msg-assistant"] .kb-ask-msg-html a')).map(a =>
+        a.getAttribute("href") || "",
+      ),
+    );
+    assert.ok(
+      replyHrefs.includes("/knowledge?space=team&page=home#reliability-targets"),
+      `Expected page-qualified current-page citation link in Ask reply, got: ${JSON.stringify(replyHrefs)}`,
+    );
+    assert.ok(
+      replyHrefs.every(href => !href.startsWith("#")),
+      `Ask reply must not use bare '#...' citations when exercising TeamLead format, got: ${JSON.stringify(replyHrefs)}`,
+    );
+    assert.ok(
+      (await page.locator('[data-testid="ask-citation-chip"][data-citation-kind="other_page"]').count()) >= 1,
+      "Expected an other-page citation chip from page-qualified link",
+    );
+    const citationChip = page.locator('[data-testid="ask-citation-chip"][data-citation-kind="current_page"]').first();
+    await citationChip.waitFor();
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await citationChip.click();
+    await page.waitForFunction(() => {
+      const el = document.querySelector('[data-testid="article-body"] .kb-citation-flash');
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.bottom > 0 && r.top < window.innerHeight;
+    });
+
+    // Quick action 'Suggest an edit' triggers a pending proposal card in the Ask timeline.
+    await page.click('[data-testid="ask-quick-edit"]');
+    await page.waitForSelector('[data-testid="ask-proposal-card"]');
+    const propCardText = await page.locator('[data-testid="ask-proposal-card"]').innerText();
+    assert.ok(propCardText.includes("Proposed edit: Home"), `Unexpected proposal card text: ${propCardText}`);
+    await saveShot(page, "07-ask-window-reply-citation-proposal.png");
+    page.off("request", onAskChatReq);
+
+    // F2/F11/C53: Verify real Chromium computed WCAG contrast across all four modes
+    // (Light, Dark, Light High Contrast, Dark High Contrast) on Ask bubble, Send button,
+    // avatar, switch thumbs (on & off), and the designed article canvas tokens.
+    await page.fill('[data-testid="ask-input"]', "Contrast check");
+    await page.click('[data-testid="prefs-trigger-btn"]');
+    await page.waitForSelector('[data-testid="prefs-popover"]');
+    await page.click('[data-testid="pref-toggle-rail"]'); // keep one OFF switch visible alongside ON switches
+    await assertRenderedContrast(page, "light", 4.5);
+
+    await page.click('[data-testid="pref-mode-dark"]');
+    await page.waitForFunction(() => document.documentElement.getAttribute("data-color-mode") === "dark");
+    await assertRenderedContrast(page, "dark", 4.5);
+
+    await page.click('[data-testid="pref-toggle-high-contrast"]');
+    await page.waitForFunction(() => document.documentElement.getAttribute("data-vl-contrast") === "high");
+    await assertRenderedContrast(page, "dark-high-contrast", 7.0);
+
+    await page.click('[data-testid="pref-mode-light"]');
+    await page.waitForFunction(() => document.documentElement.getAttribute("data-color-mode") === "light");
+    await assertRenderedContrast(page, "light-high-contrast", 7.0);
+
+    await page.click('[data-testid="pref-toggle-high-contrast"]');
+    await page.waitForFunction(() => document.documentElement.getAttribute("data-vl-contrast") === "normal");
+    await page.click('[data-testid="pref-toggle-rail"]'); // restore rail ON
+    await page.click('[data-testid="prefs-trigger-btn"]');
+    await page.waitForSelector('[data-testid="prefs-popover"]', { state: "detached" });
+    await page.fill('[data-testid="ask-input"]', "");
+    checks.push("F2/F11/C53: Rendered WCAG contrast verified in Chromium across Light, Dark, Light High Contrast, and Dark High Contrast");
+
+    // Navigating to another page while Ask is open adds a 'Now looking at <Page>' divider.
+    await page.locator('[data-testid="knowledge-workspace"] button', { hasText: "Release process" }).first().click();
+    await page.locator('[data-testid="article-title"]', { hasText: "Release process" }).waitFor();
+    await page.waitForSelector('[data-testid="ask-page-divider"]');
+    assert.ok(
+      (await page.locator('[data-testid="ask-page-divider"]').innerText()).includes("Now looking at Release process"),
+      "Expected 'Now looking at Release process' divider in Ask timeline",
+    );
+    await page.click('[data-testid="ask-close-btn"]');
+    await page.waitForSelector('[data-testid="ask-window"]', { state: "detached" });
+
+    // F1 (504 timeout after acceptance) & reload mid-turn resume checks.
+    await page.click('[data-testid="ask-topbar-btn"]');
+    await page.waitForSelector('[data-testid="ask-window"]');
+    const beforeTimeoutReplies = await page.locator('[data-testid="ask-msg-assistant"]').count();
+    const errorsBefore504 = consoleErrors.length;
+    await page.fill('[data-testid="ask-input"]', "Check timeout recovery [simulate-timeout]");
+    await page.click('[data-testid="ask-send-btn"]');
+    await page.waitForFunction(
+      expectedCount =>
+        document.querySelectorAll('[data-testid="ask-msg-assistant"]').length > expectedCount,
+      beforeTimeoutReplies,
+    );
+    assert.equal(
+      await page.locator('[data-testid="ask-input"]').inputValue(),
+      "",
+      "F1 regression: 504 after acceptance must not restore the accepted question into the draft",
+    );
+    if (
+      consoleErrors.length === errorsBefore504 + 1 &&
+      consoleErrors[errorsBefore504].includes("504")
+    ) {
+      consoleErrors.pop();
+    }
+
+    // F1: Reload mid-turn resumes waiting via getAskLiveProgress and receives the reply.
+    const beforeReloadReplies = await page.locator('[data-testid="ask-msg-assistant"]').count();
+    await page.fill('[data-testid="ask-input"]', "Long turn across reload [simulate-slow]");
+    await page.click('[data-testid="ask-send-btn"]');
+    await page.waitForFunction(() => {
+      const prog = document.querySelector('[data-testid="ask-live-progress"]');
+      return prog && !prog.classList.contains("is-idle") && prog.textContent.includes("Reading team/release-process");
+    });
+    await page.reload({ waitUntil: "load" });
+    await page.waitForSelector('[data-testid="article-reader"]');
+    await page.click('[data-testid="ask-topbar-btn"]');
+    await page.waitForSelector('[data-testid="ask-window"]');
+    await page.waitForFunction(
+      expectedCount =>
+        document.querySelectorAll('[data-testid="ask-msg-assistant"]').length > expectedCount,
+      beforeReloadReplies,
+    );
+    await page.click('[data-testid="ask-close-btn"]');
+    await page.waitForSelector('[data-testid="ask-window"]', { state: "detached" });
+
+    checks.push("A6.2/F1/F10/F12/F13/F16: Ask blocking-POST live progress, mid-turn guidance, 504 catch-up, reload resume, selection chip, What's sent JSON, drag/dock/minimize focus, citation scroll/flash, proposal card, and page divider");
+
+    // --- 7. Wiki Health view after creating rollback-plan (C99.3) ---
+    await page.click('[data-testid="nav-health"]');
+    await page.waitForSelector('[data-testid="wiki-health-view"] .kb-health-grid');
+    const healthText = await page.locator('[data-testid="wiki-health-view"]').innerText();
+    assert.ok(healthText.includes("Wiki Health") && healthText.includes("Frozen pages"), `Unexpected Wiki Health view: ${healthText}`);
+    assert.ok(
+      !healthText.includes("[[rollback-plan]]"),
+      `Expected [[rollback-plan]] broken link cleared after page creation, got: ${healthText}`,
+    );
+    assert.ok(
+      healthText.includes("On-call handbook") && healthText.includes("Release process"),
+      `Expected frozen page and open notes findings in Wiki Health, got: ${healthText}`,
+    );
+    assert.equal(await page.locator('[data-testid="wiki-health-view"] [role="alert"]').count(), 0);
+    checks.push("A4.7: Wiki Health dashboard verified before and after broken-link fix with sample findings");
+
+    // --- 7b. Create a page with a spaced page name ('Release Notes'), safe Mermaid @{...}, and all blocked img/directive spellings (C101, C109, C112, C114) ---
+    const mermaidImageRequests = [];
+    const onMermaidImgReq = req => {
+      if (req.url().includes("probe-mermaid-img-")) {
+        mermaidImageRequests.push(req.url());
+      }
+    };
+    page.on("request", onMermaidImgReq);
+    await page.click('[data-testid="new-page-btn"]');
+    await page.waitForSelector('[data-testid="page-editor"]');
+    await page.fill('[data-testid="editor-title-input"]', "Release Notes");
+    await page.fill('[data-testid="editor-slug-input"]', "Release Notes");
+    await page.click('[data-testid="toggle-raw-markdown"]');
+    await page.waitForSelector('[data-testid="raw-markdown-textarea"]');
+    const releaseNotesMd = [
+      "Summary of shipped changes.",
+      "",
+      // Safe diagram: tests assembled directives, C114 comment-shaped directive assembly,
+      // unclosed trailing directive, multi-line @{...}, brace-in-label @{...}, and safe "img" text in label.
+      "```mermaid",
+      '%%%%{x}%%{init: {"look": "handDrawn"}}%%',
+      '%%@{img}{init: {"look": "handDrawn"}}%%',
+      "flowchart TD",
+      "  A@{",
+      "    shape: rect",
+      '    label: "Multi line node"',
+      "  }",
+      "  B@{",
+      "    label: a{b",
+      "  }",
+      '  C@{ shape: rect, label: "Resize img tool" }',
+      "  A --> B --> C",
+      '%%{init: {"look": "handDrawn"}',
+      "```",
+      "",
+      // Blocked diagram 1: YAML hex-escaped key `"\x69mg"`
+      "```mermaid",
+      "flowchart LR",
+      '  A@{ "\\x69mg": "/knowledge-assets/probe-mermaid-img-1.png" } --> B',
+      "```",
+      "",
+      // Blocked diagram 2: YAML explicit key `? img :`
+      "```mermaid",
+      "flowchart LR",
+      '  A@{ ? img : "/knowledge-assets/probe-mermaid-img-2.png" } --> B',
+      "```",
+      "",
+      // Blocked diagram 3 (C114 bypass 1): comment line inside `@{...}` changes Mermaid's quote parity
+      "```mermaid",
+      "flowchart LR",
+      '  A@{ label: "x',
+      '%% " }',
+      '", img: "/knowledge-assets/probe-mermaid-img-3.png" }',
+      "  A --> B",
+      "```",
+      "",
+      // Blocked diagram 4 (C114 bypass 2): HTML-like tag quote rewrite in Mermaid's `cleanupText`
+      "```mermaid",
+      "flowchart LR",
+      '  A@{ label: " <t =" } ">", img: "/knowledge-assets/probe-mermaid-img-4.png" }',
+      "  A --> B",
+      "```",
+      "",
+      // Blocked diagram 5 (C114 bypass 3): comment/directive-shaped payload inside `@{...}`
+      "```mermaid",
+      "flowchart LR",
+      '  A@{ label: "a %%@{?}{x " }%% ", img: "/knowledge-assets/probe-mermaid-img-5.png" }',
+      "  A --> B",
+      "```",
+      "",
+      // Blocked diagram 6: sequenceDiagram actor `properties` icon URL
+      "```mermaid",
+      "sequenceDiagram",
+      "  participant A",
+      '  properties A: {"icon": "/knowledge-assets/probe-mermaid-img-6.png"}',
+      "  A->>A: ping",
+      "```",
+      "",
+      "```ua-infobox",
+      "title: Release summary",
+      "rows:",
+      "  - label: Channel",
+      "    value: Stable",
+      "  - label: Checks",
+      "    value: Chromium + unit tests",
+      "```",
+    ].join("\n");
+    await page.fill('[data-testid="raw-markdown-textarea"]', releaseNotesMd);
+    // Preview's simple "@" heuristic flags `A@{` as a review_required email check; confirm once.
+    const errorsBeforeReviewConfirm = consoleErrors.length;
+    await page.click('[data-testid="save-page-btn"]');
+    await page.waitForSelector('[data-testid="save-anyway-btn"]');
+    await page.click('[data-testid="save-anyway-btn"]');
+    await page.waitForSelector('[data-testid="article-reader"]');
+    if (
+      consoleErrors.length === errorsBeforeReviewConfirm + 1 &&
+      consoleErrors[errorsBeforeReviewConfirm].includes("409")
+    ) {
+      consoleErrors.pop();
+    }
+    assert.equal(await page.locator('[data-testid="article-title"]').innerText(), "Release Notes");
+    const createdBody = await page.locator('[data-testid="article-body"]').innerText();
+    assert.ok(
+      createdBody.includes("Summary of shipped changes.") && !createdBody.includes("does not exist yet"),
+      `C101 regression: newly created spaced page name did not open cleanly: ${createdBody}`,
+    );
+    await page.waitForFunction(() => {
+      const blocks = Array.from(document.querySelectorAll('[data-testid="article-body"] [data-mermaid-source]'));
+      return blocks.length === 7 && blocks.every(b => b.getAttribute("data-mermaid-state"));
+    });
+    await page.waitForTimeout(150);
+    page.off("request", onMermaidImgReq);
+    const mermaidProbeResult = await page.evaluate(() => {
+      const blocks = Array.from(document.querySelectorAll('[data-testid="article-body"] [data-mermaid-source]'));
+      const states = blocks.map(b => b.getAttribute("data-mermaid-state"));
+      const svgs = Array.from(document.querySelectorAll('[data-testid="article-body"] svg'));
+      const errorTexts = blocks.slice(1).map(b => b.querySelector(".kb-mermaid-error")?.textContent || "");
+      return {
+        states,
+        svgCount: svgs.length,
+        svgText: svgs.map(svg => svg.textContent || "").join("\n"),
+        imageTagCount: svgs.reduce((acc, svg) => acc + svg.querySelectorAll("image, feImage").length, 0),
+        safeUsesClassicNodes: Boolean(svgs[0] && svgs[0].querySelector("rect.basic")),
+        errorTexts,
+      };
+    });
+    assert.deepEqual(
+      mermaidProbeResult.states,
+      ["rendered", "error", "error", "error", "error", "error", "error"],
+      `C114 regression: expected 1 rendered safe diagram and 6 refused image diagrams, got ${JSON.stringify(mermaidProbeResult.states)}`,
+    );
+    assert.equal(mermaidProbeResult.svgCount, 1, "C114 regression: expected only the safe Mermaid diagram to render SVG");
+    assert.equal(
+      mermaidProbeResult.safeUsesClassicNodes,
+      true,
+      "C114 regression: assembled/unclosed %%{init: {\"look\": \"handDrawn\"}}%% directive was applied to the rendered SVG",
+    );
+    assert.ok(
+      mermaidProbeResult.svgText.includes("Multi line node") &&
+        mermaidProbeResult.svgText.includes("a{b") &&
+        mermaidProbeResult.svgText.includes("Resize img tool"),
+      `C109/C114 regression: safe node labels missing from rendered SVG: ${mermaidProbeResult.svgText}`,
+    );
+    assert.equal(mermaidProbeResult.imageTagCount, 0, "C114 regression: rendered SVG contained image/feImage");
+    for (let i = 0; i < mermaidProbeResult.errorTexts.length; i += 1) {
+      const msg = mermaidProbeResult.errorTexts[i];
+      if (i !== 4) {
+        // Diagrams 1-4 (escaped/explicit/comment-line/HTML-tag img) and 6 (sequence actor icon)
+        // must be explicitly caught by the parser-level image guard, not a generic parse error.
+        assert.ok(
+          msg.includes("embedded images are disabled"),
+          `C114 regression: blocked diagram #${i + 1} was not caught by parser-level image guard: ${msg}`,
+        );
+      } else {
+        assert.ok(
+          msg.includes("Diagram could not be rendered"),
+          `C114 regression: blocked diagram #${i + 1} missing fallback error message: ${msg}`,
+        );
+      }
+    }
+    assert.deepEqual(
+      mermaidImageRequests,
+      [],
+      `C114 regression: Mermaid initiated blocked image request(s): ${mermaidImageRequests.join(", ")}`,
+    );
+    const infoboxCheck = await page.evaluate(() => {
+      const box = document.querySelector('[data-testid="article-body"] [data-vl-component="infobox"]');
+      if (!box) return null;
+      return {
+        text: box.textContent || "",
+        hasForbiddenAttrs: Boolean(box.getAttribute("style") || box.getAttribute("class") || box.getAttribute("id")),
+      };
+    });
+    assert.ok(
+      infoboxCheck && infoboxCheck.text.includes("Release summary") && infoboxCheck.text.includes("Stable"),
+      `Expected ua-infobox component rendered on Release Notes, got ${JSON.stringify(infoboxCheck)}`,
+    );
+    assert.equal(infoboxCheck.hasForbiddenAttrs, false, "ua-infobox emitted forbidden style/class/id attributes");
+    checks.push("C109/C112/C114/F7/A3: Real Chromium Mermaid safe/blocked checks and trusted ua-infobox component rendering");
+
+    // --- 8. Export ZIP browser downloads (Markdown vault + offline HTML) (C99.2, C101) ---
+    await page.click('[data-testid="export-menu-btn"]');
+    const [mdDownload, mdResp] = await Promise.all([
+      page.waitForEvent("download"),
+      page.waitForResponse(r => r.url().includes("/api/web-chat/knowledge/export") && r.url().includes("format=markdown")),
+      page.click('[data-testid="export-markdown-btn"]'),
+    ]);
+    assert.equal(mdResp.status(), 200);
+    assert.ok((mdResp.headers()["content-type"] || "").includes("application/zip"));
+    assert.equal(mdDownload.suggestedFilename(), "knowledge-team-markdown.zip");
+    const mdFilePath = await mdDownload.path();
+    assert.ok(mdFilePath, "Expected Playwright to save Markdown export download");
+    const mdZip = fs.readFileSync(mdFilePath);
+    assert.equal(mdZip.subarray(0, 4).toString("hex"), "504b0304", "Markdown export is not a valid ZIP header");
+    const mdCheck = inspectZipBytes(mdZip, ["team/home.md"]);
+    assert.equal(mdCheck.bad, null, `Corrupt Markdown export ZIP entry: ${mdCheck.bad}`);
+    assert.ok(
+      mdCheck.names.includes("README.md") &&
+        mdCheck.names.includes("team/home.md") &&
+        mdCheck.names.includes("team/release-notes.md"),
+      `Unexpected Markdown ZIP entries: ${mdCheck.names.join(", ")}`,
+    );
+    const exportedHomeMd = mdCheck.entries["team/home.md"] || "";
+    assert.ok(
+      exportedHomeMd.startsWith("---\n") && exportedHomeMd.includes("style: blueprint"),
+      "Expected exported team/home.md to preserve saved design front matter",
+    );
+    assert.equal(
+      exportedHomeMd.split("\n---\n").length,
+      2,
+      "Expected exported team/home.md to have exactly one merged YAML front-matter block",
+    );
+
+    await page.click('[data-testid="export-menu-btn"]');
+    const [htmlDownload, htmlResp] = await Promise.all([
+      page.waitForEvent("download"),
+      page.waitForResponse(r => r.url().includes("/api/web-chat/knowledge/export") && r.url().includes("format=html")),
+      page.click('[data-testid="export-html-btn"]'),
+    ]);
+    assert.equal(htmlResp.status(), 200);
+    assert.equal(htmlDownload.suggestedFilename(), "knowledge-team-html.zip");
+    const htmlFilePath = await htmlDownload.path();
+    assert.ok(htmlFilePath, "Expected Playwright to save HTML export download");
+    const htmlZip = fs.readFileSync(htmlFilePath);
+    const htmlCheck = inspectZipBytes(htmlZip, ["pages/team/home.html"]);
+    assert.equal(htmlCheck.bad, null, `Corrupt HTML export ZIP entry: ${htmlCheck.bad}`);
+    assert.ok(
+      htmlCheck.names.includes("index.html") &&
+        htmlCheck.names.includes("assets/wiki.css") &&
+        htmlCheck.names.includes("pages/team/home.html") &&
+        htmlCheck.names.includes("pages/team/release-notes.html"),
+      `Unexpected HTML ZIP entries: ${htmlCheck.names.join(", ")}`,
+    );
+    const exportedHomeHtml = htmlCheck.entries["pages/team/home.html"] || "";
+    assert.ok(
+      !exportedHomeHtml.includes("style: blueprint"),
+      "Offline HTML export must never display design front matter as text",
+    );
+    checks.push("A4.8/A9: Real browser download events and valid Markdown (single merged front matter) + HTML (stripped front matter) export ZIP files verified");
+
+    // --- 9. Classic /webchat?view=knowledge renders pages cleanly without front matter and links to /knowledge (C99.4, A9) ---
+    await page.goto(`${preview.baseUrl}/webchat?view=knowledge`, { waitUntil: "load" });
+    await page.waitForSelector('a[href="/knowledge"]');
+    await page.waitForFunction(() => {
+      const title = document.querySelector("#knowledge-viewer-title");
+      const viewer = document.querySelector("#knowledge-viewer");
+      return (
+        Boolean(title && title.textContent.trim() === "Home") &&
+        Boolean(viewer && viewer.textContent.includes("Shipping software")) &&
+        Boolean(viewer && !viewer.textContent.includes("style: blueprint"))
+      );
+    });
+    await page.click("#knowledge-browse");
+    await page.waitForFunction(() => {
+      const list = document.querySelector("#knowledge-list");
+      return Boolean(list && list.textContent.includes("Release process"));
+    });
+    checks.push("A4.9/A9: Classic /webchat?view=knowledge renders Home without design front matter and lists Release process alongside /knowledge link");
+
+    const pageCsp = await page.evaluate(() => window.__cspViolations || []);
+    cspViolations.push(...pageCsp);
+
+    assert.deepEqual(externalRequests, [], `Unexpected external requests: ${externalRequests.join(", ")}`);
+    assert.deepEqual(consoleErrors, [], `Console errors: ${consoleErrors.join("; ")}`);
+    assert.deepEqual(pageErrors, [], `Page errors: ${pageErrors.join("; ")}`);
+    assert.deepEqual(cspViolations, [], `CSP violations: ${cspViolations.join("; ")}`);
+
+    // One compact line: tests/browser_probe.py reads the last stdout line as JSON.
+    console.log(JSON.stringify({ ok: true, checks, screenshots: savedScreenshots }));
+  } finally {
+    await browser.close();
+  }
+}
+
+main().catch(err => {
+  console.error(err);
+  process.exitCode = 1;
+});

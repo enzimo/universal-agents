@@ -41,19 +41,12 @@ class BrokerMCPNetworkPolicy(BrokerConfigModel):
         return normalize_mcp_private_hosts(value or ())
 
 
-class BrokerMCPLegacySSEPolicy(BrokerConfigModel):
-    enabled: bool = True
-
-
 class BrokerMCPSettings(BrokerConfigModel):
     # MCP connection and hosting folders are derived from instance_root_path
     # (ua_kernel.instance_layout), so they are not part of this view.
     protocol_adapter: str = "mcp_v1"
     network_policy: BrokerMCPNetworkPolicy = Field(
         default_factory=BrokerMCPNetworkPolicy
-    )
-    legacy_sse: BrokerMCPLegacySSEPolicy = Field(
-        default_factory=BrokerMCPLegacySSEPolicy
     )
 
 

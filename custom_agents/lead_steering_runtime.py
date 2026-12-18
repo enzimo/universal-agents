@@ -279,6 +279,9 @@ async def build_turn_steering_instruction(
         if manager is not None and callable(getattr(manager, "get_task_info", None))
         else None
     )
+    rendered_view_sessions = agent.turn_execution.consumed_turn_guidance_view_sessions.pop(
+        task_id, frozenset()
+    )
     return await asyncio.to_thread(
         build_lead_steering_context,
         agent,
@@ -286,6 +289,7 @@ async def build_turn_steering_instruction(
         custody_repo=repo,
         sessions=open_sessions,
         task_info=task_info,
+        rendered_view_session_ids=rendered_view_sessions,
     )
 
 

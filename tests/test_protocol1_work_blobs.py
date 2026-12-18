@@ -2115,3 +2115,289 @@ async def test_template_variant_blob_rejects_secrets_nan_and_deep_nesting(tmp_pa
         cur = nxt
     with pytest.raises(ValueError, match="nesting depth"):
         await encode_template_variant_blob(h["blob_store"], too_deep, owner=owner)
+
+
+@pytest.mark.asyncio
+async def test_a4_knowledge_view_root_request_blob_answer_takeover_and_corruption_refusal(
+    tmp_path: Path,
+) -> None:
+    """A4: knowledge_view survives inline, work.root_request blob, task.answer, and lead takeover, and rejects tampered blobs."""
+    from access_control.ownership import answer_context_id, request_context_id
+    from custom_messages.contracts.knowledge_view_v1 import (
+        KnowledgeView,
+        KnowledgeViewBlock,
+        KnowledgeViewSelection,
+    )
+    from custom_messages.wire.kinds import MAX_FRAME_BYTES
+    from custom_transport.protocol1.blobs import BlobCorrupted, BlobOwner
+    from custom_transport.protocol1.work_blobs import (
+        APPLICATION_JSON_MEDIA_TYPE,
+        decode_root_request_blob,
+        needs_answer_text_blob,
+        needs_root_request_blob,
+        store_root_request_blob,
+    )
+
+    h = _make_harness(tmp_path)
+    view = KnowledgeView(
+        page="team/release-process",
+        revision=7,
+        title="Release Process",
+        section_heading="Canary rollout",
+        section_slug="canary-rollout",
+        section_pinned=True,
+        blocks_in_view=[
+            KnowledgeViewBlock(id="b-1", label="Start at 5% traffic."),
+            KnowledgeViewBlock(id="b-2", label="Roll back if error rate exceeds 1%."),
+        ],
+        selection=KnowledgeViewSelection(
+            text="error rate exceeds 1%",
+            block_id="b-2",
+            char_count=21,
+            shortened=False,
+        ),
+    )
+
+    # 1. Inline task.request preserves knowledge_view and matches gateway request_context_id.
+    inline_task = Task(
+        task_id="task_kv_inline_1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Explain this canary threshold.",
+        knowledge_view=view,
+    )
+    inline_ctx = request_context_id(inline_task, conversation_id="conv_kv_1")
+    req_inline = await h["gw_bridge"].send_task_request(
+        GatewayTaskRequestDispatch(
+            task_id=inline_task.task_id,
+            correlation_id="corr_kv_inline_1",
+            manager_id=LEAD_ID,
+            instructions=str(inline_task.problem_statement),
+            delivery_ref=h["alice_delivery_ref"],
+            delivery_mode="interactive",
+            origin="person_request",
+            person_ref=ALICE_REF,
+            request_id=inline_ctx,
+            conversation_id="conv_kv_1",
+            knowledge_view=view,
+        )
+    )
+    assert req_inline.published is True
+    inline_pub = h["gw_outbox_js"].published[-1]
+    inline_wire = json.loads(inline_pub.payload.decode("utf-8"))
+    assert "knowledge_view" in inline_wire["body"]
+    assert "root_request" not in inline_wire["body"]["work"]
+    inline_delivery = _verify_published(
+        inline_pub,
+        trust=h["trust_store"],
+        receiver=Receiver(h["installation"], TEAM, "agent", LEAD_ID, h["lead_id"].runtime),
+        scope=f"lead:{TEAM}",
+        now=h["clock"](),
+    )
+    assert await h["agent_bridge"].handle_inbox_delivery(inline_delivery) is ReplayStatus.NEW
+    admitted_inline = h["admitted_requests"][-1].envelope.msg_content
+    assert isinstance(admitted_inline, Task)
+    assert admitted_inline.knowledge_view == view
+    assert request_context_id(admitted_inline, conversation_id="conv_kv_1") == inline_ctx
+
+    # 2. Offloaded work.root_request blob triggered by multi-byte UTF-8 + knowledge_view restores exact view & digest.
+    heavy_view = KnowledgeView(
+        page="team/release-process",
+        revision=7,
+        title="Release Process",
+        section_heading="Canary rollout",
+        section_slug="canary-rollout",
+        blocks_in_view=[KnowledgeViewBlock(id=f"b-{i}", label="😀" * 20) for i in range(20)],
+        selection=KnowledgeViewSelection(text="😀" * 4_000, block_id="b-1", char_count=4_000, shortened=False),
+    )
+    near_budget_instructions = "😀" * 29_000 + "a" * 3_000  # 32,000 chars <= 32,768; ~119KB + ~16KB view
+    heavy_replied = RepliedMessage(author="requester", text="🎉" * 12_000)
+    assert needs_root_request_blob(near_budget_instructions, heavy_replied, knowledge_view=None) is False
+    assert needs_root_request_blob(near_budget_instructions, heavy_replied, knowledge_view=heavy_view) is True
+
+    offload_task = Task(
+        task_id="task_kv_blob_1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement=near_budget_instructions,
+        replied_message=heavy_replied,
+        knowledge_view=heavy_view,
+    )
+    offload_ctx = request_context_id(offload_task, conversation_id="conv_kv_2")
+    req_blob = await h["gw_bridge"].send_task_request(
+        GatewayTaskRequestDispatch(
+            task_id=offload_task.task_id,
+            correlation_id="corr_kv_blob_1",
+            manager_id=LEAD_ID,
+            instructions=near_budget_instructions,
+            delivery_ref=h["alice_delivery_ref"],
+            delivery_mode="interactive",
+            origin="person_request",
+            person_ref=ALICE_REF,
+            request_id=offload_ctx,
+            conversation_id="conv_kv_2",
+            replied_message=heavy_replied,
+            knowledge_view=heavy_view,
+        )
+    )
+    assert req_blob.published is True
+    blob_pub = h["gw_outbox_js"].published[-1]
+    assert len(blob_pub.payload) <= MAX_FRAME_BYTES
+    blob_wire = json.loads(blob_pub.payload.decode("utf-8"))
+    assert "root_request" in blob_wire["body"]["work"]
+    assert "knowledge_view" not in blob_wire["body"]
+    assert "replied_message" not in blob_wire["body"]
+
+    blob_delivery = _verify_published(
+        blob_pub,
+        trust=h["trust_store"],
+        receiver=Receiver(h["installation"], TEAM, "agent", LEAD_ID, h["lead_id"].runtime),
+        scope=f"lead:{TEAM}",
+        now=h["clock"](),
+    )
+    assert await h["agent_bridge"].handle_inbox_delivery(blob_delivery) is ReplayStatus.NEW
+    admitted_blob = h["admitted_requests"][-1].envelope.msg_content
+    assert isinstance(admitted_blob, Task)
+    assert admitted_blob.problem_statement == near_budget_instructions
+    assert admitted_blob.knowledge_view == heavy_view
+    assert request_context_id(admitted_blob, conversation_id="conv_kv_2") == offload_ctx
+
+    # 3. Lead restart / takeover re-delivery of the same offloaded frame restores identical knowledge_view and digest.
+    takeover_admitted: list[DecodedProtocol1TaskRequest] = []
+
+    async def _on_takeover_req(decoded: DecodedProtocol1TaskRequest, _admission: ReplayAdmission) -> ReplayStatus:
+        takeover_admitted.append(decoded)
+        return ReplayStatus.NEW
+
+    takeover_bridge = create_agent_protocol1_work_bridge(
+        team_id=TEAM,
+        agent_id="lead_takeover",
+        agent_role="lead",
+        outbox_repository=Protocol1DurableOutboxRepository(h["storage"]),
+        replay_ledger=Protocol1ReplayLedger(h["storage"], receiver_scope=f"lead_takeover:{TEAM}"),
+        js=h["agent_outbox_js"],
+        owner_scope=f"agent:{TEAM}:lead_takeover",
+        identity_provider=lambda: h["lead_id"],
+        on_task_request=_on_takeover_req,
+        person_resolver=lambda pref: ALICE_ID if pref == ALICE_REF else None,
+        blob_store=h["blob_store"],
+        clock=h["clock"],
+    )
+    assert (
+        await takeover_bridge.handle_inbox_delivery(blob_delivery, taken_over_from_agent_id=LEAD_ID)
+        is ReplayStatus.NEW
+    )
+    recovered_task = takeover_admitted[-1].envelope.msg_content
+    assert isinstance(recovered_task, Task)
+    assert recovered_task.knowledge_view == heavy_view
+    assert request_context_id(recovered_task, conversation_id="conv_kv_2") == offload_ctx
+
+    # 4. Pre-1.4 root_request.json without knowledge_view key decodes cleanly; storing with knowledge_view=None omits key.
+    owner = BlobOwner(request_id="req_kv_legacy", person_ref=ALICE_REF)
+    no_kv_ref = await store_root_request_blob(
+        h["blob_store"],
+        owner=owner,
+        instructions="Legacy request without knowledge_view",
+        replied_message=None,
+    )
+    raw_no_kv = json.loads((await h["blob_store"].get(no_kv_ref, max_bytes=1024 * 1024)).decode("utf-8"))
+    assert "knowledge_view" not in raw_no_kv
+    decoded_no_kv = await decode_root_request_blob(h["blob_store"], no_kv_ref)
+    assert decoded_no_kv.instructions == "Legacy request without knowledge_view"
+    assert decoded_no_kv.knowledge_view is None
+
+    # 5. Tampered / malformed knowledge_view inside root_request.json raises BlobCorrupted and refuses inbox delivery.
+    for bad_kv in (
+        "not-an-object",
+        {"page": "team/ops", "revision": 1, "selection": {"text": "too long", "char_count": 2, "shortened": False}},
+        {"page": "team/ops", "revision": 1, "title": "bad\x00title"},
+    ):
+        bad_bytes = json.dumps(
+            {"instructions": "Hello", "replied_message": None, "knowledge_view": bad_kv},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        bad_ref = await h["blob_store"].put(
+            bad_bytes,
+            media_type=APPLICATION_JSON_MEDIA_TYPE,
+            owner=owner,
+            name="root_request.json",
+        )
+        with pytest.raises(BlobCorrupted, match="knowledge_view"):
+            await decode_root_request_blob(h["blob_store"], bad_ref)
+
+    bad_ref_delivery = await h["gw_bridge"].send_task_request(
+        GatewayTaskRequestDispatch(
+            task_id="task_kv_bad_blob",
+            correlation_id="corr_kv_bad_blob",
+            manager_id=LEAD_ID,
+            instructions="Preview",
+            delivery_ref=h["alice_delivery_ref"],
+            delivery_mode="interactive",
+            origin="person_request",
+            person_ref=ALICE_REF,
+            request_id="req_kv_bad_blob",
+            conversation_id="conv_kv_bad",
+            root_request_blob=bad_ref,
+        )
+    )
+    assert bad_ref_delivery.published is True
+    bad_delivery = _verify_published(
+        h["gw_outbox_js"].published[-1],
+        trust=h["trust_store"],
+        receiver=Receiver(h["installation"], TEAM, "agent", LEAD_ID, h["lead_id"].runtime),
+        scope=f"lead:{TEAM}",
+        now=h["clock"](),
+    )
+    with pytest.raises(DeliveryRefused):
+        await h["agent_bridge"].handle_inbox_delivery(bad_delivery)
+
+    # 6. task.answer carries knowledge_view (inline and offloaded text_file) and matches answer_context_id.
+    assert needs_answer_text_blob(near_budget_instructions, replied_message=heavy_replied, knowledge_view=None) is False
+    assert (
+        needs_answer_text_blob(near_budget_instructions, replied_message=heavy_replied, knowledge_view=heavy_view)
+        is True
+    )
+    ans_result = await h["gw_bridge"].send_task_answer(
+        GatewayTaskAnswerDispatch(
+            question_id="q_kv_ans_1",
+            task_id="task_kv_inline_1",
+            root_task_id="task_kv_inline_1",
+            correlation_id="corr_kv_ans_1",
+            request_id="req_kv_ans_1",
+            person_ref=ALICE_REF,
+            asking_agent_role="lead",
+            asking_agent_id=LEAD_ID,
+            text=near_budget_instructions,
+            replied_message=heavy_replied,
+            knowledge_view=heavy_view,
+        ),
+        current_lead_id=LEAD_ID,
+        is_agent_live=lambda _aid: True,
+    )
+    assert ans_result.published is True
+    ans_pub = h["gw_outbox_js"].published[-1]
+    assert len(ans_pub.payload) <= MAX_FRAME_BYTES
+    ans_wire = json.loads(ans_pub.payload.decode("utf-8"))
+    assert "text_file" in ans_wire["body"]
+    assert "text" not in ans_wire["body"]
+    assert "knowledge_view" in ans_wire["body"]
+
+    ans_delivery = _verify_published(
+        ans_pub,
+        trust=h["trust_store"],
+        receiver=Receiver(h["installation"], TEAM, "agent", LEAD_ID, h["lead_id"].runtime),
+        scope=f"lead:{TEAM}",
+        now=h["clock"](),
+    )
+    assert await h["agent_bridge"].handle_inbox_delivery(ans_delivery) is ReplayStatus.NEW
+    admitted_answer = h["admitted_answers"][-1].envelope.msg_content
+    assert isinstance(admitted_answer, TaskQuery)
+    assert admitted_answer.message == near_budget_instructions
+    assert admitted_answer.knowledge_view == heavy_view
+    expected_query = TaskQuery(
+        task_query_id="q_kv_ans_1",
+        query_type=MessageMetaType.RESPONSE,
+        message=near_budget_instructions,
+        replied_message=heavy_replied,
+        knowledge_view=heavy_view,
+        parent_task_id="task_kv_inline_1",
+    )
+    assert answer_context_id(admitted_answer) == answer_context_id(expected_query)

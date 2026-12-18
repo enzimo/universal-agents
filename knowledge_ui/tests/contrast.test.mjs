@@ -1,0 +1,523 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const UI_DIR = path.resolve(TESTS_DIR, "..");
+const REPO_ROOT = path.resolve(UI_DIR, "..");
+
+const WORKSPACE_CSS_PATH = path.join(UI_DIR, "src", "styles", "workspace.css");
+const VL_CSS_PATH = path.join(REPO_ROOT, "visual_language", "visual_language.css");
+const REGISTRY_PATH = path.join(REPO_ROOT, "visual_language", "registry.json");
+
+const WCAG_AA_TEXT = 4.5;
+const WCAG_AAA_HIGH_CONTRAST = 7.0;
+
+/**
+ * Strip CSS block comments while preserving line structure.
+ */
+function stripCssComments(cssText) {
+  return cssText.replace(/\/\*[\s\S]*?\*\//g, "");
+}
+
+/**
+ * Parse `#rgb`, `#rrggbb`, `rgb(...)`, or `rgba(...)` into `[r, g, b]` in 0..255.
+ * Translucent colors are alpha-composited over `backdropRgb`.
+ */
+function parseCssColor(raw, backdropRgb = [255, 255, 255]) {
+  const value = String(raw || "").trim().toLowerCase();
+  if (value.startsWith("#")) {
+    let hex = value.slice(1);
+    if (hex.length === 3) {
+      hex = hex
+        .split("")
+        .map(ch => ch + ch)
+        .join("");
+    }
+    assert.equal(hex.length, 6, `Unsupported hex color: ${raw}`);
+    return [
+      parseInt(hex.slice(0, 2), 16),
+      parseInt(hex.slice(2, 4), 16),
+      parseInt(hex.slice(4, 6), 16),
+    ];
+  }
+  const match = value.match(
+    /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/,
+  );
+  if (match) {
+    const r = Number(match[1]);
+    const g = Number(match[2]);
+    const b = Number(match[3]);
+    const a = match[4] === undefined ? 1 : Number(match[4]);
+    return [
+      Math.round(r * a + backdropRgb[0] * (1 - a)),
+      Math.round(g * a + backdropRgb[1] * (1 - a)),
+      Math.round(b * a + backdropRgb[2] * (1 - a)),
+    ];
+  }
+  throw new Error(`Unsupported CSS color value: ${raw}`);
+}
+
+/**
+ * WCAG 2.1 relative luminance for an sRGB `[r, g, b]` triple (0..255).
+ */
+function relativeLuminance([r, g, b]) {
+  const linear = [r, g, b].map(channel => {
+    const s = channel / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+}
+
+/**
+ * WCAG 2.1 contrast ratio between two sRGB `[r, g, b]` triples.
+ */
+function contrastRatio(fgRgb, bgRgb) {
+  const l1 = relativeLuminance(fgRgb);
+  const l2 = relativeLuminance(bgRgb);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+/**
+ * Parse top-level and `@media`-nested CSS rule blocks as `{ media, selector, body }`.
+ */
+function parseRuleBlocks(cssText) {
+  const clean = stripCssComments(cssText);
+  const blocks = [];
+  let i = 0;
+  const len = clean.length;
+
+  function parseChunk(endIndex, media = null) {
+    while (i < endIndex) {
+      while (i < endIndex && /\s/.test(clean[i])) i += 1;
+      if (i >= endIndex) break;
+      const start = i;
+      const openBrace = clean.indexOf("{", i);
+      if (openBrace === -1 || openBrace >= endIndex) break;
+      const prelude = clean.slice(start, openBrace).trim().replace(/\s+/g, " ");
+      let depth = 1;
+      let j = openBrace + 1;
+      while (j < endIndex && depth > 0) {
+        if (clean[j] === "{") depth += 1;
+        else if (clean[j] === "}") depth -= 1;
+        j += 1;
+      }
+      const closeBrace = j - 1;
+      if (prelude.startsWith("@media")) {
+        i = openBrace + 1;
+        parseChunk(closeBrace, prelude);
+        i = j;
+      } else {
+        blocks.push({
+          media,
+          selector: prelude,
+          body: clean.slice(openBrace + 1, closeBrace),
+        });
+        i = j;
+      }
+    }
+  }
+
+  parseChunk(len, null);
+  return blocks;
+}
+
+function extractCustomProps(body) {
+  const props = {};
+  for (const match of body.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
+    props[match[1]] = match[2].trim();
+  }
+  return props;
+}
+
+function extractDeclarations(body) {
+  const decls = {};
+  for (const match of body.matchAll(/([a-z-]+)\s*:\s*([^;]+);/gi)) {
+    decls[match[1].toLowerCase()] = match[2].trim();
+  }
+  return decls;
+}
+
+function findBlock(blocks, predicate, label) {
+  const found = blocks.find(predicate);
+  assert.ok(found, `Expected CSS rule block for ${label}`);
+  return found;
+}
+
+test("workspace.css tokens meet WCAG AA (4.5:1) in Light/Dark and AAA (7:1) in High Contrast (F2, C53)", () => {
+  const cssText = fs.readFileSync(WORKSPACE_CSS_PATH, "utf8");
+  const blocks = parseRuleBlocks(cssText);
+
+  const modeSelectors = [
+    {
+      name: "light",
+      selector: ':root, :root[data-color-mode="light"]',
+      minPrimary: WCAG_AA_TEXT,
+    },
+    {
+      name: "dark",
+      selector: ':root[data-color-mode="dark"]',
+      minPrimary: WCAG_AA_TEXT,
+    },
+    {
+      name: "light-high-contrast",
+      selector: ':root[data-vl-contrast="high"]',
+      minPrimary: WCAG_AAA_HIGH_CONTRAST,
+    },
+    {
+      name: "dark-high-contrast",
+      selector: ':root[data-color-mode="dark"][data-vl-contrast="high"]',
+      minPrimary: WCAG_AAA_HIGH_CONTRAST,
+    },
+  ];
+
+  for (const mode of modeSelectors) {
+    const block = findBlock(
+      blocks,
+      b => b.media === null && b.selector === mode.selector,
+      `workspace.css ${mode.name}`,
+    );
+    const tokens = extractCustomProps(block.body);
+    const bg = parseCssColor(tokens["--kb-bg"]);
+    const surface = parseCssColor(tokens["--kb-surface"], bg);
+    const surfaceMuted = parseCssColor(tokens["--kb-surface-muted"], surface);
+    const ink = parseCssColor(tokens["--kb-ink"]);
+    const inkMuted = parseCssColor(tokens["--kb-ink-muted"]);
+    const accent = parseCssColor(tokens["--kb-accent"]);
+    const onAccent = parseCssColor(tokens["--kb-on-accent"]);
+    const accentSoft = parseCssColor(tokens["--kb-accent-soft"], surface);
+
+    const primaryPairs = [
+      ["--kb-on-accent on --kb-accent", onAccent, accent],
+      ["--kb-accent on --kb-accent-soft", accent, accentSoft],
+      ["--kb-ink on --kb-bg", ink, bg],
+      ["--kb-ink on --kb-surface", ink, surface],
+      ["--kb-ink on --kb-surface-muted (off switch thumb)", ink, surfaceMuted],
+      ["--kb-ink-muted on --kb-bg", inkMuted, bg],
+      ["--kb-ink-muted on --kb-surface", inkMuted, surface],
+    ];
+    for (const [pairLabel, fg, backdrop] of primaryPairs) {
+      const ratio = contrastRatio(fg, backdrop);
+      assert.ok(
+        ratio >= mode.minPrimary,
+        `workspace.css [${mode.name}] ${pairLabel} contrast ${ratio.toFixed(2)}:1 < ${mode.minPrimary}:1`,
+      );
+    }
+
+    const semanticPairs = [
+      ["--kb-redlink on --kb-redlink-bg", tokens["--kb-redlink"], tokens["--kb-redlink-bg"]],
+      ["--kb-danger on --kb-danger-bg", tokens["--kb-danger"], tokens["--kb-danger-bg"]],
+      ["--kb-warn on --kb-warn-bg", tokens["--kb-warn"], tokens["--kb-warn-bg"]],
+      ["--kb-ok on --kb-ok-bg", tokens["--kb-ok"], tokens["--kb-ok-bg"]],
+    ];
+    for (const [pairLabel, fgToken, bgToken] of semanticPairs) {
+      const ratio = contrastRatio(parseCssColor(fgToken), parseCssColor(bgToken, surface));
+      assert.ok(
+        ratio >= WCAG_AA_TEXT,
+        `workspace.css [${mode.name}] ${pairLabel} contrast ${ratio.toFixed(2)}:1 < ${WCAG_AA_TEXT}:1`,
+      );
+    }
+  }
+});
+
+test("workspace.css accent controls and switch thumbs use semantic tokens without hardcoded white (F2, C53)", () => {
+  const cssText = fs.readFileSync(WORKSPACE_CSS_PATH, "utf8");
+  const blocks = parseRuleBlocks(cssText);
+
+  const requiredOnAccentForeground = [
+    ".kb-ask-bubble",
+    ".kb-ask-send-btn",
+    ".kb-btn-primary",
+    ".kb-sel-ask-btn",
+    ".kb-ask-avatar",
+  ];
+  for (const selector of requiredOnAccentForeground) {
+    const block = findBlock(blocks, b => b.selector === selector, selector);
+    const decls = extractDeclarations(block.body);
+    assert.equal(decls.background, "var(--kb-accent)", `${selector} must fill with var(--kb-accent)`);
+    assert.equal(decls.color, "var(--kb-on-accent)", `${selector} must set color: var(--kb-on-accent)`);
+  }
+
+  const requiredOnSwitchTracks = [
+    ".kb-pref-switch.is-on .kb-pref-switch-track",
+    ".kb-ask-share-switch.is-on .kb-ask-switch-track",
+  ];
+  for (const selector of requiredOnSwitchTracks) {
+    const block = findBlock(blocks, b => b.selector === selector, selector);
+    const decls = extractDeclarations(block.body);
+    assert.equal(decls.background, "var(--kb-accent)", `${selector} must set background: var(--kb-accent)`);
+  }
+
+  const requiredOnSwitchThumbs = [
+    ".kb-pref-switch.is-on .kb-pref-switch-track::after",
+    ".kb-ask-share-switch.is-on .kb-ask-switch-track::after",
+  ];
+  for (const selector of requiredOnSwitchThumbs) {
+    const block = findBlock(blocks, b => b.selector === selector, selector);
+    const decls = extractDeclarations(block.body);
+    assert.equal(decls.background, "var(--kb-on-accent)", `${selector} must set background: var(--kb-on-accent)`);
+  }
+
+  const requiredOffSwitchTracks = [
+    ".kb-pref-switch-track",
+    ".kb-ask-switch-track",
+  ];
+  for (const selector of requiredOffSwitchTracks) {
+    const block = findBlock(blocks, b => b.selector === selector, selector);
+    const decls = extractDeclarations(block.body);
+    assert.equal(decls.background, "var(--kb-surface-muted)", `${selector} must set background: var(--kb-surface-muted)`);
+  }
+
+  const requiredOffSwitchThumbs = [
+    ".kb-pref-switch-track::after",
+    ".kb-ask-switch-track::after",
+  ];
+  for (const selector of requiredOffSwitchThumbs) {
+    const block = findBlock(blocks, b => b.selector === selector, selector);
+    const decls = extractDeclarations(block.body);
+    assert.equal(decls.background, "var(--kb-ink)", `${selector} must set background: var(--kb-ink)`);
+  }
+
+  // No rule outside :root token definitions should hardcode white foreground/background colors.
+  for (const block of blocks) {
+    if (block.selector.startsWith(":root")) continue;
+    const decls = extractDeclarations(block.body);
+    for (const prop of ["color", "background", "background-color"]) {
+      const val = decls[prop];
+      if (!val) continue;
+      assert.doesNotMatch(
+        val,
+        /(?:#fff(?:fff)?\b|\bwhite\b)/i,
+        `workspace.css rule '${block.selector}' hardcodes white in '${prop}: ${val}'`,
+      );
+    }
+  }
+});
+
+test("visual_language.css passes WCAG AA (4.5:1) across all 11 styles x 13 accents x Light/Dark and AAA (7:1) in High Contrast (F11, F15, C53)", () => {
+  const registry = JSON.parse(fs.readFileSync(REGISTRY_PATH, "utf8"));
+  const cssText = fs.readFileSync(VL_CSS_PATH, "utf8");
+  const blocks = parseRuleBlocks(cssText);
+
+  const styleTokens = { light: {}, dark: {} };
+  for (const styleName of Object.keys(registry.styles)) {
+    const lightBlock = findBlock(
+      blocks,
+      b => b.media === null && b.selector === `[data-vl-style="${styleName}"]`,
+      `style ${styleName} (light)`,
+    );
+    const darkBlock = findBlock(
+      blocks,
+      b =>
+        b.media === null &&
+        b.selector ===
+          `:is([data-color-mode="dark"] [data-vl-style="${styleName}"], [data-color-mode="dark"][data-vl-style="${styleName}"])`,
+      `style ${styleName} (dark)`,
+    );
+    const systemDarkBlock = findBlock(
+      blocks,
+      b =>
+        b.media === "@media (prefers-color-scheme: dark)" &&
+        b.selector ===
+          `:is([data-color-mode="system"] [data-vl-style="${styleName}"], [data-color-mode="system"][data-vl-style="${styleName}"])`,
+      `style ${styleName} (system dark)`,
+    );
+    const lightProps = extractCustomProps(lightBlock.body);
+    const darkProps = extractCustomProps(darkBlock.body);
+    const systemDarkProps = extractCustomProps(systemDarkBlock.body);
+    assert.equal(
+      systemDarkProps["--vl-bg"],
+      darkProps["--vl-bg"],
+      `style ${styleName} system dark --vl-bg must match explicit dark`,
+    );
+    assert.equal(
+      systemDarkProps["--vl-surface"],
+      darkProps["--vl-surface"],
+      `style ${styleName} system dark --vl-surface must match explicit dark`,
+    );
+    styleTokens.light[styleName] = lightProps;
+    styleTokens.dark[styleName] = darkProps;
+  }
+
+  const accentTokens = { light: {}, dark: {} };
+  for (const [accentName, meta] of Object.entries(registry.accents)) {
+    const lightBlock = findBlock(
+      blocks,
+      b => b.media === null && b.selector === `[data-vl-accent="${accentName}"]`,
+      `accent ${accentName} (light)`,
+    );
+    const darkBlock = findBlock(
+      blocks,
+      b =>
+        b.media === null &&
+        b.selector ===
+          `:is([data-color-mode="dark"] [data-vl-accent="${accentName}"], [data-color-mode="dark"][data-vl-accent="${accentName}"])`,
+      `accent ${accentName} (dark)`,
+    );
+    const systemDarkBlock = findBlock(
+      blocks,
+      b =>
+        b.media === "@media (prefers-color-scheme: dark)" &&
+        b.selector ===
+          `:is([data-color-mode="system"] [data-vl-accent="${accentName}"], [data-color-mode="system"][data-vl-accent="${accentName}"])`,
+      `accent ${accentName} (system dark)`,
+    );
+    const lightProps = extractCustomProps(lightBlock.body);
+    const darkProps = extractCustomProps(darkBlock.body);
+    const systemDarkProps = extractCustomProps(systemDarkBlock.body);
+
+    // Registry and CSS stay in lockstep on fill and on-accent colors.
+    assert.equal(
+      lightProps["--vl-acc"].toLowerCase(),
+      meta.hex.toLowerCase(),
+      `registry.json hex must match visual_language.css --vl-acc for ${accentName}`,
+    );
+    assert.equal(
+      lightProps["--vl-on-acc"].toLowerCase(),
+      meta.on_accent.toLowerCase(),
+      `registry.json on_accent must match visual_language.css --vl-on-acc for ${accentName}`,
+    );
+    assert.equal(
+      systemDarkProps["--vl-link"],
+      darkProps["--vl-link"],
+      `accent ${accentName} system dark --vl-link must match explicit dark`,
+    );
+
+    const onAccRatio = contrastRatio(
+      parseCssColor(lightProps["--vl-on-acc"]),
+      parseCssColor(lightProps["--vl-acc"]),
+    );
+    assert.ok(
+      onAccRatio >= WCAG_AA_TEXT,
+      `accent ${accentName}: --vl-on-acc on --vl-acc contrast ${onAccRatio.toFixed(2)}:1 < ${WCAG_AA_TEXT}:1`,
+    );
+
+    accentTokens.light[accentName] = lightProps;
+    accentTokens.dark[accentName] = { ...lightProps, ...darkProps };
+  }
+
+  // Generated-site integration tokens (--verify, --warn) in light and dark modes (F15).
+  const siteLightBlock = findBlock(
+    blocks,
+    b =>
+      b.media === null &&
+      b.selector.includes("html:root[data-vl-style]") &&
+      b.selector.includes('html:root[data-color-mode="light"][data-vl-style]'),
+    "generated-site light integration tokens",
+  );
+  const siteDarkBlock = findBlock(
+    blocks,
+    b => b.media === null && b.selector === 'html:root[data-color-mode="dark"][data-vl-style]',
+    "generated-site dark integration tokens",
+  );
+  const siteTokens = {
+    light: extractCustomProps(siteLightBlock.body),
+    dark: extractCustomProps(siteDarkBlock.body),
+  };
+
+  let checkedStyleAccentModes = 0;
+  for (const styleName of Object.keys(registry.styles)) {
+    for (const mode of ["light", "dark"]) {
+      const st = styleTokens[mode][styleName];
+      const bg = parseCssColor(st["--vl-bg"]);
+      const surface = parseCssColor(st["--vl-surface"], bg);
+      const ink = parseCssColor(st["--vl-ink"]);
+
+      for (const [surfaceName, backdrop] of [
+        ["--vl-bg", bg],
+        ["--vl-surface", surface],
+      ]) {
+        const inkRatio = contrastRatio(ink, backdrop);
+        assert.ok(
+          inkRatio >= WCAG_AA_TEXT,
+          `${styleName}/${mode}: --vl-ink on ${surfaceName} contrast ${inkRatio.toFixed(2)}:1 < ${WCAG_AA_TEXT}:1`,
+        );
+
+        for (const siteVar of ["--verify", "--warn"]) {
+          const siteFg = parseCssColor(siteTokens[mode][siteVar]);
+          const siteRatio = contrastRatio(siteFg, backdrop);
+          assert.ok(
+            siteRatio >= WCAG_AA_TEXT,
+            `${styleName}/${mode}: generated-site ${siteVar} on ${surfaceName} contrast ${siteRatio.toFixed(2)}:1 < ${WCAG_AA_TEXT}:1`,
+          );
+        }
+      }
+
+      for (const accentName of Object.keys(registry.accents)) {
+        const ac = accentTokens[mode][accentName];
+        const link = parseCssColor(ac["--vl-link"]);
+        for (const [surfaceName, backdrop] of [
+          ["--vl-bg", bg],
+          ["--vl-surface", surface],
+        ]) {
+          const linkRatio = contrastRatio(link, backdrop);
+          assert.ok(
+            linkRatio >= WCAG_AA_TEXT,
+            `${styleName}/${accentName}/${mode}: --vl-link on ${surfaceName} contrast ${linkRatio.toFixed(2)}:1 < ${WCAG_AA_TEXT}:1`,
+          );
+        }
+        checkedStyleAccentModes += 1;
+      }
+    }
+  }
+  assert.equal(checkedStyleAccentModes, 11 * 13 * 2);
+
+  // High contrast overrides in light and dark modes (WCAG AAA 7:1).
+  const hcLightBlock = findBlock(
+    blocks,
+    b =>
+      b.media === null &&
+      b.selector.includes('[data-vl-contrast="high"] [data-vl-style][data-vl-accent]') &&
+      !b.selector.includes("data-color-mode"),
+    "visual_language.css high-contrast light",
+  );
+  const hcDarkBlock = findBlock(
+    blocks,
+    b =>
+      b.media === null &&
+      b.selector.includes('[data-color-mode="dark"][data-vl-contrast="high"] [data-vl-style][data-vl-accent]'),
+    "visual_language.css high-contrast dark",
+  );
+  const hcSystemDarkBlock = findBlock(
+    blocks,
+    b =>
+      b.media === "@media (prefers-color-scheme: dark)" &&
+      b.selector.includes('[data-color-mode="system"][data-vl-contrast="high"] [data-vl-style][data-vl-accent]'),
+    "visual_language.css high-contrast system dark",
+  );
+
+  for (const [hcName, hcBlock] of [
+    ["high-contrast light", hcLightBlock],
+    ["high-contrast dark", hcDarkBlock],
+    ["high-contrast system dark", hcSystemDarkBlock],
+  ]) {
+    const props = extractCustomProps(hcBlock.body);
+    const bg = parseCssColor(props["--vl-bg"]);
+    const surface = parseCssColor(props["--vl-surface"], bg);
+    const acc = parseCssColor(props["--vl-acc"]);
+    const onAcc = parseCssColor(props["--vl-on-acc"]);
+    const onAccRatio = contrastRatio(onAcc, acc);
+    assert.ok(
+      onAccRatio >= WCAG_AAA_HIGH_CONTRAST,
+      `${hcName}: --vl-on-acc on --vl-acc contrast ${onAccRatio.toFixed(2)}:1 < ${WCAG_AAA_HIGH_CONTRAST}:1`,
+    );
+
+    for (const fgVar of ["--vl-ink", "--vl-muted", "--vl-link", "--vl-red"]) {
+      const fg = parseCssColor(props[fgVar]);
+      for (const [surfaceName, backdrop] of [
+        ["--vl-bg", bg],
+        ["--vl-surface", surface],
+      ]) {
+        const ratio = contrastRatio(fg, backdrop);
+        assert.ok(
+          ratio >= WCAG_AAA_HIGH_CONTRAST,
+          `${hcName}: ${fgVar} on ${surfaceName} contrast ${ratio.toFixed(2)}:1 < ${WCAG_AAA_HIGH_CONTRAST}:1`,
+        );
+      }
+    }
+  }
+});

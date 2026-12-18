@@ -52,6 +52,7 @@ from ua_kernel.gateway_domain.request_state import (
 )
 from ua_kernel.gateway_domain.sessions import (
     ParallelSettingOutcome,
+    SessionAliasAlreadyExistsError,
     SessionConversationListRecord,
     SessionConversationRecord,
     SessionListRecord,
@@ -366,6 +367,16 @@ class GatewayStateRepository(
     ) -> list[SessionSearchRecord]: ...
 
     def get_session_by_alias(self, session_alias: str) -> Optional[SessionRecord]: ...
+
+    def find_web_chat_session_by_alias_prefix(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        channel_name: str,
+        chat_id: str,
+        alias_prefix: str,
+        include_archived: bool = True,
+    ) -> Optional[SessionRecord]: ...
 
     def resolve_session_reference(
         self,
@@ -2449,6 +2460,61 @@ class _RelationalGatewayStateRepository:
             return None
         return SessionRecord(**dict(row))
 
+    def find_web_chat_session_by_alias_prefix(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        channel_name: str,
+        chat_id: str,
+        alias_prefix: str,
+        include_archived: bool = True,
+    ) -> Optional[SessionRecord]:
+        """Find one owner's Web Chat session whose alias equals or starts with ``alias_prefix``.
+
+        Searches all of that person's sessions on the given channel/chat without
+        the 100-thread list cap, optionally including archived sessions. Active
+        sessions take precedence over archived ones, then most recently updated.
+        """
+
+        bind = self._dialect.bind
+        status_filter = "" if include_archived else "AND status = 'active'"
+        escaped = (
+            alias_prefix.replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        prefix_with_sep = f"{escaped} · %"
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT {_SESSION_COLUMNS}
+                FROM gateway_sessions
+                WHERE owner_canonical_user_id = {bind}
+                  AND channel_name = {bind}
+                  AND chat_id = {bind}
+                  AND (
+                      lower(session_alias) = lower({bind})
+                      OR lower(session_alias) LIKE lower({bind}) ESCAPE '\\'
+                  )
+                  {status_filter}
+                ORDER BY
+                    CASE WHEN status = 'active' THEN 0 ELSE 1 END ASC,
+                    updated_at DESC,
+                    session_key ASC
+                LIMIT 1
+                """,
+                (
+                    owner_canonical_user_id,
+                    channel_name,
+                    chat_id,
+                    alias_prefix,
+                    prefix_with_sep,
+                ),
+            ).fetchone()
+        if not row:
+            return None
+        return SessionRecord(**dict(row))
+
     def resolve_session_reference(
         self,
         reference: str,
@@ -2512,47 +2578,52 @@ class _RelationalGatewayStateRepository:
         # A new or re-created session starts with Run concurrently on; the
         # person can turn it off in Web Chat with ``set_session_parallel``.
         now = utc_now_iso()
-        with self._connect() as conn:
-            conn.execute(
-                f"""
-                INSERT INTO gateway_sessions
-                (
-                    session_key, session_alias, conversation_id, last_task_id, manager_agent_id,
-                    channel_name, user_id, chat_id, thread_id, owner_canonical_user_id,
-                    status, created_at, updated_at, parallel_thread
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    f"""
+                    INSERT INTO gateway_sessions
+                    (
+                        session_key, session_alias, conversation_id, last_task_id, manager_agent_id,
+                        channel_name, user_id, chat_id, thread_id, owner_canonical_user_id,
+                        status, created_at, updated_at, parallel_thread
+                    )
+                    VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, NULL, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, 1)
+                    ON CONFLICT(session_key) DO UPDATE SET
+                        session_alias = excluded.session_alias,
+                        conversation_id = excluded.conversation_id,
+                        last_task_id = NULL,
+                        manager_agent_id = excluded.manager_agent_id,
+                        channel_name = excluded.channel_name,
+                        user_id = excluded.user_id,
+                        chat_id = excluded.chat_id,
+                        thread_id = excluded.thread_id,
+                        owner_canonical_user_id = excluded.owner_canonical_user_id,
+                        status = excluded.status,
+                        created_at = excluded.created_at,
+                        updated_at = excluded.updated_at,
+                        parallel_thread = 1
+                    """,
+                    (
+                        session_key,
+                        session_alias,
+                        conversation_id,
+                        manager_agent_id,
+                        channel_name,
+                        user_id,
+                        chat_id,
+                        thread_id,
+                        owner_canonical_user_id,
+                        status,
+                        now,
+                        now,
+                    ),
                 )
-                VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, NULL, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, 1)
-                ON CONFLICT(session_key) DO UPDATE SET
-                    session_alias = excluded.session_alias,
-                    conversation_id = excluded.conversation_id,
-                    last_task_id = NULL,
-                    manager_agent_id = excluded.manager_agent_id,
-                    channel_name = excluded.channel_name,
-                    user_id = excluded.user_id,
-                    chat_id = excluded.chat_id,
-                    thread_id = excluded.thread_id,
-                    owner_canonical_user_id = excluded.owner_canonical_user_id,
-                    status = excluded.status,
-                    created_at = excluded.created_at,
-                    updated_at = excluded.updated_at,
-                    parallel_thread = 1
-                """,
-                (
-                    session_key,
-                    session_alias,
-                    conversation_id,
-                    manager_agent_id,
-                    channel_name,
-                    user_id,
-                    chat_id,
-                    thread_id,
-                    owner_canonical_user_id,
-                    status,
-                    now,
-                    now,
-                ),
-            )
-            conn.commit()
+                conn.commit()
+        except Exception as exc:
+            if session_alias is not None and self._is_integrity_error(exc):
+                raise SessionAliasAlreadyExistsError(session_alias) from exc
+            raise
         if channel_name and user_id and chat_id:
             self.set_active_session_for_channel(
                 channel_name=channel_name,
@@ -2777,16 +2848,21 @@ class _RelationalGatewayStateRepository:
             )
 
     def set_session_alias(self, session_key: str, session_alias: Optional[str]) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                f"""
-                UPDATE gateway_sessions
-                SET session_alias = {self._dialect.bind}, updated_at = {self._dialect.bind}
-                WHERE session_key = {self._dialect.bind}
-                """,
-                (session_alias, utc_now_iso(), session_key),
-            )
-            conn.commit()
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    f"""
+                    UPDATE gateway_sessions
+                    SET session_alias = {self._dialect.bind}, updated_at = {self._dialect.bind}
+                    WHERE session_key = {self._dialect.bind}
+                    """,
+                    (session_alias, utc_now_iso(), session_key),
+                )
+                conn.commit()
+        except Exception as exc:
+            if session_alias is not None and self._is_integrity_error(exc):
+                raise SessionAliasAlreadyExistsError(session_alias) from exc
+            raise
 
     def set_session_status(self, session_key: str, status: str) -> bool:
         with self._connect() as conn:

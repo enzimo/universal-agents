@@ -1,7 +1,7 @@
 # X and Hugging Face
 
 Both maintained Docker images include `xurl` 1.3.1 and the `hf` executable from
-the hash-locked `huggingface-hub` 1.28.0 package. Agents with skills enabled
+the hash-locked `huggingface-hub` 2.8.0 package. Agents with skills enabled
 discover the bundled `xurl` and `hf-cli` skills. Copies with matching names in
 `control/skills` retain precedence.
 

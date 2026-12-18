@@ -16,7 +16,7 @@
     {
       "filename": "SecureBrokerRuntimeManifestV1.schema.json",
       "model": "SecureBrokerRuntimeManifestV1",
-      "sha256": "32e087c5b3a19e9a4184e5d5766f7f2f89c82b4fe8ab610934d2ff2daeee9d0f"
+      "sha256": "7d2ffdaa89fd610b941545d16098588f1bbde177565a0166720b7f9e3106fe88"
     },
     {
       "filename": "ExecutionControllerRuntimeManifestV1.schema.json",

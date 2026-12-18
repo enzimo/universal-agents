@@ -1,0 +1,449 @@
+{
+  "version": 1,
+  "sanitizer_note": "In /knowledge (checkpoint 6c), sanitizer.mjs must keep ALLOW_ARIA_ATTR false globally and allowlist only aria-hidden=\"true\" on elements carrying data-vl-part=\"mark\" (checklist marks), then compare expected_html after sanitizing (C32).",
+  "valid_cases": [
+    {
+      "id": "callout-warning-escaped",
+      "kind": "callout",
+      "source": "tone: warning\ntitle: \"Freeze & verify <script>\"\nbody: \"Do not merge until checks pass — 'green' means all suites.\"\n",
+      "expected_data": {
+        "tone": "warning",
+        "title": "Freeze & verify <script>",
+        "body": "Do not merge until checks pass — 'green' means all suites."
+      },
+      "expected_html": "<aside data-vl-component=\"callout\" data-vl-tone=\"warning\" role=\"note\"><p data-vl-part=\"title\"><span data-vl-part=\"tone\">Warning: </span><strong>Freeze &amp; verify &lt;script&gt;</strong></p><p data-vl-part=\"body\">Do not merge until checks pass — &#39;green&#39; means all suites.</p></aside>"
+    },
+    {
+      "id": "infobox-with-status-and-yaml11-traps",
+      "kind": "infobox",
+      "source": "﻿# Info card with YAML 1.1 scalar traps\r\ntitle: At a glance\r\nrows:\r\n  - label: Owner\r\n    value: Platform team\r\n  - label: Reviewed\r\n    value: 2024-01-15\r\n  - label: Window\r\n    value: 12:30\r\n  - label: Approved\r\n    value: yes\r\n  - label: Status\r\n    value: Current\r\n    status: current\r\n",
+      "expected_data": {
+        "title": "At a glance",
+        "rows": [
+          {
+            "label": "Owner",
+            "value": "Platform team"
+          },
+          {
+            "label": "Reviewed",
+            "value": "2024-01-15"
+          },
+          {
+            "label": "Window",
+            "value": "12:30"
+          },
+          {
+            "label": "Approved",
+            "value": "yes"
+          },
+          {
+            "label": "Status",
+            "value": "Current",
+            "status": "current"
+          }
+        ]
+      },
+      "expected_html": "<aside data-vl-component=\"infobox\"><p data-vl-part=\"title\">At a glance</p><dl data-vl-part=\"rows\"><dt data-vl-part=\"label\">Owner</dt><dd data-vl-part=\"value\">Platform team</dd><dt data-vl-part=\"label\">Reviewed</dt><dd data-vl-part=\"value\">2024-01-15</dd><dt data-vl-part=\"label\">Window</dt><dd data-vl-part=\"value\">12:30</dd><dt data-vl-part=\"label\">Approved</dt><dd data-vl-part=\"value\">yes</dd><dt data-vl-part=\"label\">Status</dt><dd data-vl-part=\"value\" data-vl-status=\"current\">Current <span data-vl-part=\"status\">Current</span></dd></dl></aside>"
+    },
+    {
+      "id": "figure-base64-png",
+      "kind": "figure",
+      "source": "src: data:image/png;base64,iVBORw0KGgo=\nalt: Rollout topology\ncaption: Figure 1 — Canary stages.\n",
+      "expected_data": {
+        "src": "data:image/png;base64,iVBORw0KGgo=",
+        "alt": "Rollout topology",
+        "caption": "Figure 1 — Canary stages."
+      },
+      "expected_html": "<figure data-vl-component=\"figure\"><img src=\"data:image/png;base64,iVBORw0KGgo=\" alt=\"Rollout topology\" data-vl-part=\"image\"><figcaption data-vl-part=\"caption\">Figure 1 — Canary stages.</figcaption></figure>",
+      "expected_offline_html": "<figure data-vl-component=\"figure\" data-vl-offline=\"true\"><p data-vl-part=\"placeholder\">Image: Rollout topology</p><figcaption data-vl-part=\"caption\">Figure 1 — Canary stages.</figcaption></figure>"
+    },
+    {
+      "id": "pullquote-with-attribution",
+      "kind": "pullquote",
+      "source": "quote: A release is a promise; the gate is how we keep it.\nattribution: Platform engineering\nrole: Release handbook\n",
+      "expected_data": {
+        "quote": "A release is a promise; the gate is how we keep it.",
+        "attribution": "Platform engineering",
+        "role": "Release handbook"
+      },
+      "expected_html": "<blockquote data-vl-component=\"pullquote\"><p data-vl-part=\"quote\">A release is a promise; the gate is how we keep it.</p><footer data-vl-part=\"attribution\"><strong data-vl-part=\"author\">Platform engineering</strong><span data-vl-part=\"role\">Release handbook</span></footer></blockquote>"
+    },
+    {
+      "id": "stats-with-time-and-underscore-strings",
+      "kind": "stats",
+      "source": "columns: 3\nitems:\n  - label: Cutoff\n    value: 12:30\n    detail: UTC daily\n  - label: Throughput\n    value: 1_000\n    detail: req/s\n    trend: up\n  - label: Batch code\n    value: 010\n    trend: flat\n",
+      "expected_data": {
+        "columns": 3,
+        "items": [
+          {
+            "label": "Cutoff",
+            "value": "12:30",
+            "detail": "UTC daily"
+          },
+          {
+            "label": "Throughput",
+            "value": "1_000",
+            "detail": "req/s",
+            "trend": "up"
+          },
+          {
+            "label": "Batch code",
+            "value": "010",
+            "trend": "flat"
+          }
+        ]
+      },
+      "expected_html": "<div data-vl-component=\"stats\" data-vl-cols=\"3\"><div data-vl-part=\"item\"><span data-vl-part=\"label\">Cutoff</span><strong data-vl-part=\"value\">12:30</strong><span data-vl-part=\"detail\">UTC daily</span></div><div data-vl-part=\"item\" data-vl-trend=\"up\"><span data-vl-part=\"label\">Throughput</span><strong data-vl-part=\"value\">1_000</strong><span data-vl-part=\"detail\">req/s</span></div><div data-vl-part=\"item\" data-vl-trend=\"flat\"><span data-vl-part=\"label\">Batch code</span><strong data-vl-part=\"value\">010</strong></div></div>"
+    },
+    {
+      "id": "cards-with-external-and-relative-links",
+      "kind": "cards",
+      "source": "columns: 2\nitems:\n  - eyebrow: Guide\n    title: CI pipeline\n    body: Checks run on every pull request.\n    href: /knowledge?space=team&page=ci-pipeline\n    link_label: Open guide\n  - title: Status page\n    body: External uptime feed.\n    href: https://status.example.org/uptime\n    link_label: View status\n",
+      "expected_data": {
+        "columns": 2,
+        "items": [
+          {
+            "eyebrow": "Guide",
+            "title": "CI pipeline",
+            "body": "Checks run on every pull request.",
+            "href": "/knowledge?space=team&page=ci-pipeline",
+            "link_label": "Open guide"
+          },
+          {
+            "title": "Status page",
+            "body": "External uptime feed.",
+            "href": "https://status.example.org/uptime",
+            "link_label": "View status"
+          }
+        ]
+      },
+      "expected_html": "<div data-vl-component=\"cards\" data-vl-cols=\"2\"><section data-vl-part=\"card\"><span data-vl-part=\"eyebrow\">Guide</span><p data-vl-part=\"title\">CI pipeline</p><p data-vl-part=\"body\">Checks run on every pull request.</p><p data-vl-part=\"link\"><a href=\"/knowledge?space=team&amp;page=ci-pipeline\">Open guide</a></p></section><section data-vl-part=\"card\"><p data-vl-part=\"title\">Status page</p><p data-vl-part=\"body\">External uptime feed.</p><p data-vl-part=\"link\"><a href=\"https://status.example.org/uptime\" rel=\"noopener noreferrer\">View status</a></p></section></div>"
+    },
+    {
+      "id": "steps-basic",
+      "kind": "steps",
+      "source": "title: Release sequence\nitems:\n  - title: Freeze branch\n    body: Announce the freeze in the channel.\n  - title: Push signed tag\n    body: Tag the verified commit.\n    detail: Triggers build and docs jobs.\n",
+      "expected_data": {
+        "title": "Release sequence",
+        "items": [
+          {
+            "title": "Freeze branch",
+            "body": "Announce the freeze in the channel."
+          },
+          {
+            "title": "Push signed tag",
+            "body": "Tag the verified commit.",
+            "detail": "Triggers build and docs jobs."
+          }
+        ]
+      },
+      "expected_html": "<section data-vl-component=\"steps\"><p data-vl-part=\"title\">Release sequence</p><ol data-vl-part=\"list\"><li data-vl-part=\"step\"><strong data-vl-part=\"step-title\">Freeze branch</strong><p data-vl-part=\"step-body\">Announce the freeze in the channel.</p></li><li data-vl-part=\"step\"><strong data-vl-part=\"step-title\">Push signed tag</strong><p data-vl-part=\"step-body\">Tag the verified commit.</p><p data-vl-part=\"step-detail\">Triggers build and docs jobs.</p></li></ol></section>"
+    },
+    {
+      "id": "timeline-with-iso-date",
+      "kind": "timeline",
+      "source": "title: Rollout milestones\nitems:\n  - date: 2024-01-15\n    title: Canary started\n    body: Routed 5% traffic.\n    status: done\n  - date: 2024-01-16\n    title: Full rollout\n    status: current\n",
+      "expected_data": {
+        "title": "Rollout milestones",
+        "items": [
+          {
+            "date": "2024-01-15",
+            "title": "Canary started",
+            "body": "Routed 5% traffic.",
+            "status": "done"
+          },
+          {
+            "date": "2024-01-16",
+            "title": "Full rollout",
+            "status": "current"
+          }
+        ]
+      },
+      "expected_html": "<section data-vl-component=\"timeline\"><p data-vl-part=\"title\">Rollout milestones</p><ol data-vl-part=\"list\"><li data-vl-part=\"entry\" data-vl-status=\"done\"><time data-vl-part=\"date\">2024-01-15</time> <span data-vl-part=\"status\">Done</span><strong data-vl-part=\"entry-title\">Canary started</strong><p data-vl-part=\"entry-body\">Routed 5% traffic.</p></li><li data-vl-part=\"entry\" data-vl-status=\"current\"><time data-vl-part=\"date\">2024-01-16</time> <span data-vl-part=\"status\">Current</span><strong data-vl-part=\"entry-title\">Full rollout</strong></li></ol></section>"
+    },
+    {
+      "id": "comparison-matrix",
+      "kind": "comparison",
+      "source": "caption: Storage modes\ncolumns: [SQLite, PostgreSQL]\nrows:\n  - label: Setup\n    values: [Zero config, Managed server]\n  - label: High availability\n    values: [no, yes]\n",
+      "expected_data": {
+        "caption": "Storage modes",
+        "columns": [
+          "SQLite",
+          "PostgreSQL"
+        ],
+        "rows": [
+          {
+            "label": "Setup",
+            "values": [
+              "Zero config",
+              "Managed server"
+            ]
+          },
+          {
+            "label": "High availability",
+            "values": [
+              "no",
+              "yes"
+            ]
+          }
+        ]
+      },
+      "expected_html": "<div data-vl-component=\"comparison\"><table data-vl-part=\"table\"><caption data-vl-part=\"caption\">Storage modes</caption><thead><tr><td data-vl-part=\"corner\"></td><th scope=\"col\" data-vl-part=\"column\">SQLite</th><th scope=\"col\" data-vl-part=\"column\">PostgreSQL</th></tr></thead><tbody><tr><th scope=\"row\" data-vl-part=\"row-label\">Setup</th><td data-vl-part=\"cell\">Zero config</td><td data-vl-part=\"cell\">Managed server</td></tr><tr><th scope=\"row\" data-vl-part=\"row-label\">High availability</th><td data-vl-part=\"cell\">no</td><td data-vl-part=\"cell\">yes</td></tr></tbody></table></div>"
+    },
+    {
+      "id": "checklist-with-explicit-booleans",
+      "kind": "checklist",
+      "source": "title: Before tagging\nitems:\n  - text: Run upgrade checks\n    checked: true\n  - text: Read release notes\n    checked: false\n    note: Owner sign-off required\n",
+      "expected_data": {
+        "title": "Before tagging",
+        "items": [
+          {
+            "text": "Run upgrade checks",
+            "checked": true
+          },
+          {
+            "text": "Read release notes",
+            "checked": false,
+            "note": "Owner sign-off required"
+          }
+        ]
+      },
+      "expected_html": "<section data-vl-component=\"checklist\"><p data-vl-part=\"title\">Before tagging</p><ul data-vl-part=\"list\"><li data-vl-part=\"item\" data-vl-checked=\"true\"><span data-vl-part=\"box\"><span data-vl-part=\"mark\" aria-hidden=\"true\">✓</span><span data-vl-part=\"state\">Done: </span></span> <span data-vl-part=\"text\">Run upgrade checks</span></li><li data-vl-part=\"item\" data-vl-checked=\"false\"><span data-vl-part=\"box\"><span data-vl-part=\"mark\" aria-hidden=\"true\">☐</span><span data-vl-part=\"state\">Not done: </span></span> <span data-vl-part=\"text\">Read release notes</span><span data-vl-part=\"note\"><span data-vl-part=\"note-sep\"> — </span>Owner sign-off required</span></li></ul></section>"
+    },
+    {
+      "id": "callout-preserves-nbsp-boundaries",
+      "kind": "callout",
+      "source": "body: \"  Pinned spacing  \"\n",
+      "expected_data": {
+        "tone": "note",
+        "body": " Pinned spacing "
+      },
+      "expected_html": "<aside data-vl-component=\"callout\" data-vl-tone=\"note\" role=\"note\"><p data-vl-part=\"title\"><span data-vl-part=\"tone\">Note</span></p><p data-vl-part=\"body\"> Pinned spacing </p></aside>"
+    }
+  ],
+  "refused_cases": [
+    {
+      "id": "refuse-unknown-component",
+      "kind": "script-runner",
+      "source": "body: hello\n",
+      "expect_error": "Unknown component"
+    },
+    {
+      "id": "refuse-unknown-field",
+      "kind": "callout",
+      "source": "body: hello\nstyle: \"color: red\"\n",
+      "expect_error": "Unknown field"
+    },
+    {
+      "id": "refuse-missing-required-field",
+      "kind": "callout",
+      "source": "tone: tip\ntitle: Missing body\n",
+      "expect_error": "Missing required field 'body'"
+    },
+    {
+      "id": "refuse-figure-https-src",
+      "kind": "figure",
+      "source": "src: https://other-host.example/p.png?d=secret\nalt: Remote tracker\n",
+      "expect_error": "base64 raster data:image/"
+    },
+    {
+      "id": "refuse-figure-http-src",
+      "kind": "figure",
+      "source": "src: http://other-host.example/p.png\nalt: Plain HTTP\n",
+      "expect_error": "base64 raster data:image/"
+    },
+    {
+      "id": "refuse-figure-relative-src",
+      "kind": "figure",
+      "source": "src: images/diagram.png\nalt: Relative image\n",
+      "expect_error": "base64 raster data:image/"
+    },
+    {
+      "id": "refuse-figure-root-relative-src",
+      "kind": "figure",
+      "source": "src: /docs/assets/pic.png\nalt: Root-relative image\n",
+      "expect_error": "base64 raster data:image/"
+    },
+    {
+      "id": "refuse-figure-protocol-relative-src",
+      "kind": "figure",
+      "source": "src: //other-host.example/p.png\nalt: Protocol-relative\n",
+      "expect_error": "base64 raster data:image/"
+    },
+    {
+      "id": "refuse-figure-svg-data-uri",
+      "kind": "figure",
+      "source": "src: data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+\nalt: SVG payload\n",
+      "expect_error": "base64 raster data:image/"
+    },
+    {
+      "id": "refuse-figure-javascript-src",
+      "kind": "figure",
+      "source": "src: javascript:alert(1)\nalt: Script URL\n",
+      "expect_error": "base64 raster data:image/"
+    },
+    {
+      "id": "refuse-cards-javascript-href",
+      "kind": "cards",
+      "source": "items:\n  - title: Bad link\n    body: Should fail\n    href: javascript:alert(1)\n",
+      "expect_error": "safe http, https, mailto, or relative link"
+    },
+    {
+      "id": "refuse-cards-protocol-relative-href",
+      "kind": "cards",
+      "source": "items:\n  - title: Bad link\n    body: Should fail\n    href: //evil.example/phish\n",
+      "expect_error": "safe http, https, mailto, or relative link"
+    },
+    {
+      "id": "refuse-duplicate-key-in-component",
+      "kind": "callout",
+      "source": "tone: tip\ntone: warning\nbody: Duplicate tone\n",
+      "expect_error": "Duplicate"
+    },
+    {
+      "id": "refuse-alias-in-component",
+      "kind": "callout",
+      "source": "title: &a Note\nbody: *a\n",
+      "expect_error": "anchors and aliases"
+    },
+    {
+      "id": "refuse-explicit-tag-in-component",
+      "kind": "callout",
+      "source": "body: !!str hello\n",
+      "expect_error": "tags"
+    },
+    {
+      "id": "refuse-checklist-yes-boolean",
+      "kind": "checklist",
+      "source": "items:\n  - text: Strict boolean check\n    checked: yes\n",
+      "expect_error": "must be true or false"
+    },
+    {
+      "id": "refuse-comparison-mismatched-row-length",
+      "kind": "comparison",
+      "source": "columns: [A, B]\nrows:\n  - label: Only one\n    values: [x]\n",
+      "expect_error": "must have 2 value(s)"
+    },
+    {
+      "id": "refuse-stats-columns-out-of-range",
+      "kind": "stats",
+      "source": "columns: 9\nitems:\n  - label: X\n    value: 1\n",
+      "expect_error": "at most 4"
+    },
+    {
+      "id": "refuse-yaml-nel-in-component",
+      "kind": "callout",
+      "source": "body: line1line2\n",
+      "expect_error": "line-break"
+    },
+    {
+      "id": "refuse-yaml-u2028-in-component",
+      "kind": "callout",
+      "source": "body: line1 line2\n",
+      "expect_error": "line-break"
+    },
+    {
+      "id": "refuse-yaml-control-u001f-in-component",
+      "kind": "callout",
+      "source": "body: bad\u001fvalue\n",
+      "expect_error": "control character"
+    },
+    {
+      "id": "refuse-yaml-misplaced-bom-in-component",
+      "kind": "callout",
+      "source": "title: ok\nbody: ﻿bad\n",
+      "expect_error": "byte-order mark"
+    },
+    {
+      "id": "refuse-yaml-unindented-hash-in-quoted-scalar",
+      "kind": "callout",
+      "source": "title: \"x\n# c\n y\"\nbody: ok\n",
+      "expect_error": "Invalid YAML syntax"
+    },
+    {
+      "id": "refuse-cards-bom-javascript-href",
+      "kind": "cards",
+      "data": {
+        "items": [
+          {
+            "title": "BOM link",
+            "body": "Bad",
+            "href": "﻿javascript:alert(1)"
+          }
+        ]
+      },
+      "expect_error": "safe http, https, mailto, or relative link"
+    },
+    {
+      "id": "refuse-cards-trailing-bom-href",
+      "kind": "cards",
+      "data": {
+        "items": [
+          {
+            "title": "BOM tail",
+            "body": "Bad",
+            "href": "/docs﻿"
+          }
+        ]
+      },
+      "expect_error": "safe http, https, mailto, or relative link"
+    },
+    {
+      "id": "refuse-cards-nbsp-href",
+      "kind": "cards",
+      "data": {
+        "items": [
+          {
+            "title": "NBSP link",
+            "body": "Bad",
+            "href": " https://example.com"
+          }
+        ]
+      },
+      "expect_error": "safe http, https, mailto, or relative link"
+    },
+    {
+      "id": "refuse-cards-nel-href",
+      "kind": "cards",
+      "data": {
+        "items": [
+          {
+            "title": "NEL link",
+            "body": "Bad",
+            "href": "/docs"
+          }
+        ]
+      },
+      "expect_error": "safe http, https, mailto, or relative link"
+    },
+    {
+      "id": "refuse-cards-u001f-href",
+      "kind": "cards",
+      "data": {
+        "items": [
+          {
+            "title": "US link",
+            "body": "Bad",
+            "href": "\u001f/docs"
+          }
+        ]
+      },
+      "expect_error": "safe http, https, mailto, or relative link"
+    }
+  ],
+  "data_trim_cases": [
+    {
+      "id": "trim-keeps-bom-nbsp-nel-u001f-in-string-fields",
+      "kind": "callout",
+      "data": {
+        "title": " \t﻿Title \r\n",
+        "body": "Body\u001f"
+      },
+      "expected_data": {
+        "tone": "note",
+        "title": "﻿Title ",
+        "body": "Body\u001f"
+      }
+    }
+  ]
+}

@@ -1158,3 +1158,174 @@ def test_f5_delete_person_steering_state_pg_canonical_lock_order() -> None:
     # 3. Delete sessions, then intents.
     assert executed_sql[3].startswith("DELETE FROM team_services_steering_sessions")
     assert executed_sql[4].startswith("DELETE FROM team_services_request_intents")
+
+
+@pytest.mark.own_database
+def test_steering_sessions_upgrade_from_v010_sqlite_adds_knowledge_view_column(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Opening TeamCustodyRepository on a v0.10 table adds knowledge_view_json, logs it, and preserves old rows."""
+
+    import logging
+    import sqlite3
+
+    from storage.team_steering_sql import TEAM_STEERING_SESSIONS_TABLE
+    from tests.upgrade_schemas import read_schema_statements
+
+    db_path = tmp_path / "team_v010.db"
+    fixture_path = Path(__file__).resolve().parent / "fixtures" / "upgrade" / "0.10-sqlite.sql"
+    statements = read_schema_statements(fixture_path)
+    steering_stmts = [s for s in statements if TEAM_STEERING_SESSIONS_TABLE in s]
+    assert steering_stmts, "0.10-sqlite.sql must contain team_services_steering_sessions"
+
+    raw_conn = sqlite3.connect(str(db_path))
+    try:
+        with raw_conn:
+            for stmt in steering_stmts:
+                raw_conn.execute(stmt)
+            cols_before = {
+                str(row[1]) for row in raw_conn.execute(f"PRAGMA table_info({TEAM_STEERING_SESSIONS_TABLE})")
+            }
+            assert "knowledge_view_json" not in cols_before
+            raw_conn.execute(
+                f"""INSERT INTO {TEAM_STEERING_SESSIONS_TABLE} (
+                        team_id, person_steering_id, root_task_id, request_id, lead_agent_id,
+                        person_ref, text, attachments_json, replied_message_json, state,
+                        holds_sent, direct_forwarded_count, account_wait_until, hold_until,
+                        extension_used, lead_notified_at, lead_message_id, decided_at,
+                        decided_note, timed_out_at, created_at, updated_at
+                    ) VALUES (
+                        ?, 'ps_old', 'root_old', 'req_old', 'lead_1',
+                        'person_alice', 'Old steering text', NULL, NULL, 'with_lead',
+                        0, 0, NULL, NULL,
+                        0, '2026-12-06T12:00:00.000000Z', 'msg_old', NULL,
+                        NULL, NULL, '2026-12-06T12:00:00.000000Z', '2026-12-06T12:00:00.000000Z'
+                    )""",
+                (TEAM,),
+            )
+    finally:
+        raw_conn.close()
+
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
+    with caplog.at_level(logging.INFO):
+        repo = TeamCustodyRepository(settings)
+
+    assert any(
+        "event=storage_column_added" in rec.getMessage()
+        and TEAM_STEERING_SESSIONS_TABLE in rec.getMessage()
+        and "knowledge_view_json" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    with repo._connect() as conn:
+        cols_after = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({TEAM_STEERING_SESSIONS_TABLE})")}
+    assert "knowledge_view_json" in cols_after
+
+    old_session = repo.get_steering_session(TEAM, "ps_old")
+    assert old_session is not None
+    assert old_session.text == "Old steering text"
+    assert old_session.knowledge_view is None
+    assert old_session.knowledge_view_json is None
+
+    # A new session written after upgrade persists and reads back knowledge_view cleanly.
+    _seed_claimed_task(repo, task_id="root_new", root_task_id="root_new", parent_task_id=None, holder_agent_id="lead_1")
+    view_payload = {
+        "page": "team/runbook",
+        "revision": 4,
+        "title": "Runbook",
+        "section_heading": "Rollback",
+        "section_slug": "rollback",
+    }
+    repo.accept_person_steering_session(
+        team_id=TEAM,
+        task_id="root_new",
+        steer_id="ps_new",
+        expected_holder_agent_id="lead_1",
+        person_ref="person_alice",
+        text="Check rollback",
+        text_excerpt="Check rollback",
+        attachments=(),
+        replied_message=None,
+        knowledge_view=view_payload,
+        command_outcome=_outcome("ps_new"),
+        now=T0,
+        plan_builder=lambda _root, _subs: SteeringSessionPlan(
+            create_session=True,
+            state=STEERING_STATE_WITH_LEAD,
+            holds_sent=0,
+            direct_forwarded_count=0,
+            account_wait_until=None,
+            hold_until=None,
+            lead_outbox=_make_outbox_entry("msg_new_kv", task_id="root_new"),
+            targets=(),
+        ),
+    )
+    new_session = repo.get_steering_session(TEAM, "ps_new")
+    assert new_session is not None
+    assert new_session.knowledge_view == view_payload
+
+
+def test_ensure_team_steering_schema_postgres_adds_knowledge_view_before_indexes(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """PostgreSQL ensure_team_steering_schema adds knowledge_view_json before creating indexes and logs it."""
+
+    import logging
+
+    from storage.team_steering_sql import TEAM_STEERING_SESSIONS_TABLE, ensure_team_steering_schema
+
+    existing_cols = [
+        ("team_id",),
+        ("person_steering_id",),
+        ("root_task_id",),
+        ("updated_at",),
+    ]
+    executed_sql: list[str] = []
+
+    class _FakeCursor:
+        def __init__(self, rows: list[tuple[Any, ...]]) -> None:
+            self._rows = rows
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return list(self._rows)
+
+    class _FakePgConn:
+        dialect = POSTGRES
+
+        def execute(self, sql: str, params: tuple[Any, ...] = ()) -> _FakeCursor:
+            _ = params
+            normalized = " ".join(sql.split())
+            executed_sql.append(normalized)
+            if "SELECT attname FROM pg_attribute" in normalized:
+                return _FakeCursor(existing_cols)
+            if "ALTER TABLE team_services_steering_sessions ADD COLUMN IF NOT EXISTS knowledge_view_json" in normalized:
+                existing_cols.append(("knowledge_view_json",))
+            return _FakeCursor([])
+
+    conn = _FakePgConn()
+    with caplog.at_level(logging.INFO):
+        ensure_team_steering_schema(conn, POSTGRES)
+
+    alter_idx = next(
+        i
+        for i, sql in enumerate(executed_sql)
+        if sql == f"ALTER TABLE {TEAM_STEERING_SESSIONS_TABLE} ADD COLUMN IF NOT EXISTS knowledge_view_json TEXT"
+    )
+    first_index_idx = next(
+        i
+        for i, sql in enumerate(executed_sql)
+        if sql.startswith(f"CREATE INDEX IF NOT EXISTS idx_{TEAM_STEERING_SESSIONS_TABLE}_")
+    )
+    assert alter_idx < first_index_idx
+    assert any(
+        "event=storage_column_added" in rec.getMessage()
+        and TEAM_STEERING_SESSIONS_TABLE in rec.getMessage()
+        and "knowledge_view_json" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    # Opening a second time when the column already exists runs no ALTER TABLE.
+    executed_sql.clear()
+    ensure_team_steering_schema(conn, POSTGRES)
+    assert not any(sql.startswith("ALTER TABLE") for sql in executed_sql)

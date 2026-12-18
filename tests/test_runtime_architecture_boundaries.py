@@ -2859,6 +2859,9 @@ _PREEXISTING_IMPORTED_ALL_REEXPORTS: dict[str, frozenset[str]] = {
     "custom_transport/protocol1/work_blobs.py": frozenset(
         ["INLINE_TEXT_MAX_CHARS", "MAX_TASK_ATTACHMENT_BYTES", "canonical_sha256_b64url"]
     ),
+    "knowledge_base/exporter.py": frozenset(
+        ["ExportCancelledError", "ExportSizeLimitError", "KnowledgeExportError"]
+    ),
     "knowledge_base/milestones.py": frozenset(["KNOWLEDGE_REVISION_MILESTONES", "LOWEST_REVISION_MILESTONE"]),
     "runtime_hosting/ssh.py": frozenset(
         [
@@ -4806,6 +4809,7 @@ _MAX_UA_KERNEL_PORT_PROTOCOL_MEMBERS = 10
 _WIRED_OPERATOR_SCRIPTS: tuple[str, ...] = (
     "scripts.check_skill_tool_names",
     "scripts.export_gateway_transcript_contract",
+    "scripts.export_knowledge",
     "scripts.export_team_transfer_schemas",
     "scripts.launch_agent_type",
     "scripts.measure_tool_context",
@@ -4912,6 +4916,7 @@ _PROCESS_KIND_REACHABILITY_SEEDS: dict[str, tuple[str, ...]] = {
 _STANDALONE_SCRIPT_MAIN_ALLOWLIST: dict[str, str] = {
     "scripts.build_user_docs": "Static docs builder; reaches no PortSlot.",
     "scripts.capture_postgres_schema": "Schema snapshot helper; reaches no PortSlot.",
+    "scripts.check_knowledge_bundle": "Static knowledge UI bundle manifest check; stdlib only.",
     "scripts.check_mcp_sdk_compat": "MCP SDK compatibility check; reaches no PortSlot.",
     "scripts.check_personal_details": "Repo personal-details linter; stdlib only.",
     "scripts.check_port_types": "Strict mypy runner for ports and wiring; stdlib only.",

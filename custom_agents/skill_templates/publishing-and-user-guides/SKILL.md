@@ -56,6 +56,28 @@ Additional site-composition rules:
 - Site elements are optional building blocks, not a completion checklist.
   Include only elements grounded in the user's content and omit empty or
   decorative filler.
+- **Visual design (`design`)**: omit `design` to keep the default runtime look
+  (congruent with the main interface). When a distinct editorial or technical
+  look helps the reader, add an optional `design` object to `article`,
+  `comparison`, `how_to`, or `app` specs (never `report`) using only names from
+  the shared visual language—steered to fit the subject and stay congruent with
+  the overall style:
+  - `style`: `studio`, `editorial`, `blueprint`, `fieldnotes`, `dossier`,
+    `atlas`, `journal`, `gazette`, `glass`, `console`, `swiss` (all work in
+    light and dark mode).
+  - `accent`: `indigo`, `vermilion`, `teal`, `cyan`, `forest`, `amber`, `plum`,
+    `lime`, `cobalt`, `graphite`, `oxblood`, `green`, `rose`.
+  - `cover`: `facets`, `aurora`, `topo`, `grid`, `shapes`, `pixels`, `none`.
+  - `type`: `literary`, `classic`, `modern`, `technical`, `scholarly`,
+    `headline`, `mono`.
+  - `layout`: `essay`, `reference`, `wide`.
+- **Shared content components**: any non-`report` site may include trusted
+  components inside `sections` (an object with `"component": "<name>"`, either
+  with `"data": {...}` or inline fields) or a top-level `components` array:
+  `callout`, `infobox`, `figure`, `pullquote`, `stats`, `cards`, `steps`,
+  `timeline`, `comparison`, `checklist`. Supply data only—never raw HTML, CSS,
+  `style` attributes, or JavaScript; unknown names, unknown fields, or unsafe
+  URLs are refused without writing anything.
 - Never guess or synthesize the generated website URL. Quote only the exact
   `site_url` returned by `publish_single_page_site`, a docs index entry, or
   other runtime/artifact evidence. Do not invent cleaner aliases such as
