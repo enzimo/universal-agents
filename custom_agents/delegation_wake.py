@@ -135,9 +135,9 @@ async def _resume_for_decision(agent: Any, parent: Any, *, directive: str, reaso
         parent_task_id,
         reason,
     )
-    from custom_agents.task_resume_runtime import resume_task_with_directive
+    from custom_agents._ports import TASK_RESUME_RUNTIME_PORT
 
-    await resume_task_with_directive(agent, parent, directive)
+    await TASK_RESUME_RUNTIME_PORT.require().resume_task_with_directive(agent, parent, directive)
     # The model may have answered, stopped the rest, or delegated more; if work
     # is still pending and the task did not finish, it waits again.
     current = await run(manager.get_task_info, parent_task_id)

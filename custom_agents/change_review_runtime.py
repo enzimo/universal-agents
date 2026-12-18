@@ -36,7 +36,7 @@ from functools import partial
 from typing import Any
 
 from custom_agents.pending_work_runtime import schedule_pending_work
-from custom_agents.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
+from runtime_settings.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
 from custom_agents.task_human_interaction_blockers import (
     clear_human_interaction_blocker,
     clear_stale_change_review_blocker,
@@ -510,9 +510,7 @@ async def handle_change_review_decision(
 ) -> str:
     """Resume the task waiting on a verified protocol 1 change-review ``access.decision``."""
 
-    from custom_agents.protocol1_control_work import (
-        pending_takeover_from_holder as resolve_pending_takeover_from_holder,
-    )
+    from custom_agents._ports import PROTOCOL1_CONTROL_WORK_PORT
 
     manager = agent.task_manager
     run = manager.operations_runtime.run
@@ -533,7 +531,7 @@ async def handle_change_review_decision(
     pending_holder = (
         pending_takeover_from_holder
         if pending_takeover_from_holder is not None
-        else resolve_pending_takeover_from_holder(agent, task_id, include_adopted=True, task_info=task_info)
+        else PROTOCOL1_CONTROL_WORK_PORT.require().pending_takeover_from_holder(agent, task_id, include_adopted=True, task_info=task_info)
     )
     if task_info is None and pending_holder is not None:
         from storage.protocol1_durable_types import DeferDelivery
@@ -691,12 +689,12 @@ def _change_review_waits(agent: Any) -> list[tuple[str, str, str]]:
 def rebind_change_reviews_for_task(agent: Any, task_id: str) -> list[str]:
     """Point open ``asked`` change reviews of ``task_id`` at ``agent.id`` while it holds custody."""
 
-    from custom_agents.task_custody import holds_task_custody
+    from custom_agents._ports import TASK_CUSTODY_PORT
 
     store = change_case_store_for_agent(agent)
     team_id = str(getattr(agent, "team_id", "") or "")
     agent_id = str(getattr(agent, "id", "") or "")
-    if store is None or not team_id or not agent_id or not holds_task_custody(agent, task_id):
+    if store is None or not team_id or not agent_id or not TASK_CUSTODY_PORT.require().holds_task_custody(agent, task_id):
         return []
     moved = store.rebind_reviews_for_task(team_id, task_id, agent_id, now=datetime.now(timezone.utc))
     if moved:

@@ -88,7 +88,7 @@ from custom_agents.protocol1_work import (
 )
 from custom_agents.task_manager import TaskManager
 from custom_agents.team_view_reader import TeamViewReader
-from custom_agents.thread_records import DEFAULT_THREAD_TOPOLOGY
+from storage.thread_records import DEFAULT_THREAD_TOPOLOGY
 from custom_agents.work_ledger import (
     LABEL_KIND_ATTACHMENT,
     LABEL_KIND_QUESTION,

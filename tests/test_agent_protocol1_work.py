@@ -2118,7 +2118,7 @@ def test_c40_outbound_routes_real_gateway_queue_preserves_reply_edge_and_routes_
     from unittest.mock import AsyncMock
 
     from custom_agents.delegation_wake import _progress_envelope
-    from custom_agents.message_routing import requester_bound_primary_route
+    from runtime_settings.message_routing import requester_bound_primary_route
     from custom_agents.protocol1_work import (
         _is_gateway_outbound_route,
         dispatch_gateway_protocol1_outbound,

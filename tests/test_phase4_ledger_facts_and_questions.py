@@ -38,7 +38,7 @@ from custom_agents.protocol1_work import (
     build_agent_protocol1_work_bridge,
 )
 from custom_agents.runtime_state_store import RuntimeStateStore
-from custom_agents.thread_records import build_task_query_thread_changes
+from storage.thread_records import build_task_query_thread_changes
 from custom_agents.work_ledger import (
     LABEL_KIND_QUESTION,
     LABEL_KIND_REPORT,

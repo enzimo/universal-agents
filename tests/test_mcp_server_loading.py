@@ -58,7 +58,11 @@ from custom_messages.contracts.access_v2 import (
 )
 from custom_tools.providers.capabilities import mcp_connections
 from tests.task_work_support import install_test_tool_sync, set_agent_ref
-from mcp_control.hosting import HostedMCPLifecycle, HostedMCPStartError, MCPHostedServerDefinitionV1
+from custom_messages.contracts.mcp_hosting_v1 import (
+    HostedMCPLifecycle,
+    HostedMCPStartError,
+    MCPHostedServerDefinitionV1,
+)
 from mcp_control.registry import (
     MCPConnectionRecordV1,
     MCPConnectionSource,

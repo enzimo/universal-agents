@@ -535,7 +535,8 @@ def _setup_expired_transfer_destination(
 
 
 def _assert_link_revoked_and_notified_once(access_store: Any, link_id: str, tool_id: str) -> None:
-    from access_control.entities import AGENT_ROLE_SYSTEM, role_id
+    from access_control.entities import role_id
+    from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM
     from custom_messages.contracts.access_v2 import AccessNoticeKind, AccountLinkStatus, SubjectKind, SubjectRefV1
 
     expected_actor = SubjectRefV1(kind=SubjectKind.ROLE, id=role_id(TEST_TEAM, AGENT_ROLE_SYSTEM))

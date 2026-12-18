@@ -274,12 +274,12 @@ def _schedule_workers_in_effect(agent: Any) -> dict[str, Any]:
     eligible type look excluded from the "live" scheduler.
     """
 
-    from custom_agents.agent_instantiation_service import current_worker_limits
+    from custom_agents._ports import WORKER_LIMITS_QUERY_PORT
 
     if agent is None:
         return {"error": "No running agent; the launcher reads these settings for an agent."}
     try:
-        limits = current_worker_limits(agent)
+        limits = WORKER_LIMITS_QUERY_PORT.require().current_worker_limits(agent)
         configured = _string_or_none(_safe_agent_attr(agent, "instance_config_path"))
         if configured:
             from runtime_settings.instance_config import GatewayInstanceConfig
@@ -318,7 +318,8 @@ def model_endpoints_context(agent: Any) -> dict[str, Any]:
     2026-10-02). The list comes from the broker (``MODEL_KEY_ENDPOINTS_ROUTE``).
     """
 
-    from custom_agents.model_keys import BrokerNotConfigured, BrokerUnreachable, saved_team_endpoints
+    from custom_agents._ports import MODEL_ENDPOINTS_QUERY_PORT
+    from custom_messages.contracts.model_key_errors import BrokerNotConfigured, BrokerUnreachable
     from custom_messages.endpoints import endpoint_address
     from custom_messages.endpoints import display_host
 
@@ -326,7 +327,7 @@ def model_endpoints_context(agent: Any) -> dict[str, Any]:
     current_address = endpoint_address(current) if current else ""
     context: dict[str, Any] = {"current_openai_compatible_endpoint": current or None, "how_to_switch": SWITCH_ENDPOINT_GUIDE}
     try:
-        saved = saved_team_endpoints().endpoints
+        saved = MODEL_ENDPOINTS_QUERY_PORT.require().saved_team_endpoints().endpoints
     except (BrokerUnreachable, BrokerNotConfigured, RuntimeError, ValueError) as exc:
         logger.warning(
             "Could not list the team's saved model endpoints. event=saved_model_endpoints_unavailable error=%s", exc

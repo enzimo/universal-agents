@@ -26,6 +26,7 @@ from strands.interrupt import InterruptException
 
 # Runtime composition installs the cycle-free catalog lookup the services use.
 from custom_agents import agent_catalog as _agent_catalog  # noqa: F401
+import custom_agents.skill_installation as skill_installation
 import custom_agents.team_skill_changes as team_skill_changes
 from access_control.changes import ChangeApproval
 from runtime_settings.instance_config import GatewayInstanceConfig
@@ -36,7 +37,7 @@ from custom_agents.skill_installation import (
     verify_managed_skill_attestation_digest,
     verify_managed_skill_attestation_paths,
 )
-from ua_kernel.ports.skill_repository import SkillScanRejected, SkillScanResult
+from access_catalog.skill_repository import SkillScanRejected, SkillScanResult
 from custom_agents.skill_uninstallation import SkillUninstallationService
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
@@ -187,11 +188,9 @@ def _patch_acquisition(
         shutil.copytree(repository, destination)
         return COMMIT_SHA
 
-    from custom_agents import skill_repository
-
-    monkeypatch.setattr(skill_repository, "clone_public_github_repository", fake_clone)
+    monkeypatch.setattr(skill_installation, "clone_public_github_repository", fake_clone)
     monkeypatch.setattr(
-        skill_repository,
+        skill_installation,
         "scan_skill_with_skillspector",
         lambda *args, **kwargs: scan_result or _safe_scan_result(),
     )
@@ -403,9 +402,7 @@ def test_stage_returns_nested_candidates_and_rejects_specialist_and_unsafe_scan(
     def rejected(*args, **kwargs):
         raise SkillScanRejected("unsafe test skill")
 
-    from custom_agents import skill_repository
-
-    monkeypatch.setattr(skill_repository, "scan_skill_with_skillspector", rejected)
+    monkeypatch.setattr(skill_installation, "scan_skill_with_skillspector", rejected)
     with pytest.raises(SkillScanRejected, match="unsafe"):
         SkillInstallationService(agent).stage(
             repository_url=REPOSITORY_URL,
@@ -436,7 +433,7 @@ def test_skill_removal_refuses_a_skill_changed_after_planning(tmp_path: Path, mo
 
 
 def test_verify_managed_skill_attestation_digest_matches_path_verifier(tmp_path: Path) -> None:
-    from custom_agents.skill_repository import build_skill_tree_manifest
+    from access_catalog.skill_repository import build_skill_tree_manifest
 
     installed_root = tmp_path / "installed"
     attestations_root = tmp_path / "attestations"

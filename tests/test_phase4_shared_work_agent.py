@@ -1824,7 +1824,7 @@ def test_cp12_count_line_60s_cache_lead_held_up_resumed_turn_and_prompt_fragment
     """§7.2 + §7.9: Count line wording, person filter, system-work empty, 60s cache (local & remote),
     lead held-up workers addendum, DefaultContextEngine section, resumed-turn text, and prompt fragment."""
 
-    from custom_agents.agent_instructions import shared_agent_base_prompt
+    from ua_kernel.agent_instructions import shared_agent_base_prompt
     from custom_agents.context_engine.base import ContextAssemblyRequest
     from custom_agents.context_engine.default import (
         ContextEngineAdapters,
@@ -2126,11 +2126,13 @@ def test_cp12_task_result_coordination_exception_only_all_six_events_wire_roundt
     from custom_agents.protocol1_work import build_task_result_body
     from custom_agents.shared_work_context import (
         build_task_result_coordination,
-        extract_coordination_events_from_task,
         record_claim_lifecycle,
         record_coordination_note_left,
         record_coordination_wait_refused,
         record_coordination_write_refused,
+    )
+    from ua_kernel.shared_work_text import (
+        extract_coordination_events_from_task,
         render_coordination_events_line,
     )
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
@@ -2833,7 +2835,7 @@ def test_c54_handle_task_response_appends_coordination_without_erasing_lead_subt
 
     from custom_agents.protocol1_delegation import decode_task_result_body_to_envelope
     from custom_agents.protocol1_work import build_task_result_body
-    from custom_agents.shared_work_context import SUBTASK_COORDINATION_SUMMARY_EVENT
+    from ua_kernel.shared_work_text import SUBTASK_COORDINATION_SUMMARY_EVENT
     from custom_agents.task_message_runtime import _handle_task_response
 
     agent = _make_agent(tmp_path)

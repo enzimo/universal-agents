@@ -66,9 +66,9 @@ def _cooldowns_so_far(task_info: Any) -> int:
 
 
 def _record_event(agent: Any, *, task_id: str, status_code: Optional[int]) -> None:
-    from custom_agents.worker_pool_limits import worker_pool_repository
+    from custom_agents._ports import WORKER_POOL_LIMITS_PORT
 
-    worker_pool_repository(agent).record_provider_limit(
+    WORKER_POOL_LIMITS_PORT.require().worker_pool_repository(agent).record_provider_limit(
         ProviderLimitEventV1(
             team_id=str(agent.team_id),
             agent_type=str(agent.named_agent_type or ""),

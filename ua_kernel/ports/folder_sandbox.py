@@ -106,6 +106,13 @@ class FolderPolicyPort(Protocol):
     ) -> PlannedFolderChecksView: ...
 
 
+class FileWriteResultProtocol(Protocol):
+    """Location view returned by ``SandboxWorkspaceIOPort.file_write_bytes``."""
+
+    @property
+    def path(self) -> Path: ...
+
+
 class SandboxWorkspaceIOPort(Protocol):
     """Path-policy, symlink-safe file I/O, and code/OpenShell sandbox port owned by ``custom_tools`` (P19, DP7s)."""
 
@@ -129,7 +136,7 @@ class SandboxWorkspaceIOPort(Protocol):
         *,
         create_directories: bool = True,
         agent: Any = None,
-    ) -> Any: ...
+    ) -> FileWriteResultProtocol: ...
 
     def prepare_sandboxed_command(
         self,
@@ -157,6 +164,7 @@ class SandboxWorkspaceIOPort(Protocol):
 
 
 __all__ = [
+    "FileWriteResultProtocol",
     "FolderPolicyPort",
     "PathPolicyError",
     "PlannedFolderChecksView",

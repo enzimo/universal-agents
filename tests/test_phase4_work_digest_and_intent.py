@@ -48,12 +48,12 @@ from custom_agents.work_ledger import (
     LABEL_KIND_QUESTION,
     LABEL_KIND_REPORT,
     LABEL_KIND_SUBTASK,
-    LedgerVisibilityScope,
     WorkLedger,
     WorkLedgerChanges,
     WorkLedgerEventAppend,
     WorkLedgerWaitUpsert,
 )
+from storage.work_ledger_types import LedgerVisibilityScope
 from custom_agents.work_ledger_digest import (
     MAX_DIGEST_CHARS,
     build_work_ledger_digest,
@@ -1333,7 +1333,7 @@ async def test_c37_turn_action_delegate_attachment_a1_resolution_and_no_auto_ret
 
     # 3. _schedule_turn_action_recovery skips automatic_retry for LabelIntentError, routes
     # directly into model_recovery, and includes valid_labels in failure_report!
-    from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
+    from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 
     marked_statuses: list[str] = []
     marked_recoverabilities: list[str] = []

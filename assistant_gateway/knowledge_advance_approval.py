@@ -27,7 +27,8 @@ import logging
 from typing import Any, Callable
 
 from access_control.decisions import HandDownRefused
-from access_control.entities import AGENT_ROLE_TEAM_LEAD, AgentPrincipal, PersonPrincipal, agent_type_id
+from access_control.entities import AgentPrincipal, PersonPrincipal, agent_type_id
+from ua_kernel.agent_constants import AGENT_ROLE_TEAM_LEAD
 from access_control.knowledge_publish import (
     KNOWLEDGE_PUBLISH_LEVEL,
     KNOWLEDGE_PUBLISH_TARGET,

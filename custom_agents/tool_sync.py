@@ -67,7 +67,7 @@ from strands.hooks import BeforeModelCallEvent, HookRegistry
 
 from access_catalog.tool_functions import functions_of_tool_sets, functions_of_tools, mcp_tool_ids, tool_ids_of_grants
 from access_control.identity import IdentityRejected
-from access_control.standard_grants import INTERNET_SET, STANDARD_TOOL_SETS_BY_ROLE
+from ua_kernel.agent_constants import INTERNET_SET, STANDARD_TOOL_SETS_BY_ROLE
 from custom_agents.access_runtime import agent_principal, authorization_enabled, runtime_access, task_access
 from custom_agents.mcp_server_tools import MCPServerTools
 from custom_agents.providers.mcp_connections import CONFIGURED_CONNECTION_IDS, shown_without_authorization

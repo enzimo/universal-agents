@@ -26,7 +26,7 @@ from assistant_gateway.application.website_application import (
     WebMCPLifecycleRequestV1,
     WebMCPLifecycleResultV1,
 )
-from mcp_control.hosting import start_failure_sentence
+from custom_messages.contracts.mcp_hosting_v1 import start_failure_sentence
 
 LOGGER = logging.getLogger(__name__)
 # One reply for both refusals that raise PermissionError in the schedule branch: the

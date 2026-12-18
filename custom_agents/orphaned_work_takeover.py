@@ -89,13 +89,8 @@ from typing import Any, Mapping, Sequence
 from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.contracts.schedule_worker_v1 import AgentLaunchV1
-from custom_agents.agent_liveness import (
-    LivenessPurpose,
-    latest_launch,
-    owner_liveness,
-    parse_utc,
-    retain_decisions,
-)
+from custom_agents.agent_liveness import LivenessPurpose, latest_launch, owner_liveness, retain_decisions
+from runtime_settings.timed_wait_rules import parse_utc
 from custom_agents.stable_agent_identity import (
     MAX_TAKEOVER_ATTEMPTS,
     TAKEOVER_RETRY_DELAYS_SECONDS,

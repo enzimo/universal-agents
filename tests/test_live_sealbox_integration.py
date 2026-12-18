@@ -1036,7 +1036,8 @@ def test_live_sealbox_temporary_credential_expiry_overwrite_fallback_and_janitor
     from types import SimpleNamespace
     from access_catalog.catalog import CatalogSource
     from access_control.account_sharing import TeamAccountSharing
-    from access_control.entities import AGENT_ROLE_SYSTEM, role_id
+    from access_control.entities import role_id
+    from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM
     from custom_messages.contracts.access_v2 import (
         AccessLevel,
         AccessNoticeKind,
@@ -1273,7 +1274,8 @@ async def test_live_sealbox_capture_file_account_link_expiry_and_janitor(
 
     from access_catalog.catalog import CatalogSource
     from access_control.account_sharing import TeamAccountSharing
-    from access_control.entities import AGENT_ROLE_SYSTEM, role_id
+    from access_control.entities import role_id
+    from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM
     from custom_messages.contracts.access_v2 import (
         AccessLevel,
         AccessNoticeKind,

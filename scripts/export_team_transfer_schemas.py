@@ -33,7 +33,7 @@ def section_payload_models() -> dict[str, tuple[type[BaseModel], ...]]:
     """Track persisted contracts inside generic records and their section ownership."""
     from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.agent_catalog import AgentCatalogDocument
-    from custom_agents.generated_agent_runtime import GeneratedAgentProvisioningRecordV1
+    from custom_messages.contracts.generated_agent_v1 import GeneratedAgentProvisioningRecordV1
     from custom_agents.objective_work_config import ObjectiveWorkExecutionConfigLayer
     from custom_agents.pinned_memory_transfer import ExportedFactV1
     from custom_agents.team_composition import TeamCompositionConfig
@@ -54,7 +54,7 @@ def section_payload_models() -> dict[str, tuple[type[BaseModel], ...]]:
         ObjectiveWorkInstalledProfile,
         ObjectiveWorkPolicy,
     )
-    from mcp_control.hosting import MCPHostedServerDefinitionV1
+    from custom_messages.contracts.mcp_hosting_v1 import MCPHostedServerDefinitionV1
     from mcp_control.operation_levels import MCPOperationLevelsV1
     from mcp_control.registry import MCPConnectionRecordV1, MCPStaticBaselineV1
     from secure_tool_broker.credential_catalog import CatalogCredential

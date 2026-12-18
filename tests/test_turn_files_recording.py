@@ -65,7 +65,7 @@ from custom_agents.conversation_summary import (
 from custom_agents.protocol1_control_work import (
     verify_and_keep_protocol1_steer_attachments,
 )
-from custom_agents.requester_waits import (
+from runtime_settings.requester_waits import (
     INTERRUPT_REQUEST_EVENT,
     INTERRUPT_WAITS_ON_REQUESTER_KEY,
 )

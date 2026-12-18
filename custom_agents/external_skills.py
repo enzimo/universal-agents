@@ -17,7 +17,7 @@ import shutil
 import tempfile
 import uuid
 
-from custom_agents.skill_repository import (
+from access_catalog.skill_repository import (
     clone_public_github_repository,
     discover_skill_candidates,
 )

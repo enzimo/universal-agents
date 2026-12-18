@@ -59,7 +59,8 @@ async def _send_control_instruction_payload(
     restart needs).
     """
 
-    from custom_agents.agent_requests import AgentUnreachable, ask_agent
+    from custom_agents.agent_requests import ask_agent
+    from ua_kernel.agent_request_errors import AgentUnreachable
     from custom_messages.wire.refusals import HANDLER_FAILED
     from custom_transport.protocol1.live import NO_RESPONDERS, RequestRefused, ServiceUnavailable
     from id_generation import new_id

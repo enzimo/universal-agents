@@ -68,8 +68,13 @@ from custom_messages.contracts.model_keys_v1 import (
 )
 from env_secrets import get_env_with_file_fallback
 from custom_messages.contracts.chat_commands import MODEL_KEY_COMMAND, OWN_MODEL_COMMAND, SETUP_COMMAND
+from custom_messages.contracts.model_key_errors import (
+    BrokerNotConfigured,
+    BrokerUnreachable,
+    ModelKeyRejectedError,
+)
 from model_providers.endpoints import ModelEndpoint, embedding_endpoint
-from runtime_hosting.turn_context import turn_scoped
+from ua_kernel.turn_context import turn_scoped
 
 logger = logging.getLogger(__name__)
 
@@ -131,44 +136,6 @@ def own_model_needed_message() -> str:
     )
 
 
-class ModelKeyRejectedError(ModelKeyError):
-    """The provider refused the key: who fixes it depends on where the key came from."""
-
-    def __init__(self, endpoint: ModelEndpoint, resolved: "ResolvedKey", status_code: int | None) -> None:
-        self.address = endpoint.address
-        self.host = endpoint.host
-        self.source = resolved.source
-        self.env_var = resolved.env_var
-        self.status_code = status_code
-        super().__init__(rejection_message(endpoint.host, resolved.source, resolved.env_var))
-
-
-def rejection_message(host: str, source: KeySource, env_var: str | None) -> str:
-    """What the person is told when the provider at ``host`` refused the key, and who fixes it."""
-
-    if source is KeySource.ENVIRONMENT:
-        return (
-            f"The model provider at {host} rejected the key in the {env_var} environment variable, so this "
-            f"request did not run. An administrator updates {env_var} in team.env (or its secret file) and "
-            "restarts the container; then send your request again."
-        )
-    if source is KeySource.PERSONAL:
-        return (
-            f"The model provider at {host} rejected your own key, so this request did not run. Replace it, or "
-            f"remove it to use the team's key, with {OWN_MODEL_COMMAND}; then send your request again."
-        )
-    if source is KeySource.NO_KEY_NEEDED:
-        return (
-            f"The model provider at {host} asked for a key, but the team saved it as needing none, so this "
-            f"request did not run. An administrator can save its key with {MODEL_KEY_COMMAND}; then send your "
-            "request again."
-        )
-    return (
-        f"The model provider at {host} rejected the team's key, so this request did not run. An administrator "
-        f"can save a new key with {MODEL_KEY_COMMAND}; then send your request again."
-    )
-
-
 @dataclass(frozen=True)
 class ResolvedKey:
     address: str
@@ -181,14 +148,6 @@ class ResolvedKey:
         """The value to hand a client library (a placeholder when no key is needed)."""
 
         return self.value or NO_KEY_PLACEHOLDER
-
-
-class BrokerUnreachable(OSError):
-    """The broker did not answer (not running yet, or down)."""
-
-
-class BrokerNotConfigured(RuntimeError):
-    """This process has no broker address or token, so only environment variables give keys."""
 
 
 class ModelKeyBroker(Protocol):
@@ -804,7 +763,6 @@ def _bound_call(
 
 __all__ = [
     "BROKER_WAIT_SECONDS",
-    "BrokerNotConfigured",
     "CallKeyedClientArgs",
     "EndpointKey",
     "HttpModelKeyBroker",
@@ -814,7 +772,6 @@ __all__ = [
     "ModelKeyNotAllowedError",
     "saved_team_endpoints",
     "own_model_needed_message",
-    "ModelKeyRejectedError",
     "ModelKeyUnavailableError",
     "ModelKeys",
     "NO_KEY_PLACEHOLDER",
@@ -826,7 +783,6 @@ __all__ = [
     "last_call_used_personal_key",
     "openai_key_function",
     "process_model_keys",
-    "rejection_message",
     "task_key_context",
     "tell_administrators_about_key_problem",
 ]

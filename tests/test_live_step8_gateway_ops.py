@@ -67,7 +67,7 @@ from custom_agents.protocol1_work import (
     DecodedProtocol1TaskRequest,
     create_agent_protocol1_work_bridge,
 )
-from custom_agents.requester_waits import (
+from runtime_settings.requester_waits import (
     INTERRUPT_REQUEST_EVENT,
     INTERRUPT_WAITS_ON_REQUESTER_KEY,
 )

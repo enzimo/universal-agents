@@ -83,7 +83,7 @@ from custom_agents.conversation_attachments import (
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.prompt_context_sanitization import render_replied_message_lines
 from custom_agents.verified_sender import render_fenced_message_content
-from custom_agents.requester_waits import (
+from runtime_settings.requester_waits import (
     ANSWER_TAKEN_EVENTS,
     GUIDANCE_ACCEPTED_EVENT,
     GUIDANCE_APPLIED_EVENT,
@@ -114,7 +114,7 @@ from runtime_hosting.agent_execution import current_lane
 from ua_kernel.ports.tool_stop import ToolStopHandle
 from ua_kernel.turn_errors import TurnActionRefused
 from custom_agents.turn_failure_runtime import UnroutableTaskInterruptError, settle_failed_turn
-from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
+from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 from ua_kernel.shared_work_text import SHARED_WORK_WAIT_KIND, SHARED_WORK_WAIT_RESPONSE_KIND
 from runtime_settings.timed_wait_rules import TIMED_WAIT_KIND, TIMED_WAIT_RESPONSE_KIND
 from custom_messages.contracts.task_v1 import entry_written_by_this_task
@@ -165,7 +165,7 @@ logger = logging.getLogger(__name__)
 # 0.9.12 kept only there (``custom_agents.stuck_tasks``).
 GUIDANCE_STEERING_KEY = "steering"
 # History events that record an interrupt answer as taken live in
-# ``custom_agents.requester_waits`` so the holder and team services agree on when a
+# ``runtime_settings.requester_waits`` so the holder and team services agree on when a
 # requester wait ends (C13).
 _ANSWER_TAKEN_EVENTS = ANSWER_TAKEN_EVENTS
 

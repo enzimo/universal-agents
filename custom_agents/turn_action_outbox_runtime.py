@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ua_kernel.turn_errors import TurnActionRecoveryScheduled
+
 import random
 from functools import partial
 from datetime import datetime, timedelta, timezone
@@ -31,7 +33,7 @@ from ua_kernel.conversation_delivery_states import (
 )
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
-from custom_agents.message_routing import (
+from runtime_settings.message_routing import (
     build_outgoing_meta,
     construct_header,
     requester_bound_primary_route,
@@ -104,10 +106,6 @@ _PUBLISH_GIVEN_UP_STATUSES = frozenset({"failed_recoverable", "failed_terminal"}
 PUBLISH_CONFIRMED = "publish_confirmed"
 PUBLISHED_BY_CALL = "publish_call"
 PUBLISHED_BY_CLAIM = "worker_claim"
-
-
-class TurnActionRecoveryScheduled(RuntimeError):
-    """Raised when runtime action execution has been durably paused for recovery."""
 
 
 def _external_wait_barrier_reason(content: ContentType) -> str | None:
@@ -1392,7 +1390,8 @@ async def _execute_turn_action_record(
     incoming_meta: MessageMeta,
     structured_output_details: Optional[Dict[str, Any]] = None,
 ) -> ContentType:
-    from custom_agents import delegation_runtime, subtask_watchdog_runtime
+    from custom_agents import delegation_runtime
+    from custom_agents._ports import SUBTASK_WATCHDOG_RUNTIME_PORT
     from custom_agents.sdk.strands import turn as llm_turn_runtime
 
     record = await self.task_manager.operations_runtime.run(
@@ -1426,7 +1425,7 @@ async def _execute_turn_action_record(
         task_id = action.task.task_id or record.source_task_id
         if (
             not task_id
-            or not await subtask_watchdog_runtime._complete_local_task_finalization_after_dispatch(
+            or not await SUBTASK_WATCHDOG_RUNTIME_PORT.require().complete_local_task_finalization_after_dispatch(
                 self,
                 task_id=task_id,
                 after_action_report_sent=False,
@@ -1631,10 +1630,8 @@ async def _execute_turn_action_record(
                         is_forbidden_raw_transport_id,
                         resolve_target_reference,
                     )
-                    from custom_agents.work_ledger import (
-                        LABEL_KIND_ATTACHMENT,
-                        parse_label_ref,
-                    )
+                    from custom_agents.work_ledger import LABEL_KIND_ATTACHMENT
+                    from storage.work_ledger_types import parse_label_ref
 
                     current_tid = (
                         getattr(incoming_content, "task_id", None)
@@ -1676,8 +1673,10 @@ async def _execute_turn_action_record(
             )
             delegated_child_task_id = content.task_id
             # C03 / C11 / C17: Resolve work.deadline + expected_offline_until via single shared helper.
-            from custom_agents.subtask_watchdog_runtime import resolve_cutoff_waiting_settings
+            from custom_agents._ports import SUBTASK_WATCHDOG_RUNTIME_PORT
             from custom_agents.work_ledger import resolve_delegation_deadline, work_ledger_for_agent
+
+            resolve_cutoff_waiting_settings = SUBTASK_WATCHDOG_RUNTIME_PORT.require().resolve_cutoff_waiting_settings
 
             if isinstance(action, DelegateTaskAction):
                 if delegated_deadline_at is None and action.deadline_at:
@@ -1915,7 +1914,7 @@ async def _execute_turn_action_record(
                             delivery_state=DELIVERY_STATE_NOTIFICATION_QUEUED,
                             delivery_via="runtime_notify_user",
                         )
-                    if await subtask_watchdog_runtime._prepare_local_task_finalization_before_dispatch(
+                    if await SUBTASK_WATCHDOG_RUNTIME_PORT.require().prepare_local_task_finalization_before_dispatch(
                         self,
                         incoming_task=incoming_content,
                         outgoing_task=content,
@@ -2375,7 +2374,7 @@ async def _execute_turn_action_record(
             record_id,
             phase="post_publish_finalize",
         )
-        await subtask_watchdog_runtime._complete_local_task_finalization_after_dispatch(
+        await SUBTASK_WATCHDOG_RUNTIME_PORT.require().complete_local_task_finalization_after_dispatch(
             self,
             task_id=local_finalization_task_id,
             after_action_report_sent=after_action_report_sent,
@@ -2620,7 +2619,7 @@ async def _current_exact_route(
     old mailbox would hold the task for nobody.
     """
 
-    from custom_agents.agent_requests import AgentUnreachable
+    from ua_kernel.agent_request_errors import AgentUnreachable
     from custom_agents.delegation_runtime import exact_delegation_route, requester_cannot_ask_detail
 
     try:

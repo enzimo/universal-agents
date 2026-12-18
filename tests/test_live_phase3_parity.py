@@ -84,13 +84,8 @@ from access_control.authority_verifier import (
 )
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
-from access_control.entities import (
-    AGENT_ROLE_TEAM_LEAD,
-    AGENT_ROLE_WORKER,
-    AgentPrincipal,
-    PersonPrincipal,
-    agent_role_resolver,
-)
+from access_control.entities import AgentPrincipal, PersonPrincipal, agent_role_resolver
+from ua_kernel.agent_constants import AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
 from access_control.folders import clear_spelling_cache
 from access_control.inbox import StoredAccessInbox
 from access_control.ownership import request_context_id

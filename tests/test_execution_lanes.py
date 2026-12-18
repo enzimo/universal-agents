@@ -2,7 +2,7 @@
 
 The team lead runs a request a person sent in a thread set to Run concurrently
 in Web Chat beside its other work; everything else shares the main
-lane, one turn at a time (custom_agents.execution_lanes,
+lane, one turn at a time (runtime_hosting.execution_lanes,
 runtime_hosting.agent_execution).
 """
 

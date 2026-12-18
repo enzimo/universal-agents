@@ -9,9 +9,9 @@ from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeApprov
 from custom_agents.team_composition import (
     TeamCompositionConfig,
     validate_agent_type_name,
-    validate_stored_agent_type_name,
     write_generated_agent_bundle,
 )
+from custom_messages.contracts.generated_agent_v1 import validate_stored_agent_type_name
 from ua_kernel.instance_layout import InstanceLayout
 
 
@@ -44,7 +44,7 @@ def test_generated_agent_bundle_requires_overwrite(tmp_path: Path) -> None:
 def test_validate_agent_type_name_allows_25_chars_and_refuses_26_chars(caplog) -> None:
     import logging
 
-    from custom_agents.generated_agent_runtime import GeneratedAgentProvisioningRecordV1
+    from custom_messages.contracts.generated_agent_v1 import GeneratedAgentProvisioningRecordV1
 
     assert validate_agent_type_name("BackgroundOperationsAgent") == "BackgroundOperationsAgent"
     with pytest.raises(ValueError, match="3-25"):

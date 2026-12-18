@@ -22,7 +22,8 @@ from access_control.action_binding import (
 )
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
-from access_control.entities import AGENT_ROLE_WORKER, AgentPrincipal, PersonPrincipal
+from access_control.entities import AgentPrincipal, PersonPrincipal
+from ua_kernel.agent_constants import AGENT_ROLE_WORKER
 from access_control.inbox import StoredAccessInbox
 from access_control.requests import AccessRequests
 from custom_agents.access_runtime import decide_call
@@ -1082,7 +1083,7 @@ def test_request_access_wire_only_c03_and_withdraw_access_request_tool(
 ) -> None:
     import json
 
-    from access_control.entities import AGENT_ROLE_TEAM_LEAD
+    from ua_kernel.agent_constants import AGENT_ROLE_TEAM_LEAD
     from custom_messages.contracts.access_v2 import AccessLevel
     from custom_messages.contracts.task_v1 import ACCESS_REQUEST_INTERRUPT_KIND
     from custom_tools.providers.access import (
@@ -2639,7 +2640,8 @@ async def test_wire_access_request_crash_retry_reuses_waiting_card_and_wakes_wit
 
     from strands.interrupt import InterruptException
 
-    from access_control.entities import AGENT_ROLE_WORKER, AgentPrincipal
+    from access_control.entities import AgentPrincipal
+    from ua_kernel.agent_constants import AGENT_ROLE_WORKER
     from custom_agents.protocol1_control_work import DecodedAccessDecision
     from custom_agents.protocol1_work import AgentProtocol1WorkBridge
     from custom_messages.contracts.access_v2 import (
@@ -2773,11 +2775,8 @@ async def test_wire_access_request_live_resume_after_reuse_sends_nothing_for_den
     from access_catalog.catalog import load_catalog
     from access_control.cedar import CedarAccessClient
     from access_control.decisions import AccessService
-    from access_control.entities import (
-        AGENT_ROLE_WORKER,
-        AgentPrincipal,
-        agent_role_resolver,
-    )
+    from access_control.entities import AgentPrincipal, agent_role_resolver
+    from ua_kernel.agent_constants import AGENT_ROLE_WORKER
     from access_control.requests import AccessRequests
     from custom_messages.contracts.access_v2 import (
         AccessLevel,
@@ -2926,11 +2925,8 @@ async def test_wire_access_request_timeout_binds_interrupt_to_matching_stored_wa
     from access_catalog.catalog import load_catalog
     from access_control.cedar import CedarAccessClient
     from access_control.decisions import AccessService
-    from access_control.entities import (
-        AGENT_ROLE_WORKER,
-        AgentPrincipal,
-        agent_role_resolver,
-    )
+    from access_control.entities import AgentPrincipal, agent_role_resolver
+    from ua_kernel.agent_constants import AGENT_ROLE_WORKER
     from access_control.requests import AccessRequests
     from custom_messages.contracts.access_v2 import (
         AccessLevel,

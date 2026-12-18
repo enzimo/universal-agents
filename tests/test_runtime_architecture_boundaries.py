@@ -345,8 +345,8 @@ def test_resolved_runtime_import_cycles_cannot_return(
 # Ratchet 1: top-level module graph must stay strictly acyclic (0 SCCs), and
 # lazy-import module cycles (including nested */contracts/ packages) cannot grow.
 MAX_ALL_IMPORT_MODULE_SCCS = 1
-MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 72
-MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 72
+MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 29
+MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 29
 
 
 def _assert_shrink_only_counts(
@@ -1887,7 +1887,6 @@ FROZEN_SILENT_BROAD_EXCEPTS_BY_FILE: dict[str, int] = {
     "custom_agents/context_debug_dump.py": 4,
     "custom_agents/context_engine/default.py": 1,
     "custom_agents/lead_steering_context.py": 5,
-    "custom_agents/message_routing.py": 1,
     "custom_agents/model_failover_runtime.py": 1,
     "custom_agents/openai_codex_auth.py": 1,
     "custom_agents/openai_codex_models.py": 3,
@@ -1984,11 +1983,11 @@ def test_silent_broad_except_ratchet() -> None:
 # Ratchet 10: OS process execution module boundary (exact 37 frozen modules, shrink-only).
 FROZEN_OS_PROCESS_EXEC_MODULES = frozenset(
     {
+        "access_catalog.skill_repository",
         "access_control.cedar",
         "assistant_gateway.interactive_apps.photon",
         "assistant_gateway.onboarding_web.provider_process",
         "assistant_gateway.onboarding_web.server",
-        "custom_agents.skill_repository",
         "custom_agents.tool_script_runtime",
         "custom_tools.code_sandbox",
         "custom_tools.code_sandbox_exec",
@@ -2348,16 +2347,16 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "EXECUTION_TOOL_ID": "ua_kernel.execution_constants",
     "DEFAULT_TOOLS_WITH_AUTHORIZATION": "ua_kernel.agent_constants",
     "DEFAULT_TOOLS_WITHOUT_AUTHORIZATION": "ua_kernel.agent_constants",
-    "DEFAULT_SAFE_MAX_SCORE": "ua_kernel.ports.skill_repository",
-    "MAX_REPOSITORY_BYTES": "ua_kernel.ports.skill_repository",
-    "SCANNER_TIMEOUT_SECONDS": "ua_kernel.ports.skill_repository",
-    "SkillRepositoryError": "ua_kernel.ports.skill_repository",
-    "SkillSelectionRequired": "ua_kernel.ports.skill_repository",
-    "SkillScanRejected": "ua_kernel.ports.skill_repository",
-    "SkillCandidate": "ua_kernel.ports.skill_repository",
-    "SkillTreeEntry": "ua_kernel.ports.skill_repository",
-    "SkillTreeManifest": "ua_kernel.ports.skill_repository",
-    "SkillScanResult": "ua_kernel.ports.skill_repository",
+    "DEFAULT_SAFE_MAX_SCORE": "access_catalog.skill_repository",
+    "MAX_REPOSITORY_BYTES": "access_catalog.skill_repository",
+    "SCANNER_TIMEOUT_SECONDS": "access_catalog.skill_repository",
+    "SkillRepositoryError": "access_catalog.skill_repository",
+    "SkillSelectionRequired": "access_catalog.skill_repository",
+    "SkillScanRejected": "access_catalog.skill_repository",
+    "SkillCandidate": "access_catalog.skill_repository",
+    "SkillTreeEntry": "access_catalog.skill_repository",
+    "SkillTreeManifest": "access_catalog.skill_repository",
+    "SkillScanResult": "access_catalog.skill_repository",
     "StreamingToolUseUnwrapper": "access_catalog.tool_use_unwrap",
     "unwrap_tool_use": "access_catalog.tool_use_unwrap",
     "ToolCallLimitExceeded": "access_catalog.tool_call_limits",
@@ -2369,6 +2368,77 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "builtin_tool_catalog": "access_catalog.default_tools",
     "default_tool_ids": "access_catalog.default_tools",
     "default_tool_labels": "access_catalog.default_tools",
+    "UnavailableUpload": "ua_kernel.ports.conversation",
+    "turn_scoped": "ua_kernel.turn_context",
+    "SSHNetworkPolicy": "access_control.ssh_network",
+    "LocalAddressChecker": "access_control.ssh_network",
+    "SSHHostResolver": "access_control.ssh_network",
+    "validate_ssh_host": "access_control.ssh_network",
+    "ExecutionAccessGuard": "access_control.execution_authorization",
+    "ExecutionAuthorizationDenied": "access_control.execution_authorization",
+    "SSHCallerContext": "access_control.execution_authorization",
+    "SSHCapability": "access_control.execution_authorization",
+    "FORBIDDEN_EXTRA_SECRET_FIELDS": "ua_kernel.ssh_network",
+    "SUDO_RECIPE_REQUIRED_FIELD": "access_control.call_arg_rules.ssh_sudo",
+    "ValidatedSudoCallArgs": "access_control.call_arg_rules.ssh_sudo",
+    "validate_tailscale_up_params": "access_control.call_arg_rules.ssh_sudo",
+    "validate_sudo_secret_recipe_params": "access_control.call_arg_rules.ssh_sudo",
+    "validate_sudo_call_args": "access_control.call_arg_rules.ssh_sudo",
+    "HostedMCPBehavior": "custom_messages.contracts.mcp_hosting_v1",
+    "HostedMCPLifecycle": "custom_messages.contracts.mcp_hosting_v1",
+    "HostedMCPToolDefinitionV1": "custom_messages.contracts.mcp_hosting_v1",
+    "MCPHostedServerDefinitionV1": "custom_messages.contracts.mcp_hosting_v1",
+    "HostedMCPStartFailureV1": "custom_messages.contracts.mcp_hosting_v1",
+    "HostedMCPStartError": "custom_messages.contracts.mcp_hosting_v1",
+    "hosted_source_locator": "custom_messages.contracts.mcp_hosting_v1",
+    "hosted_server_id_of": "custom_messages.contracts.mcp_hosting_v1",
+    "start_failure_sentence": "custom_messages.contracts.mcp_hosting_v1",
+    "shared_agent_base_prompt": "ua_kernel.agent_instructions",
+    "team_backstory_hubnspoke": "ua_kernel.agent_instructions",
+    "strip_access_prompt": "ua_kernel.agent_instructions",
+    "GENERATED_AGENT_RECORD_SCHEMA_VERSION": "custom_messages.contracts.generated_agent_v1",
+    "MAX_GENERATED_DEFAULT_TOOLS": "custom_messages.contracts.generated_agent_v1",
+    "GENERATED_AGENT_TEMPLATE_NAME": "custom_messages.contracts.generated_agent_v1",
+    "GeneratedAgentProvisioningRecordV1": "custom_messages.contracts.generated_agent_v1",
+    "validate_stored_agent_type_name": "custom_messages.contracts.generated_agent_v1",
+    "BrokerNotConfigured": "custom_messages.contracts.model_key_errors",
+    "BrokerUnreachable": "custom_messages.contracts.model_key_errors",
+    "ModelKeyRejectedError": "custom_messages.contracts.model_key_errors",
+    "rejection_message": "custom_messages.contracts.model_key_errors",
+    "TurnActionRecoveryScheduled": "ua_kernel.turn_errors",
+    "AGENT_ROLE_SYSTEM": "ua_kernel.agent_constants",
+    "AGENT_ROLE_TEAM_LEAD": "ua_kernel.agent_constants",
+    "AGENT_ROLE_WORKER": "ua_kernel.agent_constants",
+    "INTERNET_SET": "ua_kernel.agent_constants",
+    "STANDARD_TOOL_SETS_BY_ROLE": "ua_kernel.agent_constants",
+    "HOLD_ENDED_WITHOUT_WORD_NOTE": "ua_kernel.agent_constants",
+    "ARCHIVE_CLEANUP_NONE": "ua_kernel.agent_constants",
+    "ARCHIVE_CLEANUP_TASK_ENDED": "ua_kernel.agent_constants",
+    "ARCHIVE_CLEANUP_TASK_MOVED": "ua_kernel.agent_constants",
+    "LONG_TEXT_MAX": "ua_kernel.agent_constants",
+    "AgentUnreachable": "ua_kernel.agent_request_errors",
+    "AskBlocked": "ua_kernel.agent_request_errors",
+    "SessionlessAgent": "ua_kernel.agent_request_errors",
+    "TelemetryContext": "ua_kernel.telemetry_context",
+    "SUBTASK_COORDINATION_SUMMARY_EVENT": "ua_kernel.shared_work_text",
+    "extract_coordination_events_from_task": "ua_kernel.shared_work_text",
+    "render_coordination_events_line": "ua_kernel.shared_work_text",
+    "is_top_level_scheduled_or_system_work": "ua_kernel.shared_work_text",
+    "ParsedLabelRef": "storage.work_ledger_types",
+    "parse_label_ref": "storage.work_ledger_types",
+    "LedgerVisibilityScope": "storage.work_ledger_types",
+    "LabelResolutionError": "storage.work_ledger_types",
+    "ResolvedLabelRef": "storage.work_ledger_types",
+    "INTERRUPT_RESPONSE_RECOVERY_EVENT": "runtime_settings.requester_waits",
+    "waits_on_requester": "runtime_settings.requester_waits",
+    "saved_task_waits_on_requester": "runtime_settings.requester_waits",
+    "DEFAULT_THREAD_TOPOLOGY": "storage.thread_records",
+    "TaskThreadRecordRow": "storage.thread_record_sql",
+    "TaskThreadDelegationRow": "storage.thread_record_sql",
+    "TaskThreadQuestionRow": "storage.thread_record_sql",
+    "build_outgoing_meta": "runtime_settings.message_routing",
+    "resolve_outgoing_routing": "runtime_settings.message_routing",
+    "resolve_requester_routing_key": "runtime_settings.message_routing",
 }
 
 
@@ -4467,6 +4537,23 @@ def test_ua_kernel_ports_protocols_stay_narrow_and_public() -> None:
         state_violations
     )
 
+    # Consumer-layer port-Protocol modules obey the same A1 <=10 member & zero-private-name cap.
+    consumer_port_protocol_files = (
+        "access_control/execution_control_port.py",
+        "access_control/change_service_ports.py",
+        "custom_agents/_agent_service_ports.py",
+        "custom_agents/_coordination_ports.py",
+        "custom_agents/context_engine/_ports.py",
+        "secure_tools/_ports.py",
+    )
+    consumer_trees = {
+        rel: _parsed_ast(REPO_ROOT / rel) for rel in consumer_port_protocol_files
+    }
+    consumer_violations = _find_ua_kernel_agent_role_protocol_violations(consumer_trees)
+    assert consumer_violations == [], "Consumer-layer port Protocol violation(s):\n" + "\n".join(
+        consumer_violations
+    )
+
 
 def test_cross_layer_edges_respect_layer_order() -> None:
     """Enforce exhaustive explicit DP mapping, 19-DP order, 45-package order, and TYPE_CHECKING order (C05)."""
@@ -5041,6 +5128,12 @@ _DELETED_MODULE_REFERENCES: dict[str, str] = {
     "custom_agents/shared_work_text.py": "ua_kernel/shared_work_text.py",
     "custom_agents.default_tools": "access_catalog.default_tools",
     "custom_agents/default_tools.py": "access_catalog/default_tools.py",
+    "custom_agents.skill_repository": "access_catalog.skill_repository",
+    "custom_agents/skill_repository.py": "access_catalog/skill_repository.py",
+    "ua_kernel.ports.skill_repository": "access_catalog.skill_repository",
+    "ua_kernel/ports/skill_repository.py": "access_catalog/skill_repository.py",
+    "ua_kernel.ports.installed_cli": "secure_tools._ports",
+    "ua_kernel/ports/installed_cli.py": "secure_tools/_ports.py",
     "custom_agents.execution_lanes": "runtime_hosting.execution_lanes",
     "custom_agents/execution_lanes.py": "runtime_hosting/execution_lanes.py",
     "custom_agents.tool_use_unwrap": "access_catalog.tool_use_unwrap",
@@ -5051,27 +5144,69 @@ _DELETED_MODULE_REFERENCES: dict[str, str] = {
     "team_services/outcomes.py": "storage/command_outcomes.py",
     "team_services.ledger_facts": "storage.ledger_facts",
     "team_services/ledger_facts.py": "storage/ledger_facts.py",
+    "runtime_hosting.turn_context": "ua_kernel.turn_context",
+    "runtime_hosting/turn_context.py": "ua_kernel/turn_context.py",
+    "runtime_hosting.ssh_network": "access_control.ssh_network",
+    "runtime_hosting/ssh_network.py": "access_control/ssh_network.py",
+    "runtime_hosting.authorization": "access_control.execution_authorization",
+    "runtime_hosting/authorization.py": "access_control/execution_authorization.py",
+    "custom_agents.agent_instructions": "ua_kernel.agent_instructions",
+    "custom_agents/agent_instructions.py": "ua_kernel/agent_instructions.py",
+    "custom_agents.requester_waits": "runtime_settings.requester_waits",
+    "custom_agents/requester_waits.py": "runtime_settings/requester_waits.py",
+    "custom_agents.thread_records": "storage.thread_records",
+    "custom_agents/thread_records.py": "storage/thread_records.py",
+    "custom_agents.message_routing": "runtime_settings.message_routing",
+    "custom_agents/message_routing.py": "runtime_settings/message_routing.py",
 }
 
 
 def test_no_stale_deleted_module_references() -> None:
-    """Docs and production code must not point readers at deleted modules (C54)."""
+    """Docs, CI workflows, production code, and tests must not name deleted modules (C54, C56)."""
     patterns = [
         (re.compile(rf"(?<![A-Za-z0-9_/]){re.escape(dead_ref)}(?![A-Za-z0-9_])"), dead_ref, replacement)
         for dead_ref, replacement in _DELETED_MODULE_REFERENCES.items()
     ]
+    deleted_from_imports = {
+        tuple(dead_ref.rsplit(".", 1)): (dead_ref, replacement)
+        for dead_ref, replacement in _DELETED_MODULE_REFERENCES.items()
+        if "/" not in dead_ref and "." in dead_ref
+    }
+    deleted_basenames = {mod_name for _, mod_name in deleted_from_imports}
+    excluded_tests = {
+        (REPO_ROOT / "tests" / "test_runtime_architecture_boundaries.py").resolve(),
+        (REPO_ROOT / "tests" / "layer_order_map.py").resolve(),
+    }
     targets = [
         REPO_ROOT / "README_ARCHITECTURE.md",
         REPO_ROOT / "AGENTS.md",
+        *sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")),
+        *sorted((REPO_ROOT / "docs").rglob("*.md")),
         *_production_python_files(),
+        *(p for p in sorted((REPO_ROOT / "tests").rglob("*.py")) if p.resolve() not in excluded_tests),
     ]
     hits: list[str] = []
     for path in targets:
+        if not path.is_file():
+            continue
         rel = path.relative_to(REPO_ROOT).as_posix()
         text = path.read_text(encoding="utf-8")
-        for lineno, line in enumerate(text.splitlines(), 1):
-            for pat, dead_ref, replacement in patterns:
-                if pat.search(line):
-                    hits.append(f"{rel}:{lineno} names deleted module {dead_ref!r} (now {replacement!r})")
-    assert not hits, "Stale reference(s) to deleted module(s):\n" + "\n".join(hits[:25])
+        if any(dead_ref in text for dead_ref in _DELETED_MODULE_REFERENCES):
+            for lineno, line in enumerate(text.splitlines(), 1):
+                for pat, dead_ref, replacement in patterns:
+                    if pat.search(line):
+                        hits.append(f"{rel}:{lineno} names deleted module {dead_ref!r} (now {replacement!r})")
+        if path.suffix == ".py" and "import " in text and any(name in text for name in deleted_basenames):
+            tree = ast.parse(text, filename=rel)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    for alias in node.names:
+                        match = deleted_from_imports.get((node.module, alias.name))
+                        if match is not None:
+                            dead_ref, replacement = match
+                            hits.append(
+                                f"{rel}:{node.lineno} imports deleted module {dead_ref!r} "
+                                f"(now {replacement!r})"
+                            )
+    assert not hits, "Stale reference(s) to deleted module(s):\n" + "\n".join(hits[:40])
 

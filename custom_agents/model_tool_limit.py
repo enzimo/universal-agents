@@ -117,10 +117,12 @@ def target_model(agent: Any, config: Any, override_path: Path, agent_type: str |
     model that type is configured with.
     """
 
+    from custom_agents._agent_service_ports import LLMProfileHandle
+    from custom_agents._ports import MODEL_OVERRIDE_APPLIER_PORT
     from custom_agents.model_runtime_profile import runtime_llm_profile_from_agent
     from custom_agents.person_model_runtime import active_bundle
-    from custom_agents.runtime_settings_llm import RuntimeLLMOverrideApplier
 
+    profile: LLMProfileHandle
     if _is_self(agent, agent_type):
         bundle = active_bundle(agent)
         if bundle is not None:
@@ -132,7 +134,9 @@ def target_model(agent: Any, config: Any, override_path: Path, agent_type: str |
             )
         profile = runtime_llm_profile_from_agent(agent)
     else:
-        profile = RuntimeLLMOverrideApplier(agent).agent_type_profile(config, _read_mapping(override_path), agent_type)
+        profile = MODEL_OVERRIDE_APPLIER_PORT.require().agent_type_profile(
+            agent, config, _read_mapping(override_path), agent_type
+        )
     provider = str(profile.provider or "").strip()
     model_id = str(profile.model_id or "").strip()
     if not provider or not model_id:
@@ -173,7 +177,9 @@ def check_and_test(agent: Any, config: Any, override_path: Path, change: Any) ->
     Raises ``ValueError`` with a message for the agent; nothing is staged then.
     """
 
-    from custom_agents.runtime_settings_llm import safe_model_error
+    from custom_agents._ports import MODEL_OVERRIDE_APPLIER_PORT
+
+    safe_model_error = MODEL_OVERRIDE_APPLIER_PORT.require().safe_model_error
 
     model, profile = target_model(agent, config, override_path, change.target_agent_type)
     limit = int(change.value)
@@ -299,7 +305,9 @@ class ModelToolLimitApplier:
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         """One request with ``limit`` tools to the target model (module docstring, apply step 2)."""
 
-        from custom_agents.runtime_settings_llm import safe_model_error
+        from custom_agents._ports import MODEL_OVERRIDE_APPLIER_PORT
+
+        safe_model_error = MODEL_OVERRIDE_APPLIER_PORT.require().safe_model_error
 
         try:
             return _test_request(self.agent, profile, limit), None

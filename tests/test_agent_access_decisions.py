@@ -53,7 +53,7 @@ from custom_agents.protocol1_control_work import (
     verify_access_decision_sender_and_audience,
 )
 from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
-from custom_agents.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
+from runtime_settings.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
 from custom_agents.task_human_interaction_blockers import (
     get_human_interaction_blocker,
     record_human_interaction_blocker,

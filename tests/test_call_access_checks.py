@@ -2017,7 +2017,7 @@ def test_structural_folder_planners_and_c12_c13_invariants() -> None:
 
     # C16: shared validate_sudo_call_args is used by both broker and planner; no private import.
     from custom_messages.contracts.execution_v1 import SSHSecretRecipe
-    from runtime_hosting.ssh_operations import validate_sudo_call_args
+    from access_control.call_arg_rules.ssh_sudo import validate_sudo_call_args
 
     assert not hasattr(call_access_checks, "_RECIPE_REQUIRED_FIELD")
     validated_cmd = validate_sudo_call_args(command="systemctl status foo")
@@ -2864,7 +2864,7 @@ def test_f8_team_owned_ssh_session_and_real_broker_authorize_capability(tmp_path
     from access_catalog.catalog import CatalogSource
     from custom_tools.providers import execution_control as exec_tools
     from custom_tools.runtime_context import task_work
-    from runtime_hosting.authorization import (
+    from access_control.execution_authorization import (
         ExecutionAccessGuard,
         ExecutionAuthorizationDenied,
         SSHCallerContext,
@@ -3611,7 +3611,7 @@ def test_c02_held_access_job_and_ssh_refused_with_person_one_time_grant_unspent(
             uses_remaining=1,
             created_at_utc=NOW + timedelta(seconds=1),
         )
-        from runtime_hosting.authorization import ExecutionAccessGuard
+        from access_control.execution_authorization import ExecutionAccessGuard
 
         direct_guard = ExecutionAccessGuard(
             authorization_enabled=True,
@@ -4394,7 +4394,8 @@ async def test_e2e_strands_web_research_through_real_broker_http_spend_one_time_
 
     from access_catalog.catalog import CatalogSource
     from access_control.caller_tokens import CALLER_MANAGER, derive_caller_token
-    from access_control.standard_grants import INTERNET_SET, standard_grants as real_standard_grants
+    from access_control.standard_grants import standard_grants as real_standard_grants
+    from ua_kernel.agent_constants import INTERNET_SET
     from custom_tools import exa_tools, web_research_artifact_tools, web_service_tools
     from custom_tools.runtime_context import task_work
     from secure_tool_broker import service as broker_service_mod
@@ -4719,11 +4720,8 @@ async def test_e2e_strands_set_up_tools_through_real_broker_http_and_resume_spen
 
     from access_catalog.catalog import CatalogSource
     from access_control.caller_tokens import CALLER_MANAGER, derive_caller_token
-    from access_control.standard_grants import (
-        INTERNET_SET,
-        TEAM_LEAD_RUNTIME_SET,
-        standard_grants as real_standard_grants,
-    )
+    from access_control.standard_grants import TEAM_LEAD_RUNTIME_SET, standard_grants as real_standard_grants
+    from ua_kernel.agent_constants import INTERNET_SET
     from custom_agents.tool_setup_run_runtime import run_repository
     from custom_messages.records.tool_setup_runs import DONE, settle
     from custom_tools.providers.tool_setup import set_up_tools

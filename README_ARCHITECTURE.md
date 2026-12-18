@@ -175,7 +175,7 @@ requests to answer directly or limit agents, and explains when no suitable
 specialist can take the work.
 
 This policy lives in `ua_definitions/agent_definitions/prompts/team_architect.md`.
-The shared action instructions in `custom_agents/agent_instructions.py` allow
+The shared action instructions in `ua_kernel/agent_instructions.py` allow
 several independent delegation actions in one turn. The action outbox publishes
 them sequentially, while workers can run them in parallel. Delegation keeps the
 lead focused on coordination; it does not require duplicating specialists'
@@ -797,7 +797,7 @@ How the lanes run, and what they share (`custom_agents.execution_lanes_runtime`)
   before a backoff delay (5 s doubling to 300 s), since its work stays waiting.
 - Background work (the queue drain, the lane pass and its workers, delayed
   wake-ups) starts without the values of the turn that started it
-  (`runtime_hosting.turn_context`): its task binding, lane, person's summary
+  (`ua_kernel.turn_context`): its task binding, lane, person's summary
   model and model keys.
 - What is about the agent, not one Strands agent, is shared by all of them:
   MCP servers that failed to load (`custom_agents.mcp_server_tools.ServerFailures`,
@@ -2889,7 +2889,7 @@ after a person approved the agent's `request_access`, and each run is logged
 (`event=code_unconfined_run`). Deterministic execution jobs on a profile that
 runs on the controller host (`local` backend) need the same access, lasting
 beyond one task, at activation and before every run
-(`runtime_hosting/authorization.py` `require_host_execution`). With
+(`access_control/execution_authorization.py` `require_host_execution`). With
 authorization off, the task's folders, data folders and the network are open,
 and only the operator's `security_layer.code_execution.sandbox: off` runs code
 unconfined.
@@ -5388,7 +5388,7 @@ Jobs and SSH sessions use the same access model. They are
 decision hook; each activation (`ActivationRecordV2`) records who held access
 (agent, verified person and roles, catalog operation) and how it was approved
 (`ChangeApprovalRecordV1`). Before every run, service reconcile and SSH call,
-`runtime_hosting/authorization.py` rebuilds the exact resource from trusted
+`access_control/execution_authorization.py` rebuilds the exact resource from trusted
 records and decides again with the access service: held access must still be
 held (only access that outlives the creating task counts for jobs, which run
 unattended), so revoking a grant stops the next run. Managed services and
@@ -5410,14 +5410,14 @@ deleted so models emit only typed turn actions (`delegate_task`, `task_response`
 `task_query`, `schedule_message`, `secure_credential_collection_request`,
 `signup_automation_request`, `noop`).
 Every admitted task writes a durable per-task thread record
-(`custom_agents.thread_records`, `storage.thread_record_sql`, SQLite
+(`storage.thread_records`, `storage.thread_record_sql`, SQLite
 `synchronous=FULL` + PostgreSQL compatible) with verified requester, requester
 role, opaque `person_ref`, `delivery_ref`, `root_task_id`, `parent_task_id`,
 `origin`, authority binding, `topology` (default `hub_and_spoke`, configured via
 `agent.allowed_topologies` and published to `UA1_TEAM_VIEW_<team>`),
 `intent_version`, and indexed delegations/questions. Non-named reply and question
 routes resolve deterministically from the thread record without unverified name
-fallbacks (`custom_agents.message_routing` fails with `OutgoingRoutingError`
+fallbacks (`runtime_settings.message_routing` fails with `OutgoingRoutingError`
 instead of guessing from `from_agent_name` or leaving `NULL_ROUTE`).
 Registry-driven routing and 3-layer `hub_and_spoke` topology enforcement
 (`custom_agents.protocol1_routing`, backed by `custom_messages.wire.kinds.KINDS`
@@ -6133,7 +6133,7 @@ that only some requests need lives in bundled skills under
 (`long-horizon-plan-execution`, `team-settings-and-channels`,
 `team-capabilities-and-integrations`, and `scheduled-specialist-coverage`). Every-task
 rules—safety, access, approvals, `apply_change`, refusal handling, and never-do
-rules—stay in the always-sent prompts (`custom_agents/agent_instructions.py`,
+rules—stay in the always-sent prompts (`ua_kernel/agent_instructions.py`,
 `ua_definitions/agent_definitions/prompts/team_architect.md`) with one-line
 pointers telling agents when to open each skill. `ToolIndexHook` replaces only its
 own block in the current system prompt so `AgentSkills`'s `<available_skills>` menu
@@ -7998,7 +7998,7 @@ finish-import | export-requested`; guide: `user_docs_source/team-transfer.md`).
   names to a single folder name and file paths to relative paths inside their
   skill, and verifies reviewed installs in memory against their attested tree
   digest without writing or deleting on disk
-  (`custom_agents.skill_repository.build_skill_tree_manifest_from_files`,
+  (`access_catalog.skill_repository.build_skill_tree_manifest_from_files`,
   `custom_agents.skill_installation.verify_managed_skill_attestation_digest`).
   These checks run before the unfinished-import marker is written. During apply,
   after the marker is written, each skill is staged and checked in a sibling
@@ -10407,7 +10407,7 @@ direct database connections or widening trust boundaries:
   `peer_edge` enforces `can_answer == "peer"`, `input`/`coordination` purposes
   only, unique `finding_refs` digests, and matching agent types under
   `same_type_peers`.
-- **3-layer routing, peer recorder, and nested custody (`custom_agents/nested_delegation.py`, `custom_agents/thread_records.py`, `custom_agents/protocol1_routing.py`, `team_services/peer_exchanges.py`, `team_services/custody.py`):**
+- **3-layer routing, peer recorder, and nested custody (`custom_agents/nested_delegation.py`, `storage/thread_records.py`, `custom_agents/protocol1_routing.py`, `team_services/peer_exchanges.py`, `team_services/custody.py`):**
   - Layer 1 (`render_topology_contact_paragraph`) renders the active topology's
     contact rules from `team-topologies.yaml` (falling back safely to
     `hub_and_spoke` only for unknown topology names).

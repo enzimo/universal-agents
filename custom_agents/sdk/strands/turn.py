@@ -5,7 +5,7 @@ from __future__ import annotations
 from custom_agents.turn_failure_runtime import UnroutableTaskInterruptError
 from custom_agents.task_wait_limit import TaskWaitLimitReached
 from ua_kernel.turn_errors import TurnActionRefused
-from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
+from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 
 import asyncio
 import hashlib
@@ -514,6 +514,7 @@ async def _direct_image_input(
     """
 
     from custom_transport.protocol1.blobs import BlobError
+    from ua_kernel.ports.conversation import UnavailableUpload
 
     attachment_id = attachment.attachment_id
     filename = attachment.filename or attachment_id or "image"
@@ -527,7 +528,7 @@ async def _direct_image_input(
         conversation_id=conversation_id,
         blob_store=blob_store,
     )
-    if attachments_port.is_unavailable_upload(located):
+    if isinstance(located, UnavailableUpload):
         return [], {**noted, "status": "skipped", "reason": located.reason}
     image_format = _attachment_image_format(attachment, located.path)
     if image_format is None:
@@ -2629,7 +2630,7 @@ class LLMTurnExecutor:
                 f"Runtime mid-turn requester steering was received before this task turn resumed. Treat this requester input as authoritative and update the task objective accordingly:\n{queued_guidance}"
             )
         if self.effects.is_steering_hold_timed_out_locally(turn.active_task_id):
-            from custom_agents.worker_steering_hold import HOLD_ENDED_WITHOUT_WORD_NOTE
+            from ua_kernel.agent_constants import HOLD_ENDED_WITHOUT_WORD_NOTE
 
             turn.runtime_instruction_parts.append(
                 f"Runtime steering hold notice: {HOLD_ENDED_WITHOUT_WORD_NOTE}"
@@ -2727,10 +2728,8 @@ class LLMTurnExecutor:
     def _safe_telemetry_prep(self, turn: _TurnState) -> tuple[Any, dict[str, str]]:
         """Resolve telemetry context & ``ua.*`` span attributes without ever failing a turn (C84, C86)."""
 
-        from custom_agents.telemetry_capture import (
-            TelemetryContext,
-            build_ua_trace_attributes_from_context,
-        )
+        from custom_agents.telemetry_capture import build_ua_trace_attributes_from_context
+        from ua_kernel.telemetry_context import TelemetryContext
 
         task_id = getattr(turn.msg_content, "task_id", None) or turn.active_task_id
         parent_task_id = getattr(turn.msg_content, "parent_task_id", None)
@@ -2787,11 +2786,8 @@ class LLMTurnExecutor:
         model_id: Optional[str] = None,
     ) -> None:
         try:
-            from custom_agents.telemetry_capture import (
-                TelemetryContext,
-                build_turn_record,
-                extract_strands_turn_usage,
-            )
+            from custom_agents.telemetry_capture import build_turn_record, extract_strands_turn_usage
+            from ua_kernel.telemetry_context import TelemetryContext
 
             ctx = turn.telemetry_context
             if not isinstance(ctx, TelemetryContext):

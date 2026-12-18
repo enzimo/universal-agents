@@ -101,11 +101,11 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from custom_agents.agent_liveness import parse_utc
+from runtime_settings.timed_wait_rules import parse_utc
 from custom_agents.runtime_task_controls import is_explicit_queue_pause
 from custom_agents.task_manager_plans import plan_execution_active
 from custom_agents.task_message_runtime import SECURE_CREDENTIAL_RESULT_EVENT
-from custom_agents.requester_waits import RUNNING_STATES, last_started_at, waits_on_requester
+from runtime_settings.requester_waits import RUNNING_STATES, last_started_at, waits_on_requester
 from runtime_settings.task_blocker_rules import (
     ACCESS_REQUEST_BLOCKER,
     answer_held,
@@ -134,7 +134,7 @@ from custom_messages.system_schedules import PROVIDER_OVERLOAD_RETRY_SCHEDULE_NA
 from storage.tool_setup_run_repository import UnreadableToolSetupRunError
 
 # The runtime's state classes (TaskManager.is_terminal_state and
-# is_executing_state; RUNNING_STATES lives in custom_agents.requester_waits);
+# is_executing_state; RUNNING_STATES lives in runtime_settings.requester_waits);
 # tests keep them equal. A running state means a turn runs or is about to, so
 # only the other states can wait on nothing.
 TERMINAL_STATES = frozenset(

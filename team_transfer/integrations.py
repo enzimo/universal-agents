@@ -188,7 +188,7 @@ class McpSection:
 def _validate_mcp(record: McpRecordV1) -> tuple[Any, Any, Any]:
     """This version's models for the record (raises ValueError when they refuse it)."""
 
-    from mcp_control.hosting import MCPHostedServerDefinitionV1
+    from custom_messages.contracts.mcp_hosting_v1 import MCPHostedServerDefinitionV1
     from mcp_control.operation_levels import MCPOperationLevelsV1
     from mcp_control.registry import MCPConnectionRecordV1, validate_mcp_descriptor_endpoint
 
@@ -349,7 +349,7 @@ def _readable(raw: dict[str, Any], model: type[BaseModel], section: str) -> Any:
 def _renamed_hosted(raw: dict[str, Any], team_ids: TeamIds, hosted_ids: dict[str, str]) -> dict[str, Any]:
     """A hosted server definition under the new team id; its new id is added to ``hosted_ids``."""
 
-    from mcp_control.hosting import MCPHostedServerDefinitionV1
+    from custom_messages.contracts.mcp_hosting_v1 import MCPHostedServerDefinitionV1
 
     definition = _readable(raw, MCPHostedServerDefinitionV1, McpSection.name)
     if definition is None or team_ids.rename(definition.team_id) == definition.team_id:
@@ -363,7 +363,7 @@ def _renamed_hosted(raw: dict[str, Any], team_ids: TeamIds, hosted_ids: dict[str
 def _renamed_connection(raw: dict[str, Any], team_ids: TeamIds, hosted_ids: dict[str, str]) -> dict[str, Any]:
     """A connection of the team under the new team id, naming its hosted server by the server's new id."""
 
-    from mcp_control.hosting import hosted_source_locator
+    from custom_messages.contracts.mcp_hosting_v1 import hosted_source_locator
     from mcp_control.registry import MCPConnectionRecordV1
 
     connection = _readable(raw, MCPConnectionRecordV1, McpSection.name)

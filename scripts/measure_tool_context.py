@@ -33,7 +33,7 @@ if __package__ in (None, ""):
 
 from access_catalog.catalog import load_catalog
 from access_catalog.tool_functions import functions_of_tool_sets
-from access_control.standard_grants import INTERNET_SET, STANDARD_TOOL_SETS_BY_ROLE
+from ua_kernel.agent_constants import INTERNET_SET, STANDARD_TOOL_SETS_BY_ROLE
 from custom_agents.agent_catalog import load_agent_type_map
 from custom_agents.sdk.strands.skills import PromptBoundedAgentSkills, _load_skills_from_path
 from custom_agents.strands_team import build_agent_skill_directories

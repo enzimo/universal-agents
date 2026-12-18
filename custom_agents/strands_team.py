@@ -35,7 +35,7 @@ from custom_agents.agent_instantiation_skill import (
 )
 from custom_agents.agent_team_runtime import LocalAgentTeamRuntime
 from custom_messages.contracts.schedule_worker_v1 import AgentLaunchResultV1, AgentLaunchV1
-from custom_agents.agent_instructions import strip_access_prompt
+from ua_kernel.agent_instructions import strip_access_prompt
 from custom_agents.agent_catalog import load_agent_type_map
 from custom_agents.access_runtime import authorization_enabled
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE

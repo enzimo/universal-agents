@@ -43,7 +43,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final, Mapping
 
-from access_control.entities import AGENT_ROLE_SYSTEM, role_id
+from access_control.entities import role_id
+from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM
 from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from access_control.tool_setup_states import (
     HOW_TEAM_LINK,

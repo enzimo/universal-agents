@@ -1848,7 +1848,7 @@ def test_r2_6_reassign_from_checkpoint_delivered_and_loaded_by_taking_over_worke
         decode_task_steer,
     )
     from custom_agents.task_manager import TaskManager
-    from custom_agents.work_ledger import LedgerVisibilityScope
+    from storage.work_ledger_types import LedgerVisibilityScope
     from custom_agents.work_ledger_digest import build_work_ledger_digest
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
     from custom_messages.contracts.task_v1 import Task

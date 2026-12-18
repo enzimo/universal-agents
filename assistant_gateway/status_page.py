@@ -123,11 +123,8 @@ from custom_messages.contracts.status_v1 import (
     StatusReportV1,
     StatusSeverity,
 )
-from mcp_control.hosting import (
-    HostedMCPLifecycle,
-    MCPHostedServerStore,
-    resolve_mcp_hosting_paths,
-)
+from mcp_control.hosting import MCPHostedServerStore, resolve_mcp_hosting_paths
+from custom_messages.contracts.mcp_hosting_v1 import HostedMCPLifecycle
 from custom_messages.endpoints import EndpointKind
 from model_providers.endpoints import (
     embedding_endpoint,

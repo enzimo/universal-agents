@@ -8,14 +8,19 @@ from collections.abc import Awaitable, Callable, Iterable
 from contextlib import AbstractContextManager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, TextIO, TypeGuard
+from typing import Any, TextIO
 
+from access_control._ports import (
+    HISTORY_CLEANUP_PORT,
+    RUNTIME_RESTART_SERVICE_PORT,
+    RUNTIME_SETTINGS_SERVICE_PORT,
+)
+from access_control.change_service_ports import ChangeServiceHandle
 from custom_agents._ports import (
     BROKER_CREDENTIAL_METADATA_PORT,
     CONTEXT_DUMP_MAINTENANCE_PORT,
     CONVERSATION_ATTACHMENTS_PORT,
     CONVERSATION_FINALIZE_PORT,
-    HISTORY_CLEANUP_PORT,
     RUNTIME_TRACING_PORT,
     TEAM_VIEW_READER_FACTORY_PORT,
     TURN_CALLBACK_FACTORY_PORT,
@@ -24,12 +29,12 @@ from ua_kernel.credential_scopes import CredentialOwnerScope
 from ua_kernel.port_slot import PortSlot
 from ua_kernel.ports.conversation import (
     CompactionResult,
-    HistoryCleanupServiceHandle,
     LocatedUploadProtocol,
-    UnavailableUploadProtocol,
+    UnavailableUpload,
     UploadFolderProtocol,
 )
 from ua_kernel.ports.observation import (
+    ContextDumpPruneResultProtocol,
     StrandsCallbackHandler,
     TeamViewReaderHandle,
 )
@@ -91,7 +96,7 @@ class _ContextDumpMaintenanceAdapter:
         retention_days: int | None = None,
         now: float | None = None,
         logger: logging.Logger | None = None,
-    ) -> Any:
+    ) -> ContextDumpPruneResultProtocol:
         from custom_agents.context_debug_dump import prune_context_dumps
 
         kwargs: dict[str, Any] = {
@@ -238,7 +243,7 @@ class _ConversationAttachmentsAdapter:
         conversation_id: str | None,
         blob_store: Any = None,
         loop: asyncio.AbstractEventLoop | None = None,
-    ) -> LocatedUploadProtocol | UnavailableUploadProtocol:
+    ) -> LocatedUploadProtocol | UnavailableUpload:
         from custom_agents.conversation_attachments import UploadFolder, locate_upload
 
         resolved_folder = (
@@ -252,11 +257,6 @@ class _ConversationAttachmentsAdapter:
             blob_store=blob_store,
             loop=loop,
         )
-
-    def is_unavailable_upload(self, located: object) -> TypeGuard[UnavailableUploadProtocol]:
-        from custom_agents.conversation_attachments import UnavailableUpload
-
-        return isinstance(located, UnavailableUpload)
 
     def resolve_agent_blob_store(
         self,
@@ -351,10 +351,28 @@ class _ConversationFinalizeAdapter:
 class _HistoryCleanupAdapter:
     """Lazy-delegating DPc adapter for ``HistoryCleanupPort`` (DP8 ``custom_agents.history_cleanup``)."""
 
-    def create_history_cleanup_service(self, agent: Any) -> HistoryCleanupServiceHandle:
+    def create_history_cleanup_service(self, agent: Any) -> ChangeServiceHandle:
         from custom_agents.history_cleanup import HistoryCleanupService
 
         return HistoryCleanupService(agent)
+
+
+class _RuntimeRestartServiceAdapter:
+    """Lazy-delegating DPc adapter for ``RuntimeRestartServicePort`` (DP9s ``custom_agents.runtime_restart_service``)."""
+
+    def create_runtime_restart_service(self, agent: Any) -> ChangeServiceHandle:
+        from custom_agents.runtime_restart_service import RuntimeRestartService
+
+        return RuntimeRestartService(agent)
+
+
+class _RuntimeSettingsServiceAdapter:
+    """Lazy-delegating DPc adapter for ``RuntimeSettingsServicePort`` (DP9s ``custom_agents.runtime_settings_service``)."""
+
+    def create_runtime_settings_service(self, agent: Any) -> ChangeServiceHandle:
+        from custom_agents.runtime_settings_service import RuntimeSettingsService
+
+        return RuntimeSettingsService(agent)
 
 
 _BROKER_CREDENTIAL_METADATA_ADAPTER = _BrokerCredentialMetadataAdapter()
@@ -365,6 +383,8 @@ _TEAM_VIEW_READER_FACTORY_ADAPTER = _TeamViewReaderFactoryAdapter()
 _CONVERSATION_ATTACHMENTS_ADAPTER = _ConversationAttachmentsAdapter()
 _CONVERSATION_FINALIZE_ADAPTER = _ConversationFinalizeAdapter()
 _HISTORY_CLEANUP_ADAPTER = _HistoryCleanupAdapter()
+_RUNTIME_RESTART_SERVICE_ADAPTER = _RuntimeRestartServiceAdapter()
+_RUNTIME_SETTINGS_SERVICE_ADAPTER = _RuntimeSettingsServiceAdapter()
 
 AGENT_SERVICES_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
     BROKER_CREDENTIAL_METADATA_PORT,
@@ -375,11 +395,13 @@ AGENT_SERVICES_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
     CONVERSATION_ATTACHMENTS_PORT,
     CONVERSATION_FINALIZE_PORT,
     HISTORY_CLEANUP_PORT,
+    RUNTIME_RESTART_SERVICE_PORT,
+    RUNTIME_SETTINGS_SERVICE_PORT,
 )
 
 
 def wire_agent_services_ports() -> None:
-    """Bind all cohesive DP6, DP8, and DP12 agent-service PortSlots with stable singletons."""
+    """Bind all cohesive DP6, DP8, DP9s, and DP12 agent-service PortSlots with stable singletons."""
     BROKER_CREDENTIAL_METADATA_PORT.bind(_BROKER_CREDENTIAL_METADATA_ADAPTER)
     RUNTIME_TRACING_PORT.bind(_RUNTIME_TRACING_ADAPTER)
     CONTEXT_DUMP_MAINTENANCE_PORT.bind(_CONTEXT_DUMP_MAINTENANCE_ADAPTER)
@@ -388,6 +410,8 @@ def wire_agent_services_ports() -> None:
     CONVERSATION_ATTACHMENTS_PORT.bind(_CONVERSATION_ATTACHMENTS_ADAPTER)
     CONVERSATION_FINALIZE_PORT.bind(_CONVERSATION_FINALIZE_ADAPTER)
     HISTORY_CLEANUP_PORT.bind(_HISTORY_CLEANUP_ADAPTER)
+    RUNTIME_RESTART_SERVICE_PORT.bind(_RUNTIME_RESTART_SERVICE_ADAPTER)
+    RUNTIME_SETTINGS_SERVICE_PORT.bind(_RUNTIME_SETTINGS_SERVICE_ADAPTER)
 
 
 __all__ = [

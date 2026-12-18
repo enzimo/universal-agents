@@ -81,11 +81,11 @@ from custom_agents.verified_sender import render_verified_sender_line, resolve_v
 from custom_agents.work_ledger import (
     LABEL_KIND_QUESTION,
     LABEL_KIND_SUBTASK,
-    LedgerVisibilityScope,
     WorkLedger,
     WorkLedgerChanges,
     WorkLedgerLabelAllocation,
 )
+from storage.work_ledger_types import LedgerVisibilityScope
 from custom_agents.work_ledger_digest import build_work_ledger_digest
 from custom_agents.work_ledger_effects import (
     LEDGER_EFFECT_NONE,

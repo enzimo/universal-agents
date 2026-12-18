@@ -33,7 +33,7 @@ from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Optional
 
-from custom_agents.agent_liveness import parse_utc
+from runtime_settings.timed_wait_rules import parse_utc
 from custom_agents.agent_requests import ask_team
 from custom_agents.change_writers import (
     resolve_coordination_root_task_id,
@@ -64,9 +64,9 @@ SHARED_WORK_COUNT_CACHE_TTL_SECONDS = 60.0
 CLAIM_EXPIRY_REMINDER_WINDOW_SECONDS = 120.0
 MAX_COORDINATION_ITEMS_PER_EVENT = 8
 
+
 COORDINATION_EXCEPTION_EVENT = "shared_work_coordination_exception"
 SHARED_WORK_CLAIM_TRACKED_EVENT = "shared_work_claim_tracked"
-SUBTASK_COORDINATION_SUMMARY_EVENT = "subtask_coordination_summary"
 
 _MAX_CACHE_ENTRIES = 512
 _MAX_REMINDED_ENTRIES = 512
@@ -1096,116 +1096,12 @@ def build_task_result_coordination(
     return list(dumped.get("coordination") or ())
 
 
-def extract_coordination_events_from_task(task: Any) -> list[dict[str, Any]]:
-    """Read decoded §7.9 coordination events from a decoded ``Task``'s ``execution_history`` (C48)."""
-
-    history = getattr(task, "execution_history", None) or ()
-    for entry in reversed(history):
-        details = getattr(entry, "details", None)
-        if (
-            isinstance(details, Mapping)
-            and details.get("event") == SUBTASK_COORDINATION_SUMMARY_EVENT
-            and isinstance(details.get("coordination"), list)
-        ):
-            return [dict(item) for item in details["coordination"] if isinstance(item, Mapping)]
-    return []
-
-
-def _clean_token(raw: Any) -> str:
-    return _CONTROL_WS_RE.sub(" ", str(raw or "")).strip()
-
-
-def render_coordination_events_line(events: Sequence[Mapping[str, Any]]) -> str:
-    """Render ``task.result.coordination`` as one plain-language line for the lead (§7.9)."""
-
-    if not events:
-        return ""
-    clauses: list[str] = []
-    for item in events:
-        if not isinstance(item, Mapping):
-            continue
-        kind = str(item.get("event") or "")
-        total = int(item.get("total") or 0)
-        if kind == "waited_for_resource":
-            raw_waits = item.get("waits")
-            waits = raw_waits if isinstance(raw_waits, list) else []
-            parts = [
-                f"{_clean_token(w.get('resource'))} ({_clean_token(w.get('ended')).replace('_', ' ')})"
-                for w in waits
-                if isinstance(w, Mapping)
-            ]
-            if parts:
-                extra = f" (+{total - len(parts)} more)" if total > len(parts) else ""
-                clauses.append(f"waited for {', '.join(parts)}{extra}")
-        elif kind == "waited_for_request":
-            raw_waits = item.get("waits")
-            waits = raw_waits if isinstance(raw_waits, list) else []
-            parts = [
-                f"{_clean_token(w.get('other_root_task_id'))} ({_clean_token(w.get('ended')).replace('_', ' ')})"
-                for w in waits
-                if isinstance(w, Mapping)
-            ]
-            if parts:
-                extra = f" (+{total - len(parts)} more)" if total > len(parts) else ""
-                clauses.append(f"waited for request {', '.join(parts)}{extra}")
-        elif kind == "wait_refused":
-            raw_refusals = item.get("refusals")
-            refusals = raw_refusals if isinstance(raw_refusals, list) else []
-            parts = []
-            for r in refusals:
-                if not isinstance(r, Mapping):
-                    continue
-                target = (
-                    _clean_token(r.get("resource"))
-                    if r.get("on") == "resource"
-                    else f"request {_clean_token(r.get('other_root_task_id'))}"
-                )
-                parts.append(f"{target} ({_clean_token(r.get('reason')).replace('_', ' ')})")
-            if parts:
-                extra = f" (+{total - len(parts)} more)" if total > len(parts) else ""
-                clauses.append(f"wait refused on {', '.join(parts)}{extra}")
-        elif kind == "write_refused":
-            raw_resources = item.get("resources")
-            resources = (
-                [_clean_token(r) for r in raw_resources if _clean_token(r)]
-                if isinstance(raw_resources, list)
-                else []
-            )
-            if resources:
-                extra = f" (+{total - len(resources)} more)" if total > len(resources) else ""
-                clauses.append(f"write refused on {', '.join(resources)}{extra} (claimed by another request)")
-        elif kind == "claim_ran_out":
-            raw_resources = item.get("resources")
-            resources = (
-                [_clean_token(r) for r in raw_resources if _clean_token(r)]
-                if isinstance(raw_resources, list)
-                else []
-            )
-            if resources:
-                extra = f" (+{total - len(resources)} more)" if total > len(resources) else ""
-                clauses.append(f"claim ran out after last extension on {', '.join(resources)}{extra}")
-        elif kind == "note_left":
-            raw_resources = item.get("resources")
-            resources = (
-                [_clean_token(r) for r in raw_resources if _clean_token(r)]
-                if isinstance(raw_resources, list)
-                else []
-            )
-            if resources:
-                extra = f" (+{total - len(resources)} more)" if total > len(resources) else ""
-                clauses.append(f"left a note on {', '.join(resources)}{extra}")
-    if not clauses:
-        return ""
-    return "; ".join(clauses) + "."
-
-
 __all__ = [
     "CLAIM_EXPIRY_REMINDER_WINDOW_SECONDS",
     "COORDINATION_EXCEPTION_EVENT",
     "MAX_COORDINATION_ITEMS_PER_EVENT",
     "SHARED_WORK_CLAIM_TRACKED_EVENT",
     "SHARED_WORK_COUNT_CACHE_TTL_SECONDS",
-    "SUBTASK_COORDINATION_SUMMARY_EVENT",
     "SharedWorkContext",
     "TrackedClaim",
     "build_shared_work_context_for_agent",
@@ -1213,13 +1109,11 @@ __all__ = [
     "build_task_result_coordination",
     "clamp_extensions_left",
     "clear_shared_work_count_cache",
-    "extract_coordination_events_from_task",
     "record_claim_lifecycle",
     "record_coordination_note_left",
     "record_coordination_wait_refused",
     "record_coordination_write_refused",
     "refresh_shared_work_count_cache",
     "render_claim_expiry_reminder_line",
-    "render_coordination_events_line",
     "render_shared_work_count_line",
 ]

@@ -25,6 +25,7 @@ class ContextDebugDumpPluginProtocol(Protocol):
     @property
     def enabled(self) -> bool: ...
 
+    writer: Any
     model_call_observer_status: dict[str, Any]
 
     def dump_strands_prompt_input(
@@ -35,6 +36,12 @@ class ContextDebugDumpPluginProtocol(Protocol):
         strands_prompt_input: Any,
         attempt: int,
     ) -> None: ...
+
+
+class ContextDumpPruneResultProtocol(Protocol):
+    """Prune summary returned by ``ContextDumpMaintenancePort.prune_context_dumps``."""
+
+    def instruction_sentence(self) -> str: ...
 
 
 class TeamViewReaderHandle(Protocol):
@@ -69,7 +76,7 @@ class ContextDumpMaintenancePort(Protocol):
         retention_days: int | None = None,
         now: float | None = None,
         logger: logging.Logger | None = None,
-    ) -> Any: ...
+    ) -> ContextDumpPruneResultProtocol: ...
 
 
 class TurnCallbackFactoryPort(Protocol):
@@ -125,6 +132,7 @@ __all__ = [
     "CONTEXT_DEBUG_DUMP_INVOCATION_KEY",
     "ContextDebugDumpPluginProtocol",
     "ContextDumpMaintenancePort",
+    "ContextDumpPruneResultProtocol",
     "RuntimeTracingPort",
     "StrandsCallbackHandler",
     "TeamViewReaderFactoryPort",

@@ -50,14 +50,21 @@ from custom_messages.contracts.common_v1 import (
     utc_now,
 )
 from custom_agents.runtime_paths import resolve_runtime_instance_root
-from custom_agents._ports import SKILL_REPOSITORY_PORT
-from ua_kernel.ports.skill_repository import (
+from access_catalog.skill_repository import (
     DEFAULT_SAFE_MAX_SCORE,
     MAX_REPOSITORY_BYTES,
     SCANNER_TIMEOUT_SECONDS,
     SkillCandidate,
     SkillSelectionRequired,
     SkillTreeManifest,
+    build_skill_tree_manifest,
+    clone_public_github_repository,
+    copy_skill_to_quarantine,
+    discover_skill_candidates,
+    read_skill_name,
+    scan_skill_with_skillspector,
+    select_skill_candidate,
+    verify_sha256,
 )
 from ua_kernel.skill_urls import validate_github_repository_url
 from id_generation import new_id, new_id_suffix
@@ -201,7 +208,7 @@ class SkillInstallScanEvidence(BaseModel):
     @field_validator("report_sha256")
     @classmethod
     def _validate_report_digest(cls, value: str) -> str:
-        return SKILL_REPOSITORY_PORT.require().verify_sha256(value, field_name="report_sha256")
+        return verify_sha256(value, field_name="report_sha256")
 
 
 class SkillSemanticReviewEvidence(BaseModel):
@@ -215,7 +222,7 @@ class SkillSemanticReviewEvidence(BaseModel):
     @field_validator("configuration_sha256", "report_sha256")
     @classmethod
     def _validate_digest(cls, value: str) -> str:
-        return SKILL_REPOSITORY_PORT.require().verify_sha256(value, field_name="semantic_review_digest")
+        return verify_sha256(value, field_name="semantic_review_digest")
 
 
 class SkillInstallPlan(BaseModel):
@@ -275,7 +282,7 @@ class SkillInstallPlan(BaseModel):
     def _validate_digests(cls, value: str, info: Any) -> str:
         if info.field_name == "plan_digest" and value == "":
             return value
-        return SKILL_REPOSITORY_PORT.require().verify_sha256(value, field_name=info.field_name)
+        return verify_sha256(value, field_name=info.field_name)
 
     @field_validator("commit_sha")
     @classmethod
@@ -481,15 +488,14 @@ class SkillInstallationService:
         artifact = quarantine / "artifact"
         quarantine.mkdir(mode=0o700)
         try:
-            repo = SKILL_REPOSITORY_PORT.require()
-            commit_sha = repo.clone_public_github_repository(
+            commit_sha = clone_public_github_repository(
                 canonical_url,
                 checkout,
                 max_repository_bytes=settings.max_repository_bytes,
             )
-            candidates = repo.discover_skill_candidates(checkout)
+            candidates = discover_skill_candidates(checkout)
             try:
-                selected = repo.select_skill_candidate(
+                selected = select_skill_candidate(
                     candidates,
                     skill_name=skill_name,
                     skill_path=skill_path,
@@ -513,7 +519,7 @@ class SkillInstallationService:
                 raise PermissionError(
                     "Selected skill path escaped the repository checkout."
                 )
-            manifest = repo.copy_skill_to_quarantine(source, artifact)
+            manifest = copy_skill_to_quarantine(source, artifact)
             if selected.name.casefold() in _existing_skill_names(self.agent):
                 raise ValueError(
                     f"A loaded skill already uses semantic name {selected.name!r}; skill names must be unique."
@@ -523,7 +529,7 @@ class SkillInstallationService:
                 raise ValueError(
                     f"Managed skill destination already exists: {destination}"
                 )
-            scan = repo.scan_skill_with_skillspector(
+            scan = scan_skill_with_skillspector(
                 artifact,
                 scanner_executable=settings.scanner_executable,
                 safe_max_score=settings.safe_max_score,
@@ -630,14 +636,13 @@ class SkillInstallationService:
         artifact = quarantine / "artifact"
         quarantine.mkdir(mode=0o700)
         try:
-            repo = SKILL_REPOSITORY_PORT.require()
-            name = repo.read_skill_name(source)
-            manifest = repo.copy_skill_to_quarantine(source, artifact)
+            name = read_skill_name(source)
+            manifest = copy_skill_to_quarantine(source, artifact)
             destination = paths.installed / name
             replaced_digest, changes = self._draft_replacement(
                 name, paths, destination, manifest, replace_existing=replace_existing
             )
-            scan = repo.scan_skill_with_skillspector(
+            scan = scan_skill_with_skillspector(
                 artifact,
                 scanner_executable=settings.scanner_executable,
                 safe_max_score=settings.safe_max_score,
@@ -712,7 +717,7 @@ class SkillInstallationService:
             (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8"),
             immutable=True,
         )
-        if SKILL_REPOSITORY_PORT.require().build_skill_tree_manifest(artifact) != manifest:
+        if build_skill_tree_manifest(artifact) != manifest:
             logger.warning(
                 "A quarantined skill changed during its review; nothing was proposed. "
                 "event=skill_quarantine_changed_during_review change_id=%s artifact_tree_sha256=%s",
@@ -806,7 +811,7 @@ class SkillInstallationService:
             installed_root=paths.installed,
             attestations_root=paths.attestations,
         )
-        before = {e.path: e.sha256 for e in SKILL_REPOSITORY_PORT.require().build_skill_tree_manifest(destination).entries}
+        before = {e.path: e.sha256 for e in build_skill_tree_manifest(destination).entries}
         after = {e.path: e.sha256 for e in manifest.entries}
         return installed_digest, {
             "kind": "replacement",
@@ -1060,7 +1065,7 @@ class SkillInstallationService:
                 pass
             self._verify_destination_state(plan, paths, destination)
             shutil.copytree(artifact, incoming, symlinks=False)
-            copied = SKILL_REPOSITORY_PORT.require().build_skill_tree_manifest(incoming)
+            copied = build_skill_tree_manifest(incoming)
             if copied.tree_sha256 != plan.artifact_tree_sha256:
                 raise PermissionError(
                     "Skill artifact changed during final installation copy."
@@ -1137,7 +1142,7 @@ class SkillInstallationService:
         artifact = Path(plan.artifact_path).resolve()
         if not artifact.is_dir():
             raise PermissionError("Quarantined skill artifact is missing.")
-        manifest = SKILL_REPOSITORY_PORT.require().build_skill_tree_manifest(artifact)
+        manifest = build_skill_tree_manifest(artifact)
         if (
             manifest.tree_sha256 != plan.artifact_tree_sha256
             or len(manifest.entries) != plan.artifact_file_count
@@ -1244,7 +1249,7 @@ def _expected_attestation_digest(
         raise PermissionError("Managed skill attestation is unreadable.")
     if attestation.get("skill_name") != skill_name:
         raise PermissionError("Managed skill attestation targets another skill.")
-    return SKILL_REPOSITORY_PORT.require().verify_sha256(
+    return verify_sha256(
         str(attestation.get("tree_sha256") or ""), field_name="tree_sha256"
     )
 
@@ -1260,7 +1265,7 @@ def verify_managed_skill_attestation_digest(
     expected = _expected_attestation_digest(
         skill_name=skill_name, attestation=attestation
     )
-    actual = SKILL_REPOSITORY_PORT.require().verify_sha256(tree_sha256, field_name="tree_sha256")
+    actual = verify_sha256(tree_sha256, field_name="tree_sha256")
     if actual != expected:
         raise PermissionError(
             "Managed skill contents changed after their reviewed installation."
@@ -1298,7 +1303,7 @@ def verify_managed_skill_attestation_paths(
     if Path(str(attestation.get("installed_path") or "")).resolve() != resolved:
         raise PermissionError("Managed skill attestation targets another skill.")
     _expected_attestation_digest(skill_name=resolved.name, attestation=attestation)
-    actual = SKILL_REPOSITORY_PORT.require().build_skill_tree_manifest(resolved).tree_sha256
+    actual = build_skill_tree_manifest(resolved).tree_sha256
     return verify_managed_skill_attestation_digest(
         skill_name=resolved.name,
         attestation=attestation,

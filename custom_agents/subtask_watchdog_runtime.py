@@ -720,6 +720,31 @@ async def _resume_parent_task_when_ready(self: Any, parent_task_id: str) -> None
         await self.refresh_self_agent_state()
 
 
+async def fail_subtask_and_reconcile_parent(
+    agent: Any,
+    *,
+    parent_task_id: str,
+    subtask_info: TaskInfo,
+    error_message: str,
+    resume_parent: bool = False,
+    synthetic_context: Optional[str] = None,
+    from_runtime_mailbox: bool = False,
+    runtime_event_id: Optional[str] = None,
+) -> None:
+    """Public wrapper around ``_fail_subtask_and_reconcile_parent`` for port wiring (C46)."""
+
+    await _fail_subtask_and_reconcile_parent(
+        agent,
+        parent_task_id=parent_task_id,
+        subtask_info=subtask_info,
+        error_message=error_message,
+        resume_parent=resume_parent,
+        synthetic_context=synthetic_context,
+        from_runtime_mailbox=from_runtime_mailbox,
+        runtime_event_id=runtime_event_id,
+    )
+
+
 async def _fail_subtask_and_reconcile_parent(
     self,
     *,
@@ -903,6 +928,21 @@ async def _fail_subtask_and_reconcile_parent(
         )
 
 
+async def prepare_local_task_finalization_before_dispatch(
+    agent: Any,
+    *,
+    incoming_task: Task,
+    outgoing_task: Task,
+) -> bool:
+    """Public wrapper around ``_prepare_local_task_finalization_before_dispatch`` for port wiring (C46)."""
+
+    return await _prepare_local_task_finalization_before_dispatch(
+        agent,
+        incoming_task=incoming_task,
+        outgoing_task=outgoing_task,
+    )
+
+
 async def _prepare_local_task_finalization_before_dispatch(
     self,
     *,
@@ -979,6 +1019,21 @@ async def _prepare_local_task_finalization_before_dispatch(
         details={"action": "enter_finalizing_plan"},
     )
     return True
+
+
+async def complete_local_task_finalization_after_dispatch(
+    agent: Any,
+    *,
+    task_id: str,
+    after_action_report_sent: bool = False,
+) -> bool:
+    """Public wrapper around ``_complete_local_task_finalization_after_dispatch`` for port wiring (C46)."""
+
+    return await _complete_local_task_finalization_after_dispatch(
+        agent,
+        task_id=task_id,
+        after_action_report_sent=after_action_report_sent,
+    )
 
 
 async def _complete_local_task_finalization_after_dispatch(
@@ -1115,7 +1170,7 @@ def _probe_targets(agent: Any, view: Any, subtask_info: TaskInfo,
 def _probe_reply_failed(agent: Any, task_id: str, target: str, reply: Any) -> bool:
     """Whether a target's reply is an error, logged with the ids; ``TaskProbeNotPossible`` when this side cannot ask."""
 
-    from custom_agents.agent_requests import AgentUnreachable
+    from ua_kernel.agent_request_errors import AgentUnreachable
     from custom_transport.protocol1.live import RequestRefused, ServiceUnavailable
 
     if isinstance(reply, AgentUnreachable):

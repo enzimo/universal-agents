@@ -28,7 +28,7 @@ message, scheduler enqueues and outbox retries each started their own drain).
 - ``wake_pending_work_after`` wakes the drain at a later time with a timer.
 - The drain, the lane pass (and so its lane workers) and the timers start
   without the values of the turn that happened to start them
-  (``runtime_hosting.turn_context.detached_context``): each piece of work
+  (``ua_kernel.turn_context.detached_context``): each piece of work
   binds its own task. Before, a drain started inside one request's turn kept
   that request bound and replayed another request's saved actions as its own.
 - Parallel requests run in lanes of their own (``runtime_hosting.execution_lanes``).
@@ -53,7 +53,7 @@ from collections.abc import Callable, Coroutine
 from typing import Any
 
 from runtime_hosting.agent_execution import MAIN_LANE
-from runtime_hosting.turn_context import detached_context
+from ua_kernel.turn_context import detached_context
 from ua_kernel.agent_roles import AgentPendingWorkHost
 
 

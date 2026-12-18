@@ -41,7 +41,7 @@ from custom_messages.contracts.access_v2 import (
     TargetRefV1,
 )
 from custom_tools.runtime_context import set_agent_ref
-from runtime_hosting.authorization import ExecutionAccessGuard, SSHCallerContext
+from access_control.execution_authorization import ExecutionAccessGuard, SSHCallerContext
 from custom_messages.contracts.execution_v1 import (
     ActivationRecordV2,
     EnrolledSSHTargetV1,
@@ -65,7 +65,7 @@ from runtime_hosting.ssh import (
     SSHCredentialMaterial,
     SSHSessionBroker,
 )
-from runtime_hosting.ssh_network import SSHNetworkPolicy
+from access_control.ssh_network import SSHNetworkPolicy
 from runtime_settings.execution import ExecutionSSHTargetSettings
 from secure_tool_broker import credential_catalog
 from secure_tool_broker.credential_catalog import (

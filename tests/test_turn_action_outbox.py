@@ -394,7 +394,7 @@ def _delegate(agent, manager, parent, *, named_type, agent_name=None):
 def test_the_requesters_reason_says_whether_trying_again_can_help(clears, then) -> None:
     """C11: a draining process or one without a message host stays so; a session that is opening does not."""
 
-    from custom_agents.agent_requests import AgentUnreachable
+    from ua_kernel.agent_request_errors import AgentUnreachable
     from custom_agents.delegation_runtime import requester_cannot_ask_detail
 
     detail = requester_cannot_ask_detail(AgentUnreachable("the reason", clears=clears))
@@ -405,7 +405,7 @@ def test_the_requesters_reason_says_whether_trying_again_can_help(clears, then) 
 def test_a_delegation_by_name_the_lead_cannot_ask_for_yet_is_refused_with_the_leads_reason(tmp_path) -> None:
     """F10: when the lead's own session is not open, the worker was not checked and is not called gone."""
 
-    from custom_agents.agent_requests import AgentUnreachable
+    from ua_kernel.agent_request_errors import AgentUnreachable
     from custom_agents.strands_agent import TurnActionRecoveryScheduled
 
     manager = _make_task_manager(tmp_path)

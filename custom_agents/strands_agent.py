@@ -141,7 +141,7 @@ from custom_agents.skill_catalog_runtime import (
     SkillCatalogRuntimeState,
     repair_agent_skill_catalog,
 )
-from custom_agents.message_routing import (
+from runtime_settings.message_routing import (
     build_outgoing_meta,
     construct_header,
     resolve_outgoing_routing,
@@ -252,7 +252,7 @@ from custom_agents import model_failover_runtime
 from custom_agents import delegation_runtime
 from custom_agents import subtask_watchdog_runtime
 from custom_agents import turn_action_outbox_runtime
-from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
+from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 from ua_kernel.turn_errors import TurnActionRefused
 from custom_agents.turn_failure_runtime import fail_task_after_turn_error
 from custom_agents.task_wait_limit import MAX_WAITS_PER_TASK
@@ -267,6 +267,7 @@ from custom_agents.task_runtime_coordinator import (
     RuntimeBatchInterrupted,
     TaskRuntimeCoordinator,
 )
+from ua_kernel.ports.agent_state import ScheduleStoreHandle
 from custom_agents.schedule_store import ScheduleStore, schedule_claim_scope_for_agent
 from custom_agents.structured_llm_messages import (
     TurnAction,
@@ -2506,7 +2507,7 @@ class UniversalAgent(BaseModel):
             custody_token=custody_token,
         )
 
-    def ensure_schedule_store(self) -> ScheduleStore:
+    def ensure_schedule_store(self) -> ScheduleStoreHandle:
         if self.stores.schedule_store is None:
             self.stores.schedule_store = ScheduleStore(
                 db_path=self.task_manager.db_path,
@@ -4591,10 +4592,9 @@ class UniversalAgent(BaseModel):
             diagnostic_dict["runtime_repair_anomaly_counts"] = dict(
                 sorted(self._runtime_repair_anomaly_counts.items())
             )
-        if self.strands_runtime.skill_catalog_runtime_state.last_error:
-            diagnostic_dict["skill_catalog_refresh_error"] = (
-                self.strands_runtime.skill_catalog_runtime_state.last_error
-            )
+        skill_catalog_state = self.strands_runtime.skill_catalog_runtime_state
+        if skill_catalog_state is not None and skill_catalog_state.last_error:
+            diagnostic_dict["skill_catalog_refresh_error"] = skill_catalog_state.last_error
         if pressure_snapshot:
             diagnostic_dict["runtime_pressure"] = pressure_snapshot
         if pressure_error:

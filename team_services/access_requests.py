@@ -25,12 +25,8 @@ import logging
 from typing import Any, Callable, Mapping, Optional, cast
 
 from access_control.decisions import FolderTargetRefused, HandDownRefused
-from access_control.entities import (
-    AGENT_ROLE_TEAM_LEAD,
-    AGENT_ROLE_WORKER,
-    AgentPrincipal,
-    PersonPrincipal,
-)
+from access_control.entities import AgentPrincipal, PersonPrincipal
+from ua_kernel.agent_constants import AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
 from access_control.folders import FolderIdError
 from access_control.people_directory import PeopleDirectory
 from access_control.requests import AccessRequests, RequestOutcome

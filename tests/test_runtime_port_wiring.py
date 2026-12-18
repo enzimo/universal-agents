@@ -686,12 +686,16 @@ def test_cp6a_agent_service_ports_fail_closed_then_round_trip(
     clear_all_port_slots: None,
 ) -> None:
     """Cohesive DP6/DP8/DP12 agent-service PortSlots fail closed unwired, round-trip, and preserve defaults (C48-C50)."""
+    from access_control._ports import (
+        HISTORY_CLEANUP_PORT,
+        RUNTIME_RESTART_SERVICE_PORT,
+        RUNTIME_SETTINGS_SERVICE_PORT,
+    )
     from custom_agents._ports import (
         BROKER_CREDENTIAL_METADATA_PORT,
         CONTEXT_DUMP_MAINTENANCE_PORT,
         CONVERSATION_ATTACHMENTS_PORT,
         CONVERSATION_FINALIZE_PORT,
-        HISTORY_CLEANUP_PORT,
         RUNTIME_TRACING_PORT,
         TEAM_VIEW_READER_FACTORY_PORT,
         TURN_CALLBACK_FACTORY_PORT,
@@ -709,6 +713,8 @@ def test_cp6a_agent_service_ports_fail_closed_then_round_trip(
         CONVERSATION_ATTACHMENTS_PORT,
         CONVERSATION_FINALIZE_PORT,
         HISTORY_CLEANUP_PORT,
+        RUNTIME_RESTART_SERVICE_PORT,
+        RUNTIME_SETTINGS_SERVICE_PORT,
     )
     for slot in cp6a_slots:
         with pytest.raises(UnwiredPortError):
@@ -752,7 +758,6 @@ def test_cp6a_agent_service_ports_fail_closed_then_round_trip(
 
     # DP8 cohesive ports
     att = CONVERSATION_ATTACHMENTS_PORT.require()
-    assert att.is_unavailable_upload(object()) is False
     assert callable(att.task_attachments_inventory)
     assert callable(att.locate_upload)
     assert callable(att.resolve_agent_blob_store)
@@ -762,6 +767,8 @@ def test_cp6a_agent_service_ports_fail_closed_then_round_trip(
     assert callable(fin.finalize_conversation_turn)
 
     assert callable(HISTORY_CLEANUP_PORT.require().create_history_cleanup_service)
+    assert callable(RUNTIME_RESTART_SERVICE_PORT.require().create_runtime_restart_service)
+    assert callable(RUNTIME_SETTINGS_SERVICE_PORT.require().create_runtime_settings_service)
 
 
 def test_cp6b_team_services_task_activity_port_fail_closed_and_defaults(
@@ -785,24 +792,32 @@ def test_cp6b_team_services_task_activity_port_fail_closed_and_defaults(
 
 def test_cp6c_agent_tools_runtime_ports_fail_closed_then_round_trip(
     clear_all_port_slots: None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """CP6c DP5/DP7a agent-tool runtime PortSlots fail closed unwired and round-trip once wired."""
+    """CP6c DP5/DP7a agent-tool runtime PortSlots fail closed unwired, round-trip, and preserve defaults (C57-C59)."""
+    import asyncio
+    from types import SimpleNamespace
+    from pydantic import ValidationError
+
+    from access_control._ports import EXECUTION_CONTROL_SERVICE_FACTORY_PORT
     from custom_agents._ports import (
         DEFAULT_TOOLS_CATALOG_PORT,
-        EXECUTION_CONTROL_SERVICE_FACTORY_PORT,
         EXECUTION_LANES_RUNTIME_PORT,
-        FILTERED_TOOL_RESULT_CONTEXT_PORT,
         MCP_SERVER_LOADER_PORT,
         SENT_FILES_PORT,
         SKILL_CATALOG_RUNTIME_PORT,
-        SKILL_REPOSITORY_PORT,
         TOOL_SETUP_RUN_PORT,
     )
+    from custom_agents.context_engine._ports import FILTERED_TOOL_RESULT_CONTEXT_PORT
+    from custom_agents.skill_installation import SkillInstallScanEvidence
     from runtime_wiring import wire_agent_ports
+
+    # C57: Pydantic plan validation uses access_catalog.skill_repository directly and never raises UnwiredPortError.
+    with pytest.raises(ValidationError):
+        SkillInstallScanEvidence.model_validate_json('{"report_sha256": "not-a-sha256"}')
 
     cp6c_slots = (
         DEFAULT_TOOLS_CATALOG_PORT,
-        SKILL_REPOSITORY_PORT,
         EXECUTION_LANES_RUNTIME_PORT,
         TOOL_SETUP_RUN_PORT,
         SKILL_CATALOG_RUNTIME_PORT,
@@ -820,19 +835,85 @@ def test_cp6c_agent_tools_runtime_ports_fail_closed_then_round_trip(
     cat = DEFAULT_TOOLS_CATALOG_PORT.require().builtin_tool_catalog()
     assert cat is not None
     assert DEFAULT_TOOLS_CATALOG_PORT.require().default_tool_labels(()) == []
-    assert SKILL_REPOSITORY_PORT.require().verify_sha256("a" * 64, field_name="digest") == "a" * 64
     assert callable(EXECUTION_LANES_RUNTIME_PORT.require().lane_of)
-    assert callable(TOOL_SETUP_RUN_PORT.require().on_access_decided)
     assert callable(SKILL_CATALOG_RUNTIME_PORT.require().repair_agent_skill_catalog)
     merged = FILTERED_TOOL_RESULT_CONTEXT_PORT.require().merge_inner_loop_context_config(None)
     assert isinstance(merged, dict) and merged["enabled"] is True
     assert callable(SENT_FILES_PORT.require().keep_sent_files)
-    from types import SimpleNamespace
-
     assert MCP_SERVER_LOADER_PORT.require().server_loader(
         SimpleNamespace(strands_runtime=SimpleNamespace(strands_parts=None))
     ) is None
     assert callable(EXECUTION_CONTROL_SERVICE_FACTORY_PORT.require().create_managed_execution_control)
+
+    # C50/C59: ToolSetupRunPort omits None optional kwargs so implementation defaults remain single source of truth.
+    captured_calls: list[dict[str, object]] = []
+
+    async def fake_on_access_decided(agent: object, request: object, **kw: object) -> bool:
+        captured_calls.append({"fn": "on_access_decided", "kwargs": dict(kw)})
+        return True
+
+    async def fake_resume_ended(agent: object, **kw: object) -> int:
+        captured_calls.append({"fn": "resume_ended_setup_runs", "kwargs": dict(kw)})
+        return 0
+
+    import custom_agents.tool_setup_run_runtime as setup_rt
+
+    monkeypatch.setattr(setup_rt, "on_access_decided", fake_on_access_decided)
+    monkeypatch.setattr(setup_rt, "resume_ended_setup_runs", fake_resume_ended)
+    assert asyncio.run(TOOL_SETUP_RUN_PORT.require().on_access_decided(object(), object())) is True
+    assert asyncio.run(TOOL_SETUP_RUN_PORT.require().resume_ended_setup_runs(object())) == 0
+    assert captured_calls == [
+        {"fn": "on_access_decided", "kwargs": {}},
+        {"fn": "resume_ended_setup_runs", "kwargs": {}},
+    ]
+
+
+def test_cp6d_agent_coordination_ports_fail_closed_then_round_trip(
+    clear_all_port_slots: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All CP6d DP5/DP2t/DP9s/DP3/DP4 coordination PortSlots fail closed unwired, round-trip, and omit None kwargs."""
+    from runtime_wiring.agent_coordination import AGENT_COORDINATION_PORT_SLOTS
+    from runtime_wiring import wire_agent_ports
+
+    for slot in AGENT_COORDINATION_PORT_SLOTS:
+        with pytest.raises(UnwiredPortError):
+            slot.require()
+
+    wire_agent_ports()
+
+    for slot in AGENT_COORDINATION_PORT_SLOTS:
+        assert slot.require() is not None
+
+    from custom_agents._ports import (
+        HEARTBEAT_STORE_PORT,
+        PROTOCOL1_CONTROL_WORK_PORT,
+        TOOL_FUNCTIONS_CATALOG_PORT,
+    )
+
+    assert HEARTBEAT_STORE_PORT.require().extract_active_heartbeat_tasks("## Active Tasks\n- Check status") == [
+        "Check status"
+    ]
+
+    # C50/C59: Verify CP6d adapters omit None optional kwargs so implementation defaults are preserved.
+    seen_kwargs: list[dict[str, object]] = []
+
+    def fake_functions_of_tools(catalog: object, tool_ids: object, **kw: object) -> set[str]:
+        seen_kwargs.append(dict(kw))
+        return set()
+
+    def fake_pending_takeover(agent: object, task_id: str, **kw: object) -> None:
+        seen_kwargs.append(dict(kw))
+        return None
+
+    import access_catalog.tool_functions as tf_mod
+    import custom_agents.protocol1_control_work as p1cw_mod
+
+    monkeypatch.setattr(tf_mod, "functions_of_tools", fake_functions_of_tools)
+    monkeypatch.setattr(p1cw_mod, "pending_takeover_from_holder", fake_pending_takeover)
+    assert TOOL_FUNCTIONS_CATALOG_PORT.require().functions_of_tools(object(), ()) == set()
+    assert PROTOCOL1_CONTROL_WORK_PORT.require().pending_takeover_from_holder(object(), "t1") is None
+    assert seen_kwargs == [{}, {}]
 
 
 

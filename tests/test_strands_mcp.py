@@ -13,7 +13,7 @@ import yaml
 from custom_agents import access_runtime
 from custom_agents.sdk.strands import mcp as strands_mcp
 from mcp_control import transports as mcp_transports
-from mcp_control.hosting import HostedMCPStartError
+from custom_messages.contracts.mcp_hosting_v1 import HostedMCPStartError
 from storage.config import resolve_storage_settings
 from tests.change_approval_support import SignedTaskManager, use_signed_contexts
 

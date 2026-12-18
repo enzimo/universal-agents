@@ -1576,7 +1576,7 @@ class TaskOperations:
         as the holder checks it (``task_steering_runtime.mid_turn_steering_enabled``). An
         answer to the task's own question was taken with the setting off before Step 8
         (the gateway's interrupt answer), so a task whose saved record waits for its
-        requester takes it either way (``custom_agents.requester_waits``).
+        requester takes it either way (``runtime_settings.requester_waits``).
         """
 
         if self._mid_turn_steering_for is None:

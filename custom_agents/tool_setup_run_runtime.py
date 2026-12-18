@@ -651,7 +651,7 @@ def workflow_link(workflow_id: str) -> str:
 def _chat_envelope(agent: Any, content: Any, task_info: Any, *, key: str, correlation_id: str | None = None) -> Any:
     """A message for the chat of the person the task works for (the gateway's route; see person_chat_route)."""
 
-    from custom_agents.message_routing import person_chat_route
+    from runtime_settings.message_routing import person_chat_route
 
     meta = task_info.meta
     route = person_chat_route(

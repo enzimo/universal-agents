@@ -2,9 +2,25 @@
 
 from __future__ import annotations
 
+from typing import Any, Protocol
+
+from secure_tools.providers import ToolContext, ToolResult, ValidatedAction
 from ua_kernel.port_slot import PortSlot
 from ua_kernel.ports.errors import ProcessKind
-from ua_kernel.ports.installed_cli import InstalledCliRunnerPort
+
+
+class InstalledCliRunnerPort(Protocol):
+    """Port implemented by ``secure_tool_broker.installed_clis`` (DP6)."""
+
+    def run_installed_cli(
+        self,
+        tool: Any,
+        policy: Any,
+        action: ValidatedAction,
+        context: ToolContext,
+    ) -> ToolResult:
+        """Run one checked installed-CLI command and return a ``ToolResult``."""
+
 
 INSTALLED_CLI_RUNNER_PORT: PortSlot[InstalledCliRunnerPort] = PortSlot(
     "secure_tools.installed_cli_runner",
@@ -25,3 +41,8 @@ INSTALLED_CLI_RUNNER_PORT: PortSlot[InstalledCliRunnerPort] = PortSlot(
         }
     ),
 )
+
+__all__ = [
+    "INSTALLED_CLI_RUNNER_PORT",
+    "InstalledCliRunnerPort",
+]

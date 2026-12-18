@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from custom_agents.heartbeat_store import HeartbeatStore, extract_active_heartbeat_tasks
+from custom_agents._coordination_ports import HeartbeatStoreHandle
+from custom_agents._ports import HEARTBEAT_STORE_PORT
 from custom_agents.runtime_paths import agent_layout
 from custom_agents.pinned_memory_runtime import (
     PinnedMemoryActor,
@@ -228,7 +229,7 @@ def migrate_legacy_heartbeat_markdown(
     *,
     workspace_dir: Path,
     instance_root: Path,
-    heartbeat_store: HeartbeatStore,
+    heartbeat_store: HeartbeatStoreHandle,
     source_id: str,
     conversation_id_factory: Optional[Callable[[], str]] = None,
 ) -> WorkspaceMarkdownMigrationResult:
@@ -237,7 +238,7 @@ def migrate_legacy_heartbeat_markdown(
         return WorkspaceMarkdownMigrationResult(filename=source_path.name, status="not_present")
     content = source_path.read_text(encoding="utf-8")
     source_hash = _content_hash(content)
-    active_tasks = extract_active_heartbeat_tasks(content)
+    active_tasks = HEARTBEAT_STORE_PORT.require().extract_active_heartbeat_tasks(content)
     existing_items = heartbeat_store.list_items(source_id)
     matching_prefix = f"legacy_heartbeat_md_v1:{source_hash}:"
     if existing_items and not any(str(item.source_key or "").startswith(matching_prefix) for item in existing_items):
@@ -350,7 +351,7 @@ def run_manager_bootstrap(agent: Any) -> ManagerBootstrapResult:
     ]
     heartbeat_source_id = str(config.get("heartbeat_source_id") or "").strip()
     if heartbeat_source_id:
-        heartbeat_store = HeartbeatStore(
+        heartbeat_store = HEARTBEAT_STORE_PORT.require().create_heartbeat_store(
             db_path=agent.task_manager.db_path,
             logger_=agent.logger,
             storage_settings=agent.task_manager.storage_settings,

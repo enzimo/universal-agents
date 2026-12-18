@@ -52,10 +52,8 @@ from typing import Any
 
 from access_control.requests import refused_when_applied_text
 from custom_agents.pending_work_runtime import schedule_pending_work
-from custom_agents.protocol1_control_work import (
-    pending_takeover_from_holder as resolve_pending_takeover_from_holder,
-)
-from custom_agents.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
+from custom_agents._ports import PROTOCOL1_CONTROL_WORK_PORT
+from runtime_settings.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
 from custom_agents.task_human_interaction_blockers import (
     clear_human_interaction_blocker,
     clear_stale_access_blocker,
@@ -472,7 +470,7 @@ async def handle_access_decision(
     pending_holder = (
         pending_takeover_from_holder_arg
         if pending_takeover_from_holder_arg is not None
-        else resolve_pending_takeover_from_holder(agent, task_id, include_adopted=True, task_info=task_info)
+        else PROTOCOL1_CONTROL_WORK_PORT.require().pending_takeover_from_holder(agent, task_id, include_adopted=True, task_info=task_info)
     )
     # C02: Check task_info and in-flight custody takeover BEFORE calling on_access_decided so a
     # set_up_tools run is deferred while adoption restores task_info instead of being stopped.

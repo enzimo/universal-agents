@@ -39,7 +39,12 @@ class TurnEnded(RuntimeError):
     """The bound task's model turn ended or was asked to stop (or none runs), so its work did not run to the end."""
 
 
+class TurnActionRecoveryScheduled(RuntimeError):
+    """Raised when runtime action execution has been durably paused for recovery."""
+
+
 __all__ = [
+    "TurnActionRecoveryScheduled",
     "TurnActionRefused",
     "TurnEnded",
 ]

@@ -71,14 +71,8 @@ from pydantic import BaseModel, ConfigDict, field_validator
 
 from access_control.changes import ChangeApproval
 from custom_agents.access_runtime import acting_agent, runtime_access
-from custom_agents.agent_requests import (
-    AgentUnreachable,
-    SessionlessAgent,
-    agents_without_session,
-    ask_each,
-    cannot_ask,
-    team_view,
-)
+from custom_agents._ports import AGENT_REQUESTS_PORT
+from ua_kernel.agent_request_errors import AgentUnreachable, SessionlessAgent
 from custom_agents.governance.authorized_operations import (
     FilePlanStore,
     GovernanceAuditEvent,
@@ -104,7 +98,7 @@ from custom_messages.contracts.runtime_v1 import (
     TEAM_ARCHITECT_AGENT_TYPE,
 )
 from custom_agents.runtime_paths import resolve_runtime_instance_root
-from custom_agents._ports import SKILL_REPOSITORY_PORT
+from access_catalog.skill_repository import verify_sha256
 from id_generation import new_id
 from ua_kernel.instance_layout import InstanceLayout
 
@@ -326,7 +320,7 @@ class RuntimeRestartPlan(BaseModel):
     def _validate_digests(cls, value: str, info: Any) -> str:
         if info.field_name == "plan_digest" and value == "":
             return value
-        return SKILL_REPOSITORY_PORT.require().verify_sha256(value, field_name=info.field_name)
+        return verify_sha256(value, field_name=info.field_name)
 
 
 @dataclass(frozen=True)
@@ -487,7 +481,8 @@ def _other_agents_now(agent: Any) -> tuple[RuntimeRestartAgentState, ...]:
     work, or every other agent's (module docstring).
     """
 
-    blocked = cannot_ask(agent, need_view=True)
+    requests_port = AGENT_REQUESTS_PORT.require()
+    blocked = requests_port.cannot_ask(agent, need_view=True)
     if blocked is not None:
         logger.warning(
             "An 'all' restart's impact was not captured: the team lead cannot ask the other agents yet. "
@@ -496,7 +491,7 @@ def _other_agents_now(agent: Any) -> tuple[RuntimeRestartAgentState, ...]:
             blocked.reason,
         )
         raise TeamUnseen(_team_unseen(blocked.reason, clears=blocked.clears))
-    view = team_view()
+    view = requests_port.team_view()
     assert view is not None  # cannot_ask checked it
     others = sorted(
         (item for item in view.live().values() if item.agent != str(agent.id)), key=lambda item: item.agent
@@ -534,7 +529,8 @@ async def _team_now(
     agent: Any, others: Sequence[TeamAgent]
 ) -> tuple[dict[str, dict[str, Any]], list[SessionlessAgent]]:
     # One deadline for all of them, however many there are.
-    replies = await ask_each(
+    requests_port = AGENT_REQUESTS_PORT.require()
+    replies = await requests_port.ask_each(
         agent, "agent.status", {"level": "full"}, [item.agent for item in others], timeout=TEAM_STATUS_TIMEOUT_SECONDS
     )
     answers: dict[str, dict[str, Any]] = {}
@@ -562,7 +558,7 @@ async def _team_now(
             agent_id,
             reason,
         )
-    sessionless = await agents_without_session()
+    sessionless = await requests_port.agents_without_session()
     for item in sessionless:
         logger.warning(
             "A live host runs an agent without a session; the restart shows it as not answering. "

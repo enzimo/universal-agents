@@ -25,7 +25,7 @@ from custom_agents.structured_llm_messages import (
     ModelTaskQueryPayload,
     TaskQueryAction,
 )
-from custom_agents.thread_records import (
+from storage.thread_records import (
     DEFAULT_THREAD_TOPOLOGY,
     TaskThreadRecord,
     TaskThreadRecordRow,

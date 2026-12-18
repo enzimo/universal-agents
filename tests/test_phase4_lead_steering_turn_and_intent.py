@@ -35,12 +35,9 @@ from custom_agents.protocol1_work import (
 )
 from custom_agents.task_manager import TaskManager, admit_task_with_replay
 from custom_agents.task_queue_safety import next_ready_task
-from custom_agents.thread_records import build_thread_record_from_protocol1_request
-from custom_agents.work_ledger import (
-    LABEL_KIND_SUBTASK,
-    LedgerVisibilityScope,
-    WorkLedger,
-)
+from storage.thread_records import build_thread_record_from_protocol1_request
+from custom_agents.work_ledger import LABEL_KIND_SUBTASK, WorkLedger
+from storage.work_ledger_types import LedgerVisibilityScope
 from custom_agents.work_ledger_digest import build_work_ledger_digest
 from custom_agents.work_ledger_effects import build_ledger_effect_changes
 from custom_agents.worker_steering_hold import get_worker_hold_registry

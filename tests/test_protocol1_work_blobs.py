@@ -1750,7 +1750,7 @@ async def test_c63_transient_blob_read_errors_wrap_as_blob_error_without_crashin
     import nats.errors
     import nats.js.errors
 
-    from custom_agents.agent_requests import AgentUnreachable
+    from ua_kernel.agent_request_errors import AgentUnreachable
     from custom_agents.conversation_attachments import (
         UPLOAD_UNREADABLE,
         LocatedUpload,

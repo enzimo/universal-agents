@@ -935,7 +935,7 @@ async def test_a_worker_delegating_by_name_passes_over_one_that_takes_no_work_or
 async def test_a_lead_whose_own_session_is_not_open_yet_waits_for_it_and_then_asks(monkeypatch) -> None:
     import time
 
-    from custom_agents.agent_requests import AskBlocked
+    from ua_kernel.agent_request_errors import AskBlocked
 
     opened_at = time.monotonic() + 0.3
     monkeypatch.setattr(agent_requests, "cannot_ask", lambda agent, *, need_view: (
@@ -956,7 +956,7 @@ async def test_a_lead_that_cannot_ask_is_refused_with_its_own_reason_and_the_wor
         monkeypatch, caplog, clears) -> None:
     """A reason that does not clear refuses at once; one that does not clear in time, after the budget."""
 
-    from custom_agents.agent_requests import AgentUnreachable, AskBlocked
+    from ua_kernel.agent_request_errors import AgentUnreachable, AskBlocked
 
     reason = "agent lead_1 has no session yet" if clears else "this process runs another message contract"
     monkeypatch.setattr(agent_requests, "cannot_ask", lambda agent, *, need_view: AskBlocked(reason, clears=clears))
@@ -978,7 +978,7 @@ async def test_a_lead_that_cannot_ask_is_refused_with_its_own_reason_and_the_wor
 
 @pytest.mark.asyncio
 async def test_a_lead_whose_session_goes_while_it_asks_is_not_told_the_worker_failed(monkeypatch, caplog) -> None:
-    from custom_agents.agent_requests import AgentUnreachable
+    from ua_kernel.agent_request_errors import AgentUnreachable
 
     monkeypatch.setattr(agent_requests, "team_view", lambda: _View(member("worker_1", "Researcher-1")))
     monkeypatch.setattr(agent_requests, "ask_agent",

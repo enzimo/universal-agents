@@ -49,7 +49,7 @@ def _content_id(content: Optional[ContentType]) -> Optional[str]:
     if hasattr(content, "get_id"):
         try:
             return content.get_id()
-        except Exception:
+        except (AttributeError, TypeError, ValueError):
             return None
     return getattr(content, "task_id", None)
 

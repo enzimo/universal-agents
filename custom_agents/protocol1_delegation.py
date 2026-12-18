@@ -16,6 +16,8 @@ Covers the Step 7a wire surface between hosts and ``team_services``:
 
 from __future__ import annotations
 
+from ua_kernel.agent_constants import LONG_TEXT_MAX
+
 import logging
 import re
 from dataclasses import dataclass
@@ -92,7 +94,6 @@ _LOGGER = logging.getLogger(__name__)
 # Contract bounds (contracts/messages/v1/schemas/common.schema.json).
 SHORT_TEXT_MAX = 500
 NOTE_TEXT_MAX = 2000
-LONG_TEXT_MAX = 32768
 EVIDENCE_ITEM_MAX = 500
 PROPOSED_CHANGE_NAME_MAX = 200
 PROPOSED_CHANGE_VALUE_MAX = 2000
@@ -914,7 +915,7 @@ def decode_task_result_body_to_envelope(
 
     decoded_history: list[TaskHistoryEntry] = []
     if decoded_coordination:
-        from custom_agents.shared_work_context import (
+        from ua_kernel.shared_work_text import (
             SUBTASK_COORDINATION_SUMMARY_EVENT,
             render_coordination_events_line,
         )

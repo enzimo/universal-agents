@@ -84,13 +84,12 @@ from custom_agents.task_steering_runtime import (
     _discard_task_steering_memory,
     consume_pending_proactive_guidance_message,
 )
-from custom_agents.thread_records import (
+from storage.thread_records import (
     DEFAULT_THREAD_TOPOLOGY,
     TaskThreadRecordRow,
     ThreadRecordChanges,
 )
 from custom_agents.worker_steering_hold import (
-    HOLD_ENDED_WITHOUT_WORD_NOTE,
     STEERING_HOLD_TIMED_OUT_LOCALLY_EVENT,
     WorkerHoldRegistry,
     WorkerSteeringHoldPlugin,
@@ -98,6 +97,7 @@ from custom_agents.worker_steering_hold import (
     get_worker_hold_registry,
     wait_for_steering_hold_before_commit,
 )
+from ua_kernel.agent_constants import HOLD_ENDED_WITHOUT_WORD_NOTE
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     GrantLifetime,

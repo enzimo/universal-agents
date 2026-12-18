@@ -175,7 +175,7 @@ def _resolve_active_task_topology(
     """Resolve ``(origin, parent_task_id, topology)`` for ``agent``'s active task from its thread record (C11, C17)."""
 
     from custom_agents.protocol1_routing import resolve_local_execution_task_id
-    from custom_agents.thread_records import DEFAULT_THREAD_TOPOLOGY, effective_step2_topology
+    from storage.thread_records import DEFAULT_THREAD_TOPOLOGY, effective_step2_topology
     from custom_agents._ports import TURN_CONTEXT_PORT
 
     resolved_origin = str(origin or "").strip().lower() or None
@@ -275,7 +275,7 @@ def topology_withheld_functions(
         topology=topology,
         parent_task_id=parent_task_id,
     )
-    from custom_agents.protocol1_routing import is_top_level_scheduled_or_system_work
+    from ua_kernel.shared_work_text import is_top_level_scheduled_or_system_work
     from custom_messages.wire.topology import PERSON, edge_allowed
 
     if is_top_level_scheduled_or_system_work(resolved_origin, resolved_parent):

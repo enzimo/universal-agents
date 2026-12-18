@@ -1,0 +1,246 @@
+"""Cohesive DP9c port Protocols for DP5, DP2t, and DP9s agent runtime services (CP6d).
+
+Lives at DP9c (below every consumer DP in ``custom_agents``, above ``ua_kernel``,
+``custom_messages``, ``storage``, and ``runtime_settings``) so every method carries
+its real contract/config/storage return type with zero ``Any`` return erasure.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Coroutine, Iterable, Mapping
+from typing import Any, Optional, Protocol, TypeVar
+
+from custom_messages.contracts.model_keys_v1 import SavedEndpointsV1
+from custom_messages.contracts.person_settings_v1 import PersonModelProfileV1
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
+from runtime_settings.schedule_workers import ScheduleWorkersConfig
+from ua_kernel.agent_roles import AgentContext, AgentPendingWorkHost
+from ua_kernel.ports.turn_context import TaskWork
+from ua_kernel.telemetry_context import TelemetryContext
+
+_T = TypeVar("_T")
+
+
+class ToolFunctionsCatalogPort(Protocol):
+    """Port implemented by ``access_catalog.tool_functions`` (DP5) for tool-to-function expansion."""
+
+    def functions_of_tool_sets(self, catalog: Any, tool_set_ids: Iterable[str]) -> set[str]: ...
+
+    def functions_of_tools(
+        self,
+        catalog: Any,
+        tool_ids: Iterable[str],
+        *,
+        broker_enabled: bool | None = None,
+    ) -> set[str]: ...
+
+
+class RuntimeAccessHandle(Protocol):
+    """Narrow handle over ``custom_agents.access_runtime.RuntimeAccess``."""
+
+    @property
+    def service(self) -> Any: ...
+
+    @property
+    def schedule_runs(self) -> Any: ...
+
+
+class VerifiedSenderAccessPort(Protocol):
+    """Port implemented by ``custom_agents.access_runtime`` (DP5) for sender access/identity lookups."""
+
+    def runtime_access(self, agent: Any) -> RuntimeAccessHandle: ...
+
+    def verified_meta_person_id(
+        self,
+        agent: Any,
+        meta: Any,
+        *,
+        valid_at: Any = None,
+        reached_at: Any = None,
+    ) -> str | None: ...
+
+
+class TelemetryCaptureSettingsHandle(Protocol):
+    """Read-only view of ``custom_agents.telemetry_capture.TelemetryCaptureSettings``."""
+
+    @property
+    def preview_max_chars(self) -> int: ...
+
+    @property
+    def debug_preview_enabled(self) -> bool: ...
+
+    @property
+    def debug_preview_max_chars(self) -> int: ...
+
+
+class ToolTelemetryCapturePort(Protocol):
+    """Port implemented by ``custom_agents.telemetry_capture`` (DP2t) for tool-call telemetry emission."""
+
+    def compute_input_fingerprint(self, tool_name: str, tool_input: Any) -> str: ...
+
+    def emit_tool_action_safe(
+        self,
+        agent: Any,
+        *,
+        action_id: str,
+        tool_name: str,
+        phase: str,
+        raw_tool_use_id: Optional[str] = None,
+        tool_input: Any = None,
+        tool_output: Any = None,
+        precomputed_input: Any = None,
+        precomputed_output: Any = None,
+        input_fingerprint: Optional[str] = None,
+        task_id: Optional[str] = None,
+        telemetry_ctx: Optional[TelemetryContext] = None,
+        catalog_tool_id: Optional[str] = None,
+        operation_name: Optional[str] = None,
+        status: Optional[str] = None,
+        duration_ms: Optional[int | float] = None,
+        error_kind: Optional[str] = None,
+        denial_reason: Optional[str] = None,
+        attempt_number: Optional[int] = None,
+        metadata: Optional[Mapping[str, Any]] = None,
+    ) -> None: ...
+
+    def get_agent_capture_settings(self, agent: Any) -> TelemetryCaptureSettingsHandle: ...
+
+    def prepare_preview(
+        self,
+        raw: Any,
+        *,
+        capture_settings: Any = None,
+    ) -> Any: ...
+
+    def resolve_telemetry_context(
+        self,
+        agent: Any,
+        *,
+        task_id: Optional[str] = None,
+        msg_meta: Any = None,
+        msg_content: Any = None,
+        objective_id: Optional[str] = None,
+        task_info: Any = None,
+    ) -> TelemetryContext: ...
+
+
+class McpHostingAdminFactoryPort(Protocol):
+    """Port implemented by ``custom_agents.providers.mcp_hosting`` (DP2t) for MCP hosting admin construction."""
+
+    def create_mcp_hosting_admin(self, config: Any) -> Any: ...
+
+
+class ModelEndpointsQueryPort(Protocol):
+    """Port implemented by ``custom_agents.model_keys`` (DP2t) for saved team model endpoints."""
+
+    def saved_team_endpoints(self) -> SavedEndpointsV1: ...
+
+
+class PersonModelBundleHandle(Protocol):
+    """Narrow handle over ``custom_agents.person_model_runtime.PersonModelBundle``."""
+
+    @property
+    def person_id(self) -> str: ...
+
+    @property
+    def profile(self) -> PersonModelProfileV1: ...
+
+    @property
+    def provider(self) -> str: ...
+
+    @property
+    def model(self) -> Any: ...
+
+    @property
+    def context_window_tokens(self) -> int: ...
+
+
+class PersonModelBundlePort(Protocol):
+    """Port implemented by ``custom_agents.person_model_runtime`` (DP2t) for active personal-model bundles."""
+
+    def active_bundle(self, agent: Any) -> PersonModelBundleHandle | None: ...
+
+
+class TurnLoopDispatchPort(Protocol):
+    """Port implemented by ``custom_agents.turn_registry`` (DP2t) for turn-loop dispatch and liveness."""
+
+    def run_on_turn_loop(
+        self,
+        agent: AgentPendingWorkHost,
+        coroutine: Coroutine[Any, Any, _T],
+        *,
+        name: str,
+    ) -> _T: ...
+
+    def turn_has_ended(
+        self,
+        agent: AgentContext | AgentPendingWorkHost,
+        work: TaskWork | None,
+    ) -> bool: ...
+
+
+class GeneratedAgentProvisioningPort(Protocol):
+    """Port implemented by ``custom_agents.generated_agent_runtime`` (DP9s) for generated-agent hydration."""
+
+    def apply_generated_agent_provisioning(self, agent_config: dict[str, Any]) -> dict[str, Any]: ...
+
+
+class InternalImprovementSchedulePort(Protocol):
+    """Port implemented by ``custom_agents.internal_improvement_runtime`` (DP9s) for improvement schedules."""
+
+    def build_internal_improvement_schedule(self, agent: Any) -> Optional[ScheduledMessage]: ...
+
+    def prepare_internal_improvement_schedule_for_manager(
+        self,
+        agent: Any,
+        scheduled_message: ScheduledMessage,
+    ) -> Optional[ScheduledMessage]: ...
+
+
+class LLMProfileHandle(Protocol):
+    """Structural view of ``custom_agents.model_runtime_profile.RuntimeLLMProfile``."""
+
+    @property
+    def provider(self) -> str: ...
+
+    @property
+    def model_id(self) -> str: ...
+
+
+class ModelOverrideApplierPort(Protocol):
+    """Port implemented by ``custom_agents.runtime_settings_llm`` (DP9s) for model-override lookup and errors."""
+
+    def agent_type_profile(
+        self,
+        agent: Any,
+        config: Any,
+        payload: Mapping[str, Any],
+        agent_type: str | None,
+    ) -> LLMProfileHandle: ...
+
+    def safe_model_error(self, exc: Exception) -> str: ...
+
+
+class WorkerLimitsQueryPort(Protocol):
+    """Port implemented by ``custom_agents.agent_instantiation_service`` (DP9s) for worker-limit settings."""
+
+    def current_worker_limits(self, agent: Any) -> ScheduleWorkersConfig: ...
+
+
+__all__ = [
+    "GeneratedAgentProvisioningPort",
+    "InternalImprovementSchedulePort",
+    "LLMProfileHandle",
+    "McpHostingAdminFactoryPort",
+    "ModelEndpointsQueryPort",
+    "ModelOverrideApplierPort",
+    "PersonModelBundleHandle",
+    "PersonModelBundlePort",
+    "RuntimeAccessHandle",
+    "TelemetryCaptureSettingsHandle",
+    "ToolFunctionsCatalogPort",
+    "ToolTelemetryCapturePort",
+    "TurnLoopDispatchPort",
+    "VerifiedSenderAccessPort",
+    "WorkerLimitsQueryPort",
+]

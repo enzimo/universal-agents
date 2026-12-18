@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from custom_agents._ports import TURN_CONTEXT_PORT
+from ua_kernel.ports.turn_context import StrandsPartsHandle
 
 if TYPE_CHECKING:
     from ua_kernel.agent_roles import AgentContext
@@ -57,13 +58,13 @@ class StrandsParts:
     replace_before_next_turn: bool = False
 
 
-def current_parts(agent: AgentContext) -> StrandsParts | None:
+def current_parts(agent: AgentContext) -> StrandsPartsHandle | None:
     """The parts of the turn bound in this context, else the agent's main parts (None without either)."""
 
     work = TURN_CONTEXT_PORT.require().current_task_work()
     if work is not None and work.strands is not None:
         return work.strands
-    main: StrandsParts | None = agent.strands_runtime.strands_parts
+    main: StrandsPartsHandle | None = agent.strands_runtime.strands_parts
     return main
 
 

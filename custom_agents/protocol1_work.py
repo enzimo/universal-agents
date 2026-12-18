@@ -135,7 +135,6 @@ from custom_agents.protocol1_custody_runtime import (
     Protocol1CustodyCoordinator,
 )
 from custom_agents.protocol1_delegation import (
-    LONG_TEXT_MAX,
     DecodedAgentTaskQuestion,
     DecodedCustodyConfirmed,
     DecodedCustodyMoved,
@@ -171,6 +170,7 @@ from custom_agents.protocol1_delegation import (
     decode_task_report,
     verify_task_request_target,
 )
+from ua_kernel.agent_constants import LONG_TEXT_MAX
 from custom_transport.base import FetchPolicy
 from custom_transport.protocol1.blobs import (
     BlobCorrupted,
@@ -650,7 +650,7 @@ def decode_task_request_envelope(
         canonical_user_id=canonical_user_id,
         scheduled_job_id=scheduled_job_id,
     )
-    from custom_agents.protocol1_routing import is_top_level_scheduled_or_system_work
+    from ua_kernel.shared_work_text import is_top_level_scheduled_or_system_work
 
     sender_is_gateway, issuer_agent = _verified_sender_gateway_info(verified)
     sender_id = issuer_agent if issuer_agent is not None else verified.frame.issuer.runtime
@@ -2135,7 +2135,7 @@ class AgentProtocol1WorkBridge:
             self._runtime_state_store, "get_task_thread_record"
         ):
             return None
-        from custom_agents.thread_records import ThreadRecordStore
+        from storage.thread_records import ThreadRecordStore
 
         return ThreadRecordStore(
             self._runtime_state_store,
@@ -2987,7 +2987,7 @@ class AgentProtocol1WorkBridge:
                 exc,
             )
             raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
-        from custom_agents.thread_records import (
+        from storage.thread_records import (
             DisallowedTopologyError,
             InvalidThreadRecordError,
             build_thread_record_from_protocol1_request,
@@ -8658,10 +8658,10 @@ async def dispatch_agent_protocol1_outbound(
                 if isinstance(root_stmt, str) and root_stmt.strip():
                     propagated_intent_version = propagated_intent_version if propagated_intent_version is not None else 0
                     propagated_intent_text = normalize_intent_text(root_stmt)
-        from custom_agents.subtask_watchdog_runtime import resolve_cutoff_waiting_settings
+        from custom_agents._ports import SUBTASK_WATCHDOG_RUNTIME_PORT
         from custom_agents.work_ledger import resolve_delegation_deadline
 
-        _, _, default_cutoff_rule = resolve_cutoff_waiting_settings(agent)
+        _, _, default_cutoff_rule = SUBTASK_WATCHDOG_RUNTIME_PORT.require().resolve_cutoff_waiting_settings(agent)
         standin_ledger = bridge._work_ledger() if hasattr(bridge, "_work_ledger") else None
         resolved_deadline_at, resolved_deadline_rule, resolved_expected_offline = await asyncio.to_thread(
             resolve_delegation_deadline,

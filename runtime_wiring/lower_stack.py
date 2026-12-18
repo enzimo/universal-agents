@@ -21,6 +21,7 @@ from runtime_settings._ports import (
 )
 from secure_tool_broker._ports import CODE_SANDBOX_PORT, TEAM_TRANSFER_BROKER_PORT
 from secure_tools._ports import INSTALLED_CLI_RUNNER_PORT
+from secure_tools.providers import ToolContext, ToolResult, ValidatedAction
 from storage._ports import AUTHORITY_VERIFIER_PORT
 from ua_kernel.instance_layout import InstanceLayout
 from ua_kernel.mcp_contracts import MCPConnectionLifecycle
@@ -277,9 +278,9 @@ class _InstalledCliRunnerAdapter:
         self,
         tool: Any,
         policy: Any,
-        action: Any,
-        context: Any,
-    ) -> Any:
+        action: ValidatedAction,
+        context: ToolContext,
+    ) -> ToolResult:
         from secure_tool_broker.installed_clis import run_installed_cli
 
         return run_installed_cli(tool, policy, action, context)

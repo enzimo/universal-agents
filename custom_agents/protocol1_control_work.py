@@ -70,7 +70,7 @@ from datetime import datetime, timezone
 from typing import Annotated, Any, Awaitable, Callable, Mapping, Optional, Protocol, Sequence, get_args, get_origin
 
 from custom_agents.conversation_attachments import task_files_details
-from custom_agents.requester_waits import (
+from runtime_settings.requester_waits import (
     ANSWER_TAKEN_EVENTS,
     GUIDANCE_TAKEN_EVENTS,
     STEERING_HOLD_APPLIED_EVENT,

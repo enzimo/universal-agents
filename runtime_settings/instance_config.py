@@ -47,10 +47,10 @@ from runtime_settings.interactive_app_identifiers import (
     BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID,
 )
 from storage.config import (
-    DEFAULT_SQLITE_STORAGE_PATH,
     StorageSettings,
     resolve_storage_settings,
 )
+from ua_kernel.storage_backends import DEFAULT_SQLITE_STORAGE_PATH
 from runtime_settings.agent_types import AgentTypeRuntimeSettings
 from runtime_settings.access_workflows import AccessWorkflowSettings
 from runtime_settings.agents import AgentRuntimeDefaultsSettings

@@ -20,13 +20,12 @@ import pytest
 from custom_agents.model_keys import (
     BROKER_WAIT_SECONDS,
     RECHECK_SECONDS,
-    BrokerUnreachable,
     CallKeyedClientArgs,
-    ModelKeyRejectedError,
     ModelKeys,
     ModelKeyUnavailableError,
     bind_model_keys,
 )
+from custom_messages.contracts.model_key_errors import BrokerUnreachable, ModelKeyRejectedError
 from ua_kernel.provider_errors import classify_provider_error
 from custom_agents.turn_failure_runtime import task_runtime_error_message
 from custom_messages.contracts.model_keys_v1 import (

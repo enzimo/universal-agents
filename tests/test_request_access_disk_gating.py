@@ -22,13 +22,8 @@ from strands.interrupt import InterruptException
 from access_control.account_sharing import TeamAccountSharing
 from access_control.data_folders import protected_locations
 from access_control.decisions import FolderTargetRefused, HandDownRefused
-from access_control.entities import (
-    AGENT_ROLE_SYSTEM,
-    AGENT_ROLE_TEAM_LEAD,
-    AGENT_ROLE_WORKER,
-    AgentPrincipal,
-    PersonPrincipal,
-)
+from access_control.entities import AgentPrincipal, PersonPrincipal
+from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM, AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
 from access_control.folders import (
     FolderIdError,
     clear_spelling_cache,

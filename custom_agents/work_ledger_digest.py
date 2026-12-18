@@ -25,18 +25,18 @@ from custom_agents.work_ledger import (
     LABEL_KIND_QUESTION,
     LABEL_KIND_REPORT,
     LABEL_KIND_SUBTASK,
-    LedgerVisibilityScope,
     STANDIN_STATE_ABANDONED,
     STANDIN_STATE_OFFLINE_AS_EXPECTED,
     STANDIN_STATE_OVERDUE,
     STANDIN_STATE_UNREACHABLE,
     WorkLedger,
     WorkLedgerEventRow,
-    WorkLedgerLabelRow,
     WorkLedgerTaskRow,
     WorkLedgerWaitRow,
     is_task_visible,
 )
+from storage.work_ledger_sql import WorkLedgerLabelRow
+from storage.work_ledger_types import LedgerVisibilityScope
 
 _LOGGER = logging.getLogger(__name__)
 

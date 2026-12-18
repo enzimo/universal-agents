@@ -871,11 +871,8 @@ def test_decide_all_backing_check_row_selection_and_broker_claim_under_postgres(
     from access_control.cedar import CedarAccessClient
     from access_control.decisions import AccessService, OperationCheck
     from access_control.entities import AgentPrincipal, PersonPrincipal
-    from access_control.standard_grants import (
-        INTERNET_SET,
-        TEAM_LEAD_RUNTIME_SET,
-        standard_grants as real_standard_grants,
-    )
+    from access_control.standard_grants import TEAM_LEAD_RUNTIME_SET, standard_grants as real_standard_grants
+    from ua_kernel.agent_constants import INTERNET_SET
     from access_control.call_arg_rules.tool_setup import (
         TOOL_SETUP_BROKER_ACTION,
         TOOL_SETUP_BROKER_PROVIDER,

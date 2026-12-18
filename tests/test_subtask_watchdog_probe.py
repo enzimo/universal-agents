@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from custom_agents import agent_requests, scheduled_runtime
-from custom_agents.agent_requests import AskBlocked
+from ua_kernel.agent_request_errors import AskBlocked
 from custom_agents.subtask_watchdog_runtime import TaskProbeNotPossible, _probe_subtask_task_status
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task

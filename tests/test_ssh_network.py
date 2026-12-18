@@ -18,7 +18,7 @@ from runtime_settings.instance_config import GatewayInstanceConfig, _INSTANCE_CO
 from config_loader import load_runtime_config_file
 from default_values import DEFAULT_SSH_DENIED_CIDRS
 from runtime_hosting.artifacts import FilesystemArtifactStore
-from runtime_hosting.authorization import ExecutionAccessGuard
+from access_control.execution_authorization import ExecutionAccessGuard
 from custom_messages.contracts.execution_v1 import (
     ExecutionActivationKind,
     InteractiveSessionV1,
@@ -29,7 +29,7 @@ from runtime_hosting.ssh import (
     SSHCredentialMaterial,
     SSHSessionBroker,
 )
-from runtime_hosting.ssh_network import (
+from access_control.ssh_network import (
     SSHNetworkPolicy,
     SSHNetworkPolicyError,
     ValidatedSSHHost,

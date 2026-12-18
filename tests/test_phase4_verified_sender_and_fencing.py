@@ -34,7 +34,7 @@ from custom_agents.protocol1_routing import load_topology_contact_texts
 from custom_agents.strands_agent_builder import build_strands_parts
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import _guidance_block
-from custom_agents.thread_records import DEFAULT_THREAD_TOPOLOGY, TaskThreadRecordRow
+from storage.thread_records import DEFAULT_THREAD_TOPOLOGY, TaskThreadRecordRow
 from custom_agents.verified_sender import (
     VERIFIED_IDENTITY_START_MARKER,
     build_verified_sender_line_for_agent,
@@ -1508,7 +1508,7 @@ def test_f9_agent_instructions_actor_sanitization_and_fenced_epoch_summary(tmp_p
     """F9: shared_agent_base_prompt has no stale msg_meta mention; build_compact_history sanitizes
     actor names; _render_epoch fences epoch.summary_markdown against section injection."""
 
-    from custom_agents.agent_instructions import shared_agent_base_prompt
+    from ua_kernel.agent_instructions import shared_agent_base_prompt
     from custom_messages.enums import (
         TaskHistoryImportance,
         TaskHistorySource,

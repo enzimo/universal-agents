@@ -1079,7 +1079,7 @@ def _validate_model_escalation_payload(
 ) -> None:
     """Validate escalation question/notice fields at model-action parse time (C49)."""
 
-    from custom_agents.protocol1_delegation import build_escalation_task_question_body
+    from custom_agents._ports import PROTOCOL1_DELEGATION_PORT
 
     if getattr(escalation, "for_person", False) and not getattr(escalation, "blocking", True):
         urgency = str(getattr(escalation, "notice_urgency", None) or "normal").strip()
@@ -1093,7 +1093,7 @@ def _validate_model_escalation_payload(
         or getattr(escalation, "question_purpose_type", None)
         or getattr(escalation, "question_purpose_details", None)
     ):
-        build_escalation_task_question_body(
+        PROTOCOL1_DELEGATION_PORT.require().build_escalation_task_question_body(
             question_id="q_validate",
             task_id="task_validate",
             text=str(problem_statement or "").strip() or "Worker requires manager guidance.",
@@ -1145,7 +1145,7 @@ class ModelDelegateTaskAction(_ModelTurnSchemaBase):
 
     @model_validator(mode="after")
     def validate_delegation_instructions_budget(self) -> "ModelDelegateTaskAction":
-        from custom_agents.protocol1_delegation import LONG_TEXT_MAX
+        from ua_kernel.agent_constants import LONG_TEXT_MAX
 
         if len(str(self.task.problem_statement or "")) > LONG_TEXT_MAX:
             raise ValueError(
@@ -1221,7 +1221,7 @@ class ModelManagerEscalationAction(_ModelTurnSchemaBase):
 
     @model_validator(mode="after")
     def validate_delegation_instructions_budget(self) -> "ModelManagerEscalationAction":
-        from custom_agents.protocol1_delegation import LONG_TEXT_MAX
+        from ua_kernel.agent_constants import LONG_TEXT_MAX
 
         if len(str(self.task.problem_statement or "")) > LONG_TEXT_MAX:
             raise ValueError(
@@ -1310,9 +1310,9 @@ class ModelTaskResponseAction(_ModelTurnSchemaBase):
 
             active_agent = TURN_CONTEXT_PORT.require().get_agent_ref()
             if active_agent is not None:
-                from custom_agents.worker_mediation import resolve_forwarded_subtask_answer
+                from custom_agents._ports import WORKER_MEDIATION_PORT
 
-                resolve_forwarded_subtask_answer(
+                WORKER_MEDIATION_PORT.require().resolve_forwarded_subtask_answer(
                     active_agent,
                     subtask_label=self.forward_subtask.strip(),
                     current_task_id=TURN_CONTEXT_PORT.require().bound_task_id(),
@@ -1737,7 +1737,7 @@ class FireworksModelTurnAction(_ModelTurnSchemaBase):
         if self.note is not None and not self.forward_subtask:
             raise ValueError("note may only be set when forward_subtask is specified.")
         if self.action_type == "delegate_task" and self.task is not None:
-            from custom_agents.protocol1_delegation import LONG_TEXT_MAX
+            from ua_kernel.agent_constants import LONG_TEXT_MAX
 
             if len(str(self.task.problem_statement or "")) > LONG_TEXT_MAX:
                 raise ValueError(
@@ -1749,9 +1749,9 @@ class FireworksModelTurnAction(_ModelTurnSchemaBase):
 
             active_agent = TURN_CONTEXT_PORT.require().get_agent_ref()
             if active_agent is not None:
-                from custom_agents.worker_mediation import resolve_forwarded_subtask_answer
+                from custom_agents._ports import WORKER_MEDIATION_PORT
 
-                resolve_forwarded_subtask_answer(
+                WORKER_MEDIATION_PORT.require().resolve_forwarded_subtask_answer(
                     active_agent,
                     subtask_label=self.forward_subtask.strip(),
                     current_task_id=TURN_CONTEXT_PORT.require().bound_task_id(),

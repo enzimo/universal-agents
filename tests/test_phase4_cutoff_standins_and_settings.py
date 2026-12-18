@@ -51,7 +51,6 @@ from custom_agents.work_ledger import (
     STANDIN_STATE_RESOLVED,
     STANDIN_STATE_SUPERSEDED,
     STANDIN_STATE_UNREACHABLE,
-    LedgerVisibilityScope,
     WorkLedger,
     WorkLedgerChanges,
     WorkLedgerLabelAllocation,
@@ -60,6 +59,7 @@ from custom_agents.work_ledger import (
     derive_standin_state,
     resolve_delegation_deadline,
 )
+from storage.work_ledger_types import LedgerVisibilityScope
 from custom_agents.work_ledger_digest import build_work_ledger_digest
 from custom_agents.work_ledger_effects import (
     FUTURE_STEP_EFFECT_OWNERS,

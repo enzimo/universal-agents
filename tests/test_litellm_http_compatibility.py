@@ -97,7 +97,7 @@ async def test_installed_litellm_provider_round_trip(streaming, unused_tcp_port)
 async def test_the_factory_model_sends_the_endpoints_key_and_explains_a_rejection(unused_tcp_port):
     """The real LiteLLM request carries the key looked up for its endpoint; a 401 becomes a person's message."""
 
-    from custom_agents.model_keys import ModelKeyRejectedError
+    from custom_messages.contracts.model_key_errors import ModelKeyRejectedError
     from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
     from tests.model_key_support import env_model_keys
 

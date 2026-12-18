@@ -26,12 +26,11 @@ import time
 from typing import Any, Iterator
 
 from ua_kernel import safe_open
-from mcp_control.hosting import (
+from mcp_control.hosting import MCPHostedServerStore, resolve_mcp_hosting_paths
+from custom_messages.contracts.mcp_hosting_v1 import (
     HostedMCPLifecycle,
     HostedMCPStartError,
     MCPHostedServerDefinitionV1,
-    MCPHostedServerStore,
-    resolve_mcp_hosting_paths,
 )
 from rotating_log import append_rotating_log, prepare_rotating_log
 

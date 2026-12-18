@@ -28,7 +28,7 @@ from typing import Any, Literal, TypeVar
 
 from id_generation import new_id
 from runtime_hosting.artifacts import ArtifactStore
-from runtime_hosting.authorization import (
+from access_control.execution_authorization import (
     ExecutionAccessGuard,
     ExecutionAuthorizationDenied,
     SSHCallerContext,
@@ -64,7 +64,7 @@ from runtime_hosting.ssh_credentials import (
     record_ssh_child_pid,
     sweep_stale_ssh_ephemeral_dirs,
 )
-from runtime_hosting.ssh_network import (
+from access_control.ssh_network import (
     LocalAddressChecker,
     SSHHostResolver,
     SSHNetworkPolicy,
@@ -79,7 +79,6 @@ from runtime_hosting.ssh_operations import (
     KEY_AUTH_VERIFY_MARKER,
     SUDO_AUTH_FAILED_MARKER,
     SUDO_NO_TIMESTAMP_MARKER,
-    SUDO_RECIPE_REQUIRED_FIELD,
     TAILSCALE_BIN_MISSING_MARKER,
     SSHBundleUploadResult,
     SSHCommandResult,
@@ -95,9 +94,9 @@ from runtime_hosting.ssh_operations import (
     build_tar_gz_bundle,
     probe_ssh_host_key,
     validate_remote_destination,
-    validate_sudo_call_args,
     validate_trusted_bin_paths,
 )
+from access_control.call_arg_rules.ssh_sudo import SUDO_RECIPE_REQUIRED_FIELD, validate_sudo_call_args
 from storage.execution_control_repository import (
     ExecutionControlRepository,
     StaleExecutionFence,

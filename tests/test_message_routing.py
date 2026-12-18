@@ -2,7 +2,7 @@ import logging
 
 import pytest
 
-from custom_agents.message_routing import (
+from runtime_settings.message_routing import (
     OutgoingRoutingError,
     resolve_outgoing_routing,
 )
@@ -62,7 +62,7 @@ async def test_response_without_requester_route_fails_before_header_is_mutated(c
     (None, None, None),
 ])
 def test_tool_setup_primary_route_uses_trusted_header(response_route, sender, expected):
-    from custom_agents.message_routing import requester_bound_primary_route
+    from runtime_settings.message_routing import requester_bound_primary_route
     from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1
     request = ToolSetupRequestV1(
         parent_task_id="task", tool_id="cli:x", kind="sign_in", owner="person", reason="Post to X",
@@ -74,7 +74,7 @@ def test_tool_setup_primary_route_uses_trusted_header(response_route, sender, ex
 
 def test_lead_question_about_worker_escalation_reaches_person(monkeypatch):
     from runtime_settings.instance_config import GatewayInstanceConfig
-    from custom_agents.message_routing import requester_bound_primary_route
+    from runtime_settings.message_routing import requester_bound_primary_route
     from custom_messages.contracts.task_v1 import TaskQuery
     from custom_messages.enums import RequesterType
     from types import SimpleNamespace

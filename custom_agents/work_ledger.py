@@ -23,6 +23,13 @@ import re
 from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence, cast
 
 from default_values import AGENT_DEFAULTS, MAX_UNREACHABLE_OVERDUE_SECONDS
+from storage.work_ledger_types import (
+    LabelResolutionError,
+    LedgerVisibilityScope,
+    ParsedLabelRef,
+    ResolvedLabelRef,
+    parse_label_ref,
+)
 from storage.work_ledger_sql import (
     LABEL_KIND_ATTACHMENT,
     LABEL_KIND_BY_PREFIX,
@@ -410,82 +417,6 @@ def derive_standin_state(
     )
 
 
-@dataclass(frozen=True)
-class ParsedLabelRef:
-    """Structured result of parsing a short or qualified work ledger label."""
-
-    raw: str
-    task_number: Optional[int]
-    label_kind: Optional[str]  # None for task-only T<n>
-    label_number: Optional[int]
-
-    @property
-    def is_task_only(self) -> bool:
-        return self.task_number is not None and self.label_kind is None
-
-    @property
-    def is_qualified(self) -> bool:
-        return self.task_number is not None and self.label_kind is not None
-
-    @property
-    def normalized(self) -> str:
-        if self.is_task_only:
-            assert self.task_number is not None
-            return format_task_label(self.task_number)
-        assert self.label_kind is not None and self.label_number is not None
-        short = format_short_label(self.label_kind, self.label_number)
-        if self.task_number is not None:
-            return f"{format_task_label(self.task_number)}.{short}"
-        return short
-
-
-def parse_label_ref(raw: str) -> Optional[ParsedLabelRef]:
-    """Parse ``T<n>``, ``S/Q/A/R<n>``, or ``T<m>.S/Q/A/R<n>``; return ``None`` if not a label."""
-
-    if not isinstance(raw, str):
-        return None
-    cleaned = raw.strip()
-    if not cleaned or len(cleaned) > 32:
-        return None
-    match_task = _TASK_ONLY_RE.fullmatch(cleaned)
-    if match_task:
-        return ParsedLabelRef(
-            raw=cleaned,
-            task_number=int(match_task.group(1)),
-            label_kind=None,
-            label_number=None,
-        )
-    match_short = _SHORT_LABEL_RE.fullmatch(cleaned)
-    if match_short:
-        prefix = match_short.group(1).upper()
-        return ParsedLabelRef(
-            raw=cleaned,
-            task_number=None,
-            label_kind=LABEL_KIND_BY_PREFIX[prefix],
-            label_number=int(match_short.group(2)),
-        )
-    match_qual = _QUALIFIED_LABEL_RE.fullmatch(cleaned)
-    if match_qual:
-        prefix = match_qual.group(2).upper()
-        return ParsedLabelRef(
-            raw=cleaned,
-            task_number=int(match_qual.group(1)),
-            label_kind=LABEL_KIND_BY_PREFIX[prefix],
-            label_number=int(match_qual.group(3)),
-        )
-    return None
-
-
-@dataclass(frozen=True)
-class LedgerVisibilityScope:
-    """Single person- and request-scoping gate for every ledger read and refusal (C02)."""
-
-    verified_person_ref: Optional[str]
-    is_team_lead: bool = False
-    current_task_id: Optional[str] = None
-    current_root_task_id: Optional[str] = None
-
-
 def is_task_visible(task: WorkLedgerTaskRow, scope: LedgerVisibilityScope) -> bool:
     """Whether ``task`` may be seen in ``scope`` (digest, inspect tool, resolution, refusals)."""
 
@@ -544,46 +475,6 @@ def is_event_visible(
     if visible_task_ids is not None:
         return event.task_id in visible_task_ids
     return True
-
-
-class LabelResolutionError(ValueError):
-    """Raised when a model supplies an unknown, closed, or out-of-scope label (11A.7, C02)."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        code: str,  # "invalid_label" | "unknown_label" | "closed_label" | "wrong_kind" | "other_request_label"
-        label: str,
-        valid_open_labels: Sequence[str] = (),
-        state: Optional[str] = None,
-    ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.label = label
-        self.valid_open_labels = tuple(valid_open_labels)
-        self.state = state
-
-
-@dataclass(frozen=True)
-class ResolvedLabelRef:
-    """Resolved target behind a validated short or qualified label."""
-
-    parsed: ParsedLabelRef
-    task: WorkLedgerTaskRow
-    label_row: Optional[WorkLedgerLabelRow] = None
-
-    @property
-    def record_id(self) -> str:
-        if self.label_row is not None:
-            return self.label_row.record_id
-        return self.task.task_id
-
-    @property
-    def canonical_label(self) -> str:
-        if self.label_row is not None:
-            return f"{self.task.label}.{self.label_row.label}"
-        return self.task.label
 
 
 def _format_valid_labels_hint(valid_labels: Sequence[str], *, kind_desc: str) -> str:
@@ -2059,7 +1950,6 @@ __all__ = [
     "WorkLedgerEventAppend",
     "WorkLedgerEventRow",
     "WorkLedgerLabelAllocation",
-    "WorkLedgerLabelRow",
     "WorkLedgerLabelStateUpdate",
     "WorkLedgerSnapshotRestore",
     "WorkLedgerTaskClosure",
@@ -2075,6 +1965,5 @@ __all__ = [
     "is_event_visible",
     "is_task_in_own_request",
     "is_task_visible",
-    "parse_label_ref",
     "work_ledger_for_agent",
 ]

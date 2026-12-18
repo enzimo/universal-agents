@@ -46,13 +46,8 @@ from env_secrets import (
 )
 from mcp_control import sdk_compat
 from mcp_control.operation_levels import normalize_hints, record_discovered_hints
-from mcp_control.hosting import (
-    MCPHostedServerStore,
-    hosted_server_id_of,
-    hosted_source_locator,
-    resolve_hosted_broker_config,
-    resolve_mcp_hosting_paths,
-)
+from mcp_control.hosting import MCPHostedServerStore, resolve_hosted_broker_config, resolve_mcp_hosting_paths
+from custom_messages.contracts.mcp_hosting_v1 import hosted_server_id_of, hosted_source_locator
 from mcp_control.registry import (
     OPERATOR_CONFIGURED_MCP_SOURCES,
     operation_permitted_by_descriptor,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Literal, Optional, Protocol
@@ -31,14 +30,14 @@ class ExecutionLanesRuntimePort(Protocol):
 class ToolSetupRunPort(Protocol):
     """Port implemented by ``custom_agents.tool_setup_run_runtime`` (DP7a) for tool setup run lifecycle."""
 
-    async def on_access_decided(self, agent: Any, request: Any, *, wake: bool = True) -> bool: ...
+    async def on_access_decided(self, agent: Any, request: Any, *, wake: bool | None = None) -> bool: ...
 
     async def resume_ended_setup_runs(
         self,
         agent: Any,
         *,
         now: float | None = None,
-        at_start: bool = False,
+        at_start: bool | None = None,
     ) -> int: ...
 
     async def resume_without_paused_turn(
@@ -104,21 +103,6 @@ class WorkspaceArtifactStorageHandle(Protocol):
     ) -> dict[str, Any]: ...
 
 
-class FilteredToolResultContextPort(Protocol):
-    """Port implemented by ``custom_agents.filtered_tool_result_context`` (DP7a) for inner-loop context filtering."""
-
-    def merge_inner_loop_context_config(self, config: Optional[dict[str, Any]]) -> dict[str, Any]: ...
-
-    def create_filtered_tool_result_manager(
-        self,
-        *,
-        config: Optional[dict[str, Any]] = None,
-        storage: WorkspaceArtifactStorageHandle,
-        logger_: Optional[logging.Logger] = None,
-        model: Any = None,
-    ) -> Any: ...
-
-
 class SentFilesPort(Protocol):
     """Port implemented by ``custom_agents.sent_files_runtime`` (DP7a) for task-attachment persistence."""
 
@@ -164,72 +148,11 @@ class McpServerLoaderPort(Protocol):
     def server_loader(self, agent: Any) -> McpServerLoaderHandle | None: ...
 
 
-class ManagedExecutionControlHandle(Protocol):
-    """Narrow handle over ``custom_agents.execution_control_service.ExecutionControlService`` for managed services."""
-
-    config: Any
-    actor: Any
-    owner: Any
-    profiles: Any
-    repository: Any
-
-    @property
-    def authorization_enabled(self) -> bool: ...
-
-    def holder(self) -> Any: ...
-
-    def owned_revision(self, revision_id: str) -> Any: ...
-
-    def owned_service(self, service_id: str) -> Any: ...
-
-
-class SSHExecutionControlHandle(Protocol):
-    """Narrow handle over ``custom_agents.execution_control_service.ExecutionControlService`` for SSH changes."""
-
-    config: Any
-    actor: Any
-    owner: Any
-    repository: Any
-
-    @property
-    def authorization_enabled(self) -> bool: ...
-
-    def holder(self) -> Any: ...
-
-    def owned_session(self, session_id: str) -> Any: ...
-
-    def ssh_interaction(self, session_id: str) -> Any: ...
-
-    def usable_ssh_target(self, target_id: str) -> Any: ...
-
-
-class ExecutionControlServiceFactoryPort(Protocol):
-    """Port implemented by ``custom_agents.execution_control_service`` (DP7a) for execution change services."""
-
-    def create_managed_execution_control(
-        self,
-        agent: Any,
-        *,
-        config: Any = None,
-    ) -> ManagedExecutionControlHandle: ...
-
-    def create_ssh_execution_control(
-        self,
-        agent: Any,
-        *,
-        config: Any = None,
-    ) -> SSHExecutionControlHandle: ...
-
-
 __all__ = [
     "DefaultToolsCatalogPort",
-    "ExecutionControlServiceFactoryPort",
     "ExecutionLanesRuntimePort",
-    "FilteredToolResultContextPort",
-    "ManagedExecutionControlHandle",
     "McpServerLoaderHandle",
     "McpServerLoaderPort",
-    "SSHExecutionControlHandle",
     "SentFilesPort",
     "ServerFailureProtocol",
     "SkillCatalogRuntimePort",

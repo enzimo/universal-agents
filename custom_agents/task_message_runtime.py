@@ -61,7 +61,7 @@ from custom_agents.conversation_runtime import (
     record_task_conversation_history,
 )
 from custom_agents.history_cleanup import followup_conversation_deleted
-from custom_agents.message_routing import (
+from runtime_settings.message_routing import (
     build_outgoing_meta,
     construct_header,
     resolve_outgoing_routing,
@@ -99,7 +99,7 @@ from custom_agents.task_runtime_coordinator import (
     task_response_root_task_id,
 )
 from custom_agents.task_resume_runtime import resume_task_with_directive
-from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
+from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 from custom_agents.turn_failure_runtime import (
     fail_task_after_turn_error,
     release_orphaned_execution_slot,
@@ -2695,7 +2695,7 @@ async def _handle_task_response(
     )
     if subtask_info is None:
         return
-    from custom_agents.shared_work_context import (
+    from ua_kernel.shared_work_text import (
         SUBTASK_COORDINATION_SUMMARY_EVENT,
         extract_coordination_events_from_task,
         render_coordination_events_line,

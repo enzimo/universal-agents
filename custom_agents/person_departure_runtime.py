@@ -83,7 +83,7 @@ from storage.schedule_permits import (
     is_system_managed_schedule,
 )
 from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
-from custom_agents.task_context_runtime import people_directory
+from access_control._ports import PEOPLE_DIRECTORY_LOOKUP_PORT
 from custom_messages.contracts.access_v2 import AccessNoticeKind, PersonStanding
 from custom_messages.contracts.control_v1 import (
     MovedTeamScheduleV1,
@@ -901,7 +901,7 @@ async def read_latest_departure_sweep_summary(agent: Any, *, when: str) -> str:
         )
     if record is None:
         try:
-            synced = await asyncio.to_thread(people_directory(agent).synced)
+            synced = await asyncio.to_thread(PEOPLE_DIRECTORY_LOOKUP_PORT.require().people_directory(agent).synced)
         except Exception:
             synced = False
         if not synced:

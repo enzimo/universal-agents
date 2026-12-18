@@ -186,26 +186,6 @@ def validate_agent_type_name(value: str) -> str:
     return normalized
 
 
-def validate_stored_agent_type_name(value: str) -> str:
-    """Validate an agent type name on a stored provisioning receipt (allows historical 26-64 char records)."""
-
-    normalized = str(value or "").strip()
-    if not _STORED_AGENT_TYPE_PATTERN.fullmatch(normalized):
-        raise ValueError(
-            "stored agent type names must start with a letter and contain 3-64 letters, numbers, or underscores."
-        )
-    if len(normalized) > AGENT_TYPE.cap and normalized not in _LOGGED_OVER_CAP_STORED_AGENT_TYPES:
-        _LOGGED_OVER_CAP_STORED_AGENT_TYPES.add(normalized)
-        LOGGER.warning(
-            "Stored provisioning receipt references a historical agent type longer than the protocol 1 cap "
-            "(%s chars, max %s). event=stored_agent_type_over_cap agent_type=%s",
-            len(normalized),
-            AGENT_TYPE.cap,
-            normalized,
-        )
-    return normalized
-
-
 def resolve_team_composition_path(
     *,
     control_dir: str | Path,

@@ -1836,7 +1836,8 @@ async def test_r2_5_r2_7_r2_9_r2_10_digest_rework_action_id_cutoff_isolation_and
         normalize_action_id,
         run_holder_cutoff_pass,
     )
-    from custom_agents.work_ledger import LABEL_KIND_SUBTASK, LedgerVisibilityScope
+    from custom_agents.work_ledger import LABEL_KIND_SUBTASK
+    from storage.work_ledger_types import LedgerVisibilityScope
     from custom_agents.work_ledger_digest import build_work_ledger_digest
     from custom_agents.worker_steering_hold import is_custody_window_held_tool
     from runtime_settings.security import (

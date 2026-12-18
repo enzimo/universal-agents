@@ -43,7 +43,7 @@ from custom_agents.protocol1_work import (
 )
 from custom_agents.task_manager import TaskManager
 from custom_agents.team_view_reader import TeamViewReader
-from custom_agents.thread_records import (
+from storage.thread_records import (
     DisallowedTopologyError,
     build_thread_record_from_protocol1_request,
 )

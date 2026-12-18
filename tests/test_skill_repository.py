@@ -6,8 +6,8 @@ import subprocess
 
 import pytest
 
-import custom_agents.skill_repository as skill_repository
-from custom_agents.skill_repository import (
+import access_catalog.skill_repository as skill_repository
+from access_catalog.skill_repository import (
     build_skill_tree_manifest,
     build_skill_tree_manifest_from_files,
     discover_skill_candidates,
@@ -15,7 +15,7 @@ from custom_agents.skill_repository import (
     scan_skill_with_skillspector,
     select_skill_candidate,
 )
-from ua_kernel.ports.skill_repository import (
+from access_catalog.skill_repository import (
     SkillRepositoryError,
     SkillScanRejected,
     SkillSelectionRequired,

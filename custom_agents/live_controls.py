@@ -275,7 +275,7 @@ def _may_probe_task(agent: Any, verified: VerifiedFrame, task_id: str, task_info
     """
 
     from custom_agents.protocol1_routing import check_task_probe_topology
-    from custom_agents.thread_records import DEFAULT_THREAD_TOPOLOGY
+    from storage.thread_records import DEFAULT_THREAD_TOPOLOGY
 
     if verified.session is None:
         return verified.certificate is not None and _TEAM_SERVICES_ROLE in verified.certificate.roles

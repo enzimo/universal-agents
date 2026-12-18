@@ -40,7 +40,7 @@ from typing import Any
 from strands.types.exceptions import EventLoopException, MaxTokensReachedException
 
 from custom_agents.strands_parts import task_strands_messages
-from custom_agents.custody_loss import custody_moved
+from custom_agents._ports import CUSTODY_LOSS_PORT, RUNTIME_RECOVERY_PORT
 from custom_agents.task_terminalization_runtime import (
     failure_reply_in_flight,
     mark_requester_notified_best_effort,
@@ -60,9 +60,8 @@ from ua_kernel.provider_errors import (
     iter_exception_chain,
 )
 from custom_agents.provider_limits import ProviderLimitExhausted
-from custom_agents.runtime_recovery import fail_recovered_executing_task
 from custom_agents.task_wait_limit import TaskWaitLimitReached
-from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
+from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 from ua_kernel.turn_errors import TurnActionRefused
 from custom_messages.enums import ProgressState
 from runtime_hosting.execution_lanes import executing_parallel_task_ids, lane_for_task
@@ -208,7 +207,7 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
     failed or answered here: its new owner runs it and answers.
     """
 
-    if custody_moved(agent, task_id, error):
+    if CUSTODY_LOSS_PORT.require().custody_moved(agent, task_id, error):
         _log_custody_moved(agent, task_id, error)
         return
     _log_turn_failure(agent, task_id, error)
@@ -309,7 +308,7 @@ async def release_orphaned_execution_slot(agent: Any) -> bool:
         task_id,
         holder.state.value,
     )
-    await fail_recovered_executing_task(
+    await RUNTIME_RECOVERY_PORT.require().fail_recovered_executing_task(
         agent,
         holder,
         now_ts=datetime.now(timezone.utc).isoformat(),
@@ -371,7 +370,7 @@ async def release_orphaned_parallel_tasks(agent: Any) -> bool:
                 task_id,
                 lane,
             )
-            await fail_recovered_executing_task(
+            await RUNTIME_RECOVERY_PORT.require().fail_recovered_executing_task(
                 agent,
                 holder,
                 now_ts=datetime.now(timezone.utc).isoformat(),

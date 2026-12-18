@@ -32,7 +32,8 @@ from typing import Any
 
 from access_control.authority_verifier import IdentityRejected
 from access_control.people_directory import PersonNow
-from custom_agents.agent_requests import AgentUnreachable, ask_scheduler
+from custom_agents.agent_requests import ask_scheduler
+from ua_kernel.agent_request_errors import AgentUnreachable
 from custom_agents.schedule_permits import attach_run_permit
 from custom_agents.task_context_runtime import context_verifier
 from custom_messages.contracts.routing_v1 import GatewayContext, PERSON_GATEWAY_FIELDS

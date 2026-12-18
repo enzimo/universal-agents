@@ -73,9 +73,9 @@ def _report_state(agent: Any) -> None:
 
 
 def _turn_request_id(agent: Any, task_id: str | None) -> str | None:
-    from custom_agents.working_requests import turn_request_id as decide
+    from custom_agents._ports import WORKING_REQUESTS_PORT
 
-    return decide(agent, task_id)
+    return WORKING_REQUESTS_PORT.require().turn_request_id(agent, task_id)
 
 
 def start_turn(agent: AgentContext, task_id: str | None) -> ToolStopHandle:

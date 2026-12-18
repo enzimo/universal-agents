@@ -31,6 +31,8 @@ Implements the worker side of ``11A.4`` intent-driven steering:
 
 from __future__ import annotations
 
+from ua_kernel.agent_constants import HOLD_ENDED_WITHOUT_WORD_NOTE
+
 import asyncio
 import contextlib
 import functools
@@ -65,7 +67,7 @@ from custom_agents.protocol1_delegation import (
     sanitize_action_type,
     sanitize_wire_tool_id,
 )
-from custom_agents.requester_waits import (
+from runtime_settings.requester_waits import (
     GUIDANCE_ACCEPTED_EVENT,
     GUIDANCE_APPLIED_EVENT,
     GUIDANCE_TAKEN_EVENTS,
@@ -129,11 +131,6 @@ def extract_last_steering_seen_from_history(history: Sequence[Any]) -> Optional[
             if candidate_sid and not _is_synthetic_refusal_clear(details, candidate_sid):
                 return candidate_sid
     return None
-
-HOLD_ENDED_WITHOUT_WORD_NOTE = (
-    "Hold ended without word from the team lead; continuing local read-only work only "
-    "while holding outward and state-changing actions until steering or release arrives."
-)
 
 # Function tool families that reach outside local read-only state even when their
 # catalog entry is marked READ.

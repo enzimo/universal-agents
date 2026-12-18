@@ -58,13 +58,8 @@ from access_control.authority_verifier import (
 )
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
-from access_control.entities import (
-    AGENT_ROLE_TEAM_LEAD,
-    AGENT_ROLE_WORKER,
-    AgentPrincipal,
-    PersonPrincipal,
-    agent_role_resolver,
-)
+from access_control.entities import AgentPrincipal, PersonPrincipal, agent_role_resolver
+from ua_kernel.agent_constants import AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
 from access_control.folders import clear_spelling_cache
 from access_control.grant_entries import lasting_order
 from access_control.inbox import StoredAccessInbox
@@ -92,7 +87,7 @@ from custom_agents.protocol1_work import (
     DecodedProtocol1TaskRequest,
     create_agent_protocol1_work_bridge,
 )
-from custom_agents.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
+from runtime_settings.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
 from custom_agents.task_human_interaction_blockers import (
     get_human_interaction_blocker,
     record_human_interaction_blocker,

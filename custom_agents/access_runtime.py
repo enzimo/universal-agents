@@ -60,16 +60,10 @@ from strands.tools.structured_output.structured_output_tool import StructuredOut
 from access_catalog.catalog import CatalogSource, ToolCatalog
 from access_control.cedar import CedarAccessClient
 from access_control.data_folders import folder_roots_provider
-from runtime_hosting.turn_context import turn_scoped
+from ua_kernel.turn_context import turn_scoped
 from access_control.decisions import AccessService, HandDownRefused, OperationCheck
-from access_control.entities import (
-    AGENT_ROLE_SYSTEM,
-    AGENT_ROLE_TEAM_LEAD,
-    AGENT_ROLE_WORKER,
-    AgentPrincipal,
-    PersonPrincipal,
-    agent_role_resolver,
-)
+from access_control.entities import AgentPrincipal, PersonPrincipal, agent_role_resolver
+from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM, AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
 from access_control.authority_verifier import (
     AuthorityTokenVerifier,
     IdentityRejected,
@@ -77,14 +71,16 @@ from access_control.authority_verifier import (
 )
 from access_control.inbox import StoredAccessInbox
 from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, AccessRequests
-from custom_agents.task_custody import (
+from custom_agents._ports import (
+    AGENT_REQUESTS_PORT,
+    TASK_CUSTODY_PORT,
+    TOOL_TELEMETRY_CAPTURE_PORT,
+    WORKER_STEERING_HOLD_PORT,
+)
+from ua_kernel.agent_constants import (
     ARCHIVE_CLEANUP_NONE,
     ARCHIVE_CLEANUP_TASK_ENDED,
     ARCHIVE_CLEANUP_TASK_MOVED,
-    archived_task_request_cleanup_mode,
-    authoritatively_holds_custody,
-    holds_task_custody,
-    load_archived_task_custody_row,
 )
 from storage.team_custody_repository import TERMINAL_CUSTODY_STATES
 from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
@@ -106,7 +102,6 @@ from access_control.task_identity import (
     resolve_task_identity_async,
 )
 from custom_agents.call_access_checks import execution_guard_check_for_call, extra_operation_checks, folder_check_plan_for_call, has_execution_guard_check, has_folder_checks
-from access_control.decisions import PlannedFolderChecks
 from access_catalog.tool_use_unwrap import original_tool_use_for
 from custom_messages.contracts.access_v2 import (
     AccessDecisionV1,
@@ -143,9 +138,7 @@ def _default_agent_trust_source() -> Any:
     (``trust_state()`` or ``host_certificate``), so an explicit process verifier can supply trust.
     """
 
-    from custom_agents.agent_requests import process_host
-
-    host = process_host()
+    host = AGENT_REQUESTS_PORT.require().process_host()
     if host is None:
         return None
     if callable(getattr(host, "trust_state", None)) or hasattr(host, "host_certificate"):
@@ -530,15 +523,6 @@ def verified_person_id(agent: Any) -> str | None:
     _task_id, meta = TURN_CONTEXT_PORT.require().active_task_context(agent)
     _report_person_claim(agent, meta, verified_person_id=person_id, context_id=principal.work_id)
     return person_id
-
-
-def _resolve_verified_person_for_telemetry(agent: Any) -> str | None:
-    return verified_person_id(agent)
-
-
-from custom_agents.telemetry_capture import register_verified_person_resolver as _register_verified_person_resolver  # noqa: E402
-
-_register_verified_person_resolver(_resolve_verified_person_for_telemetry)
 
 
 def verified_meta_person_id(
@@ -1104,7 +1088,9 @@ def _decide_call_outcome(
         selected_tool=selected_tool,
         tool_use_id=tool_use_id,
     )
-    folder_plan_box: list[PlannedFolderChecks] = []
+    from ua_kernel.ports.folder_sandbox import PlannedFolderChecksView
+
+    folder_plan_box: list[PlannedFolderChecksView] = []
     invalid_path_reason_code: list[str | None] = []
 
     def _plan_folders() -> tuple[Any, ...]:
@@ -1879,7 +1865,7 @@ def rebind_waiting_task_requests(
     applies the same custody check and task-scoped ``rebind_requests`` call.
     """
 
-    if not request_ids or not holds_task_custody(agent, task_id):
+    if not request_ids or not TASK_CUSTODY_PORT.require().holds_task_custody(agent, task_id):
         return None, []
     agent_type = getattr(agent, "named_agent_type", None)
     if not agent_type:
@@ -2088,7 +2074,7 @@ def _withdraw_predecessor_waiting_requests(
     guards every withdrawal with the predecessor's ``expected_requester_agent_id``.
     """
 
-    if not authoritatively_holds_custody(agent, task_id):
+    if not TASK_CUSTODY_PORT.require().authoritatively_holds_custody(agent, task_id):
         return 0
     try:
         requests = runtime_requests(agent)
@@ -2197,7 +2183,7 @@ def _stop_archived_setup_runs(
 
     stopped = 0
     for run in runs:
-        mode = archived_task_request_cleanup_mode(
+        mode = TASK_CUSTODY_PORT.require().archived_task_request_cleanup_mode(
             custody_row,
             archiving_agent_id=agent.id,
             requester_agent_id=getattr(run, "agent_id", None),
@@ -2262,14 +2248,14 @@ def _clean_up_archived_task(agent: Any, task_id: str, status_label: str) -> None
     setup_repo, waiting_runs = _waiting_setup_runs_for_archived_task(agent, task_id)
     if not waiting and not waiting_runs:
         return
-    custody_row, custody_lookup_failed = load_archived_task_custody_row(agent, task_id)
+    custody_row, custody_lookup_failed = TASK_CUSTODY_PORT.require().load_archived_task_custody_row(agent, task_id)
     if requests is not None and waiting:
         task_ended_why = f"The task ended ({status_label}) first."
         own_ended: list[Any] = []
         foreign_ended: list[Any] = []
         foreign_moved: list[Any] = []
         for request in waiting:
-            mode = archived_task_request_cleanup_mode(
+            mode = TASK_CUSTODY_PORT.require().archived_task_request_cleanup_mode(
                 custody_row,
                 archiving_agent_id=agent.id,
                 requester_agent_id=request.requester_agent_id,
@@ -2727,7 +2713,7 @@ def _recovery_cleanup_decision(
     row = None if custody_states is None else custody_states.get(task_id)
     if record is not None:
         archived_owner = getattr(record, "owner_agent_id", None)
-        mode = archived_task_request_cleanup_mode(
+        mode = TASK_CUSTODY_PORT.require().archived_task_request_cleanup_mode(
             row,
             archiving_agent_id=archived_owner,
             requester_agent_id=requester_agent_id,
@@ -3075,9 +3061,7 @@ class AccessDecisionHook:
         return attempt
 
     def _emit_action(self, **kwargs: Any) -> None:
-        from custom_agents.telemetry_capture import emit_tool_action_safe
-
-        emit_tool_action_safe(self.agent, **kwargs)
+        TOOL_TELEMETRY_CAPTURE_PORT.require().emit_tool_action_safe(self.agent, **kwargs)
 
     def _safe_resolve_telemetry_context(
         self,
@@ -3086,10 +3070,8 @@ class AccessDecisionHook:
         tool_name: str,
     ) -> Any:
         """Resolve ``TelemetryContext`` with a fail-closed ``private_unowned`` fallback (C122)."""
-        from custom_agents.telemetry_capture import (
-            TelemetryContext,
-            resolve_telemetry_context,
-        )
+        # Resolve telemetry context through the DP2t port.
+        from ua_kernel.telemetry_context import TelemetryContext
 
         fallback = TelemetryContext(
             visibility_scope="private_unowned",
@@ -3105,7 +3087,7 @@ class AccessDecisionHook:
             named_agent_type=getattr(self.agent, "named_agent_type", None),
         )
         try:
-            resolved = resolve_telemetry_context(self.agent, task_id=task_id)
+            resolved = TOOL_TELEMETRY_CAPTURE_PORT.require().resolve_telemetry_context(self.agent, task_id=task_id)
             if isinstance(resolved, TelemetryContext):
                 return resolved
         except Exception as exc:  # noqa: BLE001
@@ -3122,11 +3104,7 @@ class AccessDecisionHook:
         registry.add_callback(AfterToolCallEvent, self.after_tool_call, order=-ACCESS_HOOK_ORDER)
 
     async def before_tool_call(self, event: BeforeToolCallEvent) -> None:
-        from custom_agents.telemetry_capture import (
-            compute_input_fingerprint,
-            get_agent_capture_settings,
-            prepare_preview,
-        )
+        telemetry = TOOL_TELEMETRY_CAPTURE_PORT.require()
         from custom_agents._ports import TOOL_CALL_SCOPE_PORT, TURN_CONTEXT_PORT
         from ua_kernel.ports.turn_context import ActiveToolCall
 
@@ -3176,10 +3154,10 @@ class AccessDecisionHook:
             tool_name=function,
         )
         try:
-            input_fp = compute_input_fingerprint(function, arguments)
-            capture_settings = get_agent_capture_settings(self.agent)
+            input_fp = telemetry.compute_input_fingerprint(function, arguments)
+            capture_settings = telemetry.get_agent_capture_settings(self.agent)
             prepared_input = (
-                prepare_preview(arguments, capture_settings=capture_settings)
+                telemetry.prepare_preview(arguments, capture_settings=capture_settings)
                 if arguments is not None
                 else None
             )
@@ -3422,30 +3400,25 @@ class AccessDecisionHook:
     ) -> None:
         """Persist the single post-access in-flight outward marker once access passes (C06)."""
 
-        from custom_agents.worker_steering_hold import (
-            record_post_access_tool_begin,
-            tool_call_action_key,
-        )
         from custom_agents._ports import TURN_CONTEXT_PORT
 
         resolved_task_id = task_id or TURN_CONTEXT_PORT.require().bound_task_id()
         if not resolved_task_id:
             return
-        record_post_access_tool_begin(
+        hold_port = WORKER_STEERING_HOLD_PORT.require()
+        hold_port.record_post_access_tool_begin(
             self.agent,
             task_id=resolved_task_id,
-            call_key=tool_call_action_key(event),
+            call_key=hold_port.tool_call_action_key(event),
             tool_name=function,
             arguments=arguments if isinstance(arguments, Mapping) else None,
             selected_tool=event.selected_tool,
         )
 
     def after_tool_call(self, event: AfterToolCallEvent) -> None:
-        from custom_agents.worker_steering_hold import (
-            record_post_access_tool_end,
-            tool_call_action_key,
-        )
         from custom_agents._ports import TOOL_CALL_SCOPE_PORT, TURN_CONTEXT_PORT
+
+        hold_port = WORKER_STEERING_HOLD_PORT.require()
 
         call_key = _hook_call_key(event)
         TOOL_CALL_SCOPE_PORT.require().end_active_tool_call(call_key)
@@ -3463,10 +3436,10 @@ class AccessDecisionHook:
                         in_tool_denied = True
                         break
         if resolved_task_id:
-            record_post_access_tool_end(
+            hold_port.record_post_access_tool_end(
                 self.agent,
                 task_id=resolved_task_id,
-                call_key=tool_call_action_key(event),
+                call_key=hold_port.tool_call_action_key(event),
                 succeeded=(exc is None),
                 cancelled=bool(getattr(event, "cancel_tool", False) or in_tool_denied),
             )

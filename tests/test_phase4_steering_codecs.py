@@ -38,7 +38,7 @@ from custom_agents.protocol1_work import (
     build_task_result_body,
     decode_task_request_envelope,
 )
-from custom_agents.thread_records import (
+from storage.thread_records import (
     DEFAULT_THREAD_TOPOLOGY,
     TaskThreadRecordRow,
     ThreadRecordChanges,

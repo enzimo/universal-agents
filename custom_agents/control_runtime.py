@@ -9,7 +9,7 @@ from typing import Any, Dict, Optional
 from weakref import WeakValueDictionary
 
 from custom_agents.turn_registry import running_turn_works
-from custom_agents.message_routing import (
+from runtime_settings.message_routing import (
     build_outgoing_meta,
     construct_header,
     resolve_outgoing_routing,
@@ -17,7 +17,11 @@ from custom_agents.message_routing import (
 )
 from custom_agents.sdk.strands.turn_tool_stop import TASK_STOPPED_REASON
 from custom_agents.task_manager import TaskInfo
-from custom_agents.task_steering_runtime import discard_task_steering_state
+from custom_agents._ports import (
+    DELEGATED_WORK_RUNTIME_PORT,
+    PROTOCOL1_WORK_PORT,
+    TASK_STEERING_STATE_PORT,
+)
 from custom_agents.task_terminalization_runtime import (
     failure_reply_in_flight,
     mark_requester_notified_best_effort,
@@ -217,9 +221,7 @@ async def send_task_cancel_response(
         logger=agent.logger,
         agent_id=agent.id,
     )
-    from custom_agents.protocol1_work import send_agent_outbound
-
-    await send_agent_outbound(
+    await PROTOCOL1_WORK_PORT.require().send_agent_outbound(
         agent,
         message=MessageEnvelope(
             msg_content=cancelled_task,
@@ -247,9 +249,7 @@ async def request_subtask_stop(
     that had already ended (no parent link left) still took that path.
     """
 
-    from custom_agents.delegated_work_runtime import stop_delegated_task
-
-    return await stop_delegated_task(
+    return await DELEGATED_WORK_RUNTIME_PORT.require().stop_delegated_task(
         agent,
         parent_task_id=parent_task_id,
         subtask_info=subtask_info,
@@ -329,7 +329,7 @@ async def _record_graph_stop_history(
     cascade_to_subtasks: bool,
 ) -> None:
     for item in graph:
-        await discard_task_steering_state(
+        await TASK_STEERING_STATE_PORT.require().discard_task_steering_state(
             agent,
             task_id=item.task.task_id,
             reason="stop_control",

@@ -14,7 +14,7 @@ import pytest
 from access_catalog.catalog import CatalogError, ToolCatalog, load_catalog
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
-from access_control.entities import AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
+from ua_kernel.agent_constants import AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
 from access_control.people_directory import PeopleDirectory
 from access_control.remote_access import (
     OneTimeApprovalLedger,

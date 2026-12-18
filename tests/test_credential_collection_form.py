@@ -848,7 +848,8 @@ async def test_f6_hand_deleting_expired_credential_via_form_revokes_link_and_sen
     from dataclasses import replace
     from types import SimpleNamespace
     from access_catalog.catalog import CatalogSource
-    from access_control.entities import AGENT_ROLE_SYSTEM, role_id
+    from access_control.entities import role_id
+    from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM
     from custom_messages.contracts.access_v2 import (
         AccessNoticeKind,
         AccountLinkStatus,

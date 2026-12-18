@@ -39,13 +39,8 @@ from urllib.parse import urlsplit
 from pydantic import ValidationError
 
 from custom_messages.contracts.chat_commands import MODEL_KEY_COMMAND
-from custom_agents.model_keys import (
-    BrokerNotConfigured,
-    BrokerUnreachable,
-    ModelKeyMissingError,
-    process_model_keys,
-    saved_team_endpoints,
-)
+from custom_agents.model_keys import ModelKeyMissingError, process_model_keys, saved_team_endpoints
+from custom_messages.contracts.model_key_errors import BrokerNotConfigured, BrokerUnreachable
 from ua_kernel.provider_errors import ModelKeyError
 from custom_messages.contracts.model_keys_v1 import SavedEndpointV1
 from custom_messages.contracts.model_keys_v1 import KeySource

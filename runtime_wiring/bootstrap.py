@@ -15,6 +15,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from runtime_wiring.agent_coordination import (
+    AGENT_COORDINATION_PORT_SLOTS,
+    wire_agent_coordination_ports,
+)
 from runtime_wiring.agent_services import (
     AGENT_SERVICES_PORT_SLOTS,
     wire_agent_services_ports,
@@ -44,6 +48,7 @@ ALL_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
     *PROTOCOL1_HOOK_PORT_SLOTS,
     *AGENT_SERVICES_PORT_SLOTS,
     *AGENT_TOOLS_RUNTIME_PORT_SLOTS,
+    *AGENT_COORDINATION_PORT_SLOTS,
     *TEAM_SERVICES_PORT_SLOTS,
 )
 
@@ -83,6 +88,7 @@ def _wire_common_ports() -> None:
     wire_protocol1_hook_ports()
     wire_agent_services_ports()
     wire_agent_tools_runtime_ports()
+    wire_agent_coordination_ports()
     bind_team_services_ports()
 
 

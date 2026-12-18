@@ -40,18 +40,17 @@ import subprocess
 import tarfile
 from typing import Any
 
+from access_control.call_arg_rules.ssh_sudo import (
+    validate_sudo_secret_recipe_params,
+)
 from access_control.sensitive_paths import is_sensitive_path
 from custom_messages.contracts.execution_v1 import (
     SSHSecretRecipe,
     SSHTargetPlatform,
-    parse_ssh_secret_recipe,
     ssh_public_key_sha256_fingerprint,
 )
-from runtime_hosting.ssh_credentials import (
-    FORBIDDEN_EXTRA_SECRET_FIELDS,
-    build_ssh_subprocess_env,
-)
-from runtime_hosting.ssh_network import (
+from runtime_hosting.ssh_credentials import build_ssh_subprocess_env
+from access_control.ssh_network import (
     LocalAddressChecker,
     SSHHostResolver,
     SSHNetworkPolicy,
@@ -80,23 +79,6 @@ DEFAULT_TAILSCALE_SEARCH_PATHS: tuple[str, ...] = (
 )
 
 _SAFE_ABSOLUTE_BIN_PATH = re.compile(r"^/[A-Za-z0-9_./+-]{1,255}\Z")
-_TAILSCALE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,62}\Z")
-_TAILSCALE_TAG_RE = re.compile(r"^tag:[A-Za-z0-9][A-Za-z0-9_-]{0,62}\Z")
-_ALLOWED_TAILSCALE_PARAM_KEYS = frozenset(
-    {"hostname", "advertise_tags", "ssh", "accept_routes", "accept_dns", "reset"}
-)
-SUDO_RECIPE_REQUIRED_FIELD: dict[SSHSecretRecipe, str] = {
-    SSHSecretRecipe.TAILSCALE_UP: "tailscale_auth_key",
-}
-
-
-@dataclass(frozen=True)
-class ValidatedSudoCallArgs:
-    """Normalized and validated ``run_sudo`` arguments shared by the broker and pre-tool planner."""
-
-    command: str | None
-    secret_recipe: SSHSecretRecipe | None
-    extra_secret_field: str | None
 
 
 class SSHCommandStatus(StrEnum):
@@ -511,121 +493,6 @@ def build_sudo_free_command(
     return _posix_sh_command(script)
 
 
-def validate_tailscale_up_params(params: Mapping[str, Any] | None) -> tuple[str, ...]:
-    """Validate non-secret flags for the broker-written ``tailscale_up`` recipe."""
-
-    if not params:
-        return ()
-    unknown = sorted(set(params) - _ALLOWED_TAILSCALE_PARAM_KEYS)
-    if unknown:
-        raise ValueError(
-            "Unsupported tailscale_up recipe parameters: " + ", ".join(unknown)
-        )
-    flags: list[str] = []
-    hostname = params.get("hostname")
-    if hostname is not None:
-        cleaned_host = str(hostname).strip()
-        if not _TAILSCALE_HOSTNAME_RE.fullmatch(cleaned_host):
-            raise ValueError(
-                "tailscale_up hostname must be 1-63 letters, digits, or hyphens (starting with letter/digit)."
-            )
-        flags.extend(("--hostname", cleaned_host))
-    tags = params.get("advertise_tags")
-    if tags is not None:
-        if not isinstance(tags, (list, tuple)) or not tags:
-            raise ValueError("tailscale_up advertise_tags must be a non-empty list of tag:<name> strings.")
-        cleaned_tags: list[str] = []
-        for raw_tag in tags:
-            tag = str(raw_tag or "").strip()
-            if not _TAILSCALE_TAG_RE.fullmatch(tag):
-                raise ValueError(f"Invalid Tailscale tag: {tag!r}.")
-            cleaned_tags.append(tag)
-        flags.extend(("--advertise-tags", ",".join(cleaned_tags)))
-    for key, flag in (
-        ("ssh", "--ssh"),
-        ("accept_routes", "--accept-routes"),
-        ("reset", "--reset"),
-    ):
-        value = params.get(key)
-        if value is not None:
-            if not isinstance(value, bool):
-                raise ValueError(f"tailscale_up parameter {key!r} must be a boolean.")
-            if value:
-                flags.append(flag)
-    accept_dns = params.get("accept_dns")
-    if accept_dns is not None:
-        if not isinstance(accept_dns, bool):
-            raise ValueError("tailscale_up parameter 'accept_dns' must be a boolean.")
-        flags.append("--accept-dns=true" if accept_dns else "--accept-dns=false")
-    return tuple(flags)
-
-
-def validate_sudo_secret_recipe_params(
-    recipe: SSHSecretRecipe,
-    params: Mapping[str, Any] | None,
-) -> tuple[str, ...]:
-    """Validate non-secret parameters for an approved broker SSH secret recipe."""
-
-    if params is not None and not isinstance(params, Mapping):
-        raise ValueError("recipe_params must be a JSON object.")
-    if recipe != SSHSecretRecipe.TAILSCALE_UP:
-        raise ValueError(f"Unsupported SSH secret recipe: {recipe!r}.")
-    return validate_tailscale_up_params(params)
-
-
-def validate_sudo_call_args(
-    *,
-    command: str | None = None,
-    secret_recipe: SSHSecretRecipe | str | None = None,
-    recipe_params: Mapping[str, Any] | None = None,
-    extra_secret_field: str | None = None,
-) -> ValidatedSudoCallArgs:
-    """Normalize and validate ``run_sudo`` arguments (shared by ``SSHBroker.run_sudo`` and pre-tool checks)."""
-
-    normalized_cmd = str(command or "").strip() or None
-    normalized_extra = str(extra_secret_field or "").strip() or None
-    if isinstance(secret_recipe, SSHSecretRecipe):
-        parsed_recipe: SSHSecretRecipe | None = secret_recipe
-    else:
-        raw_recipe = str(secret_recipe or "").strip()
-        parsed_recipe = parse_ssh_secret_recipe(raw_recipe) if raw_recipe else None
-
-    if normalized_extra is not None:
-        if normalized_extra in FORBIDDEN_EXTRA_SECRET_FIELDS:
-            raise PermissionError(
-                f"Credential field {normalized_extra!r} is permanently forbidden as extra_secret_field."
-            )
-        if parsed_recipe is None:
-            raise PermissionError(
-                "Sealbox secrets are never piped to arbitrary agent-written commands. "
-                "Use an admin-approved broker secret_recipe (for example 'tailscale_up') instead."
-            )
-        expected_field = SUDO_RECIPE_REQUIRED_FIELD[parsed_recipe]
-        if normalized_extra != expected_field:
-            raise ValueError(
-                f"Secret recipe {parsed_recipe.value!r} requires field {expected_field!r}, not {normalized_extra!r}."
-            )
-
-    if parsed_recipe is not None:
-        if normalized_cmd is not None:
-            raise ValueError(
-                "Do not pass free command text together with a broker secret_recipe."
-            )
-        validate_sudo_secret_recipe_params(parsed_recipe, recipe_params)
-    elif normalized_cmd is None:
-        raise ValueError("run_sudo requires either a command or an approved secret_recipe.")
-    elif recipe_params is not None:
-        raise ValueError(
-            "recipe_params can only be used with an approved broker secret_recipe."
-        )
-
-    return ValidatedSudoCallArgs(
-        command=normalized_cmd,
-        secret_recipe=parsed_recipe,
-        extra_secret_field=normalized_extra,
-    )
-
-
 def build_sudo_secret_recipe_command(
     *,
     recipe: SSHSecretRecipe,
@@ -847,14 +714,12 @@ __all__ = [
     "MAX_BUNDLE_TOTAL_BYTES",
     "SUDO_AUTH_FAILED_MARKER",
     "SUDO_NO_TIMESTAMP_MARKER",
-    "SUDO_RECIPE_REQUIRED_FIELD",
     "TAILSCALE_BIN_MISSING_MARKER",
     "SSHBundleUploadResult",
     "SSHCommandResult",
     "SSHCommandStatus",
     "SSHHostKeyProbeResult",
     "SSHKeyEnrollResult",
-    "ValidatedSudoCallArgs",
     "build_bundle_extract_command",
     "build_key_install_command",
     "build_key_verify_command",
@@ -867,8 +732,5 @@ __all__ = [
     "host_key_verification_commands",
     "probe_ssh_host_key",
     "validate_remote_destination",
-    "validate_sudo_call_args",
-    "validate_sudo_secret_recipe_params",
-    "validate_tailscale_up_params",
     "validate_trusted_bin_paths",
 ]

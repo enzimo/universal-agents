@@ -47,11 +47,11 @@ from custom_messages.contracts.runtime_v1 import (
     AUTHORITY_MODE_PERSON_APPROVAL,
     TEAM_ARCHITECT_AGENT_TYPE,
 )
-from custom_agents.generated_agent_runtime import (
+from custom_agents._ports import GENERATED_AGENT_PROVISIONING_PORT
+from custom_messages.contracts.generated_agent_v1 import (
     GENERATED_AGENT_TEMPLATE_NAME,
     MAX_GENERATED_DEFAULT_TOOLS,
     GeneratedAgentProvisioningRecordV1,
-    apply_generated_agent_provisioning,
 )
 from custom_messages.contracts.common_v1 import canonical_contract_json, utc_now
 from custom_agents.team_composition import (
@@ -60,9 +60,9 @@ from custom_agents.team_composition import (
     load_team_composition,
     resolve_team_composition_path,
     validate_agent_type_name,
-    validate_stored_agent_type_name,
     write_generated_agent_bundle,
 )
+from custom_messages.contracts.generated_agent_v1 import validate_stored_agent_type_name
 from id_generation import new_id, new_id_suffix, operational_id
 
 
@@ -842,7 +842,7 @@ class GeneratedAgentProvisioningService:
             }
         )
         runtime_config["provisioning_record_path"] = str(manifest_path)
-        apply_generated_agent_provisioning(runtime_config)
+        GENERATED_AGENT_PROVISIONING_PORT.require().apply_generated_agent_provisioning(runtime_config)
 
     @staticmethod
     def _record_matches_bundle(

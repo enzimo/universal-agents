@@ -16,7 +16,8 @@ from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence
 
-from custom_agents.agent_liveness import LivenessPurpose, gone_owner_ids, parse_utc
+from custom_agents.agent_liveness import LivenessPurpose, gone_owner_ids
+from runtime_settings.timed_wait_rules import parse_utc
 from custom_agents.agent_runtime_state import parse_iso_timestamp
 from custom_agents.orphaned_subtasks import stop_left_out_delegations
 from custom_agents.stable_agent_identity import is_restarting_active_stable_agent

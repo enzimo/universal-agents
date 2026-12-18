@@ -21,10 +21,13 @@ from ua_kernel.ports.tool_stop import ToolStopHandle
 
 
 class StrandsPartsHandle(Protocol):
-    """Minimal structural view of a turn's ``StrandsParts`` holder (C36)."""
+    """Minimal structural view of a turn's ``StrandsParts`` holder (C36, C58)."""
 
-    @property
-    def agent(self) -> Any: ...
+    agent: Any
+    loaded: Any
+    sync: Any
+    generation: int
+    replace_before_next_turn: bool
 
 
 @dataclass

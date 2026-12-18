@@ -64,7 +64,7 @@ from custom_tools.file_access import FILE_TOO_LARGE, NOT_A_FOLDER, NOT_A_REGULAR
 from ua_kernel.ports.folder_sandbox import PathPolicyError
 from custom_tools.providers._runtime import _require_manager_tool
 from custom_tools.runtime_context import get_agent_ref
-from runtime_hosting.authorization import (
+from access_control.execution_authorization import (
     ExecutionAuthorizationDenied,
     SSH_DISABLED_NEXT_STEP,
     SSHCallerContext,

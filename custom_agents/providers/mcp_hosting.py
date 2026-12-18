@@ -21,14 +21,13 @@ from typing import Any, Mapping, Sequence
 from custom_agents.access_runtime import acting_agent
 from custom_messages.contracts.access_v2 import ChangeApprovalRecordV1
 from custom_messages.contracts.mcp_v1 import MCPHostLifecycleRequestV1
-from mcp_control.hosting import (
+from mcp_control.hosting import MCPHostedServerStore, resolve_mcp_hosting_paths
+from custom_messages.contracts.mcp_hosting_v1 import (
     HostedMCPLifecycle,
     HostedMCPStartError,
     HostedMCPToolDefinitionV1,
     MCPHostedServerDefinitionV1,
-    MCPHostedServerStore,
     hosted_source_locator,
-    resolve_mcp_hosting_paths,
     start_failure_sentence,
 )
 from mcp_control.registry import (

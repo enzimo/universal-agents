@@ -9,7 +9,7 @@ Access (access plan Phase 4c-3c):
   activation, the activation records who held access: the agent, the person
   its verified task works for (id and roles), the catalog operation and the
   time (``held_access``). The runtime decides again before each run and each
-  SSH call (``runtime_hosting.authorization``), so revoking a grant stops later
+  SSH call (``access_control.execution_authorization``), so revoking a grant stops later
   runs. Because a job runs later and outside this task, activating one first
   checks that the access lasts beyond the task (the same rule the runner uses).
 - Managed services and typing into an SSH session need a person's approval of
@@ -29,7 +29,7 @@ from access_control.entities import operation_id
 from custom_agents.access_runtime import ActingAgent, acting_agent, runtime_access
 from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeApprovalRecordV1
 from runtime_hosting.artifacts import FilesystemArtifactStore
-from runtime_hosting.authorization import ExecutionAccessGuard, ExecutionAuthorizationDenied
+from access_control.execution_authorization import ExecutionAccessGuard, ExecutionAuthorizationDenied
 from ua_kernel.ssh_network import SSHDisabledError
 from runtime_hosting.builds import DeterministicBuilder, OpenShellRustBuilder
 from custom_messages.contracts.execution_v1 import (
@@ -500,7 +500,7 @@ class ExecutionControlService:
     def _require_host_execution_access(self, activation: ActivationRecordV2, revision: ExecutionRevisionV1) -> None:
         """A job on a profile that runs code on the controller host needs code:unconfined.
 
-        The runner checks this before every run (runtime_hosting.authorization);
+        The runner checks this before every run (access_control.execution_authorization);
         checking now refuses a job that could never run while the person is
         still there to decide.
         """

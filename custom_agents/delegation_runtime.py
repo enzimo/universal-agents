@@ -14,14 +14,14 @@ from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Optional
 
-from custom_agents.agent_requests import AgentUnreachable
+from ua_kernel.agent_request_errors import AgentUnreachable
 from custom_agents.conversation_attachments import (
     AttachmentSelectionError,
     TaskAttachments,
     delegated_files,
     step_request,
 )
-from custom_agents.message_routing import construct_header
+from runtime_settings.message_routing import construct_header
 from custom_agents.task_manager import TaskInfo
 from custom_agents.task_transport import (
     task_request_transport_copy,
@@ -126,8 +126,18 @@ async def _record_delegation_subtask_abort(
         )
 
 
+async def probe_live_named_agent_type(
+    agent: Any,
+    named_agent_type: Optional[str],
+    target_agent_name: Optional[str] = None,
+) -> Optional[AgentStatus]:
+    """Public entry point for probing a live named agent type or target agent name (C46)."""
+
+    return await _probe_live_named_agent_type(agent, named_agent_type, target_agent_name)
+
+
 async def _probe_live_named_agent_type(
-    self,
+    self: Any,
     named_agent_type: Optional[str],
     target_agent_name: Optional[str] = None,
 ) -> Optional[AgentStatus]:

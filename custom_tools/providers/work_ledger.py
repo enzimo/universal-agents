@@ -21,12 +21,12 @@ from custom_agents.label_intent import (
 )
 from custom_agents.work_ledger import (
     LABEL_KIND_SUBTASK,
-    LabelResolutionError,
     WorkLedgerEventRow,
-    WorkLedgerLabelRow,
     WorkLedgerTaskRow,
     WorkLedgerWaitRow,
 )
+from storage.work_ledger_sql import WorkLedgerLabelRow
+from storage.work_ledger_types import LabelResolutionError
 from ua_kernel.provider_contract import ToolProvider
 from custom_tools.runtime_context import bound_task_id, get_agent_ref
 

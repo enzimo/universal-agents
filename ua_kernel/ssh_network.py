@@ -7,6 +7,9 @@ import re
 _HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 MAX_PTY_WRITE_BYTES = 65536
+FORBIDDEN_EXTRA_SECRET_FIELDS: frozenset[str] = frozenset(
+    {"admin_password", "ssh_private_key", "ssh_passphrase"}
+)
 SSH_DISABLED_MESSAGE = "execution_control.ssh.enabled is false."
 SSH_SINGLE_REQUEST_ENDED_MESSAGE = (
     "This approval is for another request. Create a new session; "

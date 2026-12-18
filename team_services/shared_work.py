@@ -28,7 +28,8 @@ import logging
 from typing import Any, Callable, Mapping, Optional, Sequence, cast
 
 from access_control.decisions import AccessService
-from access_control.entities import AGENT_ROLE_WORKER, AgentPrincipal, PersonPrincipal
+from access_control.entities import AgentPrincipal, PersonPrincipal
+from ua_kernel.agent_constants import AGENT_ROLE_WORKER
 from access_control.folders import (
     FolderIdError,
     is_person_folder,

@@ -27,9 +27,32 @@ class AgentStateStoreHandle(Protocol):
 class ScheduleStoreHandle(Protocol):
     """Concrete owner: ``custom_agents.schedule_store.ScheduleStore``."""
 
+    def add(
+        self,
+        msg: Any,
+        *,
+        claim_team_id: str | None = None,
+        claim_named_agent_type: str | None = None,
+        claim_agent_id: str | None = None,
+        remaining_count_override: Any = ...,
+        system_mutation_permit: Any = None,
+        system_mutation_operation: Any = ...,
+        system_mutation_request_binding: dict[str, Any] | None = None,
+        deferred_message: Any = None,
+        create_only: bool = False,
+        owner_vouched: bool | None = None,
+        delivery_ref: str | None = None,
+        change_writer: Any = None,
+    ) -> str: ...
     def list_scheduled_messages(self, *, team_id: str) -> list[Any]: ...
     def all_rows(self) -> list[dict[str, Any]]: ...
     def get_scheduled_message(self, schedule_id: str) -> Any: ...
+    def build_telemetry_snapshot(
+        self,
+        *,
+        include_schedules: bool = True,
+        now: Optional[datetime] = None,
+    ) -> dict[str, Any]: ...
 
 
 class ConversationStoreHandle(Protocol):
@@ -172,6 +195,8 @@ class AgentProtocol1WorkBridgeHandle(Protocol):
 
     @property
     def custody_coordinator(self) -> Optional[Any]: ...
+
+    async def rearm_awaiting_tasks_if_ready(self) -> int: ...
 
 
 class Protocol1CustodyCoordinatorHandle(Protocol):

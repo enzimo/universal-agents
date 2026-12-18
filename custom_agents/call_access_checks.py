@@ -169,7 +169,8 @@ from access_control.call_arg_rules.web_research import (
     screenshot_reaches_broker,
 )
 from custom_agents._ports import FOLDER_POLICY_PORT, WORKSPACE_SCOPE_PORT
-from runtime_hosting.authorization import (
+from ua_kernel.ports.folder_sandbox import PlannedFolderChecksView
+from access_control.execution_authorization import (
     ExecutionAccessGuard,
     ExecutionAuthorizationDenied,
     SSHCallerContext,
@@ -185,7 +186,7 @@ from custom_messages.contracts.execution_v1 import (
     utc_now,
 )
 from ua_kernel.ssh_network import MAX_PTY_WRITE_BYTES
-from runtime_hosting.ssh_operations import validate_sudo_call_args
+from access_control.call_arg_rules.ssh_sudo import validate_sudo_call_args
 from ua_kernel.instance_layout import (
     PERSON_PYTHON_ENVS_DIRNAME,
     PERSON_RESEARCH_DIRNAME,
@@ -1462,7 +1463,7 @@ def folder_check_plan_for_call(
     arguments: Mapping[str, Any] | None,
     *,
     context_id: str | None = None,
-) -> PlannedFolderChecks:
+) -> PlannedFolderChecksView:
     """Predict normalized ``FolderCheck`` values and any local invalid-path failure for ``function``."""
 
     planner = _FOLDER_CHECK_PLANNERS.get(function)

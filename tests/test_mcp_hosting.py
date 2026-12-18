@@ -56,13 +56,12 @@ from custom_messages.contracts.mcp_v1 import (
 )
 from custom_tools.providers.capabilities import hosted_mcp_servers
 from tests.task_work_support import set_agent_ref
-from mcp_control.hosting import (
+from mcp_control.hosting import MCPHostedServerStore, resolve_mcp_hosting_paths
+from custom_messages.contracts.mcp_hosting_v1 import (
     HOSTED_MCP_START_FAILED,
     HostedMCPLifecycle,
     HostedMCPStartError,
     MCPHostedServerDefinitionV1,
-    MCPHostedServerStore,
-    resolve_mcp_hosting_paths,
 )
 from mcp_control.registry import (
     MCPConnectionSource,

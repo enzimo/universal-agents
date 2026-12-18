@@ -7,7 +7,7 @@ import logging
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional, Protocol, TypeGuard
+from typing import Any, Optional, Protocol
 
 CONVERSATION_ATTACHMENTS_SECTION = "conversation_attachments"
 
@@ -43,22 +43,12 @@ class LocatedUploadProtocol(Protocol):
     async def read_bytes_async(self, *, max_bytes: int) -> bytes: ...
 
 
-class UnavailableUploadProtocol(Protocol):
-    """Refusal descriptor returned by ``ConversationAttachmentsPort.locate_upload`` when an upload is unavailable."""
+@dataclass(frozen=True)
+class UnavailableUpload:
+    """Why an upload cannot be read here (``UPLOAD_*``), with a plain explanation for the model."""
 
-    @property
-    def reason(self) -> str: ...
-
-    @property
-    def message(self) -> str: ...
-
-
-class HistoryCleanupServiceHandle(Protocol):
-    """Staged history clean-up service handle (``custom_agents.history_cleanup.HistoryCleanupService``)."""
-
-    def describe(self, change_id: str) -> Any: ...
-
-    def apply(self, change_id: str, approval: Any) -> dict[str, Any]: ...
+    reason: str
+    message: str
 
 
 class ConversationAttachmentsPort(Protocol):
@@ -83,9 +73,7 @@ class ConversationAttachmentsPort(Protocol):
         conversation_id: str | None,
         blob_store: Any = None,
         loop: asyncio.AbstractEventLoop | None = None,
-    ) -> LocatedUploadProtocol | UnavailableUploadProtocol: ...
-
-    def is_unavailable_upload(self, located: object) -> TypeGuard[UnavailableUploadProtocol]: ...
+    ) -> LocatedUploadProtocol | UnavailableUpload: ...
 
     def resolve_agent_blob_store(
         self,
@@ -133,20 +121,12 @@ class ConversationFinalizePort(Protocol):
     ) -> Awaitable[None]: ...
 
 
-class HistoryCleanupPort(Protocol):
-    """Port implemented by ``custom_agents.history_cleanup`` (DP8) for change-approval clean-up execution."""
-
-    def create_history_cleanup_service(self, agent: Any) -> HistoryCleanupServiceHandle: ...
-
-
 __all__ = [
     "CONVERSATION_ATTACHMENTS_SECTION",
     "CompactionResult",
     "ConversationAttachmentsPort",
     "ConversationFinalizePort",
-    "HistoryCleanupPort",
-    "HistoryCleanupServiceHandle",
     "LocatedUploadProtocol",
-    "UnavailableUploadProtocol",
+    "UnavailableUpload",
     "UploadFolderProtocol",
 ]

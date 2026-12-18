@@ -43,7 +43,8 @@ from datetime import datetime
 from typing import Any, Callable, Iterable, Optional, cast
 
 from access_control.decisions import AccessService
-from access_control.entities import AGENT_ROLE_WORKER, AgentPrincipal, PersonPrincipal
+from access_control.entities import AgentPrincipal, PersonPrincipal
+from ua_kernel.agent_constants import AGENT_ROLE_WORKER
 from access_control.knowledge_access import knowledge_command_access
 from access_control.people_directory import PeopleDirectory
 from custom_messages.contracts.control_v1 import KnowledgeCommandAction, KnowledgeCommandPayload

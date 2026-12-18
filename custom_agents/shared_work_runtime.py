@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Any, Optional
 
-from custom_agents.agent_liveness import parse_utc
+from runtime_settings.timed_wait_rules import parse_utc
 from custom_agents.agent_requests import ask_team
 from custom_agents.liveness_observation import MAX_SCHEDULER_SLEEP_SECONDS
 from custom_agents.paused_wait_resume import (

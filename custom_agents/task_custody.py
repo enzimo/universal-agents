@@ -19,6 +19,12 @@ archived before admission committed.
 
 from __future__ import annotations
 
+from ua_kernel.agent_constants import (
+    ARCHIVE_CLEANUP_NONE,
+    ARCHIVE_CLEANUP_TASK_ENDED,
+    ARCHIVE_CLEANUP_TASK_MOVED,
+)
+
 import logging
 from dataclasses import dataclass
 from datetime import datetime
@@ -145,11 +151,6 @@ def authoritatively_holds_custody(agent: Any, task_id: str) -> bool:
         and row.holder_agent_id == agent.id
         and not row.stop_requested
     )
-
-
-ARCHIVE_CLEANUP_NONE = "none"
-ARCHIVE_CLEANUP_TASK_ENDED = "task_ended"
-ARCHIVE_CLEANUP_TASK_MOVED = "task_moved"
 
 
 def archived_task_request_cleanup_mode(

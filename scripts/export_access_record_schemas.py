@@ -27,7 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from custom_agents.generated_agent_runtime import GeneratedAgentProvisioningRecordV1  # noqa: E402
+from custom_messages.contracts.generated_agent_v1 import GeneratedAgentProvisioningRecordV1  # noqa: E402
 from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeApprovalRecordV1  # noqa: E402
 from custom_messages.contracts.common_v1 import canonical_contract_json  # noqa: E402
 from scripts.contract_schema_export import (  # noqa: E402

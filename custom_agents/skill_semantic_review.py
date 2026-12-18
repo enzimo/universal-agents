@@ -50,11 +50,9 @@ from ua_kernel.provider_errors import (
     classify_provider_error,
     iter_exception_chain,
 )
-from custom_agents._ports import SKILL_REPOSITORY_PORT
-from ua_kernel.ports.skill_repository import SkillTreeManifest
-from custom_agents.turn_registry import run_on_turn_loop, turn_has_ended
+from access_catalog.skill_repository import SkillTreeManifest, build_skill_tree_manifest
+from custom_agents._ports import PERSON_MODEL_BUNDLE_PORT, TURN_CONTEXT_PORT, TURN_LOOP_DISPATCH_PORT
 from ua_kernel.turn_errors import TurnEnded
-from custom_agents._ports import TURN_CONTEXT_PORT
 from runtime_settings.skill_assessment import MAX_INPUT_BYTES_CEILING, SkillSemanticReviewSettings
 
 SEMANTIC_POLICY_VERSION = "skill-semantic-review-v1"
@@ -229,14 +227,12 @@ def _task_model(agent: Any) -> tuple[Any, str, str]:
     its model calls.
     """
 
-    from custom_agents.person_model_runtime import active_bundle
-
     work = TURN_CONTEXT_PORT.require().current_task_work()
     if work is None:
         raise AssessmentIncomplete(AssessmentReason.TASK_MODEL_UNAVAILABLE)
-    if turn_has_ended(agent, work):
+    if TURN_LOOP_DISPATCH_PORT.require().turn_has_ended(agent, work):
         raise AssessmentIncomplete(AssessmentReason.TURN_FINISHED)
-    personal = active_bundle(agent)
+    personal = PERSON_MODEL_BUNDLE_PORT.require().active_bundle(agent)
     if personal is not None:
         return personal.model, personal.profile.model_id, str(personal.provider)
     strands = getattr(getattr(work, "strands", None), "agent", None)
@@ -298,7 +294,7 @@ def _invoke_model(agent: Any, model: Any, prompt: str) -> SemanticDecision:
     )
     # Not reviewer(...): Strands runs a sync call on a fresh loop in another
     # thread, where a client bound to the turn's loop fails (module docstring).
-    result = run_on_turn_loop(
+    result = TURN_LOOP_DISPATCH_PORT.require().run_on_turn_loop(
         agent,
         reviewer.invoke_async(
             prompt, structured_output_model=SemanticDecision, limits={"turns": REVIEW_TURN_LIMIT}
@@ -328,9 +324,9 @@ def validate_decision(decision: SemanticDecision, paths: set[str]) -> str:
 def _require_unchanged_turn_and_files(agent: Any, root: Path, manifest: SkillTreeManifest) -> None:
     """After the answer: the reviewed files are the planned ones and the turn still runs."""
 
-    if SKILL_REPOSITORY_PORT.require().build_skill_tree_manifest(root) != manifest:
+    if build_skill_tree_manifest(root) != manifest:
         raise AssessmentIncomplete(AssessmentReason.ARTIFACT_CHANGED)
-    if turn_has_ended(agent, TURN_CONTEXT_PORT.require().current_task_work()):
+    if TURN_LOOP_DISPATCH_PORT.require().turn_has_ended(agent, TURN_CONTEXT_PORT.require().current_task_work()):
         raise AssessmentIncomplete(AssessmentReason.TURN_FINISHED)
 
 
@@ -381,7 +377,7 @@ def _classify_failure(error: Exception) -> tuple[AssessmentReason, str, str]:
 def _matched_failure(reason: AssessmentReason, matched: BaseException) -> tuple[AssessmentReason, str, str]:
     """The reason, detail and class name for an exception ``_FAILURE_TYPES`` matched."""
 
-    from custom_agents.model_keys import ModelKeyRejectedError
+    from custom_messages.contracts.model_key_errors import ModelKeyRejectedError
 
     detail = ""
     if isinstance(matched, ModelKeyError):

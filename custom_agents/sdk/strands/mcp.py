@@ -49,7 +49,7 @@ from custom_messages.contracts.mcp_v1 import (
     MCP_TOOL_USE_ID_MAX_LENGTH,
 )
 from custom_agents._ports import TURN_CONTEXT_PORT
-from mcp_control.hosting import HostedMCPStartError
+from custom_messages.contracts.mcp_hosting_v1 import HostedMCPStartError
 
 
 LOGGER = logging.getLogger(__name__)

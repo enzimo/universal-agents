@@ -39,7 +39,7 @@ from custom_agents.structured_llm_messages import (
     StructuredTaskPayload,
     TaskResponseAction,
 )
-from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
+from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 from custom_agents.turn_work_notes import ENDED_BY_ANSWER_HELD, turn_work_notes
 from custom_messages.contracts.access_workflow_v2 import (
     AccessWorkflowV2,

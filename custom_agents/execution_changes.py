@@ -34,14 +34,15 @@ import json
 import logging
 from pathlib import Path
 import re
-from typing import Any, Literal, Mapping, Self
+from typing import Any, Generic, Literal, Mapping, Self, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from access_catalog.catalog import change_operation
+from access_control._ports import EXECUTION_CONTROL_SERVICE_FACTORY_PORT
 from access_control.changes import ChangeApproval
 from access_control.entities import operation_id
-from ua_kernel.ports.agent_tools_runtime import (
+from access_control.execution_control_port import (
     ManagedExecutionControlHandle,
     SSHExecutionControlHandle,
 )
@@ -82,16 +83,13 @@ from custom_messages.contracts.execution_v1 import (
     validate_ssh_host_syntax,
     validate_ssh_username,
 )
-from runtime_hosting.ssh_network import (
+from access_control.ssh_network import (
     LocalAddressChecker,
     SSHHostResolver,
     SSHNetworkPolicy,
     validate_ssh_host,
 )
-from custom_agents._ports import (
-    BROKER_CREDENTIAL_METADATA_PORT,
-    EXECUTION_CONTROL_SERVICE_FACTORY_PORT,
-)
+from custom_agents._ports import BROKER_CREDENTIAL_METADATA_PORT
 from ua_kernel.credential_scopes import CredentialOwnerScope
 from ua_kernel.instance_layout import RUNTIME_DIRNAME
 
@@ -245,7 +243,13 @@ class SSHInteractionChangePlan(_ExecutionChangePlan):
         return self
 
 
-class _ExecutionChanges:
+_ExecutionHandleT = TypeVar(
+    "_ExecutionHandleT",
+    bound=ManagedExecutionControlHandle | SSHExecutionControlHandle,
+)
+
+
+class _ExecutionChanges(Generic[_ExecutionHandleT]):
     """Shared staging, binding and approval steps of the two execution change kinds."""
 
     kind: str
@@ -255,15 +259,16 @@ class _ExecutionChanges:
         self,
         agent: Any,
         *,
-        execution: ManagedExecutionControlHandle | SSHExecutionControlHandle | None = None,
+        execution: _ExecutionHandleT | None = None,
     ) -> None:
         self.agent = agent
-        self.execution: Any = (
-            execution
-            if execution is not None
-            else EXECUTION_CONTROL_SERVICE_FACTORY_PORT.require().create_managed_execution_control(agent)
+        self.execution: _ExecutionHandleT = (
+            execution if execution is not None else self._default_execution(agent)
         )
         self.audit = LoggingGovernanceAuditSink()
+
+    def _default_execution(self, agent: Any) -> _ExecutionHandleT:
+        raise NotImplementedError
 
     def _plans_dir(self, name: str) -> Path:
         path = self.execution.config.layout.root / RUNTIME_DIRNAME / "execution-changes" / name
@@ -401,11 +406,14 @@ class _ExecutionChanges:
         )
 
 
-class ManagedServiceChangeService(_ExecutionChanges):
+class ManagedServiceChangeService(_ExecutionChanges[ManagedExecutionControlHandle]):
     """Create a managed service, or change its desired state, once a person approves."""
 
     kind = MANAGED_SERVICE_CHANGE_KIND
     label = "managed service change"
+
+    def _default_execution(self, agent: Any) -> ManagedExecutionControlHandle:
+        return EXECUTION_CONTROL_SERVICE_FACTORY_PORT.require().create_managed_execution_control(agent)
 
     def _plan_store(self) -> FilePlanStore[ManagedServiceChangePlan]:
         return FilePlanStore(
@@ -774,11 +782,14 @@ def _require_metadata_value(
     return value
 
 
-class SSHTargetEnrollChangeService(_ExecutionChanges):
+class SSHTargetEnrollChangeService(_ExecutionChanges[SSHExecutionControlHandle]):
     """Stage and enroll a pinned, Sealbox-backed SSH target after administrator approval."""
 
     kind = SSH_TARGET_ENROLL_CHANGE_KIND
     label = "SSH target enrollment change"
+
+    def _default_execution(self, agent: Any) -> SSHExecutionControlHandle:
+        return EXECUTION_CONTROL_SERVICE_FACTORY_PORT.require().create_ssh_execution_control(agent)
 
     def __init__(
         self,
@@ -1243,11 +1254,14 @@ class SSHTargetEnrollChangeService(_ExecutionChanges):
         }
 
 
-class SSHInteractionChangeService(_ExecutionChanges):
+class SSHInteractionChangeService(_ExecutionChanges[SSHExecutionControlHandle]):
     """Approve time-bounded SSH capabilities and optional single-request worker delegation for one session."""
 
     kind = SSH_INTERACTION_CHANGE_KIND
     label = "SSH delegation change"
+
+    def _default_execution(self, agent: Any) -> SSHExecutionControlHandle:
+        return EXECUTION_CONTROL_SERVICE_FACTORY_PORT.require().create_ssh_execution_control(agent)
 
     def _known_agent_types(self) -> frozenset[str]:
         from custom_agents._ports import TOOL_CATALOG_PORT

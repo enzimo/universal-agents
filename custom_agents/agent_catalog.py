@@ -20,7 +20,7 @@ from typing import Any, Iterable, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from custom_agents.agent_instructions import (
+from ua_kernel.agent_instructions import (
     shared_agent_base_prompt,
     team_backstory_hubnspoke,
 )
@@ -39,11 +39,10 @@ from custom_messages.contracts.schedule_worker_v1 import (
     AgentDefinitionSource,
 )
 from ua_kernel.ports.agent_catalog import AgentTypeCatalogSummary
-from access_catalog.tool_functions import functions_of_tool_sets, functions_of_tools
-from access_control.entities import AGENT_ROLE_SYSTEM, AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
+from custom_agents._ports import DEFAULT_TOOLS_CATALOG_PORT, TOOL_FUNCTIONS_CATALOG_PORT
+from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM, AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
 from ua_kernel.agent_constants import RELEASE_DEFINITION_ROOT
-from access_control.standard_grants import INTERNET_SET, STANDARD_TOOL_SETS_BY_ROLE
-from custom_agents._ports import DEFAULT_TOOLS_CATALOG_PORT
+from ua_kernel.agent_constants import INTERNET_SET, STANDARD_TOOL_SETS_BY_ROLE
 
 
 # Definitions under this folder ship with the installed code and change only
@@ -538,10 +537,11 @@ def _hydrate_tools(agent_type: str, role: str, default_tools: Iterable[str]) -> 
     from ua_kernel.provider_contract import tool_name
 
     default_tools_port = DEFAULT_TOOLS_CATALOG_PORT.require()
+    tool_functions_port = TOOL_FUNCTIONS_CATALOG_PORT.require()
     catalog = default_tools_port.builtin_tool_catalog()
-    names = functions_of_tool_sets(
+    names = tool_functions_port.functions_of_tool_sets(
         catalog, (*STANDARD_TOOL_SETS_BY_ROLE.get(role, ()), INTERNET_SET)
-    ) | functions_of_tools(catalog, default_tools_port.default_tool_ids(agent_type, default_tools, catalog))
+    ) | tool_functions_port.functions_of_tools(catalog, default_tools_port.default_tool_ids(agent_type, default_tools, catalog))
     provider = {tool_name(tool): tool for tool in TOOL_CATALOG_PORT.require().all_provider_tools()}
     return tuple(provider[name] for name in sorted(names) if name in provider)
 

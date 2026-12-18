@@ -177,6 +177,7 @@ from custom_transport.protocol1.blob_errors import (
     validate_sha256,
 )
 from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.ports.conversation import UnavailableUpload
 from storage.turn_attachments import INVENTORY_LIMIT, TurnAttachment, attachment_summary
 
 logger = logging.getLogger(__name__)
@@ -880,7 +881,9 @@ def points_into_upload_folder(attachment: UserTaskAttachment, upload_folder: Opt
 def resolve_agent_blob_store(agent: Any) -> tuple[Optional[Any], Optional[asyncio.AbstractEventLoop]]:
     """Return ``(blob_store, running_loop)`` for an agent or ``TurnRuntimeSettings``."""
 
-    from custom_agents.agent_requests import agent_blob_store, process_host
+    from custom_agents._ports import AGENT_REQUESTS_PORT
+
+    requests_port = AGENT_REQUESTS_PORT.require()
 
     protocol1 = getattr(agent, "protocol1", None)
     store = (
@@ -888,8 +891,8 @@ def resolve_agent_blob_store(agent: Any) -> tuple[Optional[Any], Optional[asynci
         or (getattr(protocol1.work_bridge, "_blob_store", None) if protocol1 is not None else None)
     )
     if store is None:
-        store = agent_blob_store(agent)
-    host = process_host()
+        store = requests_port.agent_blob_store(agent)
+    host = requests_port.process_host()
     turn_execution = getattr(agent, "turn_execution", None)
     candidates = (
         getattr(host, "loop", None) if host is not None else None,
@@ -995,14 +998,6 @@ class LocatedUpload:
         data = self.read_bytes(max_bytes=max_bytes)
         with io.BytesIO(data) as opened:
             yield opened
-
-
-@dataclass(frozen=True)
-class UnavailableUpload:
-    """Why an upload cannot be read here (``UPLOAD_*``), with a plain explanation for the model."""
-
-    reason: str
-    message: str
 
 
 def locate_upload(
@@ -1360,7 +1355,6 @@ __all__ = [
     "LocatedUpload",
     "RequestLink",
     "TaskAttachments",
-    "UnavailableUpload",
     "UploadFolder",
     "admit_request_files",
     "answer_files_check",

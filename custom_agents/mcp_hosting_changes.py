@@ -44,7 +44,7 @@ from custom_messages.contracts.runtime_v1 import (
     AUTHORITY_MODE_PERSON_APPROVAL,
 )
 from id_generation import new_id
-from mcp_control.hosting import HostedMCPLifecycle, MCPHostedServerDefinitionV1
+from custom_messages.contracts.mcp_hosting_v1 import HostedMCPLifecycle, MCPHostedServerDefinitionV1
 
 logger = logging.getLogger(__name__)
 
@@ -320,12 +320,12 @@ class HostedMCPServerChangeService:
         return GatewayInstanceConfig.load_for_process(configured)
 
     def _administration(self) -> Any:
-        from custom_agents.providers.mcp_hosting import MCPHostingAdministration
+        from custom_agents._ports import MCP_HOSTING_ADMIN_FACTORY_PORT
 
         config = self._config()
         if not config.mcp.hosting.enabled:
             raise PermissionError("Declarative MCP hosting is disabled by operator policy.")
-        return MCPHostingAdministration(config)
+        return MCP_HOSTING_ADMIN_FACTORY_PORT.require().create_mcp_hosting_admin(config)
 
     def _root(self) -> Path:
         return self._config().instance_root_path / "runtime"

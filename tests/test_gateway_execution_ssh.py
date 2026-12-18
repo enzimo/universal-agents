@@ -886,8 +886,8 @@ async def test_f12_gateway_to_broker_live_revocation_and_manager_403_end_to_end(
         SSHCommandStatus,
         SSHCredentialMaterial,
     )
-    from runtime_hosting.authorization import SSHCallerContext
-    from runtime_hosting.ssh_network import SSHNetworkPolicy, ssh_host_key_alias
+    from access_control.execution_authorization import SSHCallerContext
+    from access_control.ssh_network import SSHNetworkPolicy, ssh_host_key_alias
     from secure_tool_broker.access_gate import build_broker_access_gate
     from secure_tool_broker.execution_ssh import BrokerExecutionSSHConfig
     from secure_tool_broker.service import SecureToolBrokerService

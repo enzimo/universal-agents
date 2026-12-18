@@ -49,7 +49,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from access_control.entities import AGENT_ROLE_TEAM_LEAD, agent_type_id
+from access_control.entities import agent_type_id
+from ua_kernel.agent_constants import AGENT_ROLE_TEAM_LEAD
 from access_control.ownership import PRIVATE_DELETE, RESOURCE_CONVERSATION, private_access
 from access_control.changes import ChangeApproval
 from custom_agents.governance.authorized_operations import model_digest

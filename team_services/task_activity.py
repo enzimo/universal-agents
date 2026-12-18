@@ -16,7 +16,7 @@ services build them from three stores they share with the agents:
    task's saved progress state, ``objective_work_session_id``, a pending recoverable
    pause, the latest clarifying question still unanswered, the task's wait record
    (access request, timed wait, tool setup run) and whether the task waits for its
-   requester's answer (``custom_agents.requester_waits``).
+   requester's answer (``runtime_settings.requester_waits``).
 3. Waiting access requests asked from any task of the request
    (``AccessRepository.list_waiting_requests_for_tasks``, index ``access_requests_task``),
    so a worker's request waiting in the Inbox shows too.
@@ -46,7 +46,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Mapping, Optional, Protocol, Sequence
 
-from custom_agents.requester_waits import saved_task_waits_on_requester
+from runtime_settings.requester_waits import saved_task_waits_on_requester
 from runtime_settings.task_blocker_rules import (
     ACCESS_REQUESTS_BLOCKER,
     PAUSE_BLOCKER_FALLBACK,

@@ -9,6 +9,8 @@ and scrubbed across both streaming reads and complete transcripts.
 
 from __future__ import annotations
 
+from ua_kernel.ssh_network import FORBIDDEN_EXTRA_SECRET_FIELDS
+
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -35,16 +37,13 @@ from custom_messages.contracts.execution_v1 import (
     ssh_public_key_sha256_fingerprint,
 )
 from runtime_hosting._ports import BROKER_CREDENTIAL_RESOLUTION_PORT
-from runtime_hosting.ssh_network import ssh_host_key_alias
+from access_control.ssh_network import ssh_host_key_alias
 from ua_kernel.fd_wait import wait_readable
 from ua_kernel.redaction import redact_text
 
 CATALOG_BINDING_PREFIX = "catalog:"
 SSH_EPHEMERAL_DIR_PREFIX = "ua-ssh-"
 MIN_EXACT_SCRUB_SECRET_LENGTH = 6
-FORBIDDEN_EXTRA_SECRET_FIELDS: frozenset[str] = frozenset(
-    {"admin_password", "ssh_private_key", "ssh_passphrase"}
-)
 
 _LOGGER = logging.getLogger(__name__)
 _REDACTED_TEXT = "[REDACTED]"

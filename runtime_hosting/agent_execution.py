@@ -33,7 +33,7 @@ from contextvars import ContextVar
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
-from runtime_hosting.turn_context import turn_scoped
+from ua_kernel.turn_context import turn_scoped
 
 _LOGGER = logging.getLogger(__name__)
 

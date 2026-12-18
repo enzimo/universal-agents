@@ -181,7 +181,8 @@ async def test_report_terminal_state_keeps_its_original_signed_request_open(tmp_
 @pytest.mark.asyncio
 async def test_report_retry_after_publish_keeps_its_id_without_delegation_state(tmp_path, monkeypatch):
     from custom_agents.delegated_work_runtime import delegated_tasks
-    from custom_agents.turn_action_outbox_runtime import PUBLISH_CONFIRMED, TurnActionRecoveryScheduled
+    from custom_agents.turn_action_outbox_runtime import PUBLISH_CONFIRMED
+    from ua_kernel.turn_errors import TurnActionRecoveryScheduled
     from tests.test_turn_action_outbox import _add_active_parent_task, _make_agent, _make_task_manager
 
     manager = _make_task_manager(tmp_path)

@@ -29,7 +29,7 @@ from custom_agents.skill_catalog_runtime import (
     repair_agent_skill_catalog,
 )
 from custom_agents.skill_installation import resolve_skill_installation_paths
-from custom_agents.skill_repository import build_skill_tree_manifest
+from access_catalog.skill_repository import build_skill_tree_manifest
 from custom_messages.skill_catalog import ManagedSkillCatalogChangedV1
 from custom_messages.wire.frame import body_model
 from runtime_settings.instance_config import GatewayInstanceConfig

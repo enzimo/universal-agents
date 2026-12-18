@@ -47,9 +47,9 @@ def context_verifier(agent: Any = None) -> AuthorityTokenVerifier:
     process_verifier = get_process_verifier()
     if process_verifier is not None:
         return process_verifier
-    from custom_agents.agent_requests import process_host
+    from custom_agents._ports import AGENT_REQUESTS_PORT
 
-    return AuthorityTokenVerifier(process_host)
+    return AuthorityTokenVerifier(lambda: AGENT_REQUESTS_PORT.require().process_host())
 
 
 @lru_cache(maxsize=4)

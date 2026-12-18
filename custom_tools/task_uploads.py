@@ -50,10 +50,10 @@ from custom_agents.conversation_attachments import (
     UPLOAD_UNREADABLE_MESSAGE,
     LocatedUpload,
     TaskAttachments,
-    UnavailableUpload,
     locate_upload,
     resolve_agent_blob_store,
 )
+from ua_kernel.ports.conversation import UnavailableUpload
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_tools.runtime_context import bound_task_id, get_agent_ref
 from custom_transport.protocol1.blob_errors import (

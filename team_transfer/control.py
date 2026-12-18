@@ -426,7 +426,7 @@ def _as_imported(path: str, data: bytes, team_ids: TeamIds) -> bytes:
     )
     if not team_ids.renamed or not specialist_record:
         return data
-    from custom_agents.generated_agent_runtime import GeneratedAgentProvisioningRecordV1
+    from custom_messages.contracts.generated_agent_v1 import GeneratedAgentProvisioningRecordV1
     from custom_messages.contracts.common_v1 import canonical_contract_json
 
     try:
@@ -443,7 +443,7 @@ def _check_specialist(bundle: Path, team_id: str) -> None:
     """The runtime's rule for a generated specialist (``generated_agent_runtime``), applied before import."""
 
     from custom_agents.agent_catalog import load_agent_catalog
-    from custom_agents.generated_agent_runtime import GeneratedAgentProvisioningRecordV1
+    from custom_messages.contracts.generated_agent_v1 import GeneratedAgentProvisioningRecordV1
 
     record = GeneratedAgentProvisioningRecordV1.model_validate_json(
         (bundle / _SPECIALIST_RECORD).read_text(encoding="utf-8")

@@ -12,13 +12,10 @@ import logging
 import re
 from typing import Any, Mapping, Optional
 
-from custom_agents.work_ledger import (
-    LabelResolutionError,
-    LedgerVisibilityScope,
-    WorkLedger,
-    WorkLedgerLabelRow,
-    parse_label_ref,
-)
+from custom_agents._coordination_ports import WorkLedgerHandle
+from custom_agents._ports import WORK_LEDGER_FACTORY_PORT
+from storage.work_ledger_sql import WorkLedgerLabelRow
+from storage.work_ledger_types import LabelResolutionError, LedgerVisibilityScope, parse_label_ref
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -57,7 +54,7 @@ def is_forbidden_raw_transport_id(raw_ref: str) -> bool:
     return bool(_FORBIDDEN_TRANSPORT_RE.match(cleaned))
 
 
-def work_ledger_for_agent(agent: Any) -> Optional[WorkLedger]:
+def work_ledger_for_agent(agent: Any) -> Optional[WorkLedgerHandle]:
     """Return a ``WorkLedger`` facade for ``agent`` when runtime storage is available."""
 
     tm = getattr(agent, "task_manager", None)
@@ -73,7 +70,7 @@ def work_ledger_for_agent(agent: Any) -> Optional[WorkLedger]:
         or not agent_id.strip()
     ):
         return None
-    return WorkLedger(
+    return WORK_LEDGER_FACTORY_PORT.require().create_work_ledger(
         repository=store,
         team_id=team_id.strip(),
         owner_agent_id=agent_id.strip(),

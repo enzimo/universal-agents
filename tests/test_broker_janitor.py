@@ -15,7 +15,8 @@ import pytest
 
 from access_catalog.catalog import CatalogSource
 from access_control.account_sharing import TeamAccountSharing
-from access_control.entities import AGENT_ROLE_SYSTEM, role_id
+from access_control.entities import role_id
+from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM
 from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from access_control.tool_setup_states import (
     HOW_OWN_LINK,

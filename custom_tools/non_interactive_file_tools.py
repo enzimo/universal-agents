@@ -18,7 +18,7 @@ from urllib.parse import quote
 from strands import tool
 
 from ua_kernel import safe_open
-from access_control.entities import AGENT_ROLE_SYSTEM
+from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM
 from access_control.ownership import RESOURCE_FILE_PATH, WORKSPACE_FILE_READ, private_access
 from ua_kernel.safe_open import UnsafePath
 from access_control.sensitive_paths import SENSITIVE_PATH_DENIED, is_sensitive_path

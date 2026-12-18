@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any
 
 from access_catalog.catalog import ToolCatalog
 from access_control.account_sharing import TeamAccountSharing, team_account_private_text
-from access_control.entities import AGENT_ROLE_SYSTEM, AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
+from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM, AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
 from ua_kernel.person_roles import is_administrator
 from access_control.standard_grants import standard_grants
 from custom_messages.contracts.access_v2 import (

@@ -51,7 +51,7 @@ from custom_agents.protocol1_control_work import (
     DecodedTaskSteer,
     apply_protocol1_task_steer,
 )
-from custom_agents.requester_waits import (
+from runtime_settings.requester_waits import (
     INTERRUPT_REQUEST_EVENT,
     INTERRUPT_WAITS_ON_REQUESTER_KEY,
 )
@@ -831,7 +831,7 @@ def test_c13_interrupt_answer_routing_and_deduplication_all_four_sequences(
 
     import custom_agents.delegated_work_runtime as delegated_work_runtime
     import custom_agents.task_steering_runtime as task_steering_runtime
-    from custom_agents.requester_waits import (
+    from runtime_settings.requester_waits import (
         INTERRUPT_RESUMED_EVENT,
         saved_task_waits_on_requester,
         waits_on_requester,
@@ -1206,7 +1206,7 @@ def test_f6_interrupt_response_transient_db_error_and_crash_before_resume(tmp_pa
     """F6 / CON-3: transient DB failure does not poison turn_execution.processed_task_steering_ids, and live resume persists recovery directive."""
 
     from custom_agents.protocol1_control_work import DecodedTaskSteer
-    from custom_agents.requester_waits import (
+    from runtime_settings.requester_waits import (
         INTERRUPT_REQUEST_EVENT,
         INTERRUPT_WAITS_ON_REQUESTER_KEY,
     )

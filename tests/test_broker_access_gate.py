@@ -760,10 +760,10 @@ class _BrokerGateEnv:
     ) -> None:
         from access_catalog.catalog import load_catalog
         from access_control.standard_grants import (
-            INTERNET_SET,
             TEAM_LEAD_RUNTIME_SET,
             standard_grants as real_standard_grants,
         )
+        from ua_kernel.agent_constants import INTERNET_SET
         from custom_agents import access_runtime
         from ua_kernel.instance_layout import InstanceLayout
         from tests.broker_access_support import forget_task_context_keys, use_broker_authority_verifier
@@ -1383,7 +1383,8 @@ def test_web_research_and_tool_setup_broker_gate_forgery_replay_and_fresh_cedar(
 ) -> None:
     """A1 + C01 + A2: BrokerAccessGate rejects cross-tool/task/agent/replayed ids, checks Cedar fresh, and keeps direct callers working."""
 
-    from access_control.standard_grants import INTERNET_SET, TEAM_LEAD_RUNTIME_SET
+    from access_control.standard_grants import TEAM_LEAD_RUNTIME_SET
+    from ua_kernel.agent_constants import INTERNET_SET
     from custom_messages.contracts.access_v2 import GrantKind, GrantLifetime
     from custom_tools.broker_web_requests import WEB_REQUEST_ACTION, WEB_REQUEST_PROVIDER
     from access_control.call_arg_rules.web_research import (
@@ -1551,7 +1552,8 @@ def test_person_one_time_grant_broker_claim_once_and_agent_binding_across_web_se
 ) -> None:
     """Combined #284+#285: person-side one-time grants spent by the hook for web research, set_up_tools, and SSH are claimed once by the broker, and another agent type's bound person grant is never used."""
 
-    from access_control.standard_grants import INTERNET_SET, TEAM_LEAD_RUNTIME_SET
+    from access_control.standard_grants import TEAM_LEAD_RUNTIME_SET
+    from ua_kernel.agent_constants import INTERNET_SET
     from custom_messages.contracts.access_v2 import GrantLifetime
     from custom_tools.broker_web_requests import WEB_REQUEST_ACTION, WEB_REQUEST_PROVIDER
     from access_control.call_arg_rules.web_research import EXA_SEARCH_URL

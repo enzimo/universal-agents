@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from access_catalog.catalog import load_catalog
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
-from access_control.entities import AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
+from ua_kernel.agent_constants import AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
 from access_control.people_directory import PeopleDirectory
 from custom_agents.custody_window_guard import HostCustodyWindowGuard
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1

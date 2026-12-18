@@ -34,7 +34,7 @@ from custom_tools._ports import (
 from ua_kernel.instance_layout import InstanceLayout, WorkspaceScope
 from ua_kernel.port_slot import PortSlot
 from ua_kernel.ports.agent_catalog import AgentTypeCatalogSummary
-from ua_kernel.ports.folder_sandbox import PlannedFolderChecksView
+from ua_kernel.ports.folder_sandbox import FileWriteResultProtocol, PlannedFolderChecksView
 from ua_kernel.ports.sandbox import SandboxedCommandProtocol
 from ua_kernel.ports.skills import ExternalSkillsSyncResult
 from ua_kernel.ports.team_transfer import TeamImportReviewPruneResultView
@@ -402,7 +402,7 @@ class _SandboxWorkspaceIOAdapter:
         *,
         create_directories: bool = True,
         agent: Any = None,
-    ) -> Any:
+    ) -> FileWriteResultProtocol:
         from custom_tools import file_access
 
         return file_access.write_bytes(

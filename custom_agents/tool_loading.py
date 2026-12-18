@@ -184,7 +184,8 @@ def loaded_tools(agent: Any) -> LoadedTools:
 
     parts = current_parts(agent)
     if parts is not None:
-        return parts.loaded
+        loaded: LoadedTools = parts.loaded
+        return loaded
     state = getattr(agent, _STATE_ATTRIBUTE, None)
     if state is None:
         state = LoadedTools()
@@ -325,7 +326,7 @@ def loadable_tool_ids(agent: Any, catalog: Any) -> list[str]:
 
     on_request = set(on_request_groups(agent, catalog)) - definition_tool_ids(agent, catalog)
     if authorization_enabled(getattr(agent, "authorization_config", None)):
-        from access_control.standard_grants import INTERNET_SET, STANDARD_TOOL_SETS_BY_ROLE
+        from ua_kernel.agent_constants import INTERNET_SET, STANDARD_TOOL_SETS_BY_ROLE
 
         sets = {*STANDARD_TOOL_SETS_BY_ROLE.get(agent_principal(agent).role, ()), INTERNET_SET}
         standing = {tool.tool_id for tool in catalog.tools.values() if set(tool.tool_sets) & sets}

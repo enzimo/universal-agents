@@ -587,9 +587,9 @@ async def enqueue_internal_improvement_job(
         ),
     )
     try:
-        from custom_agents.protocol1_work import send_agent_outbound
+        from custom_agents._ports import PROTOCOL1_WORK_PORT
 
-        await send_agent_outbound(agent, message=envelope, routing_key=routing_key)
+        await PROTOCOL1_WORK_PORT.require().send_agent_outbound(agent, message=envelope, routing_key=routing_key)
     except Exception:
         agent.logger.exception(
             "[%s] Failed to dispatch internal improvement occurrence %s for schedule %s. "
@@ -1063,11 +1063,11 @@ async def ensure_maintenance_worker(agent: Any, schedule: ScheduledMessage, occu
     which holds it until the new worker takes it (ADR-019). Nothing waits for the worker's
     record here; before step 7b a status probe right after the launch usually missed it.
     """
+    from custom_agents._ports import DELEGATION_PROBE_PORT
     from custom_agents.agent_instantiation_service import AgentInstantiationService
-    from custom_agents import delegation_runtime
     from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 
-    if await delegation_runtime._probe_live_named_agent_type(agent, INTERNAL_IMPROVEMENT_AGENT_TYPE) is not None:
+    if await DELEGATION_PROBE_PORT.require().probe_live_named_agent_type(agent, INTERNAL_IMPROVEMENT_AGENT_TYPE) is not None:
         return True
     if (
         not agent.is_team_lead

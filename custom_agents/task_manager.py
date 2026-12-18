@@ -2053,7 +2053,7 @@ class TaskManager(
         if created_bucket:
             self.task_state.task_to_taskquery_list[parent_task_id] = []
         self.task_state.task_to_taskquery_list[parent_task_id].append(task_query)
-        from custom_agents.thread_records import build_task_query_thread_changes
+        from storage.thread_records import build_task_query_thread_changes
 
         query_thread_changes = build_task_query_thread_changes(
             team_id=self.identity.team_id,
@@ -2217,7 +2217,7 @@ class TaskManager(
         try:
             # Subtasks have their own admission boundary before history or
             # Plan/Objective side effects can describe them as accepted work.
-            from custom_agents.thread_records import build_subtask_thread_changes
+            from storage.thread_records import build_subtask_thread_changes
 
             subtask_thread_changes = build_subtask_thread_changes(
                 team_id=self.identity.team_id,
@@ -3110,7 +3110,7 @@ def confirm_protocol1_custody(
             if update:
                 info.meta.gateway_context = gw.model_copy(update=update)
     try:
-        from custom_agents.thread_records import build_custody_confirmed_authority_changes
+        from storage.thread_records import build_custody_confirmed_authority_changes
 
         authority_thread_changes = build_custody_confirmed_authority_changes(
             task_id=task_id,

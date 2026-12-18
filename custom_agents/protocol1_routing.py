@@ -31,13 +31,15 @@ from custom_agents.nested_delegation import (
     validate_nested_delegation,
     validate_peer_exchange,
 )
-from custom_agents.thread_records import (
-    DEFAULT_THREAD_TOPOLOGY,
-    ResolvedTarget,
+from storage.thread_record_sql import (
     TaskThreadDelegationRow,
     TaskThreadQuestionRow,
-    TaskThreadRecord,
     TaskThreadRecordRow,
+)
+from storage.thread_records import (
+    DEFAULT_THREAD_TOPOLOGY,
+    ResolvedTarget,
+    TaskThreadRecord,
     ThreadRecordStore,
     ThreadRoutingContext,
     effective_step2_topology,
@@ -45,6 +47,7 @@ from custom_agents.thread_records import (
 )
 from pydantic import MISSING
 
+from ua_kernel.shared_work_text import is_top_level_scheduled_or_system_work
 from custom_messages.wire.frame import VerifiedFrame, wire_dump, wire_optional
 from custom_messages.wire.kinds import KINDS, REQUESTER_KINDS, TOPOLOGIES
 from custom_messages.wire.models import RecipientAdministrators, RecipientPerson, TaskRequestBody, WireModel
@@ -240,16 +243,6 @@ def _extract_question_id_from_body(
     return None
 
 
-def is_top_level_scheduled_or_system_work(
-    origin: Optional[str],
-    parent_task_id: Optional[str],
-) -> bool:
-    """Return True only for top-level scheduled or system runs, never delegated subtasks (C25)."""
-
-    return parent_task_id is None and str(origin or "").strip().lower() in {
-        "schedule_run",
-        "system_work",
-    }
 
 
 def resolve_local_execution_task_id(
@@ -702,7 +695,7 @@ def classify_outbound_publish(
             target_role = "lead"
         person_standin = False
         if sender_role == "lead" and target_role is None and kind == "task.question" and task_info is not None:
-            from custom_agents.message_routing import person_chat_route
+            from runtime_settings.message_routing import person_chat_route
 
             header_obj = getattr(task_info, "header", None)
             meta_obj = getattr(task_info, "meta", None)
@@ -1421,7 +1414,6 @@ __all__ = [
     "enforce_inbound_topology_on_agent",
     "enforce_inbound_topology_on_gateway",
     "enforce_outbound_topology",
-    "is_top_level_scheduled_or_system_work",
     "load_routing_context_async",
     "load_topology_contact_texts",
     "render_topology_contact_paragraph",

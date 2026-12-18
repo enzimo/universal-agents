@@ -46,7 +46,7 @@ from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from default_values import EXECUTION_CONTROL_DEFAULTS
 from id_generation import new_id
 from runtime_hosting.artifacts import FilesystemArtifactStore
-from runtime_hosting.authorization import (
+from access_control.execution_authorization import (
     ExecutionAccessGuard,
     ExecutionAuthorizationDenied,
     SSH_DISABLED_NEXT_STEP,
@@ -71,7 +71,7 @@ from runtime_hosting.ssh_credentials import (
     InvalidSSHCredentialValueError,
     make_catalog_secret_resolver,
 )
-from runtime_hosting.ssh_network import SSHNetworkPolicy
+from access_control.ssh_network import SSHNetworkPolicy
 from runtime_hosting.ssh_operations import MAX_BUNDLE_FILES, MAX_BUNDLE_TOTAL_BYTES
 from runtime_settings.execution import ExecutionSSHSettings
 from ua_kernel.instance_layout import InstanceLayout

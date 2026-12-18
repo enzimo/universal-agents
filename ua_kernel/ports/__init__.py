@@ -27,7 +27,6 @@ from ua_kernel.ports.identity import (
     AuthorityVerifierPort,
     IdentityRejected,
 )
-from ua_kernel.ports.installed_cli import InstalledCliRunnerPort
 from ua_kernel.ports.mcp_registry import (
     McpActiveConnectionsPort,
     McpApprovalRecordProtocol,
@@ -62,7 +61,6 @@ __all__ = [
     "ChannelSecretEntry",
     "CodeSandboxPort",
     "IdentityRejected",
-    "InstalledCliRunnerPort",
     "InstanceAgentCatalogPort",
     "InteractiveAppsCatalogPort",
     "McpActiveConnectionsPort",
