@@ -660,7 +660,44 @@ def test_forced_flush_suppresses_tiny_orphan_fragments_without_weakening_secret_
     assert all(part not in " ".join(thinking_emitted) for part in ("4532", "0151", "1283", "0366", "Subsequent benign"))
 
 
+def test_streaming_flush_preserves_overflow_beyond_max_chars_for_next_chunk() -> None:
+    """Long streaming thoughts split across chunks at whitespace instead of dropping tail text."""
+
+    emitted: list[dict[str, Any]] = []
+    clock = [0.0]
+    handler = ActivityPhaseCallbackHandler(
+        emit_activity=lambda **kwargs: emitted.append(kwargs),
+        task_id="task-overflow-chain",
+        is_team_lead=True,
+        thinking_debounce_seconds=1.5,
+        thinking_max_chars=60,
+        monotonic=lambda: clock[0],
+    )
+
+    long_thought = (
+        "I am going to save the PNG locally in the task workspace artifacts "
+        "and then check whether the tool script can reach it cleanly."
+    )
+    handler(reasoningText=long_thought)
+    # First flush emits up to ~60 chars without a trailing ellipsis drop; remainder stays buffered.
+    assert len(emitted) == 1
+    first = emitted[0]["summary"]
+    assert not first.endswith("…")
+    assert first.startswith("I am going to save")
+
+    # Advancing past debounce or finishing the message flushes the preserved remainder cleanly.
+    clock[0] = 2.0
+    handler(reasoningText=" Next step.")
+    handler(message={"role": "assistant", "content": []})
+
+    combined = " ".join(item["summary"] for item in emitted)
+    assert "PNG locally in the task workspace artifacts" in combined
+    assert "tool script can reach it cleanly." in combined
+    assert "Next step." in combined
+
+
 def test_task_manager_deduplicates_waiting_events_and_shares_rule_with_add_task_query(tmp_path) -> None:
+
     """Feature 4(d) & C06: WAITING->WAITING does not duplicate; kind switches emit once; add_task_query shares rule."""
 
     from custom_agents.task_manager import TaskManager

@@ -1100,9 +1100,9 @@ def test_parse_collector_steps_collapses_consecutive_waiting_on_agent_before_cap
 
     raw_steps = [
         {
-            "id": f"think-{idx}",
-            "kind": "thinking",
-            "activity_type": "thinking",
+            "id": f"step-{idx}",
+            "kind": "step",
+            "activity_type": "tool_phase",
             "stage": "running",
             "summary": f"Step {idx}",
             "created_at": f"2026-12-13T04:00:{idx:02d}+00:00",
@@ -1129,6 +1129,83 @@ def test_parse_collector_steps_collapses_consecutive_waiting_on_agent_before_cap
 
     parsed = _parse_collector_steps(raw_steps)
     assert len(parsed) == 30
-    assert parsed[0].id == "think-0"
+    assert parsed[0].id == "step-0"
     assert parsed[-1].id == "wait-earliest"
     assert parsed[-1].created_at == "2026-12-13T04:01:00+00:00"
+
+
+def test_parse_collector_steps_coalesces_consecutive_thinking_chunks_between_tool_steps() -> None:
+    """Consecutive thinking chunks merge into one flowing step keeping earliest id/created_at."""
+
+    from assistant_gateway.application.web_chat_live_progress import (
+        LIVE_PROGRESS_THINKING_MAX_CHARS,
+        _parse_collector_steps,
+    )
+
+    raw_steps = [
+        {
+            "id": "t-1",
+            "kind": "thinking",
+            "activity_type": "thinking",
+            "stage": "running",
+            "summary": "I'm",
+            "created_at": "2026-12-18T05:00:01+00:00",
+        },
+        {
+            "id": "t-2",
+            "kind": "thinking",
+            "activity_type": "thinking",
+            "stage": "running",
+            "summary": "going to save the PNG locally.",
+            "created_at": "2026-12-18T05:00:02+00:00",
+        },
+        {
+            "id": "tool-1",
+            "kind": "step",
+            "activity_type": "tool_phase",
+            "stage": "running",
+            "summary": "Researching references.",
+            "created_at": "2026-12-18T05:00:03+00:00",
+        },
+        {
+            "id": "t-3",
+            "kind": "thinking",
+            "activity_type": "thinking",
+            "stage": "running",
+            "summary": "I've saved the",
+            "created_at": "2026-12-18T05:00:04+00:00",
+        },
+        {
+            "id": "t-4",
+            "kind": "thinking",
+            "activity_type": "thinking",
+            "stage": "running",
+            "summary": "file and will send it now.",
+            "created_at": "2026-12-18T05:00:05+00:00",
+        },
+    ]
+
+    parsed = _parse_collector_steps(raw_steps)
+    assert [step.id for step in parsed] == ["t-1", "tool-1", "t-3"]
+    assert parsed[0].summary == "I'm going to save the PNG locally."
+    assert parsed[0].created_at == "2026-12-18T05:00:01+00:00"
+    assert parsed[1].summary == "Researching references."
+    assert parsed[2].summary == "I've saved the file and will send it now."
+
+    # Long uninterrupted thinking runs keep the latest thoughts bounded within the cap.
+    long_chunks = [
+        {
+            "id": f"long-{idx}",
+            "kind": "thinking",
+            "activity_type": "thinking",
+            "stage": "running",
+            "summary": f"Chunk {idx} " + ("analysis " * 25),
+        }
+        for idx in range(12)
+    ]
+    coalesced = _parse_collector_steps(long_chunks)
+    assert len(coalesced) == 1
+    assert coalesced[0].id == "long-0"
+    assert len(coalesced[0].summary) <= LIVE_PROGRESS_THINKING_MAX_CHARS
+    assert coalesced[0].summary.startswith("… ")
+    assert "Chunk 11" in coalesced[0].summary
