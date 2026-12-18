@@ -3304,6 +3304,15 @@ def main() -> int:
             inherited_env,
             logger=LOGGER,
         )
+        from instance_upgrades.mcp_legacy_sse_cleanup import (
+            retire_legacy_sse_mcp_records_for_launch,
+        )
+
+        retire_legacy_sse_mcp_records_for_launch(
+            config,
+            env=inherited_env,
+            logger=LOGGER,
+        )
         authority_tokens_after_authority = prepare_authority_tokens_for_launch(
             config,
             config_path,
