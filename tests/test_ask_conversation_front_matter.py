@@ -327,3 +327,41 @@ def test_part_slug_helper_and_slug_validation_enforce_part_and_neighbor_links() 
     bad_prev = _sample_meta(part=2, part_count=2, previous_part="[[personal/ask-wrong]]")
     with pytest.raises(AskConversationValidationError, match="previous_part"):
         validate_ask_conversation_slug(f"{base}-part-2", bad_prev)
+
+
+def test_validator_enforces_wire_timestamp_and_safe_integer_bounds() -> None:
+    """C23: reject lowercase 'z', pre-1970 timestamps, and integers above 2^53 - 1."""
+    base_body = render_ask_conversation_front_matter(_sample_meta()) + "Body.\n"
+
+    # Lowercase trailing 'z' is refused so stored timestamps never fail wire formatting.
+    lowercase_z = base_body.replace('"2026-12-17T21:00:00Z"', '"2026-12-17T21:00:00z"')
+    with pytest.raises(AskConversationValidationError, match="ISO-8601 UTC timestamp"):
+        validate_ask_conversation_front_matter(lowercase_z)
+    assert resolve_ask_conversation_lenient(lowercase_z) is None
+
+    # Pre-1970 UTC timestamp (direct or shifted by offset) is refused to match common.schema.json.
+    pre_epoch = base_body.replace('"2026-12-17T21:00:00Z"', '"1969-12-31T23:59:59Z"')
+    with pytest.raises(AskConversationValidationError, match="between 1970 and 9999"):
+        validate_ask_conversation_front_matter(pre_epoch)
+
+    shifted_pre_epoch = base_body.replace('"2026-12-17T21:00:00Z"', '"1970-01-01T00:30:00+02:00"')
+    with pytest.raises(AskConversationValidationError, match="between 1970 and 9999"):
+        validate_ask_conversation_front_matter(shifted_pre_epoch)
+
+    # Whole numbers above 2^53 - 1 (9007199254740991) are refused to match ask_conversation_summary.
+    huge_count = base_body.replace("message_count: 4", "message_count: 9007199254740992")
+    with pytest.raises(AskConversationValidationError, match="9007199254740991"):
+        validate_ask_conversation_front_matter(huge_count)
+
+    huge_rev = base_body.replace("revision: 7", "revision: 9007199254740992")
+    with pytest.raises(AskConversationValidationError, match="9007199254740991"):
+        validate_ask_conversation_front_matter(huge_rev)
+
+    # Boundary values (1970-01-01T00:00:00Z and 9007199254740991) are accepted.
+    max_safe = (
+        base_body.replace('"2026-12-17T21:00:00Z"', '"1970-01-01T00:00:00Z"')
+        .replace("message_count: 4", "message_count: 9007199254740991")
+    )
+    parsed = validate_ask_conversation_front_matter(max_safe)
+    assert parsed.started_at == "1970-01-01T00:00:00Z"
+    assert parsed.message_count == 9007199254740991

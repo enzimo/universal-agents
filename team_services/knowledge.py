@@ -102,7 +102,10 @@ from storage.operation_outcomes import RECEIPT_KEY, CommandOutcome
 from team_services.outcomes import AnswerUnknown, CommandOnce
 from team_services.people import CommandPerson, PersonCheck, command_person
 from team_services.service import OperationFamily
-from visual_language.ask_conversation import resolve_ask_conversation_lenient
+from visual_language.ask_conversation import (
+    is_saved_ask_conversation_body,
+    validate_ask_conversation_front_matter,
+)
 
 KNOWLEDGE_ACTIONS = (
     "list", "read", "history", "write", "save_ask_conversation", "add_note", "archive", "revert", "merge",
@@ -162,6 +165,7 @@ class _Request:
     body: WireModel
     editor: Callable[[str, str, str], dict[str, Any]]
     decoded_texts: dict[str, str] = field(default_factory=dict)
+    logger: Optional[logging.Logger] = None
 
     @property
     def reference(self) -> str:
@@ -626,6 +630,7 @@ class KnowledgeOperations:
             body,
             self._editor,
             decoded_texts=dict(decoded_texts) if decoded_texts else {},
+            logger=self._logger,
         )
         if action not in _CHANGES:
             try:
@@ -893,7 +898,13 @@ def _list(request: _Request) -> dict[str, Any]:
         tag=wire_optional(body.tag, ""),
     )
     return _paged(
-        {"outcome": "ok", "pages": [_summary(hit.page, hit.snippet, include_ask_summary=True) for hit in hits]},
+        {
+            "outcome": "ok",
+            "pages": [
+                _summary(hit.page, hit.snippet, include_ask_summary=True, logger=request.logger)
+                for hit in hits
+            ],
+        },
         "pages",
         body.offset,
         total,
@@ -1066,8 +1077,36 @@ def _reply_from_receipt(request: _Request, receipt: dict[str, Any]) -> dict[str,
 # -- what the page shows ------------------------------------------------------------
 
 
+def _ask_conversation_summary(
+    page: KnowledgePage, logger: Optional[logging.Logger] = None
+) -> Optional[dict[str, Any]]:
+    """Build the compact ``ask_conversation`` list summary, never failing the list on a bad page (C23)."""
+
+    if not is_saved_ask_conversation_body(page.body):
+        return None
+    try:
+        meta = validate_ask_conversation_front_matter(page.body)
+        ask_summary = meta.to_summary_dict()
+        ask_summary["started_at"] = _timestamp(ask_summary["started_at"])
+        ask_summary["ended_at"] = _timestamp(ask_summary["ended_at"])
+        return ask_summary
+    except Exception as exc:  # noqa: BLE001 - one bad saved page must not break knowledge.list
+        (logger or logging.getLogger(__name__)).warning(
+            "Skipping invalid ask_conversation summary while listing page. "
+            "event=knowledge_list_invalid_ask_summary page_id=%s page=%s error=%s",
+            page.page_id,
+            page.slug,
+            exc,
+        )
+        return None
+
+
 def _summary(
-    page: KnowledgePage, snippet: str = "", *, include_ask_summary: bool = False
+    page: KnowledgePage,
+    snippet: str = "",
+    *,
+    include_ask_summary: bool = False,
+    logger: Optional[logging.Logger] = None,
 ) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "space": page.space.value, "page": page.slug, "title": page.title, "page_type": page.page_type,
@@ -1077,11 +1116,8 @@ def _summary(
     if snippet:
         summary["snippet"] = {"type": "inline", "text": snippet}
     if include_ask_summary:
-        meta = resolve_ask_conversation_lenient(page.body)
-        if meta is not None:
-            ask_summary = meta.to_summary_dict()
-            ask_summary["started_at"] = _timestamp(ask_summary["started_at"])
-            ask_summary["ended_at"] = _timestamp(ask_summary["ended_at"])
+        ask_summary = _ask_conversation_summary(page, logger=logger)
+        if ask_summary is not None:
             summary["ask_conversation"] = ask_summary
     return summary
 

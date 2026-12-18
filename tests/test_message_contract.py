@@ -2899,6 +2899,13 @@ def test_state_reports_are_verified_when_read_not_kept() -> None:
         fixtures.trust_store().verify(agent, record="agent", now=fixtures.NOW.replace(tzinfo=None))
 
 
+def _next_minor_protocol() -> str:
+    """Return the next protocol minor label above ``kinds.PROTOCOL`` for newer-minor compatibility tests."""
+
+    major, minor_part = kinds.PROTOCOL.split(".", 1)
+    return f"{major}.{int(minor_part.split('-', 1)[0]) + 1}"
+
+
 def test_a_newer_minors_record_loses_unknown_optional_fields_and_the_same_minors_is_refused() -> None:
     """README, "Versions": records follow the frames' rule, so a certificate can gain optional fields within protocol 1."""
 
@@ -2908,7 +2915,7 @@ def test_a_newer_minors_record_loses_unknown_optional_fields_and_the_same_minors
     with pytest.raises(FrameRefused) as refused:
         fixtures.verify_state(signed_state(document))
     assert refused.value.code == "malformed"
-    document["protocol"] = "1.5"
+    document["protocol"] = _next_minor_protocol()
     verified = fixtures.verify_state(signed_state(document))
     assert not hasattr(verified.body, "future_detail") and verified.body.agent == "lead"
     del document["future_note"]
@@ -2958,7 +2965,7 @@ def test_a_notice_names_a_refusal_up_to_the_last_field_the_schema_knows() -> Non
     assert (refused.code, refused.known_at) == ("malformed", "")
     # A newer minor's reply whose certificate, labelled with this minor, holds a field it does not know.
     reply = fixtures.example_frame("host.join.reply", "ok")
-    reply["protocol"] = "1.5"
+    reply["protocol"] = _next_minor_protocol()
     reply["body"]["certificate"][name] = 1
     refused = refusal(fixtures.resign(reply), reply)
     assert (refused.code, refused.at, refused.known_at) == ("invalid_body", f"/body/certificate/{name}", "/body/certificate")
@@ -3106,7 +3113,7 @@ def test_renewal_rotation_signing_vector() -> None:
 
 def test_rotation_proof_covers_a_newer_minors_unknown_fields() -> None:
     document = fixtures.example_frame("host.renew", "rotate")
-    document["protocol"] = "1.5"
+    document["protocol"] = _next_minor_protocol()
     document["body"]["application_key_rotation"]["future_option"] = "original"
     document = sign_frame(wire_frame.sign_renew_key_proof(document, fixtures.private_key("test-lead-key-2")),
                           fixtures.private_key("test-lead-key-1"))

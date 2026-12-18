@@ -212,13 +212,19 @@ def test_protocol_15_save_ask_conversation_contract_and_sender_rules() -> None:
     assert verified_list.body is not None
     assert verified_list.body.pages[0].ask_conversation.message_count == 2
 
-    # Non-gateway hosts (lead_host / worker_host) cannot send knowledge.save_ask_conversation.
-    forged = fixtures.example_frame("knowledge.save_ask_conversation", "full")
-    forged["issuer"]["runtime"] = "lead-host-1"
-    forged["issuer"]["key_id"] = "test-lead-key-1"
-    forged["subject"] = "ua.v1.team_example.lead-host-1.svc.team"
-    with pytest.raises(FrameRefused):
-        fixtures.verify(fixtures.resign(forged), forged)
+    # Non-gateway hosts (lead_host / worker_host) cannot send knowledge.save_ask_conversation (C24).
+    lead_example = fixtures.example_frame("knowledge.write", "agent-team-proposal")
+    forged_with_gateway_token = fixtures.example_frame("knowledge.save_ask_conversation", "full")
+    forged_with_gateway_token["issuer"] = dict(lead_example["issuer"])
+    forged_with_gateway_token["subject"] = lead_example["subject"]
+    with pytest.raises(FrameRefused) as refused_gateway_tok:
+        fixtures.verify(fixtures.resign(forged_with_gateway_token), forged_with_gateway_token)
+    assert refused_gateway_tok.value.code == "wrong_sender"
+
+    forged_with_lead_token = dict(forged_with_gateway_token, authority=dict(lead_example["authority"]))
+    with pytest.raises(FrameRefused) as refused_lead_tok:
+        fixtures.verify(fixtures.resign(forged_with_lead_token), forged_with_lead_token)
+    assert refused_lead_tok.value.code == "wrong_sender"
 
 
 def test_knowledge_access_and_wire_validation_for_save_ask_conversation() -> None:
@@ -489,3 +495,66 @@ async def test_gateway_save_list_history_blob_backlinks_and_refusals(tmp_path: P
     assert "Long answer detail." in saved_big.page.body
     save_wire_call = next(body for kind, body in port.calls if kind == "knowledge.save_ask_conversation")
     assert save_wire_call["content"]["type"] == "blob"
+
+
+@pytest.mark.asyncio
+async def test_knowledge_list_survives_corrupt_stored_ask_conversation_block(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C23: one stored page with an invalid ask_conversation block logs a warning and still lists."""
+    import sqlite3
+
+    _ops, pages, ctx, _port = _make_stack(tmp_path)
+
+    # Create a normal personal page alongside a saved Ask conversation page.
+    await pages.run(
+        ctx,
+        KnowledgeCommandPayload(
+            action=KnowledgeCommandAction.WRITE,
+            space="personal",
+            page="ordinary-note",
+            title="Ordinary personal note",
+            body="Just a regular note.",
+        ),
+    )
+    saved = await pages.run(
+        ctx,
+        KnowledgeCommandPayload(
+            action=KnowledgeCommandAction.SAVE_ASK_CONVERSATION,
+            space="personal",
+            page="ask-20261217-2100-badrow",
+            title="Bad block test",
+            tags=[ASK_CONVERSATION_TAG],
+            body=_ask_body(thread_id="badrow1"),
+        ),
+    )
+    assert saved.page is not None
+
+    # Simulate imported/corrupted stored front matter with a lowercase 'z' timestamp directly in SQLite.
+    bad_body = saved.page.body.replace('"2026-12-17T21:00:00Z"', '"2026-12-17T21:00:00z"')
+    assert bad_body != saved.page.body
+    with sqlite3.connect(tmp_path / "team.db") as conn:
+        conn.execute(
+            "UPDATE knowledge_pages SET body = ? WHERE slug = ?",
+            (bad_body, "ask-20261217-2100-badrow"),
+        )
+        conn.commit()
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        listed = await pages.run(
+            ctx,
+            KnowledgeCommandPayload(
+                action=KnowledgeCommandAction.LIST,
+                space="personal",
+                limit=25,
+            ),
+        )
+    by_slug = {item.page: item for item in listed.pages}
+    assert "ordinary-note" in by_slug
+    assert "ask-20261217-2100-badrow" in by_slug
+    assert by_slug["ask-20261217-2100-badrow"].ask_conversation is None
+    assert any(
+        "knowledge_list_invalid_ask_summary" in rec.message and "ask-20261217-2100-badrow" in rec.message
+        for rec in caplog.records
+    )

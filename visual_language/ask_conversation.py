@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import re
 from typing import Any
@@ -37,6 +37,7 @@ ASK_CONVERSATION_MAX_PROPOSALS = 10
 ASK_CONVERSATION_MAX_THREAD_NAME_CHARS = 120
 ASK_CONVERSATION_MAX_TITLE_CHARS = 160
 ASK_CONVERSATION_MAX_ID_CHARS = 80
+ASK_CONVERSATION_MAX_SAFE_INT = 9007199254740991
 
 _THREAD_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{3,63}$")
 _CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{1,79}$")
@@ -45,6 +46,9 @@ _PART_SLUG_RE = re.compile(r"^(?P<base>[a-z0-9]+(?:-[a-z0-9]+)*)-part-(?P<part>[
 _WIKILINK_RE = re.compile(r"^\[\[(team|personal)/([a-z0-9]+(?:-[a-z0-9]+)*)\]\]$")
 _PERSONAL_WIKILINK_RE = re.compile(r"^\[\[personal/([a-z0-9]+(?:-[a-z0-9]+)*)\]\]$")
 _PLAIN_INT_RE = re.compile(r"^[0-9]+$")
+_ISO_TIMESTAMP_RE = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})$"
+)
 _DISALLOWED_TEXT_CHAR_RE = re.compile(
     r"[\x00-\x1f\x7f\u0085\u2028\u2029\ufeff\ud800-\udfff]"
 )
@@ -308,6 +312,7 @@ def _validate_non_negative_int(
     *,
     field: str,
     minimum: int = 0,
+    maximum: int = ASK_CONVERSATION_MAX_SAFE_INT,
 ) -> int:
     if isinstance(value, bool):
         raise AskConversationValidationError(f"Field '{field}' must be a whole number.")
@@ -321,12 +326,20 @@ def _validate_non_negative_int(
         raise AskConversationValidationError(
             f"Field '{field}' must be at least {minimum}."
         )
+    if num > maximum:
+        raise AskConversationValidationError(
+            f"Field '{field}' must be at most {maximum}."
+        )
     return num
 
 
 def _parse_iso_timestamp(value: Any, *, field: str) -> tuple[str, datetime]:
     text = _validate_single_line_text(value, field=field, max_chars=40)
-    normalized = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
+    if not _ISO_TIMESTAMP_RE.match(text):
+        raise AskConversationValidationError(
+            f"Field '{field}' must be an ISO-8601 UTC timestamp with a timezone (for example 2026-12-17T20:00:00Z)."
+        )
+    normalized = f"{text[:-1]}+00:00" if text.endswith("Z") else text
     try:
         parsed = datetime.fromisoformat(normalized)
     except ValueError as exc:
@@ -337,7 +350,12 @@ def _parse_iso_timestamp(value: Any, *, field: str) -> tuple[str, datetime]:
         raise AskConversationValidationError(
             f"Field '{field}' must include a timezone (for example trailing Z)."
         )
-    return text, parsed
+    utc_dt = parsed.astimezone(timezone.utc)
+    if utc_dt.year < 1970 or utc_dt.year > 9999:
+        raise AskConversationValidationError(
+            f"Field '{field}' must be a UTC timestamp between 1970 and 9999."
+        )
+    return text, utc_dt
 
 
 def _validate_wikilink(value: Any, *, field: str, personal_only: bool = False) -> str:
