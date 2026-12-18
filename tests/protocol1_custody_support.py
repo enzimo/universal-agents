@@ -11,11 +11,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from datetime import datetime, timedelta
 import json
 import logging
-from pathlib import Path
 import secrets
+from datetime import datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Mapping, Optional
 from unittest.mock import AsyncMock
@@ -24,30 +24,64 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from nats.js.errors import KeyNotFoundError, KeyWrongLastSequenceError
 
 from access_control.people_directory import PeopleDirectory
-from custom_agents.protocol1_delegation import DecodedCustodyConfirmed, DecodedCustodyMoved
-from custom_agents.protocol1_work import AgentProtocol1WorkBridge, build_agent_protocol1_work_bridge
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
+from custom_agents.protocol1_delegation import (
+    DecodedCustodyConfirmed,
+    DecodedCustodyMoved,
+)
+from custom_agents.protocol1_work import (
+    AgentProtocol1WorkBridge,
+    build_agent_protocol1_work_bridge,
+)
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import Receiver, ReplayKey, VerifiedFrame, sign_frame, verify_frame
+from custom_messages.wire.frame import (
+    Receiver,
+    ReplayKey,
+    VerifiedFrame,
+    sign_frame,
+    verify_frame,
+)
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT, PROTOCOL
 from custom_messages.wire.trust import AuthorityKey, TrustStore, sign_state
 from custom_transport.protocol1.authority_tokens import root_task_token
-from custom_transport.protocol1.blobs import BlobCorrupted, BlobNotFound, BlobOwner, sha256_unpadded
-from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from protocol1_durable.durable_receiver import DurableDelivery
+from custom_transport.protocol1.blobs import (
+    BlobCorrupted,
+    BlobNotFound,
+    BlobOwner,
+    sha256_unpadded,
+)
 from custom_transport.protocol1.identity import HostIdentity, HostKeys
 from custom_transport.protocol1.live import build_frame
 from custom_transport.protocol1.state_records import StateRecords
 from custom_transport.protocol1.trust_state import PersistentTrustStore
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
+from protocol1_durable.durable_receiver import DurableDelivery
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 from team_services.custody import TeamCustodyService
 from team_services.custody_operations import CustodyOperations
@@ -334,7 +368,7 @@ class MiniTaskManager:
         self._cancelled: set[str] = set()
         self._archived: dict[str, Any] = {}
         self._parents: dict[str, str] = {}
-        self._logger = logging.getLogger("test.mini_tm")
+        self.logger = logging.getLogger("test.mini_tm")
 
     def add_task(
         self,
@@ -448,7 +482,7 @@ class MiniTaskManager:
         _ = task_id
         return None
 
-    def _check_queue_backlog_warning(self) -> None:
+    def check_queue_backlog_warning(self) -> None:
         return None
 
     def record_execution_graph_cancelled(self, **kwargs: Any) -> None:
@@ -987,7 +1021,9 @@ def register_protocol1_test_hooks() -> None:
     from custom_agents.runtime_recovery import register_protocol1_recovery_hooks
     from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
     from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
-    from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
+    from custom_agents.worker_handback_runtime import (
+        register_confirmation_timeout_handback_hook,
+    )
 
     register_protocol1_stop_executor_hook()
     register_protocol1_steering_hooks()
@@ -1013,31 +1049,26 @@ def make_agent(
         named_agent_type="TeamArchitect" if is_lead else "Researcher",
         task_manager=tm,
         team_comms=SimpleNamespace(send_message=AsyncMock()),
-        _agent_id_by_name={"Researcher-1": "worker_1"},
+        runtime_housekeeping=AgentRuntimeHousekeepingState(
+            agent_id_by_name={"Researcher-1": "worker_1"},
+            stop_reasons_by_task_id={},
+            stop_reply_owner_counts={},
+        ),
         named_agent_type_queue_map={"Researcher": f"{TEAM}_Researcher"},
-        _logger=logging.getLogger(f"test.{agent_id}"),
-        _protocol1_work_bridge=bridge,
-        _running_turns={},
-        _stop_reasons_by_task_id={},
-        _stop_reply_owner_counts={},
-        _processed_task_steering_ids=set(),
-        _pending_proactive_task_steering={},
-        _consumed_task_steering_ids={},
+        logger=logging.getLogger(f"test.{agent_id}"),
+        stores=AgentStoreRegistry(),
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(),
+        strands_runtime=AgentStrandsRuntimeState(),
+        protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
         _guidance_pass_on_failures={},
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
         paused=False,
-        _should_exit=asyncio.Event(),
-        _pending_work_requested=False,
-        _pending_work_task=None,
-        _pending_work_failures=0,
-        _pending_work_retry=None,
-        _pending_work_timers=set(),
+        should_exit=asyncio.Event(),
         main_lane_busy=False,
         mid_turn_steering={"enabled": True, "apply_proactive_guidance_before_tools": True},
-        _finalize_conversation_turn=AsyncMock(),
-        _continue_pending_work=AsyncMock(return_value=True),
-        _handle_task_request=AsyncMock(return_value=ReplayStatus.NEW),
+        finalize_conversation_turn=AsyncMock(),
+        continue_pending_work=AsyncMock(return_value=True),
+        handle_task_request=AsyncMock(return_value=ReplayStatus.NEW),
         deferred_inbox=SimpleNamespace(admit_with_replay=AsyncMock(return_value=ReplayStatus.NEW)),
     )
 
@@ -1059,21 +1090,27 @@ def make_real_agent(
         is_team_lead=is_team_lead,
         same_role_runtime_takeover_enabled=True,
         task_manager=tm,
-        _logger=logging.getLogger(f"test.a4.{agent_id}"),
+        logger=logging.getLogger(f"test.a4.{agent_id}"),
         deferred_inbox=SimpleNamespace(
             stored_team_id=AsyncMock(return_value=TEAM),
             restore_role=AsyncMock(return_value=False),
             restore=AsyncMock(return_value=False),
         ),
-        _recovery_retry_deadline_seconds=lambda: None,
-        _protocol1_work_bridge=None,
-        _conversation_store=None,
-        _schedule_store=None,
+        recovery_retry_deadline_seconds=lambda: None,
+        protocol1=AgentProtocol1Collaborators(work_bridge=None),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
         _active_turn_task_id=None,
         _active_turn_handle=None,
-        _should_exit=asyncio.Event(),
-        _owned_tasks=set(),
-        _send_task_error_response=AsyncMock(),
+        should_exit=asyncio.Event(),
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(),
+        strands_runtime=AgentStrandsRuntimeState(),
+        send_task_error_response=AsyncMock(),
+        stores=AgentStoreRegistry(
+            conversation_store=None,
+            schedule_store=None,
+        ),
     )
 
 

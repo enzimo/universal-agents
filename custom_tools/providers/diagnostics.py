@@ -625,7 +625,7 @@ def _task_age_seconds(task_info: Any) -> Optional[int]:
 
 
 def _token_counter_for_agent(agent: "UniversalAgent"):
-    return getattr(agent, "_strands_model", None) or getattr(
+    return agent.strands_runtime.strands_model or getattr(
         turn_strands_agent(agent), "model", None
     )
 
@@ -672,7 +672,7 @@ def _build_runtime_pressure_material(
     parts: list[tuple[str, str]] = []
 
     team_routing_context = _safe_call_string(
-        getattr(agent, "_build_team_routing_prompt_context", None)
+        getattr(agent, "build_team_routing_prompt_context", None)
     )
     if team_routing_context:
         parts.append(
@@ -732,7 +732,7 @@ def _build_runtime_pressure_material(
 
 
 def _resolve_context_window_tokens(agent: "UniversalAgent") -> int:
-    resolver = getattr(agent, "_resolved_context_window_tokens", None)
+    resolver = getattr(agent, "resolved_context_window_tokens", None)
     if callable(resolver):
         try:
             return max(1024, int(resolver()))
@@ -776,7 +776,7 @@ def _pressure_level(fill_ratio: Optional[float]) -> str:
 
 
 def _resolved_tool_call_limit(agent: "UniversalAgent") -> Optional[int]:
-    resolver = getattr(agent, "_resolved_max_tool_calls_per_task", None)
+    resolver = getattr(agent, "resolved_max_tool_calls_per_task", None)
     if callable(resolver):
         try:
             return resolver()

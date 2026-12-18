@@ -1028,7 +1028,7 @@ def verify_task_steer_sender_and_holder(
 def get_team_custody_repository(agent: Any) -> Optional[TeamCustodyRepository]:
     """Return a cached ``TeamCustodyRepository`` for ``agent`` (avoiding per-subtask schema init)."""
 
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     bridge_repo = getattr(bridge, "team_custody_repo", None) if bridge is not None else None
     if isinstance(bridge_repo, TeamCustodyRepository):
         return bridge_repo
@@ -1099,7 +1099,7 @@ async def send_compensating_cancelled_result(
     token = getattr(row, "custody_token", None)
     if not isinstance(token, int) or isinstance(token, bool) or token < 1:
         return False
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     if bridge is None:
         return False
     now_iso = format_timestamp(utc_now())
@@ -1336,10 +1336,8 @@ def pending_takeover_from_holder(
     are also covered.
     """
 
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
-    custody_coord = getattr(bridge, "custody_coordinator", None) or getattr(
-        agent, "_protocol1_custody_coordinator", None
-    )
+    bridge = agent.protocol1.work_bridge
+    custody_coord = getattr(bridge, "custody_coordinator", None) or agent.protocol1.custody_coordinator
     holder: Any = None
     if custody_coord is not None:
         if include_adopted and callable(getattr(custody_coord, "any_pending_takeover_from_holder", None)):
@@ -1378,7 +1376,7 @@ def _resolve_task_steering_hooks() -> tuple[
 def can_send_team_stop(agent: Any) -> bool:
     """True when ``agent`` has an attached protocol 1 bridge authorized to send ``task.stop`` (lead_host)."""
 
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     if bridge is None or not callable(getattr(bridge, "send_task_stop", None)):
         return False
     if getattr(agent, "is_team_lead", False):
@@ -1741,10 +1739,7 @@ async def apply_protocol1_task_steer(
         if _clear_matching_hold():
             await _record_hold_cleared_on_refusal(agent, task_id=task_id, decoded=decoded)
         raise DeliveryRefused("task_unknown", task_id=task_id)
-    seen = getattr(agent, "_processed_task_steering_ids", None)
-    if not isinstance(seen, set):
-        seen = set()
-        agent._processed_task_steering_ids = seen
+    seen = agent.turn_execution.processed_task_steering_ids
     _saved, saved_keys = _saved_proactive_guidance(task_info)
     if decoded.steer_id in seen or decoded.steer_id in saved_keys:
         if _clear_matching_hold():
@@ -1784,11 +1779,7 @@ async def apply_protocol1_task_steer(
             await _record_hold_cleared_on_refusal(agent, task_id=task_id, decoded=decoded)
         raise DeliveryRefused("task_closed", task_id=task_id)
     seen.add(decoded.steer_id)
-    pending_map = getattr(agent, "_pending_proactive_task_steering", None)
-    if not isinstance(pending_map, dict):
-        pending_map = {}
-        agent._pending_proactive_task_steering = pending_map
-    pending_map.setdefault(task_id, []).append(steering)
+    agent.turn_execution.pending_proactive_task_steering.setdefault(task_id, []).append(steering)
     # Record any reassignment checkpoint blob_ref in WorkLedger so Your Work and resume context
     # expose the prior holder's checkpoint for fetching from UA1_BLOBS.
     if is_reassignment_checkpoint_steer and decoded.attachments:
@@ -1892,7 +1883,7 @@ async def _steer_was_already_taken(
     and triggering a false "your message was not added" notice after the root task completed.
     """
 
-    seen = getattr(agent, "_processed_task_steering_ids", None)
+    seen = agent.turn_execution.processed_task_steering_ids
     if isinstance(seen, set) and steer_id in seen:
         return True
     if task_info is not None and _task_history_recorded_steer(getattr(task_info, "task", None), steer_id):
@@ -1975,7 +1966,7 @@ class Protocol1ControlCoordinator:
             async with self._shared_lock_registry.lock(task_id):
                 yield
             return
-        custody_coord = getattr(agent, "_protocol1_custody_coordinator", None) if agent is not None else None
+        custody_coord = agent.protocol1.custody_coordinator if agent is not None else None
         if custody_coord is not None and callable(getattr(custody_coord, "_task_lock", None)):
             async with custody_coord._task_lock(task_id):
                 yield
@@ -2113,7 +2104,7 @@ class Protocol1ControlCoordinator:
                                 logger=self._logger,
                             )
                             if sent:
-                                coordinator = getattr(agent, "_protocol1_custody_coordinator", None)
+                                coordinator = agent.protocol1.custody_coordinator
                                 if coordinator is not None:
                                     coordinator.clear_unconfirmed_stop_reply(decoded.task_id)
                                 current_info = await _run_tm_op(
@@ -2166,7 +2157,7 @@ class Protocol1ControlCoordinator:
                                     logger=self._logger,
                                 )
                                 if sent:
-                                    coordinator = getattr(agent, "_protocol1_custody_coordinator", None)
+                                    coordinator = agent.protocol1.custody_coordinator
                                     if coordinator is not None:
                                         coordinator.clear_unconfirmed_stop_reply(decoded.task_id)
                                     await mark_requester_notified_best_effort(
@@ -2180,7 +2171,7 @@ class Protocol1ControlCoordinator:
                     return "already_terminal"
 
                 awaiting_custody = bool(getattr(task_info, "awaiting_custody", False))
-                coordinator = getattr(agent, "_protocol1_custody_coordinator", None)
+                coordinator = agent.protocol1.custody_coordinator
                 row_confirmed_to_self = bool(
                     row is not None
                     and getattr(row, "state", None) == STATE_CLAIMED
@@ -2193,9 +2184,7 @@ class Protocol1ControlCoordinator:
                 # C33: Record the stop reason BEFORE waking any steering-hold commit wait so a
                 # self-cancelled turn entering handle_interrupted_turn observes the real reason
                 # and suppresses duplicate replies (send_response=stop_reason is None).
-                stop_reasons = getattr(agent, "_stop_reasons_by_task_id", None)
-                if isinstance(stop_reasons, dict):
-                    stop_reasons[decoded.task_id] = reason
+                agent.runtime_housekeeping.stop_reasons_by_task_id[decoded.task_id] = reason
 
                 # C09: Wake any safe-point steering hold wait immediately before stopping the task.
                 get_worker_hold_registry(agent).mark_stopped(decoded.task_id)
@@ -2269,17 +2258,16 @@ class Protocol1ControlCoordinator:
                     # decoded.task_id; a slow turn that outlasted ACTIVE_STOP_GRACE_SECONDS must
                     # still observe stop_reason in handle_interrupted_turn so it suppresses any
                     # duplicate or premature reply.
-                    if isinstance(stop_reasons, dict):
-                        from custom_agents.turn_registry import running_turn_works
+                    from custom_agents.turn_registry import running_turn_works
 
-                        still_running = any(
-                            work.task_id == decoded.task_id
-                            and work.turn_owner is not None
-                            and not work.turn_owner.done()
-                            for work in running_turn_works(agent)
-                        )
-                        if not still_running:
-                            stop_reasons.pop(decoded.task_id, None)
+                    still_running = any(
+                        work.task_id == decoded.task_id
+                        and work.turn_owner is not None
+                        and not work.turn_owner.done()
+                        for work in running_turn_works(agent)
+                    )
+                    if not still_running:
+                        agent.runtime_housekeeping.stop_reasons_by_task_id.pop(decoded.task_id, None)
 
             archived = await _run_tm_op(
                 agent.task_manager,
@@ -2747,7 +2735,7 @@ class Protocol1ControlCoordinator:
 
 
 def _require_work_bridge(agent: Any, kind: str) -> Any:
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     if bridge is None:
         raise RuntimeError(
             f"Cannot send protocol 1 {kind} for agent {getattr(agent, 'id', '-')} "

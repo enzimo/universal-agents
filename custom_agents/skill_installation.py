@@ -1015,7 +1015,7 @@ class SkillInstallationService:
                 authority_mode=plan.authority_mode,
             )
         )
-        refresh = getattr(self.agent, "_refresh_skills_plugins", None)
+        refresh = getattr(self.agent, "refresh_skills_plugins", None)
         if callable(refresh):
             refresh(force=True)
         shutil.rmtree(Path(plan.artifact_path).parent, ignore_errors=True)

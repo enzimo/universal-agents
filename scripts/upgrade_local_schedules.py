@@ -9,10 +9,12 @@ import json
 import logging
 import os
 import sys
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -20,7 +22,12 @@ from dotenv import load_dotenv
 from runtime_settings.runtime_config import load_runtime_config_file
 from config_loader import resolve_agent_type_settings, set_config
 from custom_agents.agent_catalog import load_agent_type_map
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentStoreRegistry,
+)
 from custom_agents.local_schedule_upgrade import (
+    LocalScheduleUpgradeAgent,
     apply_local_schedule_upgrade,
     plan_local_schedule_upgrade,
 )
@@ -183,9 +190,54 @@ def apply_with_backup(
             limit=len(candidate_ids),
             expected_ids=candidate_ids,
         )
-    agent._schedule_store = ScheduleStore(storage_settings=storage)
+    agent.stores.schedule_store = ScheduleStore(storage_settings=storage)
     return apply_local_schedule_upgrade(agent), inspect_review_work(
         storage, agent.team_id
+    )
+
+
+@dataclass(frozen=True)
+class _CatalogTeamRuntime:
+    """Offline catalog-only view matching the local_team_runtime methods upgrade helpers call."""
+
+    catalog: Mapping[str, Any]
+
+    def agent_types(self) -> tuple[str, ...]:
+        return tuple(self.catalog)
+
+    def resolve_definition(self, agent_type: str) -> Any:
+        return self.catalog.get(agent_type)
+
+
+@dataclass(frozen=True)
+class _UpgradeAgent:
+    """Typed offline stand-in conforming statically to LocalScheduleUpgradeAgent."""
+
+    team_id: str
+    stores: AgentStoreRegistry
+    logger: logging.Logger
+    schedule_workers: Mapping[str, Any]
+    protocol1: AgentProtocol1Collaborators
+
+
+def build_upgrade_agent(
+    *,
+    team_id: str,
+    store: Any,
+    schedule_workers: Mapping[str, Any],
+    catalog: Mapping[str, Any],
+) -> LocalScheduleUpgradeAgent:
+    """Build the offline stand-in agent matching the local schedule upgrade contract."""
+    # AgentProtocol1Collaborators.local_team_runtime is typed to the full live
+    # LocalAgentTeamRuntime, while offline planning/upgrade only consults
+    # agent_types() and resolve_definition().
+    catalog_runtime = cast(Any, _CatalogTeamRuntime(catalog))
+    return _UpgradeAgent(
+        team_id=team_id,
+        stores=AgentStoreRegistry(schedule_store=store),
+        logger=LOGGER,
+        schedule_workers=schedule_workers,
+        protocol1=AgentProtocol1Collaborators(local_team_runtime=catalog_runtime),
     )
 
 
@@ -257,14 +309,11 @@ def main() -> int:
         )
     catalog = load_agent_type_map()
     backup, store = read_upgrade_state(storage, args.team_id)
-    agent = SimpleNamespace(
+    agent = build_upgrade_agent(
         team_id=args.team_id,
-        _schedule_store=store,
-        _logger=LOGGER,
+        store=store,
         schedule_workers=config.get("agent.schedule_workers") or {},
-        _local_team_runtime=SimpleNamespace(
-            agent_types=lambda: tuple(catalog), resolve_definition=catalog.get
-        ),
+        catalog=catalog,
     )
     report = plan_local_schedule_upgrade(agent)
     blocked = review_work["blocks_upgrade"] or any(

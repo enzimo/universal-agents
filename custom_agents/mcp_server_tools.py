@@ -185,10 +185,10 @@ class ServerFailures:
 def shared_failures(agent: Any) -> ServerFailures:
     """The agent's ``ServerFailures``, created on first use."""
 
-    failures: ServerFailures | None = getattr(agent, "_mcp_server_failures", None)
+    failures: ServerFailures | None = agent.strands_runtime.mcp_server_failures
     if failures is None:
         failures = ServerFailures()
-        agent._mcp_server_failures = failures
+        agent.strands_runtime.mcp_server_failures = failures
     return failures
 
 

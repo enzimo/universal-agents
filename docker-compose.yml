@@ -33,7 +33,7 @@ services:
       # Connect to internal docker-compose services
       - SEARXNG_BASE_URL=http://searxng:8080
       - CRAWL4AI_BASE_URL=http://crawl4ai:11235
-      - CRAWL4AI_MCP_SERVER_URL=http://crawl4ai:11235/mcp/sse
+      - CRAWL4AI_MCP_SERVER_URL=ws://crawl4ai:11235/mcp/ws
     depends_on:
       - searxng
       - crawl4ai

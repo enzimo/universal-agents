@@ -24,9 +24,11 @@ from strands.interrupt import InterruptException
 
 from access_control.inbox import StoredAccessInbox
 from access_control.requests import AccessRequests
-from tests.task_work_support import bind_turn
 from custom_agents import access_request_runtime, access_runtime, task_steering_runtime
-from custom_agents.access_workflow_runtime import WorkflowCompletionRefused, defer_workflow_completion
+from custom_agents.access_workflow_runtime import (
+    WorkflowCompletionRefused,
+    defer_workflow_completion,
+)
 from custom_agents.access_workflows import workflow_service_for
 from custom_agents.protocol1_control_work import DecodedAccessDecision
 from custom_agents.task_human_interaction_blockers import (
@@ -54,6 +56,7 @@ from tests.access_workflow_support import (
     use_signed_contexts,
     use_staged_changes,
 )
+from tests.task_work_support import bind_turn
 
 pytestmark = needs_cedar
 
@@ -73,9 +76,9 @@ def lead(tmp_path: Path):
     agent = make_agent(tmp_path)
     # What the steering runtime needs to record an interrupt.
     agent.mid_turn_steering = {}
-    agent._agent_id_by_name = {}
+    agent.runtime_housekeeping.agent_id_by_name = {}
     agent.named_agent_type_queue_map = {}
-    agent._logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
+    agent.logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
     agent.team_comms = SimpleNamespace(send_message=AsyncMock())
     return agent
 
@@ -227,7 +230,7 @@ async def test_the_task_resumes_only_after_every_request_of_the_batch_is_decided
         )
         == "batch_waiting"
     )
-    assert "task-lead" not in getattr(lead, "_pending_interrupt_responses", {})
+    assert "task-lead" not in lead.turn_execution.pending_interrupt_responses
 
     people_side(lead).decide(second, OWNER, AccessReviewChoice.APPROVE)
     assert (
@@ -236,13 +239,13 @@ async def test_the_task_resumes_only_after_every_request_of_the_batch_is_decided
         )
         == "resumed_live"
     )
-    steering = lead._pending_interrupt_responses["task-lead"]
+    steering = lead.turn_execution.pending_interrupt_responses["task-lead"]
     assert steering.idempotency_key == f"access_resume:{raised.interrupt.id}"
-    assert lead._interrupted_turn_sessions["task-lead"].pending_recovery_directive
+    assert lead.turn_execution.interrupted_turn_sessions["task-lead"].pending_recovery_directive
     answered = [(item["interrupt_id"], item["response"]) for item in steering.interrupt_responses]
     assert clear_answered_blocker(manager, "task-lead", answered)
     assert get_human_interaction_blocker(manager, "task-lead") is None
-    await asyncio.wait_for(lead._pending_work_task, 2)
+    await asyncio.wait_for(lead.pending_work.task, 2)
 
 
 def test_a_task_cannot_finish_while_its_workflow_has_unfinished_steps(lead, changes) -> None:

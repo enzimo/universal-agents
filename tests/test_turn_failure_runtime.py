@@ -13,12 +13,12 @@ import logging
 from unittest.mock import AsyncMock
 
 import pytest
+from test_turn_action_outbox import _make_agent, _make_task_manager, _now
 
 from custom_agents.turn_failure_runtime import ORPHANED_SLOT_MESSAGE
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
-from test_turn_action_outbox import _make_agent, _make_task_manager, _now
 
 
 def _add(manager, task_id: str) -> Task:
@@ -66,11 +66,11 @@ async def test_an_orphaned_in_progress_task_is_ended_and_the_queue_moves(tmp_pat
         return msg_content.model_copy(update={"task_type": MessageMetaType.RESPONSE, "answer": "done"})
 
     object.__setattr__(agent, "process_llm_interaction", answer)
-    object.__setattr__(agent, "_apply_task_processing_result", AsyncMock())
+    object.__setattr__(agent, "apply_task_processing_result", AsyncMock())
     assert not manager.can_start_new_task(), "the orphan blocks the queue before the guard"
 
     with caplog.at_level(logging.ERROR):
-        assert await agent._check_and_process_next_task() is True
+        assert await agent.check_and_process_next_task() is True
 
     assert ran == ["task_next"]
     assert manager.get_task_info("task_orphan") is None, "ended and archived"
@@ -90,7 +90,7 @@ async def test_a_task_waiting_for_an_outbox_retry_keeps_the_slot(tmp_path, caplo
     agent = _make_agent(tmp_path, task_manager=manager)
     object.__setattr__(agent, "process_llm_interaction", AsyncMock())
 
-    assert await agent._check_and_process_next_task() is False
+    assert await agent.check_and_process_next_task() is False
 
     agent.process_llm_interaction.assert_not_awaited()
     assert manager.get_task_info("task_retrying").state == ProgressState.RETRYING
@@ -102,7 +102,10 @@ def test_provider_connectivity_error_preserves_documented_message_and_oauth_stay
 
     from custom_agents.openai_codex_auth import OpenAICodexAuthError
     from custom_agents.provider_error_runtime import ProviderConnectivityError
-    from custom_agents.turn_failure_runtime import INTERNAL_FAULT_MESSAGE_WITH_TASK, task_runtime_error_message
+    from custom_agents.turn_failure_runtime import (
+        INTERNAL_FAULT_MESSAGE_WITH_TASK,
+        task_runtime_error_message,
+    )
     from custom_agents.xai_oauth_auth import XAIOAuthError
 
     expected = (
@@ -140,6 +143,7 @@ def test_unmapped_and_event_loop_exceptions_return_plain_message_without_secret_
     """PR #256: unmapped exceptions emit plain messages without paths, URLs, or SQL; EventLoopException unwraps."""
 
     import sqlite3
+
     from strands.types.exceptions import EventLoopException
 
     from custom_agents.turn_failure_runtime import (

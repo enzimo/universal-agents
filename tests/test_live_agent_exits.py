@@ -33,13 +33,12 @@ from custom_agents.agent_host import (
     startup_agent_host_profile,
 )
 from custom_agents.live_controls import LIVE_CONTROL_HANDLERS
-from custom_transport.protocol1.host_runtime import MessageHost
-from ua_kernel.instance_layout import InstanceLayout
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME, MessageHost
 from team_services.process import serve_team
 from team_services.profile import team_services_profile
-from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from tests.test_live_agent_controls import DEFINITION, WORKER_RUNTIME, _until, stand_in
 from tests.test_live_team_services import TEAM, broker, connect, installation  # noqa: F401 - broker is a fixture
+from ua_kernel.instance_layout import InstanceLayout
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -218,13 +217,20 @@ async def test_the_lead_withdraws_and_fails_only_what_nobody_took_from_a_departe
     import logging
 
     from custom_agents.protocol1_work import create_agent_protocol1_work_bridge
-    from protocol1_durable.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
     from custom_transport.protocol1.live import utc_now
+    from protocol1_durable.durable_outbox import (
+        Protocol1DurableOutbox,
+        jetstream_for_host,
+    )
     from storage.config import resolve_storage_settings
     from storage.delegated_task_repository import DelegatedTaskRepository
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
-    from storage.team_custody_repository import STATE_CLAIMED, STATE_WITHDRAWN, TeamCustodyRepository
+    from storage.team_custody_repository import (
+        STATE_CLAIMED,
+        STATE_WITHDRAWN,
+        TeamCustodyRepository,
+    )
     from team_services.custody import TeamCustodyService
     from team_services.stream_withdrawal import StreamWithdrawalService
     from team_services.team_view import TeamViewTaskWriter
@@ -344,7 +350,7 @@ async def test_the_lead_withdraws_and_fails_only_what_nobody_took_from_a_departe
                 team_lead_id_provider=lambda: lead_id,
                 owns_outbox_drainer=False,
             )
-            lead._protocol1_work_bridge = lead_bridge
+            lead.protocol1.work_bridge = lead_bridge
 
             async def delegate(task_id: str) -> None:
                 await lead_bridge._outbox.enqueue_and_publish(

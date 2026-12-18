@@ -2648,7 +2648,7 @@ class AgentProtocol1WorkBridge:
             )
             raise DeliveryRefused("task_unknown")
         await self._enforce_inbound_topology(delivery)
-        return await self._handle_task_request(delivery, from_pool=True)
+        return await self.handle_task_request(delivery, from_pool=True)
 
     async def handle_inbox_delivery(
         self,
@@ -2661,7 +2661,7 @@ class AgentProtocol1WorkBridge:
         kind = delivery.verified.frame.kind
         await self._enforce_inbound_topology(delivery)
         if kind == "task.request":
-            return await self._handle_task_request(
+            return await self.handle_task_request(
                 delivery,
                 taken_over_from_agent_id=taken_over_from_agent_id,
             )
@@ -2947,7 +2947,7 @@ class AgentProtocol1WorkBridge:
                 )
         return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
 
-    async def _handle_task_request(
+    async def handle_task_request(
         self,
         delivery: DurableDelivery,
         *,
@@ -6910,7 +6910,6 @@ _TAKEOVER_SETTLED_HANDLER: Optional[Callable[[Any, Any, str], Awaitable[None]]] 
 _ADOPTED_TASK_GONE_HANDLER: Optional[Callable[[Any, Any, int], Awaitable[None]]] = None
 _ADOPTED_TASK_DRAINING_HANDLER: Optional[Callable[[Any, Any, int], Awaitable[str]]] = None
 _CONFIRMED_REDISPATCH_TAKEOVER_HANDLER: Optional[Callable[[Any, str], Awaitable[bool]]] = None
-_MISSING_RUNTIME_LOOP = object()
 
 
 def register_expired_tool_setup_handler(handler: Optional[ExpiredToolSetupHandler]) -> None:
@@ -7074,16 +7073,16 @@ async def _run_on_owner_agent_loop(
     request_id: str,
     logger: logging.Logger,
 ) -> Any:
-    """Run ``coro_factory`` on ``owner_agent._runtime_loop``; raise retryable ``RuntimeError`` when unavailable (F6, F7)."""
+    """Run ``coro_factory`` on ``owner_agent.turn_execution.runtime_loop``; raise retryable ``RuntimeError`` when unavailable (F6, F7)."""
 
     if owner_agent is None:
         raise RuntimeError(
             f"No live agent is available to handle expired {kind} "
             f"(task_id={task_id}, request_id={request_id})."
         )
-    raw_loop: Any = getattr(owner_agent, "_runtime_loop", _MISSING_RUNTIME_LOOP)
+    raw_loop: Any = owner_agent.turn_execution.runtime_loop
     current_loop = asyncio.get_running_loop()
-    if raw_loop is _MISSING_RUNTIME_LOOP or raw_loop is current_loop:
+    if raw_loop is current_loop:
         return await coro_factory()
     if raw_loop is None or raw_loop.is_closed() or not raw_loop.is_running():
         logger.warning(
@@ -7244,12 +7243,12 @@ async def _fail_expired_credential_form_request(
         admit = getattr(deferred_inbox, "admit", None)
         if callable(admit):
             await admit(synthetic_envelope)
-            if hasattr(owner_agent, "_pending_work_requested") and hasattr(owner_agent, "_should_exit"):
+            if hasattr(owner_agent, "pending_work") and hasattr(owner_agent, "should_exit"):
                 from custom_agents.pending_work_runtime import schedule_pending_work
 
                 schedule_pending_work(owner_agent)
             return
-        handle_result = getattr(owner_agent, "_handle_secure_credential_collection_result", None)
+        handle_result = getattr(owner_agent, "handle_secure_credential_collection_result", None)
         if callable(handle_result):
             await handle_result(
                 credential_result=expired_result,
@@ -7258,7 +7257,7 @@ async def _fail_expired_credential_form_request(
             )
             return
         logger.warning(
-            "Skipped applying synthetic credential_unavailable outcome because the owner agent exposes neither deferred_inbox nor _handle_secure_credential_collection_result. "
+            "Skipped applying synthetic credential_unavailable outcome because the owner agent exposes neither deferred_inbox nor handle_secure_credential_collection_result. "
             "event=agent_protocol1_outbox_expired_credential_handler_missing task_id=%s form_id=%s",
             task_id,
             form_id,
@@ -7384,9 +7383,9 @@ async def _fail_expired_delegated_task_request(
             getattr(outcome, "claimed_by", None) or "-",
         )
         if ended:
-            resume_parent = getattr(owner_agent, "_resume_parent_task_if_ready", None)
+            resume_parent = getattr(owner_agent, "resume_parent_task_if_ready", None)
             if callable(resume_parent):
-                if hasattr(owner_agent, "_owned_tasks") and hasattr(owner_agent, "_should_exit"):
+                if hasattr(owner_agent, "pending_work") and hasattr(owner_agent, "should_exit"):
                     from custom_agents.pending_work_runtime import start_owned_task
 
                     async def _run_parent_resume() -> None:
@@ -7403,7 +7402,7 @@ async def _fail_expired_delegated_task_request(
                     result = resume_parent(parent_task_id)
                     if inspect.isawaitable(result):
                         await result
-            elif hasattr(owner_agent, "_pending_work_requested") and hasattr(owner_agent, "_should_exit"):
+            elif hasattr(owner_agent, "pending_work") and hasattr(owner_agent, "should_exit"):
                 from custom_agents.pending_work_runtime import schedule_pending_work
 
                 schedule_pending_work(owner_agent)
@@ -7585,9 +7584,9 @@ async def handle_agent_outbox_expired(
                 )
 
         try:
-            raw_loop: Any = getattr(owner_agent, "_runtime_loop", _MISSING_RUNTIME_LOOP)
+            raw_loop: Any = owner_agent.turn_execution.runtime_loop
             current_loop = asyncio.get_running_loop()
-            if raw_loop is _MISSING_RUNTIME_LOOP or raw_loop is None or raw_loop is current_loop:
+            if raw_loop is None or raw_loop is current_loop:
                 await _update_local_task_state()
             elif not raw_loop.is_closed() and raw_loop.is_running():
                 await _run_on_owner_agent_loop(
@@ -7952,9 +7951,9 @@ def _task_custody_version_for(agent: Any, task_id: str) -> int:
                     return token
         except Exception:  # noqa: BLE001 - fall through to coordinator token cache
             pass
-    custody_coord = getattr(agent, "_protocol1_custody_coordinator", None)
+    custody_coord = agent.protocol1.custody_coordinator
     if custody_coord is None:
-        bridge = getattr(agent, "_protocol1_work_bridge", None)
+        bridge = agent.protocol1.work_bridge
         custody_coord = getattr(bridge, "custody_coordinator", None)
     last_token_fn = getattr(custody_coord, "last_custody_token", None)
     if callable(last_token_fn):
@@ -8056,7 +8055,7 @@ async def dispatch_gateway_protocol1_outbound(
     ``SecureCredentialCollectionRequest`` / ``SignupAutomationRequest``
     (``credential.form.request``), and ``ToolSetupRequestV1``
     (``tool.setup.request``). Returns ``True`` when the frame was enqueued on
-    ``agent._protocol1_work_bridge`` and ``False`` when the message belongs to
+    ``agent.protocol1.work_bridge`` and ``False`` when the message belongs to
     a non-moved agent-to-agent / step-7/8 path. Raises ``RuntimeError`` when a
     moved gateway kind has no attached protocol 1 bridge or lacks required
     protocol 1 context.
@@ -8097,7 +8096,7 @@ async def dispatch_gateway_protocol1_outbound(
     ):
         return False
 
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     if bridge is None:
         raise RuntimeError(
             f"Cannot send protocol 1 {type(content).__name__} for agent {getattr(agent, 'id', '-')} "
@@ -8131,7 +8130,7 @@ async def dispatch_gateway_protocol1_outbound(
                 getattr(bridge, "team_id", "-"),
                 content.task_id,
             )
-            coordinator = getattr(agent, "_protocol1_custody_coordinator", None) or getattr(
+            coordinator = agent.protocol1.custody_coordinator or getattr(
                 bridge, "custody_coordinator", None
             )
             if coordinator is not None:
@@ -8150,7 +8149,7 @@ async def dispatch_gateway_protocol1_outbound(
             schedule_run=schedule_run,
             person_id=getattr(gw_ctx, "canonical_user_id", None),
         )
-        coordinator = getattr(agent, "_protocol1_custody_coordinator", None) or getattr(
+        coordinator = agent.protocol1.custody_coordinator or getattr(
             bridge, "custody_coordinator", None
         )
         if coordinator is not None:
@@ -8354,7 +8353,7 @@ def _resolve_agent_or_pool_target(
         return "agent", route
 
     if to_name:
-        by_name = getattr(agent, "_agent_id_by_name", None) or {}
+        by_name = agent.runtime_housekeeping.agent_id_by_name
         resolved = by_name.get(to_name)
         if isinstance(resolved, str) and resolved.strip():
             return "agent", resolved.strip()
@@ -8581,7 +8580,7 @@ async def dispatch_agent_protocol1_outbound(
     ):
         return False
 
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     if bridge is None:
         has_real_nats = getattr(getattr(agent, "team_comms", None), "nats_adapter", None) is not None
         if require_bridge or has_real_nats:
@@ -8986,7 +8985,7 @@ async def dispatch_agent_protocol1_outbound(
             steering_seen=result_steering_seen,
             coordination=result_coordination,
         )
-        coordinator = getattr(agent, "_protocol1_custody_coordinator", None) or getattr(
+        coordinator = agent.protocol1.custody_coordinator or getattr(
             bridge, "custody_coordinator", None
         )
         if coordinator is not None:
@@ -9144,7 +9143,7 @@ async def close_suppressed_protocol1_task_if_needed(
     closing the local custody coordinator transitions that record to terminal;
     the team lead's ``_admit_delegated_result`` closes it quietly at debug.
     """
-    if getattr(agent, "_protocol1_work_bridge", None) is None:
+    if agent.protocol1.work_bridge is None:
         return False
     if not (
         isinstance(incoming_content, Task)
@@ -9206,7 +9205,7 @@ async def send_agent_outbound(
 
     msg_header = getattr(message, "msg_header", None)
     effective_route = routing_key or getattr(msg_header, "to_routing_path", None)
-    has_bridge = getattr(agent, "_protocol1_work_bridge", None) is not None
+    has_bridge = agent.protocol1.work_bridge is not None
     if isinstance(message, MessageEnvelope) and await dispatch_protocol1_outbound(
         agent,
         envelope=message,
@@ -9300,7 +9299,7 @@ def _derive_escalation_provenance_meta(
     if sched_id:
         gw_ctx.scheduled_job_id = sched_id
         meta.gateway_context = gw_ctx
-        schedule_store = getattr(agent, "_schedule_store", None)
+        schedule_store = agent.stores.schedule_store
         schedule = schedule_store.get_scheduled_message(sched_id) if schedule_store is not None else None
         if schedule is not None and gw_ctx.task_context is None and gw_ctx.schedule_run is None:
             from custom_agents.schedule_permits import attach_run_permit
@@ -9340,7 +9339,7 @@ def build_agent_protocol1_work_bridge(
     """Build an ``AgentProtocol1WorkBridge`` wired to ``agent``'s direct task admission, custody, and ``host``'s identity."""
 
     try:
-        setattr(agent, "_agent_host", host)
+        agent.protocol1.agent_host = host
     except Exception:  # noqa: BLE001
         pass
     from assistant_gateway.attachments import read_outgoing_attachment_bytes
@@ -9371,7 +9370,7 @@ def build_agent_protocol1_work_bridge(
     replay_ledger = Protocol1ReplayLedger(storage_settings, receiver_scope=replay_scope)
     runtime_name = str(getattr(getattr(host, "profile", None), "runtime", "") or "").strip() or agent_id
     outbox_scope = f"host:{team_id}:{runtime_name}"
-    agent_logger = getattr(agent, "_logger", _LOGGER)
+    agent_logger = (agent.logger or _LOGGER)
     deferred_pool_root_tasks: set[str] = set()
     bridge_holder: list[AgentProtocol1WorkBridge] = []
 
@@ -9414,7 +9413,7 @@ def build_agent_protocol1_work_bridge(
                 reason=CONFIRMATION_TIMEOUT_REASON,
                 reply_target=r_target,
                 reply_id=r_id,
-                launch_id=getattr(getattr(agent, "_worker_launch", None), "launch_id", None),
+                launch_id=getattr(agent.protocol1.worker_launch, "launch_id", None),
             )
 
     async def _send_compensating_handback(tid: str, r_target: str, r_id: str, token: int) -> None:
@@ -9426,7 +9425,7 @@ def build_agent_protocol1_work_bridge(
                 reply_target=r_target,
                 reply_id=r_id,
                 custody_token=token,
-                launch_id=getattr(getattr(agent, "_worker_launch", None), "launch_id", None),
+                launch_id=getattr(agent.protocol1.worker_launch, "launch_id", None),
             )
 
     async def _on_before_custody_confirmed(tid: str) -> bool:
@@ -9440,9 +9439,9 @@ def build_agent_protocol1_work_bridge(
                 and not agent.task_manager.is_terminal_state(info.state)
                 and info.task.parent_task_id is None
                 and info.protocol1_origin != "system_work"
-                and getattr(agent, "_conversation_store", None) is not None
+                and agent.stores.conversation_store is not None
             ):
-                get_turn = getattr(agent._conversation_store, "get_turn_by_task_id", None)
+                get_turn = getattr(agent.stores.conversation_store, "get_turn_by_task_id", None)
                 if callable(get_turn):
                     existing = await _run_task_manager_op(agent.task_manager, get_turn, tid)
                     if existing is None:
@@ -9470,9 +9469,9 @@ def build_agent_protocol1_work_bridge(
         finished_terminal = await finish_terminal_task_after_custody_confirmed(agent, tid)
         fail_stale = _resolve_fail_stale_after_confirm_handler()
         failed_stale = False if finished_terminal else await fail_stale(agent, tid)
-        refresh = getattr(agent, "_refresh_self_agent_state", None)
+        refresh = getattr(agent, "refresh_self_agent_state", None)
         if callable(refresh):
-            should_exit = getattr(agent, "_should_exit", None)
+            should_exit = agent.should_exit
             await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
         if not finished_terminal and not failed_stale:
             on_admitted()
@@ -9509,9 +9508,9 @@ def build_agent_protocol1_work_bridge(
             )
             return
         if terminal_state == ProgressState.FAILED and callable(
-            getattr(agent, "_send_task_error_response", None)
+            getattr(agent, "send_task_error_response", None)
         ):
-            await agent._send_task_error_response(
+            await agent.send_task_error_response(
                 task, header, meta, reason, custody_token=custody_token
             )
             return
@@ -9534,7 +9533,7 @@ def build_agent_protocol1_work_bridge(
     async def _on_confirmed_custody_released(tid: str, reason: str) -> None:
         from custom_agents.protocol1_custody_runtime import CUSTODY_MOVED_RELEASE_REASONS
 
-        if reason in CUSTODY_MOVED_RELEASE_REASONS and getattr(agent, "_custody_release", None) is not None:
+        if reason in CUSTODY_MOVED_RELEASE_REASONS and agent.protocol1.custody_release is not None:
             from custom_agents.custody_loss import release_tasks
 
             release_tasks(agent, (tid,))
@@ -9546,9 +9545,9 @@ def build_agent_protocol1_work_bridge(
         from custom_agents.pending_report_runtime import drop_held_actions_for_custody_loss
 
         drop_held_actions_for_custody_loss(agent, tid, reason=reason)
-        refresh = getattr(agent, "_refresh_self_agent_state", None)
+        refresh = getattr(agent, "refresh_self_agent_state", None)
         if callable(refresh):
-            should_exit = getattr(agent, "_should_exit", None)
+            should_exit = agent.should_exit
             await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
 
     async def _on_takeover_settled_cb(takeover: Any, outcome: str) -> None:
@@ -9602,7 +9601,7 @@ def build_agent_protocol1_work_bridge(
     )
     pending_setup_requests: dict[tuple[str, str], tuple[str, str]] = {}
     try:
-        agent._protocol1_custody_coordinator = custody_coordinator
+        agent.protocol1.custody_coordinator = custody_coordinator
         agent._protocol1_control_coordinator = control_coordinator
         agent._protocol1_host = host
         agent._protocol1_pending_setup_requests = pending_setup_requests
@@ -9631,7 +9630,7 @@ def build_agent_protocol1_work_bridge(
             # CON-3 / FA-5: Refuse admitting new tasks on a draining or winding-down non-lead worker
             # so in-flight PullRunner deliveries NAK back to JetStream instead of hanging drain.
             if not getattr(agent, "is_team_lead", False) and (
-                is_contract_draining(agent) or getattr(agent, "_lease_loss_wind_down", None) is not None
+                is_contract_draining(agent) or agent.protocol1.lease_loss_wind_down is not None
             ):
                 raise DeferDelivery(
                     delay_seconds=1.0,
@@ -9659,8 +9658,8 @@ def build_agent_protocol1_work_bridge(
                     early_stop.stop_id if early_stop is not None else "-",
                 )
                 return await asyncio.to_thread(admit_ledger.record_standalone, replay_admission)
-            # Only pass Step 7a kwargs when _handle_task_request supports them (lightweight test fakes may not).
-            handle_req = agent._handle_task_request
+            # Only pass Step 7a kwargs when handle_task_request supports them (lightweight test fakes may not).
+            handle_req = agent.handle_task_request
             req_kwargs: dict[str, Any] = {
                 "task_request": task_request,
                 "msg_header": envelope.msg_header,
@@ -9697,9 +9696,9 @@ def build_agent_protocol1_work_bridge(
             if (accepts_var_kw or "request_deadline_rule" in param_names) and decoded.deadline_rule:
                 req_kwargs["request_deadline_rule"] = decoded.deadline_rule
             status = await handle_req(**req_kwargs)
-            refresh = getattr(agent, "_refresh_self_agent_state", None)
+            refresh = getattr(agent, "refresh_self_agent_state", None)
             if callable(refresh):
-                should_exit = getattr(agent, "_should_exit", None)
+                should_exit = agent.should_exit
                 await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
             if not isinstance(status, ReplayStatus):
                 raise TypeError(
@@ -10147,7 +10146,7 @@ def build_agent_protocol1_work_bridge(
             return status
 
         # Translate a requester/lead refusal task.answer for a worker credential/signup request
-        # into SecureCredentialCollectionResult so _handle_secure_credential_collection_result
+        # into SecureCredentialCollectionResult so handle_secure_credential_collection_result
         # resumes the waiting specialist with escalation guidance (C32).
         parent_task_info = agent.task_manager.get_task_info(decoded.task_id)
         if _is_waiting_worker_setup_answer(parent_task_info, decoded.task_id, decoded.question_id):
@@ -10573,7 +10572,7 @@ def build_agent_protocol1_work_bridge(
             delegated_repo,
             team_id=team_id,
             decoded=decoded,
-            schedule_store=getattr(agent, "_schedule_store", None),
+            schedule_store=agent.stores.schedule_store,
             logger=agent_logger,
         )
         if decision.should_process:
@@ -10642,7 +10641,7 @@ def build_agent_protocol1_work_bridge(
             provenance = await asyncio.to_thread(
                 verify_report_or_question_holder,
                 team_custody_repo,
-                getattr(agent, "_schedule_store", None),
+                agent.stores.schedule_store,
                 team_id=team_id,
                 task_id=decoded.task_id,
                 sender_agent_id=decoded.sender_agent_id,
@@ -10676,7 +10675,7 @@ def build_agent_protocol1_work_bridge(
                 raise
             return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
         if is_lessons_report and decoded.lessons_envelope is not None:
-            handler = getattr(agent, "_handle_after_action_report", None)
+            handler = getattr(agent, "handle_after_action_report", None)
             lessons_content = decoded.lessons_envelope.msg_content
             if callable(handler) and isinstance(lessons_content, AfterActionReport):
                 if not lessons_content.parent_task_id:
@@ -10832,7 +10831,7 @@ def build_agent_protocol1_work_bridge(
         provenance = await asyncio.to_thread(
             verify_report_or_question_holder,
             team_custody_repo,
-            getattr(agent, "_schedule_store", None),
+            agent.stores.schedule_store,
             team_id=team_id,
             task_id=decoded.task_id,
             sender_agent_id=decoded.sender_agent_id,

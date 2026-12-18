@@ -299,7 +299,7 @@ def _resolve_task_custody_window_and_host_timing(
         if isinstance(raw_window, Mapping):
             custody_window = raw_window
 
-    agent_host = getattr(agent, "_agent_host", None)
+    agent_host = agent.protocol1.agent_host
     last_host_record_at: Optional[datetime] = (
         parse_utc_opt(getattr(agent_host, "last_host_record_at", None))
         if agent_host is not None
@@ -348,7 +348,7 @@ def is_agent_host_cut_off(
         return False
     clock_fn = getattr(agent, "_clock", None)
     moment = _utc(now) if now is not None else _utc(clock_fn() if callable(clock_fn) else utc_now())
-    agent_host = getattr(agent, "_agent_host", None)
+    agent_host = agent.protocol1.agent_host
     if agent_host is not None and hasattr(agent_host, "is_connected"):
         if not bool(agent_host.is_connected):
             last_record = parse_utc_opt(getattr(agent_host, "last_host_record_at", None))
@@ -1099,7 +1099,7 @@ class PendingReportRuntime:
         resolved_outbox_repo = outbox_repository
         resolved_owner_scope = owner_scope
         if resolved_outbox_repo is None and agent is not None:
-            bridge = getattr(agent, "_protocol1_work_bridge", None)
+            bridge = agent.protocol1.work_bridge
             outbox = getattr(bridge, "_outbox", None) if bridge is not None else None
             if outbox is not None:
                 resolved_outbox_repo = getattr(outbox, "repository", None)
@@ -1621,7 +1621,7 @@ async def run_holder_cutoff_pass(
 
     summary: dict[str, Any] = {"checkpoints_emitted": 0, "deadline_actions": []}
     runtime = get_pending_report_runtime(agent)
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     if runtime is None or bridge is None:
         return summary
 
@@ -1808,10 +1808,8 @@ async def _finalize_cutoff_deadline_stop(
     from custom_agents.turn_registry import running_turn_works
 
     command_id = f"cutoff_deadline:{task.task_id}:{task.deadline_at}"
-    stop_reasons = getattr(agent, "_stop_reasons_by_task_id", None)
-    if isinstance(stop_reasons, dict):
-        stop_reasons[task.task_id] = dl_res.reason
-    hold_registry = getattr(agent, "_worker_hold_registry", None)
+    agent.runtime_housekeeping.stop_reasons_by_task_id[task.task_id] = dl_res.reason
+    hold_registry = agent.turn_execution.worker_hold_registry
     if hold_registry is not None and callable(getattr(hold_registry, "mark_stopped", None)):
         hold_registry.mark_stopped(task.task_id)
 
@@ -1845,15 +1843,14 @@ async def _finalize_cutoff_deadline_stop(
             durable=True,
         )
     finally:
-        if isinstance(stop_reasons, dict):
-            still_running = any(
-                work.task_id == task.task_id
-                and work.turn_owner is not None
-                and not work.turn_owner.done()
-                for work in running_turn_works(agent)
-            )
-            if not still_running:
-                stop_reasons.pop(task.task_id, None)
+        still_running = any(
+            work.task_id == task.task_id
+            and work.turn_owner is not None
+            and not work.turn_owner.done()
+            for work in running_turn_works(agent)
+        )
+        if not still_running:
+            agent.runtime_housekeeping.stop_reasons_by_task_id.pop(task.task_id, None)
 
 
 __all__ = [

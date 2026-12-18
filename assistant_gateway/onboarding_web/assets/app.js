@@ -348,7 +348,7 @@ shellState.advancedEnvDefinitions = [
       env: "CRAWL4AI_MCP_SERVER_URL",
       label: "Crawl4AI MCP server URL",
       type: "url",
-      placeholder: "http://crawl4ai:11235/mcp/sse",
+      placeholder: "ws://crawl4ai:11235/mcp/ws",
     },
     {
       key: "postgres_dsn",

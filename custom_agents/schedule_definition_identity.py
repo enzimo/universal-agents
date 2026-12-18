@@ -261,8 +261,8 @@ def refresh_definition_record(
     keeps its saved record so the reviewer sees what was approved. The binding
     and its revision are never touched here.
     """
-    records = agent._schedule_store.worker_records
-    definition = agent._local_team_runtime.resolve_definition(binding.target_agent_type)
+    records = agent.stores.schedule_store.worker_records
+    definition = agent.protocol1.local_team_runtime.resolve_definition(binding.target_agent_type)
     stored: WorkerDefinitionRecordV1 | None = records.get_definition_record(
         binding.schedule_id, binding.team_id
     )

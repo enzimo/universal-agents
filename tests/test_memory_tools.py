@@ -61,7 +61,7 @@ def agent(tmp_path: Path):
             owner_agent_id="agent_manager", owner_agent_name="TeamArchitect", requester_name=owner,
             requester_id=owner, root_task_id=f"task_{conversation_id}", subject_preview="Trip planning",
         )
-    agent._conversation_store = store
+    agent.stores.conversation_store = store
     set_agent_ref(agent)
     yield agent
     set_agent_ref(None)
@@ -81,7 +81,7 @@ def test_every_memory_action_works_on_both_banks(agent, bank) -> None:
     memory_id = created["fact"]["memory_id"]
     if bank == "usermem":
         # The person the task works for, from its signed context.
-        [row] = agent._pinned_memory_repository.list_usermem(canonical_user_id="usr_a")
+        [row] = agent.stores.pinned_memory_repository.list_usermem(canonical_user_id="usr_a")
         assert row.fact_text == "Prefers trains."
 
     # A change names the version it is based on: the record_digest of the fact as read.
@@ -143,7 +143,7 @@ def test_another_requests_change_is_shown_once_then_only_other_fields_are_saved(
     ChangeRequestStore(settings).open(team_id=agent.team_id, request_id="req_other", person_id="usr_a", now=datetime.now(timezone.utc))
     other = MemoryWriter(agent.team_id, ChangeWriter(ChangeWriterKind.REQUEST, request_id="req_other", person_id="usr_a"))
     scope = {"team_id": agent.team_id} if bank == "coremem" else {"canonical_user_id": "usr_a"}
-    replace = getattr(agent._pinned_memory_repository, f"replace_{bank}")
+    replace = getattr(agent.stores.pinned_memory_repository, f"replace_{bank}")
     replace(**scope, memory_id=1, fact_text="Prefers night trains.", writer=other, expected_record_digest=created["record_digest"])
     current = call(memory, action="list", bank=bank)["facts"][0]["record_digest"]
 
@@ -197,8 +197,8 @@ def _make_summary_reviewer(
     reviewer.named_agent_type = MEM_REVIEW_AGENT_TYPE
     reviewer.team_id = agent.team_id
     reviewer.memory_config = dict(agent.memory_config)
-    reviewer._pinned_memory_repository = agent._pinned_memory_repository
-    reviewer._memory_review_store = review_store
+    reviewer.stores.pinned_memory_repository = agent.stores.pinned_memory_repository
+    reviewer.stores.memory_review_store = review_store
     job = review_store.enqueue_review_job(
         owner_team_id=agent.team_id,
         owner_named_agent_type=MEM_REVIEW_AGENT_TYPE,
@@ -255,7 +255,7 @@ def test_memory_summarize_saves_with_audit_log_and_leaves_digest_undo_and_ledger
     )
     # TeamArchitect (even holding fn:memory write and sharing the review store where
     # MemReviewAgent owns the active job) is refused from calling summarize directly (F5, C25).
-    agent._memory_review_store = review_store
+    agent.stores.memory_review_store = review_store
     lead_refused = memory(
         action="summarize",
         bank=bank,
@@ -309,7 +309,7 @@ def test_memory_summarize_saves_with_audit_log_and_leaves_digest_undo_and_ledger
         assert looked_up["facts"][0]["record_digest"] == digest_1
 
         # People's /coremem and /usermem show/list views and audit jobs expose the summary read-only (F5).
-        person_service = PinnedMemoryService(agent._pinned_memory_repository, config=MEMORY_CONFIG, command_origin="manual")
+        person_service = PinnedMemoryService(agent.stores.pinned_memory_repository, config=MEMORY_CONFIG, command_origin="manual")
         person_ctx = PinnedMemoryRequestContext(
             team_id=agent.team_id,
             canonical_user_id="usr_a",
@@ -326,7 +326,7 @@ def test_memory_summarize_saves_with_audit_log_and_leaves_digest_undo_and_ledger
 
         audit_job = enqueue_pinned_memory_audit_job(
             memory_review_store=review_store,
-            pinned_memory_repository=agent._pinned_memory_repository,
+            pinned_memory_repository=agent.stores.pinned_memory_repository,
             team_id=agent.team_id,
             named_agent_type=MEM_REVIEW_AGENT_TYPE,
             agent_id=reviewer.id,
@@ -429,8 +429,8 @@ def test_memory_summarize_refuses_without_matching_fact_summary_job_or_edited_te
         other_person_reviewer.named_agent_type = MEM_REVIEW_AGENT_TYPE
         other_person_reviewer.team_id = agent.team_id
         other_person_reviewer.memory_config = dict(agent.memory_config)
-        other_person_reviewer._pinned_memory_repository = agent._pinned_memory_repository
-        other_person_reviewer._memory_review_store = reviewer._memory_review_store
+        other_person_reviewer.stores.pinned_memory_repository = agent.stores.pinned_memory_repository
+        other_person_reviewer.stores.memory_review_store = reviewer.stores.memory_review_store
         set_agent_ref(other_person_reviewer)
         cross_person = memory(
             action="summarize",
@@ -614,7 +614,7 @@ def test_memory_logs_unexpected_store_fault_at_error_level_with_exc_info(agent, 
         bank="coremem",
         facts=[{"memory_id": 1, "record_digest": "a" * 64, "fact_text": "Long fact " + ("Q" * 420)}],
     )
-    reviewer._pinned_memory_repository = _BrokenRepo()
+    reviewer.stores.pinned_memory_repository = _BrokenRepo()
     set_agent_ref(reviewer)
     try:
         with caplog.at_level(logging.WARNING, logger="custom_tools.providers.memory"):
@@ -707,7 +707,7 @@ def test_topic_tag_limits_apply_to_agent_tools_before_any_write(agent) -> None:
                               ([f"tag-{i}" for i in range(21)], "between 1 and 20")):
             refused = call(topic_tags, action=action, conversation_id="conv_mine", tags=tags, **fields)
             assert message in refused["error"]
-    store = agent._conversation_store
+    store = agent.stores.conversation_store
     assert store.list_thread_tags("conv_mine") == []
     assert store.list_turn_tags(conversation_id="conv_mine", turn_index=2) == []
 

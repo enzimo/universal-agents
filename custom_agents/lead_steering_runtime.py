@@ -27,7 +27,6 @@ import contextlib
 import functools
 import logging
 import threading
-import weakref
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
@@ -50,10 +49,7 @@ _LOGGER = logging.getLogger(__name__)
 _OPEN_LEAD_DECISION_STATES = ACTIVE_HOLD_SESSION_STATES
 _RECOVERY_WAKE_STATES = frozenset({STEERING_STATE_WITH_LEAD})
 
-_FALLBACK_COORDINATORS: weakref.WeakKeyDictionary[Any, LeadSteeringTurnCoordinator] = (
-    weakref.WeakKeyDictionary()
-)
-_FALLBACK_LOCK = threading.Lock()
+_COORDINATOR_INIT_LOCK = threading.Lock()
 
 
 async def _run_tm_op(manager: Any, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -143,29 +139,16 @@ class LeadSteeringTurnCoordinator:
 def get_lead_steering_coordinator(agent: Any) -> LeadSteeringTurnCoordinator:
     """Return the per-agent ``LeadSteeringTurnCoordinator``, creating it on first use."""
 
-    existing = getattr(agent, "_lead_steering_coordinator", None)
-    if isinstance(existing, LeadSteeringTurnCoordinator):
+    existing = agent.turn_execution.lead_steering_coordinator
+    if existing is not None:
         return existing
-    with _FALLBACK_LOCK:
-        existing = getattr(agent, "_lead_steering_coordinator", None)
-        if isinstance(existing, LeadSteeringTurnCoordinator):
+    with _COORDINATOR_INIT_LOCK:
+        existing = agent.turn_execution.lead_steering_coordinator
+        if existing is not None:
             return existing
-        try:
-            cached = _FALLBACK_COORDINATORS.get(agent)
-        except TypeError:
-            cached = None
-        if cached is not None:
-            return cached
         coord = LeadSteeringTurnCoordinator()
-        try:
-            setattr(agent, "_lead_steering_coordinator", coord)
-            return coord
-        except Exception:  # noqa: BLE001
-            try:
-                _FALLBACK_COORDINATORS[agent] = coord
-            except TypeError:
-                pass
-            return coord
+        agent.turn_execution.lead_steering_coordinator = coord
+        return coord
 
 
 def record_lead_steering_decision(
@@ -296,9 +279,9 @@ async def build_turn_steering_instruction(
         if manager is not None and callable(getattr(manager, "get_task_info", None))
         else None
     )
-    rendered_view_sessions = (
-        getattr(agent, "_consumed_turn_guidance_view_sessions", None) or {}
-    ).pop(task_id, frozenset())
+    rendered_view_sessions = agent.turn_execution.consumed_turn_guidance_view_sessions.pop(
+        task_id, frozenset()
+    )
     return await asyncio.to_thread(
         build_lead_steering_context,
         agent,

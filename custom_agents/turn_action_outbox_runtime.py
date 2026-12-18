@@ -54,7 +54,7 @@ from custom_agents.structured_llm_messages import (
 )
 from custom_agents.task_runtime_coordinator import RuntimeBatchInterrupted
 from custom_agents.turn_action_refusal import TurnActionRefused
-from custom_agents.sent_files_runtime import result_with_answer_files
+from custom_agents.answer_files_helpers import result_with_answer_files
 from custom_agents.tool_call_limits import (
     compact_debug_preview as _compact_debug_preview,
 )
@@ -195,7 +195,7 @@ def _comms_message_from_turn_action(self, action: TurnAction) -> Optional[CommsM
         # and a copy of a finished task is dropped), and a reused id would make
         # a new task look like a copy of an earlier one.
         if action.task.task_id:
-            self._logger.info(
+            self.logger.info(
                 "A delegated task gets a generated id instead of the one the model gave. "
                 "event=delegated_task_id_generated agent_id=%s model_task_id=%s",
                 self.id,
@@ -447,7 +447,7 @@ async def _repair_invalid_explicit_suppressed_task_response(
             details=details,
         )
     else:
-        self._logger.warning(
+        self.logger.warning(
             "[%s] event=runtime_repair_anomaly repair_event=task_response_suppression_cleared "
             "summary=%s details=%s",
             self.id,
@@ -486,7 +486,7 @@ async def _mark_suppressed_task_delivery(
             else getattr(incoming_meta, "requester_type", None),
         },
     )
-    conversation_store = getattr(self, "_conversation_store", None)
+    conversation_store = self.stores.conversation_store
     conversation_id = getattr(incoming_meta, "conversation_id", None)
     if conversation_store is None or not conversation_id:
         return
@@ -500,7 +500,7 @@ async def _mark_suppressed_task_delivery(
             delivered_at=now_ts,
         )
     except Exception as exc:
-        self._logger.warning(
+        self.logger.warning(
             "[%s] Failed to mark suppressed task delivery for task %s: %s",
             self.id,
             task.task_id,
@@ -565,7 +565,7 @@ async def _defer_terminal_task_response_for_pending_parent_work(
     answer_preview = _compact_debug_preview(
         outgoing_content.answer or "", max_chars=600
     )
-    self._logger.warning(
+    self.logger.warning(
         "[%s] event=terminal_task_response_deferred task_id=%s action_id=%s "
         "pending_subtasks=%s waiting_on_task_query=%s",
         self.id,
@@ -662,7 +662,7 @@ async def _notify_user_delegated_work_started(
         getattr(parent_info.header, "response_routing_key", "") or ""
     ).strip()
     if not routing_key:
-        self._logger.warning(
+        self.logger.warning(
             "[%s] event=delegation_wait_notification_skipped parent_task_id=%s "
             "reason=missing_gateway_response_route",
             self.id,
@@ -713,7 +713,7 @@ async def _notify_user_delegated_work_started(
 
         await send_agent_outbound(self, message=envelope, routing_key=routing_key)
     except Exception as exc:
-        self._logger.warning(
+        self.logger.warning(
             "[%s] event=delegation_wait_notification_failed parent_task_id=%s "
             "delegated_task_id=%s error=%s",
             self.id,
@@ -958,7 +958,7 @@ async def _end_unpublished_delegation(self: Any, record: Any, exc: Exception) ->
         )
     except Exception:
         # The watchdog's never-published check still ends it later.
-        self._logger.exception(
+        self.logger.exception(
             "Could not stop a delegated task that was never sent. "
             "event=delegated_task_end_failed agent_id=%s task_id=%s subtask_id=%s action_id=%s",
             self.id,
@@ -974,7 +974,7 @@ async def _end_unpublished_delegation(self: Any, record: Any, exc: Exception) ->
             status="dispatched",
             side_effects={PUBLISH_CONFIRMED: PUBLISHED_BY_CLAIM, "publish_confirmed_by_claim": outcome.claimed_by},
         )
-        self._logger.warning(
+        self.logger.warning(
             "A delegated task's publish reported a failure, but a worker took the task, so it "
             "was sent. event=delegated_task_publish_confirmed_by_claim agent_id=%s task_id=%s "
             "subtask_id=%s action_id=%s holder_agent_id=%s error_type=%s",
@@ -987,7 +987,7 @@ async def _end_unpublished_delegation(self: Any, record: Any, exc: Exception) ->
         )
         return True
     if outcome.ended:
-        self._logger.warning(
+        self.logger.warning(
             "A delegated task could not be sent to a worker and was stopped. "
             "event=delegated_task_never_published agent_id=%s task_id=%s subtask_id=%s "
             "action_id=%s attempts=%s error_type=%s",
@@ -1378,7 +1378,7 @@ async def _complete_escalation_task_for_mediation(agent: Any, task_id: str) -> N
         post_write_event="mediation_escalation_complete_post_write_error",
         custody_moved_event="mediation_escalation_complete_custody_moved",
     )
-    schedule_aar = getattr(agent, "_schedule_after_action_report_batch_review", None)
+    schedule_aar = getattr(agent, "schedule_after_action_report_batch_review", None)
     if callable(schedule_aar):
         for batch in outcome.aar_batches:
             await schedule_aar(batch)
@@ -1462,7 +1462,7 @@ async def _execute_turn_action_record(
             record.source_task_id or self._history_task_id_for_content(incoming_content)
         ),
         repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
-        logger=self._logger,
+        logger=self.logger,
         agent_id=self.id,
     )
     _validate_manager_mediated_worker_delegation(self, action)
@@ -1531,8 +1531,8 @@ async def _execute_turn_action_record(
         agent_id=self.id,
         team_id=self.team_id,
         named_agent_type_queue_map=self.named_agent_type_queue_map,
-        agent_id_by_name=self._agent_id_by_name,
-        logger=self._logger,
+        agent_id_by_name=self.runtime_housekeeping.agent_id_by_name,
+        logger=self.logger,
     )
     parsed_comms_snapshot = llm_turn_runtime._parsed_comms_routing_snapshot(comms_message, header)
     if (
@@ -1540,7 +1540,7 @@ async def _execute_turn_action_record(
         and content.task_type == MessageMetaType.REQUEST
         and header.to_routing_path == RoutingType.NULL_ROUTE.value
     ):
-        self._logger.warning(
+        self.logger.warning(
             "[%s] Outbound Task request resolved to NULL_ROUTE before dispatch. parsed=%s structured_tool_input=%s",
             self.id,
             _compact_debug_preview(parsed_comms_snapshot, max_chars=1600),
@@ -1701,7 +1701,7 @@ async def _execute_turn_action_record(
                         expected_offline_until=delegated_expected_offline_until,
                         default_deadline_rule=default_cutoff_rule,
                         read_existing_standin=False,
-                        logger=self._logger,
+                        logger=self.logger,
                     )
                 )
             )
@@ -1807,7 +1807,7 @@ async def _execute_turn_action_record(
                     agent_id=self.id,
                 )
                 if final_review is not None:
-                    self._logger.info(
+                    self.logger.info(
                         "[%s] Suppressing terminal response for bounded final review. task_id=%s attempt=%s",
                         self.id,
                         incoming_content.task_id,
@@ -2055,9 +2055,9 @@ async def _execute_turn_action_record(
                         durable=True,
                     )
                 )
-                if self._conversation_store:
+                if self.stores.conversation_store:
                     await self.task_manager.operations_runtime.run(
-                        self._conversation_store.append_clarification,
+                        self.stores.conversation_store.append_clarification,
                         task_id=parent_task_id,
                         message=f"{content.query_type.value} from {self.name}: {content.message}",
                     )
@@ -2158,7 +2158,7 @@ async def _execute_turn_action_record(
         header=header,
         incoming_header=incoming_header,
         incoming_meta=incoming_meta,
-        logger=self._logger,
+        logger=self.logger,
         agent_id=self.id,
     )
     await self.task_manager.operations_runtime.run(
@@ -2171,7 +2171,7 @@ async def _execute_turn_action_record(
         increment_attempt=True,
     )
     if is_reply_routing_trace_enabled(getattr(self, "debug", None)):
-        self._logger.info(
+        self.logger.info(
             "[%s] event=turn_action_dispatch_prepared action_id=%s action_type=%s "
             "task_id=%s routing_key=%s header_to=%s header_response_routing_key=%s "
             "msg_correlation_id=%s conversation_id=%s gateway_context=%s content=%s "
@@ -2189,7 +2189,7 @@ async def _execute_turn_action_record(
             compact_content_context(content),
             suppress_outbound_dispatch,
         )
-    self._logger.info(
+    self.logger.info(
         f"[agent: {self.name}] Generated runtime action CommsMessage | action_id: {record_id} "
         f"| content Type: {content.__class__.__name__} (id: {content.get_id()}) | to_routing_path: {header.to_routing_path}"
     )
@@ -2207,7 +2207,7 @@ async def _execute_turn_action_record(
     # suppressed answer that finishes the task locally is not held back.
     held_back = suppress_outbound_dispatch and local_finalization_task_id is None
     if suppress_outbound_dispatch:
-        self._logger.info(
+        self.logger.info(
             "[%s] Suppressing outbound dispatch for internal runtime response task_id=%s action_id=%s.",
             self.id,
             getattr(content, "task_id", None),
@@ -2364,7 +2364,7 @@ async def _execute_turn_action_record(
                 incoming_meta=incoming_meta,
             )
         except Exception as exc:
-            self._logger.warning(
+            self.logger.warning(
                 "[%s] Failed to send non-blocking AfterActionReport for task %s: %s",
                 self.id,
                 incoming_content.task_id,
@@ -2500,7 +2500,7 @@ async def _finish_claim_confirmed_delegation(
         status="dispatched",
         side_effects={PUBLISH_CONFIRMED: PUBLISHED_BY_CLAIM, "publish_confirmed_by_claim": holder},
     )
-    self._logger.warning(
+    self.logger.warning(
         "A delegated task's publish reported a failure, but a worker took the task, so it was "
         "sent. event=delegated_task_publish_confirmed_by_claim agent_id=%s task_id=%s subtask_id=%s "
         "action_id=%s holder_agent_id=%s error_type=%s",
@@ -2600,7 +2600,7 @@ async def _finish_claim_confirmed_delegation_or_none(
     try:
         return await _finish_claim_confirmed_delegation(self, record_id=record_id, action=action, exc=exc)
     except Exception:
-        self._logger.exception(
+        self.logger.exception(
             "Could not finish a delegated task a worker already took; the outbox recovery handles it. "
             "event=delegated_task_confirm_failed agent_id=%s action_id=%s",
             self.id,
@@ -2634,7 +2634,7 @@ async def _current_exact_route(
             "Delegated task was not published because its exact target agent is not live."
         )
     if route != routing_key:
-        agent._logger.warning(
+        agent.logger.warning(
             "A named worker answers under a new id; sending the task to its current mailbox. "
             "event=exact_delegation_target_moved agent_id=%s target_agent_name=%s "
             "old_route=%s new_route=%s",
@@ -2689,7 +2689,7 @@ async def _execute_turn_decision_outbox(
             incoming_content,
             source_task_id=source_task_id,
             repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
-            logger=self._logger,
+            logger=self.logger,
             agent_id=self.id,
         )
         action_payload = action.model_dump(mode="json", exclude_none=True)
@@ -2723,7 +2723,7 @@ async def _execute_turn_decision_outbox(
         )
         or source_task_id
     )
-    coordinator = self._runtime_coordinator()
+    coordinator = self.get_runtime_coordinator()
     lease = await self.task_manager.operations_runtime.run(
         coordinator.begin_batch,
         root_task_id=root_task_id,

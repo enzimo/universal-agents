@@ -19,6 +19,7 @@ from typing import Any
 
 import pytest
 
+from custom_agents.agent_runtime_state import AgentTurnExecutionState
 from custom_agents.execution_lanes_runtime import parallel_lanes_with_work
 from custom_agents.lead_steering_runtime import LeadSteeringTurnCoordinator
 from custom_agents.schedule_store import (
@@ -504,10 +505,12 @@ def test_steering_coordinator_clear_backlog_recovery_and_empty_lane_pop(tmp_path
     # parallel_lanes_with_work with <= 1 parallel lane skips priority reordering cleanly.
     fake_agent = SimpleNamespace(
         task_manager=tm,
-        _lead_steering_coordinator=coord,
-        _pending_interrupt_responses=(),
+        turn_execution=AgentTurnExecutionState(
+            lead_steering_coordinator=coord,
+            pending_interrupt_responses=(),
+        ),
         deferred_inbox=None,
-        _runtime_coordinator=lambda: SimpleNamespace(enabled=lambda: False, available=lambda: False),
+        get_runtime_coordinator=lambda: SimpleNamespace(enabled=lambda: False, available=lambda: False),
     )
     lanes = asyncio.run(parallel_lanes_with_work(fake_agent))
     assert lanes == []

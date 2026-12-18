@@ -47,7 +47,7 @@ class AgentProfileService:
             os.replace(temporary, target)
         finally:
             temporary.unlink(missing_ok=True)
-        agent_logger = getattr(self.agent, "_logger", None) or logger
+        agent_logger = self.agent.logger or logger
         agent_logger.info(
             "Updated protected TeamArchitect profile. event=agent_profile_updated team_id=%s agent_id=%s "
             "previous_sha256=%s sha256=%s bytes_written=%s",

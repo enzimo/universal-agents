@@ -109,13 +109,17 @@ def _agent(tmp_path: Path, **overrides) -> SimpleNamespace:
     access = AccessRepository(settings)
     for person, standing in ((ALICE, PersonStanding.ACTIVE), (BOB, PersonStanding.ACTIVE), ("usr_dana", PersonStanding.DISABLED)):
         access.record_person(TeamPersonV1(person_ref=new_person_ref(), team_id=TEAM, person_id=person, standing=standing, changed_at_utc=NOW))
+    from custom_agents.agent_runtime_state import AgentStoreRegistry
+
     values = dict(
         id="lead-1",
         team_id=TEAM,
         is_team_lead=True,
         instance_root=str(layout.root),
         workspace_dir=str(layout.workspaces_dir),
-        _conversation_store=create_conversation_repository(settings, artifacts_dir=layout.conversation_artifacts_dir),
+        stores=AgentStoreRegistry(
+            conversation_store=create_conversation_repository(settings, artifacts_dir=layout.conversation_artifacts_dir),
+        ),
         task_manager=SimpleNamespace(task_archive_repository=create_task_archive_repository(settings), storage_settings=settings),
     )
     values.update(overrides)

@@ -1,6 +1,6 @@
 """An MCP connection's declared credential slot is filled from its account link.
 
-A Crawl4AI-style server over SSE requires ``Authorization: Bearer <token>``.
+A Crawl4AI-style server over WebSocket requires ``Authorization: Bearer <token>``.
 The connection declares a slot; the team's account link names the stored
 credential; discovery and invocation then authenticate, a new broker process
 recovers the same link, and revoking the link stops the next connection.
@@ -8,7 +8,6 @@ recovers the same link, and revoking the link stops the next connection.
 
 from __future__ import annotations
 
-import asyncio
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,50 +43,36 @@ from secure_tool_broker.mcp_runtime import BrokerMCPRuntime
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 from tests.broker_access_support import signed_task_context
-from tests.test_strands_mcp import _MockMcpSseService
+from tests.test_strands_mcp import _MockMcpStreamableHttpService
 
 TOKEN = "synthetic-crawl4ai-token-$not-an-environment-reference"
 NOW = datetime(2026, 9, 24, 12, 0, tzinfo=timezone.utc)
 
 
-def mock_crawl4ai() -> tuple[web.Application, dict, list]:
-    queues: dict[str, asyncio.Queue] = {}
+def mock_crawl4ai() -> tuple[web.Application, list, list]:
+    sessions: list[str] = []
     called: list[str] = []
 
-    async def sse(request):
+    async def ws_handler(request):
         if request.headers.get("Authorization") != f"Bearer {TOKEN}":
             return web.Response(status=401)
-        session_id = str(len(queues) + 1)
-        queue = queues[session_id] = asyncio.Queue()
-        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
-        await response.prepare(request)
-        await response.write(f"event: endpoint\ndata: /messages?session_id={session_id}\n\n".encode())
-        try:
-            while request.transport is not None and not request.transport.is_closing():
-                try:
-                    message = await asyncio.wait_for(queue.get(), 0.1)
-                except TimeoutError:
-                    continue
-                await response.write(f"event: message\ndata: {json.dumps(message)}\n\n".encode())
-        except ConnectionError:
-            pass
-        return response
-
-    async def post(request):
-        if request.headers.get("Authorization") != f"Bearer {TOKEN}":
-            return web.Response(status=401)
-        message = await request.json()
-        if message.get("method") == "tools/call":
-            called.append(message["params"]["name"])
-        result = _MockMcpSseService._response_for(message)
-        if result is not None:
-            await queues[request.query["session_id"]].put(result)
-        return web.Response(status=202)
+        ws = web.WebSocketResponse(protocols=("mcp",))
+        await ws.prepare(request)
+        sessions.append(str(len(sessions) + 1))
+        async for msg in ws:
+            if msg.type != web.WSMsgType.TEXT:
+                continue
+            message = json.loads(msg.data)
+            if message.get("method") == "tools/call":
+                called.append(message["params"]["name"])
+            result = _MockMcpStreamableHttpService._response_for(message)
+            if result is not None:
+                await ws.send_str(json.dumps(result))
+        return ws
 
     app = web.Application()
-    app.router.add_get("/mcp/sse", sse)
-    app.router.add_post("/messages", post)
-    return app, queues, called
+    app.router.add_get("/mcp/ws", ws_handler)
+    return app, sessions, called
 
 
 def prepare(tmp_path: Path, monkeypatch, endpoint: str):
@@ -98,12 +83,11 @@ def prepare(tmp_path: Path, monkeypatch, endpoint: str):
     path = config.save(root / "instance_config.yaml")
     config.authorization.enabled = False
     config.mcp.static_reconciliation.upgrade_mode = "grandfather_current"
-    config.mcp.legacy_sse.enabled = True
     config.mcp.network_policy.allow_loopback = True
     config.agent.external_mcp_servers = [
         {
             "name": "crawl4ai",
-            "transport": "sse",
+            "transport": "websocket",
             "server_url": endpoint,
             "credential_injections": [
                 {
@@ -195,7 +179,8 @@ async def test_linked_account_authenticates_discovery_and_invocation_until_revok
 ) -> None:
     app, queues, called = mock_crawl4ai()
     async with TestServer(app) as server:
-        config, record, store, broker_config = prepare(tmp_path, monkeypatch, str(server.make_url("/mcp/sse")))
+        ws_url = str(server.make_url("/mcp/ws")).replace("http://", "ws://", 1)
+        config, record, store, broker_config = prepare(tmp_path, monkeypatch, ws_url)
         gate = gate_for(config, store)
         runtime = runtime_for(broker_config, gate)
         try:
@@ -260,7 +245,8 @@ async def test_mcp_outdated_link_is_refused_and_discards_cached_clients_while_lo
 
     app, queues, called = mock_crawl4ai()
     async with TestServer(app) as server:
-        config, record, store, broker_config = prepare(tmp_path, monkeypatch, str(server.make_url("/mcp/sse")))
+        ws_url = str(server.make_url("/mcp/ws")).replace("http://", "ws://", 1)
+        config, record, store, broker_config = prepare(tmp_path, monkeypatch, ws_url)
         gate = gate_for(config, store)
         runtime = runtime_for(broker_config, gate)
         caller = BrokerCaller(CALLER_MANAGER)

@@ -36,10 +36,10 @@ with per-process least-privilege user JWTs and real ``InstallationAuthority`` +
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack
-from datetime import datetime, timedelta, timezone
 import json
 import logging
+from contextlib import AsyncExitStack
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
@@ -51,7 +51,9 @@ from assistant_gateway.application.deferred_delivery import (
     GatewayDeferredDeliveryApplication,
     GatewayDeferredDeliverySettings,
 )
-from assistant_gateway.application.delivery_presentation import GatewayDeliveryPresentation
+from assistant_gateway.application.delivery_presentation import (
+    GatewayDeliveryPresentation,
+)
 from assistant_gateway.application.delivery_projection import (
     GatewayDeliveryProjection,
     GatewayDeliveryProjectionSettings,
@@ -77,9 +79,14 @@ from assistant_gateway.application.task_progress import (
     GatewayTaskProgressSettings,
 )
 from assistant_gateway.application.team_commands import GatewayTeamCommandService
-from assistant_gateway.delivery_receipts import build_protocol1_delivery_receipt_dispatch
-from ua_kernel.gateway_domain.sessions import SessionRecord
-from assistant_gateway.message_host import GATEWAY_RUNTIME, GatewayMessageHost, gateway_profile
+from assistant_gateway.delivery_receipts import (
+    build_protocol1_delivery_receipt_dispatch,
+)
+from assistant_gateway.message_host import (
+    GATEWAY_RUNTIME,
+    GatewayMessageHost,
+    gateway_profile,
+)
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
 from assistant_gateway.team_services_client import MessageHostTeamServices
 from assistant_gateway.team_view_tasks import GatewayTeamViewTasks
@@ -89,8 +96,16 @@ from custom_agents.agent_host import (
     lead_host_profile,
     startup_agent_host_profile,
 )
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentTurnExecutionState,
+)
+from custom_agents.runtime_state_store import RuntimeStateStore
 from custom_agents.schedule_store import ScheduleStore, schedule_claim_scope_for_agent
-from custom_agents.stable_agent_identity import agent_host_runtime, resolve_stable_agent_id
+from custom_agents.stable_agent_identity import (
+    agent_host_runtime,
+    resolve_stable_agent_id,
+)
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_messages.contracts.control_v1 import AgentStatusMap
 from custom_messages.contracts.delivery_v1 import UserNotification
@@ -117,9 +132,8 @@ from custom_transport.nats_adapter import (
     NatsTransportConfig,
 )
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.host_keys import load_authority_keys, load_host_keys
-from custom_transport.protocol1.host_runtime import MessageHost
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME, MessageHost
 from custom_transport.protocol1.joining import AUTHORITY_RUNTIME
 from custom_transport.protocol1.live import utc_now
 from custom_transport.protocol1.nats_operator import (
@@ -131,7 +145,7 @@ from custom_transport.protocol1.nats_operator import (
 from docker import message_hosts
 from installation_authority.revocation import AccountBaseClaims, OperatorModeRevoker
 from installation_authority.service import InstallationAuthority
-from ua_kernel.instance_layout import InstanceLayout
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from runtime_settings.transport import QueueSettings
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
@@ -143,18 +157,18 @@ from storage.protocol1_durable_repository import (
     Protocol1DurableOutboxRepository,
 )
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger
-from custom_agents.runtime_state_store import RuntimeStateStore
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 from team_services.custody import TeamCustodyService
 from team_services.process import serve_team
 from team_services.profile import team_services_profile
-from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from team_services.team_view import TeamViewWriter
 from tests.test_nats_operator_auth_and_rotation import (
     _start_operator_nats,
     _stop_proc,
     needs_nats_server,
 )
+from ua_kernel.gateway_domain.sessions import SessionRecord
+from ua_kernel.instance_layout import InstanceLayout
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -330,13 +344,15 @@ def _standin_agent(
         named_agent_type=agent_type,
         is_team_lead=is_team_lead,
         model_fields_set=set(),
-        _worker_launch=None,
+        protocol1=AgentProtocol1Collaborators(
+            worker_launch=None,
+            worker_ready=True,
+        ),
         _recovered_previous_agent_ids=(),
-        _runtime_loop=loop,
+        turn_execution=AgentTurnExecutionState(runtime_loop=loop),
         known_agents=AgentStatusMap(agent_map={}),
         paused=False,
         is_executing=False,
-        _worker_ready=True,
         task_manager=SimpleNamespace(
             runtime_state_store=store,
             operations_runtime=_Ops(),

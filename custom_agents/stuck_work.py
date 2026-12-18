@@ -299,7 +299,7 @@ async def _tell_stuck(agent: Any, finding: StuckFinding, incident: StuckWorkInci
         correlation_id=_notice_id(incident, "stuck"),
         source_task_id=finding.subject_id if finding.subject_kind == "task" else None,
     )
-    agent._logger.warning(
+    agent.logger.warning(
         "Told people that work is stuck. event=stuck_work_notified kind=%s subject_id=%s "
         "incident_id=%s reason=%s person_id=%s administrators=%s chat=%s since=%s detail=%s",
         incident.subject_kind,
@@ -319,7 +319,7 @@ async def _tell_recovered(agent: Any, source: StuckWorkSource, incident: StuckWo
         partial(source.recovery, incident)
     )
     if recovery is None:
-        agent._logger.info(
+        agent.logger.info(
             "Closed stuck work with nothing more to tell: it ended. event=stuck_work_closed_silently "
             "kind=%s subject_id=%s incident_id=%s person_id=%s",
             incident.subject_kind,
@@ -346,7 +346,7 @@ async def _tell_recovered(agent: Any, source: StuckWorkSource, incident: StuckWo
         correlation_id=_notice_id(incident, "recovered"),
         source_task_id=incident.subject_id if incident.subject_kind == "task" else None,
     )
-    agent._logger.info(
+    agent.logger.info(
         "Told people that stuck work is working again. event=stuck_work_recovered kind=%s "
         "subject_id=%s incident_id=%s person_id=%s chat=%s",
         incident.subject_kind,
@@ -429,7 +429,7 @@ async def report_stuck_work(
         try:
             await _record_finding(agent, repository, finding, current, notice_after=notice_after, now=now)
         except Exception:
-            agent._logger.exception(
+            agent.logger.exception(
                 "Could not report stuck work; retrying on the next pass. "
                 "event=stuck_work_report_failed kind=%s subject_id=%s",
                 finding.subject_kind,
@@ -443,7 +443,7 @@ async def report_stuck_work(
                 await _tell_recovered(agent, source, incident)
             await runtime.run(repository.close, incident)
         except Exception:
-            agent._logger.exception(
+            agent.logger.exception(
                 "Could not report recovered work; retrying on the next pass. "
                 "event=stuck_work_recovery_failed kind=%s subject_id=%s incident_id=%s",
                 incident.subject_kind,

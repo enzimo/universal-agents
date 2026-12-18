@@ -15,10 +15,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from ua_kernel.person_roles import PERSON_ROLE_MEMBER
-from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.message_host import gateway_profile
-from custom_agents import agent_requests
+from custom_agents import agent_requests, subtask_watchdog_runtime
 from custom_agents.agent_host import (
     LEAD_HOST_RUNTIME,
     AgentProcessHost,
@@ -27,32 +25,46 @@ from custom_agents.agent_host import (
     startup_agent_host_profile,
 )
 from custom_agents.live_controls import LIVE_CONTROL_HANDLERS
-from custom_agents.protocol1_control_work import DecodedTaskSteer, Protocol1ControlCoordinator
+from custom_agents.protocol1_control_work import (
+    DecodedTaskSteer,
+    Protocol1ControlCoordinator,
+)
 from custom_agents.protocol1_work import create_agent_protocol1_work_bridge
-from custom_agents.requester_waits import INTERRUPT_REQUEST_EVENT, INTERRUPT_WAITS_ON_REQUESTER_KEY
+from custom_agents.requester_waits import (
+    INTERRUPT_REQUEST_EVENT,
+    INTERRUPT_WAITS_ON_REQUESTER_KEY,
+)
 from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskSteeringInterruptRecord
-from custom_messages.enums import MessageMetaType, ProgressState, TaskHistoryImportance, TaskHistoryType
+from custom_messages.enums import (
+    MessageMetaType,
+    ProgressState,
+    TaskHistoryImportance,
+    TaskHistoryType,
+)
 from custom_transport.protocol1.authority_tokens import command_token
 from custom_transport.protocol1.contract_files import transport as contract_transport
-from custom_transport.protocol1.host_runtime import MessageHost
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME, MessageHost
 from custom_transport.protocol1.ids import new_message_id
 from installation_authority.queues import QueueTopology
 from installation_authority.service import AUTHORITY_RUNTIME
-from ua_kernel.instance_layout import InstanceLayout
+from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 from team_services.process import (
     serve_team,
     team_operations,
 )
 from team_services.profile import team_services_profile
-from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from tests.test_live_team_services import (
     DEFAULT_PARTITION_COUNT,
     TEAM,
@@ -65,7 +77,8 @@ from tests.test_live_team_services import (
     until_team_services_serve,
 )
 from tests.test_turn_action_outbox import _make_agent, _make_task_manager
-from custom_agents import subtask_watchdog_runtime
+from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.person_roles import PERSON_ROLE_MEMBER
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -192,7 +205,7 @@ async def test_status_reply_while_approval_resumes_a_long_turn(
         worker.task_manager.update_main_task_state(
             task.task_id, ProgressState.WAITING, now_utc.isoformat()
         )
-        worker._interrupted_turn_sessions[task.task_id] = SimpleNamespace(
+        worker.turn_execution.interrupted_turn_sessions[task.task_id] = SimpleNamespace(
             task_id=task.task_id,
             interrupts=[TaskSteeringInterruptRecord(interrupt_id="approval", name="ask", reason={"q": "proceed?"})],
             steering_id="ask_live_1",
@@ -237,11 +250,11 @@ async def test_status_reply_while_approval_resumes_a_long_turn(
         )
 
         async def held_resume(task_id):
-            worker._pending_interrupt_responses.pop(task_id, None)
+            worker.turn_execution.pending_interrupt_responses.pop(task_id, None)
             entered.set()
             await release.wait()
 
-        object.__setattr__(worker, "_resume_interrupted_task_turn", held_resume)
+        object.__setattr__(worker, "resume_interrupted_task_turn", held_resume)
         root = Task(task_id="root", task_type=MessageMetaType.REQUEST)
         requester.task_manager.add_task(root, MessageHeader(from_agent_id="gateway"), MessageMeta(),
                                         owner_person_id=ALICE_ID)
@@ -293,7 +306,7 @@ async def test_status_reply_while_approval_resumes_a_long_turn(
             agent_role="worker",
             inbox_ready=lambda: True,
         )
-        worker._protocol1_work_bridge = worker_bridge
+        worker.protocol1.work_bridge = worker_bridge
         bridge_task = asyncio.create_task(worker_bridge.run(worker_msg_host, bridge_stop))
 
         try:
@@ -355,7 +368,7 @@ async def test_status_reply_while_approval_resumes_a_long_turn(
             if bridge_task is not None:
                 with suppress(asyncio.CancelledError):
                     await asyncio.wait_for(bridge_task, timeout=10)
-            continuation = getattr(worker, "_pending_work_task", None)
+            continuation = worker.pending_work.task
             if continuation is not None:
                 await asyncio.wait_for(asyncio.gather(continuation, return_exceptions=True), 5)
             await worker_host.stop()

@@ -1409,6 +1409,7 @@ def test_c20_wrong_team_raises_and_expired_pending_sign_runs_failure_handler(tmp
     """C20: Wrong team still raises IdentityError immediately; an expired pending_sign task.result
     exposes its body via body_dict() so handle_agent_outbox_expired records failure and notifies person."""
 
+    from custom_agents.agent_runtime_state import AgentTurnExecutionState
     from custom_agents.protocol1_work import handle_agent_outbox_expired
     from custom_agents.task_manager import TaskManager
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
@@ -1448,7 +1449,13 @@ def test_c20_wrong_team_raises_and_expired_pending_sign_runs_failure_handler(tmp
         owner_person_id="alice",
     )
     tm.update_main_task_state(body["task_id"], ProgressState.IN_PROGRESS, format_timestamp(expired_now))
-    fake_agent = SimpleNamespace(id="lead", name="lead", team_id=TEAM, task_manager=tm)
+    fake_agent = SimpleNamespace(
+        id="lead",
+        name="lead",
+        team_id=TEAM,
+        task_manager=tm,
+        turn_execution=AgentTurnExecutionState(),
+    )
 
     clock.advance(60.0)
     expired_res = asyncio.run(outbox.publish_entry(entry.message_id))

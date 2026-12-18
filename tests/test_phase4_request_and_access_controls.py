@@ -587,14 +587,14 @@ async def test_lead_request_control_callers_resolve_short_labels_attach_authorit
         team_id=TEAM_EX,
         is_team_lead=True,
         task_manager=fake_tm,
-        _logger=logging.getLogger("test.lead_callers"),
+        logger=logging.getLogger("test.lead_callers"),
     )
     worker_agent = SimpleNamespace(
         id="worker-1",
         team_id=TEAM_EX,
         is_team_lead=False,
         task_manager=fake_tm,
-        _logger=logging.getLogger("test.worker_caller"),
+        logger=logging.getLogger("test.worker_caller"),
     )
 
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: "person-a")
@@ -851,7 +851,7 @@ async def test_c35_control_task_queue_surfaces_team_services_refusal_note(
         team_id=TEAM_EX,
         is_team_lead=True,
         task_manager=SimpleNamespace(runtime_state_store=store, operations_runtime=_SyncOps(), runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: tid)),
-        _logger=logging.getLogger("test.c35"),
+        logger=logging.getLogger("test.c35"),
     )
     monkeypatch.setattr("custom_tools.providers.task_queue._private_user_scope", lambda _a, **_k: ("person-a", None))
     monkeypatch.setattr("custom_tools.providers.task_queue.verified_context_id", lambda _a: "root-c35")
@@ -1141,7 +1141,7 @@ async def test_f2_lead_request_controls_refuse_cross_request_raw_ids_and_never_h
         team_id=TEAM_EX,
         is_team_lead=True,
         task_manager=fake_tm,
-        _logger=logging.getLogger("test.f2"),
+        logger=logging.getLogger("test.f2"),
     )
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: "person-a")
     ask_calls: list[Any] = []

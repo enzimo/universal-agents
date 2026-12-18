@@ -101,7 +101,7 @@ async def test_explicit_queue_pause_survives_recovery_and_does_not_mask_a_later_
     assert paused["state"] == "paused", paused
     from custom_agents.task_manager import TaskManager
 
-    restored = TaskManager(db_path=agent.task_manager._db_path)
+    restored = TaskManager(db_path=agent.task_manager.db_path)
     restored.set_owner_identity("lead", "Lead", "team", "TeamArchitect")
     assert restored.runtime_snapshot_coordinator.restore_runtime_state()
     agent.task_manager = restored

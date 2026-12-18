@@ -10,7 +10,7 @@ message.
 The test uses real parts end to end: the gateway's own upload storage
 (``assistant_gateway.inbound_attachments``), an Ed25519-signed task context
 for the person, the real admission path
-(``task_message_runtime._handle_task_request``), real SQLite task and
+(``task_message_runtime.handle_task_request``), real SQLite task and
 conversation stores, the lead's real ``DefaultContextEngine`` and the real
 tools. Turn 2 runs in a restarted lead over the same databases, so nothing
 depends on memory kept from turn 1.
@@ -52,16 +52,20 @@ from custom_agents.conversation_store import ConversationStore
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.envelope_v1 import CommsMessage
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
-from ua_kernel.instance_layout import InstanceLayout
 from tests.broker_access_support import (
     forget_task_context_keys,
     signed_task_context,
     use_broker_authority_verifier,
 )
 from tests.task_work_support import use_agent
+from ua_kernel.instance_layout import InstanceLayout
 
 pytestmark = pytest.mark.integration
 
@@ -100,7 +104,11 @@ class _TestUploadDirBlobStore:
         self._uploads_dir = uploads_dir
 
     async def get(self, ref: Any, *, max_bytes: int | None = None) -> bytes:
-        from custom_transport.protocol1.blobs import BlobNotFound, BlobTooLarge, sha256_unpadded
+        from custom_transport.protocol1.blobs import (
+            BlobNotFound,
+            BlobTooLarge,
+            sha256_unpadded,
+        )
 
         wanted = ref.get("sha256") if isinstance(ref, dict) else getattr(ref, "sha256", None)
         if not wanted or not self._uploads_dir.exists():
@@ -116,6 +124,31 @@ class _TestUploadDirBlobStore:
         raise BlobNotFound(f"blob not found: {wanted}")
 
 
+_TEST_AGENT_BLOB_STORES: dict[int, tuple[Any, Any]] = {}
+
+
+def set_test_blob_store(agent: Any, blob_store: Any) -> None:
+    """Register a test blob store for ``agent`` read via ``agent_requests.agent_blob_store`` (C25).
+
+    Leaves ``agent.protocol1.work_bridge`` untouched so Protocol 1 branches stay inactive unless
+    the test explicitly wires a bridge. Cleared after every test by ``tests/conftest.py``.
+    """
+    _TEST_AGENT_BLOB_STORES[id(agent)] = (agent, blob_store)
+
+
+def get_test_blob_store(agent: Any) -> Any:
+    """Return the test blob store registered for ``agent``, if any."""
+    entry = _TEST_AGENT_BLOB_STORES.get(id(agent))
+    if entry is not None and entry[0] is agent:
+        return entry[1]
+    return None
+
+
+def clear_test_blob_stores() -> None:
+    """Clear per-test agent blob store registrations."""
+    _TEST_AGENT_BLOB_STORES.clear()
+
+
 def _lead(tmp_path: Path, layout: InstanceLayout):
     """The team lead as the admission path sees it, with its stores in the instance's task database."""
 
@@ -125,8 +158,8 @@ def _lead(tmp_path: Path, layout: InstanceLayout):
     tasks = TaskManager(db_path=db_path)
     tasks.set_owner_identity("lead", "Lead", TEAM, "TeamArchitect")
     agent = _make_agent(tmp_path, task_manager=tasks, instance_root=str(layout.root))
-    agent._conversation_store = ConversationStore(db_path, artifacts_dir=tmp_path / "conversation_artifacts")
-    agent._blob_store = _TestUploadDirBlobStore(layout.uploads_dir)
+    agent.stores.conversation_store = ConversationStore(db_path, artifacts_dir=tmp_path / "conversation_artifacts")
+    set_test_blob_store(agent, _TestUploadDirBlobStore(layout.uploads_dir))
     agent.supports_image_input = True
     # The engine reads the conversation store it was built with.
     agent._create_context_engine()
@@ -148,7 +181,7 @@ async def _admit(
         root_task_id=task_id,
         request_id=request_context_id(task, conversation_id=conversation_id),
     )
-    await task_message_runtime._handle_task_request(
+    await task_message_runtime.handle_task_request(
         agent,
         task,
         MessageHeader(from_agent_id="gateway", response_routing_key="test_team_gateway_response"),
@@ -167,7 +200,7 @@ async def _answer(agent, task_id: str, answer: str) -> None:
     info = agent.task_manager.get_task_info(task_id)
     info.task.answer = answer
     await finalize_conversation_turn(
-        conversation_store=agent._conversation_store,
+        conversation_store=agent.stores.conversation_store,
         conversation_compactor=None,
         conversation_artifact_offloader=None,
         strands_messages=[],
@@ -212,7 +245,7 @@ async def follow_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _FollowU
             del max_bytes
             return blob_payloads[str(ref["sha256"])]
 
-    lead._blob_store = _BlobStore()
+    set_test_blob_store(lead, _BlobStore())
     await _admit(lead, task_id=FOLLOW_UP, text="How often should I water the plant in that photo?", attachments=[])
     use_agent(lead, FOLLOW_UP)
     return _FollowUp(lead=lead, layout=layout, photo=stored.attachment, upload=stored.local_path)
@@ -220,7 +253,7 @@ async def follow_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _FollowU
 
 def _follow_up_prompt(lead) -> Any:
     info = lead.task_manager.get_task_info(FOLLOW_UP)
-    return lead._context_engine.assemble(
+    return lead.strands_runtime.context_engine.assemble(
         ContextAssemblyRequest(
             incoming_content=info.task,
             incoming_header=info.header,

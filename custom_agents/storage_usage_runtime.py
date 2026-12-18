@@ -275,14 +275,14 @@ def record_manager_usage(agent: Any, *, now: datetime | None = None) -> int | No
 
     stamp = now or datetime.now(timezone.utc)
     layout = current_instance_layout(agent)
-    conversations: ConversationRecords | None = getattr(agent, "_conversation_store", None)
+    conversations: ConversationRecords | None = agent.stores.conversation_store
     task_manager = getattr(agent, "task_manager", None)
     tasks: TaskRecords | None = getattr(task_manager, "task_archive_repository", None)
     storage_settings = getattr(task_manager, "storage_settings", None)
     team_id = str(getattr(agent, "team_id", "") or "")
 
     # Knowledge revision milestone reconciliation runs only when the knowledge base is enabled on this agent (C02).
-    knowledge_repo = getattr(agent, "_knowledge_repository", None)
+    knowledge_repo = agent.stores.knowledge_repository
     if knowledge_repo is not None and storage_settings is not None and team_id:
         try:
             access_repo = AccessRepository(storage_settings)
@@ -364,7 +364,7 @@ def record_manager_usage(agent: Any, *, now: datetime | None = None) -> int | No
 async def storage_usage_loop(agent: Any, *, interval: timedelta = USAGE_INTERVAL) -> None:
     """Measure now and then every ``interval`` until the agent exits; a failed measurement is logged and retried."""
 
-    stop: asyncio.Event = agent._should_exit
+    stop: asyncio.Event = agent.should_exit
     while not stop.is_set():
         try:
             await asyncio.to_thread(record_manager_usage, agent)
@@ -388,7 +388,7 @@ def keep_storage_usage_measured(agent: Any) -> None:
 
     if not getattr(agent, "is_team_lead", False) or not getattr(agent, "team_id", None):
         return
-    if not isinstance(getattr(agent, "_should_exit", None), asyncio.Event):
+    if not isinstance(agent.should_exit, asyncio.Event):
         return  # not a running agent (the loop ends with the agent's exit event)
     key = str(getattr(agent, "id", "") or "")
     running = _LOOPS.get(key)

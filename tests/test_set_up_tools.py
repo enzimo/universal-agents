@@ -32,26 +32,46 @@ import pytest
 from strands.interrupt import InterruptException
 from strands.models.model import Model as _StrandsModel
 
-from custom_agents import access_runtime
+from access_catalog.catalog import CatalogSource
+from access_catalog.instance_tools import write_instance_tool
+from access_control.proposals import ProposalCompiler
+from custom_agents import access_runtime, tool_setup_run_runtime
 from custom_agents.access_workflows import workflow_service_for
-from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker, answer_held
-from custom_agents import tool_setup_run_runtime
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 from custom_agents.runtime_recovery import recover_runtime_after_restart
+from custom_agents.task_human_interaction_blockers import (
+    answer_held,
+    get_human_interaction_blocker,
+)
 from custom_agents.task_manager import TaskManager
+from custom_messages.contracts.access_v2 import (
+    AccessProposalV1,
+    AccessRequestStatus,
+    AccessReviewChoice,
+    ProposedHttpToolV1,
+)
+from custom_messages.contracts.tool_setup_spec_v1 import (
+    ExternalSetupStepV1,
+    ToolSetupSpecV1,
+)
+from custom_messages.enums import ProgressState
 from custom_messages.records.tool_setup_runs import (
     TOOL_SETUP_RUN_KIND,
     TOOL_SETUP_RUN_RESPONSE_KIND,
 )
-from custom_messages.contracts.access_v2 import AccessRequestStatus, AccessReviewChoice
-from custom_messages.enums import ProgressState
-from access_catalog.catalog import CatalogSource
-from access_catalog.instance_tools import write_instance_tool
-from access_control.proposals import ProposalCompiler
-from custom_messages.contracts.access_v2 import AccessProposalV1, ProposedHttpToolV1
-from custom_messages.contracts.tool_setup_spec_v1 import ExternalSetupStepV1, ToolSetupSpecV1
 from custom_tools.providers import access_workflows as workflow_tools
 from custom_tools.providers.tool_setup import set_up_tools
-from tests.access_workflow_support import TEAM, ToolCall, needs_cedar, run_tool, use_signed_contexts
+from tests.access_workflow_support import (
+    TEAM,
+    ToolCall,
+    needs_cedar,
+    run_tool,
+    use_signed_contexts,
+)
 from tests.tool_setup_run_support import (
     MEMBER,
     broker_states,
@@ -117,10 +137,10 @@ async def test_repos_in_github_with_access_and_sign_in_missing(tmp_path: Path, m
     assert lead.task_manager.get_task_info("task-lead").state == ProgressState.WAITING
 
     await decide(lead, request.request_id, AccessReviewChoice.APPROVE)
-    assert not lead._pending_interrupt_responses, "the sign-in still waits"
+    assert not lead.turn_execution.pending_interrupt_responses, "the sign-in still waits"
     await gateway_result(lead, page, "completed", account_label="exampleuser")
 
-    steering = lead._pending_interrupt_responses["task-lead"]
+    steering = lead.turn_execution.pending_interrupt_responses["task-lead"]
     [answer] = steering.interrupt_responses
     assert answer["response"]["kind"] == TOOL_SETUP_RUN_RESPONSE_KIND
     # The record stays, marked, until the paused turn really resumes: the
@@ -197,7 +217,7 @@ async def test_work_a_worker_does_asks_once_for_access_the_team_lead_may_hand_on
 
     [grant] = [store(lead).get(grant_id) for grant_id in store(lead).get_request(request.request_id).grant_ids]
     assert grant.delegation_depth == 1, "the card's hand-on box starts ticked"
-    tool_call.response = lead._pending_interrupt_responses["task-lead"].interrupt_responses[0]["response"]
+    tool_call.response = lead.turn_execution.pending_interrupt_responses["task-lead"].interrupt_responses[0]["response"]
     result = call(lead, [GITHUB], tool_call, agent_type="WebResearchAgent", purpose="triage the GitHub issues")
     [github] = result["tools"]
     assert github["what_happened"][0] == "TeamLead may use GitHub and hand it on to WebResearchAgent's tasks."
@@ -238,7 +258,7 @@ async def test_expired_pages_are_offered_again_and_the_third_expiry_stops(tmp_pa
         await gateway_result(lead, pages[-1], "expired", attempt=attempt)
 
     assert len(sent_pages(lead)) == 3, "no fourth page"
-    tool_call.response = lead._pending_interrupt_responses["task-lead"].interrupt_responses[0]["response"]
+    tool_call.response = lead.turn_execution.pending_interrupt_responses["task-lead"].interrupt_responses[0]["response"]
     result = call(lead, [GITHUB], tool_call)
     assert result["status"] == "not_ready"
     [line] = result["tools"][0]["what_happened"]
@@ -255,7 +275,7 @@ async def test_a_closed_page_stops_the_setup_and_is_not_asked_again(tmp_path: Pa
 
     await gateway_result(lead, github, "declined")
 
-    assert "task-lead" in lead._pending_interrupt_responses, "a closed page ends the wait at once"
+    assert "task-lead" in lead.turn_execution.pending_interrupt_responses, "a closed page ends the wait at once"
     tool_call.response = {"kind": TOOL_SETUP_RUN_RESPONSE_KIND}
     result = call(lead, [GITHUB, "cli:google"], tool_call)
     lines = {tool["tool_id"]: tool["what_happened"] for tool in result["tools"]}
@@ -349,10 +369,9 @@ def _restarted(lead, tmp_path: Path) -> SimpleNamespace:
         **{
             **state,
             "task_manager": manager,
-            "_interrupted_turn_sessions": {},
-            "_pending_interrupt_responses": {},
-            "_pending_work_task": None,
-            "_logger": logging.getLogger("test.set_up_tools.restart"),
+            "pending_work": AgentPendingWorkState(),
+            "turn_execution": AgentTurnExecutionState(),
+            "logger": logging.getLogger("test.set_up_tools.restart"),
             # What restart recovery reads (runtime_recovery.recover_runtime_after_restart).
             "deferred_inbox": SimpleNamespace(
                 stored_team_id=AsyncMock(return_value=None),
@@ -360,9 +379,8 @@ def _restarted(lead, tmp_path: Path) -> SimpleNamespace:
                 restore=AsyncMock(return_value=False),
             ),
             "same_role_runtime_takeover_enabled": False,
-            "_agent_state_store": None,
-            "_recovery_retry_deadline_seconds": lambda: 900.0,
-            "_parse_iso_timestamp": lambda value: datetime.fromisoformat(value) if value else None,
+            "stores": AgentStoreRegistry(agent_state_store=None),
+            "recovery_retry_deadline_seconds": lambda: 900.0,
         }
     )
 
@@ -384,7 +402,7 @@ async def test_a_restart_while_the_answer_waits_for_its_lane_resumes_the_task_wi
     [page] = sent_pages(lead)
     await gateway_result(lead, page, "completed", account_label="exampleuser")
     assert answer_held(get_human_interaction_blocker(lead.task_manager, "task-lead"), lead.id)
-    await asyncio.wait_for(lead._pending_work_task, 2)  # the busy lane never ran the answer
+    await asyncio.wait_for(lead.pending_work.task, 2)  # the busy lane never ran the answer
 
     agent = _restarted(lead, tmp_path)
     with caplog.at_level(logging.WARNING):
@@ -398,7 +416,7 @@ async def test_a_restart_while_the_answer_waits_for_its_lane_resumes_the_task_wi
     assert list(manager.task_state.task_queue) == ["task-lead"]
     note = manager.read_runtime_resume_directive("task-lead")
     assert "Signed in to GitHub as exampleuser" in note and '"status": "ready"' in note
-    assert agent._pending_work_task is None, "startup wakes the drain itself once it is ready"
+    assert agent.pending_work.task is None, "startup wakes the drain itself once it is ready"
 
     # Review C03: a second pass past the pacing window looks again and resumes nothing more.
     reads = []
@@ -422,7 +440,7 @@ async def test_a_denied_access_request_stops_the_setup(tmp_path: Path, monkeypat
 
     await decide(lead, request.request_id, AccessReviewChoice.DENY)
 
-    tool_call.response = lead._pending_interrupt_responses["task-lead"].interrupt_responses[0]["response"]
+    tool_call.response = lead.turn_execution.pending_interrupt_responses["task-lead"].interrupt_responses[0]["response"]
     result = call(lead, [GITHUB], tool_call)
     assert result["status"] == "not_ready"
     assert "The person denied access to GitHub; do not ask again." in result["tools"][0]["what_happened"]
@@ -516,7 +534,7 @@ def _start_call(agent, tool_ids, call_id: str, **kwargs) -> tuple[ToolCall, Inte
 
 
 def _resume_live_setup(agent, tool_ids, tool_call: ToolCall, task_id: str = "task-lead", **kwargs) -> dict:
-    tool_call.response = agent._pending_interrupt_responses[task_id].interrupt_responses[0]["response"]
+    tool_call.response = agent.turn_execution.pending_interrupt_responses[task_id].interrupt_responses[0]["response"]
     return call(agent, tool_ids, tool_call, **kwargs)
 
 
@@ -587,6 +605,10 @@ async def test_a1_c04_set_up_tools_mismatched_retry_supersedes_run_and_closes_wo
     """A1 + C04: a mismatched retry after crash reuses shared cards, supersedes run A, and leaves no open access steps."""
 
     from custom_agents.tool_setup_run_runtime import run_repository
+    from custom_messages.contracts.access_workflow_v2 import (
+        CLOSED_STEP_STATES,
+        WorkflowStepState,
+    )
     from custom_messages.records.tool_setup_runs import (
         PIECE_ACCESS,
         RUN_STOPPED,
@@ -594,7 +616,6 @@ async def test_a1_c04_set_up_tools_mismatched_retry_supersedes_run_and_closes_wo
         STOP_REASON_SUPERSEDED,
         WORK_STEP_ID,
     )
-    from custom_messages.contracts.access_workflow_v2 import CLOSED_STEP_STATES, WorkflowStepState
 
     lead = lead_agent(tmp_path)
     lead.task_manager.get_next_task_to_process()
@@ -701,7 +722,7 @@ async def test_c06_reused_setup_request_resumes_immediately_after_crash_when_wai
 
     # Approving R1 must resume the task IMMEDIATELY inside handle_access_decision (no recovery pass).
     await decide(lead, req1.request_id, AccessReviewChoice.APPROVE)
-    assert "task-lead" in lead._pending_interrupt_responses
+    assert "task-lead" in lead.turn_execution.pending_interrupt_responses
 
 
 @pytest.mark.asyncio
@@ -710,7 +731,10 @@ async def test_c06_reused_request_from_stopped_setup_run_resumes_immediately_via
 ) -> None:
     """C06(b): request_access reusing a still-WAITING request from a stopped setup run resumes immediately on notice."""
 
-    from custom_agents.task_human_interaction_blockers import ACCESS_REQUEST_BLOCKER, clear_human_interaction_blocker
+    from custom_agents.task_human_interaction_blockers import (
+        ACCESS_REQUEST_BLOCKER,
+        clear_human_interaction_blocker,
+    )
     from custom_messages.records.tool_setup_runs import RUN_STOPPED
     from custom_tools.providers.access import request_access
 
@@ -736,11 +760,11 @@ async def test_c06_reused_request_from_stopped_setup_run_resumes_immediately_via
     await decide(lead, reqs[GITHUB].request_id, AccessReviewChoice.DENY)
     assert the_run(lead).status == RUN_STOPPED
     assert store(lead).get_request(reqs["cli:google"].request_id).status is AccessRequestStatus.WAITING
-    assert "task-lead" in lead._pending_interrupt_responses
+    assert "task-lead" in lead.turn_execution.pending_interrupt_responses
 
     # Resumed turn clears the old blocker and calls request_access for Google, reusing its WAITING request R2.
-    lead._pending_interrupt_responses.clear()
-    lead._interrupted_turn_sessions.clear()
+    lead.turn_execution.pending_interrupt_responses.clear()
+    lead.turn_execution.interrupted_turn_sessions.clear()
     clear_human_interaction_blocker(lead.task_manager, "task-lead")
     lead.task_manager.update_main_task_state(
         "task-lead", ProgressState.IN_PROGRESS, datetime.now().isoformat()
@@ -756,7 +780,7 @@ async def test_c06_reused_request_from_stopped_setup_run_resumes_immediately_via
 
     # Approving R2 must resume the task IMMEDIATELY inside handle_access_decision (no recovery pass).
     await decide(lead, reqs["cli:google"].request_id, AccessReviewChoice.APPROVE)
-    assert "task-lead" in lead._pending_interrupt_responses
+    assert "task-lead" in lead.turn_execution.pending_interrupt_responses
 
 
 @pytest.mark.asyncio
@@ -766,6 +790,7 @@ async def test_c10_crash_mid_supersede_is_idempotent_and_preserves_active_steps(
     """C10: a crash during _supersede_orphaned_runs leaves the orphan WAITING and a retry finishes cleanly."""
 
     from custom_agents.tool_setup_run_runtime import run_repository
+    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
     from custom_messages.records.tool_setup_runs import (
         PIECE_ACCESS,
         RUN_STOPPED,
@@ -773,7 +798,6 @@ async def test_c10_crash_mid_supersede_is_idempotent_and_preserves_active_steps(
         STOP_REASON_SUPERSEDED,
         WORK_STEP_ID,
     )
-    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
     from custom_tools.providers import tool_setup as tool_setup_mod
 
     lead = lead_agent(tmp_path)
@@ -856,13 +880,13 @@ async def test_c12_superseded_step_close_retries_conflict_and_defers_orphan_stop
 
     from custom_agents.access_workflows import AccessWorkflowService
     from custom_agents.tool_setup_run_runtime import run_repository
+    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
     from custom_messages.records.tool_setup_runs import (
         RUN_STOPPED,
         RUN_WAITING,
         STOP_REASON_SUPERSEDED,
         WORK_STEP_ID,
     )
-    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
     from storage.access_workflow_repository import WorkflowConflict
 
     # Part 1: transient WorkflowConflict on the first supersede_step attempt is retried and succeeds.
@@ -961,9 +985,12 @@ async def test_f1_crash_after_workflow_submit_before_save_relinks_and_completes_
 ) -> None:
     """F1: reconcile_own_workflow restores own workflow links (base and :retryN keys) for reuse and superseding."""
 
-    from custom_agents.tool_setup_run_runtime import reconcile_own_workflow, run_repository
-    from custom_messages.records.tool_setup_runs import PIECE_ACCESS, WORK_STEP_ID
+    from custom_agents.tool_setup_run_runtime import (
+        reconcile_own_workflow,
+        run_repository,
+    )
     from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
+    from custom_messages.records.tool_setup_runs import PIECE_ACCESS, WORK_STEP_ID
 
     # Case 1a: run saved with workflow_id=None and piece.workflow_step_id=None while its workflow exists in DB.
     lead_a = lead_agent(tmp_path / "case1a")
@@ -1065,6 +1092,7 @@ async def test_f4_concurrent_decisions_during_setup_reuse_and_supersede_never_re
     """F4: concurrent access decisions during set_up_tools reuse/supersede retry conflicts and never open duplicate cards."""
 
     from custom_agents.tool_setup_run_runtime import run_repository
+    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
     from custom_messages.records.tool_setup_runs import (
         DONE,
         PIECE_ACCESS,
@@ -1073,7 +1101,6 @@ async def test_f4_concurrent_decisions_during_setup_reuse_and_supersede_never_re
         STOP_REASON_SUPERSEDED,
         record_access_decision,
     )
-    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
     from tests.tool_setup_run_support import OWNER
 
     # Case 3a: concurrent decision bumps run version during _reuse_run -> save_setup_run_with_retry merges cleanly.
@@ -1228,7 +1255,11 @@ def test_cp4b_unreadable_historical_run_is_ignored_when_starting_new_setup(
 ) -> None:
     """An unreadable historical setup-run row for the task is logged and ignored when starting a fresh set_up_tools call."""
 
-    from custom_messages.records.tool_setup_runs import RUN_FINISHED, RunPieceV1, ToolSetupRunV1
+    from custom_messages.records.tool_setup_runs import (
+        RUN_FINISHED,
+        RunPieceV1,
+        ToolSetupRunV1,
+    )
 
     lead = lead_agent(tmp_path, enabled=False)
     broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
@@ -1322,14 +1353,23 @@ async def test_f1_same_agent_superseding_r2_not_equal_r1_on_shared_access_step_c
     withdraws R1 with SETUP_SUPERSEDED_WITHDRAWAL_REASON (OUTCOME_SETUP_SUPERSEDED),
     blocks step completion until R2 is approved, and completes the step once R2 is approved."""
 
-    from access_control.requests import SETUP_SUPERSEDED_WITHDRAWAL_REASON, is_setup_superseded_withdrawal
-    from custom_agents.access_workflows import OUTCOME_SETUP_SUPERSEDED, workflow_service_for
+    from access_control.requests import (
+        SETUP_SUPERSEDED_WITHDRAWAL_REASON,
+        is_setup_superseded_withdrawal,
+    )
+    from custom_agents.access_workflows import (
+        OUTCOME_SETUP_SUPERSEDED,
+        workflow_service_for,
+    )
+    from custom_messages.contracts.access_workflow_v2 import (
+        WorkflowProgressV2,
+        WorkflowStepState,
+    )
     from custom_messages.records.tool_setup_runs import (
         PIECE_ACCESS,
         RUN_STOPPED,
         STOP_REASON_SUPERSEDED,
     )
-    from custom_messages.contracts.access_workflow_v2 import WorkflowProgressV2, WorkflowStepState
     from storage.access_workflow_repository import WorkflowConflict
     from tests.tool_setup_run_support import OWNER
 

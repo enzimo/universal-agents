@@ -401,7 +401,7 @@ export function createTeamControls({
       tableCell(document, row, "Connection", nameWithNote(document,
         text(connection.connection_name) || text(connection.connection_id) || "Unknown", text(connection.source) || "unknown source"));
       tableCell(document, row, "Status", connectionStatusLabel(connection));
-      tableCell(document, row, "Transport", connection.legacy_sse ? "Legacy SSE" : connection.transport);
+      tableCell(document, row, "Transport", connection.transport);
       // The agent types the server was proposed for; grants decide who may use it.
       tableCell(document, row, "Agents", nameWithNote(document,
         list(connection.target_agent_types).join(", ") || "None requested",

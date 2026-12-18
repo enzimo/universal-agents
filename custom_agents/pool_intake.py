@@ -25,19 +25,19 @@ from custom_agents.lease_loss_wind_down import is_winding_down
 def provider_cooldown_active(agent: Any) -> bool:
     """Whether the worker waits out a model provider's limit (no new work meanwhile)."""
 
-    until = getattr(agent, "_provider_cooldown_until", None)
+    until = agent.pending_work.provider_cooldown_until
     return until is not None and time.monotonic() < until
 
 
 def may_take_pool_task(agent: Any) -> bool:
     """Whether this worker can start a task from its shared queue right now."""
 
-    if not getattr(agent, "_worker_ready", False):
+    if not agent.protocol1.worker_ready:
         return False
     if agent.get_exit_event().is_set() or getattr(agent, "paused", False):
         return False
     # Leaving: a lost launch lease, or the pool controller asked it to drain.
-    if is_winding_down(agent) or getattr(agent, "_pool_draining", False):
+    if is_winding_down(agent) or agent.worker_pool_state.draining:
         return False
     if provider_cooldown_active(agent):
         return False
@@ -47,7 +47,7 @@ def may_take_pool_task(agent: Any) -> bool:
     state = manager.task_state
     if state.current_in_progress_task_id or state.task_queue:
         return False
-    if getattr(agent, "_pending_interrupt_responses", None):
+    if agent.turn_execution.pending_interrupt_responses:
         return False
     if len(agent.deferred_inbox):
         return False

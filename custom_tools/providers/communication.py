@@ -6,9 +6,9 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from strands import tool
 
 from assistant_gateway.attachments import (
-    extract_attachment_paths,
     validate_user_notification_attachments,
 )
+from custom_messages.contracts.attachment_paths import extract_attachment_paths
 from custom_tools.workspace_scope import current_workspace_scope
 from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
 from custom_agents.instance_delivery_context import default_notification_gateway_context
@@ -42,8 +42,8 @@ if TYPE_CHECKING:
 from custom_tools.providers._configuration import (
     _resolve_notify_user_instance_config_path,
 )
+from custom_agents.agent_coroutine_runtime import run_agent_coroutine
 from custom_tools.providers._runtime import (
-    _run_agent_coroutine,
     _schedule_store,
 )
 from custom_agents.schedule_fields import schedule_memory_now
@@ -423,7 +423,7 @@ def notify_user(
         from custom_agents.protocol1_routing import TopologyEdgeNotAllowedError
         from custom_agents.protocol1_work import send_agent_outbound
 
-        _run_agent_coroutine(
+        run_agent_coroutine(
             agent,
             send_agent_outbound(agent, message=envelope, routing_key=routing_key),
         )

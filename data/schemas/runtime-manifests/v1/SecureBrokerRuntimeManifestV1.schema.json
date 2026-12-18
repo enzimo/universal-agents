@@ -82,17 +82,6 @@
       "title": "BrokerMCPConfig",
       "type": "object"
     },
-    "BrokerMCPLegacySSEPolicy": {
-      "properties": {
-        "enabled": {
-          "default": true,
-          "title": "Enabled",
-          "type": "boolean"
-        }
-      },
-      "title": "BrokerMCPLegacySSEPolicy",
-      "type": "object"
-    },
     "BrokerMCPNetworkPolicy": {
       "properties": {
         "allow_loopback": {
@@ -119,9 +108,6 @@
     },
     "BrokerMCPSettings": {
       "properties": {
-        "legacy_sse": {
-          "$ref": "#/$defs/BrokerMCPLegacySSEPolicy"
-        },
         "network_policy": {
           "$ref": "#/$defs/BrokerMCPNetworkPolicy"
         },

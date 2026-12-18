@@ -13,6 +13,8 @@ person, and an agent never exceeds the person it works for.
 import json
 from typing import Any, Optional
 
+from ua_kernel.agent_roles import AgentIdentity
+
 from strands import tool
 
 from access_control.ownership import PRIVATE_READ, RESOURCE_MEMORY_REVIEW, private_access
@@ -34,13 +36,13 @@ def _context() -> tuple[Any, Any]:
         or not getattr(agent, "named_agent_type", None)
     ):
         raise ValueError("An identified team worker is required")
-    store = getattr(agent, "_memory_review_store", None)
+    store = agent.stores.memory_review_store
     if store is None:
         raise ValueError("Memory review store not initialized")
     return agent, store
 
 
-def _task_person(agent: Any) -> Optional[str]:
+def _task_person(agent: AgentIdentity) -> Optional[str]:
     from custom_agents.access_runtime import verified_person_id
 
     return verified_person_id(agent)
@@ -52,7 +54,7 @@ def review_job_person(job: Any) -> Optional[str]:
     return str((job.source_payload or {}).get("canonical_user_id") or "").strip() or None
 
 
-def review_job_in_scope(agent: Any, job: Any, *, action: str = PRIVATE_READ) -> bool:
+def review_job_in_scope(agent: AgentIdentity, job: Any, *, action: str = PRIVATE_READ) -> bool:
     """Whether the task's person may see (read) or resolve (update) this review job."""
 
     return private_access(
@@ -64,7 +66,7 @@ def review_job_in_scope(agent: Any, job: Any, *, action: str = PRIVATE_READ) -> 
     ).allowed
 
 
-def _pending_jobs_for(agent: Any, store: Any, person_id: Optional[str], *, offset: int, count: int) -> list[Any]:
+def _pending_jobs_for(agent: AgentIdentity, store: Any, person_id: Optional[str], *, offset: int, count: int) -> list[Any]:
     """Pending jobs of this team and agent type made for ``person_id``, after the first ``offset`` of them.
 
     Listing compares the job's person directly, the same rule as
@@ -91,7 +93,7 @@ def _pending_jobs_for(agent: Any, store: Any, person_id: Optional[str], *, offse
     return matched[offset : offset + count]
 
 
-def _summary(job: Any, agent: Any) -> dict[str, Any]:
+def _summary(job: Any, agent: AgentIdentity) -> dict[str, Any]:
     return {
         "review_job_id": job.review_job_id,
         "task_id": job.task_id,

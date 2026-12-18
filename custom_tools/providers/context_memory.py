@@ -72,7 +72,7 @@ def list_archived_tasks(limit: int = 10, status: str = "") -> str:
     )
     return json.dumps(
         {
-            "db_path": agent.task_manager._db_path,
+            "db_path": agent.task_manager.db_path,
             "returned": len(archived_tasks),
             "tasks": archived_tasks,
         },
@@ -91,7 +91,7 @@ def list_conversations(limit: int = 10) -> str:
     agent = get_agent_ref()
     if agent is None:
         return json.dumps({"error": "Agent reference not set"})
-    if not getattr(agent, "_conversation_store", None):
+    if not agent.stores.conversation_store:
         return json.dumps({"error": "ConversationStore not initialized"})
 
     current_owner = _current_private_history_owner(agent)
@@ -102,13 +102,13 @@ def list_conversations(limit: int = 10) -> str:
                 "message": "Private conversation history is available only for registered users.",
             }
         )
-    conversations = agent._conversation_store.list_conversations(
+    conversations = agent.stores.conversation_store.list_conversations(
         limit=limit,
         owner_canonical_user_id=current_owner,
     )
     return json.dumps(
         {
-            "db_path": agent.task_manager._db_path,
+            "db_path": agent.task_manager.db_path,
             "returned": len(conversations),
             "conversations": conversations,
         },
@@ -124,14 +124,14 @@ def get_conversation_summary(conversation_id: str) -> str:
     agent = get_agent_ref()
     if agent is None:
         return json.dumps({"error": "Agent reference not set"})
-    if not getattr(agent, "_conversation_store", None):
+    if not agent.stores.conversation_store:
         return json.dumps({"error": "ConversationStore not initialized"})
     denial = _conversation_owner_denial(agent, conversation_id=conversation_id)
     if denial is not None:
         return json.dumps(denial)
 
     return json.dumps(
-        agent._conversation_store.get_conversation_summary(conversation_id),
+        agent.stores.conversation_store.get_conversation_summary(conversation_id),
         default=str,
     )
 
@@ -164,13 +164,13 @@ def get_conversation_turns(
     agent = get_agent_ref()
     if agent is None:
         return json.dumps({"error": "Agent reference not set"})
-    if not getattr(agent, "_conversation_store", None):
+    if not agent.stores.conversation_store:
         return json.dumps({"error": "ConversationStore not initialized"})
     denial = _conversation_owner_denial(agent, conversation_id=conversation_id)
     if denial is not None:
         return json.dumps(denial)
     try:
-        turns = agent._conversation_store.get_conversation_turns(
+        turns = agent.stores.conversation_store.get_conversation_turns(
             conversation_id=conversation_id,
             start_turn=start_turn,
             limit=limit,
@@ -376,7 +376,7 @@ def create_focused_conversation(
     agent = get_agent_ref()
     if agent is None:
         return json.dumps({"error": "Agent reference not set"})
-    if not getattr(agent, "_conversation_store", None):
+    if not agent.stores.conversation_store:
         return json.dumps({"error": "ConversationStore not initialized"})
 
     current_task_id = bound_task_id()
@@ -408,7 +408,7 @@ def create_focused_conversation(
     try:
         selected_indexes = _parse_turn_index_filter(source_turn_indices_json)
         safe_limit = max(1, min(int(max_recent_turns or 8), 25))
-        source_turns = agent._conversation_store.get_conversation_turns(
+        source_turns = agent.stores.conversation_store.get_conversation_turns(
             conversation_id=resolved_source_conversation_id,
             start_turn=1,
             limit=200,
@@ -437,7 +437,7 @@ def create_focused_conversation(
             source_conversation_id=resolved_source_conversation_id,
             selected_turns=selected_turns,
         )
-        synopsis = agent._conversation_store.default_synopsis()
+        synopsis = agent.stores.conversation_store.default_synopsis()
         synopsis["goals"] = [resolved_title]
         synopsis["current_state"] = resolved_summary or summary_markdown
         synopsis["important_facts"] = [
@@ -458,7 +458,7 @@ def create_focused_conversation(
 
         new_conversation_id = _new_conversation_id()
         seed_task_id = new_id("focus_conv_seed")
-        thread = agent._conversation_store.ensure_thread(
+        thread = agent.stores.conversation_store.ensure_thread(
             conversation_id=new_conversation_id,
             team_id=getattr(agent, "team_id", None),
             owner_canonical_user_id=_current_private_history_owner(agent),
@@ -471,7 +471,7 @@ def create_focused_conversation(
             root_task_id=seed_task_id,
             subject_preview=resolved_title[:160],
         )
-        agent._conversation_store.update_thread_compaction(
+        agent.stores.conversation_store.update_thread_compaction(
             new_conversation_id,
             synopsis_json=synopsis,
             synopsis_markdown=summary_markdown,
@@ -485,7 +485,7 @@ def create_focused_conversation(
             },
             latest_task_id=seed_task_id,
         )
-        epoch = agent._conversation_store.create_context_epoch(
+        epoch = agent.stores.conversation_store.create_context_epoch(
             conversation_id=new_conversation_id,
             trigger="focused_conversation_seed",
             through_turn_index=0,
@@ -552,7 +552,7 @@ def get_conversation_context_slice(
     agent = get_agent_ref()
     if agent is None:
         return json.dumps({"error": "Agent reference not set"})
-    if not getattr(agent, "_conversation_store", None):
+    if not agent.stores.conversation_store:
         return json.dumps({"error": "ConversationStore not initialized"})
     denial = _conversation_owner_denial(agent, conversation_id=conversation_id)
     if denial is not None:
@@ -565,7 +565,7 @@ def get_conversation_context_slice(
     safe_start = max(1, int(start_turn or 1))
     safe_limit = max(1, min(int(limit or 10), 50))
     try:
-        rows = agent._conversation_store.get_conversation_turns(
+        rows = agent.stores.conversation_store.get_conversation_turns(
             conversation_id=conversation_id,
             start_turn=safe_start,
             limit=safe_limit + 1,
@@ -622,8 +622,8 @@ def get_context_status() -> str:
     )
     conversation_id = getattr(getattr(task_info, "meta", None), "conversation_id", None)
     latest_epoch = None
-    if conversation_id and getattr(agent, "_conversation_store", None):
-        latest_epoch = agent._conversation_store.get_latest_context_epoch(
+    if conversation_id and agent.stores.conversation_store:
+        latest_epoch = agent.stores.conversation_store.get_latest_context_epoch(
             conversation_id
         )
     return json.dumps(
@@ -656,9 +656,7 @@ def compact_conversation_context(
     agent = get_agent_ref()
     if agent is None:
         return json.dumps({"error": "Agent reference not set"})
-    if not getattr(agent, "_conversation_store", None) or not getattr(
-        agent, "_conversation_compactor", None
-    ):
+    if not agent.stores.conversation_store or not agent.stores.conversation_compactor:
         return json.dumps(
             {"error": "Conversation context components are not initialized"}
         )
@@ -687,18 +685,18 @@ def compact_conversation_context(
     if denial is not None:
         return json.dumps(denial)
     try:
-        result = agent._conversation_compactor.compact_if_needed(
-            store=agent._conversation_store,
+        result = agent.stores.conversation_compactor.compact_if_needed(
+            store=agent.stores.conversation_store,
             conversation_id=resolved_conversation_id,
             latest_request_text="",
             exclude_task_id=current_task_id,
         )
         if not getattr(result, "compacted", False) and reason == "manual":
             thread = (
-                agent._conversation_store.get_thread(resolved_conversation_id) or {}
+                agent.stores.conversation_store.get_thread(resolved_conversation_id) or {}
             )
             summarized_through = int(thread.get("summarized_through_turn_index") or 0)
-            turns = agent._conversation_store.get_recent_turns(
+            turns = agent.stores.conversation_store.get_recent_turns(
                 resolved_conversation_id,
                 include_pending_delivery=False,
                 after_turn_index=summarized_through,
@@ -710,7 +708,7 @@ def compact_conversation_context(
             )
             if latest_turn > 0:
                 through_turn = summarized_through or latest_turn
-                epoch = agent._conversation_store.create_context_epoch(
+                epoch = agent.stores.conversation_store.create_context_epoch(
                     conversation_id=resolved_conversation_id,
                     trigger="manual",
                     through_turn_index=through_turn,
@@ -739,7 +737,7 @@ def compact_conversation_context(
                         result, "token_estimate", None
                     ),
                     compactor_type=getattr(
-                        agent._conversation_compactor, "compactor_type", None
+                        agent.stores.conversation_compactor, "compactor_type", None
                     ),
                     created_by_agent_id=getattr(agent, "id", None),
                 )
@@ -770,13 +768,13 @@ def list_context_epochs(conversation_id: str, limit: int = 20) -> str:
     agent = get_agent_ref()
     if agent is None:
         return json.dumps({"error": "Agent reference not set"})
-    if not getattr(agent, "_conversation_store", None):
+    if not agent.stores.conversation_store:
         return json.dumps({"error": "ConversationStore not initialized"})
     denial = _conversation_owner_denial(agent, conversation_id=conversation_id)
     if denial is not None:
         return json.dumps(denial)
     try:
-        epochs = agent._conversation_store.list_context_epochs(
+        epochs = agent.stores.conversation_store.list_context_epochs(
             conversation_id, limit=limit
         )
         return json.dumps(
@@ -799,13 +797,13 @@ def get_context_epoch(context_epoch_id: str, mode: str = "summary") -> str:
     agent = get_agent_ref()
     if agent is None:
         return json.dumps({"error": "Agent reference not set"})
-    if not getattr(agent, "_conversation_store", None):
+    if not agent.stores.conversation_store:
         return json.dumps({"error": "ConversationStore not initialized"})
     normalized_mode = (mode or "summary").strip().lower()
     if normalized_mode not in {"summary", "full"}:
         return json.dumps({"error": "mode must be 'summary' or 'full'"})
     try:
-        epoch = agent._conversation_store.get_context_epoch(context_epoch_id)
+        epoch = agent.stores.conversation_store.get_context_epoch(context_epoch_id)
         if not epoch:
             return json.dumps({"error": f"Context epoch {context_epoch_id} not found"})
         denial = _conversation_owner_denial(

@@ -51,6 +51,7 @@ from storage.person_storage_usage_repository import (
 from storage.postgres_connection import DatabaseRow
 from storage.read_only import repositories_are_read_only
 from tests.knowledge_support import BACKENDS, knowledge_storage
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 TEAM = "team_alpha"
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
@@ -175,15 +176,17 @@ def test_measure_team_manager_side_and_record_manager_usage_do_not_create_tables
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
     assert tables == {"sentinel"}
 
-    # record_manager_usage with _knowledge_repository=None must not create knowledge tables either.
+    # record_manager_usage with stores.knowledge_repository=None must not create knowledge tables either.
     agent = SimpleNamespace(
         id="lead_1",
         team_id=TEAM,
         instance_root=str(layout.root),
         workspace_dir=str(layout.workspaces_dir),
-        _knowledge_repository=None,
-        _conversation_store=None,
         task_manager=SimpleNamespace(storage_settings=storage, task_archive_repository=None),
+        stores=AgentStoreRegistry(
+            knowledge_repository=None,
+            conversation_store=None,
+        ),
     )
     record_manager_usage(agent, now=NOW)
     with sqlite3.connect(str(layout.task_database_path)) as conn:
@@ -210,9 +213,11 @@ def test_record_manager_usage_reconciles_knowledge_milestones_when_enabled(tmp_p
         team_id=TEAM,
         instance_root=str(layout.root),
         workspace_dir=str(layout.workspaces_dir),
-        _knowledge_repository=kb_repo,
-        _conversation_store=None,
         task_manager=SimpleNamespace(storage_settings=storage, task_archive_repository=None),
+        stores=AgentStoreRegistry(
+            knowledge_repository=kb_repo,
+            conversation_store=None,
+        ),
     )
     record_manager_usage(agent, now=NOW)
     access = AccessRepository(storage)

@@ -1,6 +1,6 @@
 # HF CLI reference
 
-Reviewed against huggingface-hub 1.28.0. The upstream Apache-2.0 project and guide:
+Reviewed against huggingface-hub 2.8.0. The upstream Apache-2.0 project and guide:
 https://github.com/huggingface/huggingface_hub
 https://huggingface.co/docs/hub/agents-cli
 
@@ -23,4 +23,4 @@ Run `hf <command> --help` when selecting flags; do not run `hf skills add`,
 `hf skills update`, or `hf update` inside managed images. Update the pinned
 package and reviewed shared/bundled skills together through source changes.
 
-Generated upstream skill SHA-256 at review: `31d4fc2d85b39129a520abe359237fc94c71ddf91f448fbeb16071ce96e2e232`.
+Generated upstream skill SHA-256 at review: `954506abf66550248fe4fec383d2b16911ba843f25764f5c1b80570914bc5297`.

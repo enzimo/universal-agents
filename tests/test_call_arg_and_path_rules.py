@@ -199,7 +199,7 @@ def test_plan_folder_checks_matches_collect_and_reports_invalid_sibling(tmp_path
 
 
 def test_shared_attachment_and_ssh_bundle_arg_parsers() -> None:
-    from assistant_gateway.attachments import extract_attachment_paths
+    from custom_messages.contracts.attachment_paths import extract_attachment_paths
 
     paths, err = extract_attachment_paths('[{"path": "a.txt"}, {"path": ""}, {"path": "b.txt"}]')
     assert err is None

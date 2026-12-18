@@ -201,8 +201,6 @@ class MCPConnectionAdministration:
                         else "none"
                     )
                 ),
-                "legacy_sse": record.descriptor.transport
-                == MCPConnectionTransport.LEGACY_SSE,
                 "from_operator_configuration": record.from_operator_configuration,
                 "approval": (
                     record.approval.model_dump(mode="json") if record.approval is not None else None
@@ -227,7 +225,6 @@ class MCPConnectionAdministration:
         exclude_tools: Sequence[str] = (),
         target_agent_types: Sequence[str] = (),
         credential_injections: Sequence[Mapping[str, Any]] = (),
-        allow_legacy_sse: bool = False,
     ) -> MCPConnectionRecordV1:
         """Persist an inert, secret-free remote connection proposal.
 
@@ -239,7 +236,7 @@ class MCPConnectionAdministration:
         actor = acting_agent(agent)
         if not actor.person_id:
             raise PermissionError("Propose MCP connections from a task that works for a person.")
-        normalized_transport = self._proposable_transport(transport, allow_legacy_sse=allow_legacy_sse)
+        normalized_transport = self._proposable_transport(transport)
         normalized_targets = self._target_types(target_agent_types or (actor.agent.agent_type,))
         proposal_nonce = new_id_suffix()
         raw = {
@@ -280,14 +277,12 @@ class MCPConnectionAdministration:
         return record
 
     @staticmethod
-    def _proposable_transport(transport: str, *, allow_legacy_sse: bool) -> MCPConnectionTransport:
+    def _proposable_transport(transport: str) -> MCPConnectionTransport:
         normalized = normalize_mcp_transport(transport)
         if normalized == MCPConnectionTransport.STDIO:
             raise PermissionError(
                 "Agents cannot propose stdio MCP commands; an operator-owned trusted handler is required."
             )
-        if normalized == MCPConnectionTransport.LEGACY_SSE and not allow_legacy_sse:
-            raise PermissionError("Legacy SSE proposals require the operator compatibility policy to be enabled.")
         return normalized
 
     @staticmethod

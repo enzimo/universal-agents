@@ -29,6 +29,7 @@ from storage.schedule_permits import (
     ScheduleMutationOperation,
     build_schedule_mutation_permit,
 )
+from custom_agents.agent_runtime_state import AgentPendingWorkState
 from custom_agents.schedule_store import ScheduleStore, schedule_record_digest
 from custom_messages.contracts.access_v2 import AccessRequestKind, AccessRequestStatus, AccessReviewChoice
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
@@ -80,13 +81,15 @@ def _lead(tmp_path: Path, *, authorization_enabled: bool) -> SimpleNamespace:
     config.authorization.enabled = authorization_enabled
     config.authorization.cedar_binary_path = str(CEDAR_BINARY)
     config_path = config.save(root / "instance_config.yaml")
+    from custom_agents.agent_runtime_state import AgentStoreRegistry
+
     return change_agent(
         config,
         config_path,
         authorization_enabled=authorization_enabled,
-        _schedule_store=ScheduleStore(storage_settings=config.manager_storage_settings),
-        _scheduler_wake=None,
-        _logger=logging.getLogger("test.system_schedule_changes"),
+        stores=AgentStoreRegistry(schedule_store=ScheduleStore(storage_settings=config.manager_storage_settings)),
+        pending_work=AgentPendingWorkState(scheduler_wake=None),
+        logger=logging.getLogger("test.system_schedule_changes"),
     )
 
 
@@ -109,7 +112,7 @@ def _schedule(
         repeat_count=None,
         claim_team_id=TEAM,
     )
-    agent._schedule_store.add(schedule)
+    agent.stores.schedule_store.add(schedule)
     return schedule
 
 
@@ -119,7 +122,7 @@ def _call(agent: Any, tool: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
 
 
 def _stored(agent: Any, schedule_id: str) -> ScheduledMessage | None:
-    return agent._schedule_store.get_scheduled_message(schedule_id)
+    return agent.stores.schedule_store.get_scheduled_message(schedule_id)
 
 
 def _version(agent: Any, schedule_id: str) -> str:
@@ -196,7 +199,7 @@ def test_system_schedule_whose_settings_changed_after_staging_is_refused_before_
         team_id=TEAM,
         candidate=disabled,
     )
-    assert lead._schedule_store.set_enabled("hb_sched_moved", False, system_mutation_permit=permit)
+    assert lead.stores.schedule_store.set_enabled("hb_sched_moved", False, system_mutation_permit=permit)
     call = ToolCall()
     refused = run_apply_change(lead, staged["change_id"], call)
 

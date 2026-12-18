@@ -168,7 +168,7 @@ async def lead(tmp_path: Path, layout: InstanceLayout) -> tuple[Any, _Files]:
 
     kept_page_two = next(
         att
-        for att in TaskAttachments.load(agent.task_manager.get_task_info(TASK), agent._conversation_store).own
+        for att in TaskAttachments.load(agent.task_manager.get_task_info(TASK), agent.stores.conversation_store).own
         if att.attachment_id == page_two.attachment_id
     )
     assert kept_page_two.blob_ref() == page_two.blob_ref()
@@ -310,7 +310,7 @@ async def test_a_worker_can_pass_on_only_the_files_it_was_given(tmp_path: Path, 
     manager = worker.task_manager
     page, photo = _upload(layout, "page one.png"), _upload(layout, "garden plant.png")
     # The worker's task was given the page; Ann's conversation (in its store too) holds the photo.
-    worker._conversation_store.ensure_thread(
+    worker.stores.conversation_store.ensure_thread(
         conversation_id=CONVERSATION,
         team_id=None,
         owner_canonical_user_id=ANN,
@@ -321,7 +321,7 @@ async def test_a_worker_can_pass_on_only_the_files_it_was_given(tmp_path: Path, 
         root_task_id=FIRST,
         subject_preview="What plant is this?",
     )
-    worker._conversation_store.append_turn(
+    worker.stores.conversation_store.append_turn(
         conversation_id=CONVERSATION,
         task_id=FIRST,
         followup_to_task_id=None,

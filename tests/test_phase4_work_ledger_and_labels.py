@@ -777,7 +777,7 @@ async def test_c11_startup_reconciliation_adoption_retirement_and_handback_reaso
         same_role_runtime_takeover_enabled=False,
         task_manager=fake_tm,
         deferred_inbox=fake_deferred,
-        _logger=logging.getLogger("test_c11"),
+        logger=logging.getLogger("test_c11"),
     )
     with caplog.at_level(logging.WARNING):
         await recover_runtime_after_restart(fake_agent)

@@ -22,6 +22,12 @@ from typing import Any, Optional
 import pytest
 
 import custom_agents.task_steering_runtime as task_steering_runtime
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 from custom_agents.delegated_work_runtime import (
     current_holders,
     delegated_tasks,
@@ -83,13 +89,16 @@ def _lead(storage, *, directory: Optional[dict[str, str]] = None, asked_by_name:
         paused=True,
         mid_turn_steering={"enabled": True},
         task_manager=manager,
-        _pending_proactive_task_steering={},
-        _processed_task_steering_ids=set(),
-        _agent_id_by_name=dict(directory or {}),
+        turn_execution=AgentTurnExecutionState(
+            pending_proactive_task_steering={},
+            processed_task_steering_ids=set(),
+        ),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name=dict(directory or {})),
         named_agent_type_queue_map={WORKER_TYPE: f"{TEAM}_{WORKER_TYPE}"},
         team_comms=comms,
-        _protocol1_work_bridge=comms,
-        _logger=logging.getLogger("test.guidance.lead"),
+        protocol1=AgentProtocol1Collaborators(work_bridge=comms),
+        stores=AgentStoreRegistry(),
+        logger=logging.getLogger("test.guidance.lead"),
     )
 
 
@@ -210,12 +219,12 @@ async def test_person_guidance_never_blindly_forwards_to_delegated_subtasks(stor
     )
     assert first == "guidance_applied"
     assert lead.team_comms.steers == []
-    assert [item.guidance_text for item in lead._pending_proactive_task_steering[PARENT]] == [
+    assert [item.guidance_text for item in lead.turn_execution.pending_proactive_task_steering[PARENT]] == [
         "Only vegetarian soups."
     ]
 
     # Duplicate delivery (including after in-memory seen cleared as on restart) stays idempotent.
-    lead._processed_task_steering_ids.clear()
+    lead.turn_execution.processed_task_steering_ids.clear()
     second = await apply_person_task_steer(
         lead,
         task_info=lead.task_manager.get_task_info(PARENT),

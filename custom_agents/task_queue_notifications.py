@@ -45,14 +45,17 @@ async def check_queue_pressure(agent: Any) -> None:
     """Also called by the scheduler so restored and internally created work is covered."""
     if not getattr(agent, "is_team_lead", False):
         return
-    state = agent._queue_pressure_notifications
+    state = agent.protocol1.queue_pressure_notifications
+    if state is None:
+        state = QueuePressureNotifications()
+        agent.protocol1.queue_pressure_notifications = state
     async with state.lock:
         try:
             await _notify_safety_changes(agent)
             await _notify_owners(agent, state)
         except Exception:
             # Accepted work must not be retried because an advisory failed to publish.
-            agent._logger.exception(
+            agent.logger.exception(
                 "Could not publish task queue warning. event=task_queue_warning_failed agent_id=%s",
                 agent.id,
             )
@@ -202,7 +205,7 @@ async def _send_warning(
     from custom_agents.protocol1_work import send_agent_outbound
 
     await send_agent_outbound(agent, message=envelope, routing_key=route)
-    agent._logger.warning(
+    agent.logger.warning(
         "Task queue capacity warning sent. event=task_queue_near_capacity agent_id=%s tracked=%s limit=%s waiting=%s",
         agent.id,
         count,

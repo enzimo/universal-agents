@@ -248,7 +248,7 @@ def build_change_review_resume_directive(response: Mapping[str, Any]) -> str:
 
 
 def _matching_interrupt_session(agent: Any, task_id: str, request_id: str) -> tuple[Any | None, Any | None]:
-    session = getattr(agent, "_interrupted_turn_sessions", {}).get(task_id)
+    session = agent.turn_execution.interrupted_turn_sessions.get(task_id)
     if session is None:
         return None, None
     interrupt = next(
@@ -354,14 +354,9 @@ async def _resume_live_change_review_interrupt(
 ) -> str:
     """Durably persist the recovery directive, then stage the live interrupt answer (Step 8 F6)."""
 
-    from custom_agents.access_request_runtime import (
-        _pending_interrupt_responses,
-        _processed_steering_ids,
-    )
-
     request_id = str(response.get(CHANGE_REVIEW_REQUEST_ID_KEY) or "")
     dedupe_key = f"change_review_resume:{interrupt.interrupt_id}"
-    seen = _processed_steering_ids(agent)
+    seen = agent.turn_execution.processed_task_steering_ids
     if dedupe_key in seen or bool(getattr(session, "resuming", False)):
         logger.info(
             "Ignored duplicate change-review access.decision for a live interrupt already resuming. "
@@ -403,7 +398,7 @@ async def _resume_live_change_review_interrupt(
         },
     )
 
-    current_session = getattr(agent, "_interrupted_turn_sessions", {}).get(task_id)
+    current_session = agent.turn_execution.interrupted_turn_sessions.get(task_id)
     if current_session is None:
         return await _resume_change_review_without_live_turn(
             agent,
@@ -415,7 +410,7 @@ async def _resume_live_change_review_interrupt(
         return "duplicate_live_resume"
 
     current_session.pending_recovery_directive = recovery_directive
-    _pending_interrupt_responses(agent)[task_id] = steering
+    agent.turn_execution.pending_interrupt_responses[task_id] = steering
     seen.add(dedupe_key)
     schedule_pending_work(agent)
     logger.info(
@@ -647,7 +642,7 @@ async def resume_live_change_review_interrupt_if_decided(agent: Any, task_id: st
     from custom_agents.access_request_runtime import _task_lock_for
 
     async with _task_lock_for(agent, task_id):
-        session = getattr(agent, "_interrupted_turn_sessions", {}).get(task_id)
+        session = agent.turn_execution.interrupted_turn_sessions.get(task_id)
         if session is None:
             return False
         interrupt = next(

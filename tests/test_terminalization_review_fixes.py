@@ -6,14 +6,9 @@ asserts the fixed behavior.
 
 from __future__ import annotations
 
-from tests.protocol1_custody_support import (
-    make_decoded_custody_confirmed,
-    make_decoded_custody_moved,
-)
-
 import asyncio
-from datetime import datetime, timedelta, timezone
 import logging
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -21,6 +16,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+import strands_main
 from custom_agents import (
     contract_drain,
     lease_loss_wind_down,
@@ -29,11 +25,17 @@ from custom_agents import (
     task_terminalization_runtime,
     turn_failure_runtime,
 )
-from custom_agents.provider_limits import ProviderLimitExhausted
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentWorkerPoolState,
+)
 from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
 from custom_agents.protocol1_delegation import (
     DecodedCustodyMoved,
 )
+from custom_agents.provider_limits import ProviderLimitExhausted
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_manager_terminalization import (
     MAX_SPACED_TERMINALIZATION_ATTEMPTS,
@@ -43,7 +45,10 @@ from custom_agents.task_manager_terminalization import (
     run_fail_task_sync,
 )
 from custom_messages.contracts.activity_v1 import TaskActivityEvent
-from custom_messages.contracts.delegated_work_v1 import TaskFailureCategory, TaskFailureV1
+from custom_messages.contracts.delegated_work_v1 import (
+    TaskFailureCategory,
+    TaskFailureV1,
+)
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.runtime_snapshot_v3 import (
     TaskTerminalizationRecord,
@@ -66,7 +71,10 @@ from storage.team_custody_repository import (
     STATE_FAILED,
     TeamCustodyRepository,
 )
-import strands_main
+from tests.protocol1_custody_support import (
+    make_decoded_custody_confirmed,
+    make_decoded_custody_moved,
+)
 from tests.test_operator_snapshot_custody import _seed_runtime_task
 from tests.test_terminalization_engine import _setup_task_with_objective
 from tests.test_terminalization_protocol1_custody import (
@@ -158,7 +166,7 @@ async def test_f1_cancelled_and_failed_tasks_with_tombstone_survive_restart_and_
     await task_terminalization_runtime.finish_unarchived_terminal_tasks(
         agent2, _utc(5), spaced_pass=False, notify_failed_requesters=True
     )
-    assert agent2._send_task_error_response.await_count == 0
+    assert agent2.send_task_error_response.await_count == 0
     assert mgr2.get_task_info("task_cancel_1") is None
     assert mgr2.get_task_info("task_failed_tomb") is None
     assert mgr2.get_task_from_db("task_cancel_1")["status"] == ProgressState.CANCELLED
@@ -233,7 +241,7 @@ async def test_f1_failed_task_with_cancelled_custody_row_kept_and_archived_witho
     await task_terminalization_runtime.finish_unarchived_terminal_tasks(
         agent, _utc(10), spaced_pass=False, notify_failed_requesters=True
     )
-    assert agent._send_task_error_response.await_count == 0
+    assert agent.send_task_error_response.await_count == 0
     assert mgr_restart.get_task_info("task_fa01") is None
     assert mgr_restart.get_task_from_db("task_fa01")["status"] == ProgressState.FAILED
 
@@ -295,15 +303,20 @@ async def test_f2_all_five_run_fail_task_callers_skip_reply_for_already_terminal
             team_id=TEAM,
             named_agent_type=TEAM_ARCHITECT_AGENT_TYPE,
             task_manager=mgr,
-            _logger=mgr._logger,
-            _conversation_store=None,
-            _conversation_compactor=None,
-            _conversation_artifact_offloader=None,
-            _conversation_summary_generator=None,
-            _finalize_conversation_turn=AsyncMock(),
-            _notify_context_after_turn=AsyncMock(),
-            _send_task_error_response=AsyncMock(),
-            _recovery_retry_deadline_seconds=lambda: 60.0,
+            logger=mgr.logger,
+            finalize_conversation_turn=AsyncMock(),
+            notify_context_after_turn=AsyncMock(),
+            send_task_error_response=AsyncMock(),
+            recovery_retry_deadline_seconds=lambda: 60.0,
+            stores=AgentStoreRegistry(
+                conversation_store=None,
+                conversation_compactor=None,
+                conversation_artifact_offloader=None,
+                conversation_summary_generator=None,
+            ),
+            protocol1=AgentProtocol1Collaborators(),
+            worker_pool_state=AgentWorkerPoolState(),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(),
         )
 
     # 1. turn_failure_runtime.fail_task_after_turn_error (already cancelled & archived)
@@ -315,8 +328,8 @@ async def test_f2_all_five_run_fail_task_callers_skip_reply_for_already_terminal
     await turn_failure_runtime.fail_task_after_turn_error(
         agent1, "t_turn_err", info1, RuntimeError("turn exploded")
     )
-    assert agent1._send_task_error_response.await_count == 0
-    assert agent1._notify_context_after_turn.await_count == 0
+    assert agent1.send_task_error_response.await_count == 0
+    assert agent1.notify_context_after_turn.await_count == 0
 
     # 2. runtime_recovery.fail_recovered_executing_task (already failed & unarchived)
     _add_task(mgr, "t_stale_rec", response_requested=True)
@@ -327,7 +340,7 @@ async def test_f2_all_five_run_fail_task_callers_skip_reply_for_already_terminal
     await runtime_recovery.fail_recovered_executing_task(
         agent2, info2, now_ts=_utc(1), reason="stale recovery", snapshot_age_seconds=120.0
     )
-    assert agent2._send_task_error_response.await_count == 0
+    assert agent2.send_task_error_response.await_count == 0
 
     # 3. runtime_recovery.discard_runtime_state_for_team_change (concurrently cancelled between check and run_fail_task)
     _add_task(mgr, "t_team_chg", response_requested=True)
@@ -338,9 +351,9 @@ async def test_f2_all_five_run_fail_task_callers_skip_reply_for_already_terminal
     async def _cancel_during_finalize(_info: Any, **_kw: Any) -> None:
         mgr.cancel_task("t_team_chg", "concurrent stop", _utc(2))
 
-    agent3._finalize_conversation_turn = AsyncMock(side_effect=_cancel_during_finalize)
+    agent3.finalize_conversation_turn = AsyncMock(side_effect=_cancel_during_finalize)
     await runtime_recovery.discard_runtime_state_for_team_change(agent3, previous_team_id="old_team")
-    assert agent3._send_task_error_response.await_count == 0
+    assert agent3.send_task_error_response.await_count == 0
 
     # 4. subtask_watchdog_runtime._fail_subtask_and_reconcile_parent (parent cancelled concurrently before run_fail_task)
     _add_task(mgr, "t_parent_4", response_requested=True)
@@ -353,7 +366,7 @@ async def test_f2_all_five_run_fail_task_callers_skip_reply_for_already_terminal
     sub_info4 = mgr.get_task_info("t_sub_4")
     assert sub_info4 is not None
     agent4 = _make_caller_agent()
-    agent4._notify_context_after_turn = AsyncMock(
+    agent4.notify_context_after_turn = AsyncMock(
         side_effect=lambda **_kw: mgr.cancel_task("t_parent_4", "concurrent stop", _utc(3))
     )
     await subtask_watchdog_runtime._fail_subtask_and_reconcile_parent(
@@ -364,7 +377,7 @@ async def test_f2_all_five_run_fail_task_callers_skip_reply_for_already_terminal
         resume_parent=False,
         from_runtime_mailbox=True,
     )
-    assert agent4._send_task_error_response.await_count == 0
+    assert agent4.send_task_error_response.await_count == 0
 
     # 5. subtask_watchdog_runtime._recover_stalled_subtasks (TaskQuery timeout racing cancel)
     _add_task(mgr, "t_query_5", response_requested=True)
@@ -400,10 +413,12 @@ async def test_f2_all_five_run_fail_task_callers_skip_reply_for_already_terminal
         mgr.cancel_task("t_query_5", "concurrent stop", _utc(5))
         return datetime.fromisoformat(ts)
 
-    agent5._parse_iso_timestamp = _parse_and_cancel_concurrently
-    await subtask_watchdog_runtime._recover_stalled_subtasks(agent5)
-    assert agent5._send_task_error_response.await_count == 0
-    assert agent5._notify_context_after_turn.await_count == 0
+    from unittest.mock import patch
+
+    with patch.object(subtask_watchdog_runtime, "parse_iso_timestamp", _parse_and_cancel_concurrently):
+        await subtask_watchdog_runtime._recover_stalled_subtasks(agent5)
+    assert agent5.send_task_error_response.await_count == 0
+    assert agent5.notify_context_after_turn.await_count == 0
 
 
 # ---------------------------------------------------------------------------
@@ -580,7 +595,11 @@ async def test_f4_stale_custody_moved_and_late_refusal_preserve_held_terminal_ta
 
 class _AwaitingHost(TaskManagerTerminalizationMixin):
     def __init__(self) -> None:
-        self._logger = logging.getLogger("f5_test")
+        from custom_agents.task_runtime_state import ArchivedLineageCache, TaskLifecycleCallbackRegistry
+
+        self.logger = logging.getLogger("f5_test")
+        self.lifecycle_callbacks = TaskLifecycleCallbackRegistry()
+        self.archived_lineage = ArchivedLineageCache()
         self.runtime_snapshot_coordinator = SimpleNamespace(_persist_runtime_state=lambda *_a, **_k: None)
 
 
@@ -669,7 +688,7 @@ async def test_f5_late_custody_confirmed_after_awaiting_timeout_emits_closing_re
         ack_wait_seconds=60.0,
     )
     agent = _fake_agent(mgr, agent_id="agent-b")
-    agent._protocol1_work_bridge = SimpleNamespace(custody_coordinator=coord)
+    agent.protocol1.work_bridge = SimpleNamespace(custody_coordinator=coord)
 
     # 4 spaced passes (< 300s) keep it deferred; 5th pass (>= 300s) force-archives and records drop watermark.
     for idx in range(1, MAX_SPACED_TERMINALIZATION_ATTEMPTS):
@@ -787,12 +806,16 @@ async def test_f6_contract_drain_holds_work_for_pending_record_without_rearm_loo
         cause="contract_changed",
     )
     agent = SimpleNamespace(
-        _worker_ready=True,
+        protocol1=AgentProtocol1Collaborators(
+            worker_ready=True,
+            lease_loss_wind_down=wind_down,
+        ),
         task_manager=mgr,
         deferred_inbox=None,
-        _lease_loss_wind_down=wind_down,
         _contract_drain=drain_state,
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     rearmed = {"count": 0}
@@ -833,7 +856,7 @@ async def test_f7_failure_reply_in_flight_refcounted_blocks_concurrent_sweep(
             await allow_finish.wait()
 
     agent = _fake_agent(mgr, agent_id="agent_a")
-    agent._send_task_error_response = _send_error
+    agent.send_task_error_response = _send_error
 
     async def _caller_1() -> None:
         with task_terminalization_runtime.failure_reply_in_flight(agent, "t_race"):
@@ -1144,13 +1167,18 @@ async def test_f14_retried_failure_reply_preserves_provider_limit_failure(
         team_id=TEAM,
         named_agent_type=TEAM_ARCHITECT_AGENT_TYPE,
         task_manager=mgr,
-        _logger=mgr._logger,
-        _conversation_store=None,
-        _conversation_compactor=None,
-        _conversation_artifact_offloader=None,
-        _conversation_summary_generator=None,
-        _notify_context_after_turn=AsyncMock(),
-        _send_task_error_response=_flaky_send,
+        logger=mgr.logger,
+        notify_context_after_turn=AsyncMock(),
+        send_task_error_response=_flaky_send,
+        stores=AgentStoreRegistry(
+            conversation_store=None,
+            conversation_compactor=None,
+            conversation_artifact_offloader=None,
+            conversation_summary_generator=None,
+        ),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     with pytest.raises(RuntimeError, match="transient NATS error"):
@@ -1160,7 +1188,7 @@ async def test_f14_retried_failure_reply_preserves_provider_limit_failure(
     mgr2 = _make_manager(db, owner_id="agent_a")
     assert mgr2.runtime_snapshot_coordinator.restore_runtime_state() is not None
     agent2 = _fake_agent(mgr2, agent_id="agent_a")
-    agent2._send_task_error_response = _flaky_send
+    agent2.send_task_error_response = _flaky_send
 
     await task_terminalization_runtime.finish_unarchived_terminal_tasks(
         agent2, _utc(10), spaced_pass=False, notify_failed_requesters=True
@@ -1246,8 +1274,8 @@ async def test_c16_tombstone_with_held_by_self_stop_requested_custody_still_send
     await task_terminalization_runtime.finish_unarchived_terminal_tasks(
         agent, _utc(5), spaced_pass=False, notify_failed_requesters=True
     )
-    assert agent._send_task_error_response.await_count == 1
-    assert agent._send_task_error_response.await_args.kwargs.get("custody_token") == 4
+    assert agent.send_task_error_response.await_count == 1
+    assert agent.send_task_error_response.await_args.kwargs.get("custody_token") == 4
     assert mgr.get_task_info("task_c16_held") is None
     assert mgr.get_task_from_db("task_c16_held")["status"] == ProgressState.FAILED
 
@@ -1287,7 +1315,7 @@ async def test_c16_cancellation_lookup_error_leaves_requester_notified_false_for
     await task_terminalization_runtime.finish_unarchived_terminal_tasks(
         agent, _utc(5), spaced_pass=False, notify_failed_requesters=True
     )
-    assert agent._send_task_error_response.await_count == 0
+    assert agent.send_task_error_response.await_count == 0
     rec1 = mgr.execution_state.terminalization_records.get("task_c16_store_err")
     assert rec1 is not None and rec1.requester_notified is False
     assert mgr.get_task_info("task_c16_store_err") is not None
@@ -1310,8 +1338,8 @@ async def test_c16_cancellation_lookup_error_leaves_requester_notified_false_for
         agent, _utc(10), spaced_pass=False, notify_failed_requesters=True
     )
     assert seen_fail_closed and all(flag is False for flag in seen_fail_closed)
-    assert agent._send_task_error_response.await_count == 1
-    assert agent._send_task_error_response.await_args.args[0].task_id == "task_c16_store_err"
+    assert agent.send_task_error_response.await_count == 1
+    assert agent.send_task_error_response.await_args.args[0].task_id == "task_c16_store_err"
     assert mgr.get_task_info("task_c16_store_err") is None
 
     # task_c16_fn_err stayed pending with requester_notified=False.
@@ -1324,7 +1352,7 @@ async def test_c16_cancellation_lookup_error_leaves_requester_notified_false_for
     await task_terminalization_runtime.finish_unarchived_terminal_tasks(
         agent, _utc(15), spaced_pass=False, notify_failed_requesters=True
     )
-    assert agent._send_task_error_response.await_count == 2
+    assert agent.send_task_error_response.await_count == 2
     assert mgr.get_task_info("task_c16_fn_err") is None
     assert mgr.get_task_from_db("task_c16_fn_err")["status"] == ProgressState.FAILED
 
@@ -1391,7 +1419,7 @@ async def test_c17_awaiting_timeout_then_later_archive_still_emits_late_custody_
         ack_wait_seconds=60.0,
     )
     agent = _fake_agent(mgr, agent_id="agent-b")
-    agent._protocol1_work_bridge = SimpleNamespace(custody_coordinator=coord)
+    agent.protocol1.work_bridge = SimpleNamespace(custody_coordinator=coord)
 
     # 4 spaced passes (< 300s) advance awaiting_custody_attempts to 4.
     for idx in range(1, MAX_SPACED_TERMINALIZATION_ATTEMPTS):
@@ -1491,7 +1519,7 @@ async def test_c17_late_custody_confirmed_between_awaiting_timeout_and_archive_e
         on_confirmed=_on_confirmed,
         ack_wait_seconds=60.0,
     )
-    agent._protocol1_work_bridge = SimpleNamespace(custody_coordinator=coord)
+    agent.protocol1.work_bridge = SimpleNamespace(custody_coordinator=coord)
 
     for idx in range(1, MAX_SPACED_TERMINALIZATION_ATTEMPTS):
         await task_terminalization_runtime.finish_unarchived_terminal_tasks(
@@ -1517,8 +1545,8 @@ async def test_c17_late_custody_confirmed_between_awaiting_timeout_and_archive_e
         host_connection_class="connected",
     )
     assert outcome == "confirmed"
-    assert agent._send_task_error_response.await_count == 1
-    assert agent._send_task_error_response.await_args.kwargs.get("custody_token") == 10
+    assert agent.send_task_error_response.await_count == 1
+    assert agent.send_task_error_response.await_args.kwargs.get("custody_token") == 10
 
     # Pass N+1 recovers HISTORY and archives without sending a second reply.
     history_should_fail["flag"] = False
@@ -1528,7 +1556,7 @@ async def test_c17_late_custody_confirmed_between_awaiting_timeout_and_archive_e
         spaced_pass=True,
         notify_failed_requesters=True,
     )
-    assert agent._send_task_error_response.await_count == 1
+    assert agent.send_task_error_response.await_count == 1
     assert mgr.get_task_info("t-c17-mid") is None
     assert mgr.get_task_from_db("t-c17-mid")["status"] == ProgressState.FAILED
 

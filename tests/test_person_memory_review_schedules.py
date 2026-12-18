@@ -106,6 +106,7 @@ from tests.system_schedule_kind_support import (
 )
 from tests.team_services_support import checked_reply, stand_in_frame
 from tests.test_internal_improvement_runtime import _Manager
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 INSTANCE = "test"
 TEAM = _Manager.team_id
@@ -310,7 +311,7 @@ def _deliver(world: SimpleNamespace) -> None:
 
 
 def _stored(world: SimpleNamespace) -> dict[str, ScheduledMessage]:
-    store = world.manager._schedule_store
+    store = world.manager.stores.schedule_store
     return {row["schedule_id"]: store.get_scheduled_message(row["schedule_id"]) for row in store.get_all()}
 
 
@@ -323,7 +324,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     people_store.register(TEAM, OLIVE, roles=("owner",))
     people_store.register(TEAM, MIA, roles=("member",))
     people_store.register(TEAM, NOAH, roles=("member",))
-    bound = bind_test_scheduler(monkeypatch, store=manager._schedule_store, team_id=TEAM, people_store=people_store)
+    bound = bind_test_scheduler(monkeypatch, store=manager.stores.schedule_store, team_id=TEAM, people_store=people_store)
     delivery_refs = DeliveryRefs(TEAM, b"p" * 32)
     commands = _InProcessScheduleCommands(bound.schedule_ops)
     yield SimpleNamespace(
@@ -345,7 +346,7 @@ def test_gateway_start_installs_a_pair_owned_by_each_active_person_only(world) -
     expected = {CORE_ID} | {_usermem_id(p) for p in ACTIVE} | {_stale_id(p) for p in ACTIVE}
     assert set(stored) == expected  # nothing for Dora (disabled) or Remy (removed)
     verifier = broker_authority_verifier()
-    schedule_store = world.manager._schedule_store
+    schedule_store = world.manager.stores.schedule_store
     for person in ACTIVE:
         for schedule_id in (_usermem_id(person), _stale_id(person)):
             schedule = stored[schedule_id]
@@ -372,7 +373,7 @@ def test_each_persons_pair_is_delivered_to_their_own_chat(world, caplog) -> None
 
     def route(person: str) -> tuple[Any, ...]:
         session_key = person_maintenance_session_key(person)
-        delivery_ref = world.manager._schedule_store.delivery_ref_of(_usermem_id(person))
+        delivery_ref = world.manager.stores.schedule_store.delivery_ref_of(_usermem_id(person))
         assert delivery_ref == world.delivery_refs.ref(session_key)
         session = world.store.get_session(session_key)
         assert session is not None
@@ -394,7 +395,7 @@ def test_each_persons_pair_is_delivered_to_their_own_chat(world, caplog) -> None
 
 
 def _pause(world: SimpleNamespace, schedule_id: str, person: str) -> None:
-    store = world.manager._schedule_store
+    store = world.manager.stores.schedule_store
     stored = store.get_scheduled_message(schedule_id)
     paused = stored.model_copy(deep=True)
     paused.paused_until = "2030-01-01T00:00:00+00:00"
@@ -417,13 +418,13 @@ def test_ensure_person_memory_review_is_safe_to_repeat_and_keeps_a_pause(world) 
     _deliver(world)
     assert set(_stored(world)) == {_usermem_id(MIA), _stale_id(MIA)}
     _pause(world, _usermem_id(MIA), MIA)
-    before = world.manager._schedule_store.get_scheduled_message(_usermem_id(MIA))
+    before = world.manager.stores.schedule_store.get_scheduled_message(_usermem_id(MIA))
 
     asyncio.run(gateway.ensure_person_schedules(MIA))
     asyncio.run(gateway.ensure_person_schedules(MIA))
     _deliver(world)
 
-    after = world.manager._schedule_store.get_scheduled_message(_usermem_id(MIA))
+    after = world.manager.stores.schedule_store.get_scheduled_message(_usermem_id(MIA))
     assert set(_stored(world)) == {_usermem_id(MIA), _stale_id(MIA)}
     assert (after.paused_until, after.next_fire_at, after.interval_ms) == (
         before.paused_until,
@@ -489,10 +490,12 @@ def test_each_run_prepares_jobs_only_for_its_own_person(world) -> None:
         team_id=TEAM,
         named_agent_type="MemReviewAgent",
         memory_config={"review": {"enabled": True, "stale_conversation_after_seconds": 60}},
-        _memory_review_store=reviews,
-        _conversation_store=conversations,
-        _pinned_memory_repository=pinned,
-        _logger=logging.getLogger("test"),
+        logger=logging.getLogger("test"),
+        stores=AgentStoreRegistry(
+            memory_review_store=reviews,
+            conversation_store=conversations,
+            pinned_memory_repository=pinned,
+        ),
     )
 
     for person in (OLIVE, MIA):

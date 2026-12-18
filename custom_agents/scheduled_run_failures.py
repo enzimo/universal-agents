@@ -94,7 +94,7 @@ class FailingScheduledRuns:
         self.team_id = str(agent.team_id)
         self.problems = problems
         self.incidents = incidents
-        self.store = agent._schedule_store
+        self.store = agent.stores.schedule_store
 
     # -- who and what -------------------------------------------------------------
 
@@ -111,7 +111,7 @@ class FailingScheduledRuns:
         except (IdentityRejected, ValueError):
             run = None
         if run is None or run.schedule_id != problem.schedule_id:
-            self.agent._logger.warning(
+            self.agent.logger.warning(
                 "A scheduled run's saved outcome does not carry a verified identity for its schedule; "
                 "it is not reported. event=scheduled_run_failure_identity_refused schedule_id=%s task_id=%s",
                 problem.schedule_id,
@@ -163,7 +163,7 @@ class FailingScheduledRuns:
             try:
                 finding = self._finding(problem, open_incidents, now)
             except Exception:
-                self.agent._logger.exception(
+                self.agent.logger.exception(
                     "Could not check a failing scheduled job; retrying on the next pass. "
                     "event=scheduled_run_failure_check_failed schedule_id=%s task_id=%s",
                     problem.schedule_id,
@@ -275,7 +275,7 @@ async def report_failing_scheduled_runs(agent: Any, *, now: datetime | None = No
             now=now or datetime.now(timezone.utc),
         )
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "Could not check for failing scheduled jobs; retrying on the next pass. "
             "event=scheduled_run_failure_scan_failed team_id=%s",
             agent.team_id,

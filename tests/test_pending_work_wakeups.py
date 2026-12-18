@@ -33,14 +33,14 @@ async def test_message_saved_during_the_final_empty_check_is_dispatched():
     agent = DrainAgent()
     agent.task_manager.hold.armed = True
     schedule_pending_work(agent)
-    draining = agent._pending_work_task
+    draining = agent.pending_work.task
     await agent.task_manager.hold.until_entered()
     assert agent.is_executing  # the drain holds the slot for its empty check
 
     delivery = scheduled_delivery(agent, "task_child_result")
     await agent.admit_envelope(delivery.envelope)
     assert len(agent.deferred_inbox) == 1
-    assert agent._pending_work_task is draining  # merged into the running drain
+    assert agent.pending_work.task is draining  # merged into the running drain
 
     agent.task_manager.hold.released.set()
     await settled(agent)
@@ -70,7 +70,7 @@ async def test_drain_keeps_the_request_while_another_holder_runs():
     holding, release = asyncio.Event(), asyncio.Event()
 
     async def other_holder():
-        async with agent._execution_scope():
+        async with agent.execution_scope():
             holding.set()
             await release.wait()
 
@@ -79,14 +79,14 @@ async def test_drain_keeps_the_request_while_another_holder_runs():
     agent.task_manager.enqueue_task("task_queued")
     schedule_pending_work(agent)
     await settled(agent)
-    assert agent._pending_work_requested is True
+    assert agent.pending_work.requested is True
     assert agent.task_manager.queue_checks == 0
 
     release.set()
     await holder
     await settled(agent)
     assert agent.task_manager.would_start == ["task_queued"]
-    assert agent._pending_work_requested is False
+    assert agent.pending_work.requested is False
     await close_pending_work(agent)
 
 

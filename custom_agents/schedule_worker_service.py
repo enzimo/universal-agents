@@ -66,7 +66,7 @@ SCHEDULE_NOT_IN_OWNER_SCOPE = "schedule_not_found_in_owner_scope"
 class ScheduleWorkerService:
     def __init__(self, agent: Any) -> None:
         self.agent = agent
-        self.store = agent._schedule_store
+        self.store = agent.stores.schedule_store
         self.launcher = AgentInstantiationService(agent)
 
     def owned_schedule(self, schedule_id: str, *, action: str = PRIVATE_UPDATE) -> Any:

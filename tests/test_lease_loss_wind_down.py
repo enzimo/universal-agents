@@ -11,12 +11,19 @@ from unittest.mock import AsyncMock
 import pytest
 
 import custom_agents.lease_loss_wind_down as wind_down
-from tests.task_work_support import TurnHost, register_turn
 from custom_agents import paused_wait_resume
 from custom_agents import timed_waits as timed_waits_rules
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStrandsRuntimeState,
+    AgentWorkerPoolState,
+)
 from custom_agents.control_runtime import (
     handle_interrupted_turn,
 )
+from custom_agents.protocol1_delegation import DecodedTaskHandback
 from custom_agents.task_human_interaction_blockers import (
     answer_held,
     get_human_interaction_blocker,
@@ -25,11 +32,14 @@ from custom_agents.task_human_interaction_blockers import (
     record_human_interaction_blocker,
 )
 from custom_agents.task_manager import TaskManager
-from custom_agents.protocol1_delegation import DecodedTaskHandback
 from custom_agents.timed_waits import WAIT_TOOL_NAME, timed_wait_record
 from custom_agents.worker_handback_runtime import handle_protocol1_task_handback
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.runtime_snapshot_v3 import TurnActionOutboxRecord
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.contracts.worker_handback_v1 import (
@@ -37,11 +47,11 @@ from custom_messages.contracts.worker_handback_v1 import (
     handback_identity,
     parse_handback_wire_reason,
 )
-from protocol1_durable.durable_receiver import DeliveryRefused
 from custom_messages.enums import MessageMetaType, ProgressState
-from tests.task_work_support import set_agent_ref
+from protocol1_durable.durable_receiver import DeliveryRefused
 from storage.config import resolve_storage_settings
 from storage.worker_handback_repository import WorkerHandbackRepository
+from tests.task_work_support import TurnHost, register_turn, set_agent_ref
 
 NOW = lambda: datetime.now(timezone.utc).isoformat()  # noqa: E731
 
@@ -108,34 +118,43 @@ def _worker(manager, *, inbox=None, wait_seconds=1800.0, monkeypatch=None):
         named_agent_type="WebResearchAgent",
         named_agent_type_queue_map={"TeamArchitect": "team_TeamArchitect"},
         known_agents=SimpleNamespace(
-            agent_map={"lead": SimpleNamespace(is_team_lead=True, named_agent_type="TeamArchitect")}
+            agent_map={"lead": SimpleNamespace(
+                is_team_lead=True,
+                named_agent_type="TeamArchitect",
+                protocol1=AgentProtocol1Collaborators(),
+                worker_pool_state=AgentWorkerPoolState(),
+                runtime_housekeeping=AgentRuntimeHousekeepingState(),
+            )}
         ),
         task_manager=manager,
         team_comms=_Comms(),
-        _protocol1_work_bridge=bridge,
-        deferred_inbox=inbox,
-        _logger=logging.getLogger("test.wind_down"),
-        _stop_reasons_by_task_id={},
-        _stop_reply_owner_counts={},
-        _lease_loss_wind_down=None,
-        _should_exit=asyncio.Event(),
-        _owned_tasks=set(),
-        _strands_agent=None,
-        _worker_launch=SimpleNamespace(
+        protocol1=AgentProtocol1Collaborators(
+            work_bridge=bridge,
+            lease_loss_wind_down=None,
+            worker_launch=SimpleNamespace(
             launch_id="launch_1",
             lease_expires_at_utc=datetime.now(timezone.utc) - timedelta(seconds=5),
         ),
-        _send_task_error_response=AsyncMock(),
+        ),
+        deferred_inbox=inbox,
+        logger=logging.getLogger("test.wind_down"),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(
+            stop_reasons_by_task_id={},
+            stop_reply_owner_counts={},
+        ),
+        should_exit=asyncio.Event(),
+        pending_work=AgentPendingWorkState(owned_tasks=set()),
+        strands_runtime=AgentStrandsRuntimeState(strands_agent=None),
+        send_task_error_response=AsyncMock(),
         exited=False,
     )
     adapter = _Adapter()
     agent.adapter = adapter
-    agent._ensure_nats_transport_adapter = lambda: adapter
-    agent._consume_stop_reason = lambda task_id: agent._stop_reasons_by_task_id.pop(task_id, None)
+    agent.ensure_nats_transport_adapter = lambda: adapter
 
     async def exit_agent():
         agent.exited = True
-        agent._should_exit.set()
+        agent.should_exit.set()
 
     agent.exit_agent = exit_agent
     if monkeypatch is not None:
@@ -197,7 +216,7 @@ def _wind_down_state(**fields) -> wind_down.LeaseLossWindDown:
 
 
 async def _wait_for_exit(agent, timeout=5.0):
-    await asyncio.wait_for(agent._lease_loss_wind_down.task, timeout=timeout)
+    await asyncio.wait_for(agent.protocol1.lease_loss_wind_down.task, timeout=timeout)
 
 
 # --- contract ---------------------------------------------------------------
@@ -244,11 +263,11 @@ async def test_wind_down_hands_back_running_and_unstarted_work_then_exits(
     )
     await _wait_for_exit(agent)
 
-    assert agent._protocol1_work_bridge.pool_stops == 1
+    assert agent.protocol1.work_bridge.pool_stops == 1
     assert turn_cancelled.is_set()
     cancel_spy.assert_not_awaited()
     assert agent.team_comms.sent == []
-    handbacks = {item["task_id"]: item for item in agent._protocol1_work_bridge.handbacks()}
+    handbacks = {item["task_id"]: item for item in agent.protocol1.work_bridge.handbacks()}
     assert set(handbacks) == {"running", "queued"}
     running = handbacks["running"]
     assert running["disposition"] == "interrupted"
@@ -330,7 +349,10 @@ def lead(tmp_path, monkeypatch):
         team_id="team",
         is_team_lead=True,
         task_manager=manager,
-        _logger=logging.getLogger("test.lead"),
+        logger=logging.getLogger("test.lead"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
 
@@ -363,7 +385,10 @@ async def test_lead_rejects_handbacks_it_cannot_attribute(lead):
 def access_storage(tmp_path, monkeypatch):
     """The manager database the access store shares, as in test_access_request_tools."""
 
-    from tests.broker_access_support import forget_task_context_keys, use_broker_authority_verifier
+    from tests.broker_access_support import (
+        forget_task_context_keys,
+        use_broker_authority_verifier,
+    )
 
     forget_task_context_keys()
     use_broker_authority_verifier()
@@ -378,9 +403,17 @@ def test_winding_down_tells_the_agents_record_at_once() -> None:
     from custom_agents.agent_host import agent_record_state
 
     reported: list[tuple[str, bool]] = []
-    agent = SimpleNamespace(id="worker_1", paused=False, is_executing=True, _worker_launch=None,
-                            _logger=logging.getLogger("test.wind_down"), schedule_workers={})
-    agent._report_record_state = lambda: reported.append(agent_record_state(agent))
+    agent = SimpleNamespace(
+        id="worker_1",
+        paused=False,
+        is_executing=True,
+        protocol1=AgentProtocol1Collaborators(worker_launch=None, worker_ready=True),
+        logger=logging.getLogger("test.wind_down"),
+        schedule_workers={},
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+    )
+    agent.report_record_state = lambda: reported.append(agent_record_state(agent))
     original = wind_down.start_owned_task
     wind_down.start_owned_task = lambda *args, **kwargs: None
     try:
@@ -410,11 +443,11 @@ async def test_a_wind_down_for_another_contract_names_that_reason_not_a_lost_lea
             cause=WIND_DOWN_OTHER_CONTRACT)
         await _wait_for_exit(agent)
 
-    handbacks = agent._protocol1_work_bridge.handbacks()
+    handbacks = agent.protocol1.work_bridge.handbacks()
     assert [item["task_id"] for item in handbacks] == ["queued"]
     cause, _detail = parse_handback_wire_reason(str(handbacks[0]["reason"]))
     assert cause == WIND_DOWN_OTHER_CONTRACT
-    failure = agent._send_task_error_response.await_args.args[3]
+    failure = agent.send_task_error_response.await_args.args[3]
     assert "another message contract" in failure and "lease" not in failure
     logged = "\n".join(record.getMessage() for record in caplog.records)
     assert "event=worker_wind_down_started" in logged and "cause=other_message_contract" in logged
@@ -452,23 +485,23 @@ async def test_wind_down_fails_hopeless_timed_wait_immediately_on_wind_down_star
     # Full 30-minute wind-down deadline: waiting for it would time out the test.
     agent = _worker(manager, wait_seconds=1800.0, monkeypatch=monkeypatch)
     fake_strands = SimpleNamespace(replace_before_next_turn=False)
-    agent._interrupted_turn_sessions = {
+    agent.turn_execution.interrupted_turn_sessions = {
         "waiting": SimpleNamespace(
             task_id="waiting",
             interrupts=[SimpleNamespace(interrupt_id="int-late")],
             strands=fake_strands,
         )
     }
-    agent._pending_interrupt_responses = {}
+    agent.turn_execution.pending_interrupt_responses = {}
 
     with caplog.at_level(logging.WARNING):
         wind_down.start_lease_loss_wind_down(agent, reason="stale_launch_lease")
         await _wait_for_exit(agent, timeout=2.0)
 
     assert agent.exited
-    assert agent._protocol1_work_bridge.handbacks() == []
-    agent._send_task_error_response.assert_awaited_once()
-    sent_message = agent._send_task_error_response.await_args.args[3]
+    assert agent.protocol1.work_bridge.handbacks() == []
+    agent.send_task_error_response.assert_awaited_once()
+    sent_message = agent.send_task_error_response.await_args.args[3]
     assert sent_message == (
         "This task paused for 120 minutes, but its worker is shutting down before the wait ends, "
         "so the task was stopped. Ask again to rerun it."
@@ -480,7 +513,7 @@ async def test_wind_down_fails_hopeless_timed_wait_immediately_on_wind_down_star
     assert "cause=launch_lease_lost" in caplog.text
     assert f"resume_at={resume_at}" in caplog.text
     assert get_human_interaction_blocker(manager, "waiting") is None
-    assert "waiting" not in agent._interrupted_turn_sessions
+    assert "waiting" not in agent.turn_execution.interrupted_turn_sessions
     assert fake_strands.replace_before_next_turn is True
     archived = manager.get_task_from_db("waiting")
     assert archived is not None and archived["status"] == ProgressState.FAILED.value
@@ -536,8 +569,8 @@ async def test_wind_down_does_not_early_fail_held_answer_or_person_waits(manager
     )
 
     agent = _worker(manager, wait_seconds=1800.0, monkeypatch=monkeypatch)
-    agent._interrupted_turn_sessions = {}
-    agent._pending_interrupt_responses = {}
+    agent.turn_execution.interrupted_turn_sessions = {}
+    agent.turn_execution.pending_interrupt_responses = {}
 
     state = wind_down.start_lease_loss_wind_down(agent, reason="stale_launch_lease")
     await asyncio.sleep(0.04)
@@ -545,7 +578,7 @@ async def test_wind_down_does_not_early_fail_held_answer_or_person_waits(manager
     # None of the three tasks were failed early.
     assert state.resumable_task_ids == {"held_wait", "person_wait", "setup_wait"}
     assert answer_held(get_human_interaction_blocker(manager, "held_wait"), "worker_1")
-    agent._send_task_error_response.assert_not_awaited()
+    agent.send_task_error_response.assert_not_awaited()
     assert not agent.exited
 
     # All three finish normally before the 30-minute deadline; worker exits cleanly.
@@ -554,7 +587,7 @@ async def test_wind_down_does_not_early_fail_held_answer_or_person_waits(manager
     await _wait_for_exit(agent, timeout=2.0)
 
     assert agent.exited
-    agent._send_task_error_response.assert_not_awaited()
+    agent.send_task_error_response.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -601,8 +634,8 @@ async def test_wind_down_for_another_contract_fails_hopeless_timed_wait_immediat
 
     monkeypatch.setattr(wind_down, "request_subtask_stop", record_stop)
     agent = _worker(manager, wait_seconds=1800.0, monkeypatch=monkeypatch)
-    agent._interrupted_turn_sessions = {}
-    agent._pending_interrupt_responses = {}
+    agent.turn_execution.interrupted_turn_sessions = {}
+    agent.turn_execution.pending_interrupt_responses = {}
 
     with caplog.at_level(logging.WARNING, logger="test.wind_down"):
         wind_down.start_lease_loss_wind_down(
@@ -613,8 +646,8 @@ async def test_wind_down_for_another_contract_fails_hopeless_timed_wait_immediat
         await _wait_for_exit(agent, timeout=2.0)
 
     assert agent.exited
-    agent._send_task_error_response.assert_awaited_once()
-    sent_message = agent._send_task_error_response.await_args.args[3]
+    agent.send_task_error_response.assert_awaited_once()
+    sent_message = agent.send_task_error_response.await_args.args[3]
     expected_message = (
         "This task paused for 120 minutes, but its worker is shutting down before the wait ends, "
         "so the task was stopped. Ask again to rerun it."
@@ -665,8 +698,8 @@ async def test_wind_down_for_another_contract_fails_late_timed_wait_naming_that_
         at=start.isoformat(),
     )
     agent = _worker(manager, wait_seconds=0.05, monkeypatch=monkeypatch)
-    agent._interrupted_turn_sessions = {}
-    agent._pending_interrupt_responses = {}
+    agent.turn_execution.interrupted_turn_sessions = {}
+    agent.turn_execution.pending_interrupt_responses = {}
 
     with caplog.at_level(logging.WARNING, logger="test.wind_down"):
         wind_down.start_lease_loss_wind_down(
@@ -677,8 +710,8 @@ async def test_wind_down_for_another_contract_fails_late_timed_wait_naming_that_
         await _wait_for_exit(agent, timeout=2.0)
 
     assert agent.exited
-    agent._send_task_error_response.assert_awaited_once()
-    sent_message = agent._send_task_error_response.await_args.args[3]
+    agent.send_task_error_response.assert_awaited_once()
+    sent_message = agent.send_task_error_response.await_args.args[3]
     assert "timed wait" in sent_message
     assert "another message contract" in sent_message and "lease" not in sent_message.lower()
     assert "event=worker_wind_down_wait_expired" in caplog.text
@@ -739,8 +772,8 @@ async def test_c06_discard_steering_failure_after_saved_fail_still_notifies_requ
     monkeypatch.setattr(wind_down, "discard_task_steering_state", broken_discard)
 
     agent = _worker(manager, wait_seconds=1800.0, monkeypatch=monkeypatch)
-    agent._interrupted_turn_sessions = {}
-    agent._pending_interrupt_responses = {}
+    agent.turn_execution.interrupted_turn_sessions = {}
+    agent.turn_execution.pending_interrupt_responses = {}
 
     with caplog.at_level(logging.WARNING):
         wind_down.start_lease_loss_wind_down(agent, reason="wind_down_reason", cause=cause)
@@ -748,7 +781,7 @@ async def test_c06_discard_steering_failure_after_saved_fail_still_notifies_requ
 
     assert agent.exited
     assert stop_requests == [("early_parent", "early_child")]
-    agent._send_task_error_response.assert_awaited_once()
+    agent.send_task_error_response.assert_awaited_once()
     assert "event=timed_wait_wind_down_discard_steering_failed" in caplog.text
     assert "event=worker_wind_down_timed_wait_outlasts_deadline" in caplog.text
     assert "event=worker_wind_down_timed_wait_fail_error" not in caplog.text
@@ -765,15 +798,15 @@ async def test_c06_discard_steering_failure_after_saved_fail_still_notifies_requ
             {"kind": "access_request", "access_request_id": f"req-{tid}"},
         )
     agent2 = _worker(manager, wait_seconds=0.05, monkeypatch=monkeypatch)
-    agent2._interrupted_turn_sessions = {}
-    agent2._pending_interrupt_responses = {}
+    agent2.turn_execution.interrupted_turn_sessions = {}
+    agent2.turn_execution.pending_interrupt_responses = {}
 
     with caplog.at_level(logging.WARNING):
         wind_down.start_lease_loss_wind_down(agent2, reason="wind_down_reason", cause=cause)
         await _wait_for_exit(agent2, timeout=2.0)
 
     assert agent2.exited
-    notified_ids = {call.args[0].task_id for call in agent2._send_task_error_response.await_args_list}
+    notified_ids = {call.args[0].task_id for call in agent2.send_task_error_response.await_args_list}
     assert notified_ids == {"dl_one", "dl_two"}
     assert "event=worker_wind_down_wait_expired_discard_steering_failed" in caplog.text
     assert caplog.text.count("event=worker_wind_down_wait_expired ") == 2
@@ -821,15 +854,15 @@ async def test_wind_down_leaves_a_taken_over_timed_wait_alone_without_answering_
 
     monkeypatch.setattr(wind_down, "request_subtask_stop", record_stop)
     agent = _worker(manager, wait_seconds=1800.0, monkeypatch=monkeypatch)
-    agent._interrupted_turn_sessions = {}
-    agent._pending_interrupt_responses = {}
+    agent.turn_execution.interrupted_turn_sessions = {}
+    agent.turn_execution.pending_interrupt_responses = {}
 
     with caplog.at_level(logging.WARNING):
         wind_down.start_lease_loss_wind_down(agent, reason="stale_launch_lease")
         await _wait_for_exit(agent, timeout=5.0)
 
     assert agent.exited
-    agent._send_task_error_response.assert_not_awaited()
+    agent.send_task_error_response.assert_not_awaited()
     assert stop_requests == []
     assert "event=timed_wait_wind_down_custody_moved" in caplog.text
     assert "event=timed_wait_wind_down_fail_post_write_error" not in caplog.text
@@ -871,8 +904,8 @@ async def test_contract_drain_deadline_poll_fails_a_due_wait_with_its_message_de
         ),
     )
     agent = _worker(manager, wait_seconds=0.0, monkeypatch=monkeypatch)
-    agent._interrupted_turn_sessions = {}
-    agent._pending_interrupt_responses = {}
+    agent.turn_execution.interrupted_turn_sessions = {}
+    agent.turn_execution.pending_interrupt_responses = {}
     woken: list = []
     monkeypatch.setattr(paused_wait_resume, "schedule_pending_work", woken.append)
     end_at_deadline = wind_down._end_at_deadline
@@ -890,7 +923,7 @@ async def test_contract_drain_deadline_poll_fails_a_due_wait_with_its_message_de
     assert agent.exited
     archived = manager.get_task_from_db("due")
     assert archived is not None and archived["status"] == ProgressState.FAILED.value
-    agent._send_task_error_response.assert_awaited_once()
-    assert agent._send_task_error_response.await_args.args[3].startswith(
+    agent.send_task_error_response.assert_awaited_once()
+    assert agent.send_task_error_response.await_args.args[3].startswith(
         f"This task was paused on a timed wait when its worker {wind_down._WHAT_HAPPENED[cause]}."
     )

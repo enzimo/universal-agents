@@ -162,7 +162,7 @@ def _system_schedule_owner(agent: Any, schedule_id: str | None, *, task_id: str)
     from storage.schedule_permits import is_system_managed_schedule
     from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
 
-    store = getattr(agent, "_schedule_store", None)
+    store = agent.stores.schedule_store
     schedule = store.get_scheduled_message(schedule_id) if store is not None and schedule_id else None
     # The owner comes from the authoritative schedule row (applied on load).
     owner = owner_canonical_user_id_for_schedule(schedule) if schedule is not None else None
@@ -331,7 +331,7 @@ def sign_memory_review(agent: Any, meta: Any, *, person_id: str, review_job_id: 
 def _conversation_review_schedule(agent: Any, person_id: str, *, review_job_id: str) -> Any | None:
     """The person's own stale-conversation review schedule, read from the schedule store, or None (logged)."""
 
-    store = getattr(agent, "_schedule_store", None)
+    store = agent.stores.schedule_store
     reason, schedule = "schedule_store_missing", None
     if store is not None:
         try:

@@ -23,6 +23,10 @@ from unittest.mock import AsyncMock
 import pytest
 
 from custom_agents import agent_requests, team_directory
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+)
 from custom_agents.team_directory import agent_exited, live_agent_status, sync_directory
 from custom_messages.contracts.control_v1 import AgentStatusMap
 from custom_transport.protocol1.team_agents import TeamAgent
@@ -85,12 +89,15 @@ def directory_owner(*, agent_id: str = "lead_1", is_lead: bool = True, pending: 
         if withdrawn
         else AsyncMock(side_effect=RuntimeError("team_services withdrawal stop failed"))
     )
+    from custom_agents.agent_runtime_state import AgentTurnExecutionState
+
     return SimpleNamespace(
-        id=agent_id, team_id="team", is_team_lead=is_lead, known_agents=AgentStatusMap(), _agent_id_by_name={},
-        _logger=logging.getLogger("test.team_directory"),
+        id=agent_id, team_id="team", is_team_lead=is_lead, known_agents=AgentStatusMap(), runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),
+        logger=logging.getLogger("test.team_directory"),
+        turn_execution=AgentTurnExecutionState(),
         task_manager=SimpleNamespace(operations_runtime=SimpleNamespace(run=run), get_pending_subtasks=lambda: subtasks, get_parent_task_id=lambda task_id: f"parent_of_{task_id}", get_task_info=lambda task_id: None, is_terminal_state=lambda state: False, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda task_id: "request_1")),
         fail_subtask_spy=AsyncMock(), _delegated_task_repository=records or _Records(),
-        _protocol1_work_bridge=SimpleNamespace(send_task_stop=stop_mock),
+        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(send_task_stop=stop_mock)),
         team_comms=SimpleNamespace(),
     )
 
@@ -122,17 +129,17 @@ def test_the_directory_takes_the_whole_view_with_names_types_and_the_lead() -> N
         "Researcher-1", "Researcher", True, False, True)
     paused = owner.known_agents.agent_map["worker_2"]
     assert (paused.is_paused, paused.accepting_work) == (True, False)
-    assert owner._agent_id_by_name == {"Researcher-1": "worker_1", "Researcher-2": "worker_2"}
+    assert owner.runtime_housekeeping.agent_id_by_name == {"Researcher-1": "worker_1", "Researcher-2": "worker_2"}
 
     # An unchanged entry is kept as it is (its last_seen_at says when this directory took it).
-    names = owner._agent_id_by_name
+    names = owner.runtime_housekeeping.agent_id_by_name
     sync_directory(owner, view)
     assert owner.known_agents.agent_map["worker_1"] is busy
     # F11: the name map is built whole and assigned; the one a worker thread may be reading is never emptied.
-    assert names == {"Researcher-1": "worker_1", "Researcher-2": "worker_2"} and owner._agent_id_by_name is not names
+    assert names == {"Researcher-1": "worker_1", "Researcher-2": "worker_2"} and owner.runtime_housekeeping.agent_id_by_name is not names
     # A later view replaces the whole directory.
     sync_directory(owner, {"worker_2": member("worker_2", "Researcher-2")})
-    assert set(owner.known_agents.agent_map) == {"worker_2"} and owner._agent_id_by_name == {"Researcher-2": "worker_2"}
+    assert set(owner.known_agents.agent_map) == {"worker_2"} and owner.runtime_housekeeping.agent_id_by_name == {"Researcher-2": "worker_2"}
 
     # A worker's view of the same team names the lead.
     worker = directory_owner(agent_id="worker_1", is_lead=False)
@@ -151,13 +158,13 @@ def test_a_name_two_live_agents_share_names_neither_and_is_logged_once(caplog) -
         sync_directory(owner, {"worker_1": first})
         sync_directory(owner, view)
         sync_directory(owner, view)
-        assert "Researcher-1" not in owner._agent_id_by_name
+        assert "Researcher-1" not in owner.runtime_housekeeping.agent_id_by_name
         sync_directory(owner, {"worker_1": first})
 
     logged = [record.getMessage() for record in caplog.records
               if "event=team_directory_name_ambiguous" in record.getMessage()]
     assert len(logged) == 1 and "agent_ids=worker_1,worker_9" in logged[0]
-    assert owner._agent_id_by_name == {"Researcher-1": "worker_1"} and "event=team_directory_name_unique" in caplog.text
+    assert owner.runtime_housekeeping.agent_id_by_name == {"Researcher-1": "worker_1"} and "event=team_directory_name_unique" in caplog.text
 
 
 # -- leaving for good -------------------------------------------------------------------------------
@@ -178,8 +185,8 @@ async def test_a_subtask_nobody_took_from_the_departed_agents_mailbox_is_failed(
                     for call in owner.fail_subtask_spy.await_args_list)
     assert failed == ["sub_1", "sub_3"]
     # Its message was withdrawn via protocol 1 task.stop to work.team (sub_1 has no record to say where it is).
-    owner._protocol1_work_bridge.send_task_stop.assert_awaited_once()
-    stop_kwargs = owner._protocol1_work_bridge.send_task_stop.await_args.kwargs
+    owner.protocol1.work_bridge.send_task_stop.assert_awaited_once()
+    stop_kwargs = owner.protocol1.work_bridge.send_task_stop.await_args.kwargs
     assert stop_kwargs["task_id"] == "sub_3" and stop_kwargs["holder_agent_id"] is None
     call = owner.fail_subtask_spy.await_args_list[0]
     assert call.kwargs["parent_task_id"] == "parent_of_sub_1"
@@ -433,7 +440,7 @@ async def test_an_agent_that_restored_its_work_checks_it_once_the_view_is_read(m
         reader.ready.clear()
     with _own_loop() as loop:
         owner = directory_owner(pending=[subtask("sub_1", "worker_1")])
-        owner._runtime_loop = loop
+        owner.turn_execution.runtime_loop = loop
         host = _host_with(owner, reader)
         monkeypatch.setattr(agent_requests, "_PROCESS_HOST", host)
 
@@ -462,7 +469,7 @@ async def test_an_agent_whose_host_stops_before_the_view_is_read_checks_nothing(
 
     check = report_restored_work(owner)
     await asyncio.sleep(0.05)
-    host._stop.set()
+    host.stop_event.set()
     await asyncio.wait_for(check, 2)
 
     owner.fail_subtask_spy.assert_not_awaited()
@@ -477,7 +484,7 @@ async def test_an_older_view_never_puts_back_an_agent_that_left() -> None:
     reader = _Reader()
     with _own_loop() as loop:
         owner = directory_owner(lane_seconds=0.3)
-        owner._runtime_loop = loop
+        owner.turn_execution.runtime_loop = loop
         host = _host_with(owner, reader)
         alpha, beta = member("agent_a", "alpha"), member("agent_b", "beta")
         host._team_changed(reader.show({"agent_a": alpha, "agent_b": beta}))
@@ -485,7 +492,7 @@ async def test_an_older_view_never_puts_back_an_agent_that_left() -> None:
         host._team_changed(reader.show({}))
         await _settle(loop)
 
-        assert owner.known_agents.agent_map == {} and owner._agent_id_by_name == {}
+        assert owner.known_agents.agent_map == {} and owner.runtime_housekeeping.agent_id_by_name == {}
 
 
 @pytest.mark.asyncio
@@ -495,7 +502,7 @@ async def test_an_older_view_never_removes_an_agent_that_came_back() -> None:
     reader = _Reader()
     with _own_loop() as loop:
         owner = directory_owner(lane_seconds=0.3)
-        owner._runtime_loop = loop
+        owner.turn_execution.runtime_loop = loop
         host = _host_with(owner, reader)
         alpha, beta = member("agent_a", "alpha"), member("agent_b", "beta")
         host._team_changed(reader.show({"agent_a": alpha, "agent_b": beta}))
@@ -503,7 +510,7 @@ async def test_an_older_view_never_removes_an_agent_that_came_back() -> None:
         host._team_changed(reader.show({"agent_b": beta}))
         await _settle(loop)
 
-        assert set(owner.known_agents.agent_map) == {"agent_b"} and owner._agent_id_by_name == {"beta": "agent_b"}
+        assert set(owner.known_agents.agent_map) == {"agent_b"} and owner.runtime_housekeeping.agent_id_by_name == {"beta": "agent_b"}
 
 
 @pytest.mark.asyncio
@@ -512,7 +519,7 @@ async def test_the_host_hands_on_who_left_for_good_but_not_who_went_quiet() -> N
     with _own_loop() as loop:
         owner = directory_owner(is_lead=False, agent_id="worker_5",
                                 pending=[subtask("sub_1", "agent_a"), subtask("sub_2", "agent_b")])
-        owner._runtime_loop = loop
+        owner.turn_execution.runtime_loop = loop
         host = _host_with(owner, reader)
         host._team_changed(reader.show({"agent_a": member("agent_a", "alpha"), "agent_b": member("agent_b", "beta")}))
         host._team_changed(reader.show({}, agent_a="session_closed"))  # agent_b only went quiet
@@ -553,9 +560,9 @@ def requester(tmp_path):
                              target_agent_name="Researcher-B", publish_sequence=7)
     return SimpleNamespace(id="lead_1", team_id="team_one", is_team_lead=True, task_manager=manager,
                            _delegated_task_repository=records,
-                           _protocol1_work_bridge=SimpleNamespace(send_task_stop=AsyncMock()),
+                           protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(send_task_stop=AsyncMock())),
                            team_comms=SimpleNamespace(),
-                           _logger=logging.getLogger("test.requester"), fail_subtask_spy=AsyncMock())
+                           logger=logging.getLogger("test.requester"), fail_subtask_spy=AsyncMock())
 
 
 WORKER_B = member("worker_b", "Researcher-B")
@@ -592,9 +599,9 @@ async def test_a_departure_fails_only_the_untaken_subtask_and_resumes_the_parent
                                MessageHeader(from_agent_id="lead_1", to_routing_path="team_one_Researcher"),
                                MessageMeta(from_agent_name="TeamLead", to_named_agent_type="Researcher"))
     requester.name = "TeamLead"
-    requester._runtime_coordinator = lambda: SimpleNamespace(defer_subtask_failure_if_blocked=lambda **_: False)
-    requester._resume_parent_task_if_ready = AsyncMock()
-    requester._send_task_error_response = AsyncMock()
+    requester.get_runtime_coordinator = lambda: SimpleNamespace(defer_subtask_failure_if_blocked=lambda **_: False)
+    requester.resume_parent_task_if_ready = AsyncMock()
+    requester.send_task_error_response = AsyncMock()
     requester.fail_subtask_spy = None
 
     await agent_exited(requester, WORKER_B, "exiting")
@@ -602,8 +609,8 @@ async def test_a_departure_fails_only_the_untaken_subtask_and_resumes_the_parent
     assert manager.get_task_info("task_sub").state == ProgressState.FAILED
     assert not manager.is_terminal_state(manager.get_task_info("task_sibling").state)
     assert not manager.is_terminal_state(manager.get_task_info("task_parent").state)
-    requester._resume_parent_task_if_ready.assert_awaited_once_with("task_parent")
-    requester._send_task_error_response.assert_not_awaited()
+    requester.resume_parent_task_if_ready.assert_awaited_once_with("task_parent")
+    requester.send_task_error_response.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -622,15 +629,15 @@ async def test_a_parent_the_failure_step_could_not_resume_is_resumed_once_more_w
     state = ProgressState.WAITING if parent_waits else ProgressState.IN_PROGRESS
     assert manager.update_main_task_state("task_parent", state, datetime.now(timezone.utc).isoformat())
     requester.name = "TeamLead"
-    requester._runtime_coordinator = lambda: SimpleNamespace(defer_subtask_failure_if_blocked=lambda **_: False)
-    requester._resume_parent_task_if_ready = AsyncMock(side_effect=[OSError("database is locked"), None])
+    requester.get_runtime_coordinator = lambda: SimpleNamespace(defer_subtask_failure_if_blocked=lambda **_: False)
+    requester.resume_parent_task_if_ready = AsyncMock(side_effect=[OSError("database is locked"), None])
     requester.fail_subtask_spy = None
 
     with caplog.at_level(logging.INFO):
         await agent_exited(requester, WORKER_B, "exiting")
 
     assert manager.get_task_info("task_sub").state == ProgressState.FAILED and not manager.get_pending_subtasks()
-    assert requester._resume_parent_task_if_ready.await_count == resumes
+    assert requester.resume_parent_task_if_ready.await_count == resumes
     assert f"event={event}" in caplog.text and "parent_task_id=task_parent" in caplog.text
     assert "event=team_agent_left_subtask_fail_error" not in caplog.text  # it is not left to the watchdog
 
@@ -663,7 +670,7 @@ async def test_a_handback_the_requester_has_not_finished_handling_fails_nothing(
     await agent_exited(requester, WORKER_B, "exiting")
 
     requester.fail_subtask_spy.assert_not_awaited()
-    requester._protocol1_work_bridge.send_task_stop.assert_not_awaited()
+    requester.protocol1.work_bridge.send_task_stop.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -695,7 +702,7 @@ async def test_a_claim_that_arrives_after_the_exit_was_seen_finds_its_subtask_st
     _claim(requester, "worker_b2")  # the restarted worker reports what it holds
 
     requester.fail_subtask_spy.assert_not_awaited()
-    requester._protocol1_work_bridge.send_task_stop.assert_not_awaited()
+    requester.protocol1.work_bridge.send_task_stop.assert_not_awaited()
     assert requester._delegated_task_repository.get("team_one", "task_sub").status == "running"
 
 
@@ -709,7 +716,7 @@ async def test_a_handback_keeps_repeated_holders_in_order(requester) -> None:
         team_id="team_one", task_id="task_sub", publish_sequence=57, from_holder_agent_id="worker_b")
     assert record.holders == ["worker_b", "worker_c", "worker_b"]
     await agent_exited(requester, WORKER_B, "session_closed")
-    requester._protocol1_work_bridge.send_task_stop.assert_not_awaited()
+    requester.protocol1.work_bridge.send_task_stop.assert_not_awaited()
     requester.fail_subtask_spy.assert_not_awaited()
 
 
@@ -772,7 +779,7 @@ def test_an_agent_on_a_host_of_another_contract_stays_listed_and_gets_no_new_wor
     owner = directory_owner()
     sync_directory(owner, {"worker_1": other})
     entry = owner.known_agents.agent_map["worker_1"]
-    assert entry.accepting_work is False and owner._agent_id_by_name == {"Researcher-1": "worker_1"}
+    assert entry.accepting_work is False and owner.runtime_housekeeping.agent_id_by_name == {"Researcher-1": "worker_1"}
 
     view = _View(other, member("worker_2", "Researcher-2"))
     monkeypatch.setattr(agent_requests, "team_view", lambda: view)

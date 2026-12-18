@@ -24,13 +24,22 @@ from typing import Any, Mapping, Optional
 
 import pytest
 
-from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
+from custom_agents.deferred_message_runtime import (
+    DeferredInboxOwner,
+    DeferredMessageInbox,
+)
 from custom_agents.pending_report_runtime import (
     CUTOFF_DISCONNECT_GRACE_SECONDS,
     PendingReportRuntime,
     run_holder_cutoff_pass,
 )
-from custom_agents.worker_steering_hold import is_custody_window_held_tool
 from custom_agents.protocol1_late_work import (
     decide_late_work_control,
     handle_requester_late_work_arrival,
@@ -54,38 +63,52 @@ from custom_agents.work_ledger import (
     WorkLedger,
     derive_standin_state,
 )
+from custom_agents.worker_steering_hold import is_custody_window_held_tool
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import ProgressState
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import HEADER_ID, HEADER_KIND, HEADER_MSG_ID, Receiver, sign_frame, verify_frame
+from custom_messages.wire.frame import (
+    HEADER_ID,
+    HEADER_KIND,
+    HEADER_MSG_ID,
+    Receiver,
+    sign_frame,
+    verify_frame,
+)
+from custom_messages.wire.kinds import PROTOCOL
 from custom_messages.wire.partitions import arrival_subject
 from custom_messages.wire.trust import sign_state
 from custom_transport.protocol1.authority_tokens import root_task_token
+from custom_transport.protocol1.live import build_frame
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from protocol1_durable.durable_receiver import (
     DurableConsumerSpec,
     DurableDelivery,
     Protocol1DurableReceiver,
 )
-from custom_transport.protocol1.live import build_frame
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.delegated_task_repository import DelegatedTaskRepository
 from storage.protocol1_durable_repository import (
-    Protocol1DurableOutboxRepository,
     STATUS_PENDING_SIGN,
     STATUS_PUBLISHED,
+    Protocol1DurableOutboxRepository,
 )
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from storage.runtime_state_repository import create_runtime_state_repository
 from storage.team_custody_repository import STATE_COMPLETED
+from tests.protocol1_custody_support import NOW
+from tests.protocol1_custody_support import make_agent as _make_agent
+from tests.protocol1_custody_support import make_full_trust_env as _make_full_trust_env
 from tests.test_phase4_late_work_and_custody_decide import (
     _setup_reassigned_subtask,
     _sign_agent_primary,
     _sign_team_work_copy,
 )
-from tests.protocol1_custody_support import NOW, make_agent as _make_agent, make_full_trust_env as _make_full_trust_env
 from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
-from custom_messages.wire.kinds import PROTOCOL
 
 
 def _mid() -> str:
@@ -246,7 +269,12 @@ def test_c02_reconnect_barrier_blocks_model_call_and_inbox_while_inflight_steer_
 
         # Start BeforeModelCallEvent via ReconnectControlBarrierPlugin while steer is still held;
         # it must wait until the in-flight steer finishes!
-        agent_stub = SimpleNamespace(id="worker_1", _agent_host=SimpleNamespace(is_connected=True))
+        agent_stub = SimpleNamespace(
+            id="worker_1",
+            protocol1=AgentProtocol1Collaborators(agent_host=SimpleNamespace(is_connected=True)),
+            worker_pool_state=AgentWorkerPoolState(),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(),
+        )
         attach_reconnect_barrier(agent_stub, barrier)
         plugin = ReconnectControlBarrierPlugin(agent_stub)
         model_call_proceeded = asyncio.Event()
@@ -560,7 +588,12 @@ def test_scenario_04_steering_and_stop_while_cut_off_apply_before_next_model_tur
         barrier.observe_connection_state(True)
         assert barrier.is_blocking_admissions is True
 
-        agent = SimpleNamespace(id="worker_1", _agent_host=SimpleNamespace(is_connected=True))
+        agent = SimpleNamespace(
+            id="worker_1",
+            protocol1=AgentProtocol1Collaborators(agent_host=SimpleNamespace(is_connected=True)),
+            worker_pool_state=AgentWorkerPoolState(),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(),
+        )
         attach_reconnect_barrier(agent, barrier)
         plugin = ReconnectControlBarrierPlugin(agent)
 
@@ -747,18 +780,22 @@ def test_scenario_05_reassignment_and_late_work_adopt_merge_drop(
             named_agent_type="TeamArchitect",
             _work_ledger=ledger_s5,
             deferred_inbox=deferred_inbox_s5,
-            _logger=logging.getLogger("test.s5.lead"),
-            _running_turns={},
-            _stop_reasons_by_task_id={},
-            _stop_reply_owner_counts={},
-            _processed_task_steering_ids=set(),
-            _pending_proactive_task_steering={},
-            _consumed_task_steering_ids={},
+            logger=logging.getLogger("test.s5.lead"),
+            turn_execution=AgentTurnExecutionState(
+                running_turns={},
+                processed_task_steering_ids=set(),
+                pending_proactive_task_steering={},
+                consumed_task_steering_ids={},
+                interrupted_turn_sessions={},
+                pending_interrupt_responses={},
+            ),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(
+                stop_reasons_by_task_id={},
+                stop_reply_owner_counts={},
+            ),
             _guidance_pass_on_failures={},
-            _interrupted_turn_sessions={},
-            _pending_interrupt_responses={},
             paused=False,
-            _should_exit=asyncio.Event(),
+            should_exit=asyncio.Event(),
             main_lane_busy=False,
             task_manager=SimpleNamespace(
                 runtime_state_store=rt_repo_s5,
@@ -776,6 +813,8 @@ def test_scenario_05_reassignment_and_late_work_adopt_merge_drop(
                 in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED, ProgressState.PARTIAL},
                 is_locally_executable_task=lambda tid: tid in {"root_s5", "sub_s5"},
             ),
+            protocol1=AgentProtocol1Collaborators(),
+            worker_pool_state=AgentWorkerPoolState(),
         )
         lead_bridge = build_agent_protocol1_work_bridge(
             lead_agent,
@@ -785,7 +824,7 @@ def test_scenario_05_reassignment_and_late_work_adopt_merge_drop(
             emit_claim_on_admit=False,
             clock=lambda: clock.now,
         )
-        lead_agent._protocol1_work_bridge = lead_bridge
+        lead_agent.protocol1.work_bridge = lead_bridge
 
         # Drop M_drop locally, then adopt M_adopt -> team_services publishes single signed adopted task.result!
         r_drop = await decide_late_work_control(
@@ -952,7 +991,13 @@ def test_scenario_07_remote_installation_other_team_standin_and_outbox(tmp_path:
             team_id=TEAM,
             _work_ledger=ledger,
             _team_view_reader=_EmptyTeamView(),
+            stores=AgentStoreRegistry(),
+            turn_execution=AgentTurnExecutionState(),
+            logger=logging.getLogger("test.s7"),
             task_manager=SimpleNamespace(),
+            protocol1=AgentProtocol1Collaborators(),
+            worker_pool_state=AgentWorkerPoolState(),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(),
         )
         clock.advance(3600)
         res_mid = await evaluate_subtask_standins(agent_stub, now=clock.now)
@@ -1098,19 +1143,25 @@ def test_scenario_09_dual_finish_at_most_one_outward_effect_decision_51(tmp_path
             _pending_report_runtime=rt,
             task_manager=tm,
             deferred_inbox=SimpleNamespace(admit_with_replay=lambda *_a, **_kw: asyncio.sleep(0, result=ReplayStatus.NEW)),
-            _logger=logging.getLogger("test.s9.worker"),
-            _running_turns={},
-            _stop_reasons_by_task_id={},
-            _stop_reply_owner_counts={},
-            _processed_task_steering_ids=set(),
-            _pending_proactive_task_steering={},
-            _consumed_task_steering_ids={},
+            logger=logging.getLogger("test.s9.worker"),
+            turn_execution=AgentTurnExecutionState(
+                running_turns={},
+                processed_task_steering_ids=set(),
+                pending_proactive_task_steering={},
+                consumed_task_steering_ids={},
+                interrupted_turn_sessions={},
+                pending_interrupt_responses={},
+            ),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(
+                stop_reasons_by_task_id={},
+                stop_reply_owner_counts={},
+            ),
             _guidance_pass_on_failures={},
-            _interrupted_turn_sessions={},
-            _pending_interrupt_responses={},
             paused=False,
-            _should_exit=asyncio.Event(),
+            should_exit=asyncio.Event(),
             main_lane_busy=False,
+            protocol1=AgentProtocol1Collaborators(),
+            worker_pool_state=AgentWorkerPoolState(),
         )
         worker_bridge = build_agent_protocol1_work_bridge(
             worker,
@@ -1119,7 +1170,7 @@ def test_scenario_09_dual_finish_at_most_one_outward_effect_decision_51(tmp_path
             on_admitted=lambda: None,
             clock=lambda: clock.now,
         )
-        worker._protocol1_work_bridge = worker_bridge
+        worker.protocol1.work_bridge = worker_bridge
 
         # Deliver a REAL signed custody.moved frame from team_services through worker_bridge.handle_control_delivery!
         moved_subj = f"ua.v1.{TEAM}.{env['ts_id'].runtime}.work.control.worker_1"
@@ -1381,11 +1432,14 @@ def test_scenario_13_deadline_partial_result_and_past_7_day_abandonment(
             id="worker_1",
             team_id=TEAM,
             _work_ledger=w_ledger,
-            _agent_host=SimpleNamespace(
+            turn_execution=AgentTurnExecutionState(),
+            protocol1=AgentProtocol1Collaborators(
+                agent_host=SimpleNamespace(
                 is_connected=False,
                 last_host_record_at=deadline_at - timedelta(seconds=CUTOFF_DISCONNECT_GRACE_SECONDS + 5),
             ),
-            _protocol1_work_bridge=SimpleNamespace(send_prepared_task_result=_send_prepared),
+                work_bridge=SimpleNamespace(send_prepared_task_result=_send_prepared),
+            ),
             task_manager=SimpleNamespace(
                 operations_runtime=SimpleNamespace(),
                 get_task_info=lambda tid: SimpleNamespace(
@@ -1395,6 +1449,8 @@ def test_scenario_13_deadline_partial_result_and_past_7_day_abandonment(
                 ),
                 is_terminal_state=lambda _st: False,
             ),
+            worker_pool_state=AgentWorkerPoolState(),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(),
         )
         clock.advance(605)
         await run_holder_cutoff_pass(worker_agent, now=clock.now)
@@ -1738,7 +1794,7 @@ def test_c39_real_bridge_host_reconnect_wiring_applies_signed_stop_before_model_
             clock=lambda: clock.now,
         )
         worker_bridge._team_lead_id_provider = lambda: "lead_1"
-        worker._protocol1_work_bridge = worker_bridge
+        worker.protocol1.work_bridge = worker_bridge
 
         async def _fake_verify(raw: bytes, **kw: Any) -> Any:
             return verify_frame(raw, trust=env["store"], **kw)
@@ -1866,6 +1922,7 @@ def test_r1_2_r2_2_reconnect_barrier_cross_loop_marshaling_and_concurrent_waiter
 
     import threading
     import time
+
     from strands.hooks import BeforeModelCallEvent, HookRegistry
 
     from custom_agents.protocol1_reconnect_barrier import (
@@ -1924,7 +1981,9 @@ def test_r1_2_r2_2_reconnect_barrier_cross_loop_marshaling_and_concurrent_waiter
     barrier.attach_control_receiver(rx)
     agent = SimpleNamespace(
         id="worker_cross_loop",
-        _agent_host=SimpleNamespace(is_connected=True),
+        protocol1=AgentProtocol1Collaborators(agent_host=SimpleNamespace(is_connected=True)),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     attach_reconnect_barrier(agent, barrier)
     registry = HookRegistry()

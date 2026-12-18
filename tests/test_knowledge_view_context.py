@@ -29,6 +29,7 @@ from custom_messages.contracts.knowledge_view_v1 import (
     encode_knowledge_view,
     parse_knowledge_view,
 )
+from custom_agents.agent_runtime_state import AgentProtocol1Collaborators, AgentTurnExecutionState
 from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskSteering
 from custom_messages.enums import MessageMetaType, TaskSteeringType
 from custom_messages.wire import kinds, models
@@ -1078,13 +1079,11 @@ async def test_task_steer_decode_and_runtime_propagate_knowledge_view(
         team_id="team_alpha",
         task_manager=_FakeTaskManager(task_info),
         mid_turn_steering_enabled=True,
-        _logger=logging.getLogger("test.steer"),
-        _pending_proactive_task_steering={},
-        _processed_steering_ids=set(),
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
+        logger=logging.getLogger("test.steer"),
+        protocol1=AgentProtocol1Collaborators(),
+        turn_execution=AgentTurnExecutionState(),
         paused=False,
-        _should_exit=SimpleNamespace(is_set=lambda: True),
+        should_exit=SimpleNamespace(is_set=lambda: True),
     )
     now_utc = datetime(2026, 12, 16, 12, 0, 0, tzinfo=timezone.utc)
     decoded_steer = DecodedTaskSteer(
@@ -1108,10 +1107,10 @@ async def test_task_steer_decode_and_runtime_propagate_knowledge_view(
         task_info=task_info,
         decoded=decoded_steer,
         blob_store=None,
-        logger=agent._logger,
+        logger=agent.logger,
     )
     assert outcome == "guidance_applied"
-    pending_list = agent._pending_proactive_task_steering["t-steer"]
+    pending_list = agent.turn_execution.pending_proactive_task_steering["t-steer"]
     assert len(pending_list) == 1
     assert pending_list[0].knowledge_view == view
     assert recorded_history[-1].knowledge_view == view
@@ -1125,7 +1124,7 @@ async def test_task_steer_decode_and_runtime_propagate_knowledge_view(
         agent, task_info=task_info, decoded=decoded_steer_2, keep_files=_keep_files
     )
     assert outcome_2 == "guidance_applied"
-    assert agent._pending_proactive_task_steering["t-steer"][-1].knowledge_view == view
+    assert agent.turn_execution.pending_proactive_task_steering["t-steer"][-1].knowledge_view == view
 
     # 6. apply_person_task_steer (waiting-question interrupt answer path) preserves knowledge_view onto TaskSteering.
     task_info_wait = SimpleNamespace(
@@ -1144,18 +1143,18 @@ async def test_task_steer_decode_and_runtime_propagate_knowledge_view(
         team_id="team_alpha",
         task_manager=_FakeWaitTaskManager(task_info_wait),
         mid_turn_steering_enabled=True,
-        _logger=logging.getLogger("test.steer.wait"),
-        _pending_proactive_task_steering={},
-        _processed_steering_ids=set(),
-        _interrupted_turn_sessions={
-            "t-wait": SimpleNamespace(
-                resuming=False,
-                interrupts=[SimpleNamespace(name="ask_user", reason={"kind": "clarification"})],
-            )
-        },
-        _pending_interrupt_responses={},
+        logger=logging.getLogger("test.steer.wait"),
+        protocol1=AgentProtocol1Collaborators(),
+        turn_execution=AgentTurnExecutionState(
+            interrupted_turn_sessions={
+                "t-wait": SimpleNamespace(
+                    resuming=False,
+                    interrupts=[SimpleNamespace(name="ask_user", reason={"kind": "clarification"})],
+                )
+            },
+        ),
         paused=False,
-        _should_exit=SimpleNamespace(is_set=lambda: True),
+        should_exit=SimpleNamespace(is_set=lambda: True),
     )
     import custom_agents.task_steering_runtime as tsr
 
@@ -1626,16 +1625,14 @@ async def test_woken_lead_steering_turn_deduplicates_knowledge_view() -> None:
         id="lead_1",
         team_id="team_alpha",
         is_team_lead=True,
-        _logger=logging.getLogger("test_woken_lead_dedup"),
+        logger=logging.getLogger("test_woken_lead_dedup"),
         task_manager=_FakeTaskManager(),
-        _pending_proactive_task_steering={},
-        _consumed_task_steering_ids={},
-        _processed_task_steering_ids=set(),
+        protocol1=AgentProtocol1Collaborators(),
+        turn_execution=AgentTurnExecutionState(),
         _proactive_guidance_enabled=True,
         paused=True,
-        _should_exit=SimpleNamespace(is_set=lambda: False),
-        _schedule_pending_work=lambda: None,
-    )
+        should_exit=SimpleNamespace(is_set=lambda: False),
+            )
 
     # F4: Enqueue the person steering through the real apply_protocol1_task_steer ->
     # apply_person_task_steer path so person_steering_id and guidance_source are preserved.
@@ -1661,11 +1658,11 @@ async def test_woken_lead_steering_turn_deduplicates_knowledge_view() -> None:
         task_info=task_info,
         decoded=decoded_1,
         blob_store=None,
-        logger=agent._logger,
+        logger=agent.logger,
     )
     assert outcome_1 == "guidance_applied"
-    assert agent._pending_proactive_task_steering["root-1"][0].person_steering_id == "ps-woken-1"
-    assert agent._pending_proactive_task_steering["root-1"][0].guidance_source == "person_as_is"
+    assert agent.turn_execution.pending_proactive_task_steering["root-1"][0].person_steering_id == "ps-woken-1"
+    assert agent.turn_execution.pending_proactive_task_steering["root-1"][0].guidance_source == "person_as_is"
 
     # Turn 1: ps-woken-1 is queued as proactive guidance AND open in steering sessions;
     # ps-earlier-2 is only in open steering sessions (already consumed earlier).
@@ -1693,7 +1690,7 @@ async def test_woken_lead_steering_turn_deduplicates_knowledge_view() -> None:
         id="lead_1",
         team_id="team_alpha",
         is_team_lead=True,
-        _logger=logging.getLogger("test_woken_lead_dedup_2"),
+        logger=logging.getLogger("test_woken_lead_dedup_2"),
         task_manager=SimpleNamespace(
             operations_runtime=_SyncRuntime(),
             runtime_operations_coordinator=SimpleNamespace(get_turn_action_batch=lambda _b: None),
@@ -1701,14 +1698,12 @@ async def test_woken_lead_steering_turn_deduplicates_knowledge_view() -> None:
             append_history_entry=lambda *_a, **_kw: True,
             is_locally_executable_task=lambda _tid: False,
         ),
-        _pending_proactive_task_steering={},
-        _consumed_task_steering_ids={},
-        _processed_task_steering_ids=set(),
+        protocol1=AgentProtocol1Collaborators(),
+        turn_execution=AgentTurnExecutionState(),
         _proactive_guidance_enabled=True,
         paused=True,
-        _should_exit=SimpleNamespace(is_set=lambda: False),
-        _schedule_pending_work=lambda: None,
-    )
+        should_exit=SimpleNamespace(is_set=lambda: False),
+            )
     decoded_2 = DecodedTaskSteer(
         task_id="root-2",
         steer_id="st-only",
@@ -1731,10 +1726,10 @@ async def test_woken_lead_steering_turn_deduplicates_knowledge_view() -> None:
         task_info=task_info_2,
         decoded=decoded_2,
         blob_store=None,
-        logger=agent_2._logger,
+        logger=agent_2.logger,
     )
     assert outcome_2 == "guidance_applied"
-    assert agent_2._pending_proactive_task_steering["root-2"][0].person_steering_id == "ps-only"
+    assert agent_2.turn_execution.pending_proactive_task_steering["root-2"][0].person_steering_id == "ps-only"
     queued_2 = await consume_pending_proactive_guidance_message(agent_2, "root-2")
     ctx_2 = await build_turn_steering_instruction(agent_2, "root-2", custody_repo=repo_single)
     assert ctx_2 is not None

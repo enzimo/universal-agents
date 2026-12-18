@@ -1298,7 +1298,7 @@ async def resume_without_paused_turn(agent: Any, task_id: str, steering: TaskSte
     """A ``set_up_tools`` answer its paused turn could not take: resume the task from a note (module docstring).
 
     ``why`` is ``paused_turn_gone`` or ``answer_not_converted``
-    (``task_steering_runtime._resume_interrupted_task_turn``). Returns False,
+    (``task_steering_runtime.resume_interrupted_task_turn``). Returns False,
     doing nothing, for any other answer, which keeps its own handling.
 
     It runs in the drain, so a failure is logged and not raised: raising

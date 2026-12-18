@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
 import logging
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -21,6 +21,14 @@ from custom_agents import (
     task_terminalization_runtime,
     timed_wait_runtime,
     turn_failure_runtime,
+)
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
 )
 from custom_agents.custody_loss import CustodyRelease
 from custom_agents.strands_agent import UniversalAgent
@@ -91,25 +99,31 @@ def _fake_agent(mgr: TaskManager, *, agent_id: str = "agent-1") -> Any:
         same_role_runtime_takeover_enabled=False,
         main_lane_busy=False,
         is_executing=False,
-        _logger=logging.getLogger(f"test.{agent_id}"),
-        _conversation_store=None,
-        _conversation_compactor=None,
-        _conversation_artifact_offloader=None,
-        _conversation_summary_generator=None,
-        _finalize_conversation_turn=AsyncMock(),
-        _notify_context_after_turn=AsyncMock(),
-        _send_task_error_response=AsyncMock(),
-        _schedule_after_action_report_batch_review=AsyncMock(),
-        _pending_work_task=None,
-        _continue_pending_work=AsyncMock(),
-        _recovery_retry_deadline_seconds=lambda: None,
-        _parse_iso_timestamp=lambda raw: datetime.fromisoformat(raw) if raw else None,
-        _should_exit=SimpleNamespace(is_set=lambda: False),
-        _processed_task_steering_ids=set(),
-        _pending_interrupt_responses={},
+        logger=logging.getLogger(f"test.{agent_id}"),
+        finalize_conversation_turn=AsyncMock(),
+        notify_context_after_turn=AsyncMock(),
+        send_task_error_response=AsyncMock(),
+        schedule_after_action_report_batch_review=AsyncMock(),
+        pending_work=AgentPendingWorkState(task=None),
+        continue_pending_work=AsyncMock(),
+        recovery_retry_deadline_seconds=lambda: None,
+        should_exit=SimpleNamespace(is_set=lambda: False),
+        turn_execution=AgentTurnExecutionState(
+            processed_task_steering_ids=set(),
+            pending_interrupt_responses={},
+        ),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
         paused=False,
         subtask_watchdog_interval_seconds=60.0,
-        _schedule_store=SimpleNamespace(get_earliest_fire_time=lambda **_kw: None),
+        stores=AgentStoreRegistry(
+            conversation_store=None,
+            conversation_compactor=None,
+            conversation_artifact_offloader=None,
+            conversation_summary_generator=None,
+            schedule_store=SimpleNamespace(get_earliest_fire_time=lambda **_kw: None),
+        ),
     )
 
 
@@ -167,8 +181,8 @@ async def test_a1_caller_fault_at_every_effect_archives_and_tells_requester_once
     archived = mgr.get_task_from_db(task_id)
     assert archived is not None
     assert archived["status"] == ProgressState.FAILED
-    assert agent._send_task_error_response.await_count == 1
-    assert agent._send_task_error_response.await_args.kwargs.get("custody_token") == 7
+    assert agent.send_task_error_response.await_count == 1
+    assert agent.send_task_error_response.await_args.kwargs.get("custody_token") == 7
     assert "event=turn_failure_post_write_error" in caplog.text
 
 
@@ -193,7 +207,7 @@ async def test_restart_after_reply_sent_and_archive_failed_sends_no_second_respo
     await turn_failure_runtime.fail_task_after_turn_error(
         agent1, "t-notified", task_info, RuntimeError("boom")
     )
-    assert agent1._send_task_error_response.await_count == 1
+    assert agent1.send_task_error_response.await_count == 1
     assert mgr1.execution_state.terminalization_records["t-notified"].requester_notified is True
 
     # Restart on a fresh TaskManager with working archive storage.
@@ -202,8 +216,8 @@ async def test_restart_after_reply_sent_and_archive_failed_sends_no_second_respo
     agent2 = _fake_agent(mgr2)
     await runtime_recovery.recover_runtime_after_restart(agent2)
 
-    assert agent2._send_task_error_response.await_count == 0
-    assert agent2._finalize_conversation_turn.await_count == 0
+    assert agent2.send_task_error_response.await_count == 0
+    assert agent2.finalize_conversation_turn.await_count == 0
     assert mgr2.get_task_info("t-notified") is None
     assert mgr2.get_task_from_db("t-notified")["status"] == ProgressState.FAILED
 
@@ -235,9 +249,9 @@ async def test_crash_before_reply_notifies_once_with_custody_token_across_startu
     agent2 = _fake_agent(mgr2)
     await runtime_recovery.recover_runtime_after_restart(agent2)
 
-    assert agent2._send_task_error_response.await_count == 1
-    assert agent2._send_task_error_response.await_args.kwargs.get("custody_token") == 19
-    assert agent2._finalize_conversation_turn.await_count == 1
+    assert agent2.send_task_error_response.await_count == 1
+    assert agent2.send_task_error_response.await_args.kwargs.get("custody_token") == 19
+    assert agent2.finalize_conversation_turn.await_count == 1
     assert mgr2.get_task_info("t-unnotified") is not None
     assert mgr2.execution_state.terminalization_records["t-unnotified"].requester_notified is True
 
@@ -247,8 +261,8 @@ async def test_crash_before_reply_notifies_once_with_custody_token_across_startu
     agent3 = _fake_agent(mgr3)
     await runtime_recovery.recover_runtime_after_restart(agent3)
 
-    assert agent3._send_task_error_response.await_count == 0
-    assert agent3._finalize_conversation_turn.await_count == 0
+    assert agent3.send_task_error_response.await_count == 0
+    assert agent3.finalize_conversation_turn.await_count == 0
     assert mgr3.get_task_info("t-unnotified") is None
     assert mgr3.get_task_from_db("t-unnotified")["status"] == ProgressState.FAILED
 
@@ -290,7 +304,7 @@ async def test_live_parent_with_completed_and_failed_delegated_subtasks_untouche
     assert mgr2.get_task_info("sub-err") is not None
     assert mgr2.get_task_from_db("sub-ok") is None
     assert mgr2.get_task_from_db("sub-err") is None
-    assert agent2._send_task_error_response.await_count == 0
+    assert agent2.send_task_error_response.await_count == 0
 
 
 @pytest.mark.asyncio
@@ -325,7 +339,7 @@ async def test_complete_task_caller_schedules_aar_batch_once_on_history_or_archi
     assert hits["n"] == 2
     assert mgr.get_task_info("t-aar") is None
     assert mgr.get_task_from_db("t-aar")["status"] == ProgressState.COMPLETED
-    assert agent._schedule_after_action_report_batch_review.await_count == 1
+    assert agent.schedule_after_action_report_batch_review.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -357,8 +371,8 @@ async def test_subtask_watchdog_caller_archives_on_post_write_fault(
     )
     assert mgr_wd.get_task_info("p-1") is None
     assert mgr_wd.get_task_from_db("p-1")["status"] == ProgressState.FAILED
-    assert agent_wd._send_task_error_response.await_count == 1
-    assert agent_wd._send_task_error_response.await_args.kwargs.get("custody_token") == 23
+    assert agent_wd.send_task_error_response.await_count == 1
+    assert agent_wd.send_task_error_response.await_args.kwargs.get("custody_token") == 23
     assert parent_info.task.task_id == "p-1"
 
 
@@ -384,7 +398,7 @@ async def test_startup_send_error_keeps_record_and_retries_on_restart_and_spaced
         if attempts["n"] == 1:
             raise RuntimeError("NATS disconnected")
 
-    agent._send_task_error_response = AsyncMock(side_effect=flaky_send)
+    agent.send_task_error_response = AsyncMock(side_effect=flaky_send)
 
     # First startup sweep fails to send -> task stays in memory unarchived, turn_finalized=True, requester_notified=False.
     await task_terminalization_runtime.finish_unarchived_terminal_tasks(
@@ -395,14 +409,14 @@ async def test_startup_send_error_keeps_record_and_retries_on_restart_and_spaced
     rec = mgr.execution_state.terminalization_records["t-send-err"]
     assert rec.requester_notified is False
     assert rec.turn_finalized is True
-    assert agent._finalize_conversation_turn.await_count == 1
+    assert agent.finalize_conversation_turn.await_count == 1
 
     # Spaced pass after 30s succeeds -> notifies once (no second turn finalization) and archives.
     await task_terminalization_runtime.finish_unarchived_terminal_tasks(
         agent, _utc(MIN_SPACED_RETRY_INTERVAL_SECONDS + 10), spaced_pass=True, notify_failed_requesters=True, wake=False
     )
     assert attempts["n"] == 2
-    assert agent._finalize_conversation_turn.await_count == 1
+    assert agent.finalize_conversation_turn.await_count == 1
     assert mgr.get_task_info("t-send-err") is None
     assert mgr.get_task_from_db("t-send-err")["status"] == ProgressState.FAILED
 
@@ -441,7 +455,7 @@ async def test_worker_with_pending_terminalization_holds_work_takeover_sees_it_a
         exit_on_complete=True,
     )
     await lease_loss_wind_down._finish_pending_terminalizations_before_exit(agent, state)
-    assert agent._send_task_error_response.await_count == 1
+    assert agent.send_task_error_response.await_count == 1
     assert mgr.get_task_info("t-pending") is None
     assert mgr.get_task_from_db("t-pending")["status"] == ProgressState.FAILED
     assert mgr.has_unfinished_local_tasks() is False
@@ -470,8 +484,8 @@ async def test_team_change_restart_skips_terminal_tasks_without_second_reply_or_
     await runtime_recovery.recover_runtime_after_restart(agent2)
 
     # Only t-active gets the team-change discard reply; t-already-failed was already notified.
-    assert agent2._send_task_error_response.await_count == 1
-    sent_task = agent2._send_task_error_response.await_args.args[0]
+    assert agent2.send_task_error_response.await_count == 1
+    sent_task = agent2.send_task_error_response.await_args.args[0]
     assert sent_task.task_id == "t-active"
     assert mgr2.get_task_info("t-already-failed") is None
     assert mgr2.get_task_info("t-active") is None
@@ -541,19 +555,19 @@ async def test_async_retry_does_not_swallow_custody_loss_and_per_task_takeover_r
     task_info = _add_requested_task(mgr, "t-lost", response_requested=True)
     mgr.get_next_task_to_process()
     agent = _fake_agent(mgr)
-    agent._custody_release = CustodyRelease(interrupt_turn=AsyncMock())
+    agent.protocol1.custody_release = CustodyRelease(interrupt_turn=AsyncMock())
 
     # Simulate custody lost during fail_task (row taken over by another agent).
     def lose_custody(*_args: Any, **_kwargs: Any) -> Any:
         mgr.task_state.tasks.pop("t-lost", None)
-        agent._custody_release.released_task_ids.add("t-lost")
+        agent.protocol1.custody_release.released_task_ids.add("t-lost")
         raise RuntimeCustodyLost("taken over", store=CustodyStore.TASK_RUNTIME, lost_task_ids=("t-lost",))
 
     monkeypatch.setattr(mgr, "fail_task", lose_custody)
     await turn_failure_runtime.fail_task_after_turn_error(
         agent, "t-lost", task_info, RuntimeError("boom")
     )
-    assert agent._send_task_error_response.await_count == 0
+    assert agent.send_task_error_response.await_count == 0
 
     # Per-task takeover where task vanished without error -> run_fail_task reports custody_lost=True.
     mgr2 = _manager(tmp_path, "per_task_takeover")
@@ -587,7 +601,7 @@ async def test_failure_reply_in_flight_blocks_concurrent_sweep_from_duplicate_re
         await task_terminalization_runtime.finish_unarchived_terminal_tasks(
             agent, _utc(60), spaced_pass=True, notify_failed_requesters=True, wake=False
         )
-    assert agent._send_task_error_response.await_count == 0
+    assert agent.send_task_error_response.await_count == 0
     assert mgr.get_task_info("t-inflight") is not None
 
 
@@ -636,8 +650,8 @@ async def test_timed_wait_wind_down_defers_archive_until_reply_then_archives(
     await lease_loss_wind_down._send_wind_down_error_response(
         agent, state, task_info, outcome.message, custody_token=31
     )
-    assert agent._send_task_error_response.await_count == 1
-    assert agent._send_task_error_response.await_args.kwargs.get("custody_token") == 31
+    assert agent.send_task_error_response.await_count == 1
+    assert agent.send_task_error_response.await_args.kwargs.get("custody_token") == 31
     assert mgr.get_task_info("t-tw") is None
     assert mgr.get_task_from_db("t-tw")["status"] == ProgressState.FAILED
 
@@ -690,7 +704,7 @@ async def test_c11_concurrent_sweeps_send_failure_reply_once_and_archive(
         sends.append((task.task_id, custody_token))
 
     agent = _fake_agent(mgr)
-    agent._send_task_error_response = AsyncMock(side_effect=_slow_send)
+    agent.send_task_error_response = AsyncMock(side_effect=_slow_send)
 
     await asyncio.gather(
         task_terminalization_runtime.finish_unarchived_terminal_tasks(
@@ -745,7 +759,7 @@ async def test_c11_second_sweep_skips_candidate_already_notified_after_collectio
         sends.append(task.task_id)
 
     agent = _fake_agent(mgr)
-    agent._send_task_error_response = AsyncMock(side_effect=_staged_send)
+    agent.send_task_error_response = AsyncMock(side_effect=_staged_send)
 
     sweep1 = asyncio.create_task(
         task_terminalization_runtime.finish_unarchived_terminal_tasks(

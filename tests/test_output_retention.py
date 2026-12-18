@@ -341,7 +341,7 @@ def _old_build(layout: InstanceLayout, digest: str) -> Path:
 def _lead(layout: InstanceLayout, **values):
     defaults = {
         "id": "manager_1", "named_agent_type": "TeamArchitect", "is_team_lead": True,
-        "_logger": logging.getLogger("test.output_retention.manager"),
+        "logger": logging.getLogger("test.output_retention.manager"),
         "instance_root": str(layout.root), "workspace_dir": str(layout.workspaces_dir),
         "output_retention_days": DAYS, "scratch_retention_days": 21,
         "schedule_maintenance": {"internal_improvement_review_interval_seconds": 21600},

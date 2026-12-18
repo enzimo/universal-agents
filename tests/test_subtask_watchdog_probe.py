@@ -56,7 +56,7 @@ def host():
 
 def _watchdog() -> SimpleNamespace:
     return SimpleNamespace(id="lead_1", team_id="team", subtask_status_probe_timeout_seconds=1.0,
-                           _logger=logging.getLogger("test.watchdog"))
+                           logger=logging.getLogger("test.watchdog"))
 
 
 def _subtask() -> SimpleNamespace:
@@ -261,7 +261,7 @@ async def test_the_real_host_says_whether_an_agent_can_ask_and_whether_that_clea
     if case != "not_attached":
         process.agents["lead_1"] = hosted
     if case == "not_joined":
-        process._joined.clear()
+        process.joined_event.clear()
     elif case == "limit_reached":
         hosted.refusal = _refused(REFUSAL_CODES["limit_reached"])
     elif case == "type_not_certifiable":

@@ -5,7 +5,7 @@
 # Do not store secrets in this file. API keys, passwords, and DSNs should live
 # in environment variables or Docker-style *_FILE secret variables.
 
-schema_version: 15                              # Generic config.yaml schema version. This is not the same version as gateway instance_config.yaml.
+schema_version: 16                              # Generic config.yaml schema version. This is not the same version as gateway instance_config.yaml.
 
 # Where an onboarded instance's secrets come from. Onboarding copies this into
 # instance_config.yaml (launch.secrets_source); later onboarding runs and
@@ -39,9 +39,6 @@ mcp:                                  # Installed MCP connection, transport, aut
     allow_loopback: false                      # Allow approved endpoints that resolve to loopback.
     allow_private_networks: false              # Allow approved private/link-local endpoint addresses.
     allowed_private_hosts: ["crawl4ai"]        # Exact approved Docker/private DNS names; does not permit loopback, link-local, or other private hosts.
-  legacy_sse:                               # Legacy sse settings.
-    enabled: true                                 # Rare compatibility transport; Streamable HTTP is the default.
-    removal_target_date: '2026-11-12'             # Operator reminder for removing legacy SSE support.
   hosting:                                  # Hosting settings.
     enabled: false                                # Enable reviewed declarative MCP hosting; arbitrary agent-authored code remains forbidden.
     bind_host: 127.0.0.1                          # Bind host setting.
@@ -515,8 +512,8 @@ agent:
   tool_presentation: index_and_scripts         # How tools are shown to the model: index_and_scripts (default: small core + one-line index + read-only tool scripts), index (core + index without scripts), or full_definitions (every held tool).
   external_mcp_servers:                         # Servers for every agent type (with authorization on, an agent uses one only with access to its mcp:<name> tool); omission configures none.
     - name: "crawl4ai"
-      transport: "sse"
-      server_url_env: "CRAWL4AI_MCP_SERVER_URL" # Required URL. Stock 0.9.2 is validated with /mcp/sse; UA also supports websocket/ws for compliant MCP servers.
+      transport: "websocket"
+      server_url_env: "CRAWL4AI_MCP_SERVER_URL" # Required URL. Stock 0.9.2 exposes WebSocket MCP at ws://crawl4ai:11235/mcp/ws.
       credential_injections:                    # The broker fills this header from the connection's linked account; link the token with /link mcp:crawl4ai team.
         - {target_kind: header, target_name: Authorization, field_name: api_token, template: "Bearer {value}"}
       tool_name_prefix: "crawl4ai"
@@ -524,7 +521,7 @@ agent:
       timeout: 30
       sse_read_timeout: 300
       tool_timeout_seconds: 300                 # End-to-end deadline for one MCP tool result; must be positive and finite.
-      max_message_bytes: 67108864              # WebSocket frame cap (64 MiB); ignored by SSE.
+      max_message_bytes: 67108864              # WebSocket frame cap (64 MiB).
   agent_definition_paths: []                    # Additional YAML agent-definition files, catalog directories, or bundle directories. Relative paths resolve under control/. control/agent_definitions/ and control/agent_bundles/ are always scanned at startup.
   prompt_skill_description_exclusions: []       # Skill names hidden from AgentSkills menu/XML prompt content.
   prompt_skill_description_limit: 50            # Maximum deduplicated skill descriptions shown in the prompt menu; omitted skills remain activatable.
@@ -1121,8 +1118,8 @@ mcp_profiles: {}
 # Example:
 # mcp_profiles:
 #   skills_mcp:
-#     transport: "sse"
-#     server_url: "http://127.0.0.1:8000/sse"
+#     transport: "streamable_http"
+#     server_url: "http://127.0.0.1:8000/mcp"
 #     tool_name_prefix: "skills_mcp"
 #     include_tools:
 #       - "load_skill"                        # Exact original MCP operation names the agent may see.
@@ -1148,8 +1145,8 @@ agent_types:
       # Example static external MCP server configuration:
       # external_mcp_servers:
       #   - name: "skills_mcp"
-      #     transport: "sse"
-      #     server_url: "http://127.0.0.1:8000/sse"
+      #     transport: "streamable_http"
+      #     server_url: "http://127.0.0.1:8000/mcp"
       #     tool_name_prefix: "skills_mcp"
       #     include_tools:
       #       - "load_skill"

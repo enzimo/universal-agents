@@ -88,7 +88,6 @@ from custom_agents.conversation_attachments import (
     ESCALATION_RESULT_MESSAGE_TYPE,
     RequestLink,
     UploadFolder,
-    answer_files,
     keep_upload_files,
     linked_request,
     log_refused_files,
@@ -98,7 +97,7 @@ from custom_agents.conversation_attachments import (
 from custom_agents.conversation_runtime import record_turn_attachments
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, TaskHistoryImportance, TaskHistoryType
+from custom_messages.enums import TaskHistoryImportance, TaskHistoryType
 
 
 # Why a delegated task's result brings no files to its waiting task
@@ -168,16 +167,16 @@ async def keep_sent_files(
     # The turn is the request's: the root's when the task is a step of it.
     await asyncio.to_thread(
         record_turn_attachments,
-        getattr(agent, "_conversation_store", None),
+        agent.stores.conversation_store,
         root_info or task_info,
         kept,
-        logger=agent._logger,
+        logger=agent.logger,
     )
     if root_info is None:
         return kept
     root_id = root_info.task.task_id
     if await _files_entry(agent, root_id, f"Files sent with {subject} in task {task_id} accepted: {names}", details) is None:
-        agent._logger.warning(
+        agent.logger.warning(
             "A request ended while files sent to one of its steps or delegated tasks were recorded. They are "
             "among that task's files and on the request's conversation turn when it has one here, but not among "
             "the request's own files. "
@@ -235,7 +234,7 @@ async def _request_root(agent: Any, task_info: Any) -> RequestLink:
     find = partial(linked_request, task_manager, is_team_lead=_is_team_lead(agent))
     link: RequestLink = await task_manager.operations_runtime.run(find, task_info)
     if link.linked and link.info is None:
-        agent._logger.warning(
+        agent.logger.warning(
             "Files sent to a step or delegated task cannot be kept on its request. "
             "event=sent_files_root_not_usable task_id=%s root_task_id=%s reason=%s",
             task_info.task.task_id,
@@ -265,39 +264,6 @@ def _delegated_task_keeps_files(agent: Any, task_info: Any, request: RequestLink
 
 def _is_team_lead(agent: Any) -> bool:
     return bool(getattr(agent, "is_team_lead", False))
-
-
-async def result_with_answer_files(agent: Any, content: Any, incoming: Any) -> Any:
-    """``content`` with the files people's answers brought to the delegated task it is the result of.
-
-    Only for a ``Task`` response to a delegated task (``incoming`` has a
-    parent): the team lead's result for a worker's escalation carries the
-    files of the person's answers to its questions (``answer_files``), read
-    from the task's history when the result is sent, never chosen by the
-    model, and nothing else. Any other content is returned unchanged; a
-    request's own result goes to the gateway without files.
-    """
-
-    if not (
-        isinstance(content, Task)
-        and content.task_type == MessageMetaType.RESPONSE
-        and isinstance(incoming, Task)
-        and incoming.parent_task_id is not None
-    ):
-        return content
-    task_manager = agent.task_manager
-    task_info = await task_manager.operations_runtime.run(task_manager.get_task_info, incoming.task_id)
-    files = list(answer_files(task_info.task)) if task_info is not None else []
-    if not files:
-        return content
-    agent._logger.info(
-        "A delegated task's result carries the files a person sent with answers to its questions. "
-        "event=delegated_result_answer_files task_id=%s parent_task_id=%s attachment_ids=%s",
-        incoming.task_id,
-        incoming.parent_task_id,
-        _ids(files),
-    )
-    return content.model_copy(update={"attachments": files})
 
 
 async def keep_escalation_result_files(agent: Any, subtask_info: Any, result: Task) -> None:
@@ -352,10 +318,10 @@ async def keep_escalation_result_files(agent: Any, subtask_info: Any, result: Ta
         return
     await asyncio.to_thread(
         record_turn_attachments,
-        getattr(agent, "_conversation_store", None),
+        agent.stores.conversation_store,
         parent_info,
         kept,
-        logger=agent._logger,
+        logger=agent.logger,
     )
 
 
@@ -366,7 +332,7 @@ def _log_refused_result_files(
 
     explanation = _RESULT_REFUSAL_TEXT.get(reason, "it is not kept for this task")
     for attachment in result.attachments:
-        agent._logger.warning(
+        agent.logger.warning(
             "A delegated task's result brought a file that was not kept: %s. "
             "event=result_file_refused reason=%s attachment_id=%s task_id=%s subtask_id=%s",
             explanation,
@@ -380,7 +346,7 @@ def _log_refused_result_files(
 def _log_result_files_task_gone(
     agent: Any, task_id: Optional[str], subtask_info: Any, attachments: Sequence[UserTaskAttachment]
 ) -> None:
-    agent._logger.warning(
+    agent.logger.warning(
         "A task ended before the files its escalation's result brought were recorded. "
         "event=escalation_result_files_task_gone task_id=%s escalation_task_id=%s attachment_ids=%s",
         task_id,
@@ -393,4 +359,4 @@ def _ids(attachments: Sequence[UserTaskAttachment]) -> str:
     return ",".join(attachment.attachment_id for attachment in attachments)
 
 
-__all__ = ["keep_escalation_result_files", "keep_sent_files", "result_with_answer_files"]
+__all__ = ["keep_escalation_result_files", "keep_sent_files"]

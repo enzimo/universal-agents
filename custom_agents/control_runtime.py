@@ -84,7 +84,7 @@ async def _record_execution_graph_cancellation(
         )
         return True
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "Local cancellation will continue, but its restart barrier could not "
             "be persisted. event=runtime_stop_tombstone_failed "
             "root_task_id=%s task_ids=%s",
@@ -144,7 +144,7 @@ async def send_control_status_response(
         incoming_header=msg_header,
     )
     if not response_key:
-        agent._logger.warning(
+        agent.logger.warning(
             f"[{agent.id}] Stop control requested a response but no routing key was available."
         )
         return
@@ -206,15 +206,15 @@ async def send_task_cancel_response(
         agent_id=agent.id,
         team_id=agent.team_id,
         named_agent_type_queue_map=agent.named_agent_type_queue_map,
-        agent_id_by_name=agent._agent_id_by_name,
-        logger=agent._logger,
+        agent_id_by_name=agent.runtime_housekeeping.agent_id_by_name,
+        logger=agent.logger,
     )
     routing_key = await resolve_outgoing_routing(
         content=cancelled_task,
         header=header,
         incoming_header=msg_header,
         incoming_meta=msg_meta,
-        logger=agent._logger,
+        logger=agent.logger,
         agent_id=agent.id,
     )
     from custom_agents.protocol1_work import send_agent_outbound
@@ -489,7 +489,7 @@ async def _cancel_task_tree_once(
         cascade_to_subtasks=signal_pending_subtasks,
     )
 
-    await agent._finalize_conversation_turn(
+    await agent.finalize_conversation_turn(
         root_task_info,
         task_status=ProgressState.CANCELLED.value,
     )
@@ -516,10 +516,9 @@ def consume_handback_interrupt(agent: Any, task_id: str) -> bool:
     release of work another agent took over (custom_agents.custody_loss) record
     the task ids they interrupt on their own state; no other path sets them.
     """
-    for owner in ("_lease_loss_wind_down", "_custody_release"):
-        interrupting = getattr(getattr(agent, owner, None), "interrupting_task_ids", None)
-        if interrupting is not None and task_id in interrupting:
-            interrupting.discard(task_id)
+    for owner in (agent.protocol1.lease_loss_wind_down, agent.protocol1.custody_release):
+        if owner is not None and task_id in owner.interrupting_task_ids:
+            owner.interrupting_task_ids.discard(task_id)
             return True
     return False
 
@@ -540,7 +539,7 @@ async def handle_interrupted_turn(
     (runtime shutdown).
     """
     if consume_handback_interrupt(agent, task_id):
-        agent._logger.info(
+        agent.logger.info(
             "Turn interrupted because its task is moving to another worker. "
             "event=turn_interrupted_for_handback agent_id=%s task_id=%s",
             agent.id,
@@ -550,9 +549,9 @@ async def handle_interrupted_turn(
     # Keep cleanup here so releasing the execution lane cannot expose an
     # orphaned IN_PROGRESS task. An explicit stop owns only the final reply,
     # including when this handler resumes after its grace period.
-    stop_reason = agent._consume_stop_reason(task_id)
+    stop_reason = agent.runtime_housekeeping.consume_stop_reason(task_id)
     cancel_reason = stop_reason or "Task cancelled by stop command."
-    explicit_stop_owns_reply = agent._stop_reply_owner_counts.get(task_id, 0) > 0
+    explicit_stop_owns_reply = agent.runtime_housekeeping.stop_reply_owner_counts.get(task_id, 0) > 0
     if (
         await agent.task_manager.operations_runtime.run(
             agent.task_manager.get_task_info, task_id
@@ -617,7 +616,7 @@ def _request_tool_stops(agent: Any, works: list[TaskWork], reason: str) -> None:
         if work.tool_stop is not None:
             work.tool_stop.request(reason)
             continue
-        agent._logger.warning(
+        agent.logger.warning(
             "The running turn has no ToolStop, so its commands cannot be stopped with it. "
             "event=active_turn_without_tool_stop agent_id=%s task_id=%s reason=%s",
             agent.id,
@@ -641,7 +640,7 @@ async def _wait_for_stopped_turns(agent: Any, works: list[TaskWork], *, root_tas
             # This stop was itself cancelled (shutdown); the turns still end.
             raise
     except asyncio.TimeoutError:
-        agent._logger.warning(
+        agent.logger.warning(
             "A stopped turn did not finish within the grace period; continuing without it. "
             "event=active_turn_stop_timeout agent_id=%s task_id=%s reason=%s grace_seconds=%s "
             "running_tool_calls=%s",
@@ -693,11 +692,11 @@ async def stop_task_execution(
         cancelled_at=cancelled_at,
     )
     for graph_task_id in graph_task_ids:
-        agent._stop_reasons_by_task_id[graph_task_id] = reason
+        agent.runtime_housekeeping.stop_reasons_by_task_id[graph_task_id] = reason
     if send_response:
         for graph_task_id in graph_task_ids:
-            agent._stop_reply_owner_counts[graph_task_id] = (
-                agent._stop_reply_owner_counts.get(graph_task_id, 0) + 1
+            agent.runtime_housekeeping.stop_reply_owner_counts[graph_task_id] = (
+                agent.runtime_housekeeping.stop_reply_owner_counts.get(graph_task_id, 0) + 1
             )
     # Hold failure_reply_in_flight across interrupt + local cancellation + reply so a
     # non-spaced sweep cannot race between handle_interrupted_turn and stop_task_execution (C03).
@@ -770,11 +769,11 @@ async def stop_task_execution(
     finally:
         if send_response:
             for graph_task_id in graph_task_ids:
-                remaining = agent._stop_reply_owner_counts.get(graph_task_id, 0) - 1
+                remaining = agent.runtime_housekeeping.stop_reply_owner_counts.get(graph_task_id, 0) - 1
                 if remaining > 0:
-                    agent._stop_reply_owner_counts[graph_task_id] = remaining
+                    agent.runtime_housekeeping.stop_reply_owner_counts[graph_task_id] = remaining
                 else:
-                    agent._stop_reply_owner_counts.pop(graph_task_id, None)
+                    agent.runtime_housekeeping.stop_reply_owner_counts.pop(graph_task_id, None)
 
 
 def register_protocol1_stop_executor_hook() -> None:

@@ -2019,7 +2019,7 @@ def work_ledger_for_agent(agent: Any) -> Optional[WorkLedger]:
         repository=repo,
         team_id=team_id,
         owner_agent_id=agent_id,
-        logger=getattr(agent, "_logger", None),
+        logger=agent.logger,
     )
 
 

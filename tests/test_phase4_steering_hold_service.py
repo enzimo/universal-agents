@@ -983,6 +983,7 @@ async def test_c44_zero_hold_unreachable_session_gets_c10_followup_and_times_out
 ) -> None:
     """C44: 0-hold session with undecided unreachable subtask gets C10 follow-up, expires to timed_out, and purges."""
 
+    from custom_agents.agent_runtime_state import AgentTurnExecutionState
     from custom_agents.lead_steering_runtime import (
         get_lead_steering_coordinator,
         handle_post_steering_turn_check,
@@ -1049,7 +1050,13 @@ async def test_c44_zero_hold_unreachable_session_gets_c10_followup_and_times_out
                 enqueued.append((tid, front))
                 return True
 
-        lead = SimpleNamespace(id="lead_1", team_id=TEAM, is_team_lead=True, task_manager=_MiniTM())
+        lead = SimpleNamespace(
+            id="lead_1",
+            team_id=TEAM,
+            is_team_lead=True,
+            task_manager=_MiniTM(),
+            turn_execution=AgentTurnExecutionState(),
+        )
         coord = get_lead_steering_coordinator(lead)
         coord.record_turn_open_sessions("root_c44", {"ps_c44"})
         assert await handle_post_steering_turn_check(lead, "root_c44", custody_repo=repo) is True

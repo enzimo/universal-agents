@@ -9,21 +9,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import pytest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from tests.tool_result_support import tool_json
 
+import pytest
 
+from custom_agents.conversation_store import ConversationStore
+from custom_agents.schedule_store import AdvanceOutcome, ScheduleStore
 from custom_agents.scheduled_runtime import (
     _idle_sleep_seconds,
     _schedule_claim_scope,
     scheduler_loop,
 )
-from custom_agents.conversation_store import ConversationStore
-from custom_agents.schedule_store import AdvanceOutcome, ScheduleStore
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
@@ -37,21 +36,22 @@ from custom_messages.enums import (
     RequesterType,
     ScheduleManagementClass,
 )
-from storage.config import resolve_storage_settings
 from custom_tools.providers import communication as communication_provider
 from custom_tools.providers.schedules import (
     create_scheduled_job,
     disable_scheduled_job,
     list_scheduled_jobs,
     pause_scheduled_job,
-    remove_scheduled_job,
     record_scheduled_run,
+    remove_scheduled_job,
     resume_scheduled_job,
     update_scheduled_job,
 )
-from tests.task_work_support import set_agent_ref
-from tests.pending_work_support import call_tool_on_agent_loop
+from storage.config import resolve_storage_settings
 from tests.change_approval_support import use_signed_contexts
+from tests.pending_work_support import call_tool_on_agent_loop
+from tests.task_work_support import set_agent_ref
+from tests.tool_result_support import tool_json
 
 
 @pytest.fixture(autouse=True)
@@ -87,7 +87,7 @@ class _FakeTaskManager:
         from custom_agents.task_operation_runtime import TaskOperationRuntime
 
         self.operations_runtime = TaskOperationRuntime()
-        self._db_path = db_path
+        self.db_path = db_path
         self.storage_settings = resolve_storage_settings(
             {"backend": "sqlite", "sqlite": {"path": db_path}},
             base_dir=str(Path(db_path).parent),
@@ -156,11 +156,28 @@ class _FakeAgent:
                 now=datetime.now(timezone.utc),
                 root_task_id="task_current",
             )
+        from custom_agents.agent_runtime_state import (
+            AgentPendingWorkState,
+            AgentProtocol1Collaborators,
+            AgentRuntimeHousekeepingState,
+            AgentStoreRegistry,
+            AgentTurnExecutionState,
+            AgentWorkerPoolState,
+        )
+
         # The tool calls below are the person's request's own turn.
         self.test_task_id = "task_current"
-        self._schedule_store = ScheduleStore(db_path=db_path)
-        self._conversation_store = ConversationStore(db_path=db_path, artifacts_dir=Path(db_path).parent / "conversation_artifacts")
-        self._scheduler_wake = _FakeWake()
+        self.stores = AgentStoreRegistry(
+            schedule_store=ScheduleStore(db_path=db_path),
+            conversation_store=ConversationStore(
+                db_path=db_path, artifacts_dir=Path(db_path).parent / "conversation_artifacts"
+            ),
+        )
+        self.pending_work = AgentPendingWorkState(scheduler_wake=_FakeWake())
+        self.turn_execution = AgentTurnExecutionState()
+        self.protocol1 = AgentProtocol1Collaborators()
+        self.worker_pool_state = AgentWorkerPoolState()
+        self.runtime_housekeeping = AgentRuntimeHousekeepingState()
         self.id = "manager_id"
         self.name = "manager"
         self.team_id = "team_1"
@@ -171,7 +188,7 @@ class _FakeAgent:
         # The per-call access hook is not part of these tests; the tools'
         # own owner checks are.
         self.authorization_config = {"enabled": False}
-        self._logger = logging.getLogger("test.schedule_tools")
+        self.logger = logging.getLogger("test.schedule_tools")
 
 
 def test_agent_send_message_tool_is_deleted() -> None:
@@ -248,26 +265,42 @@ class _LoopAgent:
         self.team_id = "team_1"
         self.named_agent_type = "SchedulerAgent"
         self.is_team_lead = True
-        self._local_team_runtime = None
         self.schedule_workers = {}
         self.is_executing = not can_start
         self.main_lane_busy = not can_start
         self.paused = False
         self.subtask_watchdog_interval_seconds = 1
-        self._logger = logging.getLogger("test_scheduler_loop")
-        self._should_exit = asyncio.Event()
-        self._scheduler_wake = asyncio.Event()
+        from custom_agents.agent_runtime_state import (
+            AgentPendingWorkState,
+            AgentProtocol1Collaborators,
+            AgentRuntimeHousekeepingState,
+            AgentStoreRegistry,
+            AgentTurnExecutionState,
+            AgentWorkerPoolState,
+        )
+
+        self.logger = logging.getLogger("test_scheduler_loop")
+        self.should_exit = asyncio.Event()
+        self.pending_work = AgentPendingWorkState(scheduler_wake=asyncio.Event())
+        self.turn_execution = AgentTurnExecutionState()
         self.task_manager = _LoopTaskManager(can_start=can_start)
-        self._schedule_store = _LoopScheduleStore(scheduled_message)
+        self.stores = AgentStoreRegistry(schedule_store=_LoopScheduleStore(scheduled_message))
         # Mirrors UniversalAgent's private state; scheduler_loop runs the
         # lead's queue-pressure check on every pass before claiming work.
-        self._queue_pressure_notifications = QueuePressureNotifications()
+        self.protocol1 = AgentProtocol1Collaborators(
+            queue_pressure_notifications=QueuePressureNotifications(),
+        )
+        self.worker_pool_state = AgentWorkerPoolState()
+        self.runtime_housekeeping = AgentRuntimeHousekeepingState()
         self.enqueued = []
 
-    def _ensure_nats_transport_adapter(self):
+    def ensure_schedule_store(self):
+        return self.stores.schedule_store
+
+    def ensure_nats_transport_adapter(self):
         return SimpleNamespace(connected=False)
 
-    async def _refresh_self_agent_state(self):
+    async def refresh_self_agent_state(self):
         return None
 
 
@@ -277,7 +310,7 @@ def _patch_loop_agent_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
 
     async def _record_enqueued(agent, schedule_id, scheduled_message, **_fire_details):
         agent.enqueued.append((schedule_id, scheduled_message.schedule_id))
-        agent._should_exit.set()
+        agent.should_exit.set()
         return True
 
     monkeypatch.setattr("custom_agents.subtask_watchdog_runtime._recover_stalled_subtasks", _noop_watchdog)
@@ -298,7 +331,7 @@ def test_schedule_tools_create_pause_resume_disable_and_remove(tmp_path: Path):
     )
     schedule_id = created["schedule_id"]
     assert created["schedule_name"] == "tool schedule"
-    assert agent._scheduler_wake.was_set is True
+    assert agent.pending_work.scheduler_wake.was_set is True
 
     listing = tool_json(list_scheduled_jobs())
     assert listing["returned"] == 1
@@ -309,7 +342,7 @@ def test_schedule_tools_create_pause_resume_disable_and_remove(tmp_path: Path):
     detail = tool_json(list_scheduled_jobs(schedule_id=schedule_id))["schedules"][0]["detail"]
     assert "usr_sched_a" in detail["text"]
     assert "tool schedule" in detail["text"]
-    stored = agent._schedule_store.get_scheduled_message(schedule_id)
+    stored = agent.stores.schedule_store.get_scheduled_message(schedule_id)
     assert stored is not None
     assert stored.schedule_memory is not None
     assert stored.schedule_memory.policy.notify == "on_change"
@@ -319,7 +352,7 @@ def test_schedule_tools_create_pause_resume_disable_and_remove(tmp_path: Path):
     assert stored.payload_meta is not None
     assert stored.payload_meta.conversation_id != "conversation_id_sched"
     assert stored.payload_meta.followup_to_task_id.startswith("sched_conv_seed_")
-    seed_turn = agent._conversation_store.get_turn_by_task_id(
+    seed_turn = agent.stores.conversation_store.get_turn_by_task_id(
         stored.payload_meta.followup_to_task_id
     )
     assert seed_turn is not None
@@ -374,7 +407,7 @@ def test_schedule_tools_hide_jobs_owned_by_another_canonical_user(tmp_path: Path
         "error": "schedule not found",
     }
     assert (
-        owner_agent._schedule_store.get_scheduled_message(schedule_id).enabled is True
+        owner_agent.stores.schedule_store.get_scheduled_message(schedule_id).enabled is True
     )
 
 
@@ -413,7 +446,7 @@ def test_update_scheduled_job_mutates_fields_and_reports_to_manager(tmp_path: Pa
     assert updated["changes"]["enabled"] is False
     assert updated["changes"]["expires_at_utc"] == expires_at
     assert updated["manager_report"]["reported"] is True
-    stored = agent._schedule_store.get_scheduled_message(schedule_id)
+    stored = agent.stores.schedule_store.get_scheduled_message(schedule_id)
     assert stored is not None
     assert stored.schedule_name == "updated schedule"
     assert stored.payload.problem_statement == "Updated scheduled instruction."
@@ -475,7 +508,7 @@ def test_record_scheduled_run_updates_bounded_memory_and_notification_decision(
         )
     )
     assert changed["should_notify"] is True
-    stored = agent._schedule_store.get_scheduled_message(schedule_id)
+    stored = agent.stores.schedule_store.get_scheduled_message(schedule_id)
     assert stored is not None
     assert stored.schedule_memory is not None
     memory = stored.schedule_memory
@@ -503,9 +536,9 @@ def test_scheduler_loop_updates_schedule_with_claim_token_after_acceptance(monke
 
     asyncio.run(scheduler_loop(agent))
 
-    assert agent._schedule_store.claim_calls == 1
+    assert agent.stores.schedule_store.claim_calls == 1
     assert agent.enqueued == [("sched_loop", "sched_loop")]
-    assert agent._schedule_store.updated_with == {
+    assert agent.stores.schedule_store.updated_with == {
         "schedule_id": "sched_loop",
         "claim_token": "claim_token_1",
         "claimer_agent_id": "manager_id",
@@ -533,12 +566,12 @@ def test_the_lead_claims_parallel_schedules_while_ordinary_work_holds_the_main_l
     # Bounded: without the claim the loop would sleep and never fire.
     asyncio.run(asyncio.wait_for(scheduler_loop(lead), timeout=10))
 
-    assert lead._schedule_store.claim_kwargs["parallel_thread"] is True
+    assert lead.stores.schedule_store.claim_kwargs["parallel_thread"] is True
     assert lead.enqueued == [("sched_parallel", "sched_parallel")]
     assert asyncio.run(_schedule_claim_scope(_LoopAgent(can_start=False))) == (False, False), "a busy worker"
     assert asyncio.run(_schedule_claim_scope(_LoopAgent(can_start=True))) == (True, False)
     asyncio.run(_idle_sleep_seconds(lead, True, parallel_only=True))
-    assert lead._schedule_store.earliest_kwargs == {"parallel_thread": True}, (
+    assert lead.stores.schedule_store.earliest_kwargs == {"parallel_thread": True}, (
         "an ordinary schedule already due must not wake the loop every second"
     )
 
@@ -591,7 +624,9 @@ def _setup_permitted_schedule(
 
 def test_notify_user_records_run_notes_only_on_a_schedule_the_task_may_record(tmp_path: Path):
     """notify_user wrote notes on whatever schedule the task's metadata named, unlike record_scheduled_run."""
-    from custom_tools.providers.communication import _record_schedule_notification_if_active
+    from custom_tools.providers.communication import (
+        _record_schedule_notification_if_active,
+    )
 
     db_path = str(tmp_path / "task_history.db")
     owner = _FakeAgent(db_path)
@@ -606,20 +641,24 @@ def test_notify_user_records_run_notes_only_on_a_schedule_the_task_may_record(tm
     refused = _record_schedule_notification_if_active(someone_else, message="Hello", notification_id="note_1", reason="")
 
     assert refused == {"recorded": False, "reason": "schedule_not_recordable", "schedule_id": schedule_id}
-    assert someone_else._schedule_store.get_scheduled_message(schedule_id).schedule_memory.ledger.total_notifications == 0
+    assert someone_else.stores.schedule_store.get_scheduled_message(schedule_id).schedule_memory.ledger.total_notifications == 0
 
     owner.task_manager._task_info.meta.gateway_context.scheduled_job_id = schedule_id
     set_agent_ref(owner)
     recorded = _record_schedule_notification_if_active(owner, message="Hello", notification_id="note_2", reason="")
 
     assert recorded == {"recorded": True, "schedule_id": schedule_id}
-    memory = owner._schedule_store.get_scheduled_message(schedule_id).schedule_memory
+    memory = owner.stores.schedule_store.get_scheduled_message(schedule_id).schedule_memory
     assert memory.ledger.total_notifications == 1
 
 
 def test_permit_backed_scheduled_run_creates_unvouched_schedule(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """C28 + C29: a permit-backed scheduled run can call create_scheduled_job and installs an unvouched schedule."""
-    from custom_messages.contracts.access_v2 import PersonStanding, ScheduleRunIdentityV1, TeamPersonV1
+    from custom_messages.contracts.access_v2 import (
+        PersonStanding,
+        ScheduleRunIdentityV1,
+        TeamPersonV1,
+    )
     from custom_transport.protocol1.authority_tokens import schedule_permit_token
     from storage.access_repository import AccessRepository
     from tests.broker_access_support import broker_person_ref, broker_scheduler_identity
@@ -645,12 +684,12 @@ def test_permit_backed_scheduled_run_creates_unvouched_schedule(tmp_path: Path, 
     )
     bound = bind_test_scheduler(
         monkeypatch,
-        store=agent._schedule_store,
+        store=agent.stores.schedule_store,
         team_id="team_1",
         storage_settings=agent.task_manager.storage_settings,
     )
     src_id = tool_json(create_scheduled_job(instruction="Daily check", interval_seconds=3600))["schedule_id"]
-    assert agent._schedule_store.is_owner_vouched(src_id) is True
+    assert agent.stores.schedule_store.is_owner_vouched(src_id) is True
 
     # Simulate a permit-backed run of src_id: task_context=None, schedule_run.permit carries the standing permit.
     gc = agent.task_manager._task_info.meta.gateway_context
@@ -671,7 +710,7 @@ def test_permit_backed_scheduled_run_creates_unvouched_schedule(tmp_path: Path, 
     from tests.scheduled_run_support import seed_test_permit_run
 
     seed_test_permit_run(
-        agent._schedule_store,
+        agent.stores.schedule_store,
         team_id="team_1",
         schedule_id=src_id,
         task_id="task_run_c28",
@@ -686,13 +725,13 @@ def test_permit_backed_scheduled_run_creates_unvouched_schedule(tmp_path: Path, 
     assert child["owner_vouched"] is False
     assert "not vouched" in child["notice"]
     child_id = child["schedule_id"]
-    assert agent._schedule_store.is_owner_vouched(child_id) is False
+    assert agent.stores.schedule_store.is_owner_vouched(child_id) is False
     from access_control.authority_verifier import AuthorityTokenVerifier
     from access_control.task_identity import ScheduleRunLookup, resolve_task_identity
     from custom_messages.wire.authority_bindings import SCHEDULE_UNVOUCHED_PERMIT_PREFIX
     from tests.broker_access_support import broker_trust_store
 
-    child_permit = agent._schedule_store.run_permit(child_id)
+    child_permit = agent.stores.schedule_store.run_permit(child_id)
     assert child_permit is not None
     assert child_permit.bound_to.id == f"{SCHEDULE_UNVOUCHED_PERMIT_PREFIX}{child_id}"
     resolved_child = resolve_task_identity(
@@ -711,7 +750,7 @@ def test_permit_backed_scheduled_run_creates_unvouched_schedule(tmp_path: Path, 
     assert resolved_child.person_id == "usr_sched_a"
     assert resolved_child.person_roles == ()
     assert bound.scheduler.issue_permit_for_schedule(child_id) is True
-    assert agent._schedule_store.run_permit(child_id).bound_to.id == f"{SCHEDULE_UNVOUCHED_PERMIT_PREFIX}{child_id}"
+    assert agent.stores.schedule_store.run_permit(child_id).bound_to.id == f"{SCHEDULE_UNVOUCHED_PERMIT_PREFIX}{child_id}"
 
 
 @pytest.mark.asyncio
@@ -725,7 +764,7 @@ async def test_turn_action_install_refusal_logs_actual_outcome(tmp_path: Path, c
 
     db_path = str(tmp_path / "turn_action_refusal.db")
     agent = _FakeAgent(db_path)
-    agent._logger = logging.getLogger("test.turn_action_refusal")
+    agent.logger = logging.getLogger("test.turn_action_refusal")
     set_agent_ref(agent)
     source_meta = agent.task_manager._task_info.meta
     source_header = agent.task_manager._task_info.header
@@ -749,7 +788,7 @@ async def test_turn_action_install_refusal_logs_actual_outcome(tmp_path: Path, c
     assert isinstance(exc_info.value, TurnActionRefused)
     assert exc_info.value.outcome == "invalid_request"
     assert exc_info.value.schedule_id == "sched_bad_cron"
-    assert agent._schedule_store.get_scheduled_message("sched_bad_cron") is None
+    assert agent.stores.schedule_store.get_scheduled_message("sched_bad_cron") is None
     assert "event=schedule_action_install_refused" in caplog.text
     assert "outcome=invalid_request" in caplog.text
     assert "belongs to someone else" not in caplog.text
@@ -769,7 +808,7 @@ async def test_turn_action_install_refusal_logs_actual_outcome(tmp_path: Path, c
         msg_header=other_agent.task_manager._task_info.header,
         msg_meta=other_agent.task_manager._task_info.meta,
     )
-    assert other_agent._schedule_store.get_scheduled_message("sched_taken_by_b") is not None
+    assert other_agent.stores.schedule_store.get_scheduled_message("sched_taken_by_b") is not None
 
     caplog.clear()
     set_agent_ref(agent)
@@ -825,7 +864,7 @@ async def test_turn_action_outbox_marks_schedule_install_refusal_failed_terminal
         id="lead_1",
         name="TeamLead",
         task_manager=task_manager,
-        _logger=logging.getLogger("test.outbox_refusal"),
+        logger=logging.getLogger("test.outbox_refusal"),
         _turn_action_outbox_int=lambda _k, default: default,
     )
     refusal = ScheduleActionInstallRefused("invalid_request", "sched_bad", "Invalid cron expression.")
@@ -904,7 +943,7 @@ async def test_schedule_install_client_resends_same_request_id_and_rereads_store
     async def _lost_reply_after_commit(_agent, kind, body, *, authority=None, timeout=None):
         seen_lost.append(body["request_id"])
         if len(seen_lost) == 1:
-            agent._schedule_store.add(committed_sched, claim_team_id="team_1", owner_vouched=True)
+            agent.stores.schedule_store.add(committed_sched, claim_team_id="team_1", owner_vouched=True)
         raise TeamServicesUnavailable("Reply lost after commit.")
 
     monkeypatch.setattr(install_client, "ask_team", _lost_reply_after_commit)
@@ -943,7 +982,7 @@ async def test_schedule_install_client_resends_same_request_id_and_rereads_store
                 raise
 
         monkeypatch.setattr(install_client, "ask_team", _hang_forever)
-        agent._runtime_loop = bg_loop
+        agent.turn_execution.runtime_loop = bg_loop
         slow_sched = sched.model_copy(deep=True)
         slow_sched.schedule_id = "sched_sync_timeout"
         started = asyncio.get_running_loop().time()
@@ -960,7 +999,7 @@ async def test_schedule_install_client_resends_same_request_id_and_rereads_store
         assert elapsed < 1.5, f"expected single overall deadline ~0.25s, took {elapsed:.2f}s"
         assert cancelled_event.wait(timeout=1.0), "timed-out install coroutine must be cancelled"
     finally:
-        agent._runtime_loop = None
+        agent.turn_execution.runtime_loop = None
         bg_loop.call_soon_threadsafe(bg_loop.stop)
         bg_thread.join(timeout=2.0)
         bg_loop.close()
@@ -1007,7 +1046,7 @@ async def test_schedule_install_client_separate_installs_get_distinct_request_id
     from tests.scheduled_run_support import seed_test_task_custody
 
     operations = ScheduleOperations(
-        agent._schedule_store,
+        agent.stores.schedule_store,
         PeopleDirectory(access, "team_1"),
         None,
         lambda _person: True,
@@ -1058,15 +1097,15 @@ async def test_schedule_install_client_separate_installs_get_distinct_request_id
     sched_recreate = _build_sched("objwork_sched_1", "Run objective work session A.")
     first = await install_schedule_via_team_services(agent, sched_recreate, mode="create", authority_token=token)
     assert first["state"] == "installed"
-    assert agent._schedule_store.get_scheduled_message("objwork_sched_1") is not None
+    assert agent.stores.schedule_store.get_scheduled_message("objwork_sched_1") is not None
 
-    assert agent._schedule_store.remove("objwork_sched_1") is True
-    assert agent._schedule_store.get_scheduled_message("objwork_sched_1") is None
+    assert agent.stores.schedule_store.remove("objwork_sched_1") is True
+    assert agent.stores.schedule_store.get_scheduled_message("objwork_sched_1") is None
 
     second = await install_schedule_via_team_services(agent, sched_recreate, mode="create", authority_token=token)
     assert second["state"] == "installed"
     assert sent_request_ids[0] != sent_request_ids[1]
-    recreated = agent._schedule_store.get_scheduled_message("objwork_sched_1")
+    recreated = agent.stores.schedule_store.get_scheduled_message("objwork_sched_1")
     assert recreated is not None
     assert recreated.payload.problem_statement == "Run objective work session A."
 
@@ -1074,27 +1113,27 @@ async def test_schedule_install_client_separate_installs_get_distinct_request_id
     sched_b = _build_sched("objwork_sched_1", "Run objective work session B.")
     sched_a = _build_sched("objwork_sched_1", "Run objective work session A.")
 
-    saved_1 = agent._schedule_store.get_scheduled_message("objwork_sched_1")
+    saved_1 = agent.stores.schedule_store.get_scheduled_message("objwork_sched_1")
     assert saved_1 is not None
     r1 = await install_schedule_via_team_services(
         agent, sched_b, mode="replace", authority_token=token, seen_version=schedule_record_digest(saved_1)
     )
     assert r1["state"] == "replaced"
 
-    saved_2 = agent._schedule_store.get_scheduled_message("objwork_sched_1")
+    saved_2 = agent.stores.schedule_store.get_scheduled_message("objwork_sched_1")
     assert saved_2 is not None and saved_2.payload.problem_statement == "Run objective work session B."
     r2 = await install_schedule_via_team_services(
         agent, sched_a, mode="replace", authority_token=token, seen_version=schedule_record_digest(saved_2)
     )
     assert r2["state"] == "replaced"
 
-    saved_3 = agent._schedule_store.get_scheduled_message("objwork_sched_1")
+    saved_3 = agent.stores.schedule_store.get_scheduled_message("objwork_sched_1")
     assert saved_3 is not None and saved_3.payload.problem_statement == "Run objective work session A."
     r3 = await install_schedule_via_team_services(
         agent, sched_b, mode="replace", authority_token=token, seen_version=schedule_record_digest(saved_3)
     )
     assert r3["state"] == "replaced"
-    saved_4 = agent._schedule_store.get_scheduled_message("objwork_sched_1")
+    saved_4 = agent.stores.schedule_store.get_scheduled_message("objwork_sched_1")
     assert saved_4 is not None
     assert saved_4.payload.problem_statement == "Run objective work session B."
     assert len(set(sent_request_ids)) == len(sent_request_ids)
@@ -1113,7 +1152,7 @@ async def test_schedule_install_client_separate_installs_get_distinct_request_id
     sched_after_refusal = _build_sched("sched_retry_after_refusal", "Check after reactivation.")
     with pytest.raises(PermissionError):
         await install_schedule_via_team_services(agent, sched_after_refusal, mode="create", authority_token=token)
-    assert agent._schedule_store.get_scheduled_message("sched_retry_after_refusal") is None
+    assert agent.stores.schedule_store.get_scheduled_message("sched_retry_after_refusal") is None
 
     access.record_person(
         TeamPersonV1(
@@ -1129,7 +1168,7 @@ async def test_schedule_install_client_separate_installs_get_distinct_request_id
         agent, sched_after_refusal, mode="create", authority_token=token
     )
     assert recovered["state"] == "installed"
-    assert agent._schedule_store.get_scheduled_message("sched_retry_after_refusal") is not None
+    assert agent.stores.schedule_store.get_scheduled_message("sched_retry_after_refusal") is not None
 
     # 4. Turn-action outbox passes a request_id tied to its durable action_id so retries share one id across restarts.
     outbox_req_1 = turn_action_install_request_id("turn_batch_abc123def456_action_0")
@@ -1152,4 +1191,4 @@ async def test_schedule_install_client_separate_installs_get_distinct_request_id
         request_id=outbox_req_1,
     )
     assert sent_request_ids[before_count:] == [outbox_req_1, outbox_req_1]
-    assert agent._schedule_store.get_scheduled_message("sched_outbox_1") is not None
+    assert agent.stores.schedule_store.get_scheduled_message("sched_outbox_1") is not None

@@ -123,11 +123,11 @@ def _date(value: str | None) -> datetime | None:
 
 def schedule_ready_for_admission(agent: Any, schedule: Any) -> bool:
     """Existing workers obey the same current policy/readiness checks as starts."""
-    binding = agent._schedule_store.worker_records.get_binding(
+    binding = agent.stores.schedule_store.worker_records.get_binding(
         schedule.schedule_id, team_id=agent.team_id, active=True
     )
     try:
-        launch = getattr(agent, "_worker_launch", None)
+        launch = agent.protocol1.worker_launch
         if launch is not None:
             AgentInstantiationService(agent).validate_type(
                 launch.named_agent_type, automatic=False
@@ -160,7 +160,7 @@ def schedule_ready_for_admission(agent: Any, schedule: Any) -> bool:
             raise ValueError(KNOWN_CAPABILITY_BLOCKER)
         return True
     except (ValueError, PermissionError) as exc:
-        agent._schedule_store.worker_records.mark_blocked(
+        agent.stores.schedule_store.worker_records.mark_blocked(
             schedule.schedule_id,
             agent.team_id,
             block_reason(
@@ -181,7 +181,7 @@ class ScheduleWorkerController:
         prune_catchup_interval: timedelta = PRUNE_CATCHUP_INTERVAL,
     ) -> None:
         self.agent = agent
-        self.store = agent._schedule_store
+        self.store = agent.stores.schedule_store
         self.launcher = AgentInstantiationService(agent)
         self.runtime = agent.task_manager.operations_runtime
         self.prune_interval = prune_interval
@@ -278,7 +278,7 @@ class ScheduleWorkerController:
                     block_reason(exc, schedule_id=binding.schedule_id, current=binding.blocked_reason),
                 )
             except Exception:
-                self.agent._logger.exception(
+                self.agent.logger.exception(
                     "Schedule worker reconciliation failed",
                     extra={
                         "schedule_id": binding.schedule_id,
@@ -302,7 +302,7 @@ class ScheduleWorkerController:
             ):
                 continue
             evidence = await self.runtime.run(
-                self.agent._local_team_runtime.inspect_launch, record
+                self.agent.protocol1.local_team_runtime.inspect_launch, record
             )
             target = None
             stop_reason = None
@@ -321,7 +321,7 @@ class ScheduleWorkerController:
                 stop_reason = self._why_stop_starting(record, now, limits)
                 if stop_reason is not None:
                     stopped = await self.runtime.run(
-                        self.agent._local_team_runtime.stop_launch,
+                        self.agent.protocol1.local_team_runtime.stop_launch,
                         record,
                         reason=stop_reason,
                     )
@@ -354,7 +354,7 @@ class ScheduleWorkerController:
                     )
                 except LaunchConflict:
                     # The child can publish readiness or exit while inspected.
-                    self.agent._logger.info(
+                    self.agent.logger.info(
                         "Launch state changed during reconciliation",
                         extra={"launch_id": record.launch_id},
                     )
@@ -475,7 +475,7 @@ class ScheduleWorkerController:
 
         reason = launcher_refusal_reason(error)
         if refusal_code(error) is None:
-            self.agent._logger.warning(
+            self.agent.logger.warning(
                 "A starting worker is stopped because a check refused it with an error "
                 "that is not a refusal code; only its type is kept as the reason. "
                 "event=worker_launch_refused team_id=%s agent_type=%s launch_id=%s "
@@ -499,7 +499,7 @@ class ScheduleWorkerController:
         if target == AgentLaunchState.FAILED:
             log_failed_start(record, reason)
         if target == AgentLaunchState.UNKNOWN:
-            self.agent._logger.warning(
+            self.agent.logger.warning(
                 "A worker start's process cannot be checked, or the worker was asked to "
                 "stop and has not ended yet, so its slot stays taken until it is proven "
                 "gone. event=worker_launch_liveness_unknown launch_id=%s agent_type=%s "
@@ -512,7 +512,7 @@ class ScheduleWorkerController:
                 reason,
             )
         elif record.state == AgentLaunchState.UNKNOWN:
-            self.agent._logger.warning(
+            self.agent.logger.warning(
                 "A worker start whose process could not be checked is now settled. "
                 "event=worker_launch_unknown_settled launch_id=%s agent_type=%s "
                 "schedule_id=%s host_id=%s state=%s reason=%s",
@@ -594,7 +594,7 @@ class ScheduleWorkerController:
         if int(attempt.get("attempts", 0)) >= rules.max_launch_attempts_per_occurrence:
             raise ValueError(WORKER_LAUNCH_ATTEMPTS_EXHAUSTED)
         workers = [
-            status for status in self.agent._local_team_runtime.local_workers(self.agent.team_id)
+            status for status in self.agent.protocol1.local_team_runtime.local_workers(self.agent.team_id)
             if status.named_agent_type == binding.target_agent_type
         ]
         if workers:
@@ -654,7 +654,7 @@ class ScheduleWorkerController:
         if not result.accepted:
             raise ValueError(result.reason or WORKER_LAUNCH_UNAVAILABLE)
         await self._block(binding, None)
-        self.agent._logger.info(
+        self.agent.logger.info(
             "Scheduled worker startup requested",
             extra={
                 "schedule_id": binding.schedule_id,
@@ -671,7 +671,7 @@ class ScheduleWorkerController:
                 partial(refresh_definition_record, self.agent), binding
             )
         except Exception:
-            self.agent._logger.exception(
+            self.agent.logger.exception(
                 "Could not record the scheduled worker definition. "
                 "event=schedule_worker_definition_record_failed schedule_id=%s",
                 binding.schedule_id,
@@ -691,7 +691,7 @@ class ScheduleWorkerController:
             )
             changes = definition_changes(binding, record, definition)
         except Exception:
-            self.agent._logger.exception(
+            self.agent.logger.exception(
                 "Could not compare the scheduled worker definition. "
                 "event=schedule_worker_definition_compare_failed schedule_id=%s",
                 binding.schedule_id,
@@ -730,7 +730,7 @@ class ScheduleWorkerController:
                 if reason == AGENT_DEFINITION_CHANGED
                 else None
             )
-            self.agent._logger.warning(
+            self.agent.logger.warning(
                 "Scheduled worker needs review. schedule_id=%s policy_revision=%s "
                 "reason=%s definition_changes=%s",
                 binding.schedule_id,
@@ -748,14 +748,14 @@ class ScheduleWorkerController:
 async def reconcile_schedule_workers(agent: Any) -> None:
     from custom_agents.contract_drain_state import is_contract_draining
 
-    if not getattr(agent, "is_team_lead", False) or agent._local_team_runtime is None:
+    if not getattr(agent, "is_team_lead", False) or agent.protocol1.local_team_runtime is None:
         return
     if is_contract_draining(agent):
         return  # the process runs another message contract: it starts no workers (custom_agents.contract_drain)
     try:
         await ScheduleWorkerController(agent).reconcile()
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "Schedule worker controller scan failed", extra={"team_id": agent.team_id}
         )
 
@@ -781,7 +781,7 @@ async def local_schedule_runtime_loop(agent: Any) -> None:
         try:
             await run_execution_digest_upgrade(agent)
         except Exception:
-            agent._logger.exception(
+            agent.logger.exception(
                 "The one-time scheduled-worker fingerprint upgrade failed; affected "
                 "schedules wait for review. event=schedule_execution_digest_upgrade_failed "
                 "team_id=%s",
@@ -789,16 +789,16 @@ async def local_schedule_runtime_loop(agent: Any) -> None:
             )
     while not agent.get_exit_event().is_set():
         try:
-            rows = await agent.task_manager.operations_runtime.run(agent._schedule_store.get_all)
+            rows = await agent.task_manager.operations_runtime.run(agent.stores.schedule_store.get_all)
             for row in rows:
                 try:
                     schedule = await agent.task_manager.operations_runtime.run(
-                        agent._schedule_store.get_scheduled_message, row["schedule_id"]
+                        agent.stores.schedule_store.get_scheduled_message, row["schedule_id"]
                     )
                     if schedule and schedule.claim_team_id == agent.team_id:
                         await agent.task_manager.operations_runtime.run(partial(install_schedule_default, agent), schedule)
                 except Exception:
-                    agent._logger.exception("Could not configure default schedule startup. event=local_schedule_default_failed team_id=%s schedule_id=%s", agent.team_id, row["schedule_id"])
+                    agent.logger.exception("Could not configure default schedule startup. event=local_schedule_default_failed team_id=%s schedule_id=%s", agent.team_id, row["schedule_id"])
             await reconcile_schedule_workers(agent)
             # Delegated tasks waiting in worker queues: start workers, drain
             # surplus ones, and review problems (custom_agents.worker_pool_controller).
@@ -806,11 +806,11 @@ async def local_schedule_runtime_loop(agent: Any) -> None:
             try:
                 await review_cleanup.reconcile()
             except Exception:
-                agent._logger.exception("Review cleanup scan failed. event=memory_review_cleanup_scan_failed team_id=%s", agent.team_id)
+                agent.logger.exception("Review cleanup scan failed. event=memory_review_cleanup_scan_failed team_id=%s", agent.team_id)
         except asyncio.CancelledError:
             raise
         except Exception:
-            agent._logger.exception("Local schedule startup supervision failed. event=local_schedule_runtime_failed team_id=%s", agent.team_id)
+            agent.logger.exception("Local schedule startup supervision failed. event=local_schedule_runtime_failed team_id=%s", agent.team_id)
         try:
             delay = current_worker_limits(agent).reconcile_interval_seconds
         except (ValueError, OSError):

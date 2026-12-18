@@ -15,6 +15,8 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
+from ua_kernel.agent_roles import AgentStoresHost
+
 from strands import tool
 
 from custom_agents.change_writers import verified_work
@@ -50,14 +52,14 @@ def _error(code: str, message: str) -> str:
     return json.dumps(_error_payload(code, message))
 
 
-def _notice_sender(agent: Any) -> Optional[NoticeSender]:
-    storage = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
+def _notice_sender(agent: AgentStoresHost) -> Optional[NoticeSender]:
+    storage = getattr(agent.task_manager, "storage_settings", None)
     if storage is None:
         return None
     return lambda notice: AccessRepository(storage).create_notice_if_absent(notice)
 
 
-def knowledge_service(agent: Any) -> KnowledgeService:
+def knowledge_service(agent: AgentStoresHost) -> KnowledgeService:
     """The knowledge service for an agent's store and settings.
 
     The agent tools, the curator's tools and after-action report lessons use it;
@@ -65,7 +67,7 @@ def knowledge_service(agent: Any) -> KnowledgeService:
     """
 
     settings = knowledge_settings(getattr(agent, "knowledge_config", None))
-    repository = getattr(agent, "_knowledge_repository", None)
+    repository = agent.stores.knowledge_repository
     if not settings.enabled:
         raise KnowledgeError(CODE_DISABLED, "The knowledge base is turned off (agent.knowledge.enabled).")
     if repository is None:
@@ -73,16 +75,16 @@ def knowledge_service(agent: Any) -> KnowledgeService:
     return knowledge_service_for(
         repository,
         settings=settings,
-        personal_memory=getattr(agent, "_pinned_memory_repository", None),
+        personal_memory=agent.stores.pinned_memory_repository,
         send_notice_once=_notice_sender(agent),
         # Advance approval (fn:knowledge_publish) is decided per change, only
         # when an agent working for a person changes a team page.
         may_publish=may_publish(agent),
-        logger=getattr(agent, "_logger", None),
+        logger=agent.logger,
     )
 
 
-def knowledge_actor(agent: Any) -> KnowledgeActor:
+def knowledge_actor(agent: AgentStoresHost) -> KnowledgeActor:
     """The acting agent and whom its task works for, from verified identity only.
 
     Without a valid signed context or schedule run identity the work counts as

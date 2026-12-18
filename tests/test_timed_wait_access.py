@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +23,15 @@ from access_control.decisions import AccessService
 from access_control.entities import PersonPrincipal
 from custom_agents import access_runtime
 from custom_agents.access_runtime import AccessDecisionHook, decide_call
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.timed_waits import (
     LONG_WAIT_TOOL_ID,
@@ -116,6 +126,14 @@ def _make_access_agent(
         authorization_config={"enabled": enabled, "cedar_binary_path": str(BINARY)},
         task_manager=task_manager,
         instance_root=None,
+        logger=logging.getLogger(f"test.{agent_type}"),
+        stores=AgentStoreRegistry(),
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(),
+        strands_runtime=AgentStrandsRuntimeState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
 

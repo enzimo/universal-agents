@@ -31,6 +31,14 @@ from strands.models import Model
 from access_catalog.catalog import FunctionBinding, load_catalog
 from access_control.folders import DataFolder
 from custom_agents import task_steering_runtime
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.protocol1_control_work import (
     Protocol1ControlCoordinator,
     decode_wait_ended,
@@ -86,8 +94,15 @@ from custom_agents.task_steering_runtime import (
 from custom_agents.task_wait_reasons import SavedWork, WaitReason, saved_wait_reason
 from custom_agents.tool_index import script_inputs
 from custom_messages.contracts.access_v2 import AccessLevel
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3, TaskSnapshotRecord
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
+from custom_messages.contracts.runtime_snapshot_v3 import (
+    RuntimeSnapshotV3,
+    TaskSnapshotRecord,
+)
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.encoding import format_timestamp
@@ -98,7 +113,6 @@ from custom_tools.providers.shared_work import (
 )
 from custom_tools.runtime_context import set_agent_ref, task_work
 from protocol1_durable.durable_receiver import DeferDelivery, DurableDelivery
-from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_replay_ledger import (
     Protocol1ReplayLedger,
@@ -106,6 +120,7 @@ from storage.protocol1_replay_ledger import (
     ReplayStatus,
 )
 from tests.broker_access_support import signed_task_token, use_broker_authority_verifier
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 
 
 @pytest.fixture(autouse=True)
@@ -256,18 +271,24 @@ def _make_agent(
         team_id="team_sw",
         workspace_dir=str(workspaces),
         task_manager=tm,
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
-        _processed_task_steering_ids=set(),
-        _pending_proactive_task_steering={},
-        _scheduler_wake=asyncio.Event(),
+        turn_execution=AgentTurnExecutionState(
+            interrupted_turn_sessions={},
+            pending_interrupt_responses={},
+            processed_task_steering_ids=set(),
+            pending_proactive_task_steering={},
+            running_turns={},
+        ),
+        pending_work=AgentPendingWorkState(scheduler_wake=asyncio.Event()),
+        strands_runtime=AgentStrandsRuntimeState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
         paused=True,
         is_executing=False,
-        _running_turns={},
         schedule_workers={},
-        _should_exit=asyncio.Event(),
-        _refresh_self_agent_state=AsyncMock(),
-        _logger=logging.getLogger("test.shared_work_agent"),
+        should_exit=asyncio.Event(),
+        refresh_self_agent_state=AsyncMock(),
+        logger=logging.getLogger("test.shared_work_agent"),
     )
 
 
@@ -749,7 +770,7 @@ def test_c41_real_strands_pause_bridge_wait_ended_live_resume_and_dropped_turn_f
         ),
         receiver_scope="work.control.agent_lead_1",
     )
-    control_coord = Protocol1ControlCoordinator(agent_id="agent_lead_1", logger=agent._logger)
+    control_coord = Protocol1ControlCoordinator(agent_id="agent_lead_1", logger=agent.logger)
 
     async def _on_wait_ended(
         decoded: Any,
@@ -868,10 +889,10 @@ def test_c41_real_strands_pause_bridge_wait_ended_live_resume_and_dropped_turn_f
 
         assert len(wait_calls) == 1
         assert tm.get_task_info("task_real_1").state == ProgressState.WAITING
-        assert agent._scheduler_wake.is_set()
+        assert agent.pending_work.scheduler_wake.is_set()
         blocker = get_human_interaction_blocker(tm, "task_real_1")
         assert is_shared_work_wait_blocker(blocker, "wait_real_1")
-        assert "task_real_1" in agent._interrupted_turn_sessions
+        assert "task_real_1" in agent.turn_execution.interrupted_turn_sessions
 
         # Stuck-task check sees WaitReason.SHARED_WORK_WAIT on the real saved snapshot!
         snap_rec = TaskSnapshotRecord(
@@ -920,7 +941,7 @@ def test_c41_real_strands_pause_bridge_wait_ended_live_resume_and_dropped_turn_f
             taken_over_from_agent_id="agent_prev_gone",
         )
         assert replay_status is ReplayStatus.NEW
-        assert "task_real_1" in agent._pending_interrupt_responses
+        assert "task_real_1" in agent.turn_execution.pending_interrupt_responses
 
         # 4. Run REAL resume_interrupted_task_turn -> replays shared_work(action="wait") with ZERO second svc.team call!
         async def _run_real_strands(
@@ -929,7 +950,7 @@ def test_c41_real_strands_pause_bridge_wait_ended_live_resume_and_dropped_turn_f
             set_agent_ref(agent)  # type: ignore[arg-type]
             try:
                 res = await sess.strands.agent.invoke_async(response_blocks)
-                agent._interrupted_turn_sessions.pop("task_real_1", None)
+                agent.turn_execution.interrupted_turn_sessions.pop("task_real_1", None)
                 return res
             finally:
                 set_agent_ref(None)
@@ -970,7 +991,7 @@ def test_c41_real_strands_pause_bridge_wait_ended_live_resume_and_dropped_turn_f
             msg_meta=drop_info.meta,
         )
         tm.update_main_task_state("task_drop_1", ProgressState.WAITING, NOW.isoformat())
-        agent._interrupted_turn_sessions["task_drop_1"] = SimpleNamespace(
+        agent.turn_execution.interrupted_turn_sessions["task_drop_1"] = SimpleNamespace(
             interrupts=[SimpleNamespace(interrupt_id="int_drop_1")],
             strands=SimpleNamespace(replace_before_next_turn=False),
         )
@@ -982,7 +1003,7 @@ def test_c41_real_strands_pause_bridge_wait_ended_live_resume_and_dropped_turn_f
             now=NOW + timedelta(minutes=1),
         )
         # Drop the in-memory paused turn BEFORE resume_interrupted_task_turn runs!
-        agent._interrupted_turn_sessions.pop("task_drop_1")
+        agent.turn_execution.interrupted_turn_sessions.pop("task_drop_1")
         await resume_interrupted_task_turn(agent, "task_drop_1")
         assert get_human_interaction_blocker(tm, "task_drop_1") is None
         assert tm.get_task_info("task_drop_1").state == ProgressState.ACCEPTED
@@ -1260,7 +1281,7 @@ def test_c39a_defer_budget_releases_unwanted_grant_before_delivery_limit(
             msg_meta=info.meta,
         )
         tm.update_main_task_state("task_defer", ProgressState.WAITING, NOW.isoformat())
-        agent._interrupted_turn_sessions["task_defer"] = SimpleNamespace(
+        agent.turn_execution.interrupted_turn_sessions["task_defer"] = SimpleNamespace(
             interrupts=[SimpleNamespace(interrupt_id="int_c42")],
             strands=SimpleNamespace(replace_before_next_turn=False),
         )
@@ -1277,7 +1298,7 @@ def test_c39a_defer_budget_releases_unwanted_grant_before_delivery_limit(
         assert resumed_c42 is True
         assert len(releases) == releases_before
         assert (
-            agent._pending_interrupt_responses["task_defer"].interrupt_responses[0]["response"]["ended"]["claim"][
+            agent.turn_execution.pending_interrupt_responses["task_defer"].interrupt_responses[0]["response"]["ended"]["claim"][
                 "claim_id"
             ]
             == "clm_c42_keep"
@@ -1325,12 +1346,12 @@ def test_c39a_defer_budget_releases_unwanted_grant_before_delivery_limit(
             msg_meta=bs_info.meta,
         )
         tm.update_main_task_state("task_backstop", ProgressState.WAITING, NOW.isoformat())
-        agent._interrupted_turn_sessions["task_backstop"] = SimpleNamespace(
+        agent.turn_execution.interrupted_turn_sessions["task_backstop"] = SimpleNamespace(
             interrupts=[SimpleNamespace(interrupt_id="int_bs")],
             strands=SimpleNamespace(replace_before_next_turn=False),
         )
         await finish_shared_work_wait(agent, "wait_bs", task_id="task_backstop")
-        bs_resp = agent._pending_interrupt_responses["task_backstop"].interrupt_responses[0]["response"]
+        bs_resp = agent.turn_execution.pending_interrupt_responses["task_backstop"].interrupt_responses[0]["response"]
         assert bs_resp["ended"]["why"] == "timed_out"
         assert bs_resp["handed_on"] is True
         bs_tool_reply = format_wait_ended_tool_result(bs_resp, now=NOW)
@@ -1379,7 +1400,7 @@ def test_c39c_claim_granted_replaces_held_fallback_timeout_or_releases_and_c40_a
             msg_meta=info.meta,
         )
         tm.update_main_task_state("task_fb_live", ProgressState.WAITING, NOW.isoformat())
-        agent._interrupted_turn_sessions["task_fb_live"] = SimpleNamespace(
+        agent.turn_execution.interrupted_turn_sessions["task_fb_live"] = SimpleNamespace(
             interrupts=[SimpleNamespace(interrupt_id="int_fb_live")],
             strands=SimpleNamespace(replace_before_next_turn=False),
         )
@@ -1390,10 +1411,10 @@ def test_c39c_claim_granted_replaces_held_fallback_timeout_or_releases_and_c40_a
         assert delay is not None and abs(delay - FALLBACK_GRACE_SECONDS) < 0.1
         assert len(tm.operations_runtime.calls) == ops_before + 1
 
-        # End-time fallback fires while lane is busy -> holds fallback timed_out in _pending_interrupt_responses!
+        # End-time fallback fires while lane is busy -> holds fallback timed_out in turn_execution.pending_interrupt_responses!
         due = ends_by + timedelta(seconds=FALLBACK_GRACE_SECONDS + 1)
         assert await resume_due_shared_work_waits(agent, now=due) == 1
-        held_fallback = agent._pending_interrupt_responses["task_fb_live"]
+        held_fallback = agent.turn_execution.pending_interrupt_responses["task_fb_live"]
         assert held_fallback.interrupt_responses[0]["response"]["fallback"] is True
         assert held_fallback.interrupt_responses[0]["response"]["ended"]["why"] == "timed_out"
 
@@ -1416,7 +1437,7 @@ def test_c39c_claim_granted_replaces_held_fallback_timeout_or_releases_and_c40_a
         )
         assert replaced is True
         assert not releases
-        new_held = agent._pending_interrupt_responses["task_fb_live"]
+        new_held = agent.turn_execution.pending_interrupt_responses["task_fb_live"]
         assert new_held.interrupt_responses[0]["response"]["fallback"] is False
         assert new_held.interrupt_responses[0]["response"]["ended"]["claim"]["claim_id"] == "clm_real_saved"
 
@@ -1781,12 +1802,12 @@ def test_c47_non_grant_wait_ending_exhausting_pausing_budget_resumes_immediately
             msg_meta=info.meta,
         )
         tm.update_main_task_state("task_c47", ProgressState.WAITING, NOW.isoformat())
-        agent._interrupted_turn_sessions["task_c47"] = SimpleNamespace(
+        agent.turn_execution.interrupted_turn_sessions["task_c47"] = SimpleNamespace(
             interrupts=[SimpleNamespace(interrupt_id="int_c47")],
             strands=SimpleNamespace(replace_before_next_turn=False),
         )
         await finish_shared_work_wait(agent, "wait_c47", task_id="task_c47")
-        resp = agent._pending_interrupt_responses["task_c47"].interrupt_responses[0]["response"]
+        resp = agent.turn_execution.pending_interrupt_responses["task_c47"].interrupt_responses[0]["response"]
         assert resp["ended"]["why"] == "request_ended"
         assert resp["ended"]["other_root_task_id"] == "req_other_99"
         assert resp["fallback"] is False
@@ -1806,7 +1827,10 @@ def test_cp12_count_line_60s_cache_lead_held_up_resumed_turn_and_prompt_fragment
 
     from custom_agents.agent_instructions import shared_agent_base_prompt
     from custom_agents.context_engine.base import ContextAssemblyRequest
-    from custom_agents.context_engine.default import ContextEngineAdapters, DefaultContextEngine
+    from custom_agents.context_engine.default import (
+        ContextEngineAdapters,
+        DefaultContextEngine,
+    )
     from custom_agents.shared_work_context import (
         build_shared_work_context_for_agent,
         clear_shared_work_count_cache,
@@ -1932,7 +1956,7 @@ def test_cp12_count_line_60s_cache_lead_held_up_resumed_turn_and_prompt_fragment
     monkeypatch.setattr("custom_agents.shared_work_context.ask_team", _stub_count_rpc)
     remote_worker = _make_agent(tmp_path / "remote")
     remote_worker.is_team_lead = False
-    remote_worker._protocol1_work_bridge = SimpleNamespace()
+    remote_worker.protocol1.work_bridge = SimpleNamespace()
     _add_real_task(remote_worker.task_manager, task_id="req_alice_1", root_task_id="req_alice_1")
     r_info = remote_worker.task_manager.get_task_info("req_alice_1")
     assert r_info is not None
@@ -1952,7 +1976,7 @@ def test_cp12_count_line_60s_cache_lead_held_up_resumed_turn_and_prompt_fragment
 
     engine = DefaultContextEngine(
         agent_id="agent_lead_1",
-        logger=agent._logger,
+        logger=agent.logger,
         task_manager=agent.task_manager,
         conversation_store=None,
         conversation_compactor=None,
@@ -2096,7 +2120,9 @@ def test_cp12_task_result_coordination_exception_only_all_six_events_wire_roundt
     """§7.9: Ordinary claims omit task.result.coordination; all 6 exception kinds validate against
     frozen TaskResultBody, cap at 8 with accurate total, survive wire decode, and render for lead."""
 
-    from custom_agents.prompt_context_sanitization import render_incoming_message_summary
+    from custom_agents.prompt_context_sanitization import (
+        render_incoming_message_summary,
+    )
     from custom_agents.protocol1_delegation import decode_task_result_body_to_envelope
     from custom_agents.protocol1_work import build_task_result_body
     from custom_agents.shared_work_context import (
@@ -2812,8 +2838,8 @@ def test_c54_handle_task_response_appends_coordination_without_erasing_lead_subt
     from custom_agents.task_message_runtime import _handle_task_response
 
     agent = _make_agent(tmp_path)
-    agent._agent_id_by_name = {"worker_c54": "worker_c54"}
-    agent._runtime_coordinator = lambda: SimpleNamespace(
+    agent.runtime_housekeeping.agent_id_by_name = {"worker_c54": "worker_c54"}
+    agent.get_runtime_coordinator = lambda: SimpleNamespace(
         replay_event_id=None,
         defer_envelope_if_blocked=lambda **_k: False,
     )
@@ -2821,7 +2847,7 @@ def test_c54_handle_task_response_appends_coordination_without_erasing_lead_subt
     agent._runtime_budget_trigger_enabled = lambda _t: False
     async def _noop_resume(_parent_id: str) -> None:
         return None
-    agent._resume_parent_task_if_ready = _noop_resume
+    agent.resume_parent_task_if_ready = _noop_resume
     agent.get_task_info = agent.task_manager.get_task_info
     tm = agent.task_manager
     assert tm is not None
@@ -3108,7 +3134,10 @@ def test_c57_shared_work_tool_check_reply_quotes_same_person_note_title() -> Non
     """C57: sanitize_shared_work_reply quotes same_person note titles (collapsing newlines) and
     keeps another_member notes minimal via the single shared quoter."""
 
-    from custom_agents.shared_work_text import EXTERNAL_TEXT_NOTICE, sanitize_shared_work_reply
+    from custom_agents.shared_work_text import (
+        EXTERNAL_TEXT_NOTICE,
+        sanitize_shared_work_reply,
+    )
     from custom_messages.wire.frame import body_model
 
     adapter = body_model("shared_work.check.reply")[0]
@@ -3165,8 +3194,8 @@ def test_c58_remote_phase_d_chunks_over_eight_writable_folders_and_holds(
 
     agent = _make_agent(tmp_path)
     agent.authorization_config = {"enabled": False}
-    agent._protocol1_work_bridge = SimpleNamespace()
-    agent._owned_tasks = set()
+    agent.protocol1.work_bridge = SimpleNamespace()
+    agent.pending_work.owned_tasks = set()
     tm = agent.task_manager
     assert tm is not None
     tok = _add_real_task(tm, task_id="task_remote_c58", root_task_id="task_remote_c58")
@@ -3253,7 +3282,7 @@ def test_c58_remote_phase_d_chunks_over_eight_writable_folders_and_holds(
     thread = threading.Thread(target=_run_loop, daemon=True)
     thread.start()
     ready.wait(timeout=5.0)
-    agent._runtime_loop = bg_loop
+    agent.turn_execution.runtime_loop = bg_loop
 
     try:
         set_agent_ref(agent)  # type: ignore[arg-type]
@@ -3289,10 +3318,14 @@ def test_pr298_f4_f10_f11_f13_agent_regressions(tmp_path: Path, monkeypatch: pyt
     F13 (unconfined Phase D per-resource fallback on not_allowed)."""
 
     from collections.abc import Mapping
-    from custom_agents.shared_work_keys import resolve_resource_key
-    from custom_agents.shared_work_runtime import format_wait_ended_resume_note, format_wait_ended_tool_result
-    from custom_agents.shared_work_text import EXTERNAL_TEXT_NOTICE
+
     from custom_agents.shared_work_context import build_task_result_coordination
+    from custom_agents.shared_work_keys import resolve_resource_key
+    from custom_agents.shared_work_runtime import (
+        format_wait_ended_resume_note,
+        format_wait_ended_tool_result,
+    )
+    from custom_agents.shared_work_text import EXTERNAL_TEXT_NOTICE
 
     # F4: resolve_resource_key on canonical file:... keys MUST NOT probe disk for users/<other>/...
     ws = tmp_path / "ws"
@@ -3385,9 +3418,9 @@ def test_pr298_f4_f10_f11_f13_agent_regressions(tmp_path: Path, monkeypatch: pyt
     assert {r["reason"] for r in refused_events[0]["refusals"]} == {"loop", "holds_claim"}
 
     # F13: remote _sync_check_reply retries per-resource when a multi-key chunk returns not_allowed!
-    from custom_agents.record_busy_enrichment import _sync_check_reply
-
     import threading
+
+    from custom_agents.record_busy_enrichment import _sync_check_reply
 
     bg_loop = asyncio.new_event_loop()
     ready = threading.Event()
@@ -3418,11 +3451,11 @@ def test_pr298_f4_f10_f11_f13_agent_regressions(tmp_path: Path, monkeypatch: pyt
     monkeypatch.setattr("custom_agents.record_busy_enrichment.ask_team", _partial_deny)
     f13_agent = _make_agent(tmp_path / "f13_inst")
     _add_real_task(f13_agent.task_manager, task_id="req_f13", root_task_id="req_f13", person_id="person_alice")
-    f13_agent._runtime_loop = bg_loop
-    f13_agent._protocol1_work_bridge = object()
-    f13_agent._should_exit = asyncio.Event()
-    f13_agent._owned_tasks = set()
-    f13_agent._logger = logging.getLogger("test_f13")
+    f13_agent.turn_execution.runtime_loop = bg_loop
+    f13_agent.protocol1.work_bridge = object()
+    f13_agent.should_exit = asyncio.Event()
+    f13_agent.pending_work.owned_tasks = set()
+    f13_agent.logger = logging.getLogger("test_f13")
     try:
         set_agent_ref(f13_agent)  # type: ignore[arg-type]
         with task_work("req_f13"):

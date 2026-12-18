@@ -1,21 +1,28 @@
 """Background completion must never archive another task's model transcript."""
 
-from contextlib import nullcontext
 import asyncio
 import logging
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from custom_agents import task_message_runtime
-from custom_agents.conversation_compaction.artifact_offloader import RecursiveLargeTextArtifactOffloader
+from custom_agents.agent_runtime_state import AgentStrandsRuntimeState
+from custom_agents.conversation_compaction.artifact_offloader import (
+    RecursiveLargeTextArtifactOffloader,
+)
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.strands_parts import task_strands_messages
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionResult
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
 from custom_tools.runtime_context import task_work
@@ -23,8 +30,8 @@ from tests.task_work_support import strands_parts
 
 
 class _Host(SimpleNamespace):
-    _finalize_conversation_turn = UniversalAgent._finalize_conversation_turn
-    _notify_context_after_turn = UniversalAgent._notify_context_after_turn
+    finalize_conversation_turn = UniversalAgent.finalize_conversation_turn
+    notify_context_after_turn = UniversalAgent.notify_context_after_turn
 
 
 def _messages(marker):
@@ -49,12 +56,21 @@ def _host(tmp_path):
         store.append_turn(conversation_id=conversation_id, task_id=task_id, followup_to_task_id=None,
             owner_agent_id="lead", requester_name="Person", requester_id="person", correlation_id=f"correlation-{name}",
             problem_text=f"Work for {name}")
+    from custom_agents.agent_runtime_state import AgentStoreRegistry
+
     notifications = []
     host = _Host(id="lead", name="Lead", team_id="team", named_agent_type="TeamArchitect",
-        _logger=logging.getLogger(__name__), task_manager=manager, _conversation_store=store,
-        _conversation_compactor=None, _conversation_artifact_offloader=RecursiveLargeTextArtifactOffloader(),
-        _conversation_summary_generator=None, _strands_agent=SimpleNamespace(messages=_messages("PRIVATE_A_RESULT")),
-        _context_engine=SimpleNamespace(after_turn=notifications.append),
+        logger=logging.getLogger(__name__), task_manager=manager,
+        stores=AgentStoreRegistry(
+            conversation_store=store,
+            conversation_compactor=None,
+            conversation_artifact_offloader=RecursiveLargeTextArtifactOffloader(),
+            conversation_summary_generator=None,
+        ),
+        strands_runtime=AgentStrandsRuntimeState(
+            strands_agent=SimpleNamespace(messages=_messages("PRIVATE_A_RESULT")),
+            context_engine=SimpleNamespace(after_turn=notifications.append),
+        ),
         _complete_task_and_schedule_aar_review=AsyncMock())
     return host, store, notifications
 
@@ -72,8 +88,8 @@ async def test_credential_completion_does_not_archive_an_ambient_transcript(tmp_
     handling = task_work("task-b" if bound == "task-b-without-model" else bound) if bound else nullcontext()
     with handling as work:
         if bound == "task-a":
-            work.strands = strands_parts(host._strands_agent)
-        await task_message_runtime._handle_secure_credential_collection_result(host, result, info.header, info.meta)
+            work.strands = strands_parts(host.strands_runtime.strands_agent)
+        await task_message_runtime.handle_secure_credential_collection_result(host, result, info.header, info.meta)
 
     turn = store.get_turn_by_task_id("task-b")
     assert turn["final_answer_text"] == "Account saved"
@@ -81,7 +97,7 @@ async def test_credential_completion_does_not_archive_an_ambient_transcript(tmp_
     assert len(notifications) == 1
     assert notifications[0].task_info.task.task_id == "task-b"
     assert notifications[0].strands_messages == []
-    assert "PRIVATE_A_RESULT" in host._strands_agent.messages[0]["content"][0]["toolResult"]["content"][0]["text"]
+    assert "PRIVATE_A_RESULT" in host.strands_runtime.strands_agent.messages[0]["content"][0]["toolResult"]["content"][0]["text"]
 
 
 @pytest.mark.asyncio
@@ -94,7 +110,7 @@ async def test_finalization_archives_its_own_transcript_after_the_turn_ends(tmp_
         # The storage snapshot is detached even if the SDK messages change later.
         own.messages[0]["content"][0]["toolResult"]["content"][0]["text"] += "LATER_EDIT"
         assert "LATER_EDIT" not in snapshot[0]["content"][0]["toolResult"]["content"][0]["text"]
-        await host._finalize_conversation_turn(host.task_manager.get_task_info("task-b"), ProgressState.COMPLETED.value)
+        await host.finalize_conversation_turn(host.task_manager.get_task_info("task-b"), ProgressState.COMPLETED.value)
 
     artifacts = store.get_turn_by_task_id("task-b")["tool_artifact_manifest"]
     assert artifacts
@@ -117,18 +133,18 @@ async def test_delayed_completion_rejects_expired_work_after_main_sdk_reuse(tmp_
     completed = loop.create_future()
 
     def on_timer():
-        completed.set_result(asyncio.create_task(task_message_runtime._handle_secure_credential_collection_result(
+        completed.set_result(asyncio.create_task(task_message_runtime.handle_secure_credential_collection_result(
             host, result, info.header, info.meta,
         )))
 
     with task_work("task-b") as expired:
-        host._strands_agent.messages = _messages("PRIVATE_B_RESULT")
-        expired.strands = strands_parts(host._strands_agent)
+        host.strands_runtime.strands_agent.messages = _messages("PRIVATE_B_RESULT")
+        expired.strands = strands_parts(host.strands_runtime.strands_agent)
         # call_soon retains this context, just as an outbox retry timer does.
         loop.call_soon(on_timer)
     with task_work("task-a") as current:
         current.strands = expired.strands
-        host._strands_agent.messages = _messages("PRIVATE_A_RESULT")
+        host.strands_runtime.strands_agent.messages = _messages("PRIVATE_A_RESULT")
         await (await asyncio.wait_for(completed, 5))
 
     assert store.get_turn_by_task_id("task-b")["tool_artifact_manifest"] == []

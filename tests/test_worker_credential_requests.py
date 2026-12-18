@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
+from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
 from custom_agents.message_routing import requester_bound_primary_route
 from custom_agents.structured_llm_messages import (
     CompatibleWorkerTurnDecision,
@@ -141,7 +142,7 @@ async def test_a_worker_credential_request_routes_to_lead_via_protocol1_setup_qu
         known_agents=SimpleNamespace(
             agent_map={"lead_1": SimpleNamespace(is_team_lead=True, named_agent_type="TeamArchitect")}
         ),
-        _protocol1_work_bridge=bridge,
+        protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
     )
     envelope = MessageEnvelope(
         msg_content=request_content,

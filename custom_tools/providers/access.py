@@ -92,11 +92,11 @@ def _extract_wire_authority(meta: Any) -> dict[str, Any] | None:
 
 
 def _run_bridge_coro(agent: Any, coro: Any, *, timeout: float) -> Any:
-    """Execute a protocol 1 bridge coroutine strictly on the agent's running ``_runtime_loop`` (C36)."""
+    """Execute a protocol 1 bridge coroutine strictly on the agent's running ``turn_execution.runtime_loop`` (C36)."""
 
-    from custom_tools.providers._runtime import _run_agent_coroutine
+    from custom_agents.agent_coroutine_runtime import run_agent_coroutine
 
-    return _run_agent_coroutine(agent, coro, timeout=timeout)
+    return run_agent_coroutine(agent, coro, timeout=timeout)
 
 
 def _format_wire_access_status(
@@ -411,7 +411,7 @@ def request_access(
 
         # C03 & C28: Wire-only path for agents. Never write AccessRequestV1 directly from an
         # agent process; refuse cleanly if the team's message bridge is absent.
-        bridge = getattr(agent, "_protocol1_work_bridge", None)
+        bridge = agent.protocol1.work_bridge
         wire_sender = getattr(bridge, "send_access_request", None) if bridge is not None else None
         if not callable(wire_sender):
             logger.warning(
@@ -733,7 +733,7 @@ def withdraw_access_request(request_id: str, reason: str = "") -> str:
         cleaned_reason = str(reason or "").strip()
 
         # C03 & C28: Wire-only withdrawal through team_services (no direct store writes).
-        bridge = getattr(agent, "_protocol1_work_bridge", None)
+        bridge = agent.protocol1.work_bridge
         wire_withdraw = getattr(bridge, "send_access_withdraw", None) if bridge is not None else None
         if not callable(wire_withdraw):
             logger.warning(

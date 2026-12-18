@@ -65,15 +65,30 @@ from typing import Any
 
 import pytest
 
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentWorkerPoolState,
+)
 from custom_agents.delegated_work_runtime import send_task_claim
 from custom_agents.heartbeat_store import is_heartbeat_launcher
 from custom_agents.relayed_task_controls import RELAYED_HANDLERS
 from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
-from custom_agents.schedule_store import SCHEDULE_INSTALLED, SCHEDULE_KEPT, SCHEDULE_REFRESHED, ScheduleStore
+from custom_agents.schedule_store import (
+    SCHEDULE_INSTALLED,
+    SCHEDULE_KEPT,
+    SCHEDULE_REFRESHED,
+    ScheduleStore,
+)
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import (
@@ -229,6 +244,9 @@ async def test_b1_relayed_tasks_remove_and_purge_return_not_allowed_on_unauthori
         team_id=TEAM_ID,
         is_team_lead=True,
         task_manager=manager,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     # 1. Realistic un-monkeypatched path: "other" lists their own queue and tries to remove "owner"'s task_id.
@@ -382,7 +400,10 @@ async def test_b3_reclaim_after_handback_within_window_emits_distinct_claim_id_a
         team_id=TEAM_ID,
         name="ResearchWorker",
         named_agent_type="researcher",
-        _logger=logging.getLogger("test_b3"),
+        logger=logging.getLogger("test_b3"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     header = MessageHeader(from_agent_id="lead_b3", response_routing_key="lead_b3")
     meta = MessageMeta(requester_type=RequesterType.AGENT_REQUESTER, is_response_requested=True)
@@ -559,9 +580,14 @@ async def test_b8_heartbeat_and_schedule_occurrence_deterministic_task_id_preven
         team_id=TEAM_ID,
         named_agent_type="TeamArchitect",
         task_manager=manager,
-        _logger=logging.getLogger("test_b8"),
-        _schedule_store=None,
-        _conversation_store=None,
+        logger=logging.getLogger("test_b8"),
+        stores=AgentStoreRegistry(
+            schedule_store=None,
+            conversation_store=None,
+        ),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     async def _sign_ok(_agent: Any, _meta: Any, _signing: Any) -> bool:

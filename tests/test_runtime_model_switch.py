@@ -5,39 +5,53 @@ from types import SimpleNamespace
 
 import pytest
 
-from custom_agents.model_runtime_profile import RUNTIME_LLM_REFERENCES
+from custom_agents.agent_runtime_state import (
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+)
 from custom_agents.strands_agent import UniversalAgent
 
 
 def test_apply_runtime_llm_override_restores_all_model_dependent_state_on_failure() -> None:
-    old_components = {
-        "_strands_model": object(),
-        "_conversation_compactor": object(),
-        "_conversation_summary_generator": object(),
-        "_context_engine": object(),
-        "_context_debug_dump_plugin": object(),
-        "_strands_agent": object(),
-        "_strands_parts": object(),
-        "_strands_generation": 3,
-        "_skills_fingerprint": (("skill", 1, 1),),
-    }
+    old_compactor = object()
+    old_summary_generator = object()
+    old_strands_state = AgentStrandsRuntimeState(
+        strands_model=object(),
+        context_engine=object(),
+        context_debug_dump_plugin=object(),
+        strands_agent=object(),
+        strands_parts=object(),
+        strands_generation=3,
+        skills_fingerprint=(("skill", 1, 1),),
+    )
+    old_strands_snapshot = old_strands_state.snapshot_llm_components()
     agent = SimpleNamespace(
         id="agent_1",
         model_provider="litellm",
         model_id="old/model",
         supports_image_input=False,
         supports_audio_input=False,
-        _logger=logging.getLogger("test.runtime_model_switch"),
-        **old_components,
+        logger=logging.getLogger("test.runtime_model_switch"),
+        stores=AgentStoreRegistry(
+            conversation_compactor=old_compactor,
+            conversation_summary_generator=old_summary_generator,
+        ),
+        strands_runtime=old_strands_state,
     )
 
     def _failing_rebuild() -> None:
-        agent._strands_model = object()
-        agent._context_engine = object()
-        agent._strands_agent = object()
+        agent.strands_runtime.strands_model = object()
+        agent.stores.conversation_compactor = object()
+        agent.stores.conversation_summary_generator = object()
+        agent.strands_runtime.context_engine = object()
+        agent.strands_runtime.strands_agent = object()
+        agent.strands_runtime.strands_parts = object()
+        agent.strands_runtime.strands_generation = 99
+        agent.strands_runtime.context_debug_dump_plugin = object()
+        agent.strands_runtime.skills_fingerprint = (("changed", 2, 2),)
         raise RuntimeError("simulated rebuild failure")
 
-    agent._rebuild_runtime_llm_components = _failing_rebuild
+    agent.rebuild_runtime_llm_components = _failing_rebuild
 
     with pytest.raises(RuntimeError, match="simulated rebuild failure"):
         UniversalAgent.apply_runtime_llm_override(
@@ -53,8 +67,9 @@ def test_apply_runtime_llm_override_restores_all_model_dependent_state_on_failur
     assert agent.model_id == "old/model"
     assert agent.supports_image_input is False
     assert agent.supports_audio_input is False
-    for field, old_value in old_components.items():
-        assert getattr(agent, field) is old_value
+    assert agent.stores.conversation_compactor is old_compactor
+    assert agent.stores.conversation_summary_generator is old_summary_generator
+    assert agent.strands_runtime.snapshot_llm_components() == old_strands_snapshot
 
 
 def _running_agent(tmp_path, *, failover: bool) -> tuple[SimpleNamespace, list[int | None]]:
@@ -75,8 +90,17 @@ def _running_agent(tmp_path, *, failover: bool) -> tuple[SimpleNamespace, list[i
         llm_override_path=str(override),
         model_provider="litellm",
         model_id="gpt-6-luna",
-        _configured_model_provider="litellm",
-        _configured_model_id="gpt-6-luna",
+        strands_runtime=AgentStrandsRuntimeState(
+            configured_model_provider="litellm",
+            configured_model_id="gpt-6-luna",
+            strands_model=object(),
+            context_engine=object(),
+            strands_agent=object(),
+            strands_parts=object(),
+            strands_generation=1,
+            context_debug_dump_plugin=object(),
+            skills_fingerprint=(("skill", 1, 1),),
+        ),
         reasoning_effort=None,
         reasoning_summary=None,
         litellm_api_mode=None,
@@ -86,11 +110,10 @@ def _running_agent(tmp_path, *, failover: bool) -> tuple[SimpleNamespace, list[i
         supports_file_input=None,
         model_capabilities={},
         llm_failover={"enabled": failover},
-        _logger=logging.getLogger("test.runtime_model_switch"),
+        logger=logging.getLogger("test.runtime_model_switch"),
+        stores=AgentStoreRegistry(),
     )
-    for field in RUNTIME_LLM_REFERENCES:
-        setattr(agent, field, object())
-    agent._rebuild_runtime_llm_components = lambda: rebuilt_with.append(agent.context_window_tokens)
+    agent.rebuild_runtime_llm_components = lambda: rebuilt_with.append(agent.context_window_tokens)
     agent.apply_runtime_llm_profile = lambda profile, source="": UniversalAgent.apply_runtime_llm_profile(
         agent, profile, source=source
     )

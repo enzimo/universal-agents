@@ -71,7 +71,7 @@ class ScheduledRun:
 
 
 def _reply_timeout(agent: Any) -> float:
-    if getattr(agent, "_worker_launch", None) is None:
+    if agent.protocol1.worker_launch is None:
         return REPLY_TIMEOUT_SECONDS
     from custom_agents.agent_instantiation_service import current_worker_limits
 

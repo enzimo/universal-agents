@@ -63,6 +63,10 @@ from runtime_settings.agents import (
 )
 from runtime_settings.timed_waits import refuse_per_type_wait_limits
 from runtime_settings.worker_pools import move_worker_capacity_settings
+from runtime_settings.mcp import (
+    drop_retired_legacy_sse_setting,
+    refuse_retired_legacy_sse_setting,
+)
 from runtime_settings.retired_concurrency import (
     drop_retired_concurrency_setting, refuse_retired_concurrency_setting,
 )
@@ -94,7 +98,7 @@ from runtime_settings.projection import (
 logger = logging.getLogger(__name__)
 
 
-CONFIG_SCHEMA_VERSION = 15
+CONFIG_SCHEMA_VERSION = 16
 
 
 DIRECTLY_COMPATIBLE_CONFIG_VERSIONS = {CONFIG_SCHEMA_VERSION}
@@ -456,10 +460,20 @@ def _migrate_config_dict(
         )
         version = 15
 
+    if version == 15:
+        removed = drop_retired_legacy_sse_setting(migrated)
+        migrated["schema_version"] = 16
+        applied_steps.append(
+            "15 -> 16: remove retired mcp.legacy_sse settings (legacy MCP SSE transport removed)"
+            + ("; mcp.legacy_sse removed" if removed else "")
+        )
+        version = 16
+
     refuse_removed_access_settings(migrated)
     refuse_retired_presence_setting(migrated)
     refuse_retired_concurrency_setting(migrated)
     refuse_retired_nats_auth_settings(migrated)
+    refuse_retired_legacy_sse_setting(migrated)
     agent_cfg = _mapping_or_empty(migrated.get("agent"))
     removed_agent_workspace_keys = {
         "skills_dir",

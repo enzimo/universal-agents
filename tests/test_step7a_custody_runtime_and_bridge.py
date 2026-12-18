@@ -2,11 +2,6 @@
 
 from __future__ import annotations
 
-from tests.protocol1_custody_support import (
-    claim_custody_record,
-    make_new_custody_request,
-)
-
 import asyncio
 import json
 import logging
@@ -14,17 +9,23 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
+from unittest.mock import AsyncMock
 
 import pytest
 
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.delegated_work_runtime import (
     delegated_tasks,
     record_publication,
     register_expired_delegation_hook,
 )
 from custom_agents.pool_intake import register_pool_ready_hook
-from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
-from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
 from custom_agents.protocol1_custody_runtime import (
     CONFIRMATION_TIMEOUT_REASON,
     Protocol1CustodyCoordinator,
@@ -51,9 +52,20 @@ from custom_agents.protocol1_work import (
     handle_agent_outbox_expired,
 )
 from custom_agents.task_manager import TaskManager, admit_task_with_replay
+from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
+from custom_agents.worker_handback_runtime import (
+    register_confirmation_timeout_handback_hook,
+)
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
-from custom_messages.contracts.redispatch_v1 import DispatchedActionNoteV1, TaskRedispatchNoticeV1
-from custom_messages.contracts.routing_v1 import ManagerEscalationContext, MessageHeader, MessageMeta
+from custom_messages.contracts.redispatch_v1 import (
+    DispatchedActionNoteV1,
+    TaskRedispatchNoticeV1,
+)
+from custom_messages.contracts.routing_v1 import (
+    ManagerEscalationContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import (
     AfterActionReport,
     Task,
@@ -62,20 +74,19 @@ from custom_messages.contracts.task_v1 import (
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import Receiver, verify_frame
+from custom_messages.wire.kinds import PROTOCOL
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import TrustStore, sign_state
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.blobs import sha256_unpadded
+from custom_transport.protocol1.identity import HostIdentity
+from custom_transport.protocol1.live import LiveHost
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
 from protocol1_durable.durable_receiver import (
     DeferDelivery,
     DeliveryRefused,
     DurableDelivery,
 )
-from custom_transport.protocol1.identity import HostIdentity
-from custom_transport.protocol1.live import LiveHost
-from unittest.mock import AsyncMock
-
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.delegated_task_repository import (
     DELEGATED_FAILED,
@@ -87,9 +98,17 @@ from storage.protocol1_durable_repository import (
     DurableOutboxEntry,
     Protocol1DurableOutboxRepository,
 )
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from storage.team_custody_repository import STATE_HANDED_BACK, TeamCustodyRepository
 from tests.message_contract_support import NOW as FIXTURE_NOW
+from tests.protocol1_custody_support import (
+    claim_custody_record,
+    make_new_custody_request,
+)
 from tests.test_protocol1_durable_receiver import (
     INSTALLATION,
     TEAM,
@@ -97,7 +116,6 @@ from tests.test_protocol1_durable_receiver import (
     _FakeClock,
     example_identity,
 )
-from custom_messages.wire.kinds import PROTOCOL
 
 register_expired_delegation_hook()
 register_pool_ready_hook()
@@ -723,7 +741,14 @@ async def test_requester_holder_verification_helpers_and_bridge_routing(tmp_path
     outbox_repo = Protocol1DurableOutboxRepository(storage)
     lead_tm = TaskManager(storage_settings=storage)
     lead_tm.set_owner_identity(lead_agent, "TeamArchitect", TEAM, "TeamArchitect")
-    fake_lead = SimpleNamespace(id=lead_agent, team_id=TEAM, task_manager=lead_tm)
+    fake_lead = SimpleNamespace(
+        id=lead_agent,
+        team_id=TEAM,
+        task_manager=lead_tm,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+    )
     del_repo = delegated_tasks(fake_lead)
     record_publication(
         fake_lead,
@@ -1148,7 +1173,11 @@ async def test_handle_agent_outbox_expired_delegated_task_request_ends_unpublish
         id="lead_1",
         team_id=TEAM,
         task_manager=manager,
-        _resume_parent_task_if_ready=_resume_parent,
+        turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
+        resume_parent_task_if_ready=_resume_parent,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     del_repo = delegated_tasks(fake_lead)
     record_publication(
@@ -1227,7 +1256,10 @@ async def test_durable_receiver_handles_handler_frame_refused_and_custody_token_
     """Handler-raised FrameRefused dead-letters immediately with exact reason; _task_custody_version_for prefers custody_token."""
 
     from custom_agents.protocol1_work import _task_custody_version_for
-    from protocol1_durable.durable_receiver import DurableConsumerSpec, Protocol1DurableReceiver
+    from protocol1_durable.durable_receiver import (
+        DurableConsumerSpec,
+        Protocol1DurableReceiver,
+    )
 
     clock = _FakeClock(NOW)
     env = _build_identities(tmp_path / "trust", clock)
@@ -1288,13 +1320,19 @@ async def test_durable_receiver_handles_handler_frame_refused_and_custody_token_
     fake_agent = SimpleNamespace(
         task_manager=SimpleNamespace(
             get_task_info=lambda _tid: SimpleNamespace(custody_token=3)
-        )
+        ),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     assert _task_custody_version_for(fake_agent, "t_dlq") == 3
     unconfirmed_agent = SimpleNamespace(
         task_manager=SimpleNamespace(
             get_task_info=lambda _tid: SimpleNamespace(custody_token=None)
-        )
+        ),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     assert _task_custody_version_for(unconfirmed_agent, "t_unconfirmed") == 1
 
@@ -1305,7 +1343,10 @@ async def test_c24_restart_rearm_and_admission_window_custody_confirmed_for_pool
 ) -> None:
     """C24: persisted protocol1_root_task_id/origin survive restart rearm and admission window; remaining==0 times out directly."""
 
-    from custom_agents.runtime_snapshot_codec import SnapshotSource, restore_snapshot_state
+    from custom_agents.runtime_snapshot_codec import (
+        SnapshotSource,
+        restore_snapshot_state,
+    )
     from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
     from storage.runtime_state_repository import create_runtime_state_repository
 
@@ -1393,7 +1434,7 @@ async def test_c24_restart_rearm_and_admission_window_custody_confirmed_for_pool
         cancelled=set(),
         plans_enabled=False,
         objectives_enabled=False,
-        logger=tm_after._logger,
+        logger=tm_after.logger,
     )
     tm_after.task_state.tasks.update(restored.task_state.tasks)
     tm_after.task_state.task_queue.extend(restored.task_state.task_queue)
@@ -1826,7 +1867,14 @@ async def test_c26_verify_requester_task_handback_queued_redispatch_spoof_and_st
     custody_repo = TeamCustodyRepository(storage)
     lead_tm = TaskManager(storage_settings=storage)
     lead_tm.set_owner_identity("lead_1", "TeamArchitect", TEAM, "TeamArchitect")
-    fake_lead = SimpleNamespace(id="lead_1", team_id=TEAM, task_manager=lead_tm)
+    fake_lead = SimpleNamespace(
+        id="lead_1",
+        team_id=TEAM,
+        task_manager=lead_tm,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+    )
     del_repo = delegated_tasks(fake_lead)
     record_publication(
         fake_lead,
@@ -2074,7 +2122,14 @@ async def test_c27_expired_delegated_task_request_retries_unavailable_loop_and_w
         MessageHeader(from_agent_id="lead_1", to_routing_path="Researcher", agent_signature=""),
         MessageMeta(from_agent_name="lead_1", to_named_agent_type="Researcher", is_response_requested=True),
     ) is not None
-    base_lead = SimpleNamespace(id="lead_1", team_id=TEAM, task_manager=manager)
+    base_lead = SimpleNamespace(
+        id="lead_1",
+        team_id=TEAM,
+        task_manager=manager,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+    )
     del_repo = delegated_tasks(base_lead)
     record_publication(
         base_lead,
@@ -2142,11 +2197,19 @@ async def test_c27_expired_delegated_task_request_retries_unavailable_loop_and_w
         )
     assert del_repo.get(TEAM, "sub_c27").status == DELEGATED_QUEUED
 
-    # 2. Stopped or None _runtime_loop raises retryable RuntimeError and leaves subtask untouched.
+    # 2. Stopped or None turn_execution.runtime_loop raises retryable RuntimeError and leaves subtask untouched.
     stopped_loop = asyncio.new_event_loop()
     stopped_loop.close()
     for bad_loop in (None, stopped_loop):
-        lead_stopped = SimpleNamespace(id="lead_1", team_id=TEAM, task_manager=manager, _runtime_loop=bad_loop)
+        lead_stopped = SimpleNamespace(
+            id="lead_1",
+            team_id=TEAM,
+            task_manager=manager,
+            turn_execution=AgentTurnExecutionState(runtime_loop=bad_loop),
+            protocol1=AgentProtocol1Collaborators(),
+            worker_pool_state=AgentWorkerPoolState(),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(),
+        )
         with pytest.raises(RuntimeError):
             await handle_agent_outbox_expired(
                 entry,
@@ -2166,8 +2229,11 @@ async def test_c27_expired_delegated_task_request_retries_unavailable_loop_and_w
         id="lead_1",
         team_id=TEAM,
         task_manager=manager,
-        _runtime_loop=asyncio.get_running_loop(),
-        _resume_parent_task_if_ready=_resume_parent,
+        turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
+        resume_parent_task_if_ready=_resume_parent,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     await handle_agent_outbox_expired(
         entry,
@@ -2184,7 +2250,7 @@ async def test_c27_expired_delegated_task_request_retries_unavailable_loop_and_w
 async def test_c28_expired_delegated_task_request_schedules_parent_resume_as_owned_task(
     tmp_path: Path,
 ) -> None:
-    """C28: _fail_expired_delegated_task_request schedules _resume_parent_task_if_ready via start_owned_task
+    """C28: _fail_expired_delegated_task_request schedules resume_parent_task_if_ready via start_owned_task
     so the shared outbox drainer returns immediately and transient LLM errors cannot block mark_failure_reported."""
 
     from custom_agents.delegated_work_runtime import delegated_tasks, record_publication
@@ -2194,7 +2260,14 @@ async def test_c28_expired_delegated_task_request_schedules_parent_resume_as_own
     storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c28_owned_resume.db")))
     manager = TaskManager(storage_settings=storage)
     manager.set_owner_identity("lead_1", "Lead", TEAM, "TeamArchitect")
-    base_lead = SimpleNamespace(id="lead_1", team_id=TEAM, task_manager=manager)
+    base_lead = SimpleNamespace(
+        id="lead_1",
+        team_id=TEAM,
+        task_manager=manager,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+    )
     del_repo = delegated_tasks(base_lead)
 
     for task_suffix, should_fail_resume in (("ok", False), ("err", True)):
@@ -2242,11 +2315,14 @@ async def test_c28_expired_delegated_task_request_schedules_parent_resume_as_own
             id="lead_1",
             team_id=TEAM,
             task_manager=manager,
-            _runtime_loop=asyncio.get_running_loop(),
-            _resume_parent_task_if_ready=_slow_resume,
-            _owned_tasks=owned_tasks,
-            _should_exit=asyncio.Event(),
-            _logger=logging.getLogger("test.c28"),
+            turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
+            resume_parent_task_if_ready=_slow_resume,
+            pending_work=AgentPendingWorkState(owned_tasks=owned_tasks),
+            should_exit=asyncio.Event(),
+            logger=logging.getLogger("test.c28"),
+            protocol1=AgentProtocol1Collaborators(),
+            worker_pool_state=AgentWorkerPoolState(),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(),
         )
         body = {
             "task_id": sub_id,
@@ -2322,7 +2398,10 @@ async def test_c29_late_attempt1_custody_after_seq0_timeout_ignored_once_attempt
     custody.confirmed(token=1, seq=1) or custody.moved(token=1, seq=2) arrives, _min_custody_token
     discards attempt 1's stale frames and allows attempt 2's custody.confirmed(token=2, seq=3) to succeed."""
 
-    from custom_agents.protocol1_delegation import decode_custody_confirmed, decode_custody_moved
+    from custom_agents.protocol1_delegation import (
+        decode_custody_confirmed,
+        decode_custody_moved,
+    )
 
     clock = _FakeClock()
     ids = _build_identities(tmp_path, clock)
@@ -2632,9 +2711,11 @@ async def test_f8_pool_receiver_uses_when_ready_and_wind_down_stops_pool_rx(tmp_
     fake_adapter = SimpleNamespace(unsubscribe_consumer_role=AsyncMock(return_value=0))
     worker_stub = SimpleNamespace(
         id="worker_1",
-        _ensure_nats_transport_adapter=lambda: fake_adapter,
-        _protocol1_work_bridge=bridge,
-        _logger=logging.getLogger("test.f8"),
+        ensure_nats_transport_adapter=lambda: fake_adapter,
+        protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
+        logger=logging.getLogger("test.f8"),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     await _leave_shared_queue(worker_stub)
     assert stopped_pool == [True]
@@ -3177,10 +3258,10 @@ async def test_f22_confirmation_keeps_pool_root_gated_during_finalization_and_re
     on_before_confirm or on_confirmed do not advance custody_sequence/_high_water_sequence."""
 
     from access_control.authority_verifier import AuthorityTokenVerifier
-    from ua_kernel.person_roles import PERSON_ROLE_MEMBER
-    from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
     from custom_agents.task_queue_safety import next_ready_task
+    from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
     from storage.access_repository import AccessRepository
+    from ua_kernel.person_roles import PERSON_ROLE_MEMBER
 
     clock = _FakeClock(NOW)
     env = _build_identities(tmp_path / "trust", clock)

@@ -46,6 +46,12 @@ from tests.broker_access_support import (
     signed_task_token,
     use_scheduler_key,
 )
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+)
 
 BASE_TIME = datetime(2026, 11, 26, 12, 0, 0, tzinfo=timezone.utc)
 TASK_ID = "task-timed-wait"
@@ -145,7 +151,10 @@ def _make_agent(
         timed_wait_limits=limits or TimedWaitLimits(),
         authorization_config={"enabled": auth_enabled},
         tools=list(tools),
-        _schedule_store=schedule_store,
+        stores=AgentStoreRegistry(schedule_store=schedule_store),
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(),
+        strands_runtime=AgentStrandsRuntimeState(),
     )
 
 

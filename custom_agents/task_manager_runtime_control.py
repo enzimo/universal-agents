@@ -19,7 +19,7 @@ class TaskManagerRuntimeControlMixin:
     _team_id: Optional[str]
     _owner_agent_id: Optional[str]
     _owner_named_agent_type: Optional[str]
-    _logger: logging.Logger
+    logger: logging.Logger
     runtime_state_store: RuntimeStateStore
     runtime_operations_coordinator: RuntimeOperationsCoordinator
 
@@ -64,7 +64,7 @@ class TaskManagerRuntimeControlMixin:
         """Reject execution selected before a concurrent stop persisted its barrier."""
         if not self.is_executing_state(state) or not self.is_execution_cancelled(task_id):
             return True
-        self._logger.info(
+        self.logger.info(
             "Cancelled task cannot start. event=cancelled_task_start_rejected task_id=%s",
             task_id,
         )
@@ -126,7 +126,7 @@ class TaskManagerRuntimeControlMixin:
         except Exception:
             if not fail_closed:
                 raise
-            self._logger.exception(
+            self.logger.exception(
                 "Cancellation admission check failed closed. "
                 "task_id=%s root_task_id=%s team_id=%s",
                 task_id,

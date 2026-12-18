@@ -75,7 +75,7 @@ def lead(tmp_path: Path):
         agent.tested_models.append(f"{profile.provider}/{profile.model_id}")
         return agent.provider_model
 
-    agent._configure_model_for_profile = configure
+    agent.configure_model_for_profile = configure
     set_agent_ref(agent)
     yield agent, config_path
     set_agent_ref(None)

@@ -41,7 +41,21 @@ needs_sandbox = pytest.mark.skipif(sandbox_refusal() is not None, reason="needs 
 
 
 def scripts_agent(**tool_filter):
-    return SimpleNamespace(id="agent-1", named_agent_type="", default_tools=(), tool_filter={"tool_presentation": TOOL_PRESENTATION_INDEX_AND_SCRIPTS, **tool_filter})
+    from custom_agents.agent_runtime_state import (
+        AgentPendingWorkState,
+        AgentStrandsRuntimeState,
+        AgentTurnExecutionState,
+    )
+
+    return SimpleNamespace(
+        id="agent-1",
+        named_agent_type="",
+        default_tools=(),
+        tool_filter={"tool_presentation": TOOL_PRESENTATION_INDEX_AND_SCRIPTS, **tool_filter},
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(),
+        strands_runtime=AgentStrandsRuntimeState(),
+    )
 
 
 # -- which calls a script may make ------------------------------------------------------------
@@ -497,10 +511,10 @@ def test_a_real_team_lead_chains_index_tools_in_one_script_without_loading_them(
         "instance_root": str(tmp_path / "instance"),
         "tool_presentation": TOOL_PRESENTATION_INDEX_AND_SCRIPTS,
     })
-    with patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=Scripted()):
+    with patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=Scripted()):
         agent = create_strands_agent(config)
     set_agent_ref(agent)
-    inner = agent._strands_agent
+    inner = agent.strands_runtime.strands_agent
 
     with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
         inner("How am I doing, and what is 17 times 3?")

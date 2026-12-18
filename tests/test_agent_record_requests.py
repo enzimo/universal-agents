@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from custom_agents import agent_host
+from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
 from custom_messages.wire.kinds import STATE_RECORDS
 from tests.test_agent_host_sessions import _hosted, _process
 
@@ -149,7 +150,12 @@ def test_a_failure_to_read_the_requests_still_reports_the_state(monkeypatch, cap
         raise RuntimeError("turn registry unreadable")
 
     monkeypatch.setattr("custom_agents.working_requests.working_request_ids", broken)
-    agent = SimpleNamespace(id="a1", paused=False, is_executing=True, _worker_ready=True)
+    agent = SimpleNamespace(
+        id="a1",
+        paused=False,
+        is_executing=True,
+        protocol1=AgentProtocol1Collaborators(worker_ready=True),
+    )
     with caplog.at_level(logging.WARNING):
         agent_host.report_agent_state(agent)
     assert reported == [(("a1", "busy", True, ()), {})]

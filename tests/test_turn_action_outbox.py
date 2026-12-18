@@ -11,8 +11,18 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from tests.task_work_support import bind_task
-from tests.task_work_support import strands_parts
+from custom_agents import task_message_runtime, turn_action_outbox_runtime
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
+from custom_agents.provider_error_runtime import (
+    PROVIDER_TIMEOUT_USER_MESSAGE,
+    ProviderTimeoutError,
+)
 from custom_agents.structured_llm_messages import (
     DelegateTaskAction,
     ModelAgentTurnDecision,
@@ -24,11 +34,6 @@ from custom_agents.structured_llm_messages import (
     StructuredTaskPayload,
     TaskResponseAction,
 )
-from custom_agents.provider_error_runtime import (
-    PROVIDER_TIMEOUT_USER_MESSAGE,
-    ProviderTimeoutError,
-)
-from custom_tools.tool_stop import ToolStop
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,
@@ -46,13 +51,13 @@ from custom_messages.contracts.task_v1 import (
 from custom_messages.enums import (
     MessageMetaType,
     ProgressState,
+    RecoverablePauseTrigger,
     RequesterType,
     TaskQueryDecision,
     TaskQueryReason,
-    RecoverablePauseTrigger,
 )
-from custom_agents import task_message_runtime
-from custom_agents import turn_action_outbox_runtime
+from custom_tools.tool_stop import ToolStop
+from tests.task_work_support import bind_task, strands_parts
 
 
 def _now() -> str:
@@ -112,7 +117,7 @@ def _make_agent(tmp_path, *, task_manager: TaskManager | None = None, **kwargs):
     with (
         patch("custom_agents.strands_agent.Agent"),
         patch(
-            "custom_agents.strands_agent.UniversalAgent._configure_model",
+            "custom_agents.strands_agent.UniversalAgent.configure_model",
             return_value=MagicMock(),
         ),
     ):
@@ -241,7 +246,7 @@ async def test_provider_timeout_returns_one_clean_terminal_error(tmp_path, caplo
         AsyncMock(side_effect=ProviderTimeoutError()),
     )
 
-    started = await agent._check_and_process_next_task()
+    started = await agent.check_and_process_next_task()
 
     assert started is True
     sent = agent.team_comms.send_message.await_args.kwargs["message"]
@@ -722,7 +727,7 @@ def test_credential_and_signup_actions_persist_parent_task_id_across_restart_wit
 
     restarted_agent.team_comms.send_message = AsyncMock(side_effect=record_send_message)
 
-    retried = asyncio.run(restarted_agent._drain_due_turn_action_outbox())
+    retried = asyncio.run(restarted_agent.drain_due_turn_action_outbox())
 
     assert retried is True
     assert len(published_messages) == 1
@@ -923,7 +928,7 @@ def test_credential_and_signup_from_incoming_task_query_and_non_task_link_parent
         replayed_messages.append((message, routing_key))
 
     restarted_agent.team_comms.send_message = AsyncMock(side_effect=capture_replay)
-    assert asyncio.run(restarted_agent._drain_due_turn_action_outbox()) is True
+    assert asyncio.run(restarted_agent.drain_due_turn_action_outbox()) is True
     assert len(replayed_messages) == 1
     replayed_env, _ = replayed_messages[0]
     assert replayed_env.msg_content.parent_task_id == parent_replay.task_id
@@ -1100,7 +1105,7 @@ def test_credential_and_signup_mismatched_parent_task_id_overwritten_and_recorde
         published.append((message, routing_key))
 
     restarted_agent.team_comms.send_message = AsyncMock(side_effect=capture)
-    assert asyncio.run(restarted_agent._drain_due_turn_action_outbox()) is True
+    assert asyncio.run(restarted_agent.drain_due_turn_action_outbox()) is True
     assert len(published) == 1
     assert published[0][0].msg_content.parent_task_id == parent.task_id
     assert restarted_agent._runtime_repair_anomaly_counts == {}
@@ -1133,7 +1138,7 @@ def test_credential_collection_that_continues_the_task_resumes_through_the_model
         type(agent), "process_llm_interaction", AsyncMock(side_effect=fake_process_llm_interaction)
     ) as llm_mock:
         asyncio.run(
-            agent._handle_secure_credential_collection_result(
+            agent.handle_secure_credential_collection_result(
                 result,
                 incoming_msg_header=MessageHeader(from_agent_id="gateway"),
                 incoming_msg_meta=MessageMeta(msg_correlation_id="corr_parent", conversation_id="conv_parent"),
@@ -1173,7 +1178,7 @@ def test_declined_credential_form_ends_the_task_completed_without_retry(tmp_path
 
     with patch.object(type(agent), "process_llm_interaction", llm_mock):
         asyncio.run(
-            agent._handle_secure_credential_collection_result(
+            agent.handle_secure_credential_collection_result(
                 result,
                 incoming_msg_header=MessageHeader(from_agent_id="gateway"),
                 incoming_msg_meta=MessageMeta(msg_correlation_id="corr_parent", conversation_id="conv_parent"),
@@ -1213,7 +1218,7 @@ def test_declined_credential_form_of_a_continuing_task_resumes_through_the_model
         type(agent), "process_llm_interaction", AsyncMock(side_effect=fake_process_llm_interaction)
     ) as llm_mock:
         asyncio.run(
-            agent._handle_secure_credential_collection_result(
+            agent.handle_secure_credential_collection_result(
                 result,
                 incoming_msg_header=MessageHeader(from_agent_id="gateway"),
                 incoming_msg_meta=MessageMeta(msg_correlation_id="corr_parent", conversation_id="conv_parent"),
@@ -1311,7 +1316,7 @@ def test_publish_timeout_schedules_automatic_retry_without_model_reentry(
     assert record.attempt_count == 1
     assert record.next_retry_at
     assert manager.get_task_info(parent.task_id).state == ProgressState.RETRYING
-    agent._strands_agent.assert_not_called()
+    agent.strands_runtime.strands_agent.assert_not_called()
 
 
 def test_partial_failure_blocks_later_actions_and_builds_inline_recovery_brief(
@@ -1491,7 +1496,7 @@ def test_an_approval_pause_keeps_the_note_until_the_resumed_turns_decision(tmp_p
         interrupts=[],
         start_notes=start_notes,
     )
-    object.__setattr__(agent, "_apply_task_processing_result", AsyncMock())
+    object.__setattr__(agent, "apply_task_processing_result", AsyncMock())
     steering = TaskSteering(steering_type=TaskSteeringType.INTERRUPT_RESPONSE, target_task_id=parent.task_id)
     tool_stop = ToolStop(agent_id=agent.id, task_id=parent.task_id)
     asyncio.run(
@@ -1507,7 +1512,10 @@ def test_a_resumed_approval_turn_cancelled_at_shutdown_ends_its_tool_work_and_ke
     turn cancelled before its decision is recorded keeps the note it read."""
     from custom_agents import task_steering_runtime
     from custom_agents.task_runtime_state import TurnStartNotes
-    from custom_messages.contracts.task_v1 import TaskSteering, TaskSteeringInterruptRecord
+    from custom_messages.contracts.task_v1 import (
+        TaskSteering,
+        TaskSteeringInterruptRecord,
+    )
     from custom_messages.enums import TaskSteeringType
 
     manager = _make_task_manager(tmp_path)
@@ -1549,12 +1557,17 @@ def test_a_resumed_approval_turn_cancelled_at_shutdown_ends_its_tool_work_and_ke
             id="agent_id_manager",
             name="manager",
             task_manager=manager,
-            _interrupted_turn_sessions={parent.task_id: session},
-            _pending_interrupt_responses={parent.task_id: steering},
-            _strands_agent=None,
+            turn_execution=AgentTurnExecutionState(
+                interrupted_turn_sessions={parent.task_id: session},
+                pending_interrupt_responses={parent.task_id: steering},
+            ),
+            strands_runtime=AgentStrandsRuntimeState(strands_agent=None),
             _strands_agent_replacement_required=False,
-            _refresh_self_agent_state=AsyncMock(),
-            _logger=logging.getLogger("test_turn_action_outbox"),
+            refresh_self_agent_state=AsyncMock(),
+            logger=logging.getLogger("test_turn_action_outbox"),
+            protocol1=AgentProtocol1Collaborators(),
+            worker_pool_state=AgentWorkerPoolState(),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(),
         )
         with (
             patch(
@@ -1640,8 +1653,8 @@ def test_suppressed_memory_review_outbox_closes_protocol1_custody(
     async def _send_result(**kwargs) -> None:
         sent_results.append(kwargs)
 
-    agent._protocol1_work_bridge = SimpleNamespace(send_delegated_task_result=_send_result)
-    agent._protocol1_custody_coordinator = SimpleNamespace(record_task_closed=closed_tasks.append)
+    agent.protocol1.work_bridge = SimpleNamespace(send_delegated_task_result=_send_result)
+    agent.protocol1.custody_coordinator = SimpleNamespace(record_task_closed=closed_tasks.append)
 
     action: dict = {"action_type": "task_response", "task": {"answer": "Done."}}
     if explicit_suppress:

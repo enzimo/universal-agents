@@ -37,21 +37,21 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
     rebuilt main agent.
     """
 
-    model = agent._strands_model or agent._configure_model()
-    agent._strands_model = model
+    model = agent.strands_runtime.strands_model or agent.configure_model()
+    agent.strands_runtime.strands_model = model
     # Re-read the skill folders only when they changed. Re-reading clears the
     # shared plugin's skills of every Strands agent until its next model call,
     # including turns running now in other lanes, whose Objective work checks
     # then found its required skills missing (PR #57 review). A new Strands
     # agent loads the folders itself when the plugin starts with it.
-    agent._refresh_skills_plugins()
+    agent.refresh_skills_plugins()
 
     # Prepare the full system prompt with verified self-identity and generated topology contact_text.
     full_system_prompt = ensure_agent_identity_and_topology_prompt(agent, agent.system_prompt)
     guardrails = RuntimeGuardrailsPlugin(
         structured_output_failure_threshold=agent.structured_output_failure_threshold,
         max_tool_calls=agent.max_tool_calls_per_task,
-        logger_=agent._logger,
+        logger_=agent.logger,
     )
     from custom_agents.access_runtime import AccessDecisionHook
 
@@ -70,7 +70,7 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
         agent=None,
         loaded=loaded if loaded is not None else LoadedTools(),
         sync=None,
-        generation=agent._strands_generation,
+        generation=agent.strands_runtime.strands_generation,
     )
     tool_sync = install_tool_sync(agent, model_tools, parts)
     parts.sync = tool_sync
@@ -98,13 +98,13 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
         team_id=agent.team_id,
         agent_id=agent.id,
         named_agent_type=agent.named_agent_type,
-        logger_=agent._logger,
+        logger_=agent.logger,
     )
     conversation_manager = (
-        agent._context_engine.build_inner_loop_conversation_manager(
+        agent.strands_runtime.context_engine.build_inner_loop_conversation_manager(
             tool_result_offloader.storage
         )
-        if agent._context_engine is not None
+        if agent.strands_runtime.context_engine is not None
         else None
     )
     from custom_agents import model_failover_runtime
@@ -161,10 +161,10 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
         ),
         **agent_kwargs,
     )
-    if agent._context_debug_dump_plugin is not None:
+    if agent.strands_runtime.context_debug_dump_plugin is not None:
         register_context_debug_model_observer(
             parts.agent,
-            agent._context_debug_dump_plugin,
-            logger=agent._logger,
+            agent.strands_runtime.context_debug_dump_plugin,
+            logger=agent.logger,
         )
     return parts

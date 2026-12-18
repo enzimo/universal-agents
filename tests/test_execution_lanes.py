@@ -17,6 +17,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentTurnExecutionState,
+)
 from custom_agents.execution_lanes import (
     executing_parallel_task_ids,
     is_parallel_request,
@@ -225,34 +229,38 @@ def _lane_host(monkeypatch, *, queued: list[str], next_task, mailbox: _Mailbox |
     """An agent with the real lane gate, release callback, start pass and lane workers.
 
     ``queued`` lists the lanes with a queued task; ``next_task(lane)`` stands for
-    starting the lane's next task (``_check_and_process_next_task``).
+    starting the lane's next task (``check_and_process_next_task``).
     """
 
     lanes = AgentExecutionLanes()
     host = SimpleNamespace(
         id="lead",
         paused=False,
-        _should_exit=asyncio.Event(),
-        _owned_tasks=set(),
-        _parallel_lanes=ParallelLanes(),
-        _logger=logging.getLogger("test_execution_lanes"),
+        should_exit=asyncio.Event(),
+        pending_work=AgentPendingWorkState(
+            owned_tasks=set(),
+            task=None,
+            requested=False,
+            timers=set(),
+        ),
+        turn_execution=AgentTurnExecutionState(
+            parallel_lanes=ParallelLanes(),
+            pending_interrupt_responses={},
+            execution_lanes=lanes,
+        ),
+        logger=logging.getLogger("test_execution_lanes"),
         task_manager=SimpleNamespace(parallel_lanes_enabled=True, operations_runtime=_Operations(), runtime_operations_coordinator=SimpleNamespace(due_turn_action_retry_records=list)),
-        _pending_interrupt_responses={},
         deferred_inbox=None,
-        _pending_work_task=None,
-        _pending_work_requested=False,
-        _pending_work_timers=set(),
-        _execution_lanes=lanes,
-        _check_and_process_next_task=next_task,
+        check_and_process_next_task=next_task,
     )
     coordinator = mailbox or _Mailbox([])
-    host._runtime_coordinator = lambda: coordinator
+    host.get_runtime_coordinator = lambda: coordinator
 
     async def no_due_actions(_lane):
         return False
 
-    host._drain_due_turn_action_outbox = no_due_actions
-    host._start_parallel_lanes = partial(execution_lanes_runtime.start_parallel_lanes, host)
+    host.drain_due_turn_action_outbox = no_due_actions
+    host.start_parallel_lanes = partial(execution_lanes_runtime.start_parallel_lanes, host)
 
     @contextlib.asynccontextmanager
     async def scope(lane: str = MAIN_LANE):
@@ -260,11 +268,11 @@ def _lane_host(monkeypatch, *, queued: list[str], next_task, mailbox: _Mailbox |
             async with lanes.hold(lane):
                 yield
         finally:
-            # Like UniversalAgent._execution_scope, which reports the agent's
+            # Like UniversalAgent.execution_scope, which reports the agent's
             # state after the release, so the worker ends a little later.
             await asyncio.sleep(0.01)
 
-    host._execution_scope = scope
+    host.execution_scope = scope
     lanes.on_release = partial(execution_lanes_runtime.release_lane, host)
 
     async def lane_of(_agent, task_id):
@@ -276,10 +284,10 @@ def _lane_host(monkeypatch, *, queued: list[str], next_task, mailbox: _Mailbox |
 
 
 async def _stop(host: SimpleNamespace) -> None:
-    host._should_exit.set()
-    for timer in host._pending_work_timers:
+    host.should_exit.set()
+    for timer in host.pending_work.timers:
         timer.cancel()
-    tasks = [task for task in (*host._owned_tasks, host._parallel_lanes.task) if task is not None]
+    tasks = [task for task in (*host.pending_work.owned_tasks, host.turn_execution.parallel_lanes.task) if task is not None]
     for task in tasks:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)

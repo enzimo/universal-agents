@@ -266,9 +266,9 @@ async def test_a_second_team_services_instance_waits_and_takes_over(broker: str,
         assert "event=team_services_standby" in caplog.text
         # The standby has not written the team services' host record: it is the serving instance's.
         hosts = await worker.nc.jetstream().key_value("UA1_HOSTS")
-        assert standby._started_at is not None
+        assert standby.started_at is not None
         serving_record = json.loads((await hosts.get(TEAM_SERVICES_RUNTIME)).value)
-        assert serving_record["body"]["started_at"] != format_timestamp(standby._started_at)
+        assert serving_record["body"]["started_at"] != format_timestamp(standby.started_at)
         # The first stops and releases the lock; the standby takes over at once and serves.
         with caplog.at_level(logging.INFO):
             first_stop.set()
@@ -283,10 +283,10 @@ async def test_a_second_team_services_instance_waits_and_takes_over(broker: str,
         # Serving now, it writes the record.
         for _ in range(50):
             taken_over = json.loads((await hosts.get(TEAM_SERVICES_RUNTIME)).value)
-            if taken_over["body"]["started_at"] == format_timestamp(standby._started_at):
+            if taken_over["body"]["started_at"] == format_timestamp(standby.started_at):
                 break
             await asyncio.sleep(0.1)
-        assert taken_over["body"]["started_at"] == format_timestamp(standby._started_at)
+        assert taken_over["body"]["started_at"] == format_timestamp(standby.started_at)
         assert taken_over["body"]["state"] == "accepting"
         assert (await open_session(worker, "researcher-2"))["outcome"] == "ok"
         second_stop.set()
@@ -791,10 +791,10 @@ async def test_a_standby_that_takes_over_signs_with_the_certificate_the_serving_
         hosts = await worker.nc.jetstream().key_value("UA1_HOSTS")
         for _ in range(150):
             record = json.loads((await hosts.get(TEAM_SERVICES_RUNTIME)).value)
-            if record["body"]["started_at"] == format_timestamp(standby._started_at):
+            if record["body"]["started_at"] == format_timestamp(standby.started_at):
                 break
             await asyncio.sleep(0.1)
-        assert record["body"]["started_at"] == format_timestamp(standby._started_at)
+        assert record["body"]["started_at"] == format_timestamp(standby.started_at)
 
         # Its first host record is signed with the renewed certificate, and readers accept it.
         report = await other.records.read_report("host", TEAM_SERVICES_RUNTIME, now=other.clock())

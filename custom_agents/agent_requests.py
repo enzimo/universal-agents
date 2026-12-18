@@ -25,6 +25,8 @@ import asyncio
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional, Union
 
+from ua_kernel.agent_roles import HostRuntime
+
 _PROCESS_HOST: Optional[Any] = None
 
 
@@ -145,10 +147,10 @@ async def ask_team(
     )
 
 
-def host_loop_runner(host: Any) -> Optional[Callable[[Awaitable[Any]], Awaitable[Any]]]:
+def host_loop_runner(host: HostRuntime | Any) -> Optional[Callable[[Awaitable[Any]], Awaitable[Any]]]:
     """Return an async marshaler onto ``host.loop`` when ``host`` owns an event loop (C58)."""
 
-    on_host_loop = getattr(host, "_on_host_loop", None)
+    on_host_loop = getattr(host, "run_on_host_loop", None)
     if not callable(on_host_loop):
         return None
 

@@ -23,7 +23,16 @@ from unittest.mock import AsyncMock
 import pytest
 
 from custom_agents import control_runtime, task_terminalization_runtime
-from custom_agents.execution_lanes import MAX_PARALLEL_LANES, lane_for_task, parallel_lane
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentRuntimeHousekeepingState,
+    AgentTurnExecutionState,
+)
+from custom_agents.execution_lanes import (
+    MAX_PARALLEL_LANES,
+    lane_for_task,
+    parallel_lane,
+)
 from custom_agents.execution_lanes_runtime import (
     ParallelLanes,
     parallel_lanes_with_work,
@@ -33,7 +42,10 @@ from custom_agents.lead_steering_runtime import (
     get_lead_steering_coordinator,
     request_priority_steering_turn,
 )
-from custom_agents.protocol1_control_work import DecodedTaskStop, Protocol1ControlCoordinator
+from custom_agents.protocol1_control_work import (
+    DecodedTaskStop,
+    Protocol1ControlCoordinator,
+)
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_queue_safety import next_ready_task
 from custom_messages.contracts.routing_v1 import (
@@ -131,14 +143,15 @@ def _make_confirmed_p1_agent(
         is_team_lead=False,
         task_manager=tm,
         team_comms=SimpleNamespace(send_message=send_mock or AsyncMock()),
-        _logger=logging.getLogger(__name__),
-        _stop_reasons_by_task_id={},
-        _finalize_conversation_turn=AsyncMock(),
+        logger=logging.getLogger(__name__),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(
+            stop_reasons_by_task_id={},
+            agent_id_by_name={},
+        ),
+        finalize_conversation_turn=AsyncMock(),
         named_agent_type_queue_map={},
-        _agent_id_by_name={},
         _protocol1_team_custody_repo=custody_repo,
     )
-    agent._consume_stop_reason = lambda tid: agent._stop_reasons_by_task_id.pop(tid, None)
     return agent, tm, custody_repo, db_path
 
 
@@ -197,11 +210,13 @@ async def test_c31_confirmed_stop_keeps_unarchived_on_send_error_and_recovers_af
         is_team_lead=False,
         task_manager=tm2,
         team_comms=SimpleNamespace(send_message=_send_reply),
-        _logger=logging.getLogger(__name__),
-        _stop_reasons_by_task_id={},
-        _finalize_conversation_turn=AsyncMock(),
+        logger=logging.getLogger(__name__),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(
+            stop_reasons_by_task_id={},
+            agent_id_by_name={},
+        ),
+        finalize_conversation_turn=AsyncMock(),
         named_agent_type_queue_map={},
-        _agent_id_by_name={},
         _protocol1_team_custody_repo=custody_repo,
     )
 
@@ -264,7 +279,7 @@ async def test_c02_explicit_stop_of_running_confirmed_turn_runs_cleanup_once(
 
     assert result["active_execution_cancelled"] is True
     assert agent.team_comms.send_message.await_count == 1
-    assert agent._finalize_conversation_turn.await_count == 1
+    assert agent.finalize_conversation_turn.await_count == 1
     assert tm.get_task_info("task_c02_running") is None
 
     archived = tm.get_task_from_db("task_c02_running")
@@ -457,7 +472,7 @@ async def test_f3_duplicate_task_stop_compensating_send_clears_awaiting_custody_
         custody_token=0,
     )
     assert task_id in real_coord._dropped_terminal_reply_meta
-    agent._protocol1_custody_coordinator = real_coord
+    agent.protocol1.custody_coordinator = real_coord
 
     comp_calls = {"count": 0}
 
@@ -694,16 +709,18 @@ async def test_c01_steering_keeps_main_lane_serialized_and_orders_parallel_steer
         id="lead_1",
         is_team_lead=True,
         paused=False,
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         task_manager=tm,
         deferred_inbox=None,
-        _pending_interrupt_responses={},
-        _parallel_lanes=ParallelLanes(),
-        _execution_lanes=AgentExecutionLanes(),
-        _logger=logging.getLogger(__name__),
-        _owned_tasks=set(),
+        turn_execution=AgentTurnExecutionState(
+            pending_interrupt_responses={},
+            parallel_lanes=ParallelLanes(),
+            execution_lanes=AgentExecutionLanes(),
+        ),
+        logger=logging.getLogger(__name__),
+        pending_work=AgentPendingWorkState(owned_tasks=set()),
     )
-    lead._runtime_coordinator = lambda: SimpleNamespace(enabled=lambda: False, available=lambda: False)
+    lead.get_runtime_coordinator = lambda: SimpleNamespace(enabled=lambda: False, available=lambda: False)
 
     assert await request_priority_steering_turn(lead, "main_steered") is True
     # Must NOT be widened to a parallel lane; stays on MAIN_LANE at front of queue.
@@ -734,13 +751,13 @@ async def test_c01_steering_keeps_main_lane_serialized_and_orders_parallel_steer
 
     for idx in range(1, MAX_PARALLEL_LANES + 1):
         lane_name = parallel_lane(f"par_{idx}")
-        lead._parallel_lanes.workers[lane_name] = asyncio.create_task(_hold_lane(lane_name))
+        lead.turn_execution.parallel_lanes.workers[lane_name] = asyncio.create_task(_hold_lane(lane_name))
 
     try:
         await start_parallel_lanes(lead)
-        assert len(lead._parallel_lanes.workers) == MAX_PARALLEL_LANES
-        assert parallel_lane("par_6") not in lead._parallel_lanes.workers
-        assert lead._parallel_lanes.limited is True
+        assert len(lead.turn_execution.parallel_lanes.workers) == MAX_PARALLEL_LANES
+        assert parallel_lane("par_6") not in lead.turn_execution.parallel_lanes.workers
+        assert lead.turn_execution.parallel_lanes.limited is True
     finally:
         gate.set()
-        await asyncio.gather(*lead._parallel_lanes.workers.values(), return_exceptions=True)
+        await asyncio.gather(*lead.turn_execution.parallel_lanes.workers.values(), return_exceptions=True)

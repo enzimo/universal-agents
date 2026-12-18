@@ -1,25 +1,23 @@
 """A rejected request must reach the requester without needing a model turn."""
 
-from datetime import datetime, timedelta, timezone
 import asyncio
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from test_turn_action_outbox import _make_agent
 
 from custom_agents import task_message_runtime
 from custom_agents.task_manager import TaskManager
+from custom_agents.task_queue_notifications import check_queue_pressure
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
     MessageHeader,
     MessageMeta,
 )
 from custom_messages.contracts.task_v1 import Task
-from custom_agents.task_queue_notifications import check_queue_pressure
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
-from test_turn_action_outbox import _make_agent
-
-
 from tests.protocol1_work_support import attach_agent_protocol1_work
 
 ALICE_DELIVERY_REF = "dr_" + "A" * 43
@@ -166,7 +164,7 @@ async def test_full_queue_does_not_reject_duplicate_accepted_work(tmp_path):
     agent = _make_agent(tmp_path, task_manager=manager)
     request = _request("existing")
     assert manager.add_task(*request, owner_person_id=None)
-    await task_message_runtime._handle_task_request(agent, *request)
+    await task_message_runtime.handle_task_request(agent, *request)
     agent.team_comms.send_message.assert_not_awaited()
     assert manager.get_tracked_top_level_task_count() == 1
 
@@ -200,7 +198,7 @@ async def test_internal_review_backlog_uses_only_its_owners_configured_notificat
     agent.team_comms.send_message.assert_not_awaited()
     if owner == "another_user":
         assert p1.js.person_notifies() == []
-        assert not agent._queue_pressure_notifications.notified_owners
+        assert not agent.protocol1.queue_pressure_notifications.notified_owners
         return
     [notice] = p1.js.person_notifies()
     assert notice.body["recipient"]["type"] == "person"
@@ -213,7 +211,7 @@ async def test_internal_review_backlog_uses_only_its_owners_configured_notificat
 async def test_decision_52_admission_accepts_token_valid_at_stored_at_even_when_expired_now(
     tmp_path, monkeypatch
 ):
-    """F10 (EA-2): real on_nats_delivery -> _handle_task_request admits a queued task whose
+    """F10 (EA-2): real on_nats_delivery -> handle_task_request admits a queued task whose
     token was valid at JetStream stored_at even though it has already expired at arrival time."""
     from custom_agents.pending_work_runtime import close_pending_work
     from custom_transport.protocol1.authority_tokens import root_task_token
@@ -224,11 +222,11 @@ async def test_decision_52_admission_accepts_token_valid_at_stored_at_even_when_
     use_signed_contexts(monkeypatch)
     agent = _make_agent(tmp_path)
     agent.paused = True
-    monkeypatch.setattr(agent, "_refresh_self_agent_state", AsyncMock())
+    monkeypatch.setattr(type(agent), "refresh_self_agent_state", AsyncMock())
 
     person = broker_people_store().register(agent.team_id, "alice", roles=("member",))
     # Seed a conversation owned by alice so admission also exercises ownership verification.
-    agent._conversation_store.ensure_thread(
+    agent.stores.conversation_store.ensure_thread(
         conversation_id="conv_d52_ok",
         team_id=agent.team_id,
         owner_agent_id=agent.id,
@@ -269,8 +267,8 @@ async def test_decision_52_admission_accepts_token_valid_at_stored_at_even_when_
         message_id="msg_d52_ok",
     )
     try:
-        async with agent._execution_lanes.hold():
-            status = await asyncio.wait_for(bridge._handle_task_request(delivery), 5)
+        async with agent.turn_execution.execution_lanes.hold():
+            status = await asyncio.wait_for(bridge.handle_task_request(delivery), 5)
             assert status is ReplayStatus.NEW
             info = agent.task_manager.get_task_info(task_id)
             assert info is not None, "task whose token was valid at stored_at must be admitted"
@@ -284,7 +282,7 @@ async def test_decision_52_admission_accepts_token_valid_at_stored_at_even_when_
 async def test_decision_52_admission_refuses_token_already_expired_at_stored_at(
     tmp_path, monkeypatch
 ):
-    """F10 (EA-2): real protocol 1 bridge -> _handle_task_request refuses a queued task whose
+    """F10 (EA-2): real protocol 1 bridge -> handle_task_request refuses a queued task whose
     token had already expired before JetStream stored_at."""
     from custom_agents.pending_work_runtime import close_pending_work
     from custom_transport.protocol1.authority_tokens import root_task_token
@@ -294,10 +292,10 @@ async def test_decision_52_admission_refuses_token_already_expired_at_stored_at(
     use_signed_contexts(monkeypatch)
     agent = _make_agent(tmp_path)
     agent.paused = True
-    monkeypatch.setattr(agent, "_refresh_self_agent_state", AsyncMock())
+    monkeypatch.setattr(type(agent), "refresh_self_agent_state", AsyncMock())
 
     person = broker_people_store().register(agent.team_id, "alice", roles=("member",))
-    agent._conversation_store.ensure_thread(
+    agent.stores.conversation_store.ensure_thread(
         conversation_id="conv_d52_expired",
         team_id=agent.team_id,
         owner_agent_id=agent.id,
@@ -340,9 +338,9 @@ async def test_decision_52_admission_refuses_token_already_expired_at_stored_at(
         message_id="msg_d52_expired",
     )
     try:
-        async with agent._execution_lanes.hold():
+        async with agent.turn_execution.execution_lanes.hold():
             with pytest.raises(DeliveryRefused) as exc_info:
-                await asyncio.wait_for(bridge._handle_task_request(delivery), 5)
+                await asyncio.wait_for(bridge.handle_task_request(delivery), 5)
             assert exc_info.value.reason == "edge_not_allowed"
             assert exc_info.value.task_id == task_id
             # Token was expired at stored_at -> strictly refused via DeliveryRefused
@@ -363,9 +361,11 @@ async def test_c56_queue_pressure_and_safety_notices_skip_missing_delivery_ref_w
     AgentProtocol1WorkBridge or starve queue-pressure/safety notices for other owners."""
     from unittest.mock import AsyncMock as _AsyncMock
 
-    from runtime_settings.instance_config import GatewayInstanceConfig
-    from custom_agents.task_human_interaction_blockers import record_human_interaction_blocker
+    from custom_agents.task_human_interaction_blockers import (
+        record_human_interaction_blocker,
+    )
     from custom_agents.task_queue_safety import QUEUE_NOTICE_EVENT
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     config = GatewayInstanceConfig.create(
         instance_name="c56-queue",
@@ -400,7 +400,7 @@ async def test_c56_queue_pressure_and_safety_notices_skip_missing_delivery_ref_w
         return None
 
     bridge.send_person_notify = _AsyncMock(side_effect=_capture_notify)  # type: ignore[method-assign]
-    agent._protocol1_work_bridge = bridge
+    agent.protocol1.work_bridge = bridge
 
     # Task 1: legacy_owner has NO delivery_ref and no default-delivery-ref.json.
     legacy_task = Task(task_id="legacy_task", task_type=MessageMetaType.REQUEST, problem_statement="Old")
@@ -432,7 +432,7 @@ async def test_c56_queue_pressure_and_safety_notices_skip_missing_delivery_ref_w
     assert "task_queue_safety" in reasons
     assert "task_queue_near_capacity" in reasons
     assert all(item["recipient"] == {"type": "person", "delivery_ref": ALICE_DELIVERY_REF} for item in sent_notifies)
-    assert "alice" in agent._queue_pressure_notifications.notified_owners
-    assert "legacy_owner" not in agent._queue_pressure_notifications.notified_owners
+    assert "alice" in agent.protocol1.queue_pressure_notifications.notified_owners
+    assert "legacy_owner" not in agent.protocol1.queue_pressure_notifications.notified_owners
     alice_history = manager.get_task_info("alice_task").task.execution_history
     assert any((entry.details or {}).get("event") == QUEUE_NOTICE_EVENT for entry in alice_history)

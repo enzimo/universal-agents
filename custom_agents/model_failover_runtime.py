@@ -211,7 +211,7 @@ def _load_state(agent: Any, config: Optional[Dict[str, Any]] = None) -> Dict[str
                 raw.setdefault("providers", {})
                 return raw
     except Exception as exc:
-        getattr(agent, "_logger", None).warning(
+        agent.logger.warning(
             "[%s] Failed to read model failover state from %s: %s",
             getattr(agent, "id", "unknown"),
             path,
@@ -233,7 +233,7 @@ def _save_state(
         )
         tmp_path.replace(path)
     except Exception as exc:
-        getattr(agent, "_logger", None).warning(
+        agent.logger.warning(
             "[%s] Failed to persist model failover state to %s: %s",
             getattr(agent, "id", "unknown"),
             path,
@@ -249,7 +249,7 @@ def _persistent_override(agent: Any) -> dict[str, Any] | None:
         explicit_override_path=getattr(agent, "llm_override_path", None),
         agent_type=getattr(agent, "named_agent_type", None),
     )
-    agent._persistent_model_capabilities = resolved.get("model_capabilities") if resolved else None
+    agent.strands_runtime.persistent_model_capabilities = resolved.get("model_capabilities") if resolved else None
     return resolved
 
 
@@ -259,7 +259,7 @@ def _primary_candidate(agent: Any) -> ModelCandidate:
         resolved.get("model_provider")
         if resolved and resolved.get("model_provider")
         else (
-            getattr(agent, "_configured_model_provider", None)
+            agent.strands_runtime.configured_model_provider
             or getattr(agent, "model_provider", None)
         )
     )
@@ -267,7 +267,7 @@ def _primary_candidate(agent: Any) -> ModelCandidate:
         resolved.get("model_id")
         if resolved and resolved.get("model_id")
         else (
-            getattr(agent, "_configured_model_id", None)
+            agent.strands_runtime.configured_model_id
             or getattr(agent, "model_id", None)
         )
     )
@@ -562,7 +562,7 @@ def _log_lease_invalidation(
     primary: ModelCandidate,
     candidates: List[ModelCandidate],
 ) -> None:
-    logger = getattr(agent, "_logger", None)
+    logger = agent.logger
     if logger is None:
         return
     lease = lease or {}
@@ -861,7 +861,7 @@ def _turn_model_outdated(agent: Any) -> bool:
 
     work = current_task_work()
     parts = getattr(work, "strands", None)
-    generation = getattr(agent, "_strands_generation", None)
+    generation = agent.strands_runtime.strands_generation
     return parts is not None and generation is not None and parts.generation != generation
 
 

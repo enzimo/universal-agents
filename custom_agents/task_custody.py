@@ -94,7 +94,7 @@ async def check_admission(agent: Any, task_id: str, msg_meta: Any) -> CustodyDec
     if not decision.admit:
         log_dropped_copy(agent, task_id, decision.reason, decision.holder_agent_id)
     elif decision.takeover_from:
-        agent._logger.info(
+        agent.logger.info(
             "Admitting a task whose prior holder handed it back or is gone; "
             "custody confirmation follows through team_services. event=task_custody_admit_after_prior_holder "
             "agent_id=%s task_id=%s previous_holder_agent_id=%s reason=%s",
@@ -260,7 +260,7 @@ def holds_task_custody(agent: Any, task_id: str) -> bool:
 
 
 def log_dropped_copy(agent: Any, task_id: str, reason: str, holder_agent_id: Optional[str]) -> None:
-    agent._logger.warning(
+    agent.logger.warning(
         "Dropped a copy of a task another agent holds. event=task_copy_dropped_held_elsewhere "
         "agent_id=%s task_id=%s holder_agent_id=%s reason=%s",
         agent.id,

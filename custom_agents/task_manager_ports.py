@@ -6,6 +6,8 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Protocol
 
+from ua_kernel.agent_roles import TaskLifecycleCallbacks
+
 from custom_messages.contracts.runtime_snapshot_v3 import RecoverablePauseRecord
 from custom_agents.task_records import TaskInfo
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
@@ -453,68 +455,52 @@ logger = logging.getLogger(__name__)
 
 
 def add_task_custody_confirmed_callback(task_manager: Any, callback: Callable[[str], None]) -> None:
-    """Register one in-process callback on ``TaskManager._task_custody_confirmed_callbacks``."""
+    """Register one in-process callback on ``TaskManager.lifecycle_callbacks``."""
 
-    callbacks = getattr(task_manager, "_task_custody_confirmed_callbacks", None)
-    if callbacks is None:
+    registry: TaskLifecycleCallbacks | None = getattr(task_manager, "lifecycle_callbacks", None)
+    if registry is None:
         logger.warning(
-            "Task manager does not declare _task_custody_confirmed_callbacks; "
+            "Task manager does not declare lifecycle_callbacks; "
             "skipping custody-confirmed callback registration. "
             "event=task_custody_confirmed_callback_unsupported task_manager_type=%s agent_id=%s",
             type(task_manager).__name__,
             getattr(task_manager, "agent_id", None),
         )
         return
-    if callback not in callbacks:
-        callbacks.append(callback)
+    registry.add_custody_confirmed_callback(callback)
 
 
 def run_task_custody_confirmed_callbacks(task_manager: Any, task_id: str) -> None:
-    """Run ``TaskManager._task_custody_confirmed_callbacks`` without aborting confirmation."""
+    """Run ``TaskManager.lifecycle_callbacks`` custody-confirmed hooks without aborting confirmation."""
 
-    callbacks = getattr(task_manager, "_task_custody_confirmed_callbacks", None) or ()
-    for callback in tuple(callbacks):
-        try:
-            callback(task_id)
-        except Exception:
-            # Custody is already confirmed and persisted; periodic recovery will retry.
-            logger = getattr(task_manager, "_logger", None)
-            if logger is not None:
-                logger.exception(
-                    "Task custody-confirmed callback failed. event=task_custody_confirmed_callback_failed task_id=%s",
-                    task_id,
-                )
+    registry: TaskLifecycleCallbacks | None = getattr(task_manager, "lifecycle_callbacks", None)
+    if registry is None:
+        return
+    tm_logger: logging.Logger | None = getattr(task_manager, "logger", None)
+    registry.run_custody_confirmed_callbacks(task_id, logger=tm_logger)
 
 
 def add_task_archive_callback(task_manager: Any, callback: Callable[[str, str], None]) -> None:
-    """Register one in-process callback on ``TaskManager._task_archive_callbacks``."""
+    """Register one in-process callback on ``TaskManager.lifecycle_callbacks``."""
 
-    callbacks = getattr(task_manager, "_task_archive_callbacks", None)
-    if callbacks is None:
+    registry: TaskLifecycleCallbacks | None = getattr(task_manager, "lifecycle_callbacks", None)
+    if registry is None:
         logger.warning(
-            "Task manager does not declare _task_archive_callbacks; "
+            "Task manager does not declare lifecycle_callbacks; "
             "skipping archive callback registration. "
             "event=task_archive_callback_unsupported task_manager_type=%s agent_id=%s",
             type(task_manager).__name__,
             getattr(task_manager, "agent_id", None),
         )
         return
-    if callback not in callbacks:
-        callbacks.append(callback)
+    registry.add_archive_callback(callback)
 
 
 def run_task_archive_callbacks(task_manager: Any, task_id: str, status: str) -> None:
-    """Run ``TaskManager._task_archive_callbacks`` after archive commit without aborting removal."""
+    """Run ``TaskManager.lifecycle_callbacks`` archive hooks after archive commit without aborting removal."""
 
-    callbacks = getattr(task_manager, "_task_archive_callbacks", None) or ()
-    for callback in tuple(callbacks):
-        try:
-            callback(task_id, status)
-        except Exception:
-            # The archive row is already committed; finished-task recovery catches missed callbacks.
-            tm_logger = getattr(task_manager, "_logger", None) or logger
-            tm_logger.exception(
-                "Task archive callback failed. event=task_archive_callback_failed task_id=%s status=%s",
-                task_id,
-                status,
-            )
+    registry: TaskLifecycleCallbacks | None = getattr(task_manager, "lifecycle_callbacks", None)
+    if registry is None:
+        return
+    tm_logger: logging.Logger = getattr(task_manager, "logger", None) or logger
+    registry.run_archive_callbacks(task_id, status, logger=tm_logger)

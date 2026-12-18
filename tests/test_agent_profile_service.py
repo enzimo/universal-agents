@@ -8,6 +8,7 @@ replaces the file atomically.
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -67,6 +68,7 @@ def test_profile_service_validates_and_replaces_the_profile_atomically(layout) -
     lead = SimpleNamespace(
         id="lead_1", team_id="team_1", is_team_lead=True,
         instance_root=str(layout.root), workspace_dir=str(layout.workspaces_dir),
+        logger=logging.getLogger("test.agent_profile_service"),
     )
 
     result = AgentProfileService(lead).update_team_lead_soul("new soul\n")

@@ -79,7 +79,7 @@ async def _record_delegation_subtask_abort(
     target_agent_name: Optional[str],
     detail: Optional[str] = None,
 ) -> None:
-    self._logger.error(
+    self.logger.error(
         "[%s] event=delegation_subtask_registration_aborted final_failure_phase=%s "
         "parent_task_id=%s candidate_task_id=%s target_named_agent_type=%s "
         "target_agent_name=%s detail=%s",
@@ -149,7 +149,7 @@ async def _probe_live_named_agent_type(
         status = await live_named_agent(self, named_agent_type, target_agent_name)
     else:
         status = live_agent_status(self, named_agent_type)
-    self._logger.debug(
+    self.logger.debug(
         "[%s] event=agent_liveness_lookup target_named_agent_type=%s target_agent_name=%s found_agent_id=%s",
         self.id,
         named_agent_type,
@@ -171,7 +171,7 @@ def _delegation_type_is_registered(self, named_agent_type: str) -> bool:
 
     if named_agent_type in (self.named_agent_type_queue_map or {}):
         return True
-    runtime = getattr(self, "_local_team_runtime", None)
+    runtime = self.protocol1.local_team_runtime
     if runtime is None or named_agent_type not in runtime.agent_types():
         return False
     self.named_agent_type_queue_map[named_agent_type] = f"{self.team_id}_{named_agent_type}"
@@ -201,7 +201,7 @@ async def exact_delegation_route(
 
         found = await live_named_agent(self, named_agent_type, target_agent_name, ask=False)
         if found is None:
-            self._logger.error(
+            self.logger.error(
                 "[%s] Exact delegation target %s (%s) is not live or takes no work; refusing to "
                 "substitute a different worker. event=exact_delegation_target_unavailable",
                 self.id,
@@ -212,7 +212,7 @@ async def exact_delegation_route(
         return str(found.self_id)
     verified_status = await _probe_live_named_agent_type(self, named_agent_type, target_agent_name)
     if verified_status is None:
-        self._logger.error(
+        self.logger.error(
             "[%s] Exact delegation target %s (%s) is not live; refusing to "
             "substitute a different worker. event=exact_delegation_target_unavailable",
             self.id,
@@ -249,7 +249,7 @@ async def _verify_delegation_target(
         return True
     if _delegation_type_is_registered(self, str(named_agent_type)):
         return True
-    self._logger.error(
+    self.logger.error(
         "[%s] Delegation target type %s is not a registered agent type; the task was "
         "not published. event=delegation_target_type_unknown",
         self.id,
@@ -283,7 +283,7 @@ async def _create_subtask_request(
     """
     parent_task_id = bound_task_id()
     if not parent_task_id:
-        self._logger.error(
+        self.logger.error(
             f"[{self.id}] Cannot create subtask: No current parent task in progress."
         )
         await _record_delegation_subtask_abort(
@@ -301,7 +301,7 @@ async def _create_subtask_request(
         self.task_manager.get_task_info, parent_task_id
     )
     if not parent_task_info:
-        self._logger.error(
+        self.logger.error(
             f"[{self.id}] Cannot create subtask: Parent task info not found."
         )
         await _record_delegation_subtask_abort(
@@ -316,7 +316,7 @@ async def _create_subtask_request(
         return None
 
     if not isinstance(llm_comms_message.msg_content, Task):
-        self._logger.error(
+        self.logger.error(
             f"[{self.id}] LLM output for subtask creation is not a Task object."
         )
         await _record_delegation_subtask_abort(
@@ -355,7 +355,7 @@ async def _create_subtask_request(
             ):
                 break
             index += 1
-        self._logger.warning(
+        self.logger.warning(
             "[%s] Runtime corrected delegated Task request task_id from '%s' to '%s' "
             "to avoid local task-id collision with parent task '%s'.",
             self.id,
@@ -437,8 +437,8 @@ async def _create_subtask_request(
         agent_id=self.id,
         team_id=self.team_id,
         named_agent_type_queue_map=self.named_agent_type_queue_map,
-        agent_id_by_name=self._agent_id_by_name,
-        logger=self._logger,
+        agent_id_by_name=self.runtime_housekeeping.agent_id_by_name,
+        logger=self.logger,
     )
     try:
         self._validate_outbound_request_routing(
@@ -447,7 +447,7 @@ async def _create_subtask_request(
             meta=llm_meta,
         )
     except RuntimeError as exc:
-        self._logger.error(f"[{self.id}] Cannot create subtask: {exc}")
+        self.logger.error(f"[{self.id}] Cannot create subtask: {exc}")
         await _record_delegation_subtask_abort(
             self,
             failure_phase="routing_validation_failed",
@@ -499,7 +499,7 @@ async def _create_subtask_request(
     if task_info:
         return task_info
     else:
-        self._logger.error(f"[{self.id}] Failed to add subtask to TaskManager.")
+        self.logger.error(f"[{self.id}] Failed to add subtask to TaskManager.")
         await _record_delegation_subtask_abort(
             self,
             failure_phase="task_manager_registration_failed",
@@ -542,14 +542,14 @@ async def _subtask_files(
         files = await asyncio.to_thread(
             _named_files,
             parent_task_info,
-            getattr(self, "_conversation_store", None),
+            self.stores.conversation_store,
             request_info,
             list(attachment_ids),
             self,
         )
     else:
         files = delegated_files(TaskAttachments.load(parent_task_info, None, request_info=request_info), attachment_ids)
-    self._logger.info(
+    self.logger.info(
         "A delegated task gets its files. event=delegated_task_files choice=%s parent_task_id=%s subtask_id=%s "
         "attachment_ids=%s",
         "parent_files" if attachment_ids is None else ("named" if attachment_ids else "none"),
