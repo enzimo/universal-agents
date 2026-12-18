@@ -1550,8 +1550,6 @@ _ALLOWED_DYNAMIC_HOLD_RESTORER_TABLES: frozenset[str] = frozenset(
         "pinned_memory_facts_active",
     }
 )
-# Dynamic cross-table non-deleter writes (driven to empty once durable_owner_scope_repository routes to owners).
-_FROZEN_DYNAMIC_CROSS_TABLE_WRITERS: frozenset[tuple[str, str, int]] = frozenset()
 # Modules whose unresolved dynamic SQL writes iterate strictly over tables created by that same module
 # (or companion schema module for change_ledger, or dynamic lease tables for db_locks).
 # Pinned by (module, verb, exact call-site count) so no module can silently grow dynamic SQL writes.
@@ -1868,7 +1866,6 @@ def test_single_writer_sql_table_ratchet() -> None:
     allowed_dynamic_entries = (
         _ALLOWED_DYNAMIC_BULK_DELETERS
         | _ALLOWED_DYNAMIC_HOLD_RESTORERS
-        | _FROZEN_DYNAMIC_CROSS_TABLE_WRITERS
         | _ALLOWED_OWN_TABLE_DYNAMIC_SQL_WRITERS
     )
     expected_dynamic = {(mod, verb): count for mod, verb, count in allowed_dynamic_entries}

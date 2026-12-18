@@ -231,12 +231,16 @@ Key ownership boundaries and guarded exceptions enforced by
     the `_HOLDABLE_TABLES` allowlist at runtime, leaves refused rows intact in
     `person_held_rows` for operator review, and surfaces any un-restored count in
     `PersonWorkOutcomeV1.problems` (`custom_agents/person_departure_runtime.py`).
-  - Own-table dynamic SQL helpers that take a table parameter (such as
-    `storage/execution_control_repository.py::_put_immutable`,
-    `storage/memory_graph_repository.py::_rename_or_copy_column`, and
-    `storage/knowledge_repository.py::import_rows`) must validate the parameter
-    against an allowlist constant before executing SQL and must not reassign the
-    parameter.
+  - `_ALLOWED_OWN_TABLE_DYNAMIC_SQL_WRITERS` pins exact `(module, verb, call_site_count)`
+    entries for modules whose dynamic SQL writes only the tables they create (or a
+    companion schema module such as `storage.change_ledger_schema`), plus
+    `storage.db_locks` lease tables (`storage.change_ledger`, `storage.db_locks`,
+    `storage.execution_control_repository`, `storage.gateway_state_repository`,
+    `storage.knowledge_repository`, `storage.memory_graph_repository`,
+    `storage.thread_record_sql`, `storage.work_ledger_sql`). Own-table helpers that
+    accept a table parameter (`_put_immutable`, `_rename_or_copy_column`,
+    `import_rows`) must validate the parameter against an allowlist constant before
+    executing SQL and must not reassign the parameter.
 
 Shared storage infrastructure under `storage/` eliminates duplicated SQLite/PostgreSQL
 boilerplate while keeping both backends, every `ensure_*_schema` and `ADD COLUMN`
