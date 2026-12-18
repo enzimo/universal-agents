@@ -300,9 +300,18 @@ def test_agent_tools_search_read_and_refuse_changes_on_saved_ask_pages(tmp_path)
     assert archived["ok"] is True and archived["page_status"] == "archived"
     assert _call(alice, knowledge_search, query="rollback", space="all")["results"] == []
 
-    # Prompt instructions tell TeamLead and KnowledgeCurator that saved Ask conversations are read-only.
+    # Prompt instructions and tool docs tell TeamLead and KnowledgeCurator that saved Ask conversations
+    # are read-only and must not be archived unless the person asks (C05/C40).
     root = Path(__file__).resolve().parents[1]
     lead_prompt = (root / "ua_definitions" / "agent_definitions" / "prompts" / "team_architect.md").read_text("utf-8")
     curator_prompt = (root / "ua_definitions" / "agent_definitions" / "prompts" / "knowledge_curator.md").read_text("utf-8")
     assert "ask-conversation" in lead_prompt and "read-only" in lead_prompt and "cite" in lead_prompt
-    assert "ask-conversation" in curator_prompt and "read-only" in curator_prompt
+    assert "only archiving is allowed" not in lead_prompt
+    assert "do not archive one unless the person asks you to" in lead_prompt
+    assert "ask-conversation" in curator_prompt and "ask-conversation-part" in curator_prompt
+    assert "read-only" in curator_prompt
+    assert "archive" in curator_prompt and "leave them to" in curator_prompt
+    assert "unless the person asks you to" in curator_prompt
+    archive_doc = knowledge_archive.__doc__ or ""
+    assert "ask-conversation" in archive_doc and "ask-conversation-part" in archive_doc
+    assert "unless the person asks you to" in archive_doc

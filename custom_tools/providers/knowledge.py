@@ -274,10 +274,11 @@ def knowledge_write(
     (needs_person_decision). Prefer knowledge_add_note for a small observation.
 
     In work for a person, changes to team pages are proposed for review and
-    published later. Personal pages tagged ``ask-conversation`` (carrying
-    ``ask_conversation:`` front matter) are read-only saved Ask conversations:
-    they may be searched, read, cited, or archived, never edited or created via
-    ``knowledge_write``. Never include passwords, keys, tokens or identity
+    published later. Personal pages tagged ``ask-conversation`` or
+    ``ask-conversation-part`` (carrying ``ask_conversation:`` front matter) are
+    read-only saved Ask conversations: they may be searched, read, and cited,
+    never edited or created via ``knowledge_write`` (and do not archive one
+    unless the person asks). Never include passwords, keys, tokens or identity
     numbers, and keep the person's private details out of team pages.
 
     Visual design and structured blocks: pages may start with a YAML front-matter
@@ -363,6 +364,11 @@ def knowledge_archive(page: str, base_revision: int, reason: str) -> str | dict[
     """
     Archive a knowledge page that is wrong or no longer useful. Archived pages
     leave search results but keep every revision, and an edit restores them.
+
+    Never archive, merge, or tidy saved Ask conversation pages (tagged
+    ``ask-conversation`` or ``ask-conversation-part``, with ``ask_conversation:``
+    front matter) unless the person asks you to; archiving hides them from Ask
+    History.
 
     Args:
         page: The page reference, such as "team/old-deploy-process".

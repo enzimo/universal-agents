@@ -36,9 +36,11 @@ publish them. For each one, oldest first:
    (`knowledge_write`, `merge_knowledge_pages`, `knowledge_archive` on
    `personal/` pages). Never copy anything from their personal pages to team
    pages yourself. A run for one person merges only their own pages. Personal
-   pages tagged `ask-conversation` (with `ask_conversation:` front matter) are
-   read-only saved Ask conversation records: you may read them for context, but
-   do not try to edit, add notes to, revert, or merge them.
+   pages tagged `ask-conversation` or `ask-conversation-part` (with
+   `ask_conversation:` front matter) are read-only saved Ask conversation
+   records: you may read them for context, but never edit, add notes to,
+   revert, merge, archive, or tidy saved Ask conversation pages; leave them to
+   the person and do not archive one unless the person asks you to.
 
 **A run for nobody** (the team run). Keep the team space healthy:
 

@@ -7107,22 +7107,25 @@ owner-only, CSRF-protected, serialized per owner).
   actor in their own `personal` space, validating the block, `ask-conversation`
   (or `ask-conversation-part` on parts 2+) tag, size limits, and
   `SensitiveContentRules`, and making retries idempotent on the deterministic
-  slug (`ask-<yyyymmdd-hhmm>-<short-topic>-<6-char-session-hash>`, with
-  `-part-<N>` suffixes). `KnowledgeService` refuses `write`, `add_note`,
+  slug (`ask-<yyyymmdd-hhmm>-<10-hex session hash>`, with
+  `-part-<N>` suffixes for Parts 2+). `KnowledgeService` refuses `write`, `add_note`,
   `revert`, `merge` (source or target), `publish_contribution`, `freeze`, and
   `unfreeze` on saved Ask pages for both people and agents with
   `CODE_NOT_ALLOWED` (`not_allowed`) and plain messages, while allowing
   `archive` and status-only `restore` (without opening the editor) and keeping
   the pages searchable and readable by the person and agents working for them.
-  Wiki Health excludes `ask-conversation` / `ask-conversation-part` pages from
-  orphan and stale findings.
+  Wiki Health excludes saved Ask conversation pages (`ask-conversation` /
+  `ask-conversation-part` or `ask_conversation:` front matter) from broken-link,
+  orphan, stale, open-note, and frozen-page findings.
 - **Trusted save pipeline and locked threads:** `assistant_gateway/application/ask_conversation_pages.py`
   builds saved pages strictly from the stored gateway transcript (never
   browser-supplied text), replaces messages blocked by `SensitiveContentRules`
   with a plain redaction note, neutralizes invalid `ua-*` fences inside message
   text, splits oversized transcripts cleanly under `max_body_chars`, and saves
   every part via Protocol 1.5 `knowledge.save_ask_conversation` before locking
-  the session (`lock_saved_ask_session`, refusing open running requests). A save
+  the session (`lock_saved_ask_session`, refusing while a request is running, a
+  delivery is pending, or a newer transcript message arrived after the saved
+  sequence). A save
   failure leaves the thread unlocked and usable; a retry reuses the same
   deterministic slugs without duplicating pages; an empty conversation skips
   saving and starts fresh. `GET /api/web-chat/knowledge/ask-history` returns the
@@ -7137,9 +7140,15 @@ owner-only, CSRF-protected, serialized per owner).
   PostgreSQL. Locked threads refuse new messages (Web Chat and Ask),
   unarchiving, renaming, pinning, snoozing, and dismissing, and appear in Web
   Chat's collapsible **Archived** section with a link to their saved page.
-  Gateway sessions and transcripts do not travel in team transfer; saved Ask
-  knowledge pages travel normally in `team_transfer/knowledge.py` because their
-  `ask_conversation:` block lives in `body`.
+  Gateway transcripts do not travel in team transfer; the `schedules` section
+  (`team_transfer/schedules.py`) carries the sessions that schedules and current
+  chats use and never exports a locked saved Ask thread (locking moves
+  `gateway_scheduled_targets` onto the person's fresh unlocked Ask thread in the
+  same transaction, and export skips locked Ask threads while redirecting any
+  remaining schedule target or `delivery_ref` to the unlocked Ask thread); saved
+  Ask knowledge pages travel normally in the `knowledge` section
+  (`team_transfer/knowledge.py`) because their `ask_conversation:` block lives
+  in `body`.
 - **Narrow permanent deletion (history clean-up and person removal):**
   `KnowledgeService.permanently_delete_saved_ask_pages` (never exposed as an
   agent tool or wire command) runs inside one knowledge write transaction,
