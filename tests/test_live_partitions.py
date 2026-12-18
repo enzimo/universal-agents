@@ -59,6 +59,7 @@ from tests.own_nats_server import own_nats_server
 from tests.queue_limits_support import TEST_QUEUE_LIMITS
 from tests.test_live_message_contract import nats_server
 from tests.test_live_nats_revocation import PARTITIONS, _OperatorServer, _operator_nats_server
+from custom_agents.agent_runtime_state import AgentTurnExecutionState
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -115,7 +116,7 @@ def _stand_in_agent(agent_id: str, agent_type: str = "Researcher") -> SimpleName
         id=agent_id,
         name=f"{agent_type}-{agent_id[:8]}",
         named_agent_type=agent_type,
-        _runtime_loop=asyncio.get_running_loop(),
+        turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
     )
 
 

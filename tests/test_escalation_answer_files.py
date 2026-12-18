@@ -53,16 +53,25 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from custom_agents import task_message_runtime, task_steering_runtime
+from custom_agents import (
+    task_message_runtime,
+    task_steering_runtime,
+    turn_action_outbox_runtime,
+)
+from custom_agents.answer_files_helpers import (
+    QUESTION_ANSWER_MESSAGE_TYPE,
+    result_with_answer_files,
+)
 from custom_agents.conversation_attachments import (
     ESCALATION_RESULT_MESSAGE_TYPE,
-    QUESTION_ANSWER_MESSAGE_TYPE,
     TaskAttachments,
     task_files_details,
 )
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.delegated_work_runtime import handle_delegated_task_claimed
-from custom_agents.sent_files_runtime import keep_escalation_result_files, result_with_answer_files
+from custom_agents.sent_files_runtime import (
+    keep_escalation_result_files,
+)
 from custom_agents.structured_llm_messages import (
     DelegateTaskAction,
     ModelManagerEscalationAction,
@@ -74,17 +83,33 @@ from custom_agents.structured_llm_messages import (
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import GatewayContext, ManagerEscalationContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    ManagerEscalationContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task, TaskQuery
-from custom_messages.enums import MessageMetaType, ProgressState, RequesterType, TaskHistoryType
+from custom_messages.enums import (
+    MessageMetaType,
+    ProgressState,
+    RequesterType,
+    TaskHistoryType,
+)
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_tools.user_attachment_tools import inspect_user_attachment
 from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
-from ua_kernel.instance_layout import InstanceLayout
 from tests.broker_access_support import forget_task_context_keys
+from tests.conversation_attachment_support import (
+    ANN,
+    CONVERSATION,
+    TEAM,
+    _admit,
+    _answer,
+    _lead,
+)
 from tests.protocol1_work_support import CapturedProtocol1Frame
 from tests.task_work_support import use_agent
-from tests.conversation_attachment_support import ANN, CONVERSATION, TEAM, _admit, _answer, _lead
 from tests.test_question_answer_files import (
     _answer_meta,
     _answer_to,
@@ -93,8 +118,14 @@ from tests.test_question_answer_files import (
     _prompt,
     _sections,
 )
-from tests.test_turn_files_recording import _files_entries, _messages, _outside, _own, _upload
-from custom_agents import turn_action_outbox_runtime
+from tests.test_turn_files_recording import (
+    _files_entries,
+    _messages,
+    _outside,
+    _own,
+    _upload,
+)
+from ua_kernel.instance_layout import InstanceLayout
 
 pytestmark = pytest.mark.integration
 
@@ -140,7 +171,7 @@ def _worker(tmp_path: Path, layout: InstanceLayout, *, agent_id: str = WORKER_ID
     tasks.set_owner_identity(agent_id, "Researcher", TEAM, WORKER_TYPE)
     with (
         patch("custom_agents.strands_agent.Agent"),
-        patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=MagicMock()),
+        patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=MagicMock()),
     ):
         agent = UniversalAgent(
             role="Researcher",
@@ -154,10 +185,10 @@ def _worker(tmp_path: Path, layout: InstanceLayout, *, agent_id: str = WORKER_ID
         )
     sequences = itertools.count(1)
     agent.team_comms = SimpleNamespace(send_message=AsyncMock(side_effect=lambda **_kwargs: next(sequences)))
-    agent._conversation_store = ConversationStore(db_path, artifacts_dir=tmp_path / f"{agent_id}_artifacts")
-    from tests.conversation_attachment_support import _TestUploadDirBlobStore
+    agent.stores.conversation_store = ConversationStore(db_path, artifacts_dir=tmp_path / f"{agent_id}_artifacts")
+    from tests.conversation_attachment_support import _TestUploadDirBlobStore, set_test_blob_store
 
-    agent._blob_store = _TestUploadDirBlobStore(layout.uploads_dir)
+    set_test_blob_store(agent, _TestUploadDirBlobStore(layout.uploads_dir))
     agent._create_context_engine()
     return agent
 
@@ -323,7 +354,7 @@ class _Team:
             return
         if self.request is not None:
             self.later.append(envelope)
-            await task_message_runtime._handle_task_request(self.lead, content, envelope.msg_header, envelope.msg_meta)
+            await task_message_runtime.handle_task_request(self.lead, content, envelope.msg_header, envelope.msg_meta)
             await self.reply(envelope, Task(task_id=content.task_id, task_type=MessageMetaType.RESPONSE, answer="Done."))
             return
         self.request = envelope
@@ -331,7 +362,7 @@ class _Team:
 
     async def _delegate_and_escalate(self, envelope: MessageEnvelope) -> None:
         lead, worker = self.lead, self.worker
-        await task_message_runtime._handle_task_request(lead, envelope.msg_content, envelope.msg_header, envelope.msg_meta)
+        await task_message_runtime.handle_task_request(lead, envelope.msg_content, envelope.msg_header, envelope.msg_meta)
         await _turn(
             lead,
             envelope.msg_content.task_id,
@@ -364,11 +395,11 @@ class _Team:
             msg_meta=delegated_info.meta.model_copy(deep=True),
         )
         self.work_id = delegated.msg_content.task_id
-        await task_message_runtime._handle_task_request(worker, delegated.msg_content, delegated.msg_header, delegated.msg_meta)
+        await task_message_runtime.handle_task_request(worker, delegated.msg_content, delegated.msg_header, delegated.msg_meta)
         await _deliver_claims(worker, lead)
         await _turn(worker, delegated.msg_content.task_id, [_escalate()])
         escalation = _last_sent(worker, Task)
-        await task_message_runtime._handle_task_request(lead, escalation.msg_content, escalation.msg_header, escalation.msg_meta)
+        await task_message_runtime.handle_task_request(lead, escalation.msg_content, escalation.msg_header, escalation.msg_meta)
         await _deliver_claims(lead, worker)
         for frame in self.lead_p1.js.published:
             if frame.kind == "task.claimed" and not frame.is_team_copy:
@@ -526,7 +557,7 @@ class _WorkerTurns:
 
 
 def _restarted_worker(worker: Any, tmp_path: Path) -> TaskManager:
-    manager = TaskManager(db_path=worker.task_manager._db_path)
+    manager = TaskManager(db_path=worker.task_manager.db_path)
     manager.set_owner_identity(worker.id, "Researcher", TEAM, WORKER_TYPE)
     assert manager.runtime_snapshot_coordinator.restore_runtime_state() is not None
     return manager
@@ -567,7 +598,7 @@ async def test_an_answer_to_a_job_runs_escalation_keeps_its_file_on_the_escalati
     await _turn(worker, "task_run", [_escalate()])
     escalation = _last_sent(worker, Task)
     escalation_id = escalation.msg_content.task_id
-    await task_message_runtime._handle_task_request(lead, escalation.msg_content, escalation.msg_header, escalation.msg_meta)
+    await task_message_runtime.handle_task_request(lead, escalation.msg_content, escalation.msg_header, escalation.msg_meta)
     await _deliver_claims(lead, worker)
     manager = lead.task_manager
     # The lead holds the escalation, for Ann, and no task it runs for.
@@ -602,7 +633,7 @@ async def test_an_answer_to_a_job_runs_escalation_keeps_its_file_on_the_escalati
         escalation_id,
         ESCALATION_RESULT_MESSAGE_TYPE,
     )
-    store = worker._conversation_store
+    store = worker.stores.conversation_store
     assert [item["attachment_id"] for item in store.get_turn_by_task_id("task_run")["attachments"]] == [notes.attachment_id]
     assert any("task_id=task_run" in message for message in _messages(caplog, "conversation_turn_attachments_merged"))
     assert notes.attachment_id in _own(worker.task_manager, store, "task_run")
@@ -806,7 +837,7 @@ async def _admit_maintenance_run(worker: Any, task_id: str) -> None:
         ),
     )
     task = Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Weekly maintenance check.")
-    await task_message_runtime._handle_task_request(
+    await task_message_runtime.handle_task_request(
         worker, task, MessageHeader(from_agent_id="scheduler", response_routing_key="scheduler_response"), meta
     )
 
@@ -847,7 +878,7 @@ async def test_a_maintenance_run_keeps_none_of_the_files_its_escalations_answer_
     with caplog.at_level(logging.WARNING):
         await keep_escalation_result_files(worker, escalation, result)
 
-    store = worker._conversation_store
+    store = worker.stores.conversation_store
     assert _files_entries(worker.task_manager, "task_maintenance_1") == []
     assert _own(worker.task_manager, store, "task_maintenance_1") == []
     assert store.get_turn_by_task_id("task_maintenance_1")["attachments"] == []
@@ -895,7 +926,6 @@ async def test_f15_protocol1_escalation_answer_with_attachment_admits_onto_task_
     from custom_messages.wire.trust import AuthorityKey, TrustStore, sign_state
     from custom_transport.protocol1 import host_keys
     from custom_transport.protocol1.blobs import sha256_unpadded
-    from protocol1_durable.durable_outbox import sign_durable_frame
     from custom_transport.protocol1.identity import HostIdentity
     from installation_authority.service import (
         CERTIFICATE_LIFETIME,
@@ -903,10 +933,11 @@ async def test_f15_protocol1_escalation_answer_with_attachment_admits_onto_task_
         certificate_key,
         revocations_key,
     )
-    from ua_kernel.instance_layout import InstanceLayout
+    from protocol1_durable.durable_outbox import sign_durable_frame
     from storage.config import SqliteStorageSettings, StorageSettings
     from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
     from team_services.sessions import SESSION_LIFETIME, session_key
+    from ua_kernel.instance_layout import InstanceLayout
 
     now = datetime(2026, 12, 2, 16, 0, 0, tzinfo=timezone.utc)
     inst_id = "inst-f15"
@@ -1055,7 +1086,7 @@ async def test_f15_protocol1_escalation_answer_with_attachment_admits_onto_task_
         named_agent_type="Researcher",
         task_manager=tm,
         deferred_inbox=_FakeInbox(),
-        _logger=logging.getLogger("test.f15"),
+        logger=logging.getLogger("test.f15"),
     )
     host_stub = SimpleNamespace(
         profile=SimpleNamespace(runtime="worker-host-1"),

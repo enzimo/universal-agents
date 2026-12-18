@@ -156,13 +156,13 @@ def effective_tool_limit(config: Any, override_path: Path, model: ModelRef) -> i
 def use_saved_caps(agent: Any, override_path: Path) -> None:
     """Make the running agent's caps match LLM_OVERRIDES.yaml (read by ``tool_loading.tool_limit``)."""
 
-    agent._persistent_model_capabilities = _read_mapping(override_path).get(MODEL_CAPABILITIES_KEY)
+    agent.strands_runtime.persistent_model_capabilities = _read_mapping(override_path).get(MODEL_CAPABILITIES_KEY)
 
 
 def _test_request(agent: Any, profile: Any, limit: int) -> dict[str, Any]:
     from custom_agents.runtime_model_switch import probe_tool_capacity
 
-    candidate = agent._configure_model_for_profile(profile)
+    candidate = agent.configure_model_for_profile(profile)
     timeout = float(getattr(agent, "request_timeout_seconds", None) or 120.0)
     return probe_tool_capacity(candidate, tool_count=limit, timeout_seconds=timeout)
 

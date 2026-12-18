@@ -55,26 +55,29 @@ from custom_transport.protocol1.blobs import (
 )
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.host_keys import load_authority_keys, load_host_keys
-from custom_transport.protocol1.knowledge_blobs import TEXT_PLAIN_MEDIA_TYPE, ClientBlobStore
+from custom_transport.protocol1.knowledge_blobs import (
+    TEXT_PLAIN_MEDIA_TYPE,
+    ClientBlobStore,
+)
 from docker import message_hosts
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
-from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
-from storage.blob_index_repository import BlobIndexRepository, BlobOwnerConflict, BlobSizeMismatch
+from storage.blob_index_repository import (
+    BlobIndexRepository,
+    BlobOwnerConflict,
+    BlobSizeMismatch,
+)
 from storage.config import StorageSettings, resolve_storage_settings
 from team_services.blobs import BlobOperations, BlobService
 from tests.queue_limits_support import queue_limits
 from tests.team_services_support import checked_reply, stand_in_frame
-from tests.test_live_message_contract import (
-    TEAM as OP_TEAM,
-    connect as connect_operator,
-    isolated_broker,  # noqa: F401 - pytest fixture
-)
-from tests.test_live_team_services import (
-    TEAM as LIVE_TEAM,
-    broker,  # noqa: F401 - pytest fixture
-    connect as connect_plain,
-)
+from tests.test_live_message_contract import TEAM as OP_TEAM
+from tests.test_live_message_contract import connect as connect_operator
+from tests.test_live_message_contract import isolated_broker  # noqa: F401 - pytest fixture
+from tests.test_live_team_services import TEAM as LIVE_TEAM
+from tests.test_live_team_services import broker  # noqa: F401 - pytest fixture
+from tests.test_live_team_services import connect as connect_plain
+from ua_kernel.instance_layout import InstanceLayout
 
 pytestmark = [pytest.mark.integration, pytest.mark.live]
 
@@ -519,21 +522,21 @@ async def test_live_end_to_end_person_departure_blob_deletion_and_startup_recove
     """F15 (A4) & F21/F16: Real UserGateway + GatewayPersonLifecycle + team_services + tokenless lead_host over live NATS."""
 
     from assistant_gateway import team_view
-    from runtime_settings.instance_config import GatewayInstanceConfig
     from assistant_gateway.gateway import UserGateway
     from assistant_gateway.message_host import gateway_profile
     from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
     from assistant_gateway.store import GatewayStateStore
-    from custom_transport.protocol1.host_runtime import MessageHost
+    from custom_transport.protocol1.host_runtime import (
+        TEAM_SERVICES_RUNTIME,
+        MessageHost,
+    )
     from custom_transport.protocol1.joining import HostProfile
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from team_services.process import serve_team, team_operations
     from team_services.profile import team_services_profile
-    from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
     from tests.operator_nats_support import operator_nats_installation
-    from tests.test_live_team_services import (
-        audience as team_services_audience,
-        until_team_services_serve,
-    )
+    from tests.test_live_team_services import audience as team_services_audience
+    from tests.test_live_team_services import until_team_services_serve
 
     monkeypatch.setattr(team_view, "LEAD_START_SECONDS", 1.0)
     manager_db, gateway_db = tmp_path / "manager.db", tmp_path / "gateway.db"

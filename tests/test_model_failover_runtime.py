@@ -85,9 +85,13 @@ class FakeAgent:
     model_capabilities: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        self._configured_model_provider = self.model_provider
-        self._configured_model_id = self.model_id
-        self._logger = logging.getLogger(f"FakeAgent.{self.id}")
+        from custom_agents.agent_runtime_state import AgentStrandsRuntimeState
+
+        self.strands_runtime = AgentStrandsRuntimeState(
+            configured_model_provider=self.model_provider,
+            configured_model_id=self.model_id,
+        )
+        self.logger = logging.getLogger(f"FakeAgent.{self.id}")
         self.applied: list[tuple[str, str, str]] = []
         self.persistent_refreshes = 0
         self.activity_events: list[dict[str, Any]] = []
@@ -336,12 +340,12 @@ async def test_two_turns_failing_on_one_outage_switch_the_model_once(tmp_path: P
 
     task_manager = FakeTaskManager()
     agent = FakeAgent(instance_root=tmp_path, llm_failover=_failover_config(tmp_path), task_manager=task_manager)
-    agent._strands_generation = 1
+    agent.strands_runtime.strands_generation = 1
     apply = agent.apply_runtime_llm_override
 
     def apply_and_rebuild(*args: Any, **kwargs: Any) -> None:
         apply(*args, **kwargs)
-        agent._strands_generation += 1  # the real agent rebuilds its model
+        agent.strands_runtime.strands_generation += 1  # the real agent rebuilds its model
 
     agent.apply_runtime_llm_override = apply_and_rebuild  # type: ignore[method-assign]
     error = RuntimeError("rate limit from primary provider")

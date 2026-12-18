@@ -15,6 +15,7 @@ from custom_agents.activity_callbacks import (
     THINKING_DEFAULT_MAX_CHARS,
     sanitize_thinking_snippet,
 )
+from custom_agents.agent_runtime_state import AgentStrandsRuntimeState
 from custom_agents.sdk.strands.turn import _TurnState
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
@@ -369,8 +370,8 @@ async def _prepare_turn_callback(*, is_team_lead: bool) -> tuple[Any, list[dict[
         otel_enable_traces=False,
         system_prompt="",
         task_manager=task_manager,
-        _logger=logging.getLogger("test.activity.callbacks"),
-        _strands_agent=SimpleNamespace(callback_handler=None, model=None),
+        logger=logging.getLogger("test.activity.callbacks"),
+        strands_runtime=AgentStrandsRuntimeState(strands_agent=SimpleNamespace(callback_handler=None, model=None)),
         emit_activity_event=lambda **kw: emitted.append(kw),
         resolved_max_tool_calls_per_task=lambda: None,
         reset_llm_conversation=lambda: None,

@@ -46,6 +46,12 @@ from custom_agents import (
     worker_handback_runtime,
     worker_interruption_escalation,
 )
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentWorkerPoolState,
+)
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.deferred_message_runtime import DeferredMessageInbox
 from custom_agents.protocol1_work import (
@@ -53,7 +59,10 @@ from custom_agents.protocol1_work import (
     TaskRequestBindingError,
     decode_task_request_envelope,
 )
-from custom_agents.schedule_occurrences import expected_scheduled_run_task_id, prepare_occurrence
+from custom_agents.schedule_occurrences import (
+    expected_scheduled_run_task_id,
+    prepare_occurrence,
+)
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_manager import TaskManager
@@ -85,8 +94,8 @@ from custom_messages.enums import (
 from custom_messages.wire.authority_bindings import (
     GATEWAY_ISSUER_ROLE,
     SCHEDULER_ISSUER_ROLE,
+    AuthorityTokenRecord,
 )
-from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import FrameRefused, Receiver, verify_frame
 from custom_transport.protocol1.authority_tokens import root_task_token
@@ -96,10 +105,17 @@ from protocol1_durable.durable_receiver import (
     DeliveryRefused,
     DurableDelivery,
 )
-from ua_kernel.instance_layout import InstanceLayout
-from storage.config import SqliteStorageSettings, StorageSettings, resolve_storage_settings
+from storage.config import (
+    SqliteStorageSettings,
+    StorageSettings,
+    resolve_storage_settings,
+)
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from storage.schedule_occurrences import ensure_occurrence_schema
 from storage.team_custody_repository import (
     STATE_CLAIMED,
@@ -121,27 +137,26 @@ from tests.broker_access_support import (
     signed_task_token,
     use_broker_authority_verifier,
 )
-from tests.scheduled_run_support import (
-    ANN as SCHED_ANN,
-    SCHEDULE_ID as SCHED_ID,
-    TEAM as SCHED_TEAM,
-    WORKER_ID as SCHED_WORKER_ID,
-    build_world as build_sched_world,
-    claim as claim_sched,
-    fake_verified_frame as sched_verified_frame,
-    record_ann as record_sched_ann,
-    save_schedule as save_sched,
-)
+from tests.scheduled_run_support import ANN as SCHED_ANN
+from tests.scheduled_run_support import SCHEDULE_ID as SCHED_ID
+from tests.scheduled_run_support import TEAM as SCHED_TEAM
+from tests.scheduled_run_support import WORKER_ID as SCHED_WORKER_ID
+from tests.scheduled_run_support import build_world as build_sched_world
+from tests.scheduled_run_support import claim as claim_sched
+from tests.scheduled_run_support import fake_verified_frame as sched_verified_frame
+from tests.scheduled_run_support import record_ann as record_sched_ann
+from tests.scheduled_run_support import save_schedule as save_sched
 from tests.test_protocol1_durable_receiver import (
     INSTALLATION,
     TEAM,
     _BindOnlyFakeJetStream,
+    _build_trust_and_hosts,
     _FakeClock,
     _FakeJetStreamMsg,
-    _build_trust_and_hosts,
     example_identity,
 )
 from tests.test_turn_action_outbox import _make_agent
+from ua_kernel.instance_layout import InstanceLayout
 
 ANN = "person_ann"
 CONV = "conv_ann_1"
@@ -172,13 +187,13 @@ def _make_lead(tmp_path: Path, *, team_id: str = TEST_TEAM) -> Any:
     agent.name = "Lead"
     agent.team_id = team_id
     agent.is_team_lead = True
-    agent._conversation_store = ConversationStore(
+    agent.stores.conversation_store = ConversationStore(
         str(db_path),
         artifacts_dir=tmp_path / "conversation_artifacts",
         storage_settings=storage,
     )
     agent._create_context_engine()
-    agent._send_task_error_response = AsyncMock()
+    object.__setattr__(agent, "send_task_error_response", AsyncMock())
     return agent
 
 
@@ -210,7 +225,9 @@ def _signed_gateway_meta(
     if issuer == SCHEDULER_ISSUER_ROLE:
         if expires_at is not None or issued_at is not None:
             from custom_messages.wire.authority_bindings import AuthorityTokenRecord
-            from custom_transport.protocol1.authority_tokens import root_task_token as _rt
+            from custom_transport.protocol1.authority_tokens import (
+                root_task_token as _rt,
+            )
 
             rec = broker_people_store().register(team_id, person_id, roles=("member",))
             eff_issued = issued_at or (expires_at - timedelta(hours=1) if expires_at else datetime.now(timezone.utc))
@@ -238,7 +255,9 @@ def _signed_gateway_meta(
     else:
         if issued_at is not None:
             from custom_messages.wire.authority_bindings import AuthorityTokenRecord
-            from custom_transport.protocol1.authority_tokens import root_task_token as _rt
+            from custom_transport.protocol1.authority_tokens import (
+                root_task_token as _rt,
+            )
 
             rec = broker_people_store().register(team_id, person_id, roles=("member",))
             eff_expires = expires_at or (issued_at + timedelta(hours=1))
@@ -296,11 +315,11 @@ async def test_cross_task_replay_refused_with_no_unsolicited_reply(tmp_path: Pat
     meta = _signed_gateway_meta(original)
 
     with caplog.at_level(logging.WARNING):
-        await task_message_runtime._handle_task_request(lead, replayed, _header(), meta)
+        await task_message_runtime.handle_task_request(lead, replayed, _header(), meta)
 
     assert lead.task_manager.get_task_info("task_forged") is None
-    assert lead._conversation_store.get_turn_by_task_id("task_forged") is None
-    lead._send_task_error_response.assert_not_awaited()
+    assert lead.stores.conversation_store.get_turn_by_task_id("task_forged") is None
+    lead.send_task_error_response.assert_not_awaited()
     assert "event=task_request_context_rejected" in caplog.text
     assert "reason=another_task" in caplog.text
 
@@ -313,12 +332,12 @@ async def test_same_task_altered_text_refused_with_plain_reply(tmp_path: Path, c
     meta = _signed_gateway_meta(original)
 
     with caplog.at_level(logging.WARNING):
-        await task_message_runtime._handle_task_request(lead, tampered, _header(), meta)
+        await task_message_runtime.handle_task_request(lead, tampered, _header(), meta)
 
     assert lead.task_manager.get_task_info("task_text") is None
-    assert lead._conversation_store.get_turn_by_task_id("task_text") is None
-    lead._send_task_error_response.assert_awaited_once()
-    assert "could not be verified" in lead._send_task_error_response.await_args.args[3]
+    assert lead.stores.conversation_store.get_turn_by_task_id("task_text") is None
+    lead.send_task_error_response.assert_awaited_once()
+    assert "could not be verified" in lead.send_task_error_response.await_args.args[3]
     assert "event=task_request_context_rejected" in caplog.text
     assert "reason=context_not_for_message" in caplog.text
 
@@ -346,10 +365,10 @@ async def test_same_task_altered_replied_message_refused(tmp_path: Path, caplog)
     meta = _signed_gateway_meta(original)
 
     with caplog.at_level(logging.WARNING):
-        await task_message_runtime._handle_task_request(lead, tampered, _header(), meta)
+        await task_message_runtime.handle_task_request(lead, tampered, _header(), meta)
 
     assert lead.task_manager.get_task_info("task_reply") is None
-    lead._send_task_error_response.assert_awaited_once()
+    lead.send_task_error_response.assert_awaited_once()
     assert "reason=context_not_for_message" in caplog.text
 
 
@@ -376,10 +395,10 @@ async def test_same_task_altered_attachments_refused(tmp_path: Path, caplog) -> 
     meta = _signed_gateway_meta(original)
 
     with caplog.at_level(logging.WARNING):
-        await task_message_runtime._handle_task_request(lead, tampered, _header(), meta)
+        await task_message_runtime.handle_task_request(lead, tampered, _header(), meta)
 
     assert lead.task_manager.get_task_info("task_att") is None
-    lead._send_task_error_response.assert_awaited_once()
+    lead.send_task_error_response.assert_awaited_once()
     assert "reason=context_not_for_message" in caplog.text
 
 
@@ -391,10 +410,10 @@ async def test_same_task_swapped_conversation_id_refused(tmp_path: Path, caplog)
     swapped_meta = meta.model_copy(update={"conversation_id": "conv_other"}, deep=True)
 
     with caplog.at_level(logging.WARNING):
-        await task_message_runtime._handle_task_request(lead, task, _header(), swapped_meta)
+        await task_message_runtime.handle_task_request(lead, task, _header(), swapped_meta)
 
     assert lead.task_manager.get_task_info("task_conv") is None
-    lead._send_task_error_response.assert_awaited_once()
+    lead.send_task_error_response.assert_awaited_once()
     assert "reason=context_not_for_message" in caplog.text
 
 
@@ -409,10 +428,10 @@ async def test_injected_runtime_only_fields_refused_at_admission(tmp_path: Path,
     )
 
     with caplog.at_level(logging.WARNING):
-        await task_message_runtime._handle_task_request(lead, injected, _header(), meta)
+        await task_message_runtime.handle_task_request(lead, injected, _header(), meta)
 
     assert lead.task_manager.get_task_info("task_rt") is None
-    lead._send_task_error_response.assert_awaited_once()
+    lead.send_task_error_response.assert_awaited_once()
     assert "reason=unexpected_request_fields" in caplog.text
 
 
@@ -456,11 +475,11 @@ async def test_expired_forged_and_malformed_tokens_refused_never_downgraded_to_o
             (forged_task, forged_meta),
             (malformed_task, malformed_meta),
         ):
-            await task_message_runtime._handle_task_request(lead, t, _header(), m)
+            await task_message_runtime.handle_task_request(lead, t, _header(), m)
             assert lead.task_manager.get_task_info(t.task_id) is None
 
     assert caplog.text.count("event=task_request_context_rejected") == 3
-    lead._send_task_error_response.assert_not_awaited()
+    lead.send_task_error_response.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -477,7 +496,7 @@ async def test_scheduler_token_reused_on_another_run_refused(tmp_path: Path, cap
     reused_task = Task(task_id="run_occ_2", task_type=MessageMetaType.REQUEST, problem_statement="Digest")
 
     with caplog.at_level(logging.WARNING):
-        await task_message_runtime._handle_task_request(lead, reused_task, _header("scheduler"), meta)
+        await task_message_runtime.handle_task_request(lead, reused_task, _header("scheduler"), meta)
 
     assert lead.task_manager.get_task_info("run_occ_2") is None
     assert "event=task_request_context_rejected" in caplog.text
@@ -524,7 +543,7 @@ async def test_standing_schedule_permit_reused_on_wrong_schedule_or_expired_refu
             ),
         )
         with caplog.at_level(logging.WARNING):
-            await task_message_runtime._handle_task_request(lead, task, _header("scheduler"), meta)
+            await task_message_runtime.handle_task_request(lead, task, _header("scheduler"), meta)
         assert lead.task_manager.get_task_info(task.task_id) is None
 
     assert caplog.text.count("event=task_request_context_rejected") == 2
@@ -787,8 +806,11 @@ def test_decode_task_request_envelope_refuses_binding_and_origin_violations(tmp_
 async def test_protocol1_bridge_real_key_admission_and_tampered_text_refusal(tmp_path: Path) -> None:
     clock = _FakeClock()
     trust, gw_id, lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(tmp_path, clock)
-    # Register the test trust store's authority verifier so _handle_task_request verifies gw_id's real Ed25519 signature
-    from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
+    # Register the test trust store's authority verifier so handle_task_request verifies gw_id's real Ed25519 signature
+    from access_control.authority_verifier import (
+        AuthorityTokenVerifier,
+        set_process_verifier,
+    )
 
     people_store = broker_people_store()
     people_store.register(TEAM, ANN, roles=("member",), person_ref=PERSON_REF_ANN)
@@ -811,7 +833,7 @@ async def test_protocol1_bridge_real_key_admission_and_tampered_text_refusal(tmp
 
     async def _on_task_request(decoded: Any, admission: ReplayAdmission) -> ReplayStatus:
         env = decoded.envelope
-        return await task_message_runtime._handle_task_request(
+        return await task_message_runtime.handle_task_request(
             lead,
             env.msg_content,
             env.msg_header,
@@ -884,7 +906,7 @@ async def test_protocol1_bridge_real_key_admission_and_tampered_text_refusal(tmp
         arrived_on=good_frame.subject,
         stored_at=clock.now,
     )
-    status = await bridge._handle_task_request(good_delivery)
+    status = await bridge.handle_task_request(good_delivery)
     assert status is ReplayStatus.NEW
     admitted_info = lead.task_manager.get_task_info("task_p1_ok")
     assert admitted_info is not None
@@ -936,7 +958,7 @@ async def test_protocol1_bridge_real_key_admission_and_tampered_text_refusal(tmp
         stored_at=clock.now,
     )
     with pytest.raises(DeliveryRefused) as refused:
-        await bridge._handle_task_request(bad_delivery)
+        await bridge.handle_task_request(bad_delivery)
     assert refused.value.reason == "edge_not_allowed"
     assert refused.value.task_id == "task_p1_bad"
     assert lead.task_manager.get_task_info("task_p1_bad") is None
@@ -976,7 +998,7 @@ async def test_genuine_interactive_channels_admitted(
     )
     meta = _signed_gateway_meta(task)
 
-    await task_message_runtime._handle_task_request(
+    await task_message_runtime.handle_task_request(
         lead, task, _header("gateway", f"edge:{channel_edge}"), meta
     )
 
@@ -988,7 +1010,10 @@ async def test_genuine_interactive_channels_admitted(
 @pytest.mark.asyncio
 async def test_genuine_oversized_root_request_blob_digest_round_trips_and_admits(tmp_path: Path) -> None:
     """Oversized root request offloaded to UA1_BLOBS round-trips through real AgentProtocol1WorkBridge into admission."""
-    from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
+    from access_control.authority_verifier import (
+        AuthorityTokenVerifier,
+        set_process_verifier,
+    )
     from custom_transport.protocol1.work_blobs import (
         encode_root_request_text,
         sha256_b64url_from_hex,
@@ -1079,7 +1104,7 @@ async def test_genuine_oversized_root_request_blob_digest_round_trips_and_admits
 
     async def _on_req(decoded: Any, adm: ReplayAdmission) -> ReplayStatus:
         env = decoded.envelope
-        return await task_message_runtime._handle_task_request(
+        return await task_message_runtime.handle_task_request(
             lead,
             env.msg_content,
             env.msg_header,
@@ -1125,7 +1150,7 @@ async def test_genuine_oversized_root_request_blob_digest_round_trips_and_admits
         arrived_on=signed.subject,
         stored_at=clock.now,
     )
-    status = await bridge._handle_task_request(delivery)
+    status = await bridge.handle_task_request(delivery)
     assert status is ReplayStatus.NEW
     info = lead.task_manager.get_task_info("task_blob_root")
     assert info is not None
@@ -1234,7 +1259,7 @@ async def test_genuine_autonomous_gateway_submission_binds_context_and_is_admitt
             delivery_mode="autonomous",
         ),
     )
-    await task_message_runtime._handle_task_request(lead, admit_task, _header(), admit_meta)
+    await task_message_runtime.handle_task_request(lead, admit_task, _header(), admit_meta)
     info = lead.task_manager.get_task_info(task_id)
     assert info is not None
     assert info.owner_person_id == ANN
@@ -1255,7 +1280,7 @@ async def test_genuine_scheduled_run_delegated_subtask_and_recovery_admitted(tmp
         scheduled_job_id="sched_morning",
         conversation_id=None,
     )
-    await task_message_runtime._handle_task_request(lead, sched_task, _header("scheduler"), sched_meta)
+    await task_message_runtime.handle_task_request(lead, sched_task, _header("scheduler"), sched_meta)
     assert lead.task_manager.get_task_info("sched_run_1").owner_person_id == ANN
 
     # 2. Scheduled run with standing permit (backed by an active schedule row and active owner in AccessRepository)
@@ -1276,7 +1301,7 @@ async def test_genuine_scheduled_run_delegated_subtask_and_recovery_admitted(tmp
         )
     )
     sched_store = ScheduleStore(storage_settings=lead.task_manager.storage_settings)
-    lead._schedule_store = sched_store
+    lead.stores.schedule_store = sched_store
     sched_store.add(
         ScheduledMessage(
             schedule_id="sched_permit_1",
@@ -1310,7 +1335,7 @@ async def test_genuine_scheduled_run_delegated_subtask_and_recovery_admitted(tmp
             ),
         ),
     )
-    await task_message_runtime._handle_task_request(lead, permit_task, _header("scheduler"), permit_meta)
+    await task_message_runtime.handle_task_request(lead, permit_task, _header("scheduler"), permit_meta)
     assert lead.task_manager.get_task_info("sched_permit_occ").owner_person_id == ANN
 
     # 3. Delegated subtask / plan step carrying parent root gateway token
@@ -1322,7 +1347,7 @@ async def test_genuine_scheduled_run_delegated_subtask_and_recovery_admitted(tmp
         task_type=MessageMetaType.REQUEST,
         problem_statement="Step 1 of big job",
     )
-    await task_message_runtime._handle_task_request(lead, subtask, _header("lead_1"), root_meta)
+    await task_message_runtime.handle_task_request(lead, subtask, _header("lead_1"), root_meta)
     assert lead.task_manager.get_task_info("subtask_1").owner_person_id == ANN
 
     # 4. Ownerless internal request (no gateway_context) and isolated recovery task via add_task
@@ -1332,12 +1357,12 @@ async def test_genuine_scheduled_run_delegated_subtask_and_recovery_admitted(tmp
         problem_statement="Internal system check",
     )
     internal_meta = MessageMeta(requester_type=RequesterType.AGENT_REQUESTER)
-    await task_message_runtime._handle_task_request(lead, internal_task, _header("lead_1"), internal_meta)
+    await task_message_runtime.handle_task_request(lead, internal_task, _header("lead_1"), internal_meta)
     int_info = lead.task_manager.get_task_info("internal_ownerless_1")
     assert int_info is not None
     assert int_info.owner_person_id is None
 
-    # Isolated recovery tasks are added directly via TaskManager.add_task (never _handle_task_request)
+    # Isolated recovery tasks are added directly via TaskManager.add_task (never handle_task_request)
     recovery_task = Task(
         task_id="recovery_1",
         task_type=MessageMetaType.REQUEST,
@@ -1381,7 +1406,7 @@ async def test_handback_redispatch_preserves_replied_message_and_dropped_attachm
         attachments=[dropped_att],
     )
     meta = _signed_gateway_meta(original)
-    await task_message_runtime._handle_task_request(lead, original, _header(), meta)
+    await task_message_runtime.handle_task_request(lead, original, _header(), meta)
     stored_info = lead.task_manager.get_task_info("task_hb_1")
     assert stored_info is not None
     # Admission dropped the outside attachment from task.attachments, but preserved received_request_attachments
@@ -1429,8 +1454,8 @@ async def test_refused_synthetic_deferred_escalation_answers_worker_and_unblocks
 ) -> None:
     lead = _make_lead(tmp_path)
     send_task_answer = AsyncMock()
-    lead._protocol1_work_bridge = SimpleNamespace(send_task_answer=send_task_answer)
-    lead._handle_task_request = lambda **kw: task_message_runtime._handle_task_request(lead, **kw)
+    lead.protocol1.work_bridge = SimpleNamespace(send_task_answer=send_task_answer)
+    object.__setattr__(lead, "handle_task_request", lambda **kw: task_message_runtime.handle_task_request(lead, **kw))
     lead._dispatch_message = lambda env, **kw: UniversalAgent._dispatch_message(
         lead, env.msg_header, env.msg_content, env.msg_meta, **kw
     )
@@ -1510,7 +1535,7 @@ async def test_refused_synthetic_deferred_escalation_answers_worker_and_unblocks
         ),
         repository=create_runtime_state_repository(lead.task_manager.storage_settings),
         is_execution_cancelled=AsyncMock(return_value=False),
-        logger=lead._logger,
+        logger=lead.logger,
     )
     await inbox.admit(bad_env)
     await inbox.admit(good_env)
@@ -1604,8 +1629,8 @@ async def test_finalize_confirmed_pool_root_task_refusal_sends_failed_result_for
 
     assert ok is False
     assert worker.task_manager.get_task_info(task.task_id) is None
-    worker._send_task_error_response.assert_awaited_once()
-    assert worker._send_task_error_response.await_args.kwargs["custody_token"] == 7
+    worker.send_task_error_response.assert_awaited_once()
+    assert worker.send_task_error_response.await_args.kwargs["custody_token"] == 7
     assert "event=task_request_context_rejected" in caplog.text
 
 
@@ -1832,7 +1857,7 @@ def _make_lead_admit_bridge(
         outbox=outbox,
         identity_provider=lambda: lead_id,
         person_resolver=lambda ref: ANN if ref == PERSON_REF_ANN else None,
-        on_task_request=lambda decoded, adm: task_message_runtime._handle_task_request(
+        on_task_request=lambda decoded, adm: task_message_runtime.handle_task_request(
             lead,
             decoded.envelope.msg_content,
             decoded.envelope.msg_header,
@@ -2352,7 +2377,10 @@ async def test_expected_scheduled_run_task_id_matches_every_firing_path(
         name="Worker",
         team_id=TEAM,
         named_agent_type="ResearchAgent",
-        _schedule_store=store,
+        stores=AgentStoreRegistry(schedule_store=store),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     owner_meta = MessageMeta(
@@ -2429,7 +2457,7 @@ async def test_expected_scheduled_run_task_id_matches_every_firing_path(
         heartbeat_item_id="hb_parity_1",
     )
     lead = _make_lead(tmp_path)
-    lead._schedule_store = store
+    lead.stores.schedule_store = store
     monkeypatch.setattr(
         scheduled_runtime,
         "run_owner",
@@ -2495,7 +2523,10 @@ def test_expected_scheduled_run_task_id_callers_raise_without_fallback(
         id="worker_1",
         team_id=TEAM,
         named_agent_type="ResearchAgent",
-        _schedule_store=store,
+        stores=AgentStoreRegistry(schedule_store=store),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     worker_sched = ScheduledMessage(
         schedule_id="sched_c14",
@@ -2546,7 +2577,10 @@ async def test_worker_interruption_escalation_keeps_person_as_child_and_uses_mai
 ) -> None:
     """F2: person's work opens review as child task keeping the person (never admin); ownerless uses real sign_for_maintenance_owner."""
     import logging
-    from custom_agents.internal_improvement_runtime import internal_improvement_schedule_id
+
+    from custom_agents.internal_improvement_runtime import (
+        internal_improvement_schedule_id,
+    )
     from custom_messages.contracts.access_v2 import TeamPersonV1
     from storage.access_repository import AccessRepository
 
@@ -2555,7 +2589,7 @@ async def test_worker_interruption_escalation_keeps_person_as_child_and_uses_mai
     now = datetime.now(timezone.utc)
 
     lead = _make_lead(tmp_path)
-    lead._handle_task_request = lambda **kw: task_message_runtime._handle_task_request(lead, **kw)
+    object.__setattr__(lead, "handle_task_request", lambda **kw: task_message_runtime.handle_task_request(lead, **kw))
 
     # Register member Ann and administrator Bob in both broker people store and team AccessRepository
     ann_rec = broker_people_store().register(TEST_TEAM, ANN, roles=("member",))
@@ -2579,7 +2613,7 @@ async def test_worker_interruption_escalation_keeps_person_as_child_and_uses_mai
 
     # Install a real maintenance schedule owned by admin Bob with a real signed owner permit
     sched_store = ScheduleStore(storage_settings=lead.task_manager.storage_settings)
-    lead._schedule_store = sched_store
+    lead.stores.schedule_store = sched_store
     maint_id = internal_improvement_schedule_id(TEST_TEAM)
     maint_sched = ScheduledMessage(
         schedule_id=maint_id,
@@ -2694,8 +2728,8 @@ async def test_worker_interruption_escalation_keeps_person_as_child_and_uses_mai
 
     # 4. Ownerless task when team has NO maintenance schedule owner -> admitted ownerless cleanly
     lead_no_maint = _make_lead(tmp_path / "no_maint")
-    lead_no_maint._handle_task_request = lambda **kw: task_message_runtime._handle_task_request(lead_no_maint, **kw)
-    lead_no_maint._schedule_store = ScheduleStore(storage_settings=lead_no_maint.task_manager.storage_settings)
+    object.__setattr__(lead_no_maint, "handle_task_request", lambda **kw: task_message_runtime.handle_task_request(lead_no_maint, **kw))
+    lead_no_maint.stores.schedule_store = ScheduleStore(storage_settings=lead_no_maint.task_manager.storage_settings)
     hb_nomaint, st_nomaint = _make_handback(
         Task(task_id="task_hb_nomaint", task_type=MessageMetaType.REQUEST, problem_statement="System job"),
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
@@ -2720,7 +2754,10 @@ async def test_worker_interruption_escalation_keeps_person_as_child_and_uses_mai
 async def test_jetstream_redelivery_and_gone_agent_takeover_preserve_stored_at_past_token_expiry(
     tmp_path: Path,
 ) -> None:
-    from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
+    from access_control.authority_verifier import (
+        AuthorityTokenVerifier,
+        set_process_verifier,
+    )
     from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 
     clock = _FakeClock()
@@ -2748,7 +2785,7 @@ async def test_jetstream_redelivery_and_gone_agent_takeover_preserve_stored_at_p
 
     async def _on_task_request(decoded: Any, admission: ReplayAdmission) -> ReplayStatus:
         env = decoded.envelope
-        return await task_message_runtime._handle_task_request(
+        return await task_message_runtime.handle_task_request(
             lead,
             env.msg_content,
             env.msg_header,
@@ -2849,7 +2886,7 @@ async def test_jetstream_redelivery_and_gone_agent_takeover_preserve_stored_at_p
         stored_at=stored_before_expiry,
         now=clock.now,
     )
-    await bridge._handle_task_request(
+    await bridge.handle_task_request(
         DurableDelivery(
             verified=verified_redeliv,
             message=_FakeJetStreamMsg(subject=redeliv_frame.subject, data=redeliv_frame.frame_bytes),
@@ -2875,7 +2912,7 @@ async def test_jetstream_redelivery_and_gone_agent_takeover_preserve_stored_at_p
         stored_at=stored_before_expiry,
         now=clock.now,
     )
-    await bridge._handle_task_request(
+    await bridge.handle_task_request(
         DurableDelivery(
             verified=verified_takeover,
             message=_FakeJetStreamMsg(subject=takeover_frame.subject, data=takeover_frame.frame_bytes),
@@ -2912,7 +2949,7 @@ async def test_jetstream_redelivery_and_gone_agent_takeover_preserve_stored_at_p
             ),
         ),
     )
-    await task_message_runtime._handle_task_request(
+    await task_message_runtime.handle_task_request(
         lead,
         late_task,
         _header(),
@@ -2934,7 +2971,7 @@ async def test_maintenance_schedule_fire_replaces_stored_gateway_context_and_adm
 
     now = datetime.now(timezone.utc)
     lead = _make_lead(tmp_path)
-    lead._handle_task_request = lambda **kw: task_message_runtime._handle_task_request(lead, **kw)
+    object.__setattr__(lead, "handle_task_request", lambda **kw: task_message_runtime.handle_task_request(lead, **kw))
     lead._enqueue_scheduled_task_locally = AsyncMock()
 
     ann_rec = broker_people_store().register(TEST_TEAM, ANN, roles=("admin",))
@@ -2990,7 +3027,7 @@ async def test_maintenance_schedule_fire_replaces_stored_gateway_context_and_adm
         next_fire_at=now.isoformat(),
     )
     sched_store = ScheduleStore(storage_settings=lead.task_manager.storage_settings)
-    lead._schedule_store = sched_store
+    lead.stores.schedule_store = sched_store
     sched_store.add(sched, claim_team_id=TEST_TEAM, owner_vouched=True)
     permit = signed_schedule_permit(schedule_id, person_id=ANN, team_id=TEST_TEAM, roles=("admin",))
     assert sched_store.set_run_permit(
@@ -3012,7 +3049,7 @@ async def test_maintenance_schedule_fire_replaces_stored_gateway_context_and_adm
         internal_meta: MessageMeta,
         **_kwargs: Any,
     ) -> bool:
-        await task_message_runtime._handle_task_request(lead, task, internal_header, internal_meta)
+        await task_message_runtime.handle_task_request(lead, task, internal_header, internal_meta)
         admitted_tasks.append((task, internal_meta))
         return True
 
@@ -3054,7 +3091,10 @@ async def test_f1_copy_first_outbox_refusal_closes_custody_and_publishes_edge_fa
     tmp_path: Path,
 ) -> None:
     """F1: real Protocol1DurableOutbox copy+primary (distinct message_ids) refused by lead closes custody and emits edge task.result."""
-    from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
+    from access_control.authority_verifier import (
+        AuthorityTokenVerifier,
+        set_process_verifier,
+    )
     from protocol1_durable.durable_receiver import (
         _delivery_refused_audience,
         _delivery_refused_body,
@@ -3141,7 +3181,7 @@ async def test_f1_copy_first_outbox_refusal_closes_custody_and_publishes_edge_fa
         tmp_path, db_name="lead_f1.db", lead=lead, lead_id=lead_id, outbox=gw_outbox, clock=clock
     )
     with pytest.raises(DeliveryRefused) as refused_exc:
-        await bridge._handle_task_request(primary_delivery, from_pool=False)
+        await bridge.handle_task_request(primary_delivery, from_pool=False)
     assert refused_exc.value.reason == "edge_not_allowed"
 
     refused_signed = sign_durable_frame(
@@ -3197,7 +3237,10 @@ async def test_f4_agent_sent_top_level_refusal_notifies_team_services_and_upgrad
 ) -> None:
     """F4: agent-sent top-level task.request refusal notifies team_services; converted deferred request is refused with plain reply."""
     from access_control.ownership import _message_context_id
-    from protocol1_durable.durable_receiver import DurableConsumerSpec, Protocol1DurableReceiver
+    from protocol1_durable.durable_receiver import (
+        DurableConsumerSpec,
+        Protocol1DurableReceiver,
+    )
 
     clock = _FakeClock()
     trust, gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock)
@@ -3333,7 +3376,7 @@ async def test_f4_agent_sent_top_level_refusal_notifies_team_services_and_upgrad
         clock=clock,
     )
     with pytest.raises(DeliveryRefused) as crafted_exc:
-        await crafted_bridge._handle_task_request(crafted_delivery, from_pool=False)
+        await crafted_bridge.handle_task_request(crafted_delivery, from_pool=False)
     assert crafted_exc.value.reason == "edge_not_allowed"
     assert crafted_exc.value.notify_team_services is False
 
@@ -3380,7 +3423,7 @@ async def test_f4_agent_sent_top_level_refusal_notifies_team_services_and_upgrad
     )
     legacy_digest = _message_context_id("request", deferred_task.task_id, deferred_task.attachments)
     deferred_meta = _signed_gateway_meta(deferred_task, context_id=legacy_digest)
-    await task_message_runtime._handle_task_request(
+    await task_message_runtime.handle_task_request(
         lead,
         deferred_task,
         _header(),
@@ -3388,8 +3431,8 @@ async def test_f4_agent_sent_top_level_refusal_notifies_team_services_and_upgrad
         source_queue_name="deferred",
     )
     assert lead.task_manager.get_task_info(deferred_task.task_id) is None
-    lead._send_task_error_response.assert_awaited_once()
-    assert lead._send_task_error_response.await_args.args[3] == task_message_runtime.REQUEST_CONTEXT_REJECTED_MESSAGE
+    lead.send_task_error_response.assert_awaited_once()
+    assert lead.send_task_error_response.await_args.args[3] == task_message_runtime.REQUEST_CONTEXT_REJECTED_MESSAGE
 
 
 @pytest.mark.asyncio
@@ -3397,7 +3440,10 @@ async def test_f5_gateway_autonomous_cron_schedule_run_origin_admitted_and_tampe
     tmp_path: Path,
 ) -> None:
     """F5: gateway-signed autonomous cron submission (origin='schedule_run') uses task_request_access and is admitted; tampered text is refused."""
-    from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
+    from access_control.authority_verifier import (
+        AuthorityTokenVerifier,
+        set_process_verifier,
+    )
     from ua_kernel.gateway_domain.sessions import SessionRecord
 
     clock = _FakeClock()
@@ -3523,7 +3569,7 @@ async def test_f5_gateway_autonomous_cron_schedule_run_origin_admitted_and_tampe
         emit_claim_on_admit=False,
     )
     lead_receiver = Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1")
-    status = await bridge._handle_task_request(
+    status = await bridge.handle_task_request(
         _verify_and_wrap_delivery(
             entry.primary_frame_text.encode("utf-8"),
             trust=trust,
@@ -3565,7 +3611,7 @@ async def test_f5_gateway_autonomous_cron_schedule_run_origin_admitted_and_tampe
         issued_at=clock.now,
     )
     with pytest.raises(DeliveryRefused) as exc_info:
-        await bridge._handle_task_request(
+        await bridge.handle_task_request(
             _verify_and_wrap_delivery(
                 tampered_signed.frame_bytes,
                 trust=trust,
@@ -3586,7 +3632,10 @@ async def test_f6_transient_revocations_not_current_defers_and_permanent_failure
     tmp_path: Path,
 ) -> None:
     """F6: revocations_not_current raises DeferDelivery on direct admission and pool finalization; permanent failure refuses."""
-    from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
+    from access_control.authority_verifier import (
+        AuthorityTokenVerifier,
+        set_process_verifier,
+    )
 
     clock = _FakeClock()
     trust, gw_id, _lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(tmp_path, clock)
@@ -3629,7 +3678,7 @@ async def test_f6_transient_revocations_not_current_defers_and_permanent_failure
 
     # 1. Direct protocol 1 admission defers instead of raising DeliveryRefused
     with pytest.raises(DeferDelivery) as defer_direct:
-        await task_message_runtime._handle_task_request(
+        await task_message_runtime.handle_task_request(
             lead,
             task,
             header,
@@ -3678,7 +3727,7 @@ async def test_f6_transient_revocations_not_current_defers_and_permanent_failure
         await task_message_runtime.finalize_confirmed_pool_root_task(lead, pool_task.task_id)
     assert defer_pool.value.reason == "revocations_not_current"
     assert lead.task_manager.get_task_info(pool_task.task_id) is not None
-    lead._send_task_error_response.assert_not_awaited()
+    lead.send_task_error_response.assert_not_awaited()
 
     # 3. Definitive verification failure (corrupted signature) permanently refuses once revocations are current
     clock.now = stored_at
@@ -3692,7 +3741,7 @@ async def test_f6_transient_revocations_not_current_defers_and_permanent_failure
         }
     )
     with pytest.raises(DeliveryRefused) as refused:
-        await task_message_runtime._handle_task_request(
+        await task_message_runtime.handle_task_request(
             lead,
             task,
             header,
@@ -3761,7 +3810,7 @@ async def test_f10_permit_backed_scheduled_run_identity_exception_pinned(tmp_pat
         )
     )
     store = ScheduleStore(storage_settings=lead.task_manager.storage_settings)
-    lead._schedule_store = store
+    lead.stores.schedule_store = store
     store.add(
         ScheduledMessage(
             schedule_id="sched_f10",
@@ -3795,7 +3844,7 @@ async def test_f10_permit_backed_scheduled_run_identity_exception_pinned(tmp_pat
                 schedule_run=run,
             ),
         )
-        await task_message_runtime._handle_task_request(
+        await task_message_runtime.handle_task_request(
             lead,
             Task(task_id=tid, task_type=MessageMetaType.REQUEST, problem_statement="Run"),
             _header("scheduler"),
@@ -3899,11 +3948,14 @@ async def test_c18_worker_interruption_escalation_defer_retries_and_logs_refusal
     """C18: transient revocations_not_current DeferDelivery during interruption escalation does not cancel before retry; refusal logs distinct event."""
     import logging
 
-    from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
+    from access_control.authority_verifier import (
+        AuthorityTokenVerifier,
+        set_process_verifier,
+    )
     from custom_agents import worker_handback_runtime, worker_interruption_escalation
     from custom_messages.contracts.worker_handback_v1 import (
-        HandedBackTaskV1,
         WIND_DOWN_LEASE_LOST,
+        HandedBackTaskV1,
         WorkerHandbackRecord,
         WorkerLeaseLossEvidenceV1,
     )
@@ -3924,12 +3976,12 @@ async def test_c18_worker_interruption_escalation_defer_retries_and_logs_refusal
     lead = _make_lead(tmp_path / "c18", team_id=TEAM)
     lead.id = "lead"
     lead.name = "TeamArchitect"
-    lead._logger = logging.getLogger("test.c18.escalation")
-    lead._schedule_store = ScheduleStore(storage_settings=lead.task_manager.storage_settings)
+    lead.logger = logging.getLogger("test.c18.escalation")
+    lead.stores.schedule_store = ScheduleStore(storage_settings=lead.task_manager.storage_settings)
     async def _admit_review(**kw: Any) -> Any:
-        return await task_message_runtime._handle_task_request(lead, **kw)
+        return await task_message_runtime.handle_task_request(lead, **kw)
 
-    lead._handle_task_request = AsyncMock(side_effect=_admit_review)
+    object.__setattr__(lead, "handle_task_request", AsyncMock(side_effect=_admit_review))
     hb_repo = WorkerHandbackRepository(lead.task_manager.storage_settings)
 
     task_id = "task_c18_defer"
@@ -3996,7 +4048,7 @@ async def test_c18_worker_interruption_escalation_defer_retries_and_logs_refusal
 
     assert lead.task_manager.is_execution_cancelled(task_id) is False
     assert hb_repo.status(latest_hb.handback_id, TEAM) == HANDBACK_STATUS_RECEIVED
-    assert lead._handle_task_request.await_count == 0
+    assert lead.handle_task_request.await_count == 0
     assert any("event=worker_handback_deferred" in r.getMessage() for r in caplog.records)
 
     # Pass 2: revocations current again -> cancels once, opens review exactly once, settles as ESCALATED
@@ -4007,7 +4059,7 @@ async def test_c18_worker_interruption_escalation_defer_retries_and_logs_refusal
 
     assert lead.task_manager.is_execution_cancelled(task_id) is True
     assert hb_repo.status(latest_hb.handback_id, TEAM) == HANDBACK_STATUS_ESCALATED
-    assert lead._handle_task_request.await_count == 1
+    assert lead.handle_task_request.await_count == 1
     review_tasks = [
         info for info in lead.task_manager.task_state.tasks.values()
         if info.task.parent_task_id == task_id
@@ -4073,7 +4125,7 @@ async def test_c18_worker_interruption_escalation_defer_retries_and_logs_refusal
 
     assert "asked the TeamLead to investigate" not in reason
     assert lead.task_manager.is_execution_cancelled(tampered_task.task_id) is True
-    assert lead._handle_task_request.await_count == 1  # unchanged from Pass 2
+    assert lead.handle_task_request.await_count == 1  # unchanged from Pass 2
     assert any("event=worker_interruption_escalated_without_review" in r.getMessage() for r in caplog.records)
     assert not any("event=worker_interruption_escalated " in r.getMessage() for r in caplog.records)
 

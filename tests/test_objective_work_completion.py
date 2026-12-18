@@ -7,6 +7,8 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from test_objective_work_sessions import _manager, _objective
+from test_turn_action_outbox import _make_agent
 
 from custom_agents import task_message_runtime
 from custom_agents.schedule_store import ScheduleStore
@@ -20,8 +22,6 @@ from tests.broker_access_support import (
     use_broker_authority_verifier,
     use_scheduler_key,
 )
-from test_objective_work_sessions import _manager, _objective
-from test_turn_action_outbox import _make_agent
 
 
 @pytest.fixture(autouse=True)
@@ -47,7 +47,7 @@ def _checkpointed_timer(tmp_path, *, schedule_changes=None):
         owner_canonical_user_id="objective-user",
     )
     agent = _make_agent(tmp_path, task_manager=manager)
-    agent._schedule_store = ScheduleStore(db_path=manager._db_path)
+    agent.stores.schedule_store = ScheduleStore(db_path=manager.db_path)
     info = manager.get_task_info(task.task_id)
     schedule = _build_objective_work_schedule(
         agent,
@@ -57,7 +57,7 @@ def _checkpointed_timer(tmp_path, *, schedule_changes=None):
     )
     if schedule_changes:
         schedule = schedule.model_copy(update=schedule_changes)
-    agent._schedule_store.add(schedule)
+    agent.stores.schedule_store.add(schedule)
     coordinator.set_schedule(objective.objective_id, schedule_id=schedule.schedule_id)
     session = coordinator.start_session(objective.objective_id, task_id=task.task_id)
     checkpoint = coordinator.checkpoint(
@@ -80,7 +80,7 @@ async def test_a_schedule_removed_while_the_session_finishes_is_not_recreated(tm
 
     agent, info, session, checkpoint = _checkpointed_timer(tmp_path)
     manager = agent.task_manager
-    store = agent._schedule_store
+    store = agent.stores.schedule_store
     edit = store.edit_schedule_memory
 
     def removed_first(schedule_id, *args, **kwargs):
@@ -89,12 +89,12 @@ async def test_a_schedule_removed_while_the_session_finishes_is_not_recreated(tm
         return edit(schedule_id, *args, **kwargs)
 
     monkeypatch.setattr(store, "edit_schedule_memory", removed_first)
-    agent._strands_agent = SimpleNamespace(invoke_async=AsyncMock(), messages=[])
-    agent._conversation_store = None
-    object.__setattr__(agent, "_refresh_self_agent_state", AsyncMock())
-    object.__setattr__(agent, "_notify_context_after_turn", AsyncMock())
+    agent.strands_runtime.strands_agent = SimpleNamespace(invoke_async=AsyncMock(), messages=[])
+    agent.stores.conversation_store = None
+    object.__setattr__(agent, "refresh_self_agent_state", AsyncMock())
+    object.__setattr__(agent, "notify_context_after_turn", AsyncMock())
 
-    assert await task_message_runtime._check_and_process_next_task(agent)
+    assert await task_message_runtime.check_and_process_next_task(agent)
 
     saved = manager.get_task_from_db(info.task.task_id, owner_agent_id=agent.id)
     assert saved["main_task"].task_state[-1][0] == ProgressState.FAILED
@@ -293,15 +293,15 @@ async def test_a4_completion_succeeds_past_500_checkpoints_and_rejects_cross_obj
     assert exc_info.value.reason == "checkpoint_mismatch"
 
     # Real completion runs cleanly past 500 checkpoints.
-    agent._strands_agent = SimpleNamespace(invoke_async=AsyncMock(), messages=[])
-    agent._conversation_store = None
-    object.__setattr__(agent, "_refresh_self_agent_state", AsyncMock())
-    object.__setattr__(agent, "_notify_context_after_turn", AsyncMock())
-    assert await task_message_runtime._check_and_process_next_task(agent)
+    agent.strands_runtime.strands_agent = SimpleNamespace(invoke_async=AsyncMock(), messages=[])
+    agent.stores.conversation_store = None
+    object.__setattr__(agent, "refresh_self_agent_state", AsyncMock())
+    object.__setattr__(agent, "notify_context_after_turn", AsyncMock())
+    assert await task_message_runtime.check_and_process_next_task(agent)
 
     saved = manager.get_task_from_db(info.task.task_id, owner_agent_id=agent.id)
     assert saved["main_task"].task_state[-1][0] == ProgressState.COMPLETED
     assert (
-        agent._schedule_store.get_scheduled_message("objective-timer").schedule_memory.ledger.total_runs
+        agent.stores.schedule_store.get_scheduled_message("objective-timer").schedule_memory.ledger.total_runs
         == 1
     )

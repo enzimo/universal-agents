@@ -14,6 +14,11 @@ from unittest.mock import AsyncMock
 import pytest
 
 from custom_agents.access_workflow_runtime import WorkflowCompletionRefused
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+)
 from custom_agents.scheduled_run_failures import report_failing_scheduled_runs
 from custom_agents.stuck_work import RECOVERED_NOTICE_REASON
 from custom_agents.turn_failure_runtime import fail_task_after_turn_error
@@ -43,8 +48,9 @@ def lead(world):
 
     manager = SimpleNamespace(
         id="manager", name="manager", team_id=TEAM, is_team_lead=True, instance_config_path=None,
-        task_manager=world.tasks, _schedule_store=world.store, schedule_maintenance={},
-        team_comms=SimpleNamespace(send_message=AsyncMock()), _logger=logging.getLogger("failure-test"),
+        task_manager=world.tasks, schedule_maintenance={},
+        team_comms=SimpleNamespace(send_message=AsyncMock()), logger=logging.getLogger("failure-test"),
+        stores=AgentStoreRegistry(schedule_store=world.store),
     )
     manager._p1_harness = attach_agent_protocol1_work(manager)
     return manager
@@ -124,10 +130,15 @@ def test_a_refused_workflow_answer_is_never_quoted_in_notices(world, work):
     worker = SimpleNamespace(
         id=world.worker.id, name="researcher", team_id=TEAM, named_agent_type=world.worker.named_agent_type,
         task_manager=world.tasks, team_comms=SimpleNamespace(send_message=AsyncMock()),
-        _send_task_error_response=AsyncMock(), _notify_context_after_turn=AsyncMock(),
-        _conversation_store=None, _conversation_compactor=None, _conversation_artifact_offloader=None,
-        _conversation_summary_generator=None, _logger=logging.getLogger("workflow-refusal"), _strands_agent=None,
-        _custody_release=None,
+        send_task_error_response=AsyncMock(), notify_context_after_turn=AsyncMock(),
+        logger=logging.getLogger("workflow-refusal"), strands_runtime=AgentStrandsRuntimeState(strands_agent=None),
+        protocol1=AgentProtocol1Collaborators(custody_release=None),
+        stores=AgentStoreRegistry(
+            conversation_store=None,
+            conversation_compactor=None,
+            conversation_artifact_offloader=None,
+            conversation_summary_generator=None,
+        ),
     )
     refusal = WorkflowCompletionRefused(
         workflow_id="access_flow_1", task_id=task_id, title="Check domain prices", attempted_answer=reply,
@@ -137,7 +148,7 @@ def test_a_refused_workflow_answer_is_never_quoted_in_notices(world, work):
         worker, task_id, world.tasks.get_task_info(task_id), refusal,
     ))
 
-    assert reply in worker._send_task_error_response.await_args.args[3]  # the run's own requester
+    assert reply in worker.send_task_error_response.await_args.args[3]  # the run's own requester
     messages = report(world)
     sent_notices = notices(world, "usr_admin", roles=("admin",)) if work == "team" else notices(world)
     assert len(messages) == (1 if work == "person" else 0) and len(sent_notices) == 1

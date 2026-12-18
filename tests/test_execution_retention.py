@@ -409,7 +409,7 @@ async def test_internal_improvement_runtime_wires_manager_row_retention_and_sile
         schedule_maintenance={"internal_improvement_review_interval_seconds": 21600},
         task_manager=SimpleNamespace(storage_settings=storage_settings),
         _access_store=access_repo,
-        _logger=logging.getLogger("test.internal_improvement_row_retention"),
+        logger=logging.getLogger("test.internal_improvement_row_retention"),
     )
 
     note_trusted_cleanups_at_start(lead)

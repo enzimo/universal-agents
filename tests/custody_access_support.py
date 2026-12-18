@@ -12,6 +12,15 @@ from uuid import uuid4
 
 from access_control.entities import AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
 from custom_agents import access_runtime
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
@@ -78,10 +87,16 @@ def make_custody_agent(
         authorization_config={"enabled": True, "cedar_binary_path": str(cedar_binary)},
         task_manager=tm,
         instance_root=None,
-        _interrupted_turn_sessions={},
-        _logger=logging.getLogger(logger_name),
+        turn_execution=AgentTurnExecutionState(interrupted_turn_sessions={}),
+        stores=AgentStoreRegistry(),
+        pending_work=AgentPendingWorkState(),
+        strands_runtime=AgentStrandsRuntimeState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+        logger=logging.getLogger(logger_name),
         paused=True,
-        _should_exit=SimpleNamespace(is_set=lambda: False),
+        should_exit=SimpleNamespace(is_set=lambda: False),
     )
     access_runtime.register_task_access_cleanup(agent)
     return agent, tm, token

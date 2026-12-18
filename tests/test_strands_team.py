@@ -29,7 +29,7 @@ def test_create_strands_agent_rejects_direct_mcp_without_instance_registry(
         "include_tools": ["load_skill"],
     }
     with patch("custom_agents.strands_agent.Agent") as strands_agent_class, patch(
-        "custom_agents.strands_agent.UniversalAgent._configure_model",
+        "custom_agents.strands_agent.UniversalAgent.configure_model",
         return_value=MagicMock(),
     ):
         agent = create_strands_agent(
@@ -72,7 +72,7 @@ def test_create_strands_agent_omits_optional_permission_surface_when_disabled(tm
   `apply_change` after conversational agreement.
 """
     with patch("custom_agents.strands_agent.Agent"), patch(
-        "custom_agents.strands_agent.UniversalAgent._configure_model",
+        "custom_agents.strands_agent.UniversalAgent.configure_model",
         return_value=MagicMock(),
     ):
         agent = create_strands_agent(

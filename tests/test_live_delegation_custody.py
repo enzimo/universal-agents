@@ -50,16 +50,20 @@ from typing import Any, Optional
 from unittest.mock import patch
 
 import pytest
-from pydantic import MISSING
 from nats.js.api import ConsumerConfig, KeyValueConfig
+from pydantic import MISSING
 
-from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
-from ua_kernel.person_roles import PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
+from access_control.authority_verifier import (
+    AuthorityTokenVerifier,
+    use_process_verifier,
+)
 from assistant_gateway.application.deferred_delivery import (
     GatewayDeferredDeliveryApplication,
     GatewayDeferredDeliverySettings,
 )
-from assistant_gateway.application.delivery_presentation import GatewayDeliveryPresentation
+from assistant_gateway.application.delivery_presentation import (
+    GatewayDeliveryPresentation,
+)
 from assistant_gateway.application.delivery_projection import (
     GatewayDeliveryProjection,
     GatewayDeliveryProjectionSettings,
@@ -76,17 +80,17 @@ from assistant_gateway.application.unsolicited_delivery import (
     GatewayUnsolicitedDeliveryApplication,
     GatewayUnsolicitedDeliverySettings,
 )
-from runtime_settings.instance_config import GatewayInstanceConfig
-from assistant_gateway.config_delivery_attachments import ConfigGatewayDeliveryAttachmentResolver
-from assistant_gateway.delivery import GatewayDeliveryPolicy, GatewayQuietHoursPolicy
-from ua_kernel.gateway_domain.protocol1_ports import (
-    GatewayDeliveryReceiptDispatch,
-    GatewayTaskRequestDispatch,
+from assistant_gateway.config_delivery_attachments import (
+    ConfigGatewayDeliveryAttachmentResolver,
 )
-from ua_kernel.gateway_domain.request_state import REQUEST_KIND_INTERACTIVE, RUN_STATE_RUNNING
+from assistant_gateway.delivery import GatewayDeliveryPolicy, GatewayQuietHoursPolicy
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
-from tests.gateway_test_support import SimpleIdGen
 from assistant_gateway.team_view_tasks import GatewayTeamViewTasks
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.delegated_work_runtime import register_expired_delegation_hook
 from custom_agents.pool_intake import register_pool_ready_hook
@@ -107,15 +111,26 @@ from custom_agents.protocol1_work import (
 from custom_agents.task_manager import TaskManager, admit_task_with_replay
 from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
 from custom_agents.task_operation_runtime import TaskOperationRuntime
-from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
+from custom_agents.worker_handback_runtime import (
+    register_confirmation_timeout_handback_hook,
+)
 from custom_agents.worker_pool_controller import WorkerPoolController
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.schedule_worker_v1 import AgentLaunchResultV1
 from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery
-from custom_messages.enums import MessageMetaType, ProgressState, RequesterType, TaskQueryReason
+from custom_messages.enums import (
+    MessageMetaType,
+    ProgressState,
+    RequesterType,
+    TaskQueryReason,
+)
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.kinds import PROTOCOL
 from custom_messages.wire.permissions import HostPlacement, host_permissions
@@ -126,7 +141,6 @@ from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.blobs import sha256_unpadded
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.live import LiveHost, utc_now
 from custom_transport.protocol1.state_records import StateRecords
@@ -138,7 +152,8 @@ from installation_authority.service import (
     certificate_key,
     revocations_key,
 )
-from ua_kernel.instance_layout import InstanceLayout
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
+from runtime_settings.instance_config import GatewayInstanceConfig
 from runtime_settings.schedule_workers import ScheduleWorkersConfig
 from runtime_settings.worker_pools import WorkerPoolsConfig
 from storage.access_repository import AccessRepository
@@ -146,12 +161,17 @@ from storage.config import SqliteStorageSettings, StorageSettings
 from storage.delegated_task_repository import DelegatedTaskRepository
 from storage.gateway_state_repository import create_gateway_state_repository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from storage.team_custody_repository import TeamCustodyRepository
 from team_services.custody import TeamCustodyService
 from team_services.sessions import SESSION_LIFETIME, session_key
 from team_services.team_view import TeamViewTaskWriter, team_view_task_key
 from team_services.work_inbox import TeamWorkInbox
+from tests.gateway_test_support import SimpleIdGen
 from tests.test_live_message_contract import (
     COUNT,
     INSTALLATION,
@@ -164,6 +184,16 @@ from tests.test_live_message_contract import (
     part,
     role_document,
 )
+from ua_kernel.gateway_domain.protocol1_ports import (
+    GatewayDeliveryReceiptDispatch,
+    GatewayTaskRequestDispatch,
+)
+from ua_kernel.gateway_domain.request_state import (
+    REQUEST_KIND_INTERACTIVE,
+    RUN_STATE_RUNNING,
+)
+from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.person_roles import PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -1710,9 +1740,9 @@ async def test_live_operator_worker_pool_controller_scales_from_real_ua1_pool_wo
         msg_host_stub = SimpleNamespace(nc=lead_conn.nc, live=None)
         host_stub = SimpleNamespace(
             team=TEAM,
-            _joined=joined_event,
+            joined_event=joined_event,
             host=msg_host_stub,
-            _on_host_loop=None,
+            run_on_host_loop=None,
         )
 
         storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "ctl.db")))
@@ -1730,14 +1760,16 @@ async def test_live_operator_worker_pool_controller_scales_from_real_ua1_pool_wo
             team_id=TEAM,
             is_team_lead=True,
             task_manager=SimpleNamespace(storage_settings=storage, operations_runtime=TaskOperationRuntime()),
-            _local_team_runtime=local_runtime,
+            protocol1=AgentProtocol1Collaborators(local_team_runtime=local_runtime),
             _protocol1_host=host_stub,
-            _pool_wait_started_at={},
-            _pool_missing_consumers_in_row={},
-            _pool_rate_limited_types=set(),
-            _pool_refusals_in_row={},
-            _worker_pool_snapshot={},
-            _logger=logging.getLogger("test.live.7a.poolctl"),
+            worker_pool_state=AgentWorkerPoolState(
+                wait_started_at={},
+                missing_consumers_in_row={},
+                rate_limited_types=set(),
+                refusals_in_row={},
+                snapshot={},
+            ),
+            logger=logging.getLogger("test.live.7a.poolctl"),
         )
 
         settings = WorkerPoolsConfig(scale_up_wait_seconds=0)
@@ -1772,7 +1804,7 @@ async def test_live_operator_worker_pool_controller_scales_from_real_ua1_pool_wo
             joined_event.set()
             await controller.reconcile()
             assert launches == [POOL_TYPE]
-            assert agent._worker_pool_snapshot["pools"][POOL_TYPE]["tasks_waiting"] == 3
+            assert agent.worker_pool_state.snapshot["pools"][POOL_TYPE]["tasks_waiting"] == 3
 
             # 1 running worker -> scales up by 3 to pool limit 4.
             local_runtime.workers = [
@@ -1921,10 +1953,10 @@ async def test_live_operator_confirmation_timeout_not_started_handback(
             task_manager=lead_tm,
             deferred_inbox=SimpleNamespace(__len__=lambda _self: 0, capacity=16),
             _protocol1_host=lead_host_stub,
-            _logger=logging.getLogger("test.live.7a.lead"),
+            logger=logging.getLogger("test.live.7a.lead"),
             team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0),
             schedule_workers=ScheduleWorkersConfig(),
-            _runtime_loop=None,
+            turn_execution=AgentTurnExecutionState(runtime_loop=None),
         )
         lead_bridge = build_agent_protocol1_work_bridge(
             lead_agent,
@@ -1932,7 +1964,7 @@ async def test_live_operator_confirmation_timeout_not_started_handback(
             inbox_ready=lambda: True,
             on_admitted=lambda: None,
         )
-        lead_agent._protocol1_work_bridge = lead_bridge
+        lead_agent.protocol1.work_bridge = lead_bridge
         await _run_in_stack(stack, lambda stop: lead_bridge.run(lead_host_stub.host, stop))
 
         # Dispatch initial pool task so team_services records it (state=queued) and publishes to UA1_POOL_WORK.

@@ -16,6 +16,7 @@ import pytest
 
 from custom_tools.runtime_context import task_work
 from tests.task_work_support import TurnHost
+from custom_agents.agent_runtime_state import AgentPendingWorkState
 from custom_agents.control_runtime import _interrupt_active_execution
 from custom_agents.sdk.strands.turn_tool_stop import TASK_STOPPED_REASON
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
@@ -58,9 +59,12 @@ def prepared_turn(background_command):
     """Use the production turn executor and active-execution bookkeeping."""
 
     host = TurnHost(
-        id="independent", _logger=LOGGER, _should_exit=asyncio.Event(),
-        _pending_work_task=None, _pending_work_timers=set(), _owned_tasks=set(),
-    )
+        id="independent", logger=LOGGER, should_exit=asyncio.Event(),
+        pending_work=AgentPendingWorkState(
+            task=None,
+            timers=set(),
+            owned_tasks=set(),
+        ),     )
     children = []
 
     async def invoke(prompt, **kwargs):

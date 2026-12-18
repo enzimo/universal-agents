@@ -592,7 +592,7 @@ async def open_review(
     try:
         # Admitted directly: a lead-authored message on its own route is dropped
         # as a self-message by the NATS intake.
-        await agent._handle_task_request(task_request=task, msg_header=header, msg_meta=meta)
+        await agent.handle_task_request(task_request=task, msg_header=header, msg_meta=meta)
     except Exception:
         logger.exception(
             "Could not give TeamArchitect a worker pool review; retrying next pass. "

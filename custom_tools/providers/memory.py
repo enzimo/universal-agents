@@ -193,7 +193,7 @@ def _authorize_fact_summary_write(
     Returns ``(allowed_fact_text_hashes, review_job_id, refusal)`` where
     ``refusal`` is ``(reason, message)`` on denial.
     """
-    store = getattr(agent, "_memory_review_store", None)
+    store = agent.stores.memory_review_store
     if store is None:
         return (
             None,
@@ -646,7 +646,7 @@ def _mark_reviewed_turns(agent: Any, job: Any, review_job_id: str, status: str) 
 
     source_payload = dict(job.source_payload or {})
     range_payload = source_payload.get("reviewed_turn_range")
-    conversation_store = getattr(agent, "_conversation_store", None)
+    conversation_store = agent.stores.conversation_store
     if (
         not isinstance(range_payload, dict)
         or source_payload.get("review_kind") != "conversation_window"
@@ -679,7 +679,7 @@ def _mark_reviewed_fact_summaries(agent: Any, job: Any, review_job_id: str, stat
     bank = str(source_payload.get("bank") or "").strip().lower()
     if bank not in {COREMEM_BANK, USERMEM_BANK}:
         return
-    repo = getattr(agent, "_pinned_memory_repository", None)
+    repo = agent.stores.pinned_memory_repository
     if status == "failed":
         handle_failed_memory_review_job(
             job,
@@ -728,7 +728,7 @@ def resolve_memory_review_job(
     agent = get_agent_ref()
     if agent is None:
         return json.dumps({"error": "Agent reference not set"})
-    store = getattr(agent, "_memory_review_store", None)
+    store = agent.stores.memory_review_store
     if store is None:
         return json.dumps({"error": "Memory review store not initialized"})
     normalized_status = str(status or "completed").strip().lower()

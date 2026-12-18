@@ -77,7 +77,7 @@ def work_ledger_for_agent(agent: Any) -> Optional[WorkLedger]:
         repository=store,
         team_id=team_id.strip(),
         owner_agent_id=agent_id.strip(),
-        logger=getattr(agent, "_logger", _LOGGER),
+        logger=(agent.logger or _LOGGER),
     )
 
 

@@ -37,6 +37,15 @@ from access_control.entities import AgentPrincipal, PersonPrincipal
 from access_control.inbox import StoredAccessInbox
 from access_control.requests import AccessRequests
 from custom_agents import access_request_runtime, access_runtime
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.protocol1_control_work import (
     DecodedAccessDecision,
     Protocol1ControlCoordinator,
@@ -54,23 +63,49 @@ from custom_agents.task_manager import TaskManager
 from custom_agents.task_runtime_state import TurnStartNotes, release_turn_start_notes
 from custom_agents.task_steering_runtime import send_interrupt_request_for_result
 from custom_agents.tool_setup_run_runtime import run_repository
+from custom_messages.contracts.access_v2 import (
+    AccessLevel,
+    AccessReviewChoice,
+    TargetKind,
+    TargetRefV1,
+)
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
+from custom_messages.contracts.task_v1 import (
+    ACCESS_REQUEST_ID_KEY,
+    ACCESS_REQUEST_IDS_KEY,
+    Task,
+)
+from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.records.tool_setup_runs import (
     PIECE_ACCESS,
     RUN_WAITING,
+    WAITING,
     RunPieceV1,
     ToolSetupRunV1,
-    WAITING,
 )
-from custom_messages.contracts.access_v2 import AccessLevel, AccessReviewChoice, TargetKind, TargetRefV1
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import ACCESS_REQUEST_ID_KEY, ACCESS_REQUEST_IDS_KEY, Task
-from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import FrameRefused, Receiver, VerifiedFrame, verify_frame
+from custom_messages.wire.frame import (
+    FrameRefused,
+    Receiver,
+    VerifiedFrame,
+    verify_frame,
+)
 from custom_messages.wire.trust import sign_state
 from protocol1_durable.durable_outbox import sign_durable_frame
-from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
-from storage.config import SqliteStorageSettings, StorageSettings, resolve_storage_settings
+from protocol1_durable.durable_receiver import (
+    DeferDelivery,
+    DeliveryRefused,
+    DurableDelivery,
+)
+from storage.config import (
+    SqliteStorageSettings,
+    StorageSettings,
+    resolve_storage_settings,
+)
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 from tests import message_contract_support as fixtures
@@ -151,19 +186,25 @@ def _make_agent(
         instance_root=None,
         instance_config_path=None,
         test_task_id=task_id,
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
-        _processed_task_steering_ids=set(),
+        turn_execution=AgentTurnExecutionState(
+            interrupted_turn_sessions={},
+            pending_interrupt_responses={},
+            processed_task_steering_ids=set(),
+        ),
         paused=False,
         is_executing=False,
         main_lane_busy=False,
-        _should_exit=asyncio.Event(),
-        _pending_work_task=None,
-        _continue_pending_work=AsyncMock(),
+        should_exit=asyncio.Event(),
+        pending_work=AgentPendingWorkState(task=None),
+        stores=AgentStoreRegistry(),
+        strands_runtime=AgentStrandsRuntimeState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        continue_pending_work=AsyncMock(),
         mid_turn_steering={},
-        _agent_id_by_name={},
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),
         named_agent_type_queue_map={},
-        _logger=logging.getLogger(f"test.{agent_id}"),
+        logger=logging.getLogger(f"test.{agent_id}"),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
     )
 
@@ -524,7 +565,7 @@ async def test_c01_gone_predecessor_drain_and_custody_holder_checks(access_env, 
     # 1. Adopted task: old lead gone, new lead holds custody and drains control~lead-old.
     new_lead = _make_agent(tmp_path, agent_id="lead-new", agent_type="TeamArchitect", lead=True, task_id="task_c01")
     req_id = await _pause_on_access_request(new_lead)
-    new_lead._interrupted_turn_sessions.clear()  # restarted lead holds adopted task without live turn
+    new_lead.turn_execution.interrupted_turn_sessions.clear()  # restarted lead holds adopted task without live turn
     _people_requests(new_lead).decide(req_id, OWNER, AccessReviewChoice.APPROVE)
 
     _record_claimed_custody(custody_repo, clock=clock, task_id="task_c01", holder_agent_id="lead-new")
@@ -563,7 +604,7 @@ async def test_c01_gone_predecessor_drain_and_custody_holder_checks(access_env, 
     )
     assert outcome == "resumed_from_directive"
     assert new_lead.task_manager.get_task_info("task_c01").state == ProgressState.ACCEPTED
-    await asyncio.wait_for(new_lead._pending_work_task, 2)
+    await asyncio.wait_for(new_lead.pending_work.task, 2)
 
     # 2. Deposed holder: custody moved to "lead-other" before custody.moved arrived -> refuse with token!
     deposed_lead = _make_agent(
@@ -597,7 +638,7 @@ async def test_c01_gone_predecessor_drain_and_custody_holder_checks(access_env, 
     assert refused_deposed.value.current_custody_token == row_dep.custody_token
     # Local task was NOT resumed by the deposed holder.
     assert deposed_lead.task_manager.get_task_info("task_c01_dep").state == ProgressState.WAITING
-    assert "task_c01_dep" not in deposed_lead._pending_interrupt_responses
+    assert "task_c01_dep" not in deposed_lead.turn_execution.pending_interrupt_responses
 
     # 3. Terminal custody: clears stale ACCESS_REQUEST_BLOCKER and returns 'task_terminal'.
     term_dir = tmp_path / "term"
@@ -696,7 +737,7 @@ async def test_c02_set_up_tools_run_deferred_during_pending_custody_takeover(acc
     assert new_lead.task_manager.get_task_info("task_setup_1") is None
 
     takeover_in_flight = {"task_setup_1": "lead-old"}
-    new_lead._protocol1_custody_coordinator = SimpleNamespace(
+    new_lead.protocol1.custody_coordinator = SimpleNamespace(
         pending_takeover_from_holder=lambda tid: takeover_in_flight.get(tid)
     )
 
@@ -813,7 +854,7 @@ async def test_c04_durable_live_resume_crash_dedupe_resuming_guard_and_turn_note
     # 2. Live resume persists recovery directive + INTERRUPT_RESPONSE_RECOVERY_EVENT BEFORE returning.
     outcome = await access_request_runtime.handle_access_decision(worker, decision=wire_decision)
     assert outcome == "resumed_live"
-    session = worker._interrupted_turn_sessions["task_c04"]
+    session = worker.turn_execution.interrupted_turn_sessions["task_c04"]
     persisted_directive = worker.task_manager.read_runtime_resume_directive("task_c04")
     assert persisted_directive is not None
     assert persisted_directive == session.pending_recovery_directive
@@ -828,7 +869,7 @@ async def test_c04_durable_live_resume_crash_dedupe_resuming_guard_and_turn_note
     assert len(recovery_events) == 1
     assert recovery_events[0]["request_id"] == req_id
     assert recovery_events[0]["status"] == "denied"
-    await asyncio.wait_for(worker._pending_work_task, 2)
+    await asyncio.wait_for(worker.pending_work.task, 2)
 
     # 3. C04 guard: duplicate dedupe_key or session.resuming=True returns duplicate_live_resume
     # WITHOUT calling append_runtime_resume_directive!
@@ -838,14 +879,14 @@ async def test_c04_durable_live_resume_crash_dedupe_resuming_guard_and_turn_note
     assert await access_request_runtime.handle_access_decision(worker, decision=wire_decision) == "duplicate_live_resume"
 
     # Even if dedupe_key is cleared, session.resuming=True blocks append_runtime_resume_directive.
-    worker._processed_task_steering_ids.clear()
+    worker.turn_execution.processed_task_steering_ids.clear()
     session.resuming = True
     assert await access_request_runtime.handle_access_decision(worker, decision=wire_decision) == "duplicate_live_resume"
     append_spy.assert_not_called()
     monkeypatch.setattr(worker.task_manager, "append_runtime_resume_directive", original_append)
 
     # 4. C04 TurnStartNotes.append_trailing_directive release semantics:
-    # Simulate _resume_interrupted_task_turn moving pending_recovery_directive into TurnStartNotes
+    # Simulate resume_interrupted_task_turn moving pending_recovery_directive into TurnStartNotes
     # and verify release_turn_start_notes removes only that exact block while preserving other notes.
     prior_note = "Earlier restart note kept for turn."
     worker.task_manager.task_state.runtime_resume_directives["task_c04"] = f"{prior_note}\n\n{persisted_directive}"
@@ -857,11 +898,11 @@ async def test_c04_durable_live_resume_crash_dedupe_resuming_guard_and_turn_note
     assert worker.task_manager.task_state.runtime_resume_directives["task_c04"] == prior_note
 
     # 5. C04 crash window: restore persisted_directive as if agent crashed right after live persist
-    # (before _resume_interrupted_task_turn ran), clear live session, and run resume_decided_access_waits.
+    # (before resume_interrupted_task_turn ran), clear live session, and run resume_decided_access_waits.
     worker.task_manager.task_state.runtime_resume_directives["task_c04"] = persisted_directive
-    worker._interrupted_turn_sessions.clear()
-    worker._pending_interrupt_responses.clear()
-    worker._pending_work_task = None
+    worker.turn_execution.interrupted_turn_sessions.clear()
+    worker.turn_execution.pending_interrupt_responses.clear()
+    worker.pending_work.task = None
     resumed = await access_request_runtime.resume_decided_access_waits(worker, now=100.0)
     assert resumed == 1
     # Exact-block dedupe keeps ONE copy (no stacked duplicate directives!).
@@ -869,7 +910,7 @@ async def test_c04_durable_live_resume_crash_dedupe_resuming_guard_and_turn_note
     assert after_restart == persisted_directive
     assert get_human_interaction_blocker(worker.task_manager, "task_c04") is None
     assert worker.task_manager.get_task_info("task_c04").state == ProgressState.ACCEPTED
-    await asyncio.wait_for(worker._pending_work_task, 2)
+    await asyncio.wait_for(worker.pending_work.task, 2)
 
 
 @pytest.mark.asyncio
@@ -927,7 +968,7 @@ async def test_c04_batch_crash_recovery_deduplicates_and_session_vanish_fallthro
 
     def _drop_session_on_history(*args: Any, **kwargs: Any) -> Any:
         res = original_append_history(*args, **kwargs)
-        worker._interrupted_turn_sessions.pop("task_batch_c04", None)
+        worker.turn_execution.interrupted_turn_sessions.pop("task_batch_c04", None)
         return res
 
     monkeypatch.setattr(worker.task_manager, "append_runtime_resume_directive", _counting_append_dir)
@@ -957,7 +998,7 @@ async def test_c04_batch_crash_recovery_deduplicates_and_session_vanish_fallthro
     assert req1 in directive and req2 in directive and "No publish" in directive
     assert get_human_interaction_blocker(worker.task_manager, "task_batch_c04") is None
     assert worker.task_manager.get_task_info("task_batch_c04").state == ProgressState.ACCEPTED
-    await asyncio.wait_for(worker._pending_work_task, 2)
+    await asyncio.wait_for(worker.pending_work.task, 2)
 
 
 @pytest.mark.asyncio
@@ -991,7 +1032,7 @@ async def test_store_is_source_of_truth_and_never_grants_unrecorded_access(
     with caplog.at_level(logging.WARNING, logger="custom_agents.access_request_runtime"):
         assert await access_request_runtime.handle_access_decision(worker, decision=forged_granted) == "ignored"
     assert "why=still_waiting" in caplog.text
-    assert "task_sec_1" not in worker._pending_interrupt_responses
+    assert "task_sec_1" not in worker.turn_execution.pending_interrupt_responses
 
     # 2. Store records DENIED -> wire 'granted' logs state mismatch and resumes as DENIED; Cedar still denies!
     _people_requests(worker).decide(req_id, OWNER, AccessReviewChoice.DENY, note="Admin refused")
@@ -999,12 +1040,12 @@ async def test_store_is_source_of_truth_and_never_grants_unrecorded_access(
         outcome = await access_request_runtime.handle_access_decision(worker, decision=forged_granted)
     assert outcome == "resumed_live"
     assert "event=access_decision_state_mismatch" in caplog.text
-    staged = worker._pending_interrupt_responses["task_sec_1"]
+    staged = worker.turn_execution.pending_interrupt_responses["task_sec_1"]
     assert staged.interrupt_responses[0]["response"]["status"] == "denied"
     assert staged.interrupt_responses[0]["response"]["note"] == "Admin refused"
     with acting_as(worker):
         assert access_runtime.decide_call(worker, "create_scheduled_job", {}).allowed is False
-    await asyncio.wait_for(worker._pending_work_task, 2)
+    await asyncio.wait_for(worker.pending_work.task, 2)
 
     # 3. Wrong task_id -> ignored.
     wrong_task = DecodedAccessDecision(
@@ -1051,7 +1092,7 @@ async def test_end_to_end_bridge_control_delivery_and_replay_ledger(access_env, 
         on_admitted=lambda: None,
         clock=lambda: clock.now,
     )
-    agent._protocol1_work_bridge = bridge
+    agent.protocol1.work_bridge = bridge
 
     verified_ok, raw_ok = _sign_and_verify_access_decision(
         clock=clock,
@@ -1108,16 +1149,16 @@ async def test_end_to_end_bridge_control_delivery_and_replay_ledger(access_env, 
     assert bridge._replay_ledger.lookup(admission_wrong.replay_key) is None
 
     # 1b. F12 (TST-5): DeferDelivery through bridge.handle_control_delivery leaves replay ledger empty!
-    saved_sessions = dict(agent._interrupted_turn_sessions)
+    saved_sessions = dict(agent.turn_execution.interrupted_turn_sessions)
     saved_blocker = agent.task_manager.task_state.human_interaction_blockers.pop("task_e2e", None)
-    agent._interrupted_turn_sessions.clear()
+    agent.turn_execution.interrupted_turn_sessions.clear()
     agent.task_manager.update_main_task_state("task_e2e", ProgressState.IN_PROGRESS, clock.now.isoformat())
     with pytest.raises(DeferDelivery) as deferred_bridge:
         await bridge.handle_control_delivery(delivery_ok)
     assert deferred_bridge.value.reason == "access_wait_not_staged"
     assert bridge._replay_ledger.lookup(admission_ok.replay_key) is None
     # Restore staged pause so step 2 succeeds.
-    agent._interrupted_turn_sessions.update(saved_sessions)
+    agent.turn_execution.interrupted_turn_sessions.update(saved_sessions)
     if saved_blocker is not None:
         agent.task_manager.task_state.human_interaction_blockers["task_e2e"] = saved_blocker
     agent.task_manager.update_main_task_state("task_e2e", ProgressState.WAITING, clock.now.isoformat())
@@ -1126,9 +1167,9 @@ async def test_end_to_end_bridge_control_delivery_and_replay_ledger(access_env, 
     status = await bridge.handle_control_delivery(delivery_ok)
     assert status is ReplayStatus.NEW
     assert bridge._replay_ledger.lookup(admission_ok.replay_key) is not None
-    assert "task_e2e" in agent._pending_interrupt_responses
+    assert "task_e2e" in agent.turn_execution.pending_interrupt_responses
     assert agent.task_manager.read_runtime_resume_directive("task_e2e") is not None
-    await asyncio.wait_for(agent._pending_work_task, 2)
+    await asyncio.wait_for(agent.pending_work.task, 2)
 
 
 @pytest.mark.asyncio
@@ -1140,7 +1181,7 @@ async def test_local_terminal_archived_and_unknown_task_handling(access_env, tmp
     worker = _make_agent(tmp_path, agent_id="agent-term-local", task_id="task_term_local")
     req_id = await _pause_on_access_request(worker)
     _people_requests(worker).decide(req_id, OWNER, AccessReviewChoice.APPROVE)
-    worker._interrupted_turn_sessions.clear()
+    worker.turn_execution.interrupted_turn_sessions.clear()
     worker.task_manager.update_main_task_state(
         "task_term_local", ProgressState.COMPLETED, "2026-12-04T00:00:00+00:00"
     )
@@ -1175,7 +1216,7 @@ async def test_local_terminal_archived_and_unknown_task_handling(access_env, tmp
     worker_arch = _make_agent(arch_dir, agent_id="agent-arch", task_id="task_arch")
     req_arch = await _pause_on_access_request(worker_arch)
     _people_requests(worker_arch).decide(req_arch, OWNER, AccessReviewChoice.APPROVE)
-    worker_arch._interrupted_turn_sessions.clear()
+    worker_arch.turn_execution.interrupted_turn_sessions.clear()
     worker_arch.task_manager.complete_task("task_arch", "2026-12-04T00:00:01+00:00")
     assert worker_arch.task_manager.get_task_info("task_arch") is None
     assert worker_arch.task_manager.get_task_from_db("task_arch") is not None
@@ -1204,7 +1245,7 @@ async def test_local_terminal_archived_and_unknown_task_handling(access_env, tmp
     worker2 = _make_agent(unknown_dir, agent_id="agent-unknown", task_id="task_gone")
     req_gone = await _pause_on_access_request(worker2)
     _people_requests(worker2).decide(req_gone, OWNER, AccessReviewChoice.APPROVE)
-    worker2._interrupted_turn_sessions.clear()
+    worker2.turn_execution.interrupted_turn_sessions.clear()
     worker2.task_manager.task_state.tasks.pop("task_gone", None)
     decision_gone = DecodedAccessDecision(
         request_id=req_gone,
@@ -1236,7 +1277,7 @@ async def test_resume_without_live_turn_is_atomic_and_rolls_back_on_persist_fail
     request_id = await _pause_on_access_request(worker)
     _people_requests(worker).decide(request_id, OWNER, AccessReviewChoice.APPROVE)
     # Simulate restart: live interrupted turn is gone; task waits on ACCESS_REQUEST_BLOCKER.
-    worker._interrupted_turn_sessions.clear()
+    worker.turn_execution.interrupted_turn_sessions.clear()
     worker.task_manager.task_state.task_queue.clear()
 
     decision = DecodedAccessDecision(
@@ -1376,7 +1417,7 @@ async def test_f1_early_decision_defers_post_waiting_check_and_recovery_resumes_
             ACCESS_REQUEST_IDS_KEY: [req.request_id],
         },
     )
-    worker._interrupted_turn_sessions["task_f1"] = SimpleNamespace(
+    worker.turn_execution.interrupted_turn_sessions["task_f1"] = SimpleNamespace(
         task_id="task_f1",
         interrupts=[interrupt],
         resuming=False,
@@ -1396,20 +1437,20 @@ async def test_f1_early_decision_defers_post_waiting_check_and_recovery_resumes_
 
     resumed_post_wait = await access_request_runtime.resume_live_access_interrupt_if_decided(worker, "task_f1")
     assert resumed_post_wait is True
-    assert "task_f1" in worker._pending_interrupt_responses
+    assert "task_f1" in worker.turn_execution.pending_interrupt_responses
     assert worker.task_manager.read_runtime_resume_directive("task_f1") is not None
-    await asyncio.wait_for(worker._pending_work_task, 2)
+    await asyncio.wait_for(worker.pending_work.task, 2)
 
     # 3. Periodic resume_decided_access_waits also resumes a live interrupted turn whose notice never arrived!
     worker2 = _make_agent(tmp_path / "rec", agent_id="agent-f1-rec", agent_type="Analyst", task_id="task_f1_rec")
     req2_id = await _pause_on_access_request(worker2, tool_id="fn:internet")
     _people_requests(worker2).decide(req2_id, OWNER, AccessReviewChoice.APPROVE)
-    assert "task_f1_rec" in worker2._interrupted_turn_sessions
+    assert "task_f1_rec" in worker2.turn_execution.interrupted_turn_sessions
     resumed_count = await access_request_runtime.resume_decided_access_waits(worker2, now=100.0)
     assert resumed_count == 1
-    assert "task_f1_rec" in worker2._pending_interrupt_responses
+    assert "task_f1_rec" in worker2.turn_execution.pending_interrupt_responses
     assert worker2.task_manager.read_runtime_resume_directive("task_f1_rec") is not None
-    await asyncio.wait_for(worker2._pending_work_task, 2)
+    await asyncio.wait_for(worker2.pending_work.task, 2)
 
 
 @pytest.mark.asyncio
@@ -1480,7 +1521,7 @@ async def test_f2_post_adoption_real_custody_coordinator_defers_and_setup_recove
     # Pre-adoption lookup returns None because source_owner_agent_id is None, while any_pending returns lead-old-f2!
     assert real_custody_coord.pending_takeover_from_holder("task_f2_pa") is None
     assert real_custody_coord.any_pending_takeover_from_holder("task_f2_pa") == "lead-old-f2"
-    new_lead._protocol1_custody_coordinator = real_custody_coord
+    new_lead.protocol1.custody_coordinator = real_custody_coord
 
     verified, _ = _sign_and_verify_access_decision(
         clock=clock,

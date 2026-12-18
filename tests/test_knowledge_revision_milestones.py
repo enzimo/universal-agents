@@ -34,6 +34,7 @@ from storage.config import SqliteStorageSettings, StorageSettings
 from storage.knowledge_repository import create_knowledge_repository
 from storage.read_only import read_only_repositories
 from storage.retention_rules import RETENTION_RULES
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 TEAM_ID = "team_milestones"
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
@@ -366,10 +367,12 @@ def test_curator_tool_and_schedule_prompt_report_high_revision_pages_without_wak
         named_agent_type="KnowledgeCuratorAgent",
         name="Curator",
         knowledge_config={"enabled": True},
-        _knowledge_repository=repo,
-        _pinned_memory_repository=None,
-        _logger=None,
+        logger=None,
         task_manager=SimpleNamespace(storage_settings=storage),
+        stores=AgentStoreRegistry(
+            knowledge_repository=repo,
+            pinned_memory_repository=None,
+        ),
     )
 
     set_agent_ref(curator)

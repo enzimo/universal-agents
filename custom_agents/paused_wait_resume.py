@@ -7,7 +7,7 @@ When the wait ends, the task resumes in one of two ways:
 
 - **Live paused turn** (``hand_answer_to_paused_turn``): mark the wait record
   as holding an answer first, place the ``TaskSteering`` answer in
-  ``_pending_interrupt_responses``, and wake the pending-work drain. The
+  ``turn_execution.pending_interrupt_responses``, and wake the pending-work drain. The
   resumed turn removes the record just before it runs
   (``task_steering_runtime``).
 - **No live turn** (``resume_from_note``): after a restart, a dropped turn, or
@@ -84,7 +84,7 @@ def paused_turn_waits(agent: Any, task_id: str, interrupt_id: str | None) -> boo
 
     if not interrupt_id:
         return False
-    session = getattr(agent, "_interrupted_turn_sessions", {}).get(task_id)
+    session = agent.turn_execution.interrupted_turn_sessions.get(task_id)
     return session is not None and any(item.interrupt_id == interrupt_id for item in session.interrupts)
 
 
@@ -105,7 +105,7 @@ def drop_paused_turn(
 
     if not interrupt_id:
         return False
-    sessions = getattr(agent, "_interrupted_turn_sessions", {})
+    sessions = agent.turn_execution.interrupted_turn_sessions
     session = sessions.get(task_id)
     if session is None or not any(item.interrupt_id == interrupt_id for item in session.interrupts):
         return False
@@ -154,7 +154,7 @@ async def hand_answer_to_paused_turn(
     False.
     """
 
-    if not replace_pending and task_id in agent._pending_interrupt_responses:
+    if not replace_pending and task_id in agent.turn_execution.pending_interrupt_responses:
         return False
     manager = agent.task_manager
     marked = await manager.operations_runtime.run(
@@ -171,12 +171,12 @@ async def hand_answer_to_paused_turn(
     turn_still_waits = (
         paused_turn_waits(agent, task_id, target_interrupt_id)
         if target_interrupt_id
-        else task_id in getattr(agent, "_interrupted_turn_sessions", {})
+        else task_id in agent.turn_execution.interrupted_turn_sessions
     )
-    if not turn_still_waits or (not replace_pending and task_id in agent._pending_interrupt_responses):
+    if not turn_still_waits or (not replace_pending and task_id in agent.turn_execution.pending_interrupt_responses):
         await manager.operations_runtime.run(partial(remove_answer_mark, manager), task_id, kind, wait_id)
         return False
-    agent._pending_interrupt_responses[task_id] = steering
+    agent.turn_execution.pending_interrupt_responses[task_id] = steering
     schedule_pending_work(agent)
     return True
 
@@ -227,14 +227,10 @@ async def resume_from_note(
 
 
 def _drop_any_paused_turn(agent: Any, task_id: str) -> None:
-    sessions = getattr(agent, "_interrupted_turn_sessions", None)
-    if isinstance(sessions, dict):
-        session = sessions.pop(task_id, None)
-        if session is not None and getattr(session, "strands", None) is not None:
-            session.strands.replace_before_next_turn = True
-    pending = getattr(agent, "_pending_interrupt_responses", None)
-    if isinstance(pending, dict):
-        pending.pop(task_id, None)
+    session = agent.turn_execution.interrupted_turn_sessions.pop(task_id, None)
+    if session is not None and getattr(session, "strands", None) is not None:
+        session.strands.replace_before_next_turn = True
+    agent.turn_execution.pending_interrupt_responses.pop(task_id, None)
 
 
 async def _withdraw_requests_and_end_grants(agent: Any, task_info: Any, *, task_id: str, message: str) -> None:
@@ -345,8 +341,8 @@ async def _cleanup_failed_unreadable_wait(
 
     await _withdraw_requests_and_end_grants(agent, task_info, task_id=task_id, message=message)
 
-    finalize_turn = getattr(agent, "_finalize_conversation_turn", None)
-    notify = getattr(agent, "_notify_context_after_turn", None)
+    finalize_turn = getattr(agent, "finalize_conversation_turn", None)
+    notify = getattr(agent, "notify_context_after_turn", None)
     finalized_ok = False
     if not already_finalized and callable(finalize_turn):
         try:
@@ -386,7 +382,7 @@ async def _cleanup_failed_unreadable_wait(
             custody_moved_event="unreadable_wait_custody_moved",
         )
 
-    send_error = getattr(agent, "_send_task_error_response", None)
+    send_error = getattr(agent, "send_task_error_response", None)
     if callable(send_error) and not already_notified:
         try:
             await _send_recovered_error_response(send_error, task_info, message)
@@ -442,7 +438,7 @@ async def fail_unreadable_wait_task(
             await _clear_unreadable_wait_blocker(agent, manager, task_id, context="orphaned")
         return False
 
-    defer_archive = callable(getattr(agent, "_send_task_error_response", None))
+    defer_archive = callable(getattr(agent, "send_task_error_response", None))
     if await run_ops(manager.is_terminal_state, task_info.state):
         if not blocker_matches:
             return False

@@ -8,6 +8,10 @@ from typing import Any
 
 import pytest
 
+from custom_agents.agent_runtime_state import (
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 from custom_agents.task_operation_runtime import TaskOperationRuntime
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.task_v1 import Task
@@ -78,11 +82,17 @@ def _set_person_agent(
     # The person comes only from the gateway-signed task context.
     signed = signed_task_token(person, team_id=ATTACHMENT_TEAM, roles=("member",), root_task_id="task_1")
     meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id=person, task_context=signed))
-    task_manager = SimpleNamespace(operations_runtime=TaskOperationRuntime(), current_task_id="task_1", get_task_info=lambda task_id: (
+    task_manager = SimpleNamespace(
+        operations_runtime=TaskOperationRuntime(),
+        current_task_id="task_1",
+        get_task_info=lambda task_id: (
             SimpleNamespace(task=task, meta=meta) if task_id == "task_1" else None
-        ), storage_settings=resolve_storage_settings(
+        ),
+        storage_settings=resolve_storage_settings(
             {"backend": "sqlite", "sqlite": {"path": str(layout.root / "manager.db")}}
-        ), runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda task_id: task_id))
+        ),
+        runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda task_id: task_id),
+    )
     set_agent_ref(
         SimpleNamespace(
             team_id=ATTACHMENT_TEAM,
@@ -90,7 +100,9 @@ def _set_person_agent(
             task_manager=task_manager,
             instance_root=str(layout.root),
             workspace_dir=str(layout.workspaces_dir),
-            _blob_store=blob_store,
+            stores=AgentStoreRegistry(),
+            blob_store=blob_store,
+            turn_execution=AgentTurnExecutionState(),
             test_task_id="task_1",  # the tool calls are this task's turn
         )
     )

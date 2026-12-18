@@ -39,8 +39,19 @@ from typing import Any, Mapping, Optional
 
 import pytest
 
-from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
-from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
+from access_control.authority_verifier import (
+    AuthorityTokenVerifier,
+    use_process_verifier,
+)
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentTurnExecutionState,
+)
+from custom_agents.deferred_message_runtime import (
+    DeferredInboxOwner,
+    DeferredMessageInbox,
+)
 from custom_agents.protocol1_control_work import DecodedTaskSteer, DecodedTaskStop
 from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
 from custom_agents.protocol1_delegation import build_task_progress_body
@@ -61,22 +72,26 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import Receiver
 from custom_messages.wire.kinds import PROTOCOL
 from custom_messages.wire.trust import sign_state
-from team_services.sessions import SESSION_LIFETIME, session_key
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
+from custom_transport.protocol1.identity import HostIdentity
+from custom_transport.protocol1.live import LiveHost, utc_now
 from protocol1_durable.durable_outbox import (
     STATUS_PENDING_SIGN,
     Protocol1DurableOutbox,
 )
-from custom_transport.protocol1.identity import HostIdentity
-from custom_transport.protocol1.live import LiveHost, utc_now
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.delegated_task_repository import DelegatedTaskRepository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from storage.runtime_state_repository import create_runtime_state_repository
 from storage.team_custody_repository import STATE_CLAIMED, STATE_COMPLETED
 from team_services.custody import CLOCK_SKEW_SECONDS, CONNECTED_CUSTODY_WINDOW_SECONDS
+from team_services.sessions import SESSION_LIFETIME, session_key
 from tests.test_live_delegation_custody import (
     ALICE_REF,
     LEAD_AGENT_ID,
@@ -433,7 +448,7 @@ async def test_live_worker_disconnect_outbox_resign_dedupe_and_reconnect_control
         )
         w1_agent_stub = SimpleNamespace(
             id=WORKER1_AGENT_ID,
-            _agent_host=SimpleNamespace(is_connected=True),
+            protocol1=AgentProtocol1Collaborators(agent_host=SimpleNamespace(is_connected=True)),
         )
         attach_reconnect_barrier(w1_agent_stub, w1_barrier)
         w1_plugin = ReconnectControlBarrierPlugin(w1_agent_stub)
@@ -677,18 +692,22 @@ async def test_live_late_work_adoption_and_non_holder_refusal_a5(
             named_agent_type="TeamArchitect",
             _work_ledger=lead_ledger,
             deferred_inbox=lead_deferred,
-            _logger=logging.getLogger("live.lead"),
-            _running_turns={},
-            _stop_reasons_by_task_id={},
-            _stop_reply_owner_counts={},
-            _processed_task_steering_ids=set(),
-            _pending_proactive_task_steering={},
-            _consumed_task_steering_ids={},
+            logger=logging.getLogger("live.lead"),
+            turn_execution=AgentTurnExecutionState(
+                running_turns={},
+                processed_task_steering_ids=set(),
+                pending_proactive_task_steering={},
+                consumed_task_steering_ids={},
+                interrupted_turn_sessions={},
+                pending_interrupt_responses={},
+            ),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(
+                stop_reasons_by_task_id={},
+                stop_reply_owner_counts={},
+            ),
             _guidance_pass_on_failures={},
-            _interrupted_turn_sessions={},
-            _pending_interrupt_responses={},
             paused=False,
-            _should_exit=asyncio.Event(),
+            should_exit=asyncio.Event(),
             main_lane_busy=False,
             task_manager=SimpleNamespace(
                 runtime_state_store=rt_repo,
@@ -742,7 +761,7 @@ async def test_live_late_work_adoption_and_non_holder_refusal_a5(
             return lead_bridge._replay_ledger.record_standalone(adm)
 
         lead_bridge._on_ledger_fact = _spy_ledger_fact
-        lead_agent._protocol1_work_bridge = lead_bridge
+        lead_agent.protocol1.work_bridge = lead_bridge
         await _run_in_stack(
             stack,
             lambda stop: lead_bridge.run(

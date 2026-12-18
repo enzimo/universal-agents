@@ -25,20 +25,39 @@ from uuid import uuid4
 
 import pytest
 
-from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
+from access_control.authority_verifier import (
+    AuthorityTokenVerifier,
+    set_process_verifier,
+)
 from access_control.people_directory import PeopleDirectory
 from access_control.task_identity import ScheduleRunLookup, resolve_task_identity
 from custom_agents import access_runtime, agent_requests
 from custom_agents.agent_requests import configure_process_host
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.scheduled_runtime import _fire_claimed_schedule
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, ScheduleManagementClass, SystemScheduleKind
+from custom_messages.enums import (
+    MessageMetaType,
+    ScheduleManagementClass,
+    SystemScheduleKind,
+)
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.encoding import b64url, canonical_bytes
 from custom_messages.wire.frame import body_model, verify_authority_token
@@ -455,9 +474,9 @@ class FakeSchedulerHost:
         agent = get_agent_ref()
         if agent is None:
             raise RuntimeError("No active agent or bound ScheduleOperations for in-process schedules.install.")
-        store = getattr(agent, "_schedule_store", None)
+        store = agent.stores.schedule_store
         if store is None:
-            raise RuntimeError("Active test agent has no _schedule_store.")
+            raise RuntimeError("Active test agent has no stores.schedule_store.")
         team_id = str(getattr(agent, "team_id", "") or authority.get("audience", {}).get("team") or self.team)
         storage = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
         people_store: Any = broker_people_store()
@@ -474,7 +493,7 @@ class FakeSchedulerHost:
             lambda: datetime.now(timezone.utc),
             logging.getLogger("test.team_schedules"),
             blobs=self.blob_store,
-            conversations=getattr(agent, "_conversation_store", None),
+            conversations=agent.stores.conversation_store,
             install_defaults=ScheduleInstallDefaults(
                 lead_agent_type=str(getattr(agent, "named_agent_type", None) or "TeamArchitect"),
                 response_route=response_route,
@@ -565,7 +584,9 @@ class FakeSchedulerHost:
                         team_id, sender_agent, seed_sched_id, person_ref=seed_person_ref
                     )
                 if needs_seed and seed_task_id:
-                    from custom_messages.wire.authority_bindings import is_schedule_permit_binding
+                    from custom_messages.wire.authority_bindings import (
+                        is_schedule_permit_binding,
+                    )
 
                     if not is_schedule_permit_binding(bound_id):
                         seed_test_task_custody(
@@ -695,7 +716,12 @@ def build_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamesp
         team_id=TEAM,
         is_team_lead=True,
         task_manager=tasks,
-        _schedule_store=store,
+        stores=AgentStoreRegistry(schedule_store=store),
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     worker = worker_agent(tasks, store, WORKER_ID)
     return SimpleNamespace(
@@ -722,17 +748,23 @@ def worker_agent(tasks: TaskManager, store: ScheduleStore, agent_id: str) -> Sim
         is_team_lead=False,
         named_agent_type=WORKER_TYPE,
         task_manager=tasks,
-        _schedule_store=store,
         schedule_workers={},
         paused=False,
         is_executing=True,  # queue the run instead of starting a model turn
         main_lane_busy=True,  # the main lane (runtime_hosting.agent_execution)
-        _should_exit=asyncio.Event(),
-        _pending_work_task=None,
-        _continue_pending_work=AsyncMock(),
-        _conversation_store=None,
-        _ensure_request_timezone=lambda meta, top_level_request: meta,
-        _logger=logging.getLogger("test.worker"),
+        should_exit=asyncio.Event(),
+        pending_work=AgentPendingWorkState(task=None),
+        turn_execution=AgentTurnExecutionState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+        continue_pending_work=AsyncMock(),
+        ensure_request_timezone=lambda meta, top_level_request: meta,
+        logger=logging.getLogger("test.worker"),
+        stores=AgentStoreRegistry(
+            schedule_store=store,
+            conversation_store=None,
+        ),
     )
     return worker
 
@@ -886,7 +918,7 @@ def access_agent(world, run) -> SimpleNamespace:
         access_role="worker",
         authorization_config={"enabled": True, "cedar_binary_path": str(CEDAR)},
         task_manager=world.tasks,
-        _schedule_store=world.store,
         instance_root=None,
         test_task_id=run.task.task_id,
+        stores=AgentStoreRegistry(schedule_store=world.store),
     )

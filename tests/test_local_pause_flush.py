@@ -26,6 +26,7 @@ import pytest
 
 from custom_agents import commit_flushes, task_steering_runtime
 from custom_agents import timed_waits as timed_waits_rules
+from custom_agents.agent_runtime_state import AgentTurnExecutionState
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
     TIMED_WAIT_BLOCKER,
@@ -131,9 +132,11 @@ async def test_a_setup_run_pause_is_on_disk_without_sending_anything(agent_proce
         team_id="team",
         named_agent_type="TeamArchitect",
         task_manager=manager,
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
-        _logger=logging.getLogger("test.local_pause_flush"),
+        turn_execution=AgentTurnExecutionState(
+            interrupted_turn_sessions={},
+            pending_interrupt_responses={},
+        ),
+        logger=logging.getLogger("test.local_pause_flush"),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
     )
     # A piece already waiting and no workflow: starting the run sends nothing.

@@ -24,10 +24,10 @@ NATS 2.15.3 server whose per-role user JWTs come directly from
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack, suppress
-from datetime import datetime, timedelta, timezone
 import json
 import logging
+from contextlib import AsyncExitStack, suppress
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -36,9 +36,10 @@ import nats
 import pytest
 
 from access_control.authority_verifier import AuthorityTokenVerifier
-from ua_kernel.person_roles import PERSON_ROLE_OWNER
 from access_control.people_directory import PeopleDirectory
-from assistant_gateway.application.delivery_presentation import GatewayDeliveryPresentation
+from assistant_gateway.application.delivery_presentation import (
+    GatewayDeliveryPresentation,
+)
 from assistant_gateway.application.delivery_projection import (
     GatewayDeliveryProjection,
     GatewayDeliveryProjectionSettings,
@@ -49,17 +50,22 @@ from assistant_gateway.application.manager_client import (
     GatewayManagerClientSettings,
 )
 from assistant_gateway.application.request_service import GatewayRequestService
-from runtime_settings.instance_config import GatewayInstanceConfig
-from ua_kernel.gateway_domain.protocol1_ports import GatewayTaskRequestDispatch
-from assistant_gateway.message_host import GATEWAY_RUNTIME, GatewayMessageHost, gateway_profile
+from assistant_gateway.message_host import (
+    GATEWAY_RUNTIME,
+    GatewayMessageHost,
+    gateway_profile,
+)
 from assistant_gateway.protocol1_work import (
     GatewayProtocol1WorkBridge,
     create_gateway_protocol1_work_bridge,
 )
-from storage.gateway_state_repository import create_gateway_state_repository
 from assistant_gateway.team_view_tasks import GatewayTeamViewTasks
-from tests.gateway_test_support import EmptyAttachments, SimpleIdGen
 from custom_agents.agent_host import LEAD_HOST_ROLES
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentTurnExecutionState,
+)
 from custom_agents.message_routing import (
     build_outgoing_meta,
     construct_header,
@@ -105,39 +111,58 @@ from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.frame import VerifiedFrame
-from storage.thread_record_sql import ThreadRecordChanges
 from custom_messages.wire.partitions import OWNED
-from custom_messages.wire.permissions import HostPlacement, host_permissions, roles_permissions
+from custom_messages.wire.permissions import (
+    HostPlacement,
+    host_permissions,
+    roles_permissions,
+)
 from custom_tools.providers.communication import notify_user
 from custom_tools.runtime_context import set_agent_ref, task_work
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from protocol1_durable.durable_outbox import sign_durable_frame
-from protocol1_durable.durable_receiver import DurableDelivery
 from custom_transport.protocol1.host_keys import load_authority_keys, load_host_keys
 from custom_transport.protocol1.host_partitions import draw_agent_id
-from custom_transport.protocol1.host_runtime import MessageHost, TEAM_SERVICES_RUNTIME
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME, MessageHost
 from custom_transport.protocol1.joining import HostProfile
 from custom_transport.protocol1.live import utc_now
+from custom_transport.protocol1.team_agents import TeamAgent
 from docker import message_hosts
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
-from ua_kernel.instance_layout import InstanceLayout
+from protocol1_durable.durable_outbox import sign_durable_frame
+from protocol1_durable.durable_receiver import DurableDelivery
+from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
+from storage.gateway_state_repository import create_gateway_state_repository
 from storage.objective_repository import create_objective_repository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+from storage.thread_record_sql import ThreadRecordChanges
 from team_services.process import serve_team
 from team_services.profile import TEAM_SERVICES_ROLES, team_services_profile
-from custom_transport.protocol1.team_agents import TeamAgent
 from team_services.team_view import TeamViewWriter
+from tests.gateway_test_support import EmptyAttachments, SimpleIdGen
 from tests.nats_operator_support import OperatorAccount
 from tests.own_nats_server import own_nats_server
 from tests.queue_limits_support import TEST_QUEUE_LIMITS
-from tests.test_live_message_contract import COUNT, TRANSPORT, Client, nats_server, role_document
+from tests.test_live_message_contract import (
+    COUNT,
+    TRANSPORT,
+    Client,
+    nats_server,
+    role_document,
+)
 from tests.test_live_team_services import DEFINITION, until_team_services_serve
+from ua_kernel.gateway_domain.protocol1_ports import GatewayTaskRequestDispatch
+from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.person_roles import PERSON_ROLE_OWNER
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -384,15 +409,15 @@ def _make_agent_harness(
         is_team_lead=is_lead,
         task_manager=task_manager,
         _team_view_reader=team_view_reader,
-        _protocol1_work_bridge=bridge,
+        protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
         _people_directory=people_repo,
-        _logger=logging.getLogger(f"test.live_p4s2.agent.{agent_id}"),
+        logger=logging.getLogger(f"test.live_p4s2.agent.{agent_id}"),
         authorization_config={"enabled": False},
         instance_config_path=str(tmp_path / "instance" / "instance_config.yaml"),
-        _runtime_loop=asyncio.get_running_loop(),
+        turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
         _process_host=host,
-        _should_exit=asyncio.Event(),
-        _owned_tasks=set(),
+        should_exit=asyncio.Event(),
+        pending_work=AgentPendingWorkState(owned_tasks=set()),
         _protocol1_default_edge=EDGE_ID,
     )
     return {
@@ -995,7 +1020,7 @@ async def test_live_operator_mode_hub_and_spoke_lifecycle_verified_sender_and_ze
             lead_fake_self = SimpleNamespace(
                 id=lead_id,
                 name="Lead Prime",
-                _logger=LOGGER,
+                logger=LOGGER,
                 _record_runtime_repair_anomaly=_capture_repair,
             )
 

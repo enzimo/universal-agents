@@ -1,4 +1,5 @@
 from custom_agents.task_operation_runtime import TaskOperationRuntime
+import logging
 import os
 import sys
 from pathlib import Path
@@ -11,6 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from runtime_settings.instance_config import GatewayInstanceConfig
 from config_loader import get_config, set_config
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 from custom_agents.schedule_store import ScheduleStore
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage, ScheduleTaskMemory
@@ -125,6 +127,8 @@ def _fake_agent(
         name=named_agent_type,
         named_agent_type=named_agent_type,
         team_id="test_team",
+        logger=logging.getLogger("test.notify_user_tool"),
+        stores=AgentStoreRegistry(),
         authorization_config={"enabled": False},
         memory_config=memory_config if memory_config is not None else {},
         instance_config_path=str(config_path),
@@ -276,7 +280,7 @@ def test_notify_user_records_scheduled_notification_in_memory(
     agent = _fake_agent(
         config_path, team_comms=team_comms, active_gateway_context=active_context
     )
-    agent._schedule_store = schedule_store
+    agent.stores.schedule_store = schedule_store
     set_agent_ref(agent)
     try:
         result = _notify(

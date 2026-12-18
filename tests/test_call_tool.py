@@ -20,7 +20,12 @@ from unittest.mock import patch
 import pytest
 from pydantic import BaseModel
 from strands import Agent, tool
-from strands.hooks import AfterToolCallEvent, BeforeToolCallEvent, HookProvider, HookRegistry
+from strands.hooks import (
+    AfterToolCallEvent,
+    BeforeToolCallEvent,
+    HookProvider,
+    HookRegistry,
+)
 from strands.models.model import Model
 from strands.types.tools import ToolContext
 
@@ -32,11 +37,15 @@ from custom_agents import access_runtime
 from custom_agents.access_runtime import AccessDecisionHook
 from custom_agents.activity_callbacks import ActivityPhaseCallbackHandler
 from custom_agents.default_tools import builtin_tool_catalog
-from custom_agents.filtered_tool_result_context import FilteredToolResultConversationManager
+from custom_agents.filtered_tool_result_context import (
+    FilteredToolResultConversationManager,
+)
 from custom_agents.runtime_guardrails import RuntimeGuardrailsPlugin
 from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor
 from custom_agents.tool_call_limits import ToolCallLimitCallbackHandler
 from custom_agents.tool_calling import CALL_TOOL_NAME, CallToolHook
+from custom_agents.tool_loading import LoadedTools, OnRequestToolHook
+from custom_agents.tool_script_runtime import check_call
 from custom_agents.tool_use_unwrap import (
     MAX_TOOL_NAME_CHARS,
     ResolvedCall,
@@ -45,8 +54,6 @@ from custom_agents.tool_use_unwrap import (
     resolve_tool_use,
     unwrap_tool_use,
 )
-from custom_agents.tool_loading import LoadedTools, OnRequestToolHook
-from custom_agents.tool_script_runtime import check_call
 from custom_agents.turn_work_notes import tool_calls_from_messages
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
@@ -147,14 +154,26 @@ def _make_ua_agent(
         task_archive_repository=SimpleNamespace(get_archived_task=lambda *_a, **_k: None),
     )
     bind_task("task-1")
+    from custom_agents.agent_runtime_state import (
+        AgentProtocol1Collaborators,
+        AgentRuntimeHousekeepingState,
+        AgentTurnExecutionState,
+        AgentWorkerPoolState,
+    )
+
     ua = SimpleNamespace(
         id=f"agent-{agent_type}",
         named_agent_type=agent_type,
         team_id=TEAM,
         is_team_lead=lead,
+        logger=logging.getLogger(f"test.{agent_type}"),
         access_role="team_lead" if lead else "worker",
         authorization_config={"enabled": enabled, "cedar_binary_path": str(BINARY)},
         task_manager=task_manager,
+        turn_execution=AgentTurnExecutionState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
         instance_root=None,
         work_id=signed.bound_to.request_id,
         tool_filter={"tool_presentation": mode, **(tool_filter or {})},
@@ -194,9 +213,13 @@ def _build_agent(
             resolve_name=group_target_resolver(ua_agent),
         ),
     )
+    from custom_agents.agent_runtime_state import AgentStrandsRuntimeState
+
     parts.agent = inner
-    ua_agent._strands_parts = parts
-    ua_agent._strands_agent = inner
+    if not hasattr(ua_agent, "strands_runtime"):
+        ua_agent.strands_runtime = AgentStrandsRuntimeState()
+    ua_agent.strands_runtime.strands_parts = parts
+    ua_agent.strands_runtime.strands_agent = inner
     return inner, parts
 
 
@@ -859,10 +882,10 @@ def test_c06_call_tool_hook_is_first_before_tool_call_callback_on_built_agent(
             "tool_presentation": TOOL_PRESENTATION_INDEX,
         }
     )
-    with patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=ScriptedStepsModel([])):
+    with patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=ScriptedStepsModel([])):
         agent = create_strands_agent(config)
     try:
-        entries = agent._strands_agent.hooks._registered_callbacks[BeforeToolCallEvent]
+        entries = agent.strands_runtime.strands_agent.hooks._registered_callbacks[BeforeToolCallEvent]
         assert entries, "expected BeforeToolCallEvent callbacks on built agent"
         first_cb = entries[0].callback
         assert isinstance(getattr(first_cb, "__self__", None), CallToolHook), (
@@ -1365,7 +1388,11 @@ def test_c09_call_tool_wait_pauses_resumes_once_and_records_wait_in_ledger(
         WAIT_TOOL_NAME,
         WaitLedger,
     )
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.routing_v1 import (
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType
     from runtime_settings.timed_waits import TimedWaitLimits
@@ -1388,7 +1415,7 @@ def test_c09_call_tool_wait_pauses_resumes_once_and_records_wait_in_ledger(
     ua = _make_ua_agent(storage, agent_type="WebResearchAgent", lead=False, mode=TOOL_PRESENTATION_INDEX_AND_SCRIPTS)
     ua.task_manager = mgr
     ua.timed_wait_limits = TimedWaitLimits()
-    ua._scheduler_wake = SimpleNamespace(count=0, set=lambda: None)
+    ua.pending_work.scheduler_wake = SimpleNamespace(count=0, set=lambda: None)
     bind_task("task-wait-1")
 
     inner, parts = _build_agent(
@@ -1617,6 +1644,7 @@ def test_c06_streaming_unwrapper_and_callbacks_stay_fast_on_100kb_stream(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import time
+
     from custom_agents.tool_use_unwrap import StreamingToolUseUnwrapper
 
     payload_text = "x" * 100_000
@@ -1753,7 +1781,9 @@ def test_f3_narrowed_group_id_through_call_tool_runs_changes_first_and_stops_sib
 def test_f4_readers_record_real_function_name_for_single_function_and_narrowed_group_ids() -> None:
     """F4: work notes, limit handler, activity trail, and filtered-result naming store the real function, not the group id."""
 
-    from custom_agents.filtered_tool_result_context import FilteredToolResultConversationManager
+    from custom_agents.filtered_tool_result_context import (
+        FilteredToolResultConversationManager,
+    )
     from custom_agents.tool_loading import group_target_resolver
 
     # 1. Catalog single-function group id (fn:wait -> wait) without needing an explicit agent resolver.

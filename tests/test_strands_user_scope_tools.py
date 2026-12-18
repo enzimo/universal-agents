@@ -38,7 +38,7 @@ class _FakeTaskManager:
 
         self.operations_runtime = TaskOperationRuntime()
         self._canonical_user_id = canonical_user_id
-        self._db_path = "task_history.db"
+        self.db_path = "task_history.db"
         # Signed once, as the gateway signs a request: every call is the same request.
         self.task_context = (
             signed_task_token(canonical_user_id, team_id=TEAM, roles=("member",), root_task_id=self.current_task_id)
@@ -77,7 +77,13 @@ class _FakeAgent:
     test_task_id = _FakeTaskManager.current_task_id
 
     def __init__(self, db_path: Path, canonical_user_id: str) -> None:
-        self._pinned_memory_repository = SqlitePinnedMemoryRepository(str(db_path))
+        from custom_agents.agent_runtime_state import AgentStoreRegistry
+        import logging
+
+        self.logger = logging.getLogger("test.user_scope_tools")
+        self.stores = AgentStoreRegistry(
+            pinned_memory_repository=SqlitePinnedMemoryRepository(str(db_path)),
+        )
         self.task_manager = _FakeTaskManager(canonical_user_id)
         self.task_manager.storage_settings = resolve_storage_settings(
             {"backend": "sqlite", "sqlite": {"path": str(db_path)}}
@@ -129,15 +135,15 @@ def _agent_with_conversation_owner(
     conversation_owner: str,
 ):
     agent = _FakeAgent(tmp_path / "memory.db", current_owner)
-    agent._conversation_store = SimpleNamespace(
+    agent.stores.conversation_store = SimpleNamespace(
         get_thread=lambda conversation_id: {
             "conversation_id": conversation_id,
             "owner_canonical_user_id": conversation_owner,
             "team_id": agent.team_id,
         }
     )
-    agent._conversation_compactor = MagicMock()
-    agent._conversation_compactor.compact_if_needed.return_value = SimpleNamespace(
+    agent.stores.conversation_compactor = MagicMock()
+    agent.stores.conversation_compactor.compact_if_needed.return_value = SimpleNamespace(
         compacted=True
     )
     return agent
@@ -158,7 +164,7 @@ def test_compact_conversation_context_hides_cross_owner_conversation(
     )
 
     assert payload == {"error": "Conversation conversation_private not found"}
-    agent._conversation_compactor.compact_if_needed.assert_not_called()
+    agent.stores.conversation_compactor.compact_if_needed.assert_not_called()
 
 
 def test_compact_conversation_context_authorizes_private_update(tmp_path: Path) -> None:
@@ -179,4 +185,4 @@ def test_compact_conversation_context_authorizes_private_update(tmp_path: Path) 
 
     assert payload["conversation_id"] == "conversation_owned"
     assert authorize.call_args.kwargs["action"] == PRIVATE_UPDATE
-    agent._conversation_compactor.compact_if_needed.assert_called_once()
+    agent.stores.conversation_compactor.compact_if_needed.assert_called_once()

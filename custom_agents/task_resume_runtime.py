@@ -75,7 +75,7 @@ async def _resume_task_with_directive(self: Any, parent_task_info: TaskInfo, dir
                 await self._complete_task_and_schedule_aar_review(
                     parent_task_id, datetime.now(timezone.utc).isoformat()
                 )
-                self._logger.info("[%s] Task %s is now marked as COMPLETED", self.id, parent_task_id)
+                self.logger.info("[%s] Task %s is now marked as COMPLETED", self.id, parent_task_id)
     finally:
         if not shutdown_cancelled:
             from custom_agents.lead_steering_runtime import maybe_run_post_steering_turn_check

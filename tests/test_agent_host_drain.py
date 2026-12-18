@@ -127,7 +127,7 @@ async def test_a_process_whose_join_is_refused_for_another_contract_does_not_ask
     process.holds_work = agents.holds_work  # type: ignore[assignment]
     process.drain_poll_seconds = 0.01
     process.loop = asyncio.get_running_loop()
-    process._joined, process._stop = asyncio.Event(), asyncio.Event()
+    process.joined_event, process.stop_event = asyncio.Event(), asyncio.Event()
 
     class _Refused:
         live = None

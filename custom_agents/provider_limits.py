@@ -98,7 +98,7 @@ async def handle_delegated_provider_limit(agent: Any, *, task_info: Any, error: 
     try:
         await run(partial(_record_event, agent, task_id=task_id, status_code=status_code))
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "Could not record a provider-limit event. event=provider_limit_event_failed "
             "agent_id=%s task_id=%s",
             agent.id,
@@ -113,7 +113,7 @@ async def handle_delegated_provider_limit(agent: Any, *, task_info: Any, error: 
             status_code=status_code,
             attempts=waited,
         )
-        agent._logger.error(
+        agent.logger.error(
             "The model provider kept refusing calls; the delegated task fails as provider-limited. "
             "event=provider_limit_retries_exhausted agent_id=%s task_id=%s retries=%s provider=%s "
             "model=%s status_code=%s",
@@ -131,8 +131,8 @@ async def handle_delegated_provider_limit(agent: Any, *, task_info: Any, error: 
         ) from error
     delay = min(settings.cooldown_seconds * (2**waited), settings.max_cooldown_seconds)
     retry_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
-    agent._provider_cooldown_until = time.monotonic() + delay
-    agent._provider_cooldown = {
+    agent.pending_work.provider_cooldown_until = time.monotonic() + delay
+    agent.pending_work.provider_cooldown = {
         "provider": getattr(agent, "model_provider", None),
         "model_id": getattr(agent, "model_id", None),
         "until_utc": retry_at.isoformat(),
@@ -158,8 +158,8 @@ async def handle_delegated_provider_limit(agent: Any, *, task_info: Any, error: 
         },
     )
     await run(agent.task_manager.update_main_task_state, task_id, ProgressState.PAUSED, now_ts)
-    await agent._schedule_provider_cooldown_retry(task_info=task_info, retry_at=retry_at)
-    agent._logger.warning(
+    await agent.schedule_provider_cooldown_retry(task_info=task_info, retry_at=retry_at)
+    agent.logger.warning(
         "The model provider refused calls; the worker waits before retrying its task and "
         "takes no new work. event=provider_limit_cooldown agent_id=%s agent_type=%s task_id=%s "
         "retry=%s delay_seconds=%s status_code=%s",

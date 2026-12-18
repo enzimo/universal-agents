@@ -296,7 +296,7 @@ class AgentInstantiationService:
         self.repository = AgentLaunchRepository(agent.task_manager.storage_settings)
 
     def resolve_definition(self, agent_type: str) -> dict[str, Any]:
-        runtime = self.agent._local_team_runtime
+        runtime = self.agent.protocol1.local_team_runtime
         if runtime is None:
             raise ValueError(LOCAL_LAUNCHER_UNAVAILABLE)
         definition = runtime.resolve_definition(agent_type)
@@ -417,7 +417,7 @@ class AgentInstantiationService:
             # registered workers consume capacity for the local launch policy.
             external = tuple(
                 (status.self_id, status.named_agent_type)
-                for status in self.agent._local_team_runtime.local_workers(self.agent.team_id)
+                for status in self.agent.protocol1.local_team_runtime.local_workers(self.agent.team_id)
             )
             record, created = self.repository.reserve(
                 launch,
@@ -442,7 +442,7 @@ class AgentInstantiationService:
                 if source == "pool":
                     self.validate_pool_start(agent_type)
                 result: AgentLaunchResultV1 = (
-                    self.agent._local_team_runtime.spawn_agent(
+                    self.agent.protocol1.local_team_runtime.spawn_agent(
                         agent_type,
                         self.agent.team_id,
                         launch=record,
@@ -462,7 +462,7 @@ class AgentInstantiationService:
                 )
             except Exception:
                 self._fail_start(record, CONSTRUCTION_FAILED)
-                self.agent._logger.exception(
+                self.agent.logger.exception(
                     "Worker construction failed",
                     extra={"launch_id": launch_id, "named_agent_type": agent_type},
                 )
@@ -528,7 +528,7 @@ class AgentInstantiationService:
     def _refused_while_draining(self, agent_type: str, source: str, request_id: str) -> AgentLaunchResultV1:
         """No agent starts in a process that runs another message contract (``custom_agents.contract_drain``)."""
 
-        self.agent._logger.warning(
+        self.agent.logger.warning(
             "An agent start was refused: this process runs another message contract than its installation and "
             "takes no new work. event=agent_launch_refused_other_contract agent_type=%s source=%s request_id=%s",
             agent_type, source, request_id,
@@ -543,7 +543,7 @@ class AgentInstantiationService:
 
         if binding is None or occurrence_id is None:
             raise PermissionError(SCHEDULE_LAUNCH_NEEDS_BINDING)
-        store = self.agent._schedule_store
+        store = self.agent.stores.schedule_store
         if bool(
             current_launch_config(self.agent).get("authorization.enabled", False)
         ) != bool(self.agent.authorization_config.get("enabled", False)):
@@ -776,7 +776,7 @@ def start_reason_kind(reason: str | None) -> str:
 def update_runtime_launch(
     agent: Any, *, state: AgentLaunchState, reason: str | None = None
 ) -> None:
-    record = agent._worker_launch
+    record = agent.protocol1.worker_launch
     if record is None:
         return
     repository = AgentLaunchRepository(agent.task_manager.storage_settings)
@@ -800,10 +800,10 @@ def update_runtime_launch(
         if launch_definition_digest(definition) != record.definition_digest:
             raise LaunchConflict(DEFINITION_CHANGED_DURING_STARTUP)
         if record.source == "schedule":
-            binding = agent._schedule_store.worker_records.get_binding(
+            binding = agent.stores.schedule_store.worker_records.get_binding(
                 record.schedule_id, team_id=agent.team_id
             )
-            schedule = agent._schedule_store.get_scheduled_message(record.schedule_id)
+            schedule = agent.stores.schedule_store.get_scheduled_message(record.schedule_id)
             if (
                 binding is None
                 or not binding.policy.enabled
@@ -824,7 +824,7 @@ def update_runtime_launch(
     changes: dict[str, Any] = {"ready_at_utc": utc_now()} if state == AgentLaunchState.READY else {}
     if reason is not None:
         changes["reason"] = reason
-    agent._worker_launch = repository.update(current, state=state, **changes)
+    agent.protocol1.worker_launch = repository.update(current, state=state, **changes)
 
 
 def log_failed_start(
@@ -879,20 +879,20 @@ def record_worker_exit(
     reason counts (``counts_as_failed_start``) and waits before the next start.
     """
 
-    if agent._worker_ready:
+    if agent.protocol1.worker_ready:
         update_runtime_launch(agent, state=AgentLaunchState.RETIRED)
         return
-    if agent._worker_launch is None:
+    if agent.protocol1.worker_launch is None:
         return
     reason = stopped_because or start_failure_reason(crash)
     update_runtime_launch(agent, state=AgentLaunchState.FAILED, reason=reason)
-    log_failed_start(agent._worker_launch, reason)
+    log_failed_start(agent.protocol1.worker_launch, reason)
 
 
 def renew_runtime_launch(agent: Any) -> None:
-    record = getattr(agent, "_worker_launch", None)
+    record = agent.protocol1.worker_launch
     if record is None:
         return
-    agent._worker_launch = AgentLaunchRepository(
+    agent.protocol1.worker_launch = AgentLaunchRepository(
         agent.task_manager.storage_settings
     ).renew(record, lease_seconds=current_worker_limits(agent).lease_seconds)

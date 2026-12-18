@@ -19,8 +19,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from live_nats_client import resolve_live_transport_settings
 
-from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.store import GatewayStateStore
 from custom_agents.structured_llm_messages import (
@@ -31,13 +31,16 @@ from custom_agents.structured_llm_messages import (
 )
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.contracts.routing_v1 import MessageHeader
+from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.enums import MessageMetaType, TaskSteeringStatus, TaskSteeringType
 from id_generation import new_id
-from live_nats_client import resolve_live_transport_settings
-from tests.test_live_multi_agent_state_boundaries import _agent, _start_agent, _stop_agents
-
+from runtime_settings.instance_config import GatewayInstanceConfig
+from tests.test_live_multi_agent_state_boundaries import (
+    _agent,
+    _start_agent,
+    _stop_agents,
+)
 
 pytestmark = [
     pytest.mark.asyncio,
@@ -208,7 +211,9 @@ class _Team:
             attempts: int | None = None,
         ) -> dict[str, object]:
             if kind == "tasks.steer":
-                from assistant_gateway.application.team_commands import TeamServicesNoAnswer
+                from assistant_gateway.application.team_commands import (
+                    TeamServicesNoAnswer,
+                )
 
                 held_rec = gateway.request_repository.get_held_guidance(request_id) if request_id else None
                 target_corr = held_rec.target_correlation_id if held_rec is not None else None
@@ -317,7 +322,10 @@ async def _team(
     pool_types: tuple[str, ...] = (),
     enable_custody: bool = True,
 ) -> AsyncIterator[_Team]:
-    from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
+    from access_control.authority_verifier import (
+        AuthorityTokenVerifier,
+        use_process_verifier,
+    )
     from tests.broker_access_support import broker_people_store, broker_trust_store
     from tests.live_protocol1_work_support import (
         delete_live_protocol1_streams,
@@ -349,7 +357,7 @@ async def _team(
             AuthorityTokenVerifier(trust=broker_trust_store, people=broker_people_store())
         ),
         patch("custom_agents.strands_agent.Agent", return_value=lead_model),
-        patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=MagicMock()),
+        patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=MagicMock()),
     ):
         lead = _agent(
             agent_id=manager_id,
@@ -364,7 +372,7 @@ async def _team(
         config_path = tmp_path / "instance.yaml"
         config.save(config_path)
         lead.instance_config_path = str(config_path)
-        js = lead._ensure_nats_transport_adapter()._js
+        js = lead.ensure_nats_transport_adapter()._js
         created_streams = await ensure_live_protocol1_streams(
             js, team_id, agent_ids=[manager_id], pool_types=pool_types, create_team_view=enable_custody
         )

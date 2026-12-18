@@ -172,7 +172,7 @@ def _agent(
         skills_dir=str(config.workspace_path / "skills"),
         additional_skill_directories=[],
         plugins=[],
-        _refresh_skills_plugins=lambda force=False: refreshed.update(value=force),
+        refresh_skills_plugins=lambda force=False: refreshed.update(value=force),
         _test_refreshed=refreshed,
     )
 

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,6 +40,15 @@ from access_control.entities import PersonPrincipal
 from tests.task_work_support import bind_task
 from custom_agents import access_runtime
 from custom_agents.access_runtime import AccessDecisionHook
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.default_tools import builtin_tool_catalog
 from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor
 from custom_messages.contracts.access_v2 import (
@@ -171,6 +181,14 @@ def worker(storage: Any, *, person: PersonPrincipal = OWNER, task_id: str = "tas
         task_manager=task_manager,
         instance_root=None,
         work_id=signed.bound_to.request_id,
+        logger=logging.getLogger(f"test.{WORKER_TYPE}"),
+        stores=AgentStoreRegistry(),
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(),
+        strands_runtime=AgentStrandsRuntimeState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
 

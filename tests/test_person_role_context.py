@@ -41,7 +41,7 @@ def _agent_and_meta(tmp_path: Path, *, roles: tuple[str, ...] | None, lead: bool
         task_manager=TaskManager(db_path=str(tmp_path / "manager.db")),
         authorization_config={"enabled": False},
         instance_root=None,
-        _logger=logging.getLogger("test"),
+        logger=logging.getLogger("test"),
     )
     return agent, meta
 

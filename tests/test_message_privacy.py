@@ -8,9 +8,18 @@ import pytest
 import test_activity_collector
 from aiohttp import encode_basic_auth, web
 from aiohttp.test_utils import TestClient, TestServer
+from test_gateway_website_app import (
+    InternalWebsiteInteractiveApp,
+    _config,
+    _FakeGateway,
+)
 
 from assistant_gateway.http_activity_source import HttpGatewayActivitySource
-from tests.telemetry_support import RunningTelemetryCollector
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentWorkerPoolState,
+)
 from custom_agents.instance_delivery_context import render_delivery_settings_context
 from custom_agents.prompt_context_sanitization import render_incoming_message_summary
 from custom_messages.contracts.routing_v1 import (
@@ -20,11 +29,7 @@ from custom_messages.contracts.routing_v1 import (
 )
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
 from custom_messages.enums import MessageMetaType
-from test_gateway_website_app import (
-    InternalWebsiteInteractiveApp,
-    _config,
-    _FakeGateway,
-)
+from tests.telemetry_support import RunningTelemetryCollector
 
 collector_config = test_activity_collector.collector_config
 
@@ -134,11 +139,13 @@ async def test_generated_failure_replies_do_not_copy_private_history(
         team_id="team_test",
         named_agent_type="TeamArchitect",
         named_agent_type_queue_map={},
-        _agent_id_by_name={},
-        _logger=logging.getLogger("test.reply.privacy"),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),
+        logger=logging.getLogger("test.reply.privacy"),
         _record_runtime_repair_anomaly=lambda *args, **kwargs: None,
         _extract_team_id_from_routing_value=lambda _: None,
         team_comms=SimpleNamespace(send_message=AsyncMock()),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
     )
     monkeypatch.setattr(
         module, "build_outgoing_meta", AsyncMock(return_value=MessageMeta())
@@ -173,7 +180,7 @@ async def test_generated_failure_replies_do_not_copy_private_history(
             agent, **args, trigger=RecoverablePauseTrigger.PROVIDER_OVERLOADED
         )
     else:
-        await module.UniversalAgent._send_task_error_response(agent, **args)
+        await module.UniversalAgent.send_task_error_response(agent, **args)
     reply = agent.team_comms.send_message.await_args.kwargs["message"].msg_content
     assert not reply.task_plan
     assert "Private" not in reply.model_dump_json()

@@ -60,9 +60,9 @@ def _verifier_for(agent: Any) -> AuthorityTokenVerifier:
 def _schedule_store(agent: Any) -> Any:
     """The agent's schedule store, opened on first use when the agent opens it lazily; None without one."""
 
-    store = getattr(agent, "_schedule_store", None)
-    if store is None and callable(getattr(agent, "_ensure_schedule_store", None)):
-        store = agent._ensure_schedule_store()
+    store = agent.stores.schedule_store
+    if store is None and callable(agent.ensure_schedule_store):
+        store = agent.ensure_schedule_store()
     return store
 
 

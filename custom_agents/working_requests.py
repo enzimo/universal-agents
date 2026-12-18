@@ -90,7 +90,7 @@ def working_request_ids(agent: Any) -> tuple[str, ...]:
     """The person's requests the agent's model turns run for now, in turn order, each once."""
 
     # The agent's running turns (``custom_agents.turn_registry``); an agent built without a runtime has none.
-    turns = getattr(agent, "_running_turns", None) or {}
+    turns = agent.turn_execution.running_turns or {}
     ids = (getattr(work, "request_task_id", None) for work in list(turns.values()))
     return tuple(dict.fromkeys(item for item in ids if item))
 

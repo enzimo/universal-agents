@@ -11,11 +11,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
 from custom_agents.delegated_work_runtime import send_rejection_claim, send_task_claim
 from custom_agents.pending_report_runtime import (
     _blob_owner_for_task,
     run_holder_cutoff_pass,
 )
+from custom_agents.runtime_state_store import RuntimeStateStore
 from custom_agents.task_operation_runtime import TaskOperationRuntime
 from custom_agents.work_ledger import WorkLedger
 from custom_messages.contracts.access_v2 import ScheduleRunIdentityV1
@@ -28,7 +30,6 @@ from custom_messages.contracts.routing_v1 import (
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
-from custom_agents.runtime_state_store import RuntimeStateStore
 from custom_transport.protocol1.blobs import BlobOwner
 from storage.work_ledger_sql import WorkLedgerChanges, WorkLedgerTaskUpsert
 
@@ -66,7 +67,7 @@ async def test_send_task_claim_and_rejection_claim_skip_manager_escalation(monke
         name="Lead",
         team_id="team_ua",
         named_agent_type="TeamArchitect",
-        _logger=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None),
+        logger=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None),
         task_manager=SimpleNamespace(
             operations_runtime=ops,
             get_task_info=lambda _tid: None,
@@ -244,10 +245,10 @@ async def test_run_holder_cutoff_pass_awaits_task_info_skips_escalation_and_uses
         team_id="team_ua",
         task_manager=tm,
         _work_ledger=ledger,
-        _protocol1_work_bridge=SimpleNamespace(
+        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(
             _blob_store=blobs,
             send_task_progress=_send_task_progress,
-        ),
+        )),
         checkpoint_interval_seconds=60,
     )
 

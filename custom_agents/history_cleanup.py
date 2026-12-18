@@ -169,7 +169,7 @@ def _require_own_schedule(agent: Any, person_id: str) -> None:
     schedule_id = getattr(context, "schedule_id", None) if context is not None else None
     if not schedule_id:
         return
-    store = agent._ensure_schedule_store()
+    store = agent.ensure_schedule_store()
     schedule = store.get_scheduled_message(str(schedule_id))
     if (
         schedule is None
@@ -674,7 +674,7 @@ class HistoryCleanupService:
 
 
 def _artifacts_dir(agent: Any) -> Path | None:
-    folder = getattr(getattr(agent, "_conversation_store", None), "_artifacts_dir", None)
+    folder = getattr(agent.stores.conversation_store, "_artifacts_dir", None)
     return Path(folder) if folder else None
 
 
@@ -737,7 +737,7 @@ def carry_out_manager_part(agent: Any, order: HistoryCleanupOrder) -> dict[str, 
 def _forget_vectors(agent: Any, case_memory_ids: list[str]) -> None:
     if not case_memory_ids:
         return
-    repository = getattr(agent, "_memory_graph_repository", None)
+    repository = agent.stores.memory_graph_repository
     forget = getattr(repository, "forget_case_memory_vectors", None)
     if not callable(forget):
         logger.warning(

@@ -54,6 +54,7 @@ from typing import Any
 
 from runtime_hosting.agent_execution import MAIN_LANE
 from runtime_hosting.turn_context import detached_context
+from ua_kernel.agent_roles import AgentPendingWorkHost
 
 
 FAILURE_RETRY_FIRST_SECONDS = 5.0
@@ -64,30 +65,30 @@ class AgentStopping(RuntimeError):
     """Work was refused because the agent is stopping."""
 
 
-def schedule_pending_work(agent: Any) -> None:
+def schedule_pending_work(agent: AgentPendingWorkHost) -> None:
     """Record a wake-up and make sure the retained drain runs.
 
     A paused agent records nothing: ``resume`` wakes the drain. Once the agent
     is stopping nothing starts.
     """
-    if agent.paused or agent._should_exit.is_set():
+    if agent.paused or agent.should_exit.is_set():
         return
-    agent._pending_work_requested = True
-    pending = agent._pending_work_task
+    agent.pending_work.requested = True
+    pending = agent.pending_work.task
     if pending is None or pending.done():
-        agent._pending_work_task = asyncio.create_task(
+        agent.pending_work.task = asyncio.create_task(
             _drain_pending_work(agent), name=f"pending-work:{agent.id}", context=detached_context()
         )
     schedule_parallel_lanes(agent)
 
 
-def schedule_parallel_lanes(agent: Any) -> None:
+def schedule_parallel_lanes(agent: AgentPendingWorkHost) -> None:
     """Make sure the retained pass that starts parallel lane workers runs (module docstring)."""
     if not getattr(getattr(agent, "task_manager", None), "parallel_lanes_enabled", False):
         return
-    if agent.paused or agent._should_exit.is_set():
+    if agent.paused or agent.should_exit.is_set():
         return
-    state = agent._parallel_lanes
+    state = agent.turn_execution.parallel_lanes
     state.requested = True
     pending = state.task
     if pending is None or pending.done():
@@ -96,15 +97,15 @@ def schedule_parallel_lanes(agent: Any) -> None:
         )
 
 
-async def _start_parallel_lanes(agent: Any) -> None:
+async def _start_parallel_lanes(agent: AgentPendingWorkHost) -> None:
     """Run passes while a wake-up is recorded; a failed pass is retried after a delay."""
-    state = agent._parallel_lanes
-    while state.requested and not (agent.paused or agent._should_exit.is_set()):
+    state = agent.turn_execution.parallel_lanes
+    while state.requested and not (agent.paused or agent.should_exit.is_set()):
         state.requested = False
         try:
-            await agent._start_parallel_lanes()
+            await agent.start_parallel_lanes()
         except Exception:
-            agent._logger.exception(
+            agent.logger.exception(
                 "Starting parallel lanes failed; trying again in %.0f s. "
                 "event=parallel_lanes_start_failed agent_id=%s",
                 FAILURE_RETRY_FIRST_SECONDS,
@@ -114,14 +115,14 @@ async def _start_parallel_lanes(agent: Any) -> None:
             return
 
 
-def retry_lane_after_failure(agent: Any, lane: str) -> float:
+def retry_lane_after_failure(agent: AgentPendingWorkHost, lane: str) -> float:
     """Keep a parallel lane whose waiting work failed from starting again before a backoff delay."""
-    state = agent._parallel_lanes
+    state = agent.turn_execution.parallel_lanes
     failures: int = state.failures.get(lane, 0) + 1
     state.failures[lane] = failures
     delay = min(FAILURE_RETRY_MAX_SECONDS, FAILURE_RETRY_FIRST_SECONDS * 2.0 ** min(failures - 1, 16))
     state.retry_after[lane] = asyncio.get_running_loop().time() + delay
-    agent._logger.warning(
+    agent.logger.warning(
         "Work waiting in a parallel request's lane failed and was kept; the lane tries again in %.0f s. "
         "event=parallel_lane_retry_scheduled agent_id=%s lane=%s failures=%s",
         delay,
@@ -133,75 +134,75 @@ def retry_lane_after_failure(agent: Any, lane: str) -> float:
     return delay
 
 
-async def _drain_pending_work(agent: Any) -> None:
+async def _drain_pending_work(agent: AgentPendingWorkHost) -> None:
     """Run passes while a wake-up is recorded."""
-    while agent._pending_work_requested and not (agent.paused or agent._should_exit.is_set()):
+    while agent.pending_work.requested and not (agent.paused or agent.should_exit.is_set()):
         if agent.main_lane_busy:
             return  # the holder's release starts the next pass
-        agent._pending_work_requested = False
+        agent.pending_work.requested = False
         if not await _run_pass(agent):
             return
 
 
-async def _run_pass(agent: Any) -> bool:
+async def _run_pass(agent: AgentPendingWorkHost) -> bool:
     """Run one pass; False ends the drain.
 
     A pass that fails, or ends on a waiting message that failed and was kept,
     ends the drain and is retried after a backoff delay (module docstring).
     """
     try:
-        finished = await agent._continue_pending_work()
+        finished = await agent.continue_pending_work()
     except Exception:
         delay = _retry_after_failure(agent)
-        agent._logger.exception(
+        agent.logger.exception(
             "Pending task processing failed; the queue drain tries again in %.0f s. "
             "event=pending_work_failed agent_id=%s failures=%s",
             delay,
             agent.id,
-            agent._pending_work_failures,
+            agent.pending_work.failures,
         )
         return False
     if not finished:
         delay = _retry_after_failure(agent)
         message_id, task_id = _first_waiting_message(agent)
-        agent._logger.warning(
+        agent.logger.warning(
             "A waiting message failed and was kept; the queue drain tries again in %.0f s. "
             "event=pending_work_retry_scheduled agent_id=%s message_id=%s task_id=%s failures=%s",
             delay,
             agent.id,
             message_id,
             task_id,
-            agent._pending_work_failures,
+            agent.pending_work.failures,
         )
         return False
-    agent._pending_work_failures = 0
+    agent.pending_work.failures = 0
     if agent.main_lane_busy:
         # Another holder took the slot before this pass made all its checks;
         # its release starts the next pass.
-        agent._pending_work_requested = True
+        agent.pending_work.requested = True
         return False
     return True
 
 
-def _retry_after_failure(agent: Any) -> float:
+def _retry_after_failure(agent: AgentPendingWorkHost) -> float:
     """Arm the one backoff retry for a failed pass and return its delay.
 
     Only the retry, or a new wake-up, runs the next pass: a wake-up the failing
     handler recorded is dropped, so a slot release cannot retry it early.
     """
-    failures: int = agent._pending_work_failures + 1
-    agent._pending_work_failures = failures
+    failures: int = agent.pending_work.failures + 1
+    agent.pending_work.failures = failures
     delay = min(FAILURE_RETRY_MAX_SECONDS, FAILURE_RETRY_FIRST_SECONDS * 2.0 ** min(failures - 1, 16))
-    agent._pending_work_requested = False
-    previous = agent._pending_work_retry
+    agent.pending_work.requested = False
+    previous = agent.pending_work.retry
     if previous is not None:
         previous.cancel()
-        agent._pending_work_timers.discard(previous)
-    agent._pending_work_retry = wake_pending_work_after(agent, delay)
+        agent.pending_work.timers.discard(previous)
+    agent.pending_work.retry = wake_pending_work_after(agent, delay)
     return delay
 
 
-def _first_waiting_message(agent: Any) -> tuple[str | None, str | None]:
+def _first_waiting_message(agent: AgentPendingWorkHost) -> tuple[str | None, str | None]:
     """Message and task id of the first waiting message: the one a failed pass kept."""
     waiting = agent.deferred_inbox.messages
     if not waiting:
@@ -210,7 +211,7 @@ def _first_waiting_message(agent: Any) -> tuple[str | None, str | None]:
     return envelope.msg_header.message_id, getattr(envelope.msg_content, "task_id", None)
 
 
-def wake_after_slot_release(agent: Any, owner: asyncio.Task[Any], lane: str = MAIN_LANE) -> None:
+def wake_after_slot_release(agent: AgentPendingWorkHost, owner: asyncio.Task[Any], lane: str = MAIN_LANE) -> None:
     """An execution lane's release callback: run a recorded wake-up after another holder.
 
     A parent resume or the scheduler's orphaned-slot check may hold the main
@@ -222,22 +223,22 @@ def wake_after_slot_release(agent: Any, owner: asyncio.Task[Any], lane: str = MA
     """
     if lane != MAIN_LANE:
         schedule_parallel_lanes(agent)
-    if owner is agent._pending_work_task or not agent._pending_work_requested:
+    if owner is agent.pending_work.task or not agent.pending_work.requested:
         return
     schedule_pending_work(agent)
 
 
-def wake_scheduler(agent: Any) -> None:
+def wake_scheduler(agent: AgentPendingWorkHost) -> None:
     """Wake the agent's scheduler loop from a tool's worker thread or from the agent loop.
 
     ``asyncio.Event`` is not thread-safe, so from another thread the event is
     set on the agent loop. Without a running agent loop no scheduler waits on
     the event and nothing can race with setting it directly.
     """
-    wake = getattr(agent, "_scheduler_wake", None)
+    wake = agent.pending_work.scheduler_wake
     if wake is None:
         return
-    runtime_loop = getattr(agent, "_runtime_loop", None)
+    runtime_loop = agent.turn_execution.runtime_loop
     if runtime_loop is None or not runtime_loop.is_running() or _on_event_loop_thread():
         wake.set()
         return
@@ -252,11 +253,11 @@ def _on_event_loop_thread() -> bool:
     return True
 
 
-def wake_pending_work_after(agent: Any, delay_seconds: float) -> asyncio.TimerHandle | None:
+def wake_pending_work_after(agent: AgentPendingWorkHost, delay_seconds: float) -> asyncio.TimerHandle | None:
     """Wake the drain after ``delay_seconds``; shutdown cancels the timer."""
-    if agent._should_exit.is_set():
+    if agent.should_exit.is_set():
         return None
-    timers: set[asyncio.TimerHandle] = agent._pending_work_timers
+    timers: set[asyncio.TimerHandle] = agent.pending_work.timers
 
     def wake() -> None:
         timers.discard(handle)
@@ -268,7 +269,7 @@ def wake_pending_work_after(agent: Any, delay_seconds: float) -> asyncio.TimerHa
 
 
 def start_owned_task(
-    agent: Any,
+    agent: AgentPendingWorkHost,
     make_coroutine: Callable[[], Coroutine[Any, Any, Any]],
     *,
     name: str,
@@ -280,8 +281,8 @@ def start_owned_task(
     the coroutine is never created. ``make_coroutine`` is called inside the
     new task, so work cancelled before it starts leaves no unawaited coroutine.
     """
-    if agent._should_exit.is_set():
-        agent._logger.warning(
+    if agent.should_exit.is_set():
+        agent.logger.warning(
             "The agent is stopping, so this background work was not started. "
             "event=owned_task_refused agent_id=%s task_name=%s",
             agent.id,
@@ -289,14 +290,14 @@ def start_owned_task(
         )
         return None
     task = asyncio.create_task(_run_owned(agent, make_coroutine, name), name=name)
-    owned: set[asyncio.Task[None]] = agent._owned_tasks
+    owned: set[asyncio.Task[None]] = agent.pending_work.owned_tasks
     owned.add(task)
     task.add_done_callback(owned.discard)
     return task
 
 
 async def _run_owned(
-    agent: Any, make_coroutine: Callable[[], Coroutine[Any, Any, Any]], name: str
+    agent: AgentPendingWorkHost, make_coroutine: Callable[[], Coroutine[Any, Any, Any]], name: str
 ) -> None:
     # The coroutine is created only once the task runs. A task cancelled
     # before its first step (shutdown right after the start) never runs this
@@ -305,14 +306,14 @@ async def _run_owned(
     try:
         await make_coroutine()
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "Background work failed. event=owned_task_failed agent_id=%s task_name=%s",
             agent.id,
             name,
         )
 
 
-async def run_as_owned_task(agent: Any, coroutine: Coroutine[Any, Any, Any], *, name: str) -> Any:
+async def run_as_owned_task(agent: AgentPendingWorkHost, coroutine: Coroutine[Any, Any, Any], *, name: str) -> Any:
     """Run ``coroutine`` in the current task as owned work and return its result.
 
     For work submitted from outside the agent's own tasks, such as a sync
@@ -320,9 +321,9 @@ async def run_as_owned_task(agent: Any, coroutine: Coroutine[Any, Any, Any], *, 
     stopping, and shutdown cancels and joins it like any owned task. Unlike
     ``start_owned_task``, its failure reaches the caller.
     """
-    if agent._should_exit.is_set():
+    if agent.should_exit.is_set():
         coroutine.close()
-        agent._logger.warning(
+        agent.logger.warning(
             "The agent is stopping, so this work was not started. "
             "event=owned_task_refused agent_id=%s task_name=%s",
             agent.id,
@@ -332,7 +333,7 @@ async def run_as_owned_task(agent: Any, coroutine: Coroutine[Any, Any, Any], *, 
     task = asyncio.current_task()
     if task is None:
         raise RuntimeError("Owned work must run in an asyncio task.")
-    owned: set[asyncio.Task[Any]] = agent._owned_tasks
+    owned: set[asyncio.Task[Any]] = agent.pending_work.owned_tasks
     owned.add(task)
     try:
         return await coroutine
@@ -340,7 +341,7 @@ async def run_as_owned_task(agent: Any, coroutine: Coroutine[Any, Any, Any], *, 
         owned.discard(task)
 
 
-async def close_pending_work(agent: Any) -> None:
+async def close_pending_work(agent: AgentPendingWorkHost) -> None:
     """Stop new background work, then cancel and join what is running.
 
     A cancelled drain may stop a model turn halfway. Its task stays saved as in
@@ -352,8 +353,8 @@ async def close_pending_work(agent: Any) -> None:
     last saved state; after that, recovery fails the task and tells its
     requester (``runtime_recovery.should_fail_stale_executing_recovery``).
     """
-    agent._should_exit.set()
-    timers: set[asyncio.TimerHandle] = agent._pending_work_timers
+    agent.should_exit.set()
+    timers: set[asyncio.TimerHandle] = agent.pending_work.timers
     timer_count = len(timers)
     for handle in timers:
         handle.cancel()
@@ -362,13 +363,13 @@ async def close_pending_work(agent: Any) -> None:
     running = [
         task
         for task in (
-            agent._pending_work_task,
-            getattr(getattr(agent, "_parallel_lanes", None), "task", None),
-            *agent._owned_tasks,
+            agent.pending_work.task,
+            getattr(agent.turn_execution.parallel_lanes, "task", None),
+            *agent.pending_work.owned_tasks,
         )
         if task is not None and task is not current and not task.done()
     ]
-    agent._logger.info(
+    agent.logger.info(
         "Stopping the agent's background work. event=pending_work_closed agent_id=%s "
         "cancelled_tasks=%s cancelled_timers=%s",
         agent.id,
@@ -378,6 +379,6 @@ async def close_pending_work(agent: Any) -> None:
     for task in running:
         task.cancel()
     await asyncio.gather(*running, return_exceptions=True)
-    agent._pending_work_task = None
-    if getattr(agent, "_parallel_lanes", None) is not None:
-        agent._parallel_lanes.task = None
+    agent.pending_work.task = None
+    if agent.turn_execution.parallel_lanes is not None:
+        agent.turn_execution.parallel_lanes.task = None

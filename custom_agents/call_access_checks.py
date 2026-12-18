@@ -105,7 +105,7 @@ from access_control.decisions import (
 )
 from access_control.entities import AgentPrincipal, PersonPrincipal, operation_id
 from ua_kernel.safe_open import UnsafePath
-from assistant_gateway.attachments import extract_attachment_paths
+from custom_messages.contracts.attachment_paths import extract_attachment_paths
 from config_loader import get_config
 from custom_messages.records.tool_setup_runs import run_id_for
 from custom_messages.contracts.access_v2 import (

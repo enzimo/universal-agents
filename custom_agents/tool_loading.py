@@ -395,7 +395,7 @@ def tool_limit(agent: Any) -> tuple[int, str, str]:
         model_id = str(getattr(agent, "model_id", "") or "")
     # The selection paths refresh LLM_OVERRIDES.yaml between turns, including
     # active failover leases; model-call hooks only read this cached map.
-    for source in (getattr(agent, "_persistent_model_capabilities", None), getattr(agent, "model_capabilities", None)):
+    for source in (agent.strands_runtime.persistent_model_capabilities, getattr(agent, "model_capabilities", None)):
         limit = lookup_configured_model_tool_limit(source, provider=provider, model_id=model_id)
         if limit is not None:
             return limit, provider, model_id

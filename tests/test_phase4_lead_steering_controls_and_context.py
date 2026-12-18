@@ -14,6 +14,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.lead_steering_context import build_lead_steering_context
 from custom_agents.lead_steering_controls import (
     decide_steering_session,
@@ -35,7 +42,11 @@ from custom_agents.work_ledger import (
     WorkLedgerLabelAllocation,
     WorkLedgerTaskUpsert,
 )
-from custom_messages.contracts.routing_v1 import INTENT_TEXT_MAX_CHARS, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    INTENT_TEXT_MAX_CHARS,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
 from custom_messages.enums import (
     MessageMetaType,
@@ -73,7 +84,7 @@ class _LeadMiniTaskManager:
             task_queue=deque(),
             human_interaction_blockers={},
         )
-        self._logger = logging.getLogger("test.cp8.lead_tm")
+        self.logger = logging.getLogger("test.cp8.lead_tm")
         self.runtime_operations_coordinator = SimpleNamespace(
             resolve_root_task_id=self._resolve_root_task_id,
             get_active_runtime_lease=lambda _task_id: None,
@@ -151,7 +162,7 @@ class _LeadMiniTaskManager:
             q.append(task_id)
         return True
 
-    def _check_queue_backlog_warning(self) -> None:
+    def check_queue_backlog_warning(self) -> None:
         return None
 
     def append_history_entry(
@@ -445,6 +456,9 @@ async def test_build_lead_steering_context_renders_all_open_sessions_fenced_acco
         is_team_lead=True,
         task_manager=tm,
         _team_custody_repository=custody,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     rendered = build_lead_steering_context(lead, root_task_id="root_1", custody_repo=custody)
@@ -513,13 +527,23 @@ async def test_lead_steering_controls_and_strands_tools_roundtrip_auth_labels_an
         id="lead_1",
         team_id=TEAM,
         is_team_lead=True,
+        logger=logging.getLogger("test.steering.lead_1"),
         task_manager=tm,
+        turn_execution=AgentTurnExecutionState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     worker = SimpleNamespace(
         id="worker_1",
         team_id=TEAM,
         is_team_lead=False,
+        logger=logging.getLogger("test.steering.worker_1"),
         task_manager=tm,
+        turn_execution=AgentTurnExecutionState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: str(tok_root_1.person))
@@ -702,7 +726,11 @@ async def test_priority_lead_steering_turn_c10_single_undecided_and_b4_restart_r
         is_team_lead=True,
         task_manager=tm,
         _team_custody_repository=custody,
-        _logger=logging.getLogger("test.cp8.lead"),
+        turn_execution=AgentTurnExecutionState(),
+        logger=logging.getLogger("test.cp8.lead"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     # 1. Priority turn promotes WAITING root_1 to ACCEPTED at the FRONT of the queue ahead of root_other_1!
@@ -742,7 +770,11 @@ async def test_priority_lead_steering_turn_c10_single_undecided_and_b4_restart_r
         is_team_lead=True,
         task_manager=tm_restarted,
         _team_custody_repository=custody,
-        _logger=logging.getLogger("test.cp8.lead_restarted"),
+        turn_execution=AgentTurnExecutionState(),
+        logger=logging.getLogger("test.cp8.lead_restarted"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     await _transition_recovered_tasks(lead_restarted)
     # root_1 was promoted to the front of the queue ahead of root_other_3!
@@ -765,7 +797,11 @@ async def test_c34_c35_c36_c37_lane_marshaling_post_settlement_sanitization_and_
 
     from custom_agents.task_steering_runtime import _discard_task_steering_memory
     from custom_agents.worker_steering_hold import attach_hold_registry_to_task_manager
-    from storage.team_steering_sql import SteeringSessionRecord, SteeringTargetRecord, TARGET_MODE_HELD
+    from storage.team_steering_sql import (
+        TARGET_MODE_HELD,
+        SteeringSessionRecord,
+        SteeringTargetRecord,
+    )
 
     monkeypatch.setattr("custom_agents.pending_work_runtime.schedule_pending_work", lambda _a: None)
 
@@ -787,15 +823,19 @@ async def test_c34_c35_c36_c37_lane_marshaling_post_settlement_sanitization_and_
         team_id=TEAM,
         is_team_lead=True,
         task_manager=tm,
-        _logger=logging.getLogger("test.c34"),
+        turn_execution=AgentTurnExecutionState(),
+        logger=logging.getLogger("test.c34"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     assert await request_priority_steering_turn(lead, "root_lane", reason="c34_lane_test") is True
     assert inside_flags == [True], "update_main_task_state must run inside TaskOperationRuntime"
     assert list(tm.task_state.task_queue)[0] == "root_lane"
 
-    # --- C35: REAL _check_and_process_next_task path — mid-turn wake & failure settlement (no manual state writes) ---
+    # --- C35: REAL check_and_process_next_task path — mid-turn wake & failure settlement (no manual state writes) ---
     from custom_agents.task_manager import TaskManager
-    from custom_agents.task_message_runtime import _check_and_process_next_task
+    from custom_agents.task_message_runtime import check_and_process_next_task
 
     real_tm = TaskManager(
         storage_settings=StorageSettings(
@@ -845,13 +885,17 @@ async def test_c34_c35_c36_c37_lane_marshaling_post_settlement_sanitization_and_
         is_team_lead=True,
         paused=False,
         task_manager=real_tm,
+        turn_execution=AgentTurnExecutionState(),
         process_llm_interaction=_fake_process_llm_interaction,
-        _refresh_self_agent_state=AsyncMock(return_value=None),
-        _finalize_conversation_turn=AsyncMock(return_value=None),
-        _notify_context_after_turn=AsyncMock(return_value=None),
+        refresh_self_agent_state=AsyncMock(return_value=None),
+        finalize_conversation_turn=AsyncMock(return_value=None),
+        notify_context_after_turn=AsyncMock(return_value=None),
         _send_task_response=AsyncMock(return_value=None),
         _complete_task_and_schedule_aar_review=AsyncMock(return_value=None),
-        _logger=logging.getLogger("test.c35.live"),
+        logger=logging.getLogger("test.c35.live"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     monkeypatch.setattr("custom_agents.task_message_runtime.release_orphaned_execution_slot", AsyncMock(return_value=None))
     monkeypatch.setattr("custom_agents.task_message_runtime.may_start_next_task", AsyncMock(return_value=True))
@@ -862,9 +906,9 @@ async def test_c34_c35_c36_c37_lane_marshaling_post_settlement_sanitization_and_
         ),
     )
 
-    # 1. Running turn is IN_PROGRESS -> mid-turn wake defers -> _apply_task_processing_result settles WAITING
+    # 1. Running turn is IN_PROGRESS -> mid-turn wake defers -> apply_task_processing_result settles WAITING
     #    -> finally runs post-steering check -> root_live automatically promoted to ACCEPTED at index 0!
-    turn_task = asyncio.create_task(_check_and_process_next_task(live_lead))
+    turn_task = asyncio.create_task(check_and_process_next_task(live_lead))
     await asyncio.wait_for(turn_started.wait(), timeout=2.0)
     assert real_tm.get_task_info("root_live").state == ProgressState.IN_PROGRESS
     assert await request_priority_steering_turn(live_lead, "root_live", reason="mid_turn_wake") is True
@@ -879,7 +923,7 @@ async def test_c34_c35_c36_c37_lane_marshaling_post_settlement_sanitization_and_
     turn_started.clear()
     release_turn.clear()
     turn_mode["mode"] = "fail"
-    fail_turn = asyncio.create_task(_check_and_process_next_task(live_lead))
+    fail_turn = asyncio.create_task(check_and_process_next_task(live_lead))
     await asyncio.wait_for(turn_started.wait(), timeout=2.0)
     assert await request_priority_steering_turn(live_lead, "root_live", reason="mid_turn_before_fail") is True
     release_turn.set()
@@ -1047,12 +1091,15 @@ async def test_c40_completion_error_does_not_call_settle_failed_turn_and_task_qu
         team_id=TEAM,
         is_team_lead=True,
         task_manager=tm,
-        _conversation_store=None,
+        stores=AgentStoreRegistry(conversation_store=None),
         process_llm_interaction=AsyncMock(
             return_value=Task(task_id="root_c40", task_type=MessageMetaType.RESPONSE, answer="Final answer")
         ),
         _complete_task_and_schedule_aar_review=_boom_complete,
-        _logger=logging.getLogger("test.c40"),
+        logger=logging.getLogger("test.c40"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     with pytest.raises(RuntimeError, match="aar scheduling exploded"):
@@ -1091,7 +1138,7 @@ async def test_f7_resume_interrupted_task_turn_runs_post_steering_check_except_o
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """F7 + C45: steering arriving while lead root is blocked on a local interrupt is promoted to queue index 0
-    by the real post-steering check when _resume_interrupted_task_turn settles (unless shutdown-cancelled)."""
+    by the real post-steering check when resume_interrupted_task_turn settles (unless shutdown-cancelled)."""
 
     from custom_agents.lead_steering_runtime import request_priority_steering_turn
     from custom_agents.task_human_interaction_blockers import TIMED_WAIT_BLOCKER
@@ -1135,7 +1182,7 @@ async def test_f7_resume_interrupted_task_turn_runs_post_steering_check_except_o
     async def _fake_run_resumed_ok(
         agent: Any, _session: Any, _steering: Any, _task_info: Any, _blocks: Any, _stop: Any
     ) -> str:
-        # Simulate resumed turn settling back to WAITING after blocker was cleared by _resume_interrupted_task_turn.
+        # Simulate resumed turn settling back to WAITING after blocker was cleared by resume_interrupted_task_turn.
         await agent.task_manager.operations_runtime.run(
             agent.task_manager.update_main_task_state,
             "root_f7",
@@ -1180,10 +1227,15 @@ async def test_f7_resume_interrupted_task_turn_runs_post_steering_check_except_o
         is_team_lead=True,
         paused=True,
         task_manager=tm,
-        _interrupted_turn_sessions={"root_f7": _make_session()},
-        _pending_interrupt_responses={"root_f7": _make_steering()},
-        _refresh_self_agent_state=AsyncMock(),
-        _logger=logging.getLogger("test.f7"),
+        turn_execution=AgentTurnExecutionState(
+            interrupted_turn_sessions={"root_f7": _make_session()},
+            pending_interrupt_responses={"root_f7": _make_steering()},
+        ),
+        refresh_self_agent_state=AsyncMock(),
+        logger=logging.getLogger("test.f7"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     monkeypatch.setattr(
         "custom_agents.turn_registry.start_turn",
@@ -1197,7 +1249,7 @@ async def test_f7_resume_interrupted_task_turn_runs_post_steering_check_except_o
     assert get_lead_steering_coordinator(lead).is_priority_requested("root_f7") is True
     assert list(tm.task_state.task_queue) == ["root_other"]
 
-    # 2. Local blocker clears and _resume_interrupted_task_turn runs -> REAL handle_post_steering_turn_check
+    # 2. Local blocker clears and resume_interrupted_task_turn runs -> REAL handle_post_steering_turn_check
     #    promotes root_f7 to queue index 0 ahead of root_other and wakes it to ACCEPTED!
     result = await _resume_interrupted_task_turn(lead, "root_f7", TaskWork(task_id="root_f7"))
     assert result == "resumed_ok"
@@ -1216,8 +1268,8 @@ async def test_f7_resume_interrupted_task_turn_runs_post_steering_check_except_o
         "wait_id": "wait_1",
     }
     assert await request_priority_steering_turn(lead, "root_f7", reason="arrived_before_shutdown") is False
-    lead._interrupted_turn_sessions = {"root_f7": _make_session()}
-    lead._pending_interrupt_responses = {"root_f7": _make_steering()}
+    lead.turn_execution.interrupted_turn_sessions = {"root_f7": _make_session()}
+    lead.turn_execution.pending_interrupt_responses = {"root_f7": _make_steering()}
     monkeypatch.setattr("custom_agents.task_steering_runtime._run_resumed_turn", _fake_run_resumed_cancel)
     with pytest.raises(asyncio.CancelledError):
         await _resume_interrupted_task_turn(lead, "root_f7", TaskWork(task_id="root_f7"))
@@ -1272,6 +1324,10 @@ async def test_f11_extend_hold_acknowledges_current_turn_only_and_preserves_c10_
         team_id=TEAM,
         is_team_lead=True,
         task_manager=tm,
+        turn_execution=AgentTurnExecutionState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     coord = get_lead_steering_coordinator(lead)
 

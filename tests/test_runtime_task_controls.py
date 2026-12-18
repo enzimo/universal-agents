@@ -6,17 +6,21 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from tests.task_work_support import TurnHost
+from custom_agents.agent_runtime_state import (
+    AgentRuntimeHousekeepingState,
+    AgentStrandsRuntimeState,
+)
+from custom_agents.manager_control_runtime import CommandPerson
 from custom_agents.task_manager import TaskManager
+from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
     MessageHeader,
     MessageMeta,
 )
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
-from custom_agents.manager_control_runtime import CommandPerson
+from tests.task_work_support import TurnHost
 
 
 class _CaptureComms:
@@ -33,9 +37,10 @@ def agent(tmp_path, request):
         db_path=str(tmp_path / "tasks.db"), max_queued_top_level_tasks=50
     )
     manager.set_owner_identity("lead", "Lead", "team", "TeamArchitect")
-    from storage.access_repository import AccessRepository
-    from custom_messages.contracts.access_v2 import TeamPersonV1, PersonStanding
     from datetime import datetime, timezone
+
+    from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
+    from storage.access_repository import AccessRepository
 
     AccessRepository(manager.storage_settings).record_person(TeamPersonV1(
         team_id="team", person_id="owner", person_ref="p-OwnerOwnerOwnerOwnerOw", roles=("member",),
@@ -47,12 +52,14 @@ def agent(tmp_path, request):
         is_team_lead=request.param,
         task_manager=manager,
         team_comms=_CaptureComms(),
-        _logger=logging.getLogger(__name__),
-        _stop_reasons_by_task_id={},
-        _strands_agent=SimpleNamespace(),
-        _finalize_conversation_turn=AsyncMock(),
+        logger=logging.getLogger(__name__),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(
+            stop_reasons_by_task_id={},
+            agent_id_by_name={},
+        ),
+        strands_runtime=AgentStrandsRuntimeState(strands_agent=SimpleNamespace()),
+        finalize_conversation_turn=AsyncMock(),
         named_agent_type_queue_map={},
-        _agent_id_by_name={},
     )
 
 
@@ -87,7 +94,7 @@ def final_replies(agent) -> list[str]:
 async def command(agent, action="list_tasks", **kwargs):
     """Run the production handler/helper; do not copy its inventory implementation."""
     from custom_agents.relayed_task_controls import _task_control, tasks_list_finished
-    from tests.team_services_support import relayed_frame, checked_reply
+    from tests.team_services_support import checked_reply, relayed_frame
 
     body = {"offset": kwargs.get("task_offset", 0), "limit": kwargs.get("task_limit", 20)}
     if action == "list_finished_tasks":
@@ -160,6 +167,7 @@ async def test_single_removal_is_owner_scoped_and_can_stop_current_work(agent):
 @pytest.mark.asyncio
 async def test_cancelled_task_cannot_start_between_queue_selection_and_terminalization(agent):
     from functools import partial
+
     from custom_agents.runtime_task_controls import _reserve_queued_cancellation
 
     add(agent, "selected")

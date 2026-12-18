@@ -143,7 +143,7 @@ def _lead(tmp_path: Path, storage_path: Path, *, person: str | None, lead: bool 
         task_manager=manager,
         authorization_config={"enabled": False},
         instance_root=None,
-        _logger=__import__("logging").getLogger("test"),
+        logger=__import__("logging").getLogger("test"),
     )
     return agent, meta
 

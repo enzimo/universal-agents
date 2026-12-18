@@ -91,10 +91,10 @@ def turn_executor_for(subject) -> LLMTurnExecutor:
                 for field in fields(TurnRuntimeSettings)
             }
         ),
-        model=lambda: getattr(subject, "_strands_agent", None),
-        context=lambda: getattr(subject, "_context_engine", None),
-        debug_dump=lambda: getattr(subject, "_context_debug_dump_plugin", None),
-        logger=getattr(subject, "_logger", None),
+        model=lambda: subject.strands_runtime.strands_agent if hasattr(subject, "strands_runtime") else None,
+        context=lambda: subject.strands_runtime.context_engine if hasattr(subject, "strands_runtime") else None,
+        debug_dump=lambda: subject.strands_runtime.context_debug_dump_plugin if hasattr(subject, "strands_runtime") else None,
+        logger=getattr(subject, "logger", None),
         tasks=TurnTaskOperations(**task_operations),
         effects=TurnRuntimeEffects(
             **bind_async_operations(TurnRuntimeEffects, effect_operations)

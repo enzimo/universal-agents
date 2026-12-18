@@ -1072,7 +1072,7 @@ def test_objectives_cross_process_serialization_lead_vs_team_services_and_schedu
                 return fn(*args, **kwargs)
 
         lead_manager.operations_runtime = _OpsRuntime()  # type: ignore[attr-defined]
-        fake_lead_agent = SimpleNamespace(id="lead_1", task_manager=lead_manager, _logger=ops._logger)
+        fake_lead_agent = SimpleNamespace(id="lead_1", task_manager=lead_manager, logger=ops._logger)
         assert asyncio.run(_objective_work_schedule_is_inactive(fake_lead_agent, "sched_race_a", sched_a)) is True
 
         # Case B: Lead changes Objective via apply_objective_lifecycle while team_services tries to pause with old digest.

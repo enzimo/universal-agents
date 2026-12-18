@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import ast
 import collections
-from functools import cache
-from pathlib import Path
 import re
 import subprocess
 import sys
+from functools import cache
+from pathlib import Path
 
 import pytest
 import yaml
-
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -346,8 +345,8 @@ def test_resolved_runtime_import_cycles_cannot_return(
 # Ratchet 1: top-level module graph must stay strictly acyclic (0 SCCs), and
 # lazy-import module cycles (including nested */contracts/ packages) cannot grow.
 MAX_ALL_IMPORT_MODULE_SCCS = 1
-MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 85
-MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 85
+MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 83
+MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 83
 
 
 def _assert_shrink_only_counts(
@@ -1336,7 +1335,7 @@ def test_phase02_deleted_orphan_modules_stay_deleted() -> None:
 
 # Ratchet 2: Package-level SCC and 2-cycle caps (shrink-only, including nested */contracts/).
 MAX_TOP_LEVEL_PKG_SCC = 17
-MAX_TOP_LEVEL_PKG_TWO_CYCLES = 12
+MAX_TOP_LEVEL_PKG_TWO_CYCLES = 11
 MAX_ALL_IMPORT_PKG_SCC = 20
 MAX_ALL_IMPORT_PKG_TWO_CYCLES = 22
 
@@ -1583,8 +1582,9 @@ _R1_OWNERS: dict[str, tuple[str, frozenset[str]]] = {
     "AgentProcessHost": (
         "custom_agents.agent_host",
         frozenset({
-            "host", "self.host", "self._host", "agent_host", "self._agent_host",
-            "agent._agent_host", "self.agent._agent_host", "self._agent._agent_host",
+            "host", "self.host", "self._host", "agent_host",
+            "self.protocol1.agent_host", "agent.protocol1.agent_host",
+            "self.agent.protocol1.agent_host", "self._agent.protocol1.agent_host",
         }),
     ),
     "TaskManager": (
@@ -1595,129 +1595,78 @@ _R1_OWNERS: dict[str, tuple[str, frozenset[str]]] = {
         }),
     ),
 }
-FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {
-    "custom_agents.access_request_runtime": 10,
-    "custom_agents.agent_host": 9,
-    "custom_agents.agent_instantiation_service": 15,
-    "custom_agents.agent_liveness": 11,
-    "custom_agents.agent_profile_service": 1,
-    "custom_agents.agent_requests": 1,
-    "custom_agents.agent_team_runtime": 4,
-    "custom_agents.change_review_runtime": 3,
-    "custom_agents.contract_drain": 8,
+FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {}
+MAX_R1_PRIVATE_FIELD_CHANNELS = 0
+MAX_R1_PRIVATE_FIELD_SITES = 0
+
+# Sibling shrink-only ratchet (C20, C22): measures undeclared private attributes on R1 owner
+# receivers (UniversalAgent, TaskManager, AgentProcessHost) outside their owner module across:
+# (a) direct private attribute access (`owner._x`),
+# (b) `getattr`/`setattr`/`hasattr`/`delattr`/`object.__setattr__`/`object.__getattribute__`
+#     with a private string literal or module-level string constant,
+# (c) any unresolved dynamic attribute name on an owner receiver (counted as `<dynamic-name>`
+#     so helpers like `_observer_memory` or attribute-name loops cannot grow unseen), and
+# (d) private identifier string literals passed alongside an owner receiver.
+# Tracked as a counted, strictly shrink-only follow-up; includes 14 read-only (never-written
+# in prod) literal names, two of which (`_remote_access_decider`, `_custody_window_guard` in
+# custom_agents.access_runtime) are inactive Protocol 1.1/1.2 enforcers left untouched.
+FROZEN_DYNAMIC_OWNER_PRIVATE_ATTR_SITES_BY_MODULE: dict[str, int] = {
+    "custom_agents.access_request_runtime": 4,
+    "custom_agents.access_runtime": 14,
+    "custom_agents.access_workflows": 2,
+    "custom_agents.agent_host": 16,
+    "custom_agents.agent_instantiation_service": 1,
+    "custom_agents.agent_liveness": 2,
+    "custom_agents.change_review_runtime": 5,
+    "custom_agents.change_writers": 2,
+    "custom_agents.context_debug_dump": 2,
+    "custom_agents.contract_drain": 3,
     "custom_agents.contract_drain_state": 1,
-    "custom_agents.control_runtime": 17,
-    "custom_agents.conversation_attachments": 1,
-    "custom_agents.custody_loss": 6,
-    "custom_agents.delegated_work_runtime": 15,
-    "custom_agents.delegation_wake": 3,
-    "custom_agents.endpoint_refresh": 1,
-    "custom_agents.execution_lanes_runtime": 39,
-    "custom_agents.history_cleanup": 3,
-    "custom_agents.internal_improvement_runtime": 40,
-    "custom_agents.knowledge_curation_runtime": 1,
-    "custom_agents.label_intent": 1,
-    "custom_agents.lead_steering_runtime": 3,
-    "custom_agents.lease_loss_wind_down": 34,
-    "custom_agents.live_controls": 6,
-    "custom_agents.liveness_observation": 4,
-    "custom_agents.local_schedule_policy": 3,
-    "custom_agents.local_schedule_upgrade": 7,
-    "custom_agents.manager_bootstrap_runtime": 8,
-    "custom_agents.manager_control_runtime": 1,
-    "custom_agents.mcp_server_tools": 2,
-    "custom_agents.memory_review_cleanup_runtime": 2,
-    "custom_agents.model_failover_runtime": 7,
-    "custom_agents.model_tool_limit": 2,
-    "custom_agents.objective_work_completion": 2,
-    "custom_agents.orphaned_work_takeover": 14,
-    "custom_agents.paused_wait_resume": 12,
-    "custom_agents.pending_report_runtime": 2,
-    "custom_agents.pending_work_runtime": 50,
-    "custom_agents.person_model_runtime": 5,
-    "custom_agents.pool_intake": 4,
-    "custom_agents.protocol1_control_work": 6,
-    "custom_agents.protocol1_work": 32,
-    "custom_agents.provider_limits": 6,
+    "custom_agents.delegated_work_runtime": 4,
+    "custom_agents.internal_improvement_runtime": 16,
+    "custom_agents.lease_loss_wind_down": 2,
+    "custom_agents.model_runtime_profile": 1,
+    "custom_agents.orphaned_subtasks": 4,
+    "custom_agents.orphaned_work_takeover": 2,
+    "custom_agents.pending_report_runtime": 6,
+    "custom_agents.person_model_runtime": 1,
+    "custom_agents.protocol1_control_work": 2,
+    "custom_agents.protocol1_reconnect_barrier": 2,
+    "custom_agents.protocol1_work": 10,
     "custom_agents.record_busy_enrichment": 1,
-    "custom_agents.runtime_recovery": 56,
-    "custom_agents.schedule_conversation_context": 2,
-    "custom_agents.schedule_definition_identity": 2,
-    "custom_agents.schedule_execution_digest_upgrade": 1,
-    "custom_agents.schedule_install_client": 2,
-    "custom_agents.schedule_installation": 9,
-    "custom_agents.schedule_occurrences": 3,
-    "custom_agents.schedule_permits": 3,
-    "custom_agents.schedule_worker_controller": 24,
-    "custom_agents.schedule_worker_inspection": 5,
-    "custom_agents.schedule_worker_service": 1,
-    "custom_agents.schedule_worker_settings": 1,
-    "custom_agents.scheduled_run_contexts": 1,
-    "custom_agents.scheduled_run_failures": 4,
-    "custom_agents.scheduled_runtime": 94,
-    "custom_agents.sent_files_runtime": 9,
-    "custom_agents.shared_work_runtime": 4,
-    "custom_agents.skill_catalog_runtime": 13,
-    "custom_agents.skill_installation": 1,
-    "custom_agents.skill_semantic_review": 1,
-    "custom_agents.skill_uninstallation": 1,
-    "custom_agents.stable_agent_identity": 6,
-    "custom_agents.stale_schedules": 2,
-    "custom_agents.status_findings": 2,
-    "custom_agents.storage_usage_runtime": 4,
-    "custom_agents.strands_agent": 6,
-    "custom_agents.strands_agent_builder": 12,
-    "custom_agents.strands_parts": 2,
-    "custom_agents.strands_team": 4,
-    "custom_agents.stuck_schedules": 4,
-    "custom_agents.stuck_tasks": 3,
-    "custom_agents.stuck_work": 5,
-    "custom_agents.subtask_watchdog_runtime": 19,
-    "custom_agents.system_schedule_changes": 1,
-    "custom_agents.task_admission_runtime": 4,
-    "custom_agents.task_context_runtime": 2,
-    "custom_agents.task_custody": 2,
-    "custom_agents.task_manager_ports": 6,
-    "custom_agents.task_manager_terminalization": 1,
-    "custom_agents.task_message_runtime": 1,
-    "custom_agents.task_queue_notifications": 3,
-    "custom_agents.task_queue_safety": 4,
-    "custom_agents.task_state_transitions": 4,
-    "custom_agents.task_steering_runtime": 58,
-    "custom_agents.task_terminalization_runtime": 7,
-    "custom_agents.team_directory": 24,
-    "custom_agents.timed_wait_runtime": 8,
-    "custom_agents.tool_loading": 1,
-    "custom_agents.tool_setup_runtime": 1,
-    "custom_agents.turn_action_outbox_runtime": 2,
-    "custom_agents.turn_failure_runtime": 14,
-    "custom_agents.turn_registry": 9,
-    "custom_agents.verified_sender": 2,
+    "custom_agents.relayed_task_controls": 2,
+    "custom_agents.runtime_configuration_context": 1,
+    "custom_agents.runtime_recovery": 11,
+    "custom_agents.runtime_restart_service": 1,
+    "custom_agents.runtime_settings_service": 1,
+    "custom_agents.schedule_worker_controller": 6,
+    "custom_agents.shared_work_context": 3,
+    "custom_agents.shared_work_runtime": 12,
+    "custom_agents.stable_agent_identity": 3,
+    "custom_agents.strands_team": 1,
+    "custom_agents.subtask_watchdog_runtime": 4,
+    "custom_agents.task_queue_safety": 1,
+    "custom_agents.task_steering_runtime": 2,
+    "custom_agents.task_terminalization_runtime": 4,
+    "custom_agents.timed_wait_runtime": 5,
+    "custom_agents.tool_loading": 2,
+    "custom_agents.tool_setup_run_runtime": 6,
+    "custom_agents.tool_sync": 1,
+    "custom_agents.verified_sender": 4,
     "custom_agents.work_ledger": 1,
-    "custom_agents.worker_handback_runtime": 39,
-    "custom_agents.worker_interruption_escalation": 10,
-    "custom_agents.worker_pool_controller": 19,
-    "custom_agents.worker_pool_reviews": 1,
-    "custom_agents.worker_result_reports": 1,
-    "custom_agents.worker_steering_hold": 4,
-    "custom_agents.working_requests": 1,
-    "custom_tools.providers._runtime": 3,
-    "custom_tools.providers._user_scope": 3,
-    "custom_tools.providers.agent_management": 3,
-    "custom_tools.providers.context_memory": 30,
-    "custom_tools.providers.diagnostics": 4,
-    "custom_tools.providers.heartbeat": 2,
-    "custom_tools.providers.knowledge": 3,
-    "custom_tools.providers.memory": 4,
-    "custom_tools.providers.memory_review_inspection": 1,
-    "custom_tools.providers.objective_work": 2,
-    "custom_tools.providers.objectives": 1,
-    "custom_tools.providers.schedules": 1,
-    "custom_tools.providers.worker_pools": 3,
-    "custom_tools.task_uploads": 1,
+    "custom_agents.worker_handback_runtime": 4,
+    "custom_agents.worker_pool_controller": 1,
+    "custom_agents.worker_pool_limits": 2,
+    "custom_agents.worker_steering_hold": 5,
+    "custom_tools.local_media_context_tool": 1,
+    "custom_tools.providers.access_workflows": 2,
+    "custom_tools.providers.change_review": 2,
+    "custom_tools.providers.runtime_control": 2,
+    "custom_tools.providers.telemetry": 2,
+    "storage.tool_setup_run_repository": 2,
 }
-MAX_R1_PRIVATE_FIELD_CHANNELS = 126
-MAX_R1_PRIVATE_FIELD_SITES = 1000
+MAX_DYNAMIC_OWNER_PRIVATE_ATTR_NAMES = 76
+MAX_DYNAMIC_OWNER_PRIVATE_ATTR_SITES = 197
 
 
 def _collect_owner_private_fields(trees_by_module: dict[str, ast.AST]) -> dict[str, set[str]]:
@@ -1807,6 +1756,108 @@ def test_r1_external_private_field_access_ratchet() -> None:
     )
     assert sites == MAX_R1_PRIVATE_FIELD_SITES, (
         f"R1 private-field site count changed to {sites} (recorded {MAX_R1_PRIVATE_FIELD_SITES})"
+    )
+
+
+def _module_string_constants(tree: ast.AST) -> dict[str, str]:
+    """Collect top-level ``NAME = '...'`` string constant assignments in one module."""
+    constants: dict[str, str] = {}
+    for node in getattr(tree, "body", ()):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    constants[target.id] = node.value.value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            constants[node.target.id] = node.value.value
+    return constants
+
+
+def _is_private_attr_name(name: str) -> bool:
+    return name.startswith("_") and not name.startswith("__")
+
+
+def _count_dynamic_owner_private_attr_accesses(
+    trees_by_module: dict[str, ast.AST],
+) -> tuple[int, int, dict[str, int]]:
+    """Count undeclared and dynamic-name private attributes on R1 owner receivers (C20, C22)."""
+    owner_fields = _collect_owner_private_fields(trees_by_module)
+    distinct_names: set[str] = set()
+    site_count = 0
+    by_module: dict[str, int] = {}
+    for mod, tree in trees_by_module.items():
+        consts = _module_string_constants(tree)
+        hits: dict[str, set[tuple[str, int]]] = collections.defaultdict(set)
+        for node in ast.walk(tree):
+            pairs: list[tuple[str, str]] = []
+            if isinstance(node, ast.Attribute) and _is_private_attr_name(node.attr):
+                pairs.append((ast.unparse(node.value), node.attr))
+            elif isinstance(node, ast.Call):
+                is_attr_builtin = (
+                    (isinstance(node.func, ast.Name) and node.func.id in {"getattr", "setattr", "hasattr", "delattr"})
+                    or (
+                        isinstance(node.func, ast.Attribute)
+                        and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == "object"
+                        and node.func.attr in {"__setattr__", "__getattribute__"}
+                    )
+                )
+                if is_attr_builtin and len(node.args) > 1:
+                    recv = ast.unparse(node.args[0])
+                    arg1 = node.args[1]
+                    if isinstance(arg1, ast.Constant) and isinstance(arg1.value, str):
+                        if _is_private_attr_name(arg1.value):
+                            pairs.append((recv, arg1.value))
+                    elif isinstance(arg1, ast.Name) and arg1.id in consts:
+                        resolved = consts[arg1.id]
+                        if _is_private_attr_name(resolved):
+                            pairs.append((recv, resolved))
+                    else:
+                        pairs.append((recv, "<dynamic-name>"))
+                elif len(node.args) >= 2:
+                    recv = ast.unparse(node.args[0])
+                    for extra in node.args[1:]:
+                        if (
+                            isinstance(extra, ast.Constant)
+                            and isinstance(extra.value, str)
+                            and _is_private_attr_name(extra.value)
+                            and extra.value.isidentifier()
+                        ):
+                            pairs.append((recv, extra.value))
+            for recv, attr in pairs:
+                for cls, (owner_mod, receivers) in _R1_OWNERS.items():
+                    if mod == owner_mod:
+                        continue
+                    if recv in receivers and attr not in owner_fields[cls]:
+                        hits[cls].add((attr, node.lineno))
+                        distinct_names.add(attr)
+        if hits:
+            mod_sites = sum(len(sites) for sites in hits.values())
+            site_count += mod_sites
+            by_module[mod] = mod_sites
+    return len(distinct_names), site_count, by_module
+
+
+def test_dynamic_owner_private_attr_ratchet() -> None:
+    """Ensure undeclared and dynamic-name private attributes on R1 owner receivers never grow (C20, C22)."""
+    trees = {mod: _parsed_ast(path) for mod, path in _production_module_map().items()}
+    names, sites, by_module = _count_dynamic_owner_private_attr_accesses(trees)
+    _assert_shrink_only_counts(
+        by_module,
+        FROZEN_DYNAMIC_OWNER_PRIVATE_ATTR_SITES_BY_MODULE,
+        label="Dynamic undeclared owner private-attribute access",
+    )
+    assert names == MAX_DYNAMIC_OWNER_PRIVATE_ATTR_NAMES, (
+        f"Dynamic undeclared owner private-attribute name count changed to {names} "
+        f"(recorded {MAX_DYNAMIC_OWNER_PRIVATE_ATTR_NAMES})"
+    )
+    assert sites == MAX_DYNAMIC_OWNER_PRIVATE_ATTR_SITES, (
+        f"Dynamic undeclared owner private-attribute site count changed to {sites} "
+        f"(recorded {MAX_DYNAMIC_OWNER_PRIVATE_ATTR_SITES})"
     )
 
 
@@ -2143,6 +2194,16 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "ACCESS_TOOL_NAMES": "ua_kernel.access_tool_names",
     "security_layer_mode": "runtime_settings.security",
     "website_base_url": "runtime_settings.network",
+    "coerce_attachment_items": "custom_messages.contracts.attachment_paths",
+    "extract_attachment_paths": "custom_messages.contracts.attachment_paths",
+    "run_agent_coroutine": "custom_agents.agent_coroutine_runtime",
+    "QUESTION_ANSWER_MESSAGE_TYPE": "custom_agents.answer_files_helpers",
+    "TASK_FILES_EVENT": "custom_agents.answer_files_helpers",
+    "TASK_FILES_KEY": "custom_agents.answer_files_helpers",
+    "answer_files": "custom_agents.answer_files_helpers",
+    "recorded_files": "custom_agents.answer_files_helpers",
+    "result_with_answer_files": "custom_agents.answer_files_helpers",
+    "written_by_this_task": "custom_agents.answer_files_helpers",
 }
 
 
@@ -2784,6 +2845,151 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
         ("runtime_settings.sneaky", "access_control.decisions"),
     }
 
+    # 18. ua_kernel/agent_roles Protocol AST guard catches >10 own members, >10 combined inherited
+    #     members, any leading-underscore private attribute or method name, members declared inside
+    #     if TYPE_CHECKING / try blocks, self.<attr>: T annotations inside methods, nested Protocols,
+    #     and unresolved external Protocol bases.
+    planted_roles = {
+        "ua_kernel/agent_roles/sneaky.py": ast.parse(
+            "from typing import TYPE_CHECKING, Protocol\n"
+            "class TooWide(Protocol):\n"
+            "    a1: int\n    a2: int\n    a3: int\n    a4: int\n    a5: int\n"
+            "    a6: int\n    a7: int\n    a8: int\n    a9: int\n    a10: int\n    a11: int\n"
+            "class BaseSix(Protocol):\n"
+            "    b1: int\n    b2: int\n    b3: int\n    b4: int\n    b5: int\n    b6: int\n"
+            "class InheritedEleven(BaseSix, Protocol):\n"
+            "    c1: int\n    c2: int\n    c3: int\n    c4: int\n    c5: int\n"
+            "class HasPrivate(Protocol):\n"
+            "    _secret: int\n"
+            "    def _hidden(self) -> None: ...\n"
+            "class HiddenInTypeChecking(Protocol):\n"
+            "    if TYPE_CHECKING:\n"
+            "        _tc_secret: int\n"
+            "        t1: int\n        t2: int\n        t3: int\n        t4: int\n        t5: int\n"
+            "        t6: int\n        t7: int\n        t8: int\n        t9: int\n        t10: int\n"
+            "class MethodSelfAnn(Protocol):\n"
+            "    def setup(self) -> None:\n"
+            "        self._sneaky_attr: int\n"
+            "class ExternalBaseRole(SomeExternalProtocol, Protocol):\n"
+            "    ok: int\n"
+            "def factory() -> None:\n"
+            "    class NestedPrivate(Protocol):\n"
+            "        _nested_secret: int\n"
+            "class GoodRole(Protocol):\n"
+            "    ok: int\n"
+            "    def run(self) -> None: ...\n"
+        )
+    }
+    role_violations = _find_ua_kernel_agent_role_protocol_violations(planted_roles)
+    assert any("TooWide" in item and "11" in item for item in role_violations), role_violations
+    assert any("InheritedEleven" in item and "11" in item for item in role_violations), role_violations
+    assert any("HasPrivate._secret" in item for item in role_violations), role_violations
+    assert any("HasPrivate._hidden" in item for item in role_violations), role_violations
+    assert any("HiddenInTypeChecking._tc_secret" in item for item in role_violations), role_violations
+    assert any("HiddenInTypeChecking" in item and "11" in item for item in role_violations), role_violations
+    assert any("MethodSelfAnn._sneaky_attr" in item for item in role_violations), role_violations
+    assert any("ExternalBaseRole" in item and "SomeExternalProtocol" in item for item in role_violations), role_violations
+    assert any("NestedPrivate._nested_secret" in item for item in role_violations), role_violations
+    assert not any("GoodRole" in item for item in role_violations), role_violations
+
+    # 19. Removed agent-context private-name guard (C01, C07, C08, C13) catches attribute access,
+    #     string constants (tuples, dict keys, dotted patch targets, getattr/delattr/setattr),
+    #     call kwargs, limits self/cls exemption to generic names (_logger, _stop, _joined,
+    #     _started_at, _db_path) so fake agent classes defining self._schedule_store or
+    #     def _ensure_schedule_store are flagged, and keys allowlist by (rel, recv/kind, name).
+    planted_removed = ast.parse(
+        "TUPLE_REF = ('_protocol1_work_bridge',)\n"
+        "DICT_REF = {'_should_exit': 1}\n"
+        "class UnrelatedHelper:\n"
+        "    def ok(self):\n"
+        "        return self._logger\n"
+        "class _FakeAgent:\n"
+        "    _schedule_store: object = None\n"
+        "    _should_exit = None\n"
+        "    def __init__(self):\n"
+        "        self._schedule_store = None\n"
+        "    def _ensure_schedule_store(self):\n"
+        "        return None\n"
+        "class UniversalAgent:\n"
+        "    def bad_self(self):\n"
+        "        return self._logger\n"
+        "def f(lead, hosted, monkeypatch):\n"
+        "    a = lead._logger\n"
+        "    b = getattr(hosted.agent, '_conversation_store', None)\n"
+        "    c = delattr(lead, '_agent_host')\n"
+        "    patch('custom_agents.strands_agent.UniversalAgent._configure_model')\n"
+        "    patch.multiple(lead, _joined=None)\n"
+        "    x = SimpleNamespace(_strands_agent=None)\n"
+        "    ok = other_obj._allowed_unrelated\n"
+        "    return a, b, c, x, ok\n"
+    )
+    removed_hits = _find_removed_agent_context_private_name_violations(
+        planted_removed,
+        "custom_agents/sneaky.py",
+        frozenset(
+            {
+                "_protocol1_work_bridge",
+                "_should_exit",
+                "_logger",
+                "_schedule_store",
+                "_ensure_schedule_store",
+                "_conversation_store",
+                "_agent_host",
+                "_configure_model",
+                "_joined",
+                "_strands_agent",
+                "_allowed_unrelated",
+            }
+        ),
+        allowed_entries=frozenset({("custom_agents/sneaky.py", "other_obj", "_allowed_unrelated")}),
+    )
+    assert len(removed_hits) == 13, removed_hits
+    assert not any("_allowed_unrelated" in item for item in removed_hits), removed_hits
+    assert any("defines removed field _schedule_store" in item for item in removed_hits), removed_hits
+    assert any("defines removed field _should_exit" in item for item in removed_hits), removed_hits
+    assert any("self._schedule_store" in item for item in removed_hits), removed_hits
+    assert any("_ensure_schedule_store" in item for item in removed_hits), removed_hits
+    assert any("UniversalAgent" in item or "self._logger" in item for item in removed_hits), removed_hits
+    assert any("lead._logger" in item for item in removed_hits), removed_hits
+    assert any("TUPLE_REF" in item or "_protocol1_work_bridge" in item for item in removed_hits), removed_hits
+    assert any("_configure_model" in item for item in removed_hits), removed_hits
+
+    # 20. Dynamic undeclared owner private-attribute ratchet catches all 4 patterns:
+    #     (a) direct undeclared owner._x, (b) literal & module-constant getattr/setattr/hasattr/
+    #     delattr/object.__setattr__/object.__getattribute__, (c) unresolved <dynamic-name>,
+    #     and (d) private identifier string literals passed alongside an owner receiver —
+    #     while excluding declared owner private fields (covered by R1).
+    planted_dynamic = {
+        "custom_agents.strands_agent": ast.parse(
+            "class UniversalAgent:\n"
+            "    def __init__(self):\n"
+            "        self._declared_on_owner = 1\n"
+        ),
+        "custom_agents.agent_host": ast.parse(
+            "class AgentProcessHost:\n"
+            "    def __init__(self):\n"
+            "        self._declared_host_field = 1\n"
+        ),
+        "custom_agents.sneaky_dynamic": ast.parse(
+            "CONST_ATTR = '_from_const'\n"
+            "def f(agent, dyn_name):\n"
+            "    ok_declared = agent._declared_on_owner\n"
+            "    ok_declared_host = agent.protocol1.agent_host._declared_host_field\n"
+            "    a = agent._direct_undeclared\n"
+            "    b = agent.protocol1.agent_host._host_undeclared\n"
+            "    c = getattr(agent, '_lit_get', None)\n"
+            "    d = hasattr(agent, CONST_ATTR)\n"
+            "    object.__setattr__(agent, '_obj_set', 1)\n"
+            "    e = getattr(agent, dyn_name, None)\n"
+            "    g = helper(agent, '_passed_str')\n"
+            "    return ok_declared, ok_declared_host, a, b, c, d, e, g\n"
+        ),
+    }
+    dyn_names, dyn_sites, dyn_by_mod = _count_dynamic_owner_private_attr_accesses(planted_dynamic)
+    assert dyn_by_mod == {"custom_agents.sneaky_dynamic": 7}, (dyn_names, dyn_sites, dyn_by_mod)
+    assert dyn_names == 7, (dyn_names, dyn_sites, dyn_by_mod)
+    assert dyn_sites == 7, (dyn_names, dyn_sites, dyn_by_mod)
+
 
 _REMOVED_TASK_MANAGER_FORWARDERS: frozenset[str] = frozenset(
     {
@@ -3309,3 +3515,544 @@ def test_removed_universal_agent_forwarders_are_not_referenced() -> None:
     assert not test_violations, "Removed UniversalAgent forwarders assigned on agent handles in tests:\n" + "\n".join(
         test_violations
     )
+
+
+# ---------------------------------------------------------------------------
+# Phase 3A: ua_kernel/agent_roles Protocol AST guard & removed private-name guard
+# ---------------------------------------------------------------------------
+
+_MAX_UA_KERNEL_ROLE_PROTOCOL_MEMBERS = 10
+_REQUIRED_UA_KERNEL_AGENT_ROLE_PROTOCOLS: frozenset[str] = frozenset(
+    {
+        "AgentIdentity",
+        "AgentSettingsView",
+        "AgentStores",
+        "PendingWorkState",
+        "TurnExecutionState",
+        "StrandsRuntimeParts",
+        "Protocol1Collaborators",
+        "ScheduleSettingsView",
+        "TaskLookup",
+        "TaskQueueStats",
+        "TaskStatePredicates",
+        "TaskCommands",
+        "TaskPlanLinks",
+        "TaskLifecycleCallbacks",
+        "HostRuntime",
+    }
+)
+
+
+def _is_protocol_base_expr(base: ast.expr) -> bool:
+    rendered = ast.unparse(base)
+    return (
+        rendered in {"Protocol", "Generic"}
+        or rendered.endswith((".Protocol", ".Generic"))
+        or rendered.startswith(("Protocol[", "typing.Protocol[", "Generic[", "typing.Generic["))
+    )
+
+
+def _is_protocol_class(node: ast.ClassDef) -> bool:
+    for base in node.bases:
+        rendered = ast.unparse(base)
+        if rendered == "Protocol" or rendered.endswith(".Protocol") or rendered.startswith(("Protocol[", "typing.Protocol[")):
+            return True
+    return False
+
+
+def _direct_class_member_names(cls_node: ast.ClassDef) -> list[tuple[str, int]]:
+    members: list[tuple[str, int]] = []
+    seen: set[str] = set()
+
+    def _add(name: str, lineno: int) -> None:
+        if name not in seen:
+            seen.add(name)
+            members.append((name, lineno))
+
+    def _collect_stmts(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                _add(stmt.name, stmt.lineno)
+                for sub in ast.walk(stmt):
+                    if (
+                        isinstance(sub, ast.AnnAssign)
+                        and isinstance(sub.target, ast.Attribute)
+                        and isinstance(sub.target.value, ast.Name)
+                        and sub.target.value.id == "self"
+                    ):
+                        _add(sub.target.attr, sub.lineno)
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                _add(stmt.target.id, stmt.lineno)
+            elif isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        _add(target.id, stmt.lineno)
+            elif isinstance(stmt, ast.If):
+                _collect_stmts(stmt.body)
+                _collect_stmts(stmt.orelse)
+            elif isinstance(stmt, ast.Try):
+                _collect_stmts(stmt.body)
+                for handler in stmt.handlers:
+                    _collect_stmts(handler.body)
+                _collect_stmts(stmt.orelse)
+                _collect_stmts(stmt.finalbody)
+
+    _collect_stmts(cls_node.body)
+    return members
+
+
+def _find_ua_kernel_agent_role_protocol_violations(
+    trees_by_rel: dict[str, ast.AST],
+) -> list[str]:
+    """Enforce <=10 combined members (own + inherited), zero private names, and local-only bases."""
+    classes: dict[str, tuple[str, ast.ClassDef]] = {}
+    all_class_nodes: list[tuple[str, ast.ClassDef]] = []
+    for rel, tree in sorted(trees_by_rel.items()):
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                all_class_nodes.append((rel, node))
+                classes.setdefault(node.name, (rel, node))
+
+    def _base_class_name(base: ast.expr) -> str | None:
+        if isinstance(base, ast.Subscript):
+            base = base.value
+        if isinstance(base, ast.Name):
+            return base.id
+        if isinstance(base, ast.Attribute):
+            return base.attr
+        return None
+
+    def _combined_members(cls_node: ast.ClassDef, visiting: set[int]) -> set[str]:
+        node_id = id(cls_node)
+        if node_id in visiting:
+            return set()
+        visiting.add(node_id)
+        members = {name for name, _ in _direct_class_member_names(cls_node)}
+        for base in cls_node.bases:
+            if _is_protocol_base_expr(base):
+                continue
+            base_name = _base_class_name(base)
+            if base_name and base_name in classes:
+                members |= _combined_members(classes[base_name][1], visiting)
+        visiting.discard(node_id)
+        return members
+
+    violations: list[str] = []
+    for rel, node in all_class_nodes:
+        if not _is_protocol_class(node):
+            continue
+        for base in node.bases:
+            if _is_protocol_base_expr(base):
+                continue
+            base_name = _base_class_name(base)
+            if not base_name or base_name not in classes:
+                violations.append(
+                    f"{rel}:{node.lineno} Protocol {node.name} inherits external or unresolved base {ast.unparse(base)!r}"
+                )
+        for member_name, lineno in _direct_class_member_names(node):
+            if member_name.startswith("_") and not member_name.startswith("__"):
+                violations.append(
+                    f"{rel}:{lineno} Protocol {node.name}.{member_name} uses a leading-underscore private name"
+                )
+        combined = _combined_members(node, set())
+        if len(combined) > _MAX_UA_KERNEL_ROLE_PROTOCOL_MEMBERS:
+            violations.append(
+                f"{rel}:{node.lineno} Protocol {node.name} has {len(combined)} combined members "
+                f"(max {_MAX_UA_KERNEL_ROLE_PROTOCOL_MEMBERS}): {sorted(combined)}"
+            )
+    return violations
+
+
+def test_ua_kernel_agent_role_protocols_stay_narrow_and_public() -> None:
+    """Every Protocol under ua_kernel/agent_roles/ has <=10 combined members and zero private names."""
+    role_dir = REPO_ROOT / "ua_kernel" / "agent_roles"
+    assert role_dir.is_dir(), "ua_kernel/agent_roles/ package missing"
+    trees_by_rel = {
+        path.relative_to(REPO_ROOT).as_posix(): _parsed_ast(path)
+        for path in sorted(role_dir.rglob("*.py"))
+    }
+    defined_protocols = {
+        node.name
+        for tree in trees_by_rel.values()
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and _is_protocol_class(node)
+    }
+    missing = sorted(_REQUIRED_UA_KERNEL_AGENT_ROLE_PROTOCOLS - defined_protocols)
+    assert not missing, f"Required ua_kernel/agent_roles Protocol(s) missing: {missing}"
+    violations = _find_ua_kernel_agent_role_protocol_violations(trees_by_rel)
+    assert violations == [], "ua_kernel/agent_roles Protocol violation(s):\n" + "\n".join(violations)
+
+
+# Full Phase 3A catalog of 122 distinct private names being replaced across
+# UniversalAgent (107), TaskManager (9), AgentProcessHost (4), and dynamically
+# attached Protocol 1 attributes (_agent_host, _protocol1_work_bridge,
+# _protocol1_custody_coordinator).
+_PHASE3A_ALL_PRIVATE_NAMES: frozenset[str] = frozenset(
+    {
+        "_adopt_agent_id",
+        "_agent_host",
+        "_agent_id_by_name",
+        "_agent_row_prune_after",
+        "_agent_state_store",
+        "_ambiguous_team_names",
+        "_apply_task_processing_result",
+        "_archived_lineage_ids",
+        "_build_history_entry",
+        "_build_team_routing_prompt_context",
+        "_can_continue_pending_work",
+        "_check_and_process_next_task",
+        "_check_queue_backlog_warning",
+        "_configure_model",
+        "_configure_model_for_profile",
+        "_configured_model_id",
+        "_configured_model_provider",
+        "_consume_stop_reason",
+        "_consumed_task_steering_ids",
+        "_context_debug_dump_plugin",
+        "_context_engine",
+        "_continue_pending_work",
+        "_conversation_artifact_offloader",
+        "_conversation_compactor",
+        "_conversation_store",
+        "_conversation_summary_generator",
+        "_create_strands_agent",
+        "_custody_release",
+        "_db_path",
+        "_decided_access_check_after",
+        "_dispatch_deferred_envelope",
+        "_drain_due_turn_action_outbox",
+        "_drain_started",
+        "_ensure_nats_transport_adapter",
+        "_ensure_request_timezone",
+        "_ensure_schedule_store",
+        "_execution_lanes",
+        "_execution_scope",
+        "_finalize_conversation_turn",
+        "_get_top_level_task_id",
+        "_handle_after_action_report",
+        "_handle_secure_credential_collection_result",
+        "_handle_task_request",
+        "_interrupted_turn_sessions",
+        "_joined",
+        "_knowledge_repository",
+        "_lead_steering_coordinator",
+        "_lease_loss_wind_down",
+        "_liveness_observation",
+        "_local_team_runtime",
+        "_logger",
+        "_mcp_server_failures",
+        "_memory_graph_degraded_reason",
+        "_memory_graph_repository",
+        "_memory_review_store",
+        "_new_strands_parts",
+        "_notify_context_after_turn",
+        "_on_host_loop",
+        "_orphaned_work_check_after",
+        "_orphaned_work_takeovers",
+        "_owned_tasks",
+        "_parallel_lanes",
+        "_parse_iso_timestamp",
+        "_pending_interrupt_responses",
+        "_pending_proactive_task_steering",
+        "_pending_work_failures",
+        "_pending_work_requested",
+        "_pending_work_retry",
+        "_pending_work_task",
+        "_pending_work_timers",
+        "_persistent_model_capabilities",
+        "_person_models",
+        "_pinned_memory_repository",
+        "_pool_draining",
+        "_pool_missing_consumers_in_row",
+        "_pool_rate_limited_types",
+        "_pool_refusals_in_row",
+        "_pool_wait_started_at",
+        "_processed_task_steering_ids",
+        "_protocol1_custody_coordinator",
+        "_protocol1_work_bridge",
+        "_provider_cooldown",
+        "_provider_cooldown_until",
+        "_queue_pressure_notifications",
+        "_rebuild_runtime_llm_components",
+        "_recovery_retry_deadline_seconds",
+        "_refresh_self_agent_state",
+        "_refresh_skills_plugins",
+        "_report_record_state",
+        "_resolved_context_window_tokens",
+        "_resolved_max_tool_calls_per_task",
+        "_resume_interrupted_task_turn",
+        "_resume_parent_task_if_ready",
+        "_running_turns",
+        "_runtime_coordinator",
+        "_runtime_loop",
+        "_runtime_resume_directive",
+        "_schedule_after_action_report_batch_review",
+        "_schedule_provider_cooldown_retry",
+        "_schedule_store",
+        "_scheduler_wake",
+        "_send_task_error_response",
+        "_should_exit",
+        "_skill_catalog_runtime_state",
+        "_skills_fingerprint",
+        "_start_parallel_lanes",
+        "_started_at",
+        "_stop",
+        "_stop_reasons_by_task_id",
+        "_stop_reply_owner_counts",
+        "_strands_agent",
+        "_strands_generation",
+        "_strands_model",
+        "_strands_parts",
+        "_take_main_slot",
+        "_task_archive_callbacks",
+        "_task_custody_confirmed_callbacks",
+        "_untracked_subtask_warnings",
+        "_worker_hold_registry",
+        "_worker_launch",
+        "_worker_pool_snapshot",
+        "_worker_ready",
+    }
+)
+
+# All 122 Phase 3A private names have been migrated and are permanently banned.
+_FROZEN_PENDING_MIGRATION_PRIVATE_NAMES: frozenset[str] = frozenset()
+
+# Exact shrink-only (rel_path, receiver_or_kind, name) allowlist for unrelated non-self
+# references or domain string constants sharing generic private names (C07, C08).
+# receiver_or_kind is the unparsed receiver expression for attribute accesses, "<str>" for
+# string constants (exact or dotted suffix), or "<kwarg>" for constructor/patch.multiple kwargs.
+_FROZEN_UNRELATED_PRIVATE_NAME_USES: frozenset[tuple[str, str, str]] = frozenset(
+    {
+        ("assistant_gateway/gateway.py", "<str>", "_joined"),
+        ("custom_agents/pending_report_runtime.py", "<str>", "_started_at"),
+        ("custom_agents/protocol1_work.py", "<str>", "_logger"),
+        ("custom_agents/task_records.py", "instance", "_logger"),
+        ("storage/objective_repository.py", "<str>", "_db_path"),
+        ("team_services/custody.py", "self", "_schedule_store"),
+        ("team_services/objectives.py", "self", "_schedule_store"),
+        ("team_services/person_standing.py", "self", "_schedule_store"),
+        ("team_services/tasks.py", "self", "_schedule_store"),
+        ("team_services/team_view.py", "self", "_schedule_store"),
+        ("tests/live_protocol1_work_support.py", "handle", "_stop"),
+        ("tests/scheduled_run_support.py", "store._repository", "_db_path"),
+        ("tests/test_conversation_attachments.py", "store", "_db_path"),
+        ("tests/test_conversation_compaction_bounds.py", "store", "_db_path"),
+        ("tests/test_focused_conversation_tool.py", "conversation_store", "_db_path"),
+        ("tests/test_gateway_authority_tokens.py", "gw_host", "_joined"),
+        ("tests/test_gateway_authority_tokens.py", "host_wrapper", "_joined"),
+        ("tests/test_gateway_protocol1_work.py", "gmh", "_stop"),
+        ("tests/test_gateway_protocol1_work.py", "gw_host", "_joined"),
+        ("tests/test_knowledge_curation_schedules.py", "world.manager.stores.schedule_store._repository", "_db_path"),
+        ("tests/test_phase4_foundation_defects.py", "<kwarg>", "_joined"),
+        ("tests/test_phase4_foundation_defects.py", "<str>", "_joined"),
+        ("tests/test_phase4_foundation_defects.py", "fake_message_host", "_joined"),
+        ("tests/test_phase4_ledger_facts_and_questions.py", "br", "_logger"),
+        ("tests/test_phase4_ledger_facts_and_questions.py", "bridge", "_logger"),
+        ("tests/test_phase4_work_digest_and_intent.py", "br", "_logger"),
+        ("tests/test_phase4_work_ledger_and_labels.py", "bridge", "_logger"),
+        ("tests/test_phase4_worker_mediation.py", "bridge", "_logger"),
+        ("tests/test_step7a_gateway_team_view.py", "mh", "_stop"),
+        ("tests/test_step7b_protocol1_handbacks_and_redispatch.py", "env['custody_svc']", "_schedule_store"),
+        ("tests/test_step7b_team_services_withdrawal_and_custody_decide.py", "ops", "_started_at"),
+        ("tests/test_step8_objectives_operations.py", "env['obj_ops']", "_logger"),
+        ("tests/test_step8_objectives_operations.py", "ops", "_logger"),
+        ("tests/test_step8_tasks_progress_probe_steer.py", "ops", "_logger"),
+    }
+)
+
+_PHASE3A_OWNING_AND_MIXIN_CLASSES: frozenset[str] = frozenset(
+    {
+        "UniversalAgent",
+        "TaskManager",
+        "AgentProcessHost",
+        "TaskManagerRuntimeControlMixin",
+        "TaskManagerTerminalizationMixin",
+        "TaskHumanInteractionBlockerHost",
+    }
+)
+
+# Only generic private names legitimately owned by unrelated classes qualify for the
+# self/cls exemption outside owning classes (C13). Agent-specific names are flagged on
+# self/cls and as method definitions in ANY class, including test fakes.
+_GENERIC_SELF_EXEMPT_PRIVATE_NAMES: frozenset[str] = frozenset(
+    {
+        "_logger",
+        "_stop",
+        "_joined",
+        "_started_at",
+        "_db_path",
+    }
+)
+
+
+def _matched_removed_string_name(value: str, removed_names: frozenset[str]) -> str | None:
+    """Return the removed name if ``value`` equals it or ends with ``.<name>`` (C07)."""
+    if value in removed_names:
+        return value
+    if "." in value:
+        suffix = value.rsplit(".", 1)[-1]
+        if suffix in removed_names:
+            return suffix
+    return None
+
+
+def _find_removed_agent_context_private_name_violations(
+    tree: ast.AST,
+    rel_path: str,
+    removed_names: frozenset[str],
+    *,
+    allowed_entries: frozenset[tuple[str, str, str]] = frozenset(),
+    seen_allowed: set[tuple[str, str, str]] | None = None,
+) -> list[str]:
+    """Flag removed agent/manager/host private names across attributes, strings, and kwargs (C01, C07, C08).
+
+    Exempts ``self.<name>`` and ``cls.<name>`` inside unrelated classes (classes not in
+    ``_PHASE3A_OWNING_AND_MIXIN_CLASSES``) while still flagging every non-self receiver,
+    every string constant matching ``name`` or ``*.<name>`` (tuples, dict keys, dotted patch
+    targets, getattr/hasattr/setattr/delattr), and fake-constructor/patch.multiple kwargs.
+    """
+    if not removed_names:
+        return []
+    violations: list[str] = []
+
+    def _record(receiver_or_kind: str, name: str, lineno: int, detail: str) -> None:
+        key = (rel_path, receiver_or_kind, name)
+        if key in allowed_entries:
+            if seen_allowed is not None:
+                seen_allowed.add(key)
+            return
+        violations.append(f"{rel_path}:{lineno} {detail}")
+
+    def _iter_target_names(target: ast.AST) -> list[str]:
+        if isinstance(target, ast.Name):
+            return [target.id]
+        if isinstance(target, (ast.Tuple, ast.List)):
+            out: list[str] = []
+            for elt in target.elts:
+                out.extend(_iter_target_names(elt))
+            return out
+        return []
+
+    def _is_generic_exempt(name: str, cls_name: str | None) -> bool:
+        return (
+            cls_name is not None
+            and cls_name not in _PHASE3A_OWNING_AND_MIXIN_CLASSES
+            and name in _GENERIC_SELF_EXEMPT_PRIVATE_NAMES
+        )
+
+    def _visit(node: ast.AST, enclosing_class: str | None, in_class_body: bool = False) -> None:
+        if isinstance(node, ast.ClassDef):
+            for child in node.body:
+                _visit(child, node.name, True)
+            for dec in node.decorator_list:
+                _visit(dec, enclosing_class, False)
+            for base in node.bases:
+                _visit(base, enclosing_class, False)
+            for kw in node.keywords:
+                _visit(kw, enclosing_class, False)
+            return
+
+        # Skip module/class/function docstrings so prose notes do not count as runtime references.
+        if (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            return
+
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if (
+                in_class_body
+                and enclosing_class is not None
+                and node.name in removed_names
+                and not _is_generic_exempt(node.name, enclosing_class)
+            ):
+                _record(
+                    f"class:{enclosing_class}",
+                    node.name,
+                    node.lineno,
+                    f"class {enclosing_class} defines removed method {node.name}",
+                )
+            for child in ast.iter_child_nodes(node):
+                _visit(child, enclosing_class, False)
+            return
+
+        if in_class_body and enclosing_class is not None:
+            class_targets: list[ast.AST] = []
+            if isinstance(node, ast.Assign):
+                class_targets = list(node.targets)
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                class_targets = [node.target]
+            for target in class_targets:
+                for target_name in _iter_target_names(target):
+                    if target_name in removed_names and not _is_generic_exempt(target_name, enclosing_class):
+                        _record(
+                            f"class:{enclosing_class}",
+                            target_name,
+                            node.lineno,
+                            f"class {enclosing_class} defines removed field {target_name}",
+                        )
+
+        if isinstance(node, ast.Attribute) and node.attr in removed_names:
+            recv = ast.unparse(node.value)
+            if recv in {"self", "cls"} and _is_generic_exempt(node.attr, enclosing_class):
+                pass
+            else:
+                _record(recv, node.attr, node.lineno, f"accesses removed private attribute {recv}.{node.attr}")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            matched = _matched_removed_string_name(node.value, removed_names)
+            if matched is not None:
+                _record("<str>", matched, node.lineno, f"string constant {node.value!r} references removed private name {matched}")
+        elif isinstance(node, ast.Call):
+            for kw in node.keywords:
+                if kw.arg and kw.arg in removed_names:
+                    _record(
+                        "<kwarg>",
+                        kw.arg,
+                        node.lineno,
+                        f"call keyword {kw.arg}=... passes removed private name",
+                    )
+
+        for child in ast.iter_child_nodes(node):
+            _visit(child, enclosing_class, False)
+
+    _visit(tree, None, False)
+    return violations
+
+
+def test_removed_agent_context_private_names_are_not_referenced() -> None:
+    """Removed Phase 3A private names stay unreferenced across prod and tests (C01, C07, C08)."""
+    assert _FROZEN_PENDING_MIGRATION_PRIVATE_NAMES <= _PHASE3A_ALL_PRIVATE_NAMES
+    removed_names = _PHASE3A_ALL_PRIVATE_NAMES - _FROZEN_PENDING_MIGRATION_PRIVATE_NAMES
+    if not removed_names:
+        assert _FROZEN_UNRELATED_PRIVATE_NAME_USES == frozenset()
+        return
+
+    prefilter = _compile_forwarder_prefilter(removed_names)
+    violations: list[str] = []
+    seen_allowed: set[tuple[str, str, str]] = set()
+    scan_paths = sorted(
+        set(_production_module_map().values())
+        | set((REPO_ROOT / "tests").rglob("*.py"))
+        | set((REPO_ROOT / "scripts").rglob("*.py"))
+    )
+    for path in scan_paths:
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        if rel == "tests/test_runtime_architecture_boundaries.py":
+            continue
+        if not prefilter.search(path.read_text(encoding="utf-8")):
+            continue
+        violations.extend(
+            _find_removed_agent_context_private_name_violations(
+                _parsed_ast(path),
+                rel,
+                removed_names,
+                allowed_entries=_FROZEN_UNRELATED_PRIVATE_NAME_USES,
+                seen_allowed=seen_allowed,
+            )
+        )
+    assert not violations, "Removed agent-context private name(s) still referenced:\n" + "\n".join(
+        violations
+    )
+    stale = sorted(_FROZEN_UNRELATED_PRIVATE_NAME_USES - seen_allowed)
+    assert not stale, f"Stale _FROZEN_UNRELATED_PRIVATE_NAME_USES entries — remove: {stale}"

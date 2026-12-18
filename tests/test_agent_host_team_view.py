@@ -22,6 +22,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from custom_agents.agent_runtime_state import (
+    AgentRuntimeHousekeepingState,
+    AgentTurnExecutionState,
+)
 from custom_agents.live_controls import EVENT_HANDLERS
 from custom_agents.sdk.strands.skills import list_agent_skill_names
 from custom_messages.contracts.control_v1 import AgentStatusMap
@@ -78,8 +82,8 @@ async def test_a_team_event_reaches_every_agent_the_process_runs(tmp_path: Path)
     process.event_handlers = dict(EVENT_HANDLERS)
 
     with _own_loop() as worker_loop:
-        first._runtime_loop = asyncio.get_running_loop()  # the agent the host joined with
-        second._runtime_loop = worker_loop  # a thread worker
+        first.turn_execution.runtime_loop = asyncio.get_running_loop()  # the agent the host joined with
+        second.turn_execution.runtime_loop = worker_loop  # a thread worker
         for agent in (first, second):
             hosted = _hosted(agent.id)
             hosted.agent = agent
@@ -99,8 +103,8 @@ async def test_a_team_event_reaches_every_agent_the_process_runs(tmp_path: Path)
 
         assert await process._event(event) == {}
 
-        await _until(lambda: "grill-me" in list_agent_skill_names(second_plugin, second._strands_agent)
-                     and "grill-me" in list_agent_skill_names(first_plugin, first._strands_agent)
+        await _until(lambda: "grill-me" in list_agent_skill_names(second_plugin, second.strands_runtime.strands_agent)
+                     and "grill-me" in list_agent_skill_names(first_plugin, first.strands_runtime.strands_agent)
                      and first._refreshed_state and second._refreshed_state)
         assert first._refreshed_state == [True]
         assert second._refreshed_state == [True]
@@ -129,15 +133,15 @@ async def test_an_agent_attached_after_the_view_was_read_gets_the_current_direct
     process._hold_session = AsyncMock()  # its session opens as in tests/test_agent_host_sessions.py
 
     with _own_loop() as worker_loop:
-        late = SimpleNamespace(id="worker_2", named_agent_type="Researcher", team_id="team", _runtime_loop=worker_loop,
-                               known_agents=AgentStatusMap(), _agent_id_by_name={},
-                               _logger=logging.getLogger("test.late_worker"))
+        late = SimpleNamespace(id="worker_2", named_agent_type="Researcher", team_id="team", turn_execution=AgentTurnExecutionState(runtime_loop=worker_loop),
+                               known_agents=AgentStatusMap(), runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),
+                               logger=logging.getLogger("test.late_worker"))
         hosted = _hosted("worker_2")
         hosted.agent = late
 
         await process._open(hosted)
 
         await _until(lambda: set(late.known_agents.agent_map) == {"lead_1", "worker_1"})
-        assert late._agent_id_by_name == {"TeamLead": "lead_1", "Researcher-1": "worker_1"}
+        assert late.runtime_housekeeping.agent_id_by_name == {"TeamLead": "lead_1", "Researcher-1": "worker_1"}
         assert late.known_agents.agent_map["lead_1"].is_team_lead is True
         process._hold_session.assert_awaited_once_with(hosted)

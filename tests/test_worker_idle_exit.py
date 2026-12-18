@@ -12,6 +12,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentWorkerPoolState,
+)
 from custom_agents.strands_team import worker_holds_work
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
@@ -26,7 +31,13 @@ def now() -> str:
 def worker(tmp_path, *, deferred=()):
     manager = TaskManager(db_path=str(tmp_path / "runtime.db"))
     manager.set_owner_identity("worker-1", "worker", "team", "WebResearchAgent")
-    return SimpleNamespace(task_manager=manager, deferred_inbox=list(deferred))
+    return SimpleNamespace(
+        task_manager=manager,
+        deferred_inbox=list(deferred),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+    )
 
 
 def delegated(manager, task_id="work", state=ProgressState.WAITING):

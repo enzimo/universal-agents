@@ -91,7 +91,7 @@ def _ship(lead, name: str = "Worker") -> None:
 
 
 def _binding(lead):
-    return lead._schedule_store.worker_records.get_binding("job", team_id="team")
+    return lead.stores.schedule_store.worker_records.get_binding("job", team_id="team")
 
 
 @pytest.mark.asyncio
@@ -145,7 +145,7 @@ async def test_team_definition_edit_blocks_with_diff_and_resave_repairs(lead, ca
 def _store_old_format_binding(lead) -> str:
     """Rewrite the binding as releases before this change saved it."""
     binding = _binding(lead)
-    schedule = lead._schedule_store.get_scheduled_message("job")
+    schedule = lead.stores.schedule_store.get_scheduled_message("job")
     old_digest = launch_definition_digest(lead.definitions["Worker"])
     old = binding.model_copy(
         update={
@@ -165,7 +165,7 @@ def _store_old_format_binding(lead) -> str:
 
 def test_stale_record_writer_cannot_replace_newer_policy_record(lead):
     configure(lead)
-    records = lead._schedule_store.worker_records
+    records = lead.stores.schedule_store.worker_records
     stale = build_definition_record(
         lead.definitions["Worker"],
         schedule_id="job",

@@ -485,7 +485,7 @@ def _resolve_person_route_for_relay(
 
     store = thread_store
     if store is None:
-        bridge = getattr(agent, "_protocol1_work_bridge", None)
+        bridge = agent.protocol1.work_bridge
         store = _bridge_thread_store(bridge)
     if store is not None and callable(getattr(store, "get", None)):
         rec = store.get(root_task_id)
@@ -546,7 +546,7 @@ async def relay_worker_question_to_person(
     ledger = work_ledger_for_agent(agent)
     if ledger is None:
         raise ValueError("WorkLedger is unavailable on the lead; cannot relay worker question by label.")
-    active_bridge = bridge or getattr(agent, "_protocol1_work_bridge", None)
+    active_bridge = bridge or agent.protocol1.work_bridge
     if active_bridge is None:
         raise RuntimeError("Protocol 1 work bridge is unavailable; cannot relay question to gateway.")
 
@@ -1186,7 +1186,7 @@ async def answer_coordination_from_subtask(
     ledger = work_ledger_for_agent(agent)
     if ledger is None:
         raise ValueError("WorkLedger is unavailable on the lead; cannot mediate coordination by label.")
-    active_bridge = bridge or getattr(agent, "_protocol1_work_bridge", None)
+    active_bridge = bridge or agent.protocol1.work_bridge
     if active_bridge is None:
         raise RuntimeError("Protocol 1 work bridge is unavailable; cannot send coordination answer.")
     effective_custody = custody_repo if custody_repo is not None else getattr(active_bridge, "team_custody_repo", None)
@@ -1426,7 +1426,7 @@ async def link_coordination_wait_to_subtask(
     ledger = work_ledger_for_agent(agent)
     if ledger is None:
         raise ValueError("WorkLedger is unavailable on the lead; cannot link coordination wait.")
-    active_bridge = bridge or getattr(agent, "_protocol1_work_bridge", None)
+    active_bridge = bridge or agent.protocol1.work_bridge
     if active_bridge is None:
         raise RuntimeError("Protocol 1 work bridge is unavailable; cannot link coordination wait.")
     effective_custody = custody_repo if custody_repo is not None else getattr(active_bridge, "team_custody_repo", None)

@@ -37,7 +37,6 @@ import functools
 import json
 import logging
 import threading
-import weakref
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence, cast
@@ -157,10 +156,7 @@ _OUTWARD_FN_TOOL_IDS = frozenset(
 _LOCAL_ONLY_WEB_RESEARCH_FUNCTIONS = frozenset({"web_artifact_inspect"})
 
 _MAX_HELD_ACTIONS_RECORDED = 32
-_FALLBACK_REGISTRIES: weakref.WeakKeyDictionary[Any, WorkerHoldRegistry] = (
-    weakref.WeakKeyDictionary()
-)
-_FALLBACK_REGISTRY_LOCK = threading.Lock()
+_REGISTRY_INIT_LOCK = threading.Lock()
 
 
 def _utc(moment: datetime) -> datetime:
@@ -1104,7 +1100,7 @@ class WorkerHoldRegistry:
 
 
 def _clock_for_agent(agent: Any) -> Callable[[], datetime]:
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     bridge_clock = getattr(bridge, "_clock", None) if bridge is not None else None
     if callable(bridge_clock):
         return cast(Callable[[], datetime], bridge_clock)
@@ -1114,37 +1110,20 @@ def _clock_for_agent(agent: Any) -> Callable[[], datetime]:
 def get_worker_hold_registry(agent: Any) -> WorkerHoldRegistry:
     """Return the per-agent ``WorkerHoldRegistry``, creating it on first use."""
 
-    existing = getattr(agent, "_worker_hold_registry", None)
-    if isinstance(existing, WorkerHoldRegistry):
+    existing = agent.turn_execution.worker_hold_registry
+    if existing is not None:
         if existing._clock is utc_now:
             agent_clock = _clock_for_agent(agent)
             if agent_clock is not utc_now:
                 existing._clock = agent_clock
         return existing
-    with _FALLBACK_REGISTRY_LOCK:
-        existing = getattr(agent, "_worker_hold_registry", None)
-        if isinstance(existing, WorkerHoldRegistry):
+    with _REGISTRY_INIT_LOCK:
+        existing = agent.turn_execution.worker_hold_registry
+        if existing is not None:
             return existing
-        try:
-            cached = _FALLBACK_REGISTRIES.get(agent)
-        except TypeError:
-            cached = None
-        if cached is not None:
-            if cached._clock is utc_now:
-                agent_clock = _clock_for_agent(agent)
-                if agent_clock is not utc_now:
-                    cached._clock = agent_clock
-            return cached
         registry = WorkerHoldRegistry(clock=_clock_for_agent(agent))
-        try:
-            setattr(agent, "_worker_hold_registry", registry)
-            return registry
-        except Exception:  # noqa: BLE001 - Pydantic BaseModel without PrivateAttr declared yet
-            try:
-                _FALLBACK_REGISTRIES[agent] = registry
-            except TypeError:
-                pass
-            return registry
+        agent.turn_execution.worker_hold_registry = registry
+        return registry
 
 
 async def _run_tm_op(task_manager: Any, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -1191,7 +1170,7 @@ async def send_worker_task_account_best_effort(
     Failures are logged and never interrupt hold handling.
     """
 
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     if bridge is None or not callable(getattr(bridge, "send_task_account", None)):
         return False
     reply_target, reply_id = _reply_target_for_task(task_info)
@@ -1270,7 +1249,7 @@ async def send_steering_seen_progress_best_effort(
     task_id = task_info.task.task_id
     registry = get_worker_hold_registry(agent)
     registry.record_steering_seen(task_id, cleaned_steer)
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     if bridge is None or not callable(getattr(bridge, "send_task_progress", None)):
         return False
     custody_token = int(getattr(task_info, "custody_token", 0) or 0)
@@ -1421,7 +1400,7 @@ def attach_hold_registry_to_task_manager(agent: Any) -> WorkerHoldRegistry:
 
             def _on_task_terminal(task_id: str, _state: Any, _timestamp: str) -> None:
                 registry.clear_all_for_task(task_id)
-                lead_coord = getattr(agent, "_lead_steering_coordinator", None)
+                lead_coord = agent.turn_execution.lead_steering_coordinator
                 if lead_coord is not None and callable(getattr(lead_coord, "clear_for_root", None)):
                     lead_coord.clear_for_root(task_id)
 

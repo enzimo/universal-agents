@@ -140,7 +140,7 @@ async def prepare_worker_result_report(
         related_task_id=task.task_id,
         details={"event": REPORT_SENT_EVENT, "report_task_id": task.task_id, "outbox_action_id": record_id},
     )
-    agent._logger.info(
+    agent.logger.info(
         "A worker sent TeamArchitect a report that needs no reply. event=worker_result_report_sent "
         "agent_id=%s task_id=%s report_task_id=%s action_id=%s",
         agent.id,

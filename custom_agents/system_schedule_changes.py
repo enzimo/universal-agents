@@ -183,7 +183,7 @@ def configure_worker(
 
 
 def _store(agent: Any) -> Any:
-    store = getattr(agent, "_schedule_store", None)
+    store = agent.stores.schedule_store
     if store is None:
         raise ValueError("ScheduleStore not initialized on this agent.")
     return store

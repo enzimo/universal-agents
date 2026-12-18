@@ -16,12 +16,17 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 from custom_agents.pending_work_runtime import (
     AgentStopping,
     close_pending_work,
 )
 from custom_agents.strands_agent import UniversalAgent
-from custom_tools.providers._runtime import _run_agent_coroutine
+from custom_agents.agent_coroutine_runtime import run_agent_coroutine
 from tests.broker_access_support import forget_task_context_keys
 
 
@@ -32,16 +37,19 @@ def _stopping_agent(**extra):
         paused=False,
         is_executing=False,
         main_lane_busy=False,  # the main lane (runtime_hosting.agent_execution)
-        _should_exit=asyncio.Event(),
-        _pending_work_task=None,
-        _pending_work_timers=set(),
-        _owned_tasks=set(),
+        should_exit=asyncio.Event(),
+        pending_work=AgentPendingWorkState(
+            task=None,
+            timers=set(),
+            owned_tasks=set(),
+        ),
+        turn_execution=AgentTurnExecutionState(),
         _local_schedule_task=None,
         _self_refresh_task=None,
         _scheduler_task=None,
-        _agent_state_store=None,
-        _logger=logging.getLogger("test_agent_background_work"),
-        _refresh_self_agent_state=AsyncMock(),
+        logger=logging.getLogger("test_agent_background_work"),
+        refresh_self_agent_state=AsyncMock(),
+        stores=AgentStoreRegistry(agent_state_store=None),
     )
     agent._cancel_scheduler_pass = lambda: UniversalAgent._cancel_scheduler_pass(agent)
     for key, value in extra.items():
@@ -63,7 +71,7 @@ async def test_resume_continuation_is_joined_before_transport_close():
             raise
         events.append("turn_wrote_state")
 
-    agent = _stopping_agent(paused=True, _continue_pending_work=resumed_turn)
+    agent = _stopping_agent(paused=True, continue_pending_work=resumed_turn)
     await UniversalAgent.resume(agent)
     await started.wait()
 
@@ -89,18 +97,20 @@ def scheduled_world(tmp_path, monkeypatch):
 def _tool_agent(loop):
     return SimpleNamespace(
         id="agent_tools",
-        _runtime_loop=loop,
-        _should_exit=asyncio.Event(),
-        _pending_work_task=None,
-        _pending_work_timers=set(),
-        _owned_tasks=set(),
-        _logger=logging.getLogger("test_agent_background_work"),
+        turn_execution=AgentTurnExecutionState(runtime_loop=loop),
+        should_exit=asyncio.Event(),
+        pending_work=AgentPendingWorkState(
+            task=None,
+            timers=set(),
+            owned_tasks=set(),
+        ),
+        logger=logging.getLogger("test_agent_background_work"),
     )
 
 
 async def _send_from_tool_thread(agent, coroutine, **kwargs):
     """Call the send helper from a worker thread, as Strands runs a sync tool."""
-    return await asyncio.to_thread(_run_agent_coroutine, agent, coroutine, **kwargs)
+    return await asyncio.to_thread(run_agent_coroutine, agent, coroutine, **kwargs)
 
 
 @pytest.mark.asyncio
@@ -118,16 +128,16 @@ async def test_shutdown_cancels_and_joins_a_tool_send_in_progress():
 
     def tool() -> Exception | None:
         try:
-            _run_agent_coroutine(agent, slow_send())
+            run_agent_coroutine(agent, slow_send())
         except Exception as exc:  # what the tool's own error handling receives
             return exc
         return None
 
     seen = asyncio.create_task(asyncio.to_thread(tool))
     await asyncio.wait_for(sending.wait(), 5)
-    assert len(agent._owned_tasks) == 1
+    assert len(agent.pending_work.owned_tasks) == 1
     await close_pending_work(agent)
-    assert stopped == [True] and agent._owned_tasks == set()
+    assert stopped == [True] and agent.pending_work.owned_tasks == set()
     error = await seen  # the tool reports the send as not done, and says why
     assert isinstance(error, AgentStopping)
     assert str(error) == "the agent is shutting down, so the message was not sent"
@@ -150,7 +160,7 @@ async def test_a_save_by_owned_work_started_during_a_dispatch_does_not_take_the_
     must stay in the deferred row for the retry.
     """
     from custom_agents.pending_work_runtime import start_owned_task
-    from tests.test_custody_loss import admit, deferred_ids, held_and_deferred, OLD
+    from tests.test_custody_loss import OLD, admit, deferred_ids, held_and_deferred
 
     task_manager, inbox = await held_and_deferred(tmp_path)
     agent = _tool_agent(asyncio.get_running_loop())
@@ -169,4 +179,4 @@ async def test_a_save_by_owned_work_started_during_a_dispatch_does_not_take_the_
     assert await inbox.drain(dispatch=dispatch, available=lambda: True) is False
     assert deferred_ids(task_manager.runtime_state_store, OLD) == ["m1"]
     assert [item.msg_content.task_id for item in inbox.messages] == ["m1"]
-    assert agent._owned_tasks == set()
+    assert agent.pending_work.owned_tasks == set()

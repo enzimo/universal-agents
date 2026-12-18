@@ -21,6 +21,13 @@ from assistant_gateway.protocol1_work import (
     build_task_request_body,
 )
 from custom_agents.agent_host import AgentProcessHost, _HostedAgent
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.protocol1_work import (
     AgentProtocol1WorkBridge,
     DecodedProtocol1TaskAnswer,
@@ -53,10 +60,13 @@ from custom_messages.wire.partitions import arrival_subject
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
 from custom_transport.protocol1.joining import HostProfile
-from ua_kernel.instance_layout import InstanceLayout
-from storage.config import PostgresStorageSettings, SqliteStorageSettings, StorageSettings
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
+from storage.config import (
+    PostgresStorageSettings,
+    SqliteStorageSettings,
+    StorageSettings,
+)
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import (
     Protocol1ReplayLedger,
@@ -72,10 +82,11 @@ from tests.test_protocol1_durable_receiver import (
     INSTALLATION,
     TEAM,
     _BindOnlyFakeJetStream,
+    _build_trust_and_hosts,
     _FakeClock,
     _FakeJetStreamMsg,
-    _build_trust_and_hosts,
 )
+from ua_kernel.instance_layout import InstanceLayout
 
 PERSON_REF_ALICE = "p-AbCdEfGhIjKlMnOpQrStUv"
 PERSON_REF_UNKNOWN = "p-ZzYyXxWwVvUuTtSsRrQqPp"
@@ -1089,7 +1100,7 @@ def test_agent_process_host_starts_and_stops_work_bridge_with_session(tmp_path: 
             team=TEAM,
         )
         host.loop = asyncio.get_running_loop()
-        host._stop = asyncio.Event()
+        host.stop_event = asyncio.Event()
         host.host = SimpleNamespace(live=SimpleNamespace())
         agent = SimpleNamespace(id="lead_1", name="TeamLead")
         hosted = _HostedAgent(agent=agent, agent_type="TeamLead", definition="d" * 64)
@@ -1229,7 +1240,10 @@ def test_c29_decoded_heartbeat_request_uses_timer_suppression_paths(tmp_path: Pa
                     execution_history=[SimpleNamespace(details={"event": "notify_user_sent"})]
                 )
             ),
-        )
+        ),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     suppressed = asyncio.run(
         _should_suppress_timer_response_after_notify_user(
@@ -1386,7 +1400,7 @@ def test_c31_work_bridge_runs_handlers_and_ready_on_agent_loop_and_stops_on_drai
     delivery_refs = DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789")
     dref = delivery_refs.ref("web:alice:c31")
 
-    # Start a dedicated event loop on a separate OS thread to simulate UniversalAgent._runtime_loop.
+    # Start a dedicated event loop on a separate OS thread to simulate UniversalAgent.turn_execution.runtime_loop.
     agent_loop = asyncio.new_event_loop()
     agent_loop_ready = threading.Event()
     agent_thread_id: dict[str, int] = {}
@@ -1516,7 +1530,7 @@ def test_c31_work_bridge_runs_handlers_and_ready_on_agent_loop_and_stops_on_drai
             drain_agent=drain_agent,
         )
         host.loop = host_loop
-        host._stop = asyncio.Event()
+        host.stop_event = asyncio.Event()
         host.host = SimpleNamespace(
             live=lead_live,
             identity=lead_id,
@@ -1524,7 +1538,14 @@ def test_c31_work_bridge_runs_handlers_and_ready_on_agent_loop_and_stops_on_drai
             contract_sha256="a" * 64,
             installation_contract="b" * 64,
         )
-        agent = SimpleNamespace(id="lead", name="TeamLead", _runtime_loop=agent_loop)
+        agent = SimpleNamespace(
+            id="lead",
+            name="TeamLead",
+            turn_execution=AgentTurnExecutionState(runtime_loop=agent_loop),
+            protocol1=AgentProtocol1Collaborators(),
+            worker_pool_state=AgentWorkerPoolState(),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(),
+        )
         hosted = _HostedAgent(agent=agent, agent_type="TeamLead", definition="d" * 64, state="idle")
         hosted.session = "s-lead-1"
         hosted.left = asyncio.Event()
@@ -1925,15 +1946,28 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
     import logging
     from unittest.mock import AsyncMock
 
-    from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
+    from custom_agents.deferred_message_runtime import (
+        DeferredInboxOwner,
+        DeferredMessageInbox,
+    )
     from custom_agents.protocol1_work import dispatch_gateway_protocol1_outbound
-    from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
+    from custom_messages.contracts.credentials_v1 import (
+        SecureCredentialCollectionRequest,
+    )
     from custom_messages.contracts.delivery_v1 import UserNotification
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.routing_v1 import (
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
     from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery
     from custom_messages.enums import MessageMetaType, RequesterType
-    from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+    from storage.protocol1_replay_ledger import (
+        Protocol1ReplayLedger,
+        ReplayAdmission,
+        ReplayStatus,
+    )
     from storage.runtime_state_repository import SqliteRuntimeStateRepository
 
     # 1. DeferredMessageInbox.admit_with_replay commits deferred row + replay row atomically and deduplicates.
@@ -1993,9 +2027,11 @@ def test_cp12_agent_bridge_atomic_deferred_replay_outbound_dispatch_and_legacy_r
         id="lead_1",
         team_id=TEAM,
         user_queue_postfix="user_queue",
-        _protocol1_work_bridge=mock_bridge,
+        protocol1=AgentProtocol1Collaborators(work_bridge=mock_bridge),
         _protocol1_default_edge="web",
         task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(custody_token=3)),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     dref = DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789").ref("web:alice:main")
     gw_ctx = GatewayContext(
@@ -2096,10 +2132,13 @@ def test_c40_outbound_routes_real_gateway_queue_preserves_reply_edge_and_routes_
         ToolSetupRequestV1,
     )
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.routing_v1 import (
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
     from custom_messages.enums import RequesterType
     from custom_tools.comms_tools import TeamComms
-
     from tests.test_gateway_phase1 import _build_test_config
 
     cfg = _build_test_config(tmp_path / "inst")
@@ -2132,11 +2171,13 @@ def test_c40_outbound_routes_real_gateway_queue_preserves_reply_edge_and_routes_
         team_id=cfg_team,
         user_queue_postfix="user_interact_queue",
         instance_config_path=str(cfg_path),
-        _protocol1_work_bridge=mock_bridge,
+        protocol1=AgentProtocol1Collaborators(work_bridge=mock_bridge),
         _protocol1_default_edge="web",
-        _logger=SimpleNamespace(warning=lambda *a, **kw: None, info=lambda *a, **kw: None),
+        logger=SimpleNamespace(warning=lambda *a, **kw: None, info=lambda *a, **kw: None),
         task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(custody_token=2)),
         team_comms=SimpleNamespace(send_message=legacy_send),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     # 1. Real '{team}_{instance}_user_gateway' and '{team}_user_interact_queue' routes are recognized.
@@ -2305,10 +2346,18 @@ async def test_c41_parallel_thread_starts_while_main_lane_busy_full_queue_and_an
     from unittest.mock import AsyncMock
 
     from custom_agents.execution_lanes import MAIN_LANE, lane_for_task
-    from custom_agents.pending_work_runtime import close_pending_work, schedule_pending_work
+    from custom_agents.pending_work_runtime import (
+        close_pending_work,
+        schedule_pending_work,
+    )
     from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
     from custom_agents.task_manager import TaskManager
-    from custom_messages.wire.frame import ReplayKey, VerifiedAuthority, VerifiedFrame, frame_digest
+    from custom_messages.wire.frame import (
+        ReplayKey,
+        VerifiedAuthority,
+        VerifiedFrame,
+        frame_digest,
+    )
     from custom_messages.wire.models import AuthorityToken, Frame
     from protocol1_durable.durable_outbox import sign_durable_frame
     from protocol1_durable.durable_receiver import DurableDelivery
@@ -2322,7 +2371,7 @@ async def test_c41_parallel_thread_starts_while_main_lane_busy_full_queue_and_an
     tm.set_owner_identity("lead_c41", "Lead", "test_team", "TeamArchitect")
     agent = _make_agent(tmp_path, task_manager=tm)
     agent.id = "lead_c41"
-    monkeypatch.setattr(agent, "_refresh_self_agent_state", AsyncMock())
+    monkeypatch.setattr(type(agent), "refresh_self_agent_state", AsyncMock())
     mock_outbound_bridge = SimpleNamespace(
         send_task_result=AsyncMock(),
         send_task_question=AsyncMock(),
@@ -2356,7 +2405,7 @@ async def test_c41_parallel_thread_starts_while_main_lane_busy_full_queue_and_an
     async def _fake_start_parallel() -> None:
         started_parallel.set()
 
-    monkeypatch.setattr(agent, "_start_parallel_lanes", _fake_start_parallel)
+    monkeypatch.setattr(type(agent), "start_parallel_lanes", lambda _self: _fake_start_parallel())
 
     # 1. While main lane is held, a parallel_thread=True task.request is admitted directly into
     #    TaskManager (not deferred_inbox), gets a non-main lane, and triggers parallel lane start.
@@ -2367,8 +2416,8 @@ async def test_c41_parallel_thread_starts_while_main_lane_busy_full_queue_and_an
         parallel_thread=True,
     )
     try:
-        async with agent._execution_lanes.hold():
-            status = await bridge._handle_task_request(par_delivery)
+        async with agent.turn_execution.execution_lanes.hold():
+            status = await bridge.handle_task_request(par_delivery)
             assert status is ReplayStatus.NEW
             assert not agent.deferred_inbox.messages
             assert agent.task_manager.get_task_info("task_par_1") is not None
@@ -2377,7 +2426,7 @@ async def test_c41_parallel_thread_starts_while_main_lane_busy_full_queue_and_an
 
             # 2. Full queue (limit=1, task_par_1 occupies the slot): second request is rejected
             #    with an error task.result via protocol 1 BEFORE acknowledgement.
-            agent._protocol1_work_bridge = mock_outbound_bridge
+            agent.protocol1.work_bridge = mock_outbound_bridge
             token2 = signed_task_token(
                 "alice",
                 team_id=agent.team_id,
@@ -2393,7 +2442,7 @@ async def test_c41_parallel_thread_starts_while_main_lane_busy_full_queue_and_an
                 task_id="task_overflow",
                 token_dict=token2.model_dump(mode="json", exclude_none=True),
             )
-            overflow_status = await bridge._handle_task_request(overflow_delivery)
+            overflow_status = await bridge.handle_task_request(overflow_delivery)
             assert overflow_status is ReplayStatus.NEW
             assert agent.task_manager.get_task_info("task_overflow") is None
             assert not agent.deferred_inbox.messages
@@ -2463,7 +2512,7 @@ async def test_c41_parallel_thread_starts_while_main_lane_busy_full_queue_and_an
             seen_stored_at.append(kwargs.get("message_stored_at"))
 
         monkeypatch.setattr(agent, "_dispatch_message", _capture_dispatch)
-        await agent._dispatch_deferred_envelope(agent.deferred_inbox.messages[0])
+        await agent.dispatch_deferred_envelope(agent.deferred_inbox.messages[0])
         assert seen_stored_at == [answer_stored_at]
     finally:
         await close_pending_work(agent)
@@ -2559,9 +2608,9 @@ async def test_c42_replacement_lead_drains_gone_lead_protocol1_inbox_after_start
     replacement_lead.team_id = TEAM
     replacement_lead.is_team_lead = True
     replacement_lead.named_agent_type = "TeamArchitect"
-    replacement_lead._protocol1_work_bridge = bridge
+    replacement_lead.protocol1.work_bridge = bridge
     state_store = AgentStateStore(
-        db_path=replacement_lead.task_manager._db_path,
+        db_path=replacement_lead.task_manager.db_path,
         storage_settings=replacement_lead.task_manager.storage_settings,
     )
     stale_seen = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
@@ -2577,7 +2626,7 @@ async def test_c42_replacement_lead_drains_gone_lead_protocol1_inbox_after_start
             last_seen_at=stale_seen,
         )
     )
-    replacement_lead._agent_state_store = state_store
+    replacement_lead.stores.agent_state_store = state_store
 
     try:
         await recover_runtime_after_restart(replacement_lead)
@@ -2603,7 +2652,11 @@ async def test_c45_paused_agent_keeps_pulling_protocol1_inbox_while_record_accep
 
     from unittest.mock import AsyncMock
 
-    from custom_agents.agent_host import AgentProcessHost, _HostedAgent, agent_record_state
+    from custom_agents.agent_host import (
+        AgentProcessHost,
+        _HostedAgent,
+        agent_record_state,
+    )
     from ua_kernel.instance_layout import InstanceLayout
 
     async def _noop_drain(_agent: Any, _reason: str, *, cause: str = "other_message_contract") -> None:
@@ -2615,7 +2668,15 @@ async def test_c45_paused_agent_keeps_pulling_protocol1_inbox_while_record_accep
         team=TEAM,
         drain_agent=_noop_drain,
     )
-    agent = SimpleNamespace(id="lead", name="TeamLead", paused=True, is_executing=False, _worker_ready=True)
+    agent = SimpleNamespace(
+        id="lead",
+        name="TeamLead",
+        paused=True,
+        is_executing=False,
+        protocol1=AgentProtocol1Collaborators(worker_ready=True),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+    )
     state, accepting = agent_record_state(agent)
     assert (state, accepting) == ("paused", False)
 
@@ -2656,9 +2717,9 @@ async def test_c45_paused_agent_keeps_pulling_protocol1_inbox_while_record_accep
     hosted.close_reason = "handed_over"
     assert host._work_bridge_accepting(hosted) is False
     hosted.close_reason = None
-    agent._lease_loss_wind_down = object()
+    agent.protocol1.lease_loss_wind_down = object()
     assert host._work_bridge_accepting(hosted) is False
-    agent._lease_loss_wind_down = None
+    agent.protocol1.lease_loss_wind_down = None
     agent._contract_drain = object()
     assert host._work_bridge_accepting(hosted) is False
     agent._contract_drain = None
@@ -2671,20 +2732,24 @@ async def test_c45_paused_agent_keeps_pulling_protocol1_inbox_while_record_accep
 async def test_c46_admit_request_refuses_non_replay_status_instead_of_coercing_to_new(
     tmp_path: Path,
 ) -> None:
-    """C46: build_agent_protocol1_work_bridge._admit_request raises TypeError if _handle_task_request
+    """C46: build_agent_protocol1_work_bridge._admit_request raises TypeError if handle_task_request
     returns None or a non-ReplayStatus instead of silently coercing it to ReplayStatus.NEW."""
 
     from unittest.mock import AsyncMock
 
     from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.routing_v1 import (
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
     from tests.test_turn_action_outbox import _make_agent
 
     agent = _make_agent(tmp_path)
     agent.id = "lead"
     agent.team_id = TEAM
-    agent._handle_task_request = AsyncMock(return_value=None)
+    object.__setattr__(agent, "handle_task_request", AsyncMock(return_value=None))
 
     fake_host = SimpleNamespace(
         team=TEAM,
@@ -2803,14 +2868,26 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
-    from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
+    from custom_agents.deferred_message_runtime import (
+        DeferredInboxOwner,
+        DeferredMessageInbox,
+    )
     from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
     from custom_agents.task_manager import TaskManager
     from custom_agents.task_message_runtime import _handle_task_query_for_parent
     from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.routing_v1 import (
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
     from custom_messages.contracts.task_v1 import Task, TaskQuery
-    from custom_messages.enums import MessageMetaType, RecoverablePauseTrigger, RequesterType, TaskQueryReason
+    from custom_messages.enums import (
+        MessageMetaType,
+        RecoverablePauseTrigger,
+        RequesterType,
+        TaskQueryReason,
+    )
     from custom_messages.wire.authority_bindings import AuthorityTokenRecord
     from custom_messages.wire.frame import Receiver, verify_frame
     from custom_transport.protocol1.authority_tokens import root_task_token
@@ -2920,7 +2997,10 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
         is_team_lead=True,
         task_manager=task_manager,
         deferred_inbox=deferred_inbox,
-        _logger=logging.getLogger("test.f3"),
+        logger=logging.getLogger("test.f3"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     fake_host = SimpleNamespace(
         team=TEAM,
@@ -3030,7 +3110,10 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
         is_team_lead=False,
         task_manager=task_manager,
         deferred_inbox=deferred_inbox,
-        _logger=logging.getLogger("test.f3.worker"),
+        logger=logging.getLogger("test.f3.worker"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     worker_host_stub = SimpleNamespace(
         team=TEAM,
@@ -3118,9 +3201,12 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
     fake_runtime_agent = SimpleNamespace(
         id="lead",
         task_manager=task_manager,
-        _conversation_store=None,
-        _logger=logging.getLogger("test.f3.runtime"),
-        _runtime_coordinator=lambda: SimpleNamespace(defer_envelope_if_blocked=lambda **_kw: False),
+        logger=logging.getLogger("test.f3.runtime"),
+        get_runtime_coordinator=lambda: SimpleNamespace(defer_envelope_if_blocked=lambda **_kw: False),
+        stores=AgentStoreRegistry(conversation_store=None),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     await _handle_task_query_for_parent(
         fake_runtime_agent,
@@ -3141,15 +3227,16 @@ async def test_f7_f8_host_outbox_scope_survives_restart_and_lead_replay_scope_de
     tmp_path: Path,
 ) -> None:
     """F7 & F8: build_agent_protocol1_work_bridge uses stable host:<team>:<runtime> outbox scope and durable lead:<team> replay scope across lead restarts and gone-lead drains."""
+    from nats.js.errors import APIError
+
     from custom_agents.agent_host import AgentProcessHost, lead_host_profile
     from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
     from custom_messages.wire.partitions import agent_partition
-    from protocol1_durable.durable_outbox import JS_ERR_STREAM_FULL
     from custom_transport.protocol1.live import LiveHost
-    from nats.js.errors import APIError
-    from ua_kernel.instance_layout import InstanceLayout
+    from protocol1_durable.durable_outbox import JS_ERR_STREAM_FULL
     from tests.test_protocol1_trust_kernel import example_identity
     from tests.test_turn_action_outbox import _make_agent
+    from ua_kernel.instance_layout import InstanceLayout
 
     clock = _FakeClock()
     trust, gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
@@ -3319,10 +3406,12 @@ async def test_f14_agent_outbox_on_expired_closes_waiting_question_and_enqueues_
 ) -> None:
     """F14 / GEN-2: expiring an unsent task.question closes the waiting TaskQuery, logs a task note, and enqueues a fresh person.notify without recursing on person.notify expiry."""
     from unittest.mock import AsyncMock
+
+    from nats.js.errors import APIError
+
     from custom_agents.protocol1_work import handle_agent_outbox_expired
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
     from protocol1_durable.durable_outbox import JS_ERR_STREAM_FULL
-    from nats.js.errors import APIError
     from tests.test_turn_action_outbox import _make_agent
 
     clock = _FakeClock()
@@ -3451,9 +3540,9 @@ async def test_f16_gone_lead_drain_quiescence_catches_late_retry_and_protects_st
     lead_agent.id = "lead"
     lead_agent.team_id = TEAM
     lead_agent.is_team_lead = True
-    lead_agent._protocol1_work_bridge = bridge
+    lead_agent.protocol1.work_bridge = bridge
     state_store = AgentStateStore(
-        db_path=lead_agent.task_manager._db_path,
+        db_path=lead_agent.task_manager.db_path,
         storage_settings=lead_agent.task_manager.storage_settings,
     )
     stale_ts = (clock.now - timedelta(hours=2)).isoformat()
@@ -3469,7 +3558,7 @@ async def test_f16_gone_lead_drain_quiescence_catches_late_retry_and_protects_st
             last_seen_at=stale_ts,
         )
     )
-    lead_agent._agent_state_store = state_store
+    lead_agent.stores.agent_state_store = state_store
     assert "lead_old" in bridge.active_gone_agent_drains()
     assert prune_departed_agent_rows(lead_agent, now=clock.now) == 0
     assert any(s.self_id == "lead_old" for s in state_store.query({"team_id": TEAM}))
@@ -3520,9 +3609,11 @@ async def test_f14_c76_agent_outbox_expired_uses_live_session_omits_expired_auth
 ) -> None:
     """F14 / C76: after lead restart (lead -> lead-2), expired task.result signs follow-up person.notify with live session, omits expired authority, and retries if no session is open yet."""
     from unittest.mock import AsyncMock
+
+    from nats.js.errors import APIError
+
     from custom_agents.protocol1_work import handle_agent_outbox_expired
     from protocol1_durable.durable_outbox import JS_ERR_STREAM_FULL
-    from nats.js.errors import APIError
     from tests.test_protocol1_trust_kernel import example_identity
     from tests.test_turn_action_outbox import _make_agent
 
@@ -3635,8 +3726,8 @@ async def test_f14_c77_agent_host_work_upkeep_prunes_departed_worker_replay_rows
     """F14 / C77: AgentProcessHost._run_work_upkeep reclaims expired replay-ledger rows of departed ephemeral workers and pre-F8 leads without touching unexpired or other-team rows."""
     from custom_agents.agent_host import AgentProcessHost, lead_host_profile
     from custom_transport.protocol1.live import utc_now
-    from ua_kernel.instance_layout import InstanceLayout
     from storage.protocol1_replay_ledger import ReplayAdmission
+    from ua_kernel.instance_layout import InstanceLayout
 
     now = utc_now()
     settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c77_upkeep.db")))
@@ -3755,11 +3846,22 @@ async def test_f23_dispatch_gateway_protocol1_outbound_fails_fast_without_bridge
     )
     from custom_messages.contracts.delivery_v1 import UserNotification
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.routing_v1 import (
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
     from custom_messages.contracts.task_v1 import Task, TaskQuery
     from custom_messages.enums import MessageMetaType
 
-    agent = SimpleNamespace(id="lead", team_id=TEAM, is_team_lead=True)
+    agent = SimpleNamespace(
+        id="lead",
+        team_id=TEAM,
+        is_team_lead=True,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+    )
     gw_ctx = GatewayContext(delivery_ref="dr_" + "A" * 43)
 
     gw_route = f"{TEAM}_gateway_response"
@@ -3830,7 +3932,11 @@ async def test_send_task_cancel_response_routes_through_protocol1_work_bridge() 
 
     from custom_agents.control_runtime import send_task_cancel_response
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.routing_v1 import (
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType
 
@@ -3869,12 +3975,13 @@ async def test_send_task_cancel_response_routes_through_protocol1_work_bridge() 
         name="TeamLead",
         team_id=TEAM,
         is_team_lead=True,
-        _protocol1_work_bridge=_FakeBridge(),
+        protocol1=AgentProtocol1Collaborators(work_bridge=_FakeBridge()),
         team_comms=_FakeComms(),
         named_agent_type_queue_map={},
-        _agent_id_by_name={},
-        _logger=logging.getLogger("test.cancel"),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),
+        logger=logging.getLogger("test.cancel"),
         instance_config_path=None,
+        worker_pool_state=AgentWorkerPoolState(),
     )
 
     await send_task_cancel_response(
@@ -4024,6 +4131,7 @@ async def test_gone_lead_drain_partition_gating_unowned_skip_prune_restart_and_r
     allow prune_departed_agent_rows, survive bridge.run() restart, and auto-drain if later acquired."""
 
     import logging
+
     from custom_agents.agent_liveness import prune_departed_agent_rows
     from custom_agents.agent_state_store import AgentStateStore
     from custom_messages.contracts.control_v1 import AgentStatus
@@ -4137,9 +4245,9 @@ async def test_gone_lead_drain_partition_gating_unowned_skip_prune_restart_and_r
         lead_agent.id = lead_cur
         lead_agent.team_id = TEAM
         lead_agent.is_team_lead = True
-        lead_agent._protocol1_work_bridge = bridge
+        lead_agent.protocol1.work_bridge = bridge
         state_store = AgentStateStore(
-            db_path=lead_agent.task_manager._db_path,
+            db_path=lead_agent.task_manager.db_path,
             storage_settings=lead_agent.task_manager.storage_settings,
         )
         stale_ts = (clock.now - timedelta(hours=2)).isoformat()
@@ -4155,7 +4263,7 @@ async def test_gone_lead_drain_partition_gating_unowned_skip_prune_restart_and_r
                 last_seen_at=stale_ts,
             )
         )
-        lead_agent._agent_state_store = state_store
+        lead_agent.stores.agent_state_store = state_store
         assert prune_departed_agent_rows(lead_agent, now=clock.now) == 1
         assert not any(s.self_id == old_unowned for s in state_store.query({"team_id": TEAM}))
 
@@ -4202,6 +4310,7 @@ async def test_gone_lead_drain_pending_rejoin_completion_race_shared_host_and_cr
 
     import logging
     from unittest.mock import AsyncMock
+
     from custom_messages.wire.partitions import agent_partition
     from custom_transport.protocol1.host_partitions import draw_agent_id
 
@@ -4577,6 +4686,7 @@ async def test_f2_run_gone_agent_drain_unexpected_false_retries_with_backoff_and
     and retries through bounded backoff (and still defers promptly on partition loss) instead of exiting silently."""
 
     import logging
+
     from custom_transport.protocol1.host_partitions import draw_agent_id
 
     lead_cur = draw_agent_id(TEAM, [1], 8, prefix="lead")

@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from pydantic import MISSING
 
 from custom_agents.agent_host import agent_record_state
+from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
 from custom_messages.wire.encoding import format_timestamp
 from custom_transport.protocol1.team_agents import TeamAgents, _Held
 
@@ -93,7 +94,11 @@ def test_a_host_record_of_another_contract_that_expired_lists_nothing() -> None:
 
 
 def test_a_draining_agents_record_says_it_takes_no_work() -> None:
-    agent = SimpleNamespace(paused=False, is_executing=True)
+    agent = SimpleNamespace(
+        paused=False,
+        is_executing=True,
+        protocol1=AgentProtocol1Collaborators(worker_ready=True),
+    )
     assert agent_record_state(agent) == ("busy", True)
     agent._contract_drain = SimpleNamespace(holds_back_unstarted=False)
     assert agent_record_state(agent) == ("busy", False)

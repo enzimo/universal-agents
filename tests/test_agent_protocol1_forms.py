@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-import threading
 from types import SimpleNamespace
 from typing import Any, Iterator
 
@@ -17,6 +17,11 @@ import pytest
 from assistant_gateway.protocol1_work import (
     build_credential_form_result_body,
     build_tool_setup_result_body,
+)
+from custom_agents.agent_runtime_state import (
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
 )
 from custom_agents.protocol1_work import (
     build_credential_form_request_body,
@@ -40,17 +45,15 @@ from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_replay_ledger import ReplayAdmission
-from tests.gateway_test_support import (
-    InMemoryBlobStore as _InMemoryBlobStore,
-    build_agent_forms_bridge as _build_agent_bridge,
-)
+from tests.gateway_test_support import InMemoryBlobStore as _InMemoryBlobStore
+from tests.gateway_test_support import build_agent_forms_bridge as _build_agent_bridge
 from tests.test_protocol1_durable_receiver import (
     INSTALLATION,
     TEAM,
     _BindOnlyFakeJetStream,
+    _build_trust_and_hosts,
     _FakeClock,
     _FakeJetStreamMsg,
-    _build_trust_and_hosts,
 )
 from tests.test_protocol1_trust_kernel import example_identity
 
@@ -118,7 +121,11 @@ def _background_event_loop() -> Iterator[asyncio.AbstractEventLoop]:
 
 
 def _make_p1_wire_envelope_parts(to_routing_path: str) -> tuple[Any, Any]:
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.routing_v1 import (
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
     from custom_messages.enums import RequesterType
 
     return (
@@ -142,7 +149,11 @@ def _add_p1_user_task(
     user_id: str = "user-1",
     with_signed_token: bool = True,
 ) -> None:
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.routing_v1 import (
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType, RequesterType
     from tests.broker_access_support import signed_task_token
@@ -511,6 +522,7 @@ async def test_agent_bridge_receives_gateway_results_and_refuses_non_gateway_sen
     assert len(env["admitted_setups"]) == 1
     # Defense-in-depth: bridge handler itself also refuses non-gateway verified frames with DeliveryRefused("not_holder").
     from dataclasses import replace
+
     from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
 
     verified_gw = verify_frame(
@@ -557,7 +569,11 @@ async def test_handle_agent_outbox_expired_covers_form_and_setup_requests(
         def log_agent_note(self, task_id: str, note: str, *, details: dict[str, Any]) -> None:
             notes.append((task_id, note, details))
 
-    fake_agent = SimpleNamespace(id="lead", task_manager=_FakeTaskManager())
+    fake_agent = SimpleNamespace(
+        id="lead",
+        task_manager=_FakeTaskManager(),
+        turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
+    )
 
     import custom_agents.tool_setup_run_runtime as setup_rt
 
@@ -645,7 +661,7 @@ async def test_handle_agent_outbox_expired_covers_form_and_setup_requests(
 async def test_handle_agent_outbox_expired_marshals_setup_run_onto_agent_runtime_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """C09: _fail_expired_tool_setup_run_piece runs apply/get_task_info/continue on owner_agent._runtime_loop."""
+    """C09: _fail_expired_tool_setup_run_piece runs apply/get_task_info/continue on owner_agent.turn_execution.runtime_loop."""
 
     caplog.set_level(logging.WARNING)
     clock = _FakeClock()
@@ -704,7 +720,7 @@ async def test_handle_agent_outbox_expired_marshals_setup_run_onto_agent_runtime
     )
     with _background_event_loop() as agent_loop:
         assert agent_loop is not caller_loop
-        fake_agent = SimpleNamespace(id="lead", _runtime_loop=agent_loop, task_manager=_FakeTaskManager())
+        fake_agent = SimpleNamespace(id="lead", turn_execution=AgentTurnExecutionState(runtime_loop=agent_loop), task_manager=_FakeTaskManager())
         await handle_agent_outbox_expired(
             setup_entry,
             team_id=TEAM,
@@ -757,18 +773,20 @@ async def test_c06_credential_form_result_duplicate_vs_terminal_ordering_and_unr
         team_id=TEAM,
         is_team_lead=True,
         task_manager=manager,
-        _conversation_store=None,
-        _conversation_compactor=None,
-        _conversation_artifact_offloader=None,
-        _conversation_summary_generator=None,
-        _agent_id_by_name={},
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),
         named_agent_type_queue_map={},
-        _logger=logging.getLogger("test.c06"),
+        logger=logging.getLogger("test.c06"),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
         _extract_team_id_from_routing_value=lambda _r: TEAM,
-        _notify_context_after_turn=AsyncMock(),
+        notify_context_after_turn=AsyncMock(),
         _complete_task_and_schedule_aar_review=AsyncMock(
             side_effect=lambda tid, ts: manager.complete_task(tid, ts)
+        ),
+        stores=AgentStoreRegistry(
+            conversation_store=None,
+            conversation_compactor=None,
+            conversation_artifact_offloader=None,
+            conversation_summary_generator=None,
         ),
     )
     p1 = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
@@ -789,10 +807,10 @@ async def test_c06_credential_form_result_duplicate_vs_terminal_ordering_and_unr
         continue_task=True,
     )
     with caplog.at_level("INFO", logger="test.c06"):
-        await task_message_runtime._handle_secure_credential_collection_result(
+        await task_message_runtime.handle_secure_credential_collection_result(
             agent, res_active, p1_wire_header, p1_wire_meta
         )
-        await task_message_runtime._handle_secure_credential_collection_result(
+        await task_message_runtime.handle_secure_credential_collection_result(
             agent, res_active, p1_wire_header, p1_wire_meta
         )
     assert resume_mock.await_count == 1
@@ -810,13 +828,13 @@ async def test_c06_credential_form_result_duplicate_vs_terminal_ordering_and_unr
         continue_task=False,
     )
     with caplog.at_level("INFO", logger="test.c06"):
-        await task_message_runtime._handle_secure_credential_collection_result(
+        await task_message_runtime.handle_secure_credential_collection_result(
             agent, res_complete, p1_wire_header, p1_wire_meta
         )
         assert manager.get_task_info("task_c06_completed") is None
         results_before_dup = len(p1.js.task_results())
         assert results_before_dup == 1
-        await task_message_runtime._handle_secure_credential_collection_result(
+        await task_message_runtime.handle_secure_credential_collection_result(
             agent, res_complete, p1_wire_header, p1_wire_meta
         )
     assert len(p1.js.task_results()) == results_before_dup
@@ -835,11 +853,11 @@ async def test_c06_credential_form_result_duplicate_vs_terminal_ordering_and_unr
         continue_task=True,
     )
     with caplog.at_level("INFO", logger="test.c06"):
-        await task_message_runtime._handle_secure_credential_collection_result(
+        await task_message_runtime.handle_secure_credential_collection_result(
             agent, res_late, p1_wire_header, p1_wire_meta
         )
         # Second delivery of that same late result is ignored as duplicate.
-        await task_message_runtime._handle_secure_credential_collection_result(
+        await task_message_runtime.handle_secure_credential_collection_result(
             agent, res_late, p1_wire_header, p1_wire_meta
         )
     assert resume_mock.await_count == 1  # unchanged; never resumed terminal task
@@ -860,7 +878,7 @@ async def test_c06_credential_form_result_duplicate_vs_terminal_ordering_and_unr
         continue_task=True,
     )
     with caplog.at_level("WARNING", logger="test.c06"):
-        await task_message_runtime._handle_secure_credential_collection_result(
+        await task_message_runtime.handle_secure_credential_collection_result(
             agent, res_orphan, p1_wire_header, p1_wire_meta
         )
     assert "event=secure_credential_result_orphaned_unroutable" in caplog.text
@@ -891,9 +909,9 @@ async def test_tool_setup_result_terminal_task_uses_stored_delivery_ref_and_miss
         team_id=TEAM,
         is_team_lead=True,
         task_manager=manager,
-        _agent_id_by_name={},
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),
         named_agent_type_queue_map={},
-        _logger=logging.getLogger("test.setup_orphan"),
+        logger=logging.getLogger("test.setup_orphan"),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
         _extract_team_id_from_routing_value=lambda _r: TEAM,
     )
@@ -953,6 +971,7 @@ async def test_non_lead_worker_bridge_refuses_credential_form_and_tool_setup_res
     """F9 / GEN-2: non-lead worker bridges do not attach result handlers and refuse gateway results with not_holder."""
 
     from unittest.mock import AsyncMock
+
     from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
     from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
 
@@ -971,7 +990,7 @@ async def test_non_lead_worker_bridge_refuses_credential_form_and_tool_setup_res
             storage_settings=storage,
             get_task_info=lambda _tid: None,
         ),
-        _logger=logging.getLogger("test.worker_p1_bridge"),
+        logger=logging.getLogger("test.worker_p1_bridge"),
     )
     fake_host = SimpleNamespace(
         identity=worker_id,
@@ -1048,15 +1067,23 @@ async def test_credential_form_result_retry_after_transient_error_and_cross_lead
     """F5 / CON-1: transient failures retry without stranding waiting tasks, and replacement leads see archived history."""
 
     from unittest.mock import AsyncMock, patch
-    from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
+
+    from custom_agents.deferred_message_runtime import (
+        DeferredInboxOwner,
+        DeferredMessageInbox,
+    )
     from custom_agents.task_manager import TaskManager
     from custom_agents.task_message_runtime import (
         SECURE_CREDENTIAL_RESULT_EVENT,
         _credential_result_already_recorded,
-        _handle_secure_credential_collection_result,
+        handle_secure_credential_collection_result,
     )
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.routing_v1 import (
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
     from storage.config import resolve_storage_settings
@@ -1095,16 +1122,18 @@ async def test_credential_form_result_retry_after_transient_error_and_cross_lead
             named_agent_type="TeamArchitect",
             task_manager=tm,
             deferred_inbox=inbox,
-            _conversation_store=None,
-            _conversation_compactor=None,
-            _conversation_artifact_offloader=None,
-            _conversation_summary_generator=None,
-            _logger=logger,
-            _agent_id_by_name={},
+            logger=logger,
+            runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),
             named_agent_type_queue_map={},
-            _notify_context_after_turn=AsyncMock(),
+            notify_context_after_turn=AsyncMock(),
             _complete_task_and_schedule_aar_review=AsyncMock(side_effect=_complete),
             _extract_team_id_from_routing_value=lambda _r: None,
+            stores=AgentStoreRegistry(
+                conversation_store=None,
+                conversation_compactor=None,
+                conversation_artifact_offloader=None,
+                conversation_summary_generator=None,
+            ),
         )
 
     def _add_waiting(tm: TaskManager, task_id: str) -> None:
@@ -1162,7 +1191,7 @@ async def test_credential_form_result_retry_after_transient_error_and_cross_lead
         return Task(task_id="task-term", task_type=MessageMetaType.RESPONSE, answer="done")
 
     async def _dispatch_a(e: MessageEnvelope) -> None:
-        await _handle_secure_credential_collection_result(agent_a, e.msg_content, e.msg_header, e.msg_meta)
+        await handle_secure_credential_collection_result(agent_a, e.msg_content, e.msg_header, e.msg_meta)
 
     with patch("custom_agents.task_message_runtime._send_terminal_task_response", side_effect=_flaky_send):
         assert await agent_a.deferred_inbox.drain(dispatch=_dispatch_a, available=lambda: True) is False
@@ -1209,7 +1238,7 @@ async def test_credential_form_result_retry_after_transient_error_and_cross_lead
             raise RuntimeError("transient resume error")
 
     async def _dispatch_b(e: MessageEnvelope) -> None:
-        await _handle_secure_credential_collection_result(agent_b, e.msg_content, e.msg_header, e.msg_meta)
+        await handle_secure_credential_collection_result(agent_b, e.msg_content, e.msg_header, e.msg_meta)
 
     with patch("custom_agents.task_message_runtime.resume_task_with_directive", side_effect=_flaky_resume):
         assert await agent_b.deferred_inbox.drain(dispatch=_dispatch_b, available=lambda: True) is False
@@ -1241,20 +1270,27 @@ def test_legacy_delegate_credential_refusal_path_removed_in_step7a() -> None:
 async def test_f6_expired_credential_form_request_admits_unavailable_and_unblocks_waiting_task(
     tmp_path: Path,
 ) -> None:
-    """F6 / FA-1: expired credential.form.request admits credential_unavailable on owner_agent._runtime_loop
+    """F6 / FA-1: expired credential.form.request admits credential_unavailable on owner_agent.turn_execution.runtime_loop
     so the waiting task fails (continue_task=False) or resumes (continue_task=True), and raises retryably
     when the agent loop is not running."""
 
     from unittest.mock import AsyncMock, patch
+
     from custom_agents.runtime_snapshot_codec import capture_runtime_snapshot
     from custom_agents.task_message_runtime import (
         SECURE_CREDENTIAL_RESULT_EVENT,
         SECURE_CREDENTIAL_RESULT_HANDLED_EVENT,
-        _handle_secure_credential_collection_result,
+        handle_secure_credential_collection_result,
     )
     from custom_agents.task_wait_reasons import SavedWork, saved_wait_reason
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-    from custom_messages.contracts.runtime_snapshot_v3 import BATCH_WAITING_EXTERNAL_RESULT
+    from custom_messages.contracts.routing_v1 import (
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
+    from custom_messages.contracts.runtime_snapshot_v3 import (
+        BATCH_WAITING_EXTERNAL_RESULT,
+    )
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
     from tests.test_turn_action_outbox import _make_agent, _make_task_manager
@@ -1272,7 +1308,7 @@ async def test_f6_expired_credential_form_request_admits_unavailable_and_unblock
         agent = _make_agent(tm_dir, task_manager=tm)
         agent.team_id = TEAM
         agent.is_team_lead = True
-        agent._runtime_loop = asyncio.get_running_loop()
+        agent.turn_execution.runtime_loop = asyncio.get_running_loop()
 
         header = MessageHeader(from_agent_id="gateway", to_routing_path="lead", response_routing_key="edge:web")
         meta = MessageMeta(
@@ -1332,8 +1368,8 @@ async def test_f6_expired_credential_form_request_admits_unavailable_and_unblock
             correlation={"form_id": form_id, "task_id": task_id, "agent_id": "lead", "reply_edge": "web"},
         )
 
-        # While _runtime_loop is None, handle_agent_outbox_expired raises retryable RuntimeError and does not admit.
-        agent._runtime_loop = None
+        # While turn_execution.runtime_loop is None, handle_agent_outbox_expired raises retryable RuntimeError and does not admit.
+        agent.turn_execution.runtime_loop = None
         with pytest.raises(RuntimeError, match="not running"):
             await handle_agent_outbox_expired(
                 entry,
@@ -1343,9 +1379,9 @@ async def test_f6_expired_credential_form_request_admits_unavailable_and_unblock
             )
         assert len(agent.deferred_inbox) == 0
 
-        # Once _runtime_loop is running, handle_agent_outbox_expired admits synthetic credential_unavailable cleanly.
-        agent._runtime_loop = asyncio.get_running_loop()
-        agent._should_exit.set()  # prevent background drain task so we drive dispatch deterministically below
+        # Once turn_execution.runtime_loop is running, handle_agent_outbox_expired admits synthetic credential_unavailable cleanly.
+        agent.turn_execution.runtime_loop = asyncio.get_running_loop()
+        agent.should_exit.set()  # prevent background drain task so we drive dispatch deterministically below
         await handle_agent_outbox_expired(
             entry,
             team_id=TEAM,
@@ -1363,7 +1399,7 @@ async def test_f6_expired_credential_form_request_admits_unavailable_and_unblock
             )
 
         async def _dispatch(e: Any) -> None:
-            await _handle_secure_credential_collection_result(agent, e.msg_content, e.msg_header, e.msg_meta)
+            await handle_secure_credential_collection_result(agent, e.msg_content, e.msg_header, e.msg_meta)
 
         with (
             patch("custom_agents.task_message_runtime._publish_task_response", new=AsyncMock(side_effect=lambda _a, *, response_task, **_kw: response_task)),
@@ -1395,10 +1431,15 @@ async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_c
     exception, safe remote CancelledError handling in drain_once, and BlockingIOLane for task_manager."""
 
     import threading
+
     import custom_agents.protocol1_work as agent_p1_work
     import custom_agents.tool_setup_run_runtime as setup_rt
     from custom_agents.task_manager import TaskManager
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.routing_v1 import (
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType, RequesterType
     from protocol1_durable.durable_outbox import Protocol1DurableOutbox
@@ -1451,7 +1492,7 @@ async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_c
         agent_p1_work.register_expired_tool_setup_handler(None)
         with pytest.raises(RuntimeError, match="not registered"):
             agent_p1_work._resolve_expired_tool_setup_handler()
-        unreg_agent = SimpleNamespace(id="lead", _runtime_loop=asyncio.get_running_loop(), task_manager=None)
+        unreg_agent = SimpleNamespace(id="lead", turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()), task_manager=None)
         outbox_unreg = _make_f7_outbox("unreg", unreg_agent)
         entry_unreg = _enqueue_setup(outbox_unreg, "setup_f7_unreg")
         clock.advance(4000)
@@ -1466,14 +1507,14 @@ async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_c
     finally:
         agent_p1_work.register_expired_tool_setup_handler(orig_handler)
 
-    # 2. _runtime_loop is None never runs on host.loop and causes _report_expired to schedule retry (FA-2 / CON-2).
+    # 2. turn_execution.runtime_loop is None never runs on host.loop and causes _report_expired to schedule retry (FA-2 / CON-2).
     ran_on_host: list[bool] = []
 
     async def _spy_handler(*_args: Any) -> None:
         ran_on_host.append(True)
 
     monkeypatch.setattr(agent_p1_work, "_EXPIRED_TOOL_SETUP_HANDLER", _spy_handler)
-    none_loop_agent = SimpleNamespace(id="lead", _runtime_loop=None, task_manager=None)
+    none_loop_agent = SimpleNamespace(id="lead", turn_execution=AgentTurnExecutionState(runtime_loop=None), task_manager=None)
     outbox_none = _make_f7_outbox("none", none_loop_agent)
     entry_none = _enqueue_setup(outbox_none, "setup_f7_none")
     clock.advance(4000)
@@ -1488,7 +1529,7 @@ async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_c
         raise RuntimeError("transient db error")
 
     monkeypatch.setattr(agent_p1_work, "_EXPIRED_TOOL_SETUP_HANDLER", _failing_handler)
-    live_agent = SimpleNamespace(id="lead", _runtime_loop=asyncio.get_running_loop(), task_manager=None)
+    live_agent = SimpleNamespace(id="lead", turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()), task_manager=None)
     outbox_fail = _make_f7_outbox("fail", live_agent)
     entry_fail = _enqueue_setup(outbox_fail, "setup_f7_fail")
     clock.advance(4000)
@@ -1506,7 +1547,7 @@ async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_c
 
     monkeypatch.setattr(agent_p1_work, "_EXPIRED_TOOL_SETUP_HANDLER", _slow_handler)
     with _background_event_loop() as agent_loop:
-        remote_agent = SimpleNamespace(id="lead", _runtime_loop=agent_loop, task_manager=None)
+        remote_agent = SimpleNamespace(id="lead", turn_execution=AgentTurnExecutionState(runtime_loop=agent_loop), task_manager=None)
         outbox_cancel = _make_f7_outbox("cancel", remote_agent)
         entry_cancel = _enqueue_setup(outbox_cancel, "setup_f7_cancel")
         clock.advance(4000)
@@ -1548,7 +1589,7 @@ async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_c
 
     tm.log_agent_note = _spy_log_note  # type: ignore[method-assign]
     monkeypatch.setattr(agent_p1_work, "_EXPIRED_TOOL_SETUP_HANDLER", _spy_handler)
-    tm_agent = SimpleNamespace(id="lead", _runtime_loop=asyncio.get_running_loop(), task_manager=tm)
+    tm_agent = SimpleNamespace(id="lead", turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()), task_manager=tm)
     await handle_agent_outbox_expired(
         entry_fail,
         team_id=TEAM,

@@ -11,9 +11,17 @@ from uuid import uuid4
 
 import pytest
 
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentStoreRegistry,
+)
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.worker_interruption_escalation import interruption_streak
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.schedule_worker_v1 import (
     ScheduleOccurrenceV1,
@@ -25,10 +33,10 @@ from custom_messages.contracts.schedule_worker_v1 import (
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.contracts.worker_handback_v1 import (
     HANDBACK_INTERRUPTED,
-    HandedBackTaskV1,
     WIND_DOWN_LEASE_LOST,
-    WorkerLeaseLossEvidenceV1,
+    HandedBackTaskV1,
     WorkerHandbackRecord,
+    WorkerLeaseLossEvidenceV1,
 )
 from custom_messages.enums import MessageMetaType, ScheduleManagementClass
 from default_values import AGENT_DEFAULTS
@@ -237,8 +245,8 @@ async def test_schedule_worker_controller_skips_pruning_when_retention_days_is_z
 
     lead = SimpleNamespace(
         team_id=TEAM,
-        _schedule_store=SimpleNamespace(worker_records=SimpleNamespace(prune=occurrence_prune)),
         task_manager=SimpleNamespace(operations_runtime=SimpleNamespace(run=_run_sync)),
+        stores=AgentStoreRegistry(schedule_store=SimpleNamespace(worker_records=SimpleNamespace(prune=occurrence_prune))),
     )
     controller = schedule_worker_controller.ScheduleWorkerController(lead)
     result = await controller.prune_records(limits=ScheduleWorkersConfig(retention_days=0))
@@ -827,7 +835,7 @@ def test_live_schedule_prune_enforces_keep_rules_and_7_day_expiry(
     handback_repo.record(handback_old)
     handback_repo.record(handback_new)
     streak = interruption_streak(
-        SimpleNamespace(team_id=TEAM, _schedule_store=store),
+        SimpleNamespace(team_id=TEAM, stores=AgentStoreRegistry(schedule_store=store)),
         handback_repo,
         handback_new,
         limit=3,
@@ -842,7 +850,7 @@ def test_live_schedule_prune_enforces_keep_rules_and_7_day_expiry(
         )
         conn.commit()
     streak_without_anchor = interruption_streak(
-        SimpleNamespace(team_id=TEAM, _schedule_store=store),
+        SimpleNamespace(team_id=TEAM, stores=AgentStoreRegistry(schedule_store=store)),
         handback_repo,
         handback_new,
         limit=3,
@@ -1057,10 +1065,10 @@ async def test_controller_prunes_hourly_across_5_second_ticks(tmp_path, monkeypa
     lead = SimpleNamespace(
         team_id=TEAM,
         is_team_lead=True,
-        _local_team_runtime=object(),
-        _schedule_store=store,
+        protocol1=AgentProtocol1Collaborators(local_team_runtime=object()),
         task_manager=SimpleNamespace(operations_runtime=TaskOperationRuntime()),
-        _logger=logging.getLogger("test.controller"),
+        logger=logging.getLogger("test.controller"),
+        stores=AgentStoreRegistry(schedule_store=store),
     )
 
     # Tick 1 (t=0): runs prune once with 14-day cutoff.
@@ -1130,10 +1138,10 @@ async def test_controller_catchup_cadence_and_error_retry(tmp_path, monkeypatch)
     lead = SimpleNamespace(
         team_id=TEAM,
         is_team_lead=True,
-        _local_team_runtime=object(),
-        _schedule_store=store,
+        protocol1=AgentProtocol1Collaborators(local_team_runtime=object()),
         task_manager=SimpleNamespace(operations_runtime=TaskOperationRuntime()),
-        _logger=logging.getLogger("test.controller"),
+        logger=logging.getLogger("test.controller"),
+        stores=AgentStoreRegistry(schedule_store=store),
     )
     controller = schedule_worker_controller.ScheduleWorkerController(lead)
 
@@ -1296,6 +1304,7 @@ def test_postgres_upgrade_backfill_and_live_schedule_prune() -> None:
     if not dsn:
         pytest.skip("LIVE_TEST_POSTGRES_DSN required")
     from psycopg.conninfo import make_conninfo
+
     from storage.postgres_connection import connect_postgres
 
     schema = "sched_occ_prune_" + uuid4().hex

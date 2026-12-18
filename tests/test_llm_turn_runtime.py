@@ -14,6 +14,7 @@ from custom_messages.contracts.attachments_v1 import (
 )
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
+from custom_agents.agent_runtime_state import AgentStrandsRuntimeState
 
 
 def _quiet_logger() -> SimpleNamespace:
@@ -73,7 +74,7 @@ def test_terminal_reasoning_model_diagnostics_reports_safe_params() -> None:
                 },
             }
 
-    agent = SimpleNamespace(_strands_agent=SimpleNamespace(model=FakeModel()))
+    agent = SimpleNamespace(strands_runtime=AgentStrandsRuntimeState(strands_agent=SimpleNamespace(model=FakeModel())))
 
     diagnostics = turn_executor_for(agent)._terminal_reasoning_model_diagnostics()
 
@@ -120,7 +121,7 @@ def _vision_agent(instance_root, *, blob_store: Any = None) -> SimpleNamespace:
         supports_image_input=True,
         instance_root=str(instance_root),
         blob_store=blob_store,
-        _logger=_quiet_logger(),
+        logger=_quiet_logger(),
     )
 
 

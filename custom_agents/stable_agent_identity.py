@@ -21,7 +21,7 @@ Remaining takeover paths and why they stay (C10):
   ``released``) never trigger reassignment: the host waits boundedly and keeps
   the persisted ID so ``sessions.open`` retries cleanly.
 - **Ephemeral workers and retired configured slots:** dynamically launched pool,
-  scheduled, and replacement workers (``_worker_launch is not None``) keep
+  scheduled, and replacement workers (``protocol1.worker_launch is not None``) keep
   launch-time IDs, and configured slots removed from config are retired at
   startup so ``orphaned_work_takeover`` replaces permanently retired/gone agents.
 """
@@ -38,6 +38,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Collection, Optional
+
+from ua_kernel.agent_roles import HostRuntime
 
 from custom_messages.contracts.schedule_worker_v1 import worker_digest
 from storage.runtime_state_repository import (
@@ -94,7 +96,7 @@ def stable_identity_slot(
 
     if "id" in getattr(agent, "model_fields_set", set()):
         return None
-    if getattr(agent, "_worker_launch", None) is not None:
+    if agent.protocol1.worker_launch is not None:
         return None
     team_id = str(getattr(agent, "team_id", "") or "").strip()
     agent_type = str(getattr(agent, "named_agent_type", "") or "").strip()
@@ -315,9 +317,9 @@ def lookup_persisted_stable_agent_id(
     return row.agent_id
 
 
-def _host_stopping(host: Any) -> bool:
-    stop = getattr(host, "_stop", None)
-    drain = getattr(host, "_drain_started", None)
+def _host_stopping(host: HostRuntime | Any) -> bool:
+    stop = host.stop_event if hasattr(host, "stop_event") else None
+    drain = host.drain_started_event if hasattr(host, "drain_started_event") else None
     return bool((stop is not None and stop.is_set()) or (drain is not None and drain.is_set()))
 
 
@@ -372,14 +374,14 @@ def _is_takeover_replacement_for_owner(
 ) -> bool:
     """Whether ``agent`` is a takeover replacement launched specifically for ``owner_agent_id`` (F1, C31).
 
-    Pool, schedule, and manual launched workers keep their own ``_started_at`` startup grace
+    Pool, schedule, and manual launched workers keep their own ``started_at`` startup grace
     so an overnight restart never lets a pool or scheduled worker steal a restarting configured
     worker's saved work (C13, C16). Only a ``delegation`` replacement whose ``launch_id``
     matches ``orphaned_work_takeover``'s attempt for ``owner_agent_id`` (which already passed
     the lead's own grace check) bypasses the own-start grace.
     """
 
-    launch = getattr(agent, "_worker_launch", None)
+    launch = agent.protocol1.worker_launch
     if launch is None or getattr(launch, "source", None) != "delegation":
         return False
     launch_id = getattr(launch, "launch_id", None)
@@ -407,7 +409,7 @@ def is_restarting_active_stable_agent(
     messages) so an idle sibling or pool/schedule worker cannot steal a restarting configured
     agent's saved work — including after downtime longer than ``owner_gone_after``. The grace
     clock starts at the later of the owner's last proof of life and this agent's start time
-    (``agent._started_at``), except for a ``delegation`` takeover replacement launched
+    (``agent.started_at``), except for a ``delegation`` takeover replacement launched
     specifically for ``owner_agent_id`` (whose grace already elapsed before the lead launched
     it). Retired rows, IDs this agent just reassigned away from
     (``_recovered_previous_agent_ids``), and non-stable ephemeral workers remain eligible.
@@ -444,7 +446,7 @@ def is_restarting_active_stable_agent(
     # Skip own-start grace ONLY for a takeover replacement launched specifically for this
     # owner (F1, C31); pool, schedule, manual, and configured startup workers retain grace.
     if not _is_takeover_replacement_for_owner(agent, team_id=team_id, owner_agent_id=owner_agent_id):
-        agent_started_at = getattr(agent, "_started_at", None)
+        agent_started_at = agent.started_at
         if isinstance(agent_started_at, datetime):
             started_utc = (
                 agent_started_at.replace(tzinfo=timezone.utc)
@@ -545,7 +547,7 @@ async def resolve_stable_agent_id(
     store = _runtime_state_store(agent)
     if store is None:
         return None
-    should_exit_raw = getattr(agent, "_should_exit", None)
+    should_exit_raw = agent.should_exit
     should_exit = should_exit_raw if isinstance(should_exit_raw, asyncio.Event) else None
     if _agent_exiting(should_exit):
         return None

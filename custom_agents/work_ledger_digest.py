@@ -693,7 +693,7 @@ def build_work_ledger_digest_for_agent(agent: Any, request: Any) -> WorkLedgerDi
     )
     cleaned_tid = ledger.resolve_owner_task_id(raw_tid) if raw_tid else None
 
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     team_view_reader: Any = None
     outbox_repo: Any = None
     outbox_scope: Optional[str] = None

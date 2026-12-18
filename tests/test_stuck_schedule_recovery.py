@@ -28,11 +28,11 @@ from custom_agents.schedule_execution_digest_upgrade import (
     _old_execution_digest,
 )
 from custom_agents.schedule_execution_identity import execution_digest
-from custom_agents.schedule_store import schedule_record_digest
 from custom_agents.schedule_repair_guidance import (
     LAUNCH_LIVENESS_UNKNOWN,
     SCHEDULE_EXECUTION_CHANGED,
 )
+from custom_agents.schedule_store import schedule_record_digest
 from custom_agents.schedule_worker_controller import (
     ScheduleWorkerController,
     schedule_ready_for_admission,
@@ -49,7 +49,7 @@ OLD_CONTAINER_HOST_ID = "3b1d714a967e:71:2756b2e986ae485abb2493584e306cc1"
 
 
 def bindings(lead):
-    return lead._schedule_store.worker_records
+    return lead.stores.schedule_store.worker_records
 
 
 def binding(lead, schedule_id: str = "job"):
@@ -65,7 +65,7 @@ def use_real_host_inspection(lead, monkeypatch, *, proven: bool) -> None:
         lambda: process_run.ProcessIdentity("run-now", current.hostname, current.pid, current.start_ticks),
     )
     monkeypatch.setattr(process_run, "current_run_proven", lambda: proven)
-    lead._local_team_runtime.inspect_launch = inspect_worker_launch
+    lead.protocol1.local_team_runtime.inspect_launch = inspect_worker_launch
 
 
 def later(monkeypatch, minutes: int) -> None:
@@ -122,7 +122,7 @@ async def test_without_proof_the_unknown_start_is_kept_and_named(lead, monkeypat
 
 def test_owners_own_edit_moves_the_worker_policy_along(lead, caplog):
     configure(lead)
-    store = lead._schedule_store
+    store = lead.stores.schedule_store
     request = ScheduleChangeRequestV1(
         schedule_id="job",
         expected_record_digest=schedule_record_digest(store.get_scheduled_message("job")),
@@ -141,7 +141,7 @@ def test_owners_own_edit_moves_the_worker_policy_along(lead, caplog):
 
 def test_a_change_made_outside_an_authorized_path_still_waits_for_review(lead):
     configure(lead)
-    store = lead._schedule_store
+    store = lead.stores.schedule_store
     schedule = store.get_scheduled_message("job")
     schedule.payload.problem_statement = "Something nobody approved"
     store.add(schedule)
@@ -151,14 +151,14 @@ def test_a_change_made_outside_an_authorized_path_still_waits_for_review(lead):
 
 def _refresh_with(lead, *, owner_id: str | None = None, delivery_ref: str | None = None, **gateway_fields):
     from custom_agents.schedule_execution_identity import follow_authorized_change
+    from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
     from storage.schedule_permits import (
         ScheduleMutationAuthorityMode,
         ScheduleMutationOperation,
         build_schedule_mutation_permit,
     )
-    from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
 
-    store = lead._schedule_store
+    store = lead.stores.schedule_store
     incoming = store.get_scheduled_message("job").model_copy(deep=True)
     for name, value in gateway_fields.items():
         setattr(incoming.payload_meta.gateway_context, name, value)
@@ -198,14 +198,14 @@ def test_memory_review_schedule_given_to_another_person_waits_for_review(lead):
     memory_timer(lead)
     apply_local_schedule_upgrade(lead)
     assert _refresh_with(lead, owner_id="someone-else", canonical_user_id="someone-else")
-    assert not schedule_ready_for_admission(lead, lead._schedule_store.get_scheduled_message("job"))
+    assert not schedule_ready_for_admission(lead, lead.stores.schedule_store.get_scheduled_message("job"))
     assert binding(lead).blocked_reason == SCHEDULE_EXECUTION_CHANGED
 
 
 def _save_with_old_fingerprint(lead, *, policy):
     """A binding saved before 2026-10-04, when run notes counted."""
     saved = binding(lead)
-    schedule = lead._schedule_store.get_scheduled_message("job")
+    schedule = lead.stores.schedule_store.get_scheduled_message("job")
     old = _old_execution_digest(schedule, saved.definition_digest, policy)
     assert bindings(lead).rebind_execution(
         "job", lead.team_id, expected_digest=saved.execution_digest, new_digest=old, owner_id="owner"

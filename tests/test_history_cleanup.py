@@ -107,7 +107,7 @@ def _agent(tmp_path: Path, *, authorization_enabled: bool = True, is_team_lead: 
     path = config.save(root / "instance_config.yaml")
     agent = change_agent(config, path, authorization_enabled=authorization_enabled, is_team_lead=is_team_lead)
     agent.task_manager.operations_runtime = SimpleNamespace(run_sync=lambda op, *args, **kwargs: op(*args, **kwargs))
-    agent._conversation_store = create_conversation_repository(
+    agent.stores.conversation_store = create_conversation_repository(
         config.manager_storage_settings, artifacts_dir=config.layout.conversation_artifacts_dir
     )
     agent.storage = config.manager_storage_settings
@@ -129,7 +129,7 @@ def _sql(agent: SimpleNamespace, query: str, params: tuple[Any, ...] = ()) -> li
 def _seed(agent: SimpleNamespace, person: str, conversation_id: str, title: str, ages: list[float]) -> list[str]:
     """One conversation of ``person`` with a turn per age (days ago), each with a saved output and a delegated task."""
 
-    repo = agent._conversation_store
+    repo = agent.stores.conversation_store
     archive = create_task_archive_repository(agent.storage)
     repo.ensure_thread(
         conversation_id=conversation_id,
@@ -374,7 +374,7 @@ def test_a_plan_whose_history_changed_is_refused(tmp_path: Path) -> None:
     agent = _agent(tmp_path)
     _seed(agent, _person(agent), "conv_named", "Holiday", [50])
     staged = _stage(agent, what="conversations", conversation_ids=["conv_named"])
-    agent._conversation_store.append_turn(
+    agent.stores.conversation_store.append_turn(
         conversation_id="conv_named", task_id="conv_named_new", followup_to_task_id=None, owner_agent_id=agent.id,
         requester_name=None, requester_id=None, correlation_id=None, problem_text="one more thing",
         task_status="completed", owner_canonical_user_id=_person(agent),
@@ -429,7 +429,7 @@ def test_retry_after_manager_commit_keeps_restarted_turn_and_finishes_original_v
     with pytest.raises(OSError, match="temporary vector-store failure"):
         history_cleanup.carry_out_manager_part(agent, order)
     assert store.get(staged["change_id"]).status is OrderStatus.DELETING
-    repo = agent._conversation_store
+    repo = agent.stores.conversation_store
     repo.ensure_thread(
         conversation_id="conv_restart", team_id=agent.team_id, owner_agent_id=agent.id, owner_agent_name=LEAD,
         requester_name=None, requester_id=None, root_task_id="task_after_cleanup", subject_preview="New",
@@ -524,7 +524,7 @@ def test_a_followup_to_a_deleted_conversation_starts_it_afresh(tmp_path: Path) -
 
     def admit(deleted_by_cleanup: Any) -> MessageMeta:
         return ensure_task_conversation_context(
-            conversation_store=agent._conversation_store,
+            conversation_store=agent.stores.conversation_store,
             team_id=agent.team_id,
             owner_agent_id=agent.id,
             owner_agent_name=LEAD,
@@ -573,7 +573,7 @@ def test_a_scheduled_run_cleans_up_only_from_a_schedule_the_person_made(
             gateway_context=SimpleNamespace(canonical_user_id=person if schedule_owner == "self" else schedule_owner)
         ),
     )
-    agent._ensure_schedule_store = lambda: SimpleNamespace(get_scheduled_message=lambda _schedule_id: schedule)
+    agent.ensure_schedule_store = lambda: SimpleNamespace(get_scheduled_message=lambda _schedule_id: schedule)
     if allowed:
         assert _stage(agent, what="both", older_than=_days(30)[:10])["status"] == "staged"
     else:

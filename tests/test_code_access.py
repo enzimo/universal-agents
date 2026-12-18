@@ -24,6 +24,7 @@ import pytest
 from access_control.folders import DataFolder, FolderIdError, FolderRoots
 from access_control.standard_grants import INTERNET_SET, INTERNET_TOOL_ID
 from custom_agents import access_request_runtime, access_runtime, folder_access
+from custom_agents.agent_runtime_state import AgentTurnExecutionState
 from custom_agents.code_access import (
     CODE_SHELL_TOOL_ID,
     REASON_UNCONFINED_UNAVAILABLE,
@@ -99,11 +100,11 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         instance_root=str(layout.root),
         workspace_dir=str(layout.workspaces_dir),
         test_task_id="task-1",
-        _interrupted_turn_sessions={},
+        turn_execution=AgentTurnExecutionState(interrupted_turn_sessions={}),
         paused=False,
         is_executing=False,
         main_lane_busy=False,  # the main lane (runtime_hosting.agent_execution)
-        _continue_pending_work=AsyncMock(),
+        continue_pending_work=AsyncMock(),
     )
     set_agent_ref(agent)
     service = owner_service(manager.storage_settings)

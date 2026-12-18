@@ -47,7 +47,6 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from access_control.ownership import answer_context_id, request_context_id
 from assistant_gateway.channel_bridge import ChannelBridge
-from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.inbound_attachments import (
     InboundAttachmentStoragePolicy,
@@ -57,11 +56,16 @@ from assistant_gateway.store import GatewayStateStore
 from assistant_gateway.translation import ChannelInboundMessage
 from custom_agents import task_message_runtime, task_steering_runtime
 from custom_agents.context_engine import ContextAssemblyRequest
-from custom_agents.conversation_attachments import QUESTION_ANSWER_MESSAGE_TYPE
+from custom_agents.answer_files_helpers import QUESTION_ANSWER_MESSAGE_TYPE
 from custom_agents.task_context_runtime import context_verifier
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.envelope_v1 import CommsMessage, MessageEnvelope
-from custom_messages.contracts.routing_v1 import GatewayContext, ManagerEscalationContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    ManagerEscalationContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import (
     MessageMetaType,
@@ -70,19 +74,26 @@ from custom_messages.enums import (
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_tools.user_attachment_tools import inspect_user_attachment
 from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
-from ua_kernel.instance_layout import InstanceLayout
+from runtime_settings.instance_config import GatewayInstanceConfig
 from tests.broker_access_support import (
     bind_gateway_test_signer,
     forget_task_context_keys,
     signed_task_token,
     use_broker_authority_verifier,
 )
+from tests.conversation_attachment_support import (
+    ANN,
+    CONVERSATION,
+    TEAM,
+    _admit,
+    _answer,
+    _lead,
+)
 from tests.protocol1_work_support import (
     CapturedProtocol1Frame,
     attach_gateway_protocol1_work,
 )
 from tests.task_work_support import use_agent
-from tests.conversation_attachment_support import ANN, CONVERSATION, TEAM, _admit, _answer, _lead
 from tests.test_gateway_parallel_threads import WEB_CHAT_TOKEN, _send, _web_chat_thread
 from tests.test_gateway_question_queue import _Chat
 from tests.test_gateway_website_app import InternalWebsiteInteractiveApp
@@ -97,6 +108,7 @@ from tests.test_turn_files_recording import (
     _turn_files,
     _upload,
 )
+from ua_kernel.instance_layout import InstanceLayout
 
 pytestmark = pytest.mark.integration
 
@@ -149,7 +161,7 @@ class _ModelTurns:
 
 
 def _prompt(agent: Any, task: Task, header: MessageHeader, meta: MessageMeta) -> Any:
-    return agent._context_engine.assemble(
+    return agent.strands_runtime.context_engine.assemble(
         ContextAssemblyRequest(
             incoming_content=task,
             incoming_header=header,
@@ -166,7 +178,7 @@ def _sections(assembly: Any) -> dict[str, str]:
 
 
 def _turn_files_of(agent: Any, task_id: str) -> list[str]:
-    return [item["attachment_id"] for item in agent._conversation_store.get_turn_by_task_id(task_id)["attachments"]]
+    return [item["attachment_id"] for item in agent.stores.conversation_store.get_turn_by_task_id(task_id)["attachments"]]
 
 
 # --- End to end: Web Chat to the team lead ---------------------------------------------------------
@@ -257,7 +269,7 @@ class _TeamLead:
             self.agent._protocol1_blob_store = self.p1.blob_store
         self.durable.append(envelope)
         if isinstance(content, Task):
-            await task_message_runtime._handle_task_request(
+            await task_message_runtime.handle_task_request(
                 self.agent, content, envelope.msg_header, envelope.msg_meta
             )
             if self.ask_next_request:
@@ -374,7 +386,7 @@ async def test_a_web_chat_answer_with_a_file_reaches_the_request_named_by_id_and
     assert notes.attachment_id in _turn_files_of(agent, task_id)
     [entry] = _files_entries(agent.task_manager, task_id)
     assert (entry.details["message_id"], entry.details["message_type"]) == (answer.task_query_id, QUESTION_ANSWER_MESSAGE_TYPE)
-    assert notes.attachment_id in _own(agent.task_manager, agent._conversation_store, task_id)
+    assert notes.attachment_id in _own(agent.task_manager, agent.stores.conversation_store, task_id)
     stored = agent.task_manager.get_task_queries(task_id)[-1]
     assert (stored.query_type, stored.attachments) == (MessageMetaType.RESPONSE, [notes])
     # The model's turn names it by id under the answer, and lists it, never by path.
@@ -524,7 +536,7 @@ async def _deliver(agent: Any, query: TaskQuery, meta: MessageMeta, **kwargs: An
 async def test_a_deferred_answer_keeps_its_files_once_when_handled_from_the_runtime_mailbox(
     asking_lead, layout: InstanceLayout, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    coordinator = asking_lead._runtime_coordinator()
+    coordinator = asking_lead.get_runtime_coordinator()
     # The task's turn holds the runtime lease, so the answer waits in the mailbox.
     monkeypatch.setattr(coordinator, "should_defer_for_active_lease", lambda **_kw: (True, SimpleNamespace(lease_id="lease_1")))
     monkeypatch.setattr(coordinator, "enforced", lambda: True)
@@ -542,7 +554,7 @@ async def test_a_deferred_answer_keeps_its_files_once_when_handled_from_the_runt
     await coordinator._process_mailbox_event(event)
 
     assert _turn_files(asking_lead).count(notes.attachment_id) == 1
-    assert _own(asking_lead.task_manager, asking_lead._conversation_store).count(notes.attachment_id) == 1
+    assert _own(asking_lead.task_manager, asking_lead.stores.conversation_store).count(notes.attachment_id) == 1
     assert asking_lead.task_manager.get_task_queries(TASK)[-1].attachments == [notes]
 
 
@@ -555,7 +567,7 @@ async def test_a_store_error_leaves_the_answer_unrecorded_and_the_resend_records
     # turn; the delivery comes again and is recorded once.
     notes = _upload(layout, "list.png")
     answer = _answer_to([notes])
-    store = asking_lead._conversation_store
+    store = asking_lead.stores.conversation_store
     failures = iter([OSError("database is locked")])
 
     def merge_once_failing(**kwargs):
@@ -564,7 +576,7 @@ async def test_a_store_error_leaves_the_answer_unrecorded_and_the_resend_records
             raise error
         return store.merge_turn_attachments(**kwargs)
 
-    asking_lead._conversation_store = SimpleNamespace(merge_turn_attachments=merge_once_failing)
+    asking_lead.stores.conversation_store = SimpleNamespace(merge_turn_attachments=merge_once_failing)
     with pytest.raises(OSError):
         await _deliver(asking_lead, answer, _answer_meta(answer))
 
@@ -574,7 +586,7 @@ async def test_a_store_error_leaves_the_answer_unrecorded_and_the_resend_records
     assert answers() == []
     assert asking_lead.process_llm_interaction.prompts == []
 
-    asking_lead._conversation_store = store
+    asking_lead.stores.conversation_store = store
     await _deliver(asking_lead, answer, _answer_meta(answer))
 
     assert [query.attachments for query in answers()] == [[notes]]
@@ -593,7 +605,7 @@ async def test_records_outside_the_upload_folders_are_not_kept_with_an_answer(
         await _deliver(asking_lead, answer, _answer_meta(answer))
 
     assert asking_lead.task_manager.get_task_queries(TASK)[-1].attachments == [notes]
-    assert _own(asking_lead.task_manager, asking_lead._conversation_store) == [notes.attachment_id]
+    assert _own(asking_lead.task_manager, asking_lead.stores.conversation_store) == [notes.attachment_id]
     assert _messages(caplog, "attachment_missing_blob_ref")
 
 

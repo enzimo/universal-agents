@@ -478,7 +478,7 @@ def attach_reconnect_barrier(agent: Any, barrier: ReconnectControlBarrier) -> No
 
 
 def _read_agent_host_connected(agent: Any) -> Optional[bool]:
-    host = getattr(agent, "_agent_host", None)
+    host = agent.protocol1.agent_host
     if host is None:
         return None
     raw = getattr(host, "is_connected", None)

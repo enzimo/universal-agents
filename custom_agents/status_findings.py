@@ -65,7 +65,7 @@ def _stopped_receivers(agent: Any, agent_type: str) -> list[StatusFindingV1]:
 
 
 def _memory_graph(agent: Any, agent_type: str) -> list[StatusFindingV1]:
-    reason = str(getattr(agent, "_memory_graph_degraded_reason", "") or "")
+    reason = str((agent.stores.memory_graph_degraded_reason if agent.stores.memory_graph_degraded_reason is not None else "") or "")
     if not reason:
         return []
     return [
@@ -82,7 +82,7 @@ def _memory_graph(agent: Any, agent_type: str) -> list[StatusFindingV1]:
 
 
 def _skill_catalog(agent: Any, agent_type: str) -> list[StatusFindingV1]:
-    state = getattr(agent, "_skill_catalog_runtime_state", None)
+    state = agent.strands_runtime.skill_catalog_runtime_state
     error = str(getattr(state, "last_error", "") or "")
     if not error:
         return []

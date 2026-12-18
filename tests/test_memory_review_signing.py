@@ -20,21 +20,38 @@ from unittest.mock import AsyncMock
 import pytest
 
 from access_control.task_identity import ScheduleRunLookup, resolve_task_identity
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentWorkerPoolState,
+)
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
-from custom_messages.system_schedules import STALE_CONVERSATION_SCHEDULE_NAME_PREFIX, person_system_schedule_name
+from custom_messages.system_schedules import (
+    STALE_CONVERSATION_SCHEDULE_NAME_PREFIX,
+    person_system_schedule_name,
+)
 from custom_messages.wire.authority_bindings import SCHEDULER_ISSUER_ROLE
 from storage.access_repository import AccessRepository
 from storage.change_ledger import ChangeRequestStore, ChangeWriterKind
 from storage.change_ledger_schema import RequestState
 from storage.pinned_memory_changes import MemoryWriter
 from storage.pinned_memory_repository import create_pinned_memory_repository
-from tests.broker_access_support import broker_person_ref, forget_task_context_keys, signed_task_token
+from tests.broker_access_support import (
+    broker_person_ref,
+    forget_task_context_keys,
+    signed_task_token,
+)
 from tests.scheduled_run_support import bind_test_scheduler
 
 TEAM, PERSON = "team_test", "alice"
@@ -72,11 +89,14 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         team_id=TEAM,
         is_team_lead=True,
         task_manager=tasks,
-        _schedule_store=schedules,
         team_comms=SimpleNamespace(send_message=AsyncMock()),
         memory_config={},
-        _logger=logging.getLogger("test.memory_review_signing"),
+        logger=logging.getLogger("test.memory_review_signing"),
         _memory_review_task_ttl_seconds=lambda: 600.0,
+        stores=AgentStoreRegistry(schedule_store=schedules),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     yield SimpleNamespace(
         tasks=tasks, schedules=schedules, lead=lead, tmp_path=tmp_path, scheduler=sched.scheduler, verifier=sched.verifier
@@ -148,7 +168,10 @@ async def test_a_review_after_a_turn_works_for_the_persons_review_schedule_so_it
     # opens its change_requests row, then derive its writer through verified_work() (checked SCHEDULED).
     from custom_agents import access_runtime
     from custom_agents.change_writers import agent_change_writer
-    from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3, TaskSnapshotRecord
+    from custom_messages.contracts.runtime_snapshot_v3 import (
+        RuntimeSnapshotV3,
+        TaskSnapshotRecord,
+    )
     from custom_messages.enums import ProgressState
     from storage.runtime_state_repository import create_runtime_state_repository
 

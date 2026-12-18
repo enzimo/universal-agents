@@ -31,6 +31,7 @@ from team_services.process import serve_team
 from team_services.profile import team_services_profile
 from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from tests.test_live_team_services import TEAM, broker, connect, installation  # noqa: F401 - broker is a fixture
+from custom_agents.agent_runtime_state import AgentTurnExecutionState
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -48,7 +49,7 @@ async def _until(condition, timeout: float = 20.0) -> None:
 
 
 def _agent(agent_id: str, name: str, agent_type: str = "Researcher") -> SimpleNamespace:
-    return SimpleNamespace(id=agent_id, name=name, named_agent_type=agent_type, _runtime_loop=asyncio.get_running_loop())
+    return SimpleNamespace(id=agent_id, name=name, named_agent_type=agent_type, turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()))
 
 
 @pytest.mark.asyncio
@@ -135,7 +136,7 @@ async def test_readers_see_an_agents_state_name_and_leaving_and_writes_are_space
         agent_host.attach(_agent("researcher_2", "Researcher-2"), agent_type="Researcher", definition=DEFINITION,
                           nc=await connect(stack, broker, RUNTIME), state=("idle", True))
         await _until(lambda: reader.agent("researcher_2") is not None)
-        agent_host._stop.set()
+        agent_host.stop_event.set()
         restarted = AgentProcessHost(layout, profile, TEAM)
         restarted.attach(_agent("researcher_3", "Researcher-3"), agent_type="Researcher", definition=DEFINITION,
                          nc=await connect(stack, broker, RUNTIME), state=("idle", True))

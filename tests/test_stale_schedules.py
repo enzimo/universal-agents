@@ -18,6 +18,10 @@ from types import SimpleNamespace
 import pytest
 
 from access_control.people_directory import PersonNow
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentStoreRegistry,
+)
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.stale_schedules import (
     ScheduleFacts,
@@ -27,11 +31,24 @@ from custom_agents.stale_schedules import (
     classify,
 )
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.access_v2 import AccessNoticeKind, PersonStanding, TeamPersonV1, new_person_ref
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.access_v2 import (
+    AccessNoticeKind,
+    PersonStanding,
+    TeamPersonV1,
+    new_person_ref,
+)
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, ScheduleManagementClass, SystemScheduleKind
+from custom_messages.enums import (
+    MessageMetaType,
+    ScheduleManagementClass,
+    SystemScheduleKind,
+)
 from runtime_settings.stale_schedules import StaleScheduleSettings
 from storage.access_repository import AccessRepository
 
@@ -63,15 +80,15 @@ def world(tmp_path: Path):
         id="manager_1",
         team_id=TEAM,
         task_manager=tasks,
-        _schedule_store=store,
-        _ensure_schedule_store=lambda: store,
+        stores=AgentStoreRegistry(schedule_store=store),
+        ensure_schedule_store=lambda: store,
         is_team_lead=True,
         schedule_maintenance={},
         # The definition lookup the team's composition gives the manager.
-        _local_team_runtime=SimpleNamespace(
+        protocol1=AgentProtocol1Collaborators(local_team_runtime=SimpleNamespace(
             resolve_definition=lambda agent_type: None if agent_type == "GoneAgent" else {"agent_type": agent_type}
-        ),
-        _logger=logging.getLogger("test.stale.manager"),
+        )),
+        logger=logging.getLogger("test.stale.manager"),
     )
     access = AccessRepository(tasks.storage_settings)
     return SimpleNamespace(agent=agent, store=store, access=access)

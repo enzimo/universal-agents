@@ -22,13 +22,6 @@
 
 from __future__ import annotations
 
-from tests.protocol1_custody_support import (
-    claim_custody_record,
-    make_new_custody_request,
-    make_root_token,
-    open_standard_sessions,
-)
-
 import asyncio
 import json
 import logging
@@ -43,7 +36,10 @@ from uuid import uuid4
 
 import pytest
 
-from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
+from access_control.authority_verifier import (
+    AuthorityTokenVerifier,
+    set_process_verifier,
+)
 from access_control.ownership import request_context_id
 from custom_agents import runtime_recovery
 from custom_agents.control_runtime import register_protocol1_stop_executor_hook
@@ -53,15 +49,25 @@ from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
 from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
-from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_agents.worker_handback_runtime import (
+    register_confirmation_timeout_handback_hook,
+)
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
 from custom_messages.wire.frame import Receiver
 from custom_transport.protocol1.authority_tokens import root_task_token
-from storage.config import SqliteStorageSettings, StorageSettings, resolve_storage_settings
+from storage.config import (
+    SqliteStorageSettings,
+    StorageSettings,
+    resolve_storage_settings,
+)
 from storage.protocol1_replay_ledger import ReplayStatus
 from storage.runtime_state_repository import create_runtime_state_repository
 from storage.schedule_occurrences import occurrence_index_columns
@@ -72,11 +78,15 @@ from storage.team_custody_repository import (
 )
 from tests.protocol1_custody_support import (
     NOW,
-    delivery_from_raw as _delivery_from_raw,
+    claim_custody_record,
     lead_to_worker_delivery,
-    make_full_trust_env as _make_full_trust_env,
-    make_real_agent as _real_agent,
+    make_new_custody_request,
+    make_root_token,
+    open_standard_sessions,
 )
+from tests.protocol1_custody_support import delivery_from_raw as _delivery_from_raw
+from tests.protocol1_custody_support import make_full_trust_env as _make_full_trust_env
+from tests.protocol1_custody_support import make_real_agent as _real_agent
 from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
 
 register_protocol1_stop_executor_hook()
@@ -184,7 +194,7 @@ def test_a4_gone_holder_takeover_moves_custody_interrupts_former_holder_and_upda
             interrupted_turns.append(root_task_id)
             return SimpleNamespace(task_id=root_task_id)
 
-        worker_1._running_turns = {"turn_1": SimpleNamespace(task_id=task_id)}
+        worker_1.turn_execution.running_turns = {"turn_1": SimpleNamespace(task_id=task_id)}
         install_custody_listeners(worker_1, interrupt_turn=_interrupt_turn)
 
         w1_host = SimpleNamespace(
@@ -197,7 +207,7 @@ def test_a4_gone_holder_takeover_moves_custody_interrupts_former_holder_and_upda
             worker_1, w1_host, inbox_ready=lambda: True, on_admitted=lambda: None, clock=lambda: clock.now,
         )
         w1_bridge._session_ready = True
-        worker_1._protocol1_work_bridge = w1_bridge
+        worker_1.protocol1.work_bridge = w1_bridge
 
         # Build replacement worker_2 and wire its custody_decide_sender to real CustodyOperations!
         worker_2 = _real_agent(storage_settings, agent_id="worker_2")
@@ -235,7 +245,7 @@ def test_a4_gone_holder_takeover_moves_custody_interrupts_former_holder_and_upda
         )
         w2_bridge._custody_decide_sender = _send_custody_decide
         w2_bridge._session_ready = True
-        worker_2._protocol1_work_bridge = w2_bridge
+        worker_2.protocol1.work_bridge = w2_bridge
 
         # 1. Replacement worker_2 runs startup recovery: task is queued for pre-adoption custody.decide
         #    and worker_1's active_task_runtime row stays untouched until team_services approves (C30)!
@@ -576,7 +586,7 @@ def test_a4_locally_started_scheduled_run_under_takeover_stays_runnable_without_
         )
         w2_identity = env["w2_id"].with_session("worker_2", "s-w2")
         worker_2 = _real_agent(storage_settings, agent_id="worker_2")
-        worker_2._schedule_store = store
+        worker_2.stores.schedule_store = store
 
         decide_calls: list[dict[str, Any]] = []
 
@@ -599,7 +609,7 @@ def test_a4_locally_started_scheduled_run_under_takeover_stays_runnable_without_
         )
         w2_bridge._custody_decide_sender = _forbid_custody_decide
         w2_bridge._session_ready = True
-        worker_2._protocol1_work_bridge = w2_bridge
+        worker_2.protocol1.work_bridge = w2_bridge
 
         monkeypatch.setattr(
             runtime_recovery,
@@ -1134,7 +1144,7 @@ def test_c26_replacement_restart_while_takeover_pending_survives_and_confirms(
         w2_bridge_1 = build_agent_protocol1_work_bridge(
             worker_2_first, w2_host_1, inbox_ready=lambda: True, on_admitted=lambda: None, clock=lambda: clock.now
         )
-        worker_2_first._protocol1_work_bridge = w2_bridge_1
+        worker_2_first.protocol1.work_bridge = w2_bridge_1
         await runtime_recovery.recover_runtime_after_restart(worker_2_first)
 
         assert worker_2_first.task_manager.get_task_info(tid) is None
@@ -1203,7 +1213,7 @@ def test_c26_replacement_restart_while_takeover_pending_survives_and_confirms(
 
         w3_bridge._custody_decide_sender = _send_decide_w3
         w3_bridge._session_ready = True
-        worker_3._protocol1_work_bridge = w3_bridge
+        worker_3.protocol1.work_bridge = w3_bridge
 
         await runtime_recovery.recover_runtime_after_restart(worker_3)
         coord_3 = w3_bridge.custody_coordinator
@@ -1236,7 +1246,7 @@ def test_c26_replacement_restart_while_takeover_pending_survives_and_confirms(
         )
         w3_bridge_2._custody_decide_sender = _send_decide_w3
         w3_bridge_2._session_ready = True
-        worker_3_restarted._protocol1_work_bridge = w3_bridge_2
+        worker_3_restarted.protocol1.work_bridge = w3_bridge_2
 
         await runtime_recovery.recover_runtime_after_restart(worker_3_restarted)
         restored_info = worker_3_restarted.task_manager.get_task_info(tid)
@@ -1335,7 +1345,7 @@ def test_c26_c03_gate_live_holder_with_open_custody_window_keeps_active_runtime_
 
         w2_bridge._custody_decide_sender = _send_decide
         w2_bridge._session_ready = True
-        worker_2._protocol1_work_bridge = w2_bridge
+        worker_2.protocol1.work_bridge = w2_bridge
         worker_2._protocol1_host = w2_host
 
         await runtime_recovery.recover_runtime_after_restart(worker_2)
@@ -1430,7 +1440,7 @@ def test_c28_custody_moved_release_callbacks_per_reason_and_unconfirmed_skips_re
         )
         w1_identity = env["w1_id"].with_session("worker_1", "s-w1")
         worker_1 = _real_agent(storage_settings, agent_id="worker_1")
-        worker_1._running_turns = {}
+        worker_1.turn_execution.running_turns = {}
 
         released_callbacks: list[tuple[str, str | None]] = []
         worker_1.task_manager.add_task_release_callback(
@@ -1479,7 +1489,7 @@ def test_c28_custody_moved_release_callbacks_per_reason_and_unconfirmed_skips_re
             )
             assert outcome == "dropped"
             assert worker_1.task_manager.get_task_info(tid) is None
-            assert tid in worker_1._custody_release.released_task_ids
+            assert tid in worker_1.protocol1.custody_release.released_task_ids
 
         # Delegated-stop callbacks ran ONLY for reassigned, withdrawn, cancelled — NOT adopted_elsewhere!
         assert set(released_callbacks) == {
@@ -1509,7 +1519,7 @@ def test_c28_custody_moved_release_callbacks_per_reason_and_unconfirmed_skips_re
                 DecodedCustodyMoved(task_id=tid, custody_token=1, sequence=5, reason=reason)
             )
             assert outcome == "dropped"
-            assert tid not in worker_1._custody_release.released_task_ids
+            assert tid not in worker_1.protocol1.custody_release.released_task_ids
         assert released_callbacks == []
         await coord.close()
 
@@ -1580,9 +1590,8 @@ def test_c28_stale_executing_taken_over_task_fails_after_custody_confirmed(
         monkeypatch.setattr(runtime_recovery, "gone_owner_ids", AsyncMock(return_value=["worker_1"]))
         worker_2 = _real_agent(storage_settings, agent_id="worker_2")
         _attach_authority_verifier(worker_2, env, clock)
-        worker_2._recovery_retry_deadline_seconds = lambda: 60.0
-        worker_2._parse_iso_timestamp = lambda raw: datetime.fromisoformat(raw) if raw else None
-        worker_2._finalize_conversation_turn = AsyncMock()
+        worker_2.recovery_retry_deadline_seconds = lambda: 60.0
+        worker_2.finalize_conversation_turn = AsyncMock()
         error_responses: list[tuple[str, int | None, str]] = []
 
         async def _record_error_response(
@@ -1590,7 +1599,7 @@ def test_c28_stale_executing_taken_over_task_fails_after_custody_confirmed(
         ) -> None:
             error_responses.append((task.task_id, custody_token, reason))
 
-        worker_2._send_task_error_response = _record_error_response
+        worker_2.send_task_error_response = _record_error_response
         admitted_wakes: list[bool] = []
         w2_host = SimpleNamespace(
             team=TEAM,
@@ -1610,7 +1619,7 @@ def test_c28_stale_executing_taken_over_task_fails_after_custody_confirmed(
 
         w2_bridge._custody_decide_sender = _send_decide
         w2_bridge._session_ready = True
-        worker_2._protocol1_work_bridge = w2_bridge
+        worker_2.protocol1.work_bridge = w2_bridge
 
         await runtime_recovery.recover_runtime_after_restart(worker_2)
         # Pre-adoption: not adopted yet until custody.decide approves (C30).
@@ -1773,6 +1782,7 @@ def test_c30_probe_f_same_runtime_restart_with_real_message_host_takes_over_imme
 
     import ast
     import inspect
+
     from custom_transport.protocol1.host_runtime import MessageHost
 
     assert not hasattr(runtime_recovery, "_protocol1_state_handles")
@@ -1868,7 +1878,7 @@ def test_c30_probe_f_same_runtime_restart_with_real_message_host_takes_over_imme
 
         bridge._custody_decide_sender = _send
         bridge._session_ready = True
-        worker_2._protocol1_work_bridge = bridge
+        worker_2.protocol1.work_bridge = bridge
         worker_2._protocol1_host = w2_host
 
         await runtime_recovery.recover_runtime_after_restart(worker_2)
@@ -1971,7 +1981,7 @@ def test_c31_probe_e_delayed_takeover_on_running_agent_never_clobbers_executing_
 
         bridge._custody_decide_sender = _send
         bridge._session_ready = True
-        worker_2._protocol1_work_bridge = bridge
+        worker_2.protocol1.work_bridge = bridge
         worker_2._protocol1_host = w2_host
 
         await runtime_recovery.recover_runtime_after_restart(worker_2)
@@ -2139,7 +2149,7 @@ def test_c32_probe_g_upkeep_during_legacy_migrated_takeover_keeps_row_claimed_an
 
         bridge._custody_decide_sender = _send
         bridge._session_ready = True
-        worker_2._protocol1_work_bridge = bridge
+        worker_2.protocol1.work_bridge = bridge
 
         await runtime_recovery.recover_runtime_after_restart(worker_2)
         # Upkeep runs BEFORE custody.decide -> row MUST stay CLAIMED!
@@ -2368,8 +2378,8 @@ def test_c34_discard_team_change_logs_warning_when_worker_cannot_send_team_stop(
 
     storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c34.db")))
     worker = _real_agent(storage, agent_id="worker_c34", is_team_lead=False)
-    worker._finalize_conversation_turn = AsyncMock()
-    worker._send_task_error_response = AsyncMock()
+    worker.finalize_conversation_turn = AsyncMock()
+    worker.send_task_error_response = AsyncMock()
     worker.task_manager.add_task(
         Task(task_id="task_c34_team_change", task_type=MessageMetaType.REQUEST, problem_statement="old team work"),
         MessageHeader(from_agent_id="lead_old", to_routing_path="worker_c34", agent_signature=""),
@@ -2572,7 +2582,7 @@ async def _prepare_same_runtime_takeover_pair(
     bridge._custody_decide_sender = _send
     bridge._team_lead_id_provider = lambda: "lead_1"
     bridge._session_ready = True
-    worker_2._protocol1_work_bridge = bridge
+    worker_2.protocol1.work_bridge = bridge
     worker_2._protocol1_host = w2_host
     return worker_1, worker_2, bridge, decide_calls
 
@@ -2586,7 +2596,10 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
     drains wait until the owner settles, and early subtask results, person answers, and steering
     frames are buffered and applied automatically after adoption (plus post-adoption hooks run)."""
 
-    from custom_agents.task_message_runtime import _handle_task_query_message, _handle_task_response
+    from custom_agents.task_message_runtime import (
+        _handle_task_query_message,
+        _handle_task_response,
+    )
     from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
     from custom_messages.contracts.task_v1 import TaskAnswer, TaskQuery
     from custom_messages.enums import ProgressState, RequesterType
@@ -2636,17 +2649,17 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
             TaskQuery(task_query_id=q_id, parent_task_id=q_parent, query_type=MessageMetaType.REQUEST, message="Confirm?"),
         )
 
-        worker_2._agent_state_store = SimpleNamespace(query=lambda _q: [SimpleNamespace(self_id="worker_1")])
-        worker_2._conversation_store = None
-        worker_2._resume_parent_task_if_ready = AsyncMock()
-        worker_2._runtime_coordinator = lambda: SimpleNamespace(
+        worker_2.stores.agent_state_store = SimpleNamespace(query=lambda _q: [SimpleNamespace(self_id="worker_1")])
+        worker_2.stores.conversation_store = None
+        worker_2.resume_parent_task_if_ready = AsyncMock()
+        worker_2.get_runtime_coordinator = lambda: SimpleNamespace(
             defer_envelope_if_blocked=lambda **_kw: False,
             replay_event_id=None,
         )
         worker_2.paused = True
         worker_2.mid_turn_steering = {"enabled": True}
-        worker_2._pending_proactive_task_steering = {}
-        worker_2._processed_task_steering_ids = set()
+        worker_2.turn_execution.pending_proactive_task_steering = {}
+        worker_2.turn_execution.processed_task_steering_ids = set()
         worker_2.team_comms = SimpleNamespace(send_message=AsyncMock())
         worker_2._find_original_task_query = lambda parent_id, qid: next(
             (q for q in worker_2.task_manager.get_task_queries(parent_id) if q.task_query_id == qid),
@@ -2806,7 +2819,7 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
         child_info = worker_2.task_manager.get_task_info(child)
         assert child_info is not None and child_info.state == ProgressState.COMPLETED
         assert worker_2.task_manager.has_pending_subtasks(parent) is False
-        worker_2._resume_parent_task_if_ready.assert_awaited_with(parent)
+        worker_2.resume_parent_task_if_ready.assert_awaited_with(parent)
 
         # Person's answer AND operational steering applied cleanly!
         q_info = worker_2.task_manager.get_task_info(q_parent)
@@ -2814,7 +2827,7 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
         assert any("Yes, proceed." in h.summary for h in (q_info.task.execution_history or []))
         assert any(
             s.guidance_text == "Keep it concise."
-            for s in worker_2._pending_proactive_task_steering.get(q_parent, [])
+            for s in worker_2.turn_execution.pending_proactive_task_steering.get(q_parent, [])
         )
 
         # Post-adoption departed-target hook ran AND deferred messages + gone-lead inbox drain ran after owner settled!
@@ -3200,7 +3213,7 @@ def test_c41_probe_u_post_adoption_retry_still_triggers_former_lead_inbox_drain_
             env, clock, monkeypatch, task_ids=[tid], is_team_lead=True
         )
         _add_confirmed_task(worker_1, tid, "work of gone lead")
-        worker_2._agent_state_store = SimpleNamespace(query=lambda _q: [SimpleNamespace(self_id="worker_1")])
+        worker_2.stores.agent_state_store = SimpleNamespace(query=lambda _q: [SimpleNamespace(self_id="worker_1")])
         taken_deferred_from: list[str] = []
 
         async def _restore_role(*, stale_owner_filter: Any) -> bool:
@@ -3426,9 +3439,9 @@ def test_c43_probe_q_gateway_answer_defers_durably_across_second_restart_and_tas
         worker_3.deferred_inbox.admit_with_replay = AsyncMock(
             side_effect=lambda env_msg, **_kw: (admitted_3.append(env_msg), ReplayStatus.NEW)[1]
         )
-        worker_3._conversation_store = None
-        worker_3._resume_parent_task_if_ready = AsyncMock()
-        worker_3._runtime_coordinator = lambda: SimpleNamespace(
+        worker_3.stores.conversation_store = None
+        worker_3.resume_parent_task_if_ready = AsyncMock()
+        worker_3.get_runtime_coordinator = lambda: SimpleNamespace(
             defer_envelope_if_blocked=lambda **_kw: False,
             replay_event_id=None,
         )
@@ -3456,7 +3469,7 @@ def test_c43_probe_q_gateway_answer_defers_durably_across_second_restart_and_tas
 
         bridge_3._custody_decide_sender = _send_3
         bridge_3._session_ready = True
-        worker_3._protocol1_work_bridge = bridge_3
+        worker_3.protocol1.work_bridge = bridge_3
         worker_3._protocol1_host = host_3
 
         await runtime_recovery.recover_runtime_after_restart(worker_3)
@@ -3662,6 +3675,7 @@ def test_c46_probes_n2a_and_n2b_drain_cancel_after_answer_and_during_adoption(
       and the loop immediately hands back custody with token=2."""
 
     import inspect
+
     from custom_agents.contract_drain_state import ContractDrain
 
     clock_a = _FakeClock(NOW)

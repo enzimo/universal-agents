@@ -1,17 +1,23 @@
 """Execution readiness must survive an access-request resume and final review."""
 
+import logging
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-import logging
 
 import pytest
 
-from tests.task_work_support import strands_parts
-from custom_agents.task_manager import TaskManager
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.task_human_interaction_blockers import (
     record_human_interaction_blocker,
 )
+from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import (
     StrandsInterruptedTurnSession,
     resume_interrupted_task_turn,
@@ -32,6 +38,7 @@ from custom_messages.enums import (
     ProgressState,
     TaskSteeringType,
 )
+from tests.task_work_support import strands_parts
 
 
 @pytest.fixture
@@ -178,18 +185,20 @@ async def test_access_resume_clears_old_blocker_before_final_review(
         id="manager",
         name="Manager",
         task_manager=manager,
-        _interrupted_turn_sessions={task.task_id: session},
-        _pending_interrupt_responses={task.task_id: steering},
+        turn_execution=AgentTurnExecutionState(
+            interrupted_turn_sessions={task.task_id: session},
+            pending_interrupt_responses={task.task_id: steering},
+            pending_proactive_task_steering={},
+            running_turns={},
+        ),
         # A resumed turn checks for unread guidance after its call (task_steering_runtime).
-        _pending_proactive_task_steering={},
-        _strands_agent=sdk,
+        strands_runtime=AgentStrandsRuntimeState(strands_agent=sdk),
         _strands_agent_replacement_required=True,
         is_executing=False,
-        _running_turns={},
         schedule_workers={},
-        _logger=logging.getLogger(__name__),
-        _refresh_self_agent_state=AsyncMock(),
-        _apply_task_processing_result=AsyncMock(),
+        logger=logging.getLogger(__name__),
+        refresh_self_agent_state=AsyncMock(),
+        apply_task_processing_result=AsyncMock(),
         turn_executor=SimpleNamespace(
             _apply_agent_result_transformer=lambda _, result: result,
             yield_for_missing_work_skills=AsyncMock(return_value=None),  # no work session
@@ -200,6 +209,9 @@ async def test_access_resume_clears_old_blocker_before_final_review(
                 decision=None, structured_output_details=None
             ),
         ),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     from unittest.mock import patch
 
@@ -251,9 +263,11 @@ def notification_agent(manager):
         id="manager",
         name="Manager",
         is_team_lead=True,
-        _queue_pressure_notifications=QueuePressureNotifications(),
+        protocol1=AgentProtocol1Collaborators(queue_pressure_notifications=QueuePressureNotifications()),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
-        _logger=logging.getLogger(__name__),
+        logger=logging.getLogger(__name__),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
 
@@ -270,7 +284,11 @@ def test_bubbled_subtask_entries_do_not_trigger_parent_safety_notices_or_suppres
     )
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
     from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
-    from custom_messages.enums import MessageMetaType, TaskHistoryImportance, TaskHistoryType
+    from custom_messages.enums import (
+        MessageMetaType,
+        TaskHistoryImportance,
+        TaskHistoryType,
+    )
     from custom_messages.records.task_results import TaskResultUpdate
 
     parent = add_task(manager)

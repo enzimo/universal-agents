@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from custom_agents.agent_runtime_state import parse_iso_timestamp
 from custom_agents.execution_lanes_runtime import lane_of
 from custom_agents.strands_parts import task_strands_messages
 from custom_tools.runtime_context import task_work
@@ -67,7 +68,7 @@ def _resolve_team_agents(agent: Any, team_view_reader: Any, explicit: Any = None
         return explicit
     for candidate in (
         getattr(agent, "_team_agents", None),
-        getattr(getattr(agent, "_agent_host", None), "team_agents", None),
+        getattr(agent.protocol1.agent_host, "team_agents", None),
         getattr(getattr(team_view_reader, "_host", None), "team_agents", None),
     ):
         if candidate is not None:
@@ -90,7 +91,7 @@ async def _resolve_holder_reachability(
     - Rate-limits direct KV refresh lookups for missing holders to at most once per
       ``_MISSING_ROSTER_REFRESH_INTERVAL_SECONDS`` per holder (C15).
     - Distinguishes holders deleted from the roster because they left for good
-      (``TeamAgents.left_for_good``) or have stale/exiting local heartbeats (``_agent_state_store``)
+      (``TeamAgents.left_for_good``) or have stale/exiting local heartbeats (``stores.agent_state_store``)
       from remote holders never seen on this team (C16).
     """
 
@@ -136,7 +137,7 @@ async def _resolve_holder_reachability(
                     try:
                         entry = await lookup_fn(cleaned, refresh=True)
                     except Exception as exc:  # noqa: BLE001
-                        agent_logger = getattr(agent, "_logger", None)
+                        agent_logger = agent.logger
                         if agent_logger is not None:
                             agent_logger.warning(
                                 "Failed to refresh TeamViewReader roster entry for stand-in reachability check. "
@@ -170,13 +171,13 @@ async def _resolve_holder_reachability(
 
     # Secondary factual signal even when TeamViewReader is present but missed the entry:
     # local AgentStateStore heartbeats (C16).
-    state_store = getattr(agent, "_agent_state_store", None)
+    state_store = agent.stores.agent_state_store
     get_by_id = getattr(state_store, "get_by_id", None)
     if callable(get_by_id):
         try:
             status = await asyncio.to_thread(get_by_id, cleaned)
         except Exception as exc:  # noqa: BLE001
-            agent_logger = getattr(agent, "_logger", None)
+            agent_logger = agent.logger
             if agent_logger is not None:
                 agent_logger.warning(
                     "Failed to read local agent heartbeat for stand-in reachability check. "
@@ -296,7 +297,7 @@ async def evaluate_subtask_standins(
 
     reader = team_view_reader
     if reader is None:
-        bridge = getattr(agent, "_protocol1_work_bridge", None)
+        bridge = agent.protocol1.work_bridge
         sources_fn = getattr(bridge, "digest_sources", None)
         if callable(sources_fn):
             try:
@@ -304,7 +305,7 @@ async def evaluate_subtask_standins(
                 if isinstance(sources, Mapping):
                     reader = sources.get("team_view_reader")
             except Exception as exc:  # noqa: BLE001
-                agent_logger = getattr(agent, "_logger", None)
+                agent_logger = agent.logger
                 if agent_logger is not None:
                     agent_logger.warning(
                         "Failed to read digest_sources for TeamViewReader lookup during stand-in evaluation. "
@@ -460,16 +461,16 @@ async def evaluate_subtask_standins(
     # C10: Deliver owed wakes through wake_parent_for_decision (WAITING -> IN_PROGRESS CAS).
     # Clear wake_owed_reason and mark late_work_notified_ids ONLY after wake succeeds (or parent is terminal).
     manager = getattr(agent, "task_manager", None)
-    lanes = getattr(agent, "_execution_lanes", None)
+    lanes = agent.turn_execution.execution_lanes
     can_wake = (
         manager is not None
         and lanes is not None
         and getattr(manager, "runtime_operations_coordinator", None) is not None
-        and callable(getattr(agent, "_execution_scope", None))
+        and callable(getattr(agent, "execution_scope", None))
     )
     for parent_task_id, items in owed_by_parent.items():
         if not can_wake:
-            agent_logger = getattr(agent, "_logger", None)
+            agent_logger = agent.logger
             if agent_logger is not None:
                 agent_logger.warning(
                     "Cannot wake parent task for stand-in update because execution lanes or TaskManager is unavailable. "
@@ -559,7 +560,7 @@ async def evaluate_subtask_standins(
     )
 
 
-async def _resume_parent_task_if_ready(self: Any, parent_task_id: str) -> None:
+async def resume_parent_task_if_ready(self: Any, parent_task_id: str) -> None:
     """Resume the parent once its subtasks finished, as that task's handling (``runtime_context.task_work``)."""
 
     with task_work(parent_task_id):
@@ -571,7 +572,7 @@ async def _resume_parent_task_when_ready(self: Any, parent_task_id: str) -> None
         self.task_manager.get_task_info, parent_task_id
     )
     if not parent_task_info:
-        self._logger.warning(
+        self.logger.warning(
             f"[{self.id}] Parent task {parent_task_id} missing during subtask recovery."
         )
         return
@@ -585,7 +586,7 @@ async def _resume_parent_task_when_ready(self: Any, parent_task_id: str) -> None
         self.task_manager.runtime_operations_coordinator.get_active_runtime_lease, root_task_id
     )
     if active_lease is not None:
-        self._logger.info(
+        self.logger.info(
             "[%s] Parent task %s has active runtime lease %s; deferring resume.",
             self.id,
             parent_task_id,
@@ -597,7 +598,7 @@ async def _resume_parent_task_when_ready(self: Any, parent_task_id: str) -> None
     if await self.task_manager.operations_runtime.run(
         self.task_manager.has_pending_subtasks, parent_task_id
     ):
-        self._logger.info(
+        self.logger.info(
             f"[{self.id}] Parent task {parent_task_id} still has pending subtasks. Waiting."
         )
         if parent_task_info.state != ProgressState.WAITING:
@@ -609,7 +610,7 @@ async def _resume_parent_task_when_ready(self: Any, parent_task_id: str) -> None
             )
         return
 
-    self._logger.info(
+    self.logger.info(
         f"[{self.id}] All subtasks for parent task {parent_task_id} are complete. Resuming processing."
     )
     if not await self.task_manager.operations_runtime.run(
@@ -618,13 +619,13 @@ async def _resume_parent_task_when_ready(self: Any, parent_task_id: str) -> None
         ProgressState.IN_PROGRESS,
         now_ts,
     ):
-        self._logger.error(
+        self.logger.error(
             f"[{self.id}] Failed to set parent task {parent_task_id} back to IN_PROGRESS."
         )
 
     shutdown_cancelled = False
     try:
-        await self._refresh_self_agent_state()
+        await self.refresh_self_agent_state()
         result = await self.process_llm_interaction(
             msg_content=parent_task_info.task,
             msg_header=parent_task_info.header,
@@ -675,22 +676,22 @@ async def _resume_parent_task_when_ready(self: Any, parent_task_id: str) -> None
                     )
                 now_ts = datetime.now(timezone.utc).isoformat()
                 await finalize_conversation_turn(
-                    conversation_store=self._conversation_store,
-                    conversation_compactor=self._conversation_compactor,
-                    conversation_artifact_offloader=self._conversation_artifact_offloader,
+                    conversation_store=self.stores.conversation_store,
+                    conversation_compactor=self.stores.conversation_compactor,
+                    conversation_artifact_offloader=self.stores.conversation_artifact_offloader,
                     strands_messages=task_strands_messages(parent_task_info.task.task_id),
                     task_manager=self.task_manager,
                     task_info=parent_task_info,
                     task_status=ProgressState.COMPLETED.value,
-                    logger=self._logger,
+                    logger=self.logger,
                     agent_id=self.id,
                     team_id=self.team_id,
                     named_agent_type=self.named_agent_type,
-                    summary_generator=self._conversation_summary_generator,
+                    summary_generator=self.stores.conversation_summary_generator,
                     publish=getattr(self, "_publish_turn_outbound", None),
                     agent_name=getattr(self, "name", None),
                 )
-                await self._notify_context_after_turn(
+                await self.notify_context_after_turn(
                     task_info=parent_task_info,
                     task_status=ProgressState.COMPLETED.value,
                 )
@@ -716,7 +717,7 @@ async def _resume_parent_task_when_ready(self: Any, parent_task_id: str) -> None
             from custom_agents.lead_steering_runtime import maybe_run_post_steering_turn_check
 
             await maybe_run_post_steering_turn_check(self, parent_task_id)
-        await self._refresh_self_agent_state()
+        await self.refresh_self_agent_state()
 
 
 async def _fail_subtask_and_reconcile_parent(
@@ -740,7 +741,7 @@ async def _fail_subtask_and_reconcile_parent(
         return
 
     if not from_runtime_mailbox and await self.task_manager.operations_runtime.run(
-        self._runtime_coordinator().defer_subtask_failure_if_blocked,
+        self.get_runtime_coordinator().defer_subtask_failure_if_blocked,
         parent_task_id=parent_task_id,
         subtask_id=subtask_info.task.task_id,
         error_message=error_message,
@@ -768,7 +769,7 @@ async def _fail_subtask_and_reconcile_parent(
         source="subtask_recovery",
     )
     if not transitioned:
-        self._logger.info(
+        self.logger.info(
             "[%s] event=subtask_failure_reconciliation_skipped subtask_id=%s parent_task_id=%s "
             "state=%s runtime_event_id=%s",
             self.id,
@@ -849,27 +850,27 @@ async def _fail_subtask_and_reconcile_parent(
                 self, parent_task_id=parent_task_id, subtask_info=subtask_info
             ):
                 return
-        await self._resume_parent_task_if_ready(parent_task_id)
+        await self.resume_parent_task_if_ready(parent_task_id)
         return
 
-    self._logger.warning(
+    self.logger.warning(
         f"[{self.id}] {error_message} Failing parent task {parent_task_id}."
     )
     await finalize_conversation_turn(
-        conversation_store=self._conversation_store,
-        conversation_compactor=self._conversation_compactor,
-        conversation_artifact_offloader=self._conversation_artifact_offloader,
+        conversation_store=self.stores.conversation_store,
+        conversation_compactor=self.stores.conversation_compactor,
+        conversation_artifact_offloader=self.stores.conversation_artifact_offloader,
         strands_messages=task_strands_messages(parent_task_info.task.task_id),
         task_manager=self.task_manager,
         task_info=parent_task_info,
         task_status=ProgressState.FAILED.value,
-        logger=self._logger,
+        logger=self.logger,
         agent_id=self.id,
         team_id=self.team_id,
         named_agent_type=self.named_agent_type,
-        summary_generator=self._conversation_summary_generator,
+        summary_generator=self.stores.conversation_summary_generator,
     )
-    await self._notify_context_after_turn(
+    await self.notify_context_after_turn(
         task_info=parent_task_info,
         task_status=ProgressState.FAILED.value,
     )
@@ -886,7 +887,7 @@ async def _fail_subtask_and_reconcile_parent(
         )
         if outcome.custody_lost or not outcome.terminalized:
             return
-        await self._send_task_error_response(
+        await self.send_task_error_response(
             parent_task_info.task,
             parent_task_info.header,
             parent_task_info.meta,
@@ -940,22 +941,22 @@ async def _prepare_local_task_finalization_before_dispatch(
         )
 
     await finalize_conversation_turn(
-        conversation_store=self._conversation_store,
-        conversation_compactor=self._conversation_compactor,
-        conversation_artifact_offloader=self._conversation_artifact_offloader,
+        conversation_store=self.stores.conversation_store,
+        conversation_compactor=self.stores.conversation_compactor,
+        conversation_artifact_offloader=self.stores.conversation_artifact_offloader,
         strands_messages=task_strands_messages(task_info.task.task_id),
         task_manager=self.task_manager,
         task_info=task_info,
         task_status=ProgressState.COMPLETED.value,
-        logger=self._logger,
+        logger=self.logger,
         agent_id=self.id,
         team_id=self.team_id,
         named_agent_type=self.named_agent_type,
-        summary_generator=self._conversation_summary_generator,
+        summary_generator=self.stores.conversation_summary_generator,
         publish=getattr(self, "_publish_turn_outbound", None),
         agent_name=getattr(self, "name", None),
     )
-    await self._notify_context_after_turn(
+    await self.notify_context_after_turn(
         task_info=task_info,
         task_status=ProgressState.COMPLETED.value,
     )
@@ -1120,11 +1121,11 @@ def _probe_reply_failed(agent: Any, task_id: str, target: str, reply: Any) -> bo
     if isinstance(reply, AgentUnreachable):
         raise TaskProbeNotPossible(str(reply), clears=reply.clears)
     if isinstance(reply, (ServiceUnavailable, RequestRefused)):
-        agent._logger.info("[%s] A task probe got no answer. event=subtask_task_probe_unanswered task_id=%s "
+        agent.logger.info("[%s] A task probe got no answer. event=subtask_task_probe_unanswered task_id=%s "
                            "target_agent_id=%s reason=%s", agent.id, task_id, target, reply)
         return True
     if isinstance(reply, Exception):
-        agent._logger.warning("[%s] Asking an agent about a delegated task failed; it counts as no answer from "
+        agent.logger.warning("[%s] Asking an agent about a delegated task failed; it counts as no answer from "
                               "that agent. event=subtask_task_probe_failed task_id=%s target_agent_id=%s "
                               "error_type=%s error=%s", agent.id, task_id, target, type(reply).__name__, reply)
         return True
@@ -1351,8 +1352,8 @@ async def _subtask_probe_cycle_start(
     worker took it (its claim) and the last probe its worker answered.
     """
     latest = subtask.task.task_state[-1][1] if subtask.task.task_state else None
-    latest_at = agent._parse_iso_timestamp(latest)
-    claimed = agent._parse_iso_timestamp(claimed_at)
+    latest_at = parse_iso_timestamp(latest)
+    claimed = parse_iso_timestamp(claimed_at)
     if claimed is not None and (latest_at is None or claimed > latest_at):
         latest, latest_at = claimed_at, claimed
     entries = await agent.task_manager.operations_runtime.run(
@@ -1365,7 +1366,7 @@ async def _subtask_probe_cycle_start(
             or not entry.details.get("extends_wait")
         ):
             continue
-        probed_at = agent._parse_iso_timestamp(entry.timestamp)
+        probed_at = parse_iso_timestamp(entry.timestamp)
         if probed_at is not None and (latest_at is None or probed_at > latest_at):
             latest, latest_at = entry.timestamp, probed_at
     return latest
@@ -1395,7 +1396,7 @@ async def _delegated_holders(agent: Any) -> dict[str, Any]:
     try:
         holders: dict[str, Any] = await agent.task_manager.operations_runtime.run(read)
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "Could not read delegated-task records; probing delegated tasks by type. "
             "event=delegated_task_records_unreadable agent_id=%s",
             agent.id,
@@ -1457,11 +1458,11 @@ async def _never_published(agent: Any, record: Any) -> bool:
 
 def _warn_never_published(agent: Any, record: Any) -> None:
     key = f"never_published:{record.task_id}"
-    warned = agent._untracked_subtask_warnings
+    warned = agent.runtime_housekeeping.untracked_subtask_warnings
     if key in warned:
         return
     warned.add(key)
-    agent._logger.warning(
+    agent.logger.warning(
         "A delegated task was recorded but never sent to a worker; it is now checked and "
         "timed out like untracked work. event=delegated_record_never_published agent_id=%s "
         "task_id=%s subtask_id=%s record_team_id=%s record_task_id=%s recorded_at=%s",
@@ -1475,11 +1476,11 @@ def _warn_never_published(agent: Any, record: Any) -> None:
 
 
 async def _warn_untracked_subtask(agent: Any, task_id: str) -> None:
-    warned = agent._untracked_subtask_warnings
+    warned = agent.runtime_housekeeping.untracked_subtask_warnings
     if task_id in warned:
         return
     warned.add(task_id)
-    agent._logger.warning(
+    agent.logger.warning(
         "A delegated task has no delegated-task record; it is probed by worker type, "
         "and only a worker that knows it can answer. event=delegated_task_untracked "
         "agent_id=%s task_id=%s",
@@ -1525,8 +1526,8 @@ def _log_probe_not_possible(agent: Any, parent_task_id: str, task_id: str, reaso
     event = "subtask_task_probe_deferred" if waits else "subtask_task_probe_not_possible"
     key = f"probe_not_possible:{task_id}:{event}:{reason}"
     # The agent's memory of warnings already given about its subtasks.
-    warned = getattr(agent, "_untracked_subtask_warnings", None)
-    log = agent._logger.debug if warned is not None and key in warned else agent._logger.warning
+    warned = agent.runtime_housekeeping.untracked_subtask_warnings
+    log = agent.logger.debug if warned is not None and key in warned else agent.logger.warning
     if warned is not None:
         warned.add(key)
     log("[%s] This process cannot ask about a delegated task yet; %s. event=%s agent_id=%s task_id=%s subtask_id=%s "
@@ -1563,7 +1564,7 @@ async def _recover_stalled_subtasks(self) -> None:
         # The parent's execution lane runs a turn now; a later pass looks
         # again. Other requests' lanes are not held back by it
         # (custom_agents.execution_lanes).
-        if self._execution_lanes.lane_busy(await lane_of(self, parent_task_id)):
+        if self.turn_execution.execution_lanes.lane_busy(await lane_of(self, parent_task_id)):
             continue
         waiting_in_queue, claimed_at = await _queue_tracking(self, holders, subtask_info)
         if waiting_in_queue:
@@ -1574,7 +1575,7 @@ async def _recover_stalled_subtasks(self) -> None:
             )
             is not None
         ):
-            self._logger.debug(
+            self.logger.debug(
                 "[%s] Skipping watchdog probes while parent task %s is paused for operator guidance.",
                 self.id,
                 parent_task_id,
@@ -1586,7 +1587,7 @@ async def _recover_stalled_subtasks(self) -> None:
             subtask_info,
             claimed_at=claimed_at,
         )
-        last_update_at = self._parse_iso_timestamp(last_timestamp)
+        last_update_at = parse_iso_timestamp(last_timestamp)
         if last_update_at is None:
             continue
         age_seconds = (now - last_update_at).total_seconds()
@@ -1701,7 +1702,7 @@ async def _recover_stalled_subtasks(self) -> None:
                         task_info=parent_task_info,
                         trigger=RecoverablePauseTrigger.DELEGATED_SUBTASK_TIMEOUT,
                         friendly_reason=friendly_reason,
-                        base_tool_call_limit=self._resolved_max_tool_calls_per_task(),
+                        base_tool_call_limit=self.resolved_max_tool_calls_per_task(),
                         affected_subtask_id=subtask_info.task.task_id,
                         affected_agent_id=getattr(
                             subtask_info.header, "to_routing_path", None
@@ -1768,7 +1769,7 @@ async def _recover_stalled_subtasks(self) -> None:
                 request_timestamp = query_event.timestamp
                 break
 
-        last_update_at = self._parse_iso_timestamp(request_timestamp)
+        last_update_at = parse_iso_timestamp(request_timestamp)
         if last_update_at is None:
             continue
         age_seconds = (now - last_update_at).total_seconds()
@@ -1782,7 +1783,7 @@ async def _recover_stalled_subtasks(self) -> None:
             f"TaskQuery {pending_query.task_query_id} timed out after {int(age_seconds)}s "
             f"waiting for a response."
         )
-        self._logger.warning(f"[{self.id}] {error_message} Failing task {task_id}.")
+        self.logger.warning(f"[{self.id}] {error_message} Failing task {task_id}.")
         now_ts = datetime.now(timezone.utc).isoformat()
         resolved_token = valid_custody_token(task_info)
         with failure_reply_in_flight(self, task_id):
@@ -1797,20 +1798,20 @@ async def _recover_stalled_subtasks(self) -> None:
             if outcome.custody_lost or not outcome.terminalized:
                 continue
             await finalize_conversation_turn(
-                conversation_store=self._conversation_store,
-                conversation_compactor=self._conversation_compactor,
-                conversation_artifact_offloader=self._conversation_artifact_offloader,
+                conversation_store=self.stores.conversation_store,
+                conversation_compactor=self.stores.conversation_compactor,
+                conversation_artifact_offloader=self.stores.conversation_artifact_offloader,
                 strands_messages=task_strands_messages(task_info.task.task_id),
                 task_manager=self.task_manager,
                 task_info=task_info,
                 task_status=ProgressState.FAILED.value,
-                logger=self._logger,
+                logger=self.logger,
                 agent_id=self.id,
                 team_id=self.team_id,
                 named_agent_type=self.named_agent_type,
-                summary_generator=self._conversation_summary_generator,
+                summary_generator=self.stores.conversation_summary_generator,
             )
-            await self._notify_context_after_turn(
+            await self.notify_context_after_turn(
                 task_info=task_info,
                 task_status=ProgressState.FAILED.value,
             )
@@ -1820,7 +1821,7 @@ async def _recover_stalled_subtasks(self) -> None:
                 task_id,
                 custody_moved_event="task_query_timeout_custody_moved",
             )
-            await self._send_task_error_response(
+            await self.send_task_error_response(
                 task_info.task,
                 task_info.header,
                 task_info.meta,

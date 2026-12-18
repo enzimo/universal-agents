@@ -22,11 +22,23 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, TypeVar
 
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
+from custom_agents.execution_lanes_runtime import ParallelLanes
 from custom_tools.runtime_context import TaskWork, _task_work, task_work
 from custom_tools.runtime_context import set_agent_ref as _set_agent_ref
+from runtime_hosting.agent_execution import AgentExecutionLanes
 
 
 class FakeProtocol1AccessBridge:
@@ -141,7 +153,7 @@ _FAKE_AGENT_LOOP_LOCK: Any = None
 
 
 def _ensure_fake_agent_loop() -> Any:
-    """Return a shared running background event loop for sync unit tests calling ``_run_agent_coroutine`` (C36)."""
+    """Return a shared running background event loop for sync unit tests calling ``run_agent_coroutine`` (C36)."""
     import asyncio
     import threading
 
@@ -171,25 +183,67 @@ def attach_fake_access_bridge(agent: Any) -> Any:
     import threading
 
     if agent is not None:
-        if not hasattr(agent, "_protocol1_work_bridge"):
+        if not hasattr(agent, "protocol1") or getattr(agent, "protocol1", None) is None:
             try:
-                setattr(agent, "_protocol1_work_bridge", FakeProtocol1AccessBridge(agent))
+                setattr(agent, "protocol1", AgentProtocol1Collaborators())
             except (AttributeError, TypeError):
                 pass
-        existing_loop = getattr(agent, "_runtime_loop", None)
-        if existing_loop is None or not existing_loop.is_running():
+        protocol1 = getattr(agent, "protocol1", None)
+        if protocol1 is not None and protocol1.work_bridge is None:
             try:
-                setattr(agent, "_runtime_loop", _ensure_fake_agent_loop())
+                protocol1.work_bridge = FakeProtocol1AccessBridge(agent)
             except (AttributeError, TypeError):
                 pass
-        if not hasattr(agent, "_should_exit"):
+        if not hasattr(agent, "turn_execution") or getattr(agent, "turn_execution", None) is None:
             try:
-                setattr(agent, "_should_exit", threading.Event())
+                setattr(
+                    agent,
+                    "turn_execution",
+                    AgentTurnExecutionState(
+                        execution_lanes=AgentExecutionLanes(),
+                        parallel_lanes=ParallelLanes(),
+                    ),
+                )
             except (AttributeError, TypeError):
                 pass
-        if not hasattr(agent, "_owned_tasks"):
+        turn_exec = getattr(agent, "turn_execution", None)
+        if turn_exec is not None:
+            existing_loop = turn_exec.runtime_loop
+            if existing_loop is None or not existing_loop.is_running():
+                turn_exec.runtime_loop = _ensure_fake_agent_loop()
+        if not hasattr(agent, "should_exit"):
             try:
-                setattr(agent, "_owned_tasks", set())
+                setattr(agent, "should_exit", threading.Event())
+            except (AttributeError, TypeError):
+                pass
+        if not hasattr(agent, "pending_work") or getattr(agent, "pending_work", None) is None:
+            try:
+                setattr(agent, "pending_work", AgentPendingWorkState())
+            except (AttributeError, TypeError):
+                pass
+        if not hasattr(agent, "strands_runtime") or getattr(agent, "strands_runtime", None) is None:
+            try:
+                setattr(agent, "strands_runtime", AgentStrandsRuntimeState())
+            except (AttributeError, TypeError):
+                pass
+        if not hasattr(agent, "stores") or getattr(agent, "stores", None) is None:
+            try:
+                setattr(agent, "stores", AgentStoreRegistry())
+            except (AttributeError, TypeError):
+                pass
+        if not hasattr(agent, "worker_pool_state") or getattr(agent, "worker_pool_state", None) is None:
+            try:
+                setattr(agent, "worker_pool_state", AgentWorkerPoolState())
+            except (AttributeError, TypeError):
+                pass
+        if not hasattr(agent, "runtime_housekeeping") or getattr(agent, "runtime_housekeeping", None) is None:
+            try:
+                setattr(agent, "runtime_housekeeping", AgentRuntimeHousekeepingState())
+            except (AttributeError, TypeError):
+                pass
+        if not hasattr(agent, "logger") or getattr(agent, "logger", None) is None:
+            try:
+                setattr(agent, "logger", logging.getLogger("test.agent"))
             except (AttributeError, TypeError):
                 pass
     return agent
@@ -214,7 +268,7 @@ def _agent_uses_access_bridge(agent: Any) -> bool:
     """Only auto-attach the fake access bridge + background loop on lightweight access test doubles."""
     if agent is None:
         return False
-    # Never stub _protocol1_work_bridge or _runtime_loop on a real UniversalAgent instance.
+    # Never stub protocol1.work_bridge or turn_execution.runtime_loop on a real UniversalAgent instance.
     if type(agent).__name__ == "UniversalAgent":
         return False
     auth_cfg = getattr(agent, "authorization_config", None)
@@ -274,13 +328,27 @@ def bind_turn(task_id: str | None, strands_agent: Any = None) -> TaskWork:
 class TurnHost(SimpleNamespace):
     """A test agent with the real turn bookkeeping of ``UniversalAgent`` and no model or transport.
 
-    It keeps its running turns in ``_running_turns`` (by the asyncio task that
+    It keeps its running turns in ``turn_execution.running_turns`` (by the asyncio task that
     runs each one), as the agent does.
     """
 
     def __init__(self, **attributes: Any) -> None:
-        attributes.setdefault("_running_turns", {})
-        attributes.setdefault("_stop_reply_owner_counts", {})
+        attributes.setdefault("logger", logging.getLogger("tests.turn_host"))
+        attributes.setdefault("should_exit", asyncio.Event())
+        attributes.setdefault("started_at", datetime.now(timezone.utc))
+        attributes.setdefault("stores", AgentStoreRegistry())
+        attributes.setdefault("pending_work", AgentPendingWorkState())
+        attributes.setdefault(
+            "turn_execution",
+            AgentTurnExecutionState(
+                execution_lanes=AgentExecutionLanes(),
+                parallel_lanes=ParallelLanes(),
+            ),
+        )
+        attributes.setdefault("strands_runtime", AgentStrandsRuntimeState())
+        attributes.setdefault("protocol1", AgentProtocol1Collaborators())
+        attributes.setdefault("worker_pool_state", AgentWorkerPoolState())
+        attributes.setdefault("runtime_housekeeping", AgentRuntimeHousekeepingState())
         super().__init__(**attributes)
 
     from custom_agents.strands_agent import UniversalAgent as _Agent
@@ -319,10 +387,16 @@ def with_turn_bookkeeping(agent: A) -> A:
 
     defaults = {
         "id": "agent-1",
-        "_running_turns": {},
-        "_logger": logging.getLogger("tests.turn_agent"),
-        "_should_exit": asyncio.Event(),
-        "_owned_tasks": set(),
+        "logger": logging.getLogger("tests.turn_agent"),
+        "should_exit": asyncio.Event(),
+        "started_at": datetime.now(timezone.utc),
+        "stores": AgentStoreRegistry(),
+        "pending_work": AgentPendingWorkState(),
+        "turn_execution": AgentTurnExecutionState(
+            execution_lanes=AgentExecutionLanes(),
+            parallel_lanes=ParallelLanes(),
+        ),
+        "strands_runtime": AgentStrandsRuntimeState(),
     }
     for name, value in defaults.items():
         if not hasattr(agent, name):
@@ -375,7 +449,7 @@ def register_turn(host: Any, task_id: str, owner: Any, tool_stop: Any = None) ->
     """Record ``owner`` (an asyncio task) as the running turn of ``task_id`` on a test host."""
 
     work = TaskWork(task_id=task_id, turn_owner=owner, tool_stop=tool_stop)
-    host._running_turns[owner] = work
+    host.turn_execution.running_turns[owner] = work
     return work
 
 
@@ -398,11 +472,13 @@ def install_test_tool_sync(agent: Any, tools: list[Any]) -> Any:
 
     from custom_agents.tool_sync import install_tool_sync
 
-    parts = getattr(agent, "_strands_parts", None)
+    if not hasattr(agent, "strands_runtime"):
+        agent.strands_runtime = AgentStrandsRuntimeState()
+    parts = agent.strands_runtime.strands_parts
     if parts is None:
         parts = strands_parts(None)
         parts.agent = None
-        agent._strands_parts = parts
+        agent.strands_runtime.strands_parts = parts
     parts.sync = install_tool_sync(agent, tools, parts)
     return parts.sync
 
@@ -410,9 +486,11 @@ def install_test_tool_sync(agent: Any, tools: list[Any]) -> Any:
 def main_parts(agent: Any) -> Any:
     """A test agent's main Strands parts, made on first use (``install_test_tool_sync``)."""
 
-    parts = getattr(agent, "_strands_parts", None)
+    if not hasattr(agent, "strands_runtime"):
+        agent.strands_runtime = AgentStrandsRuntimeState()
+    parts = agent.strands_runtime.strands_parts
     if parts is None:
         parts = strands_parts(None)
         parts.agent = None
-        agent._strands_parts = parts
+        agent.strands_runtime.strands_parts = parts
     return parts

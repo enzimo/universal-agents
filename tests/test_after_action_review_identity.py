@@ -36,12 +36,27 @@ from unittest.mock import AsyncMock
 import pytest
 
 from custom_agents import access_runtime
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentWorkerPoolState,
+)
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.scheduled_runtime import enqueue_fired_scheduled_task
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.access_v2 import PersonStanding, ScheduleRunIdentityV1, TeamPersonV1
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.access_v2 import (
+    PersonStanding,
+    ScheduleRunIdentityV1,
+    TeamPersonV1,
+)
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import AfterActionReport, Task
 from custom_messages.enums import (
@@ -51,14 +66,19 @@ from custom_messages.enums import (
     ScheduleManagementClass,
     SystemScheduleKind,
 )
-from custom_messages.records.reviews import AfterActionReportReviewBatchRecord, AfterActionReportReviewRecord
+from custom_messages.records.reviews import (
+    AfterActionReportReviewBatchRecord,
+    AfterActionReportReviewRecord,
+)
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_tools.providers.context_memory import (
     list_pending_after_action_reports,
     resolve_after_action_report_review,
 )
-from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
-from tests.task_work_support import bind_task, set_agent_ref
+from custom_transport.protocol1.authority_tokens import (
+    root_task_token,
+    schedule_permit_token,
+)
 from storage.access_repository import AccessRepository
 from storage.knowledge_repository import create_knowledge_repository
 from tests.broker_access_support import (
@@ -69,6 +89,7 @@ from tests.broker_access_support import (
 )
 from tests.knowledge_support import BACKENDS, knowledge_storage
 from tests.scheduled_run_support import NOW, bind_test_scheduler
+from tests.task_work_support import bind_task, set_agent_ref
 
 TEAM = "team_1"
 ANN = "usr_ann"
@@ -98,20 +119,27 @@ def _build_world(db_path: str, monkeypatch: pytest.MonkeyPatch | None = None) ->
         instance_root=None,
         instance_timezone="UTC",
         task_manager=tasks,
-        _schedule_store=store,
-        _scheduler_wake=None,
+        pending_work=AgentPendingWorkState(
+            scheduler_wake=None,
+            task=None,
+        ),
         paused=False,
         is_executing=True,  # queue the review instead of starting a model turn
         main_lane_busy=True,  # the main lane (runtime_hosting.agent_execution)
         # The review's wake-up is recorded; with is_executing=True the drain finds the slot busy, so the review stays queued.
-        _should_exit=asyncio.Event(),
-        _pending_work_task=None,
-        _continue_pending_work=AsyncMock(),
-        _conversation_store=None,
-        _ensure_request_timezone=lambda meta, top_level_request: meta,
-        _logger=logging.getLogger("test.lead"),
+        should_exit=asyncio.Event(),
+        continue_pending_work=AsyncMock(),
+        ensure_request_timezone=lambda meta, top_level_request: meta,
+        logger=logging.getLogger("test.lead"),
+        stores=AgentStoreRegistry(
+            schedule_store=store,
+            conversation_store=None,
+        ),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
-    manager._schedule_after_action_report_batch_review = lambda batch: UniversalAgent._schedule_after_action_report_batch_review(
+    manager.schedule_after_action_report_batch_review = lambda batch: UniversalAgent.schedule_after_action_report_batch_review(
         manager, batch
     )
     _record_people(tasks, {ANN: PersonStanding.ACTIVE, BOB: PersonStanding.ACTIVE})
@@ -221,7 +249,7 @@ def _receive(world, report: AfterActionReport, meta: MessageMeta) -> None:
     """The report arrives at the delegating agent, carrying the specialist task's meta."""
 
     asyncio.run(
-        UniversalAgent._handle_after_action_report(
+        UniversalAgent.handle_after_action_report(
             world.manager,
             report=report,
             msg_header=MessageHeader(from_agent_id="worker_1", agent_signature=""),
@@ -285,7 +313,11 @@ def _access_agent(world, task_id: str) -> SimpleNamespace:
         authorization_config=world.manager.authorization_config,
         task_manager=world.tasks,
         instance_root=None,
+        stores=AgentStoreRegistry(),
         test_task_id=task_id,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
 
@@ -570,7 +602,7 @@ def _old_review_schedule(batch_id: str, schedule_id: str) -> ScheduledMessage:
 
 def _knowledge_agent(world, task_id: str) -> SimpleNamespace:
     agent = _access_agent(world, task_id)
-    agent._knowledge_repository = create_knowledge_repository(world.tasks.storage_settings)
+    agent.stores.knowledge_repository = create_knowledge_repository(world.tasks.storage_settings)
     agent.knowledge_config = {}
     return agent
 
@@ -625,7 +657,7 @@ def test_a_lesson_from_a_persons_review_is_proposed_for_the_curator(world) -> No
     )
     review = saved["review"]
     assert review["status"] == "saved_to_knowledge"
-    repository = agent._knowledge_repository
+    repository = agent.stores.knowledge_repository
     [contribution] = repository.list_contributions(
         team_id=TEAM, owner_person_id=ANN, status=ContributionStatus.PENDING, limit=5
     )
@@ -653,4 +685,4 @@ def test_a_lesson_is_refused_for_another_persons_review(world, caplog) -> None:
         save_review_lesson(agent, bobs, KnowledgeLesson(page="team/x", title="X", body="Text."))
     assert refused.value.payload["error_code"] == CODE_PERSON_MISMATCH
     assert "event=aar_knowledge_person_mismatch" in caplog.text and BOB not in caplog.text
-    assert agent._knowledge_repository.export_rows("knowledge_contributions") == []
+    assert agent.stores.knowledge_repository.export_rows("knowledge_contributions") == []

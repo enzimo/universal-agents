@@ -206,7 +206,7 @@ def schedule_facts(schedule: ScheduledMessage) -> ScheduleFacts:
 
 
 def _stored_schedules(agent: Any) -> list[ScheduleFacts]:
-    store = agent._schedule_store
+    store = agent.stores.schedule_store
     schedules = (store.get_scheduled_message(str(row.get("schedule_id") or "")) for row in store.all_rows())
     return [schedule_facts(schedule) for schedule in schedules if schedule is not None]
 
@@ -219,7 +219,7 @@ def _missing_agent_types(agent: Any, schedules: Iterable[ScheduleFacts]) -> froz
     catalog), so this module does not import the agent catalog.
     """
 
-    runtime = getattr(agent, "_local_team_runtime", None)
+    runtime = agent.protocol1.local_team_runtime
     wanted = {facts.target_agent_type for facts in schedules if facts.target_agent_type and not facts.system_managed}
     if not wanted:
         return frozenset()
