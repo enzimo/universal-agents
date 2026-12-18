@@ -564,6 +564,7 @@ DEFAULT_TOOLS_CATALOG_PORT: PortSlot[DefaultToolsCatalogPort] = PortSlot(
         {
             ProcessKind.ADAPTER_HOST,
             ProcessKind.AGENT,
+            ProcessKind.AUTHORITY,
             ProcessKind.CLI,
             ProcessKind.EXECUTION_CONTROLLER,
             ProcessKind.GATEWAY,

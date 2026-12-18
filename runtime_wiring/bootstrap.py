@@ -8,11 +8,13 @@ production code is registered across the wiring groups returned by
 
 Wiring groups are imported lazily per ``ProcessKind`` and only the slots whose
 ``required_for`` includes that ``ProcessKind`` are bound (Fix Round 1, F1). In
-particular, ``wire_broker_ports()`` imports only ``runtime_wiring.lower_stack`` and
-``runtime_wiring.access_control_ports``, keeping ``custom_agents``, ``custom_tools``,
-``assistant_gateway``, ``team_services``, ``installation_authority``, and ``strands``
-completely out of the broker process, while leaving non-broker slots unbound so any
-unexpected call fails closed. Every ``wire_<kind>_ports()`` function ends with
+particular, ``wire_broker_ports()`` imports only ``runtime_wiring.lower_stack``,
+keeping ``custom_agents``, ``custom_tools``, ``assistant_gateway``, ``team_services``,
+``installation_authority``, and ``strands`` completely out of the broker process,
+while ``wire_authority_ports()`` loads only ``lower_stack`` and ``authority_ports``
+(keeping heavy upper-layer packages out at startup and loading ``custom_agents.agent_catalog``
+lazily only on catalog reads, with ``DEFAULT_TOOLS_CATALOG_PORT`` pre-bound). Unbound slots
+fail closed on any unexpected call. Every ``wire_<kind>_ports()`` function ends with
 ``assert_ports_wired(kind)`` so a missing binding fails startup synchronously before
 NATS subscriptions, HTTP servers, or worker pools start.
 """
@@ -134,7 +136,6 @@ _GROUP_LOADERS_BY_KIND: dict[ProcessKind, tuple[_GroupLoader, ...]] = {
     ),
     ProcessKind.BROKER: (
         _load_lower_stack,
-        _load_access_control,
     ),
     ProcessKind.AGENT: _ALL_GROUP_LOADERS,
     ProcessKind.GATEWAY: _ALL_GROUP_LOADERS,

@@ -4957,6 +4957,51 @@ _STANDALONE_MAIN_MODULE_ALLOWLIST: dict[str, str] = {
 # Explicit allowlist for (slot_name, ProcessKind_name) pairs where a module is imported
 # transitively by a process kind whose code paths never call that slot, with rationale (C09).
 _PORT_SLOT_UNREACHABLE_ALLOWLIST: dict[tuple[str, str], str] = {}
+# Explicit shrink-only allowlist for (slot_name, ProcessKind_name) pairs reachable ONLY via
+# a bound runtime_wiring adapter's lazy method imports where the process never invokes the
+# code path that calls that slot (C71).
+_BROKER_TRANSFER_REGISTRY_RATIONALE = (
+    "Reached only via _TeamTransferBrokerAdapter.transfer_sections() importing "
+    "team_transfer.registry.TRANSFER_SECTIONS to read (name, encrypted) section metadata; "
+    "the broker never runs non-credential team-transfer export/import hooks."
+)
+_AUTHORITY_LAZY_STRANDS_TOOLS_RATIONALE = (
+    "Reached only via HydratedAgentDefinition.tools lazy Strands hydration in "
+    "custom_agents.agent_catalog; installation_authority.process.catalog_agent_types "
+    "reads catalog.agent_types keys only and never hydrates Strands tool callables."
+)
+_ADAPTER_REACHABLE_PORT_SLOT_ALLOWLIST: dict[tuple[str, str], str] = {
+    ("custom_agents.tool_catalog", "AUTHORITY"): _AUTHORITY_LAZY_STRANDS_TOOLS_RATIONALE,
+    ("custom_agents.tool_functions_catalog", "AUTHORITY"): _AUTHORITY_LAZY_STRANDS_TOOLS_RATIONALE,
+    ("access_control.skill_acquisition", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.agent_requests", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.context_dump_maintenance", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.default_tools_catalog", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.delegation_probe", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.folder_policy", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.pending_work_runtime", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.person_model_bundle", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.protocol1_control_work", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.protocol1_work", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.sandbox_workspace_io", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.schedule_permits_runtime", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.scheduled_run_contexts", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.stale_schedules", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.task_custody", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.task_human_blockers", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.task_state_transitions", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.team_import_review_cleanup", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.tool_call_scope", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.tool_catalog", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.tool_functions_catalog", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.tool_telemetry_capture", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.turn_context", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.turn_loop_dispatch", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.verified_sender_access", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.worker_pool_limits", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.worker_steering_hold", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+    ("custom_agents.workspace_scope", "BROKER"): _BROKER_TRANSFER_REGISTRY_RATIONALE,
+}
 
 
 def _collect_type_checking_imports(tree: ast.AST, *, pkg: str) -> list[str]:
@@ -5463,10 +5508,14 @@ def _transitive_closure(graph: dict[str, set[str]], seeds: tuple[str, ...]) -> s
 
 
 def test_every_port_slot_is_registered_in_runtime_wiring() -> None:
-    """Enforce alias-aware PortSlot module-scope declaration, non-empty required_for, registration, and reachability (C01, C09)."""
+    """Enforce alias-aware PortSlot module-scope declaration, non-empty required_for, registration, and reachability (C01, C09, C71)."""
+    import inspect
+
     from runtime_wiring import ALL_PORT_SLOTS
+    from runtime_wiring.bootstrap import _ALL_GROUP_LOADERS
 
     declared_slots: dict[str, tuple[str, set[str]]] = {}
+    slot_var_by_name: dict[str, tuple[str, str]] = {}
     nested_violations: list[str] = []
 
     for mod, path in sorted(_production_module_map().items()):
@@ -5480,11 +5529,16 @@ def test_every_port_slot_is_registered_in_runtime_wiring() -> None:
 
         top_level_calls: set[int] = set()
         for stmt in tree.body:
+            target_name: str | None = None
             value: ast.expr | None = None
             if isinstance(stmt, ast.Assign):
                 value = stmt.value
+                if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    target_name = stmt.targets[0].id
             elif isinstance(stmt, ast.AnnAssign):
                 value = stmt.value
+                if isinstance(stmt.target, ast.Name):
+                    target_name = stmt.target.id
             if not isinstance(value, ast.Call) or not _is_port_slot_call(value, direct, mod_aliases):
                 continue
             top_level_calls.add(id(value))
@@ -5504,6 +5558,8 @@ def test_every_port_slot_is_registered_in_runtime_wiring() -> None:
             )
             assert slot_name not in declared_slots, f"Duplicate PortSlot name {slot_name!r}"
             declared_slots[slot_name] = (mod, required_kinds)
+            if target_name is not None:
+                slot_var_by_name[slot_name] = (mod, target_name)
 
         for node in ast.walk(tree):
             if (
@@ -5544,6 +5600,105 @@ def test_every_port_slot_is_registered_in_runtime_wiring() -> None:
     assert not reachability_gaps, "PortSlot required_for reachability gap(s):\n" + "\n".join(reachability_gaps)
     stale_allowlist = sorted(set(_PORT_SLOT_UNREACHABLE_ALLOWLIST) - used_allowlist)
     assert not stale_allowlist, f"Stale _PORT_SLOT_UNREACHABLE_ALLOWLIST entries — remove: {stale_allowlist}"
+
+    # Adapter-following per-slot reachability check (C71): for every slot bound for kind K,
+    # also follow the project modules its runtime_wiring adapter imports lazily inside its
+    # methods. Any PortSlot referenced/required inside that expanded closure must list K in
+    # required_for or appear in _ADAPTER_REACHABLE_PORT_SLOT_ALLOWLIST with a rationale.
+    for loader in _ALL_GROUP_LOADERS:
+        _, binder = loader()
+        binder(None)
+
+    defs_cache: dict[Path, dict[str, ast.AST]] = {}
+    slot_to_adapter_imports: dict[str, set[str]] = {}
+    for slot in ALL_PORT_SLOTS:
+        impl = slot.require()
+        obj = impl if inspect.isfunction(impl) or inspect.isclass(impl) else type(impl)
+        src_file = inspect.getsourcefile(obj)
+        assert src_file is not None, f"Could not locate source file for adapter of {slot.name!r}"
+        src_path = Path(src_file).resolve()
+        if src_path not in defs_cache:
+            wtree = _parsed_ast(src_path)
+            defs_cache[src_path] = {
+                stmt.name: stmt
+                for stmt in wtree.body
+                if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+        adapter_node = defs_cache[src_path][obj.__name__]
+        adapter_mods: set[str] = set()
+        for node in ast.walk(adapter_node):
+            if isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                if node.module in modules:
+                    adapter_mods.add(node.module)
+                for alias in node.names:
+                    sub = f"{node.module}.{alias.name}"
+                    if sub in modules:
+                        adapter_mods.add(sub)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in modules:
+                        adapter_mods.add(alias.name)
+        slot_to_adapter_imports[slot.name] = adapter_mods
+
+    by_decl_and_var = {v: k for k, v in slot_var_by_name.items()}
+    by_var_only: dict[str, list[str]] = {}
+    for sname, (_dmod, vname) in slot_var_by_name.items():
+        by_var_only.setdefault(vname, []).append(sname)
+
+    mod_used_slots: dict[str, set[str]] = {}
+    for mod, path in {**modules, **script_modules}.items():
+        tree = _parsed_ast(path)
+        used: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                for alias in node.names:
+                    hit = by_decl_and_var.get((node.module, alias.name))
+                    if hit:
+                        used.add(hit)
+                    elif node.module in ("ua_kernel.ports", "custom_agents._ports"):
+                        for cand in by_var_only.get(alias.name, ()):
+                            if slot_var_by_name[cand][0].startswith(node.module):
+                                used.add(cand)
+            elif isinstance(node, ast.Attribute) and node.attr == "require":
+                if isinstance(node.value, ast.Name) and node.value.id in by_var_only:
+                    for cand in by_var_only[node.value.id]:
+                        if slot_var_by_name[cand][0] == mod:
+                            used.add(cand)
+                elif isinstance(node.value, ast.Attribute) and node.value.attr in by_var_only:
+                    for cand in by_var_only[node.value.attr]:
+                        used.add(cand)
+        if used:
+            mod_used_slots[mod] = used
+
+    adapter_gaps: list[str] = []
+    used_adapter_allowlist: set[tuple[str, str]] = set()
+    for kind_name, seeds in sorted(_PROCESS_KIND_REACHABILITY_SEEDS.items()):
+        expanded_seeds: set[str] = set(seeds)
+        for slot_name, (_slot_mod, declared_kinds) in declared_slots.items():
+            if kind_name in declared_kinds:
+                expanded_seeds.update(slot_to_adapter_imports[slot_name])
+        expanded_closure = _transitive_closure(graph_with_scripts, tuple(sorted(expanded_seeds)))
+        referenced_slots: set[str] = set()
+        for reached_mod in expanded_closure:
+            referenced_slots.update(mod_used_slots.get(reached_mod, ()))
+        for slot_name in sorted(referenced_slots):
+            _slot_mod, declared_kinds = declared_slots[slot_name]
+            if kind_name in declared_kinds:
+                continue
+            if (slot_name, kind_name) in _ADAPTER_REACHABLE_PORT_SLOT_ALLOWLIST:
+                used_adapter_allowlist.add((slot_name, kind_name))
+                continue
+            adapter_gaps.append(
+                f"ProcessKind.{kind_name} reaches PortSlot {slot_name!r} through bound adapter "
+                f"method imports, but {kind_name} is missing from required_for"
+            )
+    assert not adapter_gaps, (
+        "Adapter-following PortSlot required_for reachability gap(s):\n" + "\n".join(adapter_gaps)
+    )
+    stale_adapter_allowlist = sorted(set(_ADAPTER_REACHABLE_PORT_SLOT_ALLOWLIST) - used_adapter_allowlist)
+    assert not stale_adapter_allowlist, (
+        f"Stale _ADAPTER_REACHABLE_PORT_SLOT_ALLOWLIST entries — remove: {stale_adapter_allowlist}"
+    )
 
 
 def test_no_private_port_slot_impl_access_outside_port_slot() -> None:

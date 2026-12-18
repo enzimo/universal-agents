@@ -124,9 +124,11 @@ guards across `ua_kernel/`, `custom_messages/`, and `FROZEN_OS_PROCESS_EXEC_MODU
 Every process entry point binds its required adapters lazily per `ProcessKind` at
 startup through `runtime_wiring.bootstrap` (DPc composition root, above all library
 packages and never imported by them) and ends with `assert_ports_wired(ProcessKind.*)`
-so lower-stack processes never import upper-layer runtime packages and any missing
-binding fails startup synchronously before NATS subscriptions, HTTP servers, or worker
-pools start (`tests/test_runtime_port_wiring.py`).
+so the broker stays isolated from upper-layer packages, the installation authority
+keeps heavy upper-layer packages out at startup (loading `custom_agents.agent_catalog`
+lazily only on catalog reads), and any missing binding fails startup synchronously
+before NATS subscriptions, HTTP servers, or worker pools start
+(`tests/test_runtime_port_wiring.py`).
 
 ## How a request runs
 

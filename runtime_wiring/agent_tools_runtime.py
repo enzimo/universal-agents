@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
 if TYPE_CHECKING:
     from strands.agent.conversation_manager.conversation_manager import ConversationManager
 
 from custom_agents._ports import (
-    DEFAULT_TOOLS_CATALOG_PORT,
     EXECUTION_LANES_RUNTIME_PORT,
     FILTERED_TOOL_RESULT_CONTEXT_PORT,
     MCP_SERVER_LOADER_PORT,
@@ -18,34 +17,12 @@ from custom_agents._ports import (
     SKILL_CATALOG_RUNTIME_PORT,
     TOOL_SETUP_RUN_PORT,
 )
-from custom_messages.contracts.tool_catalog_view import ToolCatalogView
 from ua_kernel.port_slot import PortSlot
 from ua_kernel.ports.errors import ProcessKind
 from ua_kernel.ports.agent_tools_runtime import (
     McpServerLoaderHandle,
     WorkspaceArtifactStorageHandle,
 )
-
-
-class _DefaultToolsCatalogAdapter:
-    """Lazy-delegating DPc adapter for ``DefaultToolsCatalogPort`` (DP5 ``access_catalog.default_tools``)."""
-
-    def builtin_tool_catalog(self) -> ToolCatalogView:
-        from access_catalog.default_tools import builtin_tool_catalog
-
-        return builtin_tool_catalog()
-
-    def default_tool_ids(
-        self, agent_type: str, default_tools: Iterable[str], catalog: ToolCatalogView
-    ) -> set[str]:
-        from access_catalog.default_tools import default_tool_ids
-
-        return default_tool_ids(agent_type, default_tools, catalog)
-
-    def default_tool_labels(self, default_tools: Iterable[str]) -> list[str]:
-        from access_catalog.default_tools import default_tool_labels
-
-        return default_tool_labels(default_tools)
 
 
 class _ExecutionLanesRuntimeAdapter:
@@ -229,7 +206,6 @@ class _McpServerLoaderAdapter:
         return server_loader(agent)
 
 
-_DEFAULT_TOOLS_CATALOG_ADAPTER = _DefaultToolsCatalogAdapter()
 _EXECUTION_LANES_RUNTIME_ADAPTER = _ExecutionLanesRuntimeAdapter()
 _TOOL_SETUP_RUN_ADAPTER = _ToolSetupRunAdapter()
 _SKILL_CATALOG_RUNTIME_ADAPTER = _SkillCatalogRuntimeAdapter()
@@ -238,7 +214,6 @@ _SENT_FILES_ADAPTER = _SentFilesAdapter()
 _MCP_SERVER_LOADER_ADAPTER = _McpServerLoaderAdapter()
 
 _AGENT_TOOLS_RUNTIME_BINDINGS: tuple[tuple[PortSlot[Any], Any], ...] = (
-    (DEFAULT_TOOLS_CATALOG_PORT, _DEFAULT_TOOLS_CATALOG_ADAPTER),
     (EXECUTION_LANES_RUNTIME_PORT, _EXECUTION_LANES_RUNTIME_ADAPTER),
     (TOOL_SETUP_RUN_PORT, _TOOL_SETUP_RUN_ADAPTER),
     (SKILL_CATALOG_RUNTIME_PORT, _SKILL_CATALOG_RUNTIME_ADAPTER),
