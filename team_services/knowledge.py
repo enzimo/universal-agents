@@ -63,6 +63,7 @@ from custom_messages.wire.models import (
     KnowledgeReadBody,
     KnowledgeReadContributionBody,
     KnowledgeRevertBody,
+    KnowledgeSaveAskConversationBody,
     KnowledgeWithdrawContributionBody,
     KnowledgeWriteBody,
     TextContentInline,
@@ -101,15 +102,16 @@ from storage.operation_outcomes import RECEIPT_KEY, CommandOutcome
 from team_services.outcomes import AnswerUnknown, CommandOnce
 from team_services.people import CommandPerson, PersonCheck, command_person
 from team_services.service import OperationFamily
+from visual_language.ask_conversation import resolve_ask_conversation_lenient
 
 KNOWLEDGE_ACTIONS = (
-    "list", "read", "history", "write", "add_note", "archive", "revert", "merge",
+    "list", "read", "history", "write", "save_ask_conversation", "add_note", "archive", "revert", "merge",
     "list_contributions", "count_contributions", "read_contribution",
     "publish_contribution", "withdraw_contribution",
 )
 KNOWLEDGE_KINDS = tuple(f"knowledge.{action}" for action in KNOWLEDGE_ACTIONS)
 _CHANGES = frozenset({
-    "write", "add_note", "archive", "revert", "merge",
+    "write", "save_ask_conversation", "add_note", "archive", "revert", "merge",
     "publish_contribution", "withdraw_contribution",
 })
 _MERGE_ROLES = frozenset({"lead_host", "worker_host"})
@@ -684,7 +686,7 @@ class KnowledgeOperations:
             return _message_reply("not_allowed", check.reason)
         if not resolved.check_gateway_access:
             return None
-        for space in _access_spaces(body):
+        for space in _access_spaces(action, body):
             decision = knowledge_command_access(
                 access_payload(action, body, space=space),
                 person_id=person.person_id, team_id=person.team_id, roles=person.roles,
@@ -812,7 +814,8 @@ def access_payload(
 ) -> KnowledgeCommandPayload:
     """The request as the ownership rule reads it (``access_control.knowledge_access``), for one space."""
 
-    resolved_space = space if space is not None else (wire_optional(getattr(body, "space", None)) or "team")
+    default_space = KnowledgeSpace.PERSONAL.value if action == "save_ask_conversation" else "team"
+    resolved_space = space if space is not None else (wire_optional(getattr(body, "space", None)) or default_space)
     page = wire_optional(getattr(body, "page", None)) or ""
     contribution_id = wire_optional(getattr(body, "contribution_id", None)) or ""
     return KnowledgeCommandPayload(
@@ -823,7 +826,9 @@ def access_payload(
     )
 
 
-def _access_spaces(body: WireModel) -> tuple[str, ...]:
+def _access_spaces(action: str, body: WireModel) -> tuple[str, ...]:
+    if action == "save_ask_conversation":
+        return (KnowledgeSpace.PERSONAL.value,)
     space = wire_optional(getattr(body, "space", None)) or "team"
     return (KnowledgeSpace.TEAM.value, KnowledgeSpace.PERSONAL.value) if space == "all" else (space,)
 
@@ -887,8 +892,12 @@ def _list(request: _Request) -> dict[str, Any]:
         page_type=wire_optional(body.page_type, ""),
         tag=wire_optional(body.tag, ""),
     )
-    return _paged({"outcome": "ok", "pages": [_summary(hit.page, hit.snippet) for hit in hits]}, "pages",
-                  body.offset, total)
+    return _paged(
+        {"outcome": "ok", "pages": [_summary(hit.page, hit.snippet, include_ask_summary=True) for hit in hits]},
+        "pages",
+        body.offset,
+        total,
+    )
 
 
 def _read(request: _Request) -> dict[str, Any]:
@@ -943,6 +952,17 @@ def _write(change: _Change, outcome: CommandOutcome) -> None:
     request.service.write(
         request.actor, reference, _draft(request), base_revision=base_revision,
         confirm_review=bool(body.confirm_review), command_outcome=outcome,
+    )
+
+
+def _save_ask_conversation(change: _Change, outcome: CommandOutcome) -> None:
+    request = change.request
+    body = cast(KnowledgeSaveAskConversationBody, request.body)
+    request.service.save_ask_conversation(
+        request.actor,
+        body.page,
+        _draft(request),
+        command_outcome=outcome,
     )
 
 
@@ -1013,6 +1033,7 @@ def _withdraw_contribution(change: _Change, outcome: CommandOutcome) -> None:
 
 _CHANGERS: dict[str, Callable[[_Change, CommandOutcome], None]] = {
     "write": _write,
+    "save_ask_conversation": _save_ask_conversation,
     "add_note": _add_note,
     "archive": _archive,
     "revert": _revert,
@@ -1045,7 +1066,9 @@ def _reply_from_receipt(request: _Request, receipt: dict[str, Any]) -> dict[str,
 # -- what the page shows ------------------------------------------------------------
 
 
-def _summary(page: KnowledgePage, snippet: str = "") -> dict[str, Any]:
+def _summary(
+    page: KnowledgePage, snippet: str = "", *, include_ask_summary: bool = False
+) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "space": page.space.value, "page": page.slug, "title": page.title, "page_type": page.page_type,
         "summary": page.summary, "tags": list(page.tags), "status": page.status.value,
@@ -1053,6 +1076,13 @@ def _summary(page: KnowledgePage, snippet: str = "") -> dict[str, Any]:
     }
     if snippet:
         summary["snippet"] = {"type": "inline", "text": snippet}
+    if include_ask_summary:
+        meta = resolve_ask_conversation_lenient(page.body)
+        if meta is not None:
+            ask_summary = meta.to_summary_dict()
+            ask_summary["started_at"] = _timestamp(ask_summary["started_at"])
+            ask_summary["ended_at"] = _timestamp(ask_summary["ended_at"])
+            summary["ask_conversation"] = ask_summary
     return summary
 
 

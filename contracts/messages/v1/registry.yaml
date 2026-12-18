@@ -67,7 +67,7 @@
 #
 # Edit by hand, then run scripts/export_message_contract.py.
 
-protocol: "1.4"
+protocol: "1.5"
 signing_domain: universal-agents/message-frame/v1
 renew_key_proof_domain: universal-agents/host-renew-key-proof/v1
 state_signing_domain: universal-agents/state-record/v1
@@ -1819,6 +1819,28 @@ kinds:
     wakes_model: never
     rendering: none
     covered_change: {record_kind: knowledge_page, seen_version: optional}
+
+  knowledge.save_ask_conversation:
+    description: Save a signed-in person's Ask conversation as a read-only personal knowledge page.
+    class: request_reply
+    address: svc.team
+    body: bodies/knowledge.save_ask_conversation.schema.json
+    reply:
+      body: bodies/knowledge.save_ask_conversation.reply.schema.json
+      errors: [not_allowed, feature_off, page_exists, merged, sensitive_content, personal_space_unavailable, invalid_request, runtime_error]
+    senders: [gateway]
+    receivers: [team_services]
+    expiry_seconds: 30
+    authority: required
+    authority_binding:
+      - {type: command, at: /body/request_id, senders: [gateway]}
+    idempotency: [/body/request_id]
+    admission: {execution_slot: false, accepted_while_paused: true, priority: normal}
+    routing: team
+    topology_edge: none
+    ledger: none
+    wakes_model: never
+    rendering: none
 
   knowledge.add_note:
     description: Add a note to a knowledge page.

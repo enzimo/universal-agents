@@ -14,11 +14,13 @@ from visual_language.ask_conversation import (
     AskConversationMeta,
     AskConversationProposal,
     AskConversationValidationError,
+    ask_conversation_part_slug,
     fit_ask_conversation_meta,
     is_saved_ask_conversation_body,
     render_ask_conversation_front_matter,
     resolve_ask_conversation_lenient,
     validate_ask_conversation_front_matter,
+    validate_ask_conversation_slug,
 )
 from visual_language.yaml_subset import utf8_byte_length
 
@@ -253,3 +255,75 @@ def test_validation_refuses_extra_top_level_key_and_unknown_nested_key() -> None
     )
     with pytest.raises(AskConversationValidationError, match="Unknown ask_conversation"):
         validate_ask_conversation_front_matter(unknown_nested)
+
+
+def test_fit_normalizes_long_and_unclean_text_fields_before_render() -> None:
+    """C19: fit_ask_conversation_meta must sanitize control chars and cap every text field so render succeeds."""
+    meta = _sample_meta(
+        thread_name="Ask\t·\ufeff " + ("Thread Name " * 20),  # > 120 chars with tab & BOM
+        last_page=AskConversationLastPage(
+            link="[[team/release-process]]",
+            revision=4,
+            title="Release\t\ufeff " + ("Guide " * 45),  # > 240 chars with tab & BOM
+        ),
+        proposals=(
+            AskConversationProposal(
+                id="kb_contrib_1",
+                page="[[team/release-process]]",
+                title="Proposal\t\ufeff " + ("Details " * 130),  # > 1000 chars with tab & BOM
+            ),
+        ),
+    )
+
+    fitted = fit_ask_conversation_meta(meta)
+    rendered = render_ask_conversation_front_matter(fitted)
+    reparsed = validate_ask_conversation_front_matter(rendered + "Body.\n")
+    assert reparsed == fitted
+    assert len(reparsed.thread_name) <= 120
+    assert "\t" not in reparsed.thread_name and "\ufeff" not in reparsed.thread_name
+    assert reparsed.last_page is not None
+    assert len(reparsed.last_page.title) <= 160
+    assert "\t" not in reparsed.last_page.title and "\ufeff" not in reparsed.last_page.title
+    assert len(reparsed.proposals) == 1
+    assert len(reparsed.proposals[0].title) <= 160
+    assert "\t" not in reparsed.proposals[0].title and "\ufeff" not in reparsed.proposals[0].title
+
+
+def test_part_slug_helper_and_slug_validation_enforce_part_and_neighbor_links() -> None:
+    """C17: single source of truth for part slugs and neighbor links."""
+    base = "ask-20261217-2100-abc123"
+    assert ask_conversation_part_slug(base) == base
+    assert ask_conversation_part_slug(base, 1) == base
+    assert ask_conversation_part_slug(base, 2) == f"{base}-part-2"
+    assert ask_conversation_part_slug(base, 3) == f"{base}-part-3"
+
+    with pytest.raises(AskConversationValidationError):
+        ask_conversation_part_slug(f"{base}-part-1", 1)
+
+    p1_meta = _sample_meta(part=1, part_count=3, next_part=f"[[personal/{base}-part-2]]")
+    p2_meta = _sample_meta(
+        part=2,
+        part_count=3,
+        previous_part=f"[[personal/{base}]]",
+        next_part=f"[[personal/{base}-part-3]]",
+    )
+    p3_meta = _sample_meta(part=3, part_count=3, previous_part=f"[[personal/{base}-part-2]]")
+    assert validate_ask_conversation_slug(base, p1_meta) == base
+    assert validate_ask_conversation_slug(f"{base}-part-2", p2_meta) == base
+    assert validate_ask_conversation_slug(f"{base}-part-3", p3_meta) == base
+
+    # Part 1 cannot use -part-1.
+    with pytest.raises(AskConversationValidationError, match="without '-part-<number>'"):
+        validate_ask_conversation_slug(f"{base}-part-1", p1_meta)
+
+    # Part 2 cannot use an unrelated slug.
+    with pytest.raises(AskConversationValidationError, match="ending in '-part-2'"):
+        validate_ask_conversation_slug("ask-odd-slug", p2_meta)
+
+    # Neighbor link mismatch is refused.
+    bad_next = _sample_meta(part=1, part_count=2, next_part="[[personal/ask-wrong-part-2]]")
+    with pytest.raises(AskConversationValidationError, match="next_part"):
+        validate_ask_conversation_slug(base, bad_next)
+    bad_prev = _sample_meta(part=2, part_count=2, previous_part="[[personal/ask-wrong]]")
+    with pytest.raises(AskConversationValidationError, match="previous_part"):
+        validate_ask_conversation_slug(f"{base}-part-2", bad_prev)

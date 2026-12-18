@@ -104,6 +104,7 @@ from visual_language.ask_conversation import (
     is_saved_ask_conversation_body,
     resolve_ask_conversation_lenient,
     validate_ask_conversation_front_matter,
+    validate_ask_conversation_slug,
 )
 from visual_language.components import ComponentValidationError
 from visual_language.design import DesignValidationError, validate_page_design
@@ -318,20 +319,27 @@ class KnowledgeService:
         self._require_enabled()
         spaces = self._readable_spaces(actor, space)
         terms = query_terms(query)
-        filters = {"page_type": _page_type(page_type) if page_type else "", "tag": slugify(tag) if tag else ""}
+        resolved_type = _page_type(page_type) if page_type else ""
+        resolved_tag = slugify(tag) if tag else ""
         hits = self._repository.search(
             team_id=actor.team_id,
             reader_person_id=actor.work_person_id,
             spaces=spaces,
             terms=terms,
+            page_type=resolved_type,
+            tag=resolved_tag,
             limit=min(max(int(limit), 1), _BROWSE_PAGE_LIMIT),
             offset=max(int(offset), 0),
             status=status,
-            **filters,
         )
         total = self._repository.count_pages(
-            team_id=actor.team_id, reader_person_id=actor.work_person_id, spaces=spaces, terms=terms, status=status,
-            **filters,
+            team_id=actor.team_id,
+            reader_person_id=actor.work_person_id,
+            spaces=spaces,
+            terms=terms,
+            status=status,
+            page_type=resolved_type,
+            tag=resolved_tag,
         )
         return hits, total
 
@@ -599,6 +607,10 @@ class KnowledgeService:
         self._require_enabled()
         key = self._saved_ask_key(actor, slug, draft)
         page_draft, meta = self._saved_ask_draft(draft)
+        try:
+            base_slug = validate_ask_conversation_slug(key.slug, meta)
+        except AskConversationValidationError as exc:
+            raise KnowledgeError(CODE_INVALID, str(exc)) from exc
         self._require_not_blocked(
             actor, _page_texts(key, page_draft), page_id="", action=WriteAction.CREATE
         )
@@ -609,7 +621,7 @@ class KnowledgeService:
         if meta.part is None or meta.part == 1:
             archived_trailing = self._archive_stale_ask_conversation_parts(
                 actor,
-                base_slug=key.slug,
+                base_slug=base_slug,
                 thread_id=meta.thread_id,
                 keep_part_count=meta.part_count if meta.part_count is not None else 1,
             )
@@ -680,6 +692,11 @@ class KnowledgeService:
                 {"page_id": current.page_id, "current_revision": current.revision},
             )
         if _page_matches_active_draft(current, page_draft):
+            if command_outcome is not None:
+                self._repository.record_command_outcome_without_change(
+                    command_outcome=command_outcome,
+                    result=current,
+                )
             return current, False
         change_kind = (
             ChangeKind.RESTORE if current.status is PageStatus.ARCHIVED else ChangeKind.EDIT
@@ -699,7 +716,7 @@ class KnowledgeService:
     def _saved_ask_draft(self, draft: DraftInput) -> tuple[PageDraft, AskConversationMeta]:
         limits = self._limits
         title = " ".join((draft.title or "").split())
-        body = (draft.body or "").strip()
+        body = _normalize_line_endings(draft.body or "").strip()
         summary = " ".join((draft.summary or "").split())
         if not title:
             raise KnowledgeError(CODE_INVALID, "A saved Ask conversation page needs a title.")
@@ -1619,12 +1636,17 @@ def _validate_revert_body_components(
         ) from exc
 
 
+def _normalize_line_endings(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _has_saved_ask_tags(tags: Iterable[str]) -> bool:
     return any(tag in SAVED_ASK_CONVERSATION_TAGS for tag in tags)
 
 
 def _is_saved_ask_page(page: KnowledgePage) -> bool:
-    return is_saved_ask_conversation_body(page.body) or _has_saved_ask_tags(page.tags)
+    """Decide read-only status from the ``ask_conversation:`` block alone (C18)."""
+    return is_saved_ask_conversation_body(page.body)
 
 
 def _require_not_saved_ask_page(page: KnowledgePage, *, detail: str) -> None:
@@ -1649,9 +1671,10 @@ def _require_no_saved_ask_metadata(draft: PageDraft, *, raw_body: str = "") -> N
 
 
 def _saved_ask_unchanged_restore_draft(current: KnowledgePage, draft: DraftInput) -> PageDraft:
-    """Allow restoring an archived saved Ask page only when every stored field stays identical (C05)."""
+    """Allow restoring an archived saved Ask page only when every stored field stays identical (C05, C20)."""
     title = " ".join(draft.title.split()) if draft.title else current.title
-    body = draft.body.strip() if (draft.body or "").strip() else current.body
+    current_body = _normalize_line_endings(current.body)
+    body = _normalize_line_endings(draft.body).strip() if (draft.body or "").strip() else current_body
     summary = (
         " ".join(draft.summary.split())
         if draft.summary is not None
@@ -1669,7 +1692,7 @@ def _saved_ask_unchanged_restore_draft(current: KnowledgePage, draft: DraftInput
     )
     if (
         title != current.title
-        or body != current.body
+        or body != current_body
         or summary != current.summary
         or page_type != current.page_type
         or tags != current.tags

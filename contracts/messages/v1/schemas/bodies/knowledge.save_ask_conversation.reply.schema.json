@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/knowledge.save_ask_conversation.reply.schema.json",
+  "title": "knowledge.save_ask_conversation reply",
+  "description": "Save a signed-in person's Ask conversation as a read-only personal knowledge page.",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "ok"
+        },
+        "page": {
+          "$ref": "knowledge.read.reply.schema.json#/$defs/page"
+        }
+      },
+      "required": [
+        "outcome",
+        "page"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_not_allowed"
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_feature_off"
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_page_exists_with_version"
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_merged_with_target"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "sensitive_content"
+        },
+        "review_flags": {
+          "type": "array",
+          "items": {
+            "$ref": "knowledge.read.reply.schema.json#/$defs/review_flag"
+          },
+          "maxItems": 100
+        },
+        "message": {
+          "$ref": "../common.schema.json#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome",
+        "review_flags"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_personal_space_unavailable"
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_invalid_request"
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_runtime_error"
+    }
+  ]
+}

@@ -2451,6 +2451,17 @@ the service. Without `seen_version`, a write creates a page and refuses an
 existing name; with it, the write edits that decimal revision. The default type
 for a new page is `reference`.
 
+`knowledge.save_ask_conversation` (Protocol 1.5) is a gateway-only command bound
+to a person's command token that writes or updates a read-only saved Ask
+conversation page in that person's own personal space. Its body carries the
+deterministic `page` slug, `title`, optional `summary`, `tags`, and inline-or-blob
+`content` carrying a validated `ask_conversation:` front-matter block; agents and
+ordinary `knowledge.write` requests cannot invoke it or supply that block.
+`knowledge.list` rows may include an optional `ask_conversation` summary
+(`started_at`, `ended_at`, `message_count`, and optional `part`, `part_count`,
+`last_page_title`) parsed from the page's front-matter block so the Ask History
+panel lists saved conversations in a single request.
+
 Merges carry the source's `seen_version`, the destination's `target_seen_version`,
 and the merged `content`. Both versions must still match before either page
 changes. Agents working for a person merge only that person's personal pages;

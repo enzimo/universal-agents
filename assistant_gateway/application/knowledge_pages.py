@@ -195,6 +195,8 @@ class GatewayKnowledgePages:
                 raise GatewayKnowledgeRefused("invalid_request", MISSING_TITLE_TEXT)
             self._check_text_limit(payload.body, self._max_body_chars, "Page text")
             self._check_page_design(payload.body)
+        elif payload.action is KnowledgeCommandAction.SAVE_ASK_CONVERSATION:
+            self._check_text_limit(payload.body, self._max_body_chars, "Saved conversation text")
         elif payload.action is KnowledgeCommandAction.ADD_NOTE:
             self._check_text_limit(payload.note, self._max_note_chars, "Note text")
         elif payload.action is KnowledgeCommandAction.PUBLISH_CONTRIBUTION and payload.edited:

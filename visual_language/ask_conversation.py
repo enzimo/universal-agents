@@ -40,12 +40,16 @@ ASK_CONVERSATION_MAX_ID_CHARS = 80
 
 _THREAD_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{3,63}$")
 _CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{1,79}$")
+_SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_PART_SLUG_RE = re.compile(r"^(?P<base>[a-z0-9]+(?:-[a-z0-9]+)*)-part-(?P<part>[0-9]+)$")
 _WIKILINK_RE = re.compile(r"^\[\[(team|personal)/([a-z0-9]+(?:-[a-z0-9]+)*)\]\]$")
 _PERSONAL_WIKILINK_RE = re.compile(r"^\[\[personal/([a-z0-9]+(?:-[a-z0-9]+)*)\]\]$")
 _PLAIN_INT_RE = re.compile(r"^[0-9]+$")
 _DISALLOWED_TEXT_CHAR_RE = re.compile(
     r"[\x00-\x1f\x7f\u0085\u2028\u2029\ufeff\ud800-\udfff]"
 )
+_DEFAULT_THREAD_NAME = "Ask conversation"
+_DEFAULT_LAST_PAGE_TITLE = "Knowledge page"
 
 _ALLOWED_ROOT_KEYS = frozenset(
     {
@@ -171,6 +175,86 @@ class AskConversationMeta:
         if self.last_page is not None:
             summary["last_page_title"] = self.last_page.title
         return summary
+
+
+def ask_conversation_part_slug(base_slug: str, part: int | None = None) -> str:
+    """Return the canonical slug for a single-part or split saved Ask conversation page (C17).
+
+    Part 1 (or single-part, ``part is None``) uses ``base_slug`` directly; parts 2..N
+    use ``<base_slug>-part-<N>``. Both the gateway builder and ``KnowledgeService``
+    share this rule so stale trailing parts always share the ``<base_slug>-part-`` prefix.
+    """
+    cleaned = strip_ascii_whitespace(str(base_slug or ""))
+    if not cleaned or len(cleaned) > 80 or not _SLUG_RE.match(cleaned):
+        raise AskConversationValidationError(
+            "Saved Ask conversation base slug must be a valid lowercase page slug."
+        )
+    if _PART_SLUG_RE.match(cleaned):
+        raise AskConversationValidationError(
+            "Saved Ask conversation base slug must not end with '-part-<number>'."
+        )
+    if part is None or part == 1:
+        return cleaned
+    if isinstance(part, bool) or not isinstance(part, int) or part < 2:
+        raise AskConversationValidationError("Saved Ask conversation part number must be at least 1.")
+    candidate = f"{cleaned}-part-{part}"
+    if len(candidate) > 80:
+        raise AskConversationValidationError(
+            "Saved Ask conversation part slug exceeds the 80-character slug limit."
+        )
+    return candidate
+
+
+def _extract_ask_conversation_base_slug(cleaned: str, part: int | None) -> str:
+    match = _PART_SLUG_RE.match(cleaned)
+    if part is None or part == 1:
+        if match is not None:
+            raise AskConversationValidationError(
+                "Part 1 (or a single-part saved Ask conversation) must use the base slug without '-part-<number>'."
+            )
+        return cleaned
+    if match is None or int(match.group("part")) != part:
+        raise AskConversationValidationError(
+            f"Part {part} of a saved Ask conversation must use a slug ending in '-part-{part}'."
+        )
+    base_slug = match.group("base")
+    if _PART_SLUG_RE.match(base_slug):
+        raise AskConversationValidationError(
+            "Saved Ask conversation base slug must not end with '-part-<number>'."
+        )
+    return base_slug
+
+
+def _validate_part_neighbor_slugs(base_slug: str, meta: AskConversationMeta) -> None:
+    if meta.part is None or meta.part_count is None:
+        return
+    if meta.part > 1:
+        expected_prev = f"[[personal/{ask_conversation_part_slug(base_slug, meta.part - 1)}]]"
+        if meta.previous_part != expected_prev:
+            raise AskConversationValidationError(
+                f"Part {meta.part} must link previous_part to '{expected_prev}'."
+            )
+    if meta.part < meta.part_count:
+        expected_next = f"[[personal/{ask_conversation_part_slug(base_slug, meta.part + 1)}]]"
+        if meta.next_part != expected_next:
+            raise AskConversationValidationError(
+                f"Part {meta.part} must link next_part to '{expected_next}'."
+            )
+
+
+def validate_ask_conversation_slug(slug: str, meta: AskConversationMeta) -> str:
+    """Validate that ``slug`` and neighbour part links follow ``ask_conversation_part_slug`` (C17).
+
+    Returns the conversation's ``base_slug`` (Part 1's slug).
+    """
+    cleaned = strip_ascii_whitespace(str(slug or ""))
+    if not cleaned or len(cleaned) > 80 or not _SLUG_RE.match(cleaned):
+        raise AskConversationValidationError(
+            "Saved Ask conversation page name must be a valid lowercase page slug."
+        )
+    base_slug = _extract_ask_conversation_base_slug(cleaned, meta.part)
+    _validate_part_neighbor_slugs(base_slug, meta)
+    return base_slug
 
 
 def is_saved_ask_conversation_body(body: str) -> bool:
@@ -615,6 +699,69 @@ def _shorten_text(value: str, max_chars: int) -> str:
     return value[: max_chars - 1].rstrip() + "…"
 
 
+def _sanitize_meta_text(value: str, *, max_chars: int, fallback: str = "") -> str:
+    """Replace disallowed control/format characters, collapse whitespace, and cap length (C19)."""
+    replaced = _DISALLOWED_TEXT_CHAR_RE.sub(" ", str(value or ""))
+    collapsed = " ".join(replaced.split())
+    if not collapsed:
+        return _shorten_text(fallback, max_chars) if fallback else ""
+    return _shorten_text(collapsed, max_chars)
+
+
+def _fallback_title_from_wikilink(link: str) -> str:
+    match = _WIKILINK_RE.match(str(link or ""))
+    if match is None:
+        return _DEFAULT_LAST_PAGE_TITLE
+    return match.group(2).replace("-", " ").strip().capitalize() or _DEFAULT_LAST_PAGE_TITLE
+
+
+def _normalize_meta_for_fit(meta: AskConversationMeta) -> AskConversationMeta:
+    """Normalize every text field so ``fit_ask_conversation_meta`` produces validator-safe metadata (C19)."""
+    thread_name = _sanitize_meta_text(
+        meta.thread_name,
+        max_chars=ASK_CONVERSATION_MAX_THREAD_NAME_CHARS,
+        fallback=_DEFAULT_THREAD_NAME,
+    )
+    raw_conv_id = _sanitize_meta_text(
+        meta.conversation_id, max_chars=ASK_CONVERSATION_MAX_ID_CHARS
+    )
+    conversation_id = raw_conv_id if (raw_conv_id and _CONVERSATION_ID_RE.match(raw_conv_id)) else ""
+
+    last_page = meta.last_page
+    if last_page is not None:
+        last_page = replace(
+            last_page,
+            title=_sanitize_meta_text(
+                last_page.title,
+                max_chars=ASK_CONVERSATION_MAX_TITLE_CHARS,
+                fallback=_fallback_title_from_wikilink(last_page.link),
+            ),
+        )
+
+    deduped_pages = tuple(dict.fromkeys(meta.pages))
+    cleaned_proposals: list[AskConversationProposal] = []
+    dropped_proposals = 0
+    for proposal in meta.proposals:
+        pid = _sanitize_meta_text(proposal.id, max_chars=ASK_CONVERSATION_MAX_ID_CHARS)
+        if not pid:
+            dropped_proposals += 1
+            continue
+        title = _sanitize_meta_text(
+            proposal.title, max_chars=ASK_CONVERSATION_MAX_TITLE_CHARS
+        )
+        cleaned_proposals.append(replace(proposal, id=pid, title=title))
+
+    return replace(
+        meta,
+        thread_name=thread_name,
+        conversation_id=conversation_id,
+        last_page=last_page,
+        pages=deduped_pages,
+        proposals=tuple(cleaned_proposals),
+        proposals_omitted=meta.proposals_omitted + dropped_proposals,
+    )
+
+
 def _trim_meta_one_step(meta: AskConversationMeta) -> AskConversationMeta | None:
     if meta.proposals:
         return replace(meta, proposals=meta.proposals[:-1], proposals_omitted=meta.proposals_omitted + 1)
@@ -636,12 +783,13 @@ def fit_ask_conversation_meta(
     *,
     max_bytes: int = ASK_CONVERSATION_MAX_FRONT_MATTER_BYTES,
 ) -> AskConversationMeta:
-    """Trim optional ``pages``/``proposals`` (recording omitted counts) to fit ``max_bytes``.
+    """Normalize text fields and trim optional ``pages``/``proposals`` to fit ``max_bytes``.
 
-    Guarantees that long-lived threads with hundreds of pages or proposals never
-    exceed the front-matter byte budget (C06).
+    Guarantees that metadata built from stored page/thread data (including long
+    or unclean titles and hundreds of pages or proposals) passes strict validation
+    and never exceeds the front-matter byte budget (C06, C19).
     """
-    current = meta
+    current = _normalize_meta_for_fit(meta)
     if len(current.pages) > ASK_CONVERSATION_MAX_PAGES:
         dropped = len(current.pages) - ASK_CONVERSATION_MAX_PAGES
         current = replace(
@@ -698,10 +846,12 @@ __all__ = [
     "AskConversationProposal",
     "AskConversationValidationError",
     "SAVED_ASK_CONVERSATION_TAGS",
+    "ask_conversation_part_slug",
     "fit_ask_conversation_meta",
     "is_saved_ask_conversation_body",
     "render_ask_conversation_front_matter",
     "resolve_ask_conversation_lenient",
     "validate_ask_conversation_front_matter",
     "validate_ask_conversation_mapping",
+    "validate_ask_conversation_slug",
 ]

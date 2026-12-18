@@ -95,7 +95,8 @@ def test_knowledge_view_python_limits_match_common_schema_and_slug_max_chars() -
 def test_protocol_14_knowledge_view_wire_examples_verify_across_all_four_kinds() -> None:
     """A4 + C06: Protocol 1.4 carries optional knowledge_view on task.request, task.answer, task.steer, and tasks.steer."""
 
-    assert kinds.PROTOCOL == "1.4"
+    major, minor = (int(part) for part in kinds.PROTOCOL.split(".", 1))
+    assert (major, minor) >= (1, 4)
 
     req = fixtures.example_frame("task.request", "for-person-with-knowledge-view")
     v_req = fixtures.verify(json.dumps(req).encode(), req)

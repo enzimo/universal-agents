@@ -1,0 +1,61 @@
+{
+  "protocol": "1.5",
+  "kind": "knowledge.save_ask_conversation",
+  "message_id": "01928f3a-7b2c-7f10-8000-000000000001",
+  "idempotency_key": "knowledge.save_ask_conversation:T1VmyV5qwXadNNbvktuU60DZP8906nSCnrseeFq8S9Y",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "gateway-1",
+    "membership_epoch": 1,
+    "revocation_epoch": 1,
+    "key_id": "test-gateway-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "team_services",
+    "id": "team_example"
+  },
+  "subject": "ua.v1.team_example.gateway-1.svc.team",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "authority": {
+    "token_id": "01928f3a-7b2c-7f10-8000-000000000003",
+    "issuer": {
+      "installation": "install_example",
+      "runtime": "gateway-1",
+      "membership_epoch": 1,
+      "key_id": "test-gateway-key-1"
+    },
+    "audience": {
+      "installation": "install_example",
+      "team": "team_example"
+    },
+    "person": "person_7c1",
+    "bound_to": {
+      "type": "command",
+      "id": "kb_ask_save_00000001"
+    },
+    "issued_at": "2026-10-22T04:29:00.000Z",
+    "expires_at": "2026-10-22T04:34:00.000Z",
+    "algorithm": "ed25519",
+    "signature": "SrT5Op4cLQSWTkvWtwxCe1JP08bgsibtEHXM8WBM-FaFVTdNFhWLyvefqMFwc1CxjibqhiQZs74fN0TIFygJAw"
+  },
+  "algorithm": "ed25519",
+  "body": {
+    "request_id": "kb_ask_save_00000001",
+    "page": "ask-20261022-0420-rollback-a1b2c3",
+    "title": "How do we roll back a release?",
+    "summary": "Saved Ask conversation from 2026-10-22.",
+    "tags": [
+      "ask-conversation"
+    ],
+    "content": {
+      "type": "inline",
+      "text": "---\nask_conversation:\n  thread_id: \"a1b2c3d4e5f6\"\n  started_at: \"2026-10-22T04:20:00Z\"\n  ended_at: \"2026-10-22T04:28:00Z\"\n  message_count: 2\n  thread_name: \"Ask · Knowledge · Deployment guide\"\n  last_page:\n    link: \"[[team/deployment-guide]]\"\n    revision: 3\n    title: \"Deployment guide\"\n  pages: [\"[[team/deployment-guide]]\"]\n---\n\n## You · 2026-10-22 04:20 UTC\n\nHow do we roll back a release?\n\n## Team lead · 2026-10-22 04:21 UTC\n\nFollow [[team/deployment-guide]].\n"
+    }
+  },
+  "body_digest": "_jsJHpFURkMu8aOMFzTCvJPEkG2rrCf4bb12NfJHznU",
+  "signature": "NsQLX0IUJghMJc7AyGomTU1hRAade01EXWZRxuQqD9DRdM6qLLNGwUo7S1zhOAPif0oJbK1QJWFAHsZyuUf7CQ"
+}

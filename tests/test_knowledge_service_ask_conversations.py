@@ -16,6 +16,7 @@ from custom_messages.records.knowledge import (
 from knowledge_base.service import PERSONAL_OVERLAP_KIND, DraftInput, KnowledgeService
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.knowledge_repository import create_knowledge_repository
+from storage.operation_outcomes import CommandOutcome
 from tests.knowledge_support import agent, knowledge_storage, person
 from ua_kernel.knowledge.vocabulary import PageStatus
 from visual_language.ask_conversation import (
@@ -419,3 +420,174 @@ def test_personal_overlap_excludes_saved_ask_pages_and_keeps_100_real_personal_p
     )
     assert overlap_attempt.contribution is not None
     assert PERSONAL_OVERLAP_KIND in overlap_attempt.contribution.review_kinds
+
+
+def test_unchanged_retry_stores_command_outcome_receipt_without_bumping_revision(svc: KnowledgeService) -> None:
+    """C16: saving the exact same draft under two retry keys stores both receipts with one revision."""
+    alice = person("alice")
+    slug = "ask-20261217-2100-retry01"
+    draft = _saved_draft(thread_id="retry01a", body_text="## You · 2026-12-17 21:00 UTC\n\nHi.\n")
+
+    recorded: list[tuple[str, str]] = []
+
+    def _outcome(retry_key: str) -> CommandOutcome:
+        return CommandOutcome(
+            team_id=alice.team_id,
+            retry_key=retry_key,
+            person_id=alice.work_person_id,
+            kind="knowledge.save_ask_conversation",
+            body_digest=f"digest-{retry_key}",
+            now=datetime(2026, 12, 17, 21, 5, 0, tzinfo=timezone.utc),
+            reply_for=lambda page: (recorded.append((retry_key, page.page_id)) or {"receipt": {"page_id": page.page_id}}),
+        )
+
+    outcome1 = _outcome("retry-key-1")
+    outcome2 = _outcome("retry-key-2")
+    first = svc.save_ask_conversation(alice, slug, draft, command_outcome=outcome1).page
+    assert first is not None and first.revision == 1
+
+    # Second call with a DIFFERENT retry key and identical content stores a receipt without bumping revision.
+    second = svc.save_ask_conversation(alice, slug, draft, command_outcome=outcome2).page
+    assert second is not None and second.revision == 1
+    assert recorded == [("retry-key-1", first.page_id), ("retry-key-2", first.page_id)]
+
+    # Both retry keys are durably persisted in operation_outcomes.
+    stored1 = svc._repository.stored_command_outcome(outcome1)
+    stored2 = svc._repository.stored_command_outcome(outcome2)
+    assert stored1 is not None and stored1.reply == {"receipt": {"page_id": first.page_id}}
+    assert stored2 is not None and stored2.reply == {"receipt": {"page_id": first.page_id}}
+
+
+def test_part_slug_rules_and_shrink_then_grow_restores_part(svc: KnowledgeService) -> None:
+    """C17: refuse mismatched part slugs/links; shrinking archives part 3 and growing back restores it."""
+    alice = person("alice")
+    base = "ask-20261217-2100-grow01"
+
+    # Case 1: Part 1 at <base>-part-1 is refused.
+    bad_p1 = _saved_draft(thread_id="grow01a", part=1, part_count=2, next_part=f"[[personal/{base}-part-2]]")
+    with pytest.raises(KnowledgeError) as err1:
+        svc.save_ask_conversation(alice, f"{base}-part-1", bad_p1)
+    assert err1.value.code == CODE_INVALID
+
+    # Case 2: Part 2 at unrelated slug is refused.
+    bad_p2 = _saved_draft(thread_id="grow01a", part=2, part_count=2, previous_part=f"[[personal/{base}]]")
+    with pytest.raises(KnowledgeError) as err2:
+        svc.save_ask_conversation(alice, "ask-odd-slug", bad_p2)
+    assert err2.value.code == CODE_INVALID
+
+    # Save 3 parts, shrink to 2 (part 3 archived), then grow back to 3 (part 3 restored with new text).
+    svc.save_ask_conversation(
+        alice, f"{base}-part-3",
+        _saved_draft(thread_id="grow01a", part=3, part_count=3, previous_part=f"[[personal/{base}-part-2]]", body_text="Part 3 v1"),
+    )
+    svc.save_ask_conversation(
+        alice, f"{base}-part-2",
+        _saved_draft(
+            thread_id="grow01a", part=2, part_count=3,
+            previous_part=f"[[personal/{base}]]", next_part=f"[[personal/{base}-part-3]]", body_text="Part 2 v1",
+        ),
+    )
+    svc.save_ask_conversation(
+        alice, base,
+        _saved_draft(thread_id="grow01a", part=1, part_count=3, next_part=f"[[personal/{base}-part-2]]", body_text="Part 1 v1"),
+    )
+
+    # Shrink to 2 parts.
+    svc.save_ask_conversation(
+        alice, f"{base}-part-2",
+        _saved_draft(thread_id="grow01a", part=2, part_count=2, previous_part=f"[[personal/{base}]]", body_text="Part 2 v2"),
+    )
+    svc.save_ask_conversation(
+        alice, base,
+        _saved_draft(thread_id="grow01a", part=1, part_count=2, next_part=f"[[personal/{base}-part-2]]", body_text="Part 1 v2"),
+    )
+    assert svc.read(alice, f"personal/{base}-part-3").page.status is PageStatus.ARCHIVED
+
+    # Grow back to 3 parts: part 3 is restored to ACTIVE with the new text.
+    restored_p3 = svc.save_ask_conversation(
+        alice, f"{base}-part-3",
+        _saved_draft(thread_id="grow01a", part=3, part_count=3, previous_part=f"[[personal/{base}-part-2]]", body_text="Part 3 v3"),
+    ).page
+    assert restored_p3 is not None
+    assert restored_p3.status is PageStatus.ACTIVE
+    assert "Part 3 v3" in restored_p3.body
+
+
+def test_pre_upgrade_page_with_reserved_tag_and_no_block_remains_editable(svc: KnowledgeService) -> None:
+    """C18: an existing page that had the ask-conversation tag before upgrade is not locked read-only."""
+    alice = person("alice")
+
+    # Create ordinary personal and team pages, then inject the ask-conversation tag directly in SQL
+    # to simulate pages written before this release.
+    personal_page = svc.write(alice, "personal/legacy-note", DraftInput(title="Legacy", body="Old notes.")).page
+    team_page = svc.write(alice, "team/legacy-team", DraftInput(title="Legacy Team", body="Old team notes.")).page
+    with svc._repository._write() as conn:
+        p = svc._repository._dialect.bind
+        for page_id in (personal_page.page_id, team_page.page_id):
+            conn.execute(
+                f"UPDATE knowledge_pages SET tags_json = {p} WHERE page_id = {p}",
+                ('["ask-conversation"]', page_id),
+            )
+
+    # Adding a note still works because read-only comes from the block alone.
+    note_res = svc.add_note(alice, personal_page.reference(), "Still editable")
+    assert note_res.note is not None
+
+    # Saving while keeping the reserved tag is refused with a plain reserved-tag message.
+    with pytest.raises(KnowledgeError, match="reserved") as keep_err:
+        svc.write(
+            alice,
+            personal_page.reference(),
+            DraftInput(title="Legacy", body="Updated notes.", tags=[ASK_CONVERSATION_TAG]),
+            base_revision=personal_page.revision,
+        )
+    assert keep_err.value.code == CODE_NOT_ALLOWED
+
+    # Removing the reserved tag allows editing both the personal and team pages normally.
+    edited_personal = svc.write(
+        alice,
+        personal_page.reference(),
+        DraftInput(title="Legacy", body="Updated notes.", tags=["notes"]),
+        base_revision=personal_page.revision,
+    ).page
+    assert edited_personal is not None and edited_personal.tags == ("notes",)
+
+    edited_team = svc.write(
+        alice,
+        team_page.reference(),
+        DraftInput(title="Legacy Team", body="Updated team notes.", tags=[]),
+        base_revision=team_page.revision,
+    ).page
+    assert edited_team is not None and edited_team.tags == ()
+
+
+def test_saved_ask_page_normalizes_crlf_so_browser_lf_restore_succeeds(svc: KnowledgeService) -> None:
+    """C20: CRLF line endings in saved text are normalized to LF so browser restore with LF succeeds."""
+    alice = person("alice")
+    base_draft = _saved_draft(thread_id="crlf01a", body_text="## You · 2026-12-17 21:00 UTC\r\n\r\nLine 1\r\nLine 2\r\n")
+    crlf_draft = DraftInput(
+        title=base_draft.title,
+        tags=base_draft.tags,
+        body=(base_draft.body or "").replace("\n", "\r\n"),
+    )
+
+    saved = svc.save_ask_conversation(alice, "ask-20261217-2100-crlf01", crlf_draft).page
+    assert saved is not None
+    assert "\r" not in saved.body
+
+    archived = svc.archive(alice, saved.reference(), base_revision=saved.revision, reason="Archive").page
+    # Classic Knowledge editor submits LF line endings.
+    restored = svc.write(
+        alice,
+        saved.reference(),
+        DraftInput(
+            title=archived.title,
+            summary=archived.summary,
+            tags=list(archived.tags),
+            body=archived.body.replace("\r\n", "\n"),
+        ),
+        base_revision=archived.revision,
+    ).page
+    assert restored is not None
+    assert restored.status is PageStatus.ACTIVE
+    assert restored.body == saved.body

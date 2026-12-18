@@ -210,6 +210,7 @@ class KnowledgeRepository(Protocol):
         terms: list[str],
         page_type: str = "",
         tag: str = "",
+        exclude_tags: tuple[str, ...] = (),
         limit: int,
         offset: int = 0,
         status: PageStatus = PageStatus.ACTIVE,
@@ -218,7 +219,18 @@ class KnowledgeRepository(Protocol):
     def count_pages(
         self, *, team_id: str, reader_person_id: str, spaces: tuple[KnowledgeSpace, ...], terms: list[str],
         status: PageStatus = PageStatus.ACTIVE, page_type: str = "", tag: str = "",
+        exclude_tags: tuple[str, ...] = (),
     ) -> int: ...
+
+    def list_personal_pages_by_slug_prefix(
+        self,
+        *,
+        team_id: str,
+        owner_person_id: str,
+        slug_prefix: str,
+        status: PageStatus = PageStatus.ACTIVE,
+        limit: int = 200,
+    ) -> list[KnowledgePage]: ...
 
     def backlinks(self, page: KnowledgePage, *, reader_person_id: str, limit: int) -> list[KnowledgePage]: ...
 
@@ -254,6 +266,10 @@ class KnowledgeRepository(Protocol):
         self, change: PageChange, *, limits: Optional[KnowledgeWriteLimits], now: datetime,
         write_key: Optional[KnowledgeWriteKey] = None, command_outcome: Optional[CommandOutcome] = None,
     ) -> KnowledgePage: ...
+
+    def record_command_outcome_without_change(
+        self, *, command_outcome: CommandOutcome, result: Any
+    ) -> None: ...
 
     def merge_pages(
         self, merge: PageMerge, *, now: datetime, command_outcome: Optional[CommandOutcome] = None
@@ -1720,6 +1736,15 @@ class _RelationalKnowledgeRepository:
             if command_outcome is not None:
                 command_outcome.save(conn, self._dialect, decided)
         return decided
+
+    def record_command_outcome_without_change(
+        self, *, command_outcome: CommandOutcome, result: Any
+    ) -> None:
+        """Record a command receipt in a write transaction when an idempotent command changes no page (C16)."""
+
+        with self._write() as conn:
+            command_outcome.raise_if_stored(conn, self._dialect)
+            command_outcome.save(conn, self._dialect, result)
 
     def record_refusal(self, actor: KnowledgeActor, *, action: WriteAction, page_id: str, reason: str, now: datetime) -> None:
         """Log a refused write (outside the refused transaction, which rolled back)."""
