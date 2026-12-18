@@ -7087,6 +7087,79 @@ same `visual_language` registry, component renderer, stylesheet
 kinds while keeping the default look congruent with the main interface and
 leaving `report` unchanged.
 
+**Saved Ask conversations as read-only personal pages (Phase 3).**
+Pressing **New conversation** in `/knowledge` turns the signed-in person's
+current Ask thread into a permanent, read-only personal knowledge page (or
+linked parts above `agent.knowledge.limits.max_body_chars`, default 24,000),
+locks and archives the Web Chat thread with a link to its saved page, and
+starts a fresh Ask thread (`POST /api/web-chat/knowledge/ask-thread/new`,
+owner-only, CSRF-protected, serialized per owner).
+- **Front-matter schema and read-only enforcement:** `visual_language/ask_conversation.py`
+  (mirrored in `knowledge_ui/src/visual_language/askConversation.mjs`) defines
+  the validated leading `ask_conversation:` YAML block (`started_at`,
+  `ended_at`, `message_count`, `thread_id`, `conversation_id`, `thread_name`,
+  optional `last_page`, `pages`, `proposals`, `part`/`part_count`/`previous_part`/`next_part`)
+  and `is_saved_ask_conversation_body` (which catches malformed leading
+  `ask_conversation:` blocks as well as valid ones). Links inside
+  `ask_conversation:` remain counted by `knowledge_base.text.written_links` and
+  `link_targets`. `KnowledgeService.save_ask_conversation` is the only write
+  path that accepts an `ask_conversation:` block—requiring an `ActorKind.PERSON`
+  actor in their own `personal` space, validating the block, `ask-conversation`
+  (or `ask-conversation-part` on parts 2+) tag, size limits, and
+  `SensitiveContentRules`, and making retries idempotent on the deterministic
+  slug (`ask-<yyyymmdd-hhmm>-<short-topic>-<6-char-session-hash>`, with
+  `-part-<N>` suffixes). `KnowledgeService` refuses `write`, `add_note`,
+  `revert`, `merge` (source or target), `publish_contribution`, `freeze`, and
+  `unfreeze` on saved Ask pages for both people and agents with
+  `CODE_NOT_ALLOWED` (`not_allowed`) and plain messages, while allowing
+  `archive` and status-only `restore` (without opening the editor) and keeping
+  the pages searchable and readable by the person and agents working for them.
+  Wiki Health excludes `ask-conversation` / `ask-conversation-part` pages from
+  orphan and stale findings.
+- **Trusted save pipeline and locked threads:** `assistant_gateway/application/ask_conversation_pages.py`
+  builds saved pages strictly from the stored gateway transcript (never
+  browser-supplied text), replaces messages blocked by `SensitiveContentRules`
+  with a plain redaction note, neutralizes invalid `ua-*` fences inside message
+  text, splits oversized transcripts cleanly under `max_body_chars`, and saves
+  every part via Protocol 1.5 `knowledge.save_ask_conversation` before locking
+  the session (`lock_saved_ask_session`, refusing open running requests). A save
+  failure leaves the thread unlocked and usable; a retry reuses the same
+  deterministic slugs without duplicating pages; an empty conversation skips
+  saving and starts fresh. `GET /api/web-chat/knowledge/ask-history` returns the
+  person's newest 25 active saved Ask conversation pages in one `knowledge.list`
+  request using its optional `ask_conversation` summary.
+- **Gateway persistence upgrades and team transfer:** `storage/gateway_state_repository.py`
+  adds nullable `knowledge_view_summary_json` on `gateway_transcript_messages`
+  (display-only summary of each sent `knowledge_view`—never `selection.text`—so
+  Ask's **Sent with** notes survive page reload) and nullable
+  `saved_knowledge_page` on `gateway_sessions` in `CREATE TABLE` and via
+  forward-only `storage.table_columns.ensure_column` on both SQLite and
+  PostgreSQL. Locked threads refuse new messages (Web Chat and Ask),
+  unarchiving, renaming, pinning, snoozing, and dismissing, and appear in Web
+  Chat's collapsible **Archived** section with a link to their saved page.
+  Gateway sessions and transcripts do not travel in team transfer; saved Ask
+  knowledge pages travel normally in `team_transfer/knowledge.py` because their
+  `ask_conversation:` block lives in `body`.
+- **Narrow permanent deletion (history clean-up and person removal):**
+  `KnowledgeService.permanently_delete_saved_ask_pages` (never exposed as an
+  agent tool or wire command) runs inside one knowledge write transaction,
+  verifying every requested `page_id` belongs to the team, `personal` space,
+  and owner and carries `ask_conversation:`, and deleting rows across pages,
+  revisions, notes, links, redirects, write events, milestone notices, and the
+  search index triggers. TeamLead's history clean-up (`custom_agents/history_cleanup.py`,
+  `storage/history_cleanup_repository.py`) stages matching saved Ask pages by
+  opaque `SavedAskPageSelectionV1` ids (omitting empty `saved_ask_pages` from
+  `HistoryCleanupPlanV1` serialization so clean-ups staged on 0.10.0 keep their
+  digest across upgrade), shows titles only before the person decides,
+  re-verifies the selection before applying, and journals deletion counts (falling
+  back to the plan's page count on crash recovery between deletion and journaling).
+  Person removal (`/user remove`, `custom_agents/person_departure_runtime.py`)
+  permanently deletes all of the removed person's saved Ask pages before holding
+  their remaining personal pages, skips holding on failure so upkeep retries,
+  leaves disabled people's saved Ask pages intact, and reports
+  `saved_ask_pages_deleted` in Protocol 1.5 `people.set_standing.reply`. Restore
+  never brings deleted saved Ask pages back.
+
 ### Browser and UI security boundaries
 
 Security-relevant invariants enforced across browser surfaces and tests
@@ -10667,4 +10740,31 @@ direct database connections or widening trust boundaries:
 - **Verification:** `tests/test_message_contract.py`, `tests/test_ownership.py`,
   `tests/test_protocol1_work_blobs.py`, `tests/test_knowledge_view_context.py`,
   `tests/test_gateway_website_app.py`, `tests/test_gateway_knowledge_workspace.py`,
+  and `tests/test_knowledge_workspace_browser.py` (`RUN_CHROMIUM_TESTS=1`).
+
+### Protocol 1.5 Saved Ask Conversations (`knowledge.save_ask_conversation`)
+
+- **Additive Protocol `1.5` message contract (`contracts/messages/v1/`):**
+  Adds the gateway-only request/reply command `knowledge.save_ask_conversation`
+  (`senders: [gateway]`, `receivers: [team_services]`, bound to a person's
+  gateway `command` authority token) for writing deterministic, read-only saved
+  Ask conversation pages in the signed-in person's own personal space (with
+  inline-or-`UA1_BLOBS` `content`); adds optional `ask_conversation` summary
+  metadata (`started_at`, `ended_at`, `message_count`, optional `part`,
+  `part_count`, `last_page_title`) on `knowledge.list` page summaries; and adds
+  optional `saved_ask_pages_deleted` on `people.set_standing.reply` for person
+  removal reporting. Recorded in `data/schemas/message-contract/released.json`
+  and documented in `contracts/messages/v1/README.md`.
+- **Authorization and read-only boundary:** `access_control/knowledge_access.py`
+  authorizes `SAVE_ASK_CONVERSATION` strictly as `PRIVATE_CREATE` on
+  `RESOURCE_KNOWLEDGE_PERSONAL_PAGE` for the signed-in person. Wire admission
+  refuses `knowledge.save_ask_conversation` from non-gateway senders, and
+  `KnowledgeService` refuses `ask_conversation:` front matter on every ordinary
+  write/edit/merge/revert/contribution path.
+- **Verification:** `tests/test_message_contract.py`,
+  `tests/test_message_contract_knowledge.py`, `tests/test_knowledge_save_ask_wire.py`,
+  `tests/test_knowledge_service_ask_conversations.py`,
+  `tests/test_knowledge_tools.py`, `tests/test_gateway_ask_conversation_routes.py`,
+  `tests/test_history_cleanup.py`, `tests/test_history_cleanup_gateway.py`,
+  `tests/test_step8_people_set_standing.py`, `knowledge_ui/tests/*.test.mjs`,
   and `tests/test_knowledge_workspace_browser.py` (`RUN_CHROMIUM_TESTS=1`).

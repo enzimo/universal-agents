@@ -2269,7 +2269,7 @@ Five rules govern `knowledge_view`:
 | `1.2` | Cross-installation federation, external adapter peer fields, and team links. |
 | `1.3` | Active team topologies (`delegation_limits`, `nested_chain`, `peer_edge`). |
 | `1.4` | Optional `knowledge_view` context on `task.request`, `task.answer`, `tasks.steer`, and `task.steer` (guidance). |
-| `1.5` | Gateway-only `knowledge.save_ask_conversation` request/reply and optional `ask_conversation` summary on `knowledge.list` page summaries. |
+| `1.5` | Gateway-only `knowledge.save_ask_conversation` request/reply, optional `ask_conversation` summary on `knowledge.list` page summaries, and optional `saved_ask_pages_deleted` on `people.set_standing.reply`. |
 
 Within one protocol label:
 - a sender at the same or an older minor is read strictly: an unknown field is a defect;

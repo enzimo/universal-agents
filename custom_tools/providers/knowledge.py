@@ -274,7 +274,10 @@ def knowledge_write(
     (needs_person_decision). Prefer knowledge_add_note for a small observation.
 
     In work for a person, changes to team pages are proposed for review and
-    published later. Never include passwords, keys, tokens or identity
+    published later. Personal pages tagged ``ask-conversation`` (carrying
+    ``ask_conversation:`` front matter) are read-only saved Ask conversations:
+    they may be searched, read, cited, or archived, never edited or created via
+    ``knowledge_write``. Never include passwords, keys, tokens or identity
     numbers, and keep the person's private details out of team pages.
 
     Visual design and structured blocks: pages may start with a YAML front-matter
@@ -313,7 +316,8 @@ def knowledge_add_note(page: str, note: str) -> str | dict[str, Any]:
 
     Use notes for corrections, new observations and disagreements; the
     curator merges them into the page. In work for a person, notes on team
-    pages are reviewed before others see them.
+    pages are reviewed before others see them. Saved Ask conversation pages
+    (``ask_conversation:`` front matter) are read-only and refuse notes.
 
     Args:
         page: The page reference, such as "team/github-release-process".

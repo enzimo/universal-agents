@@ -415,7 +415,9 @@ Knowledge view, kept alongside `/knowledge` with a link between them.
   confirmations for Archive/Revert/Withdraw/flagged publish, line-by-line
   proposal diffs (`+`/`-`, never color alone), the **Let agents publish team
   pages without asking** switch, and **My proposals** bulk Publish/Withdraw
-  controls.
+  controls. Saved Ask conversation pages (`ask_conversation:` front matter)
+  display a read-only banner and metadata summary, hide Edit/Revert/Add note,
+  and keep Archive and status-only Restore.
 
 ## Standalone Knowledge Workspace (`/knowledge`)
 
@@ -495,7 +497,26 @@ to the classic view.
     selection chip kept highlighted via the CSS Custom Highlight API), a
     **Share my view** switch, a **What's sent** JSON preview, quick actions
     (**Explain this**, **Summarize**, **Find sources**, **Suggest an edit**,
-    **Make a checklist**), and a **Sent with** stamp on each sent message.
+    **Make a checklist**), and a persisted **Sent with** stamp on each sent
+    message that survives page reload.
+  - Header adds **History** and **New conversation** buttons (disabled while
+    Ask is sending, waiting for an answer, or starting a new conversation).
+    **New conversation** saves the current Ask conversation into the person's
+    personal knowledge space (splitting long threads into linked parts), locks
+    and archives the Web Chat thread, and opens a fresh Ask thread; a save
+    failure leaves the thread unlocked and usable with an inline plain error.
+    **History** shows a semantic list (`<ul>`/`<li>`/`<button>`) of the newest
+    25 saved conversation pages (title without repeated part suffixes, date,
+    message count, and single part count when split); clicking a row opens that
+    page in the reader.
+  - **Saved Ask conversation pages in the reader (`ArticleReader.jsx`, `askConversation.mjs`):**
+    render a **Saved Ask conversation** read-only banner and top metadata panel
+    (start/end time, message count, last linked page with revision and title,
+    all asked pages in order, created proposals, thread name, and previous/next
+    part navigation when split), hide **Edit**, **Design**, **Revert**, and
+    **Add an open note**, keep **Archive**, status-only **Restore** (without
+    opening the editor), **History & Diff**, **Refresh**, and allow opening Ask
+    on the saved page normally to start a new conversation about it.
   - Marks the active section on the page and places a per-heading **Ask**
     button on section headings (hidden at rest and revealed on heading hover or
     keyboard focus on hover-capable devices; faintly visible and tappable under
@@ -606,7 +627,10 @@ and on `/workflows/<id>`:
 - **Sidebar:** brand/UA lockup (opens config editor) and Settings cog at top;
   **New Chat**; two stacked thread containers — scrollable primary (**Needs
   you** in attention gold/Ember, **Pinned**, **Recent**) and bottom-settled
-  collapsible **Snoozed** and **Dismissed** (compact single-line rows) —
+  collapsible **Snoozed**, **Dismissed**, and (when present) **Archived** for
+  locked saved Ask threads (compact single-line rows; selecting an archived
+  saved Ask thread shows a read-only banner linking to its `/knowledge` page
+  and disables the composer, rename, and placement actions) —
   followed by the team activity mesh and compact account row (display name,
   connection status, server-supplied release version).
 - **Thread rows:** deterministic two-letter colored monogram badge

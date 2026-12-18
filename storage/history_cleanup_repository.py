@@ -42,7 +42,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Iterable, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_serializer
 
 from ua_kernel import safe_open
 from ua_kernel.safe_open import UnsafePath
@@ -170,6 +170,15 @@ class HistoryCleanupPlanV1(BaseModel):
     task_count: int = 0
     task_chars: int = 0
     artifact_count: int = 0
+
+    @model_serializer(mode="wrap")
+    def _serialize_plan(self, handler: Any) -> dict[str, Any]:
+        """Omit empty ``saved_ask_pages`` so plans staged on 0.10.0 keep their digest across upgrade."""
+
+        data = handler(self)
+        if not self.saved_ask_pages:
+            data.pop("saved_ask_pages", None)
+        return data
 
     @property
     def deletes_conversations(self) -> bool:

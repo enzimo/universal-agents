@@ -367,9 +367,25 @@ and supports every page, history, note, and proposal workflow from the classic v
   (**Ask · Knowledge · <your name>**, also visible in Web Chat's thread list) and sends your
   question along with what you are looking at (page, revision, active or pinned section, visible
   blocks, and any highlighted passage—inspectable in **What's sent** and toggleable with **Share my
-  view**). Replies stream live with progress steps, turn citations into clickable chips that scroll
+  view**; each sent message keeps its **Sent with** page summary across reloads). Replies stream
+  live with progress steps, turn citations into clickable chips that scroll
   to and highlight the cited passage on the current page (or open another cited page), and show
   inline proposal cards whenever the agent proposes an edit to the page.
+- **Saved Ask conversations and History**: select **New conversation** in the Ask window header
+  (disabled while TeamLead is answering) to save the current Ask conversation as a read-only
+  personal knowledge page tagged `ask-conversation` (long conversations split automatically into
+  linked parts under `agent.knowledge.limits.max_body_chars`, and any sensitive content is replaced
+  by a short plain note), lock and archive its Web Chat thread with a link to the saved page, and
+  start a fresh Ask thread. Select **History** in the Ask window to browse your newest 25 saved
+  conversations (title, date, and message count) and open any one in the reader; older saved
+  conversations stay in your Personal space. Saved Ask conversation pages show a read-only banner
+  and metadata panel (start/end time, message count, most recent page and revision, asked pages,
+  and created proposals), hide **Edit**, **Design**, **Revert**, and **Add an open note**, keep
+  **Archive** and **Restore**, can be searched and cited by agents working for you, and can be
+  discussed in a new Ask conversation just like any other page. Locked Ask threads stay readable in
+  Web Chat's **Archived** section with a link to their saved page and are permanently deleted along
+  with their saved Ask pages only when you run a TeamLead history clean-up or when an administrator
+  removes your account.
 - **Visual and Raw Markdown editing**: select **Edit** or **New page** to write in the live
   Markdown editor with Markdown typing shortcuts, a `/` insert menu (headings, callouts, tables,
   code blocks, math, diagrams, dividers), `[[` wikilink autocomplete, and a formatting toolbar.

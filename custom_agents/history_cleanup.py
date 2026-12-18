@@ -935,10 +935,17 @@ def _delete_saved_ask_pages(
         reason=SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP,
         page_ids=[item.page_id for item in plan.saved_ask_pages],
     )
+    pages_deleted = deleted.pages_deleted
+    if pages_deleted == 0 and plan.saved_ask_pages:
+        # The knowledge-store deletion commits atomically before record_saved_ask_deleted
+        # journals its counts on the order. After a crash in between, a retry finds every
+        # planned page already gone; report the plan's page count so the applied result
+        # and Inbox notice still match what was deleted.
+        pages_deleted = len(plan.saved_ask_pages)
     return store.record_saved_ask_deleted(
         plan.order_id,
         saved_ask_deleted={
-            "pages": deleted.pages_deleted,
+            "pages": pages_deleted,
             "revisions": deleted.revisions_deleted,
             "notes": deleted.notes_deleted,
         },
