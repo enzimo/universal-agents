@@ -12,15 +12,22 @@ from uuid import uuid4
 
 import pytest
 
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentWorkerPoolState,
+)
 from custom_agents.context_engine.thread_renderer import (
     BudgetedThreadContextRenderer,
     BudgetedThreadContextRendererConfig,
 )
 from custom_agents.conversation_compaction.base import ConversationCompactionConfig
-from custom_agents.conversation_compaction.heuristic_compactor import HeuristicSlidingWindowCompactor
-from custom_agents.conversation_compaction.noop_compactor import NoOpConversationCompactor
-from ua_kernel.conversation_delivery_states import (
-    DELIVERY_STATE_NOT_APPLICABLE,
+from custom_agents.conversation_compaction.heuristic_compactor import (
+    HeuristicSlidingWindowCompactor,
+)
+from custom_agents.conversation_compaction.noop_compactor import (
+    NoOpConversationCompactor,
 )
 from custom_agents.conversation_runtime import (
     _finalize_conversation_turn,
@@ -32,8 +39,8 @@ from custom_agents.memory_review_runtime import (
     FACT_SUMMARY_QUEUED_STALE_SECONDS,
     FACT_SUMMARY_REVIEW_KIND,
     FACT_SUMMARY_REVIEW_PLUGIN_ID,
-    MAX_FACTS_PER_SUMMARY_JOB,
     MAX_FACT_SUMMARY_ATTEMPTS,
+    MAX_FACTS_PER_SUMMARY_JOB,
     MAX_MEMORY_REVIEW_JOB_PICKUPS,
     enqueue_conversation_window_review_job,
     enqueue_fact_summary_review_job,
@@ -49,11 +56,21 @@ from custom_agents.protocol1_work import (
 )
 from custom_agents.scheduled_runtime import prepare_memory_review_schedule
 from custom_agents.strands_agent import UniversalAgent
-from custom_agents.turn_action_outbox_runtime import _should_suppress_unrequested_agent_response
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_agents.turn_action_outbox_runtime import (
+    _should_suppress_unrequested_agent_response,
+)
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, RequesterType, ScheduleManagementClass
+from custom_messages.enums import (
+    MessageMetaType,
+    RequesterType,
+    ScheduleManagementClass,
+)
 from custom_messages.system_schedules import (
     MEMORY_REVIEW_DELIVERY_MODE,
     STALE_CONVERSATION_SCHEDULE_NAME_PREFIX,
@@ -84,13 +101,20 @@ from storage.conversation_repository import (
     is_memory_review_turn,
 )
 from storage.manager_retention import _prune_quiet_scheduled_runs
-from storage.pinned_memory_repository import COREMEM_BANK, USERMEM_BANK, SqlitePinnedMemoryRepository
+from storage.pinned_memory_repository import (
+    COREMEM_BANK,
+    USERMEM_BANK,
+    SqlitePinnedMemoryRepository,
+)
 from storage.retention_rules import RETENTION_RULES
 from storage.retention_runner import RetentionRuleContext
 from storage.sqlite_connection import connect_sqlite
 from tests.change_approval_support import SignedTaskManager, use_signed_contexts
 from tests.memory_support import SYSTEM_MEMORY_WRITER
 from tests.task_work_support import set_agent_ref
+from ua_kernel.conversation_delivery_states import (
+    DELIVERY_STATE_NOT_APPLICABLE,
+)
 
 TEAM = "team_example"
 PERSON_A = "user_alpha"
@@ -185,12 +209,18 @@ def _reviewer_agent(
         id="memreview_worker_1",
         team_id=TEAM,
         named_agent_type="MemReviewAgent",
-        _memory_review_store=review_store,
-        _pinned_memory_repository=pinned_repo,
-        _conversation_store=None,
         memory_config={},
         task_manager=SignedTaskManager(team_id=TEAM, person_id=person_id, storage_settings=storage),
         authorization_config={"enabled": False},
+        logger=logging.getLogger("test.fact_summary_review.reviewer"),
+        stores=AgentStoreRegistry(
+            memory_review_store=review_store,
+            pinned_memory_repository=pinned_repo,
+            conversation_store=None,
+        ),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
 
@@ -320,8 +350,11 @@ def _dummy_lead_agent(sent: list[dict[str, object]], *, logger_name: str = "test
         named_agent_type="TeamArchitect",
         named_agent_type_queue_map={},
         memory_config={},
-        _logger=logging.getLogger(logger_name),
+        logger=logging.getLogger(logger_name),
         team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=lambda **kwargs: sent.append(kwargs))),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     dummy_lead._memory_review_task_ttl_seconds = lambda: UniversalAgent._memory_review_task_ttl_seconds(dummy_lead)
     dummy_lead._publish_memory_review_task = lambda rj, pl, rk: UniversalAgent._publish_memory_review_task(
@@ -821,10 +854,15 @@ def test_dispatch_and_scheduled_pickup_for_fact_summary_jobs(
         team_id=TEAM,
         named_agent_type="MemReviewAgent",
         memory_config={},
-        _memory_review_store=review_store,
-        _conversation_store=None,
-        _pinned_memory_repository=pinned_repo,
-        _logger=logging.getLogger("test_schedule_pickup"),
+        logger=logging.getLogger("test_schedule_pickup"),
+        stores=AgentStoreRegistry(
+            memory_review_store=review_store,
+            conversation_store=None,
+            pinned_memory_repository=pinned_repo,
+        ),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     scheduled_msg = ScheduledMessage(
         schedule_id="sched_stale_alpha",
@@ -1309,9 +1347,14 @@ def test_memory_review_turns_are_excluded_from_compaction_epochs_and_history_too
         named_agent_type="TeamArchitect",
         team_id=TEAM,
         task_manager=task_mgr,
-        _conversation_store=store,
-        _conversation_compactor=compactor,
-        _logger=logging.getLogger("test_c22_tools"),
+        logger=logging.getLogger("test_c22_tools"),
+        stores=AgentStoreRegistry(
+            conversation_store=store,
+            conversation_compactor=compactor,
+        ),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     set_agent_ref(lead_agent)
     try:
@@ -1425,10 +1468,15 @@ def test_unresolved_fact_summary_and_conversation_window_jobs_fail_at_pickup_cap
         team_id=TEAM,
         named_agent_type="MemReviewAgent",
         memory_config={},
-        _memory_review_store=review_store,
-        _conversation_store=conv_store,
-        _pinned_memory_repository=pinned_repo,
-        _logger=logging.getLogger("test_f1_pickup"),
+        logger=logging.getLogger("test_f1_pickup"),
+        stores=AgentStoreRegistry(
+            memory_review_store=review_store,
+            conversation_store=conv_store,
+            pinned_memory_repository=pinned_repo,
+        ),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     fs_picked: list[bool] = []
@@ -1612,11 +1660,13 @@ def test_protocol1_bridge_dispatch_for_fact_summary_and_conversation_window(
         named_agent_type_queue_map={"MemReviewAgent": f"{TEAM}_MemReviewAgent"},
         user_name_postfix="user",
         memory_config={},
-        _logger=logging.getLogger("test_p1_bridge"),
-        _protocol1_work_bridge=SimpleNamespace(send_delegated_task_request=_fake_send_delegated),
+        logger=logging.getLogger("test_p1_bridge"),
+        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(send_delegated_task_request=_fake_send_delegated)),
         _protocol1_host=None,
         team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=AssertionError("legacy send used"))),
         task_manager=None,
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     lead._memory_review_task_ttl_seconds = lambda: UniversalAgent._memory_review_task_ttl_seconds(lead)
 
@@ -1984,7 +2034,10 @@ def test_protocol1_memory_review_closes_custody_and_team_lead_accepts_quietly(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """C23: Finishing a suppressed Protocol 1 memory review task closes team custody, team view, and lead inbox quietly."""
-    from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
+    from custom_agents.deferred_message_runtime import (
+        DeferredInboxOwner,
+        DeferredMessageInbox,
+    )
     from custom_agents.protocol1_work import (
         build_agent_protocol1_work_bridge,
         build_task_result_body,
@@ -1993,24 +2046,29 @@ def test_protocol1_memory_review_closes_custody_and_team_lead_accepts_quietly(
     from custom_agents.task_manager import TaskManager
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
     from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
-    from custom_messages.enums import MessageMetaType, ProgressState, RequesterType, RoutingType
+    from custom_messages.enums import (
+        MessageMetaType,
+        ProgressState,
+        RequesterType,
+        RoutingType,
+    )
     from custom_messages.wire.frame import Receiver
     from protocol1_durable.durable_outbox import sign_durable_frame
     from storage.protocol1_replay_ledger import ReplayStatus
     from storage.team_custody_repository import (
-        NewTaskCustodyRequest,
         STATE_CLAIMED,
         STATE_COMPLETED,
+        NewTaskCustodyRequest,
         TeamCustodyRepository,
     )
     from tests.test_step7a_custody_runtime_and_bridge import (
         INSTALLATION,
-        NOW as P1_NOW,
-        TEAM as P1_TEAM,
-        _FakeClock,
         _build_identities,
+        _FakeClock,
         _make_delivery,
     )
+    from tests.test_step7a_custody_runtime_and_bridge import NOW as P1_NOW
+    from tests.test_step7a_custody_runtime_and_bridge import TEAM as P1_TEAM
 
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "p1_custody.db")}})
     custody_repo = TeamCustodyRepository(storage)
@@ -2097,13 +2155,20 @@ def test_protocol1_memory_review_closes_custody_and_team_lead_accepts_quietly(
         to_routing_path=lead_id,
         response_routing_key=worker_id,
     )
+    from custom_agents.agent_runtime_state import AgentTurnExecutionState
+
     worker_agent = SimpleNamespace(
         id=worker_id,
         team_id=P1_TEAM,
         named_agent_type=MEM_REVIEW_AGENT_TYPE,
-        _protocol1_work_bridge=SimpleNamespace(send_delegated_task_result=_fake_send_result),
-        _protocol1_custody_coordinator=SimpleNamespace(record_task_closed=lambda tid: closed_tasks.append(tid)),
+        turn_execution=AgentTurnExecutionState(),
+        protocol1=AgentProtocol1Collaborators(
+            work_bridge=SimpleNamespace(send_delegated_task_result=_fake_send_result),
+            custody_coordinator=SimpleNamespace(record_task_closed=lambda tid: closed_tasks.append(tid)),
+        ),
         task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(custody_token=1)),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     closed = asyncio.run(
         close_suppressed_protocol1_task_if_needed(
@@ -2123,7 +2188,13 @@ def test_protocol1_memory_review_closes_custody_and_team_lead_accepts_quietly(
     assert sent_results[0]["custody_version"] == 1
 
     # Guards: legacy transport (no bridge) and local self-scheduled runs send nothing.
-    legacy_worker = SimpleNamespace(id=worker_id, team_id=P1_TEAM, _protocol1_work_bridge=None)
+    legacy_worker = SimpleNamespace(
+        id=worker_id,
+        team_id=P1_TEAM,
+        protocol1=AgentProtocol1Collaborators(work_bridge=None),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+    )
     assert (
         asyncio.run(
             close_suppressed_protocol1_task_if_needed(
@@ -2203,7 +2274,10 @@ def test_protocol1_memory_review_closes_custody_and_team_lead_accepts_quietly(
         named_agent_type="TeamArchitect",
         task_manager=lead_tm,
         deferred_inbox=lead_inbox,
-        _logger=lead_logger,
+        logger=lead_logger,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     lead_host = SimpleNamespace(
         team=P1_TEAM,
@@ -2379,10 +2453,15 @@ def test_expired_claimed_review_jobs_fail_at_pickup_cap_over_ticks(
         team_id=TEAM,
         named_agent_type="MemReviewAgent",
         memory_config={},
-        _memory_review_store=review_store,
-        _conversation_store=conv_store,
-        _pinned_memory_repository=pinned_repo,
-        _logger=logging.getLogger("test_f1_expired_claim"),
+        logger=logging.getLogger("test_f1_expired_claim"),
+        stores=AgentStoreRegistry(
+            memory_review_store=review_store,
+            conversation_store=conv_store,
+            pinned_memory_repository=pinned_repo,
+        ),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     fs_picked: list[bool] = []

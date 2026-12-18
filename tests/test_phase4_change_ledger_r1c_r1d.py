@@ -57,6 +57,10 @@ from storage.pinned_memory_repository import create_pinned_memory_repository, pi
 from storage.sql_dialect import SQLITE
 from storage.sqlite_connection import connect_sqlite
 from tests.knowledge_support import NOW, TEAM, agent, person
+from custom_agents.agent_runtime_state import (
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 
 ALICE = "alice"
 BOB = "bob"
@@ -2729,7 +2733,6 @@ async def test_f10_agent_schedules_install_and_objective_link_switch_record_in_l
             id="lead_1",
             team_id=TEAM,
             authorization_config={"enabled": False},
-            _schedule_store=sched_store,
             _heartbeat_store=hb_store,
             task_manager=SimpleNamespace(
                 current_task_id="task_f10_link",
@@ -2737,6 +2740,7 @@ async def test_f10_agent_schedules_install_and_objective_link_switch_record_in_l
                 storage_settings=settings,
             ),
             test_task_id="task_f10_link",
+            stores=AgentStoreRegistry(schedule_store=sched_store),
         )
         hb_item = hb_store.add_item(
             source_id="src_f10", title="Link HB", instruction="Check link",
@@ -3094,7 +3098,9 @@ def test_c36_schedule_install_client_surfaces_change_conflict_brief_and_refusals
         )
         agent = SimpleNamespace(
             id="lead_1", agent_id="lead_1", team_id=TEAM, is_team_lead=True, named_agent_type="TeamArchitect",
-            _schedule_store=sched_store, _process_host=bound.host,
+            _process_host=bound.host,
+            stores=AgentStoreRegistry(schedule_store=sched_store),
+            turn_execution=AgentTurnExecutionState(),
         )
 
         def _sched(instruction: str) -> ScheduledMessage:
@@ -3204,13 +3210,13 @@ def test_c38_objective_resume_surfaces_case_id_when_person_paused_linked_schedul
             id="lead_1",
             team_id=TEAM,
             authorization_config={"enabled": False},
-            _schedule_store=sched_store,
             task_manager=SimpleNamespace(
                 current_task_id="task_c38",
                 get_task_info=lambda _tid: SimpleNamespace(meta=meta),
                 storage_settings=settings,
             ),
             test_task_id="task_c38",
+            stores=AgentStoreRegistry(schedule_store=sched_store),
         )
         objective = ObjectiveRecord(
             objective_id="obj_c38",

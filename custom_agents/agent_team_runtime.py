@@ -62,13 +62,13 @@ def local_worker_statuses(team_id: str) -> tuple[LocalWorkerStatus, ...]:
             agent.named_agent_type,
             not agent.paused and not agent.is_executing,
             idle=_holds_no_task(agent),
-            draining=bool(getattr(agent, "_pool_draining", False)),
+            draining=bool(agent.worker_pool_state.draining),
             cooling_down=provider_cooldown_active(agent),
-            launched=getattr(agent, "_worker_launch", None) is not None,
+            launched=agent.protocol1.worker_launch is not None,
         )
         for agent in workers
         if agent.team_id == team_id and not agent.is_team_lead
-        and agent._worker_ready and not agent.get_exit_event().is_set()
+        and agent.protocol1.worker_ready and not agent.get_exit_event().is_set()
     )
 
 
@@ -90,7 +90,7 @@ def drain_local_worker(agent_id: str) -> bool:
         agent = _LOCAL_WORKERS.get(agent_id)
     if agent is None:
         return False
-    agent._pool_draining = True
+    agent.worker_pool_state.draining = True
     return True
 
 

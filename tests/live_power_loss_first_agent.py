@@ -89,19 +89,22 @@ async def _run(args: dict[str, str]) -> None:
     flush_commits_before_sending()
     task_runtime_commits = _count_task_runtime_commits()
 
-    from custom_agents import timed_waits as timed_waits_rules
-    from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
-    from custom_messages.enums import ProgressState
-    from custom_tools.runtime_context import set_agent_ref
     from live_nats_client import LiveNatsClient
-    from runtime_hosting.process_run import current_process_identity
-    from runtime_settings.transport import TransportSettings
     from test_live_multi_agent_state_boundaries import _start_agent, _wait_for
     from test_live_timed_wait_power_loss import (
         BASE_TIME,
         _power_loss_agent,
         _PowerLossWaitModel,
     )
+
+    from custom_agents import timed_waits as timed_waits_rules
+    from custom_agents.task_human_interaction_blockers import (
+        get_human_interaction_blocker,
+    )
+    from custom_messages.enums import ProgressState
+    from custom_tools.runtime_context import set_agent_ref
+    from runtime_hosting.process_run import current_process_identity
+    from runtime_settings.transport import TransportSettings
 
     nats_url = args["nats_url"]
     agent_id = args["agent_id"]
@@ -110,7 +113,7 @@ async def _run(args: dict[str, str]) -> None:
     transport = TransportSettings(nats_url=nats_url, nats_servers=[nats_url], storage="file")
     with (
         patch.object(timed_waits_rules, "utc_now", return_value=BASE_TIME),
-        patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=model),
+        patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=model),
     ):
         agent = _power_loss_agent(
             agent_id=agent_id,
@@ -124,7 +127,10 @@ async def _run(args: dict[str, str]) -> None:
         set_agent_ref(agent)
         from nats.js.api import StorageType
 
-        from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
+        from access_control.authority_verifier import (
+            AuthorityTokenVerifier,
+            set_process_verifier,
+        )
         from tests.broker_access_support import broker_people_store, broker_trust_store
         from tests.live_protocol1_work_support import (
             ensure_live_protocol1_streams,
@@ -138,7 +144,7 @@ async def _run(args: dict[str, str]) -> None:
         )
         async with LiveNatsClient(args["team_id"], transport=transport, servers=[nats_url]):
             await _start_agent(agent)
-            js = agent._ensure_nats_transport_adapter()._js
+            js = agent.ensure_nats_transport_adapter()._js
             assert js is not None
             await ensure_live_protocol1_streams(
                 js,

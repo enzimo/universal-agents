@@ -135,7 +135,7 @@ def _seed_repository(db_path: Path) -> tuple[SqlitePinnedMemoryRepository, dict[
 
 
 def _attach_repo(agent, repo: SqlitePinnedMemoryRepository, *, presentation: str = TOOL_PRESENTATION_FULL_DEFINITIONS):
-    agent._pinned_memory_repository = repo
+    agent.stores.pinned_memory_repository = repo
     agent.memory_config = {"coremem": {"max_facts_per_team": 20}, "usermem": {"max_facts_per_user": 20}}
     agent.tools = list(ALL_PROVIDER_TOOLS)
     agent.tool_filter = {"tool_presentation": presentation}
@@ -508,7 +508,7 @@ def test_read_memory_facts_logs_store_fault_at_error_level_with_exc_info(storage
             raise RuntimeError("database is locked")
 
     agent = make_agent(storage, tmp_path, agent_type="WebResearchAgent", request=a_request(OWNER))
-    agent._pinned_memory_repository = _BrokenRepo()
+    agent.stores.pinned_memory_repository = _BrokenRepo()
     agent.memory_config = {}
     set_agent_ref(agent)
     try:

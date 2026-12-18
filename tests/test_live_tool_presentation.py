@@ -400,7 +400,7 @@ def team_lead(tmp_path: Path, monkeypatch, model_id: str, presentation: str, ski
         "tool_presentation": presentation,
         "additional_skill_directories": [*(config.get("additional_skill_directories") or []), *skill_directories],
     })
-    with patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=model):
+    with patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=model):
         agent = create_strands_agent(config)
     set_agent_ref(agent)
     meta = MessageMeta(
@@ -417,13 +417,13 @@ def team_lead(tmp_path: Path, monkeypatch, model_id: str, presentation: str, ski
         Task(task_id="task-live", task_type=MessageMetaType.REQUEST), MessageHeader(), meta, owner_person_id="usr_live_owner"
     )
     bind_task("task-live")
-    agent._conversation_store.ensure_thread(
+    agent.stores.conversation_store.ensure_thread(
         conversation_id="conv-live", team_id="team_live", owner_agent_id=agent.id, owner_agent_name=agent.name,
         requester_name="Live test owner", requester_id="usr_live_owner", root_task_id="task-live",
         owner_canonical_user_id="usr_live_owner",
     )
     watch = Watch()
-    agent._strands_agent.hooks.add_hook(watch)
+    agent.strands_runtime.strands_agent.hooks.add_hook(watch)
     return agent, watch
 
 
@@ -431,7 +431,7 @@ def ask(agent, text: str):
     from custom_agents.sdk.strands.turn import _turn_decision_initial_guidance
 
     decision_model = agent.turn_executor._turn_decision_structured_output_model()
-    return agent._strands_agent(
+    return agent.strands_runtime.strands_agent(
         "This is task task-live in conversation conv-live for usr_live_owner. "
         + text
         + " "
@@ -520,7 +520,7 @@ def test_live_tool_presentation_comparison(tmp_path, monkeypatch, presentation: 
                     agent, watch = team_lead(run_dir, monkeypatch, model_id, presentation, task.skill_directories)
                     if task.seed is not None:
                         task.seed(agent)
-                    row["system_prompt_chars"] = len(agent._strands_agent.system_prompt or "")
+                    row["system_prompt_chars"] = len(agent.strands_runtime.strands_agent.system_prompt or "")
                     result = ask(agent, task.prompt)
                     answer = _answer(result)
                     ok, misses = _succeeded(task, watch.calls, answer, model_id)

@@ -1462,7 +1462,7 @@ def start_isolated_recovery(
             wake_scheduler(agent)
         except Exception as exc:
             outcome = exc.reason.value if isinstance(exc, ChangeRefused) else getattr(exc, "outcome", None)
-            getattr(agent, "_logger", logger).warning(
+            (agent.logger or logger).warning(
                 "Failed to install isolated-recovery checkpoint schedule; no checkpoint was set. "
                 "event=isolated_recovery_checkpoint_install_failed schedule_id=%s objective_id=%s "
                 "recovery_task_id=%s outcome=%s error_type=%s error=%s",

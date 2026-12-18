@@ -12,7 +12,7 @@ import logging
 from collections import deque
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Protocol
 
 from custom_agents import timed_waits as timed_waits_rules
 from custom_agents.execution_lanes import lane_for_task
@@ -47,12 +47,22 @@ from custom_messages.enums import (
     TaskHistoryType,
 )
 from runtime_hosting.agent_execution import MAIN_LANE
+from ua_kernel.agent_roles import TaskCommands, TaskLookup, TaskPlanLinks, TaskStatePredicates
 
 logger = logging.getLogger(__name__)
 
 
+class _HistoryEntryHost(TaskLookup, TaskCommands, TaskPlanLinks, Protocol):
+    pass
+
+
+class _StateTrackingHost(TaskStatePredicates, TaskCommands, TaskPlanLinks, Protocol):
+    @staticmethod
+    def is_blocked_state(state: Any) -> bool: ...
+
+
 def build_task_history_entry(
-    manager: Any,
+    manager: _HistoryEntryHost,
     task_id: str,
     summary: str,
     *,
@@ -77,7 +87,7 @@ def build_task_history_entry(
     if objective_id is None and plan_id:
         objective = manager.objective_coordinator._get_objective_for_plan_id(plan_id)
         objective_id = objective.objective_id if objective else None
-    entry: TaskHistoryEntry = manager._build_history_entry(
+    entry: TaskHistoryEntry = manager.build_history_entry(
         summary,
         source=source,
         entry_type=entry_type,
@@ -96,7 +106,7 @@ def build_task_history_entry(
 
 
 def apply_task_state_tracking(
-    manager: Any, task_info: Any, new_state: ProgressState, timestamp: str
+    manager: _StateTrackingHost, task_info: Any, new_state: ProgressState, timestamp: str
 ) -> None:
     """Apply the local execution-slot and waiting-set updates for a state transition.
 
@@ -118,7 +128,7 @@ def apply_task_state_tracking(
         # A parallel request runs in its own lane beside the main slot
         # (custom_agents.execution_lanes): it neither takes nor preempts it.
         if lane_for_task(manager, task_id) == MAIN_LANE:
-            manager._take_main_slot(task_id, timestamp)
+            manager.take_main_slot(task_id, timestamp)
         if is_top_level:
             manager.task_state.waiting_top_level_task_ids.discard(task_id)
         return
@@ -127,13 +137,13 @@ def apply_task_state_tracking(
             manager.task_state.waiting_top_level_task_ids.add(task_id)
         if task_id == manager.task_state.current_in_progress_task_id:
             manager.task_state.current_in_progress_task_id = None
-            manager._logger.info(
+            manager.logger.info(
                 f"Task {task_id} is {new_state.value.upper()}. Execution slot released."
             )
         return
     if task_id == manager.task_state.current_in_progress_task_id:
         manager.task_state.current_in_progress_task_id = None
-        manager._logger.info(
+        manager.logger.info(
             f"Task {task_id} finished processing. No task is currently IN_PROGRESS."
         )
         manager.task_state.waiting_top_level_task_ids.discard(task_id)
@@ -142,7 +152,7 @@ def apply_task_state_tracking(
 
 
 def mark_terminal_tracking_effect(
-    manager: Any, task_id: str, new_state: ProgressState
+    manager: TaskStatePredicates, task_id: str, new_state: ProgressState
 ) -> None:
     """Record ``TRACKING_AND_CALLBACKS`` when a matching terminalization record exists."""
     record = manager.execution_state.terminalization_records.get(task_id)

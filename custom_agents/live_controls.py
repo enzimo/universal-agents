@@ -84,7 +84,7 @@ def _control_refusal(agent: Any, verified: VerifiedFrame, action: str) -> Option
     else:
         why = "Only the team lead may ask this."
     issuer = verified.frame.issuer
-    agent._logger.warning("[%s] An agent control was refused. event=agent_control_refused agent_id=%s action=%s "
+    agent.logger.warning("[%s] An agent control was refused. event=agent_control_refused agent_id=%s action=%s "
                           "from_runtime=%s from_agent=%s from_role=%s", agent.id, agent.id, action, issuer.runtime,
                           getattr(issuer, "agent", None), getattr(session, "agent_role", None))
     return {"outcome": "not_allowed", "message": why}
@@ -186,7 +186,7 @@ async def agent_status(agent: Any, verified: VerifiedFrame) -> dict[str, Any]:
 
 
 def _exiting(agent: Any) -> bool:
-    should_exit = getattr(agent, "_should_exit", None)
+    should_exit = agent.should_exit
     return bool(should_exit is not None and should_exit.is_set())
 
 
@@ -230,7 +230,7 @@ async def agent_exit(agent: Any, verified: VerifiedFrame) -> dict[str, Any]:
 def _log_control(agent: Any, verified: VerifiedFrame, action: str) -> None:
     issuer = verified.frame.issuer
     reason = wire_optional(getattr(verified.body, "reason", MISSING))
-    agent._logger.info("[%s] An agent control arrived. event=agent_control_received action=%s from_runtime=%s "
+    agent.logger.info("[%s] An agent control arrived. event=agent_control_received action=%s from_runtime=%s "
                        "from_agent=%s reason=%s", agent.id, action, issuer.runtime, getattr(issuer, "agent", None),
                        reason)
 
@@ -246,7 +246,7 @@ async def task_probe(agent: Any, verified: VerifiedFrame) -> dict[str, Any]:
     task_info = await task_manager.operations_runtime.run(task_manager.get_task_info, task_id)
     if not await task_manager.operations_runtime.run(partial(_may_probe_task, agent, verified, task_id, task_info)):
         issuer = verified.frame.issuer
-        agent._logger.warning(
+        agent.logger.warning(
             "A task probe was refused. event=task_probe_refused agent_id=%s task_id=%s from_runtime=%s from_agent=%s",
             agent.id, task_id, issuer.runtime, getattr(issuer, "agent", None),
         )
@@ -315,7 +315,7 @@ def _may_probe_task(agent: Any, verified: VerifiedFrame, task_id: str, task_info
         is_requester=is_requester,
         topology=topology,
         task_id=task_id,
-        logger=getattr(agent, "_logger", None),
+        logger=agent.logger,
     )
 
 
@@ -330,7 +330,7 @@ async def skills_changed(agent: Any, verified: VerifiedFrame) -> dict[str, Any]:
 
     body = verified.require_body((SkillsChangedBodyInstall, SkillsChangedBodyUninstall))
     if not _from_lead(verified) or verified.session is None:
-        agent._logger.warning("[%s] A skill change event not sent by the team lead was ignored. "
+        agent.logger.warning("[%s] A skill change event not sent by the team lead was ignored. "
                               "event=skills_changed_sender_rejected change_id=%s", agent.id, body.change_id)
         return {}
     notification = ManagedSkillCatalogChangedV1(

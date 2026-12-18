@@ -71,7 +71,7 @@ async def _apply_inbound_routing(
 
     if msg_header is not None:
         if schedule_msg.payload_header is not None:
-            agent._logger.warning(
+            agent.logger.warning(
                 "[%s] Ignoring model-supplied payload_header on schedule %s; applying verified inbound header. "
                 "event=schedule_model_routing_ignored schedule_id=%s field=payload_header",
                 agent.id,
@@ -93,7 +93,7 @@ async def _apply_inbound_routing(
             or existing_meta.conversation_id is not None
             or existing_meta.msg_correlation_id is not None
         ):
-            agent._logger.warning(
+            agent.logger.warning(
                 "[%s] Ignoring model-supplied payload_meta routing on schedule %s; applying verified inbound metadata. "
                 "event=schedule_model_routing_ignored schedule_id=%s field=payload_meta",
                 agent.id,
@@ -129,7 +129,7 @@ async def prepare_install(
         source_meta=msg_meta,
     )
     if schedule_conversation:
-        agent._logger.info(
+        agent.logger.info(
             "[%s] Forked recurring schedule %s into dedicated conversation %s seeded by %s.",
             agent.id,
             schedule_msg.schedule_id,
@@ -171,7 +171,7 @@ async def create_schedule_from_turn_action(
     schedule_msg.claim_team_id = claim_scope.get("claim_team_id") or schedule_msg.claim_team_id
     schedule_msg.claim_named_agent_type = claim_scope.get("claim_named_agent_type")
     schedule_msg.claim_agent_id = claim_scope.get("claim_agent_id")
-    store = agent._schedule_store
+    store = agent.stores.schedule_store
     from custom_agents.schedule_install_client import (
         ScheduleInstallError,
         extract_task_authority_token,
@@ -195,7 +195,7 @@ async def create_schedule_from_turn_action(
         if exc.outcome == "id_in_use":
             await _log_kept_schedule(agent, store, schedule_msg)
             return
-        agent._logger.warning(
+        agent.logger.warning(
             "[%s] Schedule turn action was refused by team services; nothing was created. "
             "event=schedule_action_install_refused schedule_id=%s outcome=%s message=%s",
             agent.id,
@@ -206,8 +206,8 @@ async def create_schedule_from_turn_action(
         raise ScheduleActionInstallRefused(exc.outcome, schedule_msg.schedule_id, str(exc)) from exc
     if reply.get("state") == SCHEDULE_KEPT:
         await _log_kept_schedule(agent, store, schedule_msg)
-    if agent._scheduler_wake:
-        agent._scheduler_wake.set()
+    if agent.pending_work.scheduler_wake:
+        agent.pending_work.scheduler_wake.set()
 
 
 async def _log_kept_schedule(agent: Any, store: Any, schedule_msg: ScheduledMessage) -> None:
@@ -217,14 +217,14 @@ async def _log_kept_schedule(agent: Any, store: Any, schedule_msg: ScheduledMess
     stored_owner = owner_canonical_user_id_for_schedule(stored) if stored is not None else None
     action_owner = owner_canonical_user_id_for_schedule(schedule_msg)
     if stored_owner == action_owner:
-        agent._logger.info(
+        agent.logger.info(
             "[%s] The schedule this action creates already exists (an earlier attempt saved it); kept it. "
             "event=schedule_action_already_saved schedule_id=%s",
             agent.id,
             schedule_msg.schedule_id,
         )
         return
-    agent._logger.warning(
+    agent.logger.warning(
         "[%s] A schedule action named a schedule that belongs to someone else; nothing was changed "
         "or created. event=schedule_action_id_in_use schedule_id=%s stored_owner=%s action_owner=%s",
         agent.id,

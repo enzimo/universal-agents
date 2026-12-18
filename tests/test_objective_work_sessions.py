@@ -10,45 +10,52 @@ from unittest.mock import AsyncMock
 import pytest
 import yaml
 
-from custom_agents.objective_work_config import load_objective_work_execution_config
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.objective_lifecycle import (
     LinkSwitchResult,
     ObjectiveStatusChange,
     apply_objective_lifecycle,
 )
-from custom_agents.scheduled_runtime import enqueue_fired_scheduled_task
+from custom_agents.objective_work_config import load_objective_work_execution_config
 from custom_agents.schedule_store import ScheduleStore
+from custom_agents.scheduled_runtime import enqueue_fired_scheduled_task
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
     MessageHeader,
     MessageMeta,
-    GatewayContext,
 )
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import (
     MessageMetaType,
     ObjectiveEventType,
-    ScheduleManagementClass,
-    SystemScheduleKind,
-    RequesterType,
-)
-from custom_messages.records.objectives import ObjectiveWorkBudget, ObjectiveWorkProfile
-from custom_messages.enums import (
     ObjectiveWorkProfileProposalStatus,
     ObjectiveWorkProfileSource,
+    RequesterType,
+    ScheduleManagementClass,
+    SystemScheduleKind,
 )
-from storage.config import resolve_storage_settings
+from custom_messages.records.objectives import ObjectiveWorkBudget, ObjectiveWorkProfile
 from custom_tools.providers.objective_work import (
     objective_work_profiles,
     objective_work_sessions,
     propose_objective_work_profile,
 )
-from tests.task_work_support import bind_task, set_agent_ref
-from ua_kernel.instance_layout import InstanceLayout
+from storage.config import resolve_storage_settings
 from tests.broker_access_support import signed_scheduler_token, signed_task_token
 from tests.change_approval_support import use_signed_contexts
+from tests.task_work_support import bind_task, set_agent_ref
 from tests.tool_result_support import tool_json, tool_yaml
+from ua_kernel.instance_layout import InstanceLayout
 
 
 @pytest.fixture(autouse=True)
@@ -170,12 +177,12 @@ def _tool_agent(
     manager.task_state.current_in_progress_task_id = task_id
     bind_task(manager.task_state.current_in_progress_task_id)
     schedule_store = ScheduleStore(
-        db_path=manager._db_path,
+        db_path=manager.db_path,
         storage_settings=manager.storage_settings,
         default_cron_timezone="UTC",
     )
     # The test database sits directly in the instance root.
-    layout = InstanceLayout.at(Path(manager._db_path).parent)
+    layout = InstanceLayout.at(Path(manager.db_path).parent)
     agent = SimpleNamespace(
         id="manager",
         name="Manager",
@@ -186,11 +193,15 @@ def _tool_agent(
         layout=layout,
         task_manager=manager,
         plugins=[object()],
-        _strands_agent=object(),
-        _schedule_store=schedule_store,
-        _scheduler_wake=SimpleNamespace(set=lambda: None),
-        _logger=logging.getLogger("test.objective.work.tool"),
+        strands_runtime=AgentStrandsRuntimeState(strands_agent=object()),
+        pending_work=AgentPendingWorkState(scheduler_wake=SimpleNamespace(set=lambda: None)),
+        turn_execution=AgentTurnExecutionState(),
+        logger=logging.getLogger("test.objective.work.tool"),
         instance_timezone="UTC",
+        stores=AgentStoreRegistry(schedule_store=schedule_store),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     set_agent_ref(agent)
     monkeypatch.setattr(
@@ -299,17 +310,23 @@ def test_protected_schedule_fire_opens_session_and_resumes_plan(tmp_path: Path, 
         name="Manager",
         team_id="team",
         task_manager=manager,
-        _schedule_store=schedule_store,
         paused=False,
         is_executing=True,
         main_lane_busy=True,
         # The run's wake-up is recorded; with is_executing=True the drain finds the slot busy, so the run stays queued.
-        _should_exit=asyncio.Event(),
-        _pending_work_task=None,
-        _continue_pending_work=AsyncMock(),
-        _conversation_store=None,
-        _ensure_request_timezone=lambda meta, top_level_request: meta,
-        _logger=logging.getLogger("test.objective.work.schedule"),
+        should_exit=asyncio.Event(),
+        pending_work=AgentPendingWorkState(task=None),
+        turn_execution=AgentTurnExecutionState(),
+        continue_pending_work=AsyncMock(),
+        ensure_request_timezone=lambda meta, top_level_request: meta,
+        logger=logging.getLogger("test.objective.work.schedule"),
+        stores=AgentStoreRegistry(
+            schedule_store=schedule_store,
+            conversation_store=None,
+        ),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     assert asyncio.run(

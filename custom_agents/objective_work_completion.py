@@ -65,7 +65,7 @@ def _owned_session_schedule(
             session,
         )
     schedule_id = policy.schedule_id
-    store: ScheduleStore | None = agent._schedule_store
+    store: ScheduleStore | None = agent.stores.schedule_store
     schedule = (
         store.get_scheduled_message(schedule_id) if store and schedule_id else None
     )
@@ -224,7 +224,7 @@ def prepare_objective_work_completion(
     if meta.requester_type == RequesterType.TIMER_REQUESTER:
         schedule = _owned_session_schedule(agent, task, session)
         suppress = not _record_checkpoint_outcome(
-            agent._schedule_store, schedule, checkpoint, answer, session
+            agent.stores.schedule_store, schedule, checkpoint, answer, session
         )
     return StructuredAgentTurnDecision(
         actions=[

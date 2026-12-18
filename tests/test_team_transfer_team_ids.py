@@ -18,11 +18,10 @@ import pytest
 
 from assistant_gateway.onboarding_engine import shortened_team_id, team_id_answer
 from custom_messages.wire.ids import TEAM_ID
-from ua_kernel.instance_layout import InstanceLayout
-from storage.pinned_memory_repository import COREMEM_BANK, create_pinned_memory_repository
-from ua_kernel.transfer.container import TransferFileError, TransferReader
-from ua_kernel.transfer.crypto import new_key_derivation
-from ua_kernel.transfer.errors import NewTeamIdRefused, TransferError
+from storage.pinned_memory_repository import (
+    COREMEM_BANK,
+    create_pinned_memory_repository,
+)
 from team_transfer.people import PeopleSection
 from team_transfer.pinned_memory import PinnedMemorySection
 from team_transfer.sections import TEAM_ID_RENAMES, RecordOutcome, renamed_records
@@ -35,9 +34,13 @@ from team_transfer.team_id_choice import (
     target_team_ids,
     team_id_explanation,
 )
-from ua_kernel.team_ids import TeamIds
 from tests.memory_support import SYSTEM_MEMORY_WRITER
 from tests.pinned_memory_support import new_instance
+from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.team_ids import TeamIds
+from ua_kernel.transfer.container import TransferFileError, TransferReader
+from ua_kernel.transfer.crypto import new_key_derivation
+from ua_kernel.transfer.errors import NewTeamIdRefused, TransferError
 
 PASSPHRASE = "correct horse battery staple"
 OLD = "team_research_assistant_pro"  # 27 characters, as 0.9's onboarding built it
@@ -91,7 +94,9 @@ def test_a_section_without_a_registered_rename_is_refused_under_a_new_id() -> No
     with pytest.raises(TransferError, match="cannot be imported under a new team id"):
         renamed_records("not_a_section", records, IDS)
     assert renamed_records("not_a_section", records, TeamIds.unchanged(OLD)) is records
-    from team_transfer.registry import TRANSFER_SECTIONS  # sections register their renames as they load
+    from team_transfer.registry import (
+        TRANSFER_SECTIONS,  # sections register their renames as they load
+    )
 
     # Every section decides how its records name the team (holds_no_team_id when they name none).
     assert {section.name for section in TRANSFER_SECTIONS} - set(TEAM_ID_RENAMES) == set()
@@ -306,8 +311,11 @@ def _export(tmp_path: Path) -> Path:
 
 
 def test_settings_people_and_team_memory_are_imported_under_the_new_id(tmp_path: Path) -> None:
+    from instance_upgrades.protocol1_ids import (
+        check_ids_before_upgrade,
+        load_saved_for_check,
+    )
     from runtime_settings.instance_config import GatewayInstanceConfig
-    from instance_upgrades.protocol1_ids import check_ids_before_upgrade, load_saved_for_check
     from storage.gateway_state_repository import create_gateway_state_repository
 
     export, target = _export(tmp_path), tmp_path / "new"

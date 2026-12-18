@@ -8,6 +8,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.runtime_recovery import recover_runtime_after_restart
 from custom_agents.task_human_interaction_blockers import (
     get_human_interaction_blocker,
@@ -81,8 +88,12 @@ async def test_restart_preserves_waiting_task_with_durable_human_interaction_blo
         named_agent_type="TeamArchitect",
         same_role_runtime_takeover_enabled=True,
         task_manager=restored_manager,
-        _agent_state_store=None,
-        _logger=logging.getLogger("test.runtime_human_interaction_recovery"),
+        logger=logging.getLogger("test.runtime_human_interaction_recovery"),
+        stores=AgentStoreRegistry(agent_state_store=None),
+        turn_execution=AgentTurnExecutionState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     await recover_runtime_after_restart(agent)
@@ -101,8 +112,8 @@ async def test_restart_preserves_waiting_task_with_durable_human_interaction_blo
 @pytest.mark.asyncio
 async def test_overdue_waiting_worker_is_not_probed_on_every_idle_tick(tmp_path, monkeypatch):
     from custom_agents import subtask_watchdog_runtime
-    from tests.test_turn_action_outbox import _make_agent
     from custom_messages.contracts.task_v1 import TaskStatus
+    from tests.test_turn_action_outbox import _make_agent
 
     manager = _manager(tmp_path)
     root = Task(task_id="root", task_type=MessageMetaType.REQUEST, problem_statement="Wait for delegated work")

@@ -13,6 +13,11 @@ from types import SimpleNamespace
 import pytest
 
 from custom_agents import worker_pool_reviews as reviews
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentWorkerPoolState,
+)
 from custom_agents.task_operation_runtime import TaskOperationRuntime
 from custom_agents.worker_pool_controller import PoolObservation, _report_start_history
 from custom_agents.worker_pool_limits import PoolLimit, worker_pool_repository
@@ -40,10 +45,14 @@ def world(tmp_path, monkeypatch):
         # The real lane: it copies every argument and result, so a call that hands it
         # the agent itself fails here as in the runtime (2026-11-20: every pool pass).
         task_manager=SimpleNamespace(storage_settings=storage, operations_runtime=TaskOperationRuntime()),
-        _pool_rate_limited_types=set(),
-        _pool_refusals_in_row={},
+        worker_pool_state=AgentWorkerPoolState(
+            rate_limited_types=set(),
+            refusals_in_row={},
+        ),
         # Like the real agent's locks and running tasks: cannot be copied.
         _uncopyable=threading.Lock(),
+        protocol1=AgentProtocol1Collaborators(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     opened: list[dict] = []
 
@@ -204,7 +213,15 @@ async def _review_instructions(monkeypatch, details: dict) -> str:
     async def admit(*, task_request, msg_header, msg_meta) -> None:
         captured["task"] = task_request
 
-    agent = SimpleNamespace(id="lead", name="lead", team_id="team", _handle_task_request=admit)
+    agent = SimpleNamespace(
+        id="lead",
+        name="lead",
+        team_id="team",
+        handle_task_request=admit,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+    )
     now = datetime.now(timezone.utc)
     incident = WorkerPoolIncidentV1(
         incident_id="i", team_id="team", agent_type=WORKER_TYPE, kind=INCIDENT_START_FAILED,
@@ -254,8 +271,9 @@ class _Queues:
 
 
 def _nats_crash(wrapped: bool = False) -> str:
-    from custom_agents.agent_instantiation_service import start_failure_reason
     from nats.js.errors import BadRequestError
+
+    from custom_agents.agent_instantiation_service import start_failure_reason
 
     refusal = BadRequestError(code=400, err_code=10026, description="maximum consumers limit reached")
     if not wrapped:
@@ -289,11 +307,11 @@ def _queue_world(world, monkeypatch, error):
     monkeypatch.setattr("custom_agents.worker_pool_settings.current_worker_pool_settings", lambda _agent: settings)
     monkeypatch.setattr("custom_agents.agent_instantiation_service.current_worker_limits",
                         lambda _agent: ScheduleWorkersConfig())
-    world.agent._local_team_runtime = SimpleNamespace(agent_types=lambda: (WORKER_TYPE, "Queueless"),
+    world.agent.protocol1.local_team_runtime = SimpleNamespace(agent_types=lambda: (WORKER_TYPE, "Queueless"),
                                                       local_workers=lambda _team: ())
-    world.agent._worker_pool_snapshot = {}
+    world.agent.worker_pool_state.snapshot = {}
     adapter = _QueueAdapter("Queueless", error)
-    world.agent._ensure_nats_transport_adapter = lambda: adapter
+    world.agent.ensure_nats_transport_adapter = lambda: adapter
     return adapter, lambda: WorkerPoolController(world.agent).reconcile()
 
 
@@ -307,7 +325,7 @@ async def test_a_queue_nats_refuses_to_create_is_reported_from_the_second_pass(w
         world, monkeypatch, BadRequestError(code=400, err_code=10026, description="maximum consumers limit reached")
     )
     await reconcile()
-    view = world.agent._worker_pool_snapshot["pools"]["Queueless"]
+    view = world.agent.worker_pool_state.snapshot["pools"]["Queueless"]
     assert view == {"agent_type": "Queueless", "queue_unavailable":
                     "worker_queue_unavailable: BadRequestError (NATS 10026: maximum consumers limit reached)"}
     assert world.opened == []  # one pass: nothing opens
@@ -332,5 +350,5 @@ async def test_a_queue_nats_refuses_to_create_is_reported_from_the_second_pass(w
 
     adapter.error = None  # the queue can be inspected again: the row ends
     await reconcile()
-    assert "Queueless" not in world.agent._pool_refusals_in_row
-    assert "queue_unavailable" not in world.agent._worker_pool_snapshot["pools"]["Queueless"]
+    assert "Queueless" not in world.agent.worker_pool_state.refusals_in_row
+    assert "queue_unavailable" not in world.agent.worker_pool_state.snapshot["pools"]["Queueless"]

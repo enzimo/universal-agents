@@ -194,10 +194,8 @@ async def worker_holds_work(agent: Any) -> bool:
         return True
     # C37: A worker waiting on a gone-holder custody.decide takeover still has pending work
     # and must not exit early as idle (unless it is draining for another contract).
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
-    custody_coord = getattr(bridge, "custody_coordinator", None) or getattr(
-        agent, "_protocol1_custody_coordinator", None
-    )
+    bridge = agent.protocol1.work_bridge
+    custody_coord = getattr(bridge, "custody_coordinator", None) or agent.protocol1.custody_coordinator
     has_pending_takeovers = getattr(custody_coord, "has_pending_takeovers", None)
     if callable(has_pending_takeovers) and has_pending_takeovers():
         return True
@@ -230,9 +228,9 @@ def inspect_worker_launch(launch: AgentLaunchV1) -> str:
         handle = _SPAWNED_AGENTS.get(launch.agent_id)
     if handle is None or not handle.thread.is_alive():
         return "absent"
-    if handle.team_id != launch.team_id or handle.agent._worker_launch.launch_id != launch.launch_id:
+    if handle.team_id != launch.team_id or handle.agent.protocol1.worker_launch.launch_id != launch.launch_id:
         return "unknown"
-    return "ready" if handle.agent._worker_ready else "starting"
+    return "ready" if handle.agent.protocol1.worker_ready else "starting"
 
 
 def stop_worker_launch(launch: AgentLaunchV1, *, reason: str) -> bool:
@@ -248,7 +246,7 @@ def stop_worker_launch(launch: AgentLaunchV1, *, reason: str) -> bool:
         return True
     # A startup timeout can retire an unready child. Admitted work needs the
     # separate task cancellation protocol and must never be killed here.
-    if handle.agent._worker_ready:
+    if handle.agent.protocol1.worker_ready:
         return False
     _request_spawned_agent_exits([handle], team_id=launch.team_id, reason=reason)
     handle.thread.join(timeout=1.0)
@@ -274,7 +272,7 @@ def _settle_worker_exit(
     try:
         record_worker_exit(agent, crash, stopped_because=handle.stop_reason)
     except LaunchConflict as conflict:
-        if handle.stop_reason is None or agent._worker_ready:
+        if handle.stop_reason is None or agent.protocol1.worker_ready:
             _logger.exception("Could not record worker exit", extra={"launch_id": launch_id, "agent_id": agent.id})
             return
         _logger.info(
@@ -1157,7 +1155,7 @@ def instantiate_agent_type(
 
     # Create the agent (but don't set agent_ref here - it needs to be in the thread)
     agent = create_strands_agent(agent_config)
-    agent._worker_launch = launch
+    agent.protocol1.worker_launch = launch
     _logger.debug(
         "event=agent_spawn_created agent_id=%s agent_name=%s named_agent_type=%s team_id=%s",
         agent.id,
@@ -1182,7 +1180,7 @@ def instantiate_agent_type(
             while not agent.get_exit_event().is_set():
                 # A worker that lost its lease exits through its wind-down,
                 # which may still hold tasks waiting on a person or subtask.
-                if not agent._worker_ready or is_winding_down(agent):
+                if not agent.protocol1.worker_ready or is_winding_down(agent):
                     last_busy_at = time.monotonic()
                     await asyncio.sleep(check_interval)
                     continue
@@ -1193,7 +1191,7 @@ def instantiate_agent_type(
                     last_busy_at = time.monotonic()
                     await asyncio.sleep(check_interval)
                     continue
-                if not busy and getattr(agent, "_pool_draining", False):
+                if not busy and agent.worker_pool_state.draining:
                     _logger.info(
                         "A worker the pool no longer needs is leaving. "
                         "event=worker_pool_drained_exit agent_id=%s named_agent_type=%s team_id=%s",

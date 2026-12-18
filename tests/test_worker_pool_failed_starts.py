@@ -40,6 +40,7 @@ from custom_agents.agent_instantiation_service import (
     record_worker_exit,
     start_failure_reason,
 )
+from custom_agents.agent_runtime_state import AgentWorkerPoolState
 from custom_agents.schedule_repair_guidance import SCHEDULE_LAUNCH_INTENT_CHANGED
 from custom_agents.schedule_worker_controller import ScheduleWorkerController
 from custom_agents.task_operation_runtime import TaskOperationRuntime
@@ -317,7 +318,10 @@ def test_one_failure_opens_no_review_and_two_in_a_row_do() -> None:
 def _controller(results: list) -> WorkerPoolController:
     # The real lane, which copies arguments and results, and an agent that cannot be copied.
     agent = SimpleNamespace(team_id="team", task_manager=SimpleNamespace(operations_runtime=TaskOperationRuntime()),
-                            _pool_rate_limited_types=set(), _pool_refusals_in_row={}, _uncopyable=threading.Lock())
+                            worker_pool_state=AgentWorkerPoolState(
+                                rate_limited_types=set(),
+                                refusals_in_row={},
+                            ), _uncopyable=threading.Lock())
     controller = WorkerPoolController(agent)
     controller._launch = lambda _agent_type: results.pop(0)
     return controller
@@ -380,7 +384,7 @@ def test_a_launcher_refusal_stores_only_a_code_or_the_error_type(lead, caplog, m
     def refuse(*_args, **_kwargs):
         raise error
 
-    lead._local_team_runtime.spawn_agent = refuse
+    lead.protocol1.local_team_runtime.spawn_agent = refuse
     with caplog.at_level(logging.WARNING, logger="custom_agents.agent_instantiation_service"):
         result = AgentInstantiationService(lead).launch(agent_type="Worker", owner_id="owner", request_id="refused")
     expected = f"launcher_refused: {type(error).__name__}"
@@ -396,11 +400,15 @@ def test_a_launcher_refusal_stores_only_a_code_or_the_error_type(lead, caplog, m
 
 class _Worker:
     def __init__(self, lead, record, *, ready: bool) -> None:
+        from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
+
         self.id = record.agent_id
         self.team_id = record.team_id
         self.task_manager = lead.task_manager
-        self._worker_launch = record
-        self._worker_ready = ready
+        self.protocol1 = AgentProtocol1Collaborators(
+            worker_launch=record,
+            worker_ready=ready,
+        )
 
 
 def _starting(lead):
@@ -440,10 +448,11 @@ class _ThreadWorker:
     """Stands in for a UniversalAgent inside the real worker thread; ``connect`` is the test's."""
 
     def __init__(self, lead, connect) -> None:
+        from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
+
         self.name = "worker"
         self.task_manager = lead.task_manager
-        self._worker_ready = False
-        self._worker_launch = None
+        self.protocol1 = AgentProtocol1Collaborators(worker_ready=False, worker_launch=None)
         self._exit = asyncio.Event()
         self._connect = connect
         self.transport_closed_handler = None
@@ -588,7 +597,7 @@ def _launcher_stops(lead, *, stopped: bool) -> list[str]:
         reasons.append(reason)
         return stopped
 
-    lead._local_team_runtime.stop_launch = stop
+    lead.protocol1.local_team_runtime.stop_launch = stop
     return reasons
 
 
@@ -646,7 +655,7 @@ def _configured_schedule_start(lead, monkeypatch, *, rules: dict, config: dict):
 
     _use_config(monkeypatch, {"agent": {"schedule_workers": {"eligible_agent_types": ["Worker"]}}})
     configure(lead, policy=ScheduleWorkerPolicySpecV1(rules=rules))
-    binding = lead._schedule_store.worker_records.get_binding("job", team_id="team")
+    binding = lead.stores.schedule_store.worker_records.get_binding("job", team_id="team")
     _use_config(monkeypatch, config)
     return _starting_record(
         lead, source="schedule", schedule_id="job", policy_revision=binding.revision,
@@ -679,7 +688,7 @@ def _move_record_to_unknown(worker) -> None:
     """What the launcher does to a start whose lease ran out: a write that advances the fence."""
 
     repository = AgentLaunchRepository(worker.task_manager.storage_settings)
-    current = repository.get(worker._worker_launch.launch_id, "team")
+    current = repository.get(worker.protocol1.worker_launch.launch_id, "team")
     repository.update(current, state=AgentLaunchState.UNKNOWN, reason=LAUNCHER_RECONCILIATION)
 
 

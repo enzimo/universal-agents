@@ -19,6 +19,7 @@ import pytest
 
 from custom_agents import agent_requests, live_controls
 from custom_agents.agent_requests import AgentUnreachable
+from custom_agents.agent_runtime_state import AgentRuntimeHousekeepingState
 from custom_agents.subtask_watchdog_runtime import _probe_subtask_task_status
 from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.contracts.status_v1 import StatusFindingV1, StatusSeverity
@@ -69,8 +70,8 @@ def stand_in_agent(**overrides) -> SimpleNamespace:
         )
 
     agent = SimpleNamespace(
-        id="worker_1", paused=False, is_executing=True, _should_exit=asyncio.Event(),
-        get_self_status=get_self_status, asked=asked, _logger=logging.getLogger("test.live_controls"),
+        id="worker_1", paused=False, is_executing=True, should_exit=asyncio.Event(),
+        get_self_status=get_self_status, asked=asked, logger=logging.getLogger("test.live_controls"),
         pause=AsyncMock(), resume=AsyncMock(), exit_agent=AsyncMock(),
     )
     agent.__dict__.update(overrides)
@@ -125,7 +126,7 @@ async def test_pause_resume_and_exit_say_what_they_did() -> None:
     agent.paused = False
     assert await live_controls.agent_resume(agent, request) == {"outcome": "ok", "state": "not_paused"}
     assert await live_controls.agent_exit(agent, request) == {"outcome": "ok", "state": "exiting"}
-    agent._should_exit.set()
+    agent.should_exit.set()
     assert await live_controls.agent_exit(agent, request) == {"outcome": "ok", "state": "already_exiting"}
     assert (await live_controls.agent_pause(agent, request))["outcome"] == "agent_exiting"
     for kind, handler in (("agent.pause", live_controls.agent_pause), ("agent.exit", live_controls.agent_exit)):
@@ -225,7 +226,7 @@ def _member(agent: str, name: str):
 
 def _watchdog(**overrides) -> SimpleNamespace:
     lead = SimpleNamespace(id="lead_1", team_id="team", subtask_status_probe_timeout_seconds=2.0,
-                           _logger=logging.getLogger("test.watchdog"))
+                           logger=logging.getLogger("test.watchdog"))
     lead.__dict__.update(overrides)
     return lead
 
@@ -298,7 +299,11 @@ async def test_the_leads_control_tool_reports_what_the_agent_answered(monkeypatc
         return answer
 
     monkeypatch.setattr(agent_requests, "ask_agent", ask_agent)
-    lead = SimpleNamespace(id="lead_1", name="TeamLead", _agent_id_by_name={"Researcher-1": "worker_1"})
+    lead = SimpleNamespace(
+        id="lead_1",
+        name="TeamLead",
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={"Researcher-1": "worker_1"}),
+    )
 
     async def ask(target: str, instruction: str = "pause") -> str:
         return await _send_control_instruction_payload(lead, target, instruction)
@@ -323,7 +328,11 @@ async def test_the_control_tool_never_controls_the_calling_agent(monkeypatch, ta
 
     asked = AsyncMock()
     monkeypatch.setattr(agent_requests, "ask_agent", asked)
-    lead = SimpleNamespace(id="lead_1", name="TeamLead", _agent_id_by_name={"Me": "lead_1"})
+    lead = SimpleNamespace(
+        id="lead_1",
+        name="TeamLead",
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={"Me": "lead_1"}),
+    )
 
     said = await _send_control_instruction_payload(lead, target, "exit")
 
@@ -347,8 +356,12 @@ def test_the_control_tool_waits_longer_than_the_request_may_take(monkeypatch) ->
             raise TimeoutError(f"the send did not finish within {timeout:g} s and was cancelled")
         return "Researcher-1: paused."
 
-    monkeypatch.setattr(agent_management, "_run_agent_coroutine", run)
-    set_agent_ref(SimpleNamespace(id="lead_1", name="TeamLead", _agent_id_by_name={}))
+    monkeypatch.setattr(agent_management, "run_agent_coroutine", run)
+    set_agent_ref(SimpleNamespace(
+        id="lead_1",
+        name="TeamLead",
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),
+    ))
     try:
         assert agent_management.send_control_instruction("Researcher-1", "pause") == "Researcher-1: paused."
         timed_out = agent_management.send_control_instruction("Researcher-1", "exit")
@@ -366,7 +379,14 @@ async def test_a_worker_session_on_the_leads_host_cannot_pause_or_stop_an_agent(
     import copy
 
     from custom_messages.wire.trust import sign_state
-    from tests.message_contract_support import TRUST, example_frame, private_key, resign, trust_store, verify
+    from tests.message_contract_support import (
+        TRUST,
+        example_frame,
+        private_key,
+        resign,
+        trust_store,
+        verify,
+    )
 
     session = json.loads((TRUST / "sessions" / "lead.json").read_text())
     session["key"] = "session.install_example.team_example.s-helper-1"

@@ -361,7 +361,7 @@ async def _confirm_install_from_store(
 ) -> Optional[dict[str, Any]]:
     """Re-read the local schedule store after a lost reply so committed installs are not treated as failed (F5)."""
 
-    store = getattr(agent, "_schedule_store", None)
+    store = agent.stores.schedule_store
     if store is None or not hasattr(store, "get_scheduled_message"):
         return None
     try:
@@ -568,7 +568,7 @@ def install_schedule_via_team_services_sync(
         ),
         timeout=total_timeout,
     )
-    runtime_loop = getattr(agent, "_runtime_loop", None)
+    runtime_loop = agent.turn_execution.runtime_loop
     if runtime_loop is not None and runtime_loop.is_running():
         try:
             running = asyncio.get_running_loop()

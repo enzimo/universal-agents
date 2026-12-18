@@ -9,12 +9,18 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Optional, Protocol
 
 from custom_messages.contracts.worker_handback_v1 import (
     WIND_DOWN_OTHER_CONTRACT,
     WindDownCause,
 )
+from ua_kernel.agent_roles import Protocol1Collaborators
+
+
+class _Protocol1Host(Protocol):
+    @property
+    def protocol1(self) -> Protocol1Collaborators: ...
 
 
 @dataclass
@@ -34,6 +40,6 @@ def is_contract_draining(agent: Any) -> bool:
     return getattr(agent, "_contract_drain", None) is not None
 
 
-def is_pool_worker(agent: Any) -> bool:
+def is_pool_worker(agent: _Protocol1Host) -> bool:
     """A launch-record worker can return unstarted tasks to the team lead during drain."""
-    return getattr(agent, "_worker_launch", None) is not None
+    return agent.protocol1.worker_launch is not None

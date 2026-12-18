@@ -21,9 +21,9 @@ that level. Two limits apply:
 
 When a limit is reached the watchdog stops the provider stream (which closes
 its HTTP connection), logs ``event=model_stream_timeout``, and raises
-``ModelStreamTimeoutError``. A bare ``httpx`` timeout raised while reading an
-open stream is reported the same way (``limit=read``): the OpenAI SDK does not
-wrap mid-stream read errors, and the bare ``httpx.ReadTimeout('')`` otherwise
+``ModelStreamTimeoutError``. A bare ``httpx`` or ``httpx2`` timeout raised while
+reading an open stream is reported the same way (``limit=read``): the OpenAI SDK
+does not wrap mid-stream read errors, and a bare ``ReadTimeout('')`` otherwise
 reached the person as an empty "Runtime error:". The turn runtime then treats
 the error like any other provider timeout: it fails over to a configured
 fallback model, or fails the task with the plain timeout message.
@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx
+import httpx2
 
 from custom_agents.provider_error_runtime import (
     MODEL_STREAM_CALL_LIMIT,
@@ -148,7 +149,7 @@ async def _next_event(
         if deadline.expired():
             raise _timeout(limit, limit_seconds, progress) from None
         raise
-    except httpx.TimeoutException as error:
+    except (httpx.TimeoutException, httpx2.TimeoutException) as error:
         # The HTTP client's own read timeout, raised unwrapped mid-stream.
         raise _timeout(MODEL_STREAM_READ_LIMIT, None, progress) from error
 

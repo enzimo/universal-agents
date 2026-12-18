@@ -278,14 +278,11 @@ def _log_deferred_stable_agent(
     agent_type: str,
     task_ids: Sequence[str],
 ) -> None:
-    memory: dict[str, _OwnerMemory] | None = getattr(agent, "_orphaned_work_takeovers", None)
-    if memory is None:
-        memory = {}
-        agent._orphaned_work_takeovers = memory
+    memory: dict[str, _OwnerMemory] = agent.runtime_housekeeping.orphaned_work_takeovers
     _log_once(
         memory.setdefault(owner_agent_id, _OwnerMemory()),
         "deferred:stable_agent",
-        agent._logger.info,
+        agent.logger.info,
         "Deferred orphaned-work takeover for an active configured stable agent within its restart grace. "
         "event=orphaned_work_takeover_deferred_stable_agent owner_agent_id=%s agent_type=%s task_ids=%s",
         owner_agent_id,
@@ -296,10 +293,7 @@ def _log_deferred_stable_agent(
 
 def _owner_memory(agent: Any, owners: list[dict[str, Any]]) -> dict[str, _OwnerMemory]:
     """This process's memory per dead owner, kept only for owners still holding work (including deferred stable owners, F11)."""
-    memory: dict[str, _OwnerMemory] | None = getattr(agent, "_orphaned_work_takeovers", None)
-    if memory is None:
-        memory = {}
-        agent._orphaned_work_takeovers = memory
+    memory: dict[str, _OwnerMemory] = agent.runtime_housekeeping.orphaned_work_takeovers
     deferred: set[str] = set(getattr(agent, "_orphaned_work_deferred_owners", None) or ())
     current = {owner["owner_agent_id"] for owner in owners} | deferred
     for gone in [owner_id for owner_id in memory if owner_id not in current]:
@@ -319,7 +313,7 @@ def _give_up(agent: Any, owner: dict[str, Any], memory: _OwnerMemory, series: di
     _log_once(
         memory,
         f"{STEP_GIVE_UP}:{series['owner_agent_id']}",
-        agent._logger.error,
+        agent.logger.error,
         "Gave up starting replacements for a dead agent's unfinished work; the lead starts no further "
         "replacement for it until the attempt records are pruned (retention_days). "
         "event=orphaned_work_takeover_gave_up owner_agent_id=%s agent_type=%s task_ids=%s "
@@ -386,7 +380,7 @@ def _refused(agent: Any, owner: dict[str, Any], memory: _OwnerMemory, reason: st
     _log_once(
         memory,
         f"refused:{reason}",
-        agent._logger.error,
+        agent.logger.error,
         "A replacement for a dead agent's unfinished work was refused; trying again later. "
         "event=orphaned_work_takeover_refused owner_agent_id=%s agent_type=%s task_ids=%s reason=%s "
         "refusals=%s retry_in_seconds=%s",
@@ -418,7 +412,7 @@ async def _take_over_one(
         _log_once(
             memory,
             f"joined:{result.launch_id}",
-            agent._logger.info,
+            agent.logger.info,
             "A dead agent's unfinished work waits for a replacement of its type that is already starting. "
             "event=orphaned_work_takeover_joined owner_agent_id=%s agent_type=%s task_ids=%s launch_id=%s",
             owner["owner_agent_id"],
@@ -429,7 +423,7 @@ async def _take_over_one(
         return False
     # This attempt has a start record now; refusals before it count no longer.
     memory.refusals, memory.retry_at = 0, 0.0
-    log = agent._logger.warning if result.accepted or result.status == "waiting" else agent._logger.error
+    log = agent.logger.warning if result.accepted or result.status == "waiting" else agent.logger.error
     log(
         "A dead agent holds unfinished work; a replacement of its type takes it over. "
         "event=orphaned_work_takeover owner_agent_id=%s agent_type=%s tasks=%s task_ids=%s attempt=%s "
@@ -451,7 +445,7 @@ async def _take_over_one(
 async def take_over_orphaned_work(agent: Any, *, now: datetime | None = None, clock: float | None = None) -> int:
     """Start replacements for dead owners holding unfinished work; returns how many were requested."""
 
-    if not getattr(agent, "is_team_lead", False) or getattr(agent, "_local_team_runtime", None) is None:
+    if not getattr(agent, "is_team_lead", False) or agent.protocol1.local_team_runtime is None:
         return 0
     if not getattr(agent, "same_role_runtime_takeover_enabled", True):
         return 0
@@ -460,9 +454,9 @@ async def take_over_orphaned_work(agent: Any, *, now: datetime | None = None, cl
         # and asking at every pass would only be refused and logged each time.
         return 0
     moment = time.monotonic() if clock is None else clock
-    if moment < getattr(agent, "_orphaned_work_check_after", 0.0):
+    if moment < agent.runtime_housekeeping.orphaned_work_check_after:
         return 0
-    agent._orphaned_work_check_after = moment + TAKEOVER_CHECK_SECONDS
+    agent.runtime_housekeeping.orphaned_work_check_after = moment + TAKEOVER_CHECK_SECONDS
     when = now or datetime.now(timezone.utc)
     owners = await agent.task_manager.operations_runtime.run(partial(_orphaned_owners, agent, when))
     memory = _owner_memory(agent, owners)
@@ -509,7 +503,7 @@ def _groups(
             _log_once(
                 memory.setdefault(owner["owner_agent_id"], _OwnerMemory()),
                 SKIPPED_NO_PERSON,
-                agent._logger.warning,
+                agent.logger.warning,
                 "A dead agent holds unfinished work but nobody it works for is known, so no "
                 "replacement was started. event=orphaned_work_takeover_skipped owner_agent_id=%s agent_type=%s "
                 "task_ids=%s",
@@ -526,7 +520,7 @@ def _wait_for(agent: Any, owner: dict[str, Any], memory: _OwnerMemory, leader: d
     _log_once(
         memory,
         f"waiting:{leader['owner_agent_id']}",
-        agent._logger.info,
+        agent.logger.info,
         "A dead agent's unfinished work waits for the replacement started for another dead agent of its "
         "type. event=orphaned_work_takeover_waiting owner_agent_id=%s agent_type=%s task_ids=%s "
         "for_owner_agent_id=%s",

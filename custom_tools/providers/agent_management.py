@@ -5,6 +5,8 @@ from typing import Any
 import logging
 from typing import TYPE_CHECKING, Optional
 
+from ua_kernel.agent_roles import AgentIdentity
+
 from strands import tool
 
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
@@ -23,9 +25,9 @@ if TYPE_CHECKING:
     from custom_agents.strands_agent import UniversalAgent
 
 
+from custom_agents.agent_coroutine_runtime import run_agent_coroutine
 from custom_tools.providers._runtime import (
     CONTROL_WAIT_MARGIN_SECONDS,
-    _run_agent_coroutine,
     _send_control_instruction_payload,
     control_reply_seconds,
 )
@@ -106,7 +108,7 @@ def get_known_agents() -> str:
 LIVE_STATUS_SECONDS = 10.0
 
 
-async def _live_statuses(agent: Any, targets: dict[str, str], level: str) -> dict[str, dict[str, Any]]:
+async def _live_statuses(agent: AgentIdentity, targets: dict[str, str], level: str) -> dict[str, dict[str, Any]]:
     """Each target's own status answer (``agent.status``), asked at once under one deadline, or why it has none.
 
     ``targets`` maps what the caller asked for (a name or an id) to the agent id. One target's
@@ -131,7 +133,7 @@ async def _live_statuses(agent: Any, targets: dict[str, str], level: str) -> dic
 
 
 def _matching_team_view_roster(
-    agent: Any,
+    agent: AgentIdentity,
     filters: dict[str, Any],
     *,
     team_id: str,
@@ -232,7 +234,7 @@ def query_agent_state(
     if agent is None:
         return json.dumps({"error": "Agent reference not set"})
 
-    agent_state_store = getattr(agent, "_agent_state_store", None)
+    agent_state_store = agent.stores.agent_state_store
     filters: dict[str, Any] = {}
     if agent_name:
         filters["agent_name"] = agent_name
@@ -298,10 +300,10 @@ def query_agent_state(
                         live_targets.append(roster_agent_id)
             if live_targets:
                 level = "full" if info_level == "full" else "basic"
-                name_map = getattr(agent, "_agent_id_by_name", None) or {}
+                name_map = agent.runtime_housekeeping.agent_id_by_name
                 targets = {raw: name_map.get(raw, raw) for raw in live_targets}
                 # All at once, within LIVE_STATUS_SECONDS, however many there are (A21).
-                live_answers = _run_agent_coroutine(
+                live_answers = run_agent_coroutine(
                     agent,
                     _live_statuses(agent, targets, level),
                     timeout=LIVE_STATUS_SECONDS + CONTROL_WAIT_MARGIN_SECONDS,
@@ -495,7 +497,7 @@ def instantiate_team_template(
 
         target_team_id = team_id or agent.team_id
         missing_only = str(instantiate_missing_only).lower() in ("true", "1", "yes")
-        state_store = getattr(agent, "_agent_state_store", None)
+        state_store = agent.stores.agent_state_store
         created: list[dict[str, object]] = []
         skipped: list[dict[str, object]] = []
         errors: list[str] = []
@@ -602,7 +604,7 @@ def send_control_instruction(target_agent: str, instruction: str) -> str:
     normalized_instruction = instruction.lower()
     try:
         # Waits longer than the request may take, so the request's own deadline answers first.
-        return _run_agent_coroutine(
+        return run_agent_coroutine(
             agent,
             _send_control_instruction_payload(
                 agent, target_agent, normalized_instruction

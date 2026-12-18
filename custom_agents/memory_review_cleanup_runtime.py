@@ -21,7 +21,7 @@ def cleanup_settings(agent: Any) -> ReviewCleanupSettings:
 
 
 def protected_live_worker_ids(agent: Any) -> tuple[str, ...]:
-    runtime = getattr(agent, "_local_team_runtime", None)
+    runtime = agent.protocol1.local_team_runtime
     if runtime is None:
         raise ValueError("Local worker registry is required for online review cleanup.")
     workers = {worker.self_id for worker in runtime.local_workers(agent.team_id)}
@@ -72,7 +72,7 @@ def scan_review_cleanup(
             )
             if schedule is not None:
                 schedule.next_fire_at = now.isoformat()
-                agent._schedule_store.add_if_absent(schedule)
+                agent.stores.schedule_store.add_if_absent(schedule)
     return {"retired": retired, "maintenance_pending": bool(pending)}
 
 

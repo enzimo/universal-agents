@@ -12,14 +12,24 @@ import pytest
 
 import custom_agents.worker_handback_runtime as runtime
 import custom_agents.worker_interruption_escalation as escalation
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentWorkerPoolState,
+)
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.contracts.worker_handback_v1 import (
     HandedBackTaskV1,
-    WorkerLeaseLossEvidenceV1,
     WorkerHandbackRecord,
+    WorkerLeaseLossEvidenceV1,
     handback_identity,
 )
 from custom_messages.enums import MessageMetaType
@@ -116,11 +126,14 @@ def lead(tmp_path, monkeypatch):
         task_manager=manager,
         team_comms=SimpleNamespace(send_message=AsyncMock()),
         named_agent_type_queue_map={WORKER_TYPE: "team_WebResearchAgent"},
-        _logger=logging.getLogger("test.escalation"),
-        _schedule_store=store,
-        _handle_task_request=AsyncMock(),
+        logger=logging.getLogger("test.escalation"),
+        handle_task_request=AsyncMock(),
         stop_calls=stop_calls,
         notify_calls=notify_calls,
+        stores=AgentStoreRegistry(schedule_store=store),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
 
@@ -148,8 +161,8 @@ async def test_third_interruption_cancels_the_task_and_opens_a_review(lead):
     lead.notify_calls.assert_awaited_once()
     assert "interrupted 3 times in a row" in lead.notify_calls.await_args.args[2]
 
-    lead._handle_task_request.assert_awaited_once()
-    kwargs = lead._handle_task_request.await_args.kwargs
+    lead.handle_task_request.assert_awaited_once()
+    kwargs = lead.handle_task_request.await_args.kwargs
     review, meta = kwargs["task_request"], kwargs["msg_meta"]
     assert review.task_id.startswith(escalation.INTERRUPTION_REVIEW_TASK_PREFIX)
     assert meta.manager_escalation.escalation_type == "manager_review"
@@ -181,7 +194,7 @@ async def test_hand_backs_of_a_process_on_another_contract_do_not_count_toward_t
                    for attempt in (1, 2, 3)]
     assert drained == [HANDBACK_STATUS_REDISPATCHED] * 3
     assert not lead.task_manager.is_execution_cancelled("t1")
-    lead._handle_task_request.assert_not_awaited()
+    lead.handle_task_request.assert_not_awaited()
     logged = "\n".join(record.getMessage() for record in caplog.records)
     assert "another message contract" in logged and "launch lease" not in logged
 

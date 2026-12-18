@@ -77,6 +77,7 @@ from tests.broker_access_support import (
 )
 from tests.scheduled_run_support import bind_test_scheduler
 from tests.test_internal_improvement_runtime import _Manager
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
@@ -263,7 +264,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     route = _ManagerRoute()
     identity = _Identity()
     sched = bind_test_scheduler(
-        monkeypatch, store=manager._schedule_store, team_id=TEAM, storage_settings=tasks.storage_settings
+        monkeypatch, store=manager.stores.schedule_store, team_id=TEAM, storage_settings=tasks.storage_settings
     )
     world = SimpleNamespace(
         tmp_path=tmp_path,
@@ -285,7 +286,7 @@ def _escalation_for(world, *, task_id: str = ESCALATION_TASK) -> tuple[Any, Any]
     """A maintenance run's escalation as TeamArchitect admits it, and the team lead handling it."""
 
     world.scheduler.issue_permit_for_schedule(MAINTENANCE_ID)
-    schedule = world.manager._schedule_store.get_scheduled_message(MAINTENANCE_ID)
+    schedule = world.manager.stores.schedule_store.get_scheduled_message(MAINTENANCE_ID)
     schedule.next_fire_at = "2026-09-25T12:00:00+00:00"
     world.manager.team_comms.sent.clear()
     assert asyncio.run(enqueue_internal_improvement_job(world.manager, MAINTENANCE_ID, schedule))
@@ -304,7 +305,7 @@ def _escalation_for(world, *, task_id: str = ESCALATION_TASK) -> tuple[Any, Any]
         task_manager=tasks,
         instance_root=None,
         test_task_id=task_id,
-        _schedule_store=world.manager._schedule_store,
+        stores=AgentStoreRegistry(schedule_store=world.manager.stores.schedule_store),
     )
     admitted = sign_system_escalation(lead, meta, task_id=task_id)
     tasks.add_task(Task(task_id=task_id, task_type=MessageMetaType.REQUEST), MessageHeader(), admitted, owner_person_id=None)
@@ -313,7 +314,7 @@ def _escalation_for(world, *, task_id: str = ESCALATION_TASK) -> tuple[Any, Any]
 
 def test_an_existing_maintenance_schedule_gets_the_first_users_session_at_gateway_start(world, caplog) -> None:
     asyncio.run(_install_maintenance(world.manager))
-    assert world.manager._schedule_store.get_scheduled_message(MAINTENANCE_ID).payload_meta.gateway_context.task_context is None
+    assert world.manager.stores.schedule_store.get_scheduled_message(MAINTENANCE_ID).payload_meta.gateway_context.task_context is None
 
     with caplog.at_level(logging.INFO, logger="test.team_schedules"):
         asyncio.run(
@@ -324,7 +325,7 @@ def test_an_existing_maintenance_schedule_gets_the_first_users_session_at_gatewa
             )
         )
 
-    store = world.manager._schedule_store
+    store = world.manager.stores.schedule_store
     stored = store.get_scheduled_message(MAINTENANCE_ID).payload_meta.gateway_context
     assert store.is_owner_vouched(MAINTENANCE_ID) is True
     assert store.delivery_ref_of(MAINTENANCE_ID) == world.delivery_refs.ref("session_owner")
@@ -364,7 +365,7 @@ def test_a_role_change_applies_at_the_next_escalation_without_a_refresh(world) -
 
 
 def _pause_or_disable(manager: _Manager, how: str) -> None:
-    store = manager._schedule_store
+    store = manager.stores.schedule_store
     stored = store.get_scheduled_message(MAINTENANCE_ID)
     changed = stored.model_copy(deep=True)
     if how == "paused":
@@ -389,8 +390,8 @@ def _pause_or_disable(manager: _Manager, how: str) -> None:
 
 
 def _operator_state(manager: _Manager) -> tuple[Any, ...]:
-    row = manager._schedule_store.get_row(MAINTENANCE_ID)
-    stored = manager._schedule_store.get_scheduled_message(MAINTENANCE_ID)
+    row = manager.stores.schedule_store.get_row(MAINTENANCE_ID)
+    stored = manager.stores.schedule_store.get_scheduled_message(MAINTENANCE_ID)
     return (
         stored.enabled,
         stored.paused_until,
@@ -417,7 +418,7 @@ def test_a_refresh_keeps_pause_disable_cadence_and_next_fire_time(world, how) ->
     )
 
     assert _operator_state(world.manager) == before
-    store = world.manager._schedule_store
+    store = world.manager.stores.schedule_store
     assert store.is_owner_vouched(MAINTENANCE_ID) is True
     assert store.get_scheduled_message(MAINTENANCE_ID).payload_meta.gateway_context.canonical_user_id == FIRST_USER
 
@@ -444,7 +445,7 @@ def test_maintenance_schedules_retry_after_transient_team_services_outage(world)
     gateway._team_commands.request = _flaky_request  # type: ignore[method-assign]
 
     asyncio.run(gateway.ensure_all())
-    assert world.manager._schedule_store.get_scheduled_message(MEMORY_REVIEW_ID) is None
+    assert world.manager.stores.schedule_store.get_scheduled_message(MEMORY_REVIEW_ID) is None
     assert (MEMORY_REVIEW_ID, "ensure") in gateway._pending_retries
     assert (MEMORY_REVIEW_ID, "refresh") in gateway._pending_retries
 
@@ -465,6 +466,6 @@ def test_maintenance_schedules_retry_after_transient_team_services_outage(world)
 
     asyncio.run(_run_until_drained())
     assert not gateway._pending_retries
-    stored = world.manager._schedule_store.get_scheduled_message(MEMORY_REVIEW_ID)
+    stored = world.manager.stores.schedule_store.get_scheduled_message(MEMORY_REVIEW_ID)
     assert stored is not None
-    assert world.manager._schedule_store.is_owner_vouched(MEMORY_REVIEW_ID) is True
+    assert world.manager.stores.schedule_store.is_owner_vouched(MEMORY_REVIEW_ID) is True

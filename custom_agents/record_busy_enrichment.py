@@ -280,10 +280,10 @@ def _sync_check_reply(
     if not cleaned or agent is None:
         return None
     has_team_transport = (
-        getattr(agent, "_protocol1_work_bridge", None) is not None
+        agent.protocol1.work_bridge is not None
         or getattr(agent, "_team_client", None) is not None
     )
-    runtime_loop = getattr(agent, "_runtime_loop", None)
+    runtime_loop = agent.turn_execution.runtime_loop
     if not has_team_transport or runtime_loop is None or not runtime_loop.is_running():
         return None
     active_tid = _active_task_id(agent, task_id)
@@ -295,7 +295,7 @@ def _sync_check_reply(
         return None
     if token is None:
         return None
-    from custom_tools.providers._runtime import _run_agent_coroutine
+    from custom_agents.agent_coroutine_runtime import run_agent_coroutine
 
     overall_deadline = time.monotonic() + 8.0
 
@@ -310,7 +310,7 @@ def _sync_check_reply(
             )
             return None
         try:
-            res = _run_agent_coroutine(
+            res = run_agent_coroutine(
                 agent,
                 ask_team(agent, "shared_work.check", {"task_id": active_tid, "resources": keys_to_check}, authority=token),
                 timeout=min(5.0, remaining),

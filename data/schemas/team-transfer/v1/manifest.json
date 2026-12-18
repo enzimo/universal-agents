@@ -91,7 +91,7 @@
     {
       "filename": "GatewayInstanceConfig.schema.json",
       "model": "GatewayInstanceConfig",
-      "sha256": "9fee97349670c3e87067c46554af118051dfd1f5b3a8e44b3af9d7d5744013d9"
+      "sha256": "b5880406e114a7d28d4ae0219a1f5caeefeb4c22ff7da5fc3ff19aeb385f25d1"
     },
     {
       "filename": "AgentCatalogDocument.schema.json",
@@ -186,7 +186,7 @@
     {
       "filename": "MCPConnectionRecordV1.schema.json",
       "model": "MCPConnectionRecordV1",
-      "sha256": "26b16cbe8eeced8c47ddc24989e13cb8efe9439a65a12913782612862c73630e"
+      "sha256": "aa09345e64e6d45a4eedf80f5395c015f7ef41966f978a23405fe9c0c06b763c"
     },
     {
       "filename": "MCPStaticBaselineV1.schema.json",
@@ -216,7 +216,7 @@
         "GatewayInstanceConfig"
       ],
       "record_model": "SettingV1",
-      "schema_version": 32
+      "schema_version": 33
     },
     {
       "name": "operator_secrets",
@@ -256,7 +256,7 @@
         "MCPOperationLevelsV1"
       ],
       "record_model": "McpRecordV1",
-      "schema_version": 1
+      "schema_version": 2
     },
     {
       "name": "procedures",

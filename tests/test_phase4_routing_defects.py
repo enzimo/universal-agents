@@ -299,7 +299,7 @@ async def test_a7_full_lifecycle_records_zero_repair_anomalies() -> None:
     fake_self = SimpleNamespace(
         id="lead_1",
         name="TeamLead",
-        _logger=logger,
+        logger=logger,
         _record_runtime_repair_anomaly=capture_repair,
     )
     gw_ctx = GatewayContext(

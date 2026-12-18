@@ -1,8 +1,8 @@
 """Race actual runtime entry points against an occupied Strands instance."""
 
 import asyncio
-from datetime import datetime, timezone
 import logging
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -11,6 +11,10 @@ from strands import Agent
 from strands.models.model import Model
 
 from custom_agents import subtask_watchdog_runtime, task_message_runtime
+from custom_agents.agent_runtime_state import (
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+)
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
@@ -49,11 +53,11 @@ class RuntimeHost(TurnHost):
     # Use the production admission and ownership methods, with local provider I/O.
     is_executing = UniversalAgent.is_executing
     main_lane_busy = UniversalAgent.main_lane_busy
-    _execution_scope = UniversalAgent._execution_scope
+    execution_scope = UniversalAgent.execution_scope
     process_llm_interaction = UniversalAgent.process_llm_interaction
-    _resume_parent_task_if_ready = UniversalAgent._resume_parent_task_if_ready
-    _check_and_process_next_task = UniversalAgent._check_and_process_next_task
-    _can_continue_pending_work = UniversalAgent._can_continue_pending_work
+    resume_parent_task_if_ready = UniversalAgent.resume_parent_task_if_ready
+    check_and_process_next_task = UniversalAgent.check_and_process_next_task
+    can_continue_pending_work = UniversalAgent.can_continue_pending_work
 
     async def run_turn(self, content, header, meta):
         """A runner's turn: the task's handling binds its work record (runtime_context.task_work)."""
@@ -87,9 +91,11 @@ def host(tmp_path, monkeypatch):
         subtask_watchdog_runtime, "finalize_conversation_turn", AsyncMock()
     )
     monkeypatch.setattr(
-        task_message_runtime, "_apply_task_processing_result", apply_result
+        task_message_runtime, "apply_task_processing_result", apply_result
     )
     monkeypatch.setattr(task_message_runtime, "finalize_conversation_turn", AsyncMock())
+    from custom_agents.agent_runtime_state import AgentStoreRegistry
+
     return RuntimeHost(
         id="agent",
         name="agent",
@@ -97,19 +103,16 @@ def host(tmp_path, monkeypatch):
         named_agent_type="TeamArchitect",
         task_manager=manager,
         paused=False,
-        _should_exit=asyncio.Event(),
-        _execution_lanes=AgentExecutionLanes(),
+        should_exit=asyncio.Event(),
+        turn_execution=AgentTurnExecutionState(execution_lanes=AgentExecutionLanes()),
         test_task_id=None,
-        _logger=logging.getLogger(__name__),
-        _refresh_self_agent_state=AsyncMock(),
-        _notify_context_after_turn=AsyncMock(),
-        _send_task_error_response=AsyncMock(),
+        logger=logging.getLogger(__name__),
+        refresh_self_agent_state=AsyncMock(),
+        notify_context_after_turn=AsyncMock(),
+        send_task_error_response=AsyncMock(),
         _complete_task_and_schedule_aar_review=complete,
-        _conversation_store=None,
-        _conversation_compactor=None,
-        _conversation_artifact_offloader=None,
-        _conversation_summary_generator=None,
-        _strands_agent=sdk,
+        stores=AgentStoreRegistry(),
+        strands_runtime=AgentStrandsRuntimeState(strands_agent=sdk),
         turn_executor=SimpleNamespace(process_llm_interaction=invoke),
         provider=provider,
         preparations=preparations,
@@ -146,21 +149,21 @@ async def test_parent_and_aar_wait_for_actual_model_turn_without_failing(host):
         host.run_turn(original, MessageHeader(), MessageMeta())
     )
     await asyncio.wait_for(host.provider.entered.wait(), 2)
-    parent = asyncio.create_task(host._resume_parent_task_if_ready("parent"))
+    parent = asyncio.create_task(host.resume_parent_task_if_ready("parent"))
     try:
         await asyncio.sleep(0)
         assert not parent.done()
         assert host.is_executing
         assert host.preparations == ["original"]
         assert host.task_manager.get_task_info("parent").state == ProgressState.WAITING
-        assert await host._check_and_process_next_task() is False
+        assert await host.check_and_process_next_task() is False
         assert list(host.task_manager.task_state.task_queue) == ["aar"]
         host.provider.release.set()
         await asyncio.wait_for(asyncio.gather(active, parent), 3)
         assert not host.is_executing
-        assert await host._check_and_process_next_task() is True
+        assert await host.check_and_process_next_task() is True
         assert host.preparations == ["original", "parent", "aar"]
-        host._send_task_error_response.assert_not_awaited()
+        host.send_task_error_response.assert_not_awaited()
         assert host.task_manager.get_task_info("parent") is None
         assert host.task_manager.get_task_info("aar") is None
     finally:
@@ -239,12 +242,12 @@ async def test_a_turn_reports_busy_when_it_starts_and_idle_when_it_ends(host, dr
     async def refresh(*, is_exiting=False):
         seen.append((host.is_executing, is_exiting))
 
-    host._refresh_self_agent_state = refresh
+    host.refresh_self_agent_state = refresh
     original = Task(task_id="original", task_type=MessageMetaType.REQUEST, problem_statement="original")
     host.provider.release.set()
     if drained:
         add_task(host, original.task_id)
-        assert await asyncio.wait_for(host._check_and_process_next_task(), 3)
+        assert await asyncio.wait_for(host.check_and_process_next_task(), 3)
     else:
         await asyncio.wait_for(host.run_turn(original, MessageHeader(), MessageMeta()), 3)
     # A repeated report of the same state writes nothing (the host writes on change).
@@ -255,14 +258,17 @@ async def test_a_turn_reports_busy_when_it_starts_and_idle_when_it_ends(host, dr
 @pytest.mark.asyncio
 async def test_a_fresh_turn_reloads_guidance_after_the_prior_turn_fails(host, monkeypatch):
     from custom_agents import task_steering_runtime
-    from custom_agents.task_steering_runtime import apply_person_task_steer, consume_pending_proactive_guidance_message
+    from custom_agents.task_steering_runtime import (
+        apply_person_task_steer,
+        consume_pending_proactive_guidance_message,
+    )
 
     monkeypatch.setattr(task_steering_runtime, "schedule_pending_work", lambda _agent: None)
     task = add_task(host, "guided")
     host.mid_turn_steering = {"enabled": True}
-    host._pending_proactive_task_steering = {}
-    host._processed_task_steering_ids = set()
-    host._consumed_task_steering_ids = {}
+    host.turn_execution.pending_proactive_task_steering = {}
+    host.turn_execution.processed_task_steering_ids = set()
+    host.turn_execution.consumed_task_steering_ids = {}
     async def _no_files(*_args, **_kwargs):
         return []
     await apply_person_task_steer(

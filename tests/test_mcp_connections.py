@@ -63,6 +63,7 @@ from custom_agents.providers.mcp_connections import (
 from custom_messages.contracts.access_v2 import AccessLevel, ChangeApprovalMode, SubjectKind, TargetKind
 from custom_messages.contracts.common_v1 import PrincipalDescriptorV1, PrincipalType
 from custom_messages.contracts.mcp_v1 import MCPDiscoveryRequestV1, MCPInvocationRequestV1
+from mcp_control import sdk_compat
 from mcp_control.registry import (
     OPERATOR_CONFIGURATION_APPROVER,
     MCPConnectionLifecycle,
@@ -255,7 +256,7 @@ class _CatalogClient:
     async def list_tools(self):
         self.listed += 1
         return [
-            SimpleNamespace(name=name, description=name, inputSchema={"type": "object"}, outputSchema=None)
+            sdk_compat.tool_definition(name=name, description=name, input_schema={"type": "object"})
             for name in self.names
         ]
 
@@ -772,8 +773,8 @@ async def test_broker_materializes_static_environment_references_only_in_memory(
     config.agent.external_mcp_servers = [
         {
             "name": "authenticated",
-            "transport": "sse",
-            "server_url": "https://mcp.example.test/sse",
+            "transport": "streamable_http",
+            "server_url": "https://mcp.example.test/mcp",
             "headers": {"Authorization": "Bearer ${MCP_TEST_TOKEN}"},
             "tool_name_prefix": "authenticated",
         }
@@ -858,14 +859,14 @@ def test_network_policy_allows_only_an_exact_named_private_host(monkeypatch) -> 
     )
 
     assert validate_mcp_network_target(
-        "http://crawl4ai:11235/mcp/sse",
+        "ws://crawl4ai:11235/mcp/ws",
         allow_loopback=False,
         allow_private_networks=False,
         allowed_private_hosts=("Crawl4AI.",),
     ) == ("172.19.0.4",)
     with pytest.raises(PermissionError, match="private"):
         validate_mcp_network_target(
-            "http://other-service:11235/mcp/sse",
+            "ws://other-service:11235/mcp/ws",
             allow_loopback=False,
             allow_private_networks=False,
             allowed_private_hosts=("crawl4ai",),

@@ -112,7 +112,7 @@ def decision_response(request: AccessRequestV1) -> dict[str, Any]:
 
 
 def _matching_interrupt_session(agent: Any, task_id: str, request_id: str) -> tuple[Any | None, Any | None]:
-    session = getattr(agent, "_interrupted_turn_sessions", {}).get(task_id)
+    session = agent.turn_execution.interrupted_turn_sessions.get(task_id)
     if session is None:
         return None, None
     interrupt = next(
@@ -129,22 +129,6 @@ def _matching_interrupt(agent: Any, task_id: str, request_id: str) -> Any | None
     return interrupt
 
 
-def _processed_steering_ids(agent: Any) -> set[str]:
-    seen = getattr(agent, "_processed_task_steering_ids", None)
-    if not isinstance(seen, set):
-        seen = set()
-        agent._processed_task_steering_ids = seen
-    return seen
-
-
-def _pending_interrupt_responses(agent: Any) -> dict[str, TaskSteering]:
-    pending = getattr(agent, "_pending_interrupt_responses", None)
-    if not isinstance(pending, dict):
-        pending = {}
-        agent._pending_interrupt_responses = pending
-    return pending
-
-
 @contextlib.asynccontextmanager
 async def _task_lock_for(agent: Any, task_id: str) -> Any:
     """Serialize access-decision handling and recovery per task with Protocol1ControlCoordinator (F1)."""
@@ -154,10 +138,8 @@ async def _task_lock_for(agent: Any, task_id: str) -> Any:
         async with control_coord._task_lock_for(task_id, agent=agent):
             yield
         return
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
-    custody_coord = getattr(bridge, "custody_coordinator", None) or getattr(
-        agent, "_protocol1_custody_coordinator", None
-    )
+    bridge = agent.protocol1.work_bridge
+    custody_coord = getattr(bridge, "custody_coordinator", None) or agent.protocol1.custody_coordinator
     if custody_coord is not None and callable(getattr(custody_coord, "_task_lock", None)):
         async with custody_coord._task_lock(task_id):
             yield
@@ -372,7 +354,7 @@ async def _resume_live_interrupt(
         return "batch_waiting"
 
     dedupe_key = f"access_resume:{interrupt.interrupt_id}"
-    seen = _processed_steering_ids(agent)
+    seen = agent.turn_execution.processed_task_steering_ids
     if dedupe_key in seen or bool(getattr(session, "resuming", False)):
         logger.info(
             "Ignored duplicate access.decision for a live interrupt already resuming. "
@@ -400,7 +382,7 @@ async def _resume_live_interrupt(
     )
 
     # Persist the deterministic recovery directive and history entry BEFORE staging in-memory
-    # resume and BEFORE JetStream ACK (Step 8 F6), so a crash before _resume_interrupted_task_turn
+    # resume and BEFORE JetStream ACK (Step 8 F6), so a crash before resume_interrupted_task_turn
     # recovers the exact same directive on restart without stacking duplicates (C04).
     await run(manager.append_runtime_resume_directive, task_id, recovery_directive)
     await run(
@@ -417,14 +399,14 @@ async def _resume_live_interrupt(
         },
     )
 
-    current_session = getattr(agent, "_interrupted_turn_sessions", {}).get(task_id)
+    current_session = agent.turn_execution.interrupted_turn_sessions.get(task_id)
     if current_session is None:
         return await _resume_without_live_turn(agent, request, directive_already_appended=True)
     if dedupe_key in seen or bool(getattr(current_session, "resuming", False)):
         return "duplicate_live_resume"
 
     current_session.pending_recovery_directive = recovery_directive
-    _pending_interrupt_responses(agent)[task_id] = steering
+    agent.turn_execution.pending_interrupt_responses[task_id] = steering
     seen.add(dedupe_key)
     schedule_pending_work(agent)
     logger.info(
@@ -724,12 +706,10 @@ async def _resume_missing_access_wait(
         )
     )
     if outcome == "resumed_from_directive":
-        sessions = getattr(agent, "_interrupted_turn_sessions", None)
-        if isinstance(sessions, dict):
-            session = sessions.pop(task_id, None)
-            if session is not None and getattr(session, "strands", None) is not None:
-                session.strands.replace_before_next_turn = True
-        _pending_interrupt_responses(agent).pop(task_id, None)
+        session = agent.turn_execution.interrupted_turn_sessions.pop(task_id, None)
+        if session is not None and getattr(session, "strands", None) is not None:
+            session.strands.replace_before_next_turn = True
+        agent.turn_execution.pending_interrupt_responses.pop(task_id, None)
         schedule_pending_work(agent)
         _log_missing_access_requests(agent, task_id=task_id, missing_ids=missing_ids, request_ids=request_ids)
         return True
@@ -825,9 +805,9 @@ async def resume_decided_access_waits(agent: Any, *, now: float | None = None) -
     from custom_agents.access_runtime import AuthorizationOff
 
     moment = time.monotonic() if now is None else now
-    if moment < getattr(agent, "_decided_access_check_after", 0.0):
+    if moment < agent.runtime_housekeeping.decided_access_check_after:
         return 0
-    agent._decided_access_check_after = moment + DECIDED_ACCESS_CHECK_SECONDS
+    agent.runtime_housekeeping.decided_access_check_after = moment + DECIDED_ACCESS_CHECK_SECONDS
     run = agent.task_manager.operations_runtime.run
     resumed = 0
     try:
@@ -867,7 +847,7 @@ async def resume_live_access_interrupt_if_decided(agent: Any, task_id: str) -> b
     from custom_agents.access_runtime import AuthorizationOff
 
     async with _task_lock_for(agent, task_id):
-        session = getattr(agent, "_interrupted_turn_sessions", {}).get(task_id)
+        session = agent.turn_execution.interrupted_turn_sessions.get(task_id)
         if session is None:
             return False
         access_interrupt = next(

@@ -6,49 +6,53 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
-import yaml
 import pytest
-from tests.tool_result_support import tool_json
+import yaml
+from strands.interrupt import Interrupt, InterruptException
 
-from runtime_settings.instance_config import GatewayInstanceConfig
-
-# Runtime composition installs the cycle-free catalog lookup used by startup tools.
-from custom_agents import runtime_settings_llm
-from model_providers.endpoints import openai_compatible_endpoint
-from tests.model_key_support import env_model_keys
-from custom_agents import agent_catalog as _agent_catalog  # noqa: F401
-from custom_agents import strands_team as _strands_team  # noqa: F401
-from custom_messages.contracts.runtime_v1 import (
-    TEAM_ARCHITECT_AGENT_TYPE,
-)
 from access_control.changes import ChangeApproval
 from access_control.decisions import HandDownRefused
 from access_control.entities import PersonPrincipal
-from strands.interrupt import Interrupt, InterruptException
-from custom_agents import access_runtime
-from custom_messages.contracts.access_v2 import AccessReviewChoice, ChangeApprovalMode
+
+# Runtime composition installs the cycle-free catalog lookup used by startup tools.
+from custom_agents import access_runtime, runtime_settings_llm
+from custom_agents import agent_catalog as _agent_catalog  # noqa: F401
+from custom_agents import strands_team as _strands_team  # noqa: F401
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStrandsRuntimeState,
+    AgentWorkerPoolState,
+)
 from custom_agents.runtime_settings_service import RuntimeSettingsService
-from storage.config import resolve_storage_settings
-from tests.broker_access_support import (
-    forget_task_context_keys,
-    signed_task_token,
-    use_broker_authority_verifier,
+from custom_messages.contracts.access_v2 import AccessReviewChoice, ChangeApprovalMode
+from custom_messages.contracts.runtime_v1 import (
+    TEAM_ARCHITECT_AGENT_TYPE,
 )
-from custom_tools.runtime_context import _agent_ctx
-from tests.task_work_support import bind_task, set_agent_ref
-from custom_tools.providers.runtime_control import (
-    plan_runtime_restart,
-    get_runtime_restart_status,
-)
-from ua_kernel.instance_layout import InstanceLayout
 from custom_tools.providers.changes import apply_change
+from custom_tools.providers.runtime_control import (
+    get_runtime_restart_status,
+    plan_runtime_restart,
+)
 from custom_tools.providers.runtime_settings import (
     list_runtime_settings_options,
     plan_runtime_setting_change,
     plan_runtime_settings_change,
     validate_llm_overrides_yaml,
 )
-
+from custom_tools.runtime_context import _agent_ctx
+from model_providers.endpoints import openai_compatible_endpoint
+from runtime_settings.instance_config import GatewayInstanceConfig
+from storage.config import resolve_storage_settings
+from tests.broker_access_support import (
+    forget_task_context_keys,
+    signed_task_token,
+    use_broker_authority_verifier,
+)
+from tests.model_key_support import env_model_keys
+from tests.task_work_support import bind_task, set_agent_ref
+from tests.tool_result_support import tool_json
+from ua_kernel.instance_layout import InstanceLayout
 
 CEDAR_BINARY = Path(__file__).resolve().parents[1] / "target" / "debug" / "ua-cedar-authorizer"
 
@@ -230,6 +234,10 @@ def _fake_agent(config_path: Path) -> _FakeAgent:
         probed_profiles=[],
         probed_request_settings=[],
         applied_context_dump_settings=[],
+        strands_runtime=AgentStrandsRuntimeState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
 
@@ -287,7 +295,7 @@ def test_worker_eligibility_rechecks_before_apply(tmp_path, change_after_plan, r
     path = _write_config(tmp_path)
     definitions = {"CustomResearcher": {"named_agent_type": "CustomResearcher"}}
     agent = _fake_agent(path)
-    agent._local_team_runtime = SimpleNamespace(resolve_definition=definitions.get)
+    agent.protocol1.local_team_runtime = SimpleNamespace(resolve_definition=definitions.get)
     service = RuntimeSettingsService(agent)
     plan = service.stage([{
         "path": "agent.schedule_workers.eligible_agent_types", "value": ["CustomResearcher"],

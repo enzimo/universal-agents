@@ -61,13 +61,13 @@ async def _snapshot(agent: Any, settings: Any) -> dict[str, Any]:
 
     from custom_agents.worker_pool_controller import WorkerPoolController, pool_views
 
-    snapshot = dict(getattr(agent, "_worker_pool_snapshot", None) or {})
+    snapshot = dict(agent.worker_pool_state.snapshot)
     observed = snapshot.get("observed_at")
     fresh = False
     if observed:
         age = datetime.now(timezone.utc) - datetime.fromisoformat(observed)
         fresh = age < timedelta(seconds=60)
-    if fresh or getattr(agent, "_local_team_runtime", None) is None:
+    if fresh or agent.protocol1.local_team_runtime is None:
         return snapshot
     controller = WorkerPoolController(agent)
     observations, team_active, team = await controller.observe(settings)
@@ -211,7 +211,7 @@ async def set_worker_pool_limit(
 
     agent = _agent()
     scope = TEAM_SCOPE if agent_type.strip().lower() in {"team", "*"} else agent_type.strip()
-    runtime = getattr(agent, "_local_team_runtime", None)
+    runtime = agent.protocol1.local_team_runtime
     if scope != TEAM_SCOPE and (
         scope == TEAM_ARCHITECT_AGENT_TYPE
         or runtime is None

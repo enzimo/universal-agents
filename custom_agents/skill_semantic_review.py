@@ -242,7 +242,7 @@ def _task_model(agent: Any) -> tuple[Any, str, str]:
     if personal is not None:
         return personal.model, personal.profile.model_id, str(personal.provider)
     strands = getattr(getattr(work, "strands", None), "agent", None)
-    model = getattr(strands, "model", None) or getattr(agent, "_strands_model", None)
+    model = getattr(strands, "model", None) or agent.strands_runtime.strands_model
     if model is None:
         raise AssessmentIncomplete(AssessmentReason.TASK_MODEL_UNAVAILABLE)
     # Select only non-secret identity fields; never serialize a model config/client.

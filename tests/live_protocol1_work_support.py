@@ -20,14 +20,20 @@ from types import SimpleNamespace
 from typing import Any, Callable, Optional, Sequence
 
 from nats.errors import TimeoutError as NatsTimeoutError
-from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy, KeyValueConfig, StorageType, StreamConfig
+from nats.js.api import (
+    AckPolicy,
+    ConsumerConfig,
+    DeliverPolicy,
+    KeyValueConfig,
+    StorageType,
+    StreamConfig,
+)
 
 from assistant_gateway.attachments import (
     gateway_staged_attachment_reader,
     read_outgoing_attachment_bytes,
     stage_verified_blob_attachment,
 )
-from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.protocol1_work import (
     GatewayProtocol1WorkBridge,
     create_gateway_protocol1_work_bridge,
@@ -59,14 +65,26 @@ from custom_messages.wire.queues import (
 )
 from custom_messages.wire.trust import sign_state
 from custom_transport.protocol1.contract_files import transport as contract_transport
-from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
-from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
+from custom_transport.protocol1.delivery_refs import (
+    DeliveryRefs,
+    ensure_delivery_ref_key,
+)
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.live import LiveHost, LiveReplayRecord, utc_now
+from protocol1_durable.durable_receiver import (
+    DeferDelivery,
+    DeliveryRefused,
+    DurableDelivery,
+)
+from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from team_services.sessions import SESSION_LIFETIME, session_key
 from tests.broker_access_support import (
     TEST_INSTALLATION,
@@ -89,7 +107,10 @@ def _acquire_live_authority_verifier(handle: Any) -> bool:
     """Install the shared test authority verifier when none is active, refcounted across live handles."""
 
     global _LIVE_P1_VERIFIER
-    from access_control.authority_verifier import get_process_verifier, set_process_verifier
+    from access_control.authority_verifier import (
+        get_process_verifier,
+        set_process_verifier,
+    )
     from tests.broker_access_support import broker_authority_verifier
 
     current = get_process_verifier()
@@ -109,7 +130,10 @@ def _release_live_authority_verifier(handle: Any) -> None:
     """Clear the process verifier installed by ``start_live_agent_protocol1_work`` when its last user stops."""
 
     global _LIVE_P1_VERIFIER
-    from access_control.authority_verifier import get_process_verifier, set_process_verifier
+    from access_control.authority_verifier import (
+        get_process_verifier,
+        set_process_verifier,
+    )
 
     _LIVE_P1_VERIFIER_HANDLES.discard(id(handle))
     if not _LIVE_P1_VERIFIER_HANDLES and _LIVE_P1_VERIFIER is not None:
@@ -458,9 +482,9 @@ async def start_live_team_services_custody(
     """Start a real ``TeamWorkInbox`` + ``TeamCustodyService`` + ``TaskOperations`` on ``svc.team``."""
 
     from access_control.people_directory import PeopleDirectory
-    from protocol1_durable.durable_outbox import Protocol1DurableOutbox
     from custom_transport.protocol1.live import Unsupported
     from custom_transport.protocol1.state_records import StateRecords
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox
     from storage.runtime_state_repository import create_runtime_state_repository
     from storage.team_custody_repository import TeamCustodyRepository
     from team_services.custody import TeamCustodyService
@@ -740,9 +764,16 @@ async def start_live_gateway_protocol1_work(
             TeamServicesNoAnswer,
             TeamServicesUnavailable,
         )
-        from custom_transport.protocol1.authority_tokens import command_binding_id, command_token
+        from custom_transport.protocol1.authority_tokens import (
+            command_binding_id,
+            command_token,
+        )
         from custom_transport.protocol1.ids import new_message_id
-        from custom_transport.protocol1.live import NO_ANSWER_IN_TIME, RequestRefused, ServiceUnavailable
+        from custom_transport.protocol1.live import (
+            NO_ANSWER_IN_TIME,
+            RequestRefused,
+            ServiceUnavailable,
+        )
 
         connected_url = getattr(resolved_gw_nc, "connected_url", None)
         servers = [connected_url.geturl()] if connected_url is not None else list(config.transport.servers)
@@ -949,19 +980,27 @@ async def start_live_agent_protocol1_work(
             schedule_pending_work(agent)
 
     if subscribe_control or enable_custody:
-        from custom_agents.access_request_runtime import register_protocol1_access_decision_hook
+        from custom_agents.access_request_runtime import (
+            register_protocol1_access_decision_hook,
+        )
         from custom_agents.control_runtime import register_protocol1_stop_executor_hook
-        from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
+        from custom_agents.task_steering_runtime import (
+            register_protocol1_steering_hooks,
+        )
 
         register_protocol1_access_decision_hook()
         register_protocol1_stop_executor_hook()
         register_protocol1_steering_hooks()
 
     if enable_custody:
-        from custom_agents.delegated_work_runtime import register_expired_delegation_hook
+        from custom_agents.delegated_work_runtime import (
+            register_expired_delegation_hook,
+        )
         from custom_agents.pool_intake import mailbox_has_room, register_pool_ready_hook
         from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
-        from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
+        from custom_agents.worker_handback_runtime import (
+            register_confirmation_timeout_handback_hook,
+        )
 
         register_expired_delegation_hook()
         register_pool_ready_hook()
@@ -979,7 +1018,7 @@ async def start_live_agent_protocol1_work(
         def _inbox_ready() -> bool:
             if getattr(agent, "paused", False):
                 return False
-            should_exit = getattr(agent, "_should_exit", None)
+            should_exit = agent.should_exit
             if should_exit is not None and should_exit.is_set():
                 return False
             with contextlib.suppress(Exception):
@@ -1008,7 +1047,7 @@ async def start_live_agent_protocol1_work(
             assert isinstance(task_request, Task)
             msg_meta = envelope.msg_meta or MessageMeta()
             source_queue = f"protocol1:{decoded.reply_edge or default_edge}"
-            status = await agent._handle_task_request(
+            status = await agent.handle_task_request(
                 task_request=task_request,
                 msg_header=envelope.msg_header,
                 msg_meta=msg_meta,
@@ -1018,9 +1057,9 @@ async def start_live_agent_protocol1_work(
                 replay_admission=replay_admission,
                 replay_ledger=replay_ledger,
             )
-            refresh = getattr(agent, "_refresh_self_agent_state", None)
+            refresh = getattr(agent, "refresh_self_agent_state", None)
             if callable(refresh):
-                should_exit = getattr(agent, "_should_exit", None)
+                should_exit = agent.should_exit
                 await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
             if status is ReplayStatus.NEW:
                 _wake_agent()
@@ -1119,7 +1158,7 @@ async def start_live_agent_protocol1_work(
             task_info_lookup=getattr(task_manager, "get_task_info", None),
             partitions=partitions,
         )
-    agent._protocol1_work_bridge = bridge
+    agent.protocol1.work_bridge = bridge
     agent._protocol1_default_edge = default_edge
 
     handle = LiveAgentBridgeHandle(
@@ -1141,7 +1180,7 @@ async def start_live_agent_protocol1_work(
         agent_role="lead" if is_lead else "worker",
     )
 
-    agent_should_exit = getattr(agent, "_should_exit", None)
+    agent_should_exit = agent.should_exit
     if subscribe_inbox:
         inbox_cons = next(
             c for c in agent_consumers(tr, team_id, agent_id, partitions) if c.config["durable_name"].startswith("agent~")

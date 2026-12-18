@@ -29,17 +29,20 @@ from custom_agents.agent_host import (
     lead_host_profile,
     startup_agent_host_profile,
 )
+from custom_agents.agent_runtime_state import (
+    AgentRuntimeHousekeepingState,
+    AgentTurnExecutionState,
+)
 from custom_agents.live_controls import LIVE_CONTROL_HANDLERS
 from custom_agents.runtime_restart_service import capture_runtime_restart_impact
 from custom_messages.contracts.control_v1 import AgentStatus, AgentStatusMap
 from custom_messages.enums import MessageMetaType
-from custom_transport.protocol1.host_runtime import MessageHost
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME, MessageHost
 from custom_transport.protocol1.live import RequestRefused
-from ua_kernel.instance_layout import InstanceLayout
 from team_services.process import serve_team
 from team_services.profile import team_services_profile
-from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from tests.test_live_team_services import TEAM, broker, connect, installation  # noqa: F401 - broker is a fixture
+from ua_kernel.instance_layout import InstanceLayout
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -74,8 +77,8 @@ def _route_fail_subtask_to_spy(monkeypatch: pytest.MonkeyPatch) -> None:
 def stand_in(agent_id: str, name: str, agent_type: str, *, is_lead: bool, pending: list | None = None):
     agent = SimpleNamespace(
         id=agent_id, name=name, named_agent_type=agent_type, team_id=TEAM, is_team_lead=is_lead, paused=False,
-        is_executing=False, current_task=None, _should_exit=asyncio.Event(), _runtime_loop=asyncio.get_running_loop(),
-        known_agents=AgentStatusMap(), _agent_id_by_name={}, _logger=logging.getLogger(f"test.{agent_id}"),
+        is_executing=False, current_task=None, should_exit=asyncio.Event(), turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
+        known_agents=AgentStatusMap(), runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}), logger=logging.getLogger(f"test.{agent_id}"),
         fail_subtask_spy=AsyncMock(), tasks={},
         _delegated_task_repository=SimpleNamespace(get=lambda team_id, task_id: None),
     )
@@ -144,7 +147,7 @@ async def test_the_lead_asks_pauses_and_probes_a_worker_and_sees_it_leave(
 
             # Each directory follows the records: the lead sees the worker by name, the worker sees the lead.
             await _until(lambda: worker_id in lead.known_agents.agent_map and lead_id in worker.known_agents.agent_map)
-            assert lead._agent_id_by_name == {"Researcher-1": worker_id}
+            assert lead.runtime_housekeeping.agent_id_by_name == {"Researcher-1": worker_id}
             assert worker.known_agents.agent_map[lead_id].is_team_lead is True
 
             # The lead reads the worker's full status. A worker's own process may not ask (the contract's senders).
@@ -258,11 +261,10 @@ async def test_a_worker_on_another_contract_gets_no_new_work_still_answers_probe
 
     from nats.js.api import RetentionPolicy, StreamConfig
 
+    from custom_agents import turn_registry
     from custom_agents.team_directory import live_agent_status
     from tests.test_live_agent_hosts import _QueueWorker
     from tests.test_live_team_services import OTHER_CONTRACT, run_on_another_contract
-
-    from custom_agents import turn_registry
 
     monkeypatch.setattr(turn_registry, "executing_task_ids", lambda agent: set())
     layout = InstanceLayout.at(tmp_path / "instance")

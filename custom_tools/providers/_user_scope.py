@@ -29,14 +29,14 @@ logger = logging.getLogger(__name__)
 
 
 def _pinned_memory_service_for_agent(agent: "UniversalAgent") -> PinnedMemoryService:
-    repository = getattr(agent, "_pinned_memory_repository", None)
+    repository = agent.stores.pinned_memory_repository
     if repository is None:
         raise ValueError("Pinned memory repository is not initialized.")
     return PinnedMemoryService(
         repository,
         config=dict(getattr(agent, "memory_config", {}) or {}),
         command_origin=AGENT_TOOL_COMMAND_ORIGIN,
-        logger=getattr(agent, "_logger", None),
+        logger=agent.logger,
     )
 
 
@@ -116,7 +116,7 @@ def _pinned_memory_scope_denial_payload(denial: dict[str, Any]) -> dict[str, Any
 
 
 def _conversation_store_for_agent(agent: "UniversalAgent") -> Any:
-    store = getattr(agent, "_conversation_store", None)
+    store = agent.stores.conversation_store
     if store is None:
         raise ValueError("ConversationStore is not initialized.")
     return store

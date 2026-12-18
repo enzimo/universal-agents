@@ -105,7 +105,7 @@ def _lock(agent: Any, task_id: str) -> asyncio.Lock:
 
 
 def _wake_scheduler(agent: Any) -> None:
-    wake = getattr(agent, "_scheduler_wake", None)
+    wake = agent.pending_work.scheduler_wake
     if wake is not None:
         wake.set()
 
@@ -661,7 +661,7 @@ def _defer_budget_exhausted(
 def _pending_is_fallback_timeout_for_wait(agent: Any, task_id: str, wait_id: str) -> bool:
     """True if the live held pending answer for ``task_id`` is a local fallback ``timed_out`` for ``wait_id``."""
 
-    pending = getattr(agent, "_pending_interrupt_responses", {}).get(task_id)
+    pending = agent.turn_execution.pending_interrupt_responses.get(task_id)
     if pending is None:
         return False
     for item in getattr(pending, "interrupt_responses", None) or ():
@@ -682,7 +682,7 @@ def _pending_matches_claim_grant(agent: Any, task_id: str, wait_id: str, claim_i
 
     if not claim_id:
         return False
-    pending = getattr(agent, "_pending_interrupt_responses", {}).get(task_id)
+    pending = agent.turn_execution.pending_interrupt_responses.get(task_id)
     if pending is None:
         return False
     for item in getattr(pending, "interrupt_responses", None) or ():
@@ -803,7 +803,7 @@ async def _resume_matched_wait(
                     now=now,
                     fallback=False,
                 )
-                agent._pending_interrupt_responses[task_id] = steering
+                agent.turn_execution.pending_interrupt_responses[task_id] = steering
                 schedule_pending_work(agent)
                 logger.info(
                     "Replaced held local fallback timed_out answer with real claim_granted. "

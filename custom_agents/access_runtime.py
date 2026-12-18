@@ -1237,7 +1237,7 @@ def live_custody_token_for_task(agent: Any, task_id: str | None) -> int | None:
     tid = str(task_id or "").strip()
     if not tid:
         return None
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     custody_repo = getattr(bridge, "team_custody_repo", None) if bridge is not None else None
     team_id = str(getattr(agent, "team_id", "") or "").strip()
     agent_id = str(getattr(agent, "id", "") or "").strip()
@@ -1255,7 +1255,7 @@ def live_custody_token_for_task(agent: Any, task_id: str | None) -> int | None:
             return None
     coord = getattr(bridge, "_custody_coordinator", None) if bridge is not None else None
     if coord is None:
-        coord = getattr(agent, "_protocol1_custody_coordinator", None)
+        coord = agent.protocol1.custody_coordinator
     if coord is not None:
         last_token = getattr(coord, "last_custody_token", None)
         if callable(last_token):

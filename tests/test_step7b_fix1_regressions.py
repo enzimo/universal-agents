@@ -19,6 +19,14 @@ import pytest
 
 from access_control.people_directory import PeopleDirectory
 from custom_agents import contract_drain, runtime_recovery
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.contract_drain_state import ContractDrain
 from custom_agents.protocol1_control_work import (
     Protocol1ControlCoordinator,
@@ -29,45 +37,54 @@ from custom_agents.protocol1_custody_runtime import (
     PerTaskLockRegistry,
     Protocol1CustodyCoordinator,
 )
-from custom_agents.stuck_tasks import StuckTaskSettings, StuckTasks
+from custom_agents.stuck_tasks import StuckTasks, StuckTaskSettings
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.contracts.worker_handback_v1 import (
     HANDBACK_INTERRUPTED,
     HANDBACK_NOT_STARTED,
-    HandedBackTaskV1,
     WIND_DOWN_OTHER_CONTRACT,
     WIND_DOWN_PARTITION_HANDOVER,
+    HandedBackTaskV1,
     WorkerHandbackRecord,
     WorkerLeaseLossEvidenceV1,
 )
 from custom_messages.enums import MessageMetaType, ProgressState
-from protocol1_durable.durable_receiver import DeferDelivery
+from custom_transport.protocol1.delivery_refs import DeliveryRefs
 from instance_upgrades.gateway_work import (
     GatewayWorkUpgradeIssue,
-    _UpgradeContext,
     _convert_worker_task_handbacks,
     _load_pending_report,
+    _UpgradeContext,
     _write_pending_report,
 )
+from protocol1_durable.durable_receiver import DeferDelivery
 from storage.access_repository import AccessRepository
-from storage.config import SqliteStorageSettings, StorageSettings, resolve_storage_settings
+from storage.config import (
+    SqliteStorageSettings,
+    StorageSettings,
+    resolve_storage_settings,
+)
 from storage.protocol1_replay_ledger import ReplayStatus
 from storage.sql_dialect import SQLITE
 from storage.team_custody_repository import (
-    CommandOutcome,
-    CustodySequenceChanged,
     LEGACY_MIGRATION_REQUESTER,
-    NewTaskCustodyRequest,
     STATE_CANCELLED,
     STATE_CLAIMED,
     STATE_HANDED_BACK,
     STATE_QUEUED,
     STATE_WITHDRAWN,
+    CommandOutcome,
+    CustodySequenceChanged,
+    NewTaskCustodyRequest,
     ScheduleOccurrenceHandbackSeed,
     TeamCustodyRepository,
 )
@@ -80,7 +97,6 @@ from storage.worker_handback_repository import (
 )
 from team_services.custody import TeamCustodyService, custody_window_open_until
 from team_services.custody_operations import CustodyOperations
-from custom_transport.protocol1.delivery_refs import DeliveryRefs
 
 NOW = datetime(2026, 12, 3, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -238,7 +254,10 @@ def _make_hb_record(
 
 
 def _insert_occ(store_obj: Any, occ_obj: Any) -> None:
-    from storage.schedule_occurrences import ensure_occurrence_schema, occurrence_index_columns
+    from storage.schedule_occurrences import (
+        ensure_occurrence_schema,
+        occurrence_index_columns,
+    )
 
     state_col, due_col, admitted_col, finished_col = occurrence_index_columns(occ_obj)
     with store_obj.worker_records._connect() as conn:
@@ -401,23 +420,29 @@ def _make_draining_agent(
         team_id=team_id,
         named_agent_type="Researcher",
         is_team_lead=False,
-        _worker_launch=None,
-        _worker_ready=True,
-        _should_exit=asyncio.Event(),
+        protocol1=AgentProtocol1Collaborators(
+            worker_launch=None,
+            worker_ready=True,
+            work_bridge=bridge,
+            custody_coordinator=None,
+        ),
+        should_exit=asyncio.Event(),
         _active_turn_registry=None,
         _active_tasks=set(),
-        _owned_tasks=set(),
-        _running_turns={},
+        pending_work=AgentPendingWorkState(owned_tasks=set()),
+        turn_execution=AgentTurnExecutionState(
+            running_turns={},
+            execution_lanes=SimpleNamespace(held_lanes=lambda: ()),
+        ),
         schedule_workers={},
-        _execution_lanes=SimpleNamespace(held_lanes=lambda: ()),
-        _protocol1_work_bridge=bridge,
-        _protocol1_custody_coordinator=None,
         task_manager=tm,
         deferred_inbox=deferred_inbox,
-        _logger=logging.getLogger(logger_name),
-        _ensure_nats_transport_adapter=lambda: SimpleNamespace(
+        logger=logging.getLogger(logger_name),
+        ensure_nats_transport_adapter=lambda: SimpleNamespace(
             unsubscribe_consumer_role=AsyncMock(return_value=0)
         ),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
 
@@ -462,14 +487,19 @@ async def test_f1_error_response_preserves_custody_token_after_fail_task(tmp_pat
         team_id="team_f1",
         named_agent_type="Researcher",
         task_manager=tm,
-        _conversation_store=None,
-        _conversation_compactor=None,
-        _conversation_summary_generator=None,
-        _conversation_artifact_offloader=None,
-        _logger=logging.getLogger("test.f1"),
-        _send_task_error_response=_send_err,
-        _refresh_self_agent_state=AsyncMock(),
-        _notify_context_after_turn=AsyncMock(),
+        logger=logging.getLogger("test.f1"),
+        send_task_error_response=_send_err,
+        refresh_self_agent_state=AsyncMock(),
+        notify_context_after_turn=AsyncMock(),
+        stores=AgentStoreRegistry(
+            conversation_store=None,
+            conversation_compactor=None,
+            conversation_summary_generator=None,
+            conversation_artifact_offloader=None,
+        ),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     await fail_task_after_turn_error(agent, "t_tok2", info, RuntimeError("boom"))
     assert captured == [2]
@@ -624,8 +654,11 @@ def test_f6_f17_invalid_settled_handback_quarantined_unsettled_closing_raises_an
         id="lead_1",
         team_id="team_f6",
         task_manager=stuck_tm,
-        _schedule_store=SimpleNamespace(all_rows=lambda: []),
-        _logger=logging.getLogger("test.f6.stuck"),
+        logger=logging.getLogger("test.f6.stuck"),
+        stores=AgentStoreRegistry(schedule_store=SimpleNamespace(all_rows=lambda: [])),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     stuck = StuckTasks(stuck_agent, StuckTaskSettings())
     assert stuck.findings(NOW) == []
@@ -867,7 +900,7 @@ async def test_f11_startup_worker_contract_drain_rearms_late_admitted_task(tmp_p
     agent = _make_draining_agent("startup_w1", "SW1", "team_f11", tm, bridge, logger_name="test.f11")
     await contract_drain.drain_agent(agent, "other contract", cause=WIND_DOWN_OTHER_CONTRACT)
     await asyncio.wait_for(agent._contract_drain.task, timeout=3.0)
-    await asyncio.wait_for(agent._lease_loss_wind_down.task, timeout=3.0)
+    await asyncio.wait_for(agent.protocol1.lease_loss_wind_down.task, timeout=3.0)
 
     # Late in-flight task arrives after first wind-down finished.
     tm.add_task(
@@ -879,7 +912,7 @@ async def test_f11_startup_worker_contract_drain_rearms_late_admitted_task(tmp_p
         awaiting_custody=False,
     )
     assert await contract_drain.holds_work(agent) is True
-    await asyncio.wait_for(agent._lease_loss_wind_down.task, timeout=3.0)
+    await asyncio.wait_for(agent.protocol1.lease_loss_wind_down.task, timeout=3.0)
     assert handbacks_sent == ["t_late"]
     assert await contract_drain.holds_work(agent) is False
 
@@ -966,11 +999,13 @@ async def test_f13_c52_adopted_task_gone_edge_bound_and_draining_cause(tmp_path:
         is_team_lead=True,
         task_manager=tm,
         _team_custody_repository=custody_repo,
-        _protocol1_work_bridge=bridge,
+        protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
         _contract_drain=ContractDrain(
             reason="handover", started_at=NOW, cause=WIND_DOWN_PARTITION_HANDOVER
         ),
-        _logger=logging.getLogger("test.f13"),
+        logger=logging.getLogger("test.f13"),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     tk_edge = PendingCustodyTakeover(task_id="t_root_gone", from_holder_agent_id="lead_old", seen_custody_token=1)
     await runtime_recovery.handle_adopted_task_gone(lead, tk_edge, 2)
@@ -1061,7 +1096,10 @@ async def test_f15_escalation_cancels_custody_via_authorized_stop_not_task_resul
         team_id="team_f15",
         is_team_lead=True,
         task_manager=tm,
-        _logger=logging.getLogger("test.f15"),
+        logger=logging.getLogger("test.f15"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     hb_repo = WorkerHandbackRepository(settings)
     hb_rec = _make_hb_record(
@@ -1486,7 +1524,10 @@ async def test_f12_handle_task_handback_defers_when_pre_adoption_takeover_pendin
         is_team_lead=True,
         named_agent_type="TeamArchitect",
         task_manager=tm,
-        _logger=logging.getLogger("test.f12"),
+        logger=logging.getLogger("test.f12"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     bridge = _make_bridge_for(lead_agent, "team_f12", runtime="rt_lead")
     assert bridge.custody_coordinator is not None
@@ -1508,7 +1549,10 @@ async def test_f16_scheduled_redispatch_defers_occurrence_takeover_until_confirm
     tmp_path: Path,
 ) -> None:
     from custom_agents.schedule_store import ScheduleStore
-    from custom_agents.worker_handback_runtime import apply_confirmed_redispatch_takeover, apply_redispatch_notice
+    from custom_agents.worker_handback_runtime import (
+        apply_confirmed_redispatch_takeover,
+        apply_redispatch_notice,
+    )
     from custom_messages.contracts.routing_v1 import TaskRedispatchNoticeV1
 
     settings = _sqlite(tmp_path, "f16.db")
@@ -1533,17 +1577,21 @@ async def test_f16_scheduled_redispatch_defers_occurrence_takeover_until_confirm
         id="worker_loser",
         team_id="team_f16",
         task_manager=tm_loser,
-        _schedule_store=store,
-        _worker_launch=None,
-        _logger=logging.getLogger("test.f16.loser"),
+        protocol1=AgentProtocol1Collaborators(worker_launch=None),
+        logger=logging.getLogger("test.f16.loser"),
+        stores=AgentStoreRegistry(schedule_store=store),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     winner = SimpleNamespace(
         id="worker_winner",
         team_id="team_f16",
         task_manager=tm_winner,
-        _schedule_store=store,
-        _worker_launch=None,
-        _logger=logging.getLogger("test.f16.winner"),
+        protocol1=AgentProtocol1Collaborators(worker_launch=None),
+        logger=logging.getLogger("test.f16.winner"),
+        stores=AgentStoreRegistry(schedule_store=store),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     assert await apply_redispatch_notice(loser, task.task_id, meta, defer_scheduled_takeover=True) is True
@@ -1567,7 +1615,9 @@ async def test_c54_overtaken_scheduled_rerun_closes_claimed_custody_terminal(
     """Confirming a redispatched scheduled rerun whose schedule ran again closes custody to STATE_CANCELLED."""
     from custom_agents.protocol1_delegation import DecodedCustodyConfirmed
     from custom_agents.schedule_store import ScheduleStore
-    from custom_agents.worker_handback_runtime import apply_confirmed_redispatch_takeover
+    from custom_agents.worker_handback_runtime import (
+        apply_confirmed_redispatch_takeover,
+    )
     from custom_messages.contracts.routing_v1 import TaskRedispatchNoticeV1
 
     settings = _sqlite(tmp_path, "c54.db")
@@ -1661,13 +1711,17 @@ async def test_c54_overtaken_scheduled_rerun_closes_claimed_custody_terminal(
         id="worker_winner",
         team_id="team_c54",
         task_manager=tm,
-        _schedule_store=store,
-        _worker_launch=None,
-        _protocol1_work_bridge=SimpleNamespace(
+        protocol1=AgentProtocol1Collaborators(
+            worker_launch=None,
+            work_bridge=SimpleNamespace(
             send_delegated_task_result=_send_delegated_result, custody_coordinator=fake_coord
         ),
-        _protocol1_custody_coordinator=fake_coord,
-        _logger=logging.getLogger("test.c54"),
+            custody_coordinator=fake_coord,
+        ),
+        logger=logging.getLogger("test.c54"),
+        stores=AgentStoreRegistry(schedule_store=store),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     coord = Protocol1CustodyCoordinator(
@@ -1815,7 +1869,7 @@ async def test_c55_holds_work_does_not_restart_wind_down_for_deferred_result_or_
     tm.complete_task("t_parent_held", NOW.isoformat())
     await contract_drain.drain_agent(agent, "other contract", cause=WIND_DOWN_OTHER_CONTRACT)
     await asyncio.wait_for(agent._contract_drain.task, timeout=3.0)
-    await asyncio.wait_for(agent._lease_loss_wind_down.task, timeout=3.0)
+    await asyncio.wait_for(agent.protocol1.lease_loss_wind_down.task, timeout=3.0)
     assert start_calls == 1
     assert inbox.messages == []
 
@@ -1869,7 +1923,7 @@ async def test_c55_holds_work_does_not_restart_wind_down_for_deferred_result_or_
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="test.c55"):
         assert await contract_drain.holds_work(agent) is True
-        await asyncio.wait_for(agent._lease_loss_wind_down.task, timeout=3.0)
+        await asyncio.wait_for(agent.protocol1.lease_loss_wind_down.task, timeout=3.0)
     assert start_calls == 2
     assert any(
         "event=worker_wind_down_incomplete" in rec.getMessage()
@@ -1892,13 +1946,13 @@ async def test_c55_holds_work_does_not_restart_wind_down_for_deferred_result_or_
     assert contract_drain._deferred_handback_retry_delay_seconds(20) == contract_drain.DEFERRED_HANDBACK_RETRY_MAX_SECONDS
 
     # Advance past the first retry backoff while NATS is still down -> retries once and bumps retry_attempt.
-    agent._lease_loss_wind_down.finished_at_monotonic -= (
+    agent.protocol1.lease_loss_wind_down.finished_at_monotonic -= (
         contract_drain.DEFERRED_HANDBACK_RETRY_BASE_SECONDS + 1.0
     )
     assert await contract_drain.holds_work(agent) is True
-    await asyncio.wait_for(agent._lease_loss_wind_down.task, timeout=3.0)
+    await asyncio.wait_for(agent.protocol1.lease_loss_wind_down.task, timeout=3.0)
     assert start_calls == 3
-    assert agent._lease_loss_wind_down.retry_attempt == 1
+    assert agent.protocol1.lease_loss_wind_down.retry_attempt == 1
     # Still within 2x backoff window -> immediate polls do not re-arm.
     for _ in range(3):
         assert await contract_drain.holds_work(agent) is True
@@ -1907,13 +1961,13 @@ async def test_c55_holds_work_does_not_restart_wind_down_for_deferred_result_or_
     # NATS recovers and the next retry backoff elapses -> re-arms, publishes handback, logs drained,
     # and holds_work becomes False!
     bridge.send_task_handback = AsyncMock(return_value=SimpleNamespace(published=True))
-    agent._lease_loss_wind_down.finished_at_monotonic -= (
+    agent.protocol1.lease_loss_wind_down.finished_at_monotonic -= (
         contract_drain._deferred_handback_retry_delay_seconds(1) + 1.0
     )
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="test.c55"):
         assert await contract_drain.holds_work(agent) is True
-        await asyncio.wait_for(agent._lease_loss_wind_down.task, timeout=3.0)
+        await asyncio.wait_for(agent.protocol1.lease_loss_wind_down.task, timeout=3.0)
     assert start_calls == 4
     assert inbox.messages == []
     assert await contract_drain.holds_work(agent) is False
@@ -2107,11 +2161,14 @@ async def test_c57_con2_interleaved_task_steer_during_admit_request_is_applied(
         is_team_lead=False,
         named_agent_type="Researcher",
         task_manager=tm,
-        _handle_task_request=_slow_handle_request,
-        _logger=logging.getLogger("test.c57.con2"),
+        handle_task_request=_slow_handle_request,
+        logger=logging.getLogger("test.c57.con2"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     bridge = _make_bridge_for(worker, "team_con2", runtime="rt_w1")
-    worker._protocol1_work_bridge = bridge
+    worker.protocol1.work_bridge = bridge
 
     decoded_req = _make_decoded_req("t_con2")
     req_adm = _make_admission("agent:team_con2:worker_1", "msg_req_con2", tag="req_con2")
@@ -2166,7 +2223,10 @@ async def test_c57_con4_interleaved_task_stop_races_register_awaiting_no_claim_s
 ) -> None:
     """Interleaving handle_task_stop against register_awaiting_task under shared lock prevents claim emission."""
     from custom_agents.control_runtime import register_protocol1_stop_executor_hook
-    from custom_agents.protocol1_control_work import DecodedTaskStop, Protocol1ControlCoordinator
+    from custom_agents.protocol1_control_work import (
+        DecodedTaskStop,
+        Protocol1ControlCoordinator,
+    )
 
     register_protocol1_stop_executor_hook()
 
@@ -2220,9 +2280,13 @@ async def test_c57_con4_interleaved_task_stop_races_register_awaiting_no_claim_s
         id="worker_1",
         team_id="team_con4",
         task_manager=tm,
-        _protocol1_work_bridge=None,
-        _protocol1_custody_coordinator=custody,
-        _logger=logging.getLogger("test.c57.con4"),
+        protocol1=AgentProtocol1Collaborators(
+            work_bridge=None,
+            custody_coordinator=custody,
+        ),
+        logger=logging.getLogger("test.c57.con4"),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     decoded_stop = DecodedTaskStop(
         task_id="t_con4",
@@ -2311,13 +2375,15 @@ async def test_c57_f11_task_request_while_winding_down_defers_and_inbox_ready_fa
         named_agent_type="Researcher",
         task_manager=tm,
         deferred_inbox=SimpleNamespace(messages=[]),
-        _handle_task_request=AsyncMock(),
-        _lease_loss_wind_down=LeaseLossWindDown(
+        handle_task_request=AsyncMock(),
+        protocol1=AgentProtocol1Collaborators(lease_loss_wind_down=LeaseLossWindDown(
             evidence=WorkerLeaseLossEvidenceV1(launch_id="l1", lease_lost_at_utc=NOW, reason="draining"),
             deadline=NOW + timedelta(minutes=30),
             exit_on_complete=False,
-        ),
-        _logger=logging.getLogger("test.c57.f11"),
+        )),
+        logger=logging.getLogger("test.c57.f11"),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     assert is_winding_down(worker) is True
 
@@ -2338,7 +2404,7 @@ async def test_c57_f11_task_request_while_winding_down_defers_and_inbox_ready_fa
         await bridge._on_task_request(decoded_req, adm)
     assert exc_info.value.reason == "agent_draining_or_winding_down"
     assert tm.get_task_info("t_wd_reject") is None
-    worker._handle_task_request.assert_not_awaited()
+    worker.handle_task_request.assert_not_awaited()
     await bridge.custody_coordinator.close()
 
 
@@ -2353,7 +2419,10 @@ async def test_c57_f1_all_failure_paths_preserve_custody_token_2(
 ) -> None:
     """lease_loss_wind_down, subtask_watchdog_runtime (both sites), and runtime_recovery preserve custody_token=2."""
     from custom_agents import subtask_watchdog_runtime
-    from custom_agents.lease_loss_wind_down import LeaseLossWindDown, _send_wind_down_error_response
+    from custom_agents.lease_loss_wind_down import (
+        LeaseLossWindDown,
+        _send_wind_down_error_response,
+    )
     from custom_agents.runtime_recovery import discard_runtime_state_for_team_change
     from custom_agents.subtask_watchdog_runtime import (
         _fail_subtask_and_reconcile_parent,
@@ -2362,7 +2431,11 @@ async def test_c57_f1_all_failure_paths_preserve_custody_token_2(
 
     monkeypatch.setattr(subtask_watchdog_runtime, "schedule_pending_work", lambda _ag: None)
     from custom_messages.contracts.task_v1 import TaskQuery
-    from custom_messages.enums import ProgressState, TaskHistoryImportance, TaskHistoryType
+    from custom_messages.enums import (
+        ProgressState,
+        TaskHistoryImportance,
+        TaskHistoryType,
+    )
 
     # 1. lease_loss_wind_down._send_wind_down_error_response with custody_token=2
     settings = _sqlite(tmp_path, "c57_f1.db")
@@ -2386,8 +2459,11 @@ async def test_c57_f1_all_failure_paths_preserve_custody_token_2(
     wd_agent = SimpleNamespace(
         id="w1",
         task_manager=tm,
-        _logger=logging.getLogger("test.c57.f1.wd"),
-        _send_task_error_response=_cap_wd,
+        logger=logging.getLogger("test.c57.f1.wd"),
+        send_task_error_response=_cap_wd,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     wd_state = LeaseLossWindDown(
         evidence=WorkerLeaseLossEvidenceV1(launch_id="l1", lease_lost_at_utc=NOW, reason="lost"),
@@ -2433,14 +2509,21 @@ async def test_c57_f1_all_failure_paths_preserve_custody_token_2(
         team_id="team_f1",
         named_agent_type="Researcher",
         task_manager=tm,
-        _logger=logging.getLogger("test.c57.f1.wdog"),
-        _conversation_summary_generator=None,
-        _conversation_compactor=None,
-        _conversation_artifact_offloader=None,
-        _notify_context_after_turn=AsyncMock(),
-        _send_task_error_response=_cap_wdog,
-        _finalize_conversation_turn=AsyncMock(),
-        _conversation_store=None,
+        logger=logging.getLogger("test.c57.f1.wdog"),
+        notify_context_after_turn=AsyncMock(),
+        send_task_error_response=_cap_wdog,
+        finalize_conversation_turn=AsyncMock(),
+        stores=AgentStoreRegistry(
+            conversation_summary_generator=None,
+            conversation_compactor=None,
+            conversation_artifact_offloader=None,
+            conversation_store=None,
+        ),
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     await _fail_subtask_and_reconcile_parent(
         wdog_agent,
@@ -2486,17 +2569,14 @@ async def test_c57_f1_all_failure_paths_preserve_custody_token_2(
     wdog_agent.task_query_timeout_seconds = 60.0
     wdog_agent._task_query_timeout_seconds = 60.0
     wdog_agent.delegated_subtask_timeout_seconds = 60.0
-    wdog_agent._parse_iso_timestamp = lambda raw: (
-        datetime.fromisoformat(str(raw).replace("Z", "+00:00")) if raw else None
-    )
     wdog_agent._active_tasks = set()
-    wdog_agent._owned_tasks = set()
-    wdog_agent._running_turns = {}
+    wdog_agent.pending_work.owned_tasks = set()
+    wdog_agent.turn_execution.running_turns = {}
     wdog_agent._active_turn_registry = None
-    wdog_agent._execution_lanes = SimpleNamespace(held_lanes=lambda: ())
+    wdog_agent.turn_execution.execution_lanes = SimpleNamespace(held_lanes=lambda: ())
     wdog_agent.schedule_workers = {}
-    wdog_agent._should_exit = asyncio.Event()
-    wdog_agent._pending_work_task = None
+    wdog_agent.should_exit = asyncio.Event()
+    wdog_agent.pending_work.task = None
     wdog_agent._pending_work_needed = False
     wdog_agent._process_pending_work_loop = AsyncMock()
     wdog_tokens.clear()
@@ -2522,10 +2602,12 @@ async def test_c57_f1_all_failure_paths_preserve_custody_token_2(
         id="w1",
         team_id="team_new",
         task_manager=tm,
-        _logger=logging.getLogger("test.c57.f1.rec"),
-        _finalize_conversation_turn=AsyncMock(),
-        _send_task_error_response=_cap_rec,
-        _protocol1_work_bridge=None,
+        logger=logging.getLogger("test.c57.f1.rec"),
+        finalize_conversation_turn=AsyncMock(),
+        send_task_error_response=_cap_rec,
+        protocol1=AgentProtocol1Collaborators(work_bridge=None),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     await discard_runtime_state_for_team_change(rec_agent, previous_team_id="team_old")
     assert rec_tokens == [2]
@@ -2561,7 +2643,10 @@ async def test_c57_f12_handle_task_handback_defers_when_parent_takeover_pending(
         is_team_lead=True,
         named_agent_type="TeamArchitect",
         task_manager=tm,
-        _logger=logging.getLogger("test.c57.f12p"),
+        logger=logging.getLogger("test.c57.f12p"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     bridge = _make_bridge_for(lead_agent, "team_f12p", runtime="rt_lead")
     assert bridge.custody_coordinator is not None
@@ -2816,8 +2901,11 @@ async def test_c57_f23_runtime_handback_lock_serializes_concurrent_processing(
         team_id="team_f23_lock",
         is_team_lead=True,
         task_manager=tm,
-        _schedule_store=None,
-        _logger=logging.getLogger("test.c57.f23"),
+        logger=logging.getLogger("test.c57.f23"),
+        stores=AgentStoreRegistry(schedule_store=None),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     t1 = asyncio.create_task(whr._process_safely(lead, repo, hb))
@@ -3257,9 +3345,11 @@ async def test_c61_escalation_notify_target_reuses_custody_repo_off_event_loop(
         name="Lead",
         team_id="team_c61",
         is_team_lead=True,
-        _protocol1_work_bridge=SimpleNamespace(team_custody_repo=repo),
+        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(team_custody_repo=repo)),
         task_manager=SimpleNamespace(storage_settings=settings),
-        _logger=logging.getLogger("test.c61"),
+        logger=logging.getLogger("test.c61"),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     hb_rec = _make_hb_record(
         "hb_c61", "team_c61", "t_c61", from_agent="agent_internal", response_routing_key="agent_internal"

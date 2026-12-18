@@ -135,3 +135,49 @@ def test_procedures_arrive_only_while_their_handler_is_unchanged(tmp_path: Path)
         assert reason in record.reason
         written = resolve_installed_permission_paths(target).installed / f"{definition_id}.json"
         assert written.is_file() is (expected is RecordOutcome.IMPORT)
+
+
+def test_mcp_v1_export_imports_supported_transports_and_refuses_retired_legacy_sse(tmp_path: Path) -> None:
+    """MCP transfer v1 -> v2 carries streamable_http connections and refuses retired legacy_sse records."""
+
+    from mcp_control.registry import MCPConnectionStore, reconcile_instance_mcp_connections, resolve_mcp_connection_paths
+    from team_transfer.integrations import McpKind, McpRecordV1
+    from team_transfer.sections import SectionExport, SectionFiles
+
+    path, config = new_instance(tmp_path, "alpha", "team_a")
+    config.mcp.static_reconciliation.upgrade_mode = "grandfather_current"
+    config.agent.external_mcp_servers = [DOCS]
+    config.save(path)
+    [active] = reconcile_instance_mcp_connections(config)
+
+    legacy_doc = active.model_dump(mode="json", exclude_none=True)
+    legacy_doc["connection_id"] = "mcp_conn_legacy_sse_0001"
+    legacy_doc["descriptor"]["connection_name"] = "legacy_crawl"
+    legacy_doc["descriptor"]["transport"] = "legacy_sse"
+
+    class ExportedAsV1(McpSection):
+        schema_version = 1
+
+        def export(self, source: Any, files: SectionFiles) -> SectionExport:
+            exported = super().export(source, files)
+            records = list(exported.records)
+            records.append(
+                McpRecordV1(
+                    kind=McpKind.CONNECTION,
+                    record_id="mcp_conn_legacy_sse_0001",
+                    document=legacy_doc,
+                ).model_dump(mode="json")
+            )
+            return SectionExport(records=records)
+
+    plan, target = _transfer(
+        tmp_path,
+        path,
+        (SettingsSection(), ExportedAsV1()),
+        (SettingsSection(), McpSection()),
+    )
+    outcomes = {record.key: record for record in plan.records if record.section == "mcp"}
+    assert outcomes[f"connection/{active.connection_id}"].outcome is RecordOutcome.IMPORT
+    assert outcomes["connection/mcp_conn_legacy_sse_0001"].outcome is RecordOutcome.REFUSED
+    store = MCPConnectionStore(resolve_mcp_connection_paths(target))
+    assert [record.connection_id for record in store.list_records()] == [active.connection_id]

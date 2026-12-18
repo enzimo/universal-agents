@@ -19,6 +19,10 @@ from custom_agents.conversation_compaction.heuristic_compactor import (
 from custom_agents.conversation_compaction.llm_compactor import (
     LLMSummarizingConversationCompactor,
 )
+from custom_agents.agent_runtime_state import (
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+)
 from custom_agents.conversation_store import (
     MAX_CONTEXT_EPOCHS_PER_CONVERSATION,
     ConversationStore,
@@ -625,8 +629,10 @@ def test_manual_compact_conversation_context_uses_after_turn_index_and_compact_m
         team_id="team_1",
         authorization_config={"enabled": False},
         test_task_id="task_manual_current",
-        _conversation_store=store,
-        _conversation_compactor=compactor,
+        stores=AgentStoreRegistry(
+            conversation_store=store,
+            conversation_compactor=compactor,
+        ),
         task_manager=SimpleNamespace(
             operations_runtime=TaskOperationRuntime(),
             get_task_info=lambda tid: current_task_info if tid == "task_manual_current" else None,
@@ -1159,9 +1165,9 @@ def test_turn_overflow_compaction_helper_notifies_once_via_turn_executor(tmp_pat
     agent = SimpleNamespace(
         id="lead",
         name="Nova",
-        _logger=logging.getLogger("test"),
+        logger=logging.getLogger("test"),
         task_manager=SimpleNamespace(operations_runtime=TaskOperationRuntime()),
-        _context_engine=SimpleNamespace(conversation_store=store),
+        strands_runtime=AgentStrandsRuntimeState(context_engine=SimpleNamespace(conversation_store=store)),
         publish=publish,
         team_comms=SimpleNamespace(send_message=publish),
     )

@@ -71,7 +71,9 @@ class _FakeAgent:
     def __init__(
         self, conversation_store: ConversationStore, canonical_user_id: str = OWNER_A
     ) -> None:
-        self._conversation_store = conversation_store
+        from custom_agents.agent_runtime_state import AgentStoreRegistry
+
+        self.stores = AgentStoreRegistry(conversation_store=conversation_store)
         self.task_manager = _FakeTaskManager(canonical_user_id)
         self.task_manager.storage_settings = resolve_storage_settings(
             {"backend": "sqlite", "sqlite": {"path": str(conversation_store._db_path)}}

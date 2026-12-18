@@ -25,11 +25,15 @@ from strands import Agent, tool
 from strands.hooks import BeforeToolCallEvent
 from strands.models.model import Model
 
-from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents.activity_callbacks import ActivityPhaseCallbackHandler
 from custom_agents.activity_client import (
     ActivityCollectorClient,
     ActivityCollectorClientSettings,
+)
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
 )
 from custom_agents.otel_runtime import (
     GEN_AI_REDACT_OPT_IN_ENTRY,
@@ -73,8 +77,9 @@ from custom_messages.enums import (
     TaskActivityType,
 )
 from custom_tools.runtime_context import task_work
-from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
+from runtime_settings.instance_config import GatewayInstanceConfig
 from tests.telemetry_support import RunningTelemetryCollector
+from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures"
@@ -437,6 +442,9 @@ async def test_real_strands_agent_streaming_tool_call_unifies_proposed_allowed_s
         team_id="team_real",
         named_agent_type="ResearchAgent",
         task_manager=tm,
+        logger=logging.getLogger("test.telemetry.worker"),
+        turn_execution=AgentTurnExecutionState(),
+        protocol1=AgentProtocol1Collaborators(),
         emit_telemetry_action=captured_actions.append,
     )
     hook = AccessDecisionHook(ua_agent)
@@ -538,6 +546,9 @@ async def test_access_hook_emits_proposed_and_failed_for_unknown_tool_and_earlie
         team_id="team_real",
         named_agent_type="ResearchAgent",
         task_manager=tm,
+        logger=logging.getLogger("test.telemetry.worker"),
+        turn_execution=AgentTurnExecutionState(),
+        protocol1=AgentProtocol1Collaborators(),
         emit_telemetry_action=captured.append,
     )
     hook = AccessDecisionHook(ua_agent)
@@ -691,6 +702,9 @@ async def test_concurrent_sibling_tool_calls_both_keep_completed_records(
         team_id="team_real",
         named_agent_type="ResearchAgent",
         task_manager=tm,
+        logger=logging.getLogger("test.telemetry.worker"),
+        turn_execution=AgentTurnExecutionState(),
+        protocol1=AgentProtocol1Collaborators(),
         emit_telemetry_action=captured.append,
     )
     hook = AccessDecisionHook(ua_agent)
@@ -881,8 +895,8 @@ async def test_llm_turn_executor_guards_prep_errors_and_emits_one_record_per_inv
         debug={},
         context_engine={},
         inner_loop_context={},
-        _strands_agent=fake_model,
-        _logger=logging.getLogger("test.turn.c84_c88"),
+        strands_runtime=AgentStrandsRuntimeState(strands_agent=fake_model),
+        logger=logging.getLogger("test.turn.c84_c88"),
         emit_telemetry_turn=emitted_turns.append,
         resolve_telemetry_context=_boom_context,
         emit_activity_event=lambda **_kw: None,
@@ -1723,6 +1737,8 @@ async def test_access_hook_telemetry_prep_fault_never_blocks_allowed_or_refused_
         named_agent_type="ResearchAgent",
         team_id="team_guard",
         task_manager=None,
+        turn_execution=AgentTurnExecutionState(),
+        protocol1=AgentProtocol1Collaborators(),
         _activity_client=None,
     )
     hook = AccessDecisionHook(fake_agent)
@@ -1871,7 +1887,10 @@ async def test_f7_failover_requeue_emits_telemetry_uses_selection_reason_and_doe
         ProviderFailoverRequeued,
     )
     from custom_agents.sdk.strands.turn import LLMTurnExecutor, _TurnState
-    from custom_agents.telemetry_capture import TelemetryCaptureSettings, TelemetryContext
+    from custom_agents.telemetry_capture import (
+        TelemetryCaptureSettings,
+        TelemetryContext,
+    )
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 
     emitted: list[dict] = []

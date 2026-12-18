@@ -14,8 +14,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from pydantic import ValidationError
 
-from runtime_settings.instance_config import GatewayInstanceConfig
 from config_loader import resolve_agent_type_settings
+from custom_agents import turn_action_outbox_runtime
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentWorkerPoolState,
+)
 from custom_agents.protocol1_delegation import (
     build_delegated_task_request_body,
     build_task_progress_body,
@@ -82,14 +87,14 @@ from runtime_settings.agents import (
     AgentRuntimeDefaultsSettings,
     AgentRuntimeOverrideSettings,
 )
+from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.runtime_state_repository import create_runtime_state_repository
 from team_services.team_view import UNREACHABLE_ROSTER_AVAILABILITIES
-from ua_kernel.transfer.format import SectionDocumentV1
 from team_transfer.sections import upgrade_records
 from team_transfer.settings import SettingsSection
 from tests.task_work_support import TurnHost, bind_task
-from custom_agents import turn_action_outbox_runtime
+from ua_kernel.transfer.format import SectionDocumentV1
 
 
 def test_cutoff_waiting_rule_defaults_and_projection(tmp_path: Path) -> None:
@@ -477,6 +482,8 @@ def _make_watchdog_harness(
         async with lanes.hold(lane):
             yield
 
+    from custom_agents.agent_runtime_state import AgentStoreRegistry
+
     host_kw: dict[str, Any] = {
         "id": lead_id,
         "name": lead_id,
@@ -484,13 +491,12 @@ def _make_watchdog_harness(
         "is_team_lead": True,
         "task_manager": manager,
         "agent_settings": {"unreachable_overdue_seconds": overdue_seconds},
-        "_logger": logging.getLogger(f"{lead_id}-test"),
+        "logger": logging.getLogger(f"{lead_id}-test"),
+        "stores": AgentStoreRegistry(agent_state_store=agent_state_store),
     }
-    if agent_state_store is not None:
-        host_kw["_agent_state_store"] = agent_state_store
     agent = TurnHost(**host_kw)
-    agent._execution_lanes = lanes
-    agent._execution_scope = _scope
+    agent.turn_execution.execution_lanes = lanes
+    agent.execution_scope = _scope
 
     resumed_calls: list[tuple[str, str]] = []
     if monkeypatch is not None:
@@ -1029,7 +1035,9 @@ async def test_send_delegated_task_request_path_propagates_deadline_and_persists
         id="lead-1",
         team_id="team-cut",
         agent_settings={"cutoff_deadline_action": "stop"},
-        _protocol1_work_bridge=bridge,
+        protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     handled = await dispatch_agent_protocol1_outbound(
@@ -1216,13 +1224,23 @@ async def test_reachability_uncaught_up_and_missing_roster_and_heartbeat_fallbac
             ),
         ),
     )
+    from custom_agents.agent_runtime_state import (
+        AgentStoreRegistry,
+        AgentTurnExecutionState,
+    )
+
     agent = SimpleNamespace(
         id="lead-1",
         team_id="team-cut",
         is_team_lead=True,
         task_manager=SimpleNamespace(runtime_state_store=repo),
         agent_settings={"unreachable_overdue_seconds": 86_400},
-        _logger=logging.getLogger("c14-test"),
+        stores=AgentStoreRegistry(),
+        turn_execution=AgentTurnExecutionState(),
+        logger=logging.getLogger("c14-test"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     # 1. Uncaught-up TeamViewReader -> NO false unreachable_since.
@@ -1241,7 +1259,7 @@ async def test_reachability_uncaught_up_and_missing_roster_and_heartbeat_fallbac
 
     # 3. Missing TeamViewReader falls back to local AgentStateStore stale heartbeat -> marks unreachable!
     stale_status = _make_agent_status("team-cut", "remote-worker")
-    agent._agent_state_store = SimpleNamespace(get_by_id=lambda aid: stale_status if aid == "remote-worker" else None)
+    agent.stores.agent_state_store = SimpleNamespace(get_by_id=lambda aid: stale_status if aid == "remote-worker" else None)
     await evaluate_subtask_standins(agent, now=T0 + timedelta(hours=1), team_view_reader=None)
     lbl3 = _get_subtask(ledger, "root-c14", "sub-c14")
     assert lbl3.metadata["standin_state"] == STANDIN_STATE_UNREACHABLE
@@ -1287,7 +1305,7 @@ async def test_turn_action_outbox_delegation_populates_deadline_and_inherits_par
 
     with (
         patch("custom_agents.strands_agent.Agent"),
-        patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=MagicMock()),
+        patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=MagicMock()),
     ):
         agent: Any = UniversalAgent(  # type: ignore[no-untyped-call]
             id="lead-c11",
@@ -1301,7 +1319,7 @@ async def test_turn_action_outbox_delegation_populates_deadline_and_inherits_par
         )
     agent.named_agent_type_queue_map["WebResearchAgent"] = "team-c11_WebResearchAgent"
     agent.team_comms = SimpleNamespace(send_message=AsyncMock(return_value=1))
-    agent._protocol1_work_bridge = bridge
+    agent.protocol1.work_bridge = bridge
 
     model_decision = ModelAgentTurnDecision(
         actions=[

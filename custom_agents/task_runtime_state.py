@@ -14,7 +14,10 @@ from collections import deque
 from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field, fields, replace
 from enum import StrEnum
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
+
+if TYPE_CHECKING:
+    from custom_messages.enums import ProgressState
 
 from custom_messages.contracts.runtime_snapshot_v3 import PlanStepTaskLink, RecoverablePauseRecord, RecoveryTaskLink, RuntimeMailboxEventRecord, TaskRuntimeLeaseRecord, TaskStateProjectionRecord, TaskTerminalizationRecord, TurnActionBatchRecord, TurnActionOutboxRecord
 from custom_agents.task_records import TaskInfo
@@ -273,6 +276,142 @@ class RuntimeOwnerIdentity:
     owner_agent_name: Optional[str] = None
     team_id: Optional[str] = None
     owner_named_agent_type: Optional[str] = None
+
+
+DEFAULT_ARCHIVED_LINEAGE_CACHE_SIZE = 1024
+
+_CALLBACK_LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(slots=True, repr=False)
+class TaskLifecycleCallbackRegistry:
+    """In-process task lifecycle callbacks owned by a TaskManager instance (C11)."""
+
+    # Called once after a task is archived to completed_tasks and before it is
+    # removed from memory (``add_task_archive_callback``).
+    _archive_callbacks: list[Callable[[str, str], None]] = field(default_factory=list)
+    # Called once when protocol 1 custody first confirms for a task
+    # (``add_task_custody_confirmed_callback``).
+    _custody_confirmed_callbacks: list[Callable[[str], None]] = field(default_factory=list)
+    # Called for successful terminal transitions.
+    _terminal_callbacks: list[Callable[[str, ProgressState, str], None]] = field(default_factory=list)
+    # Called for a task another agent took over, before it is dropped
+    # (``add_task_release_callback``).
+    _release_callbacks: list[Callable[[str, Optional[str]], None]] = field(default_factory=list)
+
+    def add_archive_callback(self, callback: Callable[[str, str], None]) -> None:
+        if callback not in self._archive_callbacks:
+            self._archive_callbacks.append(callback)
+
+    def clear_archive_callbacks(self) -> None:
+        self._archive_callbacks.clear()
+
+    def run_archive_callbacks(
+        self, task_id: str, status: str, *, logger: logging.Logger | None = None
+    ) -> None:
+        active_logger = logger or _CALLBACK_LOGGER
+        for callback in tuple(self._archive_callbacks):
+            try:
+                callback(task_id, status)
+            except Exception:
+                # The archive row is already committed; finished-task recovery catches missed callbacks.
+                active_logger.exception(
+                    "Task archive callback failed. event=task_archive_callback_failed task_id=%s status=%s",
+                    task_id,
+                    status,
+                )
+
+    def add_custody_confirmed_callback(self, callback: Callable[[str], None]) -> None:
+        if callback not in self._custody_confirmed_callbacks:
+            self._custody_confirmed_callbacks.append(callback)
+
+    def clear_custody_confirmed_callbacks(self) -> None:
+        self._custody_confirmed_callbacks.clear()
+
+    def run_custody_confirmed_callbacks(
+        self, task_id: str, *, logger: logging.Logger | None = None
+    ) -> None:
+        active_logger = logger or _CALLBACK_LOGGER
+        for callback in tuple(self._custody_confirmed_callbacks):
+            try:
+                callback(task_id)
+            except Exception:
+                # Custody is already confirmed and persisted; periodic recovery will retry.
+                active_logger.exception(
+                    "Task custody-confirmed callback failed. event=task_custody_confirmed_callback_failed task_id=%s",
+                    task_id,
+                )
+
+    def add_terminal_callback(self, callback: Callable[[str, ProgressState, str], None]) -> None:
+        if callback not in self._terminal_callbacks:
+            self._terminal_callbacks.append(callback)
+
+    def clear_terminal_callbacks(self) -> None:
+        self._terminal_callbacks.clear()
+
+    def run_terminal_callbacks(
+        self, task_id: str, state: ProgressState, timestamp: str, *, logger: logging.Logger | None = None
+    ) -> None:
+        active_logger = logger or _CALLBACK_LOGGER
+        state_label = state.value if hasattr(state, "value") else state
+        for callback in tuple(self._terminal_callbacks):
+            try:
+                callback(task_id, state, timestamp)
+            except Exception:
+                active_logger.exception(
+                    "Task terminal callback failed. event=task_terminal_callback_failed task_id=%s state=%s",
+                    task_id,
+                    state_label,
+                )
+
+    def add_release_callback(self, callback: Callable[[str, Optional[str]], None]) -> None:
+        if callback not in self._release_callbacks:
+            self._release_callbacks.append(callback)
+
+    def clear_release_callbacks(self) -> None:
+        self._release_callbacks.clear()
+
+    def run_release_callbacks(
+        self,
+        task_id: str,
+        reason: str | None,
+        *,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        active_logger = logger or _CALLBACK_LOGGER
+        for callback in tuple(self._release_callbacks):
+            try:
+                callback(task_id, reason)
+            except Exception:
+                # The task is still dropped: its new holder runs it.
+                active_logger.exception(
+                    "Task release callback failed. event=task_release_callback_failed task_id=%s reason=%s",
+                    task_id,
+                    reason,
+                )
+
+
+@dataclass(slots=True, repr=False)
+class ArchivedLineageCache:
+    """Bounded in-process cache of archive row ids for skipped duplicate archives (not persisted)."""
+
+    maxsize: int = DEFAULT_ARCHIVED_LINEAGE_CACHE_SIZE
+    _entries: dict[str, str] = field(default_factory=dict)
+
+    def remember(self, task_id: str, archive_id: str) -> None:
+        """Record ``archive_id`` for ``task_id`` and evict the oldest entry past ``maxsize``."""
+        self._entries.pop(task_id, None)
+        self._entries[task_id] = archive_id
+        while len(self._entries) > self.maxsize:
+            self._entries.pop(next(iter(self._entries)))
+
+    def lookup(self, task_id: str) -> str | None:
+        """Return the remembered ``archive_id`` for ``task_id``, if any."""
+        archive_id = self._entries.get(task_id)
+        return archive_id if isinstance(archive_id, str) and archive_id else None
+
+    def __len__(self) -> int:
+        return len(self._entries)
 
 
 @dataclass(frozen=True)

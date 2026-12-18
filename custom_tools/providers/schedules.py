@@ -93,11 +93,11 @@ from ua_kernel.provider_contract import ToolProvider
 from custom_tools.tool_results import failed
 from custom_agents.pending_work_runtime import wake_scheduler
 from custom_tools.call_arg_rules import parse_bool_arg
+from custom_agents.agent_coroutine_runtime import run_agent_coroutine
 from custom_tools.providers._runtime import (
     _get_current_task_info,
     _link_to_objective,
     _objective_to_link,
-    _run_agent_coroutine,
     _schedule_store,
 )
 from custom_tools.providers._user_scope import _private_user_scope
@@ -140,7 +140,7 @@ def _system_work_schedule_id(agent: "UniversalAgent", schedule_id: str, *, actio
     ``schedule_id`` means that schedule.
     """
 
-    store = getattr(agent, "_schedule_store", None)
+    store = agent.stores.schedule_store
     try:
         context = verified_task_context(agent)
     except RuntimeError:  # no task storage, so nothing is verified
@@ -429,7 +429,7 @@ def _report_schedule_mutation_to_manager(
         ),
     )
     try:
-        _run_agent_coroutine(
+        run_agent_coroutine(
             agent,
             team_comms.send_message(message=envelope, routing_key=routing_key),
         )

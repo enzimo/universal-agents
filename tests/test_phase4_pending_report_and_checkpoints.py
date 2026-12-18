@@ -5,6 +5,7 @@ checkpoints + periodic task.progress (<= 5m), and cut-off deadline partial-resul
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,12 +15,22 @@ import pytest
 from strands.hooks import AfterToolCallEvent, BeforeToolCallEvent, HookRegistry
 
 from custom_agents.access_runtime import ACCESS_HOOK_ORDER, AccessDecisionHook
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.pending_report_runtime import (
     CUSTODY_WINDOW_EXPIRED_HOLD_NOTE,
     PendingReportRuntime,
     is_custody_window_expired,
 )
-from custom_agents.protocol1_work import AgentProtocol1WorkBridge, build_task_result_body
+from custom_agents.protocol1_work import (
+    AgentProtocol1WorkBridge,
+    build_task_result_body,
+)
 from custom_agents.runtime_state_store import RuntimeStateStore
 from custom_agents.work_ledger import WorkLedger
 from custom_agents.worker_steering_hold import (
@@ -33,12 +44,12 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.models import TaskProgressBody, TaskResultBody
 from custom_tools.runtime_context import task_work
 from custom_transport.protocol1.blobs import BlobError, BlobOwner, sha256_unpadded
-from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.host_keys import HostKeys
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.work_blobs import fetch_checkpoint_blob
-from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from storage.config import SqliteStorageSettings, StorageSettings
+from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from tests import message_contract_support as fixtures
 
 INSTALLATION = "install_example"
@@ -327,9 +338,12 @@ async def test_custody_window_expiry_holds_outward_actions_pre_access_with_zero_
         id="worker_1",
         task_manager=tm,
         _clock=clock,
-        _worker_hold_registry=reg,
+        turn_execution=AgentTurnExecutionState(worker_hold_registry=reg),
         _work_ledger=ledger,
         _pending_report_runtime=pending_runtime,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     access_calls: list[str] = []
@@ -435,7 +449,7 @@ async def test_custody_window_expiry_holds_outward_actions_pre_access_with_zero_
     tm.get_task_info("sub_conn_d51").custody_window = dict(connected_window)
     proc_host = object.__new__(AgentProcessHost)
     proc_host.host = cast(Any, SimpleNamespace(last_host_record_at=clock.now, nc=SimpleNamespace(is_connected=True)))
-    agent._agent_host = proc_host
+    agent.protocol1.agent_host = proc_host
     with task_work("sub_conn_d51"):
         # Fresh host record (10s old < 120s) -> outward tool allowed.
         clock.advance(10)
@@ -488,10 +502,13 @@ async def test_post_access_in_flight_outward_tracking_skips_refused_and_reconcil
     agent = SimpleNamespace(
         id="worker_1",
         _clock=clock,
-        _worker_hold_registry=reg,
+        turn_execution=AgentTurnExecutionState(worker_hold_registry=reg),
         _work_ledger=ledger,
         _pending_report_runtime=pending_runtime,
         task_manager=None,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     allow_flag = {"allowed": False}
@@ -642,7 +659,9 @@ async def test_post_access_in_flight_outward_tracking_skips_refused_and_reconcil
         await hooks.invoke_callbacks_async(crash_before)
 
     # Fresh runtime + agent on same SQLite DB invokes production reconcile_task_in_flight_on_recovery (C23)!
-    from custom_agents.pending_report_runtime import reconcile_task_in_flight_on_recovery
+    from custom_agents.pending_report_runtime import (
+        reconcile_task_in_flight_on_recovery,
+    )
 
     restarted_ledger = WorkLedger(repository=store, team_id=TEAM, owner_agent_id="worker_1")
     restarted_agent = SimpleNamespace(id="worker_1", _work_ledger=restarted_ledger, _clock=clock)
@@ -889,7 +908,9 @@ async def test_shared_durable_progress_sequence_across_periodic_steering_and_500
     are all accepted by the requester stand-in without any stale drops."""
 
     from custom_agents.work_ledger_effects import build_ledger_effect_changes
-    from custom_agents.worker_steering_hold import send_steering_seen_progress_best_effort
+    from custom_agents.worker_steering_hold import (
+        send_steering_seen_progress_best_effort,
+    )
     from custom_messages.contracts.routing_v1 import MessageHeader
     from storage.work_ledger_sql import WorkLedgerChanges, WorkLedgerEventAppend
 
@@ -949,7 +970,10 @@ async def test_shared_durable_progress_sequence_across_periodic_steering_and_500
         team_id=TEAM,
         _clock=clock,
         _work_ledger=worker_ledger,
-        _protocol1_work_bridge=bridge,
+        protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
+        turn_execution=AgentTurnExecutionState(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     task_info = SimpleNamespace(
         task=Task(task_id="sub_c25", task_type=MessageMetaType.REQUEST, problem_statement="Work"),
@@ -1072,7 +1096,10 @@ async def test_production_cutoff_pass_checkpoints_deadlines_assumption_tool_and_
 
     register_protocol1_steering_hooks()
     from custom_agents.pending_report_runtime import run_holder_cutoff_pass
-    from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
+    from custom_agents.protocol1_control_work import (
+        DecodedTaskSteer,
+        apply_protocol1_task_steer,
+    )
     from custom_agents.task_manager import TaskManager
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
     from custom_messages.enums import RequesterType
@@ -1155,15 +1182,21 @@ async def test_production_cutoff_pass_checkpoints_deadlines_assumption_tool_and_
         team_settings={"checkpoint_interval_seconds": 120, "cutoff_deadline_action": "partial_result"},
         _clock=clock,
         _work_ledger=ledger,
-        _protocol1_work_bridge=bridge,
-        _agent_host=proc_host,
-        _stop_reasons_by_task_id={},
-        _stop_reply_owner_counts={},
-        _running_turns={},
-        _finalize_conversation_turn=_noop,
-        _logger=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None, error=lambda *a, **k: None, debug=lambda *a, **k: None, exception=lambda *a, **k: None),
+        protocol1=AgentProtocol1Collaborators(
+            work_bridge=bridge,
+            agent_host=proc_host,
+        ),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(
+            stop_reasons_by_task_id={},
+            stop_reply_owner_counts={},
+        ),
+        turn_execution=AgentTurnExecutionState(running_turns={}),
+        strands_runtime=AgentStrandsRuntimeState(),
+        finalize_conversation_turn=_noop,
+        logger=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None, error=lambda *a, **k: None, debug=lambda *a, **k: None, exception=lambda *a, **k: None),
         mid_turn_task_steering_enabled=True,
         paused=True,
+        worker_pool_state=AgentWorkerPoolState(),
     )
 
     # 1. Production @tool record_task_assumption records assumption durably in WorkLedger!
@@ -1259,7 +1292,10 @@ async def test_production_cutoff_pass_checkpoints_deadlines_assumption_tool_and_
 
     # 5. C27 + C28 + C32: Disconnect lasts past 30s grace while a LIVE turn is registered in turn_registry!
     import asyncio as _asyncio
-    from custom_agents.task_terminalization_runtime import finish_unarchived_terminal_tasks
+
+    from custom_agents.task_terminalization_runtime import (
+        finish_unarchived_terminal_tasks,
+    )
     from custom_agents.turn_registry import end_turn, start_turn
 
     turn_started = _asyncio.Event()
@@ -1377,7 +1413,9 @@ async def test_connected_host_record_publish_feeds_last_host_record_at_c26(tmp_p
         id="worker_1",
         task_manager=tm,
         _clock=clock,
-        _agent_host=proc_host,
+        protocol1=AgentProtocol1Collaborators(agent_host=proc_host),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     clock.advance(60)
     assert is_task_custody_window_expired(agent, "sub_h", now=clock.now) is False
@@ -1395,7 +1433,10 @@ async def test_checkpoint_content_dedupe_and_cutoff_progress_coalescing_c29(tmp_
     cut off leaves at most 1 active task.progress outbox row for the task."""
 
     from custom_agents.agent_host import AgentProcessHost
-    from custom_agents.pending_report_runtime import EVENT_CHECKPOINT_RECORDED, run_holder_cutoff_pass
+    from custom_agents.pending_report_runtime import (
+        EVENT_CHECKPOINT_RECORDED,
+        run_holder_cutoff_pass,
+    )
 
     clock = _MutableClock()
     store, ledger = _make_ledger(tmp_path, "c29_dedupe.db")
@@ -1446,8 +1487,12 @@ async def test_checkpoint_content_dedupe_and_cutoff_progress_coalescing_c29(tmp_
         team_settings={"checkpoint_interval_seconds": 300},
         _clock=clock,
         _work_ledger=ledger,
-        _protocol1_work_bridge=bridge,
-        _agent_host=proc_host,
+        protocol1=AgentProtocol1Collaborators(
+            work_bridge=bridge,
+            agent_host=proc_host,
+        ),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     # 1. Ten unchanged passes while connected -> ONLY 1 blob upload and 1 checkpoint_recorded event!
@@ -1497,10 +1542,13 @@ async def test_cutoff_deadline_stop_branch_cancels_turn_archives_and_dedupes_aft
     a duplicate task.result on crash-retry even after >60 unrelated ledger events."""
 
     import asyncio as _asyncio
+
     from custom_agents.agent_host import AgentProcessHost
     from custom_agents.pending_report_runtime import run_holder_cutoff_pass
     from custom_agents.task_manager import TaskManager
-    from custom_agents.task_terminalization_runtime import finish_unarchived_terminal_tasks
+    from custom_agents.task_terminalization_runtime import (
+        finish_unarchived_terminal_tasks,
+    )
     from custom_agents.turn_registry import end_turn, start_turn
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
     from custom_messages.enums import RequesterType
@@ -1567,13 +1615,18 @@ async def test_cutoff_deadline_stop_branch_cancels_turn_archives_and_dedupes_aft
         task_manager=tm,
         _clock=clock,
         _work_ledger=ledger,
-        _protocol1_work_bridge=bridge,
-        _agent_host=proc_host,
-        _stop_reasons_by_task_id={},
-        _stop_reply_owner_counts={},
-        _running_turns={},
-        _finalize_conversation_turn=_noop,
-        _logger=SimpleNamespace(
+        protocol1=AgentProtocol1Collaborators(
+            work_bridge=bridge,
+            agent_host=proc_host,
+        ),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(
+            stop_reasons_by_task_id={},
+            stop_reply_owner_counts={},
+        ),
+        turn_execution=AgentTurnExecutionState(running_turns={}),
+        strands_runtime=AgentStrandsRuntimeState(),
+        finalize_conversation_turn=_noop,
+        logger=SimpleNamespace(
             info=lambda *a, **k: None,
             warning=lambda *a, **k: None,
             error=lambda *a, **k: None,
@@ -1581,6 +1634,7 @@ async def test_cutoff_deadline_stop_branch_cancels_turn_archives_and_dedupes_aft
             exception=lambda *a, **k: None,
         ),
         paused=True,
+        worker_pool_state=AgentWorkerPoolState(),
     )
 
     turn_started = _asyncio.Event()
@@ -1663,7 +1717,10 @@ async def test_steering_rework_storage_failure_does_not_abort_hold_release_or_st
     never aborts hold release or steering_seen delivery."""
 
     import custom_agents.pending_report_runtime as pr_mod
-    from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
+    from custom_agents.protocol1_control_work import (
+        DecodedTaskSteer,
+        apply_protocol1_task_steer,
+    )
     from custom_agents.task_manager import TaskManager
     from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
@@ -1725,11 +1782,14 @@ async def test_steering_rework_storage_failure_does_not_abort_hold_release_or_st
         id="researcher-2",
         team_id=TEAM,
         task_manager=tm,
+        logger=logging.getLogger("test.pending_report.c30"),
         _clock=clock,
-        _worker_hold_registry=reg,
-        _protocol1_work_bridge=bridge,
+        turn_execution=AgentTurnExecutionState(worker_hold_registry=reg),
+        protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
         mid_turn_task_steering_enabled=True,
         paused=True,
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     def _boom(*_a: Any, **_k: Any) -> Any:
@@ -1783,7 +1843,10 @@ async def test_r2_5_r2_7_r2_9_r2_10_digest_rework_action_id_cutoff_isolation_and
     from custom_agents.work_ledger import LABEL_KIND_SUBTASK, LedgerVisibilityScope
     from custom_agents.work_ledger_digest import build_work_ledger_digest
     from custom_agents.worker_steering_hold import is_custody_window_held_tool
-    from runtime_settings.security import SECURITY_LAYER_MODE_BROKER, SECURITY_LAYER_MODE_OPENSHELL
+    from runtime_settings.security import (
+        SECURITY_LAYER_MODE_BROKER,
+        SECURITY_LAYER_MODE_OPENSHELL,
+    )
 
     clock = _MutableClock()
     _store, ledger = _make_ledger(tmp_path, "r2_batch.db")
@@ -1890,10 +1953,14 @@ async def test_r2_5_r2_7_r2_9_r2_10_digest_rework_action_id_cutoff_isolation_and
         team_id=TEAM,
         _clock=clock,
         _pending_report_runtime=rt,
-        _agent_host=SimpleNamespace(is_connected=False, last_host_record_at=BASE_TIME - timedelta(minutes=10)),
-        _protocol1_work_bridge=SimpleNamespace(send_task_progress=_fake_send_progress, _blob_store=None),
+        protocol1=AgentProtocol1Collaborators(
+            agent_host=SimpleNamespace(is_connected=False, last_host_record_at=BASE_TIME - timedelta(minutes=10)),
+            work_bridge=SimpleNamespace(send_task_progress=_fake_send_progress, _blob_store=None),
+        ),
         task_manager=SimpleNamespace(get_task_info=lambda _tid: None),
         checkpoint_interval_seconds=30,
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     clock.advance(120)
     res = await run_holder_cutoff_pass(agent, now=clock.now)

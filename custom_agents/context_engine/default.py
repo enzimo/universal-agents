@@ -388,7 +388,7 @@ class DefaultContextEngine:
             text=team_routing_context,
             priority=30,
             pinned=True,
-            source="UniversalAgent._build_team_routing_prompt_context",
+            source="UniversalAgent.build_team_routing_prompt_context",
         )
 
         team_view_commit: Optional[Callable[[], None]] = None

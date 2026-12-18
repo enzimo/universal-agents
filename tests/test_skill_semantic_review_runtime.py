@@ -222,10 +222,10 @@ def installation(tmp_path, monkeypatch, broker):
 def _use_team_model(agent: Any, team_url: str) -> None:
     """The agent's team model at ``team_url``, and what building a person's model reads from the agent."""
 
-    agent._strands_model = build_strands_model(StrandsModelFactoryConfig(
+    agent.strands_runtime.strands_model = build_strands_model(StrandsModelFactoryConfig(
         provider="litellm", model_id=TEAM_MODEL, litellm_api_base=f"{team_url}/v1", context_window_tokens=64_000))
     agent.model_provider, agent.model_id = "litellm", TEAM_MODEL
-    agent._resolved_context_window_tokens = lambda: 64_000
+    agent.resolved_context_window_tokens = lambda: 64_000
     agent.max_output_tokens = agent.request_timeout_seconds = agent.reasoning_trace_retention_messages = None
     agent.stream_idle_timeout_seconds, agent.model_call_timeout_seconds = 60.0, 120.0
 

@@ -37,12 +37,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Mapping, Optional
 
-from nats.js.api import StreamConfig
 import pytest
+from nats.js.api import StreamConfig
 
 from access_catalog.catalog import load_catalog
 from access_control.action_binding import compute_action_digest
-from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
+from access_control.authority_verifier import (
+    AuthorityTokenVerifier,
+    use_process_verifier,
+)
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
 from access_control.entities import PersonPrincipal, agent_role_resolver
@@ -50,12 +53,18 @@ from access_control.folders import clear_spelling_cache
 from access_control.inbox import StoredAccessInbox
 from access_control.people_directory import PeopleDirectory
 from access_control.requests import AccessRequests
-from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInboxSettings
+from assistant_gateway.access_inbox import (
+    GatewayAccessInbox,
+    GatewayAccessInboxSettings,
+)
 from assistant_gateway.access_setup import MembershipRoles
 from assistant_gateway.application.delivery_projection import ResolvedProtocol1Delivery
-from ua_kernel.gateway_domain.sessions import SessionRecord
-from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge, GatewayTaskAnswerDispatch
+from assistant_gateway.protocol1_work import (
+    GatewayProtocol1WorkBridge,
+    GatewayTaskAnswerDispatch,
+)
 from custom_agents import access_request_runtime, access_runtime
+from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.protocol1_control_work import (
     DecodedAccessDecision,
@@ -89,7 +98,11 @@ from custom_messages.contracts.access_v2 import (
     GrantLifetime,
 )
 from custom_messages.contracts.delivery_v1 import UserNotificationAttachment
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ScheduleManagementClass
@@ -97,20 +110,26 @@ from custom_messages.wire.queues import object_store_stream_config, object_store
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.blobs import BlobOwner, put_blob
 from custom_transport.protocol1.contract_files import transport as contract_transport
-from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.knowledge_blobs import ClientBlobStore
 from custom_transport.protocol1.live import LiveHost, utc_now
-from ua_kernel.instance_layout import InstanceLayout
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 from team_services.access_decisions import TeamAccessDecisionService
 from team_services.access_requests import TeamAccessRequestService
 from team_services.custody import TeamCustodyService
-from team_services.decisions_ahead import serialize_decisions_ahead, validate_decisions_ahead
+from team_services.decisions_ahead import (
+    serialize_decisions_ahead,
+    validate_decisions_ahead,
+)
 from team_services.scheduler import FixedMessageScheduleRunner, SchedulerOperations
 from team_services.team_view import TeamViewTaskWriter
 from team_services.work_inbox import TeamWorkInbox
@@ -137,6 +156,8 @@ from tests.test_live_message_contract import (
     isolated_broker,  # noqa: F401 - pytest fixture
 )
 from tests.test_live_step7b_stops_handbacks import _provision_step7b_topology
+from ua_kernel.gateway_domain.sessions import SessionRecord
+from ua_kernel.instance_layout import InstanceLayout
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats, needs_cedar]
 
@@ -494,8 +515,8 @@ async def _phase4_step4_live_env(
             named_agent_type=LEAD_TYPE,
             is_team_lead=True,
             task_manager=lead_tm,
-            _logger=LOGGER,
-            _protocol1_work_bridge=None,
+            logger=LOGGER,
+            protocol1=AgentProtocol1Collaborators(work_bridge=None),
         )
 
         lead_questions: list[DecodedAgentTaskQuestion] = []
@@ -569,7 +590,7 @@ async def _phase4_step4_live_env(
             person_resolver=_resolve_person,
         )
         lead_bridge._agent_ref = lead_agent  # type: ignore[attr-defined]
-        lead_agent._protocol1_work_bridge = lead_bridge
+        lead_agent.protocol1.work_bridge = lead_bridge
         lead_bridge_box.append(lead_bridge)
         await _run_in_stack(
             stack,

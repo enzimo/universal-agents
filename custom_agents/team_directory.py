@@ -1,7 +1,7 @@
 """An agent's directory of its team, kept from the team's signed agent records.
 
 Each agent keeps who else is on its team in memory: ``known_agents.agent_map`` (id to an
-``AgentStatus`` summary) and ``_agent_id_by_name`` (the name the model and messages use, to
+``AgentStatus`` summary) and ``runtime_housekeeping.agent_id_by_name`` (the name the model and messages use, to
 the id). Presence messages filled them until step 7b; now this process's host reads the
 team's live agents from their records (``custom_transport.protocol1.team_agents``) and
 hands each new view to every agent it runs (``custom_agents.agent_host``), on the agent's
@@ -126,7 +126,7 @@ def sync_directory(agent: Any, view: Mapping[str, TeamAgent]) -> None:
     holders = _name_holders(others)
     # Built whole, then assigned once: a worker thread reading it (query_agent_state) sees the old map or the
     # new one, never an empty one. Callers read the attribute each time; none keeps the dictionary.
-    agent._agent_id_by_name = {name: ids[0] for name, ids in holders.items() if len(ids) == 1}
+    agent.runtime_housekeeping.agent_id_by_name = {name: ids[0] for name, ids in holders.items() if len(ids) == 1}
     _note_ambiguous_names(agent, {name: ids for name, ids in holders.items() if len(ids) > 1})
 
 
@@ -143,20 +143,18 @@ def _name_holders(view: Mapping[str, TeamAgent]) -> dict[str, tuple[str, ...]]:
 def _note_ambiguous_names(agent: Any, ambiguous: dict[str, tuple[str, ...]]) -> None:
     """Log each name two live agents hold, once while it lasts, and when it names one agent again.
 
-    The agent remembers them (``UniversalAgent._ambiguous_team_names``), written only here, on its own loop.
+    The agent remembers them (``UniversalAgent.runtime_housekeeping.ambiguous_team_names``), written only here, on its own loop.
     """
 
     own = str(agent.id)
-    earlier = getattr(agent, "_ambiguous_team_names", None)
-    if earlier is None:  # a stand-in agent; UniversalAgent declares it
-        earlier = agent._ambiguous_team_names = {}
+    earlier = agent.runtime_housekeeping.ambiguous_team_names
     for name, ids in ambiguous.items():
         if earlier.get(name) != ids:
-            agent._logger.warning("[%s] Live agents share a name, so it names none of them until only one is left. "
+            agent.logger.warning("[%s] Live agents share a name, so it names none of them until only one is left. "
                                   "event=team_directory_name_ambiguous agent_id=%s name=%s agent_ids=%s",
                                   own, own, name, ",".join(ids))
     for name in earlier.keys() - ambiguous.keys():
-        agent._logger.info("[%s] A shared name names one agent again. event=team_directory_name_unique agent_id=%s "
+        agent.logger.info("[%s] A shared name names one agent again. event=team_directory_name_unique agent_id=%s "
                            "name=%s", own, own, name)
     earlier.clear()
     earlier.update(ambiguous)
@@ -186,7 +184,7 @@ async def agent_exited(agent: Any, departed: TeamAgent, reason: str) -> None:
     ]
     if not in_its_mailbox:
         return
-    agent._logger.info("[%s] Agent '%s' (%s), which this agent asked for work by name, left for good. "
+    agent.logger.info("[%s] Agent '%s' (%s), which this agent asked for work by name, left for good. "
                        "event=team_agent_left_for_good agent_id=%s departed_agent_id=%s departed_agent_type=%s "
                        "reason=%s subtasks=%s", agent.id, departed.display_name or departed.agent, departed.agent,
                        agent.id, departed.agent, departed.agent_type, reason, len(in_its_mailbox))
@@ -210,7 +208,7 @@ async def check_departed_targets(agent: Any, team_agents: Any) -> None:
     try:
         pending = await task_manager.operations_runtime.run(task_manager.get_pending_subtasks)
     except Exception:
-        agent._logger.exception("[%s] The agent's waiting subtasks could not be read to check them against agents "
+        agent.logger.exception("[%s] The agent's waiting subtasks could not be read to check them against agents "
                                 "that left while it was down; they are left to the subtask watchdog. "
                                 "event=team_exit_recovery_unread agent_id=%s", agent.id, agent.id)
         return
@@ -224,11 +222,11 @@ async def check_departed_targets(agent: Any, team_agents: Any) -> None:
                  or getattr(getattr(subtask_info, "meta", None), "to_agent_name", None) or target)
         untaken.append(_Untaken(subtask_info, target, label, team_agents.departure_reason(target) or ""))
     if not untaken:
-        agent._logger.debug("[%s] No waiting subtask was sent to an agent that left while this agent was down. "
+        agent.logger.debug("[%s] No waiting subtask was sent to an agent that left while this agent was down. "
                             "event=team_exit_recovery_checked agent_id=%s waiting=%s", agent.id, agent.id,
                             len(pending))
         return
-    agent._logger.info("[%s] Subtasks this agent sent by name wait for agents that left for good while it was down. "
+    agent.logger.info("[%s] Subtasks this agent sent by name wait for agents that left for good while it was down. "
                        "event=team_exit_recovery_found agent_id=%s subtasks=%s departed_agent_ids=%s", agent.id,
                        agent.id, len(untaken), ",".join(sorted({item.departed_id for item in untaken})))
     await _fail_untaken(agent, untaken)
@@ -253,7 +251,7 @@ async def _fail_untaken(agent: Any, untaken: list[_Untaken]) -> None:
         try:
             request = await task_manager.operations_runtime.run(task_manager.runtime_operations_coordinator.resolve_root_task_id, task_id)
         except Exception as error:
-            agent._logger.error("[%s] A subtask left in the mailbox of an agent that left for good could not be "
+            agent.logger.error("[%s] A subtask left in the mailbox of an agent that left for good could not be "
                                 "failed (its request could not be read); it is left to the subtask watchdog. "
                                 "event=team_agent_left_subtask_fail_error agent_id=%s subtask_id=%s "
                                 "departed_agent_id=%s", agent.id, agent.id, task_id, item.departed_id, exc_info=error)
@@ -275,7 +273,7 @@ async def _fail_in_order(agent: Any, untaken: list[_Untaken]) -> None:
             parent_task_id = await task_manager.operations_runtime.run(task_manager.get_parent_task_id, task_id)
             if not parent_task_id:
                 continue
-            agent._logger.warning("[%s] A subtask waited in the mailbox of an agent that left for good; it is failed "
+            agent.logger.warning("[%s] A subtask waited in the mailbox of an agent that left for good; it is failed "
                                   "and its parent task goes on. event=team_agent_left_subtask_failed agent_id=%s "
                                   "task_id=%s subtask_id=%s departed_agent_id=%s reason=%s", agent.id, agent.id,
                                   parent_task_id, task_id, departed_id, reason)
@@ -319,29 +317,29 @@ async def _failure_step_failed(agent: Any, task_id: str, parent_task_id: Optiona
             parent = await run(task_manager.get_task_info, parent_task_id)
             parent_state = parent.state if parent is not None else None
         except Exception:
-            agent._logger.exception("[%s] After an error in the failure step, the subtask's state could not be read. "
+            agent.logger.exception("[%s] After an error in the failure step, the subtask's state could not be read. "
                                     "event=team_agent_left_subtask_state_unread agent_id=%s subtask_id=%s",
                                     agent.id, agent.id, task_id)
     ids = (agent.id, task_id, parent_task_id, departed_id)
     if not subtask_failed:
-        agent._logger.error("[%s] A subtask left in the mailbox of an agent that left for good could not be failed; it "
+        agent.logger.error("[%s] A subtask left in the mailbox of an agent that left for good could not be failed; it "
                             "is left to the subtask watchdog. event=team_agent_left_subtask_fail_error agent_id=%s "
                             "subtask_id=%s parent_task_id=%s departed_agent_id=%s", agent.id, *ids, exc_info=error)
         return
     if parent_state != ProgressState.WAITING:
-        agent._logger.error("[%s] A subtask was failed after its agent left for good, but its parent task could not be "
+        agent.logger.error("[%s] A subtask was failed after its agent left for good, but its parent task could not be "
                             "resumed, and the parent no longer waits (state=%s), so it is not run again. "
                             "event=team_agent_left_parent_not_resumed agent_id=%s subtask_id=%s parent_task_id=%s "
                             "departed_agent_id=%s", agent.id, getattr(parent_state, "value", parent_state), *ids,
                             exc_info=error)
         return
-    agent._logger.error("[%s] A subtask was failed after its agent left for good, but its parent task could not be "
+    agent.logger.error("[%s] A subtask was failed after its agent left for good, but its parent task could not be "
                         "resumed; it is resumed once more. event=team_agent_left_parent_resume_retry agent_id=%s "
                         "subtask_id=%s parent_task_id=%s departed_agent_id=%s", agent.id, *ids, exc_info=error)
     try:
-        await agent._resume_parent_task_if_ready(parent_task_id)
+        await agent.resume_parent_task_if_ready(parent_task_id)
     except Exception:
-        agent._logger.exception("[%s] The parent task still could not be resumed; it waits until a person or the team "
+        agent.logger.exception("[%s] The parent task still could not be resumed; it waits until a person or the team "
                                 "lead acts on it. event=team_agent_left_parent_resume_failed agent_id=%s subtask_id=%s "
                                 "parent_task_id=%s departed_agent_id=%s", agent.id, *ids)
 
@@ -367,7 +365,7 @@ async def _still_waiting(agent: Any, task_id: str, departed_id: str) -> bool:
     )
 
     def kept(why: str, event: str, holder: Optional[str] = None) -> bool:
-        agent._logger.info("[%s] A subtask sent to the departed agent's mailbox is not failed: %s. event=%s "
+        agent.logger.info("[%s] A subtask sent to the departed agent's mailbox is not failed: %s. event=%s "
                            "agent_id=%s subtask_id=%s departed_agent_id=%s holder_agent_id=%s", agent.id, why, event,
                            agent.id, task_id, departed_id, holder)
         return False
@@ -382,7 +380,7 @@ async def _still_waiting(agent: Any, task_id: str, departed_id: str) -> bool:
     try:
         record, custody_row = await agent.task_manager.operations_runtime.run(_read_records)
     except Exception:
-        agent._logger.exception("[%s] Whether a subtask was taken could not be read; it is left to the subtask "
+        agent.logger.exception("[%s] Whether a subtask was taken could not be read; it is left to the subtask "
                                 "watchdog. event=team_agent_left_subtask_unread agent_id=%s subtask_id=%s "
                                 "departed_agent_id=%s", agent.id, agent.id, task_id, departed_id)
         return False
@@ -409,7 +407,7 @@ async def _still_waiting(agent: Any, task_id: str, departed_id: str) -> bool:
             reason=f"Target agent {departed_id} departed before taking this task.",
         )
     except Exception:
-        agent._logger.exception("[%s] A subtask's withdrawal stop could not be sent; it is left to the subtask watchdog. "
+        agent.logger.exception("[%s] A subtask's withdrawal stop could not be sent; it is left to the subtask watchdog. "
                                 "event=team_agent_left_subtask_withdraw_failed agent_id=%s subtask_id=%s "
                                 "departed_agent_id=%s", agent.id, agent.id, task_id, departed_id)
         return False
@@ -445,7 +443,7 @@ async def live_named_agent(agent: Any, named_agent_type: Optional[str], target_a
         status = live_agent_status(agent, named_agent_type, target_agent_name, quiet=True)
     if status is None:
         live_agent_status(agent, named_agent_type, target_agent_name)  # logs when the view is not known
-        agent._logger.info("[%s] No live agent has this name. event=named_agent_not_live agent_id=%s "
+        agent.logger.info("[%s] No live agent has this name. event=named_agent_not_live agent_id=%s "
                            "target_agent_name=%s target_named_agent_type=%s waited_seconds=%s", agent.id, agent.id,
                            target_agent_name, named_agent_type, start_seconds)
         return None
@@ -467,7 +465,7 @@ async def live_named_agent(agent: Any, named_agent_type: Optional[str], target_a
             why = f"it is a {reply.get('agent_type')}"
         else:
             return status
-    agent._logger.warning("[%s] A named agent is in the team's records but cannot take work now; the delegation "
+    agent.logger.warning("[%s] A named agent is in the team's records but cannot take work now; the delegation "
                           "is refused. event=named_agent_not_answering agent_id=%s target_agent_id=%s "
                           "target_agent_name=%s reason=%s", agent.id, agent.id, status.self_id, target_agent_name, why)
     return None
@@ -476,7 +474,7 @@ async def live_named_agent(agent: Any, named_agent_type: Optional[str], target_a
 def _requester_cannot_ask(agent: Any, target_agent_name: str, error: Exception) -> Exception:
     """Log that the asking agent itself cannot ask, so the named agent was not checked; returns ``error`` to raise."""
 
-    agent._logger.warning("[%s] This agent cannot send requests yet, so its delegation by name is refused; the named "
+    agent.logger.warning("[%s] This agent cannot send requests yet, so its delegation by name is refused; the named "
                           "agent was not checked. event=named_agent_requester_cannot_ask agent_id=%s "
                           "target_agent_name=%s reason=%s clears=%s", agent.id, agent.id, target_agent_name, error,
                           getattr(error, "clears", None))
@@ -497,7 +495,7 @@ def live_agent_status(agent: Any, named_agent_type: Optional[str],
     view = team_view()
     if view is None:
         if not quiet:
-            agent._logger.warning("[%s] The team's agents are not known yet (this process has not joined, or runs "
+            agent.logger.warning("[%s] The team's agents are not known yet (this process has not joined, or runs "
                                   "without the launcher). event=team_directory_unavailable target_named_agent_type=%s "
                                   "target_agent_name=%s", agent.id, named_agent_type, target_agent_name)
         return None

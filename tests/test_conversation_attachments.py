@@ -18,10 +18,10 @@ from typing import Any
 
 import pytest
 
+from custom_agents.answer_files_helpers import TASK_FILES_KEY
 from custom_agents.conversation_attachments import (
     REQUEST_FILES_NOT_KEPT_EVENT,
     REQUEST_FILES_NOT_KEPT_KEY,
-    TASK_FILES_KEY,
     UPLOAD_CORRUPTED,
     UPLOAD_NO_LOCAL_COPY,
     UPLOAD_UNREADABLE,

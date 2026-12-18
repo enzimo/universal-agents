@@ -15,11 +15,18 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from custom_tools.runtime_context import TaskWork
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.control_runtime import consume_handback_interrupt
 from custom_agents.custody_loss import custody_moved, install_custody_listeners
 from custom_agents.sdk.strands.turn_tool_stop import CUSTODY_LOST_REASON
 from custom_agents.turn_failure_runtime import fail_task_after_turn_error
+from custom_tools.runtime_context import TaskWork
 
 
 def _agent(running_task_id: str | None, held: set[str]) -> SimpleNamespace:
@@ -27,12 +34,16 @@ def _agent(running_task_id: str | None, held: set[str]) -> SimpleNamespace:
     manager = SimpleNamespace(get_task_info=lambda task_id: object() if task_id in held else None, fail_task=AsyncMock(), runtime_snapshot_coordinator=SimpleNamespace(set_custody_lost_listener=lambda callback: listener.update(callback=callback)))
     return SimpleNamespace(
         id="worker_a",
-        _logger=logging.getLogger("custody-release-test"),
+        logger=logging.getLogger("custody-release-test"),
+        stores=AgentStoreRegistry(),
         task_manager=manager,
         deferred_inbox=SimpleNamespace(on_custody_lost=None),
         # The turn running now (custom_agents.turn_registry), by its asyncio task.
-        _running_turns={object(): TaskWork(task_id=running_task_id)},
+        turn_execution=AgentTurnExecutionState(running_turns={object(): TaskWork(task_id=running_task_id)}),
         listener=listener,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
 
@@ -54,7 +65,7 @@ async def test_a_released_running_turn_is_stopped_as_a_transfer_without_a_reply(
         await asyncio.sleep(0)
         if stops:
             break
-    await asyncio.gather(*agent._custody_release.interrupts.values())
+    await asyncio.gather(*agent.protocol1.custody_release.interrupts.values())
 
     assert stops == [("taken", {"taken"}, CUSTODY_LOST_REASON)]
     # The stopped turn is a transfer: no cancellation record, consumed once.
@@ -63,7 +74,7 @@ async def test_a_released_running_turn_is_stopped_as_a_transfer_without_a_reply(
     # A late failure of the released task sends nothing; a task this agent holds fails as usual.
     assert custody_moved(agent, "taken", RuntimeError("task record missing"))
     assert not custody_moved(agent, "kept", RuntimeError("boom"))
-    agent._conversation_store = None
+    agent.stores.conversation_store = None
     await fail_task_after_turn_error(agent, "taken", None, RuntimeError("task record missing"))
     agent.task_manager.fail_task.assert_not_called()
 
@@ -93,7 +104,15 @@ def test_a_released_task_withdraws_its_access_requests_but_keeps_the_request_acc
         add_task_terminal_callback=lambda _callback: None,
         add_task_release_callback=released.append,
     )
-    agent = SimpleNamespace(id="worker_1", team_id="team", is_team_lead=False, task_manager=manager)
+    agent = SimpleNamespace(
+        id="worker_1",
+        team_id="team",
+        is_team_lead=False,
+        task_manager=manager,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+    )
 
     access_runtime.register_task_access_cleanup(agent)
     (callback,) = released

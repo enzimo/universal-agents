@@ -15,6 +15,11 @@ from types import SimpleNamespace
 import pytest
 
 from custom_agents import control_runtime
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+)
 from custom_agents.person_model_runtime import active_bundle
 from custom_agents.strands_parts import StrandsParts
 from custom_agents.tool_loading import LoadedTools
@@ -50,12 +55,14 @@ def _host(*, current_task_id: str | None = None) -> TurnHost:
     }
     return TurnHost(
         id="agent-1",
-        _logger=logging.getLogger("test_turn_work_isolation"),
-        _running_turns={},
-        _strands_parts=main,
-        _strands_agent=main.agent,
-        _strands_generation=0,
-        _strands_model="team-model",
+        logger=logging.getLogger("test_turn_work_isolation"),
+        turn_execution=AgentTurnExecutionState(running_turns={}),
+        strands_runtime=AgentStrandsRuntimeState(
+            strands_parts=main,
+            strands_agent=main.agent,
+            strands_generation=0,
+            strands_model="team-model",
+        ),
         task_manager=SimpleNamespace(get_task_info=tasks.get, current_task_id=current_task_id),
     )
 
@@ -114,7 +121,7 @@ async def test_a_stop_reaches_only_the_turns_of_its_task_graph():
     assert host.running_turn_task_ids() == ["task-b"]
     release_b.set()
     assert await turn_b == "finished"
-    assert host._running_turns == {}
+    assert host.turn_execution.running_turns == {}
 
 
 @pytest.mark.asyncio
@@ -131,24 +138,26 @@ async def test_background_work_started_in_a_turn_runs_without_that_turns_task_la
     seen: list[tuple[str, object, object, object]] = []
 
     class Host(SimpleNamespace):
-        async def _continue_pending_work(self) -> bool:
+        async def continue_pending_work(self) -> bool:
             seen.append(("drain", bound_task_id(), current_lane(), get_agent_ref()))
             return True
 
     host = Host(
         id="lead",
         paused=False,
-        _should_exit=asyncio.Event(),
-        _pending_work_requested=False,
-        _pending_work_task=None,
-        _pending_work_timers=set(),
-        _pending_work_failures=0,
-        _pending_work_retry=None,
-        _parallel_lanes=ParallelLanes(),
+        should_exit=asyncio.Event(),
+        pending_work=AgentPendingWorkState(
+            requested=False,
+            task=None,
+            timers=set(),
+            failures=0,
+            retry=None,
+            owned_tasks=set(),
+        ),
+        turn_execution=AgentTurnExecutionState(parallel_lanes=ParallelLanes()),
         task_manager=SimpleNamespace(parallel_lanes_enabled=False),
         main_lane_busy=False,
-        _logger=logging.getLogger("test_turn_work_isolation"),
-        _owned_tasks=set(),
+        logger=logging.getLogger("test_turn_work_isolation"),
     )
     set_agent_ref(host)
     lanes = AgentExecutionLanes()

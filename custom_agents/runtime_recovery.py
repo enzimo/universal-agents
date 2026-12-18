@@ -17,6 +17,7 @@ from functools import partial
 from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence
 
 from custom_agents.agent_liveness import LivenessPurpose, gone_owner_ids, parse_utc
+from custom_agents.agent_runtime_state import parse_iso_timestamp
 from custom_agents.orphaned_subtasks import stop_left_out_delegations
 from custom_agents.stable_agent_identity import is_restarting_active_stable_agent
 from custom_agents.task_human_interaction_blockers import (
@@ -61,11 +62,11 @@ def should_fail_stale_executing_recovery(
     task_info: TaskInfo,
     now_ts: str,
 ) -> tuple[bool, Optional[float]]:
-    grace_seconds = agent._recovery_retry_deadline_seconds()
+    grace_seconds = agent.recovery_retry_deadline_seconds()
     if grace_seconds is None:
         return False, None
-    snapshot_ts = agent._parse_iso_timestamp(task_info.restored_runtime_updated_at)
-    now_dt = agent._parse_iso_timestamp(now_ts)
+    snapshot_ts = parse_iso_timestamp(task_info.restored_runtime_updated_at)
+    now_dt = parse_iso_timestamp(now_ts)
     if snapshot_ts is None or now_dt is None:
         return False, None
     age_seconds = max(0.0, (now_dt - snapshot_ts).total_seconds())
@@ -83,7 +84,7 @@ async def fail_recovered_executing_task(
     task_id = task_info.task.task_id
     details = {
         "reason": reason,
-        "restart_executing_task_grace_seconds": agent._recovery_retry_deadline_seconds(),
+        "restart_executing_task_grace_seconds": agent.recovery_retry_deadline_seconds(),
         "runtime_snapshot_updated_at": task_info.restored_runtime_updated_at,
     }
     if snapshot_age_seconds is not None:
@@ -97,7 +98,7 @@ async def fail_recovered_executing_task(
         timestamp=now_ts,
         details=details,
     )
-    await agent._finalize_conversation_turn(
+    await agent.finalize_conversation_turn(
         task_info, task_status=ProgressState.FAILED.value
     )
     resolved_token = valid_custody_token(task_info)
@@ -117,7 +118,7 @@ async def fail_recovered_executing_task(
             error_kwargs: dict[str, Any] = {}
             if resolved_token is not None:
                 error_kwargs["custody_token"] = resolved_token
-            await agent._send_task_error_response(
+            await agent.send_task_error_response(
                 task_info.task,
                 task_info.header,
                 task_info.meta,
@@ -125,7 +126,7 @@ async def fail_recovered_executing_task(
                 **error_kwargs,
             )
         except Exception as exc:
-            agent._logger.warning(
+            agent.logger.warning(
                 f"[{agent.id}] Failed to send stale-recovery error response for task {task_id}: {exc}"
             )
         else:
@@ -201,7 +202,7 @@ async def tell_task_about_its_restarts(agent: Any, task_id: str, now_ts: str) ->
     try:
         restarts = await asyncio.to_thread(restarts_dispatched_for_task, agent, task_id)
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "Could not check which restarts an interrupted task asked for. "
             "event=restart_outcome_lookup_failed task_id=%s",
             task_id,
@@ -224,7 +225,7 @@ async def tell_task_about_its_restarts(agent: Any, task_id: str, now_ts: str) ->
         importance=TaskHistoryImportance.HIGH,
         timestamp=now_ts,
     )
-    agent._logger.info(
+    agent.logger.info(
         "Told an interrupted task about the restarts it asked for. event=restart_outcome_recorded "
         "task_id=%s change_ids=%s restart_count=%s",
         task_id,
@@ -271,7 +272,7 @@ async def discard_runtime_state_for_team_change(
                 "current_team_id": agent.team_id,
             },
         )
-        await agent._finalize_conversation_turn(
+        await agent.finalize_conversation_turn(
             task_info, task_status=ProgressState.FAILED.value
         )
         resolved_token = valid_custody_token(task_info)
@@ -288,7 +289,7 @@ async def discard_runtime_state_for_team_change(
             if outcome.custody_lost or not outcome.terminalized:
                 continue
             try:
-                await agent._send_task_error_response(
+                await agent.send_task_error_response(
                     task_info.task,
                     task_info.header,
                     task_info.meta,
@@ -296,7 +297,7 @@ async def discard_runtime_state_for_team_change(
                     custody_token=resolved_token,
                 )
             except Exception as exc:
-                agent._logger.warning(
+                agent.logger.warning(
                     f"[{agent.id}] Failed to send team-change discard response for task "
                     f"{task_info.task.task_id}: {exc}"
                 )
@@ -330,7 +331,7 @@ async def discard_runtime_state_for_team_change(
                         cascade_to_subtasks=True,
                     )
                 except Exception as exc:
-                    agent._logger.warning(
+                    agent.logger.warning(
                         "Failed to close team_services custody for task discarded after team change. "
                         "event=team_change_custody_stop_failed agent_id=%s task_id=%s error=%s",
                         agent.id,
@@ -338,7 +339,7 @@ async def discard_runtime_state_for_team_change(
                         exc,
                     )
             else:
-                agent._logger.warning(
+                agent.logger.warning(
                     "Agent is not authorized to send task.stop while discarding a task after team change; "
                     "leaving custody closure to the TeamLead or team_services. "
                     "event=team_change_custody_stop_not_authorized agent_id=%s task_id=%s previous_team_id=%s current_team_id=%s",
@@ -379,7 +380,7 @@ async def _preserve_or_requeue_recovered_pause(
     ):
         return
     if await agent.task_manager.operations_runtime.run(partial(_has_delayed_retry_decision, agent.task_manager), task_id):
-        agent._logger.info(
+        agent.logger.info(
             "Recovery kept the task paused until its chosen retry timer. "
             "event=recovery_preserved_delayed_retry agent_id=%s task_id=%s", agent.id, task_id,
         )
@@ -421,7 +422,7 @@ async def _preserve_or_requeue_recovered_pause(
 
 
 def _log_lost_takeover_race(agent: Any, store: CustodyStore, owner_agent_ids: List[str]) -> None:
-    agent._logger.warning(
+    agent.logger.warning(
         "Could not take over this saved work: another agent took it over first, or its "
         "owner saved it again meanwhile (so it was not gone). Starting without it. "
         "event=role_takeover_lost_race agent_id=%s store=%s owner_agent_ids=%s",
@@ -453,7 +454,7 @@ async def _discover_gone_prior_lead_ids(agent: Any) -> tuple[str, ...]:
         return ()
     team_id = getattr(agent, "team_id", None)
     named_type = getattr(agent, "named_agent_type", None)
-    state_store = getattr(agent, "_agent_state_store", None)
+    state_store = agent.stores.agent_state_store
     if not team_id or not named_type or state_store is None:
         return tuple(getattr(agent, "_recovered_previous_agent_ids", ()) or ())
     try:
@@ -520,19 +521,17 @@ def _trigger_gone_lead_protocol1_drains(
     gone_ids = tuple(oid for oid in candidates if oid not in blocked)
     if not gone_ids:
         return
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     request_drains = getattr(bridge, "request_gone_agent_drains", None)
     if callable(request_drains):
         request_drains(gone_ids)
 
 
 def _recovery_now(agent: Any) -> datetime:
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     clock = getattr(bridge, "clock", None)
     if not callable(clock):
-        coordinator = getattr(bridge, "custody_coordinator", None) or getattr(
-            agent, "_protocol1_custody_coordinator", None
-        )
+        coordinator = getattr(bridge, "custody_coordinator", None) or agent.protocol1.custody_coordinator
         clock = getattr(coordinator, "_clock", None)
     now = clock() if callable(clock) else datetime.now(timezone.utc)
     if now.tzinfo is None:
@@ -592,7 +591,7 @@ async def _queue_protocol1_pre_adoption_takeovers(
 
     if not owner_ids:
         return []
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     team_id = str(getattr(agent, "team_id", "") or "")
     if bridge is None or not team_id:
         return list(owner_ids)
@@ -602,9 +601,7 @@ async def _queue_protocol1_pre_adoption_takeovers(
     if custody_repo is None:
         return list(owner_ids)
 
-    coordinator = getattr(bridge, "custody_coordinator", None) or getattr(
-        agent, "_protocol1_custody_coordinator", None
-    )
+    coordinator = getattr(bridge, "custody_coordinator", None) or agent.protocol1.custody_coordinator
     by_owner = {row.owner_agent_id: row for row in candidates}
     own_id = str(getattr(agent, "id", "") or "")
     immediate_owner_ids: list[str] = []
@@ -661,7 +658,7 @@ async def _queue_protocol1_pre_adoption_takeovers(
                 pending_for_owner.append((task_id, holder, max(1, int(custody_row.custody_token or 1))))
             else:
                 live_holder_conflict = True
-                agent._logger.info(
+                agent.logger.info(
                     "Skipped gone-owner snapshot because another live agent holds custody of one of its tasks (C40). "
                     "event=protocol1_takeover_skipped_live_holder agent_id=%s source_owner=%s task_id=%s live_holder=%s",
                     agent.id,
@@ -679,7 +676,7 @@ async def _queue_protocol1_pre_adoption_takeovers(
                         seen_custody_token=seen_token,
                         source_owner_agent_id=owner_id,
                     )
-                    agent._logger.info(
+                    agent.logger.info(
                         "Queued pre-adoption gone-holder takeover behind team_services custody.decide; "
                         "leaving former owner's active_task_runtime intact until approved (C03, C30). "
                         "event=protocol1_takeover_queued agent_id=%s task_id=%s source_owner=%s "
@@ -691,7 +688,7 @@ async def _queue_protocol1_pre_adoption_takeovers(
                         seen_token,
                     )
                 else:
-                    agent._logger.warning(
+                    agent.logger.warning(
                         "Cannot schedule protocol 1 gone-holder takeover because no custody coordinator is attached; "
                         "leaving former owner's active_task_runtime intact. "
                         "event=protocol1_takeover_no_coordinator agent_id=%s task_id=%s source_owner=%s from_holder=%s",
@@ -795,7 +792,7 @@ async def _adopt_remaining_untracked_owner_tasks(
     adopted_ids = list(adopted.get("adopted_task_ids") or ())
     retired_ids = list(adopted.get("retired_task_ids") or ())
     if retired_ids and not adopted_ids:
-        agent._logger.info(
+        agent.logger.info(
             "Retired leftover closed/settled tasks from gone owner snapshot after last pending takeover ended (C40, C42). "
             "event=protocol1_takeover_source_row_retired agent_id=%s source_owner=%s retired_task_ids=%s remaining=%s",
             agent.id,
@@ -827,13 +824,13 @@ async def _adopt_remaining_untracked_owner_tasks(
                     partial(_clear_needs_takeover_transition, agent.task_manager), tid
                 )
             await _finish_unarchived_terminal_tasks(agent, _recovery_now(agent).isoformat())
-        bridge = getattr(agent, "_protocol1_work_bridge", None)
+        bridge = agent.protocol1.work_bridge
         rearm = getattr(bridge, "rearm_awaiting_tasks_if_ready", None)
         if callable(rearm):
             try:
                 await rearm()
             except Exception as exc:  # noqa: BLE001
-                agent._logger.warning(
+                agent.logger.warning(
                     "Failed rearming remaining adopted tasks after owner settlement. "
                     "event=protocol1_takeover_remaining_rearm_failed agent_id=%s source_owner=%s error=%s",
                     agent.id,
@@ -845,7 +842,7 @@ async def _adopt_remaining_untracked_owner_tasks(
 async def _replay_deferred_takeover_messages(agent: Any, task_id: str) -> None:
     """Replay any early protocol 1 ``task.steer`` frames buffered before ``task_id`` was adopted (C41, C43)."""
 
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     control_coord = getattr(bridge, "control_coordinator", None)
     if control_coord is not None and callable(getattr(control_coord, "consume_early_steers", None)):
         early_steers = control_coord.consume_early_steers(task_id)
@@ -863,10 +860,10 @@ async def _replay_deferred_takeover_messages(agent: Any, task_id: str) -> None:
                             task_info=info,
                             decoded=buffered_steer,
                             blob_store=blob_store,
-                            logger=agent._logger,
+                            logger=agent.logger,
                         )
                     except DeliveryRefused as exc:
-                        agent._logger.warning(
+                        agent.logger.warning(
                             "Early buffered task.steer was refused during task adoption. "
                             "event=protocol1_takeover_early_steer_refused agent_id=%s task_id=%s steer_id=%s reason=%s",
                             agent.id,
@@ -875,7 +872,7 @@ async def _replay_deferred_takeover_messages(agent: Any, task_id: str) -> None:
                             exc,
                         )
                     except DeferDelivery as exc:
-                        agent._logger.warning(
+                        agent.logger.warning(
                             "Early buffered task.steer deferred during task adoption. "
                             "event=protocol1_takeover_early_steer_deferred agent_id=%s task_id=%s steer_id=%s reason=%s",
                             agent.id,
@@ -886,7 +883,7 @@ async def _replay_deferred_takeover_messages(agent: Any, task_id: str) -> None:
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:  # noqa: BLE001 - one bad steer replay must not abort adoption/settlement (C41)
-                        agent._logger.warning(
+                        agent.logger.warning(
                             "Failed replaying early task.steer buffered before adoption. "
                             "event=protocol1_takeover_early_steer_replay_failed agent_id=%s task_id=%s steer_id=%s error=%s",
                             agent.id,
@@ -914,7 +911,7 @@ async def handle_takeover_settled(agent: Any, takeover: Any, outcome: str) -> No
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 - isolate leftover adoption from inbox/deferred follow-ups
-        agent._logger.warning(
+        agent.logger.warning(
             "Leftover untracked task adoption failed after owner settlement; continuing with inbox drain and deferred messages (C47). "
             "event=protocol1_takeover_leftover_adoption_failed agent_id=%s source_owner=%s error=%s",
             agent.id,
@@ -929,7 +926,7 @@ async def handle_takeover_settled(agent: Any, takeover: Any, outcome: str) -> No
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - isolate gone-lead inbox drain from deferred messages
-            agent._logger.warning(
+            agent.logger.warning(
                 "Gone-lead protocol 1 inbox drain trigger failed after owner settlement (C47). "
                 "event=protocol1_takeover_gone_lead_drain_failed agent_id=%s source_owner=%s error=%s",
                 agent.id,
@@ -939,14 +936,14 @@ async def handle_takeover_settled(agent: Any, takeover: Any, outcome: str) -> No
     if same_role and getattr(agent, "deferred_inbox", None) is not None:
         try:
             restored_deferred = await _take_over_deferred_messages(agent)
-            if restored_deferred and hasattr(agent, "paused") and hasattr(agent, "_should_exit"):
+            if restored_deferred and hasattr(agent, "paused") and hasattr(agent, "should_exit"):
                 from custom_agents.pending_work_runtime import schedule_pending_work
 
                 schedule_pending_work(agent)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - isolate deferred message takeover
-            agent._logger.warning(
+            agent.logger.warning(
                 "Deferred-message takeover failed after owner settlement (C47). "
                 "event=protocol1_takeover_deferred_takeover_failed agent_id=%s source_owner=%s error=%s",
                 agent.id,
@@ -960,7 +957,7 @@ async def handle_adopted_task_gone(agent: Any, takeover: Any, new_custody_token:
 
     task_id = str(getattr(takeover, "task_id", "") or "")
     team_id = str(getattr(agent, "team_id", "") or "")
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     if not task_id or not team_id or bridge is None or not callable(getattr(bridge, "send_task_handback", None)):
         return
     from custom_agents.protocol1_control_work import get_team_custody_repository
@@ -1008,7 +1005,7 @@ async def handle_adopted_task_gone(agent: Any, takeover: Any, new_custody_token:
                 custody_version=max(1, int(new_custody_token)),
                 summary=reason_text,
             )
-            agent._logger.info(
+            agent.logger.info(
                 "Sent failed protocol 1 task.result to edge for a TeamLead root task whose saved snapshot disappeared. "
                 "event=protocol1_takeover_gone_edge_task_failed agent_id=%s task_id=%s custody_token=%d edge=%s",
                 agent.id,
@@ -1041,7 +1038,7 @@ async def handle_adopted_task_gone(agent: Any, takeover: Any, new_custody_token:
                 reason=reason_text,
                 cascade_to_subtasks=False,
             )
-        agent._logger.info(
+        agent.logger.info(
             "Closed custody for a TeamLead edge task whose saved snapshot disappeared before adoption. "
             "event=protocol1_takeover_gone_edge_task_closed agent_id=%s task_id=%s custody_token=%d",
             agent.id,
@@ -1060,7 +1057,7 @@ async def handle_adopted_task_gone(agent: Any, takeover: Any, new_custody_token:
         interrupted_at=_recovery_now(agent),
         deduplicate_unsent=True,
     )
-    agent._logger.info(
+    agent.logger.info(
         "Sent protocol 1 task.handback to release custody for a task whose saved snapshot disappeared before adoption (C38). "
         "event=protocol1_takeover_gone_task_handed_back agent_id=%s task_id=%s custody_token=%d reply_target=%s reply_id=%s",
         agent.id,
@@ -1111,7 +1108,7 @@ async def handle_adopted_task_draining(agent: Any, takeover: Any, new_custody_to
 
     task_id = str(getattr(takeover, "task_id", "") or "")
     team_id = str(getattr(agent, "team_id", "") or "")
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     if not task_id or not team_id or bridge is None or not callable(getattr(bridge, "send_task_handback", None)):
         return "handed_back"
     from custom_agents.protocol1_control_work import get_team_custody_repository
@@ -1142,7 +1139,7 @@ async def handle_adopted_task_draining(agent: Any, takeover: Any, new_custody_to
         interrupted_at=_recovery_now(agent),
         deduplicate_unsent=True,
     )
-    agent._logger.info(
+    agent.logger.info(
         "Sent protocol 1 task.handback to release custody acquired during contract drain (C44). "
         "event=protocol1_takeover_drain_handed_back agent_id=%s task_id=%s custody_token=%d "
         "reply_target=%s reply_id=%s",
@@ -1177,7 +1174,7 @@ async def adopt_approved_protocol1_task(
     from custom_agents.contract_drain_state import is_contract_draining
 
     if is_contract_draining(agent) and not allow_while_draining:
-        agent._logger.warning(
+        agent.logger.warning(
             "Refused incremental protocol 1 task adoption because agent is draining for another contract (C37). "
             "event=protocol1_takeover_refused_draining agent_id=%s task_id=%s source_owner=%s",
             agent.id,
@@ -1193,7 +1190,7 @@ async def adopt_approved_protocol1_task(
     async def _do_adopt_locked() -> str:
         nonlocal adopted_now
         if is_contract_draining(agent) and not allow_while_draining:
-            agent._logger.warning(
+            agent.logger.warning(
                 "Refused incremental protocol 1 task adoption inside task lock because agent began contract drain (C46). "
                 "event=protocol1_takeover_refused_draining agent_id=%s task_id=%s source_owner=%s",
                 agent.id,
@@ -1283,7 +1280,7 @@ async def adopt_approved_protocol1_task(
             try:
                 _REPORT_RESTORED_WORK_HOOK(agent)
             except Exception as exc:  # noqa: BLE001 - best-effort departed-target check
-                agent._logger.warning(
+                agent.logger.warning(
                     "Post-adoption departed-target check failed. "
                     "event=protocol1_post_adoption_restored_work_failed agent_id=%s task_id=%s error=%s",
                     agent.id,
@@ -1325,7 +1322,7 @@ async def _take_over_saved_tasks(agent: Any, *, last_attempt: bool = False) -> O
             if is_restarting_active_stable_agent(
                 agent, oid, updated_at=updated_by_owner.get(oid), now=now_utc, startup_recovery=True
             ):
-                agent._logger.info(
+                agent.logger.info(
                     "Deferred startup task takeover for an active configured stable agent within its restart grace. "
                     "event=startup_takeover_deferred_stable_agent agent_id=%s owner_agent_id=%s",
                     agent.id,
@@ -1348,7 +1345,7 @@ async def _take_over_saved_tasks(agent: Any, *, last_attempt: bool = False) -> O
     except RuntimeRecoveryConflict as conflict:
         if not last_attempt:
             raise
-        agent._logger.error(
+        agent.logger.error(
             "Saved work of gone agents changed again while this agent took it over; starting without it. "
             "event=role_takeover_lost_race agent_id=%s team_id=%s owner_agent_ids=%s error=%s",
             agent.id,
@@ -1386,7 +1383,7 @@ async def _take_over_deferred_messages(agent: Any) -> bool:
             if is_restarting_active_stable_agent(
                 agent, oid, updated_at=deferred_updated.get(oid), now=now_utc, startup_recovery=True
             ):
-                agent._logger.info(
+                agent.logger.info(
                     "Deferred startup deferred-message takeover for an active configured stable agent within its restart grace. "
                     "event=deferred_takeover_deferred_stable_agent agent_id=%s owner_agent_id=%s",
                     agent.id,
@@ -1451,7 +1448,7 @@ async def _restore_saved_tasks(
     except RuntimeRecoveryConflict as conflict:
         if not last_attempt:
             raise
-        agent._logger.error(
+        agent.logger.error(
             "This agent's own saved work changed again while it was restored; the agent does not start. "
             "event=runtime_recovery_conflict_start_failed agent_id=%s team_id=%s named_agent_type=%s error=%s",
             agent.id,
@@ -1481,7 +1478,7 @@ async def _restore_with_one_retry(agent: Any, same_role_takeover_enabled: bool) 
     try:
         return await _restore_saved_tasks(agent, same_role_takeover_enabled)
     except RuntimeRecoveryConflict as first:
-        agent._logger.warning(
+        agent.logger.warning(
             "Saved work changed while this agent adopted it; reading it again. "
             "event=runtime_recovery_conflict_retrying agent_id=%s team_id=%s named_agent_type=%s error=%s",
             agent.id,
@@ -1513,7 +1510,7 @@ async def prepare_protocol1_takeover_tasks(
 
     if not taken_over_from_owner:
         return
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     if bridge is None:
         return
     coordinator = _custody_coordinator(agent)
@@ -1528,7 +1525,7 @@ async def prepare_protocol1_takeover_tasks(
     )
 
     custody_repo = get_team_custody_repository(agent)
-    schedule_store = getattr(agent, "_schedule_store", None)
+    schedule_store = agent.stores.schedule_store
     worker_records = getattr(schedule_store, "worker_records", None)
     now_ts = _recovery_now(agent).isoformat()
 
@@ -1576,7 +1573,7 @@ async def prepare_protocol1_takeover_tasks(
                 else (str(raw_sched).strip() if isinstance(raw_sched, str) and raw_sched.strip() else None)
             )
             if occurrence is not None or (sched_id is not None and getattr(info.task, "parent_task_id", None) is None):
-                agent._logger.info(
+                agent.logger.info(
                     "Adopted a locally-started scheduled run from a gone holder via ScheduleStore receipt transfer "
                     "(no team_services custody row exists for locally-started scheduled runs). "
                     "event=takeover_local_scheduled_run_adopted agent_id=%s task_id=%s schedule_id=%s "
@@ -1610,7 +1607,7 @@ async def prepare_protocol1_takeover_tasks(
             await agent.task_manager.operations_runtime.run(
                 agent.task_manager.remove_task, task_id
             )
-            agent._logger.info(
+            agent.logger.info(
                 "Dropped adopted gone-holder task because team_services custody is already closed or handed back. "
                 "event=protocol1_takeover_skipped_closed agent_id=%s task_id=%s state=%s stop_requested=%s",
                 agent.id,
@@ -1643,7 +1640,7 @@ async def prepare_protocol1_takeover_tasks(
                     takeover_from_agent_id=None,
                 )
             )
-            agent._logger.info(
+            agent.logger.info(
                 "Adopted unclaimed queued task gated behind awaiting_custody for task.claimed confirmation (C42). "
                 "event=protocol1_takeover_queued_unclaimed agent_id=%s task_id=%s from_owner=%s",
                 agent.id,
@@ -1667,7 +1664,7 @@ async def prepare_protocol1_takeover_tasks(
                     )
                 )
                 if row_token is not None:
-                    agent._logger.info(
+                    agent.logger.info(
                         "Confirmed held stop_requested custody locally for an unarchived terminal task so the failure reply closes the row (C13). "
                         "event=protocol1_takeover_held_stop_requested_terminal_ready agent_id=%s task_id=%s custody_token=%d",
                         agent.id,
@@ -1715,7 +1712,7 @@ async def prepare_protocol1_takeover_tasks(
                 from_holder_agent_id=from_holder,
                 seen_custody_token=seen_token,
             )
-        agent._logger.info(
+        agent.logger.info(
             "Adopted gone-holder task gated behind team_services custody.decide reassignment. "
             "event=protocol1_takeover_queued agent_id=%s task_id=%s from_holder=%s seen_custody_token=%d",
             agent.id,
@@ -1751,7 +1748,7 @@ async def recover_runtime_after_restart(agent: Any) -> None:
             )
 
     if stored_deferred_team_id and stored_deferred_team_id != agent.team_id:
-        agent._logger.warning(
+        agent.logger.warning(
             f"[{agent.id}] Discarding deferred messages from prior team "
             f"{stored_deferred_team_id} after restart into {agent.team_id}."
         )
@@ -1779,7 +1776,7 @@ async def recover_runtime_after_restart(agent: Any) -> None:
                 lambda: work_ledger.reconcile_terminal_tasks(agent.task_manager),
             )
         except Exception as exc:
-            agent._logger.warning(
+            agent.logger.warning(
                 "Startup WorkLedger terminal reconciliation failed. "
                 "event=work_ledger_terminal_reconcile_failed agent_id=%s error=%s",
                 agent.id,
@@ -2054,7 +2051,7 @@ async def _finish_unarchived_terminal_tasks(agent: Any, now_ts: str) -> None:
             wake=False,
         )
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "Could not finish unarchived terminal tasks during recovery. "
             "event=terminal_task_recovery_failed agent_id=%s",
             agent.id,
@@ -2078,13 +2075,13 @@ async def _clear_stale_wait_answer_marks(
             partial(clear_answer_marks, agent.task_manager, task_ids=task_ids)
         )
         if cleared:
-            agent._logger.info(
+            agent.logger.info(
                 "Removed held-answer marks left from before the restart. "
                 "event=wait_answer_marks_cleared task_ids=%s",
                 ",".join(cleared),
             )
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "Could not clear stale held-answer marks during startup recovery. "
             "event=wait_answer_marks_clear_failed agent_id=%s",
             agent.id,
@@ -2108,7 +2105,7 @@ async def _resume_ended_setup_runs(agent: Any) -> None:
     try:
         await resume_ended_setup_runs(agent, at_start=True)
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "Could not resume tasks whose setup run ended during the restart. "
             "event=setup_run_recovery_failed agent_id=%s",
             agent.id,
@@ -2128,7 +2125,7 @@ async def _resume_due_timed_waits(agent: Any) -> None:
     try:
         await resume_due_timed_waits(agent, at_start=True)
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "Could not resume tasks whose timed wait ended during the restart. "
             "event=timed_wait_recovery_failed agent_id=%s",
             agent.id,
@@ -2136,7 +2133,7 @@ async def _resume_due_timed_waits(agent: Any) -> None:
     try:
         await resume_due_shared_work_waits(agent, wake=False)
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "Could not resume tasks whose shared-work wait ended during the restart. "
             "event=shared_work_wait_recovery_failed agent_id=%s",
             agent.id,

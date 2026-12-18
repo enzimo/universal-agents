@@ -352,7 +352,7 @@ async def refresh_shared_work_count_cache(
     if not active_tid:
         return None
     has_team_transport = (
-        getattr(agent, "_protocol1_work_bridge", None) is not None
+        agent.protocol1.work_bridge is not None
         or getattr(agent, "_team_client", None) is not None
     )
     if not has_team_transport:

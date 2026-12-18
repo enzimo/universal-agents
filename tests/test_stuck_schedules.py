@@ -16,14 +16,18 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from ua_kernel.person_roles import PERSON_ROLE_ADMIN
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 from custom_agents.schedule_repair_guidance import (
     SCHEDULE_EXECUTION_CHANGED,
 )
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.stuck_schedules import report_stuck_schedules
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.schedule_worker_v1 import (
     ScheduleWorkerBindingV1,
@@ -33,6 +37,7 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ScheduleManagementClass
 from storage.access_repository import AccessRepository
 from storage.stuck_work_repository import StuckWorkRepository
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 
 NOW = datetime(2026, 10, 3, 9, 0, tzinfo=timezone.utc)
 HOUR = timedelta(hours=1)
@@ -55,10 +60,10 @@ def make_lead(tmp_path):
         is_team_lead=True,
         instance_config_path=None,
         task_manager=manager,
-        _schedule_store=ScheduleStore(storage_settings=manager.storage_settings),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
-        _logger=logging.getLogger("stuck-schedules-test"),
+        logger=logging.getLogger("stuck-schedules-test"),
         schedule_workers={},
+        stores=AgentStoreRegistry(schedule_store=ScheduleStore(storage_settings=manager.storage_settings)),
     )
     lead._p1_harness = attach_agent_protocol1_work(lead, tmp_path=tmp_path)
     return lead
@@ -87,7 +92,7 @@ def add_schedule(lead, schedule_id="nightly", *, due=NOW - 2 * HOUR, route=True,
         cron_timezone="America/Chicago",
     )
     fields.update(changes)
-    lead._schedule_store.add(ScheduledMessage(**fields))
+    lead.stores.schedule_store.add(ScheduledMessage(**fields))
 
 
 def notices(lead, *, person_id="jordan", roles=()):
@@ -121,9 +126,9 @@ async def test_owner_is_told_once_after_the_wait_and_again_when_it_runs(tmp_path
     assert frame.body["recipient"] == {"type": "person", "delivery_ref": JORDAN_DELIVERY_REF}
     assert frame.body.get("task_id") is None
 
-    ran = lead._schedule_store.get_scheduled_message("nightly")
+    ran = lead.stores.schedule_store.get_scheduled_message("nightly")
     ran.next_fire_at = (NOW + 20 * HOUR).isoformat()  # it ran; the next run is tomorrow
-    lead._schedule_store.add(ran)
+    lead.stores.schedule_store.add(ran)
     await report_stuck_schedules(lead, now=later + timedelta(minutes=5))
     titles = [n.title for n in notices(lead)]
     assert titles == [
@@ -144,7 +149,7 @@ def record_block(lead, schedule_id: str, reason: str) -> None:
         execution_digest="e", revision=1, policy=ScheduleWorkerPolicySpecV1(),
         actor_principal_id="lead", authority_mode="runtime_default",
     )
-    records = lead._schedule_store.worker_records
+    records = lead.stores.schedule_store.worker_records
     with records._connect() as conn:
         conn.execute(
             "INSERT INTO schedule_worker_bindings(schedule_id,team_id,owner_id,revision,payload_json) VALUES (?,?,?,?,?)",
@@ -169,7 +174,7 @@ async def test_a_block_the_owner_can_fix_goes_to_the_owner_only(tmp_path):
 async def test_a_failed_chat_send_is_retried_without_a_second_inbox_notice(tmp_path, caplog):
     lead = make_lead(tmp_path)
     add_schedule(lead)
-    real_send = lead._protocol1_work_bridge.send_person_notify
+    real_send = lead.protocol1.work_bridge.send_person_notify
     attempts = 0
 
     async def fail_once(**kwargs):
@@ -179,7 +184,7 @@ async def test_a_failed_chat_send_is_retried_without_a_second_inbox_notice(tmp_p
             raise ConnectionError("NATS down")
         return await real_send(**kwargs)
 
-    lead._protocol1_work_bridge.send_person_notify = AsyncMock(side_effect=fail_once)
+    lead.protocol1.work_bridge.send_person_notify = AsyncMock(side_effect=fail_once)
     with caplog.at_level(logging.ERROR):
         await report_stuck_schedules(lead, now=NOW + HOUR)
     assert "event=stuck_work_report_failed" in caplog.text
@@ -205,7 +210,7 @@ async def test_a_missed_one_time_reminder_is_turned_off_and_its_owner_told(tmp_p
     )
     add_schedule(lead, "daily", schedule_name="daily-summary", due=NOW - 2 * HOUR)
     await report_stuck_schedules(lead, now=NOW)
-    store = lead._schedule_store
+    store = lead.stores.schedule_store
     assert not store.get_scheduled_message("crew-13").enabled
     assert store.get_scheduled_message("daily").enabled  # recurring: reported, not turned off
     titles = {n.title for n in notices(lead)}
@@ -233,7 +238,7 @@ async def test_a_missed_reminder_a_worker_claims_meanwhile_is_not_turned_off(tmp
 
     def read_then_worker_claims(source, now, late_after):
         missed = read_missed(source, now, late_after)
-        claim = lead._schedule_store.claim_next_due(
+        claim = lead.stores.schedule_store.claim_next_due(
             claimer_agent_id="worker", claimer_named_agent_type="BackgroundOperationsAgent", claimer_team_id="team"
         )
         assert claim["schedule_id"] == "crew-13"
@@ -242,7 +247,7 @@ async def test_a_missed_reminder_a_worker_claims_meanwhile_is_not_turned_off(tmp
     monkeypatch.setattr(StuckSchedules, "missed_final_runs", read_then_worker_claims)
     await report_stuck_schedules(lead, now=NOW)
 
-    assert lead._schedule_store.get_scheduled_message("crew-13").enabled
+    assert lead.stores.schedule_store.get_scheduled_message("crew-13").enabled
     assert not [n for n in notices(lead) if "was missed" in n.title]
     assert not [m for m in chats(lead) if "was missed" in m.body["text"]]
 
@@ -253,7 +258,7 @@ async def test_owner_not_vouched_refusal_notifies_owner_and_administrators_c25(t
 
     lead = make_lead(tmp_path)
     add_schedule(lead, "unvouched_sched", due=NOW - 2 * HOUR)
-    lead._schedule_store.set_run_permit(
+    lead.stores.schedule_store.set_run_permit(
         "unvouched_sched",
         permit=None,
         owner_permit=None,
@@ -286,10 +291,10 @@ async def test_c56_stuck_schedule_without_delivery_ref_and_missing_default_ref_s
     ValueError inside build_person_notify_body, so the incident is still marked notified
     and closed cleanly on recovery.
     """
-    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.instance_delivery_context import owner_route_from_config
     from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
     from custom_agents.stuck_schedules import StuckSchedules
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     config = GatewayInstanceConfig.create(
         instance_name="c56-instance",
@@ -306,7 +311,7 @@ async def test_c56_stuck_schedule_without_delivery_ref_and_missing_default_ref_s
     lead = make_lead(tmp_path)
     lead.instance_config_path = str(config_path)
     lead._protocol1_default_edge = "web"
-    lead._protocol1_work_bridge = build_agent_protocol1_work_bridge(
+    lead.protocol1.work_bridge = build_agent_protocol1_work_bridge(
         lead,
         SimpleNamespace(team="team", profile=SimpleNamespace(runtime="host-c56"), host=None),
         inbox_ready=lambda: True,
@@ -326,7 +331,7 @@ async def test_c56_stuck_schedule_without_delivery_ref_and_missing_default_ref_s
         ),
     )
 
-    schedule = lead._schedule_store.get_scheduled_message("legacy_no_ref")
+    schedule = lead.stores.schedule_store.get_scheduled_message("legacy_no_ref")
     assert StuckSchedules(lead).chat_route(schedule) is None
 
     # Must not raise ValueError; incident must be marked notified and inbox notice recorded.
@@ -339,9 +344,9 @@ async def test_c56_stuck_schedule_without_delivery_ref_and_missing_default_ref_s
     assert not chats(lead)
 
     # Recovery must also close the incident cleanly without raising.
-    ran = lead._schedule_store.get_scheduled_message("legacy_no_ref")
+    ran = lead.stores.schedule_store.get_scheduled_message("legacy_no_ref")
     ran.next_fire_at = (NOW + 3 * HOUR).isoformat()
-    lead._schedule_store.add(ran)
+    lead.stores.schedule_store.add(ran)
     await report_stuck_schedules(lead, now=NOW + 2 * HOUR)
     assert not repo.open_incidents("team", "schedule")
 
@@ -351,7 +356,11 @@ async def test_claimed_overdue_blocked_schedule_does_not_flap_and_recovers_on_re
     tmp_path, caplog, monkeypatch
 ):
     """A live claim on an overdue blocked schedule emits undetermined=True so open incidents do not flap."""
-    from custom_agents.stuck_schedules import StuckSchedules, not_running, overdue_unclaimed
+    from custom_agents.stuck_schedules import (
+        StuckSchedules,
+        not_running,
+        overdue_unclaimed,
+    )
 
     now = datetime.now(timezone.utc)
     lead = make_lead(tmp_path)
@@ -367,19 +376,19 @@ async def test_claimed_overdue_blocked_schedule_does_not_flap_and_recovers_on_re
     assert len(chats(lead)) == 1
 
     # Worker briefly claims the blocked schedule before rejecting and releasing it; next_fire_at is unchanged.
-    claim = lead._schedule_store.claim_next_due(
+    claim = lead.stores.schedule_store.claim_next_due(
         claimer_agent_id="worker-1",
         claimer_named_agent_type="BackgroundOperationsAgent",
         claimer_team_id="team",
     )
     assert claim is not None and claim["schedule_id"] == "blocked_job"
-    row = lead._schedule_store.get_row("blocked_job")
-    schedule = lead._schedule_store.get_scheduled_message("blocked_job")
+    row = lead.stores.schedule_store.get_row("blocked_job")
+    schedule = lead.stores.schedule_store.get_scheduled_message("blocked_job")
     assert row is not None and schedule is not None
 
     # UI card helpers keep their unclaimed semantics intact.
     assert overdue_unclaimed(row, team_id="team", now=now) is False
-    assert not_running(lead._schedule_store, schedule, now=now) is None
+    assert not_running(lead.stores.schedule_store, schedule, now=now) is None
 
     # Findings emit undetermined=True so the already-open incident stays open without flapping.
     findings = StuckSchedules(lead).findings(now)
@@ -396,7 +405,7 @@ async def test_claimed_overdue_blocked_schedule_does_not_flap_and_recovers_on_re
     assert len(chats(lead)) == 1
 
     # Worker releases the claim after rejecting -> next pass keeps the same open incident with no duplicate notice.
-    assert lead._schedule_store.release_claim(
+    assert lead.stores.schedule_store.release_claim(
         "blocked_job",
         claim_token=str(claim["claim_token"]),
         claimer_agent_id="worker-1",
@@ -410,10 +419,10 @@ async def test_claimed_overdue_blocked_schedule_does_not_flap_and_recovers_on_re
     assert len(chats(lead)) == 1
 
     # Genuine recovery 1: advancing next_fire_at closes the incident as recovered.
-    ran = lead._schedule_store.get_scheduled_message("blocked_job")
+    ran = lead.stores.schedule_store.get_scheduled_message("blocked_job")
     assert ran is not None
     ran.next_fire_at = (now + 20 * HOUR).isoformat()
-    lead._schedule_store.add(ran)
+    lead.stores.schedule_store.add(ran)
     caplog.clear()
     with caplog.at_level(logging.INFO):
         await report_stuck_schedules(lead, now=now + timedelta(seconds=3))
@@ -432,18 +441,18 @@ async def test_claimed_overdue_blocked_schedule_does_not_flap_and_recovers_on_re
         await report_stuck_schedules(lead, now=now)
         assert any(i.subject_id == sched_id for i in repo.open_incidents("team", "schedule"))
         if mode == "finish":
-            with lead._schedule_store._repository._connect() as conn:
+            with lead.stores.schedule_store._repository._connect() as conn:
                 conn.execute("UPDATE scheduled_messages SET remaining_count = 0 WHERE schedule_id = ?", (sched_id,))
                 conn.commit()
             # Keep the finishing row retained (as when its last admitted run is still in progress).
             with monkeypatch.context() as mp:
-                mp.setattr(lead._schedule_store, "prune_expired", lambda **_kw: 0)
+                mp.setattr(lead.stores.schedule_store, "prune_expired", lambda **_kw: 0)
                 await report_stuck_schedules(lead, now=now + timedelta(seconds=5))
         elif mode == "disable":
-            lead._schedule_store.set_enabled(sched_id, enabled=False)
+            lead.stores.schedule_store.set_enabled(sched_id, enabled=False)
             await report_stuck_schedules(lead, now=now + timedelta(seconds=5))
         else:
-            lead._schedule_store.remove(sched_id)
+            lead.stores.schedule_store.remove(sched_id)
             await report_stuck_schedules(lead, now=now + timedelta(seconds=5))
         assert not any(i.subject_id == sched_id for i in repo.open_incidents("team", "schedule"))
         assert any(sched_id in n.title and expected_title_part in n.title for n in notices(lead))
@@ -456,7 +465,7 @@ async def test_normally_claimed_overdue_schedule_opens_no_incident(tmp_path):
     lead = make_lead(tmp_path)
     add_schedule(lead, "normal_claimed", due=now - 2 * HOUR)
 
-    claim = lead._schedule_store.claim_next_due(
+    claim = lead.stores.schedule_store.claim_next_due(
         claimer_agent_id="worker-1",
         claimer_named_agent_type="BackgroundOperationsAgent",
         claimer_team_id="team",

@@ -1173,3 +1173,71 @@ def test_version_31_export_takes_activity_collector_telemetry_defaults_and_v32_c
     assert imported_v32.activity_collector.debug_preview_enabled is True
     assert imported_v32.activity_collector.debug_preview_max_chars == 2048
     assert imported_v32.activity_collector.otlp_ingest_enabled is False
+
+
+def test_version_32_export_drops_retired_mcp_legacy_sse_and_config_upgrade_retires_it(
+    tmp_path: Path,
+) -> None:
+    """Settings v33 and config schema upgrades drop retired mcp.legacy_sse while current versions refuse it."""
+
+    from config_loader import CONFIG_SCHEMA_VERSION, _migrate_config_dict
+    from runtime_settings.instance_config import (
+        INSTANCE_CONFIG_SCHEMA_VERSION,
+        GatewayInstanceConfig,
+        _migrate_instance_config_dict,
+    )
+
+    class ExportedAsV32(SettingsSection):
+        schema_version = 32
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            records = [
+                SettingV1(path=("heartbeat", "enabled"), value=False),
+                SettingV1(path=("mcp", "legacy_sse", "enabled"), value=True),
+                SettingV1(path=("mcp", "legacy_sse", "removal_target_date"), value="2026-11-12"),
+            ]
+            return SectionExport(records=[record.model_dump(mode="json") for record in records])
+
+    path_v32, _ = _old_instance(tmp_path / "src-v32-legacy-sse")
+    target = tmp_path / "from-v32-legacy-sse"
+    plan = _import(
+        _export(tmp_path / "src-v32-legacy-sse", path_v32, ExportedAsV32()),
+        target,
+        dry_run=False,
+    )
+    assert not plan.by_outcome(RecordOutcome.REFUSED)
+    imported = GatewayInstanceConfig.load(target / "instance_config.yaml")
+    assert imported.heartbeat.enabled is False
+
+    for migrate, old_version, current_version in (
+        (_migrate_config_dict, 15, CONFIG_SCHEMA_VERSION),
+        (_migrate_instance_config_dict, 17, INSTANCE_CONFIG_SCHEMA_VERSION),
+    ):
+        upgraded, steps = migrate(
+            {
+                "schema_version": old_version,
+                "mcp": {"enabled": True, "legacy_sse": {"enabled": True, "removal_target_date": "2026-11-12"}},
+            },
+            source_path=tmp_path / "settings.yaml",
+        )
+        assert upgraded["schema_version"] == current_version
+        assert upgraded["mcp"] == {"enabled": True}
+        assert any("mcp.legacy_sse removed" in step for step in steps)
+
+    with pytest.raises(ValueError, match="mcp.legacy_sse has been removed"):
+        _migrate_config_dict(
+            {"schema_version": CONFIG_SCHEMA_VERSION, "mcp": {"legacy_sse": {"enabled": False}}},
+            source_path=tmp_path / "config.yaml",
+        )
+    with pytest.raises(ValueError, match="mcp.legacy_sse has been removed"):
+        GatewayInstanceConfig.model_validate(
+            {
+                **GatewayInstanceConfig.create(
+                    instance_name="refuse-legacy-sse",
+                    instance_root=str(tmp_path / "refuse"),
+                    team_id="team_refuse",
+                    timezone="UTC",
+                ).to_yaml_dict(),
+                "mcp": {"legacy_sse": {"enabled": False}},
+            }
+        )

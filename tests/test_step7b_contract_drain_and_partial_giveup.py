@@ -21,6 +21,13 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from custom_agents import contract_drain, lease_loss_wind_down, turn_registry
 from custom_agents.agent_host import AgentProcessHost, _HostedAgent
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.contract_drain import drain_agent, holds_work
 from custom_agents.contract_drain_state import is_contract_draining
 from custom_agents.lease_loss_wind_down import may_start_next_task
@@ -35,13 +42,13 @@ from custom_messages.wire.frame import expected_idempotency_key
 from custom_messages.wire.kinds import KINDS
 from custom_messages.wire.refusals import FrameRefused
 from custom_transport.protocol1.bootstrap import BootstrapBundle, write_bundle
-from installation_authority.expected_hosts import ExpectedHost, write_expected_hosts
 from custom_transport.protocol1.joining import AUTHORITY_RUNTIME, HostProfile
 from custom_transport.protocol1.nats_jwt import NatsSigningKey
 from custom_transport.protocol1.trust_state import PersistentTrustStore
+from installation_authority.expected_hosts import ExpectedHost, write_expected_hosts
 from installation_authority.service import InstallationAuthority
-from ua_kernel.instance_layout import InstanceLayout
 from tests.test_installation_authority_rules import authority_at, certificate
+from ua_kernel.instance_layout import InstanceLayout
 
 TEAM = "team_a5"
 NOW = datetime(2026, 12, 3, 12, 0, 0, tzinfo=timezone.utc)
@@ -107,19 +114,23 @@ def _make_drain_agent(
         id=agent_id,
         team_id=TEAM,
         is_team_lead=is_team_lead,
-        _logger=logging.getLogger(f"test.a5.{agent_id}"),
-        _should_exit=asyncio.Event(),
-        _owned_tasks=set(),
+        logger=logging.getLogger(f"test.a5.{agent_id}"),
+        should_exit=asyncio.Event(),
+        pending_work=AgentPendingWorkState(owned_tasks=set()),
         task_manager=task_manager,
         adapter=adapter,
         deferred_inbox=SimpleNamespace(messages=list(inbox)),
-        _worker_ready=True,
-        _protocol1_work_bridge=bridge,
+        protocol1=AgentProtocol1Collaborators(
+            worker_ready=True,
+            work_bridge=bridge,
+        ),
         exit_agent=AsyncMock(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
-    agent._ensure_nats_transport_adapter = lambda: adapter
+    agent.ensure_nats_transport_adapter = lambda: adapter
     if pool_worker:
-        agent._worker_launch = SimpleNamespace(launch_id="launch-pool-1")
+        agent.protocol1.worker_launch = SimpleNamespace(launch_id="launch-pool-1")
     return agent
 
 
@@ -161,7 +172,7 @@ async def test_a5_drain_agent_stops_p1_pool_and_hands_back_on_both_pool_and_star
     )
     await drain_agent(startup_worker, "other contract")
     assert is_contract_draining(startup_worker)
-    assert startup_worker._protocol1_work_bridge.pool_stops == [True]
+    assert startup_worker.protocol1.work_bridge.pool_stops == [True]
     assert startup_worker._contract_drain.holds_back_unstarted is True
     assert await may_start_next_task(startup_worker) is False
 
@@ -181,7 +192,7 @@ async def test_a5_drain_agent_stops_p1_pool_and_hands_back_on_both_pool_and_star
         with_p1_bridge=True,
     )
     await drain_agent(pool_worker, "other contract")
-    assert pool_worker._protocol1_work_bridge.pool_stops == [True]
+    assert pool_worker.protocol1.work_bridge.pool_stops == [True]
     await asyncio.wait_for(pool_worker._contract_drain.task, timeout=5)
     assert wind_downs == [("worker_pool_1", "other contract", WIND_DOWN_OTHER_CONTRACT, True)]
 
@@ -210,15 +221,15 @@ async def test_a5_holds_work_waits_for_active_wind_down_and_in_flight_takeovers(
     assert await holds_work(agent) is False
 
     # In-flight takeover keeps holds_work True.
-    agent._protocol1_work_bridge.custody_coordinator.has_pending_takeovers = lambda: True
+    agent.protocol1.work_bridge.custody_coordinator.has_pending_takeovers = lambda: True
     assert await holds_work(agent) is True
-    agent._protocol1_work_bridge.custody_coordinator.has_pending_takeovers = lambda: False
+    agent.protocol1.work_bridge.custody_coordinator.has_pending_takeovers = lambda: False
     assert await holds_work(agent) is False
 
     # Active wind-down task keeps holds_work True until finished.
     gate = asyncio.Event()
     wd_task = asyncio.create_task(gate.wait())
-    agent._lease_loss_wind_down = SimpleNamespace(task=wd_task)
+    agent.protocol1.lease_loss_wind_down = SimpleNamespace(task=wd_task)
     assert await holds_work(agent) is True
     gate.set()
     await wd_task
@@ -272,9 +283,9 @@ async def test_a5_agent_process_host_drains_protocol1_outbox_with_retries_before
         holds_work=AsyncMock(return_value=False),
     )
     process_host.host = fake_host  # type: ignore[assignment]
-    process_host._stop = asyncio.Event()
+    process_host.stop_event = asyncio.Event()
     process_host._work_outbox = outbox
-    agent_stub = SimpleNamespace(id="worker_1", _runtime_loop=None, _should_exit=asyncio.Event())
+    agent_stub = SimpleNamespace(id="worker_1", turn_execution=AgentTurnExecutionState(runtime_loop=None), should_exit=asyncio.Event(), protocol1=AgentProtocol1Collaborators(), worker_pool_state=AgentWorkerPoolState(), runtime_housekeeping=AgentRuntimeHousekeepingState())
     process_host.agents["worker_1"] = _HostedAgent(
         agent=agent_stub,
         agent_type="Researcher",
@@ -608,7 +619,7 @@ async def test_a5_c05_agent_process_host_sync_partitions_allows_shrink_blocks_ad
         team=TEAM,
         layout=InstanceLayout(Path("/tmp/ua-a5-part-test")),
     )
-    host._stop = asyncio.Event()
+    host.stop_event = asyncio.Event()
     host._draining = asyncio.create_task(asyncio.sleep(0))
     await host._draining
     host.host = SimpleNamespace(
@@ -775,14 +786,16 @@ async def test_c50_real_startup_worker_wind_down_fresh_handback_ids_retry_past_d
     4. Partition handover drain encodes WIND_DOWN_PARTITION_HANDOVER (distinct from other_message_contract)."""
 
     import logging
-    from custom_agents import contract_drain, lease_loss_wind_down as wind_down, turn_registry
+
+    from custom_agents import contract_drain, turn_registry
+    from custom_agents import lease_loss_wind_down as wind_down
+    from custom_agents.task_manager import TaskManager
     from custom_messages.contracts.worker_handback_v1 import (
         WIND_DOWN_PARTITION_HANDOVER,
         handback_identity,
         parse_handback_wire_reason,
     )
     from tests.test_lease_loss_wind_down import _add, _worker
-    from custom_agents.task_manager import TaskManager
 
     monkeypatch.setattr(wind_down, "WIND_DOWN_POLL_SECONDS", 0.01)
     monkeypatch.setattr(wind_down, "HANDBACK_PUBLISH_RETRY_SECONDS", 0.01)
@@ -792,11 +805,11 @@ async def test_c50_real_startup_worker_wind_down_fresh_handback_ids_retry_past_d
     def _make_real_startup_worker(sub: str, *, wait_seconds: float) -> tuple[Any, TaskManager]:
         tm = TaskManager(db_path=str(tmp_path / f"{sub}.sqlite"))
         ag = _worker(tm, wait_seconds=wait_seconds, monkeypatch=monkeypatch)
-        ag._worker_launch = None
-        ag._worker_ready = True
+        ag.protocol1.worker_launch = None
+        ag.protocol1.worker_ready = True
         ag.is_team_lead = False
         ag._contract_drain = None
-        ag._protocol1_work_bridge.stop_pool_receiver = AsyncMock(return_value=False)
+        ag.protocol1.work_bridge.stop_pool_receiver = AsyncMock(return_value=False)
         return ag, tm
 
     # 1. Real wind-down for startup worker on partition handover -> real task.handback, no exit!
@@ -808,8 +821,8 @@ async def test_c50_real_startup_worker_wind_down_fresh_handback_ids_retry_past_d
         cause=WIND_DOWN_PARTITION_HANDOVER,
     )
     await asyncio.wait_for(ag1._contract_drain.task, timeout=5)
-    await asyncio.wait_for(ag1._lease_loss_wind_down.task, timeout=5)
-    sent1 = ag1._protocol1_work_bridge.handbacks()
+    await asyncio.wait_for(ag1.protocol1.lease_loss_wind_down.task, timeout=5)
+    sent1 = ag1.protocol1.work_bridge.handbacks()
     assert len(sent1) == 1
     assert sent1[0]["task_id"] == "unstarted_x1"
     assert sent1[0]["launch_id"] is None
@@ -824,7 +837,7 @@ async def test_c50_real_startup_worker_wind_down_fresh_handback_ids_retry_past_d
 
     # 2. Second handback of the same task on the startup worker gets a fresh handback_id!
     ag1._contract_drain = None
-    ag1._lease_loss_wind_down = None
+    ag1.protocol1.lease_loss_wind_down = None
     await asyncio.sleep(0.01)
     _add(tm1, "unstarted_x1")
     await drain_agent(
@@ -833,28 +846,28 @@ async def test_c50_real_startup_worker_wind_down_fresh_handback_ids_retry_past_d
         cause=WIND_DOWN_PARTITION_HANDOVER,
     )
     await asyncio.wait_for(ag1._contract_drain.task, timeout=5)
-    await asyncio.wait_for(ag1._lease_loss_wind_down.task, timeout=5)
-    sent_all = ag1._protocol1_work_bridge.handbacks()
+    await asyncio.wait_for(ag1.protocol1.lease_loss_wind_down.task, timeout=5)
+    sent_all = ag1.protocol1.work_bridge.handbacks()
     assert len(sent_all) == 2
     assert sent_all[0]["handback_id"] != sent_all[1]["handback_id"]
 
     # 3. Probe X2: Startup worker handback publish fails past deadline -> keeps retrying, never
     # drops silently, and succeeds as soon as NATS recovers!
     ag2, tm2 = _make_real_startup_worker("x2", wait_seconds=0.05)
-    ag2._protocol1_work_bridge.failures = 10_000
+    ag2.protocol1.work_bridge.failures = 10_000
     _add(tm2, "unstarted_x2")
     with caplog.at_level(logging.WARNING):
         await drain_agent(ag2, "its process runs another contract")
         await asyncio.wait_for(ag2._contract_drain.task, timeout=5)
         # Wait past the 0.05s deadline; task must STILL be retrying (not done, not drained)!
         await asyncio.sleep(0.15)
-        assert not ag2._lease_loss_wind_down.task.done()
+        assert not ag2.protocol1.lease_loss_wind_down.task.done()
         assert "event=worker_task_handback_retry_past_deadline" in caplog.text
         assert "event=worker_wind_down_drained" not in caplog.text
         # NATS recovers -> handback publishes immediately and startup worker drains cleanly!
-        ag2._protocol1_work_bridge.failures = 0
-        await asyncio.wait_for(ag2._lease_loss_wind_down.task, timeout=5)
-    assert len(ag2._protocol1_work_bridge.handbacks()) == 1
+        ag2.protocol1.work_bridge.failures = 0
+        await asyncio.wait_for(ag2.protocol1.lease_loss_wind_down.task, timeout=5)
+    assert len(ag2.protocol1.work_bridge.handbacks()) == 1
     assert ag2.exited is False
     assert await holds_work(ag2) is False
     assert list(tm2.task_state.tasks) == []

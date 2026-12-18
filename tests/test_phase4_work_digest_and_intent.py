@@ -14,9 +14,10 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
 import json
 import logging
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -24,8 +25,16 @@ from typing import Any
 import pytest
 
 from access_catalog.catalog import load_catalog
-from custom_agents.context_engine.default import ContextEngineAdapters, DefaultContextEngine
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentWorkerPoolState,
+)
 from custom_agents.context_engine.base import ContextAssemblyRequest
+from custom_agents.context_engine.default import (
+    ContextEngineAdapters,
+    DefaultContextEngine,
+)
 from custom_agents.label_intent import (
     LABEL_KIND_TASK,
     LabelIntentError,
@@ -56,7 +65,6 @@ from custom_messages.enums import MessageMetaType, ProgressState
 from custom_tools.providers.task_queue import control_task_queue
 from custom_tools.providers.work_ledger import inspect_work_ledger
 from custom_tools.providers.worker_pools import cancel_delegated_task
-from contextlib import contextmanager
 from custom_tools.runtime_context import set_agent_ref, task_work
 from custom_tools.user_attachment_tools import inspect_user_attachment
 from storage.config import SqliteStorageSettings, StorageSettings
@@ -523,7 +531,10 @@ def test_inspect_work_ledger_catalog_registration_and_strict_scoped_lookup(
         team_id="team-1",
         is_team_lead=True,
         task_manager=SimpleNamespace(runtime_state_store=store, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: tid)),
-        _logger=logging.getLogger("test.inspect"),
+        logger=logging.getLogger("test.inspect"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: "person-a")
 
@@ -602,7 +613,10 @@ async def test_label_intent_resolution_tool_boundaries_and_idempotent_outbox_all
         team_id="team-1",
         is_team_lead=True,
         task_manager=fake_tm,
-        _logger=logging.getLogger("test.intent"),
+        logger=logging.getLogger("test.intent"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: "person-a")
 
@@ -874,7 +888,10 @@ def test_c30_new_task_cursor_anchoring_newest_first_display_and_sql_scoped_event
             runtime_state_store=store,
             runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: tid),
         ),
-        _logger=logging.getLogger("test.c30"),
+        logger=logging.getLogger("test.c30"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: "person-a")
     with _bound_tool_context(fake_agent, task_id="new-1"):
@@ -960,7 +977,10 @@ async def test_c31_owed_question_wait_closes_when_subtask_finishes_or_is_cancell
         team_id="team-1",
         is_team_lead=True,
         task_manager=fake_tm,
-        _logger=logging.getLogger("test.c31"),
+        logger=logging.getLogger("test.c31"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: "person-a")
 
@@ -1065,7 +1085,7 @@ def test_c32_and_c33_media_tool_delegation_attachments_answer_q_assembly_token_a
             runtime_state_store=store,
             runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: tid),
         ),
-        _protocol1_work_bridge=SimpleNamespace(
+        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(
             digest_sources=lambda: {
                 "team_view_reader": SimpleNamespace(
                     roster_agent=lambda aid: SimpleNamespace(display_name="Lead", availability="available")
@@ -1076,8 +1096,10 @@ def test_c32_and_c33_media_tool_delegation_attachments_answer_q_assembly_token_a
                 "outbox_owner_scope": None,
                 "team_lead_id": "lead-1",
             }
-        ),
-        _logger=logging.getLogger("test.c32_c33"),
+        )),
+        logger=logging.getLogger("test.c32_c33"),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: "person-a")
     monkeypatch.setattr("custom_agents.access_runtime.verified_meta_person_id", lambda _a, _m: "person-a")
@@ -1156,11 +1178,14 @@ async def test_c37_turn_action_delegate_attachment_a1_resolution_and_no_auto_ret
     treats LabelIntentError as non-retryable while surfacing valid_labels in failure_report."""
 
     from custom_agents.label_intent import LabelIntentError
+    from custom_agents.structured_llm_messages import (
+        DelegateTaskAction,
+        StructuredTaskPayload,
+    )
     from custom_agents.turn_action_outbox_runtime import (
         _execute_turn_action_record,
         _schedule_turn_action_recovery,
     )
-    from custom_agents.structured_llm_messages import DelegateTaskAction, StructuredTaskPayload
     from custom_messages.contracts.envelope_v1 import CommsMessage
 
     store = RuntimeStateStore(db_path=str(tmp_path / "c37.db"))
@@ -1252,14 +1277,16 @@ async def test_c37_turn_action_delegate_attachment_a1_resolution_and_no_auto_ret
         is_team_lead=True,
         instance_config_path=None,
         named_agent_type_queue_map={"ResearchAgent": "work.pool.ResearchAgent"},
-        _agent_id_by_name={},
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),
         task_manager=fake_tm,
-        _logger=logging.getLogger("test.c37"),
+        logger=logging.getLogger("test.c37"),
         _apply_runtime_content_defaults=_identity_defaults,
         _validate_task_turn_llm_output=lambda **_k: None,
         _validate_outbound_request_routing=lambda **_k: None,
         _suppress_post_activation_plan_bypass=_noop_suppress,
         _turn_action_outbox_int=lambda _k, default: default,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
     )
     monkeypatch.setattr(
         "custom_agents.turn_action_outbox_runtime._comms_message_from_turn_action",
@@ -1408,8 +1435,10 @@ def test_f3_bridge_digest_sources_reads_real_outbox_repository_and_owner_scope(
             runtime_state_store=store,
             runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: tid),
         ),
-        _protocol1_work_bridge=br,
-        _logger=logging.getLogger("test.f3"),
+        protocol1=AgentProtocol1Collaborators(work_bridge=br),
+        logger=logging.getLogger("test.f3"),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     monkeypatch.setattr("custom_agents.access_runtime.verified_meta_person_id", lambda _a, _m: "person-a")
     req_obj = SimpleNamespace(identity_meta=MessageMeta(), execution_task_id="root-f3", incoming_header=None)
@@ -1460,7 +1489,10 @@ def test_f4_f6_f9_lead_task_query_child_scope_inbound_q_label_and_resumed_reques
         team_id="team-1",
         is_team_lead=True,
         task_manager=SimpleNamespace(runtime_state_store=store, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda _tid: "root-1")),
-        _logger=logging.getLogger("test.f4_f6_f9"),
+        logger=logging.getLogger("test.f4_f6_f9"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: "person-a")
     monkeypatch.setattr("custom_agents.access_runtime.verified_meta_person_id", lambda _a, _m: "person-a")
@@ -1612,7 +1644,7 @@ def test_f4_f6_f9_lead_task_query_child_scope_inbound_q_label_and_resumed_reques
         team_id="team-1",
         is_team_lead=False,
         task_manager=SimpleNamespace(runtime_state_store=restarted_store, get_task_info=lambda tid: SimpleNamespace(header=reloaded_hdr) if tid == "w-task-1" else None, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda _tid: "root-1")),
-        _protocol1_work_bridge=SimpleNamespace(
+        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(
             digest_sources=lambda: {
                 "team_view_reader": SimpleNamespace(
                     roster_agent=lambda aid: SimpleNamespace(display_name="Lead Nine", availability="available")
@@ -1623,8 +1655,10 @@ def test_f4_f6_f9_lead_task_query_child_scope_inbound_q_label_and_resumed_reques
                 "outbox_owner_scope": None,
                 "team_lead_id": None,
             }
-        ),
-        _logger=logging.getLogger("test.f9_worker"),
+        )),
+        logger=logging.getLogger("test.f9_worker"),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     monkeypatch.setattr("custom_agents.access_runtime.verified_meta_person_id", lambda _a, _m: "person-a")
     resumed_req = SimpleNamespace(identity_meta=MessageMeta(), execution_task_id="w-task-1", incoming_header=None)

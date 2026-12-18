@@ -70,7 +70,7 @@ def model_view(agent):
     registry = ToolRegistry()
     registry.process_tools(tools)
     hook = install_test_tool_sync(agent, tools)
-    agent._strands_agent = SimpleNamespace(tool_registry=registry)
+    agent.strands_runtime.strands_agent = SimpleNamespace(tool_registry=registry)
     return registry, hook
 
 
@@ -263,7 +263,7 @@ def test_direct_index_call_runs_when_cap_is_full_without_loading_group(storage, 
             tool_executor=ChangesFirstToolExecutor(builtin_tool_catalog().record_kind),
         )
         parts.agent = inner
-        agent._strands_agent = inner
+        agent.strands_runtime.strands_agent = inner
         with caplog.at_level(logging.INFO, logger="custom_agents.tool_loading"):
             asyncio.run(inner.invoke_async("run directly"))
 
@@ -323,7 +323,7 @@ def test_c03_direct_index_call_auth_off_blocks_non_definition_and_error_appends_
         ],
     )
     parts.agent = inner
-    agent._strands_agent = inner
+    agent.strands_runtime.strands_agent = inner
     asyncio.run(inner.invoke_async("go"))
 
     [step] = _tool_results_by_step(inner)
@@ -411,8 +411,8 @@ def test_c03_direct_index_call_pauses_and_resumes_once_without_loading_group(sto
         ],
     )
     parts.agent = inner
-    ua._strands_parts = parts
-    ua._strands_agent = inner
+    ua.strands_runtime.strands_parts = parts
+    ua.strands_runtime.strands_agent = inner
 
     paused = asyncio.run(inner.invoke_async("configure"))
     assert paused.stop_reason == "interrupt"
@@ -469,7 +469,7 @@ def test_c09_direct_index_call_wait_pauses_resumes_once_and_records_wait_in_ledg
     ua = _make_ua_agent(storage, agent_type="WebResearchAgent", lead=False, mode=TOOL_PRESENTATION_INDEX_AND_SCRIPTS)
     ua.task_manager = mgr
     ua.timed_wait_limits = TimedWaitLimits()
-    ua._scheduler_wake = SimpleNamespace(count=0, set=lambda: None)
+    ua.pending_work.scheduler_wake = SimpleNamespace(count=0, set=lambda: None)
     bind_task("task-direct-wait-1")
 
     parts = SimpleNamespace(loaded=LoadedTools(), sync=None)
@@ -480,8 +480,8 @@ def test_c09_direct_index_call_wait_pauses_resumes_once_and_records_wait_in_ledg
         hooks=[CallToolHook(ua), OnRequestToolHook(ua, parts), AccessDecisionHook(ua)],
     )
     parts.agent = inner
-    ua._strands_parts = parts
-    ua._strands_agent = inner
+    ua.strands_runtime.strands_parts = parts
+    ua.strands_runtime.strands_agent = inner
     assert "wait" not in inner.tool_registry.registry
 
     paused = asyncio.run(inner.invoke_async("pause for build"))

@@ -35,6 +35,8 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Optional
 
+from ua_kernel.agent_roles import AgentStoresHost
+
 from ua_kernel.safe_open import REASON_NOT_FOUND, UnsafePath
 from custom_agents.conversation_attachments import (
     INVENTORY_LIMIT,
@@ -176,7 +178,7 @@ def open_task_upload(attachment_id: str) -> TaskUpload | dict[str, Any]:
     scope = TaskAttachments.for_task(
         getattr(agent, "task_manager", None),
         _task_info(agent),
-        getattr(agent, "_conversation_store", None),
+        agent.stores.conversation_store if agent is not None else None,
         is_team_lead=bool(getattr(agent, "is_team_lead", False)),
     )
     found, _unknown = scope.find([wanted])
@@ -196,7 +198,7 @@ def open_task_upload(attachment_id: str) -> TaskUpload | dict[str, Any]:
     return TaskUpload(attachment, located)
 
 
-def _task_info(agent: Any) -> Any:
+def _task_info(agent: AgentStoresHost | None) -> Any:
     """The record of the task the tool call runs for, or None outside a task's handling."""
 
     task_id = bound_task_id()

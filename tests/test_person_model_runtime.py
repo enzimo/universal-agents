@@ -31,6 +31,7 @@ from custom_tools.runtime_context import task_work
 from tests.task_work_support import bind_task, strands_parts
 from access_control.person_settings import PersonSettings
 from custom_agents import person_model_runtime
+from custom_agents.agent_runtime_state import AgentStrandsRuntimeState
 from custom_agents.model_keys import ModelKeys
 from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
 from custom_messages.contracts.person_settings_v1 import PersonModelProfileV1
@@ -132,10 +133,12 @@ def _agent(tmp_path: Path, team_url: str) -> SimpleNamespace:
         authorization_config={},
         instance_root=str(tmp_path),
         task_manager=SimpleNamespace(storage_settings=storage, get_task_info=tasks.get),
-        _strands_model=team_model,
-        _strands_agent=SimpleNamespace(model=team_model),
-        _context_engine=SimpleNamespace(context_window_tokens=64_000),
-        _resolved_context_window_tokens=lambda: 64_000,
+        strands_runtime=AgentStrandsRuntimeState(
+            strands_model=team_model,
+            strands_agent=SimpleNamespace(model=team_model),
+            context_engine=SimpleNamespace(context_window_tokens=64_000),
+        ),
+        resolved_context_window_tokens=lambda: 64_000,
         max_output_tokens=None,
         request_timeout_seconds=None,
         stream_idle_timeout_seconds=60.0,
@@ -192,10 +195,10 @@ async def test_two_people_back_to_back_each_get_the_right_model(tmp_path: Path, 
     async def turn(task_id: str):
         """One turn: choose its model, call the model as the hook sets it, then end the turn."""
         with task_work(task_id) as work:
-            work.strands = strands_parts(agent._strands_agent)
+            work.strands = strands_parts(agent.strands_runtime.strands_agent)
             bundle = await asyncio.to_thread(person_model_runtime.select_turn_model, agent, task_id)
-            hook._before_model_call(SimpleNamespace(agent=agent._strands_agent))
-            await _call(agent._strands_agent.model)
+            hook._before_model_call(SimpleNamespace(agent=agent.strands_runtime.strands_agent))
+            await _call(agent.strands_runtime.strands_agent.model)
             seen = (
                 person_model_runtime.turn_context_window(agent),
                 person_model_runtime.person_model_active(agent),
@@ -213,7 +216,7 @@ async def test_two_people_back_to_back_each_get_the_right_model(tmp_path: Path, 
     assert not nobody_active and nobodys_window is None, "work for nobody keeps the team's window"
     assert alices.models == [ALICE_MODEL]
     assert team.models == [TEAM_MODEL, TEAM_MODEL]
-    assert agent._strands_agent.model is agent._strands_model
+    assert agent.strands_runtime.strands_agent.model is agent.strands_runtime.strands_model
     assert (alices_settings.model_id, alices_settings.litellm_api_base) == (ALICE_MODEL, alice_url)
     assert alices_settings.reasoning_summary is None and alices_settings.supports_image_input is True
     # The agent's own model fields stay the team's.
@@ -226,4 +229,4 @@ def test_only_a_verified_signed_context_selects_a_persons_model(tmp_path: Path) 
 
     bind_task("t-forged")
     assert person_model_runtime.select_turn_model(agent, "t-forged") is None
-    assert agent._strands_agent.model is agent._strands_model
+    assert agent.strands_runtime.strands_agent.model is agent.strands_runtime.strands_model

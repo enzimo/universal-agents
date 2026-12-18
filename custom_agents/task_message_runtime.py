@@ -45,8 +45,8 @@ from custom_agents.task_custody import (
 from custom_agents.task_custody import check_admission as check_task_custody
 from storage.task_custody_repository import TaskCustodyFinished
 from custom_agents.worker_handback_runtime import apply_redispatch_notice
+from custom_agents.answer_files_helpers import QUESTION_ANSWER_MESSAGE_TYPE
 from custom_agents.conversation_attachments import (
-    QUESTION_ANSWER_MESSAGE_TYPE,
     TASK_NOT_FOUND_REASON,
     UploadFolder,
     admit_request_files,
@@ -467,15 +467,15 @@ async def _publish_task_response(
         agent_id=self.id,
         team_id=self.team_id,
         named_agent_type_queue_map=self.named_agent_type_queue_map,
-        agent_id_by_name=self._agent_id_by_name,
-        logger=self._logger,
+        agent_id_by_name=self.runtime_housekeeping.agent_id_by_name,
+        logger=self.logger,
     )
     routing_key = await resolve_outgoing_routing(
         content=response_task,
         header=header,
         incoming_header=incoming_header,
         incoming_meta=incoming_meta,
-        logger=self._logger,
+        logger=self.logger,
         agent_id=self.id,
     )
     out_envelope = MessageEnvelope(
@@ -694,7 +694,7 @@ async def _record_credential_result_handled(
     )
 
 
-async def _handle_secure_credential_collection_result(
+async def handle_secure_credential_collection_result(
     self,
     credential_result: SecureCredentialCollectionResult,
     incoming_msg_header: MessageHeader,
@@ -702,7 +702,7 @@ async def _handle_secure_credential_collection_result(
 ):
     """Resume a task after broker-owned credential collection completes."""
     parent_task_id = credential_result.parent_task_id
-    self._logger.info(
+    self.logger.info(
         "[%s] Received secure credential result %s status=%s parent_task_id=%s credential_key=%s.",
         self.id,
         credential_result.credential_request_id,
@@ -711,14 +711,14 @@ async def _handle_secure_credential_collection_result(
         credential_result.credential_key,
     )
     if not parent_task_id:
-        self._logger.error(
+        self.logger.error(
             "[%s] Secure credential result %s lacks parent_task_id. Closing the "
             "requester continuation without resuming a task.",
             self.id,
             credential_result.credential_request_id,
         )
         if not _can_publish_orphaned_task_response(self, incoming_msg_header, incoming_msg_meta):
-            self._logger.warning(
+            self.logger.warning(
                 "[%s] Orphaned secure credential result %s has no delivery_ref or reply route; "
                 "skipping task.result. event=secure_credential_result_orphaned_unroutable",
                 self.id,
@@ -748,7 +748,7 @@ async def _handle_secure_credential_collection_result(
         credential_request_id=credential_result.credential_request_id,
         parent_task_info=parent_task_info,
     ):
-        self._logger.info(
+        self.logger.info(
             "[%s] Ignoring duplicate secure credential result %s for parent_task_id=%s "
             "(already recorded in task history). event=secure_credential_result_duplicate_ignored",
             self.id,
@@ -758,7 +758,7 @@ async def _handle_secure_credential_collection_result(
         return
 
     if not parent_task_info:
-        self._logger.error(
+        self.logger.error(
             "[%s] Parent task %s for secure credential result %s was not active. "
             "Closing the requester continuation without reviving the task.",
             self.id,
@@ -766,7 +766,7 @@ async def _handle_secure_credential_collection_result(
             credential_result.credential_request_id,
         )
         if not _can_publish_orphaned_task_response(self, incoming_msg_header, incoming_msg_meta):
-            self._logger.warning(
+            self.logger.warning(
                 "[%s] Orphaned secure credential result %s for missing parent_task_id=%s has no "
                 "delivery_ref or reply route; skipping task.result. "
                 "event=secure_credential_result_orphaned_unroutable",
@@ -793,7 +793,7 @@ async def _handle_secure_credential_collection_result(
     if callable(is_terminal) and await self.task_manager.operations_runtime.run(
         is_terminal, parent_task_info.state
     ):
-        self._logger.warning(
+        self.logger.warning(
             "[%s] Parent task %s for secure credential result %s is already in terminal state %s; "
             "closing without resuming the task. event=secure_credential_result_terminal_task",
             self.id,
@@ -816,7 +816,7 @@ async def _handle_secure_credential_collection_result(
                 incoming_meta=parent_task_info.meta,
             )
         else:
-            self._logger.warning(
+            self.logger.warning(
                 "[%s] Terminal parent task %s for secure credential result %s has no delivery_ref "
                 "or reply route; skipping task.result. event=secure_credential_result_orphaned_unroutable",
                 self.id,
@@ -883,11 +883,11 @@ async def _handle_secure_credential_collection_result(
             timestamp=now_ts,
             existing_entries=existing_history,
         )
-        if recorded_event and self._conversation_store and getattr(
+        if recorded_event and self.stores.conversation_store and getattr(
             parent_task_info.meta, "conversation_id", None
         ):
             await self.task_manager.operations_runtime.run(
-                self._conversation_store.append_clarification,
+                self.stores.conversation_store.append_clarification,
                 task_id=parent_task_id,
                 message=(
                     f"secure credential result for {credential_result.credential_key}: "
@@ -911,22 +911,22 @@ async def _handle_secure_credential_collection_result(
                 return
         if terminal_succeeded:
             await finalize_conversation_turn(
-                conversation_store=self._conversation_store,
-                conversation_compactor=self._conversation_compactor,
-                conversation_artifact_offloader=self._conversation_artifact_offloader,
+                conversation_store=self.stores.conversation_store,
+                conversation_compactor=self.stores.conversation_compactor,
+                conversation_artifact_offloader=self.stores.conversation_artifact_offloader,
                 strands_messages=task_strands_messages(parent_task_info.task.task_id),
                 task_manager=self.task_manager,
                 task_info=parent_task_info,
                 task_status=ProgressState.COMPLETED.value,
-                logger=self._logger,
+                logger=self.logger,
                 agent_id=self.id,
                 team_id=self.team_id,
                 named_agent_type=self.named_agent_type,
-                summary_generator=self._conversation_summary_generator,
+                summary_generator=self.stores.conversation_summary_generator,
                 publish=getattr(self, "_publish_turn_outbound", None),
                 agent_name=getattr(self, "name", None),
             )
-            await self._notify_context_after_turn(
+            await self.notify_context_after_turn(
                 task_info=parent_task_info,
                 task_status=ProgressState.COMPLETED.value,
             )
@@ -954,20 +954,20 @@ async def _handle_secure_credential_collection_result(
                     finish_archive=False,
                 )
             await finalize_conversation_turn(
-                conversation_store=self._conversation_store,
-                conversation_compactor=self._conversation_compactor,
-                conversation_artifact_offloader=self._conversation_artifact_offloader,
+                conversation_store=self.stores.conversation_store,
+                conversation_compactor=self.stores.conversation_compactor,
+                conversation_artifact_offloader=self.stores.conversation_artifact_offloader,
                 strands_messages=task_strands_messages(parent_task_info.task.task_id),
                 task_manager=self.task_manager,
                 task_info=parent_task_info,
                 task_status=ProgressState.FAILED.value,
-                logger=self._logger,
+                logger=self.logger,
                 agent_id=self.id,
                 team_id=self.team_id,
                 named_agent_type=self.named_agent_type,
-                summary_generator=self._conversation_summary_generator,
+                summary_generator=self.stores.conversation_summary_generator,
             )
-            await self._notify_context_after_turn(
+            await self.notify_context_after_turn(
                 task_info=parent_task_info,
                 task_status=ProgressState.FAILED.value,
             )
@@ -984,7 +984,7 @@ async def _handle_secure_credential_collection_result(
             credential_result=credential_result,
             timestamp=now_ts,
         )
-        self._logger.info(
+        self.logger.info(
             "[%s] Handled %s result %s status=%s as terminal task response for parent_task_id=%s.",
             self.id,
             terminal_result_kind,
@@ -1001,11 +1001,11 @@ async def _handle_secure_credential_collection_result(
         timestamp=now_ts,
         existing_entries=existing_history,
     )
-    if recorded_event and self._conversation_store and getattr(
+    if recorded_event and self.stores.conversation_store and getattr(
         parent_task_info.meta, "conversation_id", None
     ):
         await self.task_manager.operations_runtime.run(
-            self._conversation_store.append_clarification,
+            self.stores.conversation_store.append_clarification,
             task_id=parent_task_id,
             message=(
                 f"secure credential result for {credential_result.credential_key}: "
@@ -1068,13 +1068,13 @@ async def _handle_task_query_for_parent(
         incoming_msg_header (MessageHeader): The header of the incoming message.
         incoming_msg_meta (MessageMeta): The metadata of the incoming message.
     """
-    self._logger.info(
+    self.logger.info(
         f"[{self.id}] Received TaskQuery {task_query_msg.task_query_id} of type {task_query_msg.query_type} for parent task {task_query_msg.parent_task_id}."
     )
 
     parent_task_id = task_query_msg.parent_task_id
     if not parent_task_id:
-        self._logger.error(
+        self.logger.error(
             f"[{self.id}] TaskQuery {task_query_msg.task_query_id} lacks a parent_task_id. Discarding."
         )
         return
@@ -1087,7 +1087,7 @@ async def _handle_task_query_for_parent(
             self.task_manager.runtime_operations_coordinator.resolve_root_task_id, task_query_msg
         )
         if await self.task_manager.operations_runtime.run(
-            self._runtime_coordinator().defer_envelope_if_blocked,
+            self.get_runtime_coordinator().defer_envelope_if_blocked,
             root_task_id=root_task_id,
             event_type="task_query_response",
             event_class="deferrable",
@@ -1118,7 +1118,7 @@ async def _handle_task_query_for_parent(
             child_task_id=parent_task_id,
             msg_header=incoming_msg_header,
         ):
-            self._logger.error(
+            self.logger.error(
                 f"[{self.id}] Parent task {parent_task_id} for TaskQuery not found. Discarding."
             )
         return
@@ -1130,7 +1130,7 @@ async def _handle_task_query_for_parent(
             parent_task_info.meta.requester_type == RequesterType.USER_REQUESTER
             and incoming_msg_meta.requester_type != RequesterType.USER_REQUESTER
         ):
-            self._logger.warning(
+            self.logger.warning(
                 "Discarded non-user TaskQuery RESPONSE targeting a person task. "
                 "event=task_query_answer_requester_mismatch task_id=%s task_query_id=%s "
                 "from_agent_id=%s requester_type=%s",
@@ -1147,7 +1147,7 @@ async def _handle_task_query_for_parent(
             and incoming_person
             and incoming_person != parent_task_info.owner_person_id
         ):
-            self._logger.warning(
+            self.logger.warning(
                 "Discarded TaskQuery RESPONSE whose person disagreed with parent task owner. "
                 "event=task_query_answer_owner_mismatch task_id=%s task_query_id=%s "
                 "expected_owner=%s actual_owner=%s",
@@ -1168,7 +1168,7 @@ async def _handle_task_query_for_parent(
         message_stored_at=message_stored_at,
     )
     if accepted_query is None:
-        self._logger.warning(
+        self.logger.warning(
             "A TaskQuery's task ended while its files were recorded; the message was not handled. "
             "event=task_query_task_gone task_query_id=%s task_id=%s",
             task_query_msg.task_query_id,
@@ -1187,7 +1187,7 @@ async def _handle_task_query_for_parent(
         timestamp=getattr(incoming_msg_header, "timestamp", None),
         direction="inbound" if task_query_msg.query_type == MessageMetaType.REQUEST else None,
     )
-    if self._conversation_store and getattr(
+    if self.stores.conversation_store and getattr(
         parent_task_info.meta, "conversation_id", None
     ):
         actor = (
@@ -1196,13 +1196,13 @@ async def _handle_task_query_for_parent(
             or "unknown"
         )
         await self.task_manager.operations_runtime.run(
-            self._conversation_store.append_clarification,
+            self.stores.conversation_store.append_clarification,
             task_id=parent_task_id,
             message=f"{task_query_msg.query_type.value} from {actor}: {task_query_msg.message}",
         )
 
     if task_query_msg.query_type == MessageMetaType.REQUEST:
-        self._logger.info(
+        self.logger.info(
             f"[{self.id}] Processing TaskQuery REQUEST {task_query_msg.task_query_id} for LLM response."
         )
         req_shutdown_cancelled = False
@@ -1222,7 +1222,7 @@ async def _handle_task_query_for_parent(
                     self, task_id=parent_task_id, task_info=parent_task_info
                 )
                 return
-            self._logger.info(
+            self.logger.info(
                 f"[{self.id}] Generated TaskQuery RESPONSE: [{return_query.task_query_id}]"
             )
         finally:
@@ -1232,7 +1232,7 @@ async def _handle_task_query_for_parent(
                 await maybe_run_post_steering_turn_check(self, parent_task_id)
 
     elif task_query_msg.query_type == MessageMetaType.RESPONSE:
-        self._logger.info(
+        self.logger.info(
             f"[{self.id}] Received TaskQuery RESPONSE {task_query_msg.task_query_id}. Resuming parent task {parent_task_id}."
         )
 
@@ -1325,15 +1325,15 @@ async def _handle_task_query_for_parent(
                     agent_id=self.id,
                     team_id=self.team_id,
                     named_agent_type_queue_map=self.named_agent_type_queue_map,
-                    agent_id_by_name=self._agent_id_by_name,
-                    logger=self._logger,
+                    agent_id_by_name=self.runtime_housekeeping.agent_id_by_name,
+                    logger=self.logger,
                 )
                 routing_key = await resolve_outgoing_routing(
                     content=clarification,
                     header=header,
                     incoming_header=parent_task_info.header,
                     incoming_meta=parent_task_info.meta,
-                    logger=self._logger,
+                    logger=self.logger,
                     agent_id=self.id,
                 )
                 out_envelope = MessageEnvelope(
@@ -1396,7 +1396,7 @@ async def _handle_task_query_for_parent(
                 await self.task_manager.operations_runtime.run(
                     self.task_manager.append_runtime_resume_directive,
                     parent_task_id,
-                    self._runtime_resume_directive(
+                    self.runtime_resume_directive(
                         TaskQueryDecision.RETRY.value, trigger_value
                     ),
                 )
@@ -1419,14 +1419,14 @@ async def _handle_task_query_for_parent(
                         pending_pause.partial_tool_call_limit
                         if pending_pause is not None
                         else self._partial_tool_call_limit(
-                            self._resolved_max_tool_calls_per_task()
+                            self.resolved_max_tool_calls_per_task()
                         )
                     ),
                 )
                 await self.task_manager.operations_runtime.run(
                     self.task_manager.append_runtime_resume_directive,
                     parent_task_id,
-                    self._runtime_resume_directive(decision, trigger_value),
+                    self.runtime_resume_directive(decision, trigger_value),
                 )
             if decision in {
                 TaskQueryDecision.RESUME.value,
@@ -1435,7 +1435,7 @@ async def _handle_task_query_for_parent(
                 await self.task_manager.operations_runtime.run(
                     self.task_manager.append_runtime_resume_directive,
                     parent_task_id,
-                    self._runtime_resume_directive(decision, trigger_value),
+                    self.runtime_resume_directive(decision, trigger_value),
                 )
             if (
                 decision
@@ -1501,7 +1501,7 @@ async def _handle_task_query_for_parent(
                     await self._complete_task_and_schedule_aar_review(
                         parent_task_id, now_ts
                     )
-                    self._logger.info(
+                    self.logger.info(
                         f"[{self.id}] Task: {parent_task_id} is now marked as COMPLETED"
                     )
         finally:
@@ -1510,7 +1510,7 @@ async def _handle_task_query_for_parent(
 
                 await maybe_run_post_steering_turn_check(self, parent_task_id)
     else:
-        self._logger.warning(
+        self.logger.warning(
             f"[{self.id}] Received TaskQuery with unknown query_type: {task_query_msg.query_type}"
         )
 
@@ -1592,7 +1592,7 @@ async def _finished_by_team(
         or (self.team_id and archived.get("team_id") == self.team_id)
     ):
         return False
-    self._logger.warning(
+    self.logger.warning(
         "[%s] event=duplicate_archived_delivery_ignored task_id=%s message_id=%s "
         "idempotency_key=%s queue=%s finished_by=%s",
         self.id,
@@ -1654,7 +1654,7 @@ def _log_task_request_context_rejected(
     root_task_id: Optional[str] = None,
 ) -> None:
     claimed_person_id = getattr(getattr(meta, "gateway_context", None), "canonical_user_id", None)
-    agent._logger.warning(
+    agent.logger.warning(
         "Refused task request because its signed context failed admission checks. "
         "event=task_request_context_rejected agent_id=%s task_id=%s parent_task_id=%s "
         "reason=%s issuer=%s claimed_person_id=%s verified_person_id=%s root_task_id=%s "
@@ -1716,7 +1716,7 @@ async def _verify_task_request_context(
                 DeferDelivery,
             )
 
-            self._logger.warning(
+            self.logger.warning(
                 "Deferred task request admission because revocations are not current. "
                 "event=task_request_context_deferred agent_id=%s task_id=%s parent_task_id=%s "
                 "reason=%s conversation_id=%s",
@@ -1808,7 +1808,7 @@ async def _verify_task_request_context(
     return True, identity.person_id, identity, None
 
 
-async def _handle_task_request(
+async def handle_task_request(
     self,
     task_request: Task,
     msg_header: MessageHeader,
@@ -1845,12 +1845,12 @@ async def _handle_task_request(
         msg_header (MessageHeader): The header of the incoming message.
         msg_meta (MessageMeta): The metadata of the incoming message.
     """
-    self._logger.info(
+    self.logger.info(
         f"Received task request {task_request.task_id} from {msg_header.from_agent_id}"
     )
 
     if not isinstance(task_request, Task):
-        self._logger.error(
+        self.logger.error(
             f"Invalid task request content type: {type(task_request)}. Discarding."
         )
         return await _record_standalone_replay(replay_ledger, replay_admission)
@@ -1881,7 +1881,7 @@ async def _handle_task_request(
         )
         is not None
     ):
-        self._logger.warning(
+        self.logger.warning(
             "[%s] event=duplicate_delivery_ignored task_id=%s message_id=%s queue=%s",
             self.id,
             task_request.task_id,
@@ -1904,7 +1904,7 @@ async def _handle_task_request(
     # A maintenance run's escalation works for the maintenance schedule's owner,
     # so its findings reach a person (task_context_runtime).
     msg_meta = sign_system_escalation(self, msg_meta, task_id=task_request.task_id)
-    normalized_meta = self._ensure_request_timezone(
+    normalized_meta = self.ensure_request_timezone(
         msg_meta,
         top_level_request=task_request.parent_task_id is None,
     )
@@ -1940,7 +1940,7 @@ async def _handle_task_request(
             and verified_identity.issuer == GATEWAY_ISSUER_ROLE
             and verified_identity.root_task_id == task_request.task_id
         ):
-            await self._send_task_error_response(
+            await self.send_task_error_response(
                 task_request, msg_header, msg_meta, REQUEST_CONTEXT_REJECTED_MESSAGE
             )
         else:
@@ -1948,7 +1948,7 @@ async def _handle_task_request(
             reply_q_id = getattr(esc, "reply_question_id", None) if esc is not None else None
             reply_worker_id = getattr(esc, "reply_worker_agent_id", None) if esc is not None else None
             reply_worker_task = getattr(esc, "reply_worker_task_id", None) if esc is not None else None
-            bridge = getattr(self, "_protocol1_work_bridge", None)
+            bridge = self.protocol1.work_bridge
             send_answer = getattr(bridge, "send_task_answer", None)
             if reply_q_id and reply_worker_id and reply_worker_task and callable(send_answer):
                 try:
@@ -1959,7 +1959,7 @@ async def _handle_task_request(
                         text=REQUEST_CONTEXT_REJECTED_MESSAGE,
                     )
                 except Exception:
-                    self._logger.warning(
+                    self.logger.warning(
                         "Failed to answer refused worker escalation question; dropping deferred escalation. "
                         "event=task_request_context_rejected_answer_failed agent_id=%s task_id=%s question_id=%s",
                         getattr(self, "id", "-"),
@@ -2078,7 +2078,7 @@ async def _handle_task_request(
         return replay_status_box[-1] if replay_status_box else None
     if not protocol1_custody:
         # Legacy delegated work: tell the requester this worker holds the task.
-        # Protocol 1 tasks emit signed task.claimed in AgentProtocol1WorkBridge._handle_task_request.
+        # Protocol 1 tasks emit signed task.claimed in AgentProtocol1WorkBridge.handle_task_request.
         await send_task_claim(
             self,
             task_id=task_request.task_id,
@@ -2133,7 +2133,7 @@ async def finalize_confirmed_pool_root_task(self: Any, task_id: str) -> bool:
     if not context_ok:
         # This worker is already the confirmed custody holder, so always emit a failed
         # task.result (copy-first to work.team) to close custody and unblock the requester.
-        await self._send_task_error_response(
+        await self.send_task_error_response(
             info.task,
             info.header,
             info.meta,
@@ -2218,7 +2218,7 @@ async def _admit_request_turn(
 
     def join_conversation() -> Any:
         return ensure_task_conversation_context(
-            conversation_store=self._conversation_store,
+            conversation_store=self.stores.conversation_store,
             team_id=self.team_id,
             owner_agent_id=self.id,
             owner_agent_name=self.name,
@@ -2238,14 +2238,14 @@ async def _admit_request_turn(
         # turns in one conversation in order as the loop did.
         meta = await self.task_manager.operations_runtime.run(join_conversation)
     except ValueError as exc:
-        self._logger.warning(f"[{self.id}] Rejecting task {task_request.task_id}: {exc}")
-        await self._send_task_error_response(task_request, msg_header, msg_meta, str(exc))
+        self.logger.warning(f"[{self.id}] Rejecting task {task_request.task_id}: {exc}")
+        await self.send_task_error_response(task_request, msg_header, msg_meta, str(exc))
         return None
     return request_files.task, meta, received_attachments
 
 
 @staticmethod
-async def _check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
+async def check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
     """Start the next queued task of ``lane`` and run its turn; the caller holds that lane.
 
     The main lane takes ordinary work while its slot is free; a parallel
@@ -2283,7 +2283,7 @@ async def _check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
 
     # The task's handling: its turn and the saving of its result (runtime_context.task_work).
     with task_work(next_task_id):
-        self._logger.info(f"Starting processing for task {next_task_id}")
+        self.logger.info(f"Starting processing for task {next_task_id}")
         now_ts = datetime.now(timezone.utc).isoformat()
         if not await self.task_manager.operations_runtime.run(
             self.task_manager.update_main_task_state,
@@ -2295,10 +2295,10 @@ async def _check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
 
         shutdown_cancelled = False
         try:
-            lanes = getattr(self, "_execution_lanes", None)
+            lanes = self.turn_execution.execution_lanes
             mark_announced = getattr(lanes, "mark_announced", None)
             if not callable(mark_announced) or mark_announced(lane):
-                await self._refresh_self_agent_state()
+                await self.refresh_self_agent_state()
             task_result: Union[
                 Task,
                 TaskQuery,
@@ -2310,7 +2310,7 @@ async def _check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
                 msg_header=task_info.header,
                 msg_meta=task_info.meta,
             )
-            await _apply_task_processing_result(self, next_task_id, task_info, task_result)
+            await apply_task_processing_result(self, next_task_id, task_info, task_result)
         except asyncio.CancelledError:
             # Runtime shutdown cancels this owner; a user stop cancels its child turn.
             if (owner := asyncio.current_task()) is not None and owner.cancelling():
@@ -2320,14 +2320,14 @@ async def _check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
                 self, task_id=next_task_id, task_info=task_info
             )
         except TurnActionRecoveryScheduled as e:
-            self._logger.warning(
+            self.logger.warning(
                 "[%s] Paused task %s for runtime action outbox recovery: %s",
                 self.id,
                 next_task_id,
                 e,
             )
         except ProviderFailoverRequeued as e:
-            self._logger.warning(
+            self.logger.warning(
                 "[%s] Requeued task %s after model-provider failover: %s",
                 self.id,
                 next_task_id,
@@ -2340,12 +2340,12 @@ async def _check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
                 from custom_agents.lead_steering_runtime import maybe_run_post_steering_turn_check
 
                 await maybe_run_post_steering_turn_check(self, next_task_id)
-            await self._refresh_self_agent_state()
+            await self.refresh_self_agent_state()
 
     return True
 
 
-async def _apply_task_processing_result(
+async def apply_task_processing_result(
     self,
     task_id: str,
     task_info: TaskInfo,
@@ -2420,22 +2420,22 @@ async def _apply_task_processing_result(
                         rationale="Updated from completed task result.",
                     )
                 await finalize_conversation_turn(
-                    conversation_store=self._conversation_store,
-                    conversation_compactor=self._conversation_compactor,
-                    conversation_artifact_offloader=self._conversation_artifact_offloader,
+                    conversation_store=self.stores.conversation_store,
+                    conversation_compactor=self.stores.conversation_compactor,
+                    conversation_artifact_offloader=self.stores.conversation_artifact_offloader,
                     strands_messages=task_strands_messages(task_info.task.task_id),
                     task_manager=self.task_manager,
                     task_info=task_info,
                     task_status=ProgressState.COMPLETED.value,
-                    logger=self._logger,
+                    logger=self.logger,
                     agent_id=self.id,
                     team_id=self.team_id,
                     named_agent_type=self.named_agent_type,
-                    summary_generator=self._conversation_summary_generator,
+                    summary_generator=self.stores.conversation_summary_generator,
                     publish=getattr(self, "_publish_turn_outbound", None),
                     agent_name=getattr(self, "name", None),
                 )
-                await self._notify_context_after_turn(
+                await self.notify_context_after_turn(
                     task_info=task_info,
                     task_status=ProgressState.COMPLETED.value,
                 )
@@ -2444,7 +2444,7 @@ async def _apply_task_processing_result(
             if task_result.task_id == task_id:
                 await _keep_held_answer_state(self, task_id)
                 return
-            self._logger.info(
+            self.logger.info(
                 "Task %s generated a sub-Task REQUEST: %s", task_id, task_result.task_id
             )
             await self.task_manager.operations_runtime.run(
@@ -2456,7 +2456,7 @@ async def _apply_task_processing_result(
         return
 
     if isinstance(task_result, TaskQuery):
-        self._logger.info(
+        self.logger.info(
             "Task %s generated a TaskQuery: %s", task_id, task_result.task_query_id
         )
         if task_result.query_reason == TaskQueryReason.RECOVERABLE_RUNTIME_PAUSE:
@@ -2479,7 +2479,7 @@ async def _apply_task_processing_result(
         isinstance(task_result, SecureCredentialCollectionRequest)
         and task_result.request_type == MessageMetaType.REQUEST
     ):
-        self._logger.info(
+        self.logger.info(
             "[%s] Task %s generated SecureCredentialCollectionRequest %s; waiting for broker result.",
             self.id,
             task_id,
@@ -2497,7 +2497,7 @@ async def _apply_task_processing_result(
         isinstance(task_result, SignupAutomationRequest)
         and task_result.request_type == MessageMetaType.REQUEST
     ):
-        self._logger.info(
+        self.logger.info(
             "[%s] Task %s generated SignupAutomationRequest %s; waiting for signup or manual fallback result.",
             self.id,
             task_id,
@@ -2512,7 +2512,7 @@ async def _apply_task_processing_result(
         return
 
     if isinstance(task_result, TaskSteering):
-        self._logger.info(
+        self.logger.info(
             "Task %s generated TaskSteering: %s", task_id, task_result.steering_id
         )
         # send_interrupt_request_for_result already persisted WAITING for the local
@@ -2552,14 +2552,14 @@ async def _keep_held_answer_state(self: Any, task_id: str) -> None:
     )
     state = info.state if info is not None else None
     if state is not None and self.task_manager.is_executing_state(state):
-        self._logger.warning(
+        self.logger.warning(
             "The turn's output was held back, but its hold saved no state for the task. "
             "event=held_output_state_not_saved task_id=%s state=%s",
             task_id,
             state.value,
         )
         return
-    self._logger.info(
+    self.logger.info(
         "The turn's output was held back; the task keeps the state its hold saved. "
         "event=turn_output_held task_id=%s state=%s",
         task_id,
@@ -2588,7 +2588,7 @@ async def _handle_task_response(
     now_ts = datetime.now(timezone.utc).isoformat()
 
     if not parent_task_id:
-        self._logger.error(
+        self.logger.error(
             f"[{self.id}] Received subtask response {subtask_id} without a parent_task_id. Discarding."
         )
         return
@@ -2598,7 +2598,7 @@ async def _handle_task_response(
             self.task_manager.runtime_operations_coordinator.resolve_root_task_id, sub_task_response
         )
         if await self.task_manager.operations_runtime.run(
-            self._runtime_coordinator().defer_envelope_if_blocked,
+            self.get_runtime_coordinator().defer_envelope_if_blocked,
             root_task_id=root_task_id,
             event_type="task_response",
             event_class="deferrable",
@@ -2629,7 +2629,7 @@ async def _handle_task_response(
                 msg_header=msg_header,
             )
         if not stopped:
-            self._logger.error(
+            self.logger.error(
                 f"[{self.id}] Parent task {parent_task_id} for subtask {subtask_id} not found. Ignoring."
             )
         return
@@ -2638,7 +2638,7 @@ async def _handle_task_response(
         self.task_manager.get_task_info, subtask_id
     )
     if not subtask_info:
-        self._logger.error(
+        self.logger.error(
             f"[{self.id}] Received response for unknown subtask {subtask_id}. Discarding."
         )
         return
@@ -2654,7 +2654,7 @@ async def _handle_task_response(
         ProgressState.CANCELLED,
         ProgressState.ABANDONED,
     }:
-        self._logger.warning(
+        self.logger.warning(
             "[%s] event=duplicate_subtask_response_ignored subtask_id=%s parent_task_id=%s "
             "state=%s message_id=%s idempotency_key=%s",
             self.id,
@@ -2679,7 +2679,7 @@ async def _handle_task_response(
             else ProgressState.WAITING
         )
         next_state_timestamp = now_ts
-        self._logger.info(
+        self.logger.info(
             f"[{self.id}] Subtask {subtask_id} omitted task_state; "
             f"inferring {next_state.value} at {next_state_timestamp}."
         )
@@ -2758,7 +2758,7 @@ async def _handle_task_response(
             to_state=next_state,
             timestamp=next_state_timestamp,
             reason="Delegated subtask response arrived.",
-            event_id=self._runtime_coordinator().replay_event_id,
+            event_id=self.get_runtime_coordinator().replay_event_id,
             source="coordinator",
         )
         if not transitioned:
@@ -2855,7 +2855,7 @@ async def _handle_task_response(
                 task_info=parent_task_info,
                 trigger=paused_trigger,
                 friendly_reason=friendly_reason,
-                base_tool_call_limit=self._resolved_max_tool_calls_per_task(),
+                base_tool_call_limit=self.resolved_max_tool_calls_per_task(),
                 affected_subtask_id=subtask_id,
                 affected_agent_id=msg_header.from_agent_id,
                 affected_named_agent_type=getattr(
@@ -2911,7 +2911,7 @@ async def _handle_task_response(
                     "trigger": paused_trigger.value,
                 },
             )
-            await self._resume_parent_task_if_ready(parent_task_id)
+            await self.resume_parent_task_if_ready(parent_task_id)
         return
     if getattr(sub_task_response, "failure", None) is not None:
         from custom_agents.delegation_wake import wake_for_failed_delegation
@@ -2922,7 +2922,7 @@ async def _handle_task_response(
             self, parent_task_id=parent_task_id, subtask_info=subtask_info
         ):
             return
-    await self._resume_parent_task_if_ready(parent_task_id)
+    await self.resume_parent_task_if_ready(parent_task_id)
 
 
 def register_pool_root_finalizer_hook() -> None:

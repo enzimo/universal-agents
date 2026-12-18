@@ -1,12 +1,14 @@
 from custom_agents.task_runtime_state import (
-    TaskRuntimeState,
-    PlanRuntimeState,
-    ObjectiveRuntimeState,
+    ArchivedLineageCache,
     ExecutionRuntimeState,
+    ObjectiveRuntimeState,
+    PlanRuntimeState,
     RuntimeOwnerIdentity,
-    forget_task_records,
+    TaskLifecycleCallbackRegistry,
+    TaskRuntimeState,
     TurnStartNotes,
     add_runtime_resume_directive,
+    forget_task_records,
     release_turn_start_notes,
 )
 from custom_agents.task_state_transitions import (
@@ -177,28 +179,18 @@ class TaskManager(
         self._max_queued_top_level_tasks = max_queued_top_level_tasks
         self._queue_warning_threshold = max(0, int(queue_warning_threshold or 0))
         self._queue_backlog_warning_active = False
-        self._task_terminal_callbacks: list[
-            Callable[[str, ProgressState, str], None]
-        ] = []
-        # Called for a task another agent took over, before it is dropped
-        # (``add_task_release_callback``).
-        self._task_release_callbacks: list[Callable[[str, Optional[str]], None]] = []
+        self.lifecycle_callbacks = TaskLifecycleCallbackRegistry()
+        self.archived_lineage = ArchivedLineageCache()
         # Last emitted waiting activity kind per task_id so WAITING->WAITING
         # self-transitions and add_task_query(REQUEST) + WAITING do not emit
         # duplicate waiting events while still emitting genuine kind switches.
         self._last_waiting_activity_type: dict[str, TaskActivityType] = {}
-        # Called once when protocol 1 custody first confirms for a task
-        # (``add_task_custody_confirmed_callback``).
-        self._task_custody_confirmed_callbacks: list[Callable[[str], None]] = []
-        # Called once after a task is archived to completed_tasks and before it
-        # is removed from memory (``add_task_archive_callback``).
-        self._task_archive_callbacks: list[Callable[[str, str], None]] = []
-        self._db_path = (
+        self.db_path = (
             storage_settings.sqlite_path
             if storage_settings and storage_settings.sqlite_path
             else db_path
         )
-        self._logger = logger if logger else logging.getLogger(__name__)
+        self.logger = logger if logger else logging.getLogger(__name__)
         self._storage_settings = storage_settings or resolve_storage_settings(
             {
                 "backend": STORAGE_DEFAULTS.backend.value,
@@ -206,26 +198,26 @@ class TaskManager(
             }
         )
         self.runtime_state_store = RuntimeStateStore(
-            db_path=self._db_path,
-            logger=self._logger,
+            db_path=self.db_path,
+            logger=self.logger,
             storage_settings=self._storage_settings,
             authority_verifier=authority_verifier,
         )
         self.task_archive_repository = create_task_archive_repository(
             self._storage_settings,
-            logger=self._logger,
+            logger=self.logger,
         )
         self.plan_repository = create_plan_repository(
             self._storage_settings,
-            logger=self._logger,
+            logger=self.logger,
         )
         self.solution_variation_repository = create_solution_variation_repository(
             self._storage_settings,
-            logger=self._logger,
+            logger=self.logger,
         )
         self.objective_repository = create_objective_repository(
             self._storage_settings,
-            logger=self._logger,
+            logger=self.logger,
         )
         (
             self.objective_work_config,
@@ -233,15 +225,15 @@ class TaskManager(
         ) = _create_objective_work_runtime(
             objective_execution_paths=objective_execution_paths,
             storage_settings=self._storage_settings,
-            logger=self._logger,
+            logger=self.logger,
         )
         self.durable_owner_scope_repository = create_durable_owner_scope_repository(
             self._storage_settings,
-            logger=self._logger,
+            logger=self.logger,
         )
         self.after_action_report_repository = create_after_action_report_repository(
             self._storage_settings,
-            logger=self._logger,
+            logger=self.logger,
         )
         self.objective_work_coordinator = ObjectiveWorkSessionCoordinator(
             operations=ObjectiveWorkSessionCoordinatorOperations(
@@ -261,7 +253,7 @@ class TaskManager(
             plan_state=self.plan_state,
             task_state=self.task_state,
             activity_enabled=lambda: self._activity_emitter is not None,
-            logger=self._logger,
+            logger=self.logger,
             objective_repository=self.objective_repository,
             objective_work_config=self.objective_work_config,
             objective_work_repository=self.objective_work_repository,
@@ -275,7 +267,7 @@ class TaskManager(
                 ensure_execution_digest=self._ensure_execution_digest,
                 get_objective_for_plan_id=lambda *args, **kwargs: self.objective_coordinator._get_objective_for_plan_id(*args, **kwargs),
                 get_task_objective_record=lambda *args, **kwargs: self.objective_coordinator._get_task_objective_record(*args, **kwargs),
-                get_top_level_task_id=self._get_top_level_task_id,
+                get_top_level_task_id=self.get_top_level_task_id,
                 new_plan_id=partial(new_id, "plan_id"),
                 persist_runtime_state=lambda *args, **kwargs: self.runtime_snapshot_coordinator._persist_runtime_state(*args, **kwargs),
                 plans_enabled=self._plans_enabled,
@@ -296,7 +288,7 @@ class TaskManager(
             objective_state=self.objective_state,
             plan_state=self.plan_state,
             task_state=self.task_state,
-            logger=self._logger,
+            logger=self.logger,
             objective_work_coordinator=self.objective_work_coordinator,
             plan_repository=self.plan_repository,
         )
@@ -324,7 +316,7 @@ class TaskManager(
             objective_state=self.objective_state,
             plan_state=self.plan_state,
             task_state=self.task_state,
-            logger=self._logger,
+            logger=self.logger,
             durable_owner_scope_repository=self.durable_owner_scope_repository,
             objective_repository=self.objective_repository,
             objective_work_repository=self.objective_work_repository,
@@ -332,7 +324,7 @@ class TaskManager(
         )
         self.solution_variation_coordinator = SolutionVariationCoordinator(
             operations=SolutionVariationCoordinatorOperations(
-                get_top_level_task_id=self._get_top_level_task_id,
+                get_top_level_task_id=self.get_top_level_task_id,
                 plans_enabled=self._plans_enabled,
                 append_history_entry=self.append_history_entry,
                 append_history_entry_to_archived_task=self.append_history_entry_to_archived_task,
@@ -344,7 +336,7 @@ class TaskManager(
             ),
             identity=self.identity,
             plan_state=self.plan_state,
-            logger=self._logger,
+            logger=self.logger,
             solution_variation_repository=self.solution_variation_repository,
         )
         self.after_action_report_coordinator = AfterActionReportCoordinator(
@@ -356,7 +348,7 @@ class TaskManager(
                 get_task_info=self.get_task_info,
             ),
             identity=self.identity,
-            logger=self._logger,
+            logger=self.logger,
             after_action_report_repository=self.after_action_report_repository,
         )
         self.runtime_operations_coordinator = RuntimeOperationsCoordinator(
@@ -376,7 +368,7 @@ class TaskManager(
             execution_state=self.execution_state,
             plan_state=self.plan_state,
             task_state=self.task_state,
-            logger=self._logger,
+            logger=self.logger,
         )
         self.runtime_snapshot_coordinator = RuntimeSnapshotCoordinator(
             operations=RuntimeSnapshotCoordinatorOperations(
@@ -396,7 +388,7 @@ class TaskManager(
             objective_state=self.objective_state,
             plan_state=self.plan_state,
             task_state=self.task_state,
-            logger=self._logger,
+            logger=self.logger,
             runtime_state_store=self.runtime_state_store,
         )
         self._activity_emitter: Optional[Callable[..., None]] = None
@@ -466,7 +458,7 @@ class TaskManager(
                         )
                     )
                 except Exception:
-                    self._logger.exception(
+                    self.logger.exception(
                         "Failed to reconcile durable TeamArchitect workflow ownership. "
                         "event=durable_manager_scope_reconcile_failed team_id=%s "
                         "named_agent_type=%s durable_owner_agent_id=%s runtime_agent_id=%s",
@@ -477,7 +469,7 @@ class TaskManager(
                     )
                     raise
                 if reconciliation.total_records:
-                    self._logger.info(
+                    self.logger.info(
                         "Reconciled durable TeamArchitect workflow ownership. "
                         "event=durable_manager_scope_reconciled team_id=%s "
                         "named_agent_type=%s durable_owner_agent_id=%s "
@@ -510,7 +502,7 @@ class TaskManager(
         if emitter is not None:
             self.objective_work_coordinator.publish_inventory()
 
-    def _get_top_level_task_id(self, task_id: Optional[str]) -> Optional[str]:
+    def get_top_level_task_id(self, task_id: Optional[str]) -> Optional[str]:
         current = task_id
         visited: set[str] = set()
         while current and current not in visited:
@@ -546,7 +538,7 @@ class TaskManager(
             if effective_parent_task_id is None and task_info is not None:
                 effective_parent_task_id = task_info.task.parent_task_id
             effective_top_level_task_id = (
-                top_level_task_id or self._get_top_level_task_id(task_id)
+                top_level_task_id or self.get_top_level_task_id(task_id)
             )
             objective_context = self.objective_coordinator._objective_activity_context(
                 task_id or effective_top_level_task_id
@@ -570,7 +562,7 @@ class TaskManager(
                 emit_kwargs["activity_event_id"] = activity_event_id
             self._activity_emitter(**emit_kwargs)
         except Exception as exc:
-            self._logger.warning(
+            self.logger.warning(
                 "Failed to emit task activity for task %s: %s", task_id, exc
             )
 
@@ -682,7 +674,7 @@ class TaskManager(
     # The coordinator's digest guard checks the storage header and all 18
     # ``MAP_SECTIONS``; mutations to other tasks also require a full save and
     # are checked in tests via ``UA_VERIFY_SINGLE_TASK_SAVES``.
-    def _build_history_entry(
+    def build_history_entry(
         self,
         summary: str,
         *,
@@ -729,7 +721,7 @@ class TaskManager(
     ) -> Optional[TaskHistoryEntry]:
         task_info = self.get_task_info(task_id)
         if not task_info:
-            self._logger.warning(
+            self.logger.warning(
                 f"Cannot append history entry for unknown task {task_id}."
             )
             return None
@@ -788,13 +780,13 @@ class TaskManager(
         """
         archived = self.get_task_from_db(task_id)
         if not archived:
-            self._logger.warning(
+            self.logger.warning(
                 "Cannot append archived history entry for unknown task %s.", task_id
             )
             return None
 
         task = archived["main_task"]
-        entry = self._build_history_entry(
+        entry = self.build_history_entry(
             summary,
             source=source,
             entry_type=entry_type,
@@ -820,7 +812,7 @@ class TaskManager(
             task_json=json.dumps(task.model_dump()),
             status=archived["status"],
         )
-        self._logger.info("Appended history entry to archived task %s.", task_id)
+        self.logger.info("Appended history entry to archived task %s.", task_id)
         return entry
 
     def record_turn_work(
@@ -915,7 +907,7 @@ class TaskManager(
     ) -> Optional[ExecutionDigest]:
         task_info = self.get_task_info(task_id)
         if not task_info:
-            self._logger.warning(
+            self.logger.warning(
                 "Cannot set execution plan for unknown task %s.", task_id
             )
             return None
@@ -1004,7 +996,7 @@ class TaskManager(
 
         task_info = self.get_task_info(task_id)
         if not task_info:
-            self._logger.warning(
+            self.logger.warning(
                 "Cannot update execution plan item for unknown task %s.", task_id
             )
             return None
@@ -1084,7 +1076,7 @@ class TaskManager(
     ) -> Optional[ExecutionUnknown]:
         task_info = self.get_task_info(task_id)
         if not task_info:
-            self._logger.warning(
+            self.logger.warning(
                 "Cannot update execution unknown for unknown task %s.", task_id
             )
             return None
@@ -1404,13 +1396,13 @@ class TaskManager(
     def get_max_queued_top_level_tasks(self) -> int:
         return self._max_queued_top_level_tasks
 
-    def _check_queue_backlog_warning(self) -> None:
+    def check_queue_backlog_warning(self) -> None:
         if self._queue_warning_threshold <= 0:
             return
         queue_depth = len(self.task_state.task_queue)
         if queue_depth >= self._queue_warning_threshold:
             if not self._queue_backlog_warning_active:
-                self._logger.warning(
+                self.logger.warning(
                     "Top-level task queue backlog threshold reached: queue_depth=%s threshold=%s tracked_top_level=%s waiting=%s",
                     queue_depth,
                     self._queue_warning_threshold,
@@ -1420,7 +1412,7 @@ class TaskManager(
                 self._queue_backlog_warning_active = True
             return
         if self._queue_backlog_warning_active:
-            self._logger.info(
+            self.logger.info(
                 "Top-level task queue backlog recovered: queue_depth=%s threshold=%s",
                 queue_depth,
                 self._queue_warning_threshold,
@@ -1675,7 +1667,7 @@ class TaskManager(
 
     def release_turn_start_notes(self, notes: TurnStartNotes) -> None:
         """Remove what a turn read once its result is saved (``TurnStartNotes``)."""
-        if release_turn_start_notes(self.task_state, notes, self._logger):
+        if release_turn_start_notes(self.task_state, notes, self.logger):
             self.runtime_snapshot_coordinator._persist_runtime_state()
 
     def get_latest_pending_task_query(self, parent_task_id: str) -> Optional[TaskQuery]:
@@ -1783,7 +1775,7 @@ class TaskManager(
         from storage.protocol1_replay_ledger import ReplayStatus
 
         if self.is_execution_cancelled(task.task_id):
-            self._logger.warning(
+            self.logger.warning(
                 "Rejected cancelled task admission. event=cancelled_task_admission_rejected "
                 "task_id=%s root_task_id=%s team_id=%s",
                 task.task_id,
@@ -1792,13 +1784,13 @@ class TaskManager(
             )
             return False
         if self.is_buffer_full():
-            self._logger.warning(
+            self.logger.warning(
                 f"Top-level task capacity full ({self._max_queued_top_level_tasks}). "
                 f"Cannot add task {task.task_id}."
             )
             return False
         if task.task_id in self.task_state.tasks:
-            self._logger.warning(
+            self.logger.warning(
                 f"Task {task.task_id} already exists. Ignoring add request."
             )
             return False
@@ -1867,7 +1859,7 @@ class TaskManager(
             del self.task_state.task_to_taskquery_list[task.task_id]
             if isinstance(error, TaskCustodyFinished):
                 raise  # an expected refusal; the admitting caller logs it
-            self._logger.exception(
+            self.logger.exception(
                 "Initial task admission did not commit",
                 extra={
                     "event": "task_admission_failed",
@@ -1948,10 +1940,10 @@ class TaskManager(
                 "to_named_agent_type": getattr(meta, "to_named_agent_type", None),
             },
         )
-        self._logger.info(
+        self.logger.info(
             f"Task {task.task_id} added and queued. Current queue size: {len(self.task_state.task_queue)}"
         )
-        self._check_queue_backlog_warning()
+        self.check_queue_backlog_warning()
         self.plan_coordinator._sync_plan_from_task(task.task_id, create=False)
         self.runtime_snapshot_coordinator._persist_runtime_state(task_id=task.task_id)
         return True
@@ -2176,7 +2168,7 @@ class TaskManager(
         """Retrieves a subtask Task object."""
         if subtask_id in self.task_state.subtask_to_parent_map:
             return self.get_task(subtask_id)
-        self._logger.warning(
+        self.logger.warning(
             f"Attempted to get subtask {subtask_id}, but it's not registered as a subtask."
         )
         return None
@@ -2194,7 +2186,7 @@ class TaskManager(
         if self.is_execution_cancelled(parent_task_id) or self.is_execution_cancelled(
             subtask.task_id
         ):
-            self._logger.warning(
+            self.logger.warning(
                 "Rejected subtask admission for cancelled execution graph. "
                 "event=cancelled_subtask_admission_rejected parent_task_id=%s subtask_id=%s",
                 parent_task_id,
@@ -2202,12 +2194,12 @@ class TaskManager(
             )
             return None
         if parent_task_id not in self.task_state.tasks:
-            self._logger.error(
+            self.logger.error(
                 f"Cannot add subtask {subtask.task_id}. Parent task {parent_task_id} not found."
             )
             return None
         if subtask.task_id in self.task_state.tasks:
-            self._logger.warning(
+            self.logger.warning(
                 f"Subtask {subtask.task_id} already exists. Ignoring add request."
             )
             return None
@@ -2270,7 +2262,7 @@ class TaskManager(
                 return True
 
             self.objective_coordinator.change_objective(objective_id, link_subtask, step="subtask_linked")
-        self._logger.info(
+        self.logger.info(
             f"Subtask {subtask.task_id} added for parent {parent_task_id}."
         )
 
@@ -2336,7 +2328,7 @@ class TaskManager(
                 continue
             entry_id = entry.entry_id.strip() if isinstance(entry.entry_id, str) else ""
             if not entry_id:
-                self._logger.warning(
+                self.logger.warning(
                     "Skipping bubbled subtask history entry with empty entry_id. "
                     "event=subtask_history_entry_missing_id parent_task_id=%s subtask_id=%s",
                     parent_task_id,
@@ -2367,7 +2359,7 @@ class TaskManager(
         if updated_subtask_info is None:
             return
         if parent_task_id not in self.task_state.task_to_subtask_list:
-            self._logger.warning(
+            self.logger.warning(
                 f"Parent task {parent_task_id} not found in subtask list for update."
             )
             return
@@ -2377,7 +2369,7 @@ class TaskManager(
             if subtask.task.task_id != updated_subtask_info.task.task_id:
                 continue
 
-            self._logger.info(
+            self.logger.info(
                 f"Subtask {updated_subtask_info.task.task_id} for parent {parent_task_id} updated."
             )
 
@@ -2523,7 +2515,7 @@ class TaskManager(
                 task_info.state = previous_state
                 del task_info.task.task_state[previous_states_count:]
                 self.runtime_snapshot_coordinator.state.restore(checkpoint)
-                self._logger.warning(
+                self.logger.warning(
                     "Task state change was not saved; retained its previous state. "
                     "event=task_state_change_rolled_back task_id=%s previous_state=%s attempted_state=%s",
                     task_id, previous_state.value, new_state.value,
@@ -2531,12 +2523,12 @@ class TaskManager(
             raise
         return previous_state
 
-    def _take_main_slot(self, task_id: str, timestamp: str) -> None:
+    def take_main_slot(self, task_id: str, timestamp: str) -> None:
         """Make ``task_id`` the main lane's running task, pausing another task that held the slot."""
 
         old_task_id = self.task_state.current_in_progress_task_id
         if old_task_id is not None and old_task_id != task_id:
-            self._logger.warning(f"Preempting task {old_task_id} to start {task_id}.")
+            self.logger.warning(f"Preempting task {old_task_id} to start {task_id}.")
             old_task_info = self.get_task_info(old_task_id)
             if old_task_info:
                 old_task_info.update_state(ProgressState.PAUSED, timestamp)
@@ -2570,7 +2562,7 @@ class TaskManager(
         """
         task_info = self.get_task_info(task_id)
         if not task_info:
-            self._logger.warning(f"Cannot update state for unknown task {task_id}.")
+            self.logger.warning(f"Cannot update state for unknown task {task_id}.")
             return False
 
         if not self.can_transition_task_state(task_id, new_state):
@@ -2591,16 +2583,9 @@ class TaskManager(
         if self.is_terminal_state(new_state) and not self.is_terminal_state(
             previous_state
         ):
-            for callback in tuple(self._task_terminal_callbacks):
-                try:
-                    callback(task_id, new_state, timestamp)
-                except Exception:
-                    self._logger.exception(
-                        "Task terminal callback failed. event=task_terminal_callback_failed "
-                        "task_id=%s state=%s",
-                        task_id,
-                        new_state.value,
-                    )
+            self.lifecycle_callbacks.run_terminal_callbacks(
+                task_id, new_state, timestamp, logger=self.logger
+            )
             mark_terminal_tracking_effect(self, task_id, new_state)
         if new_state == ProgressState.WAITING:
             waiting_on_user = self.is_waiting_on_task_query(task_id)
@@ -2661,8 +2646,7 @@ class TaskManager(
     ) -> None:
         """Register one in-process cleanup callback for successful terminal transitions."""
 
-        if callback not in self._task_terminal_callbacks:
-            self._task_terminal_callbacks.append(callback)
+        self.lifecycle_callbacks.add_terminal_callback(callback)
 
     def add_task_release_callback(self, callback: Callable[[str, Optional[str]], None]) -> None:
         """Register one in-process cleanup callback for a task this agent no longer holds.
@@ -2674,21 +2658,11 @@ class TaskManager(
         task is not archived here: nothing may record a task outcome for it.
         """
 
-        if callback not in self._task_release_callbacks:
-            self._task_release_callbacks.append(callback)
+        self.lifecycle_callbacks.add_release_callback(callback)
 
     def _run_task_release_callbacks(self, task_id: str, reason: Optional[str] = None) -> None:
         self._last_waiting_activity_type.pop(task_id, None)
-        for callback in tuple(self._task_release_callbacks):
-            try:
-                callback(task_id, reason)
-            except Exception:
-                # The task is still dropped: its new holder runs it.
-                self._logger.exception(
-                    "Task release callback failed. event=task_release_callback_failed task_id=%s reason=%s",
-                    task_id,
-                    reason,
-                )
+        self.lifecycle_callbacks.run_release_callbacks(task_id, reason, logger=self.logger)
 
     def get_task_from_db(
         self,
@@ -2719,7 +2693,7 @@ class TaskManager(
                 try:
                     subtasks.append(Task.model_validate_json(s_data))
                 except Exception as e:
-                    self._logger.warning(
+                    self.logger.warning(
                         f"Failed to parse a subtask from db for parent {task_id}: {e}"
                     )
 
@@ -2734,7 +2708,7 @@ class TaskManager(
                 "owner_canonical_user_id": archived.owner_canonical_user_id,
             }
         except Exception as e:
-            self._logger.error(f"Error fetching task {task_id} from database: {e}")
+            self.logger.error(f"Error fetching task {task_id} from database: {e}")
             return None
 
     def list_archived_tasks(
@@ -2763,7 +2737,7 @@ class TaskManager(
                 owner_canonical_user_id=owner_canonical_user_id,
             )
         except Exception as e:
-            self._logger.error(f"Failed to list archived tasks from database: {e}")
+            self.logger.error(f"Failed to list archived tasks from database: {e}")
             return []
 
         archived_tasks: List[Dict[str, Any]] = []
@@ -2771,7 +2745,7 @@ class TaskManager(
             try:
                 task_data = json.loads(row.task_json)
             except json.JSONDecodeError:
-                self._logger.warning(
+                self.logger.warning(
                     f"Failed to decode archived task payload for {row.task_id}"
                 )
                 task_data = {}
@@ -2838,12 +2812,12 @@ class TaskManager(
         directly while it saves, for tasks another agent took over.
         """
         if task_id not in self.task_state.tasks:
-            self._logger.warning(f"Attempted to remove non-existent task {task_id}.")
+            self.logger.warning(f"Attempted to remove non-existent task {task_id}.")
             return False
 
         if self.task_state.current_in_progress_task_id == task_id:
             self.task_state.current_in_progress_task_id = None
-            self._logger.info(
+            self.logger.info(
                 f"Resetting current in-progress task as {task_id} was removed."
             )
         self.task_state.waiting_top_level_task_ids.discard(task_id)
@@ -2854,8 +2828,8 @@ class TaskManager(
             [tid for tid in self.task_state.task_queue if tid != task_id]
         )
         if len(self.task_state.task_queue) < original_queue_len:
-            self._logger.info(f"Task {task_id} removed from queue.")
-            self._check_queue_backlog_warning()
+            self.logger.info(f"Task {task_id} removed from queue.")
+            self.check_queue_backlog_warning()
 
         subtasks_to_remove = [
             sub_id
@@ -2865,7 +2839,7 @@ class TaskManager(
         pending_records = self.execution_state.terminalization_records
         for sub_id in subtasks_to_remove:
             if sub_id in pending_records:
-                self._logger.warning(
+                self.logger.warning(
                     "Forgetting subtask that still holds a pending terminalization record. "
                     "event=subtask_terminalization_record_dropped_on_parent_forget "
                     "parent_task_id=%s subtask_id=%s",
@@ -2876,7 +2850,7 @@ class TaskManager(
 
         if task_id in self.task_state.task_to_subtask_list:
             del self.task_state.task_to_subtask_list[task_id]
-            self._logger.info(f"Subtask list for parent {task_id} removed.")
+            self.logger.info(f"Subtask list for parent {task_id} removed.")
 
         if task_id in self.task_state.subtask_to_parent_map:
             parent_id = self.task_state.subtask_to_parent_map.pop(task_id)
@@ -2888,7 +2862,7 @@ class TaskManager(
                 ]
                 if not self.task_state.task_to_subtask_list[parent_id]:
                     del self.task_state.task_to_subtask_list[parent_id]
-            self._logger.info(
+            self.logger.info(
                 f"Subtask {task_id} removed from parent map (parent: {parent_id}) and parent's subtask list."
             )
 
@@ -2898,8 +2872,8 @@ class TaskManager(
         forget_task_records(self.runtime_snapshot_coordinator.state, task_id)
 
         del self.task_state.tasks[task_id]
-        self._logger.debug("Task %s removed from active tracking.", task_id)
-        self._check_queue_backlog_warning()
+        self.logger.debug("Task %s removed from active tracking.", task_id)
+        self.check_queue_backlog_warning()
         return True
 
     def has_pending_subtasks(self, parent_task_id: str) -> bool:

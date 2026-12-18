@@ -62,6 +62,48 @@ they are not the business-state, authorization, or credential database.
 Several components may run in one process or container. Co-location does not
 transfer ownership or create a new authority path.
 
+### Typed role interfaces and state holders
+
+Runtime helpers, coordinators, and tool providers depend on narrow `typing.Protocol`
+role interfaces defined in `ua_kernel.agent_roles` (`agent.py`, `task_manager.py`,
+`host.py`) instead of reading private attributes directly off `UniversalAgent`,
+`TaskManager`, or `AgentProcessHost`. Every Protocol in `ua_kernel.agent_roles` has
+at most 10 combined own and inherited members, zero leading-underscore names, and
+zero imports from higher project packages.
+
+Component-owned mutable state lives in dedicated `slots=True, repr=False` state
+holders rather than private fields on the facade classes:
+
+- `UniversalAgent` (`custom_agents.agent_runtime_state`): `stores`
+  (`AgentStoreRegistry`), `pending_work` (`AgentPendingWorkState`),
+  `turn_execution` (`AgentTurnExecutionState`), `strands_runtime`
+  (`AgentStrandsRuntimeState`), `protocol1` (`AgentProtocol1Collaborators`),
+  `worker_pool_state` (`AgentWorkerPoolState`), and `runtime_housekeeping`
+  (`AgentRuntimeHousekeepingState`), excluded from `repr()` and `model_dump()`
+  so logs and serialized payloads never leak clients or stores.
+- `TaskManager` (`custom_agents.task_runtime_state`): `lifecycle_callbacks`
+  (`TaskLifecycleCallbackRegistry`, isolating callback errors across archive,
+  custody-confirmed, terminal, and release hooks) and `archived_lineage`
+  (`ArchivedLineageCache`, an in-process bounded cache that survives snapshot
+  restore and adoption merge), alongside public `db_path`, `logger`, and
+  coordinator interfaces.
+- `AgentProcessHost` (`ua_kernel.agent_roles.HostRuntime`): public lifecycle
+  events and loop-marshaling methods (`joined_event`, `stop_event`,
+  `drain_started_event`, `run_on_host_loop`, `loop`, `team`, `register_blob`,
+  and `blob_store_handle`).
+
+`tests/test_runtime_architecture_boundaries.py` enforces zero external access to
+declared private fields on these three owners (`test_r1_external_private_field_access_ratchet`),
+permanently bans all 122 migrated private names across code and tests
+(`test_removed_agent_context_private_names_are_not_referenced`), freezes remaining
+pre-existing dynamic/undeclared private attributes and dynamic-name lookups on owner
+receivers shrink-only (`test_dynamic_owner_private_attr_ratchet`), enforces canonical
+ownership for moved helpers (`custom_messages.contracts.attachment_paths`,
+`custom_agents.agent_coroutine_runtime`, `custom_agents.answer_files_helpers`), and
+keeps package and module import cycles strictly shrink-only. Static conformance of
+the real facades and holders is checked under `mypy --strict` in
+`tests/test_ua_kernel_agent_roles.py`.
+
 ## How a request runs
 
 1. A channel adapter sends text, files, or an app event to the gateway.
@@ -5434,7 +5476,7 @@ That check is needed because the turn decision is not always a tool call:
 providers that enforce structured output themselves (Anthropic, Bedrock) can
 answer Strands' forced decision as JSON text. Guidance that arrives after the
 check is found only when the task's result is applied
-(`_apply_task_processing_result`), after the decision's actions, a final
+(`apply_task_processing_result`), after the decision's actions, a final
 answer included, were carried out; the task then runs again with it. A tool
 call that resumes after its pause (`set_up_tools` waiting for setup pages,
 `request_access` or `apply_change` waiting for a decision, any local Strands
@@ -9123,7 +9165,7 @@ reading the store, and scheduled runs and system work report nothing. The signed
 text, replied message, conversation and files (`access_control.ownership.request_context_id`),
 which the gateway does not keep.
 Turn start and end report the agent's state (`turn_registry`, through the agent's own
-`_report_record_state`); a changed set rewrites the record within the 2-second rule but
+`report_record_state`); a changed set rewrites the record within the 2-second rule but
 does not move `since`, which says when the state began. Ids reported since the last
 write are named once in the next record, so a turn shorter than the interval still
 reaches one. Only ids the contract takes go in (`RecordId`, at most 16): an id it refused

@@ -31,9 +31,14 @@ from unittest.mock import AsyncMock
 import pytest
 
 from access_control.decisions import HandDownRefused
-from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInboxSettings
+from assistant_gateway.access_inbox import (
+    GatewayAccessInbox,
+    GatewayAccessInboxSettings,
+)
 from assistant_gateway.access_setup import MembershipRoles
-from assistant_gateway.application.access_review_service import GatewayAccessReviewControls
+from assistant_gateway.application.access_review_service import (
+    GatewayAccessReviewControls,
+)
 from assistant_gateway.application.access_reviews import (
     CHANGE_REVIEW_CHOICES,
     AccessReviewDecisionRequestV1,
@@ -50,9 +55,12 @@ from assistant_gateway.application.thread_guidance import (
     GatewayThreadGuidance,
     GatewayThreadGuidanceSettings,
 )
-from ua_kernel.gateway_domain.message_types import ACCESS_REVIEW_MESSAGE_TYPE
-from ua_kernel.gateway_domain.protocol1_ports import GatewayAccessResolvedDispatch
-from ua_kernel.gateway_domain.request_state import RUN_STATE_RUNNING
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_messages.contracts.task_v1 import TaskSteering
 from custom_messages.enums import ChangeRecordKind, TaskSteeringType
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox
@@ -75,25 +83,28 @@ from storage.change_ledger import (
 )
 from storage.change_ledger_schema import ensure_ledger_tables
 from storage.config import resolve_storage_settings
-from storage.sql_dialect import SQLITE
-from storage.sqlite_connection import connect_sqlite
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
+from storage.sql_dialect import SQLITE
+from storage.sqlite_connection import connect_sqlite
 from storage.team_custody_repository import TeamCustodyRepository
 from team_services.access_decisions import TeamAccessDecisionService
 from team_services.access_requests import TeamAccessRequestService
 from team_services.change_reviews import TeamChangeReviewService
 from tests.shared_work_support import (
     FakePeopleDirectory,
-    StubBlobService as _StubBlobService,
-    StubJetStream as _StubJetStream,
-    StubStopper as _StubStopper,
     make_custody_request,
     make_durable_delivery,
     seed_custody_task,
-    uuid7_like as _uuid7_like,
 )
+from tests.shared_work_support import StubBlobService as _StubBlobService
+from tests.shared_work_support import StubJetStream as _StubJetStream
+from tests.shared_work_support import StubStopper as _StubStopper
+from tests.shared_work_support import uuid7_like as _uuid7_like
 from tests.test_protocol1_trust_kernel import example_identity
+from ua_kernel.gateway_domain.message_types import ACCESS_REVIEW_MESSAGE_TYPE
+from ua_kernel.gateway_domain.protocol1_ports import GatewayAccessResolvedDispatch
+from ua_kernel.gateway_domain.request_state import RUN_STATE_RUNNING
 
 TEAM = "team_example"
 INSTALLATION = "install_example"
@@ -1617,12 +1628,17 @@ async def test_f5_c34_same_task_supersedes_and_resumes_remote_while_sibling_task
         handle_change_review_decision,
         resume_decided_change_reviews,
     )
+    from custom_agents.protocol1_control_work import DecodedAccessDecision
     from custom_agents.task_human_interaction_blockers import (
         get_human_interaction_blocker,
         record_human_interaction_blocker,
     )
     from custom_agents.task_manager import TaskManager
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.routing_v1 import (
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
     from custom_messages.contracts.task_v1 import (
         CHANGE_REVIEW_CASE_ID_KEY,
         CHANGE_REVIEW_INTERRUPT_KIND,
@@ -1630,7 +1646,6 @@ async def test_f5_c34_same_task_supersedes_and_resumes_remote_while_sibling_task
         Task,
     )
     from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
-    from custom_agents.protocol1_control_work import DecodedAccessDecision
 
     env = _build_team_services_stack(tmp_path)
     now = env["clock_box"][0]
@@ -1786,8 +1801,11 @@ async def test_f5_c34_same_task_supersedes_and_resumes_remote_while_sibling_task
     )
     remote_agent = SimpleNamespace(
         id="lead-1", team_id=TEAM, named_agent_type="TeamLead", storage_settings=None,
-        task_manager=remote_tm, _interrupted_turn_sessions={}, _has_pending_work=False,
-        paused=True, _should_exit=asyncio.Event(),
+        task_manager=remote_tm, turn_execution=AgentTurnExecutionState(interrupted_turn_sessions={}), _has_pending_work=False,
+        paused=True, should_exit=asyncio.Event(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     monkeypatch.setattr(change_review_runtime, "change_case_store_for_agent", lambda _a: None)
     await handle_change_review_decision(
@@ -1839,8 +1857,11 @@ async def test_f5_c34_same_task_supersedes_and_resumes_remote_while_sibling_task
     )
     agent = SimpleNamespace(
         id="lead-1", team_id=TEAM, named_agent_type="TeamLead", storage_settings=env["storage"],
-        task_manager=tm, _interrupted_turn_sessions={}, _has_pending_work=False,
-        paused=True, _should_exit=asyncio.Event(),
+        task_manager=tm, turn_execution=AgentTurnExecutionState(interrupted_turn_sessions={}), _has_pending_work=False,
+        paused=True, should_exit=asyncio.Event(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     assert await resume_decided_change_reviews(agent, now=100.0) == 1
     assert get_human_interaction_blocker(tm, "root-1") is None

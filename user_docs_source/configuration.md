@@ -1757,8 +1757,8 @@ An MCP definition cannot run from an ad hoc agent configuration that lacks a
 persisted instance configuration and installed registry. That path fails
 closed; initialize the instance and approve the reconciled definition instead.
 
-Use Streamable HTTP for new servers. `mcp.legacy_sse.enabled` retains the rare
-SSE compatibility path until its 2026-11-12 removal review. Loopback and
+Use Streamable HTTP (`streamable_http`), WebSocket (`websocket`), or `stdio`
+for MCP servers; legacy SSE (`sse`/`legacy_sse`) has been removed. Loopback and
 private-network targets are denied unless the matching `mcp.network_policy`
 exception is explicitly enabled. Prefer an exact
 `mcp.network_policy.allowed_private_hosts` entry for an approved internal DNS

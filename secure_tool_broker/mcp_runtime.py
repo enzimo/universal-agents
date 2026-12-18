@@ -273,11 +273,6 @@ class BrokerMCPRuntime:
     ) -> tuple[str, ...]:
         if self.config.mcp.protocol_adapter != "mcp_v1":
             raise PermissionError("Unsupported configured MCP protocol adapter.")
-        if (
-            record.descriptor.transport == MCPConnectionTransport.LEGACY_SSE
-            and not self.config.mcp.legacy_sse.enabled
-        ):
-            raise PermissionError("Legacy MCP SSE is disabled by operator policy.")
         if record.descriptor.transport == MCPConnectionTransport.STDIO:
             return ()
         endpoint = self._resolve_endpoint(record, raw)

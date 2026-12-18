@@ -23,6 +23,7 @@ from strands.types.exceptions import ContextWindowOverflowException
 
 from custom_agents import access_runtime
 from custom_agents import skill_semantic_review as semantic
+from custom_agents.agent_runtime_state import AgentStrandsRuntimeState
 from custom_agents.model_keys import (
     ModelKeyNotAllowedError,
     ModelKeyRejectedError,
@@ -118,7 +119,7 @@ def selected(**settings):
 def review(root, model, *, manifest=None, person_model=None, **settings):
     """``assess_skill`` from the tool thread of a real turn of an agent whose team model is ``model``."""
 
-    agent = turn_agent(_strands_model=model)
+    agent = turn_agent(strands_runtime=AgentStrandsRuntimeState(strands_model=model))
     manifest = manifest or build_skill_tree_manifest(root)
 
     def tool():
@@ -131,7 +132,7 @@ def review(root, model, *, manifest=None, person_model=None, **settings):
 
 def test_review_contains_every_file_offers_no_executable_tool_and_runs_on_the_turns_loop(artifact):
     model = ReviewModel()
-    agent = turn_agent(_strands_model=model)
+    agent = turn_agent(strands_runtime=AgentStrandsRuntimeState(strands_model=model))
     manifest = build_skill_tree_manifest(artifact)
     seen = {}
 
@@ -147,13 +148,13 @@ def test_review_contains_every_file_offers_no_executable_tool_and_runs_on_the_tu
     assert model.tool_names == [["SemanticDecision"]]
     assert len(model.calls[0]) == 1
     assert model.loops == [seen["turn_loop"]]
-    assert agent._owned_tasks == set()
+    assert agent.pending_work.owned_tasks == set()
     assert SECRET not in json.dumps(report)
 
 
 def test_a_selected_review_outside_a_running_turn_never_uses_the_team_model(artifact):
     team = ReviewModel()
-    agent = turn_agent(_strands_model=team)
+    agent = turn_agent(strands_runtime=AgentStrandsRuntimeState(strands_model=team))
     manifest = build_skill_tree_manifest(artifact)
 
     no_task = semantic.assess_skill(agent, artifact, manifest, selected())
@@ -295,7 +296,7 @@ def installation(tmp_path, monkeypatch):
     config, path = _write_config(tmp_path)
     config.workspace.skill_installation.semantic_review.mode = "task_model"
     agent = with_turn_bookkeeping(_agent(config, path))
-    agent._strands_model = ReviewModel()
+    agent.strands_runtime.strands_model = ReviewModel()
     _patch_acquisition(monkeypatch, _repository(tmp_path))
     yield agent, SkillInstallationService(agent)
     access_runtime._runtime_access.cache_clear()
@@ -354,7 +355,7 @@ def _nothing_proposed(agent) -> bool:
 
 def test_failed_selected_review_never_creates_an_installable_plan(installation, caplog):
     agent, service = installation
-    agent._strands_model = ReviewModel(error=RuntimeError(f"synthetic provider failure {SECRET}"))
+    agent.strands_runtime.strands_model = ReviewModel(error=RuntimeError(f"synthetic provider failure {SECRET}"))
     caplog.set_level(logging.INFO)
 
     with pytest.raises(PermissionError) as refused:
@@ -412,4 +413,4 @@ def test_static_rejection_never_sends_skill_contents_to_the_model(installation, 
     monkeypatch.setattr(skill_installation, "scan_skill_with_skillspector", reject)
     with pytest.raises(SkillScanRejected, match="mandatory local rejection"):
         stage_in_turn(agent, service)
-    assert not agent._strands_model.calls
+    assert not agent.strands_runtime.strands_model.calls

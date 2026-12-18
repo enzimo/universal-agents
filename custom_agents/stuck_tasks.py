@@ -366,7 +366,7 @@ class StuckTasks:
 
     def _when(self, meta: Any, value: Any) -> str:
         zone = getattr(meta, "request_timezone", None) or getattr(
-            getattr(self.agent, "_schedule_store", None), "default_cron_timezone", None
+            self.agent.stores.schedule_store, "default_cron_timezone", None
         )
         return format_user_timestamp(value, timezone_name=zone)
 
@@ -497,7 +497,7 @@ class StuckTasks:
             waiting_access_task_ids=frozenset(request.task_id for request in waiting_requests if request.task_id),
             waiting_access_request_ids=frozenset(request.request_id for request in waiting_requests if request.request_id),
             # all_rows raises on a storage error: an unreadable store must not look empty.
-            schedule_rows=self.agent._schedule_store.all_rows,
+            schedule_rows=self.agent.stores.schedule_store.all_rows,
             setup_runs_for_task=_readable_setup_runs,
             plan=lambda plan_id, scope: plans.get_plan(plan_id, owner_agent_id=scope),
         )
@@ -836,7 +836,7 @@ async def report_stuck_tasks(agent: Any, *, now: datetime | None = None) -> None
             now=now or datetime.now(timezone.utc),
         )
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "Could not check for stuck tasks; retrying on the next pass. "
             "event=stuck_task_scan_failed team_id=%s",
             agent.team_id,

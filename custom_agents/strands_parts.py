@@ -15,7 +15,7 @@ one agent:
 Two turns sharing them would unload each other's groups and write each
 other's registries. A turn finds its parts through its work record
 (``custom_tools.runtime_context.TaskWork.strands``); outside a turn the
-agent's main parts serve (``UniversalAgent._strands_parts``).
+agent's main parts serve (``UniversalAgent.strands_runtime.strands_parts``).
 
 ``replace_before_next_turn`` marks parts whose Strands agent still holds an
 interrupt that no session will resume (or that a session holds until its
@@ -29,7 +29,7 @@ fail on it the same way. Saving the session sets it again, and a finished
 resume clears it (``task_steering_runtime._mark_strands_resumable``).
 
 ``generation`` is the agent's model generation the parts were built for
-(``UniversalAgent._strands_generation``): a turn whose parts are older than the
+(``UniversalAgent.strands_runtime.strands_generation``): a turn whose parts are older than the
 agent's model rebuilds them before its next model call
 (``custom_agents.turn_registry.pin_turn_strands``).
 """
@@ -44,6 +44,7 @@ from custom_tools.runtime_context import current_task_work
 
 if TYPE_CHECKING:
     from custom_agents.tool_loading import LoadedTools
+    from ua_kernel.agent_roles import AgentContext
 
 
 @dataclass(eq=False)
@@ -57,13 +58,13 @@ class StrandsParts:
     replace_before_next_turn: bool = False
 
 
-def current_parts(agent: Any) -> StrandsParts | None:
+def current_parts(agent: AgentContext) -> StrandsParts | None:
     """The parts of the turn bound in this context, else the agent's main parts (None without either)."""
 
     work = current_task_work()
     if work is not None and work.strands is not None:
         return work.strands
-    main: StrandsParts | None = getattr(agent, "_strands_parts", None)
+    main: StrandsParts | None = agent.strands_runtime.strands_parts
     return main
 
 
@@ -82,13 +83,13 @@ def mark_paused(strands_agent: Any) -> bool:
     return True
 
 
-def turn_strands_agent(agent: Any) -> Any:
+def turn_strands_agent(agent: AgentContext) -> Any:
     """The Strands agent the turn bound in this context calls, else the agent's main one."""
 
     work = current_task_work()
     if work is not None and work.strands is not None:
         return work.strands.agent
-    return getattr(agent, "_strands_agent", None)
+    return agent.strands_runtime.strands_agent
 
 
 def task_strands_messages(task_id: str) -> list[dict[str, Any]]:

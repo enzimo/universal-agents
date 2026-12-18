@@ -19,17 +19,8 @@ Covers:
 
 from __future__ import annotations
 
-from tests.protocol1_custody_support import (
-    make_task_request_body,
-    call_custody_decide,
-    claim_delegated_task,
-    confirm_custody,
-    move_custody,
-    send_team_work,
-)
-
-from datetime import datetime, timedelta, timezone
 import logging
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -65,13 +56,6 @@ from custom_agents.task_human_interaction_blockers import (
     record_human_interaction_blocker,
 )
 from custom_agents.task_manager import TaskManager
-from custom_messages.records.tool_setup_runs import (
-    PIECE_ACCESS,
-    RUN_STOPPED,
-    FAILED,
-    RunPieceV1,
-    ToolSetupRunV1,
-)
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessRequestKind,
@@ -90,16 +74,34 @@ from custom_messages.contracts.access_workflow_v2 import (
     WorkflowStepState,
     WorkflowToolAccessV2,
 )
+from custom_messages.records.tool_setup_runs import (
+    FAILED,
+    PIECE_ACCESS,
+    RUN_STOPPED,
+    RunPieceV1,
+    ToolSetupRunV1,
+)
 from storage.access_repository import AccessRepository, AccessStoreConflict
-from storage.access_workflow_repository import AccessWorkflowRepository, WorkflowConflict
+from storage.access_workflow_repository import (
+    AccessWorkflowRepository,
+    WorkflowConflict,
+)
 from storage.config import resolve_storage_settings
 from storage.team_custody_repository import TeamCustodyRepository
-from tests.custody_access_support import make_custody_agent, seed_custody_row
 from storage.tool_setup_run_repository import ToolSetupRunRepository
 from tests.broker_access_support import (
     forget_task_context_keys,
     signed_task_token,
     use_broker_authority_verifier,
+)
+from tests.custody_access_support import make_custody_agent, seed_custody_row
+from tests.protocol1_custody_support import (
+    call_custody_decide,
+    claim_delegated_task,
+    confirm_custody,
+    make_task_request_body,
+    move_custody,
+    send_team_work,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -216,7 +218,10 @@ def _submit_access(
 @pytest.mark.asyncio
 async def test_custody_moved_reasons_through_protocol1_custody_runtime(tmp_path: Path) -> None:
     """Only custody.moved 'reassigned' records a task-moved withdrawal; 'withdrawn' and 'cancelled' stay task-ended."""
-    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, is_custody_move_withdrawal
+    from access_control.requests import (
+        CUSTODY_MOVE_WITHDRAWAL_REASON,
+        is_custody_move_withdrawal,
+    )
 
     db_path = tmp_path / "custody_reasons.db"
     repo, requests, cedar = _make_requests(db_path)
@@ -691,7 +696,10 @@ async def test_adopted_task_confirmed_then_reassigned_withdraws_predecessor_requ
     tmp_path: Path,
 ) -> None:
     """C06: adopting from A, confirming custody, then receiving custody.moved 'reassigned' withdraws A's R1."""
-    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, is_custody_move_withdrawal
+    from access_control.requests import (
+        CUSTODY_MOVE_WITHDRAWAL_REASON,
+        is_custody_move_withdrawal,
+    )
 
     db_path = tmp_path / "c06_adopted_reassign.db"
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
@@ -765,7 +773,10 @@ async def test_fast_confirm_and_reassign_race_withdraws_predecessor_and_protects
     tmp_path: Path,
 ) -> None:
     """F2 & F3: departing holder B never withdraws another holder's requests; verified current holder C withdraws stale predecessor R1 on confirm."""
-    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, is_custody_move_withdrawal
+    from access_control.requests import (
+        CUSTODY_MOVE_WITHDRAWAL_REASON,
+        is_custody_move_withdrawal,
+    )
 
     db_path = tmp_path / "c06_fast_race.db"
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
@@ -1380,7 +1391,10 @@ async def test_workflow_step_unreplaced_task_moved_unrelated_withdrawals_and_gua
 @pytest.mark.asyncio
 async def test_same_type_fresh_delivery_confirm_does_not_steal_old_holders_request(tmp_path: Path) -> None:
     """C08: when same-type D confirms a fresh delivery before B releases, B's R1 stays owned by B and is withdrawn."""
-    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, is_custody_move_withdrawal
+    from access_control.requests import (
+        CUSTODY_MOVE_WITHDRAWAL_REASON,
+        is_custody_move_withdrawal,
+    )
 
     db_path = tmp_path / "c08_fresh_delivery_no_steal.db"
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
@@ -1487,17 +1501,28 @@ def test_set_up_tools_custody_move_through_custody_operations_and_reattach(
 
     from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON
     from custom_agents.protocol1_delegation import decode_custody_moved
-    from custom_tools.providers.tool_setup import set_up_tools
     from custom_messages.wire.frame import Receiver, verify_frame
-    from tests.access_workflow_support import TEAM as WF_TEAM, ToolCall, run_tool, use_signed_contexts
-    from custom_transport.protocol1.authority_tokens import command_token, root_task_token
-    from tests.protocol1_custody_support import make_full_trust_env as _make_full_trust_env
-    from tests.test_protocol1_durable_receiver import (
-        INSTALLATION as P1_INSTALLATION,
-        TEAM as P1_TEAM,
-        _FakeClock,
+    from custom_tools.providers.tool_setup import set_up_tools
+    from custom_transport.protocol1.authority_tokens import (
+        command_token,
+        root_task_token,
     )
-    from tests.tool_setup_run_support import OWNER, broker_states, decide, lead_agent, pause_turn, the_run
+    from tests.access_workflow_support import TEAM as WF_TEAM
+    from tests.access_workflow_support import ToolCall, run_tool, use_signed_contexts
+    from tests.protocol1_custody_support import (
+        make_full_trust_env as _make_full_trust_env,
+    )
+    from tests.test_protocol1_durable_receiver import INSTALLATION as P1_INSTALLATION
+    from tests.test_protocol1_durable_receiver import TEAM as P1_TEAM
+    from tests.test_protocol1_durable_receiver import _FakeClock
+    from tests.tool_setup_run_support import (
+        OWNER,
+        broker_states,
+        decide,
+        lead_agent,
+        pause_turn,
+        the_run,
+    )
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path / "p1_custody_ops", clock)
@@ -1755,7 +1780,6 @@ async def test_f1_change_approved_or_denied_during_restart_rebinds_and_applies(
     from custom_tools.providers.changes import apply_change
     from tests.access_workflow_support import (
         OWNER,
-        TEAM as WF_TEAM,
         StagedChanges,
         ToolCall,
         make_agent,
@@ -1764,6 +1788,7 @@ async def test_f1_change_approved_or_denied_during_restart_rebinds_and_applies(
         use_signed_contexts,
         use_staged_changes,
     )
+    from tests.access_workflow_support import TEAM as WF_TEAM
     from tests.task_work_support import bind_turn
 
     async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
@@ -1781,9 +1806,9 @@ async def test_f1_change_approved_or_denied_during_restart_rebinds_and_applies(
             lead1 = make_agent(sub_dir)
             lead1.id = f"teamlead-1-{branch}"
             lead1.mid_turn_steering = {}
-            lead1._agent_id_by_name = {}
+            lead1.runtime_housekeeping.agent_id_by_name = {}
             lead1.named_agent_type_queue_map = {}
-            lead1._logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
+            lead1.logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
             lead1.team_comms = SimpleNamespace(send_message=AsyncMock())
 
             flow = run_tool(lead1, wf_tools.submit_access_workflow, proposal(), f"f1-{branch}")
@@ -1840,9 +1865,9 @@ async def test_f1_change_approved_or_denied_during_restart_rebinds_and_applies(
             lead2 = make_agent(sub_dir)
             lead2.id = f"teamlead-2-{branch}"
             lead2.mid_turn_steering = {}
-            lead2._agent_id_by_name = {}
+            lead2.runtime_housekeeping.agent_id_by_name = {}
             lead2.named_agent_type_queue_map = {}
-            lead2._logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
+            lead2.logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
             lead2.team_comms = SimpleNamespace(send_message=AsyncMock())
             access_runtime.register_task_access_cleanup(lead2)
 
@@ -2035,7 +2060,10 @@ async def test_f3_dead_old_holder_predecessor_request_withdrawn_on_new_holder_co
     tmp_path: Path,
 ) -> None:
     """F3: when dead old holder A never processes custody.moved, verified new holder B withdraws A's R1 on confirm."""
-    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, is_custody_move_withdrawal
+    from access_control.requests import (
+        CUSTODY_MOVE_WITHDRAWAL_REASON,
+        is_custody_move_withdrawal,
+    )
 
     async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
         return True
@@ -2113,8 +2141,16 @@ async def test_f4_set_up_tools_replacement_approved_before_late_withdrawal_compl
     from strands.interrupt import InterruptException
 
     from custom_tools.providers.tool_setup import set_up_tools
-    from tests.access_workflow_support import TEAM as WF_TEAM, ToolCall, run_tool, use_signed_contexts
-    from tests.tool_setup_run_support import OWNER, broker_states, decide, lead_agent, pause_turn, the_run
+    from tests.access_workflow_support import TEAM as WF_TEAM
+    from tests.access_workflow_support import ToolCall, run_tool, use_signed_contexts
+    from tests.tool_setup_run_support import (
+        OWNER,
+        broker_states,
+        decide,
+        lead_agent,
+        pause_turn,
+        the_run,
+    )
 
     async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
         return True
@@ -2225,8 +2261,16 @@ async def test_f4_set_up_tools_reuse_rebinds_r1_and_late_release_does_not_withdr
     from strands.interrupt import InterruptException
 
     from custom_tools.providers.tool_setup import set_up_tools
-    from tests.access_workflow_support import TEAM as WF_TEAM, ToolCall, run_tool, use_signed_contexts
-    from tests.tool_setup_run_support import OWNER, broker_states, decide, lead_agent, pause_turn, the_run
+    from tests.access_workflow_support import TEAM as WF_TEAM
+    from tests.access_workflow_support import ToolCall, run_tool, use_signed_contexts
+    from tests.tool_setup_run_support import (
+        OWNER,
+        broker_states,
+        decide,
+        lead_agent,
+        pause_turn,
+        the_run,
+    )
 
     async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
         return True
@@ -2371,11 +2415,18 @@ async def test_f5_adopted_setup_run_blocker_rebinds_waiting_access_requests_on_c
     from strands.interrupt import InterruptException
 
     from custom_agents.task_human_interaction_blockers import SETUP_RUN_BLOCKER
-    from custom_messages.enums import ProgressState
     from custom_messages.contracts.routing_v1 import GatewayContext
+    from custom_messages.enums import ProgressState
     from custom_tools.providers.tool_setup import set_up_tools
-    from tests.access_workflow_support import TEAM as WF_TEAM, ToolCall, run_tool, use_signed_contexts
-    from tests.tool_setup_run_support import OWNER, broker_states, lead_agent, pause_turn, the_run
+    from tests.access_workflow_support import TEAM as WF_TEAM
+    from tests.access_workflow_support import ToolCall, run_tool, use_signed_contexts
+    from tests.tool_setup_run_support import (
+        OWNER,
+        broker_states,
+        lead_agent,
+        pause_turn,
+        the_run,
+    )
 
     async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
         return True
@@ -2634,7 +2685,10 @@ def test_f8_workflow_step_refuses_complete_without_approved_or_applied_replaceme
 
 def test_f9_pre_upgrade_base_stop_note_stays_blocking_withdrawn() -> None:
     """F9: legacy base release note stored for stopped tasks does NOT classify as non-blocking task_moved."""
-    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, is_custody_move_withdrawal
+    from access_control.requests import (
+        CUSTODY_MOVE_WITHDRAWAL_REASON,
+        is_custody_move_withdrawal,
+    )
     from custom_agents.access_workflows import OUTCOME_WITHDRAWN, _outcome
     from custom_messages.contracts.access_v2 import SubjectKind, SubjectRefV1
 
@@ -2798,8 +2852,9 @@ def test_f10_multi_request_step_reports_task_moved_until_each_target_replaced(tm
 async def test_f12_custody_confirmed_callback_declared_on_task_manager_and_runs_only_once(
     tmp_path: Path,
 ) -> None:
-    """F12: _task_custody_confirmed_callbacks is declared on TaskManager and fires only when awaiting_custody first clears."""
+    """F12: lifecycle_callbacks is declared on TaskManager and fires custody-confirmed hooks only when awaiting_custody first clears."""
     from custom_agents.task_manager_ports import add_task_custody_confirmed_callback
+    from custom_agents.task_runtime_state import TaskLifecycleCallbackRegistry
 
     async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
         return True
@@ -2808,8 +2863,7 @@ async def test_f12_custody_confirmed_callback_declared_on_task_manager_and_runs_
     agent, tm, _tok = _make_agent(db_path, agent_id="worker-f12", task_id="task-f12", awaiting_custody=True)
     # Declared directly in TaskManager.__init__ (present before any registration).
     fresh_tm = TaskManager(db_path=str(tmp_path / "fresh.db"))
-    assert hasattr(fresh_tm, "_task_custody_confirmed_callbacks")
-    assert fresh_tm._task_custody_confirmed_callbacks == []
+    assert isinstance(fresh_tm.lifecycle_callbacks, TaskLifecycleCallbackRegistry)
 
     calls: list[str] = []
     add_task_custody_confirmed_callback(tm, calls.append)
@@ -2909,7 +2963,7 @@ async def test_c11_periodic_recovery_withdraws_late_stale_holder_request_and_spa
 def test_c12_missing_callback_and_predecessor_lookup_guards_log_warnings(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C12: Missing _task_custody_confirmed_callbacks or store.waiting_for_task_id logs a warning instead of skipping silently."""
+    """C12: Missing lifecycle_callbacks or store.waiting_for_task_id logs a warning instead of skipping silently."""
     from custom_agents.task_manager_ports import add_task_custody_confirmed_callback
 
     with caplog.at_level(logging.WARNING):

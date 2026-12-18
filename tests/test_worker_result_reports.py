@@ -40,6 +40,7 @@ from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
 from tests.broker_access_support import signed_task_token
 from tests.change_approval_support import use_signed_contexts
 from custom_agents import turn_action_outbox_runtime
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 REPORT = "Audit findings: linked the home page to five pages."
 
@@ -82,7 +83,7 @@ def _worker(tmp_path) -> SimpleNamespace:
         name="curator",
         named_agent_type="KnowledgeCurator",
         task_manager=manager,
-        _logger=logging.getLogger("worker-report-test"),
+        logger=logging.getLogger("worker-report-test"),
     )
 
 
@@ -148,7 +149,7 @@ async def test_report_terminal_state_keeps_its_original_signed_request_open(tmp_
         Task(task_id="child", parent_task_id="request", task_type=MessageMetaType.REQUEST),
         MessageHeader(), meta, owner_person_id="alice",
     )
-    worker = SimpleNamespace(id="worker", name="Worker", named_agent_type="WebResearchAgent", task_manager=worker_tasks, _logger=logging.getLogger(__name__))
+    worker = SimpleNamespace(id="worker", name="Worker", named_agent_type="WebResearchAgent", task_manager=worker_tasks, logger=logging.getLogger(__name__))
     report, header, report_meta = await prepare_worker_result_report(
         worker, comms_message=CommsMessage(
             msg_content=Task(task_type=MessageMetaType.REQUEST, problem_statement=REPORT),
@@ -164,7 +165,9 @@ async def test_report_terminal_state_keeps_its_original_signed_request_open(tmp_
     # Use the tools' verified actor, not an actor assembled from claimed identity.
     facade = SimpleNamespace(
         id="lead", name="Lead", team_id="team", named_agent_type=TEAM_ARCHITECT_AGENT_TYPE,
-        task_manager=lead, knowledge_config={}, _knowledge_repository=create_knowledge_repository(lead.storage_settings),
+        task_manager=lead, knowledge_config={},
+        logger=logging.getLogger("test.worker_result_reports"),
+        stores=AgentStoreRegistry(knowledge_repository=create_knowledge_repository(lead.storage_settings)),
     )
     lead.task_state.current_in_progress_task_id = "request"
     bind_task(lead.task_state.current_in_progress_task_id)
@@ -210,7 +213,7 @@ async def test_report_retry_after_publish_keeps_its_id_without_delegation_state(
     assert not report_record.side_effects.get(PUBLISH_CONFIRMED)
     assert "delegated_task_id" not in report_record.side_effects
     manager.runtime_operations_coordinator.mark_turn_action_record(report_record.action_id, next_retry_at="2000-01-01T00:00:00+00:00")
-    assert await agent._drain_due_turn_action_outbox()
+    assert await agent.drain_due_turn_action_outbox()
     reports = [
         call.kwargs["message"].msg_content
         for call in agent.team_comms.send_message.await_args_list

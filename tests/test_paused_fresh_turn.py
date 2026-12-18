@@ -47,6 +47,13 @@ import pytest
 from strands import Agent, tool
 from strands.types.tools import ToolContext
 
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor
 from custom_agents.strands_parts import mark_paused, turn_strands_agent
 from custom_agents.structured_llm_messages import ModelWorkerTurnDecision
@@ -75,7 +82,10 @@ from custom_messages.enums import (
 )
 from custom_tools.runtime_context import current_task_work, task_work
 from custom_tools.tool_stop import ToolStop
+from tests.change_approval_support import use_signed_contexts
 from tests.task_work_support import strands_parts
+from tests.test_objective_work_sessions import _manager as _objective_manager
+from tests.test_objective_work_sessions import _objective
 from tests.test_resumed_tool_call_guidance import (
     ANSWER,
     GUIDANCE,
@@ -88,9 +98,6 @@ from tests.test_resumed_tool_call_guidance import (
     _send_guidance,
     _tool_results,
 )
-from tests.change_approval_support import use_signed_contexts
-from tests.test_objective_work_sessions import _manager as _objective_manager
-from tests.test_objective_work_sessions import _objective
 from tests.test_runtime_owner_boundaries import build_turn_owner
 
 ACCESS_REASON = {
@@ -168,9 +175,17 @@ def _host(manager: Any) -> Any:
 
     return SimpleNamespace(
         id="lead", name="Lead", team_id="team", named_agent_type="TeamArchitect", paused=True, task_manager=manager,
-        mid_turn_steering={"enabled": True}, _pending_proactive_task_steering={},
-        _processed_task_steering_ids=set(), _agent_id_by_name={}, named_agent_type_queue_map={},
-        _interrupted_turn_sessions={}, _logger=logging.getLogger(__name__),
+        mid_turn_steering={"enabled": True},
+        turn_execution=AgentTurnExecutionState(
+            pending_proactive_task_steering={},
+            processed_task_steering_ids=set(),
+            interrupted_turn_sessions={},
+        ),
+        strands_runtime=AgentStrandsRuntimeState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}), named_agent_type_queue_map={},
+        logger=logging.getLogger(__name__),
     )
 
 
@@ -241,7 +256,7 @@ async def test_guidance_accepted_during_a_pausing_call_waits_for_the_resume(tmp_
     send_guidance = partial(_send_guidance, runtime, while_waiting=False)
     tools = _tools(**{"in_sibling" if guidance_from == "sibling" else "in_pausing_tool": send_guidance})
     sdk = _strands_agent(runtime, model, tools)
-    parts = runtime._strands_parts = strands_parts(sdk)
+    parts = runtime.strands_runtime.strands_parts = strands_parts(sdk)
     calls = _count_calls(sdk)
     info = manager.get_task_info(TASK)
 
@@ -252,11 +267,11 @@ async def test_guidance_accepted_during_a_pausing_call_waits_for_the_resume(tmp_
     assert len(calls) == 1
     assert isinstance(outcome, TaskSteering)
     assert outcome.steering_type == TaskSteeringType.INTERRUPT_REQUEST
-    session = runtime._interrupted_turn_sessions[TASK]
+    session = runtime.turn_execution.interrupted_turn_sessions[TASK]
     assert session.strands is parts and parts.replace_before_next_turn is True
     assert manager.get_task_info(TASK).state == ProgressState.WAITING
     # The guidance waits, unread.
-    assert [item.guidance_text for item in runtime._pending_proactive_task_steering[TASK]] == [GUIDANCE]
+    assert [item.guidance_text for item in runtime.turn_execution.pending_proactive_task_steering[TASK]] == [GUIDANCE]
     assert GUIDANCE_APPLIED_EVENT not in _history_events(runtime)
     assert all(GUIDANCE not in read for read in model.inputs)
 
@@ -268,7 +283,7 @@ async def test_guidance_accepted_during_a_pausing_call_waits_for_the_resume(tmp_
         return manager.get_task_info(TASK).task
 
     runtime.turn_executor = _resume_executor(manager)
-    runtime._apply_task_processing_result = AsyncMock()
+    runtime.apply_task_processing_result = AsyncMock()
     manager.update_main_task_state(TASK, ProgressState.IN_PROGRESS, datetime.now(timezone.utc).isoformat())
     answers = [
         {"interruptResponse": {"interruptId": record.interrupt_id, "response": ANSWER}} for record in session.interrupts
@@ -294,9 +309,9 @@ async def test_guidance_accepted_during_a_pausing_call_waits_for_the_resume(tmp_
     _assert_cancelled_with_guidance(results["step2-call0"])
     assert [decision.actions[0].task.answer for decision in carried_out] == [ANSWER_WITH_GUIDANCE]
     assert GUIDANCE_APPLIED_EVENT in _history_events(runtime)
-    assert TASK not in runtime._pending_proactive_task_steering
+    assert TASK not in runtime.turn_execution.pending_proactive_task_steering
     # The finished resume frees the agent for later turns again.
-    assert TASK not in runtime._interrupted_turn_sessions
+    assert TASK not in runtime.turn_execution.interrupted_turn_sessions
     assert parts.replace_before_next_turn is False
 
 
@@ -339,15 +354,15 @@ async def test_a_turn_that_ends_before_saving_its_pause_leaves_no_stuck_agent(tm
         StepsModel([[("wait_for_access", {"service": "service-a"})]]),
         _tools(in_pausing_tool=record_stop if stop else None),
     )
-    paused_parts = runtime._strands_parts = strands_parts(paused_sdk)
-    runtime._strands_agent = paused_sdk
+    paused_parts = runtime.strands_runtime.strands_parts = strands_parts(paused_sdk)
+    runtime.strands_runtime.strands_agent = paused_sdk
     fresh_model = StepsModel([_decide])
 
     def create_strands_agent() -> None:
-        runtime._strands_agent = _strands_agent(runtime, fresh_model, _tools())
-        runtime._strands_parts = strands_parts(runtime._strands_agent)
+        runtime.strands_runtime.strands_agent = _strands_agent(runtime, fresh_model, _tools())
+        runtime.strands_runtime.strands_parts = strands_parts(runtime.strands_runtime.strands_agent)
 
-    runtime._create_strands_agent = create_strands_agent
+    runtime.create_strands_agent = create_strands_agent
     effects: dict[str, Any] = {"raise_if_stop_requested": raise_if_stop_requested}
     if not stop:
         effects["send_interrupt_request_for_result"] = fail_to_save
@@ -357,7 +372,7 @@ async def test_a_turn_that_ends_before_saving_its_pause_leaves_no_stuck_agent(tm
         await _fresh_turn(runtime, **effects).process_llm_interaction(info.task, info.header, info.meta)
 
     # No session holds the paused agent, but it is marked: no later turn may call it.
-    assert runtime._interrupted_turn_sessions == {}
+    assert runtime.turn_execution.interrupted_turn_sessions == {}
     assert paused_parts.replace_before_next_turn is True
 
     committed: list[Any] = []
@@ -369,7 +384,7 @@ async def test_a_turn_that_ends_before_saving_its_pause_leaves_no_stuck_agent(tm
         )
 
     # The next main-lane turn got a new Strands agent and finished its work.
-    assert runtime._strands_parts is not paused_parts
+    assert runtime.strands_runtime.strands_parts is not paused_parts
     assert fresh_model.inputs and committed
     assert isinstance(outcome, Task) and outcome.task_type == MessageMetaType.RESPONSE
     rotations = [record.getMessage() for record in caplog.records if "event=strands_agent_rotated_after_interrupt" in record.getMessage()]
@@ -479,7 +494,7 @@ async def _resume_saved_turn(host: Any, task_id: str) -> tuple[Any, list[Any]]:
 
     The resumed turn uses the work-session wiring a manager has (the real
     coordinator and start notes). Its outbox records the decisions it is given
-    and answers for the task; ``_apply_task_processing_result`` is recorded,
+    and answers for the task; ``apply_task_processing_result`` is recorded,
     not run. Returns the turn's result and the decisions carried out.
     """
 
@@ -497,8 +512,8 @@ async def _resume_saved_turn(host: Any, task_id: str) -> tuple[Any, list[Any]]:
         release_turn_start_notes=manager.release_turn_start_notes,
     )
     host.turn_executor = executor
-    host._apply_task_processing_result = AsyncMock()
-    saved = host._interrupted_turn_sessions[task_id]
+    host.apply_task_processing_result = AsyncMock()
+    saved = host.turn_execution.interrupted_turn_sessions[task_id]
     answers = [{"interruptResponse": {"interruptId": r.interrupt_id, "response": ANSWER}} for r in saved.interrupts]
     from unittest.mock import patch
 
@@ -535,7 +550,7 @@ async def test_an_objective_turn_that_pauses_at_its_boundary_keeps_the_pause(tmp
     host = _host(manager)
     model = StepsModel([[("wait_for_access", {"service": "service-a"})], _decide])
     sdk = _strands_agent(host, model, _tools())
-    parts = host._strands_parts = strands_parts(sdk)
+    parts = host.strands_runtime.strands_parts = strands_parts(sdk)
     calls = _count_calls(sdk)
     step_id = plan.plan_steps[0].current_step_task_id
     step = manager.get_task_info(step_id)
@@ -550,7 +565,7 @@ async def test_an_objective_turn_that_pauses_at_its_boundary_keeps_the_pause(tmp
     # The pause was saved; no checkpoint-only call went to the paused agent, and nothing yielded.
     assert len(calls) == 1
     assert isinstance(outcome, TaskSteering) and outcome.steering_type == TaskSteeringType.INTERRUPT_REQUEST
-    assert host._interrupted_turn_sessions[step_id].strands is parts
+    assert host.turn_execution.interrupted_turn_sessions[step_id].strands is parts
     assert manager.get_task_info(step_id).state == ProgressState.WAITING
     # The usage up to the pause is recorded; the session keeps its boundary for after the resume.
     paused = _saved_session(manager, session)
@@ -568,7 +583,7 @@ async def test_an_objective_turn_that_pauses_at_its_boundary_keeps_the_pause(tmp
     # The person decides and step 1's turn resumes with the access answer.
     content, carried_out = await _resume_saved_turn(host, step_id)
     assert _tool_results(sdk)["step1-call0"] == ("success", f"access to service-a: {ANSWER}")
-    host._apply_task_processing_result.assert_awaited_once()
+    host.apply_task_processing_result.assert_awaited_once()
     if boundary == "over-limit":
         # The limit does not stop the resumed turn: its decision is carried out.
         assert len(carried_out) == 1 and not content.errors
@@ -606,7 +621,7 @@ async def test_a_session_root_turn_resumed_after_a_pause_checks_its_required_ski
     manager.append_runtime_resume_directive(root.task_id, note)
     host = _host(manager)
     sdk = _strands_agent(host, StepsModel([[("wait_for_access", {"service": "service-a"})], _decide]), _tools())
-    parts = host._strands_parts = strands_parts(sdk)
+    parts = host.strands_runtime.strands_parts = strands_parts(sdk)
     info = manager.get_task_info(root.task_id)
     with task_work(root.task_id):
         outcome = await _fresh_turn(host, tasks=_work_session_tasks(manager)).process_llm_interaction(
@@ -617,9 +632,9 @@ async def test_a_session_root_turn_resumed_after_a_pause_checks_its_required_ski
 
     content, carried_out = await _resume_saved_turn(host, root.task_id)
 
-    host._apply_task_processing_result.assert_awaited_once()
-    assert host._apply_task_processing_result.await_args.args[2] is content
-    assert root.task_id not in host._interrupted_turn_sessions
+    host.apply_task_processing_result.assert_awaited_once()
+    assert host.apply_task_processing_result.await_args.args[2] is content
+    assert root.task_id not in host.turn_execution.interrupted_turn_sessions
     assert parts.replace_before_next_turn is False
     final = _saved_session(manager, session)
     if skill == "activated":

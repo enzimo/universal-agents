@@ -27,18 +27,35 @@ import pytest
 from access_control.entities import PersonPrincipal
 from access_control.inbox import StoredAccessInbox
 from access_control.requests import AccessRequests
-from tests.task_work_support import bind_turn
-from custom_agents import access_request_runtime, access_runtime, task_steering_runtime, tool_setup_runtime
+from custom_agents import (
+    access_request_runtime,
+    access_runtime,
+    task_steering_runtime,
+    tool_setup_runtime,
+)
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentRuntimeHousekeepingState,
+    AgentTurnExecutionState,
+)
 from custom_agents.protocol1_control_work import DecodedAccessDecision
 from custom_agents.task_manager import TaskManager
 from custom_agents.tool_setup_run_runtime import run_repository
 from custom_messages.contracts.access_v2 import AccessReviewChoice
-from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1, ToolSetupResultV1
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.credentials_v1 import (
+    ToolSetupRequestV1,
+    ToolSetupResultV1,
+)
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
 from custom_tools import tool_setup_check
 from tests.access_workflow_support import BINARY, TEAM, signed_context
+from tests.task_work_support import bind_turn
 
 GATEWAY_ROUTE = "gateway-route"
 OWNER = PersonPrincipal("user-1", TEAM, ("owner",))
@@ -75,20 +92,22 @@ def lead_agent(
         instance_root=str(instance_root) if instance_root else None,
         instance_config_path=None,
         test_task_id=task_id,
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
-        _pending_work_task=None,
-        _should_exit=asyncio.Event(),
+        turn_execution=AgentTurnExecutionState(
+            interrupted_turn_sessions={},
+            pending_interrupt_responses={},
+        ),
+        pending_work=AgentPendingWorkState(task=None),
+        should_exit=asyncio.Event(),
         paused=False,
         is_executing=False,
         main_lane_busy=False,
-        _continue_pending_work=AsyncMock(),
+        continue_pending_work=AsyncMock(),
         _access_workflow_limits_loaded=True,
         # What the steering runtime needs to record an interrupt.
         mid_turn_steering={},
-        _agent_id_by_name={},
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),
         named_agent_type_queue_map={},
-        _logger=SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None),
+        logger=SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
     )
     agent._p1_harness = attach_agent_protocol1_work(agent, tmp_path=tmp_path)

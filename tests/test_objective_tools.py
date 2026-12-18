@@ -55,11 +55,24 @@ class _FakeAgent:
         # The per-call access hook is not part of these tests.
         self.authorization_config = {"enabled": False}
         self.task_manager = task_manager
-        self._schedule_store = ScheduleStore(
-            db_path=task_manager._db_path,
-            storage_settings=task_manager.storage_settings,
+        from custom_agents.agent_runtime_state import (
+            AgentPendingWorkState,
+            AgentStoreRegistry,
+            AgentTurnExecutionState,
         )
-        self._scheduler_wake = type("FakeWake", (), {"set": lambda self: None})()
+        import logging
+
+        self.logger = logging.getLogger("test.objective_tools")
+        self.stores = AgentStoreRegistry(
+            schedule_store=ScheduleStore(
+                db_path=task_manager.db_path,
+                storage_settings=task_manager.storage_settings,
+            ),
+        )
+        self.pending_work = AgentPendingWorkState(
+            scheduler_wake=type("FakeWake", (), {"set": lambda self: None})(),
+        )
+        self.turn_execution = AgentTurnExecutionState()
 
 
 def _task_manager(
@@ -249,7 +262,7 @@ def test_objective_links_schedule_and_heartbeat_lifecycle(tmp_path: Path) -> Non
     )
     schedule_id = scheduled["schedule_id"]
     assert scheduled["objective_id"] == objective_id
-    stored_schedule = agent._schedule_store.get_scheduled_message(schedule_id)
+    stored_schedule = agent.stores.schedule_store.get_scheduled_message(schedule_id)
     assert stored_schedule is not None
     assert stored_schedule.objective_id == objective_id
     assert stored_schedule.payload_meta.objective_id == objective_id
@@ -275,16 +288,16 @@ def test_objective_links_schedule_and_heartbeat_lifecycle(tmp_path: Path) -> Non
 
     paused = tool_json(objectives(action="update_status", expected_version=_v(manager, objective_id), status="paused", objective_id=objective_id))
     assert paused["objective"]["status"] == "paused"
-    assert agent._schedule_store.get_scheduled_message(schedule_id).enabled is False
+    assert agent.stores.schedule_store.get_scheduled_message(schedule_id).enabled is False
     heartbeat_store = HeartbeatStore(
-        db_path=manager._db_path,
+        db_path=manager.db_path,
         storage_settings=manager.storage_settings,
     )
     assert heartbeat_store.get_item(heartbeat_item_id).enabled is False
 
     resumed = tool_json(objectives(action="update_status", expected_version=_v(manager, objective_id), status="active", objective_id=objective_id))
     assert resumed["objective"]["status"] == "active"
-    assert agent._schedule_store.get_scheduled_message(schedule_id).enabled is True
+    assert agent.stores.schedule_store.get_scheduled_message(schedule_id).enabled is True
     assert heartbeat_store.get_item(heartbeat_item_id).enabled is True
     assert manager.objective_coordinator.get_task_objective_id(task.task_id) == objective_id
 
@@ -305,7 +318,7 @@ def test_objective_lifecycle_cannot_disable_linked_system_schedule(
     )
     objective_id = created["objective_id"]
     schedule_id = "hb_sched_objective_guard"
-    agent._schedule_store.add(
+    agent.stores.schedule_store.add(
         ScheduledMessage(
             schedule_id=schedule_id,
             schedule_name="heartbeat:objective-guard",
@@ -334,7 +347,7 @@ def test_objective_lifecycle_cannot_disable_linked_system_schedule(
 
     paused = tool_json(objectives(action="update_status", expected_version=_v(manager, objective_id), status="paused", objective_id=objective_id))
 
-    restored = agent._schedule_store.get_scheduled_message(schedule_id)
+    restored = agent.stores.schedule_store.get_scheduled_message(schedule_id)
     assert paused["objective"]["status"] == "paused"
     assert paused["lifecycle_warnings"] == [
         f"Schedule {schedule_id} is managed by the system, so this status change of Objective "

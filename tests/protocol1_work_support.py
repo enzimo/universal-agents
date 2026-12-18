@@ -20,12 +20,12 @@ from assistant_gateway.attachments import (
     gateway_staged_attachment_reader,
     read_outgoing_attachment_bytes,
 )
-from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.protocol1_work import (
     GatewayProtocol1WorkBridge,
     create_gateway_protocol1_work_bridge,
 )
 from custom_messages.contracts.delivery_v1 import UserNotificationAttachment
+from custom_messages.wire.kinds import PROTOCOL
 from custom_transport.protocol1.blobs import (
     BUCKET_NAME,
     BlobCorrupted,
@@ -33,8 +33,12 @@ from custom_transport.protocol1.blobs import (
     BlobOwner,
     sha256_unpadded,
 )
-from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
+from custom_transport.protocol1.delivery_refs import (
+    DeliveryRefs,
+    ensure_delivery_ref_key,
+)
 from custom_transport.protocol1.identity import HostIdentity
+from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
@@ -44,7 +48,6 @@ from tests.broker_access_support import (
     broker_gateway_identity,
     broker_people_store,
 )
-from custom_messages.wire.kinds import PROTOCOL
 
 
 @dataclass(frozen=True)
@@ -628,7 +631,19 @@ def attach_agent_protocol1_work(
         partitions=partitions,
         clock=resolved_clock,
     )
-    agent._protocol1_work_bridge = bridge
+    from custom_agents.agent_runtime_state import (
+        AgentProtocol1Collaborators,
+        AgentRuntimeHousekeepingState,
+        AgentWorkerPoolState,
+    )
+
+    if not hasattr(agent, "protocol1"):
+        agent.protocol1 = AgentProtocol1Collaborators()
+    if not hasattr(agent, "worker_pool_state"):
+        agent.worker_pool_state = AgentWorkerPoolState()
+    if not hasattr(agent, "runtime_housekeeping"):
+        agent.runtime_housekeeping = AgentRuntimeHousekeepingState()
+    agent.protocol1.work_bridge = bridge
     agent._protocol1_default_edge = default_edge
     return AgentProtocol1TestHarness(
         bridge=bridge,

@@ -142,7 +142,7 @@ def _lead(tmp_path: Path, store: ScheduleStore):
     manager.set_owner_identity("agent_lead", agent_name="lead", team_id=TEAM, named_agent_type="TeamArchitect")
     with (
         patch("custom_agents.strands_agent.Agent"),
-        patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=MagicMock()),
+        patch("custom_agents.strands_agent.UniversalAgent.configure_model", return_value=MagicMock()),
     ):
         agent = UniversalAgent(
             role="Manager",
@@ -155,7 +155,7 @@ def _lead(tmp_path: Path, store: ScheduleStore):
             instance_root=str(tmp_path / "instance"),
         )
     agent.team_comms = SimpleNamespace(send_message=AsyncMock(return_value=1))
-    agent._schedule_store = store
+    agent.stores.schedule_store = store
     set_agent_ref(agent)
     return agent
 
@@ -292,13 +292,17 @@ class _ToolAgent:
             task=Task(task_id="task_current", task_type=MessageMetaType.REQUEST, problem_statement="Schedules"),
         )
         self.task_manager = _ToolTaskManager(store._storage_settings, task_info)
+        from custom_agents.agent_runtime_state import AgentPendingWorkState, AgentStoreRegistry
+
         # The tool calls below are this request's own turn.
         self.test_task_id = "task_current"
-        self._schedule_store = store
-        self._conversation_store = ConversationStore(
-            db_path=str(tmp_path / "conversations.db"), artifacts_dir=tmp_path / "conversation_artifacts"
+        self.stores = AgentStoreRegistry(
+            schedule_store=store,
+            conversation_store=ConversationStore(
+                db_path=str(tmp_path / "conversations.db"), artifacts_dir=tmp_path / "conversation_artifacts"
+            ),
         )
-        self._scheduler_wake = None
+        self.pending_work = AgentPendingWorkState(scheduler_wake=None)
         self.id = "agent_lead"
         self.name = "lead"
         self.team_id = TEAM
@@ -306,7 +310,7 @@ class _ToolAgent:
         self.named_agent_type = "TeamArchitect"
         self.is_team_lead = True
         self.authorization_config = {"enabled": False}
-        self._logger = logging.getLogger("test.schedule_edits.tools")
+        self.logger = logging.getLogger("test.schedule_edits.tools")
 
 
 def _call(agent: _ToolAgent, tool: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:

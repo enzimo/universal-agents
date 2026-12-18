@@ -29,16 +29,37 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import BaseModel
 from strands import Agent, tool
-from strands.hooks import AfterInvocationEvent, AfterToolCallEvent, BeforeToolCallEvent, HookRegistry
+from strands.hooks import (
+    AfterInvocationEvent,
+    AfterToolCallEvent,
+    BeforeToolCallEvent,
+    HookRegistry,
+)
 from strands.models.model import Model
 from strands.tools.executors import SequentialToolExecutor
 from strands.types.exceptions import EventLoopException
 from strands.types.tools import ToolContext
 
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor
-from custom_agents.sdk.strands.paused_tool_calls import INTERRUPT_STOP_REASON, PausedToolCalls, call_paused
+from custom_agents.sdk.strands.paused_tool_calls import (
+    INTERRUPT_STOP_REASON,
+    PausedToolCalls,
+    call_paused,
+)
 from custom_agents.sdk.strands.turn_tool_stop import invoke_with_tool_stop
-from custom_agents.structured_llm_messages import StructuredAgentTurnDecision, StructuredTaskPayload, TaskResponseAction
+from custom_agents.structured_llm_messages import (
+    StructuredAgentTurnDecision,
+    StructuredTaskPayload,
+    TaskResponseAction,
+)
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import (
     GUIDANCE_APPLIED_EVENT,
@@ -162,9 +183,14 @@ def _runtime_agent(tmp_path) -> SimpleNamespace:
     manager.update_main_task_state(TASK, ProgressState.IN_PROGRESS, _now())
     return SimpleNamespace(
         id="lead", name="Lead", team_id="team", paused=True, task_manager=manager,
-        mid_turn_steering={"enabled": True}, _pending_proactive_task_steering={},
-        _processed_task_steering_ids=set(), _agent_id_by_name={}, named_agent_type_queue_map={},
-        _logger=LOGGER,
+        mid_turn_steering={"enabled": True},
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(pending_proactive_task_steering={}, processed_task_steering_ids=set()),
+        strands_runtime=AgentStrandsRuntimeState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}), named_agent_type_queue_map={},
+        logger=LOGGER,
     )
 
 
@@ -212,9 +238,9 @@ async def _send_guidance(runtime: SimpleNamespace, *, while_waiting: bool = True
         ),
         keep_files=_no_files,
     )
-    assert runtime._pending_proactive_task_steering[TASK][0].guidance_text == GUIDANCE
+    assert runtime.turn_execution.pending_proactive_task_steering[TASK][0].guidance_text == GUIDANCE
     if while_waiting:
-        # The resume sets the task running again (_resume_interrupted_task_turn).
+        # The resume sets the task running again (resume_interrupted_task_turn).
         manager.update_main_task_state(TASK, ProgressState.IN_PROGRESS, _now())
 
 
@@ -301,7 +327,7 @@ async def test_a_resumed_call_keeps_its_result_and_the_next_call_brings_the_guid
     _assert_cancelled_with_guidance(results["step2-call0"])
     assert GUIDANCE in model.inputs[-1]
     assert GUIDANCE_APPLIED_EVENT in _history_events(runtime)
-    assert TASK not in runtime._pending_proactive_task_steering
+    assert TASK not in runtime.turn_execution.pending_proactive_task_steering
 
 
 @pytest.mark.asyncio
@@ -460,8 +486,8 @@ async def test_a_resumed_turn_carries_out_the_decision_made_after_reading_the_gu
         return info.task
 
     runtime.turn_executor = _resume_executor(manager)
-    runtime._apply_task_processing_result = AsyncMock()
-    runtime._interrupted_turn_sessions = {TASK: session}
+    runtime.apply_task_processing_result = AsyncMock()
+    runtime.turn_execution.interrupted_turn_sessions = {TASK: session}
     answer = TaskSteering(steering_type=TaskSteeringType.INTERRUPT_RESPONSE, target_task_id=TASK)
     caplog.set_level(logging.INFO, logger=LOGGER.name)
     from unittest.mock import patch
@@ -487,9 +513,9 @@ async def test_a_resumed_turn_carries_out_the_decision_made_after_reading_the_gu
         assert GUIDANCE in model.forced_inputs[-1]
     # Either way, the decision carried out is the one made after reading the guidance.
     assert carried_out == [ANSWER_WITH_GUIDANCE]
-    runtime._apply_task_processing_result.assert_awaited_once()
-    assert TASK not in runtime._pending_proactive_task_steering
-    assert TASK not in runtime._interrupted_turn_sessions
+    runtime.apply_task_processing_result.assert_awaited_once()
+    assert TASK not in runtime.turn_execution.pending_proactive_task_steering
+    assert TASK not in runtime.turn_execution.interrupted_turn_sessions
 
 
 @pytest.mark.asyncio
@@ -530,7 +556,7 @@ async def test_a_new_call_with_pending_guidance_is_still_cancelled(tmp_path):
     _assert_cancelled_with_guidance(_tool_results(sdk)["step1-call0"])
     assert CALLS == []
     assert GUIDANCE in model.inputs[-1]
-    assert TASK not in runtime._pending_proactive_task_steering
+    assert TASK not in runtime.turn_execution.pending_proactive_task_steering
 
 
 @pytest.mark.asyncio

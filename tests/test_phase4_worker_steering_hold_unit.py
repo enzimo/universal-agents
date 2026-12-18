@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from typing import Any, Optional, cast
 
 import pytest
+from pydantic import BaseModel
 from strands.hooks import (
     AfterToolCallEvent,
     BeforeModelCallEvent,
@@ -18,13 +19,18 @@ from strands.hooks import (
     HookRegistry,
 )
 from strands.tools.structured_output.structured_output_tool import StructuredOutputTool
-from pydantic import BaseModel
 
 from custom_agents.access_runtime import ACCESS_HOOK_ORDER
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.protocol1_control_work import (
-    DecodedTaskSteer,
     STEERING_HOLD_APPLIED_EVENT,
     STEERING_RELEASE_APPLIED_EVENT,
+    DecodedTaskSteer,
     apply_protocol1_task_steer,
     register_task_steering_hooks,
 )
@@ -39,11 +45,16 @@ from custom_agents.worker_steering_hold import (
 )
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry, TaskSteering
-from custom_messages.enums import MessageMetaType, ProgressState, TaskHistoryImportance, TaskHistoryType
+from custom_messages.enums import (
+    MessageMetaType,
+    ProgressState,
+    TaskHistoryImportance,
+    TaskHistoryType,
+)
 from custom_messages.wire.encoding import format_timestamp
 from custom_tools.runtime_context import task_work
-from protocol1_durable.durable_receiver import DeliveryRefused
 from default_values import MAX_STEERING_HOLD_SECONDS
+from protocol1_durable.durable_receiver import DeliveryRefused
 
 
 class _DummyOutput(BaseModel):
@@ -444,9 +455,15 @@ async def test_worker_steering_hold_plugin_pre_access_ordering_and_local_timeout
     """WorkerSteeringHoldPlugin cancels outward tools BEFORE AccessDecisionHook (zero spent grants) and blocks at safe point."""
 
     clock = _MutableClock()
-    agent = SimpleNamespace(id="worker_1")
+    agent = SimpleNamespace(
+        id="worker_1",
+        turn_execution=AgentTurnExecutionState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+    )
     reg = WorkerHoldRegistry(clock=clock)
-    agent._worker_hold_registry = reg
+    agent.turn_execution.worker_hold_registry = reg
 
     safe_points: list[tuple[str, list[str]]] = []
     timeouts: list[tuple[str, list[str]]] = []
@@ -564,9 +581,13 @@ async def test_apply_protocol1_task_steer_hold_refresh_release_and_c02_subtask_g
         id="worker_1",
         team_id="team-1",
         task_manager=tm,
-        _protocol1_work_bridge=bridge,
-        _pending_proactive_task_steering={},
-        _processed_task_steering_ids=set(),
+        protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
+        turn_execution=AgentTurnExecutionState(
+            pending_proactive_task_steering={},
+            processed_task_steering_ids=set(),
+        ),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     recorded_guidance: list[TaskSteering] = []
@@ -853,7 +874,9 @@ async def test_apply_protocol1_task_steer_hold_refresh_release_and_c02_subtask_g
             for e in sub_info.task.execution_history
         )
     finally:
-        from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
+        from custom_agents.task_steering_runtime import (
+            register_protocol1_steering_hooks,
+        )
 
         register_protocol1_steering_hooks()
 
@@ -872,7 +895,15 @@ async def test_handle_task_stop_wakes_held_worker_immediately_c09() -> None:
     tm = _FakeTaskManager({"sub_stop_1": sub_info})
     tm.is_terminal_state = lambda state: state in {ProgressState.COMPLETED, ProgressState.CANCELLED, ProgressState.FAILED}  # type: ignore[attr-defined]
     tm.get_task_from_db = lambda _tid: None  # type: ignore[attr-defined]
-    agent = SimpleNamespace(id="worker_1", team_id="team-1", task_manager=tm)
+    agent = SimpleNamespace(
+        id="worker_1",
+        team_id="team-1",
+        task_manager=tm,
+        turn_execution=AgentTurnExecutionState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+    )
 
     reg = get_worker_hold_registry(agent)
     now = datetime.now(timezone.utc)

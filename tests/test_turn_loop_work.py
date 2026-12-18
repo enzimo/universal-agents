@@ -65,15 +65,15 @@ def _work_states() -> dict[str, Any]:
         work.handling_finished = True
 
     def no_turn(agent, work):
-        agent._running_turns.pop(work.turn_owner)
+        agent.turn_execution.running_turns.pop(work.turn_owner)
         work.turn_owner = None
 
     def removed_by_end_turn(agent, work):
         # end_turn removes the turn and puts the team model back before the runner finishes.
-        agent._running_turns.pop(work.turn_owner)
+        agent.turn_execution.running_turns.pop(work.turn_owner)
 
     def replaced_by_a_later_turn(agent, work):
-        agent._running_turns[work.turn_owner] = TaskWork(task_id=work.task_id, turn_owner=work.turn_owner)
+        agent.turn_execution.running_turns[work.turn_owner] = TaskWork(task_id=work.task_id, turn_owner=work.turn_owner)
 
     def stop_requested(agent, work):
         work.tool_stop.request("stopped by the test")
@@ -161,7 +161,7 @@ async def test_a_stop_while_the_work_runs_cancels_it_on_the_turns_loop(stop):
             run_on_turn_loop(agent, slow_work(), name="test-work")
         except TurnEnded as exc:
             seen["error"] = exc
-            seen["owned_after"] = set(agent._owned_tasks)
+            seen["owned_after"] = set(agent.pending_work.owned_tasks)
 
     async def turn() -> None:
         tool_stop = start_turn(agent, "task-a")

@@ -1,6 +1,6 @@
 """An agent stand-in that runs the real queue drain, execution slot and deferred inbox.
 
-The drain pass (``UniversalAgent._continue_pending_work``), the queue check,
+The drain pass (``UniversalAgent.continue_pending_work``), the queue check,
 delivery handling and the deferred inbox are the production code. Only the
 task manager is a small in-memory fake that runs on the real operation lane,
 so tests can hold a storage call open and deliver a message at an exact point.
@@ -18,8 +18,20 @@ from types import SimpleNamespace
 from typing import Any
 
 from custom_agents import task_message_runtime
-from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
-from custom_agents.execution_lanes_runtime import release_lane
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
+from custom_agents.deferred_message_runtime import (
+    DeferredInboxOwner,
+    DeferredMessageInbox,
+)
+from custom_agents.execution_lanes_runtime import ParallelLanes, release_lane
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_operation_runtime import TaskOperationRuntime
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
@@ -27,7 +39,6 @@ from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
-from custom_agents.execution_lanes_runtime import ParallelLanes
 from runtime_hosting.agent_execution import MAIN_LANE, AgentExecutionLanes
 
 
@@ -141,11 +152,11 @@ class FakeTaskManager:
 class DrainAgent:
     """Real drain, deferred inbox and slot code around fake storage."""
 
-    _continue_pending_work = UniversalAgent._continue_pending_work
-    _can_continue_pending_work = UniversalAgent._can_continue_pending_work
-    _check_and_process_next_task = UniversalAgent._check_and_process_next_task
-    _dispatch_deferred_envelope = UniversalAgent._dispatch_deferred_envelope
-    _execution_scope = UniversalAgent._execution_scope
+    continue_pending_work = UniversalAgent.continue_pending_work
+    can_continue_pending_work = UniversalAgent.can_continue_pending_work
+    check_and_process_next_task = UniversalAgent.check_and_process_next_task
+    dispatch_deferred_envelope = UniversalAgent.dispatch_deferred_envelope
+    execution_scope = UniversalAgent.execution_scope
 
     async def admit_envelope(self, envelope: MessageEnvelope) -> None:
         from custom_agents.pending_work_runtime import schedule_pending_work
@@ -162,41 +173,40 @@ class DrainAgent:
         self.named_agent_type_queue_map: dict[str, str] = {}
         self.nats_max_deliver = 5
         self.paused = False
-        self._should_exit = asyncio.Event()
-        self._pending_work_task: asyncio.Task | None = None
-        self._pending_work_requested = False
-        self._pending_work_failures = 0
-        self._pending_work_retry: asyncio.TimerHandle | None = None
-        self._pending_work_timers: set[asyncio.TimerHandle] = set()
-        self._owned_tasks: set[asyncio.Task] = set()
-        self._pending_interrupt_responses: dict[str, Any] = {}
-        self._execution_lanes = AgentExecutionLanes(on_release=partial(release_lane, self))
-        self._parallel_lanes = ParallelLanes()
-        self._running_turns: dict[Any, Any] = {}
-        self._lease_loss_wind_down = None
-        self._logger = logging.getLogger("tests.pending_work_support")
+        self.should_exit = asyncio.Event()
+        self.stores = AgentStoreRegistry()
+        self.pending_work = AgentPendingWorkState()
+        self.turn_execution = AgentTurnExecutionState(
+            execution_lanes=AgentExecutionLanes(on_release=partial(release_lane, self)),
+            parallel_lanes=ParallelLanes(),
+        )
+        self.strands_runtime = AgentStrandsRuntimeState()
+        self.protocol1 = AgentProtocol1Collaborators()
+        self.worker_pool_state = AgentWorkerPoolState()
+        self.runtime_housekeeping = AgentRuntimeHousekeepingState()
+        self.logger = logging.getLogger("tests.pending_work_support")
         self.task_manager = FakeTaskManager()
         self.dispatched: list[str] = []
         self.deferred_inbox = DeferredMessageInbox(
             owner=DeferredInboxOwner(self.id, self.name, self.team_id, self.named_agent_type),
             repository=_Repository(),
             is_execution_cancelled=_false,
-            logger=self._logger,
+            logger=self.logger,
         )
-        self._runtime_coordinator = idle_runtime_coordinator
+        self.get_runtime_coordinator = idle_runtime_coordinator
 
     @property
     def is_executing(self) -> bool:
-        return self._execution_lanes.busy
+        return self.turn_execution.execution_lanes.busy
 
     @property
     def main_lane_busy(self) -> bool:
-        return self._execution_lanes.main_busy
+        return self.turn_execution.execution_lanes.main_busy
 
-    async def _refresh_self_agent_state(self, **_kwargs: Any) -> None:
+    async def refresh_self_agent_state(self, **_kwargs: Any) -> None:
         return None
 
-    async def _drain_due_turn_action_outbox(self, _lane: str = "main") -> bool:
+    async def drain_due_turn_action_outbox(self, _lane: str = "main") -> bool:
         return False
 
     async def _dispatch_message(self, *, msg_content: Any, **_kwargs: Any) -> None:
@@ -206,7 +216,7 @@ class DrainAgent:
             or getattr(msg_content, "schedule_id", "?")
         )
 
-    def _runtime_resume_directive(self, *_args: Any) -> str:
+    def runtime_resume_directive(self, *_args: Any) -> str:
         return "retry"
 
 
@@ -263,7 +273,7 @@ def scheduled_delivery(agent: DrainAgent, task_id: str) -> Delivery:
 async def settled(agent: DrainAgent) -> None:
     """Wait until no drain runs and loop callbacks have run."""
     for _ in range(3):
-        task = agent._pending_work_task
+        task = agent.pending_work.task
         if task is not None:
             await asyncio.wait_for(asyncio.shield(task), 5)
         await asyncio.sleep(0.05)
@@ -277,14 +287,18 @@ def call_tool_on_agent_loop(agent: Any, tool: Any, *args: Any, **kwargs: Any) ->
     """
 
     async def scenario() -> Any:
-        agent._runtime_loop = asyncio.get_running_loop()
-        agent._should_exit = asyncio.Event()
-        agent._owned_tasks = set()
-        if not hasattr(agent, "_logger"):
-            agent._logger = logging.getLogger("tests.pending_work_support")
+        if not hasattr(agent, "turn_execution"):
+            agent.turn_execution = AgentTurnExecutionState()
+        if not hasattr(agent, "pending_work"):
+            agent.pending_work = AgentPendingWorkState()
+        agent.turn_execution.runtime_loop = asyncio.get_running_loop()
+        agent.should_exit = asyncio.Event()
+        agent.pending_work.owned_tasks = set()
+        if not hasattr(agent, "logger"):
+            agent.logger = logging.getLogger("tests.pending_work_support")
         try:
             return await asyncio.to_thread(tool, *args, **kwargs)
         finally:
-            agent._runtime_loop = None
+            agent.turn_execution.runtime_loop = None
 
     return asyncio.run(scenario())

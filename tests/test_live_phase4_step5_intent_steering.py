@@ -34,7 +34,10 @@ from typing import Any, Callable, Optional
 
 import pytest
 
-from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
+from access_control.authority_verifier import (
+    AuthorityTokenVerifier,
+    use_process_verifier,
+)
 from access_control.people_directory import PeopleDirectory
 from assistant_gateway.application.task_progress import GatewayTaskProgressService
 from custom_agents.conversation_store import ConversationStore
@@ -68,16 +71,20 @@ from custom_messages.contracts.routing_v1 import (
 )
 from custom_messages.enums import ProgressState
 from custom_transport.protocol1.authority_tokens import root_task_token
-from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.ids import new_message_id
 from custom_transport.protocol1.live import LiveHost, Receiver, utc_now
 from custom_transport.protocol1.state_records import StateRecords
 from custom_transport.protocol1.trust_state import PersistentTrustStore
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from storage.runtime_state_repository import create_runtime_state_repository
 from storage.team_custody_repository import TeamCustodyRepository
 from storage.team_steering_sql import STEERING_STATE_WITH_LEAD
@@ -357,7 +364,7 @@ async def _start_step5_agent_bridge(
         inbox_ready=lambda: True,
         emit_claim_on_admit=True,
     )
-    agent_stub._protocol1_work_bridge = bridge
+    agent_stub.protocol1.work_bridge = bridge
     agent_stub.team_comms = bridge
     await _run_in_stack(
         stack,
