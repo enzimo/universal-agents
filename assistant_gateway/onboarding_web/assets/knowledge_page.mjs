@@ -752,10 +752,15 @@ export function createKnowledgePage({
     return notices;
   }
 
+  /** Display text from the gateway (front matter already stripped by Python), falling back to raw body. */
+  function displayText(item) {
+    return typeof item?.display_body === "string" ? item.display_body : item?.body;
+  }
+
   /** Page text through the Markdown renderer, then its `[[links]]` made clickable. */
   function bodyNode(markdown, links = [], className = "workspace-markdown knowledge-body") {
     const node = element(document, "article", className);
-    renderMarkdown(node, String(markdown || ""));
+    renderMarkdown(node, markdown);
     linkify(document, node, links, (space, page) => openPage(space, page));
     return node;
   }
@@ -878,7 +883,7 @@ export function createKnowledgePage({
     if (text(page.summary)) content.push(element(document, "p", "knowledge-summary", text(page.summary)));
     const tags = tagsNode(page.tags);
     if (tags) content.push(tags);
-    content.push(bodyNode(page.body, page.links));
+    content.push(bodyNode(displayText(page), page.links));
     const current = () => isCurrent();
     if (!Number(page.shown_revision)) content.push(backlinksSection(page), notesSection(page, current));
     isCurrent = replaceViewer(text(page.title), pageMeta(page), pageTools(page, current), content);
@@ -987,7 +992,7 @@ export function createKnowledgePage({
       const latest = payload.page;
       const details = element(document, "details", "knowledge-latest");
       details.open = true;
-      details.append(element(document, "summary", "", "Latest version (revision " + latest.revision + ")"), bodyNode(latest.body, latest.links));
+      details.append(element(document, "summary", "", "Latest version (revision " + latest.revision + ")"), bodyNode(displayText(latest), latest.links));
       const old = editor.form.querySelector(".knowledge-latest");
       if (old) old.remove();
       editor.form.prepend(details);
@@ -1057,11 +1062,11 @@ export function createKnowledgePage({
       if (current && Number(current.revision) !== Number(proposal.base_revision)) parts.push(noticeLine(TEXT.STALE_ARCHIVE));
       parts.push(element(document, "h3", "", "Archive team/" + text(proposal.page)));
       parts.push(noticeLine(TEXT.ARCHIVE_PROPOSAL));
-      if (current) parts.push(bodyNode(current.body, current.links));
+      if (current) parts.push(bodyNode(displayText(current), current.links));
       return parts;
     }
     if (!current) {
-      parts.push(element(document, "h3", "", "The new page"), bodyNode(proposal.body));
+      parts.push(element(document, "h3", "", "The new page"), bodyNode(displayText(proposal)));
       return parts;
     }
     if (Number(current.revision) !== Number(proposal.base_revision)) parts.push(noticeLine(TEXT.STALE_PROPOSAL));

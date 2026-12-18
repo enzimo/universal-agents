@@ -278,6 +278,7 @@ class CoreApplicationDouble:
         attachments: list[UserTaskAttachment] | None = None,
         query_handler=None,
         replied_message=None,
+        knowledge_view=None,
     ):
         transcript = getattr(self._candidate, "_transcript_service", None)
         accepted = None
@@ -315,8 +316,7 @@ class CoreApplicationDouble:
                     text=text,
                     attachments=tuple(attachments or ()),
                 )
-        response = await self._candidate.send_user_message(
-            text,
+        candidate_kwargs = dict(
             session_key=session_key,
             conversation_id=conversation_id,
             channel_name=channel_name,
@@ -328,6 +328,12 @@ class CoreApplicationDouble:
             attachments=attachments,
             query_handler=query_handler,
             replied_message=replied_message,
+        )
+        if knowledge_view is not None:
+            candidate_kwargs["knowledge_view"] = knowledge_view
+        response = await self._candidate.send_user_message(
+            text,
+            **candidate_kwargs,
         )
         view = (
             response
@@ -342,6 +348,7 @@ class CoreApplicationDouble:
                 attachments=tuple(getattr(response, "attachments", ()) or ()),
                 transcript_text=getattr(response, "transcript_text", None),
                 transient_action=getattr(response, "transient_action", None),
+                knowledge_view_sent=bool(getattr(response, "knowledge_view_sent", False)),
             )
         )
         if (

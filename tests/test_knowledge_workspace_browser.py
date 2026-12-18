@@ -27,3 +27,8 @@ def test_knowledge_workspace_end_to_end_in_chromium(tmp_path: Path) -> None:
     result = run_web_chat_probe(PROBE, tmp_path, timeout=110, start_fixture=start_knowledge_fixture)
     assert result["ok"] is True
     assert result["checks"], "The probe reported no checks."
+    screenshots = result.get("screenshots") or []
+    assert len(screenshots) >= 7, f"Expected Phase 2 screenshots, got {screenshots}"
+    for name in screenshots:
+        shot = tmp_path / name
+        assert shot.is_file() and shot.stat().st_size > 0, f"Missing screenshot {shot}"

@@ -81,7 +81,11 @@ from custom_agents.conversation_attachments import (
     sent_file_lines,
 )
 from custom_agents.pending_work_runtime import schedule_pending_work
-from custom_agents.prompt_context_sanitization import render_replied_message_lines
+from custom_agents.prompt_context_sanitization import (
+    render_knowledge_view_lines,
+    render_message_background_lines,
+    render_replied_message_lines,
+)
 from custom_agents.verified_sender import render_fenced_message_content
 from custom_agents.requester_waits import (
     ANSWER_TAKEN_EVENTS,
@@ -311,6 +315,7 @@ def _discard_task_steering_memory(
         task_id, None
     )
     agent.turn_execution.consumed_task_steering_ids.pop(task_id, None)
+    agent.turn_execution.consumed_turn_guidance_view_sessions.pop(task_id, None)
     from custom_agents.worker_steering_hold import get_worker_hold_registry
 
     # C28: Drop per-task steering hold state, closed-session markers, and sequence counters on terminalization.
@@ -467,6 +472,7 @@ async def send_task_steer(
     guidance_text: Optional[str] = None,
     attachments: Sequence[UserTaskAttachment | Mapping[str, Any]] = (),
     replied_message: Optional[Any] = None,
+    knowledge_view: Optional[Any] = None,
     person_steering_id: Optional[str] = None,
 ) -> Any:
     """Send a signed protocol 1 ``task.steer`` (``hold``, ``guidance``, or ``release``) to ``holder_agent_id`` (A2)."""
@@ -483,6 +489,7 @@ async def send_task_steer(
         guidance_text=guidance_text,
         attachments=attachments,
         replied_message=replied_message,
+        knowledge_view=knowledge_view,
         person_steering_id=person_steering_id,
     )
 
@@ -787,6 +794,8 @@ def _interrupt_reply_text(text: str, steering: TaskSteering) -> str:
         parts.append("\n".join(files))
     if steering.replied_message is not None:
         parts.append("\n".join(render_replied_message_lines(steering.replied_message, subject="answer")))
+    if steering.knowledge_view is not None:
+        parts.append("\n".join(render_knowledge_view_lines(steering.knowledge_view, subject="answer")))
     return "\n\n".join(parts)
 
 
@@ -1518,8 +1527,18 @@ async def consume_pending_proactive_guidance_message(
     guidance_by_key = {key: item for key, item in guidance_by_key.items() if key not in consumed}
     guidance = list(guidance_by_key.values())
     if not guidance:
+        agent.turn_execution.consumed_turn_guidance_view_sessions.pop(task_id, None)
         return ""
     text = await _guidance_block(agent, task_id, guidance, openable)
+    rendered_view_sessions = frozenset(
+        item.person_steering_id
+        for item in guidance
+        if item.person_steering_id and item.knowledge_view is not None
+    )
+    if rendered_view_sessions:
+        agent.turn_execution.consumed_turn_guidance_view_sessions[task_id] = rendered_view_sessions
+    else:
+        agent.turn_execution.consumed_turn_guidance_view_sessions.pop(task_id, None)
     consumed.update(guidance_by_key)
     remaining = [
         item for item in agent.turn_execution.pending_proactive_task_steering.get(task_id, [])
@@ -1654,13 +1673,14 @@ async def _guidance_block(
             )
         )
         lines.extend(f"  {line}" for line in _guidance_file_lines(item, openable))
-        if item.replied_message is not None:
-            lines.extend(
-                f"  {line}"
-                for line in render_replied_message_lines(
-                    item.replied_message, subject="guidance"
-                )
+        lines.extend(
+            f"  {line}"
+            for line in render_message_background_lines(
+                replied_message=item.replied_message,
+                knowledge_view=item.knowledge_view,
+                subject="guidance",
             )
+        )
     return "\n".join(lines)
 
 
@@ -1793,6 +1813,7 @@ async def apply_person_task_steer(
             conversation_id=conversation_id,
             guidance_text=text,
             replied_message=decoded.replied_message,
+            knowledge_view=getattr(decoded, "knowledge_view", None),
             idempotency_key=decoded.steer_id,
         )
         return await _take_interrupt_response(agent, task_info, answer, decoded.steer_id, channel) or "answer_refused"
@@ -1824,8 +1845,11 @@ async def apply_person_task_steer(
         conversation_id=conversation_id,
         guidance_text=text,
         replied_message=decoded.replied_message,
+        knowledge_view=getattr(decoded, "knowledge_view", None),
         status=TaskSteeringStatus.ACCEPTED,
         idempotency_key=decoded.steer_id,
+        person_steering_id=getattr(decoded, "person_steering_id", None),
+        guidance_source=getattr(decoded, "guidance_source", None),
     )
     accepted = await channel.keep_files(task_info, guidance)
     if accepted is None or not await _record_guidance_history(agent, task_id, accepted, applied=False):

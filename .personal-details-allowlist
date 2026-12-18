@@ -16,12 +16,13 @@
 #   are already allowed.
 # Upstream Calamine author credit, retained verbatim from its published manifest.
 text: tafia973@gmail.com
-# Upstream MIT license copyright notices retained verbatim in
+# Upstream MIT/ISC license copyright notices retained verbatim in
 # assistant_gateway/onboarding_web/assets/knowledge_app/THIRD_PARTY_LICENSES.txt
-# (devlop/lowlight and ProseMirror packages).
+# (devlop/lowlight, ProseMirror, and yaml packages).
 text: tituswormer@gmail.com
 text: marijn@haverbeke.berlin
 text: marijnh@gmail.com
+text: eemeli@gmail.com
 # Non-email string literals inside compiled knowledge-app.js (ASCII-packed
 # Unicode lookup table and highlight.js Objective-C keyword list).
 text: z@aPeb95Si.ebcpputyvjB

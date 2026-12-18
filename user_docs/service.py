@@ -39,6 +39,8 @@ DEFAULT_USER_DOCS_ROOT = USER_DOCS_PACKAGE_ROOT / "site"
 DOCS_ASSETS_ROOT = USER_DOCS_PACKAGE_ROOT
 DOCS_SOURCE_ASSETS_ROOT = USER_DOCS_PACKAGE_ROOT.parent / "user_docs_source" / "assets"
 WEB_CHAT_ASSETS_ROOT = USER_DOCS_PACKAGE_ROOT.parent / "assistant_gateway" / "onboarding_web" / "assets"
+VISUAL_LANGUAGE_ROOT = USER_DOCS_PACKAGE_ROOT.parent / "visual_language"
+_VISUAL_LANGUAGE_FONT_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]*\.woff2$")
 DOCS_ROUTE_PREFIX = "/docs"
 SKILL_CARD_NAME_MAX_CHARS = 48
 SKILL_CARD_DESCRIPTION_MAX_CHARS = 160
@@ -114,6 +116,14 @@ class UserDocsService:
             DOCS_ROUTE_PREFIX + "/assets/ua-runtime-theme.css",
             self._handle_runtime_theme_stylesheet,
         )
+        app.router.add_get(
+            DOCS_ROUTE_PREFIX + "/assets/ua-visual-language.css",
+            self._handle_visual_language_stylesheet,
+        )
+        app.router.add_get(
+            DOCS_ROUTE_PREFIX + "/assets/fonts/{font_name}",
+            self._handle_visual_language_font,
+        )
         app.router.add_get(DOCS_ROUTE_PREFIX + "/sites", self._handle_generated_sites_index)
         app.router.add_get(DOCS_ROUTE_PREFIX + "/sites/", self._handle_generated_sites_index)
         app.router.add_get(DOCS_ROUTE_PREFIX + "/sites/{site_id}", self._handle_generated_site_redirect)
@@ -170,6 +180,28 @@ class UserDocsService:
             text=self._runtime_theme_css(),
             content_type="text/css",
             headers={"Cache-Control": "no-store"},
+        )
+
+    async def _handle_visual_language_stylesheet(self, _request: web.Request) -> web.FileResponse:
+        stylesheet = (VISUAL_LANGUAGE_ROOT / "visual_language.css").resolve()
+        if not stylesheet.is_file():
+            raise web.HTTPNotFound(text="Visual language stylesheet not found.")
+        return web.FileResponse(stylesheet)
+
+    async def _handle_visual_language_font(self, request: web.Request) -> web.FileResponse:
+        font_name = str(request.match_info.get("font_name") or "")
+        if not _VISUAL_LANGUAGE_FONT_PATTERN.fullmatch(font_name):
+            raise web.HTTPNotFound(text="Font asset not found.")
+        fonts_dir = (VISUAL_LANGUAGE_ROOT / "fonts").resolve()
+        candidate = (fonts_dir / font_name).resolve()
+        if candidate.parent != fonts_dir or not candidate.is_file():
+            raise web.HTTPNotFound(text="Font asset not found.")
+        return web.FileResponse(
+            candidate,
+            headers={
+                "Content-Type": "font/woff2",
+                "Cache-Control": "public, max-age=86400",
+            },
         )
 
     async def _handle_docs_root_redirect(self, _request: web.Request) -> web.Response:

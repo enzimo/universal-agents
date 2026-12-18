@@ -1,5 +1,5 @@
 {
-  "protocol": "1.3",
+  "protocol": "1.4",
   "kind": "shared_work.release",
   "message_id": "01928f3a-7b2c-7c1b-8000-000000000c1b",
   "issuer": {
@@ -52,5 +52,5 @@
   },
   "idempotency_key": "shared_work.release:-yO-NsXgx0_lqUEM6hOIStLvMkMPaLAvuTrCEuk99ww",
   "body_digest": "zVAyEypl7895QuI0ulIpxOAHjQfHlmj9xu_tzWQlT9Q",
-  "signature": "AXma3G2gcn_BdnUKPvdR-Gg-pxbj99LZn2u1wu2ZFdHC9U5R8ZcqbRJaCDFDDf4JHlJtFkEiJoFyVKIhycbIAA"
+  "signature": "S5-Gf4wvlqm0sUYbcuJe_Nf5cWG1EsBKKvp2lb78vbL6FWE_QK0693W230HPK32BYvLIAn7zmDgSazj4QxyZDA"
 }

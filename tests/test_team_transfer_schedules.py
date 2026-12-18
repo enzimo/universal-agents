@@ -595,3 +595,63 @@ def test_schedules_v10_export_upgrades_and_imports_to_current_v11(tmp_path: Path
     new_store = ScheduleStore(storage_settings=new_config.manager_storage_settings, default_cron_timezone="UTC")
     assert new_store.get_scheduled_message("sched_daily") is not None
     assert list(new_store.list_kind_defaults(TEAM)) == []
+
+
+def test_schedules_v11_export_upgrades_and_imports_to_current_v12(tmp_path: Path) -> None:
+    """A schedules v11 (v0.10.0) export written before Task.knowledge_view existed imports unchanged."""
+    from dataclasses import replace as _replace_export
+
+    import yaml
+
+    from runtime_settings.instance_config import GatewayInstanceConfig
+    from team_transfer.schedule_markdown import _BLOCK
+    from team_transfer.schedule_records import ScheduleRecordKind
+    from team_transfer.schedules import SchedulesSection
+
+    class SchedulesAsV11(SchedulesSection):
+        schema_version = 11
+
+        def export(self, source: Any, files: Any) -> Any:
+            exported = super().export(source, files)
+            records = []
+            for rec in exported.records:
+                if rec.get("kind") == ScheduleRecordKind.SCHEDULE.value:
+                    entry = dict(rec["schedule"])
+                    md = entry["markdown"]
+                    match = _BLOCK.search(md)
+                    assert match is not None
+                    doc = yaml.safe_load(match.group(1))
+                    if isinstance(doc.get("payload"), dict):
+                        doc["payload"].pop("knowledge_view", None)
+                    entry["markdown"] = (
+                        md[: match.start()]
+                        + "```yaml\n"
+                        + yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)
+                        + "```"
+                        + md[match.end() :]
+                    )
+                    records.append({**rec, "schedule": entry})
+                else:
+                    records.append(rec)
+            return _replace_export(exported, records=records)
+
+    config_path, _old_store = _old_instance(tmp_path / "old_v11")
+    v11_archive = tmp_path / "v11_schedules.uatransfer"
+    export_team(
+        export_source(config_path),
+        v11_archive,
+        PASSPHRASE,
+        owner_person_id="usr_ana",
+        sections=tuple(SchedulesAsV11() if s.name == "schedules" else s for s in SECTIONS),
+        key_derivation=new_key_derivation(**FAST_KEYS),
+    )
+    with TransferReader.open(v11_archive, PASSPHRASE) as reader:
+        plan = import_team(reader, tmp_path / "new_v12", dry_run=False, sections=SECTIONS)
+
+    outcomes = {r.key: r for r in plan.records if r.section == "schedules"}
+    assert outcomes["schedule/sched_daily"].outcome is RecordOutcome.IMPORT
+    new_config = GatewayInstanceConfig.load(tmp_path / "new_v12" / "instance_config.yaml")
+    new_store = ScheduleStore(storage_settings=new_config.manager_storage_settings, default_cron_timezone="UTC")
+    imported = new_store.get_scheduled_message("sched_daily")
+    assert imported is not None
+    assert imported.payload.knowledge_view is None

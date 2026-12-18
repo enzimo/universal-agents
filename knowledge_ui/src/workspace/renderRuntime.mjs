@@ -23,13 +23,13 @@ const BLOCKED_MERMAID_IMAGE_MESSAGE =
   "Diagram could not be rendered (embedded images are disabled). Showing source:";
 
 /**
- * Returns theme-matched Mermaid configuration so arrows, edge labels,
- * lifelines, and text stay high-contrast on dark themes (Ink, High Contrast)
- * as well as light themes (Paper, Warm Sepia) (C04, C74).
+ * Returns appearance-matched Mermaid configuration so arrows, edge labels,
+ * lifelines, and text stay high-contrast in Light, Dark, High-Contrast Light,
+ * and High-Contrast Dark modes (C04, C74).
  */
-export function getMermaidThemeConfig(theme = "paper") {
-  const normalized = String(theme || "paper").trim().toLowerCase();
-  if (normalized === "contrast") {
+export function getMermaidThemeConfig(theme = "light") {
+  const normalized = String(theme || "light").trim().toLowerCase();
+  if (normalized === "high-contrast-dark") {
     return {
       theme: "dark",
       themeVariables: {
@@ -56,45 +56,57 @@ export function getMermaidThemeConfig(theme = "paper") {
       },
     };
   }
-  if (normalized === "ink") {
-    return {
-      theme: "dark",
-      themeVariables: {
-        darkMode: true,
-        background: "#1b1d22",
-        primaryColor: "#262b35",
-        primaryTextColor: "#eceff5",
-        primaryBorderColor: "#7892c2",
-        secondaryColor: "#21252e",
-        tertiaryColor: "#1d2128",
-        lineColor: "#d6dce6",
-        textColor: "#eceff5",
-        mainBkg: "#262b35",
-        nodeBorder: "#7892c2",
-        clusterBkg: "#20242c",
-        clusterBorder: "#5b6982",
-        edgeLabelBackground: "#1b1d22",
-        actorBkg: "#262b35",
-        actorBorder: "#7892c2",
-        actorTextColor: "#eceff5",
-        actorLineColor: "#c5cddb",
-        signalColor: "#d6dce6",
-        signalTextColor: "#eceff5",
-      },
-    };
-  }
-  if (normalized === "sepia") {
+  if (normalized === "high-contrast-light") {
     return {
       theme: "default",
       themeVariables: {
         darkMode: false,
-        background: "#f4ecd8",
-        primaryColor: "#ebe0c5",
-        primaryTextColor: "#31281d",
-        primaryBorderColor: "#8b6f47",
-        lineColor: "#3d3020",
-        textColor: "#31281d",
-        edgeLabelBackground: "#f4ecd8",
+        background: "#ffffff",
+        primaryColor: "#ffffff",
+        primaryTextColor: "#000000",
+        primaryBorderColor: "#000000",
+        secondaryColor: "#f3f4f6",
+        tertiaryColor: "#ffffff",
+        lineColor: "#000000",
+        textColor: "#000000",
+        mainBkg: "#ffffff",
+        nodeBorder: "#000000",
+        clusterBkg: "#ffffff",
+        clusterBorder: "#000000",
+        edgeLabelBackground: "#ffffff",
+        actorBkg: "#ffffff",
+        actorBorder: "#000000",
+        actorTextColor: "#000000",
+        actorLineColor: "#000000",
+        signalColor: "#000000",
+        signalTextColor: "#000000",
+      },
+    };
+  }
+  if (normalized === "dark") {
+    return {
+      theme: "dark",
+      themeVariables: {
+        darkMode: true,
+        background: "#181a1e",
+        primaryColor: "#262b35",
+        primaryTextColor: "#eceae4",
+        primaryBorderColor: "#7892c2",
+        secondaryColor: "#21252e",
+        tertiaryColor: "#1d2128",
+        lineColor: "#d6dce6",
+        textColor: "#eceae4",
+        mainBkg: "#262b35",
+        nodeBorder: "#7892c2",
+        clusterBkg: "#20242c",
+        clusterBorder: "#5b6982",
+        edgeLabelBackground: "#181a1e",
+        actorBkg: "#262b35",
+        actorBorder: "#7892c2",
+        actorTextColor: "#eceae4",
+        actorLineColor: "#c5cddb",
+        signalColor: "#d6dce6",
+        signalTextColor: "#eceae4",
       },
     };
   }
@@ -104,17 +116,17 @@ export function getMermaidThemeConfig(theme = "paper") {
       darkMode: false,
       background: "#ffffff",
       primaryColor: "#f1f4f9",
-      primaryTextColor: "#1a1d24",
+      primaryTextColor: "#1b1a17",
       primaryBorderColor: "#506a94",
       lineColor: "#2a3342",
-      textColor: "#1a1d24",
+      textColor: "#1b1a17",
       edgeLabelBackground: "#ffffff",
     },
   };
 }
 
 function ensureMermaidInitialized(mermaid, theme) {
-  const normalized = String(theme || "paper").trim().toLowerCase();
+  const normalized = String(theme || "light").trim().toLowerCase();
   if (
     typeof mermaid.initialize === "function" &&
     (lastMermaidInstance !== mermaid || lastMermaidTheme !== normalized)
@@ -182,7 +194,7 @@ export function diagramHasBlockedImage(diagram) {
  * Fails closed if `mermaidAPI.getDiagramFromText` is unavailable, and refuses
  * to call `mermaid.render` when Mermaid's own parser finds any image node.
  */
-async function renderPreparedMermaid(mermaid, cleaned, { dompurify, theme = "paper", signal } = {}) {
+async function renderPreparedMermaid(mermaid, cleaned, { dompurify, theme = "light", signal } = {}) {
   return enqueueMermaidWork(async () => {
     if (signal?.aborted) {
       return { ok: false, aborted: true, blockedImage: false, svg: "" };
@@ -224,7 +236,7 @@ async function renderPreparedMermaid(mermaid, cleaned, { dompurify, theme = "pap
  */
 export async function renderSingleMermaidDiagram(
   source,
-  { mermaidLib, dompurify, theme = "paper" } = {},
+  { mermaidLib, dompurify, theme = "light" } = {},
 ) {
   const rawSource = String(source || "");
   if (rawSource.length > MERMAID_CONFIG.maxTextSize) {
@@ -367,7 +379,7 @@ function renderMermaidErrorFallback(node, doc, sourceText, message) {
 export async function renderMermaidBlocks(
   container,
   mermaidBlocks = [],
-  { mermaidLib, dompurify, signal, theme = "paper" } = {},
+  { mermaidLib, dompurify, signal, theme = "light" } = {},
 ) {
   if (!container) return 0;
   const nodes = Array.from(container.querySelectorAll("div[data-mermaid-source]"));
@@ -426,7 +438,7 @@ export async function renderMermaidBlocks(
       }
       node.innerHTML = outcome.svg;
       node.setAttribute("data-mermaid-state", "rendered");
-      node.setAttribute("data-mermaid-theme", String(theme || "paper"));
+      node.setAttribute("data-mermaid-theme", String(theme || "light"));
       rendered += 1;
     } catch {
       if (signal?.aborted) break;

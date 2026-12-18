@@ -156,7 +156,7 @@
     {
       "filename": "ScheduledMessage.schema.json",
       "model": "ScheduledMessage",
-      "sha256": "3b2bcde7d064b37b8f2ca9d913eb1902f8b503f178ea406c2af4f8938eddbd8c"
+      "sha256": "2e0271c61d89b9fc630041b628d31da44ee5f18bb0560fc54d50bf00f3b0c797"
     },
     {
       "filename": "ScheduleWorkerBindingV1.schema.json",
@@ -302,7 +302,7 @@
         "WorkerPoolLimitV1"
       ],
       "record_model": "ScheduleTransferRecordV2",
-      "schema_version": 11
+      "schema_version": 12
     },
     {
       "name": "pinned_memory",

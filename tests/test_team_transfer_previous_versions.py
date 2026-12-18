@@ -55,11 +55,11 @@ def test_previous_release_sections_read_and_validate_with_current_record_models(
         # MCP v1 exports have a real upgrade/refusal test in test_team_transfer_integrations.
         if name == "mcp":
             allowed.add(1)
-        # Schedules versions 4..10 have real export/import cases (v4/v5 from stable
-        # releases v0.9.6-v0.9.8, v6/v7/v9/v10 in test_team_transfer_schedules, and
+        # Schedules versions 4..11 have real export/import cases (v4/v5 from stable
+        # releases v0.9.6-v0.9.8, v6/v7/v9/v10/v11 in test_team_transfer_schedules, and
         # v3-v6 legacy context upgrades below).
         if name == "schedules":
-            allowed.update({4, 5, 6, 7, 8, 9, 10})
+            allowed.update({4, 5, 6, 7, 8, 9, 10, 11})
         # Settings versions 6 to 20 have real export/import cases in
         # test_team_transfer_settings, including keep-forever output retention, the
         # retired presence setting (8 and main's 9), version 8 keeping the skill

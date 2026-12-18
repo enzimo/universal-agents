@@ -10,6 +10,19 @@
  *    DOMPurify so untrusted page text never needs a `style` allowance.
  */
 
+import {
+  ComponentValidationError,
+  VISUAL_LANGUAGE_REGISTRY,
+  YamlSubsetError,
+  parseComponentYaml,
+  renderComponentHtml,
+  stripFrontMatter,
+} from "../visual_language/index.mjs";
+import {
+  KNOWLEDGE_VIEW_LIMITS,
+  SECTION_SLUG_RE,
+  shortenSingleLine,
+} from "../workspace/knowledgeViewLimits.mjs";
 import { tokenizeMarkdown } from "./parser.mjs";
 import {
   MERMAID_CONFIG,
@@ -17,12 +30,198 @@ import {
   renderMathToHtml,
   sanitizeMarkdownHtml,
 } from "./sanitizer.mjs";
-import { extractTocFromTokens } from "./toc.mjs";
+import { extractTocFromTokens, inlineTokenPlainText } from "./toc.mjs";
 import { LINK_REL, isExternalHttpHref, isSafeImageSrc, isSafeLinkHref } from "./urls.mjs";
 import { parseWikilinkParts } from "./wikilinks.mjs";
 
 const ALIGN_STYLE_RE = /text-align\s*:\s*(left|center|right)/i;
 const MATH_PLACEHOLDER_RE = /<(span|div) data-math-mode="(inline|block)" data-math-tex="(\d+)"><\/\1>/g;
+const PARAGRAPH_LABEL_MAX_CHARS = Math.min(56, KNOWLEDGE_VIEW_LIMITS.blockLabelMaxChars);
+
+const COMPONENT_LABEL_NAMES = Object.freeze({
+  callout: "Callout",
+  infobox: "Info box",
+  figure: "Figure",
+  pullquote: "Pull quote",
+  stats: "Stat tiles",
+  cards: "Cards",
+  steps: "Steps",
+  timeline: "Timeline",
+  comparison: "Comparison table",
+  checklist: "Checklist",
+});
+
+function formatBlockLabel(raw) {
+  return shortenSingleLine(raw, KNOWLEDGE_VIEW_LIMITS.blockLabelMaxChars, "Block");
+}
+
+function formatSectionTitle(raw, fallback = "Overview") {
+  return shortenSingleLine(raw, KNOWLEDGE_VIEW_LIMITS.sectionHeadingMaxChars, fallback);
+}
+
+function formatSectionSlug(slug, fallbackIndex) {
+  const candidate = String(slug || "").trim().toLowerCase();
+  if (candidate && SECTION_SLUG_RE.test(candidate)) {
+    return candidate;
+  }
+  const trimmed = candidate
+    .slice(0, KNOWLEDGE_VIEW_LIMITS.sectionSlugMaxChars)
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  if (trimmed && SECTION_SLUG_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return fallbackIndex === 0 ? "overview" : `section-${fallbackIndex}`;
+}
+
+function componentBlockLabel(kind, data) {
+  const base = COMPONENT_LABEL_NAMES[kind] || kind;
+  const detail = data?.title || data?.caption || data?.quote || "";
+  if (detail) return formatBlockLabel(`${base} — ${detail}`);
+  return formatBlockLabel(base);
+}
+
+const INLINE_MATH_SYMBOLS = Object.freeze({
+  le: "≤",
+  leq: "≤",
+  ge: "≥",
+  geq: "≥",
+  ne: "≠",
+  neq: "≠",
+  approx: "≈",
+  equiv: "≡",
+  sim: "~",
+  times: "×",
+  cdot: "·",
+  pm: "±",
+  mp: "∓",
+  to: "→",
+  rightarrow: "→",
+  leftarrow: "←",
+  Rightarrow: "⇒",
+  Leftarrow: "⇐",
+  infty: "∞",
+  sum: "∑",
+  prod: "∏",
+  alpha: "α",
+  beta: "β",
+  gamma: "γ",
+  delta: "δ",
+  epsilon: "ε",
+  theta: "θ",
+  lambda: "λ",
+  mu: "μ",
+  pi: "π",
+  sigma: "σ",
+  tau: "τ",
+  phi: "φ",
+  omega: "ω",
+  Delta: "Δ",
+  Sigma: "Σ",
+  Omega: "Ω",
+});
+
+function humanizeInlineMathForLabel(rawTex) {
+  let text = String(rawTex ?? "");
+  for (let pass = 0; pass < 2; pass += 1) {
+    text = text.replace(/\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}/g, "$1/$2");
+  }
+  for (let pass = 0; pass < 2; pass += 1) {
+    text = text.replace(
+      /\\(?:text|textrm|textbf|textit|mathrm|mathbf|mathit|mathsf|mathtt|operatorname)\s*\{([^{}]*)\}/g,
+      "$1",
+    );
+  }
+  text = text.replace(/\\[,;:! ]/g, " ");
+  text = text.replace(/\\([A-Za-z]+)/g, (_full, name) =>
+    Object.prototype.hasOwnProperty.call(INLINE_MATH_SYMBOLS, name)
+      ? ` ${INLINE_MATH_SYMBOLS[name]} `
+      : " ",
+  );
+  text = text.replace(/[_^{}\\]/g, "");
+  text = text.replace(/\s+/g, " ").trim();
+  return text || "formula";
+}
+
+function isStandaloneImageInline(inlineTok) {
+  if (!inlineTok || inlineTok.type !== "inline" || !Array.isArray(inlineTok.children)) {
+    return false;
+  }
+  let imageCount = 0;
+  for (const child of inlineTok.children) {
+    if (child.type === "image") {
+      imageCount += 1;
+    } else if (
+      (child.type === "text" && !child.content.trim()) ||
+      child.type === "softbreak" ||
+      child.type === "hardbreak"
+    ) {
+      continue;
+    } else {
+      return false;
+    }
+  }
+  return imageCount === 1;
+}
+
+function inlineTokenBlockLabelText(inlineTok) {
+  if (!inlineTok || !Array.isArray(inlineTok.children)) {
+    return String(inlineTok?.content ?? "").trim();
+  }
+  const parts = [];
+  for (const child of inlineTok.children) {
+    if (child.type === "text" || child.type === "code_inline") {
+      parts.push(child.content);
+    } else if (child.type === "wikilink") {
+      parts.push(child.meta?.label || child.meta?.target || child.content);
+    } else if (child.type === "math_inline") {
+      parts.push(humanizeInlineMathForLabel(child.content));
+    } else if (child.type === "softbreak" || child.type === "hardbreak") {
+      parts.push(" ");
+    }
+  }
+  return parts.join("").replace(/\s+/g, " ").trim();
+}
+
+function paragraphBlockLabel(inlineTok) {
+  const text = inlineTok && inlineTok.type === "inline" ? inlineTokenBlockLabelText(inlineTok) : "";
+  if (!text) return "Paragraph";
+  return shortenSingleLine(text, PARAGRAPH_LABEL_MAX_CHARS, "Paragraph");
+}
+
+function formatRejectedComponentNotice(kind, error) {
+  const label = COMPONENT_LABEL_NAMES[kind] || (kind ? `ua-${kind}` : "ua-");
+  return `This ${label} block could not be shown: ${error}`;
+}
+
+function tryRenderVisualComponentFence(lang, code) {
+  const lower = lang.toLowerCase();
+  if (!lower.startsWith("ua-")) return null;
+  const kind = lower.slice(3);
+  if (!Object.prototype.hasOwnProperty.call(VISUAL_LANGUAGE_REGISTRY.components, kind)) {
+    const allowed = Object.keys(VISUAL_LANGUAGE_REGISTRY.components).sort().join(", ");
+    return {
+      ok: false,
+      kind,
+      error: `Unknown component '${kind}'. Choose one of: ${allowed}.`,
+    };
+  }
+  try {
+    const validated = parseComponentYaml(kind, code);
+    const html = renderComponentHtml(kind, validated);
+    return {
+      ok: true,
+      kind,
+      html,
+      label: componentBlockLabel(kind, validated),
+    };
+  } catch (err) {
+    if (err instanceof ComponentValidationError || err instanceof YamlSubsetError) {
+      return { ok: false, kind, error: err.message };
+    }
+    throw err;
+  }
+}
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -192,13 +391,85 @@ function renderTokensToHtml(tokens, ctx) {
   const footnotes = [];
   const seenFootnoteIds = new Set();
   ctx.definedFootnotes = collectDefinedFootnoteIds(tokens);
+  let currentSection = null;
+  let blockSeq = 0;
+  let equationCount = 0;
+  let figureCount = 0;
+  let tableCount = 0;
+  const codeBlockIds = [];
+  const diagramBlockIds = [];
+
+  function openSection(slug, title) {
+    if (currentSection !== null) {
+      parts.push("</section>\n");
+    }
+    const cleanSlug = formatSectionSlug(slug, ctx.sections.length);
+    const cleanTitle = formatSectionTitle(title, cleanSlug === "overview" ? "Overview" : "Section");
+    currentSection = { slug: cleanSlug, title: cleanTitle };
+    ctx.sections.push(currentSection);
+    ctx.sectionTitles[cleanSlug] = cleanTitle;
+    parts.push(`<section data-kb-section="${escapeHtml(cleanSlug)}">\n`);
+  }
+
+  function ensureSectionOpen() {
+    if (currentSection === null) {
+      openSection("overview", "Overview");
+    }
+  }
+
+  function allocateBlock(label) {
+    blockSeq += 1;
+    const id = `b-${blockSeq}`;
+    ctx.blockLabels[id] = formatBlockLabel(label);
+    return { id, attrs: ` data-kb-block-id="${id}"` };
+  }
+
+  function allocateBlockAttrs(label) {
+    return allocateBlock(label).attrs;
+  }
+
+  function nextEquationAttrs() {
+    equationCount += 1;
+    return allocateBlockAttrs(`Equation (${equationCount})`);
+  }
+
+  function nextFigureAttrs() {
+    figureCount += 1;
+    return allocateBlockAttrs(`Figure ${figureCount}`);
+  }
+
+  function nextTableAttrs() {
+    tableCount += 1;
+    return allocateBlockAttrs(`Table ${tableCount}`);
+  }
+
+  function nextCodeAttrs() {
+    const { id, attrs } = allocateBlock("Code");
+    codeBlockIds.push(id);
+    return attrs;
+  }
+
+  function nextDiagramAttrs() {
+    const { id, attrs } = allocateBlock("Diagram");
+    diagramBlockIds.push(id);
+    return attrs;
+  }
+
   let idx = 0;
 
   while (idx < tokens.length) {
     const tok = tokens[idx];
+    const isTopLevel = tok.level === 0;
     switch (tok.type) {
       case "heading_open": {
         const slug = tok.meta?.headingSlug || "";
+        if (isTopLevel && tok.tag === "h2") {
+          const next = tokens[idx + 1];
+          const headingText = next && next.type === "inline" ? inlineTokenPlainText(next) : "";
+          openSection(slug || `section-${ctx.sections.length + 1}`, headingText || "Section");
+        } else if (isTopLevel) {
+          ensureSectionOpen();
+        }
         const slugAttr = slug ? ` data-heading-slug="${escapeHtml(slug)}"` : "";
         parts.push(`<${tok.tag}${slugAttr}>`);
         break;
@@ -207,13 +478,29 @@ function renderTokensToHtml(tokens, ctx) {
         parts.push(`</${tok.tag}>\n`);
         break;
       case "paragraph_open":
-        if (!tok.hidden) parts.push("<p>");
+        if (!tok.hidden) {
+          if (isTopLevel) {
+            ensureSectionOpen();
+            const nextInline = tokens[idx + 1];
+            const blockAttrs = isStandaloneImageInline(nextInline)
+              ? nextFigureAttrs()
+              : allocateBlockAttrs(paragraphBlockLabel(nextInline));
+            parts.push(`<p${blockAttrs}>`);
+          } else {
+            parts.push("<p>");
+          }
+        }
         break;
       case "paragraph_close":
         parts.push(tok.hidden ? "\n" : "</p>\n");
         break;
       case "blockquote_open":
-        parts.push("<blockquote>\n");
+        if (isTopLevel) {
+          ensureSectionOpen();
+          parts.push(`<blockquote${allocateBlockAttrs("Quote")}>\n`);
+        } else {
+          parts.push("<blockquote>\n");
+        }
         break;
       case "blockquote_close":
         parts.push("</blockquote>\n");
@@ -221,21 +508,48 @@ function renderTokensToHtml(tokens, ctx) {
       case "callout_open": {
         const kind = escapeHtml(tok.meta?.calloutType || "note");
         const title = tok.meta?.title ? ` data-callout-title="${escapeHtml(tok.meta.title)}"` : "";
-        parts.push(`<blockquote data-callout="${kind}"${title}>\n`);
+        const label = tok.meta?.title
+          ? `Callout: ${tok.meta.title}`
+          : `Callout (${tok.meta?.calloutType || "note"})`;
+        let blockAttrs = "";
+        if (isTopLevel) {
+          ensureSectionOpen();
+          blockAttrs = allocateBlockAttrs(label);
+        }
+        parts.push(`<blockquote data-callout="${kind}"${title}${blockAttrs}>\n`);
         break;
       }
       case "callout_close":
         parts.push("</blockquote>\n");
         break;
-      case "bullet_list_open":
-        parts.push(tok.meta?.isTaskList ? '<ul data-task-list="true">\n' : "<ul>\n");
+      case "bullet_list_open": {
+        let blockAttrs = "";
+        if (isTopLevel) {
+          ensureSectionOpen();
+          blockAttrs = allocateBlockAttrs(tok.meta?.isTaskList ? "Checklist" : "List");
+        }
+        parts.push(
+          tok.meta?.isTaskList
+            ? `<ul data-task-list="true"${blockAttrs}>\n`
+            : `<ul${blockAttrs}>\n`,
+        );
         break;
+      }
       case "bullet_list_close":
         parts.push("</ul>\n");
         break;
       case "ordered_list_open": {
         const start = Number(tok.attrGet("start") || 1);
-        parts.push(start !== 1 && Number.isFinite(start) ? `<ol start="${start}">\n` : "<ol>\n");
+        let blockAttrs = "";
+        if (isTopLevel) {
+          ensureSectionOpen();
+          blockAttrs = allocateBlockAttrs("Numbered list");
+        }
+        parts.push(
+          start !== 1 && Number.isFinite(start)
+            ? `<ol start="${start}"${blockAttrs}>\n`
+            : `<ol${blockAttrs}>\n`,
+        );
         break;
       }
       case "ordered_list_close":
@@ -251,9 +565,15 @@ function renderTokensToHtml(tokens, ctx) {
       case "list_item_close":
         parts.push("</li>\n");
         break;
-      case "table_open":
-        parts.push("<table>\n");
+      case "table_open": {
+        let blockAttrs = "";
+        if (isTopLevel) {
+          ensureSectionOpen();
+          blockAttrs = nextTableAttrs();
+        }
+        parts.push(`<table${blockAttrs}>\n`);
         break;
+      }
       case "table_close":
         parts.push("</table>\n");
         break;
@@ -288,11 +608,13 @@ function renderTokensToHtml(tokens, ctx) {
         parts.push("</td>");
         break;
       case "hr":
+        if (isTopLevel) ensureSectionOpen();
         parts.push("<hr>\n");
         break;
       case "fence": {
         const lang = (tok.info || "").trim().split(/\s+/)[0] || "";
         const code = tok.content.endsWith("\n") ? tok.content.slice(0, -1) : tok.content;
+        if (isTopLevel) ensureSectionOpen();
         if (lang.toLowerCase() === "mermaid") {
           const blockIndex = ctx.mermaidBlocks.length;
           const tooLarge = code.length > MERMAID_CONFIG.maxTextSize;
@@ -302,22 +624,69 @@ function renderTokensToHtml(tokens, ctx) {
             renderSource: tooLarge ? "" : prepareMermaidSource(code),
             tooLarge,
           });
-          parts.push(`<div data-mermaid-source="${blockIndex}"></div>\n`);
+          const blockAttrs = isTopLevel ? nextDiagramAttrs() : "";
+          parts.push(`<div data-mermaid-source="${blockIndex}"${blockAttrs}></div>\n`);
         } else {
-          const langAttr = lang ? ` data-code-lang="${escapeHtml(lang)}"` : "";
-          parts.push(`<pre${langAttr}><code${langAttr}>${escapeHtml(code)}</code></pre>\n`);
+          const componentResult = tryRenderVisualComponentFence(lang, code);
+          if (componentResult?.ok) {
+            ctx.componentsRendered.push(componentResult.kind);
+            if (isTopLevel) {
+              let blockAttrs;
+              if (componentResult.kind === "figure") {
+                blockAttrs = nextFigureAttrs();
+              } else if (componentResult.kind === "comparison") {
+                blockAttrs = nextTableAttrs();
+              } else {
+                blockAttrs = allocateBlockAttrs(componentResult.label);
+              }
+              parts.push(`<div${blockAttrs}>${componentResult.html}</div>\n`);
+            } else {
+              parts.push(`${componentResult.html}\n`);
+            }
+          } else if (componentResult) {
+            const notice = formatRejectedComponentNotice(componentResult.kind, componentResult.error);
+            ctx.componentsRejected.push({
+              kind: componentResult.kind,
+              error: componentResult.error,
+              notice,
+            });
+            const langAttr = lang ? ` data-code-lang="${escapeHtml(lang)}"` : "";
+            const blockAttrs = isTopLevel ? nextCodeAttrs() : "";
+            parts.push(
+              `<div data-vl-component-error="true"${blockAttrs}>` +
+                `<p data-vl-part="notice">${escapeHtml(notice)}</p>` +
+                `<pre${langAttr}><code${langAttr}>${escapeHtml(code)}</code></pre>` +
+                `</div>\n`,
+            );
+          } else {
+            const langAttr = lang ? ` data-code-lang="${escapeHtml(lang)}"` : "";
+            const blockAttrs = isTopLevel ? nextCodeAttrs() : "";
+            parts.push(`<pre${langAttr}${blockAttrs}><code${langAttr}>${escapeHtml(code)}</code></pre>\n`);
+          }
         }
         break;
       }
       case "code_block": {
         const code = tok.content.endsWith("\n") ? tok.content.slice(0, -1) : tok.content;
-        parts.push(`<pre><code>${escapeHtml(code)}</code></pre>\n`);
+        let blockAttrs = "";
+        if (isTopLevel) {
+          ensureSectionOpen();
+          blockAttrs = nextCodeAttrs();
+        }
+        parts.push(`<pre${blockAttrs}><code>${escapeHtml(code)}</code></pre>\n`);
         break;
       }
       case "math_block": {
         const mathIdx = ctx.mathItems.length;
         ctx.mathItems.push({ mode: "block", tex: tok.content });
-        parts.push(`<div data-math-mode="block" data-math-tex="${mathIdx}"></div>\n`);
+        if (isTopLevel) {
+          ensureSectionOpen();
+          parts.push(
+            `<div${nextEquationAttrs()}><div data-math-mode="block" data-math-tex="${mathIdx}"></div></div>\n`,
+          );
+        } else {
+          parts.push(`<div data-math-mode="block" data-math-tex="${mathIdx}"></div>\n`);
+        }
         break;
       }
       case "footnote_def_open": {
@@ -336,13 +705,34 @@ function renderTokensToHtml(tokens, ctx) {
       case "inline":
         parts.push(renderInlineTokens(tok.children, ctx));
         break;
-      case "html_block":
-        parts.push(`<p>${escapeHtml(tok.content)}</p>\n`);
+      case "html_block": {
+        let blockAttrs = "";
+        if (isTopLevel) {
+          ensureSectionOpen();
+          blockAttrs = allocateBlockAttrs("Text block");
+        }
+        parts.push(`<p${blockAttrs}>${escapeHtml(tok.content)}</p>\n`);
         break;
+      }
       default:
         break;
     }
     idx += 1;
+  }
+
+  if (currentSection !== null) {
+    parts.push("</section>\n");
+  }
+
+  if (codeBlockIds.length > 1) {
+    codeBlockIds.forEach((id, i) => {
+      ctx.blockLabels[id] = formatBlockLabel(`Code ${i + 1}`);
+    });
+  }
+  if (diagramBlockIds.length > 1) {
+    diagramBlockIds.forEach((id, i) => {
+      ctx.blockLabels[id] = formatBlockLabel(`Diagram ${i + 1}`);
+    });
   }
 
   if (footnotes.length > 0) {
@@ -358,9 +748,11 @@ function renderTokensToHtml(tokens, ctx) {
 }
 
 /**
- * Renders Markdown to strictly sanitized reader HTML, extracting TOC entries,
- * resolved wikilinks, Mermaid blocks (with safe render copies), and hydrated
- * KaTeX math (`trust: false`) inserted AFTER DOMPurify sanitization (C03).
+ * Renders Markdown to strictly sanitized reader HTML, stripping leading YAML
+ * front matter, grouping H2 sections with deterministic block markers, rendering
+ * validated `ua-<component>` fences with trusted HTML, extracting TOC entries,
+ * resolved wikilinks, Mermaid blocks, and hydrating KaTeX math (`trust: false`)
+ * AFTER DOMPurify sanitization (C03, A2, A3).
  */
 export function renderMarkdownToSafeHtml(
   markdown,
@@ -372,7 +764,8 @@ export function renderMarkdownToSafeHtml(
     renderMath = true,
   } = {},
 ) {
-  const { tokens } = tokenizeMarkdown(markdown, {});
+  const bodyMarkdown = stripFrontMatter(markdown);
+  const { tokens } = tokenizeMarkdown(bodyMarkdown, {});
   const toc = extractTocFromTokens(tokens);
   const ctx = {
     sourceSpace,
@@ -381,6 +774,11 @@ export function renderMarkdownToSafeHtml(
     wikilinks: [],
     mathItems: [],
     mermaidBlocks: [],
+    sections: [],
+    sectionTitles: Object.create(null),
+    blockLabels: Object.create(null),
+    componentsRendered: [],
+    componentsRejected: [],
   };
 
   const unsanitizedHtml = renderTokensToHtml(tokens, ctx);
@@ -398,8 +796,13 @@ export function renderMarkdownToSafeHtml(
   return {
     html: safeHtml,
     toc,
+    sections: ctx.sections,
+    sectionTitles: { ...ctx.sectionTitles },
+    blockLabels: { ...ctx.blockLabels },
     wikilinks: ctx.wikilinks,
     mermaidBlocks: ctx.mermaidBlocks,
     mathBlocks: ctx.mathItems,
+    componentsRendered: ctx.componentsRendered,
+    componentsRejected: ctx.componentsRejected,
   };
 }

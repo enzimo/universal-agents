@@ -972,6 +972,84 @@ def _verify_topology_body_rules(kind: str, body: Mapping[str, Any]) -> None:
             _verify_peer_edge_body(peer_edge)
 
 
+def _extract_knowledge_view(kind: str, body: Mapping[str, Any]) -> tuple[Optional[Mapping[str, Any]], str]:
+    """Locate optional Protocol 1.4 ``knowledge_view`` and its JSON pointer in ``body``."""
+
+    if kind in {"task.request", "task.answer", "tasks.steer"}:
+        kv = body.get("knowledge_view")
+        return (kv if isinstance(kv, Mapping) else None), "/body/knowledge_view"
+    if kind == "task.steer":
+        action = body.get("action")
+        kv = action.get("knowledge_view") if isinstance(action, Mapping) else None
+        return (kv if isinstance(kv, Mapping) else None), "/body/action/knowledge_view"
+    return None, "/body/knowledge_view"
+
+
+def _verify_knowledge_view_selection_bounds(kv: Mapping[str, Any], kv_at: str) -> None:
+    selection = kv.get("selection")
+    if not isinstance(selection, Mapping):
+        return
+    sel_text = selection.get("text")
+    sel_count = selection.get("char_count")
+    if (
+        isinstance(sel_text, str)
+        and isinstance(sel_count, int)
+        and not isinstance(sel_count, bool)
+        and sel_count < len(sel_text)
+    ):
+        raise FrameRefused(
+            "invalid_body",
+            "knowledge_view.selection.char_count cannot be smaller than the selected text length",
+            at=f"{kv_at}/selection/char_count",
+        )
+
+
+_KNOWLEDGE_VIEW_STEER_SOURCES = frozenset({"person_as_is", "person_after_timeout"})
+
+
+def _verify_knowledge_view_body_rules(
+    kind: str,
+    body: Mapping[str, Any],
+    certificate: Optional[HostCertificate],
+) -> None:
+    """Validate Protocol 1.4 ``knowledge_view`` sender, origin, and selection length rules."""
+
+    kv, kv_at = _extract_knowledge_view(kind, body)
+    if kv is None:
+        return
+    roles = certificate.roles if certificate is not None else frozenset()
+    if kind == "task.request":
+        work = body.get("work")
+        origin = work.get("origin") if isinstance(work, Mapping) else None
+        if origin != "person_request":
+            raise FrameRefused(
+                "invalid_body",
+                "knowledge_view on task.request is allowed only when work.origin is person_request",
+                at=kv_at,
+            )
+    if kind in {"task.request", "task.answer", "tasks.steer"} and GATEWAY_ISSUER_ROLE not in roles:
+        raise FrameRefused(
+            "invalid_body",
+            f"knowledge_view on {kind} is allowed only from a gateway host",
+            at=kv_at,
+        )
+    if kind == "task.steer":
+        if SERVICES_ROLE not in roles:
+            raise FrameRefused(
+                "invalid_body",
+                "knowledge_view on task.steer is allowed only from a team_services host",
+                at=kv_at,
+            )
+        action = body.get("action")
+        if isinstance(action, Mapping) and action.get("source") not in _KNOWLEDGE_VIEW_STEER_SOURCES:
+            raise FrameRefused(
+                "invalid_body",
+                "knowledge_view on task.steer is allowed only for person_as_is or person_after_timeout guidance",
+                at=kv_at,
+            )
+    _verify_knowledge_view_selection_bounds(kv, kv_at)
+
+
 def _verify_renew_key_proof(raw: Mapping[str, Any], certificate: Optional[HostCertificate], trust: TrustStore) -> None:
     """A renewal that rotates keys names a new key id and proves possession of that key over the whole renewal.
 
@@ -1492,6 +1570,7 @@ def verify_frame(
     if not is_reply:
         _check_body_rules(raw, spec)
         _verify_topology_body_rules(frame.kind, known)
+        _verify_knowledge_view_body_rules(frame.kind, known, certificate)
     if frame.idempotency_key != expected_idempotency_key(raw, spec, is_reply, answering):
         raise FrameRefused("invalid_body", "the idempotency key is not the one the kind's key parts give",
                            at="/idempotency_key")

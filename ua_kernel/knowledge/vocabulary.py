@@ -119,6 +119,8 @@ LOWEST_REVISION_MILESTONE: int = KNOWLEDGE_REVISION_MILESTONES[0]
 DEFAULT_STALE_DAYS: int = 180
 # Maximum open notes returned by a single ``knowledge.read`` response (shared by service, health, and browser export).
 OPEN_NOTES_READ_LIMIT: int = 5
+# Maximum character length of a normalized knowledge page slug (shared by text slugifier and knowledge_view contract).
+KNOWLEDGE_SLUG_MAX_CHARS: int = 80
 
 
 class WriteOutcome(StrEnum):

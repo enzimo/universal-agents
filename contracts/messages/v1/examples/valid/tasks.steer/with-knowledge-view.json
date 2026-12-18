@@ -1,0 +1,67 @@
+{
+  "protocol": "1.4",
+  "kind": "tasks.steer",
+  "message_id": "01928f3a-7b2c-7143-8000-000000000143",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "gateway-1",
+    "membership_epoch": 1,
+    "revocation_epoch": 1,
+    "key_id": "test-gateway-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "team_services",
+    "id": "team_example"
+  },
+  "subject": "ua.v1.team_example.gateway-1.svc.team",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "authority": {
+    "token_id": "01928f3a-7b2c-7241-9000-000000000241",
+    "issuer": {
+      "installation": "install_example",
+      "runtime": "gateway-1",
+      "membership_epoch": 1,
+      "key_id": "test-gateway-key-1"
+    },
+    "audience": {
+      "installation": "install_example",
+      "team": "team_example"
+    },
+    "person": "person_7c1",
+    "bound_to": {
+      "type": "command",
+      "id": "steer_kb_2"
+    },
+    "issued_at": "2026-10-22T04:29:00.000Z",
+    "expires_at": "2026-10-22T04:34:00.000Z",
+    "algorithm": "ed25519",
+    "signature": "DRWtKzVeRJ8st9DtPDaLRjxB1qRec-LVLaj-afFFZ9RcuqHwArNwTBuORWts4opuFMarc8nwqeuCkIJ3lFXeAQ"
+  },
+  "algorithm": "ed25519",
+  "body": {
+    "steer_id": "steer_kb_2",
+    "task_id": "task_root_kb_1",
+    "text": "Focus on this section instead.",
+    "knowledge_view": {
+      "page": "personal/my-notes",
+      "revision": 2,
+      "title": "My Notes",
+      "section_heading": "Checklist",
+      "section_slug": "checklist",
+      "section_pinned": true,
+      "blocks_in_view": [
+        {
+          "id": "b-checklist-1",
+          "label": "Checklist: Pre-release checks"
+        }
+      ]
+    }
+  },
+  "idempotency_key": "tasks.steer:5lok6455O4eLFsFrfuBicd0-0aFWsh_gy488H1m6400",
+  "body_digest": "k4GmvmtZfHIGD5F1gnSo8IPb243blD9nldSzvpOKFL0",
+  "signature": "AqnzHFnRVBnk5K_v2ZG0EUbttLJzWcodITwKb1MjIWWhA-HbJS3srplG-1d0yFuvJ1yDcwwVzfEHJpnX2YZjBA"
+}

@@ -79,6 +79,12 @@ from custom_agents.requester_waits import (
 )
 from custom_agents.task_human_interaction_blockers import clear_stale_access_blocker
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.contracts.knowledge_view_v1 import (
+    KnowledgeView,
+    KnowledgeViewValidationError,
+    decode_knowledge_view,
+    encode_knowledge_view,
+)
 from custom_messages.contracts.replied_message_v1 import (
     RepliedMessage,
     decode_replied_message,
@@ -258,6 +264,7 @@ class DecodedTaskSteer:
     sender_is_lead: bool
     expires_at: datetime
     issued_at: Optional[datetime] = None
+    knowledge_view: Optional[KnowledgeView] = None
 
 
 @dataclass(frozen=True)
@@ -382,6 +389,7 @@ def build_task_steer_body(
     guidance_text: Optional[str] = None,
     attachments: Sequence[Mapping[str, Any]] = (),
     replied_message: Optional[RepliedMessage | Mapping[str, Any]] = None,
+    knowledge_view: Optional[KnowledgeView | Mapping[str, Any]] = None,
     person_steering_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build a schema-valid protocol 1 ``task.steer`` body for ``hold``, ``guidance``, or ``release``."""
@@ -418,6 +426,13 @@ def build_task_steer_body(
         encoded_replied = encode_replied_message(replied_message)
         if encoded_replied is not None:
             action_obj["replied_message"] = encoded_replied
+        encoded_view = encode_knowledge_view(knowledge_view)
+        if encoded_view is not None:
+            if source not in SESSION_GUIDANCE_SOURCES:
+                raise ValueError(
+                    f"task.steer knowledge_view is allowed only for person_as_is or person_after_timeout, not {source!r}"
+                )
+            action_obj["knowledge_view"] = encoded_view
 
     body: dict[str, Any] = {
         "task_id": cleaned_task_id,
@@ -449,6 +464,8 @@ def decode_task_steer(verified: VerifiedFrame) -> DecodedTaskSteer:
     guidance_text: Optional[str] = None
     attachments: tuple[dict[str, Any], ...] = ()
     replied_message: Optional[RepliedMessage] = None
+    knowledge_view: Optional[KnowledgeView] = None
+    sender_agent_id, sender_runtime, is_ts, is_lead = _verified_sender_flags(verified)
     if action_type == "guidance":
         raw_source = wire_optional(getattr(action, "source", MISSING))
         guidance_source = str(raw_source).strip() if isinstance(raw_source, str) else None
@@ -459,8 +476,29 @@ def decode_task_steer(verified: VerifiedFrame) -> DecodedTaskSteer:
             attachments = tuple(wire_dump(item) for item in raw_atts)
         raw_replied = wire_optional(getattr(action, "replied_message", MISSING))
         replied_message = decode_replied_message(wire_dump(raw_replied) if raw_replied is not None else None)
+        raw_view = wire_optional(getattr(action, "knowledge_view", MISSING))
+        if raw_view is not None:
+            if is_ts and guidance_source in SESSION_GUIDANCE_SOURCES:
+                try:
+                    knowledge_view = decode_knowledge_view(wire_dump(raw_view))
+                except KnowledgeViewValidationError as exc:
+                    raise FrameRefused(
+                        "invalid_body",
+                        str(exc),
+                        at="/body/action/knowledge_view",
+                    ) from exc
+            else:
+                _LOGGER.warning(
+                    "Ignoring unauthorized knowledge_view on task.steer. "
+                    "event=task_steer_knowledge_view_dropped task_id=%s steer_id=%s "
+                    "source=%s sender_runtime=%s sender_is_team_services=%s",
+                    task_id,
+                    steer_id,
+                    guidance_source or "-",
+                    sender_runtime or "-",
+                    is_ts,
+                )
 
-    sender_agent_id, sender_runtime, is_ts, is_lead = _verified_sender_flags(verified)
     expires_at = parse_timestamp(str(verified.frame.expires_at))
     raw_issued = getattr(verified.frame, "issued_at", None)
     issued_at = parse_timestamp(str(raw_issued)) if raw_issued is not None else None
@@ -479,6 +517,7 @@ def decode_task_steer(verified: VerifiedFrame) -> DecodedTaskSteer:
         sender_is_lead=is_lead,
         expires_at=expires_at,
         issued_at=issued_at,
+        knowledge_view=knowledge_view,
     )
 
 
@@ -1728,6 +1767,7 @@ async def apply_protocol1_task_steer(
         guidance_text=text,
         attachments=verified_attachments,
         replied_message=decoded.replied_message,
+        knowledge_view=decoded.knowledge_view,
         status=TaskSteeringStatus.ACCEPTED,
         idempotency_key=decoded.steer_id,
         person_steering_id=decoded.person_steering_id,
@@ -2743,6 +2783,7 @@ async def send_protocol1_task_steer(
     guidance_text: Optional[str] = None,
     attachments: Sequence[UserTaskAttachment | Mapping[str, Any]] = (),
     replied_message: Optional[RepliedMessage | Mapping[str, Any]] = None,
+    knowledge_view: Optional[KnowledgeView | Mapping[str, Any]] = None,
     person_steering_id: Optional[str] = None,
 ) -> PublishAttemptResult:
     """Send a signed protocol 1 ``task.steer`` without an authority token (C20(1))."""
@@ -2757,6 +2798,7 @@ async def send_protocol1_task_steer(
         guidance_text=guidance_text,
         attachments=attachments,
         replied_message=replied_message,
+        knowledge_view=knowledge_view,
         person_steering_id=person_steering_id,
     )
     return result

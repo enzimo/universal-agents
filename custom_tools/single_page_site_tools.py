@@ -42,7 +42,7 @@ import logging
 import re
 import secrets
 from datetime import datetime, timezone
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any, Literal
 from urllib.parse import urlparse
 
@@ -66,6 +66,14 @@ from user_docs.published_sites import (
     PublishedSiteRecordV1,
     PublishedSiteStore,
     site_folder_parts,
+)
+from visual_language import (
+    ComponentValidationError,
+    DesignValidationError,
+    PageDesign,
+    render_component_html,
+    render_cover_svg,
+    validate_site_design,
 )
 
 
@@ -100,6 +108,9 @@ _UNREADABLE_SPEC_FILE = (
 )
 _SPEC_JSON_LABEL = "site_spec_json"
 _SPEC_PATH_LABEL = "The file at site_spec_path"
+_MAX_SITE_COMPONENTS = 50
+_COMPONENT_DATA_WRAPPER_KEYS = frozenset({"component", "data", "section_title", "heading", "title"})
+_COMPONENT_INLINE_HEADING_KEYS = frozenset({"section_title", "heading"})
 _SITE_KIND_PRESENTATION: dict[str, dict[str, str]] = {
     "article": {
         "default_title": "Generated Article",
@@ -551,9 +562,126 @@ def _render_plans(plans: Any) -> str:
     return "\n".join(rows)
 
 
-def _render_extra_sections(sections: Any) -> str:
+def _optional_heading_text(entry: Mapping[str, Any], keys: tuple[str, ...], *, location: str) -> str:
+    for key in keys:
+        if key not in entry or entry[key] is None:
+            continue
+        raw = entry[key]
+        if not isinstance(raw, str):
+            raise ComponentValidationError(f"{location} '{key}' must be a string.")
+        cleaned = raw.strip()
+        if cleaned:
+            return cleaned
+    return ""
+
+
+def _render_vl_component_entry(entry: Any, *, location: str) -> tuple[str, str]:
+    """Validate and render one shared visual-language component entry."""
+
+    if not isinstance(entry, Mapping):
+        raise ComponentValidationError(f"{location} must be a JSON object.")
+    raw_kind = entry.get("component")
+    if not isinstance(raw_kind, str) or not raw_kind.strip():
+        raise ComponentValidationError(f"{location} 'component' must be a non-empty component name.")
+    kind = raw_kind.strip()
+
+    if "data" in entry:
+        unknown_wrapper = [str(key) for key in entry.keys() if str(key) not in _COMPONENT_DATA_WRAPPER_KEYS]
+        if unknown_wrapper:
+            raise ComponentValidationError(
+                f"Unknown field(s) on {location}: {', '.join(unknown_wrapper)}. "
+                "Place component fields inside 'data'."
+            )
+        heading = _optional_heading_text(entry, ("section_title", "heading", "title"), location=location)
+        payload = entry["data"]
+        if not isinstance(payload, Mapping):
+            raise ComponentValidationError(f"{location} 'data' must be a JSON object.")
+    else:
+        heading = _optional_heading_text(entry, ("section_title", "heading"), location=location)
+        payload = {
+            key: value
+            for key, value in entry.items()
+            if key not in {"component", *_COMPONENT_INLINE_HEADING_KEYS}
+        }
+    return heading, render_component_html(kind, payload)
+
+
+def _render_component_panel(heading: str, body_html: str) -> str:
+    heading_html = f"<h2>{html.escape(heading)}</h2>\n" if heading else ""
+    return f'<section class="panel">{heading_html}{body_html}</section>'
+
+
+def _validate_site_visual_language(
+    spec: dict[str, Any],
+) -> tuple[PageDesign | None, list[str], dict[int, tuple[str, str]]] | dict[str, Any]:
+    """Validate optional ``design`` and visual-language components before writing any site files."""
+
+    try:
+        design = validate_site_design(spec.get("design"))
+    except DesignValidationError as exc:
+        return _failure("input_validation", "invalid_design", str(exc))
+
+    section_components: dict[int, tuple[str, str]] = {}
+    top_level_panels: list[str] = []
+    component_count = 0
+
+    for index, raw_section in enumerate(_as_list(spec.get("sections"))):
+        if not isinstance(raw_section, Mapping) or "component" not in raw_section:
+            continue
+        component_count += 1
+        if component_count > _MAX_SITE_COMPONENTS:
+            return _failure(
+                "input_validation",
+                "invalid_component",
+                f"A generated site can include at most {_MAX_SITE_COMPONENTS} visual-language components.",
+            )
+        try:
+            section_components[index] = _render_vl_component_entry(
+                raw_section,
+                location=f"sections[{index}]",
+            )
+        except ComponentValidationError as exc:
+            return _failure("input_validation", "invalid_component", str(exc))
+
+    if "components" in spec and spec["components"] is not None:
+        raw_components = spec["components"]
+        if not isinstance(raw_components, list):
+            return _failure(
+                "input_validation",
+                "invalid_component",
+                "Site 'components' must be a JSON array of component objects.",
+            )
+        for index, raw_component in enumerate(raw_components):
+            component_count += 1
+            if component_count > _MAX_SITE_COMPONENTS:
+                return _failure(
+                    "input_validation",
+                    "invalid_component",
+                    f"A generated site can include at most {_MAX_SITE_COMPONENTS} visual-language components.",
+                )
+            try:
+                heading, comp_html = _render_vl_component_entry(
+                    raw_component,
+                    location=f"components[{index}]",
+                )
+            except ComponentValidationError as exc:
+                return _failure("input_validation", "invalid_component", str(exc))
+            top_level_panels.append(_render_component_panel(heading, comp_html))
+
+    return design, top_level_panels, section_components
+
+
+def _render_extra_sections(
+    sections: Any,
+    *,
+    section_components: Mapping[int, tuple[str, str]] | None = None,
+) -> str:
     rendered: list[str] = []
-    for raw_section in _as_list(sections):
+    for index, raw_section in enumerate(_as_list(sections)):
+        if section_components is not None and index in section_components:
+            heading, comp_html = section_components[index]
+            rendered.append(_render_component_panel(heading, comp_html))
+            continue
         if not isinstance(raw_section, dict):
             continue
         title = _text(raw_section.get("title") or raw_section.get("name"))
@@ -858,6 +986,9 @@ def _render_html(
     site_id: str,
     site_url: str,
     context: dict[str, Any],
+    design: PageDesign | None = None,
+    top_level_component_panels: list[str] | None = None,
+    section_components: Mapping[int, tuple[str, str]] | None = None,
 ) -> str:
     presentation = _SITE_KIND_PRESENTATION[site_kind]
     title = _text(spec.get("title")) or presentation["default_title"]
@@ -889,7 +1020,11 @@ def _render_html(
     }
     assumptions_key, assumptions_items = _first_present(spec, ("assumptions", "limitations", "constraints"))
     resources_key, resources_items = _first_present(spec, ("resources", "references", "links"))
-    extra_sections_html = _render_extra_sections(spec.get("sections"))
+    extra_sections_html = _render_extra_sections(
+        spec.get("sections"),
+        section_components=section_components,
+    )
+    top_level_components_html = "\n".join(top_level_component_panels or ())
     resources_html = _render_resources(resources_items)
     kind_sections: tuple[str, ...]
     if site_kind == "how_to":
@@ -997,16 +1132,47 @@ def _render_html(
         resources_html,
         aliases=("resources", "references", "links"),
     )
+    uses_visual_language = design is not None or bool(top_level_components_html) or bool(section_components)
+    visual_language_link_html = (
+        '\n  <link rel="stylesheet" href="/docs/assets/ua-visual-language.css">'
+        if uses_visual_language
+        else ""
+    )
+    if design is not None:
+        html_attrs = (
+            'lang="en"'
+            f' data-vl-style="{html.escape(design.style, quote=True)}"'
+            f' data-vl-accent="{html.escape(design.accent, quote=True)}"'
+            f' data-vl-type="{html.escape(design.type, quote=True)}"'
+            f' data-vl-layout="{html.escape(design.layout, quote=True)}"'
+        )
+        mesh_scripts_html = ""
+        if design.cover != "none":
+            light_cover = render_cover_svg(design.cover, design.accent, f"l-{site_id}", dark=False)
+            dark_cover = render_cover_svg(design.cover, design.accent, f"d-{site_id}", dark=True)
+            cover_banner_html = (
+                '\n  <div class="ua-vl-site-cover" aria-hidden="true">'
+                f'<div class="ua-vl-site-cover-light">{light_cover}</div>'
+                f'<div class="ua-vl-site-cover-dark">{dark_cover}</div>'
+                "</div>"
+            )
+        else:
+            cover_banner_html = ""
+    else:
+        html_attrs = 'lang="en"'
+        mesh_scripts_html = (
+            '\n  <script src="/docs/assets/static-mesh.js" defer></script>'
+            '\n  <script src="/docs/assets/metallic_mesh.js" defer></script>'
+        )
+        cover_banner_html = ""
     return f"""<!doctype html>
-<html lang="en">
+<html {html_attrs}>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{html.escape(title)}</title>
-  <link rel="stylesheet" href="/docs/assets/ua-runtime-theme.css">
-  <script src="/docs/assets/appearance.js" defer></script>
-  <script src="/docs/assets/static-mesh.js" defer></script>
-  <script src="/docs/assets/metallic_mesh.js" defer></script>
+  <link rel="stylesheet" href="/docs/assets/ua-runtime-theme.css">{visual_language_link_html}
+  <script src="/docs/assets/appearance.js" defer></script>{mesh_scripts_html}
   <script src="/docs/assets/operational_ids.js"></script>
   <style>
     :root {{
@@ -1023,7 +1189,10 @@ def _render_html(
       --accent-mid: #0284c7;
       --warn: #8a4b08;
       --warn-bg: rgba(255, 245, 219, 0.76);
+      --verify: #1f5f35;
+      --verify-border: #bde5c8;
       --verify-bg: rgba(233, 247, 239, 0.76);
+      --accent-on: #ffffff;
       --shadow: 0 34px 120px rgba(3, 28, 42, 0.22);
     }}
     :root[data-color-mode="dark"] {{
@@ -1197,7 +1366,7 @@ def _render_html(
       margin-right: 8px;
       border-radius: 50%;
       background: linear-gradient(135deg, var(--accent-strong), var(--accent-mid));
-      color: white;
+      color: var(--accent-on, white);
       font-size: .82rem;
     }}
     .warning, .verify {{
@@ -1206,7 +1375,7 @@ def _render_html(
       border: 1px solid transparent;
     }}
     .warning {{ background: var(--warn-bg); border-color: #efd28a; color: var(--warn); }}
-    .verify {{ background: var(--verify-bg); border-color: #bde5c8; color: #1f5f35; }}
+    .verify {{ background: var(--verify-bg); border-color: var(--verify-border, #bde5c8); color: var(--verify, #1f5f35); }}
     .plan {{ border-top: 1px solid var(--line); padding-top: 12px; }}
     .plan:first-child {{ border-top: 0; padding-top: 0; }}
     .muted {{ color: var(--muted); }}
@@ -1238,7 +1407,8 @@ def _render_html(
     }}
     .chat-popout-button svg {{ width: 19px; height: 19px; stroke: currentColor; }}
     .chat-popout-button:hover,
-    .chat-popout-button:focus-visible {{ color: white; background: linear-gradient(135deg, var(--accent-strong), var(--accent-mid)); outline: none; }}
+    .chat-popout-button:focus-visible {{ color: var(--accent-on, white); background: linear-gradient(135deg, var(--accent-strong), var(--accent-mid)); }}
+    .chat-popout-button:focus-visible {{ outline: 2px solid var(--accent-strong); outline-offset: 2px; }}
     .chat.is-popped {{
       position: fixed;
       left: 18px;
@@ -1324,7 +1494,7 @@ def _render_html(
     }}
   </style>
 </head>
-<body>
+<body>{cover_banner_html}
   <header>
     <p class="eyebrow">{html.escape(presentation["eyebrow"])}</p>
     <h1>{html.escape(title)}</h1>
@@ -1337,6 +1507,7 @@ def _render_html(
     <div class="content">
       {standard_sections_html}
       {extra_sections_html}
+      {top_level_components_html}
       {resources_section_html}
     </div>
     <aside id="site-chat" class="chat" aria-label="Ask follow-up questions">
@@ -1750,8 +1921,27 @@ def publish_single_page_site(
     experience. report is only for the coder-critic-team work report; any other
     report is an article.
 
-    article, comparison, how_to, and app pages use the runtime theme and have
-    an embedded chat. report publishes the stats.json that `cct.py stats`
+    article, comparison, how_to, and app pages default to the runtime theme
+    (congruent with the main interface) and include an embedded chat. They also
+    accept an optional top-level ``design`` object from the shared visual
+    language (``style``, ``accent``, ``cover``, ``type``, ``layout``) and
+    structured shared content components in ``sections`` (items carrying
+    ``component``) or top-level ``components``. Styles: studio, editorial,
+    blueprint, fieldnotes, dossier, atlas, journal, gazette, glass, console,
+    swiss (all support light and dark mode). Accents: indigo, vermilion, teal,
+    cyan, forest, amber, plum, lime, cobalt, graphite, oxblood, green, rose.
+    Covers: facets, aurora, topo, grid, shapes, pixels, none. Type pairings:
+    literary, classic, modern, technical, scholarly, headline, mono. Layouts:
+    essay, reference, wide. Shared content components: callout, infobox, figure,
+    pullquote, stats, cards, steps, timeline, comparison, checklist (pass either
+    ``{"component": "<name>", "data": {...}}`` or inline component fields; no
+    raw HTML, CSS, style attributes, or JavaScript). Omit ``design`` to stay on
+    the default runtime look; when choosing a design, pick one that fits the
+    subject and stays congruent with the overall style. Unknown design names,
+    unknown component names, unknown fields, or unsafe URLs are refused with a
+    plain error and nothing is written.
+
+    report publishes the stats.json that `cct.py stats`
     wrote: pass site_kind="report" and the file's path in site_spec_path, and
     leave site_spec_json empty. Relative paths start in the person's folder
     (agents/ for work for no person), for example
@@ -1818,7 +2008,24 @@ def publish_single_page_site(
     if refusal is not None:
         return refusal
 
-    return _publish(spec, site_slug=site_slug, site_kind=resolved_site_kind, update_site_id=update_site_id)
+    design: PageDesign | None = None
+    top_level_component_panels: list[str] = []
+    section_components: dict[int, tuple[str, str]] = {}
+    if resolved_site_kind != _REPORT_SITE_KIND:
+        vl_result = _validate_site_visual_language(spec)
+        if isinstance(vl_result, dict):
+            return vl_result
+        design, top_level_component_panels, section_components = vl_result
+
+    return _publish(
+        spec,
+        site_slug=site_slug,
+        site_kind=resolved_site_kind,
+        update_site_id=update_site_id,
+        design=design,
+        top_level_component_panels=top_level_component_panels,
+        section_components=section_components,
+    )
 
 
 def _optional_text(value: Any) -> str | None:
@@ -1832,7 +2039,16 @@ def _page_title(spec: dict[str, Any], site_kind: str) -> str:
     return _text(raw_title) or _SITE_KIND_PRESENTATION[site_kind]["default_title"]
 
 
-def _publish(spec: dict[str, Any], *, site_slug: str, site_kind: str, update_site_id: str) -> dict[str, Any]:
+def _publish(
+    spec: dict[str, Any],
+    *,
+    site_slug: str,
+    site_kind: str,
+    update_site_id: str,
+    design: PageDesign | None = None,
+    top_level_component_panels: list[str] | None = None,
+    section_components: Mapping[int, tuple[str, str]] | None = None,
+) -> dict[str, Any]:
     """Render the page, write it into the person's folder, then record its digests.
 
     The files are written first and the record last, so the host never
@@ -1869,7 +2085,16 @@ def _publish(spec: dict[str, Any], *, site_slug: str, site_kind: str, update_sit
     html_text = (
         render_work_report_page(spec)
         if is_work_report
-        else _render_html(spec, site_kind=site_kind, site_id=site_id, site_url=site_url, context=context)
+        else _render_html(
+            spec,
+            site_kind=site_kind,
+            site_id=site_id,
+            site_url=site_url,
+            context=context,
+            design=design,
+            top_level_component_panels=top_level_component_panels,
+            section_components=section_components,
+        )
     )
     page = html_text.encode("utf-8")
     if len(page) > MAX_SITE_FILE_BYTES:
@@ -1930,27 +2155,27 @@ def _publish(spec: dict[str, Any], *, site_slug: str, site_kind: str, update_sit
     )
     operation = "updated" if previous else "created"
     site_dir = store.workspaces_dir.joinpath(*folder_parts)
-    return _json_result(
-        "success",
-        {
-            "status": "success",
-            "operation": operation,
-            "updated_existing": previous is not None,
-            "site_kind": site_kind,
-            "site_id": site_id,
-            "site_url": site_url,
-            "site_dir": str(site_dir),
-            "index_path": str(site_dir / SITE_INDEX_FILENAME),
-            "chat_enabled": not is_work_report,
-            "next_step_hint": (
-                "Return the exact site_url to the user. "
-                + (
-                    "Mention that interactive state is saved in the browser. "
-                    if _site_has_browser_state(spec, site_kind)
-                    else ""
-                )
-                + "Do not invent or shorten generated-site URLs, and do not wrap a bare URL in Markdown emphasis. "
-                f"For future changes to this same page, pass update_site_id={site_id!r}."
-            ),
-        },
-    )
+    result_payload: dict[str, Any] = {
+        "status": "success",
+        "operation": operation,
+        "updated_existing": previous is not None,
+        "site_kind": site_kind,
+        "site_id": site_id,
+        "site_url": site_url,
+        "site_dir": str(site_dir),
+        "index_path": str(site_dir / SITE_INDEX_FILENAME),
+        "chat_enabled": not is_work_report,
+        "next_step_hint": (
+            "Return the exact site_url to the user. "
+            + (
+                "Mention that interactive state is saved in the browser. "
+                if _site_has_browser_state(spec, site_kind)
+                else ""
+            )
+            + "Do not invent or shorten generated-site URLs, and do not wrap a bare URL in Markdown emphasis. "
+            f"For future changes to this same page, pass update_site_id={site_id!r}."
+        ),
+    }
+    if design is not None:
+        result_payload["design"] = design.to_dict()
+    return _json_result("success", result_payload)

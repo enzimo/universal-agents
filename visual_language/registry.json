@@ -1,0 +1,504 @@
+{
+  "version": 1,
+  "limits": {
+    "front_matter_max_lines": 50,
+    "front_matter_max_bytes": 8192,
+    "component_max_bytes": 600000,
+    "yaml_max_depth": 8,
+    "yaml_max_nodes": 500,
+    "image_src_max_chars": 524288,
+    "link_href_max_chars": 1000
+  },
+  "design_keys": [
+    "style",
+    "accent",
+    "cover",
+    "type",
+    "layout"
+  ],
+  "default_style": "studio",
+  "styles": {
+    "studio": {
+      "label": "Studio",
+      "accent": "indigo",
+      "cover": "facets",
+      "type": "literary",
+      "layout": "reference",
+      "light": ["#fbfaf7", "#1b1a17"],
+      "dark": ["#111215", "#eceae4"],
+      "card_cover": "facets",
+      "description": "Balanced default canvas with warm paper tones and clear hierarchy."
+    },
+    "editorial": {
+      "label": "Editorial",
+      "accent": "vermilion",
+      "cover": "none",
+      "type": "classic",
+      "layout": "essay",
+      "light": ["#f5efe4", "#15120e"],
+      "dark": ["#16130f", "#f1eadc"],
+      "card_cover": "aurora",
+      "description": "Long-form magazine layout with centered headers, rules, and drop caps."
+    },
+    "blueprint": {
+      "label": "Blueprint",
+      "accent": "cyan",
+      "cover": "grid",
+      "type": "technical",
+      "layout": "reference",
+      "light": ["#f2f6fb", "#0d2847"],
+      "dark": ["#0b1c33", "#dcebff"],
+      "card_cover": "grid",
+      "description": "Drafting-sheet grid with light whiteprint and dark navy versions."
+    },
+    "fieldnotes": {
+      "label": "Field notes",
+      "accent": "forest",
+      "cover": "topo",
+      "type": "literary",
+      "layout": "reference",
+      "light": ["#f2ebdc", "#2b261e"],
+      "dark": ["#1b1914", "#ece4d3"],
+      "card_cover": "topo",
+      "description": "Dot-grid notebook paper suited to research notes and observations."
+    },
+    "dossier": {
+      "label": "Dossier",
+      "accent": "lime",
+      "cover": "none",
+      "type": "modern",
+      "layout": "wide",
+      "light": ["#f3f3f0", "#121315"],
+      "dark": ["#0e0f11", "#f2f2ee"],
+      "card_cover": "pixels",
+      "description": "Crisp operational briefing layout with accented section bars."
+    },
+    "atlas": {
+      "label": "Atlas",
+      "accent": "cobalt",
+      "cover": "none",
+      "type": "modern",
+      "layout": "reference",
+      "light": ["#ffffff", "#202122"],
+      "dark": ["#101418", "#eaecf0"],
+      "card_cover": "aurora",
+      "description": "Encyclopedia-style reference page with ruled headings and classic infobox."
+    },
+    "journal": {
+      "label": "Journal",
+      "accent": "oxblood",
+      "cover": "none",
+      "type": "scholarly",
+      "layout": "essay",
+      "light": ["#fdfcf9", "#16140f"],
+      "dark": ["#141311", "#ebe7dd"],
+      "card_cover": "topo",
+      "description": "Academic paper aesthetic with numbered sections and book-style rules."
+    },
+    "gazette": {
+      "label": "Gazette",
+      "accent": "graphite",
+      "cover": "none",
+      "type": "headline",
+      "layout": "wide",
+      "light": ["#f4f1ea", "#121110"],
+      "dark": ["#131211", "#ece8de"],
+      "card_cover": "shapes",
+      "description": "Broadsheet newspaper masthead and multi-column reading flow."
+    },
+    "glass": {
+      "label": "Glass",
+      "accent": "plum",
+      "cover": "none",
+      "type": "technical",
+      "layout": "reference",
+      "light": ["#eef0f8", "#141627"],
+      "dark": ["#0b0c18", "#eceefb"],
+      "card_cover": "aurora",
+      "description": "Frosted sheet floating over soft tinted ambient light."
+    },
+    "console": {
+      "label": "Console",
+      "accent": "green",
+      "cover": "pixels",
+      "type": "mono",
+      "layout": "reference",
+      "light": ["#f7f7f4", "#1d1f1c"],
+      "dark": ["#0b0d0b", "#d5ded3"],
+      "card_cover": "pixels",
+      "description": "Calm monospace terminal look for CLI guides and cheatsheets."
+    },
+    "swiss": {
+      "label": "Swiss",
+      "accent": "vermilion",
+      "cover": "shapes",
+      "type": "modern",
+      "layout": "wide",
+      "light": ["#ffffff", "#0a0a0a"],
+      "dark": ["#0b0b0b", "#f4f4f4"],
+      "card_cover": "shapes",
+      "description": "High-contrast typographic grid with hanging section headings."
+    }
+  },
+  "accents": {
+    "indigo": {"label": "Indigo", "hex": "#5b5bd6", "on_accent": "#ffffff"},
+    "vermilion": {"label": "Vermilion", "hex": "#c4411b", "on_accent": "#ffffff"},
+    "teal": {"label": "Teal", "hex": "#0b7a6d", "on_accent": "#ffffff"},
+    "cyan": {"label": "Cyan", "hex": "#2aa7d4", "on_accent": "#04121f"},
+    "forest": {"label": "Forest", "hex": "#3a7d44", "on_accent": "#ffffff"},
+    "amber": {"label": "Amber", "hex": "#d18b0b", "on_accent": "#1a1200"},
+    "plum": {"label": "Plum", "hex": "#9a4fc4", "on_accent": "#ffffff"},
+    "lime": {"label": "Lime", "hex": "#a6d936", "on_accent": "#0e0f11"},
+    "cobalt": {"label": "Cobalt", "hex": "#3366cc", "on_accent": "#ffffff"},
+    "graphite": {"label": "Graphite", "hex": "#4b5563", "on_accent": "#ffffff"},
+    "oxblood": {"label": "Oxblood", "hex": "#9b2226", "on_accent": "#ffffff"},
+    "green": {"label": "Green", "hex": "#177a42", "on_accent": "#ffffff"},
+    "rose": {"label": "Rose", "hex": "#d6336c", "on_accent": "#ffffff"}
+  },
+  "covers": {
+    "facets": {"label": "Facets"},
+    "aurora": {"label": "Aurora"},
+    "topo": {"label": "Contours"},
+    "grid": {"label": "Grid"},
+    "shapes": {"label": "Shapes"},
+    "pixels": {"label": "Pixels"},
+    "none": {"label": "None"}
+  },
+  "types": {
+    "literary": {
+      "label": "Fraunces · Newsreader",
+      "display": "Fraunces",
+      "body": "Newsreader",
+      "preview_weight": 560
+    },
+    "classic": {
+      "label": "Instrument · Newsreader",
+      "display": "Instrument Serif",
+      "body": "Newsreader",
+      "preview_weight": 400
+    },
+    "modern": {
+      "label": "Inter",
+      "display": "Inter",
+      "body": "Inter",
+      "preview_weight": 650
+    },
+    "technical": {
+      "label": "Space Grotesk · Inter",
+      "display": "Space Grotesk",
+      "body": "Inter",
+      "preview_weight": 600
+    },
+    "scholarly": {
+      "label": "Newsreader",
+      "display": "Newsreader",
+      "body": "Newsreader",
+      "preview_weight": 500
+    },
+    "headline": {
+      "label": "Fraunces Black · Newsreader",
+      "display": "Fraunces",
+      "body": "Newsreader",
+      "preview_weight": 900
+    },
+    "mono": {
+      "label": "JetBrains Mono",
+      "display": "JetBrains Mono",
+      "body": "JetBrains Mono",
+      "preview_weight": 700
+    }
+  },
+  "layouts": {
+    "essay": {"label": "Essay", "measure": "64ch"},
+    "reference": {"label": "Reference", "measure": "72ch"},
+    "wide": {"label": "Wide", "measure": "96ch"}
+  },
+  "fonts": [
+    {"family": "Inter", "file": "inter-latin-wght-normal.woff2", "weight": "100 900", "style": "normal"},
+    {"family": "Inter", "file": "inter-latin-wght-italic.woff2", "weight": "100 900", "style": "italic"},
+    {"family": "Fraunces", "file": "fraunces-latin-full-normal.woff2", "weight": "100 900", "style": "normal"},
+    {"family": "Fraunces", "file": "fraunces-latin-full-italic.woff2", "weight": "100 900", "style": "italic"},
+    {"family": "Newsreader", "file": "newsreader-latin-wght-normal.woff2", "weight": "200 800", "style": "normal"},
+    {"family": "Newsreader", "file": "newsreader-latin-wght-italic.woff2", "weight": "200 800", "style": "italic"},
+    {"family": "JetBrains Mono", "file": "jetbrains-mono-latin-wght-normal.woff2", "weight": "100 800", "style": "normal"},
+    {"family": "Instrument Serif", "file": "instrument-serif-latin-400-normal.woff2", "weight": "400", "style": "normal"},
+    {"family": "Instrument Serif", "file": "instrument-serif-latin-400-italic.woff2", "weight": "400", "style": "italic"},
+    {"family": "Space Grotesk", "file": "space-grotesk-latin-wght-normal.woff2", "weight": "300 700", "style": "normal"}
+  ],
+  "components": {
+    "callout": {
+      "label": "Callout",
+      "fence": "ua-callout",
+      "description": "Highlighted note, tip, warning, or caution block.",
+      "fields": {
+        "tone": {
+          "type": "enum",
+          "required": false,
+          "default": "note",
+          "values": ["note", "info", "tip", "warning", "caution"]
+        },
+        "title": {
+          "type": "string",
+          "required": false,
+          "max_length": 160
+        },
+        "body": {
+          "type": "string",
+          "required": true,
+          "min_length": 1,
+          "max_length": 4000
+        }
+      }
+    },
+    "infobox": {
+      "label": "Info box",
+      "fence": "ua-infobox",
+      "description": "Structured key-value summary card.",
+      "fields": {
+        "title": {
+          "type": "string",
+          "required": true,
+          "min_length": 1,
+          "max_length": 160
+        },
+        "rows": {
+          "type": "list",
+          "required": true,
+          "min_items": 1,
+          "max_items": 20,
+          "item_type": "object",
+          "item_fields": {
+            "label": {"type": "string", "required": true, "min_length": 1, "max_length": 120},
+            "value": {"type": "string", "required": true, "min_length": 1, "max_length": 400},
+            "status": {
+              "type": "enum",
+              "required": false,
+              "values": ["current", "draft", "warning", "archived"]
+            }
+          }
+        }
+      }
+    },
+    "figure": {
+      "label": "Figure",
+      "fence": "ua-figure",
+      "description": "Embedded base64 raster data-URI image with alt text and optional caption. On knowledge pages the embedded image counts toward the page body limit (roughly 17 KB under the default 24,000-character limit); generated sites are not bound by the page body limit.",
+      "fields": {
+        "src": {
+          "type": "image_src",
+          "required": true,
+          "max_length": 524288
+        },
+        "alt": {
+          "type": "string",
+          "required": true,
+          "min_length": 1,
+          "max_length": 300
+        },
+        "caption": {
+          "type": "string",
+          "required": false,
+          "max_length": 600
+        }
+      }
+    },
+    "pullquote": {
+      "label": "Pull quote",
+      "fence": "ua-pullquote",
+      "description": "Prominent quotation with optional attribution and role.",
+      "fields": {
+        "quote": {
+          "type": "string",
+          "required": true,
+          "min_length": 1,
+          "max_length": 1000
+        },
+        "attribution": {
+          "type": "string",
+          "required": false,
+          "max_length": 200
+        },
+        "role": {
+          "type": "string",
+          "required": false,
+          "max_length": 200
+        }
+      }
+    },
+    "stats": {
+      "label": "Stat tiles",
+      "fence": "ua-stats",
+      "description": "Grid of metric cards showing label, value, and optional detail or trend.",
+      "fields": {
+        "columns": {
+          "type": "integer",
+          "required": false,
+          "min": 2,
+          "max": 4
+        },
+        "items": {
+          "type": "list",
+          "required": true,
+          "min_items": 1,
+          "max_items": 12,
+          "item_type": "object",
+          "item_fields": {
+            "label": {"type": "string", "required": true, "min_length": 1, "max_length": 120},
+            "value": {"type": "string", "required": true, "min_length": 1, "max_length": 80},
+            "detail": {"type": "string", "required": false, "max_length": 200},
+            "trend": {
+              "type": "enum",
+              "required": false,
+              "values": ["up", "down", "flat"]
+            }
+          }
+        }
+      }
+    },
+    "cards": {
+      "label": "Cards grid",
+      "fence": "ua-cards",
+      "description": "Responsive grid of titled cards with optional links.",
+      "fields": {
+        "columns": {
+          "type": "integer",
+          "required": false,
+          "min": 2,
+          "max": 4
+        },
+        "items": {
+          "type": "list",
+          "required": true,
+          "min_items": 1,
+          "max_items": 16,
+          "item_type": "object",
+          "item_fields": {
+            "title": {"type": "string", "required": true, "min_length": 1, "max_length": 160},
+            "body": {"type": "string", "required": true, "min_length": 1, "max_length": 1000},
+            "eyebrow": {"type": "string", "required": false, "max_length": 80},
+            "href": {"type": "link_url", "required": false, "max_length": 1000},
+            "link_label": {"type": "string", "required": false, "max_length": 120}
+          }
+        }
+      }
+    },
+    "steps": {
+      "label": "Steps",
+      "fence": "ua-steps",
+      "description": "Numbered sequential steps with title and guidance.",
+      "fields": {
+        "title": {
+          "type": "string",
+          "required": false,
+          "max_length": 160
+        },
+        "items": {
+          "type": "list",
+          "required": true,
+          "min_items": 1,
+          "max_items": 20,
+          "item_type": "object",
+          "item_fields": {
+            "title": {"type": "string", "required": true, "min_length": 1, "max_length": 160},
+            "body": {"type": "string", "required": true, "min_length": 1, "max_length": 1000},
+            "detail": {"type": "string", "required": false, "max_length": 400}
+          }
+        }
+      }
+    },
+    "timeline": {
+      "label": "Timeline",
+      "fence": "ua-timeline",
+      "description": "Chronological list of dated milestones or events.",
+      "fields": {
+        "title": {
+          "type": "string",
+          "required": false,
+          "max_length": 160
+        },
+        "items": {
+          "type": "list",
+          "required": true,
+          "min_items": 1,
+          "max_items": 24,
+          "item_type": "object",
+          "item_fields": {
+            "date": {"type": "string", "required": true, "min_length": 1, "max_length": 80},
+            "title": {"type": "string", "required": true, "min_length": 1, "max_length": 160},
+            "body": {"type": "string", "required": false, "max_length": 1000},
+            "status": {
+              "type": "enum",
+              "required": false,
+              "values": ["done", "current", "upcoming"]
+            }
+          }
+        }
+      }
+    },
+    "comparison": {
+      "label": "Comparison table",
+      "fence": "ua-comparison",
+      "description": "Structured comparison matrix across named columns.",
+      "fields": {
+        "caption": {
+          "type": "string",
+          "required": false,
+          "max_length": 200
+        },
+        "columns": {
+          "type": "list",
+          "required": true,
+          "min_items": 2,
+          "max_items": 8,
+          "item_type": "string",
+          "item_min_length": 1,
+          "item_max_length": 120
+        },
+        "rows": {
+          "type": "list",
+          "required": true,
+          "min_items": 1,
+          "max_items": 30,
+          "item_type": "object",
+          "item_fields": {
+            "label": {"type": "string", "required": true, "min_length": 1, "max_length": 160},
+            "values": {
+              "type": "list",
+              "required": true,
+              "min_items": 2,
+              "max_items": 8,
+              "item_type": "string",
+              "item_min_length": 0,
+              "item_max_length": 400,
+              "match_length_of": "columns"
+            }
+          }
+        }
+      }
+    },
+    "checklist": {
+      "label": "Checklist",
+      "fence": "ua-checklist",
+      "description": "List of checkable items with explicit checked state and optional notes.",
+      "fields": {
+        "title": {
+          "type": "string",
+          "required": false,
+          "max_length": 160
+        },
+        "items": {
+          "type": "list",
+          "required": true,
+          "min_items": 1,
+          "max_items": 30,
+          "item_type": "object",
+          "item_fields": {
+            "text": {"type": "string", "required": true, "min_length": 1, "max_length": 400},
+            "checked": {"type": "boolean", "required": false, "default": false},
+            "note": {"type": "string", "required": false, "max_length": 300}
+          }
+        }
+      }
+    }
+  }
+}

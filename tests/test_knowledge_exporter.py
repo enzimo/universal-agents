@@ -1817,3 +1817,398 @@ def test_overwrite_retains_backup_on_concurrent_user_note_and_carries_latest_obs
     assert "my-unsaved-note.md" in caplog.text
     assert "Move any files you want to keep into" in caplog.text
     assert f"then delete {backups[0]}" in caplog.text
+
+
+def test_markdown_vault_export_merges_design_front_matter_into_single_block() -> None:
+    """A9 + C23: Markdown export keeps one front-matter block, preserves design & unreadable comments, and keeps prose."""
+
+    from knowledge_base.exporter import ExportRevision
+    from visual_language import parse_front_matter
+
+    designed_body = (
+        "---\n"
+        "title: Author title should be overridden\n"
+        "owner: Platform\n"
+        "design:\n"
+        "  style: blueprint\n"
+        "  accent: cyan\n"
+        "  cover: grid\n"
+        "  type: technical\n"
+        "  layout: reference\n"
+        "---\n\n"
+        "# Network\n\nSee [[Target Page]]."
+    )
+    unreadable_body = "---\ntags: &t [alpha, beta]\naliases: *t\n---\n\nUnreadable fm body."
+    prose_with_u2028 = (
+        "---\n"
+        "Intro paragraph with stray\u2028char.\n\n"
+        "Second paragraph.\n"
+        "---\n"
+        "Rest of page."
+    )
+    bundle = ExportBundle(
+        team_id=TEAM,
+        space=ExportSpace.TEAM,
+        exported_at_utc="2026-10-10T12:00:00Z",
+        include_history=True,
+        pages=(
+            ExportPage(
+                space=KnowledgeSpace.TEAM,
+                slug="network",
+                title="Authoritative Network Title",
+                page_type="reference",
+                summary="Topology",
+                tags=("ops",),
+                body=designed_body,
+                status=PageStatus.ACTIVE,
+                revision=2,
+                created_at_utc="2026-10-09T12:00:00Z",
+                updated_at_utc="2026-10-10T12:00:00Z",
+                updated_by="Person",
+                revisions=(
+                    ExportRevision(
+                        revision=1,
+                        title="Authoritative Network Title",
+                        page_type="reference",
+                        summary="Initial",
+                        tags=("ops",),
+                        body=designed_body,
+                        status=PageStatus.ACTIVE,
+                        change_kind="create",
+                        change_summary="Initial",
+                        author="Person",
+                        created_at_utc="2026-10-09T12:00:00Z",
+                    ),
+                ),
+            ),
+            ExportPage(
+                space=KnowledgeSpace.TEAM,
+                slug="target-page",
+                title="Target Page",
+                page_type="reference",
+                summary="",
+                tags=(),
+                body="Target body.",
+                status=PageStatus.ACTIVE,
+                revision=1,
+                created_at_utc="2026-10-09T12:00:00Z",
+                updated_at_utc="2026-10-10T12:00:00Z",
+                updated_by="Person",
+            ),
+            ExportPage(
+                space=KnowledgeSpace.TEAM,
+                slug="legacy-anchor",
+                title="Legacy Anchor",
+                page_type="note",
+                summary="",
+                tags=(),
+                body=unreadable_body,
+                status=PageStatus.ACTIVE,
+                revision=1,
+                created_at_utc="2026-10-09T12:00:00Z",
+                updated_at_utc="2026-10-10T12:00:00Z",
+                updated_by="Person",
+            ),
+            ExportPage(
+                space=KnowledgeSpace.TEAM,
+                slug="stray-prose",
+                title="Stray Prose",
+                page_type="note",
+                summary="",
+                tags=(),
+                body=prose_with_u2028,
+                status=PageStatus.ACTIVE,
+                revision=1,
+                created_at_utc="2026-10-09T12:00:00Z",
+                updated_at_utc="2026-10-10T12:00:00Z",
+                updated_by="Person",
+            ),
+        ),
+    )
+    files = render_export_files(bundle, ExportOptions(format=ExportFormat.MARKDOWN, include_history=True))
+
+    # 1. Designed page & history revision each have exactly one front-matter block keeping design + author keys,
+    #    with exporter-replaced page keys preserved as YAML comments (C30).
+    for relpath in ("team/network.md", "_history/team/network/rev-0001.md"):
+        md_text = files[relpath].decode("utf-8")
+        assert md_text.startswith("---\n")
+        assert md_text.count("\n---\n") == 1
+        md_header = md_text.split("\n---\n", 1)[0]
+        assert "# page front matter keys replaced by the export:" in md_header
+        assert "# title: Author title should be overridden" in md_header
+        parsed = parse_front_matter(md_text)
+        assert parsed.has_front_matter and parsed.unreadable_reason is None
+        assert parsed.data["title"] == "Authoritative Network Title"
+        assert parsed.data["owner"] == "Platform"
+        assert parsed.data["design"] == {
+            "style": "blueprint",
+            "accent": "cyan",
+            "cover": "grid",
+            "type": "technical",
+            "layout": "reference",
+        }
+        assert "[[team/target-page|Target Page]]" in parsed.body
+
+    # 2. Unreadable YAML mapping front matter is preserved as YAML comments inside the single block (C23).
+    legacy_md = files["team/legacy-anchor.md"].decode("utf-8")
+    assert legacy_md.count("\n---\n") == 1
+    header = legacy_md.split("\n---\n", 1)[0]
+    assert "# original front matter, not readable by this version:" in header
+    assert "# tags: &t [alpha, beta]" in header
+    assert "# aliases: *t" in header
+    assert "Unreadable fm body." in legacy_md
+
+    # 3. Ordinary prose between horizontal rules with a stray U+2028 is never dropped (C23).
+    prose_md = files["team/stray-prose.md"].decode("utf-8")
+    assert "Intro paragraph with stray\u2028char." in prose_md
+    assert "Rest of page." in prose_md
+
+
+def test_static_html_export_strips_design_front_matter_and_renders_ua_components() -> None:
+    """A9: Offline HTML never shows design front matter as text and renders ua-* components safely offline."""
+
+    designed_body = (
+        "---\n"
+        "related: \"[[target-page]]\"\n"
+        "design:\n"
+        "  style: editorial\n"
+        "  accent: vermilion\n"
+        "---\n\n"
+        "# Editorial Note\n\n"
+        "```ua-callout\n"
+        "tone: tip\n"
+        "title: Offline safe\n"
+        "body: Rendered without inline scripts.\n"
+        "```\n\n"
+        "```ua-figure\n"
+        "src: data:image/png;base64,iVBORw0KGgo=\n"
+        "alt: Architecture diagram\n"
+        "caption: Offline figure placeholder\n"
+        "```\n\n"
+        "```ua-unknown\n"
+        "body: falls back to code block\n"
+        "```\n"
+    )
+    bundle = ExportBundle(
+        team_id=TEAM,
+        space=ExportSpace.TEAM,
+        exported_at_utc="2026-10-10T12:00:00Z",
+        pages=(
+            ExportPage(
+                space=KnowledgeSpace.TEAM,
+                slug="editorial-note",
+                title="Editorial Note",
+                page_type="guide",
+                summary="",
+                tags=(),
+                body=designed_body,
+                status=PageStatus.ACTIVE,
+                revision=1,
+                created_at_utc="2026-10-09T12:00:00Z",
+                updated_at_utc="2026-10-10T12:00:00Z",
+                updated_by="Person",
+            ),
+            ExportPage(
+                space=KnowledgeSpace.TEAM,
+                slug="target-page",
+                title="Target Page",
+                page_type="note",
+                summary="",
+                tags=(),
+                body="Target body.",
+                status=PageStatus.ACTIVE,
+                revision=1,
+                created_at_utc="2026-10-09T12:00:00Z",
+                updated_at_utc="2026-10-10T12:00:00Z",
+                updated_by="Person",
+            ),
+        ),
+    )
+    files = render_export_files(bundle, ExportOptions(format=ExportFormat.HTML))
+    page_html = files["pages/team/editorial-note.html"].decode("utf-8")
+    target_html = files["pages/team/target-page.html"].decode("utf-8")
+
+    # Design and metadata front matter are never displayed as text.
+    assert "style: editorial" not in page_html
+    assert "accent: vermilion" not in page_html
+    assert "related:" not in page_html
+    # Valid ua-callout and ua-figure render cleanly; offline figure emits no <img> under img-src 'none'.
+    assert 'data-vl-component="callout"' in page_html
+    assert "Offline safe" in page_html
+    assert 'data-vl-component="figure"' in page_html
+    assert "Offline figure placeholder" in page_html
+    assert "<img" not in page_html.lower()
+    # Unknown ua-* block falls back cleanly to an escaped code block.
+    assert "falls back to code block" in page_html
+    # C31: Front-matter [[target-page]] still counts as a backlink on target-page
+    # while staying hidden in editorial-note's rendered HTML.
+    assert "Editorial Note" in target_html
+
+
+def test_static_html_export_renders_checklist_and_status_in_text_with_valid_css_parts() -> None:
+    """C29: Offline HTML checklist/timeline/infobox preserve state in plain text and wiki.css matches emitted parts."""
+    import re as _re
+
+    component_body = (
+        "```ua-checklist\n"
+        "title: Launch gate\n"
+        "items:\n"
+        "  - text: Verify backup\n"
+        "    checked: true\n"
+        "  - text: Announce rollout\n"
+        "    checked: false\n"
+        "```\n\n"
+        "```ua-timeline\n"
+        "title: Rollout\n"
+        "items:\n"
+        "  - date: 2026-10-09\n"
+        "    title: Canary\n"
+        "    status: done\n"
+        "  - date: 2026-10-10\n"
+        "    title: Full release\n"
+        "    status: current\n"
+        "```\n\n"
+        "```ua-infobox\n"
+        "title: Service\n"
+        "rows:\n"
+        "  - label: Release\n"
+        "    value: v2.4\n"
+        "    status: warning\n"
+        "```\n\n"
+        "```ua-stats\n"
+        "columns: 2\n"
+        "items:\n"
+        "  - label: Latency\n"
+        "    value: 14ms\n"
+        "    detail: -3ms\n"
+        "    trend: down\n"
+        "```\n"
+    )
+    bundle = ExportBundle(
+        team_id=TEAM,
+        space=ExportSpace.TEAM,
+        exported_at_utc="2026-10-10T12:00:00Z",
+        pages=(
+            ExportPage(
+                space=KnowledgeSpace.TEAM,
+                slug="launch-gate",
+                title="Launch Gate",
+                page_type="guide",
+                summary="",
+                tags=(),
+                body=component_body,
+                status=PageStatus.ACTIVE,
+                revision=1,
+                created_at_utc="2026-10-09T12:00:00Z",
+                updated_at_utc="2026-10-10T12:00:00Z",
+                updated_by="Person",
+            ),
+        ),
+    )
+    files = render_export_files(bundle, ExportOptions(format=ExportFormat.HTML))
+    page_html = files["pages/team/launch-gate.html"].decode("utf-8")
+    wiki_css = files["assets/wiki.css"].decode("utf-8")
+
+    # Strip tags to check plain text / screen-reader / copy-paste state preservation.
+    plain_text = _re.sub(r"<[^>]+>", " ", page_html)
+    assert "✓" in plain_text and "Done" in plain_text
+    assert "☐" in plain_text and "Not done" in plain_text
+    assert "Verify backup" in plain_text and "Announce rollout" in plain_text
+    assert "Current" in plain_text and "Warning" in plain_text
+
+    # Checked and unchecked items have distinct rendered text.
+    items = _re.findall(r'<li data-vl-part="item"[^>]*>.*?</li>', page_html, _re.DOTALL)
+    assert len(items) == 2
+    checked_text = _re.sub(r"<[^>]+>", " ", items[0])
+    unchecked_text = _re.sub(r"<[^>]+>", " ", items[1])
+    assert "✓" in checked_text and "Done" in checked_text
+    assert "☐" in unchecked_text and "Not done" in unchecked_text
+    assert checked_text != unchecked_text
+
+    # Offline CSS targets real parts and attribute states (no stale tile/check/meta selectors).
+    for stale in ('data-vl-part="tile"', 'data-vl-part="check"', 'data-vl-part="meta"'):
+        assert stale not in wiki_css
+    for expected in ('data-vl-checked="true"', 'data-vl-status="warning"', 'data-vl-trend="down"', 'data-vl-cols="2"'):
+        assert expected in wiki_css
+
+
+def test_markdown_export_rewrites_front_matter_wikilinks_and_preserves_comments() -> None:
+    """F18: Markdown export rewrites wikilinks in readable front matter and preserves YAML comments."""
+
+    from knowledge_base.exporter import ExportRevision
+
+    page_body = (
+        "---\n"
+        "# reviewed quarterly\n"
+        'related: "[[old-release]]" # redirect target\n'
+        "see_also:\n"
+        '  - "[[old-release|Old Release]]"\n'
+        "---\n\n"
+        "See [[old-release]].\n"
+    )
+    bundle = ExportBundle(
+        team_id=TEAM,
+        space=ExportSpace.TEAM,
+        exported_at_utc="2026-10-10T12:00:00Z",
+        pages=(
+            ExportPage(
+                space=KnowledgeSpace.TEAM,
+                slug="deploy",
+                title="Deploy",
+                page_type="guide",
+                summary="",
+                tags=(),
+                body=page_body,
+                status=PageStatus.ACTIVE,
+                revision=2,
+                created_at_utc="2026-10-09T12:00:00Z",
+                updated_at_utc="2026-10-10T12:00:00Z",
+                updated_by="Alice",
+                revisions=(
+                    ExportRevision(
+                        revision=1,
+                        title="Deploy",
+                        page_type="guide",
+                        summary="",
+                        tags=(),
+                        body=page_body,
+                        status=PageStatus.ACTIVE,
+                        author="Alice",
+                        change_kind="create",
+                        change_summary="Initial",
+                        created_at_utc="2026-10-09T12:00:00Z",
+                    ),
+                ),
+            ),
+            ExportPage(
+                space=KnowledgeSpace.TEAM,
+                slug="release",
+                title="Release",
+                page_type="guide",
+                summary="",
+                tags=(),
+                body="Current release page.\n",
+                status=PageStatus.ACTIVE,
+                revision=1,
+                created_at_utc="2026-10-09T12:00:00Z",
+                updated_at_utc="2026-10-10T12:00:00Z",
+                updated_by="Alice",
+            ),
+        ),
+        redirects={(KnowledgeSpace.TEAM, "old-release"): (KnowledgeSpace.TEAM, "release")},
+        include_history=True,
+    )
+
+    files = render_export_files(
+        bundle,
+        ExportOptions(format=ExportFormat.MARKDOWN, include_history=True),
+    )
+    for key in ("team/deploy.md", "_history/team/deploy/rev-0001.md"):
+        rendered = files[key].decode("utf-8")
+        meta, body = _split_front_matter(rendered)
+        assert meta["related"] == "[[team/release|old-release]]"
+        assert meta["see_also"] == ["[[team/release|Old Release]]"]
+        assert "[[team/release|old-release]]" in body
+        front_block = rendered.split("\n---\n", 1)[0]
+        assert "# reviewed quarterly" in front_block
+        assert "# redirect target" in front_block

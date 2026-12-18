@@ -12,3 +12,7 @@ assistant_gateway/onboarding_web/assets/knowledge_page.mjs text eol=lf
 assistant_gateway/onboarding_web/assets/knowledge_render.mjs text eol=lf
 assistant_gateway/onboarding_web/assets/settings_support.mjs text eol=lf
 assistant_gateway/onboarding_web/assets/knowledge_app/** -text
+# Shared visual-language sources feed the Knowledge UI manifest and generated sites;
+# pin LF line endings on text inputs and keep committed woff2 font bytes binary.
+visual_language/** text eol=lf
+visual_language/fonts/** -text

@@ -17,6 +17,7 @@
 
 import DOMPurify from "dompurify";
 import katex from "katex";
+import { VISUAL_LANGUAGE_REGISTRY } from "../visual_language/registry.mjs";
 import { LINK_REL, isExternalHttpHref, isSafeImageSrc, isSafeLinkHref } from "./urls.mjs";
 
 export const ALLOWED_HTML_TAGS = Object.freeze([
@@ -24,6 +25,7 @@ export const ALLOWED_HTML_TAGS = Object.freeze([
   "p", "br", "hr", "blockquote", "pre",
   "ul", "ol", "li", "dl", "dt", "dd",
   "section", "aside", "div", "span",
+  "figure", "figcaption", "footer", "time", "caption",
   "strong", "b", "em", "i", "s", "del", "code", "kbd", "mark", "sub", "sup", "a",
   "table", "thead", "tbody", "tfoot", "tr", "th", "td",
   "img",
@@ -38,7 +40,7 @@ export const FORBIDDEN_HTML_TAGS = Object.freeze([
 
 // Plain HTML allowlist: intentionally omits `style`, `class`, `id`, and all `on*` / `data-*`.
 export const ALLOWED_HTML_ATTRS = Object.freeze([
-  "href", "title", "rel", "src", "alt", "start", "colspan", "rowspan",
+  "href", "title", "rel", "src", "alt", "start", "colspan", "rowspan", "scope",
 ]);
 
 // Structural `data-*` attributes emitted exclusively by our own Markdown reader
@@ -61,6 +63,19 @@ export const ALLOWED_READER_DATA_ATTRS = Object.freeze([
   "data-footnotes",
   "data-heading-slug",
   "data-align",
+  "data-vl-component",
+  "data-vl-part",
+  "data-vl-tone",
+  "data-vl-status",
+  "data-vl-cols",
+  "data-vl-trend",
+  "data-vl-checked",
+  "data-vl-offline",
+  "data-vl-component-error",
+  "data-kb-section",
+  "data-kb-block-id",
+  "aria-hidden",
+  "role",
 ]);
 
 export const MERMAID_CONFIG = Object.freeze({
@@ -86,7 +101,13 @@ export const MERMAID_CONFIG = Object.freeze({
 });
 
 const CALLOUT_VALUE_SET = Object.freeze(new Set(["note", "tip", "important", "warning", "caution"]));
+const VL_TONE_VALUE_SET = Object.freeze(new Set(["note", "info", "tip", "warning", "caution"]));
+const TABLE_SCOPE_VALUE_SET = Object.freeze(new Set(["col", "row"]));
 const ALIGN_VALUE_SET = Object.freeze(new Set(["left", "center", "right"]));
+const VL_COMPONENT_SET = Object.freeze(new Set(Object.keys(VISUAL_LANGUAGE_REGISTRY.components)));
+const VL_STATUS_SET = Object.freeze(new Set(["current", "draft", "warning", "archived", "done", "upcoming"]));
+const VL_TREND_SET = Object.freeze(new Set(["up", "down", "flat"]));
+const VL_COLS_SET = Object.freeze(new Set(["1", "2", "3", "4"]));
 const SVG_FORBIDDEN_TAGS = Object.freeze([
   "script",
   "foreignObject",
@@ -144,6 +165,61 @@ function sanitizeHtmlAttributesHook(node) {
   if (node.hasAttribute("data-task-checked")) {
     const checked = node.getAttribute("data-task-checked");
     if (checked !== "true" && checked !== "false") node.removeAttribute("data-task-checked");
+  }
+  if (node.hasAttribute("data-vl-component")) {
+    const comp = String(node.getAttribute("data-vl-component") || "").toLowerCase();
+    if (!VL_COMPONENT_SET.has(comp)) node.removeAttribute("data-vl-component");
+  }
+  if (node.hasAttribute("data-vl-tone")) {
+    const tone = String(node.getAttribute("data-vl-tone") || "").toLowerCase();
+    if (!VL_TONE_VALUE_SET.has(tone)) node.removeAttribute("data-vl-tone");
+  }
+  if (node.hasAttribute("data-vl-status")) {
+    const status = String(node.getAttribute("data-vl-status") || "").toLowerCase();
+    if (!VL_STATUS_SET.has(status)) node.removeAttribute("data-vl-status");
+  }
+  if (node.hasAttribute("data-vl-trend")) {
+    const trend = String(node.getAttribute("data-vl-trend") || "").toLowerCase();
+    if (!VL_TREND_SET.has(trend)) node.removeAttribute("data-vl-trend");
+  }
+  if (node.hasAttribute("data-vl-cols")) {
+    const cols = String(node.getAttribute("data-vl-cols") || "");
+    if (!VL_COLS_SET.has(cols)) node.removeAttribute("data-vl-cols");
+  }
+  if (node.hasAttribute("data-vl-checked")) {
+    const checked = node.getAttribute("data-vl-checked");
+    if (checked !== "true" && checked !== "false") node.removeAttribute("data-vl-checked");
+  }
+  if (node.hasAttribute("data-vl-offline")) {
+    const offline = node.getAttribute("data-vl-offline");
+    if (offline !== "true" && offline !== "false") node.removeAttribute("data-vl-offline");
+  }
+  if (node.hasAttribute("data-vl-component-error")) {
+    if (node.getAttribute("data-vl-component-error") !== "true") {
+      node.removeAttribute("data-vl-component-error");
+    }
+  }
+  if (node.hasAttribute("aria-hidden")) {
+    if (
+      node.getAttribute("aria-hidden") !== "true" ||
+      node.getAttribute("data-vl-part") !== "mark"
+    ) {
+      node.removeAttribute("aria-hidden");
+    }
+  }
+  if (node.hasAttribute("role")) {
+    if (
+      node.getAttribute("role") !== "note" ||
+      node.getAttribute("data-vl-component") !== "callout"
+    ) {
+      node.removeAttribute("role");
+    }
+  }
+  if (node.hasAttribute("scope")) {
+    const scope = String(node.getAttribute("scope") || "").toLowerCase();
+    if (tag !== "th" || !TABLE_SCOPE_VALUE_SET.has(scope)) {
+      node.removeAttribute("scope");
+    }
   }
 }
 

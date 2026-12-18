@@ -77,13 +77,15 @@ export {
   wordDiff,
 } from "./diff.mjs";
 
+import { stripFrontMatter } from "../visual_language/frontMatter.mjs";
 import { tokenizeMarkdown } from "./parser.mjs";
 import { extractTocFromTokens } from "./toc.mjs";
 
 /**
- * Convenience helper extracting TOC entries directly from Markdown text.
+ * Convenience helper extracting TOC entries directly from Markdown text,
+ * stripping leading YAML front matter so `---` blocks never become headings.
  */
 export function extractToc(markdown) {
-  const { tokens } = tokenizeMarkdown(markdown, {});
+  const { tokens } = tokenizeMarkdown(stripFrontMatter(markdown), {});
   return extractTocFromTokens(tokens);
 }

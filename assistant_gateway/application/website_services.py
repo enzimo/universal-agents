@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import logging
+import re
+import secrets
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Sequence, Set as AbstractSet
@@ -55,9 +58,17 @@ from assistant_gateway.application.session_service import (
 )
 from assistant_gateway.application.transient_presentation import PendingCredentialAction
 from assistant_gateway.application.transcript_service import GatewayTranscriptService
-from ua_kernel.gateway_domain.sessions import ParallelSettingOutcome, ThreadHiddenAs
+from ua_kernel.gateway_domain.sessions import (
+    ParallelSettingOutcome,
+    SessionAliasAlreadyExistsError,
+    ThreadHiddenAs,
+)
 from assistant_gateway.application.website_application import (
+    KNOWLEDGE_ASK_THREAD_PREFIX,
+    KNOWLEDGE_ASK_THREAD_SEPARATOR,
+    WEB_CHAT_SESSION_ALIAS_MAX_CHARS,
     WEB_CHAT_THREAD_LIST_LIMIT,
+    KnowledgeAskSessionResult,
     WebChatParallelSettingResult,
     WebChatThreadAction,
     WebChatThreadPlacementResult,
@@ -70,6 +81,7 @@ from assistant_gateway.application.website_application import (
     web_chat_threads_revision,
     GatewayAttachmentContent,
     GatewayGeneratedSiteSession,
+    GatewayReservedSessionAliasError,
     GatewaySessionAliasConflict,
     GatewayWorkspaceFileContent,
     GatewayWorkspaceFileDownload,
@@ -388,6 +400,68 @@ class WebsiteIdentityApplication:
 
 # The largest value both stores keep in an INTEGER column (64-bit signed).
 _STORE_INTEGER_MAX = 2**63 - 1
+_KNOWLEDGE_ASK_NAME_WS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\s]+")
+_KNOWLEDGE_ASK_CODE_CHARS = 6
+_KNOWLEDGE_ASK_MAX_COLLISION_RETRIES = 10
+_KNOWLEDGE_ASK_RANDOM_FALLBACK_RETRIES = 16
+_KNOWLEDGE_ASK_RANDOM_CODE_BYTES = 4
+
+
+def _is_reserved_knowledge_ask_alias(alias: str) -> bool:
+    """Return True when ``alias`` falls inside the reserved Knowledge Ask prefix."""
+
+    lowered = str(alias or "").strip().lower()
+    prefix_lower = KNOWLEDGE_ASK_THREAD_PREFIX.lower()
+    return lowered == prefix_lower or lowered.startswith(
+        f"{prefix_lower}{KNOWLEDGE_ASK_THREAD_SEPARATOR}"
+    )
+
+
+def knowledge_ask_thread_code(owner_canonical_user_id: str, *, attempt: int = 1) -> str:
+    """Return a short stable disambiguation code derived from a person's canonical ID."""
+
+    seed = owner_canonical_user_id if attempt <= 1 else f"{owner_canonical_user_id}:{attempt}"
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:_KNOWLEDGE_ASK_CODE_CHARS]
+
+
+def _clean_knowledge_ask_name(
+    owner_canonical_user_id: str,
+    display_name: str | None,
+) -> str:
+    clean_name = _KNOWLEDGE_ASK_NAME_WS_RE.sub(" ", str(display_name or "")).strip()
+    if not clean_name:
+        clean_name = (
+            _KNOWLEDGE_ASK_NAME_WS_RE.sub(" ", str(owner_canonical_user_id or "")).strip()
+            or "user"
+        )
+    return clean_name
+
+
+def _format_knowledge_ask_alias(clean_name: str, code: str | None = None) -> str:
+    prefix_with_sep = f"{KNOWLEDGE_ASK_THREAD_PREFIX}{KNOWLEDGE_ASK_THREAD_SEPARATOR}"
+    if code is None:
+        max_base_name = WEB_CHAT_SESSION_ALIAS_MAX_CHARS - len(prefix_with_sep)
+        base_name = clean_name[:max_base_name].rstrip() or "user"
+        return f"{prefix_with_sep}{base_name}"
+    suffix = f"{KNOWLEDGE_ASK_THREAD_SEPARATOR}{code}"
+    max_coded_name = WEB_CHAT_SESSION_ALIAS_MAX_CHARS - len(prefix_with_sep) - len(suffix)
+    coded_name = clean_name[:max_coded_name].rstrip() or "user"
+    return f"{prefix_with_sep}{coded_name}{suffix}"
+
+
+def _knowledge_ask_alias_candidates(
+    owner_canonical_user_id: str,
+    display_name: str | None,
+) -> tuple[str, ...]:
+    """Build ordered deterministic candidate aliases for a new Knowledge Ask thread (<= 80 chars)."""
+
+    clean_name = _clean_knowledge_ask_name(owner_canonical_user_id, display_name)
+    candidates: list[str] = [_format_knowledge_ask_alias(clean_name)]
+
+    for attempt in range(1, _KNOWLEDGE_ASK_MAX_COLLISION_RETRIES + 1):
+        code = knowledge_ask_thread_code(owner_canonical_user_id, attempt=attempt)
+        candidates.append(_format_knowledge_ask_alias(clean_name, code))
+    return tuple(dict.fromkeys(candidates))
 
 
 def _valid_seen_sequence(value: object) -> TypeIs[int]:
@@ -953,17 +1027,165 @@ class WebsiteSessionApplication:
             )
         ):
             return None
+        if (
+            _is_reserved_knowledge_ask_alias(session_alias)
+            and (session.session_alias or "").strip().lower() != session_alias.strip().lower()
+        ):
+            raise GatewayReservedSessionAliasError(session_alias)
         existing_alias = self._session_repository.get_session_by_alias(session_alias)
         if (
             existing_alias is not None
             and existing_alias.session_key != session.session_key
         ):
             raise GatewaySessionAliasConflict(session_alias)
-        self._session_repository.set_session_alias(session.session_key, session_alias)
+        try:
+            self._session_repository.set_session_alias(session.session_key, session_alias)
+        except SessionAliasAlreadyExistsError as exc:
+            raise GatewaySessionAliasConflict(session_alias) from exc
         updated = self._session_repository.get_session(session.session_key)
         if updated is None:
             raise RuntimeError("Renamed Website session could not be reloaded.")
         return gateway_session_view(updated)
+
+    def _find_owner_knowledge_ask_session(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        include_archived: bool,
+    ) -> SessionRecord | None:
+        record = self._session_repository.find_web_chat_session_by_alias_prefix(
+            owner_canonical_user_id=owner_canonical_user_id,
+            channel_name=DELIVERY_CHANNEL_WEBSITE,
+            chat_id=WEB_CHAT_CHAT_ID,
+            alias_prefix=KNOWLEDGE_ASK_THREAD_PREFIX,
+            include_archived=include_archived,
+        )
+        if record is None or not self._owner_allows(record, owner_canonical_user_id):
+            return None
+        return record
+
+    def _adopt_existing_knowledge_ask_session(
+        self,
+        existing: SessionRecord,
+        owner_canonical_user_id: str,
+    ) -> KnowledgeAskSessionResult:
+        if existing.status != "active":
+            if not self._owner_allows(existing, owner_canonical_user_id, action=PRIVATE_ACTION_UPDATE):
+                raise PermissionError("You cannot reopen another person's Knowledge Ask thread.")
+            self._session_repository.set_session_status(existing.session_key, "active")
+            self._session_repository.clear_session_hidden(existing.session_key)
+            reopened = self._session_repository.get_session(existing.session_key) or existing
+            LOGGER.info(
+                "Reopened archived Knowledge Ask thread. event=knowledge_ask_thread_reopened "
+                "person_id=%s session_key=%s",
+                owner_canonical_user_id,
+                reopened.session_key,
+            )
+            return KnowledgeAskSessionResult(
+                session=gateway_session_view(reopened),
+                created=False,
+                reopened=True,
+            )
+        return KnowledgeAskSessionResult(
+            session=gateway_session_view(existing),
+            created=False,
+            reopened=False,
+        )
+
+    def find_knowledge_ask_session(
+        self,
+        *,
+        owner_canonical_user_id: str,
+    ) -> GatewaySession | None:
+        """Find the signed-in person's active Knowledge Ask thread (read-only)."""
+
+        existing = self._find_owner_knowledge_ask_session(
+            owner_canonical_user_id=owner_canonical_user_id,
+            include_archived=False,
+        )
+        if existing is None:
+            return None
+        return gateway_session_view(existing)
+
+    def find_or_create_knowledge_ask_session(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        display_name: str | None = None,
+    ) -> KnowledgeAskSessionResult:
+        """Find, reopen if archived, or create the signed-in person's Knowledge Ask thread.
+
+        Searches across all of the owner's Web Chat sessions (including archived
+        ones and beyond the 100-thread list limit) by the ``Ask · Knowledge``
+        alias prefix, preserving the existing name even if the person's display
+        name changed since. When creating, names the thread
+        ``Ask · Knowledge · <display name>`` and appends a short person-derived
+        code only if that alias is already taken globally. Concurrent creates
+        that hit the unique alias constraint re-read and adopt the owner's
+        winning thread with zero orphan rows.
+        """
+
+        existing = self._find_owner_knowledge_ask_session(
+            owner_canonical_user_id=owner_canonical_user_id,
+            include_archived=True,
+        )
+        if existing is not None:
+            return self._adopt_existing_knowledge_ask_session(existing, owner_canonical_user_id)
+
+        route = GatewaySessionRoute(
+            channel_name=DELIVERY_CHANNEL_WEBSITE,
+            user_id=owner_canonical_user_id,
+            chat_id=WEB_CHAT_CHAT_ID,
+            thread_id=None,
+        )
+        clean_name = _clean_knowledge_ask_name(owner_canonical_user_id, display_name)
+        candidate_aliases = list(_knowledge_ask_alias_candidates(owner_canonical_user_id, display_name))
+        for _ in range(_KNOWLEDGE_ASK_RANDOM_FALLBACK_RETRIES):
+            candidate_aliases.append(
+                _format_knowledge_ask_alias(
+                    clean_name, secrets.token_hex(_KNOWLEDGE_ASK_RANDOM_CODE_BYTES)
+                )
+            )
+        for candidate in candidate_aliases:
+            taken = self._session_repository.get_session_by_alias(candidate)
+            if taken is not None:
+                if (
+                    taken.owner_canonical_user_id == owner_canonical_user_id
+                    and taken.channel_name == DELIVERY_CHANNEL_WEBSITE
+                    and taken.chat_id == WEB_CHAT_CHAT_ID
+                    and self._owner_allows(taken, owner_canonical_user_id)
+                ):
+                    return self._adopt_existing_knowledge_ask_session(taken, owner_canonical_user_id)
+                continue
+            try:
+                created = self._sessions.start_new_session(
+                    manager_agent_id=self._manager_agent_id,
+                    owner_canonical_user_id=owner_canonical_user_id,
+                    route=route,
+                    session_alias=candidate,
+                )
+            except SessionAliasAlreadyExistsError:
+                winner = self._find_owner_knowledge_ask_session(
+                    owner_canonical_user_id=owner_canonical_user_id,
+                    include_archived=True,
+                )
+                if winner is not None:
+                    return self._adopt_existing_knowledge_ask_session(
+                        winner, owner_canonical_user_id
+                    )
+                continue
+            LOGGER.info(
+                "Created Knowledge Ask thread. event=knowledge_ask_thread_created "
+                "person_id=%s session_key=%s",
+                owner_canonical_user_id,
+                created.session_key,
+            )
+            return KnowledgeAskSessionResult(
+                session=gateway_session_view(created),
+                created=True,
+                reopened=False,
+            )
+        raise GatewaySessionAliasConflict(KNOWLEDGE_ASK_THREAD_PREFIX)
 
     def get_web_chat_attachment(
         self,

@@ -13,7 +13,7 @@ import { renderMathToHtml } from "../markdown/sanitizer.mjs";
 import { renderSingleMermaidDiagram } from "../workspace/renderRuntime.mjs";
 import { CALLOUT_OPTIONS, CODE_LANGUAGES } from "./extensions.mjs";
 
-export const EditorThemeContext = createContext("paper");
+export const EditorThemeContext = createContext("light");
 
 /**
  * Renders LaTeX math for the editor's live previews using the same KaTeX
@@ -170,7 +170,7 @@ export function MermaidBlockNodeView({ node, updateAttributes, deleteNode }) {
   const [editing, setEditing] = useState(!attrSource.trim());
   const [svgHtml, setSvgHtml] = useState("");
   const [errorText, setErrorText] = useState("");
-  const theme = useContext(EditorThemeContext) || "paper";
+  const theme = useContext(EditorThemeContext) || "light";
   const hasRenderedRef = useRef(false);
   const prevThemeRef = useRef(theme);
 

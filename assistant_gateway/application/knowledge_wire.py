@@ -35,6 +35,7 @@ from custom_messages.contracts.control_v1 import (
     KnowledgeRevisionPayload,
 )
 from knowledge_base.text import slugify
+from visual_language.design import strip_front_matter
 
 # Fixed history texts for changes that need a reason (module docstring).
 ARCHIVE_REASON = "Archived on the Web Chat Knowledge page"
@@ -224,9 +225,11 @@ class _Views:
 
     def page(self, page: dict[str, Any]) -> KnowledgePageDetailPayload:
         shown_by = page.get("shown_by") or page["updated_by"]
+        raw_body = page["content"]["text"]
         return KnowledgePageDetailPayload(
             **self.summary(page).model_dump(),
-            body=page["content"]["text"],
+            body=raw_body,
+            display_body=strip_front_matter(raw_body),
             created_at_utc=page["created_at"],
             frozen_until_utc=page.get("frozen_until", ""),
             shown_revision=int(page.get("shown_revision", 0)),
@@ -252,11 +255,13 @@ class _Views:
     def contribution(self, contribution: dict[str, Any]) -> KnowledgeContributionPayload:
         content = contribution.get("content") or {}
         current = contribution.get("current")
+        raw_body = str(content.get("text", ""))
         return KnowledgeContributionPayload(
             contribution_id=contribution["contribution_id"], kind=contribution["kind"], page=contribution["page"],
             title=contribution["title"], page_type=contribution["page_type"],
             summary=contribution.get("summary", ""), tags=list(contribution.get("tags") or ()),
-            body=str(content.get("text", "")), change_summary=contribution.get("change_summary", ""),
+            body=raw_body, display_body=strip_front_matter(raw_body),
+            change_summary=contribution.get("change_summary", ""),
             base_revision=contribution["base_revision"], agent_type=contribution["author"]["agent_type"],
             created_at_utc=contribution["created_at"],
             review_flags=[KnowledgeReviewFlagPayload(**flag) for flag in contribution.get("review_flags") or ()],

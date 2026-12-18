@@ -29,6 +29,7 @@ import copy
 from datetime import datetime, timezone
 from functools import partial
 from http import HTTPStatus
+import json
 from pathlib import Path
 import re
 import threading
@@ -54,6 +55,11 @@ from assistant_gateway.interactive_apps.website_support import (
     parse_knowledge_asset_request,
 )
 from custom_messages.contracts.control_v1 import KnowledgePageDetailPayload
+from custom_messages.contracts.knowledge_view_v1 import (
+    KnowledgeView,
+    decode_knowledge_view,
+    encode_knowledge_view,
+)
 from knowledge_base.exporter import (
     ExportBundle,
     ExportFormat,
@@ -69,14 +75,19 @@ from knowledge_base.exporter import (
 from knowledge_base.text import slugify
 from tests.web_chat_browser_fixture import (
     DEFAULT_ASSET_ROOT,
+    OWNER,
+    STREAM_HEARTBEAT_SECONDS,
     WEB_CHAT_PREVIEW_CSRF_TOKEN,
     WebChatFixtureHandler,
     WebChatFixtureServer,
 )
 from ua_kernel import safe_open
 from ua_kernel.knowledge.vocabulary import KnowledgeSpace, OPEN_NOTES_READ_LIMIT, PageStatus
+from visual_language.design import DesignValidationError, strip_front_matter, validate_page_design
 
 KNOWLEDGE_PREFIX = "/api/web-chat/knowledge"
+ASK_THREAD_ROUTE = f"{KNOWLEDGE_PREFIX}/ask-thread"
+ASK_THREAD_ALIAS = "Ask · Knowledge · Preview User"
 
 _HOME_BODY = """\
 > [!NOTE] Editorial workspace
@@ -413,6 +424,7 @@ class KnowledgeFixtureState:
         return {
             **self._summary(space, name, page),
             "body": body,
+            "display_body": strip_front_matter(body),
             "created_at_utc": page.get("created_at_utc", "2026-09-30T10:00:00Z"),
             "frozen_until_utc": page.get("frozen_until_utc", ""),
             "shown_revision": shown_revision,
@@ -645,9 +657,9 @@ class KnowledgeFixtureState:
 
     def _contribution(self, proposal: dict[str, Any], full: bool) -> dict[str, Any]:
         if not full:
-            return {**proposal, "body": "", "current": None}
+            return {**proposal, "body": "", "display_body": "", "current": None}
         current = self._detail("team", proposal["page"]) if proposal["kind"] != "create" else None
-        return {**proposal, "current": current}
+        return {**proposal, "display_body": strip_front_matter(str(proposal.get("body") or "")), "current": current}
 
     def _proposal_answer(self, rest: list[str]) -> dict[str, Any] | None:
         if not rest:
@@ -742,6 +754,13 @@ class KnowledgeFixtureState:
                 },
             }
         new_body = str(body.get("body") or "")
+        try:
+            validate_page_design(new_body)
+        except DesignValidationError as exc:
+            return HTTPStatus.BAD_REQUEST, {
+                "status": "refused",
+                "error": {"code": "invalid", "message": str(exc)},
+            }
         now_iso = _utc_now_iso()
         store[slug] = {
             "title": title,
@@ -772,8 +791,15 @@ class KnowledgeFixtureState:
                 "error": {"code": "not_found", "message": "There is no such page in the preview."},
             }
         if action == "save":
-            next_rev = int(existing["revision"]) + 1
             new_body = str(body.get("body") if body.get("body") is not None else existing["body"])
+            try:
+                validate_page_design(new_body)
+            except DesignValidationError as exc:
+                return HTTPStatus.BAD_REQUEST, {
+                    "status": "refused",
+                    "error": {"code": "invalid", "message": str(exc)},
+                }
+            next_rev = int(existing["revision"]) + 1
             existing["title"] = str(body.get("title") or existing["title"])
             if body.get("summary") is not None:
                 existing["summary"] = str(body["summary"])
@@ -816,6 +842,57 @@ class KnowledgeFixtureState:
             "page": self._detail(space, slug),
             "review_flags": [],
         }
+
+    def can_read_page_revision(self, page_ref: str, revision: int) -> tuple[bool, dict[str, Any] | None]:
+        """Return whether ``team/<slug>`` or ``personal/<slug>`` at ``revision`` exists."""
+        if "/" not in page_ref:
+            return False, None
+        space, slug = page_ref.split("/", 1)
+        if space not in {"team", "personal"} or not slug:
+            return False, None
+        with self._lock:
+            store = self._space_store(space)
+            page = store.get(slug)
+            if page is None:
+                return False, None
+            current_rev = int(page["revision"])
+            if revision < 1 or revision > current_rev:
+                return False, None
+            detail = self._detail(space, slug, revision=revision)
+            return detail is not None, detail
+
+    def add_ask_proposal(self, *, space: str, page_slug: str, section_heading: str) -> dict[str, Any] | None:
+        """Create a new pending team-page contribution during an Ask conversation."""
+        if space != "team":
+            return None
+        with self._lock:
+            existing = self.team.get(page_slug)
+            if existing is None:
+                return None
+            seq = len(self.proposals) + 1
+            contrib_id = f"kb_contrib_ask_{page_slug}_{seq}"
+            proposal = {
+                "contribution_id": contrib_id,
+                "kind": "edit",
+                "page": page_slug,
+                "title": existing["title"],
+                "page_type": existing.get("page_type", "reference"),
+                "summary": existing.get("summary", ""),
+                "tags": list(existing.get("tags") or []),
+                "body": existing["body"]
+                + f"\n\n> [!NOTE] Suggested update ({section_heading or 'Overview'})\n> Clarified the step from Ask.\n",
+                "change_summary": (
+                    f"Clarified {section_heading} based on your Ask question."
+                    if section_heading
+                    else "Clarified this page based on your Ask question."
+                ),
+                "base_revision": int(existing["revision"]),
+                "agent_type": "TeamArchitect",
+                "created_at_utc": _utc_now_iso(),
+                "review_flags": [],
+            }
+            self.proposals.insert(0, proposal)
+            return copy.deepcopy(proposal)
 
     def answer_post(
         self, route: str, body: dict[str, Any]
@@ -873,17 +950,78 @@ def _approval(on: bool) -> dict[str, Any]:
     }
 
 
-def _approval(on: bool) -> dict[str, Any]:
-    """The Publishing without asking switch (assistant_gateway.knowledge_advance_approval)."""
+_ASK_WIRE_FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "knowledge_ask_wire.json"
+_ASK_WIRE_FIXTURE = json.loads(_ASK_WIRE_FIXTURE_PATH.read_text(encoding="utf-8"))
+_ASK_STORED_REPLY_TEMPLATE = str(_ASK_WIRE_FIXTURE["stored_reply_with_citation"]["content"])
 
-    return {
-        "available": True,
-        "on": on,
-        "yours": on,
-        "notice": "",
-        "description": "Pages agents write for you go straight onto the team's pages instead of waiting here. "
-        "Changes with private details still wait for you.",
-    }
+
+def _knowledge_citation_href(space: str, slug: str, section_slug: str) -> str:
+    return (
+        f"/knowledge?space={urllib_parse.quote(space, safe='')}"
+        f"&page={urllib_parse.quote(slug, safe='')}"
+        f"#{urllib_parse.quote(section_slug, safe='')}"
+    )
+
+
+def _build_ask_reply_text(
+    message: str,
+    view: KnowledgeView | None,
+    *,
+    created_proposal: dict[str, Any] | None,
+) -> str:
+    """Build a realistic TeamLead Ask reply using the shared wire fixture's page-qualified citation format."""
+    if view is None:
+        return f'Received your question: "{message}". Share your view if you want me to cite a specific section.'
+    space, slug = view.page.split("/", 1)
+    sec_label = view.section_heading or "Overview"
+    sec_slug = view.section_slug or "overview"
+    section_href = _knowledge_citation_href(space, slug, sec_slug)
+    if (space, slug) == ("team", "release-process"):
+        other_label, other_space, other_slug, other_sec = (
+            "On-call handbook",
+            "team",
+            "on-call-handbook",
+            "overview",
+        )
+    else:
+        other_label, other_space, other_slug, other_sec = (
+            "Release process",
+            "team",
+            "release-process",
+            "steps",
+        )
+    other_href = _knowledge_citation_href(other_space, other_slug, other_sec)
+    excerpt = (
+        view.selection.text[:140]
+        if view.selection is not None
+        else (view.blocks_in_view[0].label if view.blocks_in_view else sec_label)
+    )
+    # Reuse the tracked wire fixture's stored_reply_with_citation phrasing so the browser
+    # probe exercises the exact page-qualified link format TeamLead is told to send (C14, C50).
+    base_reply = (
+        _ASK_STORED_REPLY_TEMPLATE.replace(
+            "[Rollback steps](/knowledge?space=team&page=release-process#rollback-steps)",
+            f"[{sec_label}]({section_href})",
+        )
+        .replace("Run the rollback playbook before reopening writes.", excerpt)
+        .replace(
+            "[Escalation](/knowledge?space=team&page=oncall-guide#escalation)",
+            f"[{other_label}]({other_href})",
+        )
+    )
+    parts = [base_reply]
+    if view.selection is not None:
+        parts.append(
+            f"Confirmed `{view.page}` (r{view.revision}, {view.selection.char_count} selected chars)."
+        )
+    if created_proposal is not None:
+        parts.append(
+            f"I prepared a pending edit proposal (`{created_proposal['contribution_id']}`) "
+            f"for [{sec_label}]({section_href}) so you can review and publish it."
+        )
+    else:
+        parts.append("Ask me to suggest an edit if you want a pending proposal.")
+    return "\n\n".join(parts)
 
 
 # Header names the Web Chat fixture's ``end_headers`` already sends.
@@ -902,11 +1040,38 @@ class KnowledgeFixtureServer(WebChatFixtureServer):
     ) -> None:
         self.knowledge_bundle_dir = knowledge_bundle_dir
         self.knowledge_state = KnowledgeFixtureState()
+        self.ask_lock = threading.Lock()
+        self.ask_session: dict[str, Any] | None = None
+        self.ask_live_progress: dict[str, dict[str, Any]] = {}
+        self.ask_active_turns: dict[str, threading.Event] = {}
+        self.recorded_ask_requests: list[dict[str, Any]] = []
+        self._stream_cond = threading.Condition()
+        self._shutting_down = False
+        self._pending_timers: list[threading.Timer] = []
         super().__init__(server_address, handler_class)
+
+    def notify_stream_event(self) -> None:
+        with self._stream_cond:
+            self._stream_cond.notify_all()
+
+    def shutdown(self) -> None:
+        with self._stream_cond:
+            self._shutting_down = True
+            self._stream_cond.notify_all()
+        with self.ask_lock:
+            timers = list(self._pending_timers)
+            self._pending_timers.clear()
+            active_events = list(self.ask_active_turns.values())
+            self.ask_active_turns.clear()
+        for ev in active_events:
+            ev.set()
+        for timer in timers:
+            timer.cancel()
+        super().shutdown()
 
 
 class KnowledgeFixtureHandler(WebChatFixtureHandler):
-    """Adds the ``/knowledge`` workspace routes to the Web Chat fixture handler."""
+    """Adds the ``/knowledge`` workspace and Ask routes to the Web Chat fixture handler."""
 
     server: KnowledgeFixtureServer  # type: ignore[assignment]
 
@@ -918,6 +1083,34 @@ class KnowledgeFixtureHandler(WebChatFixtureHandler):
         if route.startswith(KNOWLEDGE_ASSETS_PREFIX + "/"):
             self._serve_workspace_asset(route)
             return
+        if route == ASK_THREAD_ROUTE:
+            self._handle_get_ask_thread()
+            return
+        if route.startswith("/api/web-chat/sessions/") and route.endswith("/messages"):
+            key = urllib_parse.unquote(
+                route.removeprefix("/api/web-chat/sessions/").removesuffix("/messages")
+            )
+            with self.server.ask_lock:
+                ask_key = self.server.ask_session["session_key"] if self.server.ask_session else ""
+                ask_msgs = (
+                    [m for m in self.server.web_chat_preview_messages if m.get("session_key") == ask_key]
+                    if ask_key and key == ask_key
+                    else None
+                )
+            if ask_msgs is not None:
+                if self._require_session():
+                    limit_raw = self._query_value("limit", "50")
+                    limit = int(limit_raw) if limit_raw.isdigit() else 50
+                    self._write_json(
+                        {
+                            "status": "ok",
+                            "messages": ask_msgs[-max(1, limit) :],
+                            "before_cursor": None,
+                            "has_more": len(ask_msgs) > limit,
+                            "event_cursor": self._event_cursor(),
+                        }
+                    )
+                return
         if route == KNOWLEDGE_PREFIX + "/export":
             self._write_knowledge_export()
             return
@@ -928,10 +1121,351 @@ class KnowledgeFixtureHandler(WebChatFixtureHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         route = urllib_parse.urlparse(self.path).path
+        if route == ASK_THREAD_ROUTE:
+            self._handle_ensure_ask_thread()
+            return
+        if route == "/api/web-chat/chat":
+            self._handle_knowledge_chat()
+            return
         if route.startswith(KNOWLEDGE_PREFIX + "/"):
             self._write_knowledge_change(route)
             return
         super().do_POST()
+
+    def _write_event_stream(self) -> None:
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        cursor = self._query_value("after")
+        try:
+            while not self.server._shutting_down:
+                with self.server.ask_lock:
+                    msgs = list(self.server.web_chat_preview_messages)
+                pos = (
+                    int(cursor.removeprefix("preview-stream:"))
+                    if cursor.startswith("preview-stream:")
+                    and cursor.removeprefix("preview-stream:").isdigit()
+                    else 0
+                )
+                page = {
+                    "status": "ok",
+                    "messages": msgs[min(len(msgs), pos) :],
+                    "next_cursor": f"preview-stream:{len(msgs)}",
+                    "has_more": False,
+                    **self._threads().live_states(datetime.now(timezone.utc)),
+                    "team_activity": {"members": self._members()},
+                    "transient_actions": [],
+                }
+                self.wfile.write(b"data: " + json.dumps(page, sort_keys=True).encode("utf-8") + b"\n\n")
+                self.wfile.flush()
+                cursor = str(page["next_cursor"])
+                with self.server._stream_cond:
+                    if self.server._shutting_down:
+                        return
+                    self.server._stream_cond.wait(timeout=STREAM_HEARTBEAT_SECONDS)
+        except ConnectionError:
+            return
+
+    def _write_live_progress(self, sample_key: str) -> None:
+        with self.server.ask_lock:
+            snap = copy.deepcopy(self.server.ask_live_progress.get(sample_key))
+        if snap is not None:
+            self._write_json(snap)
+            return
+        super()._write_live_progress(sample_key)
+
+    def _handle_get_ask_thread(self) -> None:
+        if not self._require_session():
+            return
+        with self.server.ask_lock:
+            existing = copy.deepcopy(self.server.ask_session)
+            if existing is not None and not self._threads().owns(existing["session_key"]):
+                existing = None
+        self._write_json(
+            {
+                "status": "ok",
+                "canonical_user_id": OWNER,
+                "session": existing,
+                "event_cursor": self._event_cursor(),
+            }
+        )
+
+    def _handle_ensure_ask_thread(self) -> None:
+        if not self._require_session():
+            return
+        if self.headers.get("X-UA-Permission-CSRF") != WEB_CHAT_PREVIEW_CSRF_TOKEN:
+            self._write_error(HTTPStatus.FORBIDDEN, "Missing or invalid permission CSRF token.")
+            return
+        with self.server.ask_lock:
+            existing = self.server.ask_session
+            created = False
+            reopened = False
+            if existing is None or not self._threads().owns(existing["session_key"]):
+                now = datetime.now(timezone.utc)
+                created_row = self._threads().new_thread(now)
+                ask_key = str(created_row["session_key"])
+                self._threads().rename(ask_key, ASK_THREAD_ALIAS)
+                existing = {
+                    "session_key": ask_key,
+                    "session_alias": ASK_THREAD_ALIAS,
+                    "conversation_id": created_row["conversation_id"],
+                    "updated_at": created_row["updated_at"],
+                    "parallel_thread": created_row["parallel_thread"],
+                }
+                self.server.ask_session = existing
+                created = True
+            session_copy = copy.deepcopy(existing)
+        self._write_json(
+            {
+                "status": "ok",
+                "canonical_user_id": OWNER,
+                "session": session_copy,
+                "created": created,
+                "reopened": reopened,
+                "event_cursor": self._event_cursor(),
+            },
+            status=HTTPStatus.CREATED if created else HTTPStatus.OK,
+        )
+
+    def _handle_knowledge_chat(self) -> None:
+        if not self._require_session():
+            return
+        payload = self._read_json()
+        if payload is None:
+            return
+        message = str(payload.get("message") or "").strip()
+        if not message:
+            self._write_json(
+                {"status": "error", "message": "message is required."},
+                status=HTTPStatus.BAD_REQUEST,
+            )
+            return
+
+        raw_view = payload.get("knowledge_view")
+        validated_view: KnowledgeView | None = None
+        if raw_view is not None:
+            if not isinstance(raw_view, dict):
+                self._write_error(HTTPStatus.BAD_REQUEST, "knowledge_view must be a JSON object.")
+                return
+            try:
+                validated_view = decode_knowledge_view(raw_view)
+            except Exception as exc:
+                self._write_error(HTTPStatus.BAD_REQUEST, f"Invalid knowledge_view: {exc}")
+                return
+            readable, _ = self.server.knowledge_state.can_read_page_revision(
+                validated_view.page, validated_view.revision
+            )
+            if not readable:
+                self._write_error(
+                    HTTPStatus.NOT_FOUND,
+                    f"Page {validated_view.page} at revision {validated_view.revision} was not found.",
+                )
+                return
+
+        simulate_timeout = "[simulate-timeout]" in message
+        simulate_slow = "[simulate-slow]" in message
+        turn_delay = 1.4 if simulate_slow else (0.45 if simulate_timeout else 0.35)
+
+        requested_key = str(payload.get("session_key") or "").strip()
+        is_guidance = False
+        turn_done: threading.Event | None = None
+        with self.server.ask_lock:
+            ask_session = copy.deepcopy(self.server.ask_session)
+            is_ask_thread = bool(ask_session and requested_key == ask_session["session_key"])
+            session_key = requested_key or (
+                ask_session["session_key"] if ask_session else "website:web-chat:dev"
+            )
+            conversation_id = (
+                str(ask_session["conversation_id"])
+                if is_ask_thread and ask_session
+                else "conversation_" + session_key.rsplit(":", 1)[-1]
+            )
+            cid = str(payload.get("client_request_id") or f"preview-ask-{len(self.server.web_chat_preview_messages) + 1}")
+            now_iso = datetime.now(timezone.utc).isoformat()
+            seq = len(self.server.web_chat_preview_messages) + 1
+            user_msg = {
+                "schema_version": 1,
+                "message_id": f"{cid}:user",
+                "client_request_id": cid,
+                "session_key": session_key,
+                "conversation_id": conversation_id,
+                "session_sequence": seq,
+                "event_sequence": seq,
+                "role": "user",
+                "content": message,
+                "message_type": "user_message",
+                "message_level": "normal",
+                "correlation_id": cid,
+                "attachments": [],
+                "delivery_status": "delivered",
+                "created_at_utc": now_iso,
+            }
+            self.server.web_chat_preview_messages.append(user_msg)
+            sample = self._threads()._samples.get(session_key)
+            if sample is not None:
+                sample.turns.append(("user", message, 0))
+                self._threads()._refresh(sample)
+            encoded_view = encode_knowledge_view(validated_view) if validated_view is not None else None
+            self.server.recorded_ask_requests.append(
+                {
+                    "session_key": session_key,
+                    "message": message,
+                    "client_request_id": cid,
+                    "knowledge_view": encoded_view,
+                }
+            )
+            existing_turn = self.server.ask_active_turns.get(session_key)
+            if existing_turn is not None and not existing_turn.is_set():
+                # F1: Mid-turn follow-up guidance while the first POST is still blocked.
+                is_guidance = True
+                ack_seq = len(self.server.web_chat_preview_messages) + 1
+                guidance_ack = {
+                    "schema_version": 1,
+                    "message_id": f"{cid}:guidance-ack",
+                    "client_request_id": None,
+                    "session_key": session_key,
+                    "conversation_id": conversation_id,
+                    "session_sequence": ack_seq,
+                    "event_sequence": ack_seq,
+                    "role": "system",
+                    "content": "Guidance forwarded to Team lead.",
+                    "message_type": "guidance",
+                    "message_level": "normal",
+                    "correlation_id": cid,
+                    "attachments": [],
+                    "delivery_status": "delivered",
+                    "created_at_utc": now_iso,
+                }
+                self.server.web_chat_preview_messages.append(guidance_ack)
+                event_cursor = f"preview-stream:{len(self.server.web_chat_preview_messages)}"
+            else:
+                turn_done = threading.Event()
+                self.server.ask_active_turns[session_key] = turn_done
+                step_summary = (
+                    f"Reading {validated_view.page} (r{validated_view.revision})."
+                    if validated_view is not None
+                    else "Reading your Knowledge Base."
+                )
+                self.server.ask_live_progress[session_key] = {
+                    "status": "ok",
+                    "active": True,
+                    "session_key": session_key,
+                    "conversation_id": conversation_id,
+                    "top_level_task_id": f"task-{cid}",
+                    "stage": "running",
+                    "delegated_total": 0,
+                    "delegated_responded": 0,
+                    "source": "live",
+                    "steps": [
+                        {
+                            "id": f"{cid}:step-1",
+                            "kind": "step",
+                            "activity_type": "tool_phase",
+                            "stage": "running",
+                            "summary": step_summary,
+                            "created_at": now_iso,
+                        }
+                    ],
+                }
+                event_cursor = f"preview-stream:{len(self.server.web_chat_preview_messages)}"
+
+        self.server.notify_stream_event()
+
+        if is_guidance:
+            response_payload: dict[str, Any] = {
+                "status": "ok",
+                "session_key": session_key,
+                "conversation_id": conversation_id,
+                "messages": [user_msg, guidance_ack],
+                "event_cursor": event_cursor,
+                "knowledge_view_sent": validated_view is not None,
+            }
+            if encoded_view is not None:
+                response_payload["knowledge_view"] = encoded_view
+            self._write_json(response_payload)
+            return
+
+        reply_holder: list[dict[str, Any]] = []
+        assert turn_done is not None
+
+        def _deliver_reply() -> None:
+            try:
+                if self.server._shutting_down:
+                    return
+                created_proposal: dict[str, Any] | None = None
+                lowered = message.lower()
+                if validated_view is not None and ("suggest" in lowered or "propose" in lowered):
+                    space_name, slug = validated_view.page.split("/", 1)
+                    created_proposal = self.server.knowledge_state.add_ask_proposal(
+                        space=space_name,
+                        page_slug=slug,
+                        section_heading=validated_view.section_heading or "",
+                    )
+                reply_text = _build_ask_reply_text(
+                    message,
+                    validated_view,
+                    created_proposal=created_proposal,
+                )
+                reply_iso = datetime.now(timezone.utc).isoformat()
+                with self.server.ask_lock:
+                    reply_seq = len(self.server.web_chat_preview_messages) + 1
+                    reply_msg = {
+                        "schema_version": 1,
+                        "message_id": f"{cid}:reply",
+                        "client_request_id": None,
+                        "session_key": session_key,
+                        "conversation_id": conversation_id,
+                        "session_sequence": reply_seq,
+                        "event_sequence": reply_seq,
+                        "role": "assistant",
+                        "content": reply_text,
+                        "message_type": "assistant_message",
+                        "message_level": "normal",
+                        "correlation_id": cid,
+                        "attachments": [],
+                        "delivery_status": "delivered",
+                        "created_at_utc": reply_iso,
+                    }
+                    self.server.web_chat_preview_messages.append(reply_msg)
+                    reply_holder.append(reply_msg)
+                    sample_inner = self._threads()._samples.get(session_key)
+                    if sample_inner is not None:
+                        sample_inner.turns.append(("assistant", reply_text, 0))
+                        self._threads()._refresh(sample_inner)
+                    self.server.ask_live_progress.pop(session_key, None)
+                    if self.server.ask_active_turns.get(session_key) is turn_done:
+                        self.server.ask_active_turns.pop(session_key, None)
+                self.server.notify_stream_event()
+            finally:
+                turn_done.set()
+
+        timer = threading.Timer(turn_delay, _deliver_reply)
+        timer.daemon = True
+        with self.server.ask_lock:
+            self.server._pending_timers.append(timer)
+        timer.start()
+
+        if simulate_timeout:
+            # F1: Match real gateway HTTP 504 after accepting and dispatching the task.
+            self._write_error(HTTPStatus.GATEWAY_TIMEOUT, "Timed out waiting for Team lead response.")
+            return
+
+        # F1: Hold POST /api/web-chat/chat open until Team lead finishes (matching real gateway).
+        turn_done.wait(timeout=max(5.0, turn_delay + 4.0))
+        with self.server.ask_lock:
+            final_cursor = f"preview-stream:{len(self.server.web_chat_preview_messages)}"
+        returned_messages = [user_msg] + reply_holder
+        response_payload = {
+            "status": "ok",
+            "session_key": session_key,
+            "conversation_id": conversation_id,
+            "messages": returned_messages,
+            "event_cursor": final_cursor,
+            "knowledge_view_sent": validated_view is not None,
+        }
+        if encoded_view is not None:
+            response_payload["knowledge_view"] = encoded_view
+        self._write_json(response_payload)
 
     def _send_headers(self, headers: dict[str, str]) -> None:
         for key, value in headers.items():

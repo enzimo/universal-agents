@@ -1,6 +1,6 @@
 """Code-built, content-fenced steering context assembler for the TeamLead steering turn (Phase 4 Step 5, 11A.4).
 
-Every untrusted text field (person steering, ``replied_message``, worker ``task.account``
+Every untrusted text field (person steering, ``replied_message``, ``knowledge_view``, worker ``task.account``
 notes/steps, original subtask instructions, and request intent text) is rendered inside
 content fences via ``render_fenced_message_content`` so worker or user content can never
 spoof runtime instructions.
@@ -16,14 +16,19 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Collection, Mapping, Optional, Sequence
 
+from custom_agents.prompt_context_sanitization import render_knowledge_view_lines
 from custom_agents.protocol1_control_work import get_team_custody_repository
 from custom_agents.verified_sender import (
     render_fenced_message_content,
     sanitize_single_line_metadata,
 )
 from custom_agents.work_ledger import LABEL_KIND_SUBTASK, WorkLedger
+from custom_messages.contracts.knowledge_view_v1 import (
+    KnowledgeViewValidationError,
+    decode_knowledge_view,
+)
 from storage.team_custody_repository import TeamCustodyRepository
 from storage.team_steering_sql import (
     RequestIntentRecord,
@@ -61,7 +66,12 @@ def _work_ledger_for_lead(agent: Any) -> Optional[WorkLedger]:
     return WorkLedger(repository=repo, team_id=team_id, owner_agent_id=agent_id, logger=_LOGGER)
 
 
-def _render_session_block(session: SteeringSessionRecord, index: int) -> list[str]:
+def _render_session_block(
+    session: SteeringSessionRecord,
+    index: int,
+    *,
+    view_already_rendered: bool = False,
+) -> list[str]:
     lines = [
         f"--- Open Steering Session #{index} ---",
         f"- person_steering_id: {session.person_steering_id}",
@@ -81,6 +91,25 @@ def _render_session_block(session: SteeringSessionRecord, index: int) -> list[st
         lines.append(
             render_fenced_message_content(str(replied.get("text") or ""), label="REPLIED MESSAGE")
         )
+    raw_view = _loads_json_opt(session.knowledge_view_json)
+    if isinstance(raw_view, Mapping):
+        try:
+            decoded_view = decode_knowledge_view(raw_view)
+        except KnowledgeViewValidationError:
+            _LOGGER.warning(
+                "Skipping invalid persisted knowledge_view on steering session. "
+                "event=lead_steering_context_invalid_knowledge_view person_steering_id=%s",
+                session.person_steering_id,
+            )
+            decoded_view = None
+        if decoded_view is not None:
+            if view_already_rendered:
+                lines.append(
+                    f"- knowledge_view: page={decoded_view.page}, revision={decoded_view.revision} "
+                    "(see the guidance above)"
+                )
+            else:
+                lines.extend(render_knowledge_view_lines(decoded_view, subject="steering"))
     attachments = _loads_json_opt(session.attachments_json)
     if isinstance(attachments, list) and attachments:
         lines.append(f"- attachments ({len(attachments)}):")
@@ -334,6 +363,7 @@ def build_lead_steering_context(
     targets_by_session: Optional[Mapping[str, Sequence[SteeringTargetRecord]]] = None,
     intent_record: Optional[RequestIntentRecord] = None,
     task_info: Any = None,
+    rendered_view_session_ids: Optional[Collection[str]] = None,
 ) -> Optional[str]:
     """Assemble the code-built fenced steering review context for ``root_task_id`` (11A.4).
 
@@ -430,8 +460,15 @@ def build_lead_steering_context(
         "",
         f"## 1. Open Steering Sessions ({len(open_sessions)})",
     ]
+    rendered_ids = frozenset(rendered_view_session_ids or ())
     for idx, session in enumerate(open_sessions, start=1):
-        sections.extend(_render_session_block(session, idx))
+        sections.extend(
+            _render_session_block(
+                session,
+                idx,
+                view_already_rendered=session.person_steering_id in rendered_ids,
+            )
+        )
 
     sections.extend(
         [

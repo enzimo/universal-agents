@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { THEMES } from "../workspace/preferences.mjs";
+import { APPEARANCE_MODES, READING_WIDTHS } from "../workspace/preferences.mjs";
 
 export function CommandPalette({
   open,
   space,
   prefs,
+  systemHighContrast = false,
   apiClient,
   onClose,
   onOpenPage,
@@ -82,24 +83,46 @@ export function CommandPalette({
       { id: "new-page", label: "New page", hint: "Create", run: () => onNewPage() },
       { id: "view-health", label: "Open Wiki Health", hint: "View", run: () => onSelectView("health") },
       { id: "view-proposals", label: "Open My Proposals", hint: "View", run: () => onSelectView("proposals") },
-      ...THEMES.map(t => ({
-        id: `theme-${t.id}`,
-        label: `Switch theme: ${t.label}`,
-        hint: prefs.theme === t.id ? "Active" : "Theme",
-        run: () => onUpdatePrefs({ ...prefs, theme: t.id }),
+      ...APPEARANCE_MODES.map(m => ({
+        id: `mode-${m.id}`,
+        label: `Appearance: ${m.label}`,
+        hint: prefs.mode === m.id ? "Active" : "Appearance",
+        run: () => onUpdatePrefs({ ...prefs, mode: m.id }),
+      })),
+      ...READING_WIDTHS.map(w => ({
+        id: `width-${w.id}`,
+        label: `Reading width: ${w.label}`,
+        hint: prefs.width === w.id ? "Active" : "Width",
+        run: () => onUpdatePrefs({ ...prefs, width: w.id }),
       })),
       {
-        id: "toggle-font",
-        label: `Switch font to ${prefs.font === "sans" ? "Serif" : "Sans"}`,
-        hint: "Typography",
-        run: () => onUpdatePrefs({ ...prefs, font: prefs.font === "sans" ? "serif" : "sans" }),
+        id: "toggle-sidebar",
+        label: prefs.sidebar ? "Hide sidebar" : "Show sidebar",
+        hint: "[",
+        run: () => onUpdatePrefs({ ...prefs, sidebar: !prefs.sidebar }),
       },
       {
-        id: "toggle-width",
-        label: `Switch reading width to ${prefs.width === "normal" ? "Wide" : "Normal"}`,
+        id: "toggle-rail",
+        label: prefs.rail ? "Hide contents & margin notes" : "Show contents & margin notes",
         hint: "Layout",
-        run: () => onUpdatePrefs({ ...prefs, width: prefs.width === "normal" ? "wide" : "normal" }),
+        run: () => onUpdatePrefs({ ...prefs, rail: !prefs.rail }),
       },
+      {
+        id: "toggle-designs",
+        label: prefs.designs ? "Turn page designs off" : "Turn page designs on",
+        hint: "Reading",
+        run: () => onUpdatePrefs({ ...prefs, designs: !prefs.designs }),
+      },
+      ...(systemHighContrast
+        ? []
+        : [
+            {
+              id: "toggle-high-contrast",
+              label: prefs.highContrast ? "Turn high contrast off" : "Turn high contrast on",
+              hint: "Accessibility",
+              run: () => onUpdatePrefs({ ...prefs, highContrast: !prefs.highContrast }),
+            },
+          ]),
       {
         id: "export-md",
         label: "Export Markdown Vault (.zip)",
@@ -114,7 +137,7 @@ export function CommandPalette({
       },
     ];
     return q ? base.filter(a => a.label.toLowerCase().includes(q)) : base;
-  }, [query, prefs, space, onNewPage, onSelectView, onUpdatePrefs, onDownloadExport]);
+  }, [query, prefs, systemHighContrast, space, onNewPage, onSelectView, onUpdatePrefs, onDownloadExport]);
 
   const entries = useMemo(() => {
     const pageItems = results.map(p => ({

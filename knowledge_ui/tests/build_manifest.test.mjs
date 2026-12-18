@@ -32,6 +32,39 @@ test("vite build into a custom --outDir leaves knowledge_ui/bundle-manifest.json
       fs.existsSync(path.join(tmpDir, "THIRD_PARTY_LICENSES.txt")),
       "custom outDir should emit THIRD_PARTY_LICENSES.txt",
     );
+    const cssText = fs.readFileSync(path.join(tmpDir, "assets", "knowledge-app.css"), "utf8");
+    assert.match(
+      cssText,
+      /\[data-vl-style=(?:"blueprint"|blueprint)\]/,
+      "emitted CSS should include visual-language style rules",
+    );
+    assert.match(
+      cssText,
+      /\[data-vl-component=(?:"callout"|callout)\]/,
+      "emitted CSS should include visual-language component rules",
+    );
+    assert.doesNotMatch(
+      cssText,
+      /url\([^)]*\.(?:woff|ttf)(?:[?#][^)]*)?\)/i,
+      "emitted CSS must have zero legacy .woff/.ttf URLs",
+    );
+    const fontRefs = Array.from(
+      new Set(Array.from(cssText.matchAll(/\/knowledge-assets\/[^"')]+?\.woff2/g), m => m[0])),
+    ).sort();
+    assert.equal(fontRefs.length, 30, `expected 20 KaTeX + 10 visual-language woff2 fonts, got ${fontRefs.length}`);
+    for (const ref of fontRefs) {
+      const rel = ref.replace(/^\/knowledge-assets\//, "");
+      assert.ok(fs.existsSync(path.join(tmpDir, rel)), `emitted font missing: ${rel}`);
+    }
+    const licensesText = fs.readFileSync(path.join(tmpDir, "THIRD_PARTY_LICENSES.txt"), "utf8");
+    assert.ok(
+      licensesText.includes("@fontsource-variable/inter"),
+      "THIRD_PARTY_LICENSES.txt should include visual-language font OFL notices",
+    );
+    assert.ok(
+      licensesText.includes("SIL OPEN FONT LICENSE Version 1.1"),
+      "THIRD_PARTY_LICENSES.txt should include full SIL OFL 1.1 text",
+    );
     const afterBytes = fs.readFileSync(MANIFEST_PATH);
     const afterMtimeMs = fs.statSync(MANIFEST_PATH).mtimeMs;
     assert.ok(beforeBytes.equals(afterBytes), "tracked bundle-manifest.json contents must not change");

@@ -1,0 +1,1367 @@
+/* ============================================================================
+   Universal Agents — Shared Visual Language Stylesheet
+   Consumed by both `/knowledge` (via Vite) and generated sites (`/docs/assets/`).
+   All fonts are bundled locally under `./fonts/`; zero external requests.
+   ============================================================================ */
+
+/* ---------------- Bundled local typefaces (SIL OFL 1.1) ---------------- */
+@font-face {
+  font-family: "Inter";
+  src: url("./fonts/inter-latin-wght-normal.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Inter";
+  src: url("./fonts/inter-latin-wght-italic.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: italic;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Fraunces";
+  src: url("./fonts/fraunces-latin-full-normal.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Fraunces";
+  src: url("./fonts/fraunces-latin-full-italic.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: italic;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Newsreader";
+  src: url("./fonts/newsreader-latin-wght-normal.woff2") format("woff2");
+  font-weight: 200 800;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Newsreader";
+  src: url("./fonts/newsreader-latin-wght-italic.woff2") format("woff2");
+  font-weight: 200 800;
+  font-style: italic;
+  font-display: swap;
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("./fonts/jetbrains-mono-latin-wght-normal.woff2") format("woff2");
+  font-weight: 100 800;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Instrument Serif";
+  src: url("./fonts/instrument-serif-latin-400-normal.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Instrument Serif";
+  src: url("./fonts/instrument-serif-latin-400-italic.woff2") format("woff2");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Space Grotesk";
+  src: url("./fonts/space-grotesk-latin-wght-normal.woff2") format("woff2");
+  font-weight: 300 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+/* ---------------- Fallback tokens when no [data-vl-style] is set (C17, C26) ---------------- */
+/* Zero-specificity :where(:root) yields to every style block and derives light/dark
+   component surfaces from the host page's variables (generated site or /knowledge).
+   IMPORTANT cycle-avoidance invariant (C26): html:root[data-vl-style] maps host site
+   variables (--paper, --ink, --muted, etc.) back to --vl-* tokens. Every --vl-* token
+   defined here MUST also be defined with a non-host-referencing value in the base
+   [data-vl-style] block below, or designed sites would form a CSS custom-property
+   cycle and lose those colours. Enforced by tests/test_visual_language.py. */
+:where(:root) {
+  --vl-ui: var(--kb-font-sans, "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  --vl-mono: var(--kb-font-mono, "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace);
+  --vl-f-display: var(--kb-font-sans, "Inter", system-ui, sans-serif);
+  --vl-f-body: var(--kb-font-sans, "Inter", system-ui, sans-serif);
+  --vl-bg: var(--paper, var(--kb-bg, #fbfaf7));
+  --vl-surface: var(--panel, var(--kb-surface, #ffffff));
+  --vl-ink: var(--ink, var(--kb-ink, #1b1a17));
+  --vl-muted: var(--muted, var(--kb-ink-muted, #625e55));
+  --vl-rule: var(--line, var(--kb-border, #e4e0d6));
+  --vl-rule-strong: var(--line, var(--kb-border-strong, #c9c3b5));
+  --vl-red: var(--kb-danger, #c2410c);
+  --vl-code-bg: var(--panel-soft, var(--kb-code-bg, #f3f1eb));
+  --vl-code-ink: var(--vl-ink);
+  --vl-acc: var(--accent, var(--kb-accent, #5b5bd6));
+  --vl-on-acc: #ffffff;
+  --vl-link: var(--accent-strong, var(--kb-accent, var(--vl-acc)));
+  --vl-radius: 12px;
+}
+
+/* ---------------- Base visual-language defaults ---------------- */
+[data-vl-style] {
+  --vl-ui: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --vl-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --vl-f-display: "Fraunces", Georgia, serif;
+  --vl-f-body: "Newsreader", Georgia, serif;
+  --vl-bg: #fbfaf7;
+  --vl-surface: #ffffff;
+  --vl-ink: #1b1a17;
+  --vl-muted: #6b675e;
+  --vl-rule: #e9e5dc;
+  --vl-rule-strong: #cfc9bb;
+  --vl-red: #c2410c;
+  --vl-code-bg: #16171b;
+  --vl-code-ink: #e6e4dc;
+  --vl-acc: #5b5bd6;
+  --vl-on-acc: #ffffff;
+  --vl-link: color-mix(in oklab, var(--vl-acc) 78%, var(--vl-ink));
+  --vl-measure: 72ch;
+  --vl-layout-max: 1240px;
+  --vl-body-size: 19px;
+  --vl-display-scale: 1;
+  --vl-display-weight: 600;
+  --vl-h2-weight: 600;
+  --vl-display-fvs: normal;
+  --vl-lede-style: italic;
+  --vl-num-display: none;
+  --vl-canvas-pattern: none;
+  --vl-canvas-pattern-size: auto;
+  --vl-canvas-attach: local;
+  --vl-radius: 14px;
+}
+
+/* ============================================================================
+   11 STYLES — light and dark versions keyed on [data-color-mode="dark"]
+   and prefers-color-scheme when [data-color-mode="system"]
+   ============================================================================ */
+
+/* 1. Studio */
+[data-vl-style="studio"] {
+  --vl-bg: #fbfaf7;
+  --vl-surface: #ffffff;
+  --vl-ink: #1b1a17;
+  --vl-muted: #6b675e;
+  --vl-rule: #e9e5dc;
+  --vl-rule-strong: #cfc9bb;
+  --vl-red: #c2410c;
+  --vl-code-bg: #16171b;
+  --vl-code-ink: #e6e4dc;
+}
+:is([data-color-mode="dark"] [data-vl-style="studio"], [data-color-mode="dark"][data-vl-style="studio"]) {
+  --vl-bg: #111215;
+  --vl-surface: #181a1e;
+  --vl-ink: #eceae4;
+  --vl-muted: #a19e95;
+  --vl-rule: #26282e;
+  --vl-rule-strong: #3a3d45;
+  --vl-red: #fb8a6a;
+  --vl-code-bg: #0b0c0e;
+}
+
+/* 2. Editorial */
+[data-vl-style="editorial"] {
+  --vl-bg: #f5efe4;
+  --vl-surface: #fbf7ef;
+  --vl-ink: #15120e;
+  --vl-muted: #6a6155;
+  --vl-rule: #ddd3c2;
+  --vl-rule-strong: #b8ab95;
+  --vl-red: #b42318;
+  --vl-code-bg: #1c1915;
+  --vl-code-ink: #efe8da;
+  --vl-lede-style: normal;
+  --vl-num-display: inline;
+  --vl-radius: 0px;
+}
+:is([data-color-mode="dark"] [data-vl-style="editorial"], [data-color-mode="dark"][data-vl-style="editorial"]) {
+  --vl-bg: #16130f;
+  --vl-surface: #1e1a15;
+  --vl-ink: #f1eadc;
+  --vl-muted: #ab9f8c;
+  --vl-rule: #332c23;
+  --vl-rule-strong: #4b4135;
+  --vl-red: #f0866e;
+}
+
+/* 3. Blueprint (light whiteprint / dark navy) */
+[data-vl-style="blueprint"] {
+  --vl-bg: #f2f6fb;
+  --vl-surface: #ffffff;
+  --vl-ink: #0d2847;
+  --vl-muted: #4f6d92;
+  --vl-rule: rgba(13, 40, 71, 0.14);
+  --vl-rule-strong: rgba(13, 40, 71, 0.38);
+  --vl-red: #c2410c;
+  --vl-code-bg: #0d2847;
+  --vl-code-ink: #dcebff;
+  --vl-num-display: inline;
+  --vl-lede-style: normal;
+  --vl-radius: 3px;
+  --vl-grid-a: rgba(40, 100, 180, 0.075);
+  --vl-grid-b: rgba(40, 100, 180, 0.15);
+  --vl-canvas-pattern:
+    linear-gradient(var(--vl-grid-a) 1px, transparent 1px),
+    linear-gradient(90deg, var(--vl-grid-a) 1px, transparent 1px),
+    linear-gradient(var(--vl-grid-b) 1px, transparent 1px),
+    linear-gradient(90deg, var(--vl-grid-b) 1px, transparent 1px);
+  --vl-canvas-pattern-size: 24px 24px, 24px 24px, 120px 120px, 120px 120px;
+}
+:is([data-color-mode="dark"] [data-vl-style="blueprint"], [data-color-mode="dark"][data-vl-style="blueprint"]) {
+  --vl-bg: #0b1c33;
+  --vl-surface: #0f2540;
+  --vl-ink: #dcebff;
+  --vl-muted: #87a6cb;
+  --vl-rule: rgba(140, 195, 255, 0.2);
+  --vl-rule-strong: rgba(140, 195, 255, 0.45);
+  --vl-red: #ff8f7a;
+  --vl-code-bg: #071426;
+  --vl-code-ink: #cfe3ff;
+  --vl-grid-a: rgba(120, 180, 255, 0.07);
+  --vl-grid-b: rgba(120, 180, 255, 0.13);
+}
+
+/* 4. Field notes */
+[data-vl-style="fieldnotes"] {
+  --vl-bg: #f2ebdc;
+  --vl-surface: #fbf6ea;
+  --vl-ink: #2b261e;
+  --vl-muted: #71675a;
+  --vl-rule: #dccfb6;
+  --vl-rule-strong: #b9a98a;
+  --vl-red: #b4441e;
+  --vl-code-bg: #2b261e;
+  --vl-code-ink: #f2ebdc;
+  --vl-radius: 4px;
+  --vl-canvas-pattern: radial-gradient(rgba(80, 60, 30, 0.16) 1px, transparent 1.3px);
+  --vl-canvas-pattern-size: 22px 22px;
+}
+:is([data-color-mode="dark"] [data-vl-style="fieldnotes"], [data-color-mode="dark"][data-vl-style="fieldnotes"]) {
+  --vl-bg: #1b1914;
+  --vl-surface: #232019;
+  --vl-ink: #ece4d3;
+  --vl-muted: #a79c88;
+  --vl-rule: #3a3428;
+  --vl-rule-strong: #5a503e;
+  --vl-red: #ef9068;
+  --vl-code-bg: #0f0e0b;
+  --vl-canvas-pattern: radial-gradient(rgba(255, 240, 200, 0.08) 1px, transparent 1.3px);
+}
+
+/* 5. Dossier */
+[data-vl-style="dossier"] {
+  --vl-bg: #f3f3f0;
+  --vl-surface: #ffffff;
+  --vl-ink: #121315;
+  --vl-muted: #64645e;
+  --vl-rule: #e1e1dc;
+  --vl-rule-strong: #c4c4bd;
+  --vl-red: #b82f09;
+  --vl-code-bg: #121315;
+  --vl-code-ink: #e6e6e0;
+  --vl-lede-style: normal;
+  --vl-radius: 12px;
+}
+:is([data-color-mode="dark"] [data-vl-style="dossier"], [data-color-mode="dark"][data-vl-style="dossier"]) {
+  --vl-bg: #0e0f11;
+  --vl-surface: #16171a;
+  --vl-ink: #f2f2ee;
+  --vl-muted: #93938c;
+  --vl-rule: #26272b;
+  --vl-rule-strong: #3a3b40;
+  --vl-red: #ff7a6b;
+  --vl-code-bg: #08090a;
+}
+
+/* 6. Atlas */
+[data-vl-style="atlas"] {
+  --vl-bg: #ffffff;
+  --vl-surface: #f8f9fa;
+  --vl-ink: #202122;
+  --vl-muted: #54595d;
+  --vl-rule: #c8ccd1;
+  --vl-rule-strong: #a2a9b1;
+  --vl-red: #b82424;
+  --vl-code-bg: #f8f9fa;
+  --vl-code-ink: #202122;
+  --vl-lede-style: normal;
+  --vl-radius: 2px;
+}
+:is([data-color-mode="dark"] [data-vl-style="atlas"], [data-color-mode="dark"][data-vl-style="atlas"]) {
+  --vl-bg: #101418;
+  --vl-surface: #1b1f24;
+  --vl-ink: #eaecf0;
+  --vl-muted: #a2a9b1;
+  --vl-rule: #3a3f45;
+  --vl-rule-strong: #545a61;
+  --vl-red: #fd7865;
+  --vl-code-bg: #1b1f24;
+  --vl-code-ink: #eaecf0;
+}
+
+/* 7. Journal */
+[data-vl-style="journal"] {
+  --vl-bg: #fdfcf9;
+  --vl-surface: #f6f4ee;
+  --vl-ink: #16140f;
+  --vl-muted: #5f5a50;
+  --vl-rule: #dedad0;
+  --vl-rule-strong: #16140f;
+  --vl-red: #a4161a;
+  --vl-code-bg: #f4f2ec;
+  --vl-code-ink: #16140f;
+  --vl-lede-style: normal;
+  --vl-radius: 0px;
+}
+:is([data-color-mode="dark"] [data-vl-style="journal"], [data-color-mode="dark"][data-vl-style="journal"]) {
+  --vl-bg: #141311;
+  --vl-surface: #1c1b18;
+  --vl-ink: #ebe7dd;
+  --vl-muted: #a59f92;
+  --vl-rule: #33302a;
+  --vl-rule-strong: #ebe7dd;
+  --vl-red: #f28b82;
+  --vl-code-bg: #1c1b18;
+  --vl-code-ink: #ebe7dd;
+}
+
+/* 8. Gazette */
+[data-vl-style="gazette"] {
+  --vl-bg: #f4f1ea;
+  --vl-surface: #ebe7dc;
+  --vl-ink: #121110;
+  --vl-muted: #55514a;
+  --vl-rule: #c9c3b6;
+  --vl-rule-strong: #121110;
+  --vl-red: #a4161a;
+  --vl-code-bg: #121110;
+  --vl-code-ink: #f4f1ea;
+  --vl-lede-style: italic;
+  --vl-radius: 0px;
+}
+:is([data-color-mode="dark"] [data-vl-style="gazette"], [data-color-mode="dark"][data-vl-style="gazette"]) {
+  --vl-bg: #131211;
+  --vl-surface: #1c1a18;
+  --vl-ink: #ece8de;
+  --vl-muted: #a39d91;
+  --vl-rule: #36332e;
+  --vl-rule-strong: #ece8de;
+  --vl-red: #f28b82;
+  --vl-code-bg: #0a0a09;
+  --vl-code-ink: #ece8de;
+}
+
+/* 9. Glass */
+[data-vl-style="glass"] {
+  --vl-bg: #eef0f8;
+  --vl-surface: rgba(255, 255, 255, 0.64);
+  --vl-ink: #141627;
+  --vl-muted: #5d6079;
+  --vl-rule: rgba(20, 22, 39, 0.12);
+  --vl-rule-strong: rgba(20, 22, 39, 0.25);
+  --vl-red: #b32255;
+  --vl-code-bg: rgba(20, 22, 39, 0.9);
+  --vl-code-ink: #eef0f8;
+  --vl-lede-style: normal;
+  --vl-radius: 20px;
+  --vl-glass: rgba(255, 255, 255, 0.56);
+  --vl-glass-line: rgba(255, 255, 255, 0.75);
+  --vl-glow: 0.45;
+  --vl-canvas-attach: scroll;
+  --vl-canvas-pattern-size: 100% 100%;
+  --vl-canvas-pattern:
+    radial-gradient(40% 55% at 6% 4%, color-mix(in oklab, var(--vl-acc) 45%, transparent), transparent 72%),
+    radial-gradient(36% 50% at 98% 16%, color-mix(in oklab, var(--vl-acc) 32%, transparent), transparent 72%),
+    radial-gradient(50% 45% at 62% 104%, color-mix(in oklab, var(--vl-acc) 26%, transparent), transparent 72%);
+}
+:is([data-color-mode="dark"] [data-vl-style="glass"], [data-color-mode="dark"][data-vl-style="glass"]) {
+  --vl-bg: #0b0c18;
+  --vl-surface: rgba(28, 30, 56, 0.56);
+  --vl-ink: #eceefb;
+  --vl-muted: #9a9db8;
+  --vl-rule: rgba(255, 255, 255, 0.1);
+  --vl-rule-strong: rgba(255, 255, 255, 0.22);
+  --vl-red: #ff8fab;
+  --vl-code-bg: rgba(0, 0, 0, 0.48);
+  --vl-glass: rgba(28, 30, 56, 0.52);
+  --vl-glass-line: rgba(255, 255, 255, 0.12);
+}
+
+/* 10. Console */
+[data-vl-style="console"] {
+  --vl-bg: #f7f7f4;
+  --vl-surface: #efefea;
+  --vl-ink: #1d1f1c;
+  --vl-muted: #686c64;
+  --vl-rule: #dcddd6;
+  --vl-rule-strong: #9fa298;
+  --vl-red: #c2410c;
+  --vl-code-bg: #1d1f1c;
+  --vl-code-ink: #e7eae2;
+  --vl-lede-style: normal;
+  --vl-radius: 4px;
+}
+:is([data-color-mode="dark"] [data-vl-style="console"], [data-color-mode="dark"][data-vl-style="console"]) {
+  --vl-bg: #0b0d0b;
+  --vl-surface: #121512;
+  --vl-ink: #d5ded3;
+  --vl-muted: #7f8b7e;
+  --vl-rule: #1f241f;
+  --vl-rule-strong: #3a443a;
+  --vl-red: #ff8b75;
+  --vl-code-bg: #060706;
+  --vl-code-ink: #d5ded3;
+}
+
+/* 11. Swiss */
+[data-vl-style="swiss"] {
+  --vl-bg: #ffffff;
+  --vl-surface: #f3f3f3;
+  --vl-ink: #0a0a0a;
+  --vl-muted: #5c5c5c;
+  --vl-rule: #e3e3e3;
+  --vl-rule-strong: #0a0a0a;
+  --vl-red: #be2313;
+  --vl-code-bg: #0a0a0a;
+  --vl-code-ink: #f3f3f3;
+  --vl-lede-style: normal;
+  --vl-num-display: block;
+  --vl-radius: 0px;
+}
+:is([data-color-mode="dark"] [data-vl-style="swiss"], [data-color-mode="dark"][data-vl-style="swiss"]) {
+  --vl-bg: #0b0b0b;
+  --vl-surface: #161616;
+  --vl-ink: #f4f4f4;
+  --vl-muted: #9a9a9a;
+  --vl-rule: #262626;
+  --vl-rule-strong: #f4f4f4;
+  --vl-red: #ff6b5b;
+  --vl-code-bg: #161616;
+}
+
+/* System color-mode fallback when JS has not resolved dark/light */
+@media (prefers-color-scheme: dark) {
+  :is([data-color-mode="system"] [data-vl-style="studio"], [data-color-mode="system"][data-vl-style="studio"]) {
+    --vl-bg: #111215; --vl-surface: #181a1e; --vl-ink: #eceae4; --vl-muted: #a19e95;
+    --vl-rule: #26282e; --vl-rule-strong: #3a3d45; --vl-red: #fb8a6a; --vl-code-bg: #0b0c0e;
+  }
+  :is([data-color-mode="system"] [data-vl-style="editorial"], [data-color-mode="system"][data-vl-style="editorial"]) {
+    --vl-bg: #16130f; --vl-surface: #1e1a15; --vl-ink: #f1eadc; --vl-muted: #ab9f8c;
+    --vl-rule: #332c23; --vl-rule-strong: #4b4135; --vl-red: #f0866e;
+  }
+  :is([data-color-mode="system"] [data-vl-style="blueprint"], [data-color-mode="system"][data-vl-style="blueprint"]) {
+    --vl-bg: #0b1c33; --vl-surface: #0f2540; --vl-ink: #dcebff; --vl-muted: #87a6cb;
+    --vl-rule: rgba(140, 195, 255, 0.2); --vl-rule-strong: rgba(140, 195, 255, 0.45);
+    --vl-red: #ff8f7a; --vl-code-bg: #071426; --vl-code-ink: #cfe3ff;
+    --vl-grid-a: rgba(120, 180, 255, 0.07); --vl-grid-b: rgba(120, 180, 255, 0.13);
+  }
+  :is([data-color-mode="system"] [data-vl-style="fieldnotes"], [data-color-mode="system"][data-vl-style="fieldnotes"]) {
+    --vl-bg: #1b1914; --vl-surface: #232019; --vl-ink: #ece4d3; --vl-muted: #a79c88;
+    --vl-rule: #3a3428; --vl-rule-strong: #5a503e; --vl-red: #ef9068; --vl-code-bg: #0f0e0b;
+    --vl-canvas-pattern: radial-gradient(rgba(255, 240, 200, 0.08) 1px, transparent 1.3px);
+  }
+  :is([data-color-mode="system"] [data-vl-style="dossier"], [data-color-mode="system"][data-vl-style="dossier"]) {
+    --vl-bg: #0e0f11; --vl-surface: #16171a; --vl-ink: #f2f2ee; --vl-muted: #93938c;
+    --vl-rule: #26272b; --vl-rule-strong: #3a3b40; --vl-red: #ff7a6b; --vl-code-bg: #08090a;
+  }
+  :is([data-color-mode="system"] [data-vl-style="atlas"], [data-color-mode="system"][data-vl-style="atlas"]) {
+    --vl-bg: #101418; --vl-surface: #1b1f24; --vl-ink: #eaecf0; --vl-muted: #a2a9b1;
+    --vl-rule: #3a3f45; --vl-rule-strong: #545a61; --vl-red: #fd7865;
+    --vl-code-bg: #1b1f24; --vl-code-ink: #eaecf0;
+  }
+  :is([data-color-mode="system"] [data-vl-style="journal"], [data-color-mode="system"][data-vl-style="journal"]) {
+    --vl-bg: #141311; --vl-surface: #1c1b18; --vl-ink: #ebe7dd; --vl-muted: #a59f92;
+    --vl-rule: #33302a; --vl-rule-strong: #ebe7dd; --vl-red: #f28b82;
+    --vl-code-bg: #1c1b18; --vl-code-ink: #ebe7dd;
+  }
+  :is([data-color-mode="system"] [data-vl-style="gazette"], [data-color-mode="system"][data-vl-style="gazette"]) {
+    --vl-bg: #131211; --vl-surface: #1c1a18; --vl-ink: #ece8de; --vl-muted: #a39d91;
+    --vl-rule: #36332e; --vl-rule-strong: #ece8de; --vl-red: #f28b82;
+    --vl-code-bg: #0a0a09; --vl-code-ink: #ece8de;
+  }
+  :is([data-color-mode="system"] [data-vl-style="glass"], [data-color-mode="system"][data-vl-style="glass"]) {
+    --vl-bg: #0b0c18; --vl-surface: rgba(28, 30, 56, 0.56); --vl-ink: #eceefb;
+    --vl-muted: #9a9db8; --vl-rule: rgba(255, 255, 255, 0.1);
+    --vl-rule-strong: rgba(255, 255, 255, 0.22); --vl-red: #ff8fab;
+    --vl-code-bg: rgba(0, 0, 0, 0.48); --vl-glass: rgba(28, 30, 56, 0.52);
+    --vl-glass-line: rgba(255, 255, 255, 0.12);
+  }
+  :is([data-color-mode="system"] [data-vl-style="console"], [data-color-mode="system"][data-vl-style="console"]) {
+    --vl-bg: #0b0d0b; --vl-surface: #121512; --vl-ink: #d5ded3; --vl-muted: #7f8b7e;
+    --vl-rule: #1f241f; --vl-rule-strong: #3a443a; --vl-red: #ff8b75;
+    --vl-code-bg: #060706; --vl-code-ink: #d5ded3;
+  }
+  :is([data-color-mode="system"] [data-vl-style="swiss"], [data-color-mode="system"][data-vl-style="swiss"]) {
+    --vl-bg: #0b0b0b; --vl-surface: #161616; --vl-ink: #f4f4f4; --vl-muted: #9a9a9a;
+    --vl-rule: #262626; --vl-rule-strong: #f4f4f4; --vl-red: #ff6b5b; --vl-code-bg: #161616;
+  }
+}
+
+/* ============================================================================
+   13 ACCENTS
+   Each accent pairs a >= 4.5:1 fill/foreground pair (--vl-acc / --vl-on-acc)
+   with mode-specific accessible link colours (--vl-link >= 4.5:1 on every
+   style's --vl-bg and --vl-surface in both light and dark modes).
+   ============================================================================ */
+[data-vl-accent="indigo"]    { --vl-acc: #5b5bd6; --vl-on-acc: #ffffff; --vl-link: #4343b8; }
+[data-vl-accent="vermilion"] { --vl-acc: #c4411b; --vl-on-acc: #ffffff; --vl-link: #ad3715; }
+[data-vl-accent="teal"]      { --vl-acc: #0b7a6d; --vl-on-acc: #ffffff; --vl-link: #08685d; }
+[data-vl-accent="cyan"]      { --vl-acc: #2aa7d4; --vl-on-acc: #04121f; --vl-link: #0e6485; }
+[data-vl-accent="forest"]    { --vl-acc: #3a7d44; --vl-on-acc: #ffffff; --vl-link: #286631; }
+[data-vl-accent="amber"]     { --vl-acc: #d18b0b; --vl-on-acc: #1a1200; --vl-link: #855200; }
+[data-vl-accent="plum"]      { --vl-acc: #9a4fc4; --vl-on-acc: #ffffff; --vl-link: #7a34a0; }
+[data-vl-accent="lime"]      { --vl-acc: #a6d936; --vl-on-acc: #0e0f11; --vl-link: #446600; }
+[data-vl-accent="cobalt"]    { --vl-acc: #3366cc; --vl-on-acc: #ffffff; --vl-link: #2452b3; }
+[data-vl-accent="graphite"]  { --vl-acc: #4b5563; --vl-on-acc: #ffffff; --vl-link: #3b4450; }
+[data-vl-accent="oxblood"]   { --vl-acc: #9b2226; --vl-on-acc: #ffffff; --vl-link: #8f1d21; }
+[data-vl-accent="green"]     { --vl-acc: #177a42; --vl-on-acc: #ffffff; --vl-link: #126b38; }
+[data-vl-accent="rose"]      { --vl-acc: #d6336c; --vl-on-acc: #ffffff; --vl-link: #b02153; }
+
+/* Dark-mode accessible link hues per accent (>= 4.5:1 on every dark style bg & surface) */
+:is([data-color-mode="dark"] [data-vl-accent="indigo"], [data-color-mode="dark"][data-vl-accent="indigo"])       { --vl-link: #a5a6ff; }
+:is([data-color-mode="dark"] [data-vl-accent="vermilion"], [data-color-mode="dark"][data-vl-accent="vermilion"]) { --vl-link: #ff9c7d; }
+:is([data-color-mode="dark"] [data-vl-accent="teal"], [data-color-mode="dark"][data-vl-accent="teal"])           { --vl-link: #56d4c2; }
+:is([data-color-mode="dark"] [data-vl-accent="cyan"], [data-color-mode="dark"][data-vl-accent="cyan"])           { --vl-link: #68ccf2; }
+:is([data-color-mode="dark"] [data-vl-accent="forest"], [data-color-mode="dark"][data-vl-accent="forest"])       { --vl-link: #7ed489; }
+:is([data-color-mode="dark"] [data-vl-accent="amber"], [data-color-mode="dark"][data-vl-accent="amber"])         { --vl-link: #f2be52; }
+:is([data-color-mode="dark"] [data-vl-accent="plum"], [data-color-mode="dark"][data-vl-accent="plum"])           { --vl-link: #d49af5; }
+:is([data-color-mode="dark"] [data-vl-accent="lime"], [data-color-mode="dark"][data-vl-accent="lime"])           { --vl-link: #b6e64c; }
+:is([data-color-mode="dark"] [data-vl-accent="cobalt"], [data-color-mode="dark"][data-vl-accent="cobalt"])       { --vl-link: #85b0ff; }
+:is([data-color-mode="dark"] [data-vl-accent="graphite"], [data-color-mode="dark"][data-vl-accent="graphite"])   { --vl-link: #b4beca; }
+:is([data-color-mode="dark"] [data-vl-accent="oxblood"], [data-color-mode="dark"][data-vl-accent="oxblood"])     { --vl-link: #f4908b; }
+:is([data-color-mode="dark"] [data-vl-accent="green"], [data-color-mode="dark"][data-vl-accent="green"])         { --vl-link: #68db92; }
+:is([data-color-mode="dark"] [data-vl-accent="rose"], [data-color-mode="dark"][data-vl-accent="rose"])           { --vl-link: #ff8fb3; }
+
+@media (prefers-color-scheme: dark) {
+  :is([data-color-mode="system"] [data-vl-accent="indigo"], [data-color-mode="system"][data-vl-accent="indigo"])       { --vl-link: #a5a6ff; }
+  :is([data-color-mode="system"] [data-vl-accent="vermilion"], [data-color-mode="system"][data-vl-accent="vermilion"]) { --vl-link: #ff9c7d; }
+  :is([data-color-mode="system"] [data-vl-accent="teal"], [data-color-mode="system"][data-vl-accent="teal"])           { --vl-link: #56d4c2; }
+  :is([data-color-mode="system"] [data-vl-accent="cyan"], [data-color-mode="system"][data-vl-accent="cyan"])           { --vl-link: #68ccf2; }
+  :is([data-color-mode="system"] [data-vl-accent="forest"], [data-color-mode="system"][data-vl-accent="forest"])       { --vl-link: #7ed489; }
+  :is([data-color-mode="system"] [data-vl-accent="amber"], [data-color-mode="system"][data-vl-accent="amber"])         { --vl-link: #f2be52; }
+  :is([data-color-mode="system"] [data-vl-accent="plum"], [data-color-mode="system"][data-vl-accent="plum"])           { --vl-link: #d49af5; }
+  :is([data-color-mode="system"] [data-vl-accent="lime"], [data-color-mode="system"][data-vl-accent="lime"])           { --vl-link: #b6e64c; }
+  :is([data-color-mode="system"] [data-vl-accent="cobalt"], [data-color-mode="system"][data-vl-accent="cobalt"])       { --vl-link: #85b0ff; }
+  :is([data-color-mode="system"] [data-vl-accent="graphite"], [data-color-mode="system"][data-vl-accent="graphite"])   { --vl-link: #b4beca; }
+  :is([data-color-mode="system"] [data-vl-accent="oxblood"], [data-color-mode="system"][data-vl-accent="oxblood"])     { --vl-link: #f4908b; }
+  :is([data-color-mode="system"] [data-vl-accent="green"], [data-color-mode="system"][data-vl-accent="green"])         { --vl-link: #68db92; }
+  :is([data-color-mode="system"] [data-vl-accent="rose"], [data-color-mode="system"][data-vl-accent="rose"])           { --vl-link: #ff8fb3; }
+}
+
+/* ============================================================================
+   7 TYPE PAIRINGS
+   ============================================================================ */
+[data-vl-type="literary"] {
+  --vl-f-display: "Fraunces", Georgia, serif;
+  --vl-f-body: "Newsreader", Georgia, serif;
+  --vl-display-fvs: "SOFT" 30, "WONK" 0;
+  --vl-display-weight: 560;
+  --vl-h2-weight: 560;
+}
+[data-vl-type="classic"] {
+  --vl-f-display: "Instrument Serif", Georgia, serif;
+  --vl-f-body: "Newsreader", Georgia, serif;
+  --vl-display-scale: 1.38;
+  --vl-display-weight: 400;
+  --vl-h2-weight: 400;
+}
+[data-vl-type="modern"] {
+  --vl-f-display: "Inter", system-ui, sans-serif;
+  --vl-f-body: "Inter", system-ui, sans-serif;
+  --vl-body-size: 17px;
+  --vl-display-weight: 680;
+  --vl-h2-weight: 650;
+  --vl-display-scale: 0.92;
+}
+[data-vl-type="technical"] {
+  --vl-f-display: "Space Grotesk", "Inter", sans-serif;
+  --vl-f-body: "Inter", system-ui, sans-serif;
+  --vl-body-size: 16.5px;
+  --vl-display-weight: 600;
+  --vl-h2-weight: 560;
+  --vl-display-scale: 0.95;
+}
+[data-vl-type="scholarly"] {
+  --vl-f-display: "Newsreader", Georgia, serif;
+  --vl-f-body: "Newsreader", Georgia, serif;
+  --vl-body-size: 18.5px;
+  --vl-display-weight: 500;
+  --vl-h2-weight: 600;
+  --vl-display-scale: 0.8;
+}
+[data-vl-type="headline"] {
+  --vl-f-display: "Fraunces", Georgia, serif;
+  --vl-f-body: "Newsreader", Georgia, serif;
+  --vl-display-weight: 900;
+  --vl-h2-weight: 800;
+  --vl-display-fvs: "SOFT" 0, "WONK" 0;
+  --vl-display-scale: 1;
+}
+[data-vl-type="mono"] {
+  --vl-f-display: "JetBrains Mono", ui-monospace, monospace;
+  --vl-f-body: "JetBrains Mono", ui-monospace, monospace;
+  --vl-body-size: 15.5px;
+  --vl-display-weight: 700;
+  --vl-h2-weight: 650;
+  --vl-display-scale: 0.74;
+}
+[data-vl-style="fieldnotes"][data-vl-type="literary"] {
+  --vl-display-fvs: "SOFT" 100, "WONK" 1;
+  --vl-display-weight: 500;
+}
+
+/* ============================================================================
+   3 LAYOUTS
+   ============================================================================ */
+[data-vl-layout="essay"]     { --vl-measure: 64ch; --vl-layout-max: 1180px; }
+[data-vl-layout="reference"] { --vl-measure: 72ch; --vl-layout-max: 1240px; }
+[data-vl-layout="wide"]      { --vl-measure: 96ch; --vl-layout-max: 1400px; }
+
+/* ============================================================================
+   HIGH CONTRAST OVERRIDES (reader switch + prefers-contrast: more)
+   Overrides bg, surface, ink, muted, rules, links, accents, and danger tokens
+   across every [data-vl-style] and [data-vl-accent] combination.
+   ============================================================================ */
+[data-vl-contrast="high"] [data-vl-style],
+[data-vl-contrast="high"][data-vl-style],
+[data-vl-contrast="high"] [data-vl-style][data-vl-accent],
+[data-vl-contrast="high"][data-vl-style][data-vl-accent] {
+  --vl-bg: #ffffff;
+  --vl-surface: #ffffff;
+  --vl-ink: #000000;
+  --vl-muted: #1f2328;
+  --vl-rule: #000000;
+  --vl-rule-strong: #000000;
+  --vl-acc: #0038a8;
+  --vl-on-acc: #ffffff;
+  --vl-link: #0038a8;
+  --vl-red: #9e0000;
+  --vl-canvas-pattern: none;
+}
+:is([data-color-mode="dark"][data-vl-contrast="high"] [data-vl-style],
+    [data-color-mode="dark"] [data-vl-contrast="high"][data-vl-style],
+    [data-color-mode="dark"][data-vl-contrast="high"][data-vl-style],
+    [data-color-mode="dark"][data-vl-contrast="high"] [data-vl-style][data-vl-accent],
+    [data-color-mode="dark"] [data-vl-contrast="high"][data-vl-style][data-vl-accent],
+    [data-color-mode="dark"][data-vl-contrast="high"][data-vl-style][data-vl-accent]) {
+  --vl-bg: #000000;
+  --vl-surface: #0a0a0a;
+  --vl-ink: #ffffff;
+  --vl-muted: #e5e7eb;
+  --vl-rule: #ffffff;
+  --vl-rule-strong: #ffffff;
+  --vl-acc: #ffd60a;
+  --vl-on-acc: #000000;
+  --vl-link: #7cc4ff;
+  --vl-red: #ff8a80;
+  --vl-canvas-pattern: none;
+}
+@media (prefers-color-scheme: dark) {
+  :is([data-color-mode="system"][data-vl-contrast="high"] [data-vl-style],
+      [data-color-mode="system"] [data-vl-contrast="high"][data-vl-style],
+      [data-color-mode="system"][data-vl-contrast="high"][data-vl-style],
+      [data-color-mode="system"][data-vl-contrast="high"] [data-vl-style][data-vl-accent],
+      [data-color-mode="system"] [data-vl-contrast="high"][data-vl-style][data-vl-accent],
+      [data-color-mode="system"][data-vl-contrast="high"][data-vl-style][data-vl-accent]) {
+    --vl-bg: #000000;
+    --vl-surface: #0a0a0a;
+    --vl-ink: #ffffff;
+    --vl-muted: #e5e7eb;
+    --vl-rule: #ffffff;
+    --vl-rule-strong: #ffffff;
+    --vl-acc: #ffd60a;
+    --vl-on-acc: #000000;
+    --vl-link: #7cc4ff;
+    --vl-red: #ff8a80;
+    --vl-canvas-pattern: none;
+  }
+}
+@media (prefers-contrast: more) {
+  [data-vl-style] {
+    --vl-rule: var(--vl-rule-strong);
+    --vl-canvas-pattern: none;
+  }
+}
+
+/* ============================================================================
+   GENERATED SITE INTEGRATION (C10, C17, F15)
+   Maps visual-language tokens onto single_page_site_tools template variables so
+   existing panels, cards, tables, and headers adopt the chosen style cleanly.
+   Uses html:root[...] specificity so the mapping beats the template's inline
+   :root[data-color-mode="dark"] rule regardless of link order.
+   ============================================================================ */
+html:root[data-vl-style],
+html:root[data-color-mode="light"][data-vl-style],
+html:root[data-color-mode="dark"][data-vl-style] {
+  --paper: var(--vl-bg);
+  --panel: var(--vl-surface);
+  --panel-soft: color-mix(in oklab, var(--vl-surface) 88%, var(--vl-bg));
+  --panel-strong: var(--vl-surface);
+  --ink: var(--vl-ink);
+  --muted: var(--vl-muted);
+  --line: var(--vl-rule);
+  --accent: var(--vl-acc);
+  --accent-strong: var(--vl-link);
+  --accent-mid: var(--vl-acc);
+  --accent-on: var(--vl-on-acc);
+  --warn: #854d0e;
+  --warn-bg: color-mix(in oklab, #d18b0b 14%, var(--vl-surface));
+  --verify: #14532d;
+  --verify-border: #86c99b;
+  --verify-bg: color-mix(in oklab, #1f9d55 14%, var(--vl-surface));
+  --shadow: 0 18px 50px -24px rgba(0, 0, 0, 0.2);
+}
+html:root[data-color-mode="dark"][data-vl-style] {
+  --warn: #f4cb7a;
+  --warn-bg: color-mix(in oklab, #e6b86e 18%, var(--vl-surface));
+  --verify: #a3f0be;
+  --verify-border: #3a6b4e;
+  --verify-bg: color-mix(in oklab, #6fd396 18%, var(--vl-surface));
+}
+html[data-vl-style] {
+  background-color: var(--vl-bg);
+  background-image: var(--vl-canvas-pattern, none);
+  background-size: var(--vl-canvas-pattern-size, auto);
+  background-attachment: var(--vl-canvas-attach, local);
+  color: var(--vl-ink);
+}
+html[data-vl-style] body {
+  font-family: var(--vl-f-body);
+  color: var(--vl-ink);
+}
+html[data-vl-style] h1,
+html[data-vl-style] h2,
+html[data-vl-style] h3 {
+  font-family: var(--vl-f-display);
+  font-variation-settings: var(--vl-display-fvs);
+}
+html[data-vl-style] header,
+html[data-vl-style] main {
+  max-width: var(--vl-layout-max, 1440px);
+}
+html[data-vl-style] header,
+html[data-vl-style] .panel,
+html[data-vl-style] .chat {
+  border-radius: var(--vl-radius);
+  border-color: var(--vl-rule);
+}
+html[data-vl-style] textarea,
+html[data-vl-style] .progress-controls input,
+html[data-vl-style] .message.assistant {
+  background: var(--panel-soft);
+  border-color: var(--vl-rule);
+  color: var(--vl-ink);
+}
+html[data-vl-style] button:not(:disabled):not(.chat-popout-button) {
+  background: var(--vl-acc);
+  color: var(--vl-on-acc);
+}
+html[data-vl-style] button:disabled {
+  background: var(--panel-soft);
+  color: var(--vl-muted);
+  border: 1px solid var(--vl-rule);
+  opacity: 0.72;
+  cursor: wait;
+}
+html[data-vl-style] .step-number {
+  background: var(--vl-acc);
+  color: var(--vl-on-acc);
+}
+html[data-vl-style] .chat-popout-button:hover,
+html[data-vl-style] .chat-popout-button:focus-visible {
+  background: var(--vl-acc);
+  color: var(--vl-on-acc);
+  border-color: var(--vl-acc);
+}
+html[data-vl-style] .chat-popout-button:focus-visible {
+  outline: 2px solid var(--vl-link);
+  outline-offset: 2px;
+}
+html[data-vl-style] .ua-vl-site-cover {
+  position: relative;
+  width: 100%;
+  height: 220px;
+  overflow: hidden;
+  border-bottom: 1px solid var(--vl-rule);
+}
+html[data-vl-style] .ua-vl-site-cover-light,
+html[data-vl-style] .ua-vl-site-cover-dark {
+  width: 100%;
+  height: 100%;
+}
+html[data-vl-style] .ua-vl-site-cover-dark {
+  display: none;
+}
+html[data-color-mode="dark"][data-vl-style] .ua-vl-site-cover-light {
+  display: none;
+}
+html[data-color-mode="dark"][data-vl-style] .ua-vl-site-cover-dark {
+  display: block;
+}
+html[data-vl-style] .ua-vl-site-cover svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+/* ============================================================================
+   10 SHARED CONTENT COMPONENTS (`[data-vl-component="..."]`)
+   Styled strictly via structural `data-vl-*` attributes (zero class/style attrs).
+   ============================================================================ */
+
+/* 1. Callout */
+[data-vl-component="callout"] {
+  margin: 1.35em 0;
+  padding: 15px 18px;
+  border-radius: var(--vl-radius, 12px);
+  border: 1px solid color-mix(in oklab, var(--vl-acc, #5b5bd6) 28%, var(--vl-rule, #e4e0d6));
+  border-left: 4px solid var(--vl-acc, #5b5bd6);
+  background: color-mix(in oklab, var(--vl-acc, #5b5bd6) 8%, var(--vl-surface, #ffffff));
+  font-family: var(--vl-ui, system-ui, sans-serif);
+  font-size: 0.94em;
+  line-height: 1.55;
+  color: var(--vl-ink, inherit);
+}
+[data-vl-component="callout"][data-vl-tone="warning"] {
+  border-left-color: #d18b0b;
+  background: color-mix(in oklab, #d18b0b 10%, var(--vl-surface, #ffffff));
+}
+[data-vl-component="callout"][data-vl-tone="caution"] {
+  border-left-color: var(--vl-red, #c2410c);
+  background: color-mix(in oklab, var(--vl-red, #c2410c) 10%, var(--vl-surface, #ffffff));
+}
+[data-vl-component="callout"][data-vl-tone="tip"] {
+  border-left-color: #1f9d55;
+  background: color-mix(in oklab, #1f9d55 9%, var(--vl-surface, #ffffff));
+}
+[data-vl-component="callout"] [data-vl-part="title"] {
+  margin: 0 0 4px;
+}
+[data-vl-component="callout"] [data-vl-part="tone"] {
+  font-size: 0.78em;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+[data-vl-component="callout"] [data-vl-part="body"] {
+  margin: 0;
+}
+
+/* Style-specific callout refinements */
+[data-vl-style="editorial"] [data-vl-component="callout"] {
+  background: transparent;
+  border-top: 0;
+  border-right: 0;
+  border-bottom: 0;
+  border-left: 3px solid var(--vl-acc);
+  border-radius: 0;
+}
+[data-vl-style="blueprint"] [data-vl-component="callout"] {
+  border-style: dashed;
+}
+[data-vl-style="fieldnotes"] [data-vl-component="callout"] {
+  background: #fff3b0;
+  color: #3b3220;
+  border: 0;
+  border-left: 3px solid var(--vl-acc);
+}
+:is([data-color-mode="dark"] [data-vl-style="fieldnotes"], [data-color-mode="dark"][data-vl-style="fieldnotes"]) [data-vl-component="callout"] {
+  background: #4a4220;
+  color: #f6edc8;
+}
+[data-vl-style="swiss"] [data-vl-component="callout"] {
+  border-radius: 0;
+  border: 0;
+  background: var(--vl-acc);
+  color: var(--vl-on-acc);
+}
+[data-vl-contrast="high"] [data-vl-style="fieldnotes"] [data-vl-component="callout"],
+[data-vl-contrast="high"][data-vl-style="fieldnotes"] [data-vl-component="callout"],
+[data-vl-contrast="high"] [data-vl-style="swiss"] [data-vl-component="callout"],
+[data-vl-contrast="high"][data-vl-style="swiss"] [data-vl-component="callout"] {
+  background: var(--vl-surface);
+  color: var(--vl-ink);
+  border: 2px solid var(--vl-rule-strong);
+  border-left: 5px solid var(--vl-acc);
+}
+
+/* 2. Info box */
+[data-vl-component="infobox"] {
+  margin: 1.35em 0;
+  border-radius: var(--vl-radius, 12px);
+  border: 1px solid var(--vl-rule, #e4e0d6);
+  background: var(--vl-surface, #ffffff);
+  font-family: var(--vl-ui, system-ui, sans-serif);
+  font-size: 0.9em;
+  line-height: 1.45;
+  overflow: hidden;
+}
+[data-vl-component="infobox"] [data-vl-part="title"] {
+  margin: 0;
+  padding: 11px 15px;
+  font-size: 0.82em;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--vl-link, var(--vl-acc, #5b5bd6));
+  background: color-mix(in oklab, var(--vl-acc, #5b5bd6) 10%, var(--vl-surface, #ffffff));
+  border-bottom: 1px solid var(--vl-rule, #e4e0d6);
+}
+[data-vl-component="infobox"] [data-vl-part="rows"] {
+  margin: 0;
+  padding: 10px 15px 14px;
+  display: grid;
+  grid-template-columns: minmax(110px, auto) 1fr;
+  gap: 8px 16px;
+}
+[data-vl-component="infobox"] [data-vl-part="label"] {
+  color: var(--vl-muted, #6b675e);
+  font-weight: 500;
+}
+[data-vl-component="infobox"] [data-vl-part="value"] {
+  margin: 0;
+  font-weight: 600;
+  color: var(--vl-ink, inherit);
+}
+[data-vl-component="infobox"] [data-vl-part="value"][data-vl-status]::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-right: 7px;
+  vertical-align: middle;
+  background: #22c55e;
+}
+[data-vl-component="infobox"] [data-vl-part="value"][data-vl-status="draft"]::before {
+  background: var(--vl-acc, #5b5bd6);
+}
+[data-vl-component="infobox"] [data-vl-part="value"][data-vl-status="warning"]::before {
+  background: #d18b0b;
+}
+[data-vl-component="infobox"] [data-vl-part="value"][data-vl-status="archived"]::before {
+  background: var(--vl-muted, #6b675e);
+}
+[data-vl-component="infobox"] [data-vl-part="status"] {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--vl-rule, #e4e0d6);
+  font-size: 0.72em;
+  font-weight: 500;
+  color: var(--vl-muted, #6b675e);
+  vertical-align: middle;
+}
+
+/* 3. Figure */
+[data-vl-component="figure"] {
+  margin: 1.5em 0;
+  padding: 14px;
+  border-radius: var(--vl-radius, 12px);
+  border: 1px solid var(--vl-rule, #e4e0d6);
+  background: var(--vl-surface, #ffffff);
+  text-align: center;
+}
+[data-vl-component="figure"] [data-vl-part="image"] {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+  border-radius: calc(var(--vl-radius, 12px) * 0.5);
+}
+[data-vl-component="figure"] [data-vl-part="placeholder"] {
+  margin: 0;
+  padding: 14px;
+  border: 1px dashed var(--vl-rule-strong, #cfc9bb);
+  font-family: var(--vl-ui, system-ui, sans-serif);
+  font-size: 0.9em;
+  color: var(--vl-muted, #6b675e);
+}
+[data-vl-component="figure"] [data-vl-part="caption"] {
+  margin-top: 10px;
+  font-family: var(--vl-ui, system-ui, sans-serif);
+  font-size: 0.85em;
+  color: var(--vl-muted, #6b675e);
+}
+
+/* 4. Pull quote */
+[data-vl-component="pullquote"] {
+  margin: 1.6em 0;
+  padding: 18px 22px;
+  border-top: 2px solid var(--vl-acc, #5b5bd6);
+  border-bottom: 1px solid var(--vl-rule, #e4e0d6);
+  border-left: 0;
+  background: transparent;
+  font-family: var(--vl-f-display, Georgia, serif);
+  font-style: italic;
+  font-size: 1.32em;
+  line-height: 1.35;
+  color: var(--vl-ink, inherit);
+}
+[data-vl-component="pullquote"] [data-vl-part="quote"] {
+  margin: 0;
+}
+[data-vl-component="pullquote"] [data-vl-part="attribution"] {
+  margin-top: 10px;
+  font-family: var(--vl-ui, system-ui, sans-serif);
+  font-style: normal;
+  font-size: 0.65em;
+  color: var(--vl-muted, #6b675e);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+[data-vl-component="pullquote"] [data-vl-part="author"] {
+  color: var(--vl-ink, inherit);
+}
+
+/* 5. Stat tiles */
+[data-vl-component="stats"] {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+  margin: 1.4em 0;
+  font-family: var(--vl-ui, system-ui, sans-serif);
+}
+[data-vl-component="stats"][data-vl-cols="2"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+[data-vl-component="stats"][data-vl-cols="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+[data-vl-component="stats"][data-vl-cols="4"] { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+[data-vl-component="stats"] [data-vl-part="item"] {
+  background: var(--vl-surface, #ffffff);
+  border: 1px solid var(--vl-rule, #e4e0d6);
+  border-radius: var(--vl-radius, 12px);
+  padding: 13px 15px;
+  display: grid;
+  gap: 4px;
+}
+[data-vl-component="stats"] [data-vl-part="label"] {
+  font-size: 0.78em;
+  color: var(--vl-muted, #6b675e);
+}
+[data-vl-component="stats"] [data-vl-part="value"] {
+  font-size: 1.45em;
+  font-weight: 700;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+  color: var(--vl-ink, inherit);
+}
+[data-vl-component="stats"] [data-vl-part="detail"] {
+  font-size: 0.8em;
+  color: var(--vl-link, var(--vl-acc, #5b5bd6));
+}
+[data-vl-component="stats"] [data-vl-part="item"][data-vl-trend="up"] [data-vl-part="detail"]::before {
+  content: "▲ ";
+}
+[data-vl-component="stats"] [data-vl-part="item"][data-vl-trend="down"] [data-vl-part="detail"]::before {
+  content: "▼ ";
+}
+
+/* 6. Cards grid */
+[data-vl-component="cards"] {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px;
+  margin: 1.4em 0;
+  font-family: var(--vl-ui, system-ui, sans-serif);
+}
+[data-vl-component="cards"][data-vl-cols="2"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+[data-vl-component="cards"][data-vl-cols="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+[data-vl-component="cards"][data-vl-cols="4"] { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+[data-vl-component="cards"] [data-vl-part="card"] {
+  background: var(--vl-surface, #ffffff);
+  border: 1px solid var(--vl-rule, #e4e0d6);
+  border-radius: var(--vl-radius, 12px);
+  padding: 15px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+[data-vl-component="cards"] [data-vl-part="eyebrow"] {
+  font-size: 0.72em;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--vl-link, var(--vl-acc, #5b5bd6));
+}
+[data-vl-component="cards"] [data-vl-part="title"] {
+  margin: 0;
+  font-size: 1em;
+  font-weight: 650;
+  color: var(--vl-ink, inherit);
+}
+[data-vl-component="cards"] [data-vl-part="body"] {
+  margin: 0;
+  font-size: 0.9em;
+  line-height: 1.5;
+  color: var(--vl-muted, #6b675e);
+}
+[data-vl-component="cards"] [data-vl-part="link"] {
+  margin: auto 0 0;
+  padding-top: 6px;
+  font-size: 0.86em;
+  font-weight: 600;
+}
+[data-vl-component="cards"] [data-vl-part="link"] a {
+  color: var(--vl-link, var(--vl-acc, #5b5bd6));
+}
+
+/* 7. Steps */
+[data-vl-component="steps"] {
+  margin: 1.4em 0;
+  font-family: var(--vl-ui, system-ui, sans-serif);
+}
+[data-vl-component="steps"] [data-vl-part="title"] {
+  margin: 0 0 10px;
+  font-size: 0.95em;
+  font-weight: 650;
+}
+[data-vl-component="steps"] [data-vl-part="list"] {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  counter-reset: vl-step;
+  display: grid;
+  gap: 10px;
+}
+[data-vl-component="steps"] [data-vl-part="step"] {
+  counter-increment: vl-step;
+  position: relative;
+  padding: 12px 15px 12px 48px;
+  background: var(--vl-surface, #ffffff);
+  border: 1px solid var(--vl-rule, #e4e0d6);
+  border-radius: var(--vl-radius, 12px);
+}
+[data-vl-component="steps"] [data-vl-part="step"]::before {
+  content: counter(vl-step);
+  position: absolute;
+  left: 14px;
+  top: 12px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--vl-acc, #5b5bd6);
+  color: var(--vl-on-acc, #ffffff);
+  font-size: 0.8em;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+}
+[data-vl-component="steps"] [data-vl-part="step-title"] {
+  display: block;
+  margin-bottom: 3px;
+}
+[data-vl-component="steps"] [data-vl-part="step-body"] {
+  margin: 0;
+  font-size: 0.92em;
+  color: var(--vl-muted, #6b675e);
+}
+[data-vl-component="steps"] [data-vl-part="step-detail"] {
+  margin: 6px 0 0;
+  font-size: 0.84em;
+  color: var(--vl-link, var(--vl-acc, #5b5bd6));
+}
+
+/* 8. Timeline */
+[data-vl-component="timeline"] {
+  margin: 1.4em 0;
+  font-family: var(--vl-ui, system-ui, sans-serif);
+}
+[data-vl-component="timeline"] [data-vl-part="title"] {
+  margin: 0 0 10px;
+  font-size: 0.95em;
+  font-weight: 650;
+}
+[data-vl-component="timeline"] [data-vl-part="list"] {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 22px;
+  border-left: 2px solid var(--vl-rule-strong, #cfc9bb);
+  display: grid;
+  gap: 14px;
+}
+[data-vl-component="timeline"] [data-vl-part="entry"] {
+  position: relative;
+  padding: 2px 0;
+}
+[data-vl-component="timeline"] [data-vl-part="entry"]::before {
+  content: "";
+  position: absolute;
+  left: -29px;
+  top: 6px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid var(--vl-acc, #5b5bd6);
+  background: var(--vl-bg, #ffffff);
+}
+[data-vl-component="timeline"] [data-vl-part="entry"][data-vl-status="done"]::before {
+  background: var(--vl-acc, #5b5bd6);
+}
+[data-vl-component="timeline"] [data-vl-part="entry"][data-vl-status="current"]::before {
+  background: var(--vl-acc, #5b5bd6);
+  box-shadow: 0 0 0 4px color-mix(in oklab, var(--vl-acc, #5b5bd6) 24%, transparent);
+}
+[data-vl-component="timeline"] [data-vl-part="date"] {
+  display: inline-block;
+  font-family: var(--vl-mono, ui-monospace, monospace);
+  font-size: 0.78em;
+  color: var(--vl-muted, #6b675e);
+  margin-bottom: 2px;
+}
+[data-vl-component="timeline"] [data-vl-part="status"] {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--vl-rule, #e4e0d6);
+  font-size: 0.72em;
+  font-weight: 600;
+  color: var(--vl-muted, #6b675e);
+  vertical-align: middle;
+}
+[data-vl-component="timeline"] [data-vl-part="entry"][data-vl-status="done"] [data-vl-part="status"],
+[data-vl-component="timeline"] [data-vl-part="entry"][data-vl-status="current"] [data-vl-part="status"] {
+  border-color: var(--vl-acc, #5b5bd6);
+  color: var(--vl-link, var(--vl-acc, #5b5bd6));
+}
+[data-vl-component="timeline"] [data-vl-part="entry-title"] {
+  display: block;
+  font-size: 0.96em;
+}
+[data-vl-component="timeline"] [data-vl-part="entry-body"] {
+  margin: 4px 0 0;
+  font-size: 0.9em;
+  color: var(--vl-muted, #6b675e);
+}
+
+/* 9. Comparison table */
+[data-vl-component="comparison"] {
+  margin: 1.4em 0;
+  overflow-x: auto;
+  font-family: var(--vl-ui, system-ui, sans-serif);
+}
+[data-vl-component="comparison"] [data-vl-part="table"] {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid var(--vl-rule, #e4e0d6);
+  border-radius: var(--vl-radius, 12px);
+  overflow: hidden;
+  font-size: 0.9em;
+  background: var(--vl-surface, #ffffff);
+}
+[data-vl-component="comparison"] [data-vl-part="caption"] {
+  caption-side: top;
+  text-align: left;
+  font-weight: 600;
+  font-size: 0.92em;
+  color: var(--vl-muted, #6b675e);
+  margin-bottom: 8px;
+}
+[data-vl-component="comparison"] th,
+[data-vl-component="comparison"] td {
+  padding: 10px 14px;
+  text-align: left;
+  border-bottom: 1px solid var(--vl-rule, #e4e0d6);
+  vertical-align: top;
+}
+[data-vl-component="comparison"] thead th,
+[data-vl-component="comparison"] thead td[data-vl-part="corner"] {
+  font-size: 0.8em;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--vl-muted, #6b675e);
+  background: color-mix(in oklab, var(--vl-acc, #5b5bd6) 6%, var(--vl-surface, #ffffff));
+}
+[data-vl-component="comparison"] tbody th {
+  font-weight: 600;
+  color: var(--vl-ink, inherit);
+}
+[data-vl-component="comparison"] tbody tr:last-child th,
+[data-vl-component="comparison"] tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+/* 10. Checklist */
+[data-vl-component="checklist"] {
+  margin: 1.4em 0;
+  font-family: var(--vl-ui, system-ui, sans-serif);
+}
+[data-vl-component="checklist"] [data-vl-part="title"] {
+  margin: 0 0 8px;
+  font-size: 0.95em;
+  font-weight: 650;
+}
+[data-vl-component="checklist"] [data-vl-part="list"] {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+[data-vl-component="checklist"] [data-vl-part="item"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px 11px;
+  padding: 8px 0;
+  border-bottom: 1px dashed var(--vl-rule, #e4e0d6);
+  font-size: 0.94em;
+}
+[data-vl-component="checklist"] [data-vl-part="box"] {
+  position: relative;
+  width: 18px;
+  height: 18px;
+  margin-top: 2px;
+  flex: none;
+  border-radius: 5px;
+  border: 1.6px solid var(--vl-rule-strong, #cfc9bb);
+  display: inline-grid;
+  place-items: center;
+}
+[data-vl-component="checklist"] [data-vl-part="mark"] {
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+}
+[data-vl-component="checklist"] [data-vl-part="item"][data-vl-checked="false"] [data-vl-part="mark"] {
+  opacity: 0;
+}
+[data-vl-component="checklist"] [data-vl-part="item"][data-vl-checked="true"] [data-vl-part="box"] {
+  background: var(--vl-acc, #5b5bd6);
+  border-color: var(--vl-acc, #5b5bd6);
+  color: var(--vl-on-acc, #ffffff);
+}
+[data-vl-component="checklist"] [data-vl-part="state"],
+[data-vl-component="checklist"] [data-vl-part="note-sep"] {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+[data-vl-component="checklist"] [data-vl-part="item"][data-vl-checked="true"] [data-vl-part="text"] {
+  color: var(--vl-muted, #6b675e);
+  text-decoration: line-through;
+}
+[data-vl-component="checklist"] [data-vl-part="note"] {
+  flex-basis: 100%;
+  margin-left: 29px;
+  font-size: 0.85em;
+  color: var(--vl-muted, #6b675e);
+}
+
+@media (max-width: 680px) {
+  [data-vl-component="stats"][data-vl-cols],
+  [data-vl-component="cards"][data-vl-cols] {
+    grid-template-columns: 1fr;
+  }
+}

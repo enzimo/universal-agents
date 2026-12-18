@@ -8,25 +8,44 @@ import {
 } from "./api/session.mjs";
 import { extractToc } from "./markdown/index.mjs";
 import {
-  FONTS,
-  THEMES,
-  WIDTHS,
+  DesignValidationError,
+  VISUAL_LANGUAGE_REGISTRY,
+  resolvePageDesignLenient,
+  rewriteDesignFrontMatter,
+} from "./visual_language/index.mjs";
+import {
   applyPreferencesToDocument,
+  cycleReadingWidth,
   formatLocationUrl,
   loadPreferences,
   parseLocationState,
+  prefersSystemHighContrast,
+  resolveColorMode,
+  resolveMermaidTheme,
   savePreferences,
   titleFromSlug,
 } from "./workspace/preferences.mjs";
+import { handleWorkspaceKeydown } from "./workspace/shortcuts.mjs";
 import { formatRefusalMessage } from "./workspace/proposals.mjs";
+import {
+  buildKnowledgeViewPayload,
+  collectVisibleBlocksInSection,
+  computeActiveSection,
+  extractArticleSelection,
+  resolveCitationTarget,
+  syncSelectionHighlight,
+} from "./workspace/viewContext.mjs";
 import { Sidebar } from "./components/Sidebar.jsx";
 import { TocRail } from "./components/TocRail.jsx";
 import { ArticleReader } from "./components/ArticleReader.jsx";
+import { AskWindow } from "./components/AskWindow.jsx";
+import { DesignPanel, defaultDesignForStyle } from "./components/DesignPanel.jsx";
 import { RevisionDiffView } from "./components/RevisionDiffView.jsx";
 import { WikiHealthView } from "./components/WikiHealthView.jsx";
 import { ProposalsView } from "./components/ProposalsView.jsx";
 import { CommandPalette } from "./components/CommandPalette.jsx";
 import { PageEditorShell } from "./components/PageEditorShell.jsx";
+import { PreferencesPopover } from "./components/PreferencesPopover.jsx";
 import { QuietMarkdownEditor } from "./editor/QuietMarkdownEditor.jsx";
 
 export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {}) {
@@ -62,15 +81,48 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
   const [actionBusy, setActionBusy] = useState(false);
   const [statusNotice, setStatusNotice] = useState("");
 
-  // Proposals badge, palette, export, TOC active slug
+  // Proposals badge, palette, preferences popover, design panel, toast, export, TOC active slug
   const [pendingProposals, setPendingProposals] = useState(0);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [prefsOpen, setPrefsOpen] = useState(false);
+  const [designOpen, setDesignOpen] = useState(false);
+  const [designDraft, setDesignDraft] = useState(null);
+  const [previewDesignsOff, setPreviewDesignsOff] = useState(false);
+  const [designSaving, setDesignSaving] = useState(false);
+  const [designError, setDesignError] = useState("");
+  const [designErrorCode, setDesignErrorCode] = useState("");
+  const [designFlags, setDesignFlags] = useState([]);
+  const [designPendingAction, setDesignPendingAction] = useState("save");
+  const [toastMessage, setToastMessage] = useState("");
+  const [mediaTick, setMediaTick] = useState(0);
   const [exportBusy, setExportBusy] = useState(false);
   const [exportNotice, setExportNotice] = useState("");
   const [activeHeadingSlug, setActiveHeadingSlug] = useState("");
 
+  // Ask window & live view-context state
+  const [askMode, setAskMode] = useState("closed"); // "closed" | "open" | "minimized"
+  const [askDocked, setAskDocked] = useState(false);
+  const [askShareView, setAskShareView] = useState(true);
+  const [askPinnedSection, setAskPinnedSection] = useState("");
+  const [askActiveSection, setAskActiveSection] = useState("");
+  const [askBlocksInView, setAskBlocksInView] = useState([]);
+  const [askSelection, setAskSelection] = useState(null);
+  const [renderedMeta, setRenderedMeta] = useState({
+    sections: [],
+    sectionTitles: {},
+    blockLabels: {},
+  });
+
   const previewCacheRef = useRef(new Map());
+  const canvasRef = useRef(null);
+  const articleBodyRef = useRef(null);
+  const pendingFragmentRef = useRef("");
+  const flashTimerRef = useRef(null);
+  const flashTargetRef = useRef(null);
   const editorDirtyRef = useRef(false);
+  const toastTimerRef = useRef(null);
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
   const currentUrlRef = useRef(formatLocationUrl(initialLoc));
   const subModeRef = useRef(subMode);
   subModeRef.current = subMode;
@@ -125,6 +177,21 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
       setDirPages([]);
       setDirTotal(0);
       setPendingProposals(0);
+      setPrefsOpen(false);
+      setDesignOpen(false);
+      setDesignDraft(null);
+      setPreviewDesignsOff(false);
+      setDesignError("");
+      setDesignErrorCode("");
+      setDesignFlags([]);
+      setToastMessage("");
+      setAskMode("closed");
+      setAskDocked(false);
+      setAskPinnedSection("");
+      setAskActiveSection("");
+      setAskBlocksInView([]);
+      setAskSelection(null);
+      syncSelectionHighlight(null);
       setSubMode("read");
       setCreateSeed(null);
       setBootState({
@@ -161,6 +228,278 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     setPrefs(saved);
   }, []);
 
+  const showToast = useCallback(message => {
+    setToastMessage(String(message || ""));
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      setToastMessage("");
+      toastTimerRef.current = null;
+    }, 2400);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+      syncSelectionHighlight(null);
+    };
+  }, []);
+
+  // Re-apply System appearance and OS high-contrast changes live.
+  useEffect(() => {
+    if (typeof window.matchMedia !== "function") return undefined;
+    const darkMq = window.matchMedia("(prefers-color-scheme: dark)");
+    const contrastMq = window.matchMedia("(prefers-contrast: more)");
+    const onMediaChange = () => {
+      applyPreferencesToDocument(prefsRef.current);
+      setMediaTick(t => t + 1);
+    };
+    darkMq.addEventListener?.("change", onMediaChange);
+    contrastMq.addEventListener?.("change", onMediaChange);
+    return () => {
+      darkMq.removeEventListener?.("change", onMediaChange);
+      contrastMq.removeEventListener?.("change", onMediaChange);
+    };
+  }, []);
+
+  const colorMode = useMemo(
+    () => resolveColorMode(prefs.mode, typeof window !== "undefined" ? window : undefined),
+    [prefs.mode, mediaTick],
+  );
+
+  const systemHighContrast = useMemo(
+    () => prefersSystemHighContrast(typeof window !== "undefined" ? window : undefined),
+    [mediaTick],
+  );
+
+  const mermaidTheme = useMemo(
+    () => resolveMermaidTheme(prefs, typeof window !== "undefined" ? window : undefined),
+    [prefs, mediaTick],
+  );
+
+  const savedPageDesign = useMemo(
+    () => (page?.body ? resolvePageDesignLenient(page.body) : null),
+    [page?.body],
+  );
+
+  useEffect(() => {
+    setDesignDraft(savedPageDesign || defaultDesignForStyle(VISUAL_LANGUAGE_REGISTRY.default_style));
+    setPreviewDesignsOff(false);
+    setDesignError("");
+    setDesignErrorCode("");
+    setDesignFlags([]);
+    setAskPinnedSection("");
+    setAskSelection(null);
+    syncSelectionHighlight(null);
+  }, [page?.space, page?.page, page?.revision, page?.shown_revision, savedPageDesign]);
+
+  // Keep CSS Custom Highlight (`::highlight(askctx)`) in sync with Ask selection.
+  useEffect(() => {
+    if (askMode === "open" && askSelection?.range) {
+      syncSelectionHighlight(askSelection.range);
+    } else {
+      syncSelectionHighlight(null);
+    }
+  }, [askMode, askSelection]);
+
+  const recomputeAskContext = useCallback(() => {
+    const bodyEl = articleBodyRef.current;
+    if (!bodyEl || view !== "article" || subMode !== "read" || !page) {
+      setAskActiveSection("");
+      setAskBlocksInView([]);
+      return;
+    }
+    const sectionElements = Array.from(bodyEl.querySelectorAll("section[data-kb-section]"));
+    const canvasEl = canvasRef.current;
+    const containerRect =
+      canvasEl && typeof canvasEl.getBoundingClientRect === "function"
+        ? canvasEl.getBoundingClientRect()
+        : { top: 0, bottom: typeof window !== "undefined" ? window.innerHeight : 800 };
+
+    const nextSection = computeActiveSection({
+      sections: renderedMeta.sections,
+      sectionElements,
+      containerRect,
+      pinnedSlug: askPinnedSection,
+      selectionSectionSlug: askSelection?.sectionSlug || "",
+    });
+    setAskActiveSection(prev => (prev === nextSection ? prev : nextSection));
+
+    const activeEl = sectionElements.find(
+      el => el.getAttribute("data-kb-section") === nextSection,
+    );
+    const nextBlocks = activeEl
+      ? collectVisibleBlocksInSection({
+          sectionElement: activeEl,
+          containerRect,
+          blockLabels: renderedMeta.blockLabels,
+        })
+      : [];
+    setAskBlocksInView(prev => {
+      if (
+        prev.length === nextBlocks.length &&
+        prev.every((b, idx) => b.id === nextBlocks[idx].id && b.label === nextBlocks[idx].label)
+      ) {
+        return prev;
+      }
+      return nextBlocks;
+    });
+  }, [view, subMode, page, renderedMeta, askPinnedSection, askSelection]);
+
+  useEffect(() => {
+    if (askMode === "closed") return undefined;
+    recomputeAskContext();
+    let rafId = 0;
+    const schedule = () => {
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        recomputeAskContext();
+      });
+    };
+    const canvasEl = canvasRef.current;
+    canvasEl?.addEventListener?.("scroll", schedule, { passive: true });
+    window.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule, { passive: true });
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      canvasEl?.removeEventListener?.("scroll", schedule);
+      window.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
+    };
+  }, [askMode, askDocked, recomputeAskContext]);
+
+  const designReturnFocusRef = useRef(null);
+  const askReturnFocusRef = useRef(null);
+
+  const restoreFocusTo = useCallback((el, fallbackSelector) => {
+    if (typeof document === "undefined") return;
+    const focusTarget = () => {
+      if (el && el.isConnected && typeof el.focus === "function") {
+        el.focus();
+        return;
+      }
+      if (fallbackSelector) {
+        const fallback = document.querySelector(fallbackSelector);
+        fallback?.focus?.();
+      }
+    };
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(focusTarget);
+    } else {
+      setTimeout(focusTarget, 0);
+    }
+  }, []);
+
+  const handleOpenAsk = useCallback(
+    ({ pinSection = "", selection: nextSel = undefined } = {}) => {
+      if (typeof document !== "undefined" && askMode === "closed") {
+        const active = document.activeElement;
+        if (active && active !== document.body && active !== document.documentElement) {
+          askReturnFocusRef.current = active;
+        }
+      }
+      if (nextSel !== undefined) {
+        setAskSelection(nextSel);
+      } else if (
+        articleBodyRef.current &&
+        typeof window !== "undefined" &&
+        typeof window.getSelection === "function"
+      ) {
+        const extracted = extractArticleSelection({
+          selection: window.getSelection(),
+          articleRoot: articleBodyRef.current,
+        });
+        if (extracted) {
+          setAskSelection(extracted);
+        }
+      }
+      if (pinSection) {
+        setAskPinnedSection(pinSection);
+      }
+      setAskMode("open");
+    },
+    [askMode],
+  );
+
+  const handleMinimizeAsk = useCallback(() => {
+    setAskMode("minimized");
+    setAskDocked(false);
+  }, []);
+
+  const handleCloseAsk = useCallback(() => {
+    const returnEl = askReturnFocusRef.current;
+    askReturnFocusRef.current = null;
+    setAskMode("closed");
+    setAskDocked(false);
+    setAskPinnedSection("");
+    setAskSelection(null);
+    syncSelectionHighlight(null);
+    restoreFocusTo(returnEl, '[data-testid="ask-topbar-btn"]');
+  }, [restoreFocusTo]);
+
+  const handleToggleAsk = useCallback(() => {
+    if (askMode === "open") {
+      handleMinimizeAsk();
+    } else {
+      handleOpenAsk();
+    }
+  }, [askMode, handleMinimizeAsk, handleOpenAsk]);
+
+  const handleToggleAskDock = useCallback(() => {
+    setAskDocked(prev => {
+      const next = !prev;
+      if (next) {
+        setDesignOpen(false);
+        setPreviewDesignsOff(false);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleNavigateCitation = useCallback(citation => {
+    const bodyEl = articleBodyRef.current;
+    if (!bodyEl) return false;
+    const target = resolveCitationTarget(bodyEl, {
+      fragment: citation?.fragment || "",
+      quoteText: citation?.quoteText || "",
+    });
+    if (!target) return false;
+    if (flashTargetRef.current && flashTargetRef.current !== target) {
+      flashTargetRef.current.classList.remove("kb-citation-flash");
+    }
+    if (flashTimerRef.current) {
+      clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = null;
+    }
+    target.scrollIntoView?.({ behavior: "smooth", block: "center" });
+    target.classList.remove("kb-citation-flash");
+    // Trigger reflow so repeated clicks on the same citation replay the flash.
+    void target.offsetWidth;
+    target.classList.add("kb-citation-flash");
+    flashTargetRef.current = target;
+    flashTimerRef.current = setTimeout(() => {
+      target.classList.remove("kb-citation-flash");
+      flashTimerRef.current = null;
+    }, 1800);
+    return true;
+  }, []);
+
+  // Scroll to a deferred citation fragment after navigating to another page (C14).
+  useEffect(() => {
+    const frag = pendingFragmentRef.current;
+    if (!frag || !articleBodyRef.current || view !== "article" || subMode !== "read") return;
+    pendingFragmentRef.current = "";
+    handleNavigateCitation({ fragment: frag, quoteText: "" });
+  }, [renderedMeta, view, subMode, handleNavigateCitation]);
+
+  useEffect(() => {
+    if (view !== "article" || subMode !== "read") {
+      setDesignOpen(false);
+      setPreviewDesignsOff(false);
+    }
+  }, [view, subMode]);
+
   // Bootstrap session on mount
   useEffect(() => {
     let cancelled = false;
@@ -184,17 +523,55 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     };
   }, [apiClient]);
 
-  // Global Cmd/Ctrl+K shortcut
+  // Global workspace shortcuts (Cmd/Ctrl+K, Esc, W, [, Cmd/Ctrl+J)
   useEffect(() => {
     function onKeyDown(e) {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setPaletteOpen(o => !o);
-      }
+      handleWorkspaceKeydown(e, {
+        paletteOpen,
+        prefsOpen,
+        designOpen,
+        askOpen: askMode === "open",
+        singleKeyShortcuts: prefsRef.current.singleKeyShortcuts !== false,
+        onTogglePalette: () =>
+          setPaletteOpen(o => {
+            if (!o) setPrefsOpen(false);
+            return !o;
+          }),
+        onClosePrefs: () => setPrefsOpen(false),
+        onCloseDesign: () => {
+          const returnEl = designReturnFocusRef.current;
+          designReturnFocusRef.current = null;
+          setDesignOpen(false);
+          setPreviewDesignsOff(false);
+          restoreFocusTo(returnEl, '[data-testid="design-panel-btn"]');
+        },
+        onToggleAsk: handleToggleAsk,
+        onMinimizeAsk: handleMinimizeAsk,
+        onCycleWidth: () => {
+          const current = prefsRef.current;
+          const next = cycleReadingWidth(current.width);
+          updatePrefs({ ...current, width: next.width });
+          showToast(`Reading width: ${next.label}`);
+        },
+        onToggleSidebar: () => {
+          const current = prefsRef.current;
+          updatePrefs({ ...current, sidebar: !current.sidebar });
+        },
+      });
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [
+    paletteOpen,
+    prefsOpen,
+    designOpen,
+    askMode,
+    handleToggleAsk,
+    handleMinimizeAsk,
+    restoreFocusTo,
+    updatePrefs,
+    showToast,
+  ]);
 
   // Warn before closing or refreshing the tab while a draft has unsaved changes (C77.2).
   useEffect(() => {
@@ -316,8 +693,8 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
       })
       .catch(err => {
         if (ac.signal.aborted) return;
+        setPage(null);
         if (err?.status === 404 || err?.code === "not_found") {
-          setPage(null);
           setPageNotFound(true);
         } else {
           setPageError(formatFailureMessage(err, "Could not load this page."));
@@ -340,7 +717,8 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
       return undefined;
     }
     setActiveHeadingSlug(headings[0]?.slug || "");
-    const els = Array.from(document.querySelectorAll("[data-heading-slug]"));
+    const root = articleBodyRef.current;
+    const els = root ? Array.from(root.querySelectorAll("[data-heading-slug]")) : [];
     if (els.length === 0) return undefined;
     const observer = new IntersectionObserver(
       entries => {
@@ -354,7 +732,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     );
     for (const el of els) observer.observe(el);
     return () => observer.disconnect();
-  }, [headings]);
+  }, [headings, page?.space, page?.page, page?.revision, page?.shown_revision]);
 
   const openPage = useCallback(
     (targetSpace, targetSlug, revision = null) => {
@@ -558,9 +936,103 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     [apiClient],
   );
 
+  const handleToggleDesign = useCallback(() => {
+    setDesignOpen(open => {
+      if (open) {
+        const returnEl = designReturnFocusRef.current;
+        designReturnFocusRef.current = null;
+        setPreviewDesignsOff(false);
+        setDesignError("");
+        setDesignErrorCode("");
+        setDesignFlags([]);
+        restoreFocusTo(returnEl, '[data-testid="design-panel-btn"]');
+        return false;
+      }
+      if (typeof document !== "undefined") {
+        const active = document.activeElement;
+        if (active && active !== document.body && active !== document.documentElement) {
+          designReturnFocusRef.current = active;
+        }
+      }
+      setPrefsOpen(false);
+      setDesignError("");
+      setDesignErrorCode("");
+      setDesignFlags([]);
+      setDesignDraft(savedPageDesign || defaultDesignForStyle(VISUAL_LANGUAGE_REGISTRY.default_style));
+      return true;
+    });
+  }, [savedPageDesign, restoreFocusTo]);
+
+  const handlePersistDesign = useCallback(
+    async (nextDesignOrNull, { confirmReview = false } = {}) => {
+      if (!page) return;
+      const isHistorical =
+        Number(page.shown_revision || 0) > 0 && Number(page.shown_revision) !== Number(page.revision);
+      if (page.status === "archived" || isHistorical) return;
+
+      const targetSpace = page.space;
+      const targetSlug = page.page;
+      let updatedBody;
+      try {
+        updatedBody = rewriteDesignFrontMatter(page.body || "", nextDesignOrNull);
+      } catch (err) {
+        const msg =
+          err instanceof DesignValidationError
+            ? err.message
+            : "Could not update the page's design front matter.";
+        setDesignError(msg);
+        setDesignErrorCode("invalid_design");
+        setDesignFlags([]);
+        return;
+      }
+
+      const actionId = ++latestActionRef.current;
+      setDesignSaving(true);
+      setDesignError("");
+      setDesignErrorCode("");
+      setDesignFlags([]);
+      setDesignPendingAction(nextDesignOrNull ? "save" : "remove");
+      try {
+        const res = await apiClient.savePage(targetSpace, targetSlug, {
+          title: page.title,
+          summary: page.summary || "",
+          tags: Array.isArray(page.tags) ? page.tags : [],
+          body: updatedBody,
+          base_revision: page.revision,
+          confirm_review: confirmReview,
+        });
+        setListTick(t => t + 1);
+        if (!isSameActiveArticle(targetSpace, targetSlug)) return;
+        if (res?.page) {
+          setPage(res.page);
+          previewCacheRef.current.set(`${res.page.space}/${res.page.page}`, res.page);
+        }
+        if (nextDesignOrNull === null) {
+          setDesignOpen(false);
+          setPreviewDesignsOff(false);
+        }
+        showToast(nextDesignOrNull ? "Saved page design." : "Cleared page design.");
+      } catch (err) {
+        if (!isSameActiveArticle(targetSpace, targetSlug)) return;
+        const code = String(err?.code || "");
+        const flags = err?.payload?.review_flags || err?.payload?.sensitive_flags || [];
+        setDesignError(formatRefusalMessage(err, "The page design was not saved."));
+        setDesignErrorCode(code);
+        setDesignFlags(Array.isArray(flags) ? flags : []);
+      } finally {
+        if (latestActionRef.current === actionId) {
+          setDesignSaving(false);
+        }
+      }
+    },
+    [apiClient, page, isSameActiveArticle, showToast],
+  );
+
   const jumpToHeading = useCallback(slug => {
     setActiveHeadingSlug(slug);
-    const els = document.querySelectorAll("[data-heading-slug]");
+    const root = articleBodyRef.current;
+    if (!root) return;
+    const els = root.querySelectorAll("[data-heading-slug]");
     for (const el of els) {
       if (el.getAttribute("data-heading-slug") === slug) {
         el.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -568,6 +1040,43 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
       }
     }
   }, []);
+
+  const activeArticleRead =
+    view === "article" &&
+    subMode === "read" &&
+    !loadingPage &&
+    !pageError &&
+    !pageNotFound &&
+    Boolean(page) &&
+    page.space === space &&
+    page.page === selectedSlug;
+  const designPanelOpen = activeArticleRead && designOpen;
+  const askIsOpen = askMode === "open";
+  const askIsDocked = askIsOpen && askDocked;
+  const knowledgeView = useMemo(() => {
+    if (!activeArticleRead || !page) return null;
+    return buildKnowledgeViewPayload({
+      space: page.space,
+      pageSlug: page.page,
+      revision: page.shown_revision || page.revision,
+      title: page.title || "",
+      shareView: askShareView,
+      activeSectionSlug: askActiveSection,
+      sectionTitles: renderedMeta.sectionTitles,
+      sectionPinned: Boolean(askPinnedSection && askPinnedSection === askActiveSection),
+      blocksInView: askBlocksInView,
+      selection: askSelection,
+    });
+  }, [
+    activeArticleRead,
+    page,
+    askShareView,
+    askActiveSection,
+    renderedMeta.sectionTitles,
+    askPinnedSection,
+    askBlocksInView,
+    askSelection,
+  ]);
 
   if (bootState.status !== "ready") {
     const messages = {
@@ -610,8 +1119,33 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     );
   }
 
+  const pageIsReadOnly =
+    Boolean(page) &&
+    (page.status === "archived" ||
+      (Number(page.shown_revision || 0) > 0 && Number(page.shown_revision) !== Number(page.revision)));
+  const effectiveDesign =
+    activeArticleRead && prefs.designs && !previewDesignsOff
+      ? designPanelOpen
+        ? designDraft || defaultDesignForStyle(VISUAL_LANGUAGE_REGISTRY.default_style)
+        : savedPageDesign
+      : null;
+  const canvasDesignAttrs = effectiveDesign
+    ? {
+        "data-vl-style": effectiveDesign.style,
+        "data-vl-accent": effectiveDesign.accent,
+        "data-vl-cover": effectiveDesign.cover,
+        "data-vl-type": effectiveDesign.type,
+        "data-vl-layout": effectiveDesign.layout,
+      }
+    : {};
+
   return (
-    <div className="kb-shell" data-testid="knowledge-workspace">
+    <div
+      className="kb-shell"
+      data-testid="knowledge-workspace"
+      data-design-panel={designPanelOpen ? "open" : "closed"}
+      data-ask-docked={askIsDocked ? "true" : "false"}
+    >
       <Sidebar
         assistantName={bootState.session?.assistantName}
         view={view}
@@ -639,61 +1173,54 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
         onChangeOffset={setDirOffset}
         onSelectPage={(s, slug) => openPage(s, slug, null)}
         onNewPage={() => openCreateMissingPage(space, "")}
-        onOpenPalette={() => setPaletteOpen(true)}
+        onOpenPalette={() => {
+          setPrefsOpen(false);
+          setPaletteOpen(true);
+        }}
         onDownloadExport={handleDownloadExport}
       />
 
       <main className="kb-main">
         <div className="kb-topbar" aria-label="Reading controls">
-          <div className="kb-brand-sub">
-            {bootState.session?.displayName ? `Signed in as ${bootState.session.displayName}` : "Knowledge Workspace"}
+          <div className="kb-topbar-left">
+            <button
+              type="button"
+              className="kb-btn kb-btn-sm"
+              aria-label={prefs.sidebar ? "Hide sidebar" : "Show sidebar"}
+              title="Toggle sidebar ([)"
+              aria-pressed={prefs.sidebar}
+              onClick={() => updatePrefs({ ...prefs, sidebar: !prefs.sidebar })}
+              data-testid="toggle-sidebar-btn"
+            >
+              {prefs.sidebar ? "Hide sidebar" : "Show sidebar"}
+            </button>
+            <div className="kb-brand-sub">
+              {bootState.session?.displayName ? `Signed in as ${bootState.session.displayName}` : "Knowledge Workspace"}
+            </div>
           </div>
           <div className="kb-pref-group">
-            <select
-              className="kb-select"
-              style={{ width: "auto", padding: "4px 8px", fontSize: "0.82rem" }}
-              aria-label="Theme"
-              value={prefs.theme}
-              onChange={e => updatePrefs({ ...prefs, theme: e.target.value })}
-              data-testid="theme-select"
+            <button
+              type="button"
+              className={`kb-btn kb-btn-sm kb-ask-topbar-btn${askIsOpen ? " is-active" : ""}`}
+              aria-pressed={askIsOpen}
+              title="Ask about this page (Cmd/Ctrl+J)"
+              data-testid="ask-topbar-btn"
+              onClick={handleToggleAsk}
             >
-              {THEMES.map(t => (
-                <option key={t.id} value={t.id}>
-                  {t.label}
-                </option>
-              ))}
-            </select>
-            <select
-              className="kb-select"
-              style={{ width: "auto", padding: "4px 8px", fontSize: "0.82rem" }}
-              aria-label="Font family"
-              value={prefs.font}
-              onChange={e => updatePrefs({ ...prefs, font: e.target.value })}
-              data-testid="font-select"
-            >
-              {FONTS.map(f => (
-                <option key={f.id} value={f.id}>
-                  {f.label}
-                </option>
-              ))}
-            </select>
-            <select
-              className="kb-select"
-              style={{ width: "auto", padding: "4px 8px", fontSize: "0.82rem" }}
-              aria-label="Reading width"
-              value={prefs.width}
-              onChange={e => updatePrefs({ ...prefs, width: e.target.value })}
-              data-testid="width-select"
-            >
-              {WIDTHS.map(w => (
-                <option key={w.id} value={w.id}>
-                  {w.label}
-                </option>
-              ))}
-            </select>
+              Ask <kbd>⌘J</kbd>
+            </button>
+            <PreferencesPopover
+              open={prefsOpen}
+              prefs={prefs}
+              systemHighContrast={systemHighContrast}
+              onToggleOpen={() => setPrefsOpen(o => !o)}
+              onClose={() => setPrefsOpen(false)}
+              onUpdatePrefs={updatePrefs}
+            />
           </div>
         </div>
 
+        <div ref={canvasRef} className="kb-canvas" data-testid="article-canvas" {...canvasDesignAttrs}>
         <div className="kb-main-inner">
           {sessionBanner ? (
             <div className="kb-banner kb-banner-error" role="alert" data-testid="session-banner">
@@ -749,7 +1276,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
               }
               mode={subMode}
               space={space}
-              theme={prefs.theme}
+              theme={mermaidTheme}
               initialPage={subMode === "create" ? createSeed : page}
               apiClient={apiClient}
               VisualEditorComponent={VisualEditorComponent}
@@ -836,15 +1363,32 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
           ) : (
             <ArticleReader
               page={page}
-              theme={prefs.theme}
+              theme={mermaidTheme}
+              colorMode={colorMode}
+              effectiveDesign={effectiveDesign}
+              designOpen={designPanelOpen}
+              askOpen={askIsOpen}
+              inContextSectionSlug={askIsOpen && askShareView ? askActiveSection : ""}
               apiClient={apiClient}
               previewCacheRef={previewCacheRef}
               onOpenPage={(s, slug, rev = null) => openPage(s, slug, rev)}
               onCreateMissingPage={openCreateMissingPage}
               onEdit={() => {
+                setDesignOpen(false);
                 subModeRef.current = "edit";
                 setSubMode("edit");
               }}
+              onToggleDesign={() => {
+                setAskDocked(false);
+                handleToggleDesign();
+              }}
+              onAskSection={slug => handleOpenAsk({ pinSection: slug })}
+              onAskSelection={sel => handleOpenAsk({ selection: sel })}
+              onSelectionCaptured={sel => setAskSelection(sel)}
+              onBodyElementChange={el => {
+                articleBodyRef.current = el;
+              }}
+              onRenderedMeta={setRenderedMeta}
               onOpenHistory={() => {
                 if (selectedRevision !== null) {
                   setSelectedRevision(null);
@@ -875,19 +1419,74 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
             />
           )}
         </div>
+        </div>
       </main>
 
       <TocRail
         headings={headings}
         activeSlug={activeHeadingSlug}
-        page={view === "article" && subMode === "read" ? page : null}
+        page={activeArticleRead ? page : null}
         onJumpHeading={jumpToHeading}
+      />
+
+      <DesignPanel
+        open={designPanelOpen}
+        page={page}
+        savedDesign={savedPageDesign}
+        draftDesign={designDraft || defaultDesignForStyle(VISUAL_LANGUAGE_REGISTRY.default_style)}
+        colorMode={colorMode}
+        readerDesignsEnabled={prefs.designs}
+        previewDesignsOff={previewDesignsOff}
+        readOnly={pageIsReadOnly}
+        saving={designSaving}
+        errorMessage={designError}
+        errorCode={designErrorCode}
+        reviewFlags={designFlags}
+        onChangeDraft={next => {
+          setDesignError("");
+          setDesignErrorCode("");
+          setDesignFlags([]);
+          setDesignDraft(next);
+        }}
+        onChangeColorMode={nextMode => updatePrefs({ ...prefs, mode: nextMode })}
+        onTogglePreviewDesignsOff={() => setPreviewDesignsOff(v => !v)}
+        onSave={({ confirmReview = false } = {}) =>
+          handlePersistDesign(
+            designDraft || defaultDesignForStyle(VISUAL_LANGUAGE_REGISTRY.default_style),
+            { confirmReview },
+          )
+        }
+        onReset={() => {
+          setDesignError("");
+          setDesignErrorCode("");
+          setDesignFlags([]);
+          setDesignDraft(savedPageDesign || defaultDesignForStyle(VISUAL_LANGUAGE_REGISTRY.default_style));
+        }}
+        onRemoveDesign={({ confirmReview = false } = {}) =>
+          handlePersistDesign(null, { confirmReview })
+        }
+        onConfirmReview={() =>
+          handlePersistDesign(
+            designPendingAction === "remove"
+              ? null
+              : designDraft || defaultDesignForStyle(VISUAL_LANGUAGE_REGISTRY.default_style),
+            { confirmReview: true },
+          )
+        }
+        onClose={() => {
+          const returnEl = designReturnFocusRef.current;
+          designReturnFocusRef.current = null;
+          setDesignOpen(false);
+          setPreviewDesignsOff(false);
+          restoreFocusTo(returnEl, '[data-testid="design-panel-btn"]');
+        }}
       />
 
       <CommandPalette
         open={paletteOpen}
         space={space}
         prefs={prefs}
+        systemHighContrast={systemHighContrast}
         apiClient={apiClient}
         onClose={() => setPaletteOpen(false)}
         onOpenPage={(s, slug) => openPage(s, slug, null)}
@@ -896,6 +1495,55 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
         onUpdatePrefs={updatePrefs}
         onDownloadExport={handleDownloadExport}
       />
+
+      <AskWindow
+        mode={askMode}
+        docked={askDocked}
+        page={page}
+        activeArticleRead={activeArticleRead}
+        shareView={askShareView}
+        activeSectionSlug={askActiveSection}
+        sectionTitles={renderedMeta.sectionTitles}
+        sectionPinned={Boolean(askPinnedSection && askPinnedSection === askActiveSection)}
+        blocksInView={askBlocksInView}
+        selection={askSelection}
+        knowledgeView={knowledgeView}
+        apiClient={apiClient}
+        onOpen={() => handleOpenAsk()}
+        onMinimize={handleMinimizeAsk}
+        onClose={handleCloseAsk}
+        onToggleDock={handleToggleAskDock}
+        onToggleShareView={() => setAskShareView(v => !v)}
+        onTogglePinSection={() =>
+          setAskPinnedSection(prev => (prev ? "" : askActiveSection))
+        }
+        onClearSelection={() => {
+          setAskSelection(null);
+          syncSelectionHighlight(null);
+        }}
+        onNavigateCitation={handleNavigateCitation}
+        onOpenPage={(s, slug, rev = null, fragment = "") => {
+          pendingFragmentRef.current = fragment || "";
+          openPage(s, slug, rev);
+        }}
+        onOpenProposals={() => handleSelectView("proposals")}
+        onProposalsCountChanged={() => {
+          apiClient
+            .counts()
+            .then(res => {
+              if (typeof res?.pending_proposals === "number") {
+                setPendingProposals(res.pending_proposals);
+              }
+            })
+            .catch(() => {});
+        }}
+      />
+
+      {toastMessage ? (
+        <div className="kb-toast" role="status" aria-live="polite" data-testid="kb-toast">
+          {toastMessage}
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import DOMPurify from "dompurify";
 import { renderMarkdownToSafeHtml } from "../markdown/reader.mjs";
+import { renderCoverSvg, stripFrontMatter } from "../visual_language/index.mjs";
 import { formatEditorName, formatLocalTime } from "../workspace/preferences.mjs";
 import {
   enhanceWikilinkSpans,
@@ -9,16 +10,28 @@ import {
   resolveArticleHashTarget,
 } from "../workspace/renderRuntime.mjs";
 import { formatRefusalMessage } from "../workspace/proposals.mjs";
+import { extractArticleSelection } from "../workspace/viewContext.mjs";
 import { ReviewFlagList } from "./DiffBlock.jsx";
 
 export function ArticleReader({
   page,
-  theme = "paper",
+  theme = "light",
+  colorMode = "light",
+  effectiveDesign = null,
+  designOpen = false,
+  askOpen = false,
+  inContextSectionSlug = "",
   apiClient,
   previewCacheRef,
   onOpenPage,
   onCreateMissingPage,
   onEdit,
+  onToggleDesign,
+  onAskSection,
+  onAskSelection,
+  onSelectionCaptured,
+  onBodyElementChange,
+  onRenderedMeta,
   onOpenHistory,
   onArchive,
   onRestore,
@@ -27,10 +40,12 @@ export function ArticleReader({
   onOpenProposals,
   onNoteAdded,
   actionBusy,
+  dompurify = DOMPurify,
 }) {
   const bodyRef = useRef(null);
   const [confirmArchive, setConfirmArchive] = useState(false);
   const [confirmRevert, setConfirmRevert] = useState(false);
+  const [selectionBar, setSelectionBar] = useState(null);
 
   // Add-note form state
   const [noteText, setNoteText] = useState("");
@@ -63,17 +78,45 @@ export function ArticleReader({
     setNoteFlags([]);
     setNoteNeedsConfirm(false);
     setHoverCard(null);
+    setSelectionBar(null);
   }, [page?.space, page?.page, page?.revision, page?.shown_revision]);
 
   const rendered = useMemo(() => {
-    if (!page) return { html: "", mermaidBlocks: [] };
+    if (!page) {
+      return { html: "", mermaidBlocks: [], sections: [], sectionTitles: {}, blockLabels: {} };
+    }
     return renderMarkdownToSafeHtml(page.body || "", {
       sourceSpace: page.space || "team",
       knownLinks: Array.isArray(page.links) ? page.links : [],
       defaultLinkExists: true,
-      dompurify: DOMPurify,
+      dompurify,
     });
-  }, [page]);
+  }, [page, dompurify]);
+
+  useEffect(() => {
+    onRenderedMeta?.({
+      sections: Array.isArray(rendered.sections) ? rendered.sections : [],
+      sectionTitles: rendered.sectionTitles || {},
+      blockLabels: rendered.blockLabels || {},
+    });
+  }, [rendered, onRenderedMeta]);
+
+  useEffect(() => {
+    onBodyElementChange?.(bodyRef.current);
+    return () => onBodyElementChange?.(null);
+  }, [onBodyElementChange, page?.space, page?.page, page?.revision, page?.shown_revision]);
+
+  const coverSvg = useMemo(() => {
+    if (!page || !effectiveDesign || !effectiveDesign.cover || effectiveDesign.cover === "none") {
+      return "";
+    }
+    return renderCoverSvg(
+      effectiveDesign.cover,
+      effectiveDesign.accent,
+      `${page.space || "team"}/${page.page || "home"}`,
+      { dark: colorMode === "dark", width: 1200, height: 260 },
+    );
+  }, [page?.space, page?.page, effectiveDesign, colorMode]);
 
   useEffect(() => {
     const el = bodyRef.current;
@@ -82,12 +125,92 @@ export function ArticleReader({
     enhanceWikilinkSpans(el);
     highlightCodeBlocks(el, el.ownerDocument);
     renderMermaidBlocks(el, rendered.mermaidBlocks, {
-      dompurify: DOMPurify,
+      dompurify,
       signal: ac.signal,
       theme,
     }).catch(() => {});
+
+    // Attach trusted Ask buttons as siblings next to section <h2> headings (F13:
+    // never append inside <h2>, which would corrupt every heading's accessible name).
+    const doc = el.ownerDocument;
+    if (doc && typeof doc.createElement === "function") {
+      for (const sec of el.querySelectorAll("section[data-kb-section]")) {
+        const slug = sec.getAttribute("data-kb-section") || "";
+        const heading = sec.querySelector(":scope > h2");
+        if (
+          !slug ||
+          !heading ||
+          sec.querySelector(":scope > .kb-section-heading-row .kb-section-ask-btn")
+        ) {
+          continue;
+        }
+        const headingText = heading.textContent?.trim() || slug;
+        const row = doc.createElement("div");
+        row.className = "kb-section-heading-row";
+        heading.parentNode?.insertBefore(row, heading);
+        row.appendChild(heading);
+        const btn = doc.createElement("button");
+        btn.type = "button";
+        btn.className = "kb-section-ask-btn";
+        btn.setAttribute("data-kb-section-ask", slug);
+        btn.setAttribute("data-testid", `section-ask-btn-${slug}`);
+        btn.setAttribute("aria-label", `Ask about ${headingText}`);
+        btn.textContent = "Ask";
+        row.appendChild(btn);
+      }
+    }
+
     return () => ac.abort();
-  }, [rendered, theme]);
+  }, [rendered, theme, dompurify]);
+
+  // Mark the section currently in context for the Ask window.
+  useEffect(() => {
+    const el = bodyRef.current;
+    if (!el) return;
+    for (const sec of el.querySelectorAll("section[data-kb-section]")) {
+      const slug = sec.getAttribute("data-kb-section") || "";
+      if (inContextSectionSlug && slug === inContextSectionSlug) {
+        sec.setAttribute("data-kb-in-context", "true");
+      } else {
+        sec.removeAttribute("data-kb-in-context");
+      }
+    }
+  }, [rendered, inContextSectionSlug]);
+
+  useEffect(() => {
+    if (askOpen) {
+      setSelectionBar(null);
+    }
+  }, [askOpen]);
+
+  function handleSelectionCheck() {
+    const el = bodyRef.current;
+    if (!el || typeof window === "undefined" || typeof window.getSelection !== "function") {
+      return;
+    }
+    const sel = window.getSelection();
+    const extracted = extractArticleSelection({ selection: sel, articleRoot: el });
+    if (!extracted) {
+      setSelectionBar(null);
+      return;
+    }
+    if (askOpen) {
+      onSelectionCaptured?.(extracted);
+      setSelectionBar(null);
+      return;
+    }
+    const rect = extracted.range?.getBoundingClientRect?.();
+    if (!rect || (rect.width === 0 && rect.height === 0)) {
+      setSelectionBar(null);
+      return;
+    }
+    const left = Math.min(
+      Math.max(12, rect.left + rect.width / 2),
+      Math.max(12, window.innerWidth - 110),
+    );
+    const top = Math.max(12, rect.top - 44);
+    setSelectionBar({ top, left, extracted });
+  }
 
   useEffect(() => {
     return () => {
@@ -166,6 +289,15 @@ export function ArticleReader({
 
   function handleBodyClick(event) {
     if (!bodyRef.current) return;
+    const askBtn = event.target?.closest?.("[data-kb-section-ask]");
+    if (askBtn) {
+      event.preventDefault();
+      event.stopPropagation();
+      const slug = askBtn.getAttribute("data-kb-section-ask") || "";
+      if (slug) onAskSection?.(slug);
+      return;
+    }
+
     const wikiEl = event.target?.closest?.("[data-wikilink-slug]");
     if (wikiEl) {
       event.preventDefault();
@@ -237,7 +369,17 @@ export function ArticleReader({
   }
 
   return (
-    <article data-testid="article-reader">
+    <article className="kb-article" data-testid="article-reader">
+      {coverSvg ? (
+        <div
+          className="kb-article-cover"
+          data-vl-cover={effectiveDesign.cover}
+          data-testid="article-cover"
+          aria-hidden="true"
+          dangerouslySetInnerHTML={{ __html: coverSvg }}
+        />
+      ) : null}
+
       {page.redirected_from ? (
         <div className="kb-banner" role="status">
           <span>{page.redirected_from} was merged into this page.</span>
@@ -335,6 +477,15 @@ export function ArticleReader({
             ) : null}
             <button
               type="button"
+              className={`kb-btn kb-btn-sm${designOpen ? " is-active" : ""}`}
+              aria-pressed={designOpen}
+              onClick={onToggleDesign}
+              data-testid="design-panel-btn"
+            >
+              Design
+            </button>
+            <button
+              type="button"
               className="kb-btn kb-btn-sm"
               onClick={onOpenHistory}
               data-testid="history-btn"
@@ -400,10 +551,36 @@ export function ArticleReader({
         data-testid="article-body"
         onClick={handleBodyClick}
         onKeyDown={handleBodyKeyDown}
+        onKeyUp={handleSelectionCheck}
+        onMouseUp={handleSelectionCheck}
         onMouseOver={handleBodyMouseOver}
         onMouseOut={handleBodyMouseOut}
         dangerouslySetInnerHTML={{ __html: rendered.html }}
       />
+
+      {selectionBar ? (
+        <div
+          className="kb-sel-bar"
+          style={{ top: selectionBar.top, left: selectionBar.left }}
+          role="toolbar"
+          aria-label="Selection actions"
+          data-testid="selection-ask-bar"
+        >
+          <button
+            type="button"
+            className="kb-sel-ask-btn"
+            data-testid="selection-ask-btn"
+            onMouseDown={e => e.preventDefault()}
+            onClick={() => {
+              const captured = selectionBar.extracted;
+              setSelectionBar(null);
+              onAskSelection?.(captured);
+            }}
+          >
+            Ask about this <kbd>⌘J</kbd>
+          </button>
+        </div>
+      ) : null}
 
       {hoverCard ? (
         <div
@@ -421,8 +598,10 @@ export function ArticleReader({
                 <div className="kb-hover-summary">{hoverCard.page.summary}</div>
               ) : null}
               <div className="kb-brand-sub">
-                {String(hoverCard.page.body || "").slice(0, 160)}
-                {String(hoverCard.page.body || "").length > 160 ? "…" : ""}
+                {(() => {
+                  const previewBody = stripFrontMatter(hoverCard.page.body || "").trim();
+                  return `${previewBody.slice(0, 160)}${previewBody.length > 160 ? "…" : ""}`;
+                })()}
               </div>
             </>
           )}

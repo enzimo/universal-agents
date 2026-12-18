@@ -45,7 +45,17 @@ from knowledge_base.export_links import (
     protect_table_wikilinks,
     resolve_redirect_target,
 )
+from knowledge_base.text import link_targets
 from ua_kernel.knowledge.vocabulary import KnowledgeSpace, PageStatus
+from visual_language import (
+    ComponentValidationError,
+    YamlSubsetError,
+    load_registry,
+    parse_component_yaml,
+    parse_front_matter,
+    render_component_html,
+    strip_front_matter,
+)
 
 if TYPE_CHECKING:
     from knowledge_base.exporter import ExportBundle, ExportPage
@@ -260,6 +270,19 @@ def _render_wikilink(tokens: Any, idx: int, _options: Any, env: Any) -> str:
     return f'<a class="wikilink" href="{_esc(href)}">{_esc(parsed.label)}</a>'
 
 
+def _render_ua_component_fence(info: str, content: str) -> str | None:
+    if not info.startswith("ua-"):
+        return None
+    kind = info[3:]
+    if kind not in load_registry()["components"]:
+        return None
+    try:
+        parsed = parse_component_yaml(kind, content)
+        return render_component_html(kind, parsed, offline=True) + "\n"
+    except (ComponentValidationError, YamlSubsetError):
+        return None
+
+
 def _make_fence_renderer(default_fence: Any) -> Any:
     def _render_fence(tokens: Any, idx: int, options: Any, env: Any) -> str:
         token = tokens[idx]
@@ -272,6 +295,9 @@ def _make_fence_renderer(default_fence: Any) -> Any:
                 f'<pre><code class="language-mermaid">{_esc(token.content)}</code></pre>'
                 "</div>\n"
             )
+        rendered_component = _render_ua_component_fence(info, token.content)
+        if rendered_component is not None:
+            return rendered_component
         if default_fence is not None:
             return default_fence(tokens, idx, options, env)
         return f"<pre><code>{_esc(token.content)}</code></pre>\n"
@@ -534,6 +560,7 @@ def render_markdown_to_static_html(
     html_paths: Mapping[PageTarget, str],
     redirects: Mapping[PageTarget, PageTarget],
     block_layout: MarkdownBlockLayout | None = None,
+    strip_leading_front_matter: bool = True,
 ) -> str:
     """Render one knowledge page's Markdown body into safe offline HTML."""
 
@@ -545,7 +572,26 @@ def render_markdown_to_static_html(
     }
     if block_layout is not None:
         env["block_layout"] = block_layout
-    return _MD_RENDERER.render(body or "", env)
+    source = strip_front_matter(body or "") if strip_leading_front_matter else (body or "")
+    return _MD_RENDERER.render(source, env)
+
+
+def _page_backlink_targets(
+    page: ExportPage,
+    stripped_body: str,
+    page_layout: MarkdownBlockLayout | None,
+) -> list[PageTarget]:
+    """Return every backlink target referenced by ``page``, including leading front matter (C31)."""
+
+    targets: list[PageTarget] = []
+    parsed_fm = parse_front_matter(page.body)
+    if parsed_fm.has_front_matter and "[[" in parsed_fm.raw_front_matter:
+        targets.extend(link_targets(page.space, parsed_fm.raw_front_matter))
+    targets.extend(
+        (link.target_space, link.target_slug)
+        for link in extract_wikilinks(page.space, stripped_body, layout=page_layout)
+    )
+    return targets
 
 
 def _compute_backlinks(
@@ -553,6 +599,7 @@ def _compute_backlinks(
     html_paths: Mapping[PageTarget, str],
     layouts: Mapping[PageTarget, MarkdownBlockLayout] | None = None,
     *,
+    stripped_bodies: Mapping[PageTarget, str] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> dict[PageTarget, list[ExportPage]]:
     backlinks: dict[PageTarget, list[ExportPage]] = {}
@@ -561,10 +608,15 @@ def _compute_backlinks(
         source_key = (page.space, page.slug)
         seen_targets: set[PageTarget] = set()
         page_layout = layouts.get(source_key) if layouts is not None else None
-        for link in extract_wikilinks(page.space, page.body, layout=page_layout):
+        page_body = (
+            stripped_bodies[source_key]
+            if stripped_bodies is not None and source_key in stripped_bodies
+            else strip_front_matter(page.body)
+        )
+        for target in _page_backlink_targets(page, page_body, page_layout):
             resolved = resolve_redirect_target(
                 page.space,
-                (link.target_space, link.target_slug),
+                target,
                 bundle.redirects,
             )
             if resolved == source_key or resolved in seen_targets or resolved not in html_paths:
@@ -696,17 +748,19 @@ def _render_page_html(
     html_paths: Mapping[PageTarget, str],
     backlinks: list[ExportPage],
     block_layout: MarkdownBlockLayout | None = None,
+    stripped_body: str | None = None,
 ) -> str:
     current_dir = posixpath.dirname(current_rel)
     index_href = posixpath.relpath("index.html", current_dir)
     css_href = posixpath.relpath("assets/wiki.css", current_dir)
     rendered_body = render_markdown_to_static_html(
-        page.body,
+        stripped_body if stripped_body is not None else page.body,
         source_space=page.space,
         current_rel=current_rel,
         html_paths=html_paths,
         redirects=bundle.redirects,
         block_layout=block_layout,
+        strip_leading_front_matter=stripped_body is None,
     )
     tags_html = "".join(f'<span class="tag">{_esc(tag)}</span>' for tag in page.tags)
     archived_banner = (
@@ -959,6 +1013,166 @@ a:hover { text-decoration: underline; }
 .footnote-item { color: var(--text); }
 .footnote-label { font-weight: 600; color: var(--muted); margin-right: 0.25rem; }
 .page-section { margin-top: 2rem; padding-top: 1.25rem; border-top: 1px solid var(--border); }
+[data-vl-component] { margin: 1.25rem 0; }
+[data-vl-component="callout"] {
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent);
+  border-radius: 6px;
+  background: var(--callout-bg);
+}
+[data-vl-component="callout"][data-vl-tone="warning"] { border-left-color: #b54708; }
+[data-vl-component="callout"][data-vl-tone="caution"] { border-left-color: var(--missing); }
+[data-vl-component="callout"][data-vl-tone="tip"] { border-left-color: #16794f; }
+[data-vl-part="title"] { font-weight: 700; margin: 0 0 0.35rem; }
+[data-vl-part="body"], [data-vl-part="text"] { margin: 0.25rem 0 0; }
+[data-vl-component="infobox"] {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.85rem 1rem;
+  background: var(--surface);
+}
+[data-vl-component="infobox"] [data-vl-part="rows"] {
+  display: grid;
+  grid-template-columns: minmax(90px, 160px) 1fr;
+  gap: 0.35rem 0.75rem;
+  margin: 0.5rem 0 0;
+}
+[data-vl-component="infobox"] [data-vl-part="label"] { font-weight: 600; color: var(--muted); }
+[data-vl-component="infobox"] [data-vl-part="value"] { margin: 0; }
+[data-vl-component="infobox"] [data-vl-part="value"][data-vl-status]::before {
+  content: "";
+  display: inline-block;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  margin-right: 0.4rem;
+  vertical-align: middle;
+  background: #16794f;
+}
+[data-vl-component="infobox"] [data-vl-part="value"][data-vl-status="draft"]::before { background: var(--accent); }
+[data-vl-component="infobox"] [data-vl-part="value"][data-vl-status="warning"]::before { background: #b54708; }
+[data-vl-component="infobox"] [data-vl-part="value"][data-vl-status="archived"]::before { background: var(--muted); }
+[data-vl-part="status"] {
+  display: inline-block;
+  margin-left: 0.4rem;
+  padding: 0.05rem 0.45rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: 0.75rem;
+  color: var(--muted);
+  vertical-align: middle;
+}
+[data-vl-component="figure"] {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.85rem 1rem;
+  background: var(--surface);
+}
+[data-vl-part="placeholder"] { font-style: italic; color: var(--muted); margin: 0; }
+[data-vl-component="figure"] [data-vl-part="caption"] { margin-top: 0.5rem; font-size: 0.9rem; color: var(--muted); }
+[data-vl-component="pullquote"] {
+  border-left: 4px solid var(--accent);
+  padding: 0.65rem 1rem;
+  background: var(--surface);
+}
+[data-vl-component="pullquote"] [data-vl-part="quote"] { margin: 0; font-size: 1.08rem; font-style: italic; }
+[data-vl-component="pullquote"] [data-vl-part="attribution"] { margin-top: 0.45rem; font-size: 0.88rem; color: var(--muted); }
+[data-vl-component="stats"], [data-vl-component="cards"] {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 0.75rem;
+}
+[data-vl-component="stats"][data-vl-cols="2"], [data-vl-component="cards"][data-vl-cols="2"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+[data-vl-component="stats"][data-vl-cols="3"], [data-vl-component="cards"][data-vl-cols="3"] {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+[data-vl-component="stats"][data-vl-cols="4"], [data-vl-component="cards"][data-vl-cols="4"] {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+[data-vl-component="stats"] [data-vl-part="item"], [data-vl-component="cards"] [data-vl-part="card"] {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.75rem 0.9rem;
+  background: var(--surface);
+  display: grid;
+  gap: 0.25rem;
+}
+[data-vl-component="stats"] [data-vl-part="value"] { font-size: 1.4rem; font-weight: 700; }
+[data-vl-component="stats"] [data-vl-part="detail"] { font-size: 0.85rem; color: var(--accent); }
+[data-vl-component="stats"] [data-vl-part="item"][data-vl-trend="up"] [data-vl-part="detail"]::before { content: "▲ "; }
+[data-vl-component="stats"] [data-vl-part="item"][data-vl-trend="down"] [data-vl-part="detail"]::before { content: "▼ "; }
+[data-vl-component="cards"] [data-vl-part="eyebrow"] {
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+[data-vl-part="label"], [data-vl-part="note"], [data-vl-part="date"] {
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+[data-vl-component="steps"] [data-vl-part="list"],
+[data-vl-component="timeline"] [data-vl-part="list"],
+[data-vl-component="checklist"] [data-vl-part="list"] {
+  margin: 0.5rem 0 0;
+  padding-left: 1.25rem;
+  display: grid;
+  gap: 0.5rem;
+}
+[data-vl-component="timeline"] [data-vl-part="list"] {
+  list-style: none;
+  padding-left: 0.85rem;
+  border-left: 2px solid var(--border);
+}
+[data-vl-component="timeline"] [data-vl-part="entry"][data-vl-status="done"] [data-vl-part="status"],
+[data-vl-component="timeline"] [data-vl-part="entry"][data-vl-status="current"] [data-vl-part="status"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+[data-vl-component="timeline"] [data-vl-part="entry-title"],
+[data-vl-component="steps"] [data-vl-part="step-title"] { display: block; }
+[data-vl-component="timeline"] [data-vl-part="entry-body"],
+[data-vl-component="steps"] [data-vl-part="step-body"],
+[data-vl-component="steps"] [data-vl-part="step-detail"] { margin: 0.25rem 0 0; }
+[data-vl-component="checklist"] [data-vl-part="list"] { list-style: none; padding-left: 0; }
+[data-vl-component="checklist"] [data-vl-part="item"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem 0.5rem;
+}
+[data-vl-component="checklist"] [data-vl-part="box"] {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  min-width: 1.2rem;
+  font-weight: 700;
+  color: var(--muted);
+}
+[data-vl-component="checklist"] [data-vl-part="item"][data-vl-checked="true"] [data-vl-part="box"] {
+  color: var(--accent);
+}
+[data-vl-component="checklist"] [data-vl-part="item"][data-vl-checked="true"] [data-vl-part="text"] {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+[data-vl-component="checklist"] [data-vl-part="state"],
+[data-vl-component="checklist"] [data-vl-part="note-sep"] {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+[data-vl-component="checklist"] [data-vl-part="note"] { flex-basis: 100%; margin-left: 1.7rem; }
+[data-vl-component="comparison"] { overflow-x: auto; }
 """
 
 _STATIC_WIKI_JS = """\
@@ -1027,20 +1241,30 @@ def render_static_html_files(
     html_paths: dict[PageTarget, str] = {
         (page.space, page.slug): html_page_relpath(page) for page in bundle.pages
     }
-    # Classify each page's Markdown blocks once so backlink extraction and table-wikilink
-    # protection share the result without retaining bodies after the export returns (C30, C34).
+    # Strip leading YAML front matter once per page so block classification, backlink
+    # extraction, and static HTML rendering all operate on the same line coordinates.
+    stripped_bodies: dict[PageTarget, str] = {}
     block_layouts: dict[PageTarget, MarkdownBlockLayout] = {}
     for page in bundle.pages:
         check_export_cancelled(cancel_event)
-        if "[[" not in page.body:
+        key = (page.space, page.slug)
+        stripped = strip_front_matter(page.body)
+        stripped_bodies[key] = stripped
+        if "[[" not in stripped:
             continue
         try:
-            block_layouts[(page.space, page.slug)] = classify_markdown_blocks(page.body)
+            block_layouts[key] = classify_markdown_blocks(stripped)
         except KnowledgeExportError:
             raise
         except Exception as exc:
             raise _wrap_page_render_error(page, exc) from exc
-    backlinks = _compute_backlinks(bundle, html_paths, block_layouts, cancel_event=cancel_event)
+    backlinks = _compute_backlinks(
+        bundle,
+        html_paths,
+        block_layouts,
+        stripped_bodies=stripped_bodies,
+        cancel_event=cancel_event,
+    )
 
     files: dict[str, bytes] = {}
 
@@ -1066,6 +1290,7 @@ def render_static_html_files(
                 html_paths=html_paths,
                 backlinks=backlinks.get(key, []),
                 block_layout=block_layouts.get(key),
+                stripped_body=stripped_bodies[key],
             )
         except KnowledgeExportError:
             raise

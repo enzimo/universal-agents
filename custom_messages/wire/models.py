@@ -525,6 +525,35 @@ class RepliedMessage(WireModel):
     sent_at: Union[Timestamp, MISSING] = Field(default=MISSING)
 
 
+class KnowledgeViewBlock(WireModel):
+    "One visible section block on the knowledge page the person is viewing."
+
+    id: Annotated[str, StringConstraints(pattern='^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$')]
+    label: Annotated[str, StringConstraints(min_length=1, max_length=80)]
+
+
+class KnowledgeViewSelection(WireModel):
+    "Text the person highlighted on the knowledge page they are viewing."
+
+    text: Annotated[str, StringConstraints(min_length=1, max_length=4000)]
+    block_id: Union[Annotated[str, StringConstraints(pattern='^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$')], MISSING] = Field(default=MISSING)
+    char_count: Annotated[int, Field(ge=1, le=100000)]
+    shortened: bool
+
+
+class KnowledgeView(WireModel):
+    "The knowledge page, revision, section, visible blocks and selection the person was looking at when they asked from /knowledge."
+
+    page: Annotated[str, StringConstraints(pattern='^(team|personal)/[a-z0-9][a-z0-9-]{0,79}$')]
+    revision: Annotated[int, Field(ge=1, le=1000000000)]
+    title: Union[Annotated[str, StringConstraints(min_length=1, max_length=240)], MISSING] = Field(default=MISSING)
+    section_heading: Union[Annotated[str, StringConstraints(min_length=1, max_length=240)], MISSING] = Field(default=MISSING)
+    section_slug: Union[Annotated[str, StringConstraints(pattern='^[a-z0-9][a-z0-9-]{0,127}$')], MISSING] = Field(default=MISSING)
+    section_pinned: Union[bool, MISSING] = Field(default=MISSING)
+    blocks_in_view: Union[Annotated[list[KnowledgeViewBlock], Field(max_length=20)], MISSING] = Field(default=MISSING)
+    selection: Union[KnowledgeViewSelection, MISSING] = Field(default=MISSING)
+
+
 class FailureProviderLimited(WireModel):
     category: Literal['provider_limited']
     provider: Annotated[str, StringConstraints(min_length=1, max_length=120)]
@@ -6202,6 +6231,7 @@ class TaskAnswerBody(WireModel):
     selected_choice_ids: Union[Annotated[list[Annotated[str, StringConstraints(pattern='^[a-z0-9_-]{1,64}$')]], Field(max_length=20)], MISSING] = Field(default=MISSING)
     decision: Union[Literal['resume', 'partial', 'cancel', 'retry', 'retry_in_5_minutes', 'retry_in_10_minutes'], MISSING] = Field(default=MISSING)
     replied_message: Union[RepliedMessage, MISSING] = Field(default=MISSING)
+    knowledge_view: Union[KnowledgeView, MISSING] = Field(default=MISSING)
     passed_on: Union[TaskAnswerBodyPassedOn, MISSING] = Field(default=MISSING)
     peer_edge: Union[PeerEdge, MISSING] = Field(default=MISSING)
 
@@ -6408,6 +6438,7 @@ class TaskRequestBody(WireModel):
     work: WorkContext
     instructions: LongText
     replied_message: Union[RepliedMessage, MISSING] = Field(default=MISSING)
+    knowledge_view: Union[KnowledgeView, MISSING] = Field(default=MISSING)
     attachments: Union[Annotated[list[Attachment], Field(max_length=20)], MISSING] = Field(default=MISSING)
     reassignment: Union[TaskRequestBodyReassignment, MISSING] = Field(default=MISSING)
 
@@ -6484,6 +6515,7 @@ class TaskSteerBodyActionGuidance(WireModel):
     text: LongText
     attachments: Union[Annotated[list[Attachment], Field(max_length=20)], MISSING] = Field(default=MISSING)
     replied_message: Union[RepliedMessage, MISSING] = Field(default=MISSING)
+    knowledge_view: Union[KnowledgeView, MISSING] = Field(default=MISSING)
 
 
 class TaskSteerBodyActionRelease(WireModel):
@@ -6782,6 +6814,7 @@ class TasksSteerBody(WireModel):
     text: Annotated[str, StringConstraints(min_length=1, max_length=32768)]
     attachments: Union[Annotated[list[Attachment], Field(max_length=20)], MISSING] = Field(default=MISSING)
     replied_message: Union[RepliedMessage, MISSING] = Field(default=MISSING)
+    knowledge_view: Union[KnowledgeView, MISSING] = Field(default=MISSING)
 
 
 class TasksSteerReplyOk(WireModel):
