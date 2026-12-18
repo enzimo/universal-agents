@@ -85,8 +85,8 @@ export function shouldKeepAskStreamOpen({
 
 /**
  * Formats the `'Sent with'` stamp displayed under a sent Ask message.
- * Driven strictly by the server-confirmed `knowledge_view` when
- * `knowledge_view_sent` is true (C06).
+ * Accepts either a live server-confirmed `knowledge_view` or a persisted
+ * transcript `knowledge_view_summary` so `'Sent with'` notes survive reload (A5, C06).
  */
 export function formatSentStamp(knowledgeView) {
   if (!knowledgeView || typeof knowledgeView !== "object") return "";
@@ -103,13 +103,18 @@ export function formatSentStamp(knowledgeView) {
   }
   const blockCount = Array.isArray(knowledgeView.blocks_in_view)
     ? knowledgeView.blocks_in_view.length
-    : 0;
+    : Math.max(0, Number(knowledgeView.block_count || 0) || 0);
   if (blockCount > 0) {
     parts.push(`${blockCount} ${blockCount === 1 ? "block" : "blocks"}`);
   }
   if (knowledgeView.selection && typeof knowledgeView.selection === "object") {
     const count = Number(knowledgeView.selection.char_count || 0);
     parts.push(count > 0 ? `selection (${count} chars)` : "selection");
+  } else {
+    const summarySelectionCount = Number(knowledgeView.selection_char_count || 0);
+    if (summarySelectionCount > 0) {
+      parts.push(`selection (${summarySelectionCount} chars)`);
+    }
   }
   return `Sent with ${parts.join(" · ")}`;
 }
@@ -148,8 +153,13 @@ export function normalizeAskMessageEntry(
   const messageId = String(raw.message_id || raw.id || "").trim();
   const clientRequestId = String(raw.client_request_id || "").trim();
   const content = String(raw.content ?? "");
+  const storedViewSummary =
+    raw.knowledge_view_summary && typeof raw.knowledge_view_summary === "object"
+      ? raw.knowledge_view_summary
+      : null;
   const sentKnowledgeView =
     raw.sentKnowledgeView ||
+    storedViewSummary ||
     (messageId && sentViewsByMessageId?.get?.(messageId)) ||
     (clientRequestId && sentViewsByClientId?.get?.(clientRequestId)) ||
     null;
@@ -297,7 +307,11 @@ export function cleanSearchSnippet(snippet) {
         idx += 1;
         break;
       }
-      if (/^(design|style|accent|cover|type|layout)\s*:/i.test(line)) {
+      if (
+        /^(design|style|accent|cover|type|layout|ask_conversation|thread_id|conversation_id|started_at|ended_at|message_count|thread_name|last_page|pages|pages_omitted|proposals|proposals_omitted|part|part_count|previous_part|next_part)\s*:/i.test(
+          line,
+        )
+      ) {
         sawDesignKey = true;
         idx += 1;
         continue;

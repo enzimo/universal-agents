@@ -1388,7 +1388,11 @@ function saveParallelSetting(thread, value) {
         } catch (error) {
           payload = {};
         }
-        throw new Error(payload.message || payload.error || body || response.statusText || "Try again.");
+        var parallelErrorText = (typeof payload.message === "string" && payload.message.trim())
+          || (payload.error && typeof payload.error === "object" && typeof payload.error.message === "string" && payload.error.message.trim())
+          || (typeof payload.error === "string" && payload.error.trim())
+          || "";
+        throw new Error(parallelErrorText || body || response.statusText || "Try again.");
       });
     }).catch(function (error) {
       if (current()) {
@@ -1815,7 +1819,11 @@ function parseApiResponse(response, fallbackMessage, requireCurrentRequest) {
       if (requireCurrentRequest) requireCurrentRequest();
       if (!response.ok) {
         authentication.handleUnauthorizedResponse(response);
-        throw new Error(payload.message || payload.error || response.statusText || fallbackMessage);
+        var apiErrorText = (typeof payload.message === "string" && payload.message.trim())
+          || (payload.error && typeof payload.error === "object" && typeof payload.error.message === "string" && payload.error.message.trim())
+          || (typeof payload.error === "string" && payload.error.trim())
+          || "";
+        throw new Error(apiErrorText || response.statusText || fallbackMessage);
       }
       return payload;
     });
@@ -2971,7 +2979,12 @@ function refusalReason(text) {
     if (reason.charAt(0) === "{") {
       try {
         var payload = JSON.parse(reason);
-        reason = String(payload.message || payload.error || "");
+        reason = String(
+          (typeof payload.message === "string" && payload.message.trim())
+          || (payload.error && typeof payload.error === "object" && typeof payload.error.message === "string" && payload.error.message.trim())
+          || (typeof payload.error === "string" && payload.error.trim())
+          || ""
+        );
       } catch (error) {
         reason = "";
       }
@@ -3032,7 +3045,11 @@ function persistThreadAlias(thread) {
           payload = {};
         }
         if (!response.ok) {
-          throw new Error(payload.message || payload.error || body || response.statusText || "Rename failed.");
+          var renameErrorText = (typeof payload.message === "string" && payload.message.trim())
+            || (payload.error && typeof payload.error === "object" && typeof payload.error.message === "string" && payload.error.message.trim())
+            || (typeof payload.error === "string" && payload.error.trim())
+            || "";
+          throw new Error(renameErrorText || body || response.statusText || "Rename failed.");
         }
         return payload;
       });
@@ -4109,11 +4126,19 @@ function sendMessage(content, options) {
         if (!current()) return null;
         if (!response.ok) {
           authentication.handleUnauthorizedResponse(response);
+          var sendErrorText = (typeof payload.message === "string" && payload.message.trim())
+            || (payload.error && typeof payload.error === "object" && typeof payload.error.message === "string" && payload.error.message.trim())
+            || (typeof payload.error === "string" && payload.error.trim())
+            || "";
           if (response.status === 409 && payload.code === "thread_saved") {
             applySavedAskState(thread, payload.saved_knowledge_page, payload.saved_knowledge_url);
             fetchSessions({ fresh: true });
+            throw new Error(
+              sendErrorText
+                || "This conversation was saved to your Knowledge Base. Start a new conversation to keep going."
+            );
           }
-          throw new Error(payload.message || payload.error || response.statusText || "Message failed.");
+          throw new Error(sendErrorText || response.statusText || "Message failed.");
         }
         return payload;
       });

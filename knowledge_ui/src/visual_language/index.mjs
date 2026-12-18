@@ -16,11 +16,23 @@ export {
   formatDesignYaml,
   formatDesignYamlLines,
   parseFrontMatter,
+  rawBlockMentionsTopLevelKey,
   resolvePageDesignLenient,
   rewriteDesignFrontMatter,
+  splitLeadingFrontMatterRaw,
   stripFrontMatter,
   validatePageDesign,
 } from "./frontMatter.mjs";
+export {
+  ASK_CONVERSATION_KEY,
+  ASK_CONVERSATION_PART_TAG,
+  ASK_CONVERSATION_TAG,
+  SAVED_ASK_CONVERSATION_TAGS,
+  isSavedAskConversationBody,
+  isSavedAskPage,
+  parseAskConversationFrontMatter,
+  parseAskWikiLink,
+} from "./askConversation.mjs";
 export {
   ComponentValidationError,
   escapeHtml,

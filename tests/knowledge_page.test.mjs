@@ -1339,16 +1339,46 @@ test("classic Knowledge view renders saved Ask conversations read-only while all
   );
   assert.deepEqual(buttonLabels(f.nodes["knowledge-viewer-tools"]), ["Back to the current version"]);
 
-  // Archived saved Ask page hides Restore and shows the read-only archived notice.
+  // Archive keeps Restore available on the archived saved Ask page (C05, C34).
   f.page.openPage("personal", savedAskPage.page);
   await answer(
     f.requests,
     `${KNOWLEDGE_API}/pages/personal/${savedAskPage.page}?`,
-    jsonResponse({ status: "ok", page: { ...savedAskPage, status: "archived" } }),
+    jsonResponse({ status: "ok", page: savedAskPage }),
   );
-  assert.deepEqual(buttonLabels(f.nodes["knowledge-viewer-tools"]), ["History"]);
-  assert.match(f.nodes["knowledge-viewer"].textContent, /archived and read-only/);
-  assert.doesNotMatch(f.nodes["knowledge-viewer"].textContent, /select Restore/);
+  const archiveBtn = buttonNamed(f.nodes["knowledge-viewer-tools"], "Archive");
+  click(archiveBtn);
+  click(archiveBtn);
+  const archivedPage = { ...savedAskPage, status: "archived", revision: 2 };
+  await answer(
+    f.requests,
+    `${KNOWLEDGE_API}/pages/personal/${savedAskPage.page}/archive`,
+    jsonResponse({ status: "ok", page: archivedPage }),
+  );
+  await answer(f.requests, `${KNOWLEDGE_API}/pages?`, jsonResponse({ status: "ok", pages: [], total: 0 }));
+  assert.deepEqual(buttonLabels(f.nodes["knowledge-viewer-tools"]), ["Restore", "History"]);
+  assert.match(f.nodes["knowledge-viewer"].textContent, /select Restore to bring this saved conversation back/);
+  assert.match(f.nodes["knowledge-viewer"].textContent, /select Restore to make it current again/);
+
+  // Clicking Restore on an archived saved Ask page does not open the editor;
+  // it performs a status-only save with unchanged fields and keeps the page read-only.
+  click(buttonNamed(f.nodes["knowledge-viewer-tools"], "Restore"));
+  assert.equal(byClass(f.nodes["knowledge-viewer"], "knowledge-editor").length, 0);
+  const restoredPage = { ...savedAskPage, status: "active", revision: 3 };
+  const restoreRequest = await answer(
+    f.requests,
+    `${KNOWLEDGE_API}/pages/personal/${savedAskPage.page}/save`,
+    jsonResponse({ status: "ok", page: restoredPage }),
+  );
+  await answer(f.requests, `${KNOWLEDGE_API}/pages?`, jsonResponse({ status: "ok", pages: [], total: 0 }));
+  assert.equal(restoreRequest.body.title, savedAskPage.title);
+  assert.equal(restoreRequest.body.summary, savedAskPage.summary);
+  assert.deepEqual(restoreRequest.body.tags, savedAskPage.tags);
+  assert.equal(restoreRequest.body.body, savedAskPage.body);
+  assert.equal(restoreRequest.body.base_revision, 2);
+  assert.deepEqual(buttonLabels(f.nodes["knowledge-viewer-tools"]), ["History", "Archive"]);
+  assert.equal(byClass(f.nodes["knowledge-viewer"], "knowledge-note-form").length, 0);
+  assert.match(f.nodes["knowledge-viewer"].textContent, /Restored\. This saved conversation is current again and stays read-only/);
 
   // A normal page starting with a horizontal rule `---` (unclosed) is NOT treated as a saved Ask page.
   await openDeploys(f, {

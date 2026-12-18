@@ -1900,3 +1900,145 @@ test("Web Chat merges archived saved Ask sessions, reacts to saved_ask_sessions 
   assert.equal(attachControl.disabled, false);
   assert.equal(inputControl.placeholder, "Type your message here...");
 });
+
+test("a 409 thread_saved send shows a plain refusal message instead of [object Object] and marks the thread saved (C35)", async () => {
+  const responses = [
+    {
+      ok: false,
+      status: 409,
+      statusText: "Conflict",
+      async json() {
+        return {
+          status: "refused",
+          code: "thread_saved",
+          error: {
+            code: "thread_saved",
+            message: "This Ask conversation was saved to a knowledge page and can no longer receive messages.",
+          },
+          saved_knowledge_page: "personal/ask-20261218-0100-topic-abcdef",
+          saved_knowledge_url: "/knowledge?space=personal&page=ask-20261218-0100-topic-abcdef",
+        };
+      },
+    },
+    {
+      ok: false,
+      status: 409,
+      statusText: "Conflict",
+      async json() {
+        return {
+          status: "refused",
+          code: "thread_saved",
+          error: { code: "thread_saved" },
+          saved_knowledge_page: "personal/ask-20261218-0200-second-123456",
+          saved_knowledge_url: "/knowledge?space=personal&page=ask-20261218-0200-second-123456",
+        };
+      },
+    },
+  ];
+  const fetchSessionsCalls = [];
+  let renderThreadsCount = 0;
+  let renderMessagesCount = 0;
+  const threadA = {
+    id: "ask_stale_1",
+    sessionKey: "ask_stale_1",
+    title: "Ask · Knowledge · Alice",
+    titleFull: "Ask · Knowledge · Alice",
+    messages: [],
+    pendingDeliveries: new Map(),
+    updatedAt: 1,
+    savedKnowledgePage: "",
+    savedKnowledgeUrl: "",
+  };
+  const threadB = {
+    id: "ask_stale_2",
+    sessionKey: "ask_stale_2",
+    title: "Ask · Knowledge · Alice",
+    titleFull: "Ask · Knowledge · Alice",
+    messages: [],
+    pendingDeliveries: new Map(),
+    updatedAt: 1,
+    savedKnowledgePage: "",
+    savedKnowledgeUrl: "",
+  };
+  let nextReq = 0;
+  const sendSandbox = {
+    NEW_CHAT_TITLE,
+    window: {
+      location: { origin: "http://localhost" },
+      UAChatDelivery: { latestDurableSessionSequence: () => 0 },
+    },
+    sharedState: {
+      authSessionActive: true,
+      authSessionGeneration: 1,
+      threads: [threadA, threadB],
+    },
+    shellState: {
+      operationalIds: { newId: () => `web_request_${++nextReq}` },
+      deliveryTracker: { watch() {} },
+    },
+    authentication: { handleUnauthorizedResponse() {} },
+    requestClient: {
+      fetch: async () => responses.shift(),
+    },
+    liveEvents: { start() {} },
+    activeThread: () => threadA,
+    isReadingThread: () => true,
+    setThreadUnread() {},
+    optimisticMessage: (id, content) => ({ clientRequestId: id, role: "user", content }),
+    sendStartsRequest: () => false,
+    startTerminalReplyWait() {},
+    finishTerminalReplyWait() {},
+    setThreadPending() {},
+    pendingReplyCount: () => 0,
+    saveThreads() {},
+    renderThreads() { renderThreadsCount += 1; },
+    renderMessages() { renderMessagesCount += 1; },
+    buildChatRequestBody: () => ({ headers: {}, body: "{}" }),
+    fetchSessions(opts) { fetchSessionsCalls.push(opts); },
+  };
+  loadFunctions(sendSandbox, ["applySavedAskState", "refusalReason"]);
+  const sendStart = source.indexOf("function sendMessage(");
+  const sendEnd = source.indexOf("\nlifecycle.listen(sharedState.authReveal", sendStart);
+  vm.runInContext(source.slice(sendStart, sendEnd), sendSandbox);
+
+  // Case 1: server returns error object {code, message} (the exact _saved_ask_locked_response shape).
+  sendSandbox.sendMessage("Still typing in stale tab", { thread: threadA });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+
+  const deliveryA = [...threadA.pendingDeliveries.values()][0];
+  assert.ok(deliveryA, "pending delivery recorded");
+  assert.equal(
+    deliveryA.error,
+    "This Ask conversation was saved to a knowledge page and can no longer receive messages.",
+  );
+  assert.doesNotMatch(deliveryA.error, /\[object Object\]/);
+  assert.equal(threadA.savedKnowledgePage, "personal/ask-20261218-0100-topic-abcdef");
+  assert.equal(threadA.savedKnowledgeUrl, "/knowledge?space=personal&page=ask-20261218-0100-topic-abcdef");
+  assert.deepEqual({ ...fetchSessionsCalls[0] }, { fresh: true });
+  assert.ok(renderThreadsCount >= 2);
+  assert.ok(renderMessagesCount >= 2);
+
+  // Case 2: server returns error object without message -> falls back to plain thread_saved line.
+  sendSandbox.sendMessage("Second stale send", { thread: threadB });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+
+  const deliveryB = [...threadB.pendingDeliveries.values()][0];
+  assert.equal(
+    deliveryB.error,
+    "This conversation was saved to your Knowledge Base. Start a new conversation to keep going.",
+  );
+  assert.doesNotMatch(deliveryB.error, /\[object Object\]/);
+  assert.equal(threadB.savedKnowledgePage, "personal/ask-20261218-0200-second-123456");
+
+  // refusalReason also extracts error.message from nested JSON error objects.
+  assert.equal(
+    sendSandbox.refusalReason(JSON.stringify({
+      status: "refused",
+      code: "thread_saved",
+      error: { code: "thread_saved", message: "Saved Ask threads cannot be renamed." },
+    })),
+    "Saved Ask threads cannot be renamed.",
+  );
+});

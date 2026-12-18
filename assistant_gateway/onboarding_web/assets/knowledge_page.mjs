@@ -70,7 +70,7 @@ export const TEXT = Object.freeze({
   SELECT_PROPOSAL: "Select a proposal to see what it would change.",
   ARCHIVED: "This page is archived. Find it by selecting Archived pages in the list, or select Restore to make it current again.",
   SAVED_ASK_READ_ONLY: "Saved Ask conversation — read-only record. You can read, link to, or archive it, but it cannot be edited.",
-  SAVED_ASK_ARCHIVED: "This saved Ask conversation is archived and read-only. Find it by selecting Archived pages in the list.",
+  SAVED_ASK_ARCHIVED: "This saved Ask conversation is archived and read-only. Find it by selecting Archived pages in the list, or select Restore to make it current again.",
   LOAD_FAILED: "The Knowledge page could not be loaded. Refresh to try again.",
   COUNT_FAILED: "The number of waiting proposals could not be read.",
   HOME_MISSING: "This space has no Home page yet. Create one with links to topic pages, or select All pages to browse and search.",
@@ -871,7 +871,12 @@ export function createKnowledgePage({
       return tools;
     }
     const tools = [];
-    if (!savedAsk) {
+    if (savedAsk) {
+      if (page.status === "archived") {
+        const restoreButton = button("Restore", "primary", () => restoreSavedAsk(page, isCurrent, restoreButton));
+        tools.push(restoreButton);
+      }
+    } else {
       tools.push(button(page.status === "archived" ? "Restore" : "Edit", "primary", () => openEditor(page)));
     }
     tools.push(button("History", "ghost", () => openHistory(page.space, page.page)));
@@ -935,12 +940,35 @@ export function createKnowledgePage({
       .then(payload => {
         if (!isCurrent()) return;
         const archivedMessage = isSavedAskPage(payload.page)
-          ? "Archived. Saved Ask conversations are read-only and stay archived."
+          ? "Archived. Every revision is kept; select Restore to bring this saved conversation back."
           : "Archived. Every revision is kept; select Restore to bring it back.";
         showPage(payload.page, archivedMessage);
         loadList();
       })
       .catch(error => { if (isCurrent()) changeFailed(error, "The page was not archived. Refresh and try again."); });
+  }
+
+  function restoreSavedAsk(page, isCurrent, triggerButton) {
+    const done = triggerButton ? client.beginAction(triggerButton, "Restoring…", nodes.viewerTools) : () => {};
+    return post(
+      pagePath(page.space, page.page, "/save"),
+      {
+        title: text(page.title),
+        summary: text(page.summary),
+        tags: Array.isArray(page.tags) ? page.tags.map(tag => text(tag)) : [],
+        body: typeof page.body === "string" ? page.body : "",
+        base_revision: Number(page.revision),
+        confirm_review: false,
+      },
+      "The page was not restored.",
+    )
+      .then(payload => {
+        if (!isCurrent()) return;
+        showPage(payload.page, "Restored. This saved conversation is current again and stays read-only.");
+        loadList();
+      })
+      .catch(error => { if (isCurrent()) changeFailed(error, "The page was not restored. Refresh and try again."); })
+      .finally(done);
   }
 
   function revert(page, revision, isCurrent) {

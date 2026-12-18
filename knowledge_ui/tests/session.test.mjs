@@ -1246,3 +1246,300 @@ test("F17: sendAskMessage does not retry plain-text 404 knowledge_view refusals 
     "POST /api/web-chat/chat",
   ]);
 });
+
+test("startNewAskConversation saves, rotates cached Ask thread, retries stale CSRF, and keeps thread on refusal", async () => {
+  const calls = [];
+  let csrfVersion = 1;
+  let newAttempts = 0;
+  let shouldRefuse = false;
+  const client = createKnowledgeApiClient({
+    fetchImpl: async (url, opts = {}) => {
+      const method = opts.method || "GET";
+      calls.push({ method, url, headers: opts.headers || {}, body: opts.body || "" });
+      if (url === "/api/web-chat/session") {
+        return jsonResponse({
+          canonical_user_id: "person_alice",
+          display_name: "Alice",
+          user_bound: true,
+          permission_csrf_token: `csrf-v${csrfVersion}`,
+        });
+      }
+      if (url === "/api/web-chat/knowledge/access") {
+        return jsonResponse({ status: "ok", enabled: true });
+      }
+      if (url === "/api/web-chat/sessions") {
+        return jsonResponse({ sessions: [{ session_key: "web:alice" }] });
+      }
+      if (url === "/api/web-chat/knowledge/ask-thread") {
+        return jsonResponse({
+          status: "ok",
+          canonical_user_id: "person_alice",
+          session: { session_key: "web:ask-1", session_alias: "Ask · Knowledge · Alice" },
+          created: false,
+          reopened: false,
+          event_cursor: "cur-1",
+        });
+      }
+      if (url === "/api/web-chat/knowledge/ask-thread/new" && method === "POST") {
+        newAttempts += 1;
+        if (shouldRefuse) {
+          return jsonResponse(
+            {
+              status: "refused",
+              error: {
+                code: "request_open",
+                message: "Wait for the current answer to finish before starting a new conversation.",
+              },
+            },
+            409,
+          );
+        }
+        if (newAttempts === 1) {
+          csrfVersion = 2;
+          return new Response("Invalid CSRF token.", { status: 403 });
+        }
+        return jsonResponse({
+          status: "ok",
+          canonical_user_id: "person_alice",
+          saved: true,
+          already_saved: false,
+          saved_page: "personal/ask-20261218-0100-topic-abc123",
+          saved_page_slug: "ask-20261218-0100-topic-abc123",
+          saved_page_url: "/knowledge?space=personal&page=ask-20261218-0100-topic-abc123",
+          previous_session_key: "web:ask-1",
+          part_count: 1,
+          message_count: 4,
+          redacted_count: 0,
+          session: { session_key: "web:ask-2", session_alias: "Ask · Knowledge · Alice" },
+          event_cursor: "cur-2",
+        });
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    },
+  });
+
+  await client.bootstrap();
+  await client.ensureAskSessionKey({ createIfMissing: true });
+  assert.equal(client.getAskSessionKey(), "web:ask-1");
+
+  // Refusal keeps the cached Ask session intact so the conversation stays usable.
+  shouldRefuse = true;
+  await assert.rejects(
+    () => client.startNewAskConversation(),
+    err => err.status === 409 && err.code === "request_open",
+  );
+  assert.equal(client.getAskSessionKey(), "web:ask-1");
+
+  // Success after stale CSRF 403 refresh switches to the fresh thread.
+  shouldRefuse = false;
+  newAttempts = 0;
+  const outcome = await client.startNewAskConversation();
+  assert.equal(outcome.saved, true);
+  assert.equal(outcome.savedPage, "personal/ask-20261218-0100-topic-abc123");
+  assert.equal(outcome.savedPageSlug, "ask-20261218-0100-topic-abc123");
+  assert.equal(outcome.sessionKey, "web:ask-2");
+  assert.equal(outcome.messageCount, 4);
+  assert.equal(client.getAskSessionKey(), "web:ask-2");
+
+  const newPosts = calls.filter(c => c.url === "/api/web-chat/knowledge/ask-thread/new");
+  assert.equal(newPosts.length, 3);
+  assert.equal(JSON.parse(newPosts[2].body).session_key, "web:ask-1");
+  assert.equal(newPosts[2].headers["X-UA-Permission-CSRF"], "csrf-v2");
+});
+
+test("listAskHistory returns saved conversation items from /api/web-chat/knowledge/ask-history", async () => {
+  const client = createKnowledgeApiClient({
+    fetchImpl: async url => {
+      if (url === "/api/web-chat/session") {
+        return jsonResponse({
+          canonical_user_id: "person_alice",
+          display_name: "Alice",
+          user_bound: true,
+          permission_csrf_token: "csrf-alice",
+        });
+      }
+      if (url === "/api/web-chat/knowledge/access") {
+        return jsonResponse({ status: "ok", enabled: true });
+      }
+      if (url === "/api/web-chat/sessions") {
+        return jsonResponse({ sessions: [{ session_key: "web:alice" }] });
+      }
+      if (url === "/api/web-chat/knowledge/ask-history") {
+        return jsonResponse({
+          status: "ok",
+          items: [
+            {
+              page: "ask-20261218-0100-deploys-abc123",
+              title: "How do deploys work?",
+              started_at: "2026-12-18T01:00:00Z",
+              ended_at: "2026-12-18T01:05:00Z",
+              message_count: 6,
+              part_count: 2,
+            },
+          ],
+          total: 1,
+        });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    },
+  });
+
+  await client.bootstrap();
+  const history = await client.listAskHistory();
+  assert.equal(history.total, 1);
+  assert.equal(history.items.length, 1);
+  assert.equal(history.items[0].page, "ask-20261218-0100-deploys-abc123");
+  assert.equal(history.items[0].message_count, 6);
+});
+
+test("C12: sendAskMessage, getAskMessages, and subscribeAskEvents recover when another tab saves the Ask thread", async () => {
+  let activeAskKey = "web:ask-old";
+  const sentToKeys = [];
+  const messageFetches = [];
+  let fakeEventSource = null;
+
+  const client = createKnowledgeApiClient({
+    eventSourceFactory: url => {
+      fakeEventSource = { url, onmessage: null, onerror: null, closed: false, close() { this.closed = true; } };
+      return fakeEventSource;
+    },
+    fetchImpl: async (url, opts = {}) => {
+      const method = opts.method || "GET";
+      if (url === "/api/web-chat/session") {
+        return jsonResponse({
+          canonical_user_id: "person_alice",
+          display_name: "Alice",
+          user_bound: true,
+          permission_csrf_token: "csrf-alice",
+        });
+      }
+      if (url === "/api/web-chat/knowledge/access") {
+        return jsonResponse({ status: "ok", enabled: true });
+      }
+      if (url === "/api/web-chat/sessions") {
+        return jsonResponse({ sessions: [{ session_key: "web:alice" }] });
+      }
+      if (url === "/api/web-chat/knowledge/ask-thread") {
+        return jsonResponse({
+          status: "ok",
+          canonical_user_id: "person_alice",
+          session: { session_key: activeAskKey, session_alias: "Ask · Knowledge · Alice" },
+          created: false,
+          reopened: false,
+          event_cursor: "cur-1",
+        });
+      }
+      if (url === "/api/web-chat/chat" && method === "POST") {
+        const body = JSON.parse(opts.body);
+        sentToKeys.push(body.session_key);
+        if (body.session_key === "web:ask-old") {
+          activeAskKey = "web:ask-fresh";
+          return jsonResponse(
+            {
+              status: "refused",
+              code: "thread_saved",
+              error: {
+                code: "thread_saved",
+                message: "This Ask conversation was saved to a knowledge page and can no longer receive messages.",
+              },
+              saved_knowledge_page: "personal/ask-20261218-0100-old-abc123",
+              saved_knowledge_url: "/knowledge?space=personal&page=ask-20261218-0100-old-abc123",
+            },
+            409,
+          );
+        }
+        return jsonResponse({
+          status: "ok",
+          session_key: body.session_key,
+          conversation_id: "conv_fresh",
+          messages: [{ message_id: "m-1", role: "user", content: body.message, session_sequence: 1 }],
+          event_cursor: "cur-2",
+        });
+      }
+      if (url.startsWith("/api/web-chat/sessions/") && url.includes("/messages")) {
+        messageFetches.push(url);
+        if (url.includes("web%3Aask-fresh")) {
+          activeAskKey = "web:ask-third";
+          return jsonResponse({
+            status: "ok",
+            messages: [{ message_id: "m-old", role: "user", content: "Old", session_sequence: 1 }],
+            has_more: false,
+            event_cursor: "cur-3",
+            saved_knowledge_page: "personal/ask-20261218-0200-fresh-def456",
+            saved_knowledge_url: "/knowledge?space=personal&page=ask-20261218-0200-fresh-def456",
+          });
+        }
+        if (url.includes("web%3Aask-third")) {
+          return jsonResponse({
+            status: "ok",
+            messages: [],
+            has_more: false,
+            event_cursor: "cur-4",
+          });
+        }
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    },
+  });
+
+  await client.bootstrap();
+  await client.ensureAskSessionKey({ createIfMissing: true });
+  assert.equal(client.getAskSessionKey(), "web:ask-old");
+
+  // 1. Stale send gets 409 thread_saved -> clears cache, resolves fresh thread, throws recovery error.
+  let caught = null;
+  try {
+    await client.sendAskMessage({ message: "Follow up in stale tab" });
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught);
+  assert.equal(caught.status, 409);
+  assert.equal(caught.code, "thread_saved");
+  assert.match(caught.message, /Send your message again to start in the new one/);
+  assert.equal(caught.savedKnowledgePage, "personal/ask-20261218-0100-old-abc123");
+  assert.equal(caught.freshSession?.sessionKey, "web:ask-fresh");
+  assert.equal(client.getAskSessionKey(), "web:ask-fresh");
+
+  // Re-sending goes to the fresh thread cleanly.
+  const resent = await client.sendAskMessage({ message: "Follow up in stale tab" });
+  assert.equal(resent.session_key, "web:ask-fresh");
+  assert.deepEqual(sentToKeys, ["web:ask-old", "web:ask-fresh"]);
+
+  // 2. getAskMessages sees saved_knowledge_page on cached thread -> switches to web:ask-third without old cursor.
+  const msgResult = await client.getAskMessages({ limit: 50, before: "seq-99" });
+  assert.equal(msgResult.thread_saved, true);
+  assert.equal(msgResult.previous_session_key, "web:ask-fresh");
+  assert.equal(msgResult.saved_knowledge_page, "personal/ask-20261218-0200-fresh-def456");
+  assert.equal(client.getAskSessionKey(), "web:ask-third");
+  assert.equal(messageFetches[1].includes("before="), false, "fresh thread fetch drops old before cursor");
+
+  // 3. subscribeAskEvents receiving saved_ask_sessions for cached key clears cache and notifies caller.
+  const savedEvents = [];
+  const sub = client.subscribeAskEvents({
+    afterCursor: "cur-4",
+    onThreadSaved: info => savedEvents.push(info),
+  });
+  fakeEventSource.onmessage({
+    data: JSON.stringify({
+      status: "ok",
+      messages: [],
+      saved_ask_sessions: [
+        {
+          session_key: "web:ask-third",
+          saved_knowledge_page: "personal/ask-20261218-0300-third-789012",
+          saved_knowledge_url: "/knowledge?space=personal&page=ask-20261218-0300-third-789012",
+        },
+      ],
+    }),
+  });
+  assert.equal(client.getAskSessionKey(), "");
+  assert.deepEqual(savedEvents, [
+    {
+      sessionKey: "web:ask-third",
+      savedKnowledgePage: "personal/ask-20261218-0300-third-789012",
+      savedKnowledgeUrl: "/knowledge?space=personal&page=ask-20261218-0300-third-789012",
+    },
+  ]);
+  sub.close();
+});

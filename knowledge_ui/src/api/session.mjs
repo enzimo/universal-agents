@@ -42,9 +42,13 @@ export {
 
 export const KNOWLEDGE_API_BASE = "/api/web-chat/knowledge";
 export const ASK_THREAD_ENDPOINT = `${KNOWLEDGE_API_BASE}/ask-thread`;
+export const ASK_THREAD_NEW_ENDPOINT = `${ASK_THREAD_ENDPOINT}/new`;
+export const ASK_HISTORY_ENDPOINT = `${KNOWLEDGE_API_BASE}/ask-history`;
 export const SIGN_IN_REDIRECT_URL = "/webchat?view=knowledge";
 export const SESSION_RESTORE_TIMEOUT_MS = 5000;
 export const ASK_THREAD_BASE_TITLE = "Ask · Knowledge";
+export const THREAD_SAVED_NOTICE =
+  "This conversation was saved to your Knowledge Base. Send your message again to start in the new one.";
 export const PERSON_CHANGED_MESSAGE =
   "A different person is now signed in in another tab. Reload to switch accounts.";
 export const NOT_REGISTERED_MESSAGE =
@@ -602,6 +606,33 @@ export function createKnowledgeApiClient({
         notifySessionRestored();
         return data;
       } catch (err) {
+        const errCode = String(err?.code || err?.payload?.code || "").trim();
+        if (err?.status === 409 && errCode === "thread_saved") {
+          const savedKey = askKey;
+          const savedPage = String(err?.payload?.saved_knowledge_page || "").trim();
+          const savedUrl = String(err?.payload?.saved_knowledge_url || "").trim();
+          askSessionKey = "";
+          askSessionLookup = null;
+          let freshSession = null;
+          try {
+            freshSession = await ensureAskSessionKey({
+              createIfMissing: true,
+              expectedGen: activeGen,
+            });
+          } catch (resolveErr) {
+            if (resolveErr?.name === "AbortError" || resolveErr?.code === "person_changed") {
+              throw resolveErr;
+            }
+            // Cache is already cleared; the next send will resolve a fresh thread.
+          }
+          const recoveryErr = buildSessionError(THREAD_SAVED_NOTICE, 409, "thread_saved");
+          recoveryErr.payload = err.payload || {};
+          recoveryErr.previousSessionKey = savedKey;
+          recoveryErr.savedKnowledgePage = savedPage;
+          recoveryErr.savedKnowledgeUrl = savedUrl;
+          recoveryErr.freshSession = freshSession;
+          throw recoveryErr;
+        }
         if (
           attempt === 0 &&
           err?.status === 404 &&
@@ -620,6 +651,106 @@ export function createKnowledgeApiClient({
       }
     }
     throw new Error("Could not send your question.");
+  }
+
+  /**
+   * Saves the current Ask conversation as a read-only personal knowledge page,
+   * locks its Web Chat thread, and switches to a fresh Ask thread.
+   * On refusal (for example while a reply is still running or deferred),
+   * leaves the cached Ask session untouched so the conversation stays usable.
+   */
+  async function startNewAskConversation({ sessionKey: requestedKey = "", signal } = {}) {
+    assertNotPersonChanged();
+    const activeGen = generation;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      assertNotPersonChanged();
+      assertGeneration(activeGen);
+      if (needsSessionVerification({ requireCsrf: true })) {
+        await ensureVerifiedSession({ requireCsrf: true, expectedGen: activeGen });
+      }
+      const targetKey = String(requestedKey || askSessionKey || "").trim();
+      const body = targetKey ? { session_key: targetKey } : {};
+      const fetchOpts = {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          [CSRF_HEADER]: csrfToken,
+        },
+        body: JSON.stringify(body),
+      };
+      if (signal) fetchOpts.signal = signal;
+      const resp = await fetchImpl(ASK_THREAD_NEW_ENDPOINT, fetchOpts);
+      assertGeneration(activeGen);
+      let payload;
+      try {
+        payload = await parseGatewayResponse(
+          resp,
+          "Could not start a new Ask conversation.",
+          activeGen,
+        );
+      } catch (err) {
+        // Plain-text 403 (no JSON error.code) indicates a stale CSRF token from a cross-tab re-sign-in.
+        if (attempt === 0 && err?.status === 403 && !err.code) {
+          const refreshed = await refreshSession();
+          if (!refreshed.ok) {
+            throw buildSessionError(refreshed.message, refreshed.status, refreshed.reason);
+          }
+          continue;
+        }
+        throw err;
+      }
+      assertAskResponsePerson(payload);
+      const cursor = String(payload?.event_cursor || "").trim();
+      if (cursor) lastAskEventCursor = cursor;
+      const nextKey = String(payload?.session?.session_key || "").trim();
+      const nextTitle =
+        String(payload?.session?.session_alias || "").trim() || ASK_THREAD_BASE_TITLE;
+      askSessionKey = nextKey;
+      askThreadTitle = nextTitle;
+      askSessionLookup = null;
+      notifySessionRestored();
+      return {
+        saved: Boolean(payload?.saved),
+        alreadySaved: Boolean(payload?.already_saved),
+        savedPage: String(payload?.saved_page || "").trim(),
+        savedPageSlug: String(payload?.saved_page_slug || "").trim(),
+        savedPageUrl: String(payload?.saved_page_url || "").trim(),
+        previousSessionKey: String(payload?.previous_session_key || "").trim(),
+        partCount: Number(payload?.part_count || 0) || 0,
+        messageCount: Number(payload?.message_count || 0) || 0,
+        redactedCount: Number(payload?.redacted_count || 0) || 0,
+        sessionKey: nextKey,
+        title: nextTitle,
+        eventCursor: lastAskEventCursor,
+      };
+    }
+    throw new Error("Could not start a new Ask conversation.");
+  }
+
+  /**
+   * Lists the signed-in person's newest 25 saved Ask conversation pages.
+   */
+  async function listAskHistory({ signal } = {}) {
+    assertNotPersonChanged();
+    const activeGen = generation;
+    if (needsSessionVerification({ requireCsrf: false })) {
+      await ensureVerifiedSession({ requireCsrf: false, expectedGen: activeGen });
+    }
+    const fetchOpts = { cache: "no-store", credentials: "same-origin" };
+    if (signal) fetchOpts.signal = signal;
+    const response = await fetchImpl(ASK_HISTORY_ENDPOINT, fetchOpts);
+    assertGeneration(activeGen);
+    const data = await parseGatewayResponse(
+      response,
+      "Could not load saved Ask conversations.",
+      activeGen,
+    );
+    notifySessionRestored();
+    return {
+      items: Array.isArray(data?.items) ? data.items : [],
+      total: Number(data?.total || 0) || 0,
+    };
   }
 
   async function getAskMessages({ limit = 50, before = "", createIfMissing = false, signal } = {}) {
@@ -653,6 +784,49 @@ export function createKnowledgeApiClient({
       );
       if (data?.event_cursor) lastAskEventCursor = String(data.event_cursor);
       notifySessionRestored();
+      if (data?.saved_knowledge_page) {
+        const previousKey = askKey;
+        const savedPage = String(data.saved_knowledge_page).trim();
+        const savedUrl = String(data.saved_knowledge_url || "").trim();
+        askSessionKey = "";
+        askSessionLookup = null;
+        const fresh = await ensureAskSessionKey({
+          createIfMissing: false,
+          expectedGen: activeGen,
+        });
+        assertGeneration(activeGen);
+        if (fresh?.sessionKey && fresh.sessionKey !== previousKey) {
+          const freshQs = new URLSearchParams({ limit: String(limit) });
+          const freshResp = await fetchImpl(
+            `/api/web-chat/sessions/${encodeURIComponent(fresh.sessionKey)}/messages?${freshQs.toString()}`,
+            fetchOpts,
+          );
+          assertGeneration(activeGen);
+          const freshData = await parseGatewayResponse(
+            freshResp,
+            "Could not load Ask messages.",
+            activeGen,
+          );
+          if (freshData?.event_cursor) lastAskEventCursor = String(freshData.event_cursor);
+          return {
+            ...freshData,
+            thread_saved: true,
+            previous_session_key: previousKey,
+            saved_knowledge_page: savedPage,
+            saved_knowledge_url: savedUrl,
+          };
+        }
+        return {
+          status: "ok",
+          messages: [],
+          has_more: false,
+          event_cursor: lastAskEventCursor,
+          thread_saved: true,
+          previous_session_key: previousKey,
+          saved_knowledge_page: savedPage,
+          saved_knowledge_url: savedUrl,
+        };
+      }
       return data;
     } catch (err) {
       if (err?.status === 404 && !err.code) {
@@ -715,6 +889,7 @@ export function createKnowledgeApiClient({
     onCursorReset = null,
     onStatus = null,
     onUnauthorizedEvent = null,
+    onThreadSaved = null,
   } = {}) {
     const activeGen = generation;
     const factory =
@@ -756,6 +931,21 @@ export function createKnowledgeApiClient({
         }
         if (payload.status === "ok" && Array.isArray(payload.messages)) {
           onStatus?.("connected");
+          if (askSessionKey && Array.isArray(payload.saved_ask_sessions)) {
+            const savedMatch = payload.saved_ask_sessions.find(
+              item => item && String(item.session_key || "").trim() === askSessionKey,
+            );
+            if (savedMatch) {
+              const previousKey = askSessionKey;
+              askSessionKey = "";
+              askSessionLookup = null;
+              onThreadSaved?.({
+                sessionKey: previousKey,
+                savedKnowledgePage: String(savedMatch.saved_knowledge_page || "").trim(),
+                savedKnowledgeUrl: String(savedMatch.saved_knowledge_url || "").trim(),
+              });
+            }
+          }
           onPage?.(payload);
         }
       } catch {
@@ -1028,6 +1218,13 @@ export function createKnowledgeApiClient({
     ensureSessionKey,
     ensureAskSessionKey,
     findAskSessionKey: () => ensureAskSessionKey({ createIfMissing: false }),
+    resetAskSessionCache: () => {
+      askSessionKey = "";
+      askThreadTitle = ASK_THREAD_BASE_TITLE;
+      askSessionLookup = null;
+    },
+    startNewAskConversation,
+    listAskHistory,
     refreshSession,
     reset: () => clearAuthState({ keepBoundPerson: false }),
     getSessionInfo: () => sessionInfo,
