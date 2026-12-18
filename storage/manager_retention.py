@@ -207,7 +207,16 @@ def _min_timestamp(conn: Any, table: str, expr: str) -> str | None:
 def _prune_quiet_scheduled_runs(
     settings: StorageSettings, ctx: RetentionRuleContext
 ) -> RetentionRuleOutcome:
-    """Prune finished quiet timer_req turns and their paired rows/empty timer threads (C05)."""
+    """Prune finished quiet timer turns and their paired rows and empty timer threads.
+
+    Each write batch acquires ``CONVERSATION_TAG_WRITE_LOCK_KEY`` (PostgreSQL) or
+    ``BEGIN IMMEDIATE`` (SQLite) and locks tables in order:
+    ``conversation_task_links`` -> ``conversation_turn_tags`` ->
+    ``conversation_threads`` (``FOR UPDATE``) -> ``conversation_thread_tags`` ->
+    ``conversation_context_epochs`` -> ``completed_tasks`` ->
+    ``task_turn_deltas`` -> ``task_state_snapshots`` (matching history cleanup's
+    conversation-before-``completed_tasks`` order).
+    """
 
     dialect = storage_dialect(settings)
     p = dialect.bind

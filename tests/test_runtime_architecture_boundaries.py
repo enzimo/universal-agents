@@ -4304,7 +4304,7 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
             "storage.fake_param", unguarded_param_tree, resolved_strings={}, resolved_collections={}
         )
     # (e) own-table writer helper with a runtime membership guard resolves to its allowlist constant
-    #     and surfaces any foreign table in that constant.
+    #     and reports any foreign table in that constant.
     guarded_param_tree = ast.parse(
         "class Repo:\n"
         "    _ALLOWED = frozenset({'owned_t', 'objectives'})\n"

@@ -2911,8 +2911,11 @@ def prune_conversation_turns_for_cleanup_in_tx(
     PostgreSQL callers run inside an open transaction without committing here.
     Note: ``ConversationRepository`` uses ``CONVERSATION_TAG_WRITE_LOCK_KEY``
     for tag/turn writes; history cleanup opens a plain PostgreSQL connection
-    without that advisory lock, and no advisory lock is added here to preserve
-    existing lock ordering.
+    without that advisory lock, and no advisory lock is added here. This
+    command deletes ``conversation_task_links`` -> ``conversation_turn_tags``
+    -> ``conversation_context_epochs`` -> ``conversation_artifacts`` ->
+    ``conversation_threads`` / ``conversation_thread_tags`` before the caller
+    deletes ``memory_review_jobs`` and ``completed_tasks``.
     """
 
     p = dialect.bind

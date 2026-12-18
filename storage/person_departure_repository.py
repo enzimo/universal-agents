@@ -571,7 +571,7 @@ class PersonDepartureRepository(DualBackendStore):
             ).fetchall()
             columns_by_table: dict[str, set[str]] = {}
             consumed_ids: list[str] = []
-            # By position: a PostgreSQL row iterates over its column names.
+            # Index columns numerically (rows are ordered by SQL ORDER BY position; PostgreSQL rows iterate over column names).
             for row in rows:
                 held_row_id = str(row[0])
                 source_table = str(row[2])

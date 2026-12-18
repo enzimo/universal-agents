@@ -706,6 +706,13 @@ class HistoryCleanupRepository(DualBackendStore):
     def _delete_conversation_turns(
         self, conn: Any, item: ConversationSelectionV1, selected_at: str, tables: set[str], counts: dict[str, int]
     ) -> None:
+        """Delete one conversation's selected turns and linked review jobs inside the caller's transaction.
+
+        Table lock order: ``conversation_task_links`` -> ``conversation_turn_tags`` ->
+        ``conversation_context_epochs`` -> ``conversation_artifacts`` ->
+        ``conversation_threads`` / ``conversation_thread_tags`` -> ``memory_review_jobs``
+        (with ``completed_tasks`` deleted afterward in ``delete_manager_records``).
+        """
         matched, conv_counts = prune_conversation_turns_for_cleanup_in_tx(
             conn,
             self.dialect,

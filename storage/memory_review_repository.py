@@ -842,7 +842,8 @@ def delete_memory_review_jobs_for_conversation_turns_in_tx(
     PostgreSQL callers run inside an open transaction without committing here.
     Note: ``MemoryReviewRepository`` serializes job creation via
     ``MEMORY_REVIEW_WRITE_LOCK_KEY``; history cleanup runs without that
-    advisory lock, and no advisory lock is added here to preserve lock order.
+    advisory lock, and no advisory lock is added here. History cleanup calls
+    this after deleting the conversation tables for the same turns.
     """
 
     p = dialect.bind
