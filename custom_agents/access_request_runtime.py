@@ -943,19 +943,10 @@ async def _resume_if_decided(agent: Any, task_id: str, request_ids: list[str]) -
         return 1 if outcome == "resumed_from_directive" else 0
 
 
-def register_protocol1_access_decision_hook() -> None:
-    """Register ``handle_access_decision`` for protocol 1 ``access.decision`` without a module cycle."""
-
-    from custom_agents.protocol1_control_work import register_access_decision_handler
-
-    register_access_decision_handler(handle_access_decision)
-
-
 __all__ = [
     "ACCESS_DECISION_RESPONSE_KIND",
     "decision_response",
     "handle_access_decision",
-    "register_protocol1_access_decision_hook",
     "resume_decided_access_waits",
     "resume_live_access_interrupt_if_decided",
 ]

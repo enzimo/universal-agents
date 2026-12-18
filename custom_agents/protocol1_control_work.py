@@ -1217,69 +1217,22 @@ PersonGuidanceFn = Callable[..., Awaitable[str]]
 # ``access_request_runtime.handle_access_decision``: protocol 1 ``access.decision`` on ``work.control.<agent>``.
 AccessDecisionExecutor = Callable[..., Awaitable[str]]
 
-_TASK_STOP_EXECUTOR: Optional[TaskStopExecutor] = None
-_RECORD_GUIDANCE_HISTORY_FN: Optional[RecordGuidanceHistoryFn] = None
-_SAVED_PROACTIVE_GUIDANCE_FN: Optional[SavedProactiveGuidanceFn] = None
-_MID_TURN_STEERING_ENABLED_FN: Optional[MidTurnSteeringEnabledFn] = None
-_PERSON_GUIDANCE_FN: Optional[PersonGuidanceFn] = None
-_ACCESS_DECISION_HANDLER: Optional[AccessDecisionExecutor] = None
-
-
-def register_task_stop_executor(handler: Optional[TaskStopExecutor]) -> None:
-    """Register the higher-layer ``stop_task_execution`` handler invoked by ``handle_task_stop``."""
-
-    global _TASK_STOP_EXECUTOR
-    _TASK_STOP_EXECUTOR = handler
-
-
-def register_access_decision_handler(handler: Optional[AccessDecisionExecutor]) -> None:
-    """Register the higher-layer ``handle_access_decision`` handler without a module cycle."""
-
-    global _ACCESS_DECISION_HANDLER
-    _ACCESS_DECISION_HANDLER = handler
-
-
-def register_task_steering_hooks(
-    *,
-    record_guidance_history: Optional[RecordGuidanceHistoryFn],
-    saved_proactive_guidance: Optional[SavedProactiveGuidanceFn],
-    mid_turn_steering_enabled: Optional[MidTurnSteeringEnabledFn],
-    person_guidance: Optional[PersonGuidanceFn],
-) -> None:
-    """Register higher-layer steering hooks invoked by ``apply_protocol1_task_steer``."""
-
-    global _RECORD_GUIDANCE_HISTORY_FN, _SAVED_PROACTIVE_GUIDANCE_FN, _MID_TURN_STEERING_ENABLED_FN
-    global _PERSON_GUIDANCE_FN
-    _RECORD_GUIDANCE_HISTORY_FN = record_guidance_history
-    _SAVED_PROACTIVE_GUIDANCE_FN = saved_proactive_guidance
-    _MID_TURN_STEERING_ENABLED_FN = mid_turn_steering_enabled
-    _PERSON_GUIDANCE_FN = person_guidance
-
-
 def _resolve_person_guidance_hook() -> PersonGuidanceFn:
-    if _PERSON_GUIDANCE_FN is None:
-        raise RuntimeError(
-            "Protocol 1 person guidance hook is not registered yet; deferring steer application for retry."
-        )
-    return _PERSON_GUIDANCE_FN
+    from custom_agents._ports import PROTOCOL1_TASK_STEERING_PORT
+
+    return PROTOCOL1_TASK_STEERING_PORT.require().apply_person_task_steer
 
 
 def _resolve_task_stop_executor() -> TaskStopExecutor:
-    handler = _TASK_STOP_EXECUTOR
-    if handler is None:
-        raise RuntimeError(
-            "Protocol 1 task.stop executor is not registered yet; deferring stop execution for retry."
-        )
-    return handler
+    from custom_agents._ports import PROTOCOL1_TASK_STOP_PORT
+
+    return PROTOCOL1_TASK_STOP_PORT.require().stop_task_execution
 
 
 def _resolve_access_decision_handler() -> AccessDecisionExecutor:
-    handler = _ACCESS_DECISION_HANDLER
-    if handler is None:
-        raise RuntimeError(
-            "Protocol 1 access.decision handler is not registered yet; deferring decision handling for retry."
-        )
-    return handler
+    from custom_agents._ports import PROTOCOL1_ACCESS_DECISION_PORT
+
+    return PROTOCOL1_ACCESS_DECISION_PORT.require().handle_access_decision
 
 
 def pending_takeover_from_holder(
@@ -1323,15 +1276,14 @@ async def _clear_stale_access_blocker(agent: Any, task_id: str) -> None:
 def _resolve_task_steering_hooks() -> tuple[
     RecordGuidanceHistoryFn, SavedProactiveGuidanceFn, MidTurnSteeringEnabledFn
 ]:
-    if (
-        _RECORD_GUIDANCE_HISTORY_FN is None
-        or _SAVED_PROACTIVE_GUIDANCE_FN is None
-        or _MID_TURN_STEERING_ENABLED_FN is None
-    ):
-        raise RuntimeError(
-            "Protocol 1 task.steer hooks are not registered yet; deferring steer application for retry."
-        )
-    return _RECORD_GUIDANCE_HISTORY_FN, _SAVED_PROACTIVE_GUIDANCE_FN, _MID_TURN_STEERING_ENABLED_FN
+    from custom_agents._ports import PROTOCOL1_TASK_STEERING_PORT
+
+    hooks = PROTOCOL1_TASK_STEERING_PORT.require()
+    return (
+        hooks.record_guidance_history,
+        hooks.saved_proactive_guidance,
+        hooks.mid_turn_steering_enabled,
+    )
 
 
 def can_send_team_stop(agent: Any) -> bool:
@@ -2792,7 +2744,6 @@ __all__ = [
     "deterministic_stop_id",
     "get_team_custody_repository",
     "normalize_control_id",
-    "register_access_decision_handler",
     "send_compensating_cancelled_result",
     "send_protocol1_task_steer",
     "send_protocol1_task_stop",

@@ -9,19 +9,22 @@ remove upstream-deleted skills without touching unrelated local skills.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
 import json
 import logging
 import os
 from pathlib import Path, PurePosixPath
 import shutil
 import tempfile
-from typing import Any
 import uuid
 
 from custom_agents.skill_repository import (
     clone_public_github_repository,
     discover_skill_candidates,
+)
+from ua_kernel.ports.skills import (
+    ExternalSkillRepositoryResult,
+    ExternalSkillsSyncError,
+    ExternalSkillsSyncResult,
 )
 from ua_kernel.skill_urls import (
     MAX_EXTERNAL_SKILL_REPOSITORIES,
@@ -32,42 +35,6 @@ EXTERNAL_SKILLS_MANIFEST = ".ua-external-skills.json"
 EXTERNAL_SKILLS_MANIFEST_SCHEMA_VERSION = 1
 GIT_CLONE_TIMEOUT_SECONDS = 60
 LOGGER = logging.getLogger(__name__)
-
-
-class ExternalSkillsSyncError(RuntimeError):
-    """Raised when an external skills refresh cannot be completed safely."""
-
-
-@dataclass(frozen=True)
-class ExternalSkillRepositoryResult:
-    url: str
-    skills: tuple[str, ...]
-
-    def as_dict(self, *, destination: Path) -> dict[str, Any]:
-        return {
-            "url": self.url,
-            "ok": True,
-            "copied": len(self.skills),
-            "skills": list(self.skills),
-            "message": (
-                f"Refreshed {len(self.skills)} skill"
-                f"{'s' if len(self.skills) != 1 else ''}."
-            ),
-            "skills_dir": str(destination),
-        }
-
-
-@dataclass(frozen=True)
-class ExternalSkillsSyncResult:
-    destination: Path
-    repositories: tuple[ExternalSkillRepositoryResult, ...]
-    managed_skills: tuple[str, ...]
-    removed_skills: tuple[str, ...]
-    collisions: tuple[str, ...]
-
-    @property
-    def refreshed_count(self) -> int:
-        return len(self.managed_skills)
 
 
 CloneRepository = Callable[[str, Path], None]
@@ -286,8 +253,6 @@ def sync_external_skill_repositories(
 
 __all__ = [
     "EXTERNAL_SKILLS_MANIFEST",
-    "ExternalSkillsSyncError",
-    "ExternalSkillsSyncResult",
     "MAX_EXTERNAL_SKILL_REPOSITORIES",
     "clone_external_skill_repository",
     "sync_external_skill_repositories",

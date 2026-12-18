@@ -600,4 +600,87 @@ def test_cp4_gateway_attachment_and_team_import_cleanup_ports_fail_closed_and_ro
         )
 
 
+def test_cp5_protocol1_hooks_and_custom_tools_ports_fail_closed_and_dispatch_before_attach_agent(
+    clear_all_port_slots: None,
+) -> None:
+    """CP5 / A2 / C07: Relocated Protocol 1 hooks, custom_tools DP7s slots, and gateway external_skills slot fail closed when unwired and work immediately after wire_agent_ports() before attach_agent()."""
+    from assistant_gateway._ports import EXTERNAL_SKILLS_SYNC_PORT
+    from custom_agents import protocol1_control_work, protocol1_work
+    from custom_agents._ports import (
+        PROTOCOL1_ACCESS_DECISION_PORT,
+        PROTOCOL1_RECOVERY_HOOKS_PORT,
+        PROTOCOL1_TASK_STEERING_PORT,
+        PROTOCOL1_TASK_STOP_PORT,
+        PROTOCOL1_TOOL_SETUP_EXPIRY_PORT,
+        PROTOCOL1_WORK_HOOKS_PORT,
+    )
+    from custom_tools._ports import (
+        RECORD_BUSY_ENRICHMENT_PORT,
+        TOOLS_TOOL_STOP_PORT,
+        TOOLS_TURN_CONTEXT_PORT,
+    )
+    from runtime_wiring import wire_agent_ports, wire_gateway_ports
+
+    cp5_slots = (
+        PROTOCOL1_TASK_STOP_PORT,
+        PROTOCOL1_ACCESS_DECISION_PORT,
+        PROTOCOL1_TASK_STEERING_PORT,
+        PROTOCOL1_TOOL_SETUP_EXPIRY_PORT,
+        PROTOCOL1_WORK_HOOKS_PORT,
+        PROTOCOL1_RECOVERY_HOOKS_PORT,
+        TOOLS_TURN_CONTEXT_PORT,
+        TOOLS_TOOL_STOP_PORT,
+        RECORD_BUSY_ENRICHMENT_PORT,
+        EXTERNAL_SKILLS_SYNC_PORT,
+    )
+    for slot in cp5_slots:
+        with pytest.raises(UnwiredPortError):
+            slot.require()
+
+    # C07: Unwired Protocol 1 hook resolvers raise UnwiredPortError (a RuntimeError subclass)
+    # so existing defer-and-retry paths in durable receivers stay intact.
+    for resolver in (
+        protocol1_control_work._resolve_task_stop_executor,
+        protocol1_control_work._resolve_access_decision_handler,
+        protocol1_control_work._resolve_person_guidance_hook,
+        protocol1_control_work._resolve_task_steering_hooks,
+        protocol1_work._resolve_expired_tool_setup_handler,
+        protocol1_work._resolve_expired_delegation_handler,
+        protocol1_work._resolve_pool_root_finalizer,
+        protocol1_work._resolve_confirmation_timeout_handback_handler,
+        protocol1_work._resolve_protocol1_task_handback_handler,
+        protocol1_work._resolve_fail_stale_after_confirm_handler,
+        protocol1_work._resolve_adopt_approved_takeover_handler,
+    ):
+        with pytest.raises(UnwiredPortError) as exc_info:
+            resolver()
+        assert isinstance(exc_info.value, RuntimeError)
+
+    # Wiring at startup (before attach_agent ever runs) binds every Protocol 1 hook and tool slot.
+    wire_agent_ports()
+    wire_gateway_ports()
+
+    assert callable(protocol1_control_work._resolve_task_stop_executor())
+    assert callable(protocol1_control_work._resolve_access_decision_handler())
+    assert callable(protocol1_control_work._resolve_person_guidance_hook())
+    rec, saved, mid_turn = protocol1_control_work._resolve_task_steering_hooks()
+    assert callable(rec) and callable(saved) and callable(mid_turn)
+    assert callable(protocol1_work._resolve_expired_tool_setup_handler())
+    assert callable(protocol1_work._resolve_expired_delegation_handler())
+    assert callable(protocol1_work._resolve_pool_root_finalizer())
+    assert callable(protocol1_work._resolve_confirmation_timeout_handback_handler())
+    assert callable(protocol1_work._resolve_protocol1_task_handback_handler())
+    assert callable(protocol1_work._resolve_fail_stale_after_confirm_handler())
+    assert callable(protocol1_work._resolve_adopt_approved_takeover_handler())
+
+    # custom_tools DP7s slots round-trip cleanly.
+    with TOOLS_TURN_CONTEXT_PORT.require().task_work("task_cp5"):
+        assert TOOLS_TURN_CONTEXT_PORT.require().bound_task_id() == "task_cp5"
+    stop = TOOLS_TOOL_STOP_PORT.require().create_tool_stop("agent_cp5", "task_cp5")
+    assert callable(stop.process_group_recorder("shell"))
+    assert callable(RECORD_BUSY_ENRICHMENT_PORT.require().refusal_details)
+    assert callable(EXTERNAL_SKILLS_SYNC_PORT.require().sync_external_skill_repositories)
+
+
+
 

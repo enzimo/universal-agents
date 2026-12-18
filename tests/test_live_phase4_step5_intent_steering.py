@@ -53,7 +53,6 @@ from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
 from custom_agents.protocol1_work import create_agent_protocol1_work_bridge
 from custom_agents.runtime_recovery import _transition_recovered_tasks
 from custom_agents.task_queue_safety import next_ready_task
-from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
 from custom_agents.work_ledger import (
     LABEL_KIND_SUBTASK,
     WorkLedger,
@@ -422,7 +421,6 @@ async def test_live_a5_sibling_isolation_offline_counts_accounts_intent_and_prog
     worker unreachable, lead sets intent + steers S1 + releases S2 (S2 never gets S1's guidance),
     and tasks.progress.reply.steering returns exact counts."""
 
-    register_protocol1_steering_hooks()
     clock = _LiveClock(utc_now())
     trust_env = _issue_live_trust(tmp_path / "s1_trust", clock.now)
     storage = StorageSettings(
@@ -869,7 +867,6 @@ async def test_live_a5_b4_mid_hold_restart_of_lead_and_team_services(
     """A5 + B4: Restarting both team_services and the lead mid-hold preserves the open steering
     session + accounts, promotes the root on lead restart recovery, and completes cleanly."""
 
-    register_protocol1_steering_hooks()
     monkeypatch.setattr("custom_agents.pending_work_runtime.schedule_pending_work", lambda _a: None)
     monkeypatch.setattr(
         "custom_agents.runtime_recovery.tell_task_about_its_restarts",
@@ -1172,7 +1169,6 @@ async def test_live_a5_shortened_hold_timeout_delivers_person_after_timeout_and_
     guidance to the held worker, emits ledger.fact(hold_timed_out) to the lead, and tasks.progress
     surfaces timed_out=1 with the gateway warning wording."""
 
-    register_protocol1_steering_hooks()
     clock = _LiveClock(utc_now())
     trust_env = _issue_live_trust(tmp_path / "s3_trust", clock.now)
     storage = StorageSettings(

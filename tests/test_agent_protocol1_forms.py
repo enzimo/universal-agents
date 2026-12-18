@@ -1433,7 +1433,6 @@ async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_c
     import threading
 
     import custom_agents.protocol1_work as agent_p1_work
-    import custom_agents.tool_setup_run_runtime as setup_rt
     from custom_agents.task_manager import TaskManager
     from custom_messages.contracts.routing_v1 import (
         GatewayContext,
@@ -1484,13 +1483,16 @@ async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_c
             correlation={"setup_request_id": setup_id, "task_id": "task_f7_1", "agent_id": "lead", "reply_edge": "web"},
         )
 
-    # 1. Unregistered handler raises retryable RuntimeError (so outbox retries instead of silently dropping)
-    #    and register_outbox_expiry_hook() (called by AgentProcessHost.ensure_work_outbox / attach_agent)
-    #    registers _advance_expired_tool_setup_run cleanly without a back-import cycle (F7 / GEN-4).
-    orig_handler = agent_p1_work._EXPIRED_TOOL_SETUP_HANDLER
+    # 1. Unwired port raises UnwiredPortError (a RuntimeError subclass, so outbox retries instead
+    #    of silently dropping) and wire_agent_ports() binds PROTOCOL1_TOOL_SETUP_EXPIRY_PORT cleanly (F7 / C07).
+    from custom_agents._ports import PROTOCOL1_TOOL_SETUP_EXPIRY_PORT
+    from runtime_wiring import wire_agent_ports
+    from ua_kernel.ports.errors import UnwiredPortError
+
+    orig_impl = PROTOCOL1_TOOL_SETUP_EXPIRY_PORT._impl
     try:
-        agent_p1_work.register_expired_tool_setup_handler(None)
-        with pytest.raises(RuntimeError, match="not registered"):
+        PROTOCOL1_TOOL_SETUP_EXPIRY_PORT.clear()
+        with pytest.raises(UnwiredPortError):
             agent_p1_work._resolve_expired_tool_setup_handler()
         unreg_agent = SimpleNamespace(id="lead", turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()), task_manager=None)
         outbox_unreg = _make_f7_outbox("unreg", unreg_agent)
@@ -1501,11 +1503,11 @@ async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_c
         assert res_unreg.entry.failure_reported_at_utc is None
         assert res_unreg.entry.report_attempt_count == 1
 
-        setup_rt.register_outbox_expiry_hook()
+        wire_agent_ports()
         resolved = agent_p1_work._resolve_expired_tool_setup_handler()
-        assert resolved is setup_rt._advance_expired_tool_setup_run
+        assert callable(resolved)
     finally:
-        agent_p1_work.register_expired_tool_setup_handler(orig_handler)
+        PROTOCOL1_TOOL_SETUP_EXPIRY_PORT._impl = orig_impl
 
     # 2. turn_execution.runtime_loop is None never runs on host.loop and causes _report_expired to schedule retry (FA-2 / CON-2).
     ran_on_host: list[bool] = []
@@ -1513,7 +1515,11 @@ async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_c
     async def _spy_handler(*_args: Any) -> None:
         ran_on_host.append(True)
 
-    monkeypatch.setattr(agent_p1_work, "_EXPIRED_TOOL_SETUP_HANDLER", _spy_handler)
+    monkeypatch.setattr(
+        PROTOCOL1_TOOL_SETUP_EXPIRY_PORT,
+        "_impl",
+        SimpleNamespace(fail_unpublished_tool_setup_request=_spy_handler),
+    )
     none_loop_agent = SimpleNamespace(id="lead", turn_execution=AgentTurnExecutionState(runtime_loop=None), task_manager=None)
     outbox_none = _make_f7_outbox("none", none_loop_agent)
     entry_none = _enqueue_setup(outbox_none, "setup_f7_none")
@@ -1528,7 +1534,11 @@ async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_c
     async def _failing_handler(*_args: Any) -> None:
         raise RuntimeError("transient db error")
 
-    monkeypatch.setattr(agent_p1_work, "_EXPIRED_TOOL_SETUP_HANDLER", _failing_handler)
+    monkeypatch.setattr(
+        PROTOCOL1_TOOL_SETUP_EXPIRY_PORT,
+        "_impl",
+        SimpleNamespace(fail_unpublished_tool_setup_request=_failing_handler),
+    )
     live_agent = SimpleNamespace(id="lead", turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()), task_manager=None)
     outbox_fail = _make_f7_outbox("fail", live_agent)
     entry_fail = _enqueue_setup(outbox_fail, "setup_f7_fail")
@@ -1545,7 +1555,11 @@ async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_c
         entered.set()
         await asyncio.sleep(30)
 
-    monkeypatch.setattr(agent_p1_work, "_EXPIRED_TOOL_SETUP_HANDLER", _slow_handler)
+    monkeypatch.setattr(
+        PROTOCOL1_TOOL_SETUP_EXPIRY_PORT,
+        "_impl",
+        SimpleNamespace(fail_unpublished_tool_setup_request=_slow_handler),
+    )
     with _background_event_loop() as agent_loop:
         remote_agent = SimpleNamespace(id="lead", turn_execution=AgentTurnExecutionState(runtime_loop=agent_loop), task_manager=None)
         outbox_cancel = _make_f7_outbox("cancel", remote_agent)
@@ -1588,7 +1602,11 @@ async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_c
         return orig_log_note(*args, **kwargs)
 
     tm.log_agent_note = _spy_log_note  # type: ignore[method-assign]
-    monkeypatch.setattr(agent_p1_work, "_EXPIRED_TOOL_SETUP_HANDLER", _spy_handler)
+    monkeypatch.setattr(
+        PROTOCOL1_TOOL_SETUP_EXPIRY_PORT,
+        "_impl",
+        SimpleNamespace(fail_unpublished_tool_setup_request=_spy_handler),
+    )
     tm_agent = SimpleNamespace(id="lead", turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()), task_manager=tm)
     await handle_agent_outbox_expired(
         entry_fail,

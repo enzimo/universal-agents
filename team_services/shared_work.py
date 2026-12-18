@@ -134,9 +134,8 @@ from team_services.wire_helpers import (
     coordination_claim_wire as _claim_wire,
     coordination_wait_target_wire as _wait_target_wire,
     message_reply as _message_reply,
-    short_text,
-    utc as _utc,
 )
+from custom_messages.wire_text import short_text, utc as _utc
 
 _LOGGER = logging.getLogger(__name__)
 

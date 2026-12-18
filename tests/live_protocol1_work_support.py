@@ -979,33 +979,8 @@ async def start_live_agent_protocol1_work(
         with contextlib.suppress(Exception):
             schedule_pending_work(agent)
 
-    if subscribe_control or enable_custody:
-        from custom_agents.access_request_runtime import (
-            register_protocol1_access_decision_hook,
-        )
-        from custom_agents.control_runtime import register_protocol1_stop_executor_hook
-        from custom_agents.task_steering_runtime import (
-            register_protocol1_steering_hooks,
-        )
-
-        register_protocol1_access_decision_hook()
-        register_protocol1_stop_executor_hook()
-        register_protocol1_steering_hooks()
-
     if enable_custody:
-        from custom_agents.delegated_work_runtime import (
-            register_expired_delegation_hook,
-        )
-        from custom_agents.pool_intake import mailbox_has_room, register_pool_ready_hook
-        from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
-        from custom_agents.worker_handback_runtime import (
-            register_confirmation_timeout_handback_hook,
-        )
-
-        register_expired_delegation_hook()
-        register_pool_ready_hook()
-        register_pool_root_finalizer_hook()
-        register_confirmation_timeout_handback_hook()
+        from custom_agents.pool_intake import mailbox_has_room
         resolved_nc = getattr(js, "_nc", None)
         host_stub = SimpleNamespace(
             team=team_id,

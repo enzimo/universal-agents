@@ -46,6 +46,7 @@ from custom_messages.team_view_keys import (
     team_view_topologies_key,
 )
 from custom_messages.wire.encoding import format_timestamp
+from custom_messages.wire_text import AGENT_ID_RE as _AGENT_ID_RE, utc as _utc
 from custom_transport.protocol1.state_records import StateRecords, rising_sequence
 from custom_transport.protocol1.team_agents import READER_STOPPED, TeamAgent, TeamAgents
 from storage.objective_repository import ObjectiveRepository
@@ -70,15 +71,8 @@ OPEN_OBJECTIVE_TEAM_VIEW_STATES = frozenset({"proposed", "active", "paused", "bl
 DEFAULT_OBJECTIVE_SYNC_INTERVAL_SECONDS = 2.0
 DEFAULT_MAX_OBJECTIVE_WRITES_PER_PASS = 100
 
-_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 _PERSON_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
-
-
-def _utc(moment: datetime) -> datetime:
-    if moment.tzinfo is None:
-        return moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc)
 
 
 def _parse_iso_timestamp(raw: Optional[str], fallback: datetime) -> datetime:

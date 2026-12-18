@@ -7,9 +7,11 @@ import os
 import signal
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
+from datetime import datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
+from assistant_gateway._ports import EXTERNAL_SKILLS_SYNC_PORT
 from custom_agents._ports import (
     FOLDER_POLICY_PORT,
     GATEWAY_ATTACHMENT_READER_PORT,
@@ -22,12 +24,19 @@ from custom_agents._ports import (
     TURN_CONTEXT_PORT,
     WORKSPACE_SCOPE_PORT,
 )
-from custom_tools._ports import AGENT_CATALOG_LOOKUP_PORT, AGENT_TYPE_SOURCE_PORT
+from custom_tools._ports import (
+    AGENT_CATALOG_LOOKUP_PORT,
+    AGENT_TYPE_SOURCE_PORT,
+    RECORD_BUSY_ENRICHMENT_PORT,
+    TOOLS_TOOL_STOP_PORT,
+    TOOLS_TURN_CONTEXT_PORT,
+)
 from ua_kernel.instance_layout import InstanceLayout, WorkspaceScope
 from ua_kernel.port_slot import PortSlot
 from ua_kernel.ports.agent_catalog import AgentTypeCatalogSummary
 from ua_kernel.ports.folder_sandbox import PlannedFolderChecksView
 from ua_kernel.ports.sandbox import SandboxedCommandProtocol
+from ua_kernel.ports.skills import ExternalSkillsSyncResult
 from ua_kernel.ports.team_transfer import TeamImportReviewPruneResultView
 from ua_kernel.ports.tool_catalog import (
     KnowledgeActorView,
@@ -176,6 +185,15 @@ class _ToolStopAdapter:
 
         # Direct uncast return enforces static ToolStop -> ToolStopHandle conformance under mypy --strict (C38).
         return tool_stop.ToolStop(agent_id=agent_id, task_id=task_id)
+
+    def tracked_tool_call(
+        self,
+        tool_context: Any,
+        tool_name: str,
+    ) -> AbstractContextManager[ToolStopHandle | None]:
+        from custom_tools import tool_stop
+
+        return tool_stop.tracked_tool_call(tool_context, tool_name)
 
     def start_cleanup(
         self,
@@ -338,15 +356,12 @@ class _FolderPolicyAdapter:
     ) -> PlannedFolderChecksView:
         from custom_tools import path_rules
 
-        return cast(
-            PlannedFolderChecksView,
-            path_rules.plan_folder_checks_detailed(
-                raw_items,
-                scope=scope,
-                layout=layout,
-                data_folders=data_folders,
-                shares_decided=shares_decided,
-            ),
+        return path_rules.plan_folder_checks_detailed(
+            raw_items,
+            scope=scope,
+            layout=layout,
+            data_folders=data_folders,
+            shares_decided=shares_decided,
         )
 
 
@@ -413,20 +428,17 @@ class _SandboxWorkspaceIOAdapter:
     ) -> SandboxedCommandProtocol:
         from custom_tools import code_sandbox
 
-        return cast(
-            SandboxedCommandProtocol,
-            code_sandbox.prepare_sandboxed_command(
-                argv,
-                task_roots=task_roots,
-                env=env,
-                settings_env=settings_env,
-                network=network,
-                read_only_roots=read_only_roots,
-                granted_read_roots=granted_read_roots,
-                unconfined=unconfined,
-                scratch_dir=scratch_dir,
-                block_sockets=block_sockets,
-            ),
+        return code_sandbox.prepare_sandboxed_command(
+            argv,
+            task_roots=task_roots,
+            env=env,
+            settings_env=settings_env,
+            network=network,
+            read_only_roots=read_only_roots,
+            granted_read_roots=granted_read_roots,
+            unconfined=unconfined,
+            scratch_dir=scratch_dir,
+            block_sockets=block_sockets,
         )
 
     def tool_script_sandbox_refusal(self, env: Mapping[str, str] | None = None) -> str | None:
@@ -471,7 +483,7 @@ class _ToolCatalogAdapter:
     def create_team_comms(self) -> TeamCommsHandle:
         from custom_tools import comms_tools
 
-        return cast(TeamCommsHandle, comms_tools.TeamComms())
+        return comms_tools.TeamComms()
 
     def build_runtime_pressure_snapshot(self, agent: Any, task_id: str) -> dict[str, Any]:
         from custom_tools.providers import diagnostics
@@ -516,12 +528,12 @@ class _KnowledgeToolProviderAdapter:
     def knowledge_actor(self, agent: Any) -> KnowledgeActorView:
         from custom_tools.providers import knowledge
 
-        return cast(KnowledgeActorView, knowledge.knowledge_actor(agent))
+        return knowledge.knowledge_actor(agent)
 
     def knowledge_service(self, agent: Any) -> KnowledgeServiceView:
         from custom_tools.providers import knowledge
 
-        return cast(KnowledgeServiceView, knowledge.knowledge_service(agent))
+        return knowledge.knowledge_service(agent)
 
     def knowledge_write_tool_name(self) -> str:
         from custom_tools.providers import knowledge
@@ -569,6 +581,56 @@ class _TeamImportReviewCleanupAdapter:
         )
 
 
+class _RecordBusyEnrichmentAdapter:
+    """Lazy-delegating DPc adapter for ``RecordBusyEnrichmentPort`` (DP12 ``custom_agents.record_busy_enrichment``)."""
+
+    def refusal_details(
+        self,
+        agent: Any,
+        reason: Any,
+        details: Mapping[str, Any],
+        *,
+        task_id: str | None = None,
+    ) -> dict[str, Any]:
+        from custom_agents import record_busy_enrichment
+
+        return record_busy_enrichment.refusal_details(agent, reason, details, task_id=task_id)
+
+    def check_writable_folder_claims(
+        self,
+        agent: Any,
+        scope: Any,
+        *,
+        tool_id: str,
+        unconfined: bool = False,
+        data_folders: tuple[Any, ...] = (),
+        now: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        from custom_agents import record_busy_enrichment
+
+        return record_busy_enrichment.check_writable_folder_claims(
+            agent,
+            scope,
+            tool_id=tool_id,
+            unconfined=unconfined,
+            data_folders=data_folders,
+            now=now,
+        )
+
+
+class _ExternalSkillsSyncAdapter:
+    """Lazy-delegating DPc adapter for ``ExternalSkillsSyncPort`` (DP7a ``custom_agents.external_skills``)."""
+
+    def sync_external_skill_repositories(
+        self,
+        repositories: Iterable[str],
+        destination: str | Path,
+    ) -> ExternalSkillsSyncResult:
+        from custom_agents import external_skills
+
+        return external_skills.sync_external_skill_repositories(repositories, destination)
+
+
 def _lazy_lookup_agent_type_summary(
     additional_paths: Iterable[str | Path],
     *,
@@ -600,6 +662,8 @@ _TOOL_CATALOG_ADAPTER = _ToolCatalogAdapter()
 _KNOWLEDGE_TOOL_PROVIDER_ADAPTER = _KnowledgeToolProviderAdapter()
 _GATEWAY_ATTACHMENT_READER_ADAPTER = _GatewayAttachmentReaderAdapter()
 _TEAM_IMPORT_REVIEW_CLEANUP_ADAPTER = _TeamImportReviewCleanupAdapter()
+_RECORD_BUSY_ENRICHMENT_ADAPTER = _RecordBusyEnrichmentAdapter()
+_EXTERNAL_SKILLS_SYNC_ADAPTER = _ExternalSkillsSyncAdapter()
 
 AGENT_TOOLS_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
     TURN_CONTEXT_PORT,
@@ -614,11 +678,15 @@ AGENT_TOOLS_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
     TEAM_IMPORT_REVIEW_CLEANUP_PORT,
     AGENT_CATALOG_LOOKUP_PORT,
     AGENT_TYPE_SOURCE_PORT,
+    TOOLS_TURN_CONTEXT_PORT,
+    TOOLS_TOOL_STOP_PORT,
+    RECORD_BUSY_ENRICHMENT_PORT,
+    EXTERNAL_SKILLS_SYNC_PORT,
 )
 
 
 def wire_agent_tools_ports() -> None:
-    """Bind all ``custom_agents`` <-> ``custom_tools`` and CP4 cross-package PortSlots."""
+    """Bind all ``custom_agents`` <-> ``custom_tools``, CP4, and CP5 PortSlots."""
     TURN_CONTEXT_PORT.bind(_TURN_CONTEXT_ADAPTER)
     TOOL_CALL_SCOPE_PORT.bind(_TOOL_CALL_SCOPE_ADAPTER)
     WORKSPACE_SCOPE_PORT.bind(_WORKSPACE_SCOPE_ADAPTER)
@@ -632,6 +700,10 @@ def wire_agent_tools_ports() -> None:
     # Relocated from custom_agents/agent_catalog.py and custom_agents/strands_team.py (A2, C39).
     AGENT_CATALOG_LOOKUP_PORT.bind(_lazy_lookup_agent_type_summary)
     AGENT_TYPE_SOURCE_PORT.bind(_lazy_load_agent_type_map)
+    TOOLS_TURN_CONTEXT_PORT.bind(_TURN_CONTEXT_ADAPTER)
+    TOOLS_TOOL_STOP_PORT.bind(_TOOL_STOP_ADAPTER)
+    RECORD_BUSY_ENRICHMENT_PORT.bind(_RECORD_BUSY_ENRICHMENT_ADAPTER)
+    EXTERNAL_SKILLS_SYNC_PORT.bind(_EXTERNAL_SKILLS_SYNC_ADAPTER)
 
 
 __all__ = [

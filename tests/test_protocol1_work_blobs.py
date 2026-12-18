@@ -1496,7 +1496,6 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
         GatewayThreadGuidanceSettings,
     )
     from assistant_gateway.runtime_ports import SystemGatewayClock
-    from custom_agents import task_steering_runtime
     from custom_agents.protocol1_control_work import (
         DecodedTaskSteer,
         apply_protocol1_task_steer,
@@ -1730,7 +1729,6 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
             sender_is_lead=False,
             expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
         )
-        task_steering_runtime.register_protocol1_steering_hooks()
         await apply_protocol1_task_steer(
             lead,
             task_info=lead.task_manager.get_task_info("task_root_c61"),

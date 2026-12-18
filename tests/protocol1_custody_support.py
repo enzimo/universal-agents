@@ -1017,19 +1017,7 @@ def make_full_trust_env(tmp_path: Path, clock: _FakeClock) -> dict[str, Any]:
 def register_protocol1_test_hooks() -> None:
     """Register idempotent Protocol 1 stop/steering/recovery/handback hooks for unit tests."""
 
-    from custom_agents.control_runtime import register_protocol1_stop_executor_hook
-    from custom_agents.runtime_recovery import register_protocol1_recovery_hooks
-    from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
-    from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
-    from custom_agents.worker_handback_runtime import (
-        register_confirmation_timeout_handback_hook,
-    )
 
-    register_protocol1_stop_executor_hook()
-    register_protocol1_steering_hooks()
-    register_protocol1_recovery_hooks()
-    register_confirmation_timeout_handback_hook()
-    register_pool_root_finalizer_hook()
 
 
 def make_agent(

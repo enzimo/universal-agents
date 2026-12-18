@@ -20,12 +20,7 @@ from custom_agents.agent_runtime_state import (
     AgentTurnExecutionState,
     AgentWorkerPoolState,
 )
-from custom_agents.delegated_work_runtime import (
-    delegated_tasks,
-    record_publication,
-    register_expired_delegation_hook,
-)
-from custom_agents.pool_intake import register_pool_ready_hook
+from custom_agents.delegated_work_runtime import delegated_tasks, record_publication
 from custom_agents.protocol1_custody_runtime import (
     CONFIRMATION_TIMEOUT_REASON,
     Protocol1CustodyCoordinator,
@@ -52,10 +47,6 @@ from custom_agents.protocol1_work import (
     handle_agent_outbox_expired,
 )
 from custom_agents.task_manager import TaskManager, admit_task_with_replay
-from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
-from custom_agents.worker_handback_runtime import (
-    register_confirmation_timeout_handback_hook,
-)
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
 from custom_messages.contracts.redispatch_v1 import (
     DispatchedActionNoteV1,
@@ -117,10 +108,6 @@ from tests.test_protocol1_durable_receiver import (
     example_identity,
 )
 
-register_expired_delegation_hook()
-register_pool_ready_hook()
-register_pool_root_finalizer_hook()
-register_confirmation_timeout_handback_hook()
 
 NOW = FIXTURE_NOW
 

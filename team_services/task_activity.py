@@ -74,7 +74,7 @@ from storage.team_custody_repository import (
     STATE_WITHDRAWN,
     TeamTaskCustodyRecord,
 )
-from team_services.wire_helpers import utc as _utc
+from custom_messages.wire_text import utc as _utc
 
 _LOGGER = logging.getLogger(__name__)
 

@@ -7,7 +7,7 @@ import logging
 import os
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict
+from typing import Any, Dict
 
 import yaml
 
@@ -24,12 +24,10 @@ from custom_tools.providers._user_scope import _private_user_scope
 from custom_tools.providers.diagnostics import _coerce_tool_bool
 from custom_tools.runtime_context import get_agent_ref
 
-if TYPE_CHECKING:
-    from custom_agents.strands_agent import UniversalAgent
 
 
 def _resolve_profile_for_export(
-    agent: "UniversalAgent",
+    agent: Any,
     *,
     profile_name: str,
     objective_id: str,
@@ -101,7 +99,7 @@ def _render_profile_layer(
 
 
 def _save_profile_layer(
-    agent: "UniversalAgent",
+    agent: Any,
     *,
     profile_name: str,
     profile_source: str,

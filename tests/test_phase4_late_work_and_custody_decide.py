@@ -1841,9 +1841,7 @@ def test_r2_6_reassign_from_checkpoint_delivered_and_loaded_by_taking_over_worke
     task.steer(guidance) carrying the checkpoint blob_ref to the taking-over worker, which verifies
     it against UA1_BLOBS, persists WorkLedger.checkpoint_ref, and renders it in Your Work."""
 
-    from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
 
-    register_protocol1_steering_hooks()
     from custom_agents.pending_report_runtime import PendingReportRuntime
     from custom_agents.protocol1_control_work import (
         apply_protocol1_task_steer,

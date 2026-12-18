@@ -774,11 +774,3 @@ async def stop_task_execution(
                     agent.runtime_housekeeping.stop_reply_owner_counts[graph_task_id] = remaining
                 else:
                     agent.runtime_housekeeping.stop_reply_owner_counts.pop(graph_task_id, None)
-
-
-def register_protocol1_stop_executor_hook() -> None:
-    """Register ``stop_task_execution`` for protocol 1 ``task.stop`` handling without a module cycle (C36, C45)."""
-
-    from custom_agents.protocol1_control_work import register_task_stop_executor
-
-    register_task_stop_executor(stop_task_execution)

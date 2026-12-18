@@ -55,7 +55,6 @@ from custom_agents.agent_runtime_state import (
     AgentStoreRegistry,
     AgentTurnExecutionState,
 )
-from custom_agents.control_runtime import register_protocol1_stop_executor_hook
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.protocol1_control_work import (
@@ -73,7 +72,6 @@ from custom_agents.requester_waits import (
     INTERRUPT_WAITS_ON_REQUESTER_KEY,
 )
 from custom_agents.schedule_store import ScheduleStore
-from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
@@ -790,7 +788,6 @@ async def test_live_step8_tasks_inventory_and_cancel_with_pool_withdrawal_and_wo
         backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "step8_s1.db"))
     )
     access_repo = _seed_step8_people(storage, now)
-    register_protocol1_stop_executor_hook()
 
     async with AsyncExitStack() as stack:
         admin = await connect(stack, isolated_broker, "admin")
@@ -1241,7 +1238,6 @@ async def test_live_step8_tasks_steer_end_to_end_blob_forwarding_and_clarificati
         backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "step8_s3.db"))
     )
     access_repo = _seed_step8_people(storage, now)
-    register_protocol1_steering_hooks()
 
     steering_enabled = {"on": True}
 
@@ -1589,7 +1585,6 @@ async def test_live_step8_objectives_lifecycle_digest_blob_and_task_stop(
         backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "step8_s4.db"))
     )
     access_repo = _seed_step8_people(storage, now)
-    register_protocol1_stop_executor_hook()
 
     async with AsyncExitStack() as stack:
         admin = await connect(stack, isolated_broker, "admin")
@@ -1843,7 +1838,6 @@ async def test_live_step8_people_set_standing_stops_work_transfers_schedules_and
         backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "step8_s5.db"))
     )
     access_repo = _seed_step8_people(storage, now)
-    register_protocol1_stop_executor_hook()
 
     async with AsyncExitStack() as stack:
         admin = await connect(stack, isolated_broker, "admin")

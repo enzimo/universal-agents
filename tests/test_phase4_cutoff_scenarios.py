@@ -1714,9 +1714,7 @@ def test_c39_real_bridge_host_reconnect_wiring_applies_signed_stop_before_model_
     from strands.hooks import BeforeModelCallEvent, HookRegistry
 
     from custom_agents.agent_host import AgentProcessHost
-    from custom_agents.control_runtime import register_protocol1_stop_executor_hook
 
-    register_protocol1_stop_executor_hook()
     from custom_agents.protocol1_reconnect_barrier import get_reconnect_barrier
     from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
     from custom_messages.enums import ProgressState

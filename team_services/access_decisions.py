@@ -80,7 +80,8 @@ from team_services.ledger_facts import (
     normalize_fact_id,
 )
 from team_services.people import GATEWAY_ROLE
-from team_services.wire_helpers import utc, valid_agent_id, valid_record_id
+from team_services.wire_helpers import valid_agent_id, valid_record_id
+from custom_messages.wire_text import utc
 
 _LOGGER = logging.getLogger(__name__)
 

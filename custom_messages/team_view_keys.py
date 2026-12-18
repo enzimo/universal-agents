@@ -16,12 +16,12 @@ import hashlib
 import re
 
 from custom_messages.wire.encoding import b64url
+from custom_messages.wire_text import AGENT_ID_RE
 
 TEAM_VIEW_RECORD = "team_view"
 TOPOLOGIES_KEY_ID = "current"
 UNREACHABLE_ROSTER_AVAILABILITIES = frozenset({"offline", "exiting"})
 
-_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 _STATE_KEY_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
@@ -34,7 +34,7 @@ def team_view_roster_key(team_id: str, agent_id: str) -> str:
     """KV-safe three-part key for a roster entry in ``UA1_TEAM_VIEW_<team>``."""
 
     _validate_team_id(team_id)
-    if not agent_id or not _AGENT_ID_RE.fullmatch(agent_id):
+    if not agent_id or not AGENT_ID_RE.fullmatch(agent_id):
         raise ValueError(f"Invalid agent_id for team_view roster key: {agent_id!r}")
     return f"{team_id}.roster.{agent_id}"
 

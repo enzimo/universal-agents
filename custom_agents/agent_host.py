@@ -595,12 +595,9 @@ class AgentProcessHost:
         """Return this host's single shared ``Protocol1DurableOutbox`` (thread-safe, F7 / F14)."""
 
         from custom_agents.agent_requests import host_loop_runner
-        from custom_agents.tool_setup_run_runtime import register_outbox_expiry_hook
         from protocol1_durable.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
         from custom_transport.protocol1.identity import HostIdentity
         from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-
-        register_outbox_expiry_hook()
 
         with self._work_outbox_lock:
             if on_expired is not None and self._work_outbox_on_expired is None:
@@ -3974,38 +3971,14 @@ def attach_agent(agent: Any, adapter: Any) -> None:
     try:
         work_bridge = agent.protocol1.work_bridge
         if work_bridge is None and getattr(agent, "task_manager", None) is not None and getattr(agent, "deferred_inbox", None) is not None:
-            from custom_agents.access_request_runtime import register_protocol1_access_decision_hook
             from custom_agents.contract_drain_state import is_contract_draining
-            from custom_agents.delegated_work_runtime import register_expired_delegation_hook
-            from custom_agents.control_runtime import register_protocol1_stop_executor_hook
             from custom_agents.pending_work_runtime import schedule_pending_work
-            from custom_agents.pool_intake import mailbox_has_room, register_pool_ready_hook
+            from custom_agents.pool_intake import mailbox_has_room
             from custom_agents.protocol1_work import (
                 build_agent_protocol1_work_bridge,
                 default_reply_edge_for_team,
                 dispatch_protocol1_outbound,
             )
-            from custom_agents.runtime_recovery import (
-                register_post_adoption_hooks,
-                register_protocol1_recovery_hooks,
-            )
-            from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
-            from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
-            from custom_agents.tool_setup_run_runtime import register_outbox_expiry_hook
-            from custom_agents.worker_handback_runtime import (
-                register_confirmation_timeout_handback_hook,
-            )
-
-            register_protocol1_access_decision_hook()
-            register_protocol1_stop_executor_hook()
-            register_protocol1_steering_hooks()
-            register_protocol1_recovery_hooks()
-            register_post_adoption_hooks(report_restored_work=report_restored_work)
-            register_outbox_expiry_hook()
-            register_expired_delegation_hook()
-            register_pool_root_finalizer_hook()
-            register_confirmation_timeout_handback_hook()
-            register_pool_ready_hook()
 
             from custom_agents.lease_loss_wind_down import is_winding_down
 

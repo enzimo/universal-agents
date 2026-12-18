@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from strands import tool
 
@@ -92,8 +92,6 @@ from storage.heartbeat_changes import HeartbeatWriter
 from storage.objective_changes import ObjectiveWriter
 from storage.schedule_changes import ScheduleWriter
 
-if TYPE_CHECKING:
-    from custom_agents.strands_agent import UniversalAgent
 
 
 from custom_agents.pending_work_runtime import wake_scheduler
@@ -130,7 +128,7 @@ from custom_tools.providers.heartbeat import _heartbeat_store
 logger = logging.getLogger(__name__)
 
 
-def _objective_payload(agent: "UniversalAgent", objective: ObjectiveRecord) -> dict[str, Any]:
+def _objective_payload(agent: Any, objective: ObjectiveRecord) -> dict[str, Any]:
     """An Objective as the tools return it: its id, its version, the record and its markdown summary."""
 
     return {
@@ -159,7 +157,7 @@ def _refused(refusal: ChangeRefused) -> dict[str, Any]:
     )
 
 
-def _objective_writer(agent: "UniversalAgent") -> ObjectiveWriter | None:
+def _objective_writer(agent: Any) -> ObjectiveWriter | None:
     team_id = str(getattr(agent, "team_id", "") or "").strip()
     if not team_id:
         return None
@@ -252,7 +250,7 @@ def record_objective_work_checkpoint(
         return failed({"error": str(exc)})
 
 
-def _plan_in_view(agent: "UniversalAgent", plan_id: str) -> bool:
+def _plan_in_view(agent: Any, plan_id: str) -> bool:
     """Whether the active task may change one Plan: its Objective's, or its root task's person.
 
     Missing and inaccessible Plans both fail without revealing which case
@@ -277,7 +275,7 @@ def _plan_in_view(agent: "UniversalAgent", plan_id: str) -> bool:
 
 
 def _resolve_plan_id_for_tool(
-    agent: "UniversalAgent",
+    agent: Any,
     *,
     plan_id: str,
     objective_id: str,
@@ -647,7 +645,7 @@ def _settable_status(status: str) -> ObjectiveStatus | dict[str, Any]:
     return parsed
 
 
-def _status_payload(agent: "UniversalAgent", outcome: ObjectiveLifecycleOutcome) -> dict[str, Any]:
+def _status_payload(agent: Any, outcome: ObjectiveLifecycleOutcome) -> dict[str, Any]:
     objective = outcome.objective
     payload = _objective_payload(agent, objective)
     warnings = [_lifecycle_warning(objective.objective_id, item) for item in outcome.incomplete]
@@ -679,7 +677,7 @@ class _AgentLinkSwitch:
     logs that it did.
     """
 
-    agent: "UniversalAgent"
+    agent: Any
     _heartbeats: Optional[HeartbeatStore] = None
 
     def switch_schedule(
@@ -743,7 +741,7 @@ class _AgentLinkSwitch:
 
 
 def _change_status_in_operation(
-    agent: "UniversalAgent", objective_id: str, change: ObjectiveStatusChange
+    agent: Any, objective_id: str, change: ObjectiveStatusChange
 ) -> Optional[ObjectiveLifecycleOutcome]:
     """Change the status and everything that follows it in one task operation.
 

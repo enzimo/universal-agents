@@ -56,7 +56,12 @@ from custom_tools.code_sandbox import (
 from runtime_settings.code_sandbox_contract import CodeSandboxUnavailable
 from custom_tools.openshell_sandboxes import ensure_sandbox, workspace_mount
 from runtime_settings.openshell_naming import OpenShellSandboxError
-from custom_tools.runtime_context import bound_task_id, get_agent_ref
+from custom_tools._ports import (
+    RECORD_BUSY_ENRICHMENT_PORT,
+    TOOLS_TOOL_STOP_PORT,
+    TOOLS_TURN_CONTEXT_PORT,
+)
+from ua_kernel.ports.tool_stop import ToolStopHandle
 from runtime_hosting.process_run import PROCESS_RUN_ENV_PREFIX
 from runtime_settings.security import (
     SECURITY_LAYER_MODE_OPENSHELL,
@@ -71,7 +76,6 @@ from custom_tools.shell_execution import (
     run_process,
     validate_environment_keys,
 )
-from custom_tools.tool_stop import ToolStop, tracked_tool_call
 
 
 logger = logging.getLogger(__name__)
@@ -105,7 +109,7 @@ SECRET_ENV_EXACT = {
 
 
 def _resolve_work_dir(base_dir: str, override: str | None) -> str:
-    agent = get_agent_ref()
+    agent = TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
     return resolve_shell_work_dir_in_scope(
         base_dir,
         override,
@@ -148,7 +152,7 @@ def _canonical_command(command: str) -> tuple[str, tuple[str, ...]]:
 
 
 def _validate_command_path_tokens(command: str, *, cwd: str) -> None:
-    agent = get_agent_ref()
+    agent = TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
     validate_shell_command_path_tokens_in_scope(
         command,
         cwd=cwd,
@@ -367,7 +371,7 @@ def _code_access(scope: Any, *, tool_id: str, unconfined: bool) -> Any:
 
     from custom_agents.code_access import code_access, code_access_without_agent, no_agent_refusal_reason
 
-    agent = get_agent_ref()
+    agent = TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
     if agent is None:
         refusal = no_agent_refusal_reason()
         if refusal is not None:
@@ -551,12 +555,12 @@ def _run_in_sandbox(
         release_sandboxed_command(sandboxed)
     refused_link = sandbox_link_refusal_path(sandboxed, completed.exit_code, completed.stderr)
     if refused_link is not None:
-        agent = get_agent_ref()
+        agent = TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
         logger.warning(
             "Sandbox launcher reported a symbolic link on a mounted path and exited with status 126. "
             "event=code_sandbox_link_refused agent_id=%s task_id=%s path=%s",
             getattr(agent, "id", None),
-            bound_task_id(),
+            TOOLS_TURN_CONTEXT_PORT.require().bound_task_id(),
             refused_link,
         )
     error = completed.stderr
@@ -658,7 +662,7 @@ def execute_non_interactive_command(
     code_tool: str,
     extra_env: Dict[str, str] | None = None,
     unconfined: bool = False,
-    tool_stop: ToolStop | None = None,
+    tool_stop: ToolStopHandle | None = None,
     tool_name: str = "",
 ) -> Dict[str, Any]:
     """Execute one validated non-interactive command for another code tool.
@@ -686,7 +690,7 @@ _TASK_STOPPED_ERROR = "Command not started because the task was stopped"
 
 
 def _stop_controls(
-    tool_stop: ToolStop | None, tool_name: str
+    tool_stop: ToolStopHandle | None, tool_name: str
 ) -> tuple[CancelSignal | None, Callable[[int], None] | None]:
     """The stop signal and process-group recorder a tool call's commands use."""
 
@@ -703,7 +707,7 @@ def _execute_commands(
     work_dir: str,
     timeout: int,
     unconfined: bool = False,
-    tool_stop: ToolStop | None = None,
+    tool_stop: ToolStopHandle | None = None,
 ) -> List[Dict[str, Any]]:
     """Run the commands of one shell call; ``tool_stop`` is the turn's stop.
 
@@ -899,17 +903,15 @@ def shell(
     # The call counts as running until its commands end, keeps its task (and
     # person) throughout, and its commands stop when the task stops
     # (custom_tools.tool_stop).
-    with tracked_tool_call(tool_context, "shell") as tool_stop:
+    with TOOLS_TOOL_STOP_PORT.require().tracked_tool_call(tool_context, "shell") as tool_stop:
         if tool_stop is not None and tool_stop.is_requested():
             return {"status": "error", "content": [{"text": _TASK_STOPPED_ERROR}]}
         scope = current_workspace_scope()
         home = ensure_scope_home(scope)
         is_unconfined = parse_bool_arg(unconfined, default=False)
         if not parse_bool_arg(claims_seen, default=False):
-            from custom_agents.record_busy_enrichment import check_writable_folder_claims
-
-            agent = get_agent_ref()
-            claim_hold = check_writable_folder_claims(
+            agent = TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
+            claim_hold = RECORD_BUSY_ENRICHMENT_PORT.require().check_writable_folder_claims(
                 agent,
                 scope,
                 tool_id=CODE_SHELL_TOOL_ID,

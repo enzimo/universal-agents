@@ -83,11 +83,19 @@ class ToolStopHandle(Protocol):
 
     def wait_until_idle(self, timeout_seconds: float) -> Awaitable[tuple[RunningToolCall, ...]]: ...
 
+    def process_group_recorder(self, tool_name: str) -> Callable[[int], None]: ...
+
 
 class ToolStopPort(Protocol):
     """Factory and process-group cleanup port owned by ``custom_tools.tool_stop`` (P16, DP7a)."""
 
     def create_tool_stop(self, agent_id: str, task_id: str | None) -> ToolStopHandle: ...
+
+    def tracked_tool_call(
+        self,
+        tool_context: Any,
+        tool_name: str,
+    ) -> AbstractContextManager[ToolStopHandle | None]: ...
 
     def start_cleanup(
         self,

@@ -1,7 +1,7 @@
 """Communication support for the trusted Strands tool surface."""
 
 import logging
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from strands import tool
 
@@ -35,8 +35,6 @@ from id_generation import (
     new_id,
 )
 
-if TYPE_CHECKING:
-    from custom_agents.strands_agent import UniversalAgent
 
 
 from custom_tools.providers._configuration import (
@@ -528,7 +526,7 @@ def notify_user(
 
 
 def _record_schedule_notification_if_active(
-    agent: "UniversalAgent",
+    agent: Any,
     *,
     message: str,
     notification_id: str,

@@ -1846,16 +1846,3 @@ async def apply_person_task_steer(
     agent.turn_execution.pending_proactive_task_steering.setdefault(task_id, []).append(accepted)
     schedule_pending_work(agent)
     return "guidance_applied"
-
-
-def register_protocol1_steering_hooks() -> None:
-    """Register guidance hooks for protocol 1 ``task.steer`` handling without a module cycle (C36, C45)."""
-
-    from custom_agents.protocol1_control_work import register_task_steering_hooks
-
-    register_task_steering_hooks(
-        record_guidance_history=_record_guidance_history,
-        saved_proactive_guidance=_saved_proactive_guidance,
-        mid_turn_steering_enabled=mid_turn_steering_enabled,
-        person_guidance=apply_person_task_steer,
-    )

@@ -42,16 +42,10 @@ from access_control.authority_verifier import (
 )
 from access_control.ownership import request_context_id
 from custom_agents import runtime_recovery
-from custom_agents.control_runtime import register_protocol1_stop_executor_hook
 from custom_agents.custody_loss import install_custody_listeners
 from custom_agents.protocol1_custody_runtime import PendingCustodyTakeover
 from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
 from custom_agents.task_manager import TaskManager
-from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
-from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
-from custom_agents.worker_handback_runtime import (
-    register_confirmation_timeout_handback_hook,
-)
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
     MessageHeader,
@@ -89,11 +83,6 @@ from tests.protocol1_custody_support import make_full_trust_env as _make_full_tr
 from tests.protocol1_custody_support import make_real_agent as _real_agent
 from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
 
-register_protocol1_stop_executor_hook()
-register_protocol1_steering_hooks()
-runtime_recovery.register_protocol1_recovery_hooks()
-register_confirmation_timeout_handback_hook()
-register_pool_root_finalizer_hook()
 
 
 def test_a4_gone_holder_takeover_moves_custody_interrupts_former_holder_and_updates_team_view(
@@ -2600,11 +2589,9 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
         _handle_task_query_message,
         _handle_task_response,
     )
-    from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
     from custom_messages.contracts.task_v1 import TaskAnswer, TaskQuery
     from custom_messages.enums import ProgressState, RequesterType
 
-    register_protocol1_steering_hooks()
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path / "c35_probe_h", clock)
@@ -2694,9 +2681,11 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
         bridge.request_gone_agent_drains = _spy_drains
 
         restored_work_calls: list[str] = []
+        from custom_agents._ports import PROTOCOL1_WORK_HOOKS_PORT
+
         monkeypatch.setattr(
-            runtime_recovery,
-            "_REPORT_RESTORED_WORK_HOOK",
+            PROTOCOL1_WORK_HOOKS_PORT.require(),
+            "report_restored_work",
             lambda ag: restored_work_calls.append(ag.id),
         )
 

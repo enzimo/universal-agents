@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 from functools import partial
-from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence
 
 from custom_agents.agent_liveness import LivenessPurpose, gone_owner_ids, parse_utc
 from custom_agents.agent_runtime_state import parse_iso_timestamp
@@ -482,20 +482,6 @@ def pending_takeover_source_owners(agent: Any) -> frozenset[str]:
     if callable(getter):
         return frozenset(getter())
     return frozenset()
-
-
-_REPORT_RESTORED_WORK_HOOK: Optional[Callable[[Any], Any]] = None
-
-
-def register_post_adoption_hooks(
-    *,
-    report_restored_work: Optional[Callable[[Any], Any]] = None,
-) -> None:
-    """Register post-adoption hooks without introducing module import cycles (C35, C36, C45)."""
-
-    global _REPORT_RESTORED_WORK_HOOK
-    if report_restored_work is not None:
-        _REPORT_RESTORED_WORK_HOOK = report_restored_work
 
 
 def _trigger_gone_lead_protocol1_drains(
@@ -1276,9 +1262,11 @@ async def adopt_approved_protocol1_task(
         # C35b: Replay any non-durable guidance / early steers that arrived before adoption committed.
         await _replay_deferred_takeover_messages(agent, task_id)
         # C35c / C45(4): Run departed-targets check only for tasks adopted after start; log hook failures.
-        if adopted_now and callable(_REPORT_RESTORED_WORK_HOOK):
+        if adopted_now:
             try:
-                _REPORT_RESTORED_WORK_HOOK(agent)
+                from custom_agents._ports import PROTOCOL1_WORK_HOOKS_PORT
+
+                PROTOCOL1_WORK_HOOKS_PORT.require().report_restored_work(agent)
             except Exception as exc:  # noqa: BLE001 - best-effort departed-target check
                 agent.logger.warning(
                     "Post-adoption departed-target check failed. "
@@ -2138,17 +2126,3 @@ async def _resume_due_timed_waits(agent: Any) -> None:
             "event=shared_work_wait_recovery_failed agent_id=%s",
             agent.id,
         )
-
-
-def register_protocol1_recovery_hooks() -> None:
-    """Register recovery callbacks on ``protocol1_work`` without an import cycle (C36, C44, C45)."""
-
-    from custom_agents.protocol1_work import register_protocol1_recovery_handlers
-
-    register_protocol1_recovery_handlers(
-        fail_stale_after_confirm=fail_stale_task_after_custody_confirmed,
-        adopt_approved_takeover=adopt_approved_protocol1_task,
-        on_takeover_settled=handle_takeover_settled,
-        on_adopted_task_gone=handle_adopted_task_gone,
-        on_adopted_task_draining=handle_adopted_task_draining,
-    )

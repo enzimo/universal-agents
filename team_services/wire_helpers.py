@@ -4,49 +4,27 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Optional
 
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.ids import AGENT_TYPE
 from custom_messages.wire.values import parse_timestamp
+from custom_messages.wire_text import (
+    AGENT_ID_RE,
+    DEFAULT_MESSAGE_MAX_CHARS,
+    short_text,
+    utc,
+)
 from storage.coordination_check_queries import (
     DEFAULT_COORDINATION_REASON,
     DEFAULT_COORDINATION_TITLE,
 )
 
-AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 AGENT_TYPE_RE = re.compile(rf"\A[A-Za-z0-9][A-Za-z0-9_-]{{0,{AGENT_TYPE.cap - 1}}}\Z")
 RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 
-DEFAULT_MESSAGE_MAX_CHARS = 500
 DEFAULT_EMPTY_MESSAGE_FALLBACK = "Request could not be completed."
-
-
-def utc(moment: datetime) -> datetime:
-    """Normalize a datetime to timezone-aware UTC."""
-
-    if moment.tzinfo is None:
-        return moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc)
-
-
-def short_text(
-    value: Any,
-    *,
-    max_len: int = DEFAULT_MESSAGE_MAX_CHARS,
-    fallback: str = "",
-) -> str:
-    """Collapse whitespace and bound text to ``max_len`` characters (ellipsis when truncated)."""
-
-    collapsed = " ".join(str(value or "").split()).strip()
-    if not collapsed:
-        return fallback
-    if len(collapsed) <= max_len:
-        return collapsed
-    if max_len <= 1:
-        return collapsed[:max_len]
-    return collapsed[: max_len - 1] + "…"
 
 
 def message_reply(outcome: str, message: str, **extra: Any) -> dict[str, Any]:
@@ -136,17 +114,13 @@ def coordination_wait_target_wire(wait: Any, *, title: str = "") -> dict[str, An
 
 
 __all__ = [
-    "AGENT_ID_RE",
     "AGENT_TYPE_RE",
     "DEFAULT_EMPTY_MESSAGE_FALLBACK",
-    "DEFAULT_MESSAGE_MAX_CHARS",
     "RECORD_ID_RE",
     "coordination_claim_wire",
     "coordination_wait_target_wire",
     "message_reply",
     "record_busy_reply",
-    "short_text",
-    "utc",
     "valid_agent_id",
     "valid_agent_type",
     "valid_record_id",

@@ -1833,20 +1833,3 @@ async def handle_protocol1_confirmation_timeout_handback(
     )
     return "redispatched"
 
-
-def register_confirmation_timeout_handback_hook() -> None:
-    """Register protocol 1 handback handlers (one-way import into ``protocol1_work``)."""
-
-    from custom_agents.protocol1_work import (
-        register_confirmation_timeout_handback_handler,
-        register_confirmed_redispatch_takeover_handler,
-        register_protocol1_task_handback_handler,
-    )
-
-    register_confirmation_timeout_handback_handler(handle_protocol1_confirmation_timeout_handback)
-    register_protocol1_task_handback_handler(handle_protocol1_task_handback)
-    register_confirmed_redispatch_takeover_handler(apply_confirmed_redispatch_takeover)
-
-
-register_confirmation_timeout_handback_hook()
-

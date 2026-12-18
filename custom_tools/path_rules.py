@@ -43,7 +43,7 @@ from access_control.call_arg_rules.shell import (
     looks_like_shell_path_token,
     strip_redirection_prefix,
 )
-from custom_tools.runtime_context import get_agent_ref
+from custom_tools._ports import TOOLS_TURN_CONTEXT_PORT
 from ua_kernel.instance_layout import USERS_DIRNAME, InstanceLayout, WorkspaceScope
 from ua_kernel.ports.folder_sandbox import PathPolicyError
 from storage.access_repository import AccessRepository
@@ -67,7 +67,7 @@ def _env_path(*names: str) -> str:
 def workspaces_root(agent: Any = None) -> Path:
     """``<instance_root>/workspaces`` for this runtime."""
 
-    agent = agent if agent is not None else get_agent_ref()
+    agent = agent if agent is not None else TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
     raw = str(getattr(agent, "workspace_dir", "") or "").strip() or _env_path(
         "AGENT_WORKSPACE_DIR", "WORKSPACE_DIR"
     )
@@ -83,7 +83,7 @@ def current_instance_layout(agent: Any = None) -> InstanceLayout | None:
     applies to it, because its root would otherwise contain its own work area.
     """
 
-    agent = agent if agent is not None else get_agent_ref()
+    agent = agent if agent is not None else TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
     raw = str(getattr(agent, "instance_root", "") or "").strip() or _env_path(
         "TEAM_INSTANCE_ROOT"
     )
@@ -134,7 +134,7 @@ def configured_data_folders(agent: Any = None) -> tuple[DataFolder, ...]:
     use without a restart.
     """
 
-    agent = agent if agent is not None else get_agent_ref()
+    agent = agent if agent is not None else TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
     storage = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
     team_id = str(getattr(agent, "team_id", "") or "")
     if storage is None or not team_id:

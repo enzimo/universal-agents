@@ -63,7 +63,7 @@ from assistant_gateway.protocol1_work import (
     GatewayProtocol1WorkBridge,
     GatewayTaskAnswerDispatch,
 )
-from custom_agents import access_request_runtime, access_runtime
+from custom_agents import access_runtime
 from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.protocol1_control_work import (
@@ -218,7 +218,6 @@ async def _phase4_step4_live_env(
 ) -> AsyncIterator[_Phase4Step4LiveEnv]:
     clear_spelling_cache()
     access_runtime._runtime_access.cache_clear()
-    access_request_runtime.register_protocol1_access_decision_hook()
 
     now = utc_now()
     trust_env = _issue_live_trust(tmp_path / f"trust_{tag}", now)

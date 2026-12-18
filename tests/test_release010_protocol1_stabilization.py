@@ -1389,9 +1389,7 @@ async def test_a1_4_stop_before_custody_confirmed_sends_cancelled_result_once_an
     a cancelled task.result carrying the confirmed custody_token (never task.handback(not_started)),
     and duplicate stop / redelivered confirm send no second result."""
 
-    from custom_agents.control_runtime import register_protocol1_stop_executor_hook
 
-    register_protocol1_stop_executor_hook()
     h = _build_worker_stop_harness(tmp_path, "a1_4_inproc.db", monkeypatch=monkeypatch)
     tm: TaskManager = h["tm"]
     task_id = "task_stop_before_confirm_1"
@@ -1469,9 +1467,7 @@ async def test_a1_4_stop_before_confirm_survives_restart_with_live_terminalizati
     (CANCELLED, requester_notified=False) is still live. Case 2 verifies the in-process (non-restart)
     post-forced-archive recovery path via AwaitingCustodyArchiveMeta."""
 
-    from custom_agents.control_runtime import register_protocol1_stop_executor_hook
 
-    register_protocol1_stop_executor_hook()
 
     # Case 1: Restart while TaskTerminalizationRecord(CANCELLED, requester_notified=False) is still live.
     h1 = _build_worker_stop_harness(tmp_path, "a1_4_restart_live.db", monkeypatch=monkeypatch)
@@ -1580,9 +1576,7 @@ async def test_a1_4_compensating_send_clears_unconfirmed_stop_reply_so_late_conf
     """C05: When handle_task_stop already answered via send_compensating_cancelled_result,
     clear_unconfirmed_stop_reply + requester_notified ensure late custody.confirmed sends no duplicate."""
 
-    from custom_agents.control_runtime import register_protocol1_stop_executor_hook
 
-    register_protocol1_stop_executor_hook()
     h = _build_worker_stop_harness(tmp_path, "a1_4_comp.db", monkeypatch=monkeypatch)
     custody_repo = TeamCustodyRepository(h["settings"])
     task_id = "task_comp_stop_1"
@@ -2076,10 +2070,6 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
         lead_host_profile,
         startup_agent_host_profile,
     )
-    from custom_agents.control_runtime import register_protocol1_stop_executor_hook
-    from custom_agents.worker_handback_runtime import (
-        register_confirmation_timeout_handback_hook,
-    )
     from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
     from custom_messages.wire.queues import agent_consumers, team_consumers
     from custom_transport.protocol1.contract_files import (
@@ -2097,8 +2087,6 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
     from tests.operator_nats_support import operator_nats_installation
     from ua_kernel.instance_layout import InstanceLayout
 
-    register_protocol1_stop_executor_hook()
-    register_confirmation_timeout_handback_hook()
     team_id = new_id("team_a14")[:20]
     layout = InstanceLayout.at(tmp_path / "instance")
     lead_profile = lead_host_profile(team_id, ("TeamArchitect",), 2)
@@ -2413,11 +2401,6 @@ async def test_f1_confirmed_cancelled_transient_send_failure_and_crash_retry_via
     keeps the task unarchived until send_task_cancel_response succeeds and then archives it."""
 
     from custom_agents import task_terminalization_runtime
-    from custom_agents.control_runtime import register_protocol1_stop_executor_hook
-    from custom_agents.runtime_recovery import register_protocol1_recovery_hooks
-    from custom_agents.worker_handback_runtime import (
-        register_confirmation_timeout_handback_hook,
-    )
     from custom_messages.wire.authority_bindings import (
         AuthorityTokenAudienceRecord,
         AuthorityTokenBoundToRootTaskRecord,
@@ -2426,9 +2409,6 @@ async def test_f1_confirmed_cancelled_transient_send_failure_and_crash_retry_via
     )
     from runtime_settings.agents import ScheduleWorkersConfig
 
-    register_protocol1_stop_executor_hook()
-    register_protocol1_recovery_hooks()
-    register_confirmation_timeout_handback_hook()
     db_path = tmp_path / "f1_cancel_retry.db"
     settings = _sqlite_settings(tmp_path, "f1_cancel_retry.db")
 
@@ -2654,14 +2634,7 @@ async def test_c30_awaiting_custody_cancel_with_send_response_marks_notified_so_
     """C30: When an awaiting_custody=True task is cancelled via cancel_task_tree_locally(send_response=True),
     requester_notified is marked True so a later custody.confirmed archives without sending a second reply."""
 
-    from custom_agents.control_runtime import (
-        cancel_task_tree_locally,
-        register_protocol1_stop_executor_hook,
-    )
-    from custom_agents.runtime_recovery import register_protocol1_recovery_hooks
-    from custom_agents.worker_handback_runtime import (
-        register_confirmation_timeout_handback_hook,
-    )
+    from custom_agents.control_runtime import cancel_task_tree_locally
     from custom_messages.wire.authority_bindings import (
         AuthorityTokenAudienceRecord,
         AuthorityTokenBoundToRootTaskRecord,
@@ -2670,9 +2643,6 @@ async def test_c30_awaiting_custody_cancel_with_send_response_marks_notified_so_
     )
     from runtime_settings.agents import ScheduleWorkersConfig
 
-    register_protocol1_stop_executor_hook()
-    register_protocol1_recovery_hooks()
-    register_confirmation_timeout_handback_hook()
     db_path = tmp_path / "c30_cancel_once.db"
     settings = _sqlite_settings(tmp_path, "c30_cancel_once.db")
 

@@ -6840,155 +6840,56 @@ PoolRootFinalizer = Callable[[Any, str], Awaitable[bool]]
 ConfirmationTimeoutHandbackHandler = Callable[..., Awaitable[Any]]
 Protocol1TaskHandbackHandler = Callable[..., Awaitable[Any]]
 PoolReadyChecker = Callable[[Any], bool]
-_EXPIRED_TOOL_SETUP_HANDLER: Optional[ExpiredToolSetupHandler] = None
-_EXPIRED_DELEGATION_HANDLER: Optional[ExpiredDelegationHandler] = None
-_POOL_ROOT_FINALIZER: Optional[PoolRootFinalizer] = None
-_CONFIRMATION_TIMEOUT_HANDBACK_HANDLER: Optional[ConfirmationTimeoutHandbackHandler] = None
-_PROTOCOL1_TASK_HANDBACK_HANDLER: Optional[Protocol1TaskHandbackHandler] = None
-_POOL_READY_CHECKER: Optional[PoolReadyChecker] = None
-_FAIL_STALE_AFTER_CONFIRM_HANDLER: Optional[Callable[[Any, str], Awaitable[bool]]] = None
-_ADOPT_APPROVED_TAKEOVER_HANDLER: Optional[Callable[..., Awaitable[str]]] = None
-_TAKEOVER_SETTLED_HANDLER: Optional[Callable[[Any, Any, str], Awaitable[None]]] = None
-_ADOPTED_TASK_GONE_HANDLER: Optional[Callable[[Any, Any, int], Awaitable[None]]] = None
-_ADOPTED_TASK_DRAINING_HANDLER: Optional[Callable[[Any, Any, int], Awaitable[str]]] = None
-_CONFIRMED_REDISPATCH_TAKEOVER_HANDLER: Optional[Callable[[Any, str], Awaitable[bool]]] = None
-
-
-def register_expired_tool_setup_handler(handler: Optional[ExpiredToolSetupHandler]) -> None:
-    """Register the higher-layer setup-run handler invoked when an outbound ``tool.setup.request`` expires."""
-
-    global _EXPIRED_TOOL_SETUP_HANDLER
-    _EXPIRED_TOOL_SETUP_HANDLER = handler
-
-
-def register_expired_delegation_handler(handler: Optional[ExpiredDelegationHandler]) -> None:
-    """Register the higher-layer handler invoked when an outbound delegated ``task.request`` expires."""
-
-    global _EXPIRED_DELEGATION_HANDLER
-    _EXPIRED_DELEGATION_HANDLER = handler
-
-
-def register_pool_root_finalizer(handler: Optional[PoolRootFinalizer]) -> None:
-    """Register the higher-layer finalizer invoked after a pool root task receives ``custody.confirmed``."""
-
-    global _POOL_ROOT_FINALIZER
-    _POOL_ROOT_FINALIZER = handler
-
-
-def register_confirmation_timeout_handback_handler(
-    handler: Optional[ConfirmationTimeoutHandbackHandler],
-) -> None:
-    """Register the higher-layer handler invoked when a requester receives a confirmation-timeout handback."""
-
-    global _CONFIRMATION_TIMEOUT_HANDBACK_HANDLER
-    _CONFIRMATION_TIMEOUT_HANDBACK_HANDLER = handler
-
-
-def register_protocol1_task_handback_handler(
-    handler: Optional[Protocol1TaskHandbackHandler],
-) -> None:
-    """Register the higher-layer handler invoked for lease-loss / drain protocol 1 ``task.handback`` frames."""
-
-    global _PROTOCOL1_TASK_HANDBACK_HANDLER
-    _PROTOCOL1_TASK_HANDBACK_HANDLER = handler
-
-
-def register_confirmed_redispatch_takeover_handler(
-    handler: Optional[Callable[[Any, str], Awaitable[bool]]],
-) -> None:
-    """Register the higher-layer handler that moves a rerun's ``schedule_occurrences`` receipt after ``custody.confirmed`` (FA-6)."""
-
-    global _CONFIRMED_REDISPATCH_TAKEOVER_HANDLER
-    _CONFIRMED_REDISPATCH_TAKEOVER_HANDLER = handler
-
-
-def register_pool_ready_checker(checker: Optional[PoolReadyChecker]) -> None:
-    """Register the higher-layer predicate determining whether a worker may pull from its pool consumer."""
-
-    global _POOL_READY_CHECKER
-    _POOL_READY_CHECKER = checker
-
-
-def register_protocol1_recovery_handlers(
-    *,
-    fail_stale_after_confirm: Optional[Callable[[Any, str], Awaitable[bool]]],
-    adopt_approved_takeover: Optional[Callable[..., Awaitable[str]]],
-    on_takeover_settled: Optional[Callable[[Any, Any, str], Awaitable[None]]] = None,
-    on_adopted_task_gone: Optional[Callable[[Any, Any, int], Awaitable[None]]] = None,
-    on_adopted_task_draining: Optional[Callable[[Any, Any, int], Awaitable[str]]] = None,
-) -> None:
-    """Register higher-layer ``runtime_recovery`` callbacks for custody confirmation and pre-adoption takeover (C36, C44)."""
-
-    global _FAIL_STALE_AFTER_CONFIRM_HANDLER, _ADOPT_APPROVED_TAKEOVER_HANDLER
-    global _TAKEOVER_SETTLED_HANDLER, _ADOPTED_TASK_GONE_HANDLER, _ADOPTED_TASK_DRAINING_HANDLER
-    _FAIL_STALE_AFTER_CONFIRM_HANDLER = fail_stale_after_confirm
-    _ADOPT_APPROVED_TAKEOVER_HANDLER = adopt_approved_takeover
-    _TAKEOVER_SETTLED_HANDLER = on_takeover_settled
-    _ADOPTED_TASK_GONE_HANDLER = on_adopted_task_gone
-    _ADOPTED_TASK_DRAINING_HANDLER = on_adopted_task_draining
-
-
 def _resolve_expired_tool_setup_handler() -> ExpiredToolSetupHandler:
-    """Return the registered setup-run expiry handler, raising a retryable error if unregistered (F7)."""
+    """Return the wired setup-run expiry handler, raising ``UnwiredPortError`` (``RuntimeError``) if unwired (F7, C07)."""
 
-    handler = _EXPIRED_TOOL_SETUP_HANDLER
-    if handler is None:
-        raise RuntimeError(
-            "Expired tool.setup.request handler is not registered yet; deferring expiry recovery for retry."
-        )
-    return handler
+    from custom_agents._ports import PROTOCOL1_TOOL_SETUP_EXPIRY_PORT
+
+    return PROTOCOL1_TOOL_SETUP_EXPIRY_PORT.require().fail_unpublished_tool_setup_request
 
 
 def _resolve_expired_delegation_handler() -> ExpiredDelegationHandler:
-    """Return the registered delegated ``task.request`` expiry handler, raising a retryable error if unregistered."""
+    """Return the wired delegated ``task.request`` expiry handler, raising ``UnwiredPortError`` if unwired."""
 
-    handler = _EXPIRED_DELEGATION_HANDLER
-    if handler is None:
-        raise RuntimeError(
-            "Expired delegated task.request handler is not registered yet; deferring expiry recovery for retry."
-        )
-    return handler
+    from custom_agents._ports import PROTOCOL1_WORK_HOOKS_PORT
+
+    return PROTOCOL1_WORK_HOOKS_PORT.require().end_unpublished_delegation
 
 
 def _resolve_pool_root_finalizer() -> PoolRootFinalizer:
-    """Return the registered confirmed pool root-task finalizer."""
+    """Return the wired confirmed pool root-task finalizer."""
 
-    handler = _POOL_ROOT_FINALIZER
-    if handler is None:
-        raise RuntimeError("Confirmed pool root-task finalizer is not registered yet.")
-    return handler
+    from custom_agents._ports import PROTOCOL1_WORK_HOOKS_PORT
+
+    return PROTOCOL1_WORK_HOOKS_PORT.require().finalize_pool_root_task
 
 
 def _resolve_confirmation_timeout_handback_handler() -> ConfirmationTimeoutHandbackHandler:
-    """Return the registered protocol 1 confirmation-timeout handback handler."""
+    """Return the wired protocol 1 confirmation-timeout handback handler."""
 
-    handler = _CONFIRMATION_TIMEOUT_HANDBACK_HANDLER
-    if handler is None:
-        raise RuntimeError("Protocol 1 confirmation-timeout handback handler is not registered yet.")
-    return handler
+    from custom_agents._ports import PROTOCOL1_WORK_HOOKS_PORT
+
+    return PROTOCOL1_WORK_HOOKS_PORT.require().handle_confirmation_timeout_handback
 
 
 def _resolve_protocol1_task_handback_handler() -> Protocol1TaskHandbackHandler:
-    """Return the registered protocol 1 lease-loss / drain ``task.handback`` handler."""
+    """Return the wired protocol 1 lease-loss / drain ``task.handback`` handler."""
 
-    handler = _PROTOCOL1_TASK_HANDBACK_HANDLER
-    if handler is None:
-        raise RuntimeError("Protocol 1 task.handback handler is not registered yet.")
-    return handler
+    from custom_agents._ports import PROTOCOL1_WORK_HOOKS_PORT
+
+    return PROTOCOL1_WORK_HOOKS_PORT.require().handle_protocol1_task_handback
 
 
 def _resolve_fail_stale_after_confirm_handler() -> Callable[[Any, str], Awaitable[bool]]:
-    handler = _FAIL_STALE_AFTER_CONFIRM_HANDLER
-    if handler is None:
-        raise RuntimeError("Protocol 1 fail-stale-after-confirm handler is not registered yet.")
-    return handler
+    from custom_agents._ports import PROTOCOL1_RECOVERY_HOOKS_PORT
+
+    return PROTOCOL1_RECOVERY_HOOKS_PORT.require().fail_stale_after_confirm
 
 
 def _resolve_adopt_approved_takeover_handler() -> Callable[..., Awaitable[str]]:
-    handler = _ADOPT_APPROVED_TAKEOVER_HANDLER
-    if handler is None:
-        raise RuntimeError("Protocol 1 adopt-approved-takeover handler is not registered yet.")
-    return handler
+    from custom_agents._ports import PROTOCOL1_RECOVERY_HOOKS_PORT
+
+    return PROTOCOL1_RECOVERY_HOOKS_PORT.require().adopt_approved_takeover
 
 
 async def _run_task_manager_op(
@@ -9396,10 +9297,10 @@ def build_agent_protocol1_work_bridge(
                 return False
         # FA-6: Apply deferred schedule_occurrences takeover only once custody is confirmed so
         # claim-race losers never mutate schedule_occurrences.agent_id before custody.confirmed.
-        takeover_handler = _CONFIRMED_REDISPATCH_TAKEOVER_HANDLER
-        if takeover_handler is not None:
-            if not await takeover_handler(agent, tid):
-                return False
+        from custom_agents._ports import PROTOCOL1_WORK_HOOKS_PORT
+
+        if not await PROTOCOL1_WORK_HOOKS_PORT.require().apply_confirmed_redispatch_takeover(agent, tid):
+            return False
         return True
 
     async def _on_custody_confirmed(tid: str) -> None:
@@ -9493,20 +9394,21 @@ def build_agent_protocol1_work_bridge(
             await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
 
     async def _on_takeover_settled_cb(takeover: Any, outcome: str) -> None:
-        handler = _TAKEOVER_SETTLED_HANDLER
-        if handler is not None:
-            await handler(agent, takeover, outcome)
+        from custom_agents._ports import PROTOCOL1_RECOVERY_HOOKS_PORT
+
+        await PROTOCOL1_RECOVERY_HOOKS_PORT.require().on_takeover_settled(agent, takeover, outcome)
 
     async def _on_adopted_task_gone_cb(takeover: Any, new_custody_token: int) -> None:
-        handler = _ADOPTED_TASK_GONE_HANDLER
-        if handler is not None:
-            await handler(agent, takeover, new_custody_token)
+        from custom_agents._ports import PROTOCOL1_RECOVERY_HOOKS_PORT
+
+        await PROTOCOL1_RECOVERY_HOOKS_PORT.require().on_adopted_task_gone(agent, takeover, new_custody_token)
 
     async def _on_adopted_task_draining_cb(takeover: Any, new_custody_token: int) -> str:
-        handler = _ADOPTED_TASK_DRAINING_HANDLER
-        if handler is not None:
-            return await handler(agent, takeover, new_custody_token)
-        return "handed_back"
+        from custom_agents._ports import PROTOCOL1_RECOVERY_HOOKS_PORT
+
+        return await PROTOCOL1_RECOVERY_HOOKS_PORT.require().on_adopted_task_draining(
+            agent, takeover, new_custody_token
+        )
 
     ack_wait = float(getattr(getattr(agent, "team_comms", None), "nats_ack_wait_seconds", 60.0) or 60.0)
     shared_task_locks = PerTaskLockRegistry()
@@ -11262,8 +11164,9 @@ def build_agent_protocol1_work_bridge(
             def _pool_ready() -> bool:
                 if is_contract_draining(agent):
                     return False
-                checker = _POOL_READY_CHECKER
-                return bool(checker(agent)) if checker is not None else bool(inbox_ready())
+                from custom_agents._ports import PROTOCOL1_WORK_HOOKS_PORT
+
+                return bool(PROTOCOL1_WORK_HOOKS_PORT.require().may_take_pool_task(agent))
 
             pool_ready_fn = _pool_ready
 

@@ -32,7 +32,6 @@ from custom_agents.protocol1_control_work import (
     STEERING_RELEASE_APPLIED_EVENT,
     DecodedTaskSteer,
     apply_protocol1_task_steer,
-    register_task_steering_hooks,
 )
 from custom_agents.worker_steering_hold import (
     HOLD_ENDED_WITHOUT_WORD_NOTE,
@@ -622,11 +621,14 @@ async def test_apply_protocol1_task_steer_hold_refresh_release_and_c02_subtask_g
         return "guidance_applied"
 
     # Intentionally turn mid-turn steering OFF to prove C02 still accepts session guidance on subtasks!
-    register_task_steering_hooks(
+    from custom_agents._ports import PROTOCOL1_TASK_STEERING_PORT
+
+    prev_steering_impl = PROTOCOL1_TASK_STEERING_PORT._impl
+    PROTOCOL1_TASK_STEERING_PORT._impl = SimpleNamespace(
         record_guidance_history=_rec_guidance,
         saved_proactive_guidance=_saved_guidance,
         mid_turn_steering_enabled=lambda _a: False,
-        person_guidance=_person_guidance,
+        apply_person_task_steer=_person_guidance,
     )
     try:
         t0 = datetime.now(timezone.utc)
@@ -874,11 +876,7 @@ async def test_apply_protocol1_task_steer_hold_refresh_release_and_c02_subtask_g
             for e in sub_info.task.execution_history
         )
     finally:
-        from custom_agents.task_steering_runtime import (
-            register_protocol1_steering_hooks,
-        )
-
-        register_protocol1_steering_hooks()
+        PROTOCOL1_TASK_STEERING_PORT._impl = prev_steering_impl
 
 
 @pytest.mark.asyncio
@@ -888,7 +886,6 @@ async def test_handle_task_stop_wakes_held_worker_immediately_c09() -> None:
     from custom_agents.protocol1_control_work import (
         DecodedTaskStop,
         Protocol1ControlCoordinator,
-        register_task_stop_executor,
     )
 
     sub_info = _make_task_info(task_id="sub_stop_1", parent_task_id="root_1", requester_agent="lead_1")
@@ -931,10 +928,10 @@ async def test_handle_task_stop_wakes_held_worker_immediately_c09() -> None:
         authority=None,
         frame=SimpleNamespace(issuer=SimpleNamespace(agent=None, runtime="team-services-1")),
     )
-    import custom_agents.protocol1_control_work as _p1_ctrl
+    from custom_agents._ports import PROTOCOL1_TASK_STOP_PORT
 
-    prev_executor = _p1_ctrl._TASK_STOP_EXECUTOR
-    register_task_stop_executor(_fake_stop_executor)
+    prev_stop_impl = PROTOCOL1_TASK_STOP_PORT._impl
+    PROTOCOL1_TASK_STOP_PORT._impl = SimpleNamespace(stop_task_execution=_fake_stop_executor)
     try:
         outcome = await coord.handle_task_stop(
             DecodedTaskStop(
@@ -957,4 +954,4 @@ async def test_handle_task_stop_wakes_held_worker_immediately_c09() -> None:
         assert stopped_seen_inside_executor == [True]
         assert await asyncio.wait_for(wait_task, timeout=2.0) == "stopped"
     finally:
-        register_task_stop_executor(prev_executor)
+        PROTOCOL1_TASK_STOP_PORT._impl = prev_stop_impl

@@ -394,9 +394,7 @@ async def test_live_step7b_task_stop_reaches_holder_immediately_behind_queued_in
             ack_wait_seconds=15.0,
             on_confirmed=lambda tid: worker_confirmed.append(tid),
         )
-        from custom_agents.control_runtime import register_protocol1_stop_executor_hook
 
-        register_protocol1_stop_executor_hook()
         worker_control = Protocol1ControlCoordinator(
             agent_id=WORKER1_AGENT_ID,
             task_lock_registry=worker_coord.task_lock_registry,
@@ -882,11 +880,7 @@ async def test_live_step7b_task_steer_guidance_blob_replied_message_hold_and_rel
             ack_wait_seconds=15.0,
             on_confirmed=lambda tid: worker_confirmed.append(tid),
         )
-        from custom_agents.task_steering_runtime import (
-            register_protocol1_steering_hooks,
-        )
 
-        register_protocol1_steering_hooks()
         worker_control = Protocol1ControlCoordinator(agent_id=WORKER1_AGENT_ID)
         worker_agent_stub = SimpleNamespace(
             id=WORKER1_AGENT_ID,
@@ -1271,11 +1265,7 @@ async def test_live_step7b_lease_loss_handback_and_lead_redispatch_with_reassign
             turn_execution=AgentTurnExecutionState(runtime_loop=None),
             _team_custody_repository=custody_repo,
         )
-        from custom_agents.worker_handback_runtime import (
-            register_confirmation_timeout_handback_hook,
-        )
 
-        register_confirmation_timeout_handback_hook()
         lead_bridge = build_agent_protocol1_work_bridge(
             lead_agent,
             lead_host_stub,

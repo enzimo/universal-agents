@@ -13,30 +13,39 @@ MCP_LOADS_ON_ITS_OWN = (
 
 
 class TeamCommsHandle(Protocol):
-    """Structural view of ``custom_tools.comms_tools.TeamComms`` used by ``UniversalAgent`` (C40)."""
+    """Structural view of ``custom_tools.comms_tools.TeamComms`` used by ``UniversalAgent`` (C40, C41)."""
 
     nats_adapter: Any
 
     def configure_transport(
         self,
         *,
-        nats_servers: Any = None,
-        nats_enabled: Any = None,
-        nats_jetstream_enabled: Any = None,
-        nats_stream_prefix: Any = None,
-        nats_connect_timeout: Any = None,
-        nats_reconnect_wait: Any = None,
-        nats_max_reconnect_attempts: Any = None,
-        nats_consumer_inactive_threshold_seconds: Any = None,
-        nats_process_consumer_inactive_threshold_seconds: Any = None,
-        nats_tls: Any = None,
+        team_id: str | None,
+        named_agent_type_queue_map: dict[str, str],
+        nats_url: str,
+        nats_name: str | None = None,
+        nats_servers: list[str] | None = None,
+        nats_jetstream_enabled: bool = ...,
+        nats_subject_prefix: str = ...,
+        nats_storage: str = ...,
+        nats_replicas: int = ...,
+        nats_ack_wait_seconds: float = ...,
+        nats_max_deliver: int = ...,
+        nats_duplicate_window_seconds: float = ...,
+        nats_work_max_age_seconds: float | None = ...,
+        nats_process_consumer_inactive_threshold_seconds: float = ...,
+        nats_tls: dict[str, object] | None = None,
     ) -> None: ...
 
     def set_unexpected_close_handler(self, handler: Callable[[Any], None] | None) -> None: ...
 
     def ensure_nats_adapter(self, team_id: str | None = None) -> Any: ...
 
-    def send_message(self, *args: Any, **kwargs: Any) -> Awaitable[Any]: ...
+    def send_message(
+        self,
+        message: Any,
+        routing_key: str | None = None,
+    ) -> Awaitable[None]: ...
 
 
 class KnowledgeActorView(Protocol):
@@ -50,9 +59,20 @@ class KnowledgeActorView(Protocol):
 
 
 class KnowledgeServiceView(Protocol):
-    """Structural view of the knowledge-base service used by AAR lesson persistence (C40)."""
+    """Structural view of the knowledge-base service used by AAR lesson persistence (C40, C41)."""
 
-    def write(self, *args: Any, **kwargs: Any) -> Any: ...
+    def write(
+        self,
+        actor: Any,
+        reference: str,
+        draft: Any,
+        *,
+        base_revision: int = 0,
+        change_summary: str = "",
+        confirm_review: bool = False,
+        write_key: Any = None,
+        command_outcome: Any = None,
+    ) -> Any: ...
 
 
 class ToolCatalogPort(Protocol):

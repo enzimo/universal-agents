@@ -35,7 +35,7 @@ from strands.interrupt import InterruptException
 from strands.types.tools import ToolContext
 
 from access_control.entities import PersonPrincipal
-from custom_agents import access_request_runtime, access_runtime
+from custom_agents import access_runtime
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
     AgentProtocol1Collaborators,
@@ -64,7 +64,6 @@ from custom_agents.task_state_transitions import clear_answered_blocker_with_res
 from custom_agents.task_steering_runtime import (
     RuntimeSteeringPlugin,
     answers_waiting_question,
-    register_protocol1_steering_hooks,
     send_interrupt_request_for_result,
 )
 from custom_agents.task_wait_reasons import SavedWork, WaitReason, saved_wait_reason
@@ -113,8 +112,6 @@ NOW = datetime(2026, 12, 7, 15, 0, 0, tzinfo=timezone.utc)
 
 @pytest.fixture(autouse=True)
 def _register_hooks():
-    access_request_runtime.register_protocol1_access_decision_hook()
-    register_protocol1_steering_hooks()
     yield
     set_agent_ref(None)
     forget_task_context_keys()

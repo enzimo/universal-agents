@@ -60,11 +60,8 @@ from team_services.person_steering import (
     PersonSteeringService,
     verify_attachments_owned_by_person,
 )
-from team_services.wire_helpers import (
-    message_reply as _message_reply,
-    short_text as _short_text,
-    utc as _utc,
-)
+from team_services.wire_helpers import message_reply as _message_reply
+from custom_messages.wire_text import short_text as _short_text, utc as _utc
 
 _LOGGER = logging.getLogger(__name__)
 

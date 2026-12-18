@@ -7,6 +7,14 @@ from ua_kernel.ports.errors import ProcessKind
 from ua_kernel.ports.folder_sandbox import FolderPolicyPort, SandboxWorkspaceIOPort
 from ua_kernel.ports.gateway_attachments import GatewayAttachmentReaderPort
 from ua_kernel.ports.model_runtime import ModelRuntimeRefreshPort
+from ua_kernel.ports.protocol1_hooks import (
+    Protocol1AccessDecisionPort,
+    Protocol1RecoveryHooksPort,
+    Protocol1TaskSteeringPort,
+    Protocol1TaskStopPort,
+    Protocol1ToolSetupExpiryPort,
+    Protocol1WorkHooksPort,
+)
 from ua_kernel.ports.team_transfer import TeamImportReviewCleanupPort
 from ua_kernel.ports.tool_catalog import KnowledgeToolProviderPort, ToolCatalogPort
 from ua_kernel.ports.tool_stop import ToolStopPort
@@ -225,11 +233,131 @@ TEAM_IMPORT_REVIEW_CLEANUP_PORT: PortSlot[TeamImportReviewCleanupPort] = PortSlo
     ),
 )
 
+PROTOCOL1_TASK_STOP_PORT: PortSlot[Protocol1TaskStopPort] = PortSlot(
+    "custom_agents.protocol1_task_stop",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
+PROTOCOL1_ACCESS_DECISION_PORT: PortSlot[Protocol1AccessDecisionPort] = PortSlot(
+    "custom_agents.protocol1_access_decision",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
+PROTOCOL1_TASK_STEERING_PORT: PortSlot[Protocol1TaskSteeringPort] = PortSlot(
+    "custom_agents.protocol1_task_steering",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
+PROTOCOL1_TOOL_SETUP_EXPIRY_PORT: PortSlot[Protocol1ToolSetupExpiryPort] = PortSlot(
+    "custom_agents.protocol1_tool_setup_expiry",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
+PROTOCOL1_WORK_HOOKS_PORT: PortSlot[Protocol1WorkHooksPort] = PortSlot(
+    "custom_agents.protocol1_work_hooks",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
+PROTOCOL1_RECOVERY_HOOKS_PORT: PortSlot[Protocol1RecoveryHooksPort] = PortSlot(
+    "custom_agents.protocol1_recovery_hooks",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
 __all__ = [
     "FOLDER_POLICY_PORT",
     "GATEWAY_ATTACHMENT_READER_PORT",
     "KNOWLEDGE_TOOL_PROVIDER_PORT",
     "MODEL_RUNTIME_REFRESH_PORT",
+    "PROTOCOL1_ACCESS_DECISION_PORT",
+    "PROTOCOL1_RECOVERY_HOOKS_PORT",
+    "PROTOCOL1_TASK_STEERING_PORT",
+    "PROTOCOL1_TASK_STOP_PORT",
+    "PROTOCOL1_TOOL_SETUP_EXPIRY_PORT",
+    "PROTOCOL1_WORK_HOOKS_PORT",
     "SANDBOX_WORKSPACE_IO_PORT",
     "TEAM_IMPORT_REVIEW_CLEANUP_PORT",
     "TOOL_CALL_SCOPE_PORT",

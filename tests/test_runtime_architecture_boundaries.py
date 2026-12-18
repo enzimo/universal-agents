@@ -2270,6 +2270,13 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "request_titles_tx": "storage.coordination_check_queries",
     "collect_check_resources_tx": "storage.coordination_check_queries",
     "TeamServicesUnavailable": "ua_kernel.team_services_errors",
+    "AGENT_ID_RE": "custom_messages.wire_text",
+    "DEFAULT_MESSAGE_MAX_CHARS": "custom_messages.wire_text",
+    "short_text": "custom_messages.wire_text",
+    "utc": "custom_messages.wire_text",
+    "ExternalSkillsSyncError": "ua_kernel.ports.skills",
+    "ExternalSkillRepositoryResult": "ua_kernel.ports.skills",
+    "ExternalSkillsSyncResult": "ua_kernel.ports.skills",
 }
 
 

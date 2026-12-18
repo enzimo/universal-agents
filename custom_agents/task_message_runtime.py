@@ -2921,17 +2921,3 @@ async def _handle_task_response(
         ):
             return
     await self.resume_parent_task_if_ready(parent_task_id)
-
-
-def register_pool_root_finalizer_hook() -> None:
-    """Register the confirmed pool root-task finalizer (one-way import into ``protocol1_work``)."""
-
-    from custom_agents.protocol1_work import register_pool_root_finalizer
-
-    register_pool_root_finalizer(finalize_confirmed_pool_root_task)
-
-
-import sys as _sys  # noqa: E402
-
-if "custom_agents.protocol1_work" in _sys.modules:
-    register_pool_root_finalizer_hook()

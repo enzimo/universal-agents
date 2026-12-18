@@ -96,11 +96,8 @@ from default_values import (
     EMBEDDING_DEFAULTS,
     STORAGE_DEFAULTS,
 )
-from custom_agents.external_skills import (
-    ExternalSkillsSyncError,
-    ExternalSkillsSyncResult,
-    sync_external_skill_repositories,
-)
+from custom_agents.external_skills import sync_external_skill_repositories
+from ua_kernel.ports.skills import ExternalSkillsSyncError, ExternalSkillsSyncResult
 from custom_agents.team_composition import (
     RemovedRosterAttachments,
     load_team_composition,

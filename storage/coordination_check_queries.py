@@ -8,10 +8,11 @@ without upward cross-package imports.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
 from custom_messages.wire.encoding import format_timestamp
+from custom_messages.wire_text import short_text, utc
 from storage.change_ledger_schema import CHANGE_REQUESTS_TABLE
 from storage.coordination_repository import (
     CHANGE_REQUESTS_TITLE_COLUMN,
@@ -28,27 +29,6 @@ DEFAULT_COORDINATION_TITLE = "Running request"
 DEFAULT_COORDINATION_REASON = "Working on resource"
 
 
-def _utc(moment: datetime) -> datetime:
-    """Normalize a datetime to timezone-aware UTC."""
-
-    if moment.tzinfo is None:
-        return moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc)
-
-
-def _short_text(value: Any, *, max_len: int, fallback: str = "") -> str:
-    """Collapse whitespace and bound text to ``max_len`` characters (ellipsis when truncated)."""
-
-    collapsed = " ".join(str(value or "").split()).strip()
-    if not collapsed:
-        return fallback
-    if len(collapsed) <= max_len:
-        return collapsed
-    if max_len <= 1:
-        return collapsed[:max_len]
-    return collapsed[: max_len - 1] + "…"
-
-
 def coordination_seen_claim_wire(
     overlap: Any,
     *,
@@ -59,7 +39,7 @@ def coordination_seen_claim_wire(
     """Build the frozen ``common.$defs.coordination_seen_claim`` dict enforcing §7.7 privacy (C53)."""
 
     claim = overlap.claim
-    reason = _short_text(claim.reason, max_len=500, fallback=DEFAULT_COORDINATION_REASON)
+    reason = short_text(claim.reason, max_len=500, fallback=DEFAULT_COORDINATION_REASON)
     if viewer_request_id and claim.request_id == viewer_request_id:
         holder: dict[str, Any] = {
             "whose": "this_request",
@@ -75,7 +55,7 @@ def coordination_seen_claim_wire(
         holder = {
             "whose": "same_person",
             "root_task_id": claim.root_task_id,
-            "title": _short_text(
+            "title": short_text(
                 titles.get(claim.request_id, DEFAULT_COORDINATION_TITLE),
                 max_len=200,
                 fallback=DEFAULT_COORDINATION_TITLE,
@@ -88,7 +68,7 @@ def coordination_seen_claim_wire(
         "claim_id": claim.claim_id,
         "resource": overlap.resource_key,
         "relation": overlap.relation,
-        "ends_at": format_timestamp(_utc(parse_utc(claim.ends_at_utc))),
+        "ends_at": format_timestamp(utc(parse_utc(claim.ends_at_utc))),
         "holder": holder,
     }
 
@@ -102,33 +82,33 @@ def coordination_seen_note_wire(
 ) -> dict[str, Any]:
     """Build the frozen ``common.$defs.coordination_seen_note`` dict enforcing §7.7 privacy (C53)."""
 
-    text = _short_text(note.text, max_len=NOTE_MAX_CHARS, fallback="Note")
+    text = short_text(note.text, max_len=NOTE_MAX_CHARS, fallback="Note")
     if viewer_request_id and note.request_id == viewer_request_id:
         return {
             "whose": "this_request",
             "note_id": note.note_id,
             "text": text,
-            "written_at": format_timestamp(_utc(parse_utc(note.written_at_utc))),
+            "written_at": format_timestamp(utc(parse_utc(note.written_at_utc))),
         }
     if not note.person_id:
         return {
             "whose": "team_maintenance",
             "note_id": note.note_id,
             "text": text,
-            "written_at": format_timestamp(_utc(parse_utc(note.written_at_utc))),
+            "written_at": format_timestamp(utc(parse_utc(note.written_at_utc))),
         }
     if viewer_person_id and note.person_id == viewer_person_id:
         return {
             "whose": "same_person",
             "note_id": note.note_id,
             "root_task_id": note.root_task_id,
-            "title": _short_text(
+            "title": short_text(
                 titles.get(note.request_id, DEFAULT_COORDINATION_TITLE),
                 max_len=200,
                 fallback=DEFAULT_COORDINATION_TITLE,
             ),
             "text": text,
-            "written_at": format_timestamp(_utc(parse_utc(note.written_at_utc))),
+            "written_at": format_timestamp(utc(parse_utc(note.written_at_utc))),
         }
     return {"whose": "another_member"}
 
@@ -153,7 +133,7 @@ def request_titles_tx(
         (team_id, *unique_ids),
     ).fetchall()
     return {
-        str(row[0]): _short_text(row[1], max_len=200, fallback=DEFAULT_COORDINATION_TITLE)
+        str(row[0]): short_text(row[1], max_len=200, fallback=DEFAULT_COORDINATION_TITLE)
         for row in rows
     }
 

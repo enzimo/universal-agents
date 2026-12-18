@@ -647,7 +647,7 @@ def test_team_comms_gives_the_unexpected_close_handler_to_its_adapter_before_and
 
     comms = TeamComms(team_id="team_close")
     comms.set_unexpected_close_handler(handler)
-    adapter = comms._ensure_nats_adapter()
+    adapter = comms.ensure_nats_adapter()
     assert adapter._on_unexpected_close is handler
     comms.set_unexpected_close_handler(other)
     assert adapter._on_unexpected_close is other
@@ -874,7 +874,7 @@ def test_universal_agent_wires_unexpected_close_handler_and_evaluates_callable_e
         extra_fields={"agent_id": lambda: agent.id},
     )
     agent.set_transport_closed_handler(handler)
-    adapter = agent.team_comms._ensure_nats_adapter()
+    adapter = agent.team_comms.ensure_nats_adapter()
     assert adapter._on_unexpected_close is handler
 
     # Simulate assign_partition_agent_id updating agent.id after handler registration.

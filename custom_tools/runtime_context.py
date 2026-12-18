@@ -28,7 +28,6 @@ from runtime_hosting.turn_context import turn_scoped
 from ua_kernel.ports.turn_context import ActiveToolCall, TaskWork
 
 if TYPE_CHECKING:
-    from custom_agents.strands_agent import UniversalAgent
     from custom_messages.contracts.routing_v1 import MessageMeta
 
 
@@ -39,7 +38,7 @@ class TaskManagerHolder(Protocol):
     def task_manager(self) -> Any: ...
 
 
-_agent_ctx: ContextVar[UniversalAgent | None] = ContextVar("agent_ctx", default=None)
+_agent_ctx: ContextVar[Any | None] = ContextVar("agent_ctx", default=None)
 _task_work: ContextVar[TaskWork | None] = turn_scoped(ContextVar("task_work", default=None), None)
 _active_tool_calls: ContextVar[tuple[ActiveToolCall, ...]] = turn_scoped(
     ContextVar("active_tool_calls", default=()), ()
@@ -81,12 +80,12 @@ def active_tool_call() -> ActiveToolCall | None:
     return stack[-1] if stack else None
 
 
-def set_agent_ref(agent: UniversalAgent | None) -> None:
+def set_agent_ref(agent: Any | None) -> None:
     """Set or clear the agent for the current asynchronous or thread context."""
     _agent_ctx.set(agent)
 
 
-def get_agent_ref() -> UniversalAgent | None:
+def get_agent_ref() -> Any | None:
     """Return the agent executing the current tool invocation, if configured."""
     return _agent_ctx.get()
 

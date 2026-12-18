@@ -59,9 +59,8 @@ from team_services.tasks import TeamTaskStopper
 from team_services.wire_helpers import (
     RECORD_ID_RE as _RECORD_ID_RE,
     message_reply as _message_reply,
-    short_text as _short_text,
-    utc as _utc,
 )
+from custom_messages.wire_text import short_text as _short_text, utc as _utc
 
 PEOPLE_SET_STANDING_KIND = "people.set_standing"
 PEOPLE_KINDS = (PEOPLE_SET_STANDING_KIND,)

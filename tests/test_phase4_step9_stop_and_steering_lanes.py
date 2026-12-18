@@ -348,7 +348,6 @@ async def test_c03_duplicate_task_stop_compensating_send_marks_notified_and_prev
     branch: str,
 ) -> None:
     """C03: both duplicate task.stop compensating branches mark requester_notified and archive."""
-    control_runtime.register_protocol1_stop_executor_hook()
     task_id = f"task_c03_dup_{branch}"
     agent, tm, custody_repo, _db_path = _make_confirmed_p1_agent(
         tmp_path, db_name=f"c03_{branch}.db", task_id=task_id
@@ -432,7 +431,6 @@ async def test_f3_duplicate_task_stop_compensating_send_clears_awaiting_custody_
     from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
     from custom_agents.protocol1_delegation import DecodedCustodyConfirmed
 
-    control_runtime.register_protocol1_stop_executor_hook()
     task_id = f"task_f3_await_{branch}"
     agent, tm, custody_repo, _db_path = _make_confirmed_p1_agent(
         tmp_path, db_name=f"f3_{branch}.db", task_id=task_id
@@ -618,7 +616,6 @@ async def test_c08_duplicate_task_stop_skips_compensating_send_while_other_reply
     branch: str,
 ) -> None:
     """C08: duplicate task.stop skips compensating send when another path holds failure_reply_in_flight."""
-    control_runtime.register_protocol1_stop_executor_hook()
     task_id = f"task_c08_inflight_{branch}"
     agent, tm, custody_repo, _db_path = _make_confirmed_p1_agent(
         tmp_path, db_name=f"c08_{branch}.db", task_id=task_id

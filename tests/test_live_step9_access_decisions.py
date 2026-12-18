@@ -76,7 +76,7 @@ from assistant_gateway.access_inbox import (
 )
 from assistant_gateway.access_setup import MembershipRoles
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
-from custom_agents import access_request_runtime, access_runtime
+from custom_agents import access_runtime
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
     AgentProtocol1Collaborators,
@@ -454,7 +454,6 @@ async def _step9_live_env(
 
     clear_spelling_cache()
     access_runtime._runtime_access.cache_clear()
-    access_request_runtime.register_protocol1_access_decision_hook()
 
     now = utc_now()
     trust_env = _issue_live_trust(tmp_path / f"trust_{tag}", now)

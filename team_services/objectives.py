@@ -130,8 +130,8 @@ from team_services.wire_helpers import (
     AGENT_TYPE_RE as _AGENT_TYPE_RE,
     RECORD_ID_RE as _RECORD_ID_RE,
     message_reply as _message_reply,
-    utc as _utc,
 )
+from custom_messages.wire_text import utc as _utc
 
 OBJECTIVE_CONTROL_ACTIONS = ("pause", "resume", "stop", "abandon", "delete")
 OBJECTIVE_KINDS = ("objectives.list", *(f"objectives.{action}" for action in OBJECTIVE_CONTROL_ACTIONS))

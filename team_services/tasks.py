@@ -141,15 +141,17 @@ from team_services.task_activity import (
 )
 from team_services.wire_helpers import (
     DEFAULT_EMPTY_MESSAGE_FALLBACK,
-    DEFAULT_MESSAGE_MAX_CHARS as _MAX_MESSAGE_CHARS,
     coordination_claim_wire as _coordination_claim_wire,
     coordination_wait_target_wire as _coordination_wait_target_wire,
     message_reply as _message_reply,
-    short_text,
-    utc as _utc,
     valid_agent_id as _valid_agent_id,
     valid_agent_type as _valid_agent_type,
     valid_record_id as _valid_record_id,
+)
+from custom_messages.wire_text import (
+    DEFAULT_MESSAGE_MAX_CHARS as _MAX_MESSAGE_CHARS,
+    short_text,
+    utc as _utc,
 )
 
 _LOGGER = logging.getLogger(__name__)

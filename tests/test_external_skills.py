@@ -8,9 +8,9 @@ import pytest
 
 from custom_agents.external_skills import (
     EXTERNAL_SKILLS_MANIFEST,
-    ExternalSkillsSyncError,
     sync_external_skill_repositories,
 )
+from ua_kernel.ports.skills import ExternalSkillsSyncError
 from ua_kernel.skill_urls import normalize_external_skill_repository_urls
 
 

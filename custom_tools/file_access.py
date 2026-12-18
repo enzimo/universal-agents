@@ -50,7 +50,7 @@ from ua_kernel.safe_open import UnsafePath
 from custom_tools.path_policy import ensure_allowed_path, readable_skill_dir
 from ua_kernel.ports.folder_sandbox import PathPolicyError
 from custom_tools.path_rules import collect_folder_checks, is_same_or_child, lazy_data_folders
-from custom_tools.runtime_context import get_agent_ref
+from custom_tools._ports import TOOLS_TURN_CONTEXT_PORT
 from custom_tools.workspace_scope import current_workspace_scope
 from ua_kernel.instance_layout import USERS_DIRNAME, WorkspaceScope
 
@@ -146,7 +146,7 @@ def locate(
     says whether the path is used as a file or a folder (None: look).
     """
 
-    agent = agent if agent is not None else get_agent_ref()
+    agent = agent if agent is not None else TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
     scope = current_workspace_scope(agent)
     load_data_folders = lazy_data_folders(agent)
     real, location, roots, data_folders = _resolve_location(
@@ -408,7 +408,7 @@ def check_readable_paths(
 
     if not paths:
         return []
-    resolved_agent = agent if agent is not None else get_agent_ref()
+    resolved_agent = agent if agent is not None else TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
     scope = current_workspace_scope(resolved_agent)
     load_data_folders = lazy_data_folders(resolved_agent)
     resolved: list[tuple[int, Path, FileLocation, FolderRoots, Any | None]] = []
@@ -492,7 +492,7 @@ def move_file(
     is left alone.
     """
 
-    resolved_agent = agent if agent is not None else get_agent_ref()
+    resolved_agent = agent if agent is not None else TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
     scope = current_workspace_scope(resolved_agent)
     load_data_folders = lazy_data_folders(resolved_agent)
     source_write = not keep_original

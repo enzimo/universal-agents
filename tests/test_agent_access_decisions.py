@@ -133,7 +133,6 @@ SCHEDULES_TARGET = TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules")
 
 @pytest.fixture(autouse=True)
 def _register_access_decision_hook():
-    access_request_runtime.register_protocol1_access_decision_hook()
     yield
 
 

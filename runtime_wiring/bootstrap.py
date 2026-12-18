@@ -17,6 +17,10 @@ from typing import Any
 
 from runtime_wiring.agent_tools import AGENT_TOOLS_PORT_SLOTS, wire_agent_tools_ports
 from runtime_wiring.lower_stack import LOWER_STACK_PORT_SLOTS, wire_lower_stack_ports
+from runtime_wiring.protocol1_hooks import (
+    PROTOCOL1_HOOK_PORT_SLOTS,
+    wire_protocol1_hook_ports,
+)
 from ua_kernel.port_slot import PortSlot
 from ua_kernel.ports.errors import ProcessKind, UnwiredPortError
 
@@ -25,6 +29,7 @@ from ua_kernel.ports.errors import ProcessKind, UnwiredPortError
 ALL_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
     *LOWER_STACK_PORT_SLOTS,
     *AGENT_TOOLS_PORT_SLOTS,
+    *PROTOCOL1_HOOK_PORT_SLOTS,
 )
 
 
@@ -57,9 +62,10 @@ def clear_all_ports() -> None:
 
 
 def _wire_common_ports() -> None:
-    """Bind cross-cutting lower-stack and agent-tool ports shared across process kinds."""
+    """Bind cross-cutting lower-stack, agent-tool, and Protocol 1 hook ports shared across process kinds."""
     wire_lower_stack_ports()
     wire_agent_tools_ports()
+    wire_protocol1_hook_ports()
 
 
 def wire_agent_ports() -> None:

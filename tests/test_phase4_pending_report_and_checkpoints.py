@@ -1092,9 +1092,7 @@ async def test_production_cutoff_pass_checkpoints_deadlines_assumption_tool_and_
     apply_protocol1_task_steer rework marking, and run_holder_cutoff_pass (periodic checkpoints
     using team checkpoint_interval_seconds + cut-off-only deadline partial_result execution)."""
 
-    from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
 
-    register_protocol1_steering_hooks()
     from custom_agents.pending_report_runtime import run_holder_cutoff_pass
     from custom_agents.protocol1_control_work import (
         DecodedTaskSteer,
@@ -1722,11 +1720,9 @@ async def test_steering_rework_storage_failure_does_not_abort_hold_release_or_st
         apply_protocol1_task_steer,
     )
     from custom_agents.task_manager import TaskManager
-    from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
     from custom_messages.enums import RequesterType
 
-    register_protocol1_steering_hooks()
     clock = _MutableClock()
     tm = TaskManager(db_path=str(tmp_path / "c30_tm.db"))
     tm.set_owner_identity("researcher-2", "researcher-2", TEAM, "Researcher")

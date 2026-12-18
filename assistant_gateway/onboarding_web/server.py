@@ -55,10 +55,8 @@ from custom_agents.agent_catalog import (
     get_onboarding_agent_catalog,
     resolve_agent_definition_paths,
 )
-from custom_agents.external_skills import (
-    ExternalSkillsSyncError,
-    sync_external_skill_repositories,
-)
+from assistant_gateway._ports import EXTERNAL_SKILLS_SYNC_PORT
+from ua_kernel.ports.skills import ExternalSkillsSyncError
 from custom_agents.xai_oauth_auth import (
     XAIDeviceAuthorization,
     XAIOAuthError,
@@ -198,7 +196,9 @@ def merge_team_skills_repositories(repositories: list[str], config: GatewayInsta
     if not repositories:
         return []
     try:
-        result = sync_external_skill_repositories(repositories, destination)
+        result = EXTERNAL_SKILLS_SYNC_PORT.require().sync_external_skill_repositories(
+            repositories, destination
+        )
     except (ExternalSkillsSyncError, ValueError) as exc:
         return [
             {

@@ -507,9 +507,6 @@ def test_c02_spawned_thread_worker_reuses_host_adapter_without_connecting_or_clo
                         ensure_nats_adapter=lambda *_a, **_kw: (_ for _ in ()).throw(
                             AssertionError("worker must not create a new NatsTransportAdapter")
                         ),
-                        _ensure_nats_adapter=lambda *_a, **_kw: (_ for _ in ()).throw(
-                            AssertionError("worker must not create a new NatsTransportAdapter")
-                        ),
                     )
                     self.task_manager = SimpleNamespace(db_path=str(tmp_path / "db.sqlite"), storage_settings=None)
                     self.should_exit = asyncio.Event()
