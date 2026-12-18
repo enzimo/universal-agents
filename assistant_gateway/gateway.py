@@ -25,6 +25,7 @@ from assistant_gateway.storage_usage import StorageUsageNotices, build_storage_u
 from assistant_gateway.upload_retention import GatewayRowRetentionConfig, UploadRetention
 from assistant_gateway.history_cleanup import GatewayHistoryCleanup
 from assistant_gateway.application.knowledge_pages import GatewayKnowledgePages
+from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
 from assistant_gateway.application.request_agents_service import GatewayRequestAgents
 from assistant_gateway.access_inbox import (
     GatewayAccessInbox,
@@ -2030,8 +2031,11 @@ class UserGateway:
                 display_name=self.access_inbox.display_name,
                 enabled=config.agent.knowledge.enabled,
                 blobs=_knowledge_blobs(resolved_manager_runtime, team=config.manager.team_id),
-                max_body_chars=config.agent.knowledge.limits.max_body_chars,
-                max_note_chars=config.agent.knowledge.limits.max_note_chars,
+                write_limits=config.agent.knowledge.limits,
+                sensitive_rules=SensitiveContentRules.from_patterns(
+                    (pattern.name, pattern.pattern)
+                    for pattern in config.agent.knowledge.sensitive_content.blocked_patterns
+                ),
                 team_id=config.manager.team_id,
             ),
             accounts=self.account_sharing,

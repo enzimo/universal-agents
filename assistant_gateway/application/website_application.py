@@ -713,6 +713,59 @@ class WebSavedAskSessionLockResult:
     fresh_session: GatewaySession | None = None
 
 
+class AskSessionSnapshotV1(WebsiteContractV1):
+    """Persistence-neutral snapshot of an Ask session used to build saved knowledge pages."""
+
+    session_key: str = Field(min_length=1, max_length=240)
+    conversation_id: str | None = Field(default=None, max_length=240)
+    session_alias: str | None = Field(default=None, max_length=240)
+    created_at: str = Field(min_length=1, max_length=80)
+    updated_at: str = Field(min_length=1, max_length=80)
+    parallel_thread: bool = True
+    saved_knowledge_page: str | None = Field(default=None, max_length=240)
+
+
+class AskTranscriptAttachmentSnapshotV1(WebsiteContractV1):
+    """Persistence-neutral attachment metadata stored on one transcript message."""
+
+    attachment_id: str = Field(min_length=1, max_length=240)
+    filename: str = Field(min_length=1, max_length=255)
+    content_type: str = Field(min_length=1, max_length=200)
+    kind: str = Field(min_length=1, max_length=80)
+    size_bytes: int | None = Field(default=None, ge=0)
+    sha256: str = Field(default="", max_length=128)
+    caption: str | None = Field(default=None, max_length=4000)
+
+
+class AskTranscriptMessageSnapshotV1(WebsiteContractV1):
+    """Persistence-neutral transcript message snapshot used to build saved Ask knowledge pages."""
+
+    message_id: str = Field(min_length=1, max_length=240)
+    session_key: str = Field(min_length=1, max_length=240)
+    conversation_id: str | None = Field(default=None, max_length=240)
+    owner_canonical_user_id: str = Field(min_length=1, max_length=240)
+    session_sequence: int = Field(ge=1)
+    event_sequence: int = Field(ge=1)
+    role: Literal["user", "assistant", "system"]
+    content: str = Field(max_length=1_000_000)
+    message_type: str = Field(min_length=1, max_length=120)
+    message_level: str = Field(min_length=1, max_length=80)
+    correlation_id: str | None = Field(default=None, max_length=240)
+    reply_to_message_id: str | None = Field(default=None, max_length=240)
+    attachments: tuple[AskTranscriptAttachmentSnapshotV1, ...] = ()
+    knowledge_view_summary: WebTranscriptKnowledgeViewSummaryV1 | None = None
+    created_at_utc: str = Field(min_length=1, max_length=80)
+
+
+@dataclass(frozen=True)
+class AskSessionSaveTarget:
+    """Target Ask session resolved for saving via ``POST /api/web-chat/knowledge/ask-thread/new``."""
+
+    status: Literal["ok", "not_found", "not_ask_thread"]
+    session: AskSessionSnapshotV1 | None = None
+    busy_reason: Literal["request_open", "delivery_pending"] | None = None
+
+
 class WebTranscriptKnowledgeViewSummaryV1(WebsiteContractV1):
     """Display-only Knowledge page view summary stored with a user transcript message."""
 
@@ -814,6 +867,14 @@ class WebChatLiveProgressV1(WebsiteContractV1):
     source: Literal["idle", "activity_collector", "tasks_progress", "merged", "unavailable"]
 
 
+class WebChatSavedAskSessionV1(WebsiteContractV1):
+    """Compact reference to a locked saved Ask thread reported on live event polls (C12)."""
+
+    session_key: str = Field(min_length=1, max_length=240)
+    saved_knowledge_page: str = Field(min_length=1, max_length=240)
+    saved_knowledge_url: str = Field(min_length=1, max_length=500)
+
+
 class WebChatThreadStatesV1(WebsiteContractV1):
     """Live thread-list state each open page compares on every event read.
 
@@ -841,6 +902,8 @@ class WebChatThreadStatesV1(WebsiteContractV1):
     working: tuple[WebChatThreadWorkingV1, ...] = ()
     # Listed threads waiting for another request or holding live coordination claims (from tasks.inventory, §7.8).
     coordination: tuple[WebChatThreadCoordinationV1, ...] = ()
+    # Recent archived saved Ask threads so another open Ask tab notices when its cached thread was saved (C12).
+    saved_ask_sessions: tuple[WebChatSavedAskSessionV1, ...] = ()
 
 
 # How many threads the sidebar lists. The sessions route and every live read
@@ -849,7 +912,11 @@ class WebChatThreadStatesV1(WebsiteContractV1):
 WEB_CHAT_THREAD_LIST_LIMIT = 100
 
 
-def web_chat_threads_revision(threads: list[WebChatThread]) -> str:
+def web_chat_threads_revision(
+    threads: list[WebChatThread],
+    *,
+    saved_ask_refs: Sequence[tuple[str, str]] = (),
+) -> str:
     """Digest of what the thread list shows, so pages refetch only on change."""
 
     # The Run concurrently setting is shown too (the switch below Send), and
@@ -880,7 +947,10 @@ def web_chat_threads_revision(threads: list[WebChatThread]) -> str:
         )
         for thread in threads
     )
-    encoded = json.dumps(shown, separators=(",", ":")).encode()
+    payload: Any = shown
+    if saved_ask_refs:
+        payload = [shown, sorted((str(key), str(page)) for key, page in saved_ask_refs)]
+    encoded = json.dumps(payload, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()[:32]
 
 
@@ -1114,6 +1184,30 @@ class WebSessionApplication(Protocol):
     ) -> list[WebChatThread]:
         """List the Web Chat threads an authenticated identity sees, named (web_chat_threads)."""
 
+    def list_archived_saved_ask_threads(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        limit: int = WEB_CHAT_THREAD_LIST_LIMIT,
+    ) -> list[WebChatThread]:
+        """List a person's archived saved Ask conversation threads, newest first."""
+
+    def list_saved_ask_session_refs(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        limit: int = 50,
+    ) -> list[tuple[str, str]]:
+        """List ``(session_key, saved_knowledge_page)`` pairs for archived saved Ask threads."""
+
+    def get_ask_session_for_save(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        session_key: str | None = None,
+    ) -> AskSessionSaveTarget:
+        """Resolve an owner's Ask session and its current busy state for New conversation saving."""
+
     def set_web_chat_thread_placement(
         self,
         *,
@@ -1256,6 +1350,14 @@ class WebTranscriptApplication(Protocol):
         limit: int,
     ) -> WebTranscriptHistoryPageV1 | None:
         """Return one visible session page or ``None`` when inaccessible."""
+
+    def list_all_messages(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        session_key: str,
+    ) -> tuple[AskTranscriptMessageSnapshotV1, ...] | None:
+        """Return every stored transcript row for one visible session in ascending sequence order."""
 
     def count_turns(self, *, owner_canonical_user_id: str, session_key: str) -> int | None:
         """Ordinary messages in one visible thread (the hover preview), or ``None`` when inaccessible."""

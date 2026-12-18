@@ -131,6 +131,17 @@ class SessionRepository(Protocol):
         limit: int,
     ) -> list[WebChatThreadRecord]: ...
 
+    def list_saved_ask_session_refs(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        channel_name: str,
+        chat_id: str,
+        limit: int = 50,
+    ) -> list[tuple[str, str]]: ...
+
+    def get_session_busy_reason(self, session_key: str) -> str | None: ...
+
     def find_announced_access_review_sessions(
         self,
         *,

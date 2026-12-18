@@ -422,9 +422,20 @@ def test_sensitive_redaction_and_line_based_retry_c06(tmp_path: Path) -> None:
             )
         assert exc_info.value.code == "sensitive_content"
 
-        # C06 retry: map reported line numbers back to msg_3, rebuild with extra_redacted_message_ids, and save.
-        offending = find_message_ids_for_blocked_lines(part0, str(exc_info.value))
+        # C06 / C32 retry: map structured details['found'] line numbers back to msg_3, rebuild, and save.
+        offending = find_message_ids_for_blocked_lines(part0, exc_info.value.details)
         assert offending == {"msg_3"}
+
+        # Metadata-scrubbing fallback (C32): strips free-text metadata while keeping links intact.
+        scrubbed = build_ask_conversation_pages(
+            session=session,
+            messages=messages,
+            extra_redacted_message_ids=offending,
+            scrub_free_text_metadata=True,
+        )
+        assert scrubbed is not None
+        assert scrubbed.parts[0].title == "Saved Ask conversation"
+        assert scrubbed.parts[0].meta.thread_name == "Ask conversation"
 
         built_retry = build_ask_conversation_pages(
             session=session,

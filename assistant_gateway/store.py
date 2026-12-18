@@ -377,6 +377,24 @@ class GatewayStateStore:
             limit=limit,
         )
 
+    def list_saved_ask_session_refs(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        channel_name: str,
+        chat_id: str,
+        limit: int = 50,
+    ) -> list[tuple[str, str]]:
+        return self._repository.list_saved_ask_session_refs(
+            owner_canonical_user_id=owner_canonical_user_id,
+            channel_name=channel_name,
+            chat_id=chat_id,
+            limit=limit,
+        )
+
+    def get_session_busy_reason(self, session_key: str) -> str | None:
+        return self._repository.get_session_busy_reason(session_key)
+
     def resolve_session_reference(
         self,
         reference: str,

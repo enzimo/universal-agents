@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol, TypeVar
 
+from assistant_gateway.application.ask_conversation_pages import load_full_ask_transcript
 from assistant_gateway.application.gateway_application import (
     GatewayApplicationResponse,
     GatewayDeliveryEvent,
@@ -758,6 +759,20 @@ class GatewayTranscriptService:
             page.has_more,
         )
         return page
+
+    def list_all_messages(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        session_key: str,
+    ) -> tuple[GatewayTranscriptMessage, ...]:
+        """Read every stored transcript row for one session in ascending sequence order."""
+
+        return load_full_ask_transcript(
+            self._repository.list_transcript_messages,
+            owner_canonical_user_id=owner_canonical_user_id,
+            session_key=session_key,
+        )
 
     def event_page(
         self,

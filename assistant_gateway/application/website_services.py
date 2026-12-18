@@ -57,6 +57,7 @@ from assistant_gateway.application.session_service import (
     GatewaySessionService,
 )
 from assistant_gateway.application.transient_presentation import PendingCredentialAction
+from assistant_gateway.application.ask_conversation_pages import saved_knowledge_page_url
 from assistant_gateway.application.transcript_service import (
     GatewayTranscriptService,
     summarize_knowledge_view,
@@ -74,8 +75,13 @@ from assistant_gateway.application.website_application import (
     KNOWLEDGE_ASK_THREAD_SEPARATOR,
     WEB_CHAT_SESSION_ALIAS_MAX_CHARS,
     WEB_CHAT_THREAD_LIST_LIMIT,
+    AskSessionSaveTarget,
+    AskSessionSnapshotV1,
+    AskTranscriptAttachmentSnapshotV1,
+    AskTranscriptMessageSnapshotV1,
     KnowledgeAskSessionResult,
     WebChatParallelSettingResult,
+    WebChatSavedAskSessionV1,
     WebSavedAskSessionLockOutcome,
     WebSavedAskSessionLockResult,
     WebChatThreadAction,
@@ -576,6 +582,100 @@ class WebsiteSessionApplication:
         threads = self._with_approvals(threads, owner_canonical_user_id)
         return self._with_agents(threads, owner_canonical_user_id)
 
+    def list_archived_saved_ask_threads(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        limit: int = WEB_CHAT_THREAD_LIST_LIMIT,
+    ) -> list[WebChatThread]:
+        """List a person's archived saved Ask conversation threads, newest first."""
+
+        threads: list[WebChatThread] = []
+        now = self._clock.now_utc()
+        for record in self._session_repository.list_archived_saved_ask_threads(
+            owner_canonical_user_id=owner_canonical_user_id,
+            channel_name=DELIVERY_CHANNEL_WEBSITE,
+            chat_id=WEB_CHAT_CHAT_ID,
+            limit=limit,
+        ):
+            if not self._owner_allows(record, owner_canonical_user_id):
+                continue
+            thread = web_chat_thread(record, proactive_session_key=self._proactive_session_key, now=now)
+            if thread is not None:
+                threads.append(thread)
+        return threads
+
+    def list_saved_ask_session_refs(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        limit: int = 50,
+    ) -> list[tuple[str, str]]:
+        """Return ``(session_key, saved_knowledge_page)`` pairs for archived saved Ask threads."""
+
+        return self._session_repository.list_saved_ask_session_refs(
+            owner_canonical_user_id=owner_canonical_user_id,
+            channel_name=DELIVERY_CHANNEL_WEBSITE,
+            chat_id=WEB_CHAT_CHAT_ID,
+            limit=limit,
+        )
+
+    def get_ask_session_for_save(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        session_key: str | None = None,
+    ) -> AskSessionSaveTarget:
+        """Resolve an owner's Ask session and its current busy state for New conversation saving."""
+
+        cleaned_key = str(session_key or "").strip()
+        if cleaned_key:
+            record = self._session_repository.resolve_session_reference(cleaned_key)
+            if (
+                record is None
+                or record.channel_name != DELIVERY_CHANNEL_WEBSITE
+                or record.chat_id != WEB_CHAT_CHAT_ID
+                or not self._owner_allows(
+                    record,
+                    owner_canonical_user_id,
+                    action=PRIVATE_ACTION_UPDATE,
+                )
+            ):
+                return AskSessionSaveTarget(status="not_found")
+            if (
+                record.saved_knowledge_page is None
+                and not _is_reserved_knowledge_ask_alias(record.session_alias or "")
+            ):
+                return AskSessionSaveTarget(status="not_ask_thread")
+        else:
+            record = self._find_owner_knowledge_ask_session(
+                owner_canonical_user_id=owner_canonical_user_id,
+                include_archived=False,
+            )
+            if record is None:
+                return AskSessionSaveTarget(status="not_found")
+        busy_reason: Literal["request_open", "delivery_pending"] | None = None
+        if record.saved_knowledge_page is None:
+            if record.session_key in self._awaiting_reply_session_keys():
+                busy_reason = "request_open"
+            else:
+                stored_busy = self._session_repository.get_session_busy_reason(record.session_key)
+                if stored_busy in {"request_open", "delivery_pending"}:
+                    busy_reason = cast(Literal["request_open", "delivery_pending"], stored_busy)
+        return AskSessionSaveTarget(
+            status="ok",
+            session=AskSessionSnapshotV1(
+                session_key=record.session_key,
+                conversation_id=record.conversation_id,
+                session_alias=record.session_alias,
+                created_at=record.created_at,
+                updated_at=record.updated_at,
+                parallel_thread=record.parallel_thread,
+                saved_knowledge_page=record.saved_knowledge_page,
+            ),
+            busy_reason=busy_reason,
+        )
+
     @staticmethod
     def _pick_waiting_approval(
         announced: Sequence[WaitingApproval],
@@ -779,13 +879,25 @@ class WebsiteSessionApplication:
         *,
         owner_canonical_user_id: str,
         threads: list[WebChatThread],
+        saved_ask_refs: Sequence[tuple[str, str]] = (),
     ) -> WebChatThreadStatesV1:
         """Build ``WebChatThreadStatesV1`` from already-listed threads using in-memory state only (C61)."""
 
         del owner_canonical_user_id
         awaiting = self._awaiting_reply_session_keys()
+        saved_sessions: list[WebChatSavedAskSessionV1] = []
+        for session_key, page_ref in saved_ask_refs:
+            url = saved_knowledge_page_url(page_ref)
+            if url:
+                saved_sessions.append(
+                    WebChatSavedAskSessionV1(
+                        session_key=session_key,
+                        saved_knowledge_page=page_ref,
+                        saved_knowledge_url=url,
+                    )
+                )
         return WebChatThreadStatesV1(
-            threads_revision=web_chat_threads_revision(threads),
+            threads_revision=web_chat_threads_revision(threads, saved_ask_refs=saved_ask_refs),
             busy_session_keys=tuple(
                 thread.session_key
                 for thread in threads
@@ -816,6 +928,7 @@ class WebsiteSessionApplication:
                 if thread.coordination is not None
                 and (thread.coordination.waiting_for is not None or thread.coordination.claims)
             ),
+            saved_ask_sessions=tuple(saved_sessions),
         )
 
     def web_chat_thread_states(
@@ -826,9 +939,13 @@ class WebsiteSessionApplication:
         threads = self.list_web_chat_threads(
             owner_canonical_user_id=owner_canonical_user_id,
         )
+        saved_ask_refs = self.list_saved_ask_session_refs(
+            owner_canonical_user_id=owner_canonical_user_id,
+        )
         return self.build_thread_states(
             owner_canonical_user_id=owner_canonical_user_id,
             threads=threads,
+            saved_ask_refs=saved_ask_refs,
         )
 
     def can_access_web_chat_session(
@@ -865,7 +982,8 @@ class WebsiteSessionApplication:
             return False
         if session.saved_knowledge_page is not None:
             raise SavedAskSessionLockedError(
-                "This Ask conversation was saved to a knowledge page and stays archived."
+                "This Ask conversation was saved to a knowledge page and stays archived.",
+                saved_knowledge_page=session.saved_knowledge_page,
             )
         return bool(
             self._session_repository.set_session_status(session.session_key, "archived")
@@ -900,7 +1018,8 @@ class WebsiteSessionApplication:
         else:
             if session.saved_knowledge_page is not None:
                 raise SavedAskSessionLockedError(
-                    "This Ask conversation was saved to a knowledge page and can no longer be changed."
+                    "This Ask conversation was saved to a knowledge page and can no longer be changed.",
+                    saved_knowledge_page=session.saved_knowledge_page,
                 )
             outcome = self._session_repository.set_session_parallel(
                 session.session_key,
@@ -948,7 +1067,8 @@ class WebsiteSessionApplication:
                 result = WebChatThreadPlacementResult.NOT_FOUND
             elif session.saved_knowledge_page is not None:
                 raise SavedAskSessionLockedError(
-                    "This Ask conversation was saved to a knowledge page and can no longer be changed."
+                    "This Ask conversation was saved to a knowledge page and can no longer be changed.",
+                    saved_knowledge_page=session.saved_knowledge_page,
                 )
             else:
                 result = self._place_thread(session.session_key, action, snooze_until, seen_sequence)
@@ -1050,7 +1170,8 @@ class WebsiteSessionApplication:
             return None
         if session.saved_knowledge_page is not None:
             raise SavedAskSessionLockedError(
-                "This Ask conversation was saved to a knowledge page and can no longer be renamed."
+                "This Ask conversation was saved to a knowledge page and can no longer be renamed.",
+                saved_knowledge_page=session.saved_knowledge_page,
             )
         if (
             _is_reserved_knowledge_ask_alias(session_alias)
@@ -1097,7 +1218,8 @@ class WebsiteSessionApplication:
     ) -> KnowledgeAskSessionResult:
         if existing.saved_knowledge_page is not None:
             raise SavedAskSessionLockedError(
-                "This Ask conversation was saved to a knowledge page and cannot be reopened."
+                "This Ask conversation was saved to a knowledge page and cannot be reopened.",
+                saved_knowledge_page=existing.saved_knowledge_page,
             )
         if existing.status != "active":
             if not self._owner_allows(existing, owner_canonical_user_id, action=PRIVATE_ACTION_UPDATE):
@@ -1487,6 +1609,64 @@ class WebsiteTranscriptApplication:
             has_more=page.has_more,
         )
 
+    def list_all_messages(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        session_key: str,
+    ) -> tuple[AskTranscriptMessageSnapshotV1, ...] | None:
+        session = self._visible_session(session_key, owner_canonical_user_id)
+        if session is None:
+            return None
+        messages = self._transcript.list_all_messages(
+            owner_canonical_user_id=owner_canonical_user_id,
+            session_key=session.session_key,
+        )
+        return tuple(
+            AskTranscriptMessageSnapshotV1(
+                message_id=msg.message_id,
+                session_key=msg.session_key,
+                conversation_id=msg.conversation_id,
+                owner_canonical_user_id=msg.owner_canonical_user_id,
+                session_sequence=msg.session_sequence,
+                event_sequence=msg.event_sequence,
+                role=cast(Literal["user", "assistant", "system"], msg.role),
+                content=msg.content,
+                message_type=msg.message_type,
+                message_level=msg.message_level,
+                correlation_id=msg.correlation_id,
+                reply_to_message_id=msg.reply_to_message_id,
+                attachments=tuple(
+                    AskTranscriptAttachmentSnapshotV1(
+                        attachment_id=att.attachment_id,
+                        filename=att.filename,
+                        content_type=att.content_type,
+                        kind=att.kind,
+                        size_bytes=att.size_bytes,
+                        sha256=att.sha256,
+                        caption=att.caption,
+                    )
+                    for att in msg.attachment_references
+                ),
+                knowledge_view_summary=(
+                    WebTranscriptKnowledgeViewSummaryV1(
+                        page=msg.knowledge_view_summary.page,
+                        revision=msg.knowledge_view_summary.revision,
+                        title=msg.knowledge_view_summary.title,
+                        section_heading=msg.knowledge_view_summary.section_heading,
+                        section_slug=msg.knowledge_view_summary.section_slug,
+                        section_pinned=msg.knowledge_view_summary.section_pinned,
+                        block_count=msg.knowledge_view_summary.block_count,
+                        selection_char_count=msg.knowledge_view_summary.selection_char_count,
+                    )
+                    if msg.knowledge_view_summary is not None
+                    else None
+                ),
+                created_at_utc=msg.created_at_utc,
+            )
+            for msg in messages
+        )
+
     def count_turns(self, *, owner_canonical_user_id: str, session_key: str) -> int | None:
         session = self._visible_session(session_key, owner_canonical_user_id)
         if session is None:
@@ -1529,7 +1709,8 @@ class WebsiteTranscriptApplication:
             return None
         if session.saved_knowledge_page is not None:
             raise SavedAskSessionLockedError(
-                "This Ask conversation was saved to a knowledge page and can no longer receive messages."
+                "This Ask conversation was saved to a knowledge page and can no longer receive messages.",
+                saved_knowledge_page=session.saved_knowledge_page,
             )
         user_message, reply = self._transcript.append_local_exchange(
             session=session,
@@ -1556,7 +1737,8 @@ class WebsiteTranscriptApplication:
             return None
         if session.saved_knowledge_page is not None:
             raise SavedAskSessionLockedError(
-                "This Ask conversation was saved to a knowledge page and can no longer receive messages."
+                "This Ask conversation was saved to a knowledge page and can no longer receive messages.",
+                saved_knowledge_page=session.saved_knowledge_page,
             )
         acceptance = self._transcript.accept_user_message_with_status(
             session=session,

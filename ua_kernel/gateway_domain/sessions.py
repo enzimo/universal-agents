@@ -52,6 +52,10 @@ class LockSavedAskSessionResult:
 class SavedAskSessionLockedError(ValueError):
     """Raised when an operation attempts to modify or reopen a locked saved Ask thread."""
 
+    def __init__(self, message: str, *, saved_knowledge_page: str | None = None) -> None:
+        super().__init__(message)
+        self.saved_knowledge_page = saved_knowledge_page
+
 
 class ThreadHiddenAs(StrEnum):
     """How a person set a Web Chat thread aside (``gateway_sessions.hidden_as``).

@@ -30,6 +30,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import re
+from typing import Any
 from urllib.parse import quote
 
 from knowledge_base.component_fences import validate_ua_component_fences
@@ -91,7 +92,6 @@ _WIKILINK_REF_RE = re.compile(r"\[\[((?:team|personal)/[a-z0-9]+(?:-[a-z0-9]+)*)
 _KNOWLEDGE_URL_PAGE_RE = re.compile(
     r"/knowledge\?[^\s)]*?\bspace=(team|personal)\b[^\s)]*?\bpage=([a-z0-9]+(?:-[a-z0-9]+)*)\b"
 )
-_BLOCKED_LINE_RE = re.compile(r"\bline\s+(\d+)\b", re.IGNORECASE)
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f\u0085\u2028\u2029\ufeff\ud800-\udfff]")
 
 
@@ -255,13 +255,56 @@ def ask_conversation_base_slug(session_key: str, created_at_utc: str) -> str:
     return f"ask-{stamp}-{short_hash}"
 
 
+def saved_knowledge_page_url(page_ref: str | None) -> str | None:
+    """Return the ``/knowledge`` reader URL for a stored ``saved_knowledge_page`` reference."""
+
+    parsed = _is_valid_page_ref(page_ref)
+    if parsed is None:
+        return None
+    space, slug = parsed
+    return f"/knowledge?space={quote(space, safe='')}&page={quote(slug, safe='')}"
+
+
+def _finding_body_line(item: Any) -> int | None:
+    if isinstance(item, Mapping):
+        field = str(item.get("field") or "").strip().lower()
+        raw_line = item.get("line")
+    else:
+        field = str(getattr(item, "field", "") or "").strip().lower()
+        raw_line = getattr(item, "line", 0)
+    # Non-body fields (title, summary, tags) never map to message body line spans (C32).
+    if field and field != "body":
+        return None
+    if isinstance(raw_line, int) and not isinstance(raw_line, bool) and raw_line > 0:
+        return raw_line
+    return None
+
+
+def _structured_body_lines(findings: Sequence[Any] | Mapping[str, Any]) -> set[int]:
+    if isinstance(findings, Mapping):
+        raw_found = findings.get("found")
+        items: Sequence[Any] = (
+            raw_found
+            if isinstance(raw_found, Sequence) and not isinstance(raw_found, (str, bytes))
+            else ()
+        )
+    else:
+        items = findings
+    lines: set[int] = set()
+    for item in items:
+        line = _finding_body_line(item)
+        if line is not None:
+            lines.add(line)
+    return lines
+
+
 def find_message_ids_for_blocked_lines(
     part: BuiltAskConversationPart,
-    blocked_message: str,
+    findings: Sequence[Any] | Mapping[str, Any],
 ) -> set[str]:
-    """Map line numbers reported in a ``sensitive_content`` refusal back to transcript message ids (C06)."""
+    """Map structured ``sensitive_content`` findings (``review_flags`` or ``details['found']``) to message ids (C06, C32)."""
 
-    lines = {int(match.group(1)) for match in _BLOCKED_LINE_RE.finditer(blocked_message or "")}
+    lines = _structured_body_lines(findings)
     if not lines:
         return set()
     matched: set[str] = set()
@@ -1203,10 +1246,14 @@ def build_ask_conversation_pages(
     limits: KnowledgeWriteLimits | None = None,
     sensitive_rules: SensitiveContentRules | None = None,
     extra_redacted_message_ids: AbstractSet[str] = frozenset(),
+    scrub_free_text_metadata: bool = False,
 ) -> BuiltAskConversation | None:
     """Build one or more validated read-only personal knowledge pages from a stored Ask transcript.
 
     Returns ``None`` when the transcript contains no ordinary messages (nothing to save).
+    When ``scrub_free_text_metadata`` is True, free-text metadata (page title, viewed-page
+    title, proposal titles, and thread name) is replaced by fixed text while keeping all
+    links intact (C32 fallback when a sensitive-content refusal maps to no message).
     """
 
     active_limits = limits or KnowledgeWriteLimits()
@@ -1232,17 +1279,25 @@ def build_ask_conversation_pages(
             extra_redacted_message_ids=extra_redacted_message_ids,
         )
     )
-    base_title = _derive_base_title(
-        ordinary,
-        redacted_ids=set(redacted_ids),
-        sensitive_rules=active_rules,
-        max_chars=active_limits.max_title_chars,
-    )
-    thread_name = _safe_text_or_fallback(
-        session.session_alias or base_title,
-        sensitive_rules=active_rules,
-        fallback=_DEFAULT_THREAD_NAME,
-    )
+    if scrub_free_text_metadata:
+        base_title = _DEFAULT_TITLE
+        thread_name = _DEFAULT_THREAD_NAME
+        if last_page is not None:
+            last_page = replace(last_page, title=_DEFAULT_PAGE_TITLE)
+        proposals = tuple(replace(proposal, title="") for proposal in proposals_by_id.values())
+    else:
+        base_title = _derive_base_title(
+            ordinary,
+            redacted_ids=set(redacted_ids),
+            sensitive_rules=active_rules,
+            max_chars=active_limits.max_title_chars,
+        )
+        thread_name = _safe_text_or_fallback(
+            session.session_alias or base_title,
+            sensitive_rules=active_rules,
+            fallback=_DEFAULT_THREAD_NAME,
+        )
+        proposals = tuple(proposals_by_id.values())
     raw_meta = AskConversationMeta(
         thread_id=thread_id,
         conversation_id=session.conversation_id or "",
@@ -1252,7 +1307,7 @@ def build_ask_conversation_pages(
         thread_name=thread_name,
         last_page=last_page,
         pages=tuple(pages_in_order),
-        proposals=tuple(proposals_by_id.values()),
+        proposals=proposals,
     )
 
     single_part = _assemble_single_part(
@@ -1327,4 +1382,5 @@ __all__ = [
     "find_message_ids_for_blocked_lines",
     "is_ordinary_ask_message",
     "load_full_ask_transcript",
+    "saved_knowledge_page_url",
 ]

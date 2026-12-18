@@ -195,7 +195,8 @@ class GatewayInteractiveSubmissionService:
 
         if session.saved_knowledge_page is not None:
             raise SavedAskSessionLockedError(
-                "This Ask conversation was saved to a knowledge page and can no longer receive messages."
+                "This Ask conversation was saved to a knowledge page and can no longer receive messages.",
+                saved_knowledge_page=session.saved_knowledge_page,
             )
 
         presentation = self._request_context.requester_presentation_for_session(

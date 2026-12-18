@@ -435,6 +435,17 @@ class GatewayStateRepository(
         limit: int,
     ) -> list[WebChatThreadRecord]: ...
 
+    def list_saved_ask_session_refs(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        channel_name: str,
+        chat_id: str,
+        limit: int = 50,
+    ) -> list[tuple[str, str]]: ...
+
+    def get_session_busy_reason(self, session_key: str) -> str | None: ...
+
     def find_announced_access_review_sessions(
         self,
         *,
@@ -2540,6 +2551,39 @@ class _RelationalGatewayStateRepository:
             )
         return records
 
+    def list_saved_ask_session_refs(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        channel_name: str,
+        chat_id: str,
+        limit: int = 50,
+    ) -> list[tuple[str, str]]:
+        """Lightweight single-table query of archived saved Ask session keys and page refs for live event polling."""
+
+        bind = self._dialect.bind
+        query = f"""
+            SELECT session_key, saved_knowledge_page
+            FROM gateway_sessions
+            WHERE status = 'archived'
+              AND saved_knowledge_page IS NOT NULL
+              AND channel_name = {bind}
+              AND chat_id = {bind}
+              AND owner_canonical_user_id = {bind}
+            ORDER BY updated_at DESC, session_key ASC
+            LIMIT {bind}
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                query,
+                (channel_name, chat_id, owner_canonical_user_id, max(1, int(limit))),
+            ).fetchall()
+        return [
+            (str(row["session_key"]), str(row["saved_knowledge_page"]))
+            for row in rows
+            if row["saved_knowledge_page"]
+        ]
+
     def find_announced_access_review_sessions(
         self,
         *,
@@ -2796,7 +2840,8 @@ class _RelationalGatewayStateRepository:
         existing = self.get_session(session_key)
         if existing is not None and existing.saved_knowledge_page is not None:
             raise SavedAskSessionLockedError(
-                "This Ask conversation was saved to a knowledge page and can no longer be changed."
+                "This Ask conversation was saved to a knowledge page and can no longer be changed.",
+                saved_knowledge_page=existing.saved_knowledge_page,
             )
         # A new or re-created session starts with Run concurrently on; the
         # person can turn it off in Web Chat with ``set_session_parallel``.
@@ -2976,7 +3021,8 @@ class _RelationalGatewayStateRepository:
         if existing is not None and existing.saved_knowledge_page is not None:
             if switch_chat:
                 raise SavedAskSessionLockedError(
-                    "This Ask conversation was saved to a knowledge page and can no longer receive messages."
+                    "This Ask conversation was saved to a knowledge page and can no longer receive messages.",
+                    saved_knowledge_page=existing.saved_knowledge_page,
                 )
             # Non-chat updates (late reply lineage or transfer) must never unarchive or rename a locked Ask thread.
             status = existing.status
@@ -3109,7 +3155,8 @@ class _RelationalGatewayStateRepository:
                     ).fetchone()
                     if locked is not None and locked["saved_knowledge_page"] is not None:
                         raise SavedAskSessionLockedError(
-                            "This Ask conversation was saved to a knowledge page and can no longer be renamed."
+                            "This Ask conversation was saved to a knowledge page and can no longer be renamed.",
+                            saved_knowledge_page=str(locked["saved_knowledge_page"]),
                         )
         except Exception as exc:
             if session_alias is not None and self._is_integrity_error(exc):
@@ -3137,7 +3184,8 @@ class _RelationalGatewayStateRepository:
             ).fetchone()
             if locked is not None and locked["saved_knowledge_page"] is not None:
                 raise SavedAskSessionLockedError(
-                    "This Ask conversation was saved to a knowledge page and stays archived."
+                    "This Ask conversation was saved to a knowledge page and stays archived.",
+                    saved_knowledge_page=str(locked["saved_knowledge_page"]),
                 )
             return False
 
@@ -3235,6 +3283,36 @@ class _RelationalGatewayStateRepository:
             transaction.commit()
         return outcome
 
+    def _session_busy_reason_in_conn(self, conn: Any, session_key: str) -> str | None:
+        bind = self._dialect.bind
+        running_row = conn.execute(
+            f"""
+            SELECT 1 FROM gateway_requests
+            WHERE session_key = {bind} AND run_state = {bind}
+            LIMIT 1
+            """,
+            (session_key, RUN_STATE_RUNNING),
+        ).fetchone()
+        if running_row is not None:
+            return LockSavedAskSessionOutcome.REQUEST_OPEN.value
+        pending_delivery = conn.execute(
+            f"""
+            SELECT 1 FROM gateway_deliveries
+            WHERE session_key = {bind} AND status = 'pending'
+            LIMIT 1
+            """,
+            (session_key,),
+        ).fetchone()
+        if pending_delivery is not None:
+            return LockSavedAskSessionOutcome.DELIVERY_PENDING.value
+        return None
+
+    def get_session_busy_reason(self, session_key: str) -> str | None:
+        """Return ``'request_open'`` or ``'delivery_pending'`` when a session has in-flight work."""
+
+        with self._connect() as conn:
+            return self._session_busy_reason_in_conn(conn, session_key)
+
     def _diagnose_lock_saved_ask_refusal(
         self,
         conn: Any,
@@ -3255,26 +3333,9 @@ class _RelationalGatewayStateRepository:
                 outcome=LockSavedAskSessionOutcome.ALREADY_LOCKED,
                 saved_knowledge_page=str(existing_page),
             )
-        running_row = conn.execute(
-            f"""
-            SELECT 1 FROM gateway_requests
-            WHERE session_key = {bind} AND run_state = {bind}
-            LIMIT 1
-            """,
-            (session_key, RUN_STATE_RUNNING),
-        ).fetchone()
-        if running_row is not None:
-            return LockSavedAskSessionResult(outcome=LockSavedAskSessionOutcome.REQUEST_OPEN)
-        pending_delivery = conn.execute(
-            f"""
-            SELECT 1 FROM gateway_deliveries
-            WHERE session_key = {bind} AND status = 'pending'
-            LIMIT 1
-            """,
-            (session_key,),
-        ).fetchone()
-        if pending_delivery is not None:
-            return LockSavedAskSessionResult(outcome=LockSavedAskSessionOutcome.DELIVERY_PENDING)
+        busy_reason = self._session_busy_reason_in_conn(conn, session_key)
+        if busy_reason is not None:
+            return LockSavedAskSessionResult(outcome=LockSavedAskSessionOutcome(busy_reason))
         seq_row = conn.execute(
             f"""
             SELECT COALESCE(MAX(session_sequence), 0) AS max_seq
@@ -3324,7 +3385,8 @@ class _RelationalGatewayStateRepository:
                     raise ValueError(f"Replacement session {to_session_key!r} does not exist.")
                 if target["saved_knowledge_page"] is not None:
                     raise SavedAskSessionLockedError(
-                        "Scheduled targets cannot be moved onto a locked saved Ask thread."
+                        "Scheduled targets cannot be moved onto a locked saved Ask thread.",
+                        saved_knowledge_page=str(target["saved_knowledge_page"]),
                     )
                 cursor = conn.execute(
                     f"""
@@ -4933,7 +4995,8 @@ class _RelationalGatewayStateRepository:
                     ).fetchone()
                     if locked_row is not None and locked_row["saved_knowledge_page"] is not None:
                         raise SavedAskSessionLockedError(
-                            "This Ask conversation was saved to a knowledge page and can no longer receive messages."
+                            "This Ask conversation was saved to a knowledge page and can no longer receive messages.",
+                            saved_knowledge_page=str(locked_row["saved_knowledge_page"]),
                         )
                 stream_row = conn.execute(
                     f"""
@@ -4956,7 +5019,8 @@ class _RelationalGatewayStateRepository:
                     ).fetchone()
                     if locked_row is not None and locked_row["saved_knowledge_page"] is not None:
                         raise SavedAskSessionLockedError(
-                            "This Ask conversation was saved to a knowledge page and can no longer receive messages."
+                            "This Ask conversation was saved to a knowledge page and can no longer receive messages.",
+                            saved_knowledge_page=str(locked_row["saved_knowledge_page"]),
                         )
                 sequence_row = conn.execute(
                     f"""

@@ -63,6 +63,10 @@ from ua_kernel.knowledge.vocabulary import (
     KnowledgeSpace,
     PageStatus,
 )
+from visual_language.ask_conversation import (
+    SAVED_ASK_CONVERSATION_TAGS,
+    is_saved_ask_conversation_body,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -241,6 +245,25 @@ def _to_export_page(page: KnowledgePageDetailPayload, *, include_notes: bool) ->
     )
 
 
+_SAVED_ASK_TAG_SET = frozenset(SAVED_ASK_CONVERSATION_TAGS)
+
+
+def _is_saved_ask_summary(summary: KnowledgePageSummaryPayload) -> bool:
+    """Return True when a personal page summary represents a read-only saved Ask conversation (C11)."""
+
+    if summary.space != "personal":
+        return False
+    return summary.ask_conversation is not None or bool(_SAVED_ASK_TAG_SET.intersection(summary.tags))
+
+
+def _is_saved_ask_page(page: KnowledgePageDetailPayload) -> bool:
+    """Return True when a personal page detail represents a read-only saved Ask conversation (C11)."""
+
+    if page.space != "personal":
+        return False
+    return bool(_SAVED_ASK_TAG_SET.intersection(page.tags)) or is_saved_ask_conversation_body(page.body)
+
+
 def _non_code_wikilink_targets(page: KnowledgePageDetailPayload) -> set[tuple[str, str]]:
     """Targets of ``[[wikilinks]]`` in ``page.body`` outside inline code, fences, and math (C44)."""
 
@@ -375,7 +398,8 @@ def summarize_knowledge_health(
     open_notes: list[dict[str, Any]] = []
     frozen_pages: list[dict[str, Any]] = []
 
-    ordered_pages = sorted(pages, key=lambda item: (item.space, item.page))
+    eligible_pages = [page for page in pages if not _is_saved_ask_page(page)]
+    ordered_pages = sorted(eligible_pages, key=lambda item: (item.space, item.page))
     for page in ordered_pages:
         if stop_event is not None and stop_event.is_set():
             raise _ScanCancelledError()
@@ -429,7 +453,7 @@ def summarize_knowledge_health(
         "cached": False,
         "stale_days": DEFAULT_STALE_DAYS,
         "open_notes_per_page_limit": OPEN_NOTES_READ_LIMIT,
-        "scanned_pages": len(pages),
+        "scanned_pages": len(eligible_pages),
         "total_pages": total_pages,
         "page_limit": page_limit,
         "truncated": truncated,
@@ -832,13 +856,21 @@ class GatewayKnowledgeHealthAndExport:
             statuses=("active",),
             max_pages=self._health_max_pages,
         )
+        # Skip reading saved Ask conversation pages in Health scans: they are read-only
+        # records excluded from orphan, stale, and broken-link findings (C11).
+        readable_summaries = tuple(
+            summary for summary in listed.summaries if not _is_saved_ask_summary(summary)
+        )
+        skipped_saved_ask = len(listed.summaries) - len(readable_summaries)
         details, failed_reads = await self._read_pages_bounded(
             context,
-            listed.summaries,
+            readable_summaries,
             allow_partial=True,
         )
         active_details = [
-            page for page in _deduplicate_details(details) if page.status == "active"
+            page
+            for page in _deduplicate_details(details)
+            if page.status == "active" and not _is_saved_ask_page(page)
         ]
         person_id = str(context.canonical_user_id or "").strip()
         stop_event = threading.Event()
@@ -847,7 +879,7 @@ class GatewayKnowledgeHealthAndExport:
                 active_details,
                 space=space,
                 now=self._now(),
-                total_pages=listed.total_available,
+                total_pages=max(len(active_details), listed.total_available - skipped_saved_ask),
                 page_limit=self._health_max_pages,
                 truncated=listed.truncated,
                 failed_reads=failed_reads,
