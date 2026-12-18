@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Generator, Optional
@@ -2191,8 +2191,78 @@ def test_reassign_guard_precedence(
     _assert_delta(b_row, _row_snapshot(env, task_id), {}, b_side, _side_tables(env, task_id))
 
 
+def test_handback_seed_conflict_reselect_none_rolls_back_task_unknown(
+    custody_env: CustodyEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C10: If ON CONFLICT DO NOTHING yields rowcount 0 and the re-lock returns None, refuse with task_unknown."""
+    env = custody_env
+    seed = ScheduleOccurrenceHandbackSeed(
+        schedule_id="sched_vanish",
+        target_id="coder",
+        origin="schedule_run",
+        person_ref="pref_1",
+        created_at=NOW - timedelta(minutes=1),
+    )
+    orig_select_one = env.repo._select_one
+    calls = {"for_update": 0}
+    p = env.repo.dialect.bind
+
+    def _vanishing_select_one(
+        conn: Any, team_id: str, task_id: str, *, for_update: bool = False
+    ) -> Optional[TeamTaskCustodyRecord]:
+        if for_update and task_id == "sched_vanish_task":
+            calls["for_update"] += 1
+            if calls["for_update"] == 1:
+                seeded_created = seed.created_at.isoformat()
+                conn.execute(
+                    f"""INSERT INTO {TEAM_CUSTODY_TABLE} (
+                            team_id, task_id, root_task_id, parent_task_id, request_id, task_number,
+                            origin, requester_id, requester_target, target_kind, target_id,
+                            dispatch_message_id, state, progress_state,
+                            holder_agent_id, holder_runtime_id, holder_agent_type, holder_session_id,
+                            prior_holder_agent_id, last_handback_id, stop_requested_at,
+                            custody_token, custody_sequence, custody_window_json, authority_token_json,
+                            person_ref, schedule_id, objective_id, delivery_ref, conversation_id,
+                            team_view_sequence, team_view_dirty, team_view_delete_after,
+                            copy_expires_at, created_at, claimed_at, updated_at, ended_at
+                        ) VALUES ({", ".join([p] * 38)})""",
+                    (
+                        env.team_id, "sched_vanish_task", "sched_vanish_task", None, "sched_vanish_task", 1,
+                        seed.origin, SCHEDULE_OCCURRENCE_REQUESTER, "edge", "pool", seed.target_id,
+                        "sched_handback_sched_vanish_task", STATE_HANDED_BACK, "not_started",
+                        None, None, None, None,
+                        "worker_1", "hb_vanish", None,
+                        1, 1, None, None,
+                        seed.person_ref, seed.schedule_id, None, None, None,
+                        1, 1, None, None, seeded_created, seeded_created, NOW_ISO, None,
+                    ),
+                )
+                return None
+            # Simulate row gone on second for_update lookup
+            return None
+        return orig_select_one(conn, team_id, task_id, for_update=for_update)
+
+    monkeypatch.setattr(env.repo, "_select_one", _vanishing_select_one)
+    res = env.repo.record_task_handback_copy(
+        team_id=env.team_id,
+        task_id="sched_vanish_task",
+        sender_agent_id="worker_1",
+        disposition="not_started",
+        handback_custody_token=1,
+        handback_id="hb_vanish",
+        schedule_occurrence_seed=seed,
+        now=NOW,
+        replay_admission=_replay(env, "k_seed_vanish", kind="task.handback"),
+    )
+    assert calls["for_update"] == 2
+    assert res.applied is False
+    assert res.refusal_code == "task_unknown"
+    assert res.record is None
+    assert _side_tables(env, "sched_vanish_task")["replay"] == []
+
+
 # ---------------------------------------------------------------------------
-# 4. Pure FSM exhaustive Cartesian transition-table & invariant tests (CP1b, A1)
+# 4. Pure FSM exact transition-table tests (CP1b, A1, C10, C11)
 # ---------------------------------------------------------------------------
 
 
@@ -2228,14 +2298,45 @@ class _FakeCustodyRow:
         return self.state in TERMINAL_CUSTODY_STATES
 
 
-def test_pure_fsm_claim_exhaustive_cartesian_invariants() -> None:
-    """Verify claim FSM invariants across all 10 states x stop_requested x claimant relations x expiry."""
+def test_pure_fsm_claim_exact_transition_table() -> None:
+    """C11: Pin exact claim transition outputs for all 10 states x stop x relation x expiry + window/token/edge variants."""
     from storage.team_custody_fsm import (
         ALL_CUSTODY_STATES,
-        TERMINAL_CUSTODY_STATES,
         ClaimInput,
+        FormerHolderDirective,
         decide_claim_transition,
     )
+
+    def _expected_cell(
+        state: str, stop_requested: bool, relation: str, expired: bool
+    ) -> tuple[str, str, str, str, Optional[str], Optional[tuple[str, int, str]], int, bool, bool]:
+        """Exact expected (decision, reason, update_kind, next_state, moved_reason, former_holder, token_delta, del_pw, deliver_pw)."""
+        if state == STATE_EXPIRED_UNSENT:
+            return ("withdrawn", "copy_expired_unsent", "bump_expired_unsent", STATE_EXPIRED_UNSENT, "withdrawn", None, 0, False, False)
+        if state == STATE_QUEUED and expired:
+            return ("withdrawn", "copy_expired_unsent", "expire_queued", STATE_EXPIRED_UNSENT, "withdrawn", None, 0, True, False)
+        if state == STATE_WITHDRAWN:
+            return ("withdrawn", "task_withdrawn", "bump_sequence_only", STATE_WITHDRAWN, "withdrawn", None, 0, False, False)
+        if state == STATE_CANCELLED:
+            return ("claimed_elsewhere", STATE_CANCELLED, "bump_sequence_only", STATE_CANCELLED, "cancelled", None, 0, False, False)
+        if state in {STATE_COMPLETED, STATE_PARTIAL, STATE_FAILED, STATE_REJECTED}:
+            return ("claimed_elsewhere", state, "bump_sequence_only", state, "claimed_elsewhere", None, 0, False, False)
+        if stop_requested:
+            if state in {STATE_QUEUED, STATE_HANDED_BACK}:
+                return ("withdrawn", "stop_requested", "stop_withdraw_unclaimed", STATE_WITHDRAWN, "withdrawn", None, 0, True, False)
+            if relation == "holder":
+                return ("claimed_elsewhere", "holder_claim_retry_cancelled", "stop_cancel_holder_retry", STATE_CANCELLED, "cancelled", ("worker_a", 2, "cancelled"), 0, False, False)
+            return ("claimed_elsewhere", "stop_requested", "bump_sequence_only", STATE_CLAIMED, "cancelled", None, 0, False, False)
+        if state == STATE_HANDED_BACK:
+            if relation == "prior_holder":
+                return ("claimed_elsewhere", "handed_back_by_claimant", "bump_sequence_only", STATE_HANDED_BACK, "claimed_elsewhere", None, 0, False, False)
+            return ("confirmed", "", "confirm_new_holder", STATE_CLAIMED, None, ("worker_b", 2, "handed_back"), 1, False, True)
+        if state == STATE_QUEUED:
+            return ("confirmed", "", "confirm_new_holder", STATE_CLAIMED, None, None, 1, False, True)
+        # STATE_CLAIMED
+        if relation == "holder":
+            return ("already_holder", "", "refresh_holder_view", STATE_CLAIMED, None, None, 0, False, False)
+        return ("claimed_elsewhere", "", "bump_sequence_only", STATE_CLAIMED, "claimed_elsewhere", None, 0, False, False)
 
     checked = 0
     for state in sorted(ALL_CUSTODY_STATES):
@@ -2246,12 +2347,7 @@ def test_pure_fsm_claim_exhaustive_cartesian_invariants() -> None:
                         continue
                     holder = "worker_a" if state == STATE_CLAIMED else None
                     prior = "worker_b" if state in {STATE_HANDED_BACK, STATE_CANCELLED} else None
-                    if relation == "holder":
-                        claimant = "worker_a"
-                    elif relation == "prior_holder":
-                        claimant = "worker_b"
-                    else:
-                        claimant = "worker_c"
+                    claimant = {"holder": "worker_a", "prior_holder": "worker_b", "other": "worker_c"}[relation]
                     row = _FakeCustodyRow(
                         state=state,
                         progress_state="accepted" if state == STATE_CLAIMED else "not_started",
@@ -2276,32 +2372,108 @@ def test_pure_fsm_claim_exhaustive_cartesian_invariants() -> None:
                         custody_window_json=DEFAULT_WINDOW_JSON,
                         now_utc=NOW,
                     )
-                    plan1 = decide_claim_transition(row, inp)
-                    plan2 = decide_claim_transition(row, inp)
-                    assert plan1 == plan2  # determinism / purity
-                    assert plan1.tx == "commit"
-                    assert plan1.replay == "record"
-                    assert plan1.next_custody_sequence == row.custody_sequence + 1
-                    assert plan1.next_custody_token >= row.custody_token
-                    if plan1.decision == "confirmed":
-                        assert plan1.next_custody_token == row.custody_token + 1
-                        assert not row.is_terminal
-                        assert not row.stop_requested
-                        assert not expired
-                        assert plan1.next_state == STATE_CLAIMED
-                    else:
-                        assert plan1.next_custody_token == row.custody_token
-                    if row.is_terminal:
-                        assert plan1.next_state in TERMINAL_CUSTODY_STATES
-                        assert plan1.decision not in {"confirmed", "already_holder"}
-                    if row.stop_requested:
-                        assert plan1.decision not in {"confirmed", "already_holder"}
-                    if plan1.outbox_kind == "moved":
-                        assert plan1.moved_reason in {"withdrawn", "cancelled", "claimed_elsewhere"}
-                    else:
-                        assert plan1.moved_reason is None
+                    plan = decide_claim_transition(row, inp)
+                    assert plan == decide_claim_transition(row, inp)  # determinism
+                    exp = _expected_cell(state, stop_requested, relation, expired)
+                    actual_former = (
+                        (plan.former_holder.holder_agent_id, plan.former_holder.custody_token, plan.former_holder.lost_reason)
+                        if isinstance(plan.former_holder, FormerHolderDirective)
+                        else None
+                    )
+                    actual = (
+                        plan.decision,
+                        plan.reason,
+                        plan.update_kind,
+                        plan.next_state,
+                        plan.moved_reason,
+                        actual_former,
+                        plan.next_custody_token - row.custody_token,
+                        plan.delete_pending_access_withdrawals,
+                        plan.deliver_pending_access_withdrawals,
+                    )
+                    assert actual == exp, f"Mismatch for {(state, stop_requested, relation, expired)}"
+                    assert plan.next_custody_sequence == 6
+                    assert plan.tx == "commit"
                     checked += 1
     assert checked == 66
+
+    # C11 extra axes: refresh_holder_noop vs refresh_holder_view
+    claimed_row = _FakeCustodyRow(
+        state=STATE_CLAIMED,
+        progress_state="accepted",
+        holder_agent_id="worker_a",
+        holder_runtime_id="rt_a",
+        holder_agent_type="coder",
+        holder_session_id="sess_a",
+        custody_token=2,
+        custody_sequence=5,
+        custody_window_json=DEFAULT_WINDOW_JSON,
+    )
+    noop_plan = decide_claim_transition(
+        claimed_row,
+        ClaimInput(
+            claimant_agent_id="worker_a",
+            claimant_runtime_id="rt_a",
+            claimant_agent_type="coder",
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({"coder"}),
+            claimant_session_role="worker",
+            claimant_session_id="sess_a",
+            custody_window_json=DEFAULT_WINDOW_JSON,
+            now_utc=NOW,
+        ),
+    )
+    assert noop_plan.decision == "already_holder"
+    assert noop_plan.update_kind == "refresh_holder_noop"
+    assert noop_plan.outbox_kind == "confirmed"
+
+    # C11 extra axes: handed_back with custody_token == 0 records NO former holder
+    hb_tok0 = _FakeCustodyRow(state=STATE_HANDED_BACK, prior_holder_agent_id="worker_b", custody_token=0, custody_sequence=2)
+    tok0_plan = decide_claim_transition(
+        hb_tok0,
+        ClaimInput(
+            claimant_agent_id="worker_c",
+            claimant_runtime_id="rt_c",
+            claimant_agent_type="coder",
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({"coder"}),
+            claimant_session_role="worker",
+            claimant_session_id=None,
+            custody_window_json=DEFAULT_WINDOW_JSON,
+            now_utc=NOW,
+        ),
+    )
+    assert tok0_plan.decision == "confirmed"
+    assert tok0_plan.former_holder is None
+    assert tok0_plan.next_custody_token == 1
+
+    # C11 extra axes: stop_requested holder retry with requester_target == "edge" gets 7-day delete_after vs 0 for "agent"
+    for req_target, exp_ttl in (("edge", EDGE_TERMINAL_VIEW_TTL_SECONDS), ("agent", 0)):
+        stop_row = _FakeCustodyRow(
+            state=STATE_CLAIMED,
+            requester_target=req_target,
+            holder_agent_id="worker_a",
+            custody_token=3,
+            custody_sequence=7,
+            stop_requested=True,
+        )
+        stop_plan = decide_claim_transition(
+            stop_row,
+            ClaimInput(
+                claimant_agent_id="worker_a",
+                claimant_runtime_id="rt_a",
+                claimant_agent_type="coder",
+                claimant_roles=frozenset({"worker_host"}),
+                claimant_agent_types=frozenset({"coder"}),
+                claimant_session_role="worker",
+                claimant_session_id=None,
+                custody_window_json=DEFAULT_WINDOW_JSON,
+                now_utc=NOW,
+            ),
+        )
+        assert stop_plan.update_kind == "stop_cancel_holder_retry"
+        assert stop_plan.team_view_delete_after == NOW + timedelta(seconds=exp_ttl)
+        assert stop_plan.former_holder == FormerHolderDirective("worker_a", 3, "cancelled")
 
 
 @pytest.mark.parametrize(
@@ -2374,75 +2546,167 @@ def test_pure_fsm_validate_claim_admission_table(
         assert res.replay == "none"
 
 
-def test_pure_fsm_handback_exhaustive_cartesian_invariants() -> None:
-    """Verify handback FSM invariants across all 10 states x stop_requested x disposition x token mode."""
+def test_pure_fsm_handback_exact_transition_table() -> None:
+    """C11: Pin exact handback transition outputs across all 10 states x stop x sender relation x handback_id x disposition x token + seed/edge cases."""
     from storage.team_custody_fsm import (
         ALL_CUSTODY_STATES,
+        FormerHolderDirective,
         HandbackInput,
         decide_handback_transition,
     )
 
+    def _expected_hb(
+        state: str,
+        stop_requested: bool,
+        sender_rel: str,
+        hb_id_matches: bool,
+        disposition: str,
+        token_mode: str,
+    ) -> tuple[str, bool, str, str, Optional[str], Optional[str], Optional[tuple[str, int, str]], Optional[str]]:
+        """Exact (action, applied, tx, replay, refusal_code, next_state, former_holder, next_cp)."""
+        if state == STATE_HANDED_BACK and sender_rel == "prior" and hb_id_matches and token_mode != "stale":
+            return ("idempotent_duplicate", False, "commit", "record_force_duplicate", None, None, None, None)
+        if state in {STATE_COMPLETED, STATE_PARTIAL, STATE_FAILED, STATE_CANCELLED, STATE_REJECTED, STATE_EXPIRED_UNSENT, STATE_WITHDRAWN}:
+            if (
+                state in {STATE_CANCELLED, STATE_WITHDRAWN}
+                and disposition == "not_started"
+                and sender_rel == "prior"
+                and token_mode != "stale"
+            ):
+                return ("compensating_terminal_noop", False, "commit", "record", None, None, None, None)
+            return ("refuse", False, "rollback", "none", "task_closed", None, None, None)
+        early_queued = state == STATE_QUEUED and disposition == "not_started" and token_mode == "none"
+        if not early_queued and (state != STATE_CLAIMED or sender_rel != "holder"):
+            return ("refuse", False, "rollback", "none", "not_holder", None, None, None)
+        if token_mode == "none" and disposition != "not_started":
+            return ("refuse", False, "rollback", "none", "stale_custody", None, None, None)
+        if token_mode == "stale":
+            return ("refuse", False, "rollback", "none", "stale_custody", None, None, None)
+        former = ("worker_h", 2, "lease_lost") if state == STATE_CLAIMED else None
+        if stop_requested:
+            return ("transition_withdrawn", True, "commit", "record", None, STATE_WITHDRAWN, former, None)
+        next_cp = '{"step":1}' if disposition == "not_started" else None
+        return ("transition_handed_back", True, "commit", "record", None, STATE_HANDED_BACK, former, next_cp)
+
     checked = 0
     for state in sorted(ALL_CUSTODY_STATES):
         for stop_requested in (False, True):
-            for disposition in ("not_started", "partial"):
-                for token_mode in ("none", "match", "stale"):
-                    row_token = 2 if state != STATE_QUEUED else 0
-                    hb_token = None if token_mode == "none" else (row_token if token_mode == "match" else row_token + 5)
-                    row = _FakeCustodyRow(
-                        state=state,
-                        progress_state="accepted" if state == STATE_CLAIMED else "not_started",
-                        holder_agent_id="worker_1" if state == STATE_CLAIMED else None,
-                        prior_holder_agent_id="worker_1" if state in {STATE_HANDED_BACK, STATE_CANCELLED, STATE_WITHDRAWN} else None,
-                        last_handback_id="hb_prev" if state == STATE_HANDED_BACK else None,
-                        custody_token=row_token,
-                        stop_requested=stop_requested,
-                    )
-                    inp = HandbackInput(
-                        task_id="task_pure",
-                        sender_agent_id="worker_1",
-                        disposition=disposition,
-                        handback_custody_token=hb_token,
-                        reason="lease_lost",
-                        normalized_handback_id="hb_new",
-                        sender_roles=frozenset({"worker_host"}),
-                        sender_agent_types=frozenset({"coder"}),
-                        sender_agent_type="coder",
-                        sender_session_role="worker",
-                        has_schedule_occurrence_seed=False,
-                        now_utc=NOW,
-                    )
-                    plan1 = decide_handback_transition(row, inp)
-                    plan2 = decide_handback_transition(row, inp)
-                    assert plan1 == plan2
-                    if plan1.action == "refuse":
-                        assert plan1.applied is False
-                        assert plan1.tx == "rollback"
-                        assert plan1.replay == "none"
-                        assert plan1.refusal_code is not None
-                        assert plan1.refusal_reason
-                    else:
-                        assert plan1.tx == "commit"
-                        assert plan1.replay in {"record", "record_force_duplicate"}
-                    if row.is_terminal:
-                        assert plan1.applied is False
-                    if token_mode == "stale" and not row.is_terminal:
-                        assert plan1.applied is False
-                        assert plan1.tx == "rollback"
-                    if plan1.applied:
-                        assert plan1.next_custody_token is not None
-                        assert plan1.next_custody_token >= row.custody_token
-                        if stop_requested:
-                            assert plan1.next_state == STATE_WITHDRAWN
-                            assert plan1.delete_pending_access_withdrawals is True
-                    checked += 1
-    assert checked == 120
+            for sender_rel in ("holder", "prior", "other"):
+                for hb_id_matches in (False, True):
+                    for disposition in ("not_started", "partial"):
+                        for token_mode in ("none", "match", "stale"):
+                            row_token = 2 if state != STATE_QUEUED else 0
+                            hb_token = None if token_mode == "none" else (row_token if token_mode == "match" else row_token + 5)
+                            sender = {"holder": "worker_h", "prior": "worker_p", "other": "worker_x"}[sender_rel]
+                            row = _FakeCustodyRow(
+                                state=state,
+                                progress_state="accepted" if state == STATE_CLAIMED else "not_started",
+                                holder_agent_id="worker_h" if state == STATE_CLAIMED else None,
+                                prior_holder_agent_id="worker_p" if state in {STATE_HANDED_BACK, STATE_CANCELLED, STATE_WITHDRAWN} else None,
+                                last_handback_id="hb_prev" if state == STATE_HANDED_BACK else None,
+                                custody_token=row_token,
+                                from_checkpoint_json='{"step":1}',
+                                stop_requested=stop_requested,
+                            )
+                            inp = HandbackInput(
+                                task_id="task_pure",
+                                sender_agent_id=sender,
+                                disposition=disposition,
+                                handback_custody_token=hb_token,
+                                reason="lease_lost",
+                                normalized_handback_id="hb_prev" if hb_id_matches else "hb_new",
+                                sender_roles=frozenset({"worker_host"}),
+                                sender_agent_types=frozenset({"coder"}),
+                                sender_agent_type="coder",
+                                sender_session_role="worker",
+                                has_schedule_occurrence_seed=False,
+                                now_utc=NOW,
+                            )
+                            plan = decide_handback_transition(row, inp)
+                            assert plan == decide_handback_transition(row, inp)
+                            actual_former = (
+                                (plan.former_holder.holder_agent_id, plan.former_holder.custody_token, plan.former_holder.lost_reason)
+                                if isinstance(plan.former_holder, FormerHolderDirective)
+                                else None
+                            )
+                            actual = (
+                                plan.action,
+                                plan.applied,
+                                plan.tx,
+                                plan.replay,
+                                plan.refusal_code,
+                                plan.next_state,
+                                actual_former,
+                                plan.next_from_checkpoint_json,
+                            )
+                            exp = _expected_hb(state, stop_requested, sender_rel, hb_id_matches, disposition, token_mode)
+                            assert actual == exp, f"Mismatch for {(state, stop_requested, sender_rel, hb_id_matches, disposition, token_mode)}"
+                            checked += 1
+    assert checked == 720
+
+    # C11 extra axes: None row + seed + seed_conflict + edge timeout failure
+    base_hb = HandbackInput(
+        task_id="task_seed",
+        sender_agent_id="worker_1",
+        disposition="not_started",
+        handback_custody_token=1,
+        reason="lease_lost",
+        normalized_handback_id="hb_1",
+        sender_roles=frozenset({"worker_host"}),
+        sender_agent_types=frozenset({"coder"}),
+        sender_agent_type="coder",
+        sender_session_role="worker",
+        has_schedule_occurrence_seed=True,
+        now_utc=NOW,
+    )
+    seed_plan = decide_handback_transition(None, base_hb)
+    assert (seed_plan.action, seed_plan.applied, seed_plan.tx, seed_plan.replay, seed_plan.reevaluate_on_seed_conflict) == (
+        "seed_schedule_occurrence", True, "commit", "record", True
+    )
+    conflict_none_plan = decide_handback_transition(None, replace(base_hb, seed_conflict=True))
+    assert (conflict_none_plan.action, conflict_none_plan.applied, conflict_none_plan.tx, conflict_none_plan.replay, conflict_none_plan.refusal_code) == (
+        "refuse", False, "rollback", "none", "task_unknown"
+    )
+    bad_tok_seed = decide_handback_transition(None, replace(base_hb, handback_custody_token=2))
+    assert (bad_tok_seed.action, bad_tok_seed.tx, bad_tok_seed.replay, bad_tok_seed.refusal_code) == (
+        "refuse", "rollback", "none", "stale_custody"
+    )
+    edge_row = _FakeCustodyRow(
+        state=STATE_CLAIMED,
+        progress_state="accepted",
+        requester_target="edge",
+        target_kind="agent",
+        target_id="lead_1",
+        holder_agent_id="lead_1",
+        custody_token=1,
+    )
+    edge_plan = decide_handback_transition(
+        edge_row,
+        HandbackInput(
+            task_id="task_edge",
+            sender_agent_id="lead_1",
+            disposition="not_started",
+            handback_custody_token=None,
+            reason="custody_confirmation_timeout",
+            normalized_handback_id=None,
+            sender_roles=frozenset({"lead_host"}),
+            sender_agent_types=frozenset(),
+            sender_agent_type="team_architect",
+            sender_session_role="lead",
+            has_schedule_occurrence_seed=False,
+            now_utc=NOW,
+        ),
+    )
+    assert (edge_plan.action, edge_plan.applied, edge_plan.next_state, edge_plan.emit_edge_failure_outbox, edge_plan.former_holder) == (
+        "transition_edge_failed", True, STATE_FAILED, True, FormerHolderDirective("lead_1", 1, "custody_confirmation_timeout")
+    )
 
 
-def test_pure_fsm_reassign_exhaustive_cartesian_invariants() -> None:
-    """Verify reassign FSM invariants across all 10 states x stop_requested x target_kind x token state."""
+def test_pure_fsm_reassign_exact_transition_table() -> None:
+    """C11: Pin exact reassign transition outputs across all 10 states x stop x target_kind x token + require_claimed/type/sequence."""
     from storage.team_custody_fsm import (
         ALL_CUSTODY_STATES,
+        FormerHolderDirective,
         ReassignInput,
         decide_reassign_transition,
     )
@@ -2469,27 +2733,76 @@ def test_pure_fsm_reassign_exhaustive_cartesian_invariants() -> None:
                         target_id="worker_2" if target_kind == "agent" else "coder",
                         from_checkpoint_provided=True,
                     )
-                    plan1 = decide_reassign_transition(row, inp)
-                    plan2 = decide_reassign_transition(row, inp)
-                    assert plan1 == plan2
+                    plan = decide_reassign_transition(row, inp)
+                    assert plan == decide_reassign_transition(row, inp)
+                    actual_former = (
+                        (plan.former_holder.holder_agent_id, plan.former_holder.custody_token, plan.former_holder.lost_reason)
+                        if isinstance(plan.former_holder, FormerHolderDirective)
+                        else None
+                    )
+                    actual = (
+                        plan.action,
+                        plan.tx,
+                        plan.refusal_outcome,
+                        plan.next_state,
+                        plan.next_custody_token,
+                        plan.final_custody_sequence,
+                        plan.emit_moved_outbox,
+                        plan.emit_confirmed_outbox,
+                        plan.emit_checkpoint_steer_outbox,
+                        actual_former,
+                    )
                     if row.is_terminal or stop_requested:
-                        assert plan1.action == "refuse"
-                        assert plan1.refusal_outcome == "request_closed"
-                        assert plan1.tx == "rollback"
+                        exp = ("refuse", "rollback", "request_closed", None, None, None, False, False, False, None)
                     elif row_token < 1:
-                        assert plan1.action == "refuse"
-                        assert plan1.refusal_outcome == "not_allowed"
-                        assert plan1.tx == "rollback"
+                        exp = ("refuse", "rollback", "not_allowed", None, None, None, False, False, False, None)
                     elif token_case == "stale":
-                        assert plan1.action == "refuse"
-                        assert plan1.refusal_outcome == "stale_custody"
-                        assert plan1.current_custody_token == row_token
-                        assert plan1.tx == "rollback"
+                        exp = ("refuse", "rollback", "stale_custody", None, None, None, False, False, False, None)
+                    elif target_kind == "agent":
+                        has_old = state == STATE_CLAIMED
+                        exp = (
+                            "reassign_agent",
+                            "commit",
+                            None,
+                            STATE_CLAIMED,
+                            4,
+                            12 if has_old else 11,
+                            has_old,
+                            True,
+                            True,
+                            ("worker_1", 3, "reassigned") if has_old else None,
+                        )
                     else:
-                        assert plan1.tx == "commit"
-                        assert plan1.next_custody_token == row_token + 1
-                        assert plan1.final_custody_sequence is not None
-                        expected_seq_delta = 2 if (target_kind == "agent" and plan1.emit_moved_outbox) else 1
-                        assert plan1.final_custody_sequence == row.custody_sequence + expected_seq_delta
+                        has_old = state == STATE_CLAIMED
+                        exp = (
+                            "reassign_pool",
+                            "commit",
+                            None,
+                            STATE_HANDED_BACK,
+                            4,
+                            11,
+                            has_old,
+                            False,
+                            False,
+                            ("worker_1", 3, "reassigned") if has_old else None,
+                        )
+                    assert actual == exp, f"Mismatch for {(state, stop_requested, target_kind, token_case)}"
                     checked += 1
     assert checked == 120
+
+    # C11 extra axes: None row, require_claimed_state, expected_holder_agent_type, expected_custody_sequence
+    assert decide_reassign_transition(
+        None, ReassignInput("t", 1, "pool", "coder", False)
+    ).refusal_outcome == "not_found"
+    hb_row = _FakeCustodyRow(state=STATE_HANDED_BACK, custody_token=2, custody_sequence=5)
+    assert decide_reassign_transition(
+        hb_row, ReassignInput("t", 2, "agent", "w2", False, require_claimed_state=True)
+    ).refusal_outcome == "not_allowed"
+    claimed_row = _FakeCustodyRow(state=STATE_CLAIMED, holder_agent_id="w1", holder_agent_type="coder", custody_token=2, custody_sequence=5)
+    assert decide_reassign_transition(
+        claimed_row, ReassignInput("t", 2, "agent", "w2", False, expected_holder_agent_type="researcher")
+    ).refusal_outcome == "not_allowed"
+    seq_plan = decide_reassign_transition(
+        claimed_row, ReassignInput("t", 2, "agent", "w2", False, expected_custody_sequence=4)
+    )
+    assert (seq_plan.action, seq_plan.tx, seq_plan.current_custody_sequence) == ("sequence_changed", "rollback", 5)

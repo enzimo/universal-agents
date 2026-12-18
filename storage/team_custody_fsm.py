@@ -6,9 +6,14 @@ rules from SQL row locking, replay-ledger writes, and durable outbox insertion i
 
 This module performs zero I/O, executes zero SQL, and never mutates its inputs.
 Every decision returns a frozen transition plan with explicit transaction
-(``tx``) and replay-ledger (``replay``) directives so the repository executor
-applies row updates, relative sequence increments, re-selects, and side-table
-writes deterministically.
+(``tx``) and replay-ledger (``replay``) directives that directly drive the
+repository executor (C03, C10).
+
+Public-API note (C12): ``STATE_*``, ``OPEN_CUSTODY_STATES``,
+``TERMINAL_CUSTODY_STATES``, ``EDGE_TERMINAL_VIEW_TTL_SECONDS``,
+``SCHEDULE_OCCURRENCE_REQUESTER``, ``ClaimDecision``, and ``CustodyRefusalCode``
+are defined here as a cycle-free DS leaf, while ``storage.team_custody_repository``
+remains their documented public import home for existing callers.
 """
 
 from __future__ import annotations
@@ -194,8 +199,6 @@ class ClaimTransitionPlan:
     next_progress_state: str
     next_custody_token: int
     next_custody_sequence: int
-    bump_access_list_sequence: bool
-    bump_team_view: bool
     team_view_delete_after: Optional[datetime]
     ended_at: Optional[datetime]
     delete_pending_access_withdrawals: bool
@@ -203,7 +206,6 @@ class ClaimTransitionPlan:
     former_holder: Optional[FormerHolderDirective]
     outbox_kind: ClaimOutboxKind
     moved_reason: Optional[str]
-    replay: ReplayDirective = "record"
     tx: TxDirective = "commit"
 
 
@@ -223,6 +225,7 @@ class HandbackInput:
     sender_session_role: Optional[str]
     has_schedule_occurrence_seed: bool
     now_utc: datetime
+    seed_conflict: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,7 +278,6 @@ class ReassignTransitionPlan:
     next_custody_token: Optional[int] = None
     moved_sequence: Optional[int] = None
     final_custody_sequence: Optional[int] = None
-    bump_access_list_sequence: bool = False
     former_holder: Optional[FormerHolderDirective] = None
     emit_moved_outbox: bool = False
     emit_confirmed_outbox: bool = False
@@ -353,8 +355,6 @@ def _decide_expired_claim(row: CustodyRowView, inp: ClaimInput, new_seq: int) ->
             next_progress_state="abandoned",
             next_custody_token=row.custody_token,
             next_custody_sequence=new_seq,
-            bump_access_list_sequence=False,
-            bump_team_view=True,
             team_view_delete_after=inp.now_utc,
             ended_at=inp.now_utc,
             delete_pending_access_withdrawals=True,
@@ -371,8 +371,6 @@ def _decide_expired_claim(row: CustodyRowView, inp: ClaimInput, new_seq: int) ->
         next_progress_state=row.progress_state,
         next_custody_token=row.custody_token,
         next_custody_sequence=new_seq,
-        bump_access_list_sequence=True,
-        bump_team_view=False,
         team_view_delete_after=None,
         ended_at=None,
         delete_pending_access_withdrawals=False,
@@ -395,8 +393,6 @@ def _decide_stopped_claim(row: CustodyRowView, inp: ClaimInput, new_seq: int) ->
             next_progress_state="cancelled",
             next_custody_token=row.custody_token,
             next_custody_sequence=new_seq,
-            bump_access_list_sequence=False,
-            bump_team_view=True,
             team_view_delete_after=inp.now_utc,
             ended_at=inp.now_utc,
             delete_pending_access_withdrawals=True,
@@ -428,8 +424,6 @@ def _decide_stopped_claim(row: CustodyRowView, inp: ClaimInput, new_seq: int) ->
             next_progress_state="cancelled",
             next_custody_token=row.custody_token,
             next_custody_sequence=new_seq,
-            bump_access_list_sequence=False,
-            bump_team_view=True,
             team_view_delete_after=delete_after,
             ended_at=inp.now_utc,
             delete_pending_access_withdrawals=False,
@@ -448,8 +442,6 @@ def _decide_stopped_claim(row: CustodyRowView, inp: ClaimInput, new_seq: int) ->
         next_progress_state=row.progress_state,
         next_custody_token=row.custody_token,
         next_custody_sequence=new_seq,
-        bump_access_list_sequence=False,
-        bump_team_view=False,
         team_view_delete_after=None,
         ended_at=None,
         delete_pending_access_withdrawals=False,
@@ -485,8 +477,6 @@ def decide_claim_transition(
             next_progress_state=row.progress_state,
             next_custody_token=row.custody_token,
             next_custody_sequence=new_seq,
-            bump_access_list_sequence=False,
-            bump_team_view=False,
             team_view_delete_after=None,
             ended_at=None,
             delete_pending_access_withdrawals=False,
@@ -506,8 +496,6 @@ def decide_claim_transition(
             next_progress_state=row.progress_state,
             next_custody_token=row.custody_token,
             next_custody_sequence=new_seq,
-            bump_access_list_sequence=False,
-            bump_team_view=False,
             team_view_delete_after=None,
             ended_at=None,
             delete_pending_access_withdrawals=False,
@@ -531,8 +519,6 @@ def decide_claim_transition(
             next_progress_state=row.progress_state,
             next_custody_token=row.custody_token,
             next_custody_sequence=new_seq,
-            bump_access_list_sequence=False,
-            bump_team_view=False,
             team_view_delete_after=None,
             ended_at=None,
             delete_pending_access_withdrawals=False,
@@ -564,8 +550,6 @@ def decide_claim_transition(
             next_progress_state="accepted",
             next_custody_token=row.custody_token + 1,
             next_custody_sequence=new_seq,
-            bump_access_list_sequence=True,
-            bump_team_view=True,
             team_view_delete_after=None,
             ended_at=None,
             delete_pending_access_withdrawals=False,
@@ -591,8 +575,6 @@ def decide_claim_transition(
             next_progress_state=row.progress_state,
             next_custody_token=row.custody_token,
             next_custody_sequence=new_seq,
-            bump_access_list_sequence=True,
-            bump_team_view=view_changed,
             team_view_delete_after=None,
             ended_at=None,
             delete_pending_access_withdrawals=False,
@@ -611,8 +593,6 @@ def decide_claim_transition(
         next_progress_state=row.progress_state,
         next_custody_token=row.custody_token,
         next_custody_sequence=new_seq,
-        bump_access_list_sequence=False,
-        bump_team_view=False,
         team_view_delete_after=None,
         ended_at=None,
         delete_pending_access_withdrawals=False,
@@ -630,7 +610,7 @@ def decide_handback_transition(
     """Compute the pure transition plan for ``TeamCustodyRepository.record_task_handback_copy``."""
 
     if row is None:
-        if inp.has_schedule_occurrence_seed and inp.sender_agent_id:
+        if not inp.seed_conflict and inp.has_schedule_occurrence_seed and inp.sender_agent_id:
             if inp.handback_custody_token is not None and int(inp.handback_custody_token) != 1:
                 return HandbackTransitionPlan(
                     action="refuse",
@@ -938,7 +918,6 @@ def decide_reassign_transition(
             next_custody_token=new_token,
             moved_sequence=moved_seq,
             final_custody_sequence=confirmed_seq,
-            bump_access_list_sequence=True,
             former_holder=former,
             emit_moved_outbox=needs_moved,
             emit_confirmed_outbox=True,
@@ -964,7 +943,6 @@ def decide_reassign_transition(
         next_custody_token=new_token,
         moved_sequence=moved_seq if old_holder else None,
         final_custody_sequence=moved_seq,
-        bump_access_list_sequence=False,
         former_holder=former,
         emit_moved_outbox=bool(old_holder),
         emit_confirmed_outbox=False,

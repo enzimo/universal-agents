@@ -32,7 +32,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Literal, Mapping, Optional, Sequence
 
@@ -84,6 +84,8 @@ from storage.team_custody_fsm import (
     CustodyRefusalCode,
     HandbackInput,
     ReassignInput,
+    ReplayDirective,
+    TxDirective,
     claimant_matches_target,
     decide_claim_transition,
     decide_handback_transition,
@@ -1988,6 +1990,33 @@ class TeamCustodyRepository:
             conn.commit()
             return status, existing, False, None
 
+    def _apply_replay_directive(
+        self,
+        conn: Any,
+        replay_admission: Optional[ReplayAdmission],
+        directive: ReplayDirective,
+    ) -> ReplayStatus:
+        """Apply a pure FSM ``ReplayDirective`` to ``protocol1_replay_ledger`` (C03, C10)."""
+
+        if directive == "none":
+            return ReplayStatus.NEW
+        if replay_admission is not None:
+            status = record_replay(conn, self.dialect, replay_admission)
+        else:
+            status = ReplayStatus.DUPLICATE if directive == "record_force_duplicate" else ReplayStatus.NEW
+        if directive == "record_force_duplicate" and status is ReplayStatus.NEW:
+            return ReplayStatus.DUPLICATE
+        return status
+
+    @staticmethod
+    def _finish_tx(conn: Any, directive: TxDirective) -> None:
+        """Commit or roll back ``conn`` strictly according to the FSM's ``TxDirective`` (C10)."""
+
+        if directive == "commit":
+            conn.commit()
+        else:
+            conn.rollback()
+
     def _apply_claim_plan_sql(
         self,
         conn: Any,
@@ -2234,12 +2263,13 @@ class TeamCustodyRepository:
             row = self._select_one(conn, team_id, task_id, for_update=True)
             precondition_failure = validate_claim_admission(row, claim_input)
             if precondition_failure is not None:
-                conn.rollback()
+                status = self._apply_replay_directive(conn, replay_admission, precondition_failure.replay)
+                self._finish_tx(conn, precondition_failure.tx)
                 return CustodyClaimOutcome(
                     precondition_failure.decision,
                     row,
                     None,
-                    ReplayStatus.NEW,
+                    status,
                     precondition_failure.reason,
                 )
             assert row is not None
@@ -2308,7 +2338,7 @@ class TeamCustodyRepository:
                         for extra_spec in extra_specs
                     )
 
-            conn.commit()
+            self._finish_tx(conn, plan.tx)
             return CustodyClaimOutcome(
                 plan.decision,
                 updated,
@@ -3121,56 +3151,32 @@ class TeamCustodyRepository:
                     ),
                 )
                 if int(inserted.rowcount or 0) == 1:
-                    status = (
-                        record_replay(conn, self.dialect, replay_admission)
-                        if replay_admission is not None
-                        else ReplayStatus.NEW
-                    )
+                    status = self._apply_replay_directive(conn, replay_admission, plan.replay)
                     stored = self._select_one(conn, team_id, task_id)
-                    conn.commit()
-                    return CustodyTransitionResult(True, stored, None, status)
-                # C03: Concurrent writer inserted the row; re-lock and re-evaluate the FSM plan.
-                row = self._select_one(conn, team_id, task_id, for_update=True)
-                plan = decide_handback_transition(row, handback_input)
+                    self._finish_tx(conn, plan.tx)
+                    return CustodyTransitionResult(plan.applied, stored, None, status)
+                if plan.reevaluate_on_seed_conflict:
+                    # C03/C10: Concurrent writer inserted the row; re-lock and re-evaluate with seed_conflict=True
+                    # so a missing row after conflict refuses with task_unknown instead of seeding twice.
+                    row = self._select_one(conn, team_id, task_id, for_update=True)
+                    plan = decide_handback_transition(row, replace(handback_input, seed_conflict=True))
 
-            if plan.action == "refuse":
-                conn.rollback()
+            if not plan.applied:
+                status = self._apply_replay_directive(conn, replay_admission, plan.replay)
+                self._finish_tx(conn, plan.tx)
                 return CustodyTransitionResult(
-                    False,
+                    plan.applied,
                     row,
                     None,
-                    ReplayStatus.NEW,
+                    status,
                     refusal_code=plan.refusal_code,
                     refusal_reason=plan.refusal_reason,
                 )
 
-            if plan.action == "idempotent_duplicate":
-                status = (
-                    record_replay(conn, self.dialect, replay_admission)
-                    if replay_admission is not None
-                    else ReplayStatus.DUPLICATE
-                )
-                if plan.replay == "record_force_duplicate" and status is ReplayStatus.NEW:
-                    status = ReplayStatus.DUPLICATE
-                conn.commit()
+            status = self._apply_replay_directive(conn, replay_admission, plan.replay)
+            if status is not ReplayStatus.NEW:
+                self._finish_tx(conn, plan.tx)
                 return CustodyTransitionResult(False, row, None, status)
-
-            if plan.action == "compensating_terminal_noop":
-                status = (
-                    record_replay(conn, self.dialect, replay_admission)
-                    if replay_admission is not None
-                    else ReplayStatus.NEW
-                )
-                conn.commit()
-                return CustodyTransitionResult(False, row, None, status)
-
-            if replay_admission is not None:
-                status = record_replay(conn, self.dialect, replay_admission)
-                if status is not ReplayStatus.NEW:
-                    conn.commit()
-                    return CustodyTransitionResult(False, row, None, status)
-            else:
-                status = ReplayStatus.NEW
 
             if plan.former_holder is not None:
                 record_former_holder_in_tx(
@@ -3220,8 +3226,8 @@ class TeamCustodyRepository:
                 if plan.delete_pending_access_withdrawals:
                     self._delete_pending_access_withdrawals_on_conn(conn, team_id, task_id)
                 updated = self._select_one(conn, team_id, task_id)
-                conn.commit()
-                return CustodyTransitionResult(True, updated, None, status)
+                self._finish_tx(conn, plan.tx)
+                return CustodyTransitionResult(plan.applied, updated, None, status)
 
             if plan.action == "transition_edge_failed":
                 conn.execute(
@@ -3263,8 +3269,8 @@ class TeamCustodyRepository:
                     if plan.emit_edge_failure_outbox and build_edge_failure_outbox is not None
                     else None
                 )
-                conn.commit()
-                return CustodyTransitionResult(True, updated, outbox_entry, status)
+                self._finish_tx(conn, plan.tx)
+                return CustodyTransitionResult(plan.applied, updated, outbox_entry, status)
 
             conn.execute(
                 f"""UPDATE {TEAM_CUSTODY_TABLE}
@@ -3296,8 +3302,8 @@ class TeamCustodyRepository:
                 ),
             )
             updated = self._select_one(conn, team_id, task_id)
-            conn.commit()
-            return CustodyTransitionResult(True, updated, None, status)
+            self._finish_tx(conn, plan.tx)
+            return CustodyTransitionResult(plan.applied, updated, None, status)
 
     def record_task_progress_or_account_copy(
         self,
@@ -4121,7 +4127,7 @@ class TeamCustodyRepository:
             row = self._select_one(conn, team_id, task_id, for_update=True)
             plan = decide_reassign_transition(row, reassign_input)
             if plan.action == "refuse":
-                conn.rollback()
+                self._finish_tx(conn, plan.tx)
                 assert plan.refusal_outcome is not None
                 raise CustodyDecideRefused(
                     plan.refusal_outcome,
@@ -4129,7 +4135,7 @@ class TeamCustodyRepository:
                     current_custody_token=plan.current_custody_token,
                 )
             if plan.action == "sequence_changed":
-                conn.rollback()
+                self._finish_tx(conn, plan.tx)
                 assert plan.current_custody_sequence is not None
                 raise CustodySequenceChanged(plan.current_custody_sequence)
             assert row is not None
@@ -4273,7 +4279,7 @@ class TeamCustodyRepository:
                     self.dialect,
                     {"outcome": "ok", "custody_token": plan.next_custody_token},
                 )
-            conn.commit()
+            self._finish_tx(conn, plan.tx)
             return CustodyDecideResult(
                 reply=reply,
                 record=updated,
