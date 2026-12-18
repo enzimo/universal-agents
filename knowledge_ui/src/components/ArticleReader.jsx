@@ -1,7 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import DOMPurify from "dompurify";
 import { renderMarkdownToSafeHtml } from "../markdown/reader.mjs";
-import { renderCoverSvg, stripFrontMatter } from "../visual_language/index.mjs";
+import {
+  isSavedAskPage,
+  parseAskConversationFrontMatter,
+  renderCoverSvg,
+  stripFrontMatter,
+} from "../visual_language/index.mjs";
 import { formatEditorName, formatLocalTime } from "../workspace/preferences.mjs";
 import {
   enhanceWikilinkSpans,
@@ -80,6 +85,15 @@ export function ArticleReader({
     setHoverCard(null);
     setSelectionBar(null);
   }, [page?.space, page?.page, page?.revision, page?.shown_revision]);
+
+  const parsedAsk = useMemo(
+    () =>
+      page
+        ? parseAskConversationFrontMatter(page.body || "")
+        : { isSavedAsk: false, meta: null, error: null },
+    [page],
+  );
+  const isSavedAsk = Boolean(page && (parsedAsk.isSavedAsk || isSavedAskPage(page)));
 
   const rendered = useMemo(() => {
     if (!page) {
@@ -386,12 +400,24 @@ export function ArticleReader({
         </div>
       ) : null}
 
+      {isSavedAsk ? (
+        <div className="kb-banner kb-banner-saved-ask" role="status" data-testid="saved-ask-banner">
+          <span>
+            <strong>Saved Ask conversation</strong> — Read-only personal record. You can archive it or start a new Ask conversation about it.
+          </span>
+        </div>
+      ) : null}
+
       {isArchived ? (
         <div className="kb-banner kb-banner-warn" role="status">
           <span>
-            {isHistorical
-              ? "This page is archived. View the current revision to restore it."
-              : "This page is archived. Restore it to make edits again."}
+            {isSavedAsk
+              ? isHistorical
+                ? "This saved Ask conversation is archived. View the current revision to restore it."
+                : "This saved Ask conversation is archived. Restore it to return it to your active saved conversations (it stays read-only)."
+              : isHistorical
+                ? "This page is archived. View the current revision to restore it."
+                : "This page is archived. Restore it to make edits again."}
           </span>
           {!isHistorical ? (
             <button
@@ -420,21 +446,23 @@ export function ArticleReader({
             >
               View current
             </button>
-            <button
-              type="button"
-              className="kb-btn kb-btn-danger kb-btn-sm"
-              disabled={actionBusy}
-              onClick={() => {
-                if (!confirmRevert) {
-                  setConfirmRevert(true);
-                  return;
-                }
-                setConfirmRevert(false);
-                onRevertToShown(page.shown_revision);
-              }}
-            >
-              {confirmRevert ? "Click again to revert" : "Revert to this revision"}
-            </button>
+            {!isSavedAsk ? (
+              <button
+                type="button"
+                className="kb-btn kb-btn-danger kb-btn-sm"
+                disabled={actionBusy}
+                onClick={() => {
+                  if (!confirmRevert) {
+                    setConfirmRevert(true);
+                    return;
+                  }
+                  setConfirmRevert(false);
+                  onRevertToShown(page.shown_revision);
+                }}
+              >
+                {confirmRevert ? "Click again to revert" : "Revert to this revision"}
+              </button>
+            ) : null}
           </div>
         </div>
       ) : null}
@@ -465,7 +493,7 @@ export function ArticleReader({
             {page.title || page.page}
           </h1>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-            {!isArchived && !isHistorical ? (
+            {!isSavedAsk && !isArchived && !isHistorical ? (
               <button
                 type="button"
                 className="kb-btn kb-btn-primary kb-btn-sm"
@@ -475,15 +503,17 @@ export function ArticleReader({
                 Edit
               </button>
             ) : null}
-            <button
-              type="button"
-              className={`kb-btn kb-btn-sm${designOpen ? " is-active" : ""}`}
-              aria-pressed={designOpen}
-              onClick={onToggleDesign}
-              data-testid="design-panel-btn"
-            >
-              Design
-            </button>
+            {!isSavedAsk ? (
+              <button
+                type="button"
+                className={`kb-btn kb-btn-sm${designOpen ? " is-active" : ""}`}
+                aria-pressed={designOpen}
+                onClick={onToggleDesign}
+                data-testid="design-panel-btn"
+              >
+                Design
+              </button>
+            ) : null}
             <button
               type="button"
               className="kb-btn kb-btn-sm"
@@ -544,6 +574,181 @@ export function ArticleReader({
           </div>
         ) : null}
       </header>
+
+      {isSavedAsk ? (
+        <section
+          className="kb-saved-ask-panel"
+          aria-label="Saved Ask conversation details"
+          data-testid="saved-ask-meta-panel"
+        >
+          {parsedAsk.meta ? (
+            <dl className="kb-saved-ask-meta-grid">
+              {(parsedAsk.meta.startedAt || parsedAsk.meta.endedAt) ? (
+                <div className="kb-saved-ask-meta-row">
+                  <dt>Conversation time</dt>
+                  <dd>
+                    {parsedAsk.meta.startedAt ? (
+                      <time dateTime={parsedAsk.meta.startedAt}>
+                        {formatLocalTime(parsedAsk.meta.startedAt)}
+                      </time>
+                    ) : null}
+                    {parsedAsk.meta.startedAt &&
+                    parsedAsk.meta.endedAt &&
+                    formatLocalTime(parsedAsk.meta.startedAt) !==
+                      formatLocalTime(parsedAsk.meta.endedAt) ? (
+                      <>
+                        {" — "}
+                        <time dateTime={parsedAsk.meta.endedAt}>
+                          {formatLocalTime(parsedAsk.meta.endedAt)}
+                        </time>
+                      </>
+                    ) : !parsedAsk.meta.startedAt && parsedAsk.meta.endedAt ? (
+                      <time dateTime={parsedAsk.meta.endedAt}>
+                        {formatLocalTime(parsedAsk.meta.endedAt)}
+                      </time>
+                    ) : null}
+                  </dd>
+                </div>
+              ) : null}
+
+              {parsedAsk.meta.messageCount ? (
+                <div className="kb-saved-ask-meta-row">
+                  <dt>Messages</dt>
+                  <dd>
+                    {parsedAsk.meta.messageCount}{" "}
+                    {parsedAsk.meta.messageCount === 1 ? "message" : "messages"}
+                  </dd>
+                </div>
+              ) : null}
+
+              {parsedAsk.meta.lastPage ? (
+                <div className="kb-saved-ask-meta-row">
+                  <dt>Most recent page</dt>
+                  <dd>
+                    <button
+                      type="button"
+                      className="kb-saved-ask-link-chip"
+                      data-testid="saved-ask-last-page-link"
+                      onClick={() =>
+                        onOpenPage(parsedAsk.meta.lastPage.space, parsedAsk.meta.lastPage.page)
+                      }
+                    >
+                      {parsedAsk.meta.lastPage.title}
+                      <span className="kb-saved-ask-link-rev">
+                        r{parsedAsk.meta.lastPage.revision}
+                      </span>
+                    </button>
+                  </dd>
+                </div>
+              ) : null}
+
+              {parsedAsk.meta.pages.length > 0 ? (
+                <div className="kb-saved-ask-meta-row">
+                  <dt>Pages asked from</dt>
+                  <dd className="kb-saved-ask-chip-list">
+                    {parsedAsk.meta.pages.map(item => (
+                      <button
+                        key={item.ref}
+                        type="button"
+                        className="kb-saved-ask-link-chip"
+                        data-testid="saved-ask-page-link"
+                        onClick={() => onOpenPage(item.space, item.page)}
+                      >
+                        {item.ref}
+                      </button>
+                    ))}
+                    {parsedAsk.meta.pagesOmitted > 0 ? (
+                      <span className="kb-brand-sub">
+                        +{parsedAsk.meta.pagesOmitted} more
+                      </span>
+                    ) : null}
+                  </dd>
+                </div>
+              ) : null}
+
+              {parsedAsk.meta.proposals.length > 0 ? (
+                <div className="kb-saved-ask-meta-row">
+                  <dt>Proposals created</dt>
+                  <dd className="kb-saved-ask-chip-list">
+                    {parsedAsk.meta.proposals.map(prop => (
+                      <button
+                        key={prop.id}
+                        type="button"
+                        className="kb-saved-ask-link-chip"
+                        data-testid="saved-ask-proposal-link"
+                        onClick={() =>
+                          prop.page
+                            ? onOpenPage(prop.page.space, prop.page.page)
+                            : onOpenProposals?.()
+                        }
+                      >
+                        {prop.title || prop.id}
+                        {prop.page ? (
+                          <span className="kb-saved-ask-link-rev">{prop.page.ref}</span>
+                        ) : null}
+                      </button>
+                    ))}
+                    {parsedAsk.meta.proposalsOmitted > 0 ? (
+                      <span className="kb-brand-sub">
+                        +{parsedAsk.meta.proposalsOmitted} more
+                      </span>
+                    ) : null}
+                  </dd>
+                </div>
+              ) : null}
+
+              {parsedAsk.meta.threadName ? (
+                <div className="kb-saved-ask-meta-row">
+                  <dt>Web Chat thread</dt>
+                  <dd>{parsedAsk.meta.threadName}</dd>
+                </div>
+              ) : null}
+
+              {parsedAsk.meta.part && parsedAsk.meta.partCount ? (
+                <div className="kb-saved-ask-meta-row">
+                  <dt>Parts</dt>
+                  <dd className="kb-saved-ask-chip-list">
+                    <span data-testid="saved-ask-part-label">
+                      Part {parsedAsk.meta.part} of {parsedAsk.meta.partCount}
+                    </span>
+                    {parsedAsk.meta.previousPart ? (
+                      <button
+                        type="button"
+                        className="kb-btn kb-btn-sm"
+                        data-testid="saved-ask-prev-part"
+                        onClick={() =>
+                          onOpenPage(
+                            parsedAsk.meta.previousPart.space,
+                            parsedAsk.meta.previousPart.page,
+                          )
+                        }
+                      >
+                        ← Previous part
+                      </button>
+                    ) : null}
+                    {parsedAsk.meta.nextPart ? (
+                      <button
+                        type="button"
+                        className="kb-btn kb-btn-sm"
+                        data-testid="saved-ask-next-part"
+                        onClick={() =>
+                          onOpenPage(parsedAsk.meta.nextPart.space, parsedAsk.meta.nextPart.page)
+                        }
+                      >
+                        Next part →
+                      </button>
+                    ) : null}
+                  </dd>
+                </div>
+              ) : null}
+            </dl>
+          ) : (
+            <p className="kb-brand-sub" style={{ margin: 0 }}>
+              Some conversation details could not be read; this saved conversation remains read-only.
+            </p>
+          )}
+        </section>
+      ) : null}
 
       <div
         ref={bodyRef}
@@ -630,6 +835,7 @@ export function ArticleReader({
         )}
       </section>
 
+      {(!isSavedAsk || (Array.isArray(page.open_notes) && page.open_notes.length > 0)) ? (
       <section className="kb-section" aria-label="Open notes">
         <h2 style={{ fontSize: "1.05rem", margin: "0 0 10px" }}>
           Open notes ({Array.isArray(page.open_notes) ? page.open_notes.length : 0})
@@ -647,7 +853,7 @@ export function ArticleReader({
           <p className="kb-brand-sub">No open notes on this page.</p>
         )}
 
-        {!isArchived && !isHistorical ? (
+        {!isSavedAsk && !isArchived && !isHistorical ? (
           <form
             style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 8 }}
             onSubmit={e => {
@@ -696,6 +902,7 @@ export function ArticleReader({
           </form>
         ) : null}
       </section>
+      ) : null}
     </article>
   );
 }

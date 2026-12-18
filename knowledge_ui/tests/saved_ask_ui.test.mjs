@@ -1,0 +1,490 @@
+import assert from "node:assert/strict";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import createDOMPurify from "dompurify";
+import { JSDOM } from "jsdom";
+import React, { act } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createServer as createViteServer } from "vite";
+
+import { THREAD_SAVED_NOTICE } from "../src/api/session.mjs";
+
+const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const UI_DIR = path.resolve(TESTS_DIR, "..");
+
+const { window: purifyWindow } = new JSDOM("");
+const dompurify = createDOMPurify(purifyWindow);
+
+const SAMPLE_SAVED_ASK_BODY = [
+  "---",
+  "ask_conversation:",
+  "  thread_id: thread_01",
+  "  conversation_id: conv_01",
+  '  started_at: "2026-12-18T01:00:00Z"',
+  '  ended_at: "2026-12-18T01:15:00Z"',
+  "  message_count: 4",
+  '  thread_name: "Ask · Knowledge · Alice"',
+  "  last_page:",
+  '    link: "[[team/release-process]]"',
+  "    revision: 4",
+  '    title: "Release process"',
+  '  pages: ["[[team/home]]", "[[team/release-process]]"]',
+  "  proposals:",
+  '    - { id: "kb_contrib_1", page: "[[team/release-process]]", title: "Release process" }',
+  "  part: 1",
+  "  part_count: 2",
+  '  next_part: "[[personal/ask-20261218-0100-latency-abcdef-part-2]]"',
+  "---",
+  "",
+  "## You · 2026-12-18 01:00 UTC",
+  "",
+  "What is the release checklist?",
+  "",
+  "## Team lead · 2026-12-18 01:01 UTC",
+  "",
+  "See [[team/release-process|Release process]].",
+].join("\n");
+
+async function loadUiComponents() {
+  const vite = await createViteServer({
+    root: UI_DIR,
+    logLevel: "silent",
+    server: { middlewareMode: true, hmr: false, ws: false },
+    appType: "custom",
+    optimizeDeps: { noDiscovery: true },
+  });
+  const [{ ArticleReader }, { AskWindow }, { RevisionDiffView }] = await Promise.all([
+    vite.ssrLoadModule("/src/components/ArticleReader.jsx"),
+    vite.ssrLoadModule("/src/components/AskWindow.jsx"),
+    vite.ssrLoadModule("/src/components/RevisionDiffView.jsx"),
+  ]);
+  return { vite, ArticleReader, AskWindow, RevisionDiffView };
+}
+
+function installJsdomGlobals() {
+  const dom = new JSDOM("<!doctype html><html><body><div id=\"root\"></div></body></html>", {
+    url: "http://127.0.0.1/knowledge",
+  });
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    navigator: globalThis.navigator,
+    HTMLElement: globalThis.HTMLElement,
+    Node: globalThis.Node,
+    Event: globalThis.Event,
+    MouseEvent: globalThis.MouseEvent,
+    CustomEvent: globalThis.CustomEvent,
+    IS_REACT_ACT_ENVIRONMENT: globalThis.IS_REACT_ACT_ENVIRONMENT,
+  };
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  Object.defineProperty(globalThis, "navigator", {
+    value: dom.window.navigator,
+    configurable: true,
+  });
+  globalThis.HTMLElement = dom.window.HTMLElement;
+  globalThis.Node = dom.window.Node;
+  globalThis.Event = dom.window.Event;
+  globalThis.MouseEvent = dom.window.MouseEvent;
+  globalThis.CustomEvent = dom.window.CustomEvent;
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+  return {
+    dom,
+    cleanup() {
+      for (const [k, v] of Object.entries(prev)) {
+        if (k === "navigator") {
+          Object.defineProperty(globalThis, "navigator", { value: v, configurable: true });
+        } else if (v === undefined) {
+          delete globalThis[k];
+        } else {
+          globalThis[k] = v;
+        }
+      }
+      dom.window.close();
+    },
+  };
+}
+
+function setReactTextareaValue(textarea, value) {
+  const proto = textarea.ownerDocument.defaultView.HTMLTextAreaElement.prototype;
+  const setter = Object.getOwnPropertyDescriptor(proto, "value").set;
+  setter.call(textarea, value);
+  textarea.dispatchEvent(new textarea.ownerDocument.defaultView.Event("input", { bubbles: true }));
+}
+
+test("ArticleReader renders saved-Ask banner + metadata panel, hides Edit/Design/Revert/notes, and keeps Archive/Restore (A6, C05)", async () => {
+  const { vite, ArticleReader, RevisionDiffView } = await loadUiComponents();
+  try {
+    const activePage = {
+      space: "personal",
+      page: "ask-20261218-0100-latency-abcdef",
+      title: "What is the release checklist?",
+      page_type: "reference",
+      summary: "Saved Ask conversation (4 messages).",
+      tags: ["ask-conversation"],
+      status: "active",
+      revision: 1,
+      body: SAMPLE_SAVED_ASK_BODY,
+      updated_at_utc: "2026-12-18T01:15:00Z",
+      last_editor: { kind: "person", label: "You" },
+      links: [],
+      backlinks: [],
+      open_notes: [],
+    };
+    const activeHtml = renderToStaticMarkup(
+      React.createElement(ArticleReader, {
+        page: activePage,
+        apiClient: {},
+        previewCacheRef: { current: new Map() },
+        onOpenPage: () => {},
+        onCreateMissingPage: () => {},
+        onEdit: () => {},
+        onToggleDesign: () => {},
+        onOpenHistory: () => {},
+        onArchive: () => {},
+        onRestore: () => {},
+        onRevertToShown: () => {},
+        onRefresh: () => {},
+        onOpenProposals: () => {},
+        dompurify,
+      }),
+    );
+
+    assert.match(activeHtml, /data-testid="saved-ask-banner"/);
+    assert.match(activeHtml, /Saved Ask conversation/);
+    assert.match(activeHtml, /data-testid="saved-ask-meta-panel"/);
+    assert.match(activeHtml, /4 messages/);
+    assert.match(activeHtml, /data-testid="saved-ask-last-page-link"/);
+    assert.match(activeHtml, /Release process/);
+    assert.match(activeHtml, /r4/);
+    assert.match(activeHtml, /Ask · Knowledge · Alice/);
+    assert.match(activeHtml, /Part 1 of 2/);
+    assert.match(activeHtml, /data-testid="saved-ask-next-part"/);
+    assert.match(activeHtml, /data-testid="saved-ask-proposal-link"/);
+    // Raw ISO timestamp must not appear as visible text (kept only in <time dateTime="...">).
+    assert.doesNotMatch(activeHtml, />2026-12-18T01:00:00Z</);
+    // Edit, Design, and Add-note form must be hidden; Archive and History stay visible.
+    assert.doesNotMatch(activeHtml, /data-testid="edit-page-btn"/);
+    assert.doesNotMatch(activeHtml, /data-testid="design-panel-btn"/);
+    assert.doesNotMatch(activeHtml, /Add an open note/);
+    assert.match(activeHtml, /data-testid="archive-page-btn"/);
+    assert.match(activeHtml, /data-testid="history-btn"/);
+
+    // Archived saved Ask page keeps Restore with read-only wording and still hides Edit/Design.
+    const archivedHtml = renderToStaticMarkup(
+      React.createElement(ArticleReader, {
+        page: { ...activePage, status: "archived" },
+        apiClient: {},
+        previewCacheRef: { current: new Map() },
+        onOpenPage: () => {},
+        onCreateMissingPage: () => {},
+        onEdit: () => {},
+        onToggleDesign: () => {},
+        onOpenHistory: () => {},
+        onArchive: () => {},
+        onRestore: () => {},
+        onRevertToShown: () => {},
+        onRefresh: () => {},
+        onOpenProposals: () => {},
+        dompurify,
+      }),
+    );
+    assert.match(archivedHtml, /data-testid="restore-page-btn"/);
+    assert.match(archivedHtml, /stays read-only/);
+    assert.doesNotMatch(archivedHtml, /make edits again/);
+    assert.doesNotMatch(archivedHtml, /data-testid="edit-page-btn"/);
+    assert.doesNotMatch(archivedHtml, /data-testid="design-panel-btn"/);
+
+    // Historical saved Ask page hides Revert to this revision.
+    const historicalHtml = renderToStaticMarkup(
+      React.createElement(ArticleReader, {
+        page: { ...activePage, revision: 2, shown_revision: 1 },
+        apiClient: {},
+        previewCacheRef: { current: new Map() },
+        onOpenPage: () => {},
+        onCreateMissingPage: () => {},
+        onEdit: () => {},
+        onToggleDesign: () => {},
+        onOpenHistory: () => {},
+        onArchive: () => {},
+        onRestore: () => {},
+        onRevertToShown: () => {},
+        onRefresh: () => {},
+        onOpenProposals: () => {},
+        dompurify,
+      }),
+    );
+    assert.doesNotMatch(historicalHtml, /Revert to this revision/);
+
+    // RevisionDiffView hides Revert on saved Ask pages.
+    const diffHtml = renderToStaticMarkup(
+      React.createElement(RevisionDiffView, {
+        page: { ...activePage, revision: 2 },
+        apiClient: {
+          readPage: async () => ({ page: activePage }),
+          pageHistory: async () => ({ revisions: [] }),
+        },
+        onClose: () => {},
+        onOpenRevision: () => {},
+        onRevert: () => {},
+        actionBusy: false,
+      }),
+    );
+    assert.doesNotMatch(diffHtml, />Revert</);
+  } finally {
+    await vite.close();
+  }
+});
+
+test("AskWindow New conversation, History list, busy disable, refusal preservation, and C12 thread_saved draft preservation (A6, C12)", async () => {
+  const env = installJsdomGlobals();
+  const { createRoot } = await import("react-dom/client");
+  const { vite, AskWindow } = await loadUiComponents();
+  const rootEl = env.dom.window.document.getElementById("root");
+  const root = createRoot(rootEl);
+
+  try {
+    let askKey = "ask-thread-1";
+    let startNewCalls = 0;
+    let startNewOutcome = "refuse";
+    let openedPages = [];
+    let savedNotifications = 0;
+    let sendMode = "thread_saved";
+
+    const apiClient = {
+      listContributions: async () => ({ contributions: [] }),
+      findAskSessionKey: async () => ({ sessionKey: askKey, eventCursor: "cur-1" }),
+      ensureAskSessionKey: async () => ({ sessionKey: askKey, eventCursor: "cur-1" }),
+      getAskSessionKey: () => askKey,
+      getAskMessages: async () => ({
+        status: "ok",
+        event_cursor: "cur-1",
+        messages: [
+          {
+            message_id: "m1",
+            session_sequence: 1,
+            role: "user",
+            content: "Original question",
+            knowledge_view_summary: {
+              page: "team/home",
+              revision: 1,
+              title: "Home",
+              section_heading: "Reliability targets",
+            },
+          },
+          {
+            message_id: "m2",
+            session_sequence: 2,
+            role: "assistant",
+            content: "Original answer",
+          },
+        ],
+      }),
+      getAskLiveProgress: async () => ({ active: false, steps: [] }),
+      subscribeAskEvents: () => ({ close() {} }),
+      sendAskMessage: async ({ message }) => {
+        if (sendMode === "thread_saved") {
+          askKey = "ask-thread-fresh-c12";
+          const err = new Error(THREAD_SAVED_NOTICE);
+          err.status = 409;
+          err.code = "thread_saved";
+          err.savedKnowledgePage = "personal/ask-20261218-0100-original-abcdef";
+          err.freshSession = { sessionKey: askKey };
+          throw err;
+        }
+        return {
+          status: "ok",
+          session_key: askKey,
+          event_cursor: "cur-3",
+          messages: [
+            { message_id: "m3", session_sequence: 1, role: "user", content: message },
+            { message_id: "m4", session_sequence: 2, role: "assistant", content: "Fresh reply" },
+          ],
+        };
+      },
+      startNewAskConversation: async () => {
+        startNewCalls += 1;
+        if (startNewOutcome === "refuse") {
+          const err = new Error("Wait for the current answer to finish before starting a new conversation.");
+          err.status = 409;
+          err.code = "request_open";
+          throw err;
+        }
+        askKey = "ask-thread-2";
+        return {
+          saved: true,
+          alreadySaved: false,
+          savedPage: "personal/ask-20261218-0100-original-abcdef",
+          savedPageSlug: "ask-20261218-0100-original-abcdef",
+          savedPageUrl: "/knowledge?space=personal&page=ask-20261218-0100-original-abcdef",
+          previousSessionKey: "ask-thread-1",
+          partCount: 1,
+          messageCount: 2,
+          redactedCount: 0,
+          sessionKey: askKey,
+          title: "Ask · Knowledge",
+          eventCursor: "cur-2",
+        };
+      },
+      listAskHistory: async () => ({
+        total: 1,
+        items: [
+          {
+            space: "personal",
+            page: "ask-20261218-0100-original-abcdef",
+            page_ref: "personal/ask-20261218-0100-original-abcdef",
+            url: "/knowledge?space=personal&page=ask-20261218-0100-original-abcdef",
+            title: "Original question",
+            started_at: "2026-12-18T01:00:00Z",
+            ended_at: "2026-12-18T01:02:00Z",
+            updated_at_utc: "2026-12-18T01:02:00Z",
+            message_count: 2,
+            part: null,
+            part_count: null,
+            last_page_title: "Home",
+          },
+        ],
+      }),
+    };
+
+    await act(async () => {
+      root.render(
+        React.createElement(AskWindow, {
+          mode: "open",
+          page: { space: "team", page: "home", title: "Home", revision: 1 },
+          activeArticleRead: true,
+          shareView: true,
+          apiClient,
+          onOpen: () => {},
+          onMinimize: () => {},
+          onClose: () => {},
+          onToggleDock: () => {},
+          onToggleShareView: () => {},
+          onTogglePinSection: () => {},
+          onClearSelection: () => {},
+          onNavigateCitation: () => true,
+          onOpenPage: (space, slug) => openedPages.push(`${space}/${slug}`),
+          onOpenProposals: () => {},
+          onSavedConversation: () => {
+            savedNotifications += 1;
+          },
+          dompurify,
+        }),
+      );
+    });
+
+    const doc = env.dom.window.document;
+    // Loaded history shows persisted A5 'Sent with' stamp from knowledge_view_summary.
+    assert.match(
+      doc.querySelector('[data-testid="ask-sent-stamp"]').textContent,
+      /Sent with team\/home r1 · Reliability targets/,
+    );
+
+    // Refused New conversation keeps the existing messages and shows an inline error.
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-new-conversation-btn"]').click();
+    });
+    assert.equal(startNewCalls, 1);
+    assert.match(
+      doc.querySelector('[data-testid="ask-error"]').textContent,
+      /Wait for the current answer to finish/,
+    );
+    assert.equal(doc.querySelectorAll('[data-testid="ask-msg-user"]').length, 1);
+
+    // Successful New conversation saves, clears timeline, shows saved notice with Open button.
+    startNewOutcome = "ok";
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-new-conversation-btn"]').click();
+    });
+    assert.equal(startNewCalls, 2);
+    assert.equal(savedNotifications, 1);
+    assert.equal(doc.querySelectorAll('[data-testid="ask-msg-user"]').length, 0);
+    assert.match(
+      doc.querySelector('[data-testid="ask-saved-notice"]').textContent,
+      /Conversation saved to your personal Knowledge Base/,
+    );
+
+    // History button opens saved conversations list; clicking opens the saved page.
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-history-btn"]').click();
+    });
+    const historyItem = doc.querySelector('[data-testid="ask-history-item"]');
+    assert.ok(historyItem, "Expected saved conversation row in History panel");
+    assert.match(historyItem.textContent, /Original question/);
+    assert.match(historyItem.textContent, /2 messages/);
+    await act(async () => {
+      historyItem.click();
+    });
+    assert.deepEqual(openedPages, ["personal/ask-20261218-0100-original-abcdef"]);
+    assert.equal(doc.querySelector('[data-testid="ask-history-panel"]'), null);
+
+    // C12: 409 thread_saved on send displays THREAD_SAVED_NOTICE AND keeps typed text in the box.
+    const textarea = doc.querySelector('[data-testid="ask-input"]');
+    await act(async () => {
+      setReactTextareaValue(textarea, "Please keep this typed question");
+    });
+    assert.equal(textarea.value, "Please keep this typed question");
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-send-btn"]').click();
+    });
+    assert.equal(
+      doc.querySelector('[data-testid="ask-error"]').textContent,
+      THREAD_SAVED_NOTICE,
+    );
+    assert.equal(
+      doc.querySelector('[data-testid="ask-input"]').value,
+      "Please keep this typed question",
+      "C12: typed text must stay in the Ask box after THREAD_SAVED_NOTICE refusal",
+    );
+
+    // Pressing Send again succeeds on the fresh thread.
+    sendMode = "ok";
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-send-btn"]').click();
+    });
+    assert.equal(doc.querySelector('[data-testid="ask-input"]').value, "");
+    assert.match(doc.querySelector('[data-testid="ask-msg-assistant"]').textContent, /Fresh reply/);
+
+    // New conversation button is disabled while Ask waits for a reply.
+    let releaseSlowSend = null;
+    apiClient.sendAskMessage = () =>
+      new Promise(resolve => {
+        releaseSlowSend = resolve;
+      });
+    await act(async () => {
+      setReactTextareaValue(doc.querySelector('[data-testid="ask-input"]'), "Waiting question");
+    });
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-send-btn"]').click();
+    });
+    assert.equal(
+      doc.querySelector('[data-testid="ask-new-conversation-btn"]').disabled,
+      true,
+      "New conversation must be disabled while Ask waits for a reply",
+    );
+    await act(async () => {
+      releaseSlowSend({
+        status: "ok",
+        session_key: askKey,
+        event_cursor: "cur-4",
+        messages: [
+          { message_id: "m5", session_sequence: 3, role: "user", content: "Waiting question" },
+          { message_id: "m6", session_sequence: 4, role: "assistant", content: "Done waiting" },
+        ],
+      });
+    });
+    assert.equal(
+      doc.querySelector('[data-testid="ask-new-conversation-btn"]').disabled,
+      false,
+      "New conversation re-enables once the answer arrives",
+    );
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    env.cleanup();
+    await vite.close();
+  }
+});

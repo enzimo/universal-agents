@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { isSavedAskPage } from "../visual_language/index.mjs";
 import { formatEditorName, formatLocalTime } from "../workspace/preferences.mjs";
 import { formatFailureMessage } from "../api/session.mjs";
 import { DiffBlock } from "./DiffBlock.jsx";
@@ -13,6 +14,7 @@ export function RevisionDiffView({
 }) {
   const isPageHistorical =
     Number(page.shown_revision || 0) > 0 && Number(page.shown_revision) !== Number(page.revision);
+  const isSavedAsk = isSavedAskPage(page);
 
   const [revisions, setRevisions] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -170,7 +172,7 @@ export function RevisionDiffView({
                       >
                         Read r{rev.revision}
                       </button>
-                      {!isCurrent ? (
+                      {!isCurrent && !isSavedAsk ? (
                         <button
                           type="button"
                           className={`kb-btn kb-btn-sm${confirmRev === rev.revision ? " kb-btn-danger" : ""}`}

@@ -75,6 +75,30 @@ export function isSettledSection(sectionId) {
   return SETTLED_SECTIONS.has(sectionId);
 }
 
+/**
+ * Extracts a plain human-readable error message from a gateway JSON response
+ * payload, supporting top-level `message`, nested `error.message`, and string
+ * `error` shapes without ever turning an object into `"[object Object]"`.
+ */
+export function errorTextFromPayload(payload) {
+  if (!payload || typeof payload !== "object") return "";
+  if (typeof payload.message === "string" && payload.message.trim()) {
+    return payload.message.trim();
+  }
+  if (
+    payload.error &&
+    typeof payload.error === "object" &&
+    typeof payload.error.message === "string" &&
+    payload.error.message.trim()
+  ) {
+    return payload.error.message.trim();
+  }
+  if (typeof payload.error === "string" && payload.error.trim()) {
+    return payload.error.trim();
+  }
+  return "";
+}
+
 // Curated theme-paired monogram badge colours: opaque deep-tinted fills with
 // light text in dark mode and soft pastel fills with deep dark text in light
 // mode, spread across 12 distinct hues (CIE76 Delta-E >= 10 between every pair

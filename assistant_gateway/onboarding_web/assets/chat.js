@@ -56,6 +56,7 @@ import {
   THREAD_PLACEMENT_ACTION,
   createSectionCollapse,
   defaultThread,
+  errorTextFromPayload,
   formatLiveClaims,
   formatThreadAge,
   formatThreadAgeWords,
@@ -1220,12 +1221,17 @@ function renderSavedThreadState() {
         : "";
     }
     if (bannerLink) {
-      if (url) {
+      if (saved && url) {
         bannerLink.setAttribute("href", url);
         bannerLink.hidden = false;
-      } else {
+      } else if (saved) {
         bannerLink.setAttribute("href", "/knowledge");
-        bannerLink.hidden = !saved;
+        bannerLink.hidden = false;
+      } else {
+        if (typeof bannerLink.removeAttribute === "function") {
+          bannerLink.removeAttribute("href");
+        }
+        bannerLink.hidden = true;
       }
     }
     var form = sharedState.messageForm;
@@ -1388,11 +1394,7 @@ function saveParallelSetting(thread, value) {
         } catch (error) {
           payload = {};
         }
-        var parallelErrorText = (typeof payload.message === "string" && payload.message.trim())
-          || (payload.error && typeof payload.error === "object" && typeof payload.error.message === "string" && payload.error.message.trim())
-          || (typeof payload.error === "string" && payload.error.trim())
-          || "";
-        throw new Error(parallelErrorText || body || response.statusText || "Try again.");
+        throw new Error(errorTextFromPayload(payload) || body || response.statusText || "Try again.");
       });
     }).catch(function (error) {
       if (current()) {
@@ -1819,11 +1821,7 @@ function parseApiResponse(response, fallbackMessage, requireCurrentRequest) {
       if (requireCurrentRequest) requireCurrentRequest();
       if (!response.ok) {
         authentication.handleUnauthorizedResponse(response);
-        var apiErrorText = (typeof payload.message === "string" && payload.message.trim())
-          || (payload.error && typeof payload.error === "object" && typeof payload.error.message === "string" && payload.error.message.trim())
-          || (typeof payload.error === "string" && payload.error.trim())
-          || "";
-        throw new Error(apiErrorText || response.statusText || fallbackMessage);
+        throw new Error(errorTextFromPayload(payload) || response.statusText || fallbackMessage);
       }
       return payload;
     });
@@ -2979,12 +2977,7 @@ function refusalReason(text) {
     if (reason.charAt(0) === "{") {
       try {
         var payload = JSON.parse(reason);
-        reason = String(
-          (typeof payload.message === "string" && payload.message.trim())
-          || (payload.error && typeof payload.error === "object" && typeof payload.error.message === "string" && payload.error.message.trim())
-          || (typeof payload.error === "string" && payload.error.trim())
-          || ""
-        );
+        reason = errorTextFromPayload(payload);
       } catch (error) {
         reason = "";
       }
@@ -3045,11 +3038,7 @@ function persistThreadAlias(thread) {
           payload = {};
         }
         if (!response.ok) {
-          var renameErrorText = (typeof payload.message === "string" && payload.message.trim())
-            || (payload.error && typeof payload.error === "object" && typeof payload.error.message === "string" && payload.error.message.trim())
-            || (typeof payload.error === "string" && payload.error.trim())
-            || "";
-          throw new Error(renameErrorText || body || response.statusText || "Rename failed.");
+          throw new Error(errorTextFromPayload(payload) || body || response.statusText || "Rename failed.");
         }
         return payload;
       });
@@ -4126,10 +4115,7 @@ function sendMessage(content, options) {
         if (!current()) return null;
         if (!response.ok) {
           authentication.handleUnauthorizedResponse(response);
-          var sendErrorText = (typeof payload.message === "string" && payload.message.trim())
-            || (payload.error && typeof payload.error === "object" && typeof payload.error.message === "string" && payload.error.message.trim())
-            || (typeof payload.error === "string" && payload.error.trim())
-            || "";
+          var sendErrorText = errorTextFromPayload(payload);
           if (response.status === 409 && payload.code === "thread_saved") {
             applySavedAskState(thread, payload.saved_knowledge_page, payload.saved_knowledge_url);
             fetchSessions({ fresh: true });

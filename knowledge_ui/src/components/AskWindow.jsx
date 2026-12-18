@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import DOMPurify from "dompurify";
-import { formatFailureMessage } from "../api/session.mjs";
+import { THREAD_SAVED_NOTICE, formatFailureMessage } from "../api/session.mjs";
+import { formatLocalTime } from "../workspace/preferences.mjs";
 import {
   ASK_QUICK_ACTIONS,
   clampFloatingWindowPosition,
@@ -32,6 +33,21 @@ function safeDecode(value) {
 function getDocumentVisible() {
   if (typeof document === "undefined") return true;
   return document.visibilityState !== "hidden";
+}
+
+function extractPersonalPageSlug(pageRef) {
+  const cleaned = String(pageRef || "").trim();
+  if (!cleaned) return "";
+  if (cleaned.startsWith("personal/")) {
+    return cleaned.slice("personal/".length).trim();
+  }
+  return "";
+}
+
+function formatMessageCountLabel(count) {
+  const num = Number(count || 0);
+  if (!Number.isFinite(num) || num <= 0) return "";
+  return `${num} ${num === 1 ? "message" : "messages"}`;
 }
 
 function AssistantMessageBody({
@@ -178,14 +194,22 @@ export function AskWindow({
   onOpenPage,
   onOpenProposals,
   onProposalsCountChanged,
+  onSavedConversation,
   dompurify = DOMPurify,
 }) {
   const [timeline, setTimeline] = useState([]);
   const [draft, setDraft] = useState("");
   const [preparingSend, setPreparingSend] = useState(false);
   const [expectingReply, setExpectingReply] = useState(false);
+  const [startingNewConversation, setStartingNewConversation] = useState(false);
   const [streamReconnectNonce, setStreamReconnectNonce] = useState(0);
   const [askError, setAskError] = useState("");
+  const [askNotice, setAskNotice] = useState(null); // { message, savedPageSlug }
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  const [historyItems, setHistoryItems] = useState([]);
+  const [historyTotal, setHistoryTotal] = useState(0);
   const [showSentPreview, setShowSentPreview] = useState(false);
   const [liveProgress, setLiveProgress] = useState(null);
   const [pageVisible, setPageVisible] = useState(getDocumentVisible);
@@ -197,6 +221,8 @@ export function AskWindow({
   const logRef = useRef(null);
   const inputRef = useRef(null);
   const dragStateRef = useRef(null);
+  const historyAbortRef = useRef(null);
+  const mountedRef = useRef(true);
   const cursorRef = useRef("");
   const askSessionKeyRef = useRef("");
   const historyLoadedRef = useRef(false);
@@ -216,6 +242,14 @@ export function AskWindow({
   expectingReplyRef.current = expectingReply;
   liveProgressRef.current = liveProgress;
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      historyAbortRef.current?.abort();
+    };
+  }, []);
+
   const recordSeenMessages = useCallback(messages => {
     if (!Array.isArray(messages)) return;
     for (const msg of messages) {
@@ -228,6 +262,127 @@ export function AskWindow({
       }
     }
   }, []);
+
+  const resetToFreshConversation = useCallback(
+    ({ nextSessionKey = "", messages = [], notice = null } = {}) => {
+      askSessionKeyRef.current = String(nextSessionKey || "").trim();
+      knownMessageIdsRef.current.clear();
+      maxSeenSeqRef.current = 0;
+      waitingAfterSequenceRef.current = 0;
+      sentViewsByClientIdRef.current.clear();
+      sentViewsByMessageIdRef.current.clear();
+      setExpectingReply(false);
+      setLiveProgress(null);
+      if (Array.isArray(messages) && messages.length > 0) {
+        recordSeenMessages(messages);
+        setTimeline(
+          mergeAskTimeline([], messages, {
+            sentViewsByClientId: sentViewsByClientIdRef.current,
+            sentViewsByMessageId: sentViewsByMessageIdRef.current,
+          }),
+        );
+      } else {
+        setTimeline([]);
+      }
+      setAskNotice(notice);
+    },
+    [recordSeenMessages],
+  );
+
+  const loadAskHistory = useCallback(async () => {
+    historyAbortRef.current?.abort();
+    const ac = new AbortController();
+    historyAbortRef.current = ac;
+    setHistoryLoading(true);
+    setHistoryError("");
+    try {
+      const res = await apiClient.listAskHistory({ signal: ac.signal });
+      if (ac.signal.aborted || !mountedRef.current) return;
+      const items = Array.isArray(res?.items) ? res.items.slice(0, 25) : [];
+      setHistoryItems(items);
+      setHistoryTotal(Number(res?.total ?? items.length) || 0);
+    } catch (err) {
+      if (ac.signal.aborted || err?.name === "AbortError" || !mountedRef.current) return;
+      setHistoryError(formatFailureMessage(err, "Could not load saved Ask conversations."));
+    } finally {
+      if (!ac.signal.aborted && mountedRef.current) {
+        setHistoryLoading(false);
+      }
+    }
+  }, [apiClient]);
+
+  const handleToggleHistory = useCallback(() => {
+    setHistoryOpen(prev => {
+      const next = !prev;
+      if (next) {
+        loadAskHistory();
+      } else {
+        historyAbortRef.current?.abort();
+      }
+      return next;
+    });
+  }, [loadAskHistory]);
+
+  const handleNewConversation = useCallback(async () => {
+    if (preparingSend || expectingReply || startingNewConversation) return;
+    setHistoryOpen(false);
+    historyAbortRef.current?.abort();
+    setStartingNewConversation(true);
+    setAskError("");
+    setAskNotice(null);
+    try {
+      const currentKey = askSessionKeyRef.current || apiClient.getAskSessionKey() || "";
+      const res = await apiClient.startNewAskConversation({ sessionKey: currentKey });
+      if (!mountedRef.current) return;
+      if (res?.eventCursor) {
+        cursorRef.current = String(res.eventCursor);
+      }
+      const savedSlug =
+        String(res?.savedPageSlug || "").trim() || extractPersonalPageSlug(res?.savedPage);
+      let notice;
+      if (res?.saved) {
+        const partsNote = res.partCount > 1 ? ` (${res.partCount} parts)` : "";
+        const redactedNote =
+          res.redactedCount > 0
+            ? ` ${res.redactedCount} sensitive ${res.redactedCount === 1 ? "message was" : "messages were"} replaced by a note.`
+            : "";
+        notice = {
+          message: `Conversation saved to your personal Knowledge Base${partsNote}.${redactedNote}`,
+          savedPageSlug: savedSlug,
+        };
+      } else {
+        notice = {
+          message: "Started a fresh Ask conversation.",
+          savedPageSlug: "",
+        };
+      }
+      resetToFreshConversation({
+        nextSessionKey: res?.sessionKey || apiClient.getAskSessionKey() || "",
+        messages: [],
+        notice,
+      });
+      onSavedConversation?.(res);
+      if (historyOpen) {
+        loadAskHistory();
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setAskError(formatFailureMessage(err, "Could not start a new Ask conversation."));
+    } finally {
+      if (mountedRef.current) {
+        setStartingNewConversation(false);
+      }
+    }
+  }, [
+    preparingSend,
+    expectingReply,
+    startingNewConversation,
+    apiClient,
+    resetToFreshConversation,
+    onSavedConversation,
+    historyOpen,
+    loadAskHistory,
+  ]);
 
   const isOpen = mode === "open";
   const isMinimized = mode === "minimized";
@@ -304,6 +459,8 @@ export function AskWindow({
   useEffect(() => {
     if (mode === "closed") {
       historyLoadedRef.current = false;
+      setHistoryOpen(false);
+      historyAbortRef.current?.abort();
       return undefined;
     }
     if (!isOpen) return undefined;
@@ -330,6 +487,20 @@ export function AskWindow({
           if (history?.event_cursor) {
             cursorRef.current = history.event_cursor;
           }
+          if (history?.thread_saved) {
+            const savedSlug = extractPersonalPageSlug(history.saved_knowledge_page);
+            resetToFreshConversation({
+              nextSessionKey: apiClient.getAskSessionKey() || "",
+              messages: Array.isArray(history.messages) ? history.messages : [],
+              notice: {
+                message:
+                  "Your previous Ask conversation was saved. You are now in a fresh conversation.",
+                savedPageSlug: savedSlug,
+              },
+            });
+            onSavedConversation?.();
+            return;
+          }
           if (Array.isArray(history?.messages) && history.messages.length > 0) {
             recordSeenMessages(history.messages);
             setTimeline(prev =>
@@ -354,7 +525,15 @@ export function AskWindow({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, mode, apiClient, captureBaselineProposals, recordSeenMessages]);
+  }, [
+    isOpen,
+    mode,
+    apiClient,
+    captureBaselineProposals,
+    recordSeenMessages,
+    resetToFreshConversation,
+    onSavedConversation,
+  ]);
 
   // Focus composer when opening Ask, and focus the minimized pill when minimizing (F10).
   useEffect(() => {
@@ -456,6 +635,20 @@ export function AskWindow({
         if (res?.event_cursor) {
           cursorRef.current = String(res.event_cursor);
         }
+        if (res?.thread_saved) {
+          const savedSlug = extractPersonalPageSlug(res.saved_knowledge_page);
+          resetToFreshConversation({
+            nextSessionKey: apiClient.getAskSessionKey() || "",
+            messages: Array.isArray(res.messages) ? res.messages : [],
+            notice: {
+              message:
+                "Your previous Ask conversation was saved. You are now in a fresh conversation.",
+              savedPageSlug: savedSlug,
+            },
+          });
+          onSavedConversation?.();
+          return true;
+        }
         if (Array.isArray(res?.messages) && res.messages.length > 0) {
           return applyIncomingMessages(res.messages);
         }
@@ -475,6 +668,28 @@ export function AskWindow({
         if (Array.isArray(payload?.messages)) {
           applyIncomingMessages(payload.messages);
         }
+      },
+      onThreadSaved: info => {
+        if (!active) return;
+        const savedSlug = extractPersonalPageSlug(info?.savedKnowledgePage);
+        resetToFreshConversation({
+          nextSessionKey: "",
+          messages: [],
+          notice: {
+            message:
+              "This Ask conversation was saved in another tab. You are now in a fresh conversation.",
+            savedPageSlug: savedSlug,
+          },
+        });
+        onSavedConversation?.();
+        apiClient
+          .findAskSessionKey()
+          .then(found => {
+            if (active && found?.sessionKey) {
+              askSessionKeyRef.current = found.sessionKey;
+            }
+          })
+          .catch(() => {});
       },
       onCursorReset: async payload => {
         if (!active) return;
@@ -516,15 +731,23 @@ export function AskWindow({
       clearInterval(progressTimer);
       subscription?.close?.();
     };
-  }, [streamShouldBeOpen, streamReconnectNonce, apiClient, applyIncomingMessages]);
+  }, [
+    streamShouldBeOpen,
+    streamReconnectNonce,
+    apiClient,
+    applyIncomingMessages,
+    resetToFreshConversation,
+    onSavedConversation,
+  ]);
 
   async function handleSend(
     rawText,
     { reuseClientRequestId = "", reuseKnowledgeView = undefined } = {},
   ) {
     const text = String(rawText ?? "").trim();
-    if (!text || preparingSend) return;
+    if (!text || preparingSend || startingNewConversation) return;
     setAskError("");
+    setAskNotice(null);
     setPreparingSend(true);
     if (!reuseClientRequestId) {
       setDraft("");
@@ -663,7 +886,30 @@ export function AskWindow({
         setExpectingReply(true);
       }
     } catch (err) {
-      if (isDefinitePreAcceptanceRefusal(err)) {
+      const errCode = String(err?.code || err?.payload?.code || "").trim();
+      if (err?.status === 409 && errCode === "thread_saved") {
+        // C12: Switch to the fresh thread, show the plain notice, and always
+        // keep the typed question in the composer so the person can resend.
+        const savedSlug = extractPersonalPageSlug(
+          err?.savedKnowledgePage || err?.payload?.saved_knowledge_page,
+        );
+        resetToFreshConversation({
+          nextSessionKey: err?.freshSession?.sessionKey || apiClient.getAskSessionKey() || "",
+          messages: [],
+          notice: savedSlug
+            ? {
+                message: "Your previous Ask conversation was saved.",
+                savedPageSlug: savedSlug,
+              }
+            : null,
+        });
+        setDraft(prev => (prev ? prev : text));
+        setAskError(err?.message || THREAD_SAVED_NOTICE);
+        onSavedConversation?.();
+        if (historyOpen) {
+          loadAskHistory();
+        }
+      } else if (isDefinitePreAcceptanceRefusal(err)) {
         setTimeline(prev =>
           prev.filter(
             entry =>
@@ -839,47 +1085,160 @@ export function AskWindow({
         onPointerUp={handleHeaderPointerUp}
         onPointerCancel={handleHeaderPointerUp}
       >
-        <span className="kb-ask-avatar" aria-hidden="true">
-          TL
-        </span>
-        <div className="kb-ask-who">
-          <strong>Team lead</strong>
-          <small>{expectingReply ? "Working on your question…" : "Ask · Knowledge"}</small>
+        <div className="kb-ask-header-top">
+          <span className="kb-ask-avatar" aria-hidden="true">
+            TL
+          </span>
+          <div className="kb-ask-who">
+            <strong>Team lead</strong>
+            <small>
+              {startingNewConversation
+                ? "Saving conversation…"
+                : expectingReply
+                  ? "Working on your question…"
+                  : "Ask · Knowledge"}
+            </small>
+          </div>
+          <div className="kb-ask-header-actions">
+            <button
+              type="button"
+              className={`kb-ask-icon-btn${docked ? " is-active" : ""}`}
+              aria-pressed={docked}
+              title={docked ? "Docked to the side — click to float" : "Dock to the side"}
+              aria-label="Dock to the side"
+              data-testid="ask-dock-btn"
+              onClick={onToggleDock}
+            >
+              Dock
+            </button>
+            <button
+              type="button"
+              className="kb-ask-icon-btn"
+              title="Minimize (Esc)"
+              aria-label="Minimize Ask window"
+              data-testid="ask-minimize-btn"
+              onClick={onMinimize}
+            >
+              —
+            </button>
+            <button
+              type="button"
+              className="kb-ask-icon-btn"
+              title="Close"
+              aria-label="Close Ask window"
+              data-testid="ask-close-btn"
+              onClick={onClose}
+            >
+              ×
+            </button>
+          </div>
         </div>
-        <div className="kb-ask-header-actions">
+        <div className="kb-ask-header-bar">
           <button
             type="button"
-            className={`kb-ask-icon-btn${docked ? " is-active" : ""}`}
-            aria-pressed={docked}
-            title={docked ? "Docked to the side — click to float" : "Dock to the side"}
-            aria-label="Dock to the side"
-            data-testid="ask-dock-btn"
-            onClick={onToggleDock}
+            className="kb-ask-header-btn"
+            disabled={preparingSend || expectingReply || startingNewConversation}
+            aria-busy={startingNewConversation ? "true" : undefined}
+            data-testid="ask-new-conversation-btn"
+            onClick={handleNewConversation}
           >
-            Dock
+            {startingNewConversation ? "Saving…" : "New conversation"}
           </button>
           <button
             type="button"
-            className="kb-ask-icon-btn"
-            title="Minimize (Esc)"
-            aria-label="Minimize Ask window"
-            data-testid="ask-minimize-btn"
-            onClick={onMinimize}
+            className={`kb-ask-header-btn${historyOpen ? " is-active" : ""}`}
+            aria-pressed={historyOpen}
+            aria-expanded={historyOpen}
+            data-testid="ask-history-btn"
+            onClick={handleToggleHistory}
           >
-            —
-          </button>
-          <button
-            type="button"
-            className="kb-ask-icon-btn"
-            title="Close"
-            aria-label="Close Ask window"
-            data-testid="ask-close-btn"
-            onClick={onClose}
-          >
-            ×
+            History
           </button>
         </div>
       </header>
+
+      {historyOpen ? (
+        <div className="kb-ask-history" data-testid="ask-history-panel">
+          <div className="kb-ask-history-head">
+            <div>
+              <strong>Saved conversations</strong>
+              <small>
+                {historyTotal > 25
+                  ? `Showing newest 25 of ${historyTotal}`
+                  : "Newest saved Ask conversations (up to 25)"}
+              </small>
+            </div>
+            <button
+              type="button"
+              className="kb-ask-icon-btn"
+              onClick={() => {
+                historyAbortRef.current?.abort();
+                setHistoryOpen(false);
+              }}
+              data-testid="ask-history-close-btn"
+            >
+              Back
+            </button>
+          </div>
+          {historyError ? (
+            <div className="kb-banner kb-banner-error" role="alert" data-testid="ask-history-error">
+              <span>{historyError}</span>
+              <button
+                type="button"
+                className="kb-btn kb-btn-sm"
+                onClick={loadAskHistory}
+              >
+                Retry
+              </button>
+            </div>
+          ) : null}
+          {historyLoading ? (
+            <div className="kb-ask-empty">Loading saved conversations…</div>
+          ) : historyItems.length === 0 ? (
+            <div className="kb-ask-empty" data-testid="ask-history-empty">
+              No saved Ask conversations yet. Press <strong>New conversation</strong> after a chat to save it as a read-only personal page.
+            </div>
+          ) : (
+            <div className="kb-ask-history-list" role="list" data-testid="ask-history-list">
+              {historyItems.map(item => {
+                const whenIso = item.ended_at || item.updated_at_utc || item.started_at || "";
+                const whenLabel = whenIso ? formatLocalTime(whenIso) : "";
+                const countLabel = formatMessageCountLabel(item.message_count);
+                const partLabel =
+                  item.part_count > 1
+                    ? item.part
+                      ? `Part ${item.part} of ${item.part_count}`
+                      : `${item.part_count} parts`
+                    : "";
+                return (
+                  <button
+                    key={`${item.space || "personal"}/${item.page}`}
+                    type="button"
+                    role="listitem"
+                    className="kb-ask-history-item"
+                    data-testid="ask-history-item"
+                    data-page-slug={item.page}
+                    onClick={() => {
+                      setHistoryOpen(false);
+                      onOpenPage?.(item.space || "personal", item.page, null);
+                    }}
+                  >
+                    <span className="kb-ask-history-title">{item.title || item.page}</span>
+                    <span className="kb-ask-history-meta">
+                      {whenLabel ? <time dateTime={whenIso}>{whenLabel}</time> : null}
+                      {whenLabel && countLabel ? " · " : ""}
+                      {countLabel}
+                      {partLabel ? ` · ${partLabel}` : ""}
+                      {item.last_page_title ? ` · ${item.last_page_title}` : ""}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
 
       <div
         className={`kb-ask-ctx${shareView ? "" : " is-off"}`}
@@ -1130,6 +1489,22 @@ export function AskWindow({
           ) : null}
         </div>
 
+        {askNotice ? (
+          <div className="kb-banner kb-banner-ok" role="status" data-testid="ask-saved-notice">
+            <span>{askNotice.message}</span>
+            {askNotice.savedPageSlug ? (
+              <button
+                type="button"
+                className="kb-btn kb-btn-sm"
+                data-testid="ask-open-saved-page-btn"
+                onClick={() => onOpenPage?.("personal", askNotice.savedPageSlug, null)}
+              >
+                Open saved page
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
         {askError ? (
           <div className="kb-banner kb-banner-error" role="alert" data-testid="ask-error">
             <span>{askError}</span>
@@ -1143,7 +1518,7 @@ export function AskWindow({
             key={action.id}
             type="button"
             className="kb-ask-quick-btn"
-            disabled={preparingSend}
+            disabled={preparingSend || startingNewConversation}
             data-testid={`ask-quick-${action.id}`}
             onClick={() => handleSend(action.prompt)}
           >
@@ -1182,7 +1557,7 @@ export function AskWindow({
         <button
           type="submit"
           className="kb-ask-send-btn"
-          disabled={preparingSend || !draft.trim()}
+          disabled={preparingSend || startingNewConversation || !draft.trim()}
           title="Send"
           aria-label="Send question"
           data-testid="ask-send-btn"
@@ -1190,6 +1565,8 @@ export function AskWindow({
           Send
         </button>
       </form>
+        </>
+      )}
     </section>
   );
 }

@@ -1724,6 +1724,7 @@ test("F3: duplicate SSE echo does not set unreadWhileScrolledBack, while new SSE
     mergeTranscriptMessages(t, msgs) { t.messages.push(...msgs); },
     persistThreadAlias: async () => null,
     fetchSessions() {},
+    errorTextFromPayload: threadList.errorTextFromPayload,
   };
   vm.createContext(sendSandbox);
   const sendStart = source.indexOf("function sendMessage(");
@@ -1845,7 +1846,11 @@ test("Web Chat merges archived saved Ask sessions, reacts to saved_ask_sessions 
   const banner = { hidden: true };
   const bannerText = { textContent: "" };
   const bannerAttrs = {};
-  const bannerLink = { hidden: true, setAttribute(k, v) { bannerAttrs[k] = String(v); } };
+  const bannerLink = {
+    hidden: true,
+    setAttribute(k, v) { bannerAttrs[k] = String(v); },
+    removeAttribute(k) { delete bannerAttrs[k]; },
+  };
   const inputControl = { disabled: false, placeholder: "Type your message here..." };
   const sendControl = { disabled: false };
   const attachControl = { disabled: false };
@@ -1894,6 +1899,8 @@ test("Web Chat merges archived saved Ask sessions, reacts to saved_ask_sessions 
   active = thread("beta");
   bannerSandbox.renderSavedThreadState();
   assert.equal(banner.hidden, true);
+  assert.equal(bannerLink.hidden, true);
+  assert.equal("href" in bannerAttrs, false);
   assert.equal(formClasses.has("is-read-only"), false);
   assert.equal(inputControl.disabled, false);
   assert.equal(sendControl.disabled, false);

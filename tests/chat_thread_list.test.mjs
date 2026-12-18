@@ -16,6 +16,7 @@ import {
   computeSectionWindowRange,
   createSectionCollapse,
   defaultThread,
+  errorTextFromPayload,
   formatLiveClaims,
   formatThreadAge,
   formatThreadAgeWords,
@@ -1006,4 +1007,25 @@ test("F2 & F5: collapse/re-expand, wrapper rebuild, sign-out reset, and Home foc
   });
   const rebuiltRows = byClass(container, "thread-section-rows")[0];
   assert.equal(rebuiltRows.dataset.windowStart, "0", "F2: newly created wrapper clears stale non-zero window");
+});
+
+test("errorTextFromPayload extracts string message, nested error.message, and string error cleanly (C36)", () => {
+  assert.equal(
+    errorTextFromPayload({ message: "  Top-level message.  ", error: { message: "Nested" } }),
+    "Top-level message.",
+  );
+  assert.equal(
+    errorTextFromPayload({
+      status: "refused",
+      code: "thread_saved",
+      error: { code: "thread_saved", message: "  Saved conversation is read-only.  " },
+    }),
+    "Saved conversation is read-only.",
+  );
+  assert.equal(errorTextFromPayload({ error: "  Plain error text.  " }), "Plain error text.");
+  assert.equal(errorTextFromPayload({ message: "   ", error: { code: "thread_saved" } }), "");
+  assert.equal(errorTextFromPayload({ error: { code: "x", message: "   " } }), "");
+  assert.equal(errorTextFromPayload({}), "");
+  assert.equal(errorTextFromPayload(null), "");
+  assert.equal(errorTextFromPayload("not an object"), "");
 });

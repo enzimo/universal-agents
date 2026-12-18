@@ -50,6 +50,7 @@ class _TwoPersonAskGateway(_UserTokenStatefulFakeGateway):
     def __init__(self, store: GatewayStateStore, *, knowledge: Any) -> None:
         super().__init__(store)
         self.knowledge = knowledge
+        self.access_inbox = SimpleNamespace(person=lambda _person_id: None)
         self.sent_messages: list[dict[str, Any]] = []
 
     def resolve_web_user_token(self, raw_token: str) -> Any:
@@ -1213,3 +1214,102 @@ async def test_deferred_delivery_refusal_explains_quiet_hours_and_earliest_relea
         ok_body = await ok.json()
         assert ok_body["saved"] is True
         assert ok_body["previous_session_key"] == ask_key
+
+
+@pytest.mark.asyncio
+async def test_archive_and_restore_saved_ask_page_through_real_gateway_route(
+    tmp_path: Path,
+) -> None:
+    """Archiving and restoring a saved Ask page through the real gateway /archive and /save routes keeps body verbatim and read-only (C05, C34)."""
+
+    stack = _build_ask_stack(tmp_path)
+    async with TestClient(TestServer(stack.app.build_app())) as client:
+        hdrs = await _sign_in(client, "token_alice")
+        ask_resp = await client.post("/api/web-chat/knowledge/ask-thread", headers=hdrs)
+        assert ask_resp.status == 201
+        ask_session = (await ask_resp.json())["session"]
+        ask_key = ask_session["session_key"]
+        ask_conv = ask_session["conversation_id"]
+
+        _append_msg(
+            stack.store,
+            owner="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            role=TRANSCRIPT_ROLE_USER,
+            content="How do we archive and restore saved conversations?",
+            created_at_utc="2026-12-18T02:00:00Z",
+        )
+        _append_msg(
+            stack.store,
+            owner="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            role=TRANSCRIPT_ROLE_ASSISTANT,
+            content="Archive hides it; Restore returns it unchanged and read-only.",
+            created_at_utc="2026-12-18T02:00:05Z",
+        )
+
+        saved_resp = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": ask_key},
+            headers=hdrs,
+        )
+        assert saved_resp.status == 200
+        saved_body = await saved_resp.json()
+        slug = saved_body["saved_page_slug"]
+        fresh_key = saved_body["session"]["session_key"]
+
+        read_resp = await client.get(
+            f"/api/web-chat/knowledge/pages/personal/{slug}",
+            params={"session_key": fresh_key},
+        )
+        assert read_resp.status == 200
+        original = (await read_resp.json())["page"]
+        assert original["status"] == "active"
+
+        archive_resp = await client.post(
+            f"/api/web-chat/knowledge/pages/personal/{slug}/archive",
+            json={"session_key": fresh_key, "base_revision": original["revision"]},
+            headers=hdrs,
+        )
+        assert archive_resp.status == 200
+        archived = (await archive_resp.json())["page"]
+        assert archived["status"] == "archived"
+
+        restore_resp = await client.post(
+            f"/api/web-chat/knowledge/pages/personal/{slug}/save",
+            json={
+                "session_key": fresh_key,
+                "title": archived["title"],
+                "summary": archived["summary"],
+                "tags": archived["tags"],
+                "body": archived["body"],
+                "base_revision": archived["revision"],
+            },
+            headers=hdrs,
+        )
+        assert restore_resp.status == 200
+        restored = (await restore_resp.json())["page"]
+        assert restored["status"] == "active"
+        assert restored["body"] == original["body"]
+        assert restored["tags"] == original["tags"]
+        assert restored["title"] == original["title"]
+
+        # Editing the restored saved Ask page through /save is still refused.
+        edit_resp = await client.post(
+            f"/api/web-chat/knowledge/pages/personal/{slug}/save",
+            json={
+                "session_key": fresh_key,
+                "title": restored["title"],
+                "summary": restored["summary"],
+                "tags": restored["tags"],
+                "body": restored["body"] + "\n\nAttempted edit.",
+                "base_revision": restored["revision"],
+            },
+            headers=hdrs,
+        )
+        assert edit_resp.status == 403
+        edit_err = await edit_resp.json()
+        assert edit_err["error"]["code"] == "authorization_denied"
+        assert "read-only" in edit_err["error"]["message"].lower()
