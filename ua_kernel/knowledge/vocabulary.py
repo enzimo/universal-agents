@@ -121,6 +121,8 @@ DEFAULT_STALE_DAYS: int = 180
 OPEN_NOTES_READ_LIMIT: int = 5
 # Maximum character length of a normalized knowledge page slug (shared by text slugifier and knowledge_view contract).
 KNOWLEDGE_SLUG_MAX_CHARS: int = 80
+# Reserved Web Chat alias prefix for per-person Knowledge Ask threads (shared by gateway and team transfer).
+KNOWLEDGE_ASK_THREAD_PREFIX: str = "Ask · Knowledge"
 
 
 class WriteOutcome(StrEnum):

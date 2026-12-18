@@ -337,6 +337,11 @@ class GatewayInteractiveSubmissionService:
                 held=held,
             )
         response = await self._guidance.deliver(correlation_id)
+        if accepted is not None and response.knowledge_view_sent and request.knowledge_view is not None:
+            self._transcript.set_knowledge_view_summary(
+                message_id=accepted.message_id,
+                knowledge_view_summary=summarize_knowledge_view(request.knowledge_view),
+            )
         return self._append_response(
             session=thread.session,
             route=thread.route,
@@ -410,7 +415,11 @@ class GatewayInteractiveSubmissionService:
             )
         parallel_thread = (stored or thread.session).parallel_thread
         response = await self._submit_new_task(
-            thread, task=task, correlation_id=correlation_id, parallel_thread=parallel_thread
+            thread,
+            task=task,
+            correlation_id=correlation_id,
+            parallel_thread=parallel_thread,
+            accepted_message_id=accepted.message_id if accepted is not None else None,
         )
         # Record the reply before this code next pauses (no await in between).
         # Messages still queued when the reply's wait closed are passed on in a
@@ -434,6 +443,8 @@ class GatewayInteractiveSubmissionService:
         conversation_id: str | None,
         request_record: TranscriptRequestRecord | None = None,
     ) -> GatewayTranscriptMessage | None:
+        # Leave knowledge_view_summary empty at acceptance; it is recorded only once
+        # the view is actually sent to the lead (publish succeeds or guidance is accepted/held).
         return self._transcript.accept_user_message(
             session=session,
             route=route,
@@ -441,7 +452,6 @@ class GatewayInteractiveSubmissionService:
             text=request.text,
             attachments=request.attachments,
             request_record=request_record,
-            knowledge_view_summary=summarize_knowledge_view(request.knowledge_view),
         )
 
     def _response_for_concurrent_retry(
@@ -540,6 +550,7 @@ class GatewayInteractiveSubmissionService:
         task: Task,
         correlation_id: str,
         parallel_thread: bool,
+        accepted_message_id: str | None = None,
     ) -> GatewayResponse:
         request = thread.request
         session = thread.session
@@ -648,6 +659,11 @@ class GatewayInteractiveSubmissionService:
                     response_task_id=task.task_id,
                 )
             # The team lead has the request and works on it first; the agent trail shows that at once.
+            if accepted_message_id is not None and task.knowledge_view is not None:
+                self._transcript.set_knowledge_view_summary(
+                    message_id=accepted_message_id,
+                    knowledge_view_summary=summarize_knowledge_view(task.knowledge_view),
+                )
             self._request_sent(task.task_id)
             self._logger.info(
                 "Gateway published interactive user request. "

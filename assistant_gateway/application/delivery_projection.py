@@ -17,6 +17,7 @@ from assistant_gateway.application.gateway_application import GatewayDeliveryEve
 from ua_kernel.gateway_domain.request_state import RequestRecord
 from ua_kernel.gateway_domain.sessions import SessionRecord
 from ua_kernel.gateway_domain.repositories import SessionRepository
+from ua_kernel.knowledge.vocabulary import KNOWLEDGE_ASK_THREAD_PREFIX
 from custom_messages.contracts.delivery_v1 import UserNotificationAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import GatewayContext
@@ -212,6 +213,10 @@ class GatewayDeliveryProjection:
             if self._delivery_refs is not None:
                 session = self._session_by_delivery_ref(metadata)
                 if session is not None:
+                    if getattr(session, "saved_knowledge_page", None) is not None:
+                        redirected = self._redirect_locked_saved_ask(session, metadata=metadata)
+                        if redirected is not None:
+                            session = redirected
                     session_key = session.session_key
                     if metadata.scheduled_job_id:
                         self._record_scheduled_target(
@@ -259,7 +264,69 @@ class GatewayDeliveryProjection:
                 metadata.conversation_id,
                 session_key,
             )
+        if session is not None and getattr(session, "saved_knowledge_page", None) is not None:
+            redirected = self._redirect_locked_saved_ask(session, metadata=metadata)
+            if redirected is not None:
+                session = redirected
+                session_key = redirected.session_key
+                if metadata.scheduled_job_id:
+                    self._record_scheduled_target(
+                        metadata=metadata,
+                        session=session,
+                        existing_target=existing_target,
+                        target_checked=target_checked,
+                    )
         return session_key, session
+
+    def _redirect_locked_saved_ask(
+        self,
+        locked: SessionRecord,
+        *,
+        metadata: _DeliveryMetadata,
+    ) -> SessionRecord | None:
+        """Redirect a delivery targeting a locked saved Ask thread to the owner's unlocked Ask thread."""
+
+        owner = locked.owner_canonical_user_id
+        replacement: SessionRecord | None = None
+        if owner and locked.channel_name and locked.chat_id:
+            replacement = self._sessions.find_web_chat_session_by_alias_prefix(
+                owner_canonical_user_id=owner,
+                channel_name=locked.channel_name,
+                chat_id=locked.chat_id,
+                alias_prefix=KNOWLEDGE_ASK_THREAD_PREFIX,
+                include_archived=False,
+                exclude_saved_ask=True,
+            )
+            if replacement is None:
+                replacement = self._sessions.find_web_chat_session_by_alias_prefix(
+                    owner_canonical_user_id=owner,
+                    channel_name=locked.channel_name,
+                    chat_id=locked.chat_id,
+                    alias_prefix=KNOWLEDGE_ASK_THREAD_PREFIX,
+                    include_archived=True,
+                    exclude_saved_ask=True,
+                )
+        if replacement is None and locked.channel_name and locked.user_id and locked.chat_id:
+            active = self._sessions.get_active_session_for_channel(
+                channel_name=locked.channel_name,
+                user_id=locked.user_id,
+                chat_id=locked.chat_id,
+                thread_id=locked.thread_id,
+            )
+            if active is not None and active.saved_knowledge_page is None and (
+                not owner or active.owner_canonical_user_id == owner
+            ):
+                replacement = active
+        self._logger.warning(
+            "Gateway delivery redirected away from a locked saved Ask thread. "
+            "event=gateway_delivery_redirected_from_locked_ask_session "
+            "old_session_key=%s new_session_key=%s scheduled_job_id=%s correlation_id=%s",
+            locked.session_key,
+            replacement.session_key if replacement is not None else "-",
+            metadata.scheduled_job_id or "-",
+            metadata.correlation_id or "-",
+        )
+        return replacement
 
     def _record_scheduled_target(
         self,

@@ -2049,6 +2049,7 @@ async def test_gateway_interactive_submission_clarification_and_guidance_carry_k
     lock_res = store.lock_saved_ask_session(
         locked_session.session_key,
         saved_knowledge_page="personal/ask-20261217-2100-locked",
+        expected_last_session_sequence=0,
     )
     assert lock_res.outcome is LockSavedAskSessionOutcome.LOCKED
     with pytest.raises(SavedAskSessionLockedError):
@@ -2185,5 +2186,545 @@ async def test_gateway_interactive_submission_clarification_and_guidance_carry_k
     assert sent_answers[1].asking_agent_id == "worker_1"
     assert sent_answers[1].asking_agent_role == "worker"
     assert sent_answers[1].knowledge_view == view
+
+
+@pytest.mark.asyncio
+async def test_knowledge_view_summary_persisted_only_when_sent_and_lock_acceptance_race(
+    tmp_path: Path,
+) -> None:
+    """C07/C25 + C04/C26: view summary stored only when sent across all paths; acceptance refuses locked thread."""
+
+    import logging
+    from contextlib import asynccontextmanager
+    from datetime import datetime, timezone
+
+    from assistant_gateway.application.gateway_application import GatewayApplicationResponse
+    from assistant_gateway.application.interactive_submission import (
+        GatewayInteractiveSubmissionRequest,
+        GatewayInteractiveSubmissionService,
+        GatewayInteractiveSubmissionSettings,
+    )
+    from assistant_gateway.application.local_responses import (
+        GatewayLocalResponseFactory,
+        GatewayLocalResponseSettings,
+    )
+    from assistant_gateway.application.request_context import (
+        GatewayRequestRoute,
+        GatewayRequesterPresentation,
+    )
+    from assistant_gateway.application.request_service import GatewayRequestService
+    from assistant_gateway.application.response_models import GatewayResponse
+    from assistant_gateway.application.session_service import GatewaySessionService
+    from assistant_gateway.application.thread_guidance import (
+        GatewayThreadGuidance,
+        GatewayThreadGuidanceSettings,
+    )
+    from assistant_gateway.application.transcript_service import GatewayTranscriptService
+    from assistant_gateway.application.website_application import (
+        WEB_CHAT_CHAT_ID,
+    )
+    from assistant_gateway.application.website_services import (
+        WebsiteTranscriptApplication,
+    )
+    from assistant_gateway.store import GatewayStateStore
+    from custom_messages.contracts.runtime_v1 import DELIVERY_CHANNEL_WEBSITE
+    from assistant_gateway.application.ports import GatewayMessageServerReconnecting
+    from ua_kernel.gateway_domain.sessions import (
+        LockSavedAskSessionOutcome,
+        SavedAskSessionLockedError,
+    )
+
+    store = GatewayStateStore(db_path=str(tmp_path / "gw_c25.db"))
+    id_seq = 0
+
+    class _Ids:
+        def new_correlation_id(self) -> str:
+            nonlocal id_seq
+            id_seq += 1
+            return f"corr_{id_seq}"
+
+        def new_conversation_id(self) -> str:
+            nonlocal id_seq
+            id_seq += 1
+            return f"conv_{id_seq}"
+
+        def new_session_key(self) -> str:
+            nonlocal id_seq
+            id_seq += 1
+            return f"sess_{id_seq}"
+
+        def new_transcript_message_id(self) -> str:
+            nonlocal id_seq
+            id_seq += 1
+            return f"msg_{id_seq}"
+
+        def new_delivery_id(self) -> str:
+            nonlocal id_seq
+            id_seq += 1
+            return f"deliv_{id_seq}"
+
+    class _Clock:
+        def now_utc(self) -> datetime:
+            return datetime(2026, 12, 17, 22, 0, tzinfo=timezone.utc)
+
+        def monotonic(self) -> float:
+            return 0.0
+
+    class _AllowAll:
+        def can_access(self, **_kwargs: Any) -> bool:
+            return True
+
+    id_gen = _Ids()
+    local_responses = GatewayLocalResponseFactory(
+        settings=GatewayLocalResponseSettings(instance_name="gw_c25", response_route="gw"),
+        id_generator=id_gen,
+    )
+    sessions = GatewaySessionService(
+        repository=store.session_repository,
+        id_generator=id_gen,
+        authorizer=_AllowAll(),
+        team_id="team_c25",
+    )
+    requests = GatewayRequestService(
+        repository=store.request_repository,
+        unit_of_work_factory=store,
+    )
+    transcripts = GatewayTranscriptService(
+        repository=store.transcript_repository,
+        session_repository=store.session_repository,
+        unit_of_work_factory=store,
+        id_generator=id_gen,
+    )
+
+    class _ReqCtx:
+        users_enabled = True
+
+        def admit_interactive_route(self, _route: Any) -> Any:
+            return type("_Admit", (), {"allowed": True, "message": None})()
+
+        def canonical_user_id(self, route: GatewayRequestRoute) -> str | None:
+            return route.canonical_user_id
+
+        def requester_presentation_for_session(self, _session: Any, route: Any) -> GatewayRequesterPresentation:
+            return GatewayRequesterPresentation(
+                canonical_user_id=route.canonical_user_id or "person_alice",
+                display_name="Alice",
+                timezone="UTC",
+            )
+
+        async def ensure_signer_ready(self) -> None:
+            return None
+
+        def build_gateway_context(self, **kwargs: Any) -> Any:
+            return type(
+                "_Ctx",
+                (),
+                {
+                    "gateway_instance_name": "gw_c25",
+                    "canonical_user_id": "person_alice",
+                    "delivery_ref": "dref_alice",
+                    "delivery_mode": "interactive",
+                    "task_context": type(
+                        "_Tok",
+                        (),
+                        {
+                            "person": "ptok_alice",
+                            "bound_to": type("_Bound", (), {"request_id": kwargs["context_id"]})(),
+                        },
+                    )(),
+                },
+            )()
+
+    class _Manager:
+        manager_id = "lead_1"
+
+        @asynccontextmanager
+        async def response_channel(self, _cid: str, **_kwargs: Any):
+            yield
+
+    publish_should_fail = False
+    observed_summary_while_running: list[Any] = []
+    steer_response: dict[str, Any] = {"outcome": "ok", "state": "accepted"}
+
+    class _Responses:
+        def __init__(self) -> None:
+            self.not_sent_cids: set[str] = set()
+
+        async def queue_not_sent_reconnecting(self, correlation_id: str) -> None:
+            self.not_sent_cids.add(correlation_id)
+
+        async def queue_manager_unavailable(self, correlation_id: str, **_kwargs: Any) -> None:
+            self.not_sent_cids.add(correlation_id)
+
+        async def await_terminal_response(self, *, correlation_id: str, session_key: str, **_kwargs: Any) -> GatewayResponse:
+            if correlation_id in self.not_sent_cids:
+                return local_responses.create(
+                    text="Reconnecting; message not sent.",
+                    correlation_id=correlation_id,
+                    conversation_id="conv_1",
+                )
+            # Check that the view summary is ALREADY stored while the lead is still working.
+            msgs = store.transcript_repository.list_transcript_messages(
+                owner_canonical_user_id="person_alice",
+                session_key=session_key,
+                before_session_sequence=None,
+                limit=50,
+            )
+            matching = [m for m in msgs if m.correlation_id == correlation_id and m.role == "user"]
+            observed_summary_while_running.append(matching[0].knowledge_view_summary if matching else None)
+            return local_responses.create(
+                text="Lead answered.",
+                correlation_id=correlation_id,
+                conversation_id="conv_1",
+            )
+
+    class _P1:
+        async def send_task_request(self, _dispatch: Any) -> None:
+            if publish_should_fail:
+                raise GatewayMessageServerReconnecting("reconnecting")
+
+        def delivery_ref_for_session(self, _session_key: str) -> str:
+            return "dref_alice"
+
+    class _TeamCommands:
+        async def resolve_person_ref(self, _pid: str, **_kwargs: Any) -> str:
+            return "pref_alice"
+
+        async def request(self, _kind: str, _body: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+            return dict(steer_response)
+
+    class _EventOut:
+        async def emit(self, _event: Any) -> None:
+            return None
+
+    class _Progress:
+        def is_progress_request(self, _text: str, _attachments: Any) -> bool:
+            return False
+
+        async def request(self, _req: Any) -> GatewayResponse:
+            return local_responses.create(text="Running.")
+
+    lock_hook: list[str] = []
+
+    class _PersonalSetup:
+        async def before_request(self, _pid: str, *, session: Any) -> None:
+            if lock_hook and session.session_key == lock_hook[0]:
+                # Simulate another tab locking the Ask thread while submit() awaits before acceptance.
+                res = store.lock_saved_ask_session(
+                    session.session_key,
+                    saved_knowledge_page="personal/ask-20261217-2200-raced",
+                    expected_last_session_sequence=0,
+                )
+                assert res.outcome is LockSavedAskSessionOutcome.LOCKED
+            return None
+
+    req_ctx = _ReqCtx()
+    manager = _Manager()
+    responses = _Responses()
+    p1 = _P1()
+    guidance = GatewayThreadGuidance(
+        settings=GatewayThreadGuidanceSettings(),
+        requests=requests,
+        sessions=store.session_repository,
+        manager=manager,  # type: ignore[arg-type]
+        request_context=req_ctx,  # type: ignore[arg-type]
+        local_responses=local_responses,
+        event_output=_EventOut(),  # type: ignore[arg-type]
+        clock=_Clock(),
+        team_commands=_TeamCommands(),  # type: ignore[arg-type]
+        protocol1_work=p1,  # type: ignore[arg-type]
+        transcripts=store.transcript_repository,
+    )
+    submission = GatewayInteractiveSubmissionService(
+        settings=GatewayInteractiveSubmissionSettings(
+            response_route="gw",
+            default_session_key="web_chat:default",
+            default_owner_canonical_user_id="person_alice",
+        ),
+        sessions=sessions,
+        session_repository=store.session_repository,
+        requests=requests,
+        transcript=transcripts,
+        manager=manager,  # type: ignore[arg-type]
+        request_context=req_ctx,  # type: ignore[arg-type]
+        responses=responses,  # type: ignore[arg-type]
+        local_responses=local_responses,
+        progress=_Progress(),  # type: ignore[arg-type]
+        guidance=guidance,
+        id_generator=id_gen,
+        refresh_delivery_preferences=lambda: None,
+        personal_setup=_PersonalSetup(),
+        request_sent=lambda _tid: None,
+        protocol1_work=p1,  # type: ignore[arg-type]
+    )
+
+    view = parse_knowledge_view(_valid_view_dict())
+    ask_session = store.session_repository.create_session(
+        session_key="web_chat:ask-c25",
+        conversation_id="conv_1",
+        manager_agent_id="lead_1",
+        channel_name=DELIVERY_CHANNEL_WEBSITE,
+        user_id="person_alice",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="person_alice",
+    )
+
+    def _user_msg(client_id: str) -> Any:
+        msgs = store.transcript_repository.list_transcript_messages(
+            owner_canonical_user_id="person_alice",
+            session_key=ask_session.session_key,
+            before_session_sequence=None,
+            limit=50,
+        )
+        found = [m for m in msgs if m.source_id == client_id and m.role == "user"]
+        assert len(found) == 1
+        return found[0]
+
+    # (1a) Failed publish (queue_not_sent_reconnecting): summary MUST remain None.
+    publish_should_fail = True
+    failed_res = await submission.submit(
+        GatewayInteractiveSubmissionRequest(
+            text="Lost while reconnecting",
+            session_key=ask_session.session_key,
+            conversation_id=ask_session.conversation_id,
+            route=GatewayRequestRoute(
+                channel_name=DELIVERY_CHANNEL_WEBSITE,
+                user_id="person_alice",
+                chat_id=WEB_CHAT_CHAT_ID,
+                original_message_id="cid-fail-publish",
+                canonical_user_id="person_alice",
+            ),
+            knowledge_view=view,
+        )
+    )
+    assert failed_res.knowledge_view_sent is False
+    assert _user_msg("cid-fail-publish").knowledge_view_summary is None
+    # Finish the unsent request so the next request starts normally.
+    running_after_fail = requests.running_request(
+        session_key=ask_session.session_key, conversation_id=ask_session.conversation_id
+    )
+    if running_after_fail is not None:
+        requests.finish(running_after_fail.correlation_id)
+
+    # (1b) Successful publish: summary is stored right after publish (visible while lead is working).
+    publish_should_fail = False
+    ok_res = await submission.submit(
+        GatewayInteractiveSubmissionRequest(
+            text="Real question",
+            session_key=ask_session.session_key,
+            conversation_id=ask_session.conversation_id,
+            route=GatewayRequestRoute(
+                channel_name=DELIVERY_CHANNEL_WEBSITE,
+                user_id="person_alice",
+                chat_id=WEB_CHAT_CHAT_ID,
+                original_message_id="cid-ok-publish",
+                canonical_user_id="person_alice",
+            ),
+            knowledge_view=view,
+        )
+    )
+    assert ok_res.knowledge_view_sent is True
+    assert len(observed_summary_while_running) == 1
+    assert observed_summary_while_running[0] is not None
+    assert observed_summary_while_running[0].page == view.page
+    assert _user_msg("cid-ok-publish").knowledge_view_summary is not None
+
+    # (2a) Refused guidance while request is running: summary MUST remain None.
+    steer_response = {"outcome": "not_allowed", "message": "Refused."}
+    refused_guidance = await submission.submit(
+        GatewayInteractiveSubmissionRequest(
+            text="Refused guidance",
+            session_key=ask_session.session_key,
+            conversation_id=ask_session.conversation_id,
+            route=GatewayRequestRoute(
+                channel_name=DELIVERY_CHANNEL_WEBSITE,
+                user_id="person_alice",
+                chat_id=WEB_CHAT_CHAT_ID,
+                original_message_id="cid-guidance-refused",
+                canonical_user_id="person_alice",
+            ),
+            knowledge_view=view,
+        )
+    )
+    assert refused_guidance.knowledge_view_sent is False
+    assert _user_msg("cid-guidance-refused").knowledge_view_summary is None
+
+    # (3) Accepted guidance: summary IS stored.
+    steer_response = {"outcome": "ok", "state": "accepted"}
+    accepted_guidance = await submission.submit(
+        GatewayInteractiveSubmissionRequest(
+            text="Accepted guidance",
+            session_key=ask_session.session_key,
+            conversation_id=ask_session.conversation_id,
+            route=GatewayRequestRoute(
+                channel_name=DELIVERY_CHANNEL_WEBSITE,
+                user_id="person_alice",
+                chat_id=WEB_CHAT_CHAT_ID,
+                original_message_id="cid-guidance-accepted",
+                canonical_user_id="person_alice",
+            ),
+            knowledge_view=view,
+        )
+    )
+    assert accepted_guidance.knowledge_view_sent is True
+    stored_accepted_g = _user_msg("cid-guidance-accepted")
+    assert stored_accepted_g.knowledge_view_summary is not None
+    assert stored_accepted_g.knowledge_view_summary.page == view.page
+
+    # (2b) Held guidance that later settles as request_finished clears its view summary.
+    steer_response = {"outcome": "not_started"}
+    held_guidance = await submission.submit(
+        GatewayInteractiveSubmissionRequest(
+            text="Held then unused guidance",
+            session_key=ask_session.session_key,
+            conversation_id=ask_session.conversation_id,
+            route=GatewayRequestRoute(
+                channel_name=DELIVERY_CHANNEL_WEBSITE,
+                user_id="person_alice",
+                chat_id=WEB_CHAT_CHAT_ID,
+                original_message_id="cid-guidance-held-unused",
+                canonical_user_id="person_alice",
+            ),
+            knowledge_view=view,
+        )
+    )
+    assert held_guidance.knowledge_view_sent is True
+    assert _user_msg("cid-guidance-held-unused").knowledge_view_summary is not None
+    # Now the request finishes and retry_held() settles it as request_finished -> summary cleared!
+    running_now = requests.running_request(
+        session_key=ask_session.session_key, conversation_id=ask_session.conversation_id
+    )
+    assert running_now is not None
+    requests.finish(running_now.correlation_id)
+    steer_response = {"outcome": "request_finished"}
+    await guidance.retry_held()
+    assert _user_msg("cid-guidance-held-unused").knowledge_view_summary is None
+
+    # (4) Answering a waiting question through WebsiteApp / conversation.py:
+    #     stores summary iff reply_to_pending_query reports knowledge_view_sent=True.
+    web_transcripts = WebsiteTranscriptApplication(
+        transcript=transcripts,
+        credential_actions=lambda _owner: (),
+        session_repository=store.session_repository,
+        private_authorizer=_AllowAll(),
+        team_id="team_c25",
+    )
+    clar_view_sent_flag = True
+
+    class _FakeWebAppForClarification:
+        def __init__(self) -> None:
+            self.transcripts = web_transcripts
+            self.sessions = type(
+                "_SessApp",
+                (),
+                {
+                    "get_web_chat_session": lambda _self, *, session_key, owner_canonical_user_id: type(
+                        "_Sess",
+                        (),
+                        {
+                            "session_key": session_key,
+                            "conversation_id": "conv_1",
+                            "saved_knowledge_page": None,
+                        },
+                    )()
+                },
+            )()
+
+        def waiting_question(self, _session_key: str) -> Any:
+            return type("_Q", (), {"task_query_id": "q_wait_1"})()
+
+        async def reply_to_pending_query(self, **_kwargs: Any) -> GatewayApplicationResponse:
+            return GatewayApplicationResponse(
+                text="Got your clarification.",
+                conversation_id="conv_1",
+                knowledge_view_sent=clar_view_sent_flag,
+            )
+
+    from assistant_gateway.interactive_apps.website_handlers.conversation import (
+        WebsiteConversationHandlers,
+    )
+
+    class _TestConvHandler(WebsiteConversationHandlers):
+        def __init__(self, app: Any) -> None:
+            self.application = app
+            self.channel_name = DELIVERY_CHANNEL_WEBSITE
+            self._logger = logging.getLogger("test.conv")
+
+    conv_handler = _TestConvHandler(_FakeWebAppForClarification())
+    clar_view_sent_flag = True
+    resp_ok, msgs_ok = await conv_handler._submit_web_chat_turn(
+        owner="person_alice",
+        session_key=ask_session.session_key,
+        conversation_id="conv_1",
+        client_request_id="cid-clar-sent",
+        text="Answer with sent view",
+        task_text="Answer with sent view",
+        attachments=(),
+        waiting_question_id="q_wait_1",
+        knowledge_view=view,
+    )
+    assert resp_ok.knowledge_view_sent is True
+    assert msgs_ok[0].knowledge_view_summary is not None
+    assert msgs_ok[0].knowledge_view_summary.page == view.page
+    assert _user_msg("cid-clar-sent").knowledge_view_summary is not None
+
+    clar_view_sent_flag = False
+    resp_unsent, msgs_unsent = await conv_handler._submit_web_chat_turn(
+        owner="person_alice",
+        session_key=ask_session.session_key,
+        conversation_id="conv_1",
+        client_request_id="cid-clar-unsent",
+        text="Answer when view not sent",
+        task_text="Answer when view not sent",
+        attachments=(),
+        waiting_question_id="q_wait_1",
+        knowledge_view=view,
+    )
+    assert resp_unsent.knowledge_view_sent is False
+    assert msgs_unsent[0].knowledge_view_summary is None
+    assert _user_msg("cid-clar-unsent").knowledge_view_summary is None
+
+    # (C26 case 2) submit() reads unlocked session at line 195, awaits personal_setup where another
+    # caller locks the session, and acceptance inside transcript_unit_of_work() refuses cleanly.
+    raced_session = store.session_repository.create_session(
+        session_key="web_chat:ask-race",
+        conversation_id="conv_race",
+        manager_agent_id="lead_1",
+        channel_name=DELIVERY_CHANNEL_WEBSITE,
+        user_id="person_alice",
+        chat_id=WEB_CHAT_CHAT_ID,
+        owner_canonical_user_id="person_alice",
+    )
+    lock_hook.append(raced_session.session_key)
+    with pytest.raises(SavedAskSessionLockedError):
+        await submission.submit(
+            GatewayInteractiveSubmissionRequest(
+                text="Arrived during personal setup await",
+                session_key=raced_session.session_key,
+                conversation_id=raced_session.conversation_id,
+                route=GatewayRequestRoute(
+                    channel_name=DELIVERY_CHANNEL_WEBSITE,
+                    user_id="person_alice",
+                    chat_id=WEB_CHAT_CHAT_ID,
+                    original_message_id="cid-race-after-await",
+                    canonical_user_id="person_alice",
+                ),
+                knowledge_view=view,
+            )
+        )
+    raced_msgs = store.transcript_repository.list_transcript_messages(
+        owner_canonical_user_id="person_alice",
+        session_key=raced_session.session_key,
+        before_session_sequence=None,
+        limit=20,
+    )
+    assert raced_msgs == []
+    assert (
+        requests.running_request(
+            session_key=raced_session.session_key,
+            conversation_id=raced_session.conversation_id,
+        )
+        is None
+    )
 
 

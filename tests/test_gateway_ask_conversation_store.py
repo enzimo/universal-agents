@@ -353,7 +353,9 @@ def test_previous_release_upgrade_adds_saved_knowledge_page_and_view_summary_col
     assert appended.knowledge_view_summary == summary
 
     locked = repo.lock_saved_ask_session(
-        "legacy_ask", saved_knowledge_page="personal/ask-20261217-2100-legacy"
+        "legacy_ask",
+        saved_knowledge_page="personal/ask-20261217-2100-legacy",
+        expected_last_session_sequence=appended.session_sequence,
     )
     assert locked.outcome is LockSavedAskSessionOutcome.LOCKED
     assert locked.saved_knowledge_page == "personal/ask-20261217-2100-legacy"
@@ -419,18 +421,27 @@ def test_knowledge_view_summary_redacts_selection_text_and_survives_corrupt_json
     assert saved_msg is not None
     assert saved_msg.knowledge_view_summary == summary
 
-    # Also test record_local_user_message (pending-question answer path).
+    # Also test record_local_user_message + record_knowledge_view_summary (pending-question answer path):
+    # view summary stays empty at acceptance and is persisted only once confirmed sent (C07/C25).
     local_result = web_transcripts.record_local_user_message(
         owner_canonical_user_id="alice",
         session_key=session.session_key,
         conversation_id=session.conversation_id,
         client_request_id="client_kv_2",
         user_text="Yes, step 2 specifically",
-        knowledge_view=view,
     )
     assert local_result is not None
     local_msg, created = local_result
     assert created is True
+    assert local_msg.knowledge_view_summary is None
+    updated_local = web_transcripts.record_knowledge_view_summary(
+        owner_canonical_user_id="alice",
+        session_key=session.session_key,
+        message_id=local_msg.message_id,
+        knowledge_view=view,
+    )
+    assert updated_local is not None
+    local_msg = updated_local
     assert local_msg.knowledge_view_summary is not None
     assert local_msg.knowledge_view_summary.page == "team/release-process"
     assert local_msg.knowledge_view_summary.selection_char_count == len(secret_selection)
@@ -533,9 +544,12 @@ def test_lock_saved_ask_session_guards_and_fresh_thread_lifecycle(
     while_running = web_sessions.lock_saved_ask_session(
         session_key=ask_key,
         saved_knowledge_page="personal/ask-20261217-2100-topic-a1b2c3",
+        expected_last_session_sequence=0,
         owner_canonical_user_id="alice",
+        display_name="Alice",
     )
     assert while_running.outcome is WebSavedAskSessionLockOutcome.REQUEST_OPEN
+    assert while_running.fresh_session is None
     still_active = repo.get_session(ask_key)
     assert still_active is not None
     assert still_active.status == "active"
@@ -545,6 +559,7 @@ def test_lock_saved_ask_session_guards_and_fresh_thread_lifecycle(
     wrong_owner = web_sessions.lock_saved_ask_session(
         session_key=ask_key,
         saved_knowledge_page="personal/ask-20261217-2100-topic-a1b2c3",
+        expected_last_session_sequence=0,
         owner_canonical_user_id="bob",
     )
     assert wrong_owner.outcome is WebSavedAskSessionLockOutcome.NOT_FOUND
@@ -560,29 +575,38 @@ def test_lock_saved_ask_session_guards_and_fresh_thread_lifecycle(
     locked = web_sessions.lock_saved_ask_session(
         session_key=ask_key,
         saved_knowledge_page="personal/ask-20261217-2100-topic-a1b2c3",
+        expected_last_session_sequence=0,
         owner_canonical_user_id="alice",
+        display_name="Alice",
     )
     assert locked.outcome is WebSavedAskSessionLockOutcome.LOCKED
     assert locked.saved_knowledge_page == "personal/ask-20261217-2100-topic-a1b2c3"
+    assert locked.fresh_session is not None
+    assert locked.fresh_session.session_key != ask_key
+    assert locked.fresh_session.saved_knowledge_page is None
+    assert (locked.fresh_session.session_alias or "").startswith(KNOWLEDGE_ASK_THREAD_PREFIX)
 
-    # Active channel pointer cleared so channel lookup never routes back to locked thread.
-    assert (
-        repo.get_active_session_for_channel(
-            channel_name=DELIVERY_CHANNEL_WEBSITE,
-            user_id="alice",
-            chat_id=WEB_CHAT_CHAT_ID,
-        )
-        is None
+    # Active channel pointer no longer points at the locked thread (it points at the fresh Ask thread).
+    active_channel_session = repo.get_active_session_for_channel(
+        channel_name=DELIVERY_CHANNEL_WEBSITE,
+        user_id="alice",
+        chat_id=WEB_CHAT_CHAT_ID,
     )
+    assert active_channel_session is not None
+    assert active_channel_session.session_key == locked.fresh_session.session_key
 
-    # Idempotent retry preserves the original saved page link.
+    # Idempotent retry preserves the original saved page link and reuses the SAME fresh Ask thread (C27).
     retried = web_sessions.lock_saved_ask_session(
         session_key=ask_key,
         saved_knowledge_page="personal/ask-different-slug",
+        expected_last_session_sequence=0,
         owner_canonical_user_id="alice",
+        display_name="Alice",
     )
     assert retried.outcome is WebSavedAskSessionLockOutcome.ALREADY_LOCKED
     assert retried.saved_knowledge_page == "personal/ask-20261217-2100-topic-a1b2c3"
+    assert retried.fresh_session is not None
+    assert retried.fresh_session.session_key == locked.fresh_session.session_key
 
     # Store-level guards refuse rename, status change, placement, parallel, create, and chat upsert.
     with pytest.raises(SavedAskSessionLockedError):
@@ -680,23 +704,26 @@ def test_lock_saved_ask_session_guards_and_fresh_thread_lifecycle(
             response_message_type="command_reply",
         )
 
-    # Finding or creating an Ask thread never reopens the locked one; it creates a fresh Ask thread.
-    assert web_sessions.find_knowledge_ask_session(owner_canonical_user_id="alice") is None
+    # Finding or creating an Ask thread never reopens the locked one and never duplicates the fresh thread (C27).
+    assert not hasattr(web_sessions, "create_fresh_knowledge_ask_session")
+    found_active = web_sessions.find_knowledge_ask_session(owner_canonical_user_id="alice")
+    assert found_active is not None
+    assert found_active.session_key == locked.fresh_session.session_key
     fresh = web_sessions.find_or_create_knowledge_ask_session(
         owner_canonical_user_id="alice", display_name="Alice"
     )
-    assert fresh.created is True
+    assert fresh.created is False
     assert fresh.reopened is False
-    assert fresh.session.session_key != ask_key
+    assert fresh.session.session_key == locked.fresh_session.session_key
     assert fresh.session.saved_knowledge_page is None
     assert (fresh.session.session_alias or "").startswith(KNOWLEDGE_ASK_THREAD_PREFIX)
 
-    # create_fresh_knowledge_ask_session allocates another distinct Ask thread without touching the active one.
-    second_fresh = web_sessions.create_fresh_knowledge_ask_session(
+    # A second find_or_create_knowledge_ask_session call returns the exact same thread (no duplicate Ask threads).
+    second_call = web_sessions.find_or_create_knowledge_ask_session(
         owner_canonical_user_id="alice", display_name="Alice"
     )
-    assert second_fresh.session_key not in {ask_key, fresh.session.session_key}
-    assert (second_fresh.session_alias or "").startswith(KNOWLEDGE_ASK_THREAD_PREFIX)
+    assert second_call.created is False
+    assert second_call.session.session_key == fresh.session.session_key
 
     # Archived saved Ask listing returns only Alice's locked Ask thread, never active or ordinary archived threads.
     assert repo.set_session_status(ordinary.session_key, "archived") is True
@@ -727,3 +754,294 @@ def test_lock_saved_ask_session_guards_and_fresh_thread_lifecycle(
     )
     assert renamed is not None
     assert renamed.session_alias == "Updated planning"
+
+
+@pytest.mark.asyncio
+async def test_lock_saved_ask_sequence_delivery_acceptance_and_schedule_migration(
+    settings: StorageSettings,
+) -> None:
+    """C04 / C26: sequence check, pending-delivery check, transactional acceptance guard, and schedule migration."""
+
+    from assistant_gateway.application.automated_submission import (
+        GatewayAutomatedSubmissionApplication,
+        GatewayAutomatedSubmissionSettings,
+        GatewayAutonomousTaskRequest,
+    )
+    from assistant_gateway.application.delivery_presentation import (
+        GatewayDeliveryPresentation,
+    )
+    from assistant_gateway.application.delivery_projection import (
+        GatewayDeliveryProjection,
+        GatewayDeliveryProjectionSettings,
+    )
+    from assistant_gateway.application.delivery_service import GatewayDeliveryService
+    from assistant_gateway.application.request_service import GatewayRequestService
+    from assistant_gateway.application.session_service import GatewaySessionService
+    from assistant_gateway.application.transcript_service import TranscriptRequestRecord
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope, MessageHeader
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs
+
+    repo = create_gateway_state_repository(settings, logger=logging.getLogger("test.c26"))
+    web_sessions, _web_transcripts, transcript_service = _build_services(repo)
+    ask = web_sessions.find_or_create_knowledge_ask_session(
+        owner_canonical_user_id="alice", display_name="Alice"
+    )
+    ask_key = ask.session.session_key
+    ask_session = repo.get_session(ask_key)
+    assert ask_session is not None
+    route = GatewayRequestRoute(
+        channel_name=DELIVERY_CHANNEL_WEBSITE,
+        user_id="alice",
+        chat_id=WEB_CHAT_CHAT_ID,
+        original_message_id="msg_1",
+        canonical_user_id="alice",
+    )
+    first = transcript_service.accept_user_message(
+        session=ask_session,
+        route=route,
+        conversation_id=ask_session.conversation_id,
+        text="Question 1",
+        attachments=(),
+    )
+    assert first is not None and first.session_sequence == 1
+
+    # (1a) A second message arrives after saving through sequence 1 -> SEQUENCE_ADVANCED, thread stays unlocked.
+    second = transcript_service.accept_user_message(
+        session=ask_session,
+        route=GatewayRequestRoute(
+            channel_name=DELIVERY_CHANNEL_WEBSITE,
+            user_id="alice",
+            chat_id=WEB_CHAT_CHAT_ID,
+            original_message_id="msg_2",
+            canonical_user_id="alice",
+        ),
+        conversation_id=ask_session.conversation_id,
+        text="Question 2",
+        attachments=(),
+    )
+    assert second is not None and second.session_sequence == 2
+    stale = web_sessions.lock_saved_ask_session(
+        session_key=ask_key,
+        saved_knowledge_page="personal/ask-20261217-2200-seq",
+        expected_last_session_sequence=1,
+        owner_canonical_user_id="alice",
+        display_name="Alice",
+    )
+    assert stale.outcome is WebSavedAskSessionLockOutcome.SEQUENCE_ADVANCED
+    assert stale.latest_session_sequence == 2
+    assert stale.fresh_session is None
+    assert repo.get_session(ask_key).saved_knowledge_page is None  # type: ignore[union-attr]
+
+    # (1b) A pending delivery blocks locking until delivered -> DELIVERY_PENDING, thread stays unlocked.
+    delivery_id = repo.add_deferred_delivery(
+        session_key=ask_key,
+        origin_kind="scheduled",
+        payload={"message": "Pending update"},
+        rendered_text="Pending update",
+        available_after="2026-12-17T22:05:00+00:00",
+        correlation_id="corr_deliv_1",
+        owner_canonical_user_id="alice",
+    )
+    while_pending = web_sessions.lock_saved_ask_session(
+        session_key=ask_key,
+        saved_knowledge_page="personal/ask-20261217-2200-seq",
+        expected_last_session_sequence=2,
+        owner_canonical_user_id="alice",
+        display_name="Alice",
+    )
+    assert while_pending.outcome is WebSavedAskSessionLockOutcome.DELIVERY_PENDING
+    assert while_pending.fresh_session is None
+    assert repo.get_session(ask_key).saved_knowledge_page is None  # type: ignore[union-attr]
+    repo.mark_delivery_delivered(delivery_id)
+
+    # (3) Schedule pointing at the Ask thread moves atomically to the fresh unlocked Ask thread on lock.
+    repo.upsert_scheduled_target(
+        scheduled_job_id="sched_ask_1",
+        session_key=ask_key,
+        conversation_id="conv_sched_ask_1",
+        owner_canonical_user_id="alice",
+    )
+    locked = web_sessions.lock_saved_ask_session(
+        session_key=ask_key,
+        saved_knowledge_page="personal/ask-20261217-2200-seq",
+        expected_last_session_sequence=2,
+        owner_canonical_user_id="alice",
+        display_name="Alice",
+    )
+    assert locked.outcome is WebSavedAskSessionLockOutcome.LOCKED
+    assert locked.fresh_session is not None
+    fresh_key = locked.fresh_session.session_key
+    moved_target = repo.get_scheduled_target("sched_ask_1")
+    assert moved_target is not None
+    assert moved_target.session_key == fresh_key
+    assert moved_target.conversation_id == "conv_sched_ask_1"
+
+    # (2) Acceptance inside transcript_unit_of_work checks saved_knowledge_page and rolls back on locked thread.
+    with pytest.raises(SavedAskSessionLockedError):
+        transcript_service.accept_user_message_with_status(
+            session=ask_session,
+            route=GatewayRequestRoute(
+                channel_name=DELIVERY_CHANNEL_WEBSITE,
+                user_id="alice",
+                chat_id=WEB_CHAT_CHAT_ID,
+                original_message_id="msg_raced_3",
+                canonical_user_id="alice",
+            ),
+            conversation_id=ask_session.conversation_id,
+            text="Raced message after lock",
+            attachments=(),
+            request_record=TranscriptRequestRecord(
+                correlation_id="corr_raced_3",
+                request_kind="interactive",
+                request_text="Raced message after lock",
+                followup_to_task_id=None,
+                active_task_id="task_raced_3",
+                run_state=RUN_STATE_RUNNING,
+                original_message_id="msg_raced_3",
+            ),
+        )
+    # Neither the message nor the running request was persisted in the locked thread.
+    msgs_after_race = repo.list_transcript_messages(
+        owner_canonical_user_id="alice",
+        session_key=ask_key,
+        before_session_sequence=None,
+        limit=20,
+    )
+    assert len(msgs_after_race) == 2
+    assert repo.get_request("corr_raced_3") is None
+    assert repo.get_running_request(session_key=ask_key, conversation_id=ask_session.conversation_id) is None
+
+    # (4a) Autonomous/scheduled submission targeting the locked Ask session_key with a chat route redirects cleanly.
+    dispatched: list[Any] = []
+
+    class _FakeClock:
+        def now_utc(self) -> datetime:
+            return datetime(2026, 12, 17, 22, 0, tzinfo=timezone.utc)
+
+        def monotonic(self) -> float:
+            return 0.0
+
+    class _FakeManager:
+        manager_id = "lead_1"
+
+    class _FakeReqContext:
+        users_enabled = True
+
+        def canonical_user_id(self, r: GatewayRequestRoute) -> str | None:
+            return r.canonical_user_id
+
+        async def ensure_signer_ready(self) -> None:
+            return None
+
+        def build_gateway_context(self, **kwargs: Any) -> Any:
+            return type(
+                "_Ctx",
+                (),
+                {
+                    "delivery_ref": f"dref_{kwargs['session_key']}",
+                    "task_context": type(
+                        "_Tok",
+                        (),
+                        {
+                            "person": "person_tok_alice",
+                            "bound_to": type("_Bound", (), {"request_id": kwargs["context_id"]})(),
+                        },
+                    )(),
+                },
+            )()
+
+    class _FakeP1:
+        async def send_task_request(self, dispatch: Any) -> None:
+            dispatched.append(dispatch)
+
+    id_gen = _SeqIdGenerator()
+    session_service = GatewaySessionService(
+        repository=repo,
+        id_generator=id_gen,  # type: ignore[arg-type]
+        authorizer=_OwnerOnlyAuthorizer(),  # type: ignore[arg-type]
+        team_id="team_alpha",
+    )
+    auto_app = GatewayAutomatedSubmissionApplication(
+        settings=GatewayAutomatedSubmissionSettings(
+            instance_name="gw_test",
+            response_route="gw",
+            default_timezone="UTC",
+            default_session_key="web_chat:default",
+            default_owner_canonical_user_id="alice",
+        ),
+        sessions=session_service,
+        request_context=_FakeReqContext(),  # type: ignore[arg-type]
+        requests=GatewayRequestService(repository=repo, unit_of_work_factory=repo),
+        manager=_FakeManager(),  # type: ignore[arg-type]
+        clock=_FakeClock(),
+        id_generator=id_gen,
+        refresh_delivery_preferences=lambda: None,
+        protocol1_work=_FakeP1(),  # type: ignore[arg-type]
+    )
+    corr_id = await auto_app.submit_autonomous_task(
+        GatewayAutonomousTaskRequest(
+            instruction="Run scheduled check",
+            session_key=ask_key,
+            origin_kind="scheduled",
+            route=GatewayRequestRoute(
+                channel_name=DELIVERY_CHANNEL_WEBSITE,
+                user_id="alice",
+                chat_id=WEB_CHAT_CHAT_ID,
+                canonical_user_id="alice",
+            ),
+        )
+    )
+    assert len(dispatched) == 1
+    req_row = repo.get_request(corr_id)
+    assert req_row is not None
+    assert req_row.session_key == fresh_key
+    assert dispatched[0].delivery_ref == f"dref_{fresh_key}"
+
+    # (4b) Delivery projection whose delivery_ref still names the locked Ask thread redirects to fresh Ask thread.
+    delivery_refs = DeliveryRefs(team="team_alpha", key=b"0" * 32)
+    old_ref = delivery_refs.ref(ask_key)
+    class _NoOpAttachments:
+        def resolve(self, *_args: Any, **_kwargs: Any) -> tuple[Any, ...]:
+            return ()
+
+    projection = GatewayDeliveryProjection(
+        settings=GatewayDeliveryProjectionSettings(
+            default_session_key="web_chat:default",
+            default_owner_canonical_user_id="alice",
+        ),
+        sessions=repo,
+        delivery=GatewayDeliveryService(repository=repo, unit_of_work_factory=repo),
+        presentation=GatewayDeliveryPresentation(),
+        attachments=_NoOpAttachments(),  # type: ignore[arg-type]
+        delivery_refs=delivery_refs,
+    )
+    envelope = MessageEnvelope(
+        msg_content=Task(
+            task_type=MessageMetaType.RESPONSE,
+            answers="Scheduled report ready",
+        ),
+        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="gateway"),
+        msg_meta=MessageMeta(
+            correlation_id="corr_sched_reply_1",
+            conversation_id="conv_sched_ref_1",
+            gateway_context=GatewayContext(
+                gateway_instance_name="gw_test",
+                canonical_user_id="alice",
+                delivery_ref=old_ref,
+                delivery_mode="scheduled",
+                scheduled_job_id="sched_from_ref",
+            ),
+        ),
+    )
+    projected = projection.project(
+        envelope=envelope,
+        rendered_text="Scheduled report ready",
+        request_record=None,
+    )
+    assert projected.session_key == fresh_key
+    recorded_target = repo.get_scheduled_target("sched_from_ref")
+    assert recorded_target is not None
+    assert recorded_target.session_key == fresh_key

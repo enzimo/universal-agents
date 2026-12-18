@@ -8054,7 +8054,15 @@ finish-import | export-requested`; guide: `user_docs_source/team-transfer.md`).
   new gateway key. Chat sessions keep their keys, and each chat continues in
   the session that was current when the team was exported: the import saves
   sessions without switching chats and then gives each chat that has no
-  current session its exported one (`team_transfer.schedule_writers`).
+  current session its exported one (`team_transfer.schedule_writers`). Locked
+  saved Ask conversation threads (`gateway_sessions.saved_knowledge_page IS NOT
+  NULL`) are never exported as routing or current sessions: locking moves any
+  `gateway_scheduled_targets` rows off the locked thread onto the person's fresh
+  unlocked Ask thread in the same transaction, and `team_transfer.schedules`
+  skips locked Ask threads (redirecting any remaining schedule target or
+  `delivery_ref` to the person's unlocked Ask thread), so the `schedules` v12
+  transfer format stays unchanged and a saved Ask thread is never reopened on
+  import.
   Later batches require its receipt and the exact same signed
   export. Imported identities are skipped and existing destination records
   kept; a chat that already has a current session keeps it, and the plan

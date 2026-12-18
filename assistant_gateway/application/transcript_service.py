@@ -401,6 +401,19 @@ class GatewayTranscriptService:
             unit_of_work.commit()
         return TranscriptAcceptance(message=message, created=True)
 
+    def set_knowledge_view_summary(
+        self,
+        *,
+        message_id: str,
+        knowledge_view_summary: TranscriptKnowledgeViewSummary | None,
+    ) -> GatewayTranscriptMessage | None:
+        """Persist or clear the display-only knowledge view summary on an accepted user message."""
+
+        return self._repository.set_transcript_message_knowledge_view_summary(
+            message_id,
+            knowledge_view_summary,
+        )
+
     def append_gateway_response(
         self,
         *,

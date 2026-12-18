@@ -655,3 +655,120 @@ def test_schedules_v11_export_upgrades_and_imports_to_current_v12(tmp_path: Path
     imported = new_store.get_scheduled_message("sched_daily")
     assert imported is not None
     assert imported.payload.knowledge_view is None
+
+
+def test_locked_saved_ask_session_is_not_exported_and_schedule_moves_to_fresh_ask(
+    tmp_path: Path,
+) -> None:
+    """C28: locked saved Ask threads never travel in team_transfer.schedules; schedules move to the fresh Ask thread."""
+
+    from runtime_settings.instance_config import GatewayInstanceConfig
+    from team_transfer.schedule_records import ScheduleRecordKind
+    from ua_kernel.gateway_domain.sessions import LockSavedAskSessionOutcome
+    from ua_kernel.knowledge.vocabulary import KNOWLEDGE_ASK_THREAD_PREFIX
+
+    config_path, old_store = _old_instance(tmp_path / "old_locked_ask")
+    old_config = GatewayInstanceConfig.load(config_path)
+    repo = create_gateway_state_repository(old_config.state_storage_settings)
+
+    # Create Ana's original Ask thread, a fresh Ask thread, and a second locked Ask thread.
+    repo.create_session(
+        session_key="sess_ask_locked_1",
+        session_alias=f"{KNOWLEDGE_ASK_THREAD_PREFIX} · Ana",
+        conversation_id="conv_ask_1",
+        manager_agent_id="mgr_old",
+        channel_name="website",
+        user_id="usr_ana",
+        chat_id="web-chat",
+        owner_canonical_user_id="usr_ana",
+    )
+    repo.create_session(
+        session_key="sess_ask_fresh",
+        session_alias=f"{KNOWLEDGE_ASK_THREAD_PREFIX} · Ana · 2",
+        conversation_id="conv_ask_2",
+        manager_agent_id="mgr_old",
+        channel_name="website",
+        user_id="usr_ana",
+        chat_id="web-chat",
+        owner_canonical_user_id="usr_ana",
+    )
+    repo.create_session(
+        session_key="sess_ask_locked_stale_ref",
+        session_alias=f"{KNOWLEDGE_ASK_THREAD_PREFIX} · Ana · 3",
+        conversation_id="conv_ask_3",
+        manager_agent_id="mgr_old",
+        channel_name="website",
+        user_id="usr_ana",
+        chat_id="web-chat",
+        owner_canonical_user_id="usr_ana",
+    )
+
+    # Schedule 1 has a gateway_scheduled_targets row on sess_ask_locked_1; locking moves it to sess_ask_fresh.
+    old_store.add(_schedule("sched_ask_moved", "usr_ana"), owner_vouched=True)
+    repo.upsert_scheduled_target(
+        scheduled_job_id="sched_ask_moved",
+        session_key="sess_ask_locked_1",
+        conversation_id="conv_sched_moved",
+        owner_canonical_user_id="usr_ana",
+    )
+    lock_1 = repo.lock_saved_ask_session(
+        "sess_ask_locked_1",
+        saved_knowledge_page="personal/ask-20261217-2200-moved",
+        expected_last_session_sequence=0,
+        replacement_session_key="sess_ask_fresh",
+    )
+    assert lock_1.outcome is LockSavedAskSessionOutcome.LOCKED
+
+    # Schedule 2 has NO gateway_scheduled_targets row, only an opaque delivery_ref pointing at a locked Ask thread.
+    source = export_source(config_path)
+    ensure_delivery_ref_key(source.layout)
+    delivery_refs = DeliveryRefs.load(source.layout, source.team_id)
+    stale_ref = delivery_refs.ref("sess_ask_locked_stale_ref")
+    old_store.add(
+        _schedule("sched_ask_stale_ref", "usr_ana", delivery_ref=stale_ref),
+        owner_vouched=True,
+    )
+    lock_2 = repo.lock_saved_ask_session(
+        "sess_ask_locked_stale_ref",
+        saved_knowledge_page="personal/ask-20261217-2205-stale-ref",
+        expected_last_session_sequence=0,
+    )
+    assert lock_2.outcome is LockSavedAskSessionOutcome.LOCKED
+
+    exported = SchedulesSection().export(source, files={})  # type: ignore[arg-type]
+    exported_session_keys = {
+        rec["session"]["session_key"]
+        for rec in exported.records
+        if rec.get("kind") == ScheduleRecordKind.SESSION.value
+    }
+    assert "sess_ask_locked_1" not in exported_session_keys
+    assert "sess_ask_locked_stale_ref" not in exported_session_keys
+    assert "sess_ask_fresh" in exported_session_keys
+
+    exported_targets = {
+        rec["target"]["schedule_id"]: rec["target"]["session_key"]
+        for rec in exported.records
+        if rec.get("kind") == ScheduleRecordKind.SCHEDULED_TARGET.value
+    }
+    assert exported_targets["sched_ask_moved"] == "sess_ask_fresh"
+    assert exported_targets["sched_ask_stale_ref"] == "sess_ask_fresh"
+
+    # Full round-trip export + import confirms neither locked thread exists on the destination instance.
+    archive = tmp_path / "locked_ask_transfer.uatransfer"
+    export_team(
+        source,
+        archive,
+        PASSPHRASE,
+        owner_person_id="usr_ana",
+        sections=SECTIONS,
+        key_derivation=new_key_derivation(**FAST_KEYS),
+    )
+    with TransferReader.open(archive, PASSPHRASE) as reader:
+        import_team(reader, tmp_path / "dest_locked_ask", dry_run=False, sections=SECTIONS)
+    dest_config = GatewayInstanceConfig.load(tmp_path / "dest_locked_ask" / "instance_config.yaml")
+    dest_repo = create_gateway_state_repository(dest_config.state_storage_settings)
+    assert dest_repo.get_session("sess_ask_locked_1") is None
+    assert dest_repo.get_session("sess_ask_locked_stale_ref") is None
+    assert dest_repo.get_session("sess_ask_fresh") is not None
+    assert dest_repo.get_scheduled_target("sched_ask_moved").session_key == "sess_ask_fresh"  # type: ignore[union-attr]
+    assert dest_repo.get_scheduled_target("sched_ask_stale_ref").session_key == "sess_ask_fresh"  # type: ignore[union-attr]

@@ -1555,6 +1555,7 @@ class UserGateway:
             before_send_steer=lambda conv_id, person_id: self.access_inbox.withdraw_open_change_reviews_for_conversation(
                 conv_id, person_id=person_id
             ),
+            transcripts=self.transcript_repository,
             logger=logger,
         )
         signed_in = SignedInPerson(sessions=self.session_repository, request_context=self._request_context_service)

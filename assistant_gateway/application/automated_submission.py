@@ -176,6 +176,7 @@ class GatewayAutomatedSubmissionApplication:
                 thread_id=route.thread_id,
             ),
             enforce_owner_scope=self._request_context.users_enabled,
+            redirect_locked_saved_ask=True,
         )
 
     @staticmethod

@@ -93,7 +93,7 @@ from ua_kernel.gateway_domain.request_state import (
     HeldGuidanceRecord,
     RequestRecord,
 )
-from ua_kernel.gateway_domain.repositories import SessionRepository
+from ua_kernel.gateway_domain.repositories import SessionRepository, TranscriptRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.contracts.knowledge_view_v1 import (
@@ -282,6 +282,7 @@ class GatewayThreadGuidance:
         team_commands: GatewayTeamCommandService,
         protocol1_work: GatewayProtocol1WorkPort | None = None,
         before_send_steer: Callable[[str, str], Any] | None = None,
+        transcripts: TranscriptRepository | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         logger: logging.Logger | None = None,
     ) -> None:
@@ -296,6 +297,7 @@ class GatewayThreadGuidance:
         self._team_commands = team_commands
         self._protocol1_work = protocol1_work
         self._before_send_steer = before_send_steer
+        self._transcripts = transcripts
         self._monotonic = monotonic
         self._logger = logger or logging.getLogger(__name__)
         self._wake = asyncio.Event()
@@ -774,6 +776,12 @@ class GatewayThreadGuidance:
         self._stuck_notified.discard(held.correlation_id)
         if not released:
             return
+        if attempt.outcome != GuidanceDelivery.ACCEPTED and self._transcripts is not None:
+            await asyncio.to_thread(
+                self._transcripts.clear_transcript_message_knowledge_view_summary_by_correlation,
+                session_key=held.session_key,
+                correlation_id=held.correlation_id,
+            )
         self._logger.info(
             "Guidance settled. event=gateway_guidance_settled correlation_id=%s "
             "target_correlation_id=%s outcome=%s status=%s",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from typing import Any, Protocol, Sequence, runtime_checkable
 
 from ua_kernel.gateway_domain.delivery import (
@@ -44,6 +45,7 @@ from ua_kernel.gateway_domain.sessions import (
 from ua_kernel.gateway_domain.transcript import (
     GatewayTranscriptMessage,
     TranscriptAppendRequest,
+    TranscriptKnowledgeViewSummary,
     TranscriptStreamState,
 )
 
@@ -230,8 +232,28 @@ class SessionRepository(Protocol):
         session_key: str,
         *,
         saved_knowledge_page: str,
+        expected_last_session_sequence: int,
+        replacement_session_key: str | None = None,
     ) -> LockSavedAskSessionResult:
-        """Archive and permanently lock a Knowledge Ask thread linked to its saved page."""
+        """Archive and permanently lock a Knowledge Ask thread linked to its saved page.
+
+        Requires no newer transcript message beyond ``expected_last_session_sequence``,
+        no running request, and no pending delivery. When ``replacement_session_key``
+        is given, moves any ``gateway_scheduled_targets`` rows off ``session_key`` in
+        the same transaction.
+        """
+        ...
+
+    def reassign_scheduled_targets(
+        self,
+        from_session_key: str,
+        to_session_key: str,
+    ) -> int:
+        """Move any ``gateway_scheduled_targets`` rows from one session to an unlocked target."""
+        ...
+
+    def session_transaction(self) -> AbstractContextManager[None]:
+        """Run a multi-step session operation inside one repository transaction."""
         ...
 
     def set_session_parallel(
@@ -566,6 +588,23 @@ class TranscriptRepository(Protocol):
         self,
         request: TranscriptAppendRequest,
     ) -> GatewayTranscriptMessage: ...
+
+    def set_transcript_message_knowledge_view_summary(
+        self,
+        message_id: str,
+        knowledge_view_summary: TranscriptKnowledgeViewSummary | None,
+    ) -> GatewayTranscriptMessage | None:
+        """Set or clear the display-only knowledge view summary on an existing message."""
+        ...
+
+    def clear_transcript_message_knowledge_view_summary_by_correlation(
+        self,
+        *,
+        session_key: str,
+        correlation_id: str,
+    ) -> int:
+        """Clear any stored knowledge view summary on user messages matching a correlation id."""
+        ...
 
     def get_transcript_message(
         self,

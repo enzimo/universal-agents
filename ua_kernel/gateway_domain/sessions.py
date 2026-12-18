@@ -35,6 +35,8 @@ class LockSavedAskSessionOutcome(StrEnum):
     LOCKED = "locked"
     ALREADY_LOCKED = "already_locked"
     REQUEST_OPEN = "request_open"
+    DELIVERY_PENDING = "delivery_pending"
+    SEQUENCE_ADVANCED = "sequence_advanced"
     NOT_FOUND = "not_found"
 
 
@@ -44,6 +46,7 @@ class LockSavedAskSessionResult:
 
     outcome: LockSavedAskSessionOutcome
     saved_knowledge_page: str | None = None
+    latest_session_sequence: int | None = None
 
 
 class SavedAskSessionLockedError(ValueError):

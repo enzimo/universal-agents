@@ -63,6 +63,7 @@ from assistant_gateway.application.transcript_service import (
 )
 from custom_messages.contracts.knowledge_view_v1 import KnowledgeView
 from ua_kernel.gateway_domain.sessions import (
+    LockSavedAskSessionOutcome,
     ParallelSettingOutcome,
     SavedAskSessionLockedError,
     SessionAliasAlreadyExistsError,
@@ -1141,7 +1142,6 @@ class WebsiteSessionApplication:
         *,
         owner_canonical_user_id: str,
         display_name: str | None,
-        adopt_existing: bool,
     ) -> KnowledgeAskSessionResult:
         route = GatewaySessionRoute(
             channel_name=DELIVERY_CHANNEL_WEBSITE,
@@ -1161,8 +1161,7 @@ class WebsiteSessionApplication:
             taken = self._session_repository.get_session_by_alias(candidate)
             if taken is not None:
                 if (
-                    adopt_existing
-                    and taken.saved_knowledge_page is None
+                    taken.saved_knowledge_page is None
                     and taken.owner_canonical_user_id == owner_canonical_user_id
                     and taken.channel_name == DELIVERY_CHANNEL_WEBSITE
                     and taken.chat_id == WEB_CHAT_CHAT_ID
@@ -1178,15 +1177,14 @@ class WebsiteSessionApplication:
                     session_alias=candidate,
                 )
             except SessionAliasAlreadyExistsError:
-                if adopt_existing:
-                    winner = self._find_owner_knowledge_ask_session(
-                        owner_canonical_user_id=owner_canonical_user_id,
-                        include_archived=True,
+                winner = self._find_owner_knowledge_ask_session(
+                    owner_canonical_user_id=owner_canonical_user_id,
+                    include_archived=True,
+                )
+                if winner is not None:
+                    return self._adopt_existing_knowledge_ask_session(
+                        winner, owner_canonical_user_id
                     )
-                    if winner is not None:
-                        return self._adopt_existing_knowledge_ask_session(
-                            winner, owner_canonical_user_id
-                        )
                 continue
             LOGGER.info(
                 "Created Knowledge Ask thread. event=knowledge_ask_thread_created "
@@ -1218,32 +1216,18 @@ class WebsiteSessionApplication:
         return self._allocate_knowledge_ask_session(
             owner_canonical_user_id=owner_canonical_user_id,
             display_name=display_name,
-            adopt_existing=True,
         )
-
-    def create_fresh_knowledge_ask_session(
-        self,
-        *,
-        owner_canonical_user_id: str,
-        display_name: str | None = None,
-    ) -> GatewaySession:
-        """Start a brand-new active Knowledge Ask thread without reopening any existing thread."""
-
-        result = self._allocate_knowledge_ask_session(
-            owner_canonical_user_id=owner_canonical_user_id,
-            display_name=display_name,
-            adopt_existing=False,
-        )
-        return result.session
 
     def lock_saved_ask_session(
         self,
         *,
         session_key: str,
         saved_knowledge_page: str,
+        expected_last_session_sequence: int,
         owner_canonical_user_id: str,
+        display_name: str | None = None,
     ) -> WebSavedAskSessionLockResult:
-        """Archive and permanently lock an owner's saved Knowledge Ask thread."""
+        """Archive and permanently lock an owner's saved Ask thread, ensure a fresh Ask thread, and move scheduled targets."""
 
         session = self._session_repository.resolve_session_reference(session_key)
         if (
@@ -1257,13 +1241,37 @@ class WebsiteSessionApplication:
             )
         ):
             return WebSavedAskSessionLockResult(outcome=WebSavedAskSessionLockOutcome.NOT_FOUND)
-        stored = self._session_repository.lock_saved_ask_session(
-            session.session_key,
-            saved_knowledge_page=saved_knowledge_page,
-        )
+        with self._session_repository.session_transaction():
+            stored = self._session_repository.lock_saved_ask_session(
+                session.session_key,
+                saved_knowledge_page=saved_knowledge_page,
+                expected_last_session_sequence=expected_last_session_sequence,
+            )
+            if stored.outcome not in {
+                LockSavedAskSessionOutcome.LOCKED,
+                LockSavedAskSessionOutcome.ALREADY_LOCKED,
+            }:
+                return WebSavedAskSessionLockResult(
+                    outcome=WebSavedAskSessionLockOutcome(stored.outcome.value),
+                    saved_knowledge_page=stored.saved_knowledge_page,
+                    latest_session_sequence=stored.latest_session_sequence,
+                )
+            # Reuse find_or_create_knowledge_ask_session inside the same transaction so
+            # concurrent tabs/retries never create duplicate Ask threads and every scheduled
+            # target on the locked thread moves atomically onto the fresh unlocked Ask thread.
+            fresh = self.find_or_create_knowledge_ask_session(
+                owner_canonical_user_id=owner_canonical_user_id,
+                display_name=display_name,
+            )
+            self._session_repository.reassign_scheduled_targets(
+                session.session_key,
+                fresh.session.session_key,
+            )
         return WebSavedAskSessionLockResult(
             outcome=WebSavedAskSessionLockOutcome(stored.outcome.value),
             saved_knowledge_page=stored.saved_knowledge_page,
+            latest_session_sequence=stored.latest_session_sequence,
+            fresh_session=fresh.session,
         )
 
     def get_web_chat_attachment(
@@ -1542,7 +1550,6 @@ class WebsiteTranscriptApplication:
         client_request_id: str,
         user_text: str,
         attachments: Sequence[UserTaskAttachment] = (),
-        knowledge_view: KnowledgeView | None = None,
     ) -> tuple[WebTranscriptMessageV1, bool] | None:
         session = self._visible_session(session_key, owner_canonical_user_id)
         if session is None:
@@ -1557,11 +1564,29 @@ class WebsiteTranscriptApplication:
             conversation_id=conversation_id or session.conversation_id,
             text=user_text,
             attachments=tuple(attachments),
-            knowledge_view_summary=summarize_knowledge_view(knowledge_view),
         )
         if acceptance is None:
             return None
         return self._message_view(acceptance.message), acceptance.created
+
+    def record_knowledge_view_summary(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        session_key: str,
+        message_id: str,
+        knowledge_view: KnowledgeView,
+    ) -> WebTranscriptMessageV1 | None:
+        session = self._visible_session(session_key, owner_canonical_user_id)
+        if session is None:
+            return None
+        updated = self._transcript.set_knowledge_view_summary(
+            message_id=message_id,
+            knowledge_view_summary=summarize_knowledge_view(knowledge_view),
+        )
+        if updated is None or updated.session_key != session.session_key:
+            return None
+        return self._message_view(updated)
 
     def record_local_response(
         self,

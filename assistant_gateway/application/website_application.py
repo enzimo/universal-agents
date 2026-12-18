@@ -40,11 +40,13 @@ from assistant_gateway.application.route_context import GatewayRouteContextV1
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.knowledge_view_v1 import KnowledgeView
 from runtime_settings.appearance import ACCENT_SHARE_RANGE, DARK_INTEGER_RANGES
+from ua_kernel.knowledge.vocabulary import (
+    KNOWLEDGE_ASK_THREAD_PREFIX as KNOWLEDGE_ASK_THREAD_PREFIX,
+)
 
 
 WEB_CHAT_CHAT_ID = "web-chat"
 WEB_CHAT_SESSION_ALIAS_MAX_CHARS = 80
-KNOWLEDGE_ASK_THREAD_PREFIX = "Ask · Knowledge"
 KNOWLEDGE_ASK_THREAD_SEPARATOR = " · "
 
 
@@ -696,15 +698,19 @@ class WebSavedAskSessionLockOutcome(StrEnum):
     LOCKED = "locked"
     ALREADY_LOCKED = "already_locked"
     REQUEST_OPEN = "request_open"
+    DELIVERY_PENDING = "delivery_pending"
+    SEQUENCE_ADVANCED = "sequence_advanced"
     NOT_FOUND = "not_found"
 
 
 @dataclass(frozen=True)
 class WebSavedAskSessionLockResult:
-    """Outcome of locking a saved Knowledge Ask thread, naming its saved page when locked."""
+    """Outcome of locking a saved Knowledge Ask thread, naming its saved page and fresh thread when locked."""
 
     outcome: WebSavedAskSessionLockOutcome
     saved_knowledge_page: str | None = None
+    latest_session_sequence: int | None = None
+    fresh_session: GatewaySession | None = None
 
 
 class WebTranscriptKnowledgeViewSummaryV1(WebsiteContractV1):
@@ -1164,22 +1170,16 @@ class WebSessionApplication(Protocol):
     ) -> KnowledgeAskSessionResult:
         """Find, reopen if archived, or create the signed-in person's dedicated Knowledge Ask thread."""
 
-    def create_fresh_knowledge_ask_session(
-        self,
-        *,
-        owner_canonical_user_id: str,
-        display_name: str | None = None,
-    ) -> GatewaySession:
-        """Start a brand-new active Knowledge Ask thread for the signed-in person."""
-
     def lock_saved_ask_session(
         self,
         *,
         session_key: str,
         saved_knowledge_page: str,
+        expected_last_session_sequence: int,
         owner_canonical_user_id: str,
+        display_name: str | None = None,
     ) -> WebSavedAskSessionLockResult:
-        """Archive and permanently lock an owner's saved Knowledge Ask thread."""
+        """Archive and permanently lock a saved Ask thread, ensure a fresh Ask thread, and move scheduled targets."""
 
     def set_web_chat_session_parallel(
         self,
@@ -1291,9 +1291,18 @@ class WebTranscriptApplication(Protocol):
         client_request_id: str,
         user_text: str,
         attachments: Sequence[UserTaskAttachment] = (),
-        knowledge_view: KnowledgeView | None = None,
     ) -> tuple[WebTranscriptMessageV1, bool] | None:
         """Persist local input (with the files sent with it) and report whether this caller owns execution."""
+
+    def record_knowledge_view_summary(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        session_key: str,
+        message_id: str,
+        knowledge_view: KnowledgeView,
+    ) -> WebTranscriptMessageV1 | None:
+        """Record the display-only knowledge view summary on an accepted message after the view was sent."""
 
     def record_local_response(
         self,

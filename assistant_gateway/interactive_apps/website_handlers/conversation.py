@@ -937,7 +937,8 @@ class WebsiteConversationHandlers:
             return response, tuple(
                 message for message in exchange if message is not None
             )
-        # An answer keeps its files and view summary on the person's message, as a request does.
+        # An answer keeps its files on the person's message; knowledge_view_summary is
+        # recorded only after reply_to_pending_query confirms the view was sent.
         acceptance = self.application.transcripts.record_local_user_message(
             owner_canonical_user_id=owner,
             session_key=session_key,
@@ -945,7 +946,6 @@ class WebsiteConversationHandlers:
             client_request_id=client_request_id,
             user_text=text,
             attachments=attachments,
-            knowledge_view=knowledge_view,
         )
         if acceptance is None:
             raise web.HTTPNotFound(text="Thread not found.")
@@ -976,6 +976,15 @@ class WebsiteConversationHandlers:
         if knowledge_view is not None:
             reply_kwargs["knowledge_view"] = knowledge_view
         response = await self.application.reply_to_pending_query(**reply_kwargs)
+        if getattr(response, "knowledge_view_sent", False) and knowledge_view is not None:
+            updated = self.application.transcripts.record_knowledge_view_summary(
+                owner_canonical_user_id=owner,
+                session_key=session_key,
+                message_id=accepted.message_id,
+                knowledge_view=knowledge_view,
+            )
+            if updated is not None:
+                accepted = updated
         # Record the reply before this code next pauses (no await in between):
         # messages still queued when the answer's reply wait closed are passed
         # on only after that pause (reply_leftovers), so the history keeps the
