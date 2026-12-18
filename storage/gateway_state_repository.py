@@ -6630,7 +6630,11 @@ class _RelationalGatewayStateRepository:
 
 
 class SqliteGatewayStateRepository(_RelationalGatewayStateRepository, SqliteRepositoryMixin):
-    """SQLite lifecycle and database-specific operations."""
+    """SQLite lifecycle and database-specific operations.
+
+    ``_RelationalGatewayStateRepository`` must precede ``SqliteRepositoryMixin`` so its
+    borrowed-transaction ``_connect()`` wins over the mixin's raw ``_connect()``.
+    """
 
     _sqlite_row_factory = sqlite3.Row
 
@@ -6646,7 +6650,11 @@ class SqliteGatewayStateRepository(_RelationalGatewayStateRepository, SqliteRepo
 
 
 class PostgresGatewayStateRepository(_RelationalGatewayStateRepository, PostgresRepositoryMixin):
-    """Postgres implementation for gateway session and delivery state."""
+    """Postgres implementation for gateway session and delivery state.
+
+    ``_RelationalGatewayStateRepository`` must precede ``PostgresRepositoryMixin`` so its
+    borrowed-transaction ``_connect()`` wins over the mixin's raw ``_connect()``.
+    """
 
     def __init__(self, dsn: str, logger: Optional[logging.Logger] = None):
         self._active_transaction: ContextVar[_ActiveRepositoryTransaction | None] = ContextVar(

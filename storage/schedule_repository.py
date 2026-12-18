@@ -5,7 +5,7 @@ from __future__ import annotations
 from storage.read_only import repositories_are_read_only
 from storage.schedule_occurrences import ensure_occurrence_schema, has_unfinished_runs
 
-from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
+from storage.sql_dialect import POSTGRES, SqlDialect, begin_row_claim, pg_advisory_xact_lock
 
 import logging
 import json
@@ -16,27 +16,26 @@ from functools import partial
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator, List, Literal, Mapping, NamedTuple, Optional, Protocol
 
-from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .change_ledger import ChangeRefused, check_change, ensure_ledger_tables, record_change, save_review
 from .coordination_repository import on_record_removed
 from .schedule_changes import ScheduleWriter, planned_schedule_write
 
 from .config import StorageSettings
 from .postgres_connection import (
-    PostgresConnection,
-    connect_postgres,
     ensure_storage_parent_dir,
     redact_postgres_dsn,
-    validate_postgres_connection,
 )
-from .runtime import describe_storage_capabilities, require_repository_backend
+from .repository_base import (
+    PostgresRepositoryMixin,
+    SqliteRepositoryMixin,
+    create_backend_repository,
+)
 from .deferred_messages_sql import check_deferred_message
 from .runtime_custody import DeferredMessageClaim
 from .operation_outcomes import (
     CommandOutcome, StoredOutcome, ensure_outcome_table, purge_expired, save_refusal, stored_outcome,
 )
 from .schema_setup import begin_schema_setup
-from .sqlite_connection import connect_sqlite
 from .table_columns import ensure_column
 
 
@@ -1070,236 +1069,14 @@ class _RelationalScheduleRepository:
             return bool(cursor.rowcount > 0)
 
 
-class SqliteScheduleRepository(_RelationalScheduleRepository):
-    """SQLite lifecycle and database-specific operations."""
-
-    _dialect = SQLITE
-
-    def __init__(self, db_path: str, logger: Optional[logging.Logger] = None):
-        self._db_path = db_path
-        self._logger = logger or logging.getLogger(__name__)
-        self._init_schema()
-
-
-    def _connect(self) -> sqlite3.Connection:
-        return connect_sqlite(self._db_path, logger=self._logger, row_factory=sqlite3.Row)
-
-
     def _locked_row(self, conn: Any, schedule_id: str) -> Any:
-        # The database write lock first, so no other writer changes the row
-        # between this read and the write.
+        # On PostgreSQL, a transaction advisory lock on the schedule id covers a row
+        # that does not exist yet so two first saves cannot both insert, and FOR UPDATE
+        # keeps claims and permit updates out until the write commits. On SQLite, the
+        # caller's write lock (BEGIN IMMEDIATE) already serializes writers.
+        pg_advisory_xact_lock(conn, self._dialect, f"scheduled_messages:{schedule_id}")
         return conn.execute(
-            f"SELECT * FROM scheduled_messages WHERE schedule_id = {self._dialect.bind}",
-            (schedule_id,),
-        ).fetchone()
-
-    def add_schedule_row_if_absent(
-        self,
-        *,
-        schedule_id: str,
-        payload_json: str,
-        schedule_json: Optional[str],
-        schedule_name: Optional[str],
-        objective_id: Optional[str],
-        interval_ms: Optional[int],
-        cron_expression: Optional[str],
-        repeat_count: Optional[int],
-        remaining_count: Optional[int],
-        next_fire_at: str,
-        paused_until: Optional[str],
-        expires_at_utc: Optional[str] = None,
-        created_at: str,
-        enabled: bool,
-        claim_team_id: Optional[str] = None,
-        claim_named_agent_type: Optional[str] = None,
-        claim_agent_id: Optional[str] = None,
-        owner_canonical_user_id: Optional[str] = None,
-        parallel_thread: bool = False,
-        owner_vouched: bool = False,
-    ) -> bool:
-        """Atomically insert a schedule without mutating an existing row."""
-
-        with self._connect() as conn:
-            cursor = conn.execute(
-                f"""
-                INSERT OR IGNORE INTO scheduled_messages
-                   (schedule_id, payload_json, schedule_name, objective_id, interval_ms, cron_expression,
-                    schedule_json, repeat_count, remaining_count, next_fire_at, paused_until, created_at, enabled,
-                    expires_at_utc, claim_team_id, claim_named_agent_type, claim_agent_id, owner_canonical_user_id,
-                    parallel_thread, owner_vouched, claimed_by_agent_id, claim_token, claim_expires_at, claimed_at)
-                   VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, NULL, NULL, NULL, NULL)
-                """,
-                (
-                    schedule_id,
-                    payload_json,
-                    schedule_name,
-                    objective_id,
-                    interval_ms,
-                    cron_expression,
-                    schedule_json,
-                    repeat_count,
-                    remaining_count,
-                    next_fire_at,
-                    paused_until,
-                    created_at,
-                    1 if enabled else 0,
-                    expires_at_utc,
-                    claim_team_id,
-                    claim_named_agent_type,
-                    claim_agent_id,
-                    owner_canonical_user_id,
-                    1 if parallel_thread else 0,
-                    1 if owner_vouched else 0,
-                ),
-            )
-            conn.commit()
-            return bool(cursor.rowcount > 0)
-
-
-    def claim_next_due(
-        self,
-        *,
-        now_iso: str,
-        claim_expires_at: str,
-        claimer_agent_id: str,
-        claimer_named_agent_type: Optional[str],
-        claimer_team_id: Optional[str],
-        claim_token: str,
-        allow_unscoped: bool = False,
-        exclude_schedule_ids: tuple[str, ...] = (),
-        parallel_thread: Optional[bool] = None,
-    ) -> Optional[dict]:
-        parallel_sql, parallel_params = self._parallel_claim_sql(parallel_thread)
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                f"""
-                SELECT * FROM scheduled_messages
-                 WHERE {self._claim_eligibility_sql()}
-                   {self._excluded_claim_sql(exclude_schedule_ids)}
-                   {parallel_sql}
-                 ORDER BY next_fire_at ASC LIMIT 1
-                """,
-                self._claim_eligibility_params(
-                    now_iso=now_iso,
-                    claimer_agent_id=claimer_agent_id,
-                    claimer_named_agent_type=claimer_named_agent_type,
-                    claimer_team_id=claimer_team_id,
-                    allow_unscoped=allow_unscoped,
-                ) + exclude_schedule_ids + parallel_params,
-            ).fetchone()
-            if row is None:
-                conn.commit()
-                return None
-            schedule_id = str(row["schedule_id"])
-            cursor = conn.execute(
-                f"""
-                UPDATE scheduled_messages
-                   SET claimed_by_agent_id = {self._dialect.bind},
-                       claim_token = {self._dialect.bind},
-                       claim_expires_at = {self._dialect.bind},
-                       claimed_at = {self._dialect.bind}
-                 WHERE schedule_id = {self._dialect.bind}
-                """,
-                (
-                    claimer_agent_id,
-                    claim_token,
-                    claim_expires_at,
-                    now_iso,
-                    schedule_id,
-                ),
-            )
-            if cursor.rowcount <= 0:
-                conn.rollback()
-                return None
-            claimed = conn.execute(
-                f"SELECT * FROM scheduled_messages WHERE schedule_id = {self._dialect.bind}",
-                (schedule_id,),
-            ).fetchone()
-            conn.commit()
-        return dict(claimed) if claimed else None
-
-    def claim_next_due_fixed_message(
-        self,
-        *,
-        now_iso: str,
-        claim_expires_at: str,
-        claimer_id: str,
-        claim_token: str,
-        team_id: Optional[str] = None,
-        exclude_schedule_ids: tuple[str, ...] = (),
-    ) -> Optional[dict[str, Any]]:
-        """Atomically claim the earliest due ``fixed_message`` schedule for 0-turn delivery in team_services (A5, C07)."""
-
-        params: list[Any] = [now_iso, now_iso, now_iso, now_iso]
-        where_sql = self._fixed_message_claim_eligibility_sql(filter_team=team_id is not None)
-        if team_id is not None:
-            params.append(team_id)
-        if exclude_schedule_ids:
-            placeholders = ", ".join(self._dialect.bind for _ in exclude_schedule_ids)
-            where_sql = f"{where_sql} AND schedule_id NOT IN ({placeholders})"
-            params.extend(exclude_schedule_ids)
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                f"""
-                SELECT * FROM scheduled_messages
-                 WHERE {where_sql}
-                 ORDER BY next_fire_at ASC LIMIT 1
-                """,
-                tuple(params),
-            ).fetchone()
-            if row is None:
-                conn.commit()
-                return None
-            schedule_id = str(row["schedule_id"])
-            cursor = conn.execute(
-                f"""
-                UPDATE scheduled_messages
-                   SET claimed_by_agent_id = {self._dialect.bind},
-                       claim_token = {self._dialect.bind},
-                       claim_expires_at = {self._dialect.bind},
-                       claimed_at = {self._dialect.bind}
-                 WHERE schedule_id = {self._dialect.bind}
-                """,
-                (claimer_id, claim_token, claim_expires_at, now_iso, schedule_id),
-            )
-            if cursor.rowcount <= 0:
-                conn.rollback()
-                return None
-            claimed = conn.execute(
-                f"SELECT * FROM scheduled_messages WHERE schedule_id = {self._dialect.bind}",
-                (schedule_id,),
-            ).fetchone()
-            conn.commit()
-        return dict(claimed) if claimed else None
-
-
-class PostgresScheduleRepository(_RelationalScheduleRepository):
-    """Postgres implementation for scheduled-message persistence."""
-
-    _dialect = POSTGRES
-
-    def __init__(self, dsn: str, logger: Optional[logging.Logger] = None):
-        self._dsn = dsn
-        self._db_path = ""
-        self._logger = logger or logging.getLogger(__name__)
-        validate_postgres_connection(self._dsn)
-        self._init_schema()
-
-    def _connect(self) -> PostgresConnection:
-        return connect_postgres(self._dsn)
-
-    def _locked_row(self, conn: Any, schedule_id: str) -> Any:
-        # A transaction lock on the schedule id also covers a row that does not
-        # exist yet, so two first saves of one id cannot both insert; the row
-        # lock keeps claims and permit updates out until the write commits.
-        conn.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-            (f"scheduled_messages:{schedule_id}",),
-        )
-        return conn.execute(
-            "SELECT * FROM scheduled_messages WHERE schedule_id = %s FOR UPDATE",
+            f"SELECT * FROM scheduled_messages WHERE schedule_id = {self._dialect.bind}{self._dialect.for_update}",
             (schedule_id,),
         ).fetchone()
 
@@ -1337,7 +1114,7 @@ class PostgresScheduleRepository(_RelationalScheduleRepository):
                     schedule_json, repeat_count, remaining_count, next_fire_at, paused_until, created_at, enabled,
                     expires_at_utc, claim_team_id, claim_named_agent_type, claim_agent_id, owner_canonical_user_id,
                     parallel_thread, owner_vouched, claimed_by_agent_id, claim_token, claim_expires_at, claimed_at)
-                   VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, NULL, NULL, NULL, NULL)
+                   VALUES ({self._dialect.placeholders(20)}, NULL, NULL, NULL, NULL)
                 ON CONFLICT(schedule_id) DO NOTHING
                 """,
                 (
@@ -1381,14 +1158,14 @@ class PostgresScheduleRepository(_RelationalScheduleRepository):
     ) -> Optional[dict]:
         parallel_sql, parallel_params = self._parallel_claim_sql(parallel_thread)
         with self._connect() as conn:
+            begin_row_claim(conn, self._dialect)
             row = conn.execute(
                 f"""
                 SELECT * FROM scheduled_messages
                  WHERE {self._claim_eligibility_sql()}
                    {self._excluded_claim_sql(exclude_schedule_ids)}
                    {parallel_sql}
-                 ORDER BY next_fire_at ASC LIMIT 1
-                 FOR UPDATE SKIP LOCKED
+                 ORDER BY next_fire_at ASC LIMIT 1{self._dialect.for_update_skip_locked}
                 """,
                 self._claim_eligibility_params(
                     now_iso=now_iso,
@@ -1439,23 +1216,23 @@ class PostgresScheduleRepository(_RelationalScheduleRepository):
         team_id: Optional[str] = None,
         exclude_schedule_ids: tuple[str, ...] = (),
     ) -> Optional[dict[str, Any]]:
-        """Atomically claim the earliest due ``fixed_message`` schedule for 0-turn delivery in team_services (A5, C07)."""
+        """Atomically claim the earliest due ``fixed_message`` schedule for direct delivery in team_services."""
 
         params: list[Any] = [now_iso, now_iso, now_iso, now_iso]
         where_sql = self._fixed_message_claim_eligibility_sql(filter_team=team_id is not None)
         if team_id is not None:
             params.append(team_id)
         if exclude_schedule_ids:
-            placeholders = ", ".join(self._dialect.bind for _ in exclude_schedule_ids)
+            placeholders = self._dialect.placeholders(len(exclude_schedule_ids))
             where_sql = f"{where_sql} AND schedule_id NOT IN ({placeholders})"
             params.extend(exclude_schedule_ids)
         with self._connect() as conn:
+            begin_row_claim(conn, self._dialect)
             row = conn.execute(
                 f"""
                 SELECT * FROM scheduled_messages
                  WHERE {where_sql}
-                 ORDER BY next_fire_at ASC LIMIT 1
-                 FOR UPDATE SKIP LOCKED
+                 ORDER BY next_fire_at ASC LIMIT 1{self._dialect.for_update_skip_locked}
                 """,
                 tuple(params),
             ).fetchone()
@@ -1485,23 +1262,27 @@ class PostgresScheduleRepository(_RelationalScheduleRepository):
         return dict(claimed) if claimed else None
 
 
+class SqliteScheduleRepository(SqliteRepositoryMixin, _RelationalScheduleRepository):
+    """SQLite lifecycle and database-specific operations."""
+
+    _sqlite_row_factory = sqlite3.Row
+
+
+class PostgresScheduleRepository(PostgresRepositoryMixin, _RelationalScheduleRepository):
+    """Postgres implementation for scheduled-message persistence."""
+
+
 def create_schedule_repository(
     storage_settings: StorageSettings,
     *,
     logger: Optional[logging.Logger] = None,
 ) -> ScheduleRepository:
-    capabilities = describe_storage_capabilities(storage_settings)
-    require_repository_backend(
+    return create_backend_repository(
         storage_settings,
         repository_name="ScheduleRepository",
-        capability_supported=capabilities.supports_runtime_repositories,
-    )
-    if storage_settings.backend == STORAGE_BACKEND_SQLITE and storage_settings.sqlite_path:
-        return SqliteScheduleRepository(storage_settings.sqlite_path, logger=logger)
-    if storage_settings.backend == STORAGE_BACKEND_POSTGRES and storage_settings.postgres_dsn:
-        return PostgresScheduleRepository(storage_settings.postgres_dsn, logger=logger)
-    raise NotImplementedError(
-        f"ScheduleRepository has no implementation for backend {storage_settings.backend!r}."
+        sqlite_cls=SqliteScheduleRepository,
+        postgres_cls=PostgresScheduleRepository,
+        logger=logger,
     )
 
 

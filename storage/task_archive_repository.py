@@ -2,27 +2,24 @@
 
 from __future__ import annotations
 
-from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
+from storage.sql_dialect import SqlDialect, table_exists
 
 import logging
-import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, List, Optional, Protocol, Sequence
 
-from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
-
 from .config import StorageSettings
 from .postgres_connection import (
-    PostgresConnection,
-    connect_postgres,
     ensure_storage_parent_dir,
     redact_postgres_dsn,
-    validate_postgres_connection,
 )
-from .runtime import describe_storage_capabilities, require_repository_backend
+from .repository_base import (
+    PostgresRepositoryMixin,
+    SqliteRepositoryMixin,
+    create_backend_repository,
+)
 from .schema_setup import begin_schema_setup
-from .sqlite_connection import connect_sqlite
 from .table_columns import ensure_column
 
 
@@ -259,165 +256,6 @@ class _RelationalTaskArchiveRepository:
         )
 
 
-class SqliteTaskArchiveRepository(_RelationalTaskArchiveRepository):
-    """SQLite lifecycle and database-specific operations."""
-
-    _dialect = SQLITE
-
-    def __init__(self, db_path: str, logger: Optional[logging.Logger] = None):
-        self._db_path = db_path
-        self._logger = logger or logging.getLogger(__name__)
-        self._init_schema()
-
-
-    def _connect(self) -> sqlite3.Connection:
-        return connect_sqlite(self._db_path, logger=self._logger)
-
-
-    def save_completed_task(
-        self,
-        *,
-        archive_id: str,
-        task_id: str,
-        owner_agent_id: Optional[str],
-        owner_agent_name: Optional[str],
-        team_id: Optional[str],
-        task_json: str,
-        status: str,
-        owner_canonical_user_id: Optional[str] = None,
-    ) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                f"""
-                INSERT OR REPLACE INTO completed_tasks
-                    (
-                        archive_id, task_id, owner_agent_id, owner_agent_name, team_id,
-                        owner_canonical_user_id, task_data, status, timestamp
-                    )
-                VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind})
-                """,
-                (
-                    archive_id,
-                    task_id,
-                    owner_agent_id,
-                    owner_agent_name,
-                    team_id,
-                    owner_canonical_user_id,
-                    task_json,
-                    status,
-                    datetime.now(timezone.utc).isoformat(),
-                ),
-            )
-            conn.commit()
-
-
-    def get_subtask_task_jsons(self, parent_task_id: str) -> List[str]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT task_data
-                FROM completed_tasks
-                WHERE json_extract(task_data, '$.parent_task_id') = {self._dialect.bind}
-                ORDER BY timestamp DESC
-                """,
-                (parent_task_id,),
-            ).fetchall()
-        return [row[0] for row in rows if row and row[0]]
-
-
-    def list_archived_tasks(
-        self,
-        *,
-        limit: int,
-        status: Optional[str],
-        owner_agent_id: Optional[str],
-        include_all_agents: bool,
-        owner_canonical_user_id: Optional[str] = None,
-    ) -> List[ArchivedTaskListRecord]:
-        safe_limit = max(1, min(limit, 100))
-        has_conversation_links = False
-        try:
-            with self._connect() as conn:
-                table_row = conn.execute(
-                    """
-                    SELECT name
-                    FROM sqlite_master
-                    WHERE type = 'table' AND name = 'conversation_task_links'
-                    """
-                ).fetchone()
-                has_conversation_links = table_row is not None
-        except Exception:
-            has_conversation_links = False
-
-        query = """
-            SELECT ct.task_id, ct.owner_agent_id, ct.owner_agent_name, ct.team_id,
-                   ct.owner_canonical_user_id,
-                   ct.status, ct.timestamp, ct.task_data
-        """
-        if has_conversation_links:
-            query += """
-                , ctl.conversation_id, ctl.turn_index, ctl.followup_to_task_id
-                FROM completed_tasks ct
-                LEFT JOIN conversation_task_links ctl
-                    ON ctl.task_id = ct.task_id
-            """
-        else:
-            query += " FROM completed_tasks ct"
-
-        params: List[Any] = []
-        where_clauses: List[str] = []
-        if status:
-            where_clauses.append(f"ct.status = {self._dialect.bind}")
-            params.append(status)
-        if not include_all_agents and owner_agent_id:
-            where_clauses.append(f"ct.owner_agent_id = {self._dialect.bind}")
-            params.append(owner_agent_id)
-        if owner_canonical_user_id is not None:
-            where_clauses.append(f"ct.owner_canonical_user_id = {self._dialect.bind}")
-            params.append(owner_canonical_user_id)
-        if where_clauses:
-            query += " WHERE " + " AND ".join(where_clauses)
-        query += f" ORDER BY timestamp DESC LIMIT {self._dialect.bind}"
-        params.append(safe_limit)
-
-        with self._connect() as conn:
-            rows = conn.execute(query, params).fetchall()
-
-        archived_tasks: List[ArchivedTaskListRecord] = []
-        for row in rows:
-            archived_tasks.append(
-                ArchivedTaskListRecord(
-                    task_id=row[0],
-                    owner_agent_id=row[1],
-                    owner_agent_name=row[2],
-                    team_id=row[3],
-                    owner_canonical_user_id=row[4],
-                    status=row[5],
-                    timestamp=row[6],
-                    task_json=row[7],
-                    conversation_id=row[8] if has_conversation_links and len(row) > 8 else None,
-                    turn_index=row[9] if has_conversation_links and len(row) > 9 else None,
-                    followup_to_task_id=row[10] if has_conversation_links and len(row) > 10 else None,
-                )
-            )
-        return archived_tasks
-
-
-class PostgresTaskArchiveRepository(_RelationalTaskArchiveRepository):
-    """Postgres implementation for archived task persistence."""
-
-    _dialect = POSTGRES
-
-    def __init__(self, dsn: str, logger: Optional[logging.Logger] = None):
-        self._dsn = dsn
-        self._db_path = ""
-        self._logger = logger or logging.getLogger(__name__)
-        validate_postgres_connection(self._dsn)
-        self._init_schema()
-
-    def _connect(self) -> PostgresConnection:
-        return connect_postgres(self._dsn)
-
     def save_completed_task(
         self,
         *,
@@ -438,7 +276,7 @@ class PostgresTaskArchiveRepository(_RelationalTaskArchiveRepository):
                         archive_id, task_id, owner_agent_id, owner_agent_name, team_id,
                         owner_canonical_user_id, task_data, status, timestamp
                     )
-                VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind})
+                VALUES ({self._dialect.placeholders(9)})
                 ON CONFLICT(archive_id) DO UPDATE SET
                     task_id = excluded.task_id,
                     owner_agent_id = excluded.owner_agent_id,
@@ -464,12 +302,13 @@ class PostgresTaskArchiveRepository(_RelationalTaskArchiveRepository):
             conn.commit()
 
     def get_subtask_task_jsons(self, parent_task_id: str) -> List[str]:
+        parent_expr = self._dialect.json_text_field("task_data", "parent_task_id")
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
                 SELECT task_data
                 FROM completed_tasks
-                WHERE CAST(task_data AS JSONB) ->> 'parent_task_id' = {self._dialect.bind}
+                WHERE {parent_expr} = {self._dialect.bind}
                 ORDER BY timestamp DESC
                 """,
                 (parent_task_id,),
@@ -489,10 +328,7 @@ class PostgresTaskArchiveRepository(_RelationalTaskArchiveRepository):
         has_conversation_links = False
         try:
             with self._connect() as conn:
-                table_row = conn.execute(
-                    "SELECT to_regclass('public.conversation_task_links')"
-                ).fetchone()
-                has_conversation_links = bool(table_row and table_row[0])
+                has_conversation_links = table_exists(conn, self._dialect, "conversation_task_links")
         except Exception:
             has_conversation_links = False
 
@@ -569,23 +405,25 @@ class PostgresTaskArchiveRepository(_RelationalTaskArchiveRepository):
         return archived_tasks
 
 
+class SqliteTaskArchiveRepository(SqliteRepositoryMixin, _RelationalTaskArchiveRepository):
+    """SQLite lifecycle and database-specific operations."""
+
+
+class PostgresTaskArchiveRepository(PostgresRepositoryMixin, _RelationalTaskArchiveRepository):
+    """Postgres implementation for archived task persistence."""
+
+
 def create_task_archive_repository(
     storage_settings: StorageSettings,
     *,
     logger: Optional[logging.Logger] = None,
 ) -> TaskArchiveRepository:
-    capabilities = describe_storage_capabilities(storage_settings)
-    require_repository_backend(
+    return create_backend_repository(
         storage_settings,
         repository_name="TaskArchiveRepository",
-        capability_supported=capabilities.supports_runtime_repositories,
-    )
-    if storage_settings.backend == STORAGE_BACKEND_SQLITE and storage_settings.sqlite_path:
-        return SqliteTaskArchiveRepository(storage_settings.sqlite_path, logger=logger)
-    if storage_settings.backend == STORAGE_BACKEND_POSTGRES and storage_settings.postgres_dsn:
-        return PostgresTaskArchiveRepository(storage_settings.postgres_dsn, logger=logger)
-    raise NotImplementedError(
-        f"TaskArchiveRepository has no implementation for backend {storage_settings.backend!r}."
+        sqlite_cls=SqliteTaskArchiveRepository,
+        postgres_cls=PostgresTaskArchiveRepository,
+        logger=logger,
     )
 
 

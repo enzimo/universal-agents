@@ -429,3 +429,255 @@ def test_chunks_helper() -> None:
     assert [list(c) for c in chunks([1, 2, 3, 4], size=2)] == [[1, 2], [3, 4]]
     assert [list(c) for c in chunks([], size=5)] == []
     assert [list(c) for c in chunks([1, 2], size=0)] == [[1], [2]]
+
+
+# -- Adopted twin repository connection settings and MRO invariants ------------
+
+
+def test_adopted_twin_repositories_preserve_connection_settings_and_gateway_mro() -> None:
+    from storage.adapter_host_repository import PostgresAdapterHostRepository, SqliteAdapterHostRepository
+    from storage.after_action_report_repository import (
+        PostgresAfterActionReportRepository,
+        SqliteAfterActionReportRepository,
+    )
+    from storage.agent_state_repository import PostgresAgentStateRepository, SqliteAgentStateRepository
+    from storage.conversation_repository import PostgresConversationRepository, SqliteConversationRepository
+    from storage.execution_control_repository import (
+        PostgresExecutionControlRepository,
+        SqliteExecutionControlRepository,
+    )
+    from storage.gateway_state_repository import (
+        PostgresGatewayStateRepository,
+        SqliteGatewayStateRepository,
+        _RelationalGatewayStateRepository,
+    )
+    from storage.heartbeat_repository import PostgresHeartbeatRepository, SqliteHeartbeatRepository
+    from storage.knowledge_repository import PostgresKnowledgeRepository, SqliteKnowledgeRepository
+    from storage.memory_graph_repository import PostgresMemoryGraphRepository, SqliteMemoryGraphRepository
+    from storage.memory_review_repository import PostgresMemoryReviewRepository, SqliteMemoryReviewRepository
+    from storage.objective_repository import PostgresObjectiveRepository, SqliteObjectiveRepository
+    from storage.objective_work_repository import PostgresObjectiveWorkRepository, SqliteObjectiveWorkRepository
+    from storage.pinned_memory_repository import PostgresPinnedMemoryRepository, SqlitePinnedMemoryRepository
+    from storage.plan_repository import PostgresPlanRepository, SqlitePlanRepository
+    from storage.postgres_connection import (
+        CONVERSATION_TAG_WRITE_LOCK_KEY,
+        MEMORY_REVIEW_WRITE_LOCK_KEY,
+        PINNED_MEMORY_WRITE_LOCK_KEY,
+    )
+    from storage.runtime_state_repository import PostgresRuntimeStateRepository, SqliteRuntimeStateRepository
+    from storage.schedule_repository import PostgresScheduleRepository, SqliteScheduleRepository
+    from storage.solution_variation_repository import (
+        PostgresSolutionVariationRepository,
+        SqliteSolutionVariationRepository,
+    )
+    from storage.task_archive_repository import PostgresTaskArchiveRepository, SqliteTaskArchiveRepository
+
+    expected_sqlite: list[tuple[type[Any], Any, bool]] = [
+        (SqlitePlanRepository, None, False),
+        (SqliteHeartbeatRepository, sqlite3.Row, False),
+        (SqliteAfterActionReportRepository, None, False),
+        (SqliteObjectiveWorkRepository, None, False),
+        (SqliteSolutionVariationRepository, None, False),
+        (SqlitePinnedMemoryRepository, sqlite3.Row, False),
+        (SqliteAgentStateRepository, None, True),
+        (SqliteAdapterHostRepository, sqlite3.Row, False),
+        (SqliteConversationRepository, sqlite3.Row, True),
+        (SqliteObjectiveRepository, None, False),
+        (SqliteKnowledgeRepository, sqlite3.Row, False),
+        (SqliteMemoryGraphRepository, None, False),  # custom _connect passes row_factory=sqlite3.Row & sqlite_module
+        (SqliteGatewayStateRepository, sqlite3.Row, False),
+        (SqliteRuntimeStateRepository, None, True),
+        (SqliteTaskArchiveRepository, None, False),
+        (SqliteMemoryReviewRepository, sqlite3.Row, False),
+        (SqliteExecutionControlRepository, sqlite3.Row, False),
+        (SqliteScheduleRepository, sqlite3.Row, False),
+    ]
+    for cls, row_factory, defer_flush in expected_sqlite:
+        assert cls._dialect == SQLITE, cls.__name__
+        assert cls._sqlite_row_factory is row_factory, cls.__name__
+        assert cls._sqlite_defer_flush is defer_flush, cls.__name__
+
+    expected_postgres: list[tuple[type[Any], int | None]] = [
+        (PostgresPlanRepository, None),
+        (PostgresHeartbeatRepository, None),
+        (PostgresAfterActionReportRepository, None),
+        (PostgresObjectiveWorkRepository, None),
+        (PostgresSolutionVariationRepository, None),
+        (PostgresPinnedMemoryRepository, PINNED_MEMORY_WRITE_LOCK_KEY),
+        (PostgresAgentStateRepository, None),
+        (PostgresAdapterHostRepository, None),
+        (PostgresConversationRepository, CONVERSATION_TAG_WRITE_LOCK_KEY),
+        (PostgresObjectiveRepository, None),
+        (PostgresKnowledgeRepository, None),
+        (PostgresMemoryGraphRepository, None),
+        (PostgresGatewayStateRepository, None),
+        (PostgresRuntimeStateRepository, None),
+        (PostgresTaskArchiveRepository, None),
+        (PostgresMemoryReviewRepository, MEMORY_REVIEW_WRITE_LOCK_KEY),
+        (PostgresExecutionControlRepository, None),
+        (PostgresScheduleRepository, None),
+    ]
+    for cls, lock_key in expected_postgres:
+        assert cls._dialect == POSTGRES, cls.__name__
+        assert cls._postgres_write_lock_key == lock_key, cls.__name__
+
+    # Gateway repositories must keep _RelationalGatewayStateRepository._connect first in MRO.
+    assert SqliteGatewayStateRepository._connect is _RelationalGatewayStateRepository._connect
+    assert PostgresGatewayStateRepository._connect is _RelationalGatewayStateRepository._connect
+
+
+# -- Collapsed twin-method PostgreSQL SQL recording parity ---------------------
+
+
+class _ScriptedPgConn:
+    def __init__(self, responses: list[Any] | None = None) -> None:
+        self._responses = list(responses or [])
+        self.statements: list[tuple[str, tuple[Any, ...]]] = []
+        self.begin_write_calls = 0
+        self.commits = 0
+
+    def __enter__(self) -> _ScriptedPgConn:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+    def begin_write(self) -> None:
+        self.begin_write_calls += 1
+
+    def execute(self, sql: str, params: Any = ()) -> Any:
+        self.statements.append((" ".join(sql.split()), tuple(params)))
+        val = self._responses.pop(0) if self._responses else None
+        cursor = MagicMock()
+        cursor.fetchone.return_value = val
+        cursor.fetchall.return_value = val if isinstance(val, list) else ([] if val is None else [val])
+        cursor.rowcount = 1
+        return cursor
+
+    def commit(self) -> None:
+        self.commits += 1
+
+    def rollback(self) -> None:
+        return None
+
+
+def test_collapsed_task_archive_memory_review_schedule_and_execution_postgres_sql_parity() -> None:
+    from storage.execution_control_repository import (
+        PostgresExecutionControlRepository,
+        SqliteExecutionControlRepository,
+    )
+    from storage.memory_review_repository import PostgresMemoryReviewRepository
+    from storage.schedule_repository import PostgresScheduleRepository
+    from storage.task_archive_repository import PostgresTaskArchiveRepository
+
+    # 1. TaskArchiveRepository on Postgres
+    ta_repo = object.__new__(PostgresTaskArchiveRepository)
+    ta_conn = _ScriptedPgConn([None, [], (1,), []])
+    ta_repo._connect = lambda: ta_conn  # type: ignore[method-assign]
+    ta_repo.save_completed_task(
+        archive_id="arch-1",
+        task_id="task-1",
+        owner_agent_id="ag-1",
+        owner_agent_name="Agent",
+        team_id="team-1",
+        task_json='{"parent_task_id": "p-1"}',
+        status="completed",
+    )
+    ta_repo.get_subtask_task_jsons("p-1")
+    ta_repo.list_archived_tasks(limit=5, status="completed", owner_agent_id="ag-1", include_all_agents=False)
+    assert "ON CONFLICT(archive_id) DO UPDATE SET" in ta_conn.statements[0][0]
+    assert "CAST(task_data AS JSONB) ->> 'parent_task_id' = %s" in ta_conn.statements[1][0]
+    assert ta_conn.statements[2] == (
+        "SELECT 1 FROM pg_catalog.pg_class WHERE oid = to_regclass(%s) AND relkind IN ('r', 'p')",
+        ("conversation_task_links",),
+    )
+    assert "public." not in ta_conn.statements[2][0]
+
+    # 2. MemoryReviewRepository on Postgres: FOR UPDATE SKIP LOCKED without begin_write()
+    mr_repo = object.__new__(PostgresMemoryReviewRepository)
+    mr_conn = _ScriptedPgConn([[], None])
+    mr_repo._connect = lambda: mr_conn  # type: ignore[method-assign]
+    assert (
+        mr_repo.claim_review_jobs_for_role(
+            owner_team_id="team-1",
+            owner_named_agent_type="MemReviewer",
+            claimer_agent_id="ag-1",
+        )
+        == []
+    )
+    assert (
+        mr_repo.claim_review_job(
+            "job-1",
+            owner_team_id="team-1",
+            owner_named_agent_type="MemReviewer",
+            claimer_agent_id="ag-1",
+        )
+        is None
+    )
+    assert mr_conn.begin_write_calls == 0
+    assert mr_conn.statements[0][0].endswith("LIMIT %s FOR UPDATE SKIP LOCKED")
+    assert mr_conn.statements[1][0].endswith("AND status = 'queued' FOR UPDATE SKIP LOCKED")
+
+    # 3. ScheduleRepository on Postgres: advisory lock + FOR UPDATE on _locked_row,
+    #    ON CONFLICT DO NOTHING on insert, FOR UPDATE SKIP LOCKED without begin_write() on claims.
+    sched_repo = object.__new__(PostgresScheduleRepository)
+    sched_conn = _ScriptedPgConn([None, None, None, None, None])
+    sched_repo._connect = lambda: sched_conn  # type: ignore[method-assign]
+    sched_repo._locked_row(sched_conn, "sched-1")
+    sched_repo.add_schedule_row_if_absent(
+        schedule_id="sched-1",
+        payload_json="{}",
+        schedule_json=None,
+        schedule_name="s",
+        objective_id=None,
+        interval_ms=60000,
+        cron_expression=None,
+        repeat_count=None,
+        remaining_count=None,
+        next_fire_at="2026-06-01T00:00:00+00:00",
+        paused_until=None,
+        created_at="2026-06-01T00:00:00+00:00",
+        enabled=True,
+    )
+    sched_repo.claim_next_due(
+        now_iso="2026-06-01T00:00:00+00:00",
+        claim_expires_at="2026-06-01T00:05:00+00:00",
+        claimer_agent_id="ag-1",
+        claimer_named_agent_type="Worker",
+        claimer_team_id="team-1",
+        claim_token="tok-1",
+    )
+    sched_repo.claim_next_due_fixed_message(
+        now_iso="2026-06-01T00:00:00+00:00",
+        claim_expires_at="2026-06-01T00:05:00+00:00",
+        claimer_id="team-svc",
+        claim_token="tok-2",
+        team_id="team-1",
+    )
+    assert sched_conn.begin_write_calls == 0
+    assert sched_conn.statements[0] == (
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+        ("scheduled_messages:sched-1",),
+    )
+    assert sched_conn.statements[1] == (
+        "SELECT * FROM scheduled_messages WHERE schedule_id = %s FOR UPDATE",
+        ("sched-1",),
+    )
+    assert "ON CONFLICT(schedule_id) DO NOTHING" in sched_conn.statements[2][0]
+    assert sched_conn.statements[3][0].endswith("ORDER BY next_fire_at ASC LIMIT 1 FOR UPDATE SKIP LOCKED")
+    assert sched_conn.statements[4][0].endswith("ORDER BY next_fire_at ASC LIMIT 1 FOR UPDATE SKIP LOCKED")
+
+    # 4. ExecutionControlRepository dialect hooks on SQLite vs Postgres
+    assert SqliteExecutionControlRepository._lock_clause() == ""
+    assert SqliteExecutionControlRepository._share_lock_clause() == ""
+    assert "FOR UPDATE SKIP LOCKED" not in SqliteExecutionControlRepository._claim_select_sql()
+    assert PostgresExecutionControlRepository._lock_clause() == " FOR UPDATE"
+    assert PostgresExecutionControlRepository._share_lock_clause() == " FOR SHARE"
+    assert PostgresExecutionControlRepository._claim_select_sql().strip().endswith("FOR UPDATE SKIP LOCKED")
+
+    sqlite_claim_conn = _ScriptedPgConn()
+    pg_claim_conn = _ScriptedPgConn()
+    SqliteExecutionControlRepository._begin_claim(sqlite_claim_conn)
+    PostgresExecutionControlRepository._begin_claim(pg_claim_conn)
+    assert sqlite_claim_conn.begin_write_calls == 1
+    assert pg_claim_conn.begin_write_calls == 0

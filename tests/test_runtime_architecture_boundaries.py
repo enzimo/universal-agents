@@ -2134,27 +2134,52 @@ def _collect_own_table_dynamic_targets(
             return target.elts[0].id == var_name
         return False
 
-    def _resolve_param_from_fn(fn_node: ast.FunctionDef, param_name: str, lineno: int) -> tuple[str, ...] | None:
-        # Require an explicit runtime membership guard (`if param not in CONST: raise ...` or
-        # `guard_fn(param)` against a pinned module/class constant). In-module call-site scans are
-        # intentionally NOT accepted, because another module could still pass a foreign table.
+    def _param_is_reassigned(fn_node: ast.FunctionDef, param_name: str) -> bool:
         for sub in ast.walk(fn_node):
-            if isinstance(sub, ast.If):
-                allowed = _if_guard_tables(sub, param_name)
+            if isinstance(sub, ast.Assign):
+                for target in sub.targets:
+                    if any(isinstance(t, ast.Name) and t.id == param_name for t in ast.walk(target)):
+                        return True
+            elif isinstance(sub, (ast.AugAssign, ast.AnnAssign)):
+                if any(isinstance(t, ast.Name) and t.id == param_name for t in ast.walk(sub.target)):
+                    return True
+            elif isinstance(sub, ast.For):
+                if any(isinstance(t, ast.Name) and t.id == param_name for t in ast.walk(sub.target)):
+                    return True
+            elif isinstance(sub, ast.NamedExpr) and sub.target.id == param_name:
+                return True
+        return False
+
+    def _resolve_param_from_fn(fn_node: ast.FunctionDef, param_name: str, lineno: int) -> tuple[str, ...] | None:
+        # Require an explicit top-level runtime membership guard (`if param not in CONST: raise ...`
+        # or `guard_fn(param)` against a pinned module/class constant) placed before the dynamic SQL
+        # write, and forbid reassigning the parameter anywhere in the function. In-module call-site
+        # scans are intentionally NOT accepted, because another module could still pass a foreign table.
+        if _param_is_reassigned(fn_node, param_name):
+            unresolved.append(
+                f"{mod}:{lineno} parameter {param_name!r} of {fn_node.name} is reassigned in the function body"
+            )
+            return None
+        for stmt in fn_node.body:
+            if getattr(stmt, "lineno", lineno) >= lineno:
+                break
+            if isinstance(stmt, ast.If):
+                allowed = _if_guard_tables(stmt, param_name)
                 if allowed is not None:
                     return allowed
             if (
-                isinstance(sub, ast.Call)
-                and isinstance(sub.func, ast.Name)
-                and sub.func.id in guard_fn_tables
-                and len(sub.args) == 1
-                and isinstance(sub.args[0], ast.Name)
-                and sub.args[0].id == param_name
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Name)
+                and stmt.value.func.id in guard_fn_tables
+                and len(stmt.value.args) == 1
+                and isinstance(stmt.value.args[0], ast.Name)
+                and stmt.value.args[0].id == param_name
             ):
-                return guard_fn_tables[sub.func.id]
+                return guard_fn_tables[stmt.value.func.id]
 
         unresolved.append(
-            f"{mod}:{lineno} parameter {param_name!r} of {fn_node.name} lacks a runtime membership guard"
+            f"{mod}:{lineno} parameter {param_name!r} of {fn_node.name} lacks a top-level runtime membership guard before SQL execution"
         )
         return None
 
@@ -4264,7 +4289,7 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
         "    def save(self, conn):\n"
         "        self._put(conn, table='owned_t')\n"
     )
-    with pytest.raises(AssertionError, match="lacks a runtime membership guard"):
+    with pytest.raises(AssertionError, match="lacks a top-level runtime membership guard before SQL execution"):
         _collect_own_table_dynamic_targets(
             "storage.fake_param", unguarded_param_tree, resolved_strings={}, resolved_collections={}
         )
@@ -4286,6 +4311,41 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
         resolved_collections=guarded_param_cols,
     )
     assert "objectives" in guarded_targets
+    # (e2) reassigning a guarded table parameter after the guard must fail closed
+    reassigned_param_tree = ast.parse(
+        "class Repo:\n"
+        "    _ALLOWED = frozenset({'owned_t'})\n"
+        "    def _put(self, conn, *, table):\n"
+        "        if table not in self._ALLOWED:\n"
+        "            raise ValueError(table)\n"
+        "        table = 'scheduled_messages'\n"
+        "        conn.execute(f'INSERT INTO {table} (id) VALUES (1)')\n"
+    )
+    reassigned_cols = _module_string_collection_constants(reassigned_param_tree, {}, {})
+    with pytest.raises(AssertionError, match="reassigned in the function body"):
+        _collect_own_table_dynamic_targets(
+            "storage.fake_reassigned",
+            reassigned_param_tree,
+            resolved_strings={},
+            resolved_collections=reassigned_cols,
+        )
+    # (e3) placing the guard AFTER the dynamic SQL execute must fail closed
+    late_guard_tree = ast.parse(
+        "class Repo:\n"
+        "    _ALLOWED = frozenset({'owned_t'})\n"
+        "    def _put(self, conn, *, table):\n"
+        "        conn.execute(f'INSERT INTO {table} (id) VALUES (1)')\n"
+        "        if table not in self._ALLOWED:\n"
+        "            raise ValueError(table)\n"
+    )
+    late_guard_cols = _module_string_collection_constants(late_guard_tree, {}, {})
+    with pytest.raises(AssertionError, match="lacks a top-level runtime membership guard before SQL execution"):
+        _collect_own_table_dynamic_targets(
+            "storage.fake_late_guard",
+            late_guard_tree,
+            resolved_strings={},
+            resolved_collections=late_guard_cols,
+        )
     # (f) own-table writer parameter guarded by a dict constant catches foreign dict keys
     dict_guard_tree = ast.parse(
         "TABLE_COLS = {'owned_t': ('id',), 'conversation_threads': ('id',)}\n"
