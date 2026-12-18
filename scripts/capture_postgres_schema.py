@@ -80,6 +80,8 @@ _SKIP_STORAGE_MODULES = frozenset(
         "migrations",
         "postgres_connection",
         "read_only",
+        "repository_base",
+        "row_codecs",
         "schema_setup",
         "sql_dialect",
         "sqlite_connection",

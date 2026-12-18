@@ -182,6 +182,88 @@ and persistence remain independently testable without SQL or NATS coupling:
   and `gateway_deliveries.payload_json`, so the current release still reads envelopes
   stored by 0.9.x and earlier 0.10.x releases without schema churn.
 
+### Single-writer SQL table ownership and shared storage helpers
+
+Every production SQL table is created and mutated by one owning module in `storage/`.
+Multi-table workflows that must commit or roll back in one transaction — including
+manager row retention (`storage/manager_retention.py`), execution retention
+(`storage/execution_retention.py`), history clean-up
+(`storage/history_cleanup_repository.py`), memory-review clean-up
+(`storage/memory_review_cleanup_repository.py`), person departure
+(`storage/person_departure_repository.py`), owner-scope reconciliation
+(`storage/durable_owner_scope_repository.py`), runtime snapshot maintenance
+(`storage/runtime_snapshot_maintenance.py`), and single-user-to-multi-user owner
+migration (`storage/multi_user_owner_migration.py`) — call explicit
+`*_in_tx(conn, dialect, ...)` commands exported by each table's owning repository
+inside the caller's existing transaction. Those commands never commit, roll back, or
+open nested transactions, and each documents the caller's locking precondition.
+
+Key ownership boundaries and guarded exceptions enforced by
+`tests/test_runtime_architecture_boundaries.py::test_single_writer_sql_table_ratchet`:
+
+- **Dedicated `agent_deferred_messages` owner (`storage/deferred_messages_sql.py`):**
+  Owns table creation, schema upgrades (`begin_schema_setup`, `ensure_column` for
+  `team_id` before indexes), and every SQL read/write for `agent_deferred_messages`,
+  leaving `storage/runtime_custody.py` as pure SQL-free custody types so
+  `storage/runtime_state_repository.py` and `storage/schedule_repository.py` share
+  deferred-message custody checks without an import cycle.
+- **Consolidated gateway state (`storage/gateway_state_repository.py`):**
+  Owns gateway sessions, requests, owner-migration updates
+  (`assign_unowned_gateway_rows_in_tx`), and Web Chat agent trails
+  (`record_request_agent`, `rebuild_thread_trail`) in one module.
+- **Zero general multi-writer tables (`FROZEN_MULTI_WRITER_SQL_TABLES == {}`):**
+  Literal SQL writes, local or imported `{CONST}` writes, `.format(...)`, `%`, and
+  string-concatenation SQL writes are all scanned. Seven pre-existing tables written
+  through imported table-name constants outside this single-owner migration
+  (`change_requests`, `protocol1_operation_outcomes`, and the five coordination tables
+  written by `storage.coordination_repository` and `team_services.shared_work`) are
+  frozen shrink-only in `FROZEN_IMPORTED_CONST_MULTI_WRITER_TABLES`.
+- **Pinned narrow exceptions:**
+  - Upgrade modules (`instance_upgrades.authority_tokens`,
+    `instance_upgrades.gateway_work`) may write existing tables during one-time
+    upgrades.
+  - `_ALLOWED_DYNAMIC_BULK_DELETERS` permits `DELETE`-only bulk clean-up sites in
+    `history_cleanup_repository`, `manager_retention`, `person_departure_repository`,
+    and `retention_runner`, pinned by exact `(module, "DELETE", call_site_count)` and
+    exact allowed target table sets.
+  - `_ALLOWED_DYNAMIC_HOLD_RESTORERS` permits the single hold-restore `INSERT` in
+    `storage/person_departure_repository.py`, which checks every restored row against
+    the `_HOLDABLE_TABLES` allowlist at runtime, leaves refused rows intact in
+    `person_held_rows` for operator review, and surfaces any un-restored count in
+    `PersonWorkOutcomeV1.problems` (`custom_agents/person_departure_runtime.py`).
+  - Own-table dynamic SQL helpers that take a table parameter (such as
+    `storage/execution_control_repository.py::_put_immutable`,
+    `storage/memory_graph_repository.py::_rename_or_copy_column`, and
+    `storage/knowledge_repository.py::import_rows`) must validate the parameter
+    against an allowlist constant before executing SQL and must not reassign the
+    parameter.
+
+Shared storage infrastructure under `storage/` eliminates duplicated SQLite/PostgreSQL
+boilerplate while keeping both backends, every `ensure_*_schema` and `ADD COLUMN`
+step, and SQL dialect behavior intact (all checked under strict mypy by
+`scripts/check_port_types.py`):
+
+- **`storage/sql_dialect.py`:** `SqlDialect` (`SQLITE`, `POSTGRES`, bind markers,
+  `placeholders`, `for_update`, `for_share`, `for_update_skip_locked`, `text_bytes`,
+  `contains`, `json_text_field`), `table_exists` (using `pg_catalog.pg_class` with
+  `to_regclass(%s) AND relkind IN ('r', 'p')` on PostgreSQL so lookups follow the
+  connection's `search_path` and match only real or partitioned tables),
+  `begin_row_claim` (`BEGIN IMMEDIATE` on SQLite; no-op on PostgreSQL so worker
+  claims rely on `FOR UPDATE SKIP LOCKED` without a store-wide advisory lock),
+  `is_integrity_error`, and `pg_advisory_xact_lock`.
+- **`storage/repository_base.py`:** `SqliteRepositoryMixin`, `PostgresRepositoryMixin`,
+  `DualBackendStore`, and `create_backend_repository`, preserving each repository's
+  exact `row_factory`, `defer_flush`, PostgreSQL `write_lock_key`, read-only startup
+  behavior, and capability checks.
+- **`storage/row_codecs.py`:** Explicitly named timestamp, JSON, and batching codecs
+  (`as_utc`, `utc_now_iso`, `iso_utc_fixed`, `opt_iso_utc_fixed`, `parse_utc`,
+  `parse_utc_naive_local`, `opt_parse_utc_naive_local`, `parse_utc_str_optional`,
+  `json_dumps_sorted`, `json_dumps_compact`, `json_dumps_compact_unicode`,
+  `json_loads_dict`, `chunks`). Distinct wire and storage formats — fixed-width
+  `%Y-%m-%dT%H:%M:%S.%fZ` versus variable-width `isoformat()`, naive-as-UTC versus
+  naive-as-local parsing, and ASCII-escaped versus raw-UTF-8 JSON — are kept separate
+  so stored ordering and content digests never drift.
+
 ## How a request runs
 
 1. A channel adapter sends text, files, or an app event to the gateway.
