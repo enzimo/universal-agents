@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from storage.knowledge_repository import KnowledgeRepository
     from storage.memory_graph_repository import MemoryGraphRepository
     from storage.pinned_memory_repository import PinnedMemoryRepository
+    from storage.team_custody_repository import TeamCustodyRepository
     from ua_kernel.ports.agent_state import (
         AgentProcessHostHandle,
         AgentProtocol1WorkBridgeHandle,
@@ -41,8 +42,10 @@ if TYPE_CHECKING:
         LivenessObservationHandle,
         MemoryReviewStoreHandle,
         ParallelLanesHandle,
+        Protocol1ControlCoordinatorHandle,
         Protocol1CustodyCoordinatorHandle,
         QueuePressureNotificationsHandle,
+        ReconnectControlBarrierHandle,
         ScheduleStoreHandle,
         ServerFailuresHandle,
         SkillCatalogRuntimeStateHandle,
@@ -79,6 +82,7 @@ class AgentStoreRegistry(_PydanticInstanceHolder):
     knowledge_repository: KnowledgeRepository | None = None
     memory_graph_repository: MemoryGraphRepository | None = None
     memory_graph_degraded_reason: str | None = None
+    team_custody_repository: TeamCustodyRepository | None = None
 
     def snapshot_llm_components(
         self,
@@ -214,6 +218,11 @@ class AgentProtocol1Collaborators(_PydanticInstanceHolder):
     agent_host: AgentProcessHostHandle | None = None  # custom_agents.agent_host.AgentProcessHost
     work_bridge: AgentProtocol1WorkBridgeHandle | None = None  # custom_agents.protocol1_work.AgentProtocol1WorkBridge
     custody_coordinator: Protocol1CustodyCoordinatorHandle | None = None  # custom_agents.protocol1_custody_runtime.Protocol1CustodyCoordinator
+    control_coordinator: Protocol1ControlCoordinatorHandle | None = None  # custom_agents.protocol1_control_work.Protocol1ControlCoordinator
+    pending_setup_requests: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
+    default_edge: str | None = None
+    gateway_route_cache: tuple[str, str | None] | None = None
+    reconnect_barrier: ReconnectControlBarrierHandle | None = None  # custom_agents.protocol1_reconnect_barrier.ReconnectControlBarrier
     # Saved work this agent released after another agent took it over
     # (custom_agents.custody_loss); set when the agent connects.
     custody_release: CustodyReleaseHandle | None = None  # custom_agents.custody_loss.CustodyRelease

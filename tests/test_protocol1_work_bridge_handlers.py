@@ -706,11 +706,108 @@ async def test_control_handler_stop_steer_custody_lifecycle_and_late_handback(
     assert sent_handbacks[0]["task_id"] == "t_late_1"
     assert sent_handbacks[0]["custody_token"] == 7
 
+    # 4. C19: custody lifecycle (on_before_custody_confirmed, on_custody_confirmed, on_custody_dropped)
+    #    finalizes deferred pool root tasks and discards them from inbound's deferred set.
+    from custom_agents._ports import (
+        PENDING_REPORT_RUNTIME_PORT,
+        PROTOCOL1_RECOVERY_HOOKS_PORT,
+        PROTOCOL1_WORK_HOOKS_PORT,
+        TASK_TERMINALIZATION_PORT,
+    )
+
+    lifecycle_calls: list[tuple[str, str]] = []
+
+    async def _fake_finalize_pool_root(_agent: Any, tid: str) -> bool:
+        lifecycle_calls.append(("finalize_pool_root_task", tid))
+        return True
+
+    async def _fake_apply_redispatch(_agent: Any, tid: str) -> bool:
+        lifecycle_calls.append(("apply_confirmed_redispatch_takeover", tid))
+        return True
+
+    async def _fake_finish_terminal(_agent: Any, tid: str) -> bool:
+        lifecycle_calls.append(("finish_terminal_task_after_custody_confirmed", tid))
+        return False
+
+    async def _fake_fail_stale(_agent: Any, tid: str) -> bool:
+        lifecycle_calls.append(("fail_stale_after_confirm", tid))
+        return False
+
+    def _fake_drop_held(_agent: Any, tid: str, *, reason: str) -> None:
+        lifecycle_calls.append((f"drop_held:{reason}", tid))
+
+    with (
+        PROTOCOL1_WORK_HOOKS_PORT.override(
+            SimpleNamespace(
+                finalize_pool_root_task=_fake_finalize_pool_root,
+                apply_confirmed_redispatch_takeover=_fake_apply_redispatch,
+            )  # type: ignore[arg-type]
+        ),
+        TASK_TERMINALIZATION_PORT.override(
+            SimpleNamespace(
+                finish_terminal_task_after_custody_confirmed=_fake_finish_terminal
+            )  # type: ignore[arg-type]
+        ),
+        PROTOCOL1_RECOVERY_HOOKS_PORT.override(
+            SimpleNamespace(fail_stale_after_confirm=_fake_fail_stale)  # type: ignore[arg-type]
+        ),
+        PENDING_REPORT_RUNTIME_PORT.override(
+            SimpleNamespace(drop_held_actions_for_custody_loss=_fake_drop_held)  # type: ignore[arg-type]
+        ),
+    ):
+        inbound._deferred_pool_root_tasks.add("t_pool_root")
+        assert inbound.has_deferred_pool_root_task("t_pool_root") is True
+        assert await control.on_before_custody_confirmed("t_pool_root") is True
+        assert inbound.has_deferred_pool_root_task("t_pool_root") is False
+        assert lifecycle_calls == [
+            ("finalize_pool_root_task", "t_pool_root"),
+            ("apply_confirmed_redispatch_takeover", "t_pool_root"),
+        ]
+
+        inbound._deferred_pool_root_tasks.add("t_confirmed_1")
+        await control.on_custody_confirmed("t_confirmed_1")
+        assert inbound.has_deferred_pool_root_task("t_confirmed_1") is False
+        assert "admitted" in events
+
+        inbound._deferred_pool_root_tasks.add("t_dropped_1")
+        await control.on_custody_dropped("t_dropped_1", "custody_moved")
+        assert inbound.has_deferred_pool_root_task("t_dropped_1") is False
+        assert ("drop_held:custody_moved", "t_dropped_1") in lifecycle_calls
+
+
+@pytest.mark.asyncio
+async def test_control_handler_unattached_collaborators_fail_fast(tmp_path: Path) -> None:
+    """C19: AgentBridgeControlHandler raises instead of silently skipping when attach_collaborators was not called."""
+
+    agent, host = _make_agent_and_host(tmp_path, is_lead=True, agent_id="lead_1")
+    ctx = AgentBridgeHostContext(agent=agent, host=host, clock=lambda: NOW)
+
+    async def _noop_expired(_entry: Any, **_kwargs: Any) -> None:
+        return None
+
+    outbound = AgentBridgeOutboundCoordinator(ctx, expired_handler=_noop_expired)
+    control = AgentBridgeControlHandler(ctx, outbound=outbound, on_admitted=lambda: None)
+
+    with pytest.raises(RuntimeError, match="attach_collaborators was not called"):
+        await control.on_before_custody_confirmed("t_1")
+    with pytest.raises(RuntimeError, match="attach_collaborators was not called"):
+        await control.on_custody_confirmed("t_1")
+    with pytest.raises(RuntimeError, match="attach_collaborators was not called"):
+        await control.on_custody_dropped("t_1", "moved")
+    with pytest.raises(RuntimeError, match="attach_collaborators was not called"):
+        await control.handle_task_stop(
+            SimpleNamespace(task_id="t_1"),  # type: ignore[arg-type]
+            _make_verified(cert_roles=("gateway",)),
+            _make_replay_admission(ctx.replay_scope, "k_unattached"),
+        )
+
 
 def test_build_agent_protocol1_work_bridge_is_thin_composition_factory() -> None:
-    """Phase 3C A2 invariant: build_agent_protocol1_work_bridge stays <= 200 AST lines."""
+    """Phase 3C A2 invariant: build_agent_protocol1_work_bridge stays <= 200 AST lines (C20)."""
 
-    src = Path("custom_agents/protocol1_work.py").read_text(encoding="utf-8")
+    src = (Path(__file__).resolve().parents[1] / "custom_agents" / "protocol1_work.py").read_text(
+        encoding="utf-8"
+    )
     tree = ast.parse(src)
     fn = next(
         node

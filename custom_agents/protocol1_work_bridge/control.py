@@ -87,13 +87,22 @@ class AgentBridgeControlHandler:
         self._inbound = inbound
         self._setup_escalation = setup_escalation
 
+    def _require_inbound(self) -> AgentBridgeInboundWorkHandler:
+        if self._inbound is None:
+            raise RuntimeError("AgentBridgeControlHandler.attach_collaborators was not called")
+        return self._inbound
+
+    def _require_setup_escalation(self) -> AgentBridgeSetupAndEscalationHandler:
+        if self._setup_escalation is None:
+            raise RuntimeError("AgentBridgeControlHandler.attach_collaborators was not called")
+        return self._setup_escalation
+
     async def on_before_custody_confirmed(self, tid: str) -> bool:
         """Finalize Decision 43 pool root tasks while ``awaiting_custody`` is still True (F22 / CON-8)."""
 
+        inbound = self._require_inbound()
         agent = self._ctx.agent
-        needs_root_finalize = (
-            self._inbound.has_deferred_pool_root_task(tid) if self._inbound is not None else False
-        )
+        needs_root_finalize = inbound.has_deferred_pool_root_task(tid)
         if not needs_root_finalize:
             info = await run_task_manager_op(agent.task_manager, agent.task_manager.get_task_info, tid)
             if (
@@ -112,8 +121,7 @@ class AgentBridgeControlHandler:
 
         if needs_root_finalize:
             ok = await PROTOCOL1_WORK_HOOKS_PORT.require().finalize_pool_root_task(agent, tid)
-            if self._inbound is not None:
-                self._inbound.discard_deferred_pool_root_task(tid)
+            inbound.discard_deferred_pool_root_task(tid)
             if not ok:
                 return False
         # FA-6: Apply deferred schedule_occurrences takeover only once custody is confirmed so
@@ -125,9 +133,9 @@ class AgentBridgeControlHandler:
     async def on_custody_confirmed(self, tid: str) -> None:
         from custom_agents._ports import PROTOCOL1_RECOVERY_HOOKS_PORT, TASK_TERMINALIZATION_PORT
 
+        inbound = self._require_inbound()
         agent = self._ctx.agent
-        if self._inbound is not None:
-            self._inbound.discard_deferred_pool_root_task(tid)
+        inbound.discard_deferred_pool_root_task(tid)
         finished_terminal = await TASK_TERMINALIZATION_PORT.require().finish_terminal_task_after_custody_confirmed(
             agent, tid
         )
@@ -208,9 +216,9 @@ class AgentBridgeControlHandler:
             release_tasks(agent, (tid,))
 
     async def on_custody_dropped(self, tid: str, reason: str) -> None:
+        inbound = self._require_inbound()
         agent = self._ctx.agent
-        if self._inbound is not None:
-            self._inbound.discard_deferred_pool_root_task(tid)
+        inbound.discard_deferred_pool_root_task(tid)
         # Decision 51 / C39: Drop held outward actions on this holder's WorkLedger as soon as
         # custody moves away so at most one outward effect can occur.
         from custom_agents._ports import PENDING_REPORT_RUNTIME_PORT
@@ -248,11 +256,12 @@ class AgentBridgeControlHandler:
         verified: VerifiedFrame,
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
+        setup_escalation = self._require_setup_escalation()
         # C21: Capture open inbound worker questions BEFORE handle_task_stop clears thread rows,
         # and emit question.closed(request_ended) only when this agent is an allowed sender (lead).
         open_inbound = (
-            await self._setup_escalation.read_open_inbound_questions_for_task(decoded.task_id)
-            if self._ctx.is_lead and self._setup_escalation is not None
+            await setup_escalation.read_open_inbound_questions_for_task(decoded.task_id)
+            if self._ctx.is_lead
             else []
         )
         await self.control_coordinator.handle_task_stop(
@@ -262,8 +271,7 @@ class AgentBridgeControlHandler:
             team_custody_repo=self._ctx.team_custody_repo,
             team_id=self._ctx.team_id,
         )
-        if self._setup_escalation is not None:
-            await self._setup_escalation.emit_question_closed_for_rows(open_inbound, reason="request_ended")
+        await setup_escalation.emit_question_closed_for_rows(open_inbound, reason="request_ended")
         return await asyncio.to_thread(self._ctx.replay_ledger.record_standalone, replay_admission)
 
     async def handle_task_steer(

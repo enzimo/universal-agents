@@ -1130,7 +1130,7 @@ async def start_live_agent_protocol1_work(
             partitions=partitions,
         )
     agent.protocol1.work_bridge = bridge
-    agent._protocol1_default_edge = default_edge
+    agent.protocol1.default_edge = default_edge
 
     handle = LiveAgentBridgeHandle(
         bridge=bridge,

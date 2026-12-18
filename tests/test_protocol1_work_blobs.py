@@ -982,8 +982,7 @@ async def test_c57_scheduled_run_blobs_carry_person_and_request_headers_and_dele
     agent_stub = SimpleNamespace(
         id=LEAD_ID,
         team_id=TEAM,
-        protocol1=AgentProtocol1Collaborators(work_bridge=h["agent_bridge"]),
-        _protocol1_default_edge=EDGE_ID,
+        protocol1=AgentProtocol1Collaborators(work_bridge=h["agent_bridge"], default_edge=EDGE_ID),
         task_manager=None,
     )
 

@@ -269,7 +269,7 @@ async def _send(agent, steering: TaskSteering, *, blob_store: Any = None) -> str
         if blob_store is not None
         else (
             get_test_blob_store(agent)
-            or getattr(agent.protocol1.work_bridge, "_blob_store", None)
+            or getattr(agent.protocol1.work_bridge, "blob_store", None)
             or _TEST_BLOBS
         ),
     )

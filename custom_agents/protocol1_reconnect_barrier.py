@@ -448,7 +448,8 @@ def get_reconnect_barrier(agent: Any, *, create: bool = True) -> Optional[Reconn
 
     if agent is None:
         return None
-    direct = getattr(agent, "_reconnect_barrier", None)
+    protocol1 = getattr(agent, "protocol1", None)
+    direct = getattr(protocol1, "reconnect_barrier", None) if protocol1 is not None else None
     if isinstance(direct, ReconnectControlBarrier):
         return direct
     try:
@@ -473,8 +474,10 @@ def attach_reconnect_barrier(agent: Any, barrier: ReconnectControlBarrier) -> No
         _BARRIERS[agent] = barrier
     except TypeError:
         _FALLBACK_BARRIERS[id(agent)] = barrier
-    with contextlib.suppress(Exception):
-        setattr(agent, "_reconnect_barrier", barrier)
+    protocol1 = getattr(agent, "protocol1", None)
+    if protocol1 is not None:
+        with contextlib.suppress(Exception):
+            protocol1.reconnect_barrier = barrier
 
 
 def _read_agent_host_connected(agent: Any) -> Optional[bool]:

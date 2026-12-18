@@ -221,6 +221,30 @@ class Protocol1CustodyCoordinatorHandle(Protocol):
     def active_timer_count(self) -> int: ...
 
 
+class Protocol1ControlCoordinatorHandle(Protocol):
+    """Concrete owner: ``custom_agents.protocol1_control_work.Protocol1ControlCoordinator``."""
+
+    def record_task_stopped(self, task_id: str, *, response_sent: bool = False) -> None: ...
+
+    def is_task_stopped(self, task_id: str) -> bool: ...
+
+    def has_sent_stop_response(self, task_id: str) -> bool: ...
+
+
+class ReconnectControlBarrierHandle(Protocol):
+    """Concrete owner: ``custom_agents.protocol1_reconnect_barrier.ReconnectControlBarrier``."""
+
+    @property
+    def is_armed(self) -> bool: ...
+
+    @property
+    def is_blocking_admissions(self) -> bool: ...
+
+    def arm_on_reconnect(self, *, reason: str = "reconnected", start_watcher: bool = True) -> None: ...
+
+    def release(self, *, reason: str = "caught_up") -> None: ...
+
+
 class CustodyReleaseHandle(Protocol):
     """Concrete owner: ``custom_agents.custody_loss.CustodyRelease``."""
 
@@ -266,8 +290,10 @@ __all__ = [
     "LivenessObservationHandle",
     "MemoryReviewStoreHandle",
     "ParallelLanesHandle",
+    "Protocol1ControlCoordinatorHandle",
     "Protocol1CustodyCoordinatorHandle",
     "QueuePressureNotificationsHandle",
+    "ReconnectControlBarrierHandle",
     "ScheduleStoreHandle",
     "ServerFailuresHandle",
     "SkillCatalogRuntimeStateHandle",

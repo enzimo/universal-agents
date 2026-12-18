@@ -148,8 +148,7 @@ def _make_agent(
         team_id=TEAM,
         is_team_lead=True,
         task_manager=SimpleNamespace(storage_settings=storage, operations_runtime=TaskOperationRuntime()),
-        protocol1=AgentProtocol1Collaborators(local_team_runtime=local_runtime),
-        _protocol1_host=host,
+        protocol1=AgentProtocol1Collaborators(agent_host=host, local_team_runtime=local_runtime),
         worker_pool_state=AgentWorkerPoolState(
             rate_limited_types=set(),
             refusals_in_row={},
@@ -755,3 +754,25 @@ async def test_worker_pool_controller_observe_and_reconcile_apply_custom_backoff
     assert launches_attempted == []
     assert pool_view["decision"]["starts"] == 0
     assert "failed" in pool_view["decision"]["reason"]
+
+
+def test_worker_pool_controller_resolves_host_pre_bridge_and_post_bridge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C06: WorkerPoolController resolves host via agent.protocol1.agent_host post-bridge and process_host() pre-bridge."""
+
+    pre_host = SimpleNamespace(team=TEAM, name="process_host")
+    post_host = SimpleNamespace(team=TEAM, name="attached_host")
+    other_team_host = SimpleNamespace(team="other_team", name="wrong_team")
+
+    # Pre-bridge (agent.protocol1.agent_host is None): falls back to matching process_host().
+    agent = _make_agent(tmp_path, host=None)
+    controller = WorkerPoolController(agent)
+    monkeypatch.setattr("custom_agents.agent_requests.process_host", lambda: other_team_host)
+    assert controller._protocol1_host() is None
+    monkeypatch.setattr("custom_agents.agent_requests.process_host", lambda: pre_host)
+    assert controller._protocol1_host() is pre_host
+
+    # Post-bridge (agent.protocol1.agent_host attached): prefers attached host over process_host().
+    agent.protocol1.agent_host = post_host
+    assert controller._protocol1_host() is post_host

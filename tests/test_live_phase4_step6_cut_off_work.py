@@ -469,7 +469,7 @@ async def test_live_worker_disconnect_outbox_resign_dedupe_and_reconnect_control
             person_resolver=_resolve_person,
             clock=clock,
         )
-        w1_bridge_2._reconnect_barrier = w1_barrier
+        w1_bridge_2.attach_reconnect_barrier(w1_barrier)
         # Build real receivers on live JetStream FIRST (matching production startup), then arm the barrier!
         w1_dlq = DeadLetterSetter(w1_live_2)
         w1_control_rx, _w1_inbox_rx = w1_bridge_2.build_receivers(

@@ -7677,7 +7677,8 @@ def _resolve_outbound_reply_edge(agent: Any, routing_key: Optional[str]) -> Opti
         edge = routing_key[len(_EDGE_ROUTE_PREFIX) :].strip()
         if edge:
             return edge
-    configured = getattr(agent, "_protocol1_default_edge", None)
+    protocol1 = getattr(agent, "protocol1", None)
+    configured = getattr(protocol1, "default_edge", None) if protocol1 is not None else None
     if isinstance(configured, str) and configured.strip():
         return configured.strip()
     return None
@@ -7690,7 +7691,8 @@ def _configured_gateway_response_route(agent: Any) -> Optional[str]:
     config_path = str(getattr(agent, "instance_config_path", "") or "").strip()
     if not config_path:
         return None
-    cache = getattr(agent, "_protocol1_gateway_route_cache", None)
+    protocol1 = getattr(agent, "protocol1", None)
+    cache = getattr(protocol1, "gateway_route_cache", None) if protocol1 is not None else None
     if isinstance(cache, tuple) and len(cache) == 2 and cache[0] == config_path:
         cached_route = cache[1]
         return cached_route if isinstance(cached_route, str) else None
@@ -7701,10 +7703,11 @@ def _configured_gateway_response_route(agent: Any) -> Optional[str]:
         route = str(cfg.manager.response_queue_name or "").strip() or None
     except Exception:  # noqa: BLE001 - fall back to pattern matching when config is unavailable
         route = None
-    try:
-        agent._protocol1_gateway_route_cache = (config_path, route)
-    except Exception:  # noqa: BLE001
-        pass
+    if protocol1 is not None:
+        try:
+            protocol1.gateway_route_cache = (config_path, route)
+        except Exception:  # noqa: BLE001
+            pass
     return route
 
 
@@ -8108,7 +8111,8 @@ async def _ensure_host_pool_type_granted(agent: Any, agent_type: str) -> None:
     try:
         from custom_agents.agent_requests import process_host
 
-        host = getattr(agent, "_protocol1_host", None) or process_host()
+        protocol1 = getattr(agent, "protocol1", None)
+        host = (getattr(protocol1, "agent_host", None) if protocol1 is not None else None) or process_host()
         ensure_fn = getattr(host, "ensure_pool_type_granted", None) if host is not None else None
         if callable(ensure_fn):
             await ensure_fn(agent_type)
@@ -8428,7 +8432,7 @@ async def dispatch_agent_protocol1_outbound(
                         root_task_id,
                         exc_info=True,
                     )
-            if not isinstance(propagated_root_blob, Mapping) and getattr(bridge, "_blob_store", None) is not None and root_info is not None:
+            if not isinstance(propagated_root_blob, Mapping) and getattr(bridge, "blob_store", None) is not None and root_info is not None:
                 root_task_obj = getattr(root_info, "task", None)
                 root_text = str(getattr(root_task_obj, "problem_statement", "") or "").strip()
                 if root_text:
@@ -8439,7 +8443,7 @@ async def dispatch_agent_protocol1_outbound(
                     )
                     try:
                         stored_ref = await store_root_request_blob(
-                            bridge._blob_store,
+                            bridge.blob_store,
                             owner=root_owner,
                             instructions=root_text,
                             replied_message=getattr(root_task_obj, "replied_message", None),
@@ -8493,8 +8497,9 @@ async def dispatch_agent_protocol1_outbound(
             bridge_team_id_for_intent = str(
                 getattr(bridge, "team_id", "") or getattr(agent, "team_id", "") or ""
             ).strip()
-            custody_repo_for_intent = getattr(bridge, "team_custody_repo", None) or getattr(
-                agent, "_team_custody_repository", None
+            stores = getattr(agent, "stores", None)
+            custody_repo_for_intent = getattr(bridge, "team_custody_repo", None) or (
+                getattr(stores, "team_custody_repository", None) if stores is not None else None
             )
             if (
                 custody_repo_for_intent is not None
@@ -8768,7 +8773,8 @@ async def dispatch_agent_protocol1_outbound(
             if isinstance(content, SecureCredentialCollectionRequest)
             else content.signup_request_id
         )
-        pending_map = getattr(agent, "_protocol1_pending_setup_requests", None)
+        protocol1 = getattr(agent, "protocol1", None)
+        pending_map = getattr(protocol1, "pending_setup_requests", None) if protocol1 is not None else None
         if isinstance(pending_map, dict) and content.parent_task_id:
             pending_map[(str(content.parent_task_id), str(setup_q_id))] = (
                 str(content.service_name or content.credential_key or "requested_service"),
@@ -8992,9 +8998,9 @@ def build_agent_protocol1_work_bridge(
 
     try:
         agent.protocol1.custody_coordinator = control.custody_coordinator
-        agent._protocol1_control_coordinator = control.control_coordinator
-        agent._protocol1_host = host
-        agent._protocol1_pending_setup_requests = setup_escalation.pending_setup_requests
+        agent.protocol1.control_coordinator = control.control_coordinator
+        agent.protocol1.agent_host = host
+        agent.protocol1.pending_setup_requests = setup_escalation.pending_setup_requests
     except Exception:  # noqa: BLE001 - lightweight read-only stubs
         pass
 

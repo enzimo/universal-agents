@@ -310,7 +310,7 @@ async def test_c56_stuck_schedule_without_delivery_ref_and_missing_default_ref_s
 
     lead = make_lead(tmp_path)
     lead.instance_config_path = str(config_path)
-    lead._protocol1_default_edge = "web"
+    lead.protocol1.default_edge = "web"
     lead.protocol1.work_bridge = build_agent_protocol1_work_bridge(
         lead,
         SimpleNamespace(team="team", profile=SimpleNamespace(runtime="host-c56"), host=None),

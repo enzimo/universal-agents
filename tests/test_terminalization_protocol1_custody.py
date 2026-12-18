@@ -221,13 +221,13 @@ def _fake_agent(
         recovery_retry_deadline_seconds=lambda: None,
         should_exit=SimpleNamespace(is_set=lambda: False),
         protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
-        _team_custody_repository=custody_repo,
         stores=AgentStoreRegistry(
             conversation_store=None,
             conversation_compactor=None,
             conversation_artifact_offloader=None,
             conversation_summary_generator=None,
             schedule_store=SimpleNamespace(worker_records=None, get_earliest_fire_time=lambda **_kw: None),
+            team_custody_repository=custody_repo,
         ),
     )
 

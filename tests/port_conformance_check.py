@@ -48,7 +48,9 @@ if TYPE_CHECKING:
     from custom_agents.memory_review_store import MemoryReviewStore
     from custom_agents.model_runtime_profile import RuntimeLLMProfile
     from custom_agents.person_model_runtime import PersonModelBundle
+    from custom_agents.protocol1_control_work import Protocol1ControlCoordinator
     from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
+    from custom_agents.protocol1_reconnect_barrier import ReconnectControlBarrier
     from custom_agents.protocol1_work import AgentProtocol1WorkBridge
     from custom_agents.runtime_restart_service import RuntimeRestartService
     from custom_agents.runtime_settings_service import RuntimeSettingsService
@@ -88,8 +90,10 @@ if TYPE_CHECKING:
         LivenessObservationHandle,
         MemoryReviewStoreHandle,
         ParallelLanesHandle,
+        Protocol1ControlCoordinatorHandle,
         Protocol1CustodyCoordinatorHandle,
         QueuePressureNotificationsHandle,
+        ReconnectControlBarrierHandle,
         ScheduleStoreHandle,
         ServerFailuresHandle,
         SkillCatalogRuntimeStateHandle,
@@ -171,6 +175,8 @@ if TYPE_CHECKING:
         agent_host: AgentProcessHost,
         work_bridge: AgentProtocol1WorkBridge,
         custody_coord: Protocol1CustodyCoordinator,
+        control_coord: Protocol1ControlCoordinator,
+        reconnect_barrier: ReconnectControlBarrier,
         custody_release: CustodyRelease,
         queue_pressure: QueuePressureNotifications,
         lease_loss: LeaseLossWindDown,
@@ -230,6 +236,8 @@ if TYPE_CHECKING:
         _ah_h: AgentProcessHostHandle = agent_host
         _wb_h: AgentProtocol1WorkBridgeHandle = work_bridge
         _pcc_h: Protocol1CustodyCoordinatorHandle = custody_coord
+        _pctrl_h: Protocol1ControlCoordinatorHandle = control_coord
+        _rcb_h: ReconnectControlBarrierHandle = reconnect_barrier
         _cr_h: CustodyReleaseHandle = custody_release
         _qpn_h: QueuePressureNotificationsHandle = queue_pressure
         _llwd_h: LeaseLossWindDownHandle = lease_loss
@@ -291,6 +299,8 @@ if TYPE_CHECKING:
             _ah_h,
             _wb_h,
             _pcc_h,
+            _pctrl_h,
+            _rcb_h,
             _cr_h,
             _qpn_h,
             _llwd_h,

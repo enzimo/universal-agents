@@ -998,7 +998,7 @@ async def test_f13_c52_adopted_task_gone_edge_bound_and_draining_cause(tmp_path:
         team_id="team_f13",
         is_team_lead=True,
         task_manager=tm,
-        _team_custody_repository=custody_repo,
+        stores=AgentStoreRegistry(team_custody_repository=custody_repo),
         protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
         _contract_drain=ContractDrain(
             reason="handover", started_at=NOW, cause=WIND_DOWN_PARTITION_HANDOVER

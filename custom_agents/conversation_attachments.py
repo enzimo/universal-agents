@@ -888,7 +888,7 @@ def resolve_agent_blob_store(agent: Any) -> tuple[Optional[Any], Optional[asynci
     protocol1 = getattr(agent, "protocol1", None)
     store = (
         getattr(agent, "blob_store", None)
-        or (getattr(protocol1.work_bridge, "_blob_store", None) if protocol1 is not None else None)
+        or (getattr(protocol1.work_bridge, "blob_store", None) if protocol1 is not None else None)
     )
     if store is None:
         store = requests_port.agent_blob_store(agent)

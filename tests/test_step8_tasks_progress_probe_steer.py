@@ -1625,7 +1625,7 @@ def test_item1_admit_request_buffered_steer_replay_handles_defer_delivery_and_pr
     async def _run() -> None:
         # Case A: DeferDelivery on steer #1 is caught and logged; steer #2 replays and on_admitted() runs.
         agent_a, bridge_a, admitted_a = _setup_bridge(tmp_path / "case_a", "task_item1_defer")
-        coord_a = agent_a._protocol1_control_coordinator
+        coord_a = agent_a.protocol1.control_coordinator
         coord_a._early_steers["task_item1_defer"] = [
             _buffered_steer("task_item1_defer", "steer_defer_1"),
             _buffered_steer("task_item1_defer", "steer_ok_2"),
@@ -1652,7 +1652,7 @@ def test_item1_admit_request_buffered_steer_replay_handles_defer_delivery_and_pr
         # Case B: RuntimeError on steer #1 propagates directly (no UnboundLocalError);
         # steer #2 does not replay and on_admitted() does not run (A1 / C06).
         agent_b, bridge_b, admitted_b = _setup_bridge(tmp_path / "case_b", "task_item1_err")
-        coord_b = agent_b._protocol1_control_coordinator
+        coord_b = agent_b.protocol1.control_coordinator
         coord_b._early_steers["task_item1_err"] = [
             _buffered_steer("task_item1_err", "steer_boom_1"),
             _buffered_steer("task_item1_err", "steer_skipped_2"),

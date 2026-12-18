@@ -454,8 +454,10 @@ async def test_dispatch_agent_protocol1_outbound_covers_all_step7a_kinds_and_dec
         ),
         task_manager=manager,
         turn_execution=AgentTurnExecutionState(),
-        protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
-        _protocol1_host=SimpleNamespace(ensure_pool_type_granted=_ensure_pool),
+        protocol1=AgentProtocol1Collaborators(
+            agent_host=SimpleNamespace(ensure_pool_type_granted=_ensure_pool),
+            work_bridge=bridge,
+        ),
         worker_pool_state=AgentWorkerPoolState(),
         runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )

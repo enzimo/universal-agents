@@ -317,7 +317,7 @@ async def test_the_lead_withdraws_and_fails_only_what_nobody_took_from_a_departe
             lead = stand_in(lead_id, "TeamLead", "TeamArchitect", is_lead=True,
                             pending=[by_name("sub_taken"), by_name("sub_untaken")])
             lead._delegated_task_repository = records
-            lead._team_custody_repository = custody_repo
+            lead.stores.team_custody_repository = custody_repo
             worker = stand_in(worker_id, "Researcher-1", "Researcher", is_lead=False)
             lead_host.attach(lead, agent_type="TeamArchitect", definition=DEFINITION, nc=lead_nc, state=("idle", True))
             worker_host.attach(worker, agent_type="Researcher", definition=DEFINITION, nc=worker_nc, state=("idle", True))

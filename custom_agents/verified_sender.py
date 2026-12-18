@@ -845,22 +845,22 @@ def build_verified_sender_line_for_agent(
                     exc,
                 )
 
-    team_view_reader = getattr(agent, "_team_view_reader", None)
-    if team_view_reader is None:
-        bridge = agent.protocol1.work_bridge
-        getter = getattr(bridge, "current_team_view_reader", None) if bridge is not None else None
-        if callable(getter):
-            try:
-                team_view_reader = getter()
-            except Exception as exc:
-                active_logger.warning(
-                    "[%s] Failed to read team_view_reader from Protocol 1 bridge for verified sender line. "
-                    "event=verified_sender_team_view_reader_failed task_id=%s error=%s",
-                    agent_id or "-",
-                    resolved_task_id or "-",
-                    exc,
-                )
-                team_view_reader = None
+    team_view_reader = None
+    protocol1 = getattr(agent, "protocol1", None)
+    bridge = getattr(protocol1, "work_bridge", None) if protocol1 is not None else None
+    getter = getattr(bridge, "current_team_view_reader", None) if bridge is not None else None
+    if callable(getter):
+        try:
+            team_view_reader = getter()
+        except Exception as exc:
+            active_logger.warning(
+                "[%s] Failed to read team_view_reader from Protocol 1 bridge for verified sender line. "
+                "event=verified_sender_team_view_reader_failed task_id=%s error=%s",
+                agent_id or "-",
+                resolved_task_id or "-",
+                exc,
+            )
+            team_view_reader = None
 
     verified_person_id: Optional[str] = None
     if meta is not None:

@@ -124,7 +124,8 @@ def _matching_interrupt(agent: Any, task_id: str, request_id: str) -> Any | None
 async def _task_lock_for(agent: Any, task_id: str) -> Any:
     """Serialize access-decision handling and recovery per task with Protocol1ControlCoordinator (F1)."""
 
-    control_coord = getattr(agent, "_protocol1_control_coordinator", None)
+    protocol1 = getattr(agent, "protocol1", None)
+    control_coord = getattr(protocol1, "control_coordinator", None) if protocol1 is not None else None
     if control_coord is not None and callable(getattr(control_coord, "_task_lock_for", None)):
         async with control_coord._task_lock_for(task_id, agent=agent):
             yield

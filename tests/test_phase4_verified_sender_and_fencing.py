@@ -582,8 +582,9 @@ def test_default_context_engine_end_to_end_verified_sender_and_fencing(tmp_path:
         is_team_lead=True,
         task_manager=tm,
         logger=logging.getLogger("test.a3.lead"),
-        _team_view_reader=roster_reader,
-        protocol1=AgentProtocol1Collaborators(work_bridge=None),
+        protocol1=AgentProtocol1Collaborators(
+            work_bridge=SimpleNamespace(current_team_view_reader=lambda: roster_reader)
+        ),
         _people_directory=None,
     )
 
@@ -1143,7 +1144,6 @@ def test_c24_verified_sender_logs_warnings_caches_people_store_and_resolves_once
         team_id=TEAM,
         is_team_lead=True,
         task_manager=tm,
-        _team_view_reader=None,
         protocol1=AgentProtocol1Collaborators(work_bridge=None),
         logger=logging.getLogger("test.c24.cache"),
     )

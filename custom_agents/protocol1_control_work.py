@@ -989,19 +989,22 @@ def verify_task_steer_sender_and_holder(
 def get_team_custody_repository(agent: Any) -> Optional[TeamCustodyRepository]:
     """Return a cached ``TeamCustodyRepository`` for ``agent`` (avoiding per-subtask schema init)."""
 
-    bridge = agent.protocol1.work_bridge
+    protocol1 = getattr(agent, "protocol1", None)
+    bridge = getattr(protocol1, "work_bridge", None) if protocol1 is not None else None
     bridge_repo = getattr(bridge, "team_custody_repo", None) if bridge is not None else None
     if isinstance(bridge_repo, TeamCustodyRepository):
         return bridge_repo
-    cached = getattr(agent, "_team_custody_repository", None)
+    stores = getattr(agent, "stores", None)
+    cached = getattr(stores, "team_custody_repository", None) if stores is not None else None
     if isinstance(cached, TeamCustodyRepository):
         return cached
     storage_settings = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
     if storage_settings is None:
         return None
     repo = TeamCustodyRepository(storage_settings)
-    with contextlib.suppress(Exception):
-        agent._team_custody_repository = repo
+    if stores is not None:
+        with contextlib.suppress(Exception):
+            stores.team_custody_repository = repo
     return repo
 
 

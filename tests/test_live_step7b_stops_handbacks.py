@@ -409,12 +409,11 @@ async def test_live_step7b_task_stop_reaches_holder_immediately_behind_queued_in
             is_team_lead=False,
             task_manager=worker_tm,
             logger=logging.getLogger("test.live.7b.worker.stop"),
-            _protocol1_control_coordinator=worker_control,
             protocol1=AgentProtocol1Collaborators(
                 custody_coordinator=worker_coord,
+                control_coordinator=worker_control,
                 work_bridge=None,
             ),
-            _team_custody_repository=custody_repo,
             team_comms=None,
             deferred_inbox=None,
             _active_turn_registry=None,
@@ -438,6 +437,7 @@ async def test_live_step7b_task_stop_reaches_holder_immediately_behind_queued_in
                 conversation_compactor=None,
                 conversation_summary_generator=None,
                 conversation_artifact_offloader=None,
+                team_custody_repository=custody_repo,
             ),
         )
         lead_replay = Protocol1ReplayLedger(
@@ -897,8 +897,8 @@ async def test_live_step7b_task_steer_guidance_blob_replied_message_hold_and_rel
             _process_pending_work=lambda: asyncio.sleep(0),
             task_manager=worker_tm,
             logger=logging.getLogger("test.live.7b.worker.steer"),
-            _protocol1_control_coordinator=worker_control,
-            _team_custody_repository=custody_repo,
+            protocol1=AgentProtocol1Collaborators(control_coordinator=worker_control),
+            stores=AgentStoreRegistry(team_custody_repository=custody_repo),
             task_steering_config=SimpleNamespace(enabled=True, allow_mid_turn_steering=True),
             _steer_outcomes=[],
         )
@@ -1258,12 +1258,12 @@ async def test_live_step7b_lease_loss_handback_and_lead_redispatch_with_reassign
             is_team_lead=True,
             task_manager=lead_tm,
             deferred_inbox=SimpleNamespace(__len__=lambda _self: 0, capacity=16),
-            _protocol1_host=lead_host_stub,
+            protocol1=AgentProtocol1Collaborators(agent_host=lead_host_stub),
             logger=logging.getLogger("test.live.7b.lead"),
             team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0),
             schedule_workers=ScheduleWorkersConfig(),
             turn_execution=AgentTurnExecutionState(runtime_loop=None),
-            _team_custody_repository=custody_repo,
+            stores=AgentStoreRegistry(team_custody_repository=custody_repo),
         )
 
         lead_bridge = build_agent_protocol1_work_bridge(

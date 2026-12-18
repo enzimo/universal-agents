@@ -1661,8 +1661,10 @@ def test_protocol1_bridge_dispatch_for_fact_summary_and_conversation_window(
         user_name_postfix="user",
         memory_config={},
         logger=logging.getLogger("test_p1_bridge"),
-        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(send_delegated_task_request=_fake_send_delegated)),
-        _protocol1_host=None,
+        protocol1=AgentProtocol1Collaborators(
+            agent_host=None,
+            work_bridge=SimpleNamespace(send_delegated_task_request=_fake_send_delegated),
+        ),
         team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=AssertionError("legacy send used"))),
         task_manager=None,
         worker_pool_state=AgentWorkerPoolState(),
