@@ -29,7 +29,7 @@ from custom_agents.shared_work_text import (
 )
 from custom_agents.task_authority import resolve_active_root_task_authority
 from custom_messages.enums import ChangeRefusal
-from custom_tools.runtime_context import active_tool_call, bound_task_id
+from custom_agents._ports import TOOL_CALL_SCOPE_PORT, TURN_CONTEXT_PORT
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings
 from storage.coordination_repository import (
@@ -61,10 +61,10 @@ _OTHER_MEMBER_NOTE_TEXT = "another team member's request left a note"
 def _active_task_id(agent: Any, explicit_task_id: Optional[str] = None) -> str:
     if explicit_task_id and str(explicit_task_id).strip():
         return str(explicit_task_id).strip()
-    call = active_tool_call()
+    call = TOOL_CALL_SCOPE_PORT.require().active_tool_call()
     if call is not None and call.task_id:
         return str(call.task_id).strip()
-    tid = bound_task_id()
+    tid = TURN_CONTEXT_PORT.require().bound_task_id()
     if tid:
         return str(tid).strip()
     return resolve_coordination_root_task_id(agent)

@@ -1,6 +1,6 @@
 """Owner-scoped diagnostics for leads and workers holding a scheduled task."""
 
-from custom_tools.runtime_context import bound_task_id
+from custom_agents._ports import TURN_CONTEXT_PORT
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -230,7 +230,7 @@ def inspect_schedule_worker(agent: Any, schedule_id: str = "") -> dict[str, Any]
     if agent.is_team_lead:
         schedule = ScheduleWorkerService(agent).owned_schedule(schedule_id, action=PRIVATE_READ)
     else:
-        task_id = bound_task_id()
+        task_id = TURN_CONTEXT_PORT.require().bound_task_id()
         occurrence = records.for_task(task_id, agent.team_id) if task_id else None
         if (
             occurrence is None

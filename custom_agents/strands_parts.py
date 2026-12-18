@@ -40,7 +40,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from custom_tools.runtime_context import current_task_work
+from custom_agents._ports import TURN_CONTEXT_PORT
 
 if TYPE_CHECKING:
     from custom_agents.tool_loading import LoadedTools
@@ -61,7 +61,7 @@ class StrandsParts:
 def current_parts(agent: AgentContext) -> StrandsParts | None:
     """The parts of the turn bound in this context, else the agent's main parts (None without either)."""
 
-    work = current_task_work()
+    work = TURN_CONTEXT_PORT.require().current_task_work()
     if work is not None and work.strands is not None:
         return work.strands
     main: StrandsParts | None = agent.strands_runtime.strands_parts
@@ -75,7 +75,7 @@ def mark_paused(strands_agent: Any) -> bool:
     whether it did; the caller logs when it could not.
     """
 
-    work = current_task_work()
+    work = TURN_CONTEXT_PORT.require().current_task_work()
     parts = work.strands if work is not None else None
     if parts is None or parts.agent is not strands_agent:
         return False
@@ -86,7 +86,7 @@ def mark_paused(strands_agent: Any) -> bool:
 def turn_strands_agent(agent: AgentContext) -> Any:
     """The Strands agent the turn bound in this context calls, else the agent's main one."""
 
-    work = current_task_work()
+    work = TURN_CONTEXT_PORT.require().current_task_work()
     if work is not None and work.strands is not None:
         return work.strands.agent
     return agent.strands_runtime.strands_agent
@@ -104,7 +104,7 @@ def task_strands_messages(task_id: str) -> list[dict[str, Any]]:
     its SDK agent has been reused for the next main-lane task.
     """
 
-    work = current_task_work()
+    work = TURN_CONTEXT_PORT.require().current_task_work()
     if work is None or work.handling_finished or work.task_id != task_id or work.strands is None:
         return []
     return deepcopy(list(getattr(work.strands.agent, "messages", []) or []))

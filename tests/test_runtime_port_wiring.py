@@ -435,3 +435,48 @@ def test_strict_port_mypy_target_list_covers_every_port_slot_and_wiring_module()
             continue
         rel = path.relative_to(REPO_ROOT).as_posix()
         assert rel in targets, f"{rel} missing from scripts.check_port_types.STRICT_PORT_MYPY_TARGETS"
+
+
+def test_cp3a_agent_tool_ports_round_trip_and_fail_closed_when_unwired(
+    clear_all_port_slots: None,
+) -> None:
+    """P01a/b and P02a PortSlots fail closed when unwired and preserve ContextVar semantics when wired."""
+    from custom_agents._ports import (
+        TOOL_CALL_SCOPE_PORT,
+        TURN_CONTEXT_PORT,
+        WORKSPACE_SCOPE_PORT,
+    )
+    from runtime_wiring import wire_agent_ports
+    from ua_kernel.ports.turn_context import ActiveToolCall
+
+    # Unwired slots fail closed with UnwiredPortError.
+    for slot in (TURN_CONTEXT_PORT, TOOL_CALL_SCOPE_PORT, WORKSPACE_SCOPE_PORT):
+        with pytest.raises(UnwiredPortError):
+            slot.require()
+
+    wire_agent_ports()
+
+    # Wired TurnContextPort delegates to custom_tools.runtime_context ContextVars.
+    with TURN_CONTEXT_PORT.require().task_work("task_cp3a") as work:
+        assert work.task_id == "task_cp3a"
+        assert TURN_CONTEXT_PORT.require().bound_task_id() == "task_cp3a"
+        assert TURN_CONTEXT_PORT.require().current_task_work() is work
+
+    assert TURN_CONTEXT_PORT.require().bound_task_id() is None
+
+    # Wired ToolCallScopePort delegates active tool call + tool script ContextVars + runner path.
+    call = ActiveToolCall(task_id="t1", identity_key=None, operation_id="op1", call_key="k1")
+    TOOL_CALL_SCOPE_PORT.require().begin_active_tool_call(call)
+    try:
+        assert TOOL_CALL_SCOPE_PORT.require().active_tool_call() == call
+    finally:
+        TOOL_CALL_SCOPE_PORT.require().end_active_tool_call("k1")
+    assert TOOL_CALL_SCOPE_PORT.require().active_tool_call() is None
+
+    assert TOOL_CALL_SCOPE_PORT.require().in_tool_script() is False
+    with TOOL_CALL_SCOPE_PORT.require().tool_script_call("tu_parent"):
+        assert TOOL_CALL_SCOPE_PORT.require().in_tool_script() is True
+        assert TOOL_CALL_SCOPE_PORT.require().script_parent_tool_use_id() == "tu_parent"
+    assert TOOL_CALL_SCOPE_PORT.require().in_tool_script() is False
+    assert TOOL_CALL_SCOPE_PORT.require().tool_script_runner_path().name == "tool_script_runner.py"
+

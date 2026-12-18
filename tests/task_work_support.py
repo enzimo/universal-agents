@@ -36,7 +36,8 @@ from custom_agents.agent_runtime_state import (
     AgentWorkerPoolState,
 )
 from custom_agents.execution_lanes_runtime import ParallelLanes
-from custom_tools.runtime_context import TaskWork, _task_work, task_work
+from custom_tools.runtime_context import _task_work, task_work
+from ua_kernel.ports.turn_context import TaskWork
 from custom_tools.runtime_context import set_agent_ref as _set_agent_ref
 from runtime_hosting.agent_execution import AgentExecutionLanes
 

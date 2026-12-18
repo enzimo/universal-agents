@@ -90,7 +90,7 @@ def visibility_scope_for_agent(
 
     from access_control.authority_verifier import IdentityRejected
     from custom_agents.access_runtime import verified_person_id
-    from custom_tools.runtime_context import bound_task_id
+    from custom_agents._ports import TURN_CONTEXT_PORT
 
     try:
         person_id = verified_person_id(agent)
@@ -102,7 +102,7 @@ def visibility_scope_for_agent(
             exc,
         )
         person_id = None
-    raw_tid = str(task_id or bound_task_id() or "").strip() or None
+    raw_tid = str(task_id or TURN_CONTEXT_PORT.require().bound_task_id() or "").strip() or None
     if not person_id and not raw_tid:
         return None
     resolved_tid = raw_tid
@@ -162,14 +162,14 @@ def resolve_target_reference(
     are resolved strictly inside ``visibility_scope_for_agent(agent)``.
     """
 
-    from custom_tools.runtime_context import bound_task_id
+    from custom_agents._ports import TURN_CONTEXT_PORT
 
     cleaned = str(raw_ref or "").strip()
     if not cleaned:
         raise LabelIntentError("empty_reference", "Provide a target work label or ID.")
 
     ledger = work_ledger_for_agent(agent)
-    effective_tid = str(current_task_id or bound_task_id() or "").strip() or None
+    effective_tid = str(current_task_id or TURN_CONTEXT_PORT.require().bound_task_id() or "").strip() or None
     scope = visibility_scope_for_agent(agent, task_id=effective_tid)
 
     if is_forbidden_raw_transport_id(cleaned):

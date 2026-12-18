@@ -36,7 +36,7 @@ from custom_messages.enums import (
     TaskHistoryImportance,
     TaskHistoryType,
 )
-from custom_tools.runtime_context import TaskWork
+from ua_kernel.ports.turn_context import TaskWork
 from custom_tools.tool_stop import (
     BACKGROUND_KILL_GRACE_SECONDS,
     BACKGROUND_TERM_GRACE_SECONDS,

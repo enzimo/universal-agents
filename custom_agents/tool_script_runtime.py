@@ -236,7 +236,7 @@ async def execute_call(
     from strands.types._events import ToolInterruptEvent
     from strands.types.tools import ToolResult, ToolUse
 
-    from custom_tools.tool_script_context import tool_script_call
+    from custom_agents._ports import TOOL_CALL_SCOPE_PORT
     from id_generation import new_id
 
     inner_tool_use_id = (
@@ -251,7 +251,9 @@ async def execute_call(
     interrupt_state = getattr(strands_agent, "_interrupt_state", None)
     prior_interrupt_ids = set(getattr(interrupt_state, "interrupts", None) or ()) if interrupt_state is not None else set()
     was_activated = bool(getattr(interrupt_state, "activated", False)) if interrupt_state is not None else False
-    with tool_script_call(parent_tool_use_id=parent_tool_use_id, parent_tool_use=parent_tool_use):
+    with TOOL_CALL_SCOPE_PORT.require().tool_script_call(
+        parent_tool_use_id=parent_tool_use_id, parent_tool_use=parent_tool_use
+    ):
         async for event in ToolExecutor._stream(strands_agent, tool_use, results, state):
             if isinstance(event, ToolInterruptEvent):
                 _clear_inner_interrupts(interrupt_state, event, prior_interrupt_ids, was_activated)
@@ -380,10 +382,10 @@ def _sandbox_settings() -> dict[str, str]:
 async def _run_in(scratch: Path, session: _Session, code: str, tool_stop: Any) -> None:
     """Start the sandboxed runner in ``scratch`` and serve it; every descriptor and the process end here."""
 
-    from custom_tools import tool_script_runner
+    from custom_agents._ports import TOOL_CALL_SCOPE_PORT
     from custom_tools.code_sandbox import prepare_sandboxed_command
 
-    shutil.copyfile(tool_script_runner.__file__, scratch / RUNNER_FILE)
+    shutil.copyfile(TOOL_CALL_SCOPE_PORT.require().tool_script_runner_path(), scratch / RUNNER_FILE)
     (scratch / SCRIPT_FILE).write_text(code, encoding="utf-8")
     request_read, request_write = os.pipe()
     reply_read, reply_write = os.pipe()

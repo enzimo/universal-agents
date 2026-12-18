@@ -79,7 +79,7 @@ from ua_kernel.model_request_options import DEFAULT_MAX_TOOLS_PER_REQUEST
 from custom_agents.tool_presentation import index_enabled, on_request_groups, withheld_functions
 from custom_agents.tool_signatures import append_signature_hint_on_error
 from ua_kernel.provider_contract import tool_name
-from custom_tools.tool_script_context import in_tool_script
+from custom_agents._ports import TOOL_CALL_SCOPE_PORT
 
 logger = logging.getLogger(__name__)
 
@@ -263,9 +263,9 @@ def definition_tool_ids(agent: Any, catalog: Any) -> set[str]:
 def work_preloaded(agent: Any) -> set[str]:
     """Groups the agent's current work has without loading them (module docstring)."""
 
-    from custom_tools.runtime_context import active_task_context
+    from custom_agents._ports import TURN_CONTEXT_PORT
 
-    _task_id, meta = active_task_context(agent)
+    _task_id, meta = TURN_CONTEXT_PORT.require().active_task_context(agent)
     if meta is not None and getattr(meta, "objective_work_session_id", None):
         return {OBJECTIVES_TOOL_ID}
     return set()
@@ -274,9 +274,9 @@ def work_preloaded(agent: Any) -> set[str]:
 def work_key(agent: Any) -> str | None:
     """The task loaded groups belong to: they leave the list when it changes."""
 
-    from custom_tools.runtime_context import active_task_context
+    from custom_agents._ports import TURN_CONTEXT_PORT
 
-    return active_task_context(agent)[0]
+    return TURN_CONTEXT_PORT.require().active_task_context(agent)[0]
 
 
 def hidden_tool_ids(
@@ -620,7 +620,7 @@ class OnRequestToolHook(HookProvider):
 
         name = str(event.tool_use.get("name") or "")
         catalog = runtime_access(self.agent).catalog
-        if in_tool_script():
+        if TOOL_CALL_SCOPE_PORT.require().in_tool_script():
             self._script_call(event, name)
             return
         if name in catalog.not_offered or name in withheld_functions(self.agent, catalog):

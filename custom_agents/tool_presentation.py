@@ -178,7 +178,7 @@ def _resolve_active_task_topology(
 
     from custom_agents.protocol1_routing import resolve_local_execution_task_id
     from custom_agents.thread_records import DEFAULT_THREAD_TOPOLOGY, effective_step2_topology
-    from custom_tools.runtime_context import active_task_context
+    from custom_agents._ports import TURN_CONTEXT_PORT
 
     resolved_origin = str(origin or "").strip().lower() or None
     resolved_parent = str(parent_task_id or "").strip() or None
@@ -190,7 +190,7 @@ def _resolve_active_task_topology(
             effective_step2_topology(resolved_topology or DEFAULT_THREAD_TOPOLOGY),
         )
 
-    active_tid, _active_meta = active_task_context(agent)
+    active_tid, _active_meta = TURN_CONTEXT_PORT.require().active_task_context(agent)
     effective_tid = str(task_id or active_tid or "").strip() or None
     tm = getattr(agent, "task_manager", None)
     task_info_lookup = getattr(tm, "get_task_info", None) if tm is not None else None

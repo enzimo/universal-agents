@@ -40,7 +40,6 @@ from docker.launch_headless import (
     build_process_env,
     ensure_instance_config_ready_for_headless_launch,
     load_env_file_values,
-    protocol1_id_check_refusal,
     resolve_env_file_path,
     terminate_process,
     use_process_timezone,
@@ -567,10 +566,11 @@ def check_ids_then_upgrade_config(
     so a refused start changes nothing: not team.env, not the config file, not a store, not the
     message server. Once the check passed (its record exists), later starts only upgrade the
     file, unless a startup agent type does not fit, which stops them without reading the store.
-    The one deliberate exception is ``cleanup_removed_signing_key_env_file`` in ``main()``: it
-    runs before ``build_process_env`` only after a completed 0.10 authority-tokens upgrade
-    (which itself ran after an earlier 0.10 launch passed the id check) and removes only retired
-    0.9 signing-key variables that 0.10 never reads.
+    The one deliberate exception is the ``authority_signing_key_self_heal`` step
+    (``UpgradePhase.PRE_ENV_PREFLIGHT``) in ``main()``: it runs before ``build_process_env``
+    and before this id check only because it is gated on a completed 0.10 authority-tokens
+    upgrade marker (which itself exists only after an earlier 0.10 launch passed the id check)
+    and removes only retired 0.9 signing-key variables that 0.10 never reads.
     """
 
     upgrade_registry = default_upgrade_registry()
@@ -579,37 +579,30 @@ def check_ids_then_upgrade_config(
             # Already executed in main() before starting bundled PostgreSQL.
             continue
         elif upgrade_step.step_id == "protocol1_ids":
-            due_result = upgrade_step.run(
-                UpgradeStepContext(
-                    config=config,
-                    allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
-                    logger=LOGGER,
-                )
-            )
-            if due_result.refusal:
-                return due_result.refusal
-            if due_result.status == "pending":
 
-                def find_store() -> StorageSettings | None:
-                    try:
-                        return id_check_storage(config, runtime_env)
-                    except Exception as exc:  # noqa: BLE001 - fail closed: the check cannot read the store
-                        raise Protocol1IdCheckFailed(f"The bundled PostgreSQL could not be reached: {exc}") from exc
-
+            def find_store() -> StorageSettings | None:
                 try:
-                    refusal = protocol1_id_check_refusal(
-                        config,
-                        find_store,
-                        allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
-                    )
-                finally:
-                    # Release any idle pooled connection opened during the startup check
-                    # so the bundle process does not hold a session open on bundled Postgres (C60).
-                    from storage.postgres_connection import close_postgres_pools
+                    return id_check_storage(config, runtime_env)
+                except Exception as exc:  # noqa: BLE001 - fail closed: the check cannot read the store
+                    raise Protocol1IdCheckFailed(f"The bundled PostgreSQL could not be reached: {exc}") from exc
 
-                    close_postgres_pools()
-                if refusal:
-                    return refusal
+            try:
+                id_result = upgrade_step.run(
+                    UpgradeStepContext(
+                        config=config,
+                        find_store=find_store,
+                        allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+                        logger=LOGGER,
+                    )
+                )
+            finally:
+                # Release any idle pooled connection opened during the startup check
+                # so the bundle process does not hold a session open on bundled Postgres (C60).
+                from storage.postgres_connection import close_postgres_pools
+
+                close_postgres_pools()
+            if id_result.refusal:
+                return id_result.refusal
         elif upgrade_step.step_id == "nats_auth_env_file_cleanup":
             try:
                 upgrade_step.run(
@@ -956,8 +949,9 @@ def main() -> int:
         )
     )
     try:
-        # Run PRE_ENV_PREFLIGHT steps (0.9 -> 0.10 signing-key self-heal once authority-tokens
-        # upgrade is complete, before build_process_env runs).
+        # Run PRE_ENV_PREFLIGHT steps before protocol1_ids/Postgres: safe before the id check
+        # only because every PRE_ENV_PREFLIGHT step (currently authority_signing_key_self_heal)
+        # is gated on a record that only an earlier passed 0.10 launch can write (C31).
         authority_upgrade_complete = False
         pre_env_context = UpgradeStepContext(
             config=config,

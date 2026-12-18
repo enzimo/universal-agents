@@ -669,9 +669,9 @@ def _credential_owner_label(agent: Any, config: Any, scope: OwnerScopeV1) -> str
 
     if scope.scope_kind == OwnerScopeKind.TEAM:
         return "the team"
-    from custom_tools.runtime_context import active_task_context
+    from custom_agents._ports import TURN_CONTEXT_PORT
 
-    _task_id, meta = active_task_context(agent)
+    _task_id, meta = TURN_CONTEXT_PORT.require().active_task_context(agent)
     requester_type = getattr(meta, "requester_type", None)
     requester_kind = str(getattr(requester_type, "value", requester_type) or "").strip().lower()
     if requester_kind == "user":

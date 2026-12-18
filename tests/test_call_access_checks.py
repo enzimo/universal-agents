@@ -3076,7 +3076,7 @@ def test_f9_observe_in_tool_decisions_logs_consumed_warning(caplog: pytest.LogCa
     """F9: observe_in_tool_decisions warns with outcome=consumed when an in-tool decision spends a grant the hook did not."""
 
     from custom_messages.contracts.access_v2 import AccessDecisionV1
-    from custom_tools.runtime_context import ActiveToolCall
+    from ua_kernel.ports.turn_context import ActiveToolCall
 
     active = ActiveToolCall(
         task_id="task-1",
@@ -3996,12 +3996,12 @@ def test_attach_active_call_operation_id_for_ssh_web_and_tool_setup_only(
 
     from custom_tools import broker_execution_ssh, broker_web_requests, tool_setup_check
     from custom_tools.runtime_context import (
-        ActiveToolCall,
         begin_active_tool_call,
         end_active_tool_call,
         task_work,
     )
     from custom_tools.secure_cli_tool import trusted_broker_context
+    from ua_kernel.ports.turn_context import ActiveToolCall
 
     lead = env.make_agent(agent_type=LEAD_TYPE, lead=True, task_id="task-ctx-1")
     # Set canonical_user_id on gateway_context so trusted_broker_context(allow_system_work=False) succeeds.

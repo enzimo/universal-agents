@@ -24,7 +24,7 @@ from custom_agents.model_keys import last_call_used_personal_key
 from custom_agents.person_model_runtime import person_model_active
 from ua_kernel.provider_errors import ModelKeyError, classify_provider_error, iter_exception_chain
 from custom_agents.runtime_paths import agent_layout
-from custom_tools.runtime_context import current_task_work
+from custom_agents._ports import TURN_CONTEXT_PORT
 from ua_kernel.model_request_options import (
     LITELLM_API_MODE_CHAT_COMPLETIONS,
     normalize_litellm_api_mode,
@@ -859,7 +859,7 @@ def _turn_model_outdated(agent: Any) -> bool:
     (``turn_registry.pin_turn_strands``).
     """
 
-    work = current_task_work()
+    work = TURN_CONTEXT_PORT.require().current_task_work()
     parts = getattr(work, "strands", None)
     generation = agent.strands_runtime.strands_generation
     return parts is not None and generation is not None and parts.generation != generation

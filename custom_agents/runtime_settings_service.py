@@ -18,7 +18,7 @@ service never decides authority itself: ``apply`` verifies that
 
 from __future__ import annotations
 
-from custom_tools.runtime_context import bound_task_id
+from custom_agents._ports import TURN_CONTEXT_PORT
 import json
 import logging
 import re
@@ -1753,7 +1753,7 @@ class RuntimeSettingsService:
         receipt: Mapping[str, Any],
     ) -> None:
         task_manager = getattr(self.agent, "task_manager", None)
-        task_id = bound_task_id()
+        task_id = TURN_CONTEXT_PORT.require().bound_task_id()
         if not task_id or not hasattr(task_manager, "append_history_entry"):
             return
         try:

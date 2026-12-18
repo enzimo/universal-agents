@@ -52,7 +52,7 @@ from ua_kernel.provider_errors import (
 )
 from custom_agents.skill_repository import SkillTreeManifest, build_skill_tree_manifest
 from custom_agents.turn_registry import TurnEnded, run_on_turn_loop, turn_has_ended
-from custom_tools.runtime_context import current_task_work
+from custom_agents._ports import TURN_CONTEXT_PORT
 from runtime_settings.skill_assessment import MAX_INPUT_BYTES_CEILING, SkillSemanticReviewSettings
 
 SEMANTIC_POLICY_VERSION = "skill-semantic-review-v1"
@@ -229,7 +229,7 @@ def _task_model(agent: Any) -> tuple[Any, str, str]:
 
     from custom_agents.person_model_runtime import active_bundle
 
-    work = current_task_work()
+    work = TURN_CONTEXT_PORT.require().current_task_work()
     if work is None:
         raise AssessmentIncomplete(AssessmentReason.TASK_MODEL_UNAVAILABLE)
     if turn_has_ended(agent, work):
@@ -328,7 +328,7 @@ def _require_unchanged_turn_and_files(agent: Any, root: Path, manifest: SkillTre
 
     if build_skill_tree_manifest(root) != manifest:
         raise AssessmentIncomplete(AssessmentReason.ARTIFACT_CHANGED)
-    if turn_has_ended(agent, current_task_work()):
+    if turn_has_ended(agent, TURN_CONTEXT_PORT.require().current_task_work()):
         raise AssessmentIncomplete(AssessmentReason.TURN_FINISHED)
 
 

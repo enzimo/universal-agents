@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
-from custom_tools.runtime_context import bound_task_id
+from custom_agents._ports import TURN_CONTEXT_PORT
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Optional
@@ -281,7 +281,7 @@ async def _create_subtask_request(
             abort is recorded first and no subtask exists; the outbox's model
             recovery shows the message, which lists the ids it may use.
     """
-    parent_task_id = bound_task_id()
+    parent_task_id = TURN_CONTEXT_PORT.require().bound_task_id()
     if not parent_task_id:
         self.logger.error(
             f"[{self.id}] Cannot create subtask: No current parent task in progress."

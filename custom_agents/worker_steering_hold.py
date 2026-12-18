@@ -77,7 +77,7 @@ from custom_agents.requester_waits import (
 from custom_messages.enums import TaskHistoryImportance, TaskHistoryType
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.values import parse_timestamp
-from custom_tools.runtime_context import bound_task_id
+from custom_agents._ports import TURN_CONTEXT_PORT
 from custom_transport.protocol1.live import utc_now
 from default_values import AGENT_DEFAULTS, MAX_STEERING_HOLD_SECONDS
 
@@ -1736,7 +1736,7 @@ class WorkerSteeringHoldPlugin:
         selected_tool = getattr(event, "selected_tool", None)
         if isinstance(selected_tool, StructuredOutputTool):
             return
-        task_id = bound_task_id()
+        task_id = TURN_CONTEXT_PORT.require().bound_task_id()
         if not task_id:
             return
         tool_name = str(event.tool_use.get("name") or "").strip()
@@ -1826,7 +1826,7 @@ class WorkerSteeringHoldPlugin:
             self._registry.begin_tool(task_id, call_key, tool_name, outward=False)
 
     async def after_tool_call(self, event: AfterToolCallEvent) -> None:
-        task_id = bound_task_id()
+        task_id = TURN_CONTEXT_PORT.require().bound_task_id()
         if not task_id:
             return
         call_key = tool_call_action_key(event)
@@ -1840,7 +1840,7 @@ class WorkerSteeringHoldPlugin:
 
     async def before_model_call(self, event: BeforeModelCallEvent) -> None:
         _ = event
-        task_id = bound_task_id()
+        task_id = TURN_CONTEXT_PORT.require().bound_task_id()
         if not task_id:
             return
         while True:

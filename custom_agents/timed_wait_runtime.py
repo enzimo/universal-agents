@@ -88,7 +88,7 @@ from custom_agents.timed_waits import (
 )
 from custom_messages.contracts.task_v1 import TaskSteering
 from custom_messages.enums import ProgressState, TaskSteeringStatus, TaskSteeringType
-from custom_tools.runtime_context import active_schedule_run, active_signed_task_context
+from custom_agents._ports import TURN_CONTEXT_PORT
 
 logger = logging.getLogger(__name__)
 UNREADABLE_TIMED_WAIT_MESSAGE = (
@@ -185,7 +185,7 @@ def _verified_scheduler_schedule_id(
     from custom_agents.access_runtime import resolve_meta_identity, verified_task_context
 
     has_active_identity = (
-        active_signed_task_context(agent) is not None or active_schedule_run(agent) is not None
+        TURN_CONTEXT_PORT.require().active_signed_task_context(agent) is not None or TURN_CONTEXT_PORT.require().active_schedule_run(agent) is not None
     )
     has_meta_identity = (
         getattr(getattr(meta, "gateway_context", None), "task_context", None) is not None

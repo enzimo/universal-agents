@@ -108,7 +108,8 @@ from custom_agents.sdk.strands.turn_tool_stop import (
 )
 from custom_agents.task_runtime_state import TurnStartNotes
 from custom_agents.execution_lanes import is_parallel_lane
-from custom_tools.runtime_context import TaskWork, bound_task_id, current_task_work, task_work
+from custom_agents._ports import TURN_CONTEXT_PORT
+from ua_kernel.ports.turn_context import TaskWork
 from runtime_hosting.agent_execution import current_lane
 from custom_tools.tool_stop import ToolStop
 from custom_agents.turn_action_refusal import TurnActionRefused
@@ -238,7 +239,7 @@ def ensure_fresh_strands_agent_for_new_turn(
     whether it was.
     """
 
-    work = current_task_work()
+    work = TURN_CONTEXT_PORT.require().current_task_work()
     if work is None or work.task_id != task_id:
         raise RuntimeError("A turn took its Strands agent outside its task's work record (runtime_context.task_work).")
     lane = current_lane()
@@ -877,7 +878,7 @@ async def resume_interrupted_task_turn(agent: Any, task_id: str) -> Optional[Any
     and calls the paused turn's own Strands agent (``StrandsInterruptedTurnSession.strands``).
     """
 
-    with task_work(task_id) as work:
+    with TURN_CONTEXT_PORT.require().task_work(task_id) as work:
         return await _resume_interrupted_task_turn(agent, task_id, work)
 
 
@@ -1238,7 +1239,7 @@ async def send_interrupt_request_for_result(
     persisted and flushed locally, and nothing is published to a requester.
     """
 
-    work = current_task_work()
+    work = TURN_CONTEXT_PORT.require().current_task_work()
     if work is None or work.strands is None or work.task_id != task.task_id:
         raise RuntimeError("A turn paused outside its task's work record (runtime_context.task_work).")
     strands = work.strands
@@ -1564,7 +1565,7 @@ class RuntimeSteeringPlugin:
         resumed = self._paused_calls.start(event)
         agent = self.runtime_agent
         # The task of the turn this tool call belongs to (runtime_context.task_work).
-        task_id = bound_task_id()
+        task_id = TURN_CONTEXT_PORT.require().bound_task_id()
         if not mid_turn_steering_enabled(agent):
             # C02: Even when mid-turn steering is disabled on a worker, session steering
             # (from team_services hold/decision or timeout fallback) must still be delivered.

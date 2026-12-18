@@ -189,10 +189,10 @@ def _require_own_schedule(agent: Any, person_id: str) -> None:
 
 def _current_conversations(agent: Any) -> set[str]:
     from custom_agents.access_runtime import verified_task_context
-    from custom_tools.runtime_context import active_task_context
+    from custom_agents._ports import TURN_CONTEXT_PORT
 
     found: set[str] = set()
-    _task_id, meta = active_task_context(agent)
+    _task_id, meta = TURN_CONTEXT_PORT.require().active_task_context(agent)
     conversation = getattr(meta, "conversation_id", None)
     if conversation:
         found.add(str(conversation))

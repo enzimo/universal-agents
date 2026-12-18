@@ -178,11 +178,11 @@ class PromptBoundedAgentSkills(AgentSkills if AgentSkills is not None else objec
             available = ", ".join(skills)
             return f"Skill '{skill_name}' not found. Available skills: {available}"
 
-        from custom_tools.runtime_context import get_agent_ref
+        from custom_agents._ports import TURN_CONTEXT_PORT
 
         # Skills grant nothing (access plan section 4.3): loading one needs no
         # decision. An installed skill must still match its installation.
-        runtime_agent = get_agent_ref()
+        runtime_agent = TURN_CONTEXT_PORT.require().get_agent_ref()
         if runtime_agent is not None and found.path is not None:
             from custom_agents.skill_installation import verify_managed_skill_attestation
 
@@ -266,11 +266,11 @@ async def _record_objective_work_skill_activation(
 ) -> None:
     if runtime_agent is None:
         return
-    from custom_tools.runtime_context import bound_task_id
+    from custom_agents._ports import TURN_CONTEXT_PORT
 
     task_manager = getattr(runtime_agent, "task_manager", None)
     task_id = str(
-        bound_task_id() or ""
+        TURN_CONTEXT_PORT.require().bound_task_id() or ""
     ).strip()
     coordinator = getattr(task_manager, "objective_work_coordinator", None)
     if task_id and coordinator is not None:

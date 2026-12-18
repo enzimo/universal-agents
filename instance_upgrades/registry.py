@@ -26,6 +26,10 @@ Exact phase order and execution boundaries:
      0.10 authority-tokens upgrade marker is already complete with no pending report, removes
      retired 0.9 signing-key lines from ``team.env`` and strips ambient signing-key vars before
      ``build_process_env`` runs; returns completion boolean in ``result.data``.
+   - Ordering contract: ``docker/run_bundle.py`` runs this phase in ``main()`` before
+     ``protocol1_ids`` (which needs bundled PostgreSQL), so every ``PRE_ENV_PREFLIGHT`` step
+     must be safe before the id check: gate it on a record that only a passed check can
+     produce, such as the authority-tokens marker.
 3. ``POST_ENV_PREFLIGHT`` (after ``build_process_env``, before services start):
    - ``telemetry_credentials`` (``instance_upgrades.telemetry_credentials``).
 4. ``POST_AUTHORITY`` (prepared after ``build_process_env``; hooks run after
@@ -196,6 +200,7 @@ class NatsAuthInspectUpgradeStep:
 
     step_id: Final[str] = "nats_auth_inspect"
     phase: Final[UpgradePhase] = UpgradePhase.EARLY_PREFLIGHT
+    source_module: Final[str] = "nats_auth_cleanup"
 
     def is_pending(self, context: UpgradeStepContext) -> bool:
         return context.config_path is not None
@@ -233,6 +238,7 @@ class Protocol1IdsUpgradeStep:
 
     step_id: Final[str] = "protocol1_ids"
     phase: Final[UpgradePhase] = UpgradePhase.EARLY_PREFLIGHT
+    source_module: Final[str] = "protocol1_ids"
 
     def is_pending(self, context: UpgradeStepContext) -> bool:
         if context.config is not None:
@@ -248,8 +254,39 @@ class Protocol1IdsUpgradeStep:
 
     def run(self, context: UpgradeStepContext) -> UpgradeStepResult:
         allow_cleanup = context.allow_bundled_nats_auth_cleanup
-        # Pre-loaded config + find_store (protocol1_id_check_refusal): run full check directly.
-        if context.config is not None and context.find_store is not None:
+        from instance_upgrades.protocol1_ids import check_due, load_saved_for_check
+        from team_transfer.id_caps import Protocol1IdCheckFailed
+        from team_transfer.runtime_guard import IMPORT_UNFINISHED_EVENT, require_finished_import
+        from ua_kernel.transfer.errors import TransferError
+
+        # Mode 1: caller already loaded the saved config and supplied a lazy find_store
+        # (protocol1_id_check_refusal and run_bundle.check_ids_then_upgrade_config).
+        if context.config is not None:
+            if context.find_store is None:
+                raise RuntimeError("Protocol1IdsUpgradeStep requires context.find_store when context.config is set.")
+            try:
+                # A half-imported team is read by nothing, this check included (team_transfer.runtime_guard).
+                require_finished_import(context.config.layout)
+                due = check_due(
+                    context.config,
+                    allow_bundled_nats_auth_cleanup=allow_cleanup,
+                )
+            except TransferError as exc:
+                return UpgradeStepResult(
+                    step_id=self.step_id,
+                    phase=self.phase,
+                    status="refused",
+                    refusal=f"event={IMPORT_UNFINISHED_EVENT} {exc}",
+                )
+            except ValueError as exc:
+                return UpgradeStepResult(
+                    step_id=self.step_id,
+                    phase=self.phase,
+                    status="refused",
+                    refusal=_format_unreadable_settings_refusal(Path(context.config.config_path), exc),
+                )
+            if not due:
+                return UpgradeStepResult(step_id=self.step_id, phase=self.phase, status="done")
             refusal = _format_protocol1_id_refusal(
                 context.config,
                 context.find_store,
@@ -262,38 +299,10 @@ class Protocol1IdsUpgradeStep:
                 refusal=refusal,
             )
 
-        # Pre-loaded config without find_store (run_bundle check_due gate): check whether due
-        # and format any unreadable-settings refusal in one place.
-        if context.config is not None:
-            from instance_upgrades.protocol1_ids import check_due
-
-            try:
-                due = check_due(
-                    context.config,
-                    allow_bundled_nats_auth_cleanup=allow_cleanup,
-                )
-            except ValueError as exc:
-                return UpgradeStepResult(
-                    step_id=self.step_id,
-                    phase=self.phase,
-                    status="refused",
-                    refusal=_format_unreadable_settings_refusal(Path(context.config.config_path), exc),
-                )
-            return UpgradeStepResult(
-                step_id=self.step_id,
-                phase=self.phase,
-                status="pending" if due else "done",
-            )
-
-        # Config-path preflight (launch_headless): load saved config without upgrading on disk,
-        # require finished import, check_due, then resolve store and run check_ids_before_upgrade.
+        # Mode 2: launcher preflight from config_path before config upgrade
+        # (launch_headless.check_protocol1_ids / main).
         if context.config_path is None:
             return UpgradeStepResult(step_id=self.step_id, phase=self.phase, status="skipped")
-
-        from instance_upgrades.protocol1_ids import check_due, load_saved_for_check
-        from team_transfer.id_caps import Protocol1IdCheckFailed
-        from team_transfer.runtime_guard import IMPORT_UNFINISHED_EVENT, require_finished_import
-        from ua_kernel.transfer.errors import TransferError
 
         config_path = context.config_path
         try:
@@ -363,6 +372,7 @@ class NatsAuthEnvFileCleanupUpgradeStep:
 
     step_id: Final[str] = "nats_auth_env_file_cleanup"
     phase: Final[UpgradePhase] = UpgradePhase.EARLY_PREFLIGHT
+    source_module: Final[str] = "nats_auth_cleanup"
 
     def is_pending(self, context: UpgradeStepContext) -> bool:
         return bool(context.allow_bundled_nats_auth_cleanup and context.env_path is not None)
@@ -381,6 +391,7 @@ class NatsAuthAmbientStripUpgradeStep:
 
     step_id: Final[str] = "nats_auth_ambient_strip"
     phase: Final[UpgradePhase] = UpgradePhase.EARLY_PREFLIGHT
+    source_module: Final[str] = "nats_auth_cleanup"
 
     def is_pending(self, context: UpgradeStepContext) -> bool:
         return bool(context.allow_bundled_nats_auth_cleanup and context.inherited_env is not None)
@@ -401,10 +412,15 @@ class AuthoritySigningKeySelfHealUpgradeStep:
     authority-tokens upgrade marker is already present and no conversion report is pending,
     remove retired signing-key lines from ``team.env`` and strip ambient container /
     Docker-secret signing-key vars with a warning before ``build_process_env`` runs.
+    ``docker/run_bundle.py`` runs this phase in ``main()`` before ``protocol1_ids`` (which
+    needs bundled PostgreSQL), so every ``PRE_ENV_PREFLIGHT`` step must be safe before the id
+    check: gate it on a record that only a passed check can produce, such as the
+    authority-tokens marker.
     """
 
     step_id: Final[str] = "authority_signing_key_self_heal"
     phase: Final[UpgradePhase] = UpgradePhase.PRE_ENV_PREFLIGHT
+    source_module: Final[str] = "authority_tokens"
 
     def is_pending(self, context: UpgradeStepContext) -> bool:
         if context.config is None:
@@ -446,6 +462,7 @@ class TelemetryCredentialsUpgradeStep:
 
     step_id: Final[str] = "telemetry_credentials"
     phase: Final[UpgradePhase] = UpgradePhase.POST_ENV_PREFLIGHT
+    source_module: Final[str] = "telemetry_credentials"
 
     def is_pending(self, context: UpgradeStepContext) -> bool:
         return context.config is not None and context.inherited_env is not None
@@ -473,6 +490,7 @@ class AuthorityTokensUpgradeStep:
 
     step_id: Final[str] = "authority_tokens"
     phase: Final[UpgradePhase] = UpgradePhase.POST_AUTHORITY
+    source_module: Final[str] = "authority_tokens"
 
     def is_pending(self, context: UpgradeStepContext) -> bool:
         if context.config is None:
@@ -570,6 +588,7 @@ class GatewayWorkUpgradeStep:
 
     step_id: Final[str] = "gateway_work"
     phase: Final[UpgradePhase] = UpgradePhase.POST_AUTHORITY
+    source_module: Final[str] = "gateway_work"
 
     def is_pending(self, context: UpgradeStepContext) -> bool:
         if context.config is None:
@@ -650,6 +669,7 @@ class AdapterHostFilesUpgradeStep:
 
     step_id: Final[str] = "adapter_host_files"
     phase: Final[UpgradePhase] = UpgradePhase.PRE_TEAM_START
+    source_module: Final[str] = "adapter_host_files"
 
     def is_pending(self, context: UpgradeStepContext) -> bool:
         if context.config is None:

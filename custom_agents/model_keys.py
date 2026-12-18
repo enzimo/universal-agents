@@ -564,10 +564,10 @@ def task_key_context() -> dict[str, Any] | None:
     proves works for them; without one, the team's key is used.
     """
 
-    from custom_tools.secure_cli_tool import trusted_broker_context
+    from custom_agents._ports import TOOL_CALL_SCOPE_PORT
 
     try:
-        context = trusted_broker_context(allow_system_work=True)
+        context = TOOL_CALL_SCOPE_PORT.require().trusted_broker_context(allow_system_work=True)
     except Exception:  # noqa: BLE001 - no task context means the team's key, as for work for nobody
         logger.exception("Could not read the task context for a model key lookup. event=model_key_context_failed")
         return None

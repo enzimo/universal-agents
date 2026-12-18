@@ -1149,7 +1149,7 @@ async def test_f7_resume_interrupted_task_turn_runs_post_steering_check_except_o
         TaskSteeringType,
         _resume_interrupted_task_turn,
     )
-    from custom_tools.runtime_context import TaskWork
+    from ua_kernel.ports.turn_context import TaskWork
 
     tm = TaskManager(
         storage_settings=StorageSettings(

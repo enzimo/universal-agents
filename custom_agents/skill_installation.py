@@ -1193,11 +1193,11 @@ class SkillInstallationService:
         workspace_raw = str(getattr(self.agent, "workspace_dir", "") or "").strip()
         if not workspace_raw:
             return None
-        from custom_tools.workspace_scope import current_workspace_scope
+        from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
         # A readable copy for the requesting task; the attested report stays in
         # protected installation storage.
-        task_home = current_workspace_scope(self.agent).home
+        task_home = WORKSPACE_SCOPE_PORT.require().current_workspace_scope(self.agent).home
         scan_report = deepcopy(scan_report)
         skill = scan_report.get("skill")
         if isinstance(skill, dict):

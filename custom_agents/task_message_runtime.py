@@ -26,7 +26,7 @@ from functools import partial
 from typing import Any, Awaitable, Callable, Optional, Union
 
 
-from custom_tools.runtime_context import task_work
+from custom_agents._ports import TURN_CONTEXT_PORT
 from runtime_hosting.agent_execution import MAIN_LANE
 from custom_agents.control_runtime import handle_interrupted_turn
 from custom_agents.lease_loss_wind_down import may_start_next_task
@@ -1034,7 +1034,7 @@ async def _handle_task_query_message(
 ) -> None:
     """Handle a TaskQuery as the handling of its parent task (``runtime_context.task_work``)."""
 
-    with task_work(task_query_msg.parent_task_id):
+    with TURN_CONTEXT_PORT.require().task_work(task_query_msg.parent_task_id):
         await _handle_task_query_for_parent(
             self,
             task_query_msg,
@@ -2280,7 +2280,7 @@ async def check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
         return False
 
     # The task's handling: its turn and the saving of its result (runtime_context.task_work).
-    with task_work(next_task_id):
+    with TURN_CONTEXT_PORT.require().task_work(next_task_id):
         self.logger.info(f"Starting processing for task {next_task_id}")
         now_ts = datetime.now(timezone.utc).isoformat()
         if not await self.task_manager.operations_runtime.run(

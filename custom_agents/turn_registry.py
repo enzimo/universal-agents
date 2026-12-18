@@ -39,7 +39,8 @@ from collections.abc import Coroutine
 from typing import Any, Generic, TypeVar, cast
 
 from custom_agents.pending_work_runtime import AgentStopping, run_as_owned_task
-from custom_tools.runtime_context import TaskWork, current_task_work
+from custom_agents._ports import TURN_CONTEXT_PORT
+from ua_kernel.ports.turn_context import TaskWork
 from custom_tools.tool_stop import ToolStop
 from ua_kernel.agent_roles import AgentContext, AgentPendingWorkHost
 
@@ -87,7 +88,7 @@ def start_turn(agent: AgentContext, task_id: str | None) -> ToolStop:
     handling; the turn records itself there and in ``agent.turn_execution.running_turns``.
     """
 
-    work = current_task_work()
+    work = TURN_CONTEXT_PORT.require().current_task_work()
     if work is None or work.task_id != task_id:
         raise RuntimeError(
             f"The turn of task {task_id} started without its task's work record "
@@ -242,7 +243,7 @@ def run_on_turn_loop(agent: AgentPendingWorkHost, coroutine: Coroutine[Any, Any,
         raise _refuse_turn_work(
             coroutine, RuntimeError(f"{name} must start from a tool's worker thread, not an event loop thread.")
         )
-    work = current_task_work()
+    work = TURN_CONTEXT_PORT.require().current_task_work()
     # start_turn sets the owner and the ToolStop together; a record without both has no turn.
     if work is None or work.turn_owner is None or work.tool_stop is None or turn_has_ended(agent, work):
         raise _refuse_turn_work(coroutine, TurnEnded(f"The model turn ended, so {name} was not started."))
@@ -312,7 +313,7 @@ def pin_turn_strands(agent: AgentContext) -> Any:
     Outside a turn the main parts serve.
     """
 
-    work = current_task_work()
+    work = TURN_CONTEXT_PORT.require().current_task_work()
     if work is None:
         return agent.strands_runtime.strands_parts
     parts = work.strands

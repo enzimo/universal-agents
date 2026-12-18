@@ -64,6 +64,21 @@ def test_default_upgrade_registry_preserves_exact_golden_phase_order() -> None:
         UpgradePhase.PRE_TEAM_START: ("adapter_host_files",),
     }
 
+    # C32: Every production module under instance_upgrades/ (except __init__, _ports, registry)
+    # must be backed by at least one registered step via source_module.
+    upgrades_dir = REPO_ROOT / "instance_upgrades"
+    step_modules = {
+        p.stem
+        for p in upgrades_dir.glob("*.py")
+        if p.stem not in {"__init__", "_ports", "registry"}
+    }
+    covered_modules = {
+        getattr(step, "source_module")
+        for phase in UPGRADE_PHASE_ORDER
+        for step in registry.steps_for_phase(phase)
+    }
+    assert covered_modules == step_modules
+
     registered_ids = {
         step_id for step_ids in ordered_by_phase.values() for step_id in step_ids
     }
@@ -171,6 +186,28 @@ def test_launcher_phase_dispatch_loops_match_registry_and_fail_closed_on_unknown
                 assert fail_closed, f"{launcher_rel} {phase} loop is missing fail-closed else: raise RuntimeError(...)"
                 checked_phases.add(phase)
         assert checked_phases == {UpgradePhase.EARLY_PREFLIGHT, UpgradePhase.PRE_ENV_PREFLIGHT}
+
+    # C31: Verify docker/run_bundle.py main() actually invokes the two EARLY_PREFLIGHT steps
+    # that check_ids_then_upgrade_config explicitly skips via 'continue'.
+    bundle_tree = ast.parse(
+        (REPO_ROOT / "docker/run_bundle.py").read_text(encoding="utf-8"),
+        filename="docker/run_bundle.py",
+    )
+    bundle_main = next(
+        node for node in bundle_tree.body if isinstance(node, ast.FunctionDef) and node.name == "main"
+    )
+    main_step_by_id_calls: set[str] = set()
+    for node in ast.walk(bundle_main):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "step_by_id"
+            and len(node.args) == 1
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            main_step_by_id_calls.add(node.args[0].value)
+    assert {"nats_auth_inspect", "nats_auth_ambient_strip"} <= main_step_by_id_calls
 
 
 def test_unhandled_or_reordered_early_preflight_step_raises_in_both_launchers(

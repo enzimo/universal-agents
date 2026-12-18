@@ -883,9 +883,9 @@ class FilteredToolResultConversationManager(ConversationManager):
 
     @staticmethod
     def _tool_name_for(messages: list[dict[str, Any]], tool_use_id: str) -> str:
-        from custom_tools.runtime_context import get_agent_ref
+        from custom_agents._ports import TURN_CONTEXT_PORT
 
-        runtime_agent = get_agent_ref()
+        runtime_agent = TURN_CONTEXT_PORT.require().get_agent_ref()
         resolve_name = None
         if runtime_agent is not None:
             from custom_agents.tool_loading import group_target_resolver

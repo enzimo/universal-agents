@@ -924,7 +924,7 @@ def test_bundle_closes_postgres_pools_after_id_check_and_before_stopping_postgre
     monkeypatch.setattr(run_bundle_module, "ensure_instance_config_ready_for_headless_launch", lambda *_a, **_kw: None)
 
     # 1. check_ids_then_upgrade_config closes pools on normal completion when due.
-    monkeypatch.setattr(run_bundle_module, "protocol1_id_check_refusal", lambda *_a, **_kw: None)
+    monkeypatch.setattr("instance_upgrades.protocol1_ids.check_ids_before_upgrade", lambda *_a, **_kw: None)
     assert run_bundle_module.check_ids_then_upgrade_config(config, {}) is None
     assert events == ["close_pools"]
 
@@ -934,7 +934,7 @@ def test_bundle_closes_postgres_pools_after_id_check_and_before_stopping_postgre
     def _boom(*_a: object, **_kw: object) -> str | None:
         raise RuntimeError("id check failed")
 
-    monkeypatch.setattr(run_bundle_module, "protocol1_id_check_refusal", _boom)
+    monkeypatch.setattr("instance_upgrades.protocol1_ids.check_ids_before_upgrade", _boom)
     with pytest.raises(RuntimeError, match="id check failed"):
         run_bundle_module.check_ids_then_upgrade_config(config, {})
     assert events == ["close_pools"]

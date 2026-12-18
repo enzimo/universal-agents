@@ -682,10 +682,10 @@ def _manager_storage_settings(agent: Any, layout: Any) -> StorageSettings:
 def note_trusted_cleanups_at_start(agent: Any) -> None:
     """At manager start: start retention run records, and log when the clean-ups can never run."""
 
-    from custom_tools.workspace_scope import current_instance_layout
+    from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
     group_days = _manager_row_retention_group_days(agent)
-    layout = current_instance_layout(agent)
+    layout = WORKSPACE_SCOPE_PORT.require().current_instance_layout(agent)
     if layout is not None:
         try:
             ensure_run_record(
@@ -732,12 +732,12 @@ async def prune_scratch_for_maintenance(agent: Any, schedule_id: str) -> str:
     folders (decision D6). See ``custom_agents.scratch_retention`` for the rules.
     """
 
-    from custom_tools.workspace_scope import current_instance_layout
+    from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
     retention_days = int(
         getattr(agent, "scratch_retention_days", TOOL_POLICY_DEFAULTS.scratch_retention_days.value)
     )
-    layout = current_instance_layout(agent)
+    layout = WORKSPACE_SCOPE_PORT.require().current_instance_layout(agent)
     if layout is None:
         agent.logger.warning(
             "[%s] Scratch cleanup did not run because this runtime has no instance folder layout. "
@@ -767,9 +767,9 @@ async def prune_scratch_for_maintenance(agent: Any, schedule_id: str) -> str:
 async def prune_python_envs_for_maintenance(agent: Any, schedule_id: str) -> str:
     """Keep private workspace cleanup in trusted code; send only counts to the review."""
 
-    from custom_tools.workspace_scope import current_instance_layout
+    from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
-    layout = current_instance_layout(agent)
+    layout = WORKSPACE_SCOPE_PORT.require().current_instance_layout(agent)
     if layout is None:
         agent.logger.warning(
             "Python environment cleanup needs an instance layout. event=python_env_prune_failed schedule_id=%s",
@@ -792,12 +792,12 @@ async def remove_old_outputs_for_maintenance(agent: Any, schedule_id: str) -> st
     open. See ``custom_agents.output_retention`` for the rules.
     """
 
-    from custom_tools.workspace_scope import current_instance_layout
+    from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
     retention_days = int(
         getattr(agent, "output_retention_days", TOOL_POLICY_DEFAULTS.output_retention_days.value)
     )
-    layout = current_instance_layout(agent)
+    layout = WORKSPACE_SCOPE_PORT.require().current_instance_layout(agent)
     if layout is None:
         agent.logger.warning(
             "[%s] Saved tool output cleanup did not run because this runtime has no instance folder layout. "
@@ -830,7 +830,7 @@ async def remove_old_outputs_for_maintenance(agent: Any, schedule_id: str) -> st
 async def prune_context_dumps_for_maintenance(agent: Any, schedule_id: str) -> str:
     """Clean old ``state/diagnostics/context_dumps`` even when debug dumping is disabled."""
 
-    from custom_tools.workspace_scope import current_instance_layout
+    from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
     dump_config = merge_context_debug_dump_config(
         (getattr(agent, "debug", None) or {}).get("context_dump")
@@ -839,7 +839,7 @@ async def prune_context_dumps_for_maintenance(agent: Any, schedule_id: str) -> s
         retention_days = int(dump_config.get("retention_days") or 0)
     except (TypeError, ValueError):
         retention_days = 0
-    layout = current_instance_layout(agent)
+    layout = WORKSPACE_SCOPE_PORT.require().current_instance_layout(agent)
     if layout is None:
         agent.logger.warning(
             "[%s] Context debug dump cleanup did not run because this runtime has no instance folder layout. "
@@ -871,9 +871,9 @@ async def prune_context_dumps_for_maintenance(agent: Any, schedule_id: str) -> s
 async def prune_expired_skill_staging_for_maintenance(agent: Any, schedule_id: str) -> str:
     """Remove expired, never-applied ``runtime/skill-installation`` staging artifacts older than 7 days."""
 
-    from custom_tools.workspace_scope import current_instance_layout
+    from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
-    layout = current_instance_layout(agent)
+    layout = WORKSPACE_SCOPE_PORT.require().current_instance_layout(agent)
     if layout is None:
         agent.logger.warning(
             "[%s] Skill-installation staging cleanup did not run because this runtime has no instance folder layout. "
@@ -906,9 +906,9 @@ async def prune_expired_skill_staging_for_maintenance(agent: Any, schedule_id: s
 async def prune_team_import_reviews_for_maintenance(agent: Any, schedule_id: str) -> str:
     """Remove finished ``runtime/team-import/review`` folders older than 30 days after the import receipt."""
 
-    from custom_tools.workspace_scope import current_instance_layout
+    from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
-    layout = current_instance_layout(agent)
+    layout = WORKSPACE_SCOPE_PORT.require().current_instance_layout(agent)
     if layout is None:
         agent.logger.warning(
             "[%s] Team-import review cleanup did not run because this runtime has no instance folder layout. "
@@ -938,9 +938,9 @@ async def prune_team_import_reviews_for_maintenance(agent: Any, schedule_id: str
 async def prune_database_rows_for_maintenance(agent: Any, schedule_id: str) -> str:
     """Run batched manager database row retention and execution artifact mark-and-sweep."""
 
-    from custom_tools.workspace_scope import current_instance_layout
+    from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
-    layout = current_instance_layout(agent)
+    layout = WORKSPACE_SCOPE_PORT.require().current_instance_layout(agent)
     if layout is None:
         agent.logger.warning(
             "[%s] Manager database row retention did not run because this runtime has no instance folder layout. "

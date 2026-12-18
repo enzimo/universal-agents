@@ -345,8 +345,8 @@ def test_resolved_runtime_import_cycles_cannot_return(
 # Ratchet 1: top-level module graph must stay strictly acyclic (0 SCCs), and
 # lazy-import module cycles (including nested */contracts/ packages) cannot grow.
 MAX_ALL_IMPORT_MODULE_SCCS = 1
-MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 81
-MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 81
+MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 80
+MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 80
 
 
 def _assert_shrink_only_counts(
@@ -2132,6 +2132,8 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "classify_provider_error": "ua_kernel.provider_errors",
     "RunningRoom": "custom_transport.bundled_nats_monitor",
     "bundled_running_room": "custom_transport.bundled_nats_monitor",
+    "TaskWork": "ua_kernel.ports.turn_context",
+    "ActiveToolCall": "ua_kernel.ports.turn_context",
     "bundled_nats_store_dir": "ua_kernel.nats_service_config",
     "local_nats_enabled_from_env": "ua_kernel.nats_service_config",
     "resolve_nats_service_root": "ua_kernel.nats_service_config",

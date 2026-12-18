@@ -89,7 +89,7 @@ from custom_agents.structured_llm_messages import (
     ModelAgentTurnDecision,
     ModelWorkerTurnDecision,
 )
-from custom_tools.runtime_context import current_task_work
+from custom_agents._ports import TURN_CONTEXT_PORT
 from custom_tools.tool_stop import ToolStop
 from custom_agents.tool_call_limits import (
     ToolCallLimitExceeded,
@@ -427,7 +427,7 @@ def _remember_context_assembly(assembly: AssembledContext) -> None:
     Per turn, not per executor: several turns may run at once.
     """
 
-    work = current_task_work()
+    work = TURN_CONTEXT_PORT.require().current_task_work()
     if work is not None:
         work.context_assembly = assembly
 

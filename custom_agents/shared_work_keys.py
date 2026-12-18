@@ -25,8 +25,8 @@ from access_control.folders import (
 )
 from custom_tools.path_policy import PathPolicyError, ensure_allowed_path
 from custom_tools.path_rules import is_same_or_child, lazy_data_folders
-from custom_tools.runtime_context import get_agent_ref
-from custom_tools.workspace_scope import current_workspace_scope
+from custom_agents._ports import TURN_CONTEXT_PORT
+from custom_agents._ports import WORKSPACE_SCOPE_PORT
 from storage.coordination_repository import (
     is_folder_key,
     safe_validate_resource_key,
@@ -72,8 +72,8 @@ def file_path_to_resource_key(
         raise ValueError("File or folder path must not be empty.")
     trailing_slash = raw_text.endswith("/") or raw_text.endswith(os.sep)
 
-    resolved_agent = agent if agent is not None else get_agent_ref()
-    scope = current_workspace_scope(resolved_agent)
+    resolved_agent = agent if agent is not None else TURN_CONTEXT_PORT.require().get_agent_ref()
+    scope = WORKSPACE_SCOPE_PORT.require().current_workspace_scope(resolved_agent)
     load_data = lazy_data_folders(resolved_agent)
     try:
         real = ensure_allowed_path(raw_text, for_write=False, agent=resolved_agent, data_folders=load_data)

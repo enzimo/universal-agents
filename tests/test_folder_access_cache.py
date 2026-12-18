@@ -755,7 +755,8 @@ def test_decide_folders_use_is_atomic_and_reuses_one_time_grant_within_active_ca
 
     from access_control.decisions import FolderCheck
     from custom_agents.access_runtime import task_access, tool_call_identity_key
-    from custom_tools.runtime_context import ActiveToolCall, begin_active_tool_call, drop_active_tool_calls
+    from custom_tools.runtime_context import begin_active_tool_call, drop_active_tool_calls
+    from ua_kernel.ports.turn_context import ActiveToolCall
 
     agent = _authorized_agent(layout, "alice", agent_type="WebResearchAgent")
     access = runtime_access(agent)

@@ -1306,16 +1306,16 @@ class ModelTaskResponseAction(_ModelTurnSchemaBase):
             # C22: Validate forward_subtask against the active agent's WorkLedger DURING the turn
             # so unknown/open/non-forwardable labels return a structured tool error to the model
             # immediately instead of failing later in outbox recovery.
-            from custom_tools.runtime_context import bound_task_id, get_agent_ref
+            from custom_agents._ports import TURN_CONTEXT_PORT
 
-            active_agent = get_agent_ref()
+            active_agent = TURN_CONTEXT_PORT.require().get_agent_ref()
             if active_agent is not None:
                 from custom_agents.worker_mediation import resolve_forwarded_subtask_answer
 
                 resolve_forwarded_subtask_answer(
                     active_agent,
                     subtask_label=self.forward_subtask.strip(),
-                    current_task_id=bound_task_id(),
+                    current_task_id=TURN_CONTEXT_PORT.require().bound_task_id(),
                     note=self.note,
                 )
         return self
@@ -1745,16 +1745,16 @@ class FireworksModelTurnAction(_ModelTurnSchemaBase):
                     "shorten them or pass large content by reference via attachment_ids (A<n>)."
                 )
         if self.action_type == "task_response" and self.forward_subtask:
-            from custom_tools.runtime_context import bound_task_id, get_agent_ref
+            from custom_agents._ports import TURN_CONTEXT_PORT
 
-            active_agent = get_agent_ref()
+            active_agent = TURN_CONTEXT_PORT.require().get_agent_ref()
             if active_agent is not None:
                 from custom_agents.worker_mediation import resolve_forwarded_subtask_answer
 
                 resolve_forwarded_subtask_answer(
                     active_agent,
                     subtask_label=self.forward_subtask.strip(),
-                    current_task_id=bound_task_id(),
+                    current_task_id=TURN_CONTEXT_PORT.require().bound_task_id(),
                     note=self.note,
                 )
         required_payload_fields_by_action_type = {

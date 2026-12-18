@@ -613,9 +613,9 @@ def _lookup_active_task_and_info_with_status(
     lookup_failed = False
     if agent is not None:
         try:
-            from custom_tools.runtime_context import active_task_context
+            from custom_agents._ports import TURN_CONTEXT_PORT
 
-            active_tid, active_meta = active_task_context(agent)
+            active_tid, active_meta = TURN_CONTEXT_PORT.require().active_task_context(agent)
         except Exception as exc:  # noqa: BLE001 - F2: track failure so callers fail closed
             LOGGER.warning(
                 "Active task context lookup failed during telemetry visibility resolution; failing closed. "

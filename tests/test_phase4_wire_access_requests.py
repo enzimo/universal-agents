@@ -2206,8 +2206,8 @@ async def test_c47_broker_403_clients_record_exact_digest_for_http_cli_and_mcp_o
                 agent=SimpleNamespace(agent_id="worker-c47", team_id=TEAM, role="worker", agent_type="Researcher"),
             ),
         )
-        monkeypatch.setattr("custom_agents.sdk.strands.mcp.active_signed_task_context", lambda _a: None)
-        monkeypatch.setattr("custom_agents.sdk.strands.mcp.active_schedule_run", lambda _a: None)
+        monkeypatch.setattr("custom_tools.runtime_context.active_signed_task_context", lambda _a: None)
+        monkeypatch.setattr("custom_tools.runtime_context.active_schedule_run", lambda _a: None)
 
         mcp_res = await mcp_client.call_tool_async("tu_mcp_1", "delete_contact", {"contact_id": "c-1"})
         assert mcp_res["status"] == "error"

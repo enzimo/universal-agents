@@ -26,7 +26,7 @@ from custom_agents.control_runtime import consume_handback_interrupt
 from custom_agents.custody_loss import custody_moved, install_custody_listeners
 from custom_agents.sdk.strands.turn_tool_stop import CUSTODY_LOST_REASON
 from custom_agents.turn_failure_runtime import fail_task_after_turn_error
-from custom_tools.runtime_context import TaskWork
+from ua_kernel.ports.turn_context import TaskWork
 
 
 def _agent(running_task_id: str | None, held: set[str]) -> SimpleNamespace:

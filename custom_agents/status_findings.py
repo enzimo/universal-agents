@@ -152,12 +152,12 @@ def _output_retention_overdue(agent: Any, agent_type: str) -> list[StatusFinding
     """
 
     from custom_agents.output_retention import RETENTION_SETTING, overdue_since, read_run_record, retention_days_of
-    from custom_tools.workspace_scope import current_instance_layout
+    from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
     if not bool(getattr(agent, "is_team_lead", False)):
         return []
     days = retention_days_of(agent)
-    layout = current_instance_layout(agent)
+    layout = WORKSPACE_SCOPE_PORT.require().current_instance_layout(agent)
     if days <= 0 or layout is None:
         return []
     record = read_run_record(layout.output_retention_record_path)
@@ -193,11 +193,11 @@ def _output_retention_grace(agent: Any, agent_type: str) -> list[StatusFindingV1
     """
 
     from custom_agents.output_retention import read_run_record, retention_days_of, size_text
-    from custom_tools.workspace_scope import current_instance_layout
+    from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
     if not bool(getattr(agent, "is_team_lead", False)) or retention_days_of(agent) <= 0:
         return []
-    layout = current_instance_layout(agent)
+    layout = WORKSPACE_SCOPE_PORT.require().current_instance_layout(agent)
     record = read_run_record(layout.output_retention_record_path) if layout is not None else {}
     if not record.get("dry_run") or not record.get("deletes_from"):
         return []

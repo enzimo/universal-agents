@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from runtime_wiring.agent_tools import AGENT_TOOLS_PORT_SLOTS, wire_agent_tools_ports
 from runtime_wiring.lower_stack import LOWER_STACK_PORT_SLOTS, wire_lower_stack_ports
 from ua_kernel.port_slot import PortSlot
 from ua_kernel.ports.errors import ProcessKind, UnwiredPortError
@@ -23,6 +24,7 @@ from ua_kernel.ports.errors import ProcessKind, UnwiredPortError
 # Enforced against AST scan in tests/test_runtime_architecture_boundaries.py.
 ALL_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
     *LOWER_STACK_PORT_SLOTS,
+    *AGENT_TOOLS_PORT_SLOTS,
 )
 
 
@@ -55,8 +57,9 @@ def clear_all_ports() -> None:
 
 
 def _wire_common_ports() -> None:
-    """Bind cross-cutting lower-stack ports shared across process kinds."""
+    """Bind cross-cutting lower-stack and agent-tool ports shared across process kinds."""
     wire_lower_stack_ports()
+    wire_agent_tools_ports()
 
 
 def wire_agent_ports() -> None:

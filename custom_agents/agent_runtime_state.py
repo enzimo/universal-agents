@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     from custom_agents.task_steering_runtime import StrandsInterruptedTurnSession
     from custom_agents.worker_steering_hold import WorkerHoldRegistry
     from custom_messages.contracts.task_v1 import TaskSteering
-    from custom_tools.runtime_context import TaskWork
+    from ua_kernel.ports.turn_context import TaskWork
     from runtime_hosting.agent_execution import AgentExecutionLanes
     from storage.knowledge_repository import KnowledgeRepository
     from storage.memory_graph_repository import MemoryGraphRepository

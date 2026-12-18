@@ -5,7 +5,7 @@ from __future__ import annotations
 from custom_agents.agent_runtime_state import parse_iso_timestamp
 from custom_agents.execution_lanes_runtime import lane_of
 from custom_agents.strands_parts import task_strands_messages
-from custom_tools.runtime_context import task_work
+from custom_agents._ports import TURN_CONTEXT_PORT
 from custom_messages.records.task_results import TaskResultUpdate
 
 import asyncio
@@ -563,7 +563,7 @@ async def evaluate_subtask_standins(
 async def resume_parent_task_if_ready(self: Any, parent_task_id: str) -> None:
     """Resume the parent once its subtasks finished, as that task's handling (``runtime_context.task_work``)."""
 
-    with task_work(parent_task_id):
+    with TURN_CONTEXT_PORT.require().task_work(parent_task_id):
         await _resume_parent_task_when_ready(self, parent_task_id)
 
 

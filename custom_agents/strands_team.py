@@ -63,7 +63,7 @@ from custom_agents.sdk.strands.mcp import (
 )
 from custom_agents.sdk.strands.skills import build_skills_plugin
 from custom_agents.workspace_prompt_context import build_workspace_prompt_context
-from custom_tools.runtime_context import set_agent_ref
+from custom_agents._ports import TURN_CONTEXT_PORT
 from custom_transport.unexpected_close import (
     DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS,
     UnexpectedCloseSignal,
@@ -1287,7 +1287,7 @@ def instantiate_agent_type(
                 threading.current_thread().name,
             )
             # Set agent reference inside the thread so tools have correct context
-            set_agent_ref(agent)
+            TURN_CONTEXT_PORT.require().set_agent_ref(agent)
             asyncio.run(_connect_with_optional_idle_ttl())
         except BaseException as exc:
             # BaseException too: a CancelledError that ends the worker is a

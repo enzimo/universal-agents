@@ -332,7 +332,7 @@ from custom_messages.system_schedules import (
 )
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
 from custom_tools.comms_tools import TeamComms
-from custom_tools.runtime_context import current_task_work, task_work
+from custom_agents._ports import TURN_CONTEXT_PORT
 from custom_agents.strands_parts import StrandsParts, task_strands_messages, turn_strands_agent
 from custom_agents.tool_loading import LoadedTools
 from custom_agents.strands_agent_builder import build_strands_parts
@@ -3935,7 +3935,7 @@ class UniversalAgent(BaseModel):
         for due_record in due_records:
             if await lane_of(self, due_record.source_task_id) != lane:
                 continue
-            with task_work(due_record.source_task_id):
+            with TURN_CONTEXT_PORT.require().task_work(due_record.source_task_id):
                 if await self._retry_due_turn_action_batch(due_record):
                     return True
         return False
@@ -5269,7 +5269,7 @@ class UniversalAgent(BaseModel):
         and the caller's later steps all read their task from it.
         """
         task_id = self._history_task_id_for_content(msg_content)
-        work = current_task_work()
+        work = TURN_CONTEXT_PORT.require().current_task_work()
         if work is None or work.task_id != task_id:
             raise RuntimeError(
                 f"A model turn for task {task_id} was started outside its task's work record "

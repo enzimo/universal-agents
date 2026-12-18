@@ -2080,7 +2080,7 @@ async def test_c38_slow_unwinding_turn_past_stop_grace_keeps_stop_reason_and_nev
         Protocol1ControlCoordinator,
     )
     from custom_agents.task_manager import TaskManager
-    from custom_agents.turn_registry import TaskWork
+    from ua_kernel.ports.turn_context import TaskWork
     from custom_tools.tool_stop import ToolStop
     from custom_transport.protocol1.host_runtime import TEAM_SERVICES_ROLE
 
