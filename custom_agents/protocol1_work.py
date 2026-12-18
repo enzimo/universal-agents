@@ -2069,8 +2069,20 @@ class AgentProtocol1WorkBridge:
         self._task_info_lookup = task_info_lookup
         self._handlers_apply_ledger_effects = bool(handlers_apply_ledger_effects)
         self._admitted_task_requesters: dict[str, tuple[str, str]] = {}
+        self._reconnect_barrier: Optional[Any] = None
         self._clock = clock
         self._logger = logger
+
+    @property
+    def blob_store(self) -> Optional[BlobStore]:
+        """Read-only access to the Protocol 1 blob store bound to this work bridge (Phase 3C A2)."""
+
+        return self._blob_store
+
+    def attach_reconnect_barrier(self, barrier: Any) -> None:
+        """Bind the shared ``ReconnectControlBarrier`` for this work bridge (C06)."""
+
+        self._reconnect_barrier = barrier
 
     def _record_admitted_task_requester(
         self,
@@ -2115,7 +2127,9 @@ class AgentProtocol1WorkBridge:
                     return True
         return False
 
-    def _current_team_view_reader(self) -> Any:
+    def current_team_view_reader(self) -> Any:
+        """Return the active team view reader, resolving lazily via provider when needed (C06)."""
+
         if self._team_view_reader is not None:
             return self._team_view_reader
         if self._team_view_reader_provider is not None:
@@ -2130,6 +2144,9 @@ class AgentProtocol1WorkBridge:
                 )
                 return None
         return None
+
+    def _current_team_view_reader(self) -> Any:
+        return self.current_team_view_reader()
 
     def _thread_record_store(self) -> Any:
         if self._runtime_state_store is None or not hasattr(
