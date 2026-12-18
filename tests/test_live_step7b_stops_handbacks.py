@@ -899,6 +899,7 @@ async def test_live_step7b_task_steer_guidance_blob_replied_message_hold_and_rel
             logger=logging.getLogger("test.live.7b.worker.steer"),
             protocol1=AgentProtocol1Collaborators(control_coordinator=worker_control),
             stores=AgentStoreRegistry(team_custody_repository=custody_repo),
+            turn_execution=AgentTurnExecutionState(),
             task_steering_config=SimpleNamespace(enabled=True, allow_mid_turn_steering=True),
             _steer_outcomes=[],
         )

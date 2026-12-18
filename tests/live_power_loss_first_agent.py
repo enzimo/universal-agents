@@ -215,7 +215,10 @@ async def _run(args: dict[str, str]) -> None:
 
 
 def main() -> None:
+    from runtime_wiring import wire_agent_ports
+
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
+    wire_agent_ports()
     asyncio.run(_run(json.loads(sys.argv[1])))
 
 

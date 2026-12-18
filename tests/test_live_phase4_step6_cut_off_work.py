@@ -46,6 +46,7 @@ from access_control.authority_verifier import (
 from custom_agents.agent_runtime_state import (
     AgentProtocol1Collaborators,
     AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
     AgentTurnExecutionState,
 )
 from custom_agents.deferred_message_runtime import (
@@ -706,6 +707,8 @@ async def test_live_late_work_adoption_and_non_holder_refusal_a5(
                 stop_reply_owner_counts={},
             ),
             _guidance_pass_on_failures={},
+            protocol1=AgentProtocol1Collaborators(),
+            stores=AgentStoreRegistry(),
             paused=False,
             should_exit=asyncio.Event(),
             main_lane_busy=False,

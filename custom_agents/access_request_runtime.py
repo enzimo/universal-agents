@@ -122,16 +122,27 @@ def _matching_interrupt(agent: Any, task_id: str, request_id: str) -> Any | None
 
 @contextlib.asynccontextmanager
 async def _task_lock_for(agent: Any, task_id: str) -> Any:
-    """Serialize access-decision handling and recovery per task with Protocol1ControlCoordinator (F1)."""
+    """Serialize access-decision handling and recovery per task with Protocol1ControlCoordinator (F1, C23)."""
 
     protocol1 = getattr(agent, "protocol1", None)
-    control_coord = getattr(protocol1, "control_coordinator", None) if protocol1 is not None else None
-    if control_coord is not None and callable(getattr(control_coord, "_task_lock_for", None)):
-        async with control_coord._task_lock_for(task_id, agent=agent):
+    control_coord = protocol1.control_coordinator if protocol1 is not None else None
+    if control_coord is not None:
+        async with control_coord.task_lock_for(task_id, agent=agent):
             yield
         return
-    bridge = agent.protocol1.work_bridge
-    custody_coord = getattr(bridge, "custody_coordinator", None) or agent.protocol1.custody_coordinator
+    bridge = protocol1.work_bridge if protocol1 is not None else None
+    if bridge is not None:
+        logger.warning(
+            "Agent has a Protocol 1 work bridge without control_coordinator while acquiring access-decision task lock; "
+            "falling back to custody coordinator lock (C23). event=access_decision_control_coordinator_missing "
+            "agent_id=%s task_id=%s",
+            getattr(agent, "id", "-"),
+            task_id,
+        )
+    custody_coord = (
+        getattr(bridge, "custody_coordinator", None)
+        or (protocol1.custody_coordinator if protocol1 is not None else None)
+    )
     if custody_coord is not None and callable(getattr(custody_coord, "_task_lock", None)):
         async with custody_coord._task_lock(task_id):
             yield

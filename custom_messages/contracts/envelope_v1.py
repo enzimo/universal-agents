@@ -1,34 +1,47 @@
-"""envelope v1 contracts, independent of runtime hosts and SDKs."""
+"""In-process runtime message containers (``CommsMessage`` / ``MessageEnvelope``).
 
-from custom_messages.contracts.control_v1 import AgentCreationRequest
-from custom_messages.contracts.control_v1 import AgentStatus
-from custom_messages.contracts.control_v1 import ControlInstruction
-from custom_messages.contracts.control_v1 import Instruction
-from custom_messages.contracts.control_v1 import NoOpMessage
-from custom_messages.contracts.control_v1 import SystemStatusMessage
+Audit status (Phase 3C):
+- **Zero Protocol 1 NATS wire usage:** All inter-process NATS/JetStream frames use the typed
+  ``contracts/messages/v1/`` bodies in ``custom_messages.wire.*``; ``MessageEnvelope`` is never
+  transmitted as a wire contract.
+- **Active in-process & local-persistence container:** ``MessageEnvelope`` remains the active
+  in-process runtime message wrapper across ``assistant_gateway/`` and ``custom_agents/`` and
+  the JSON format stored in ``agent_deferred_messages.messages_json`` and
+  ``gateway_deliveries.payload_json`` (preserving forward compatibility for v0.9 and v0.10.x
+  in-place upgrades).
+"""
+
+from typing import Annotated, Literal, Optional, Union
+
+from pydantic import BaseModel, Field
+
+from custom_messages.contracts.control_v1 import (
+    AgentCreationRequest,
+    AgentStatus,
+    ControlInstruction,
+    Instruction,
+    NoOpMessage,
+    SystemStatusMessage,
+)
+from custom_messages.contracts.credentials_v1 import (
+    SecureCredentialCollectionRequest,
+    SecureCredentialCollectionResult,
+    SignupAutomationRequest,
+    SignupAutomationResult,
+    ToolSetupRequestV1,
+    ToolSetupResultV1,
+)
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
-from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1
-from custom_messages.contracts.credentials_v1 import ToolSetupResultV1
-from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
-from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionResult
-from custom_messages.contracts.credentials_v1 import SignupAutomationRequest
-from custom_messages.contracts.credentials_v1 import SignupAutomationResult
 from custom_messages.contracts.delivery_v1 import UserNotification
-from custom_messages.contracts.routing_v1 import MessageHeader
-from custom_messages.contracts.routing_v1 import MessageMeta
+from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
-from custom_messages.contracts.task_v1 import AfterActionReport
-from custom_messages.contracts.task_v1 import Task
-from custom_messages.contracts.task_v1 import TaskQuery
-from custom_messages.contracts.task_v1 import TaskStatus
-from custom_messages.contracts.task_v1 import TaskSteering
-from pydantic import BaseModel
-from pydantic import Field
-from typing import Annotated
-from typing import Literal
-from typing import Optional
-from typing import Union
-
+from custom_messages.contracts.task_v1 import (
+    AfterActionReport,
+    Task,
+    TaskQuery,
+    TaskStatus,
+    TaskSteering,
+)
 
 ContentType = Annotated[
     Union[
@@ -37,7 +50,7 @@ ContentType = Annotated[
         AfterActionReport,
         ControlInstruction,
         DelegatedTaskClaimedV1,
-        Instruction,  # Used directly? Or always via ControlPayload? Let's assume via ControlPayload
+        Instruction,
         NoOpMessage,
         ScheduledMessage,
         ToolSetupRequestV1,
@@ -52,23 +65,13 @@ ContentType = Annotated[
         TaskSteering,
         TaskStatus,
         UserNotification,
-        # TeamCreationRequest,
-        # UserProvidedResponse,
-        # UserInputRequest,
-        # Add any other distinct content payload classes here
-        # If a message has *no* specific payload beyond header/meta, use a placeholder:
-        # type(None) # or a specific EmptyContent(BaseModel) class
     ],
     Field(discriminator="message_class"),
 ]
 
 
 class CommsMessage(BaseModel):
-    """
-    The message container using composition to hold content, and optional metadata.
-    Serves as the wrapper that will be submitted to an LLM. The LLM is typically expected to produce
-    a CommsMessage as its final generated response.
-    """
+    """In-process message container pairing typed content with optional ``MessageMeta``."""
 
     message_class: Literal["CommsMessage"] = Field(
         default="CommsMessage", description="Comms Message"
@@ -82,8 +85,10 @@ class CommsMessage(BaseModel):
 
 
 class MessageEnvelope(CommsMessage):
-    """
-    The message envelope adding header content (for routing and routing metadata)
+    """In-process runtime message envelope pairing ``CommsMessage`` with ``MessageHeader``.
+
+    Used for in-process routing/dispatch and persisted deferred/gateway delivery payloads
+    (never sent as a Protocol 1 NATS wire frame).
     """
 
     message_class: Literal["MessageEnvelope"] = Field(

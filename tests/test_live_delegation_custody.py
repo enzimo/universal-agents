@@ -88,6 +88,7 @@ from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
 from assistant_gateway.team_view_tasks import GatewayTeamViewTasks
 from custom_agents.agent_runtime_state import (
     AgentProtocol1Collaborators,
+    AgentStoreRegistry,
     AgentTurnExecutionState,
     AgentWorkerPoolState,
 )
@@ -1947,6 +1948,7 @@ async def test_live_operator_confirmation_timeout_not_started_handback(
             team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0),
             schedule_workers=ScheduleWorkersConfig(),
             turn_execution=AgentTurnExecutionState(runtime_loop=None),
+            stores=AgentStoreRegistry(),
         )
         lead_bridge = build_agent_protocol1_work_bridge(
             lead_agent,

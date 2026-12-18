@@ -817,3 +817,151 @@ def test_build_agent_protocol1_work_bridge_is_thin_composition_factory() -> None
     assert fn.end_lineno is not None
     span = fn.end_lineno - fn.lineno + 1
     assert span <= 200, f"build_agent_protocol1_work_bridge grew to {span} lines (limit 200)"
+
+
+def test_reconnect_barrier_stores_on_protocol1_and_isolates_unhashable_agents() -> None:
+    """C22: Unhashable agents store reconnect barriers on protocol1.reconnect_barrier with no id()-keyed leak."""
+
+    from custom_agents import protocol1_reconnect_barrier as rcb
+
+    assert not hasattr(rcb, "_FALLBACK_BARRIERS")
+
+    class _UnhashableAgent:
+        __hash__ = None  # type: ignore[assignment]
+
+        def __init__(self, agent_id: str) -> None:
+            self.id = agent_id
+            self.protocol1 = AgentProtocol1Collaborators()
+
+    first = _UnhashableAgent("agent_a")
+    second = _UnhashableAgent("agent_b")
+
+    assert rcb.get_reconnect_barrier(first, create=False) is None
+    b1 = rcb.get_reconnect_barrier(first, create=True)
+    assert b1 is not None
+    assert first.protocol1.reconnect_barrier is b1
+    assert rcb.get_reconnect_barrier(first, create=False) is b1
+
+    # Second unhashable agent gets its own fresh barrier (no cross-instance leakage).
+    assert rcb.get_reconnect_barrier(second, create=False) is None
+    b2 = rcb.get_reconnect_barrier(second, create=True)
+    assert b2 is not None and b2 is not b1
+    assert second.protocol1.reconnect_barrier is b2
+    assert len(rcb._BARRIERS) == 0
+
+    replacement = rcb.ReconnectControlBarrier(agent_id="agent_a")
+    rcb.attach_reconnect_barrier(first, replacement)
+    assert first.protocol1.reconnect_barrier is replacement
+    assert rcb.get_reconnect_barrier(first, create=False) is replacement
+
+
+@pytest.mark.asyncio
+async def test_access_decision_task_lock_uses_public_control_coordinator_and_warns_when_missing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C23: access_request_runtime.task_lock_for calls public control_coordinator.task_lock_for and warns when missing."""
+
+    from custom_agents import access_request_runtime
+    from custom_agents.protocol1_control_work import Protocol1ControlCoordinator
+    from custom_agents.protocol1_custody_runtime import PerTaskLockRegistry
+
+    locks = PerTaskLockRegistry()
+    coord = Protocol1ControlCoordinator(
+        agent_id="worker_1",
+        task_lock_registry=locks,
+        clock=lambda: NOW,
+        logger=logging.getLogger("test.c23"),
+    )
+    agent_with_coord = SimpleNamespace(
+        id="worker_1",
+        protocol1=AgentProtocol1Collaborators(control_coordinator=coord),
+    )
+    import asyncio
+
+    order: list[str] = []
+    acquired = asyncio.Event()
+
+    async def _contender() -> None:
+        await acquired.wait()
+        async with locks.lock("t_c23"):
+            order.append("contender")
+
+    contender_task = asyncio.create_task(_contender())
+    async with access_request_runtime.task_lock_for(agent_with_coord, "t_c23"):
+        acquired.set()
+        await asyncio.sleep(0.01)
+        order.append("owner_release")
+    await contender_task
+    assert order == ["owner_release", "contender"]
+
+    # Agent with work_bridge but missing control_coordinator logs structured warning before fallback.
+    fallback_acquired: list[str] = []
+
+    class _FakeCustody:
+        import contextlib
+
+        @contextlib.asynccontextmanager
+        async def _task_lock(self, tid: str) -> Any:
+            fallback_acquired.append(tid)
+            yield
+
+    agent_missing_coord = SimpleNamespace(
+        id="worker_2",
+        protocol1=AgentProtocol1Collaborators(
+            work_bridge=SimpleNamespace(custody_coordinator=_FakeCustody()),  # type: ignore[arg-type]
+            control_coordinator=None,
+        ),
+    )
+    with caplog.at_level(logging.WARNING):
+        async with access_request_runtime.task_lock_for(agent_missing_coord, "t_c23_missing"):
+            pass
+    assert fallback_acquired == ["t_c23_missing"]
+    assert "event=access_decision_control_coordinator_missing" in caplog.text
+
+
+def test_message_envelope_audit_zero_wire_imports_and_v09_v010_roundtrip() -> None:
+    """Phase 3C A3 (Option 1): MessageEnvelope has zero wire-layer imports and opens v0.9/v0.10 persisted JSON."""
+
+    repo_root = Path(__file__).resolve().parents[1]
+    wire_dirs = (
+        "custom_transport",
+        "protocol1_durable",
+        "team_services",
+        "installation_authority",
+    )
+    offenders: list[str] = []
+    for rel_dir in wire_dirs:
+        for py_file in sorted((repo_root / rel_dir).rglob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module and "envelope_v1" in node.module:
+                    offenders.append(f"{py_file.relative_to(repo_root)}:{node.lineno}")
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if "envelope_v1" in alias.name:
+                            offenders.append(f"{py_file.relative_to(repo_root)}:{node.lineno}")
+    assert offenders == [], f"Wire/service packages must never import MessageEnvelope: {offenders}"
+
+    # Verify v0.9 and v0.10.0 persisted JSON rows (deferred inbox & gateway delivery payloads) deserialize cleanly.
+    v09_deferred_json = (
+        '{"message_class":"MessageEnvelope",'
+        '"msg_header":{"message_id":"m_09","from_agent_id":"lead_1","to_routing_path":"worker_1",'
+        '"response_routing_key":"lead_1","agent_signature":""},'
+        '"msg_meta":{"requester_type":"agent_req","is_response_requested":true},'
+        '"msg_content":{"message_class":"Task","task_id":"t_09","task_type":"request",'
+        '"problem_statement":"v0.9 persisted deferred task"}}'
+    )
+    v010_delivery_json = (
+        '{"message_class": "MessageEnvelope", '
+        '"msg_header": {"message_id": "m_10", "from_agent_id": "lead_1", "to_routing_path": "edge:web", '
+        '"response_routing_key": "lead_1", "agent_signature": ""}, '
+        '"msg_meta": {"conversation_id": "conv_10"}, '
+        '"msg_content": {"message_class": "UserNotification", "notification_id": "n_10", '
+        '"text": "v0.10.0 persisted gateway delivery"}}'
+    )
+    env_09 = MessageEnvelope.model_validate_json(v09_deferred_json)
+    env_10 = MessageEnvelope.model_validate_json(v010_delivery_json)
+    assert isinstance(env_09.msg_content, Task)
+    assert env_09.msg_content.task_id == "t_09"
+    assert env_10.msg_content.message_class == "UserNotification"
+    assert env_10.msg_meta is not None and env_10.msg_meta.conversation_id == "conv_10"

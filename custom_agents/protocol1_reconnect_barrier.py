@@ -440,44 +440,41 @@ class ReconnectControlBarrier:
 
 
 _BARRIERS: "weakref.WeakKeyDictionary[Any, ReconnectControlBarrier]" = weakref.WeakKeyDictionary()
-_FALLBACK_BARRIERS: dict[int, ReconnectControlBarrier] = {}
 
 
 def get_reconnect_barrier(agent: Any, *, create: bool = True) -> Optional[ReconnectControlBarrier]:
-    """Return the per-agent ``ReconnectControlBarrier`` (creating lazily when ``create=True``)."""
+    """Return the per-agent ``ReconnectControlBarrier`` (creating lazily when ``create=True``) (C22)."""
 
     if agent is None:
         return None
     protocol1 = getattr(agent, "protocol1", None)
-    direct = getattr(protocol1, "reconnect_barrier", None) if protocol1 is not None else None
-    if isinstance(direct, ReconnectControlBarrier):
-        return direct
-    try:
-        existing = _BARRIERS.get(agent)
-    except TypeError:
-        existing = _FALLBACK_BARRIERS.get(id(agent))
+    if protocol1 is not None:
+        direct = getattr(protocol1, "reconnect_barrier", None)
+        if isinstance(direct, ReconnectControlBarrier):
+            return direct
+        if not create:
+            return None
+        agent_id = str(getattr(agent, "id", None) or getattr(agent, "agent_id", None) or "agent")
+        barrier = ReconnectControlBarrier(agent_id=agent_id)
+        protocol1.reconnect_barrier = barrier
+        return barrier
+    existing = _BARRIERS.get(agent)
     if existing is not None or not create:
         return existing
     agent_id = str(getattr(agent, "id", None) or getattr(agent, "agent_id", None) or "agent")
     barrier = ReconnectControlBarrier(agent_id=agent_id)
-    try:
-        _BARRIERS[agent] = barrier
-    except TypeError:
-        _FALLBACK_BARRIERS[id(agent)] = barrier
+    _BARRIERS[agent] = barrier
     return barrier
 
 
 def attach_reconnect_barrier(agent: Any, barrier: ReconnectControlBarrier) -> None:
-    """Explicitly bind ``barrier`` to ``agent``."""
+    """Explicitly bind ``barrier`` to ``agent`` (C22)."""
 
-    try:
-        _BARRIERS[agent] = barrier
-    except TypeError:
-        _FALLBACK_BARRIERS[id(agent)] = barrier
     protocol1 = getattr(agent, "protocol1", None)
     if protocol1 is not None:
-        with contextlib.suppress(Exception):
-            protocol1.reconnect_barrier = barrier
+        protocol1.reconnect_barrier = barrier
+        return
+    _BARRIERS[agent] = barrier
 
 
 def _read_agent_host_connected(agent: Any) -> Optional[bool]:

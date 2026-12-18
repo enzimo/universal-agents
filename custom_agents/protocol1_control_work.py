@@ -1874,8 +1874,8 @@ class Protocol1ControlCoordinator:
                 self._task_lock_refs[task_id] = remaining
 
     @contextlib.asynccontextmanager
-    async def _task_lock_for(self, task_id: str, *, agent: Any = None) -> Any:
-        """Acquire the ONE shared per-task lock across control, custody, and request admission (CON-2, CON-4)."""
+    async def task_lock_for(self, task_id: str, *, agent: Any = None) -> Any:
+        """Acquire the ONE shared per-task lock across control, custody, and request admission (CON-2, CON-4, C23)."""
 
         if self._shared_lock_registry is not None:
             async with self._shared_lock_registry.lock(task_id):
@@ -1972,7 +1972,7 @@ class Protocol1ControlCoordinator:
 
         stop_task_execution = _resolve_task_stop_executor()
 
-        async with self._task_lock_for(decoded.task_id, agent=agent):
+        async with self.task_lock_for(decoded.task_id, agent=agent):
             task_info = await _run_tm_op(agent.task_manager, agent.task_manager.get_task_info, decoded.task_id)
             row = await asyncio.to_thread(
                 verify_task_stop_sender,
@@ -2229,7 +2229,7 @@ class Protocol1ControlCoordinator:
     ) -> str:
         """Handle one verified protocol 1 ``task.steer`` on ``work.control.<agent>`` (C20(2))."""
 
-        async with self._task_lock_for(decoded.task_id, agent=agent):
+        async with self.task_lock_for(decoded.task_id, agent=agent):
             task_info = await _run_tm_op(agent.task_manager, agent.task_manager.get_task_info, decoded.task_id)
             pending_from_holder = pending_takeover_from_holder(agent, decoded.task_id)
             try:
@@ -2332,7 +2332,7 @@ class Protocol1ControlCoordinator:
     ) -> str:
         """Handle one verified protocol 1 ``access.decision`` on ``work.control.<agent>`` (A3, C01)."""
 
-        async with self._task_lock_for(decoded.task_id, agent=agent):
+        async with self.task_lock_for(decoded.task_id, agent=agent):
             expected_agent_id = taken_over_from_agent_id or self._agent_id
             verify_access_decision_sender_and_audience(
                 decoded,

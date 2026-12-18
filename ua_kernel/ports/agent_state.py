@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from collections.abc import Mapping
+from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from typing import Any, Optional, Protocol
 
@@ -229,6 +230,8 @@ class Protocol1ControlCoordinatorHandle(Protocol):
     def is_task_stopped(self, task_id: str) -> bool: ...
 
     def has_sent_stop_response(self, task_id: str) -> bool: ...
+
+    def task_lock_for(self, task_id: str, *, agent: Any = None) -> AbstractAsyncContextManager[Any]: ...
 
 
 class ReconnectControlBarrierHandle(Protocol):
