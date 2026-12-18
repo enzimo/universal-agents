@@ -38,7 +38,7 @@ from storage.team_custody_rules import valid_custody_token
 from custom_messages.contracts.runtime_snapshot_v3 import TERMINALIZED_TASK_STATES
 from custom_messages.enums import ProgressState
 from storage.runtime_custody import RuntimeCustodyLost
-from storage.team_custody_repository import STATE_CLAIMED, STATE_HANDED_BACK
+from storage.team_custody_fsm import STATE_CLAIMED, STATE_HANDED_BACK
 
 logger = logging.getLogger(__name__)
 

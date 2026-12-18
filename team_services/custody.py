@@ -56,15 +56,17 @@ from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.blob_index_repository import AllowedRequestHolderRole
 from storage.protocol1_durable_repository import DurableOutboxEntry, NewDurableOutboxEntry
 from storage.protocol1_replay_ledger import ReplayStatus
+from storage.team_custody_fsm import (
+    STATE_CANCELLED,
+    STATE_CLAIMED,
+    STATE_REJECTED,
+    STATE_WITHDRAWN,
+)
 from storage.team_custody_repository import (
     CustodyRequestRefused,
     CustodyStopResult,
     LateWorkRecord,
     NewTaskCustodyRequest,
-    STATE_CANCELLED,
-    STATE_CLAIMED,
-    STATE_REJECTED,
-    STATE_WITHDRAWN,
     ScheduleOccurrenceHandbackSeed,
     TeamCustodyRepository,
     TeamTaskCustodyRecord,

@@ -2057,12 +2057,8 @@ def test_protocol1_memory_review_closes_custody_and_team_lead_accepts_quietly(
     from custom_messages.wire.frame import Receiver
     from protocol1_durable.durable_outbox import sign_durable_frame
     from storage.protocol1_replay_ledger import ReplayStatus
-    from storage.team_custody_repository import (
-        STATE_CLAIMED,
-        STATE_COMPLETED,
-        NewTaskCustodyRequest,
-        TeamCustodyRepository,
-    )
+    from storage.team_custody_fsm import STATE_CLAIMED, STATE_COMPLETED
+    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
     from tests.test_step7a_custody_runtime_and_bridge import (
         INSTALLATION,
         _build_identities,

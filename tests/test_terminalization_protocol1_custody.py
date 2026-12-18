@@ -59,15 +59,15 @@ from storage.protocol1_replay_ledger import (
 )
 from storage.runtime_custody import RuntimeRecoveryConflict
 from storage.runtime_state_repository import TaskRuntimeSnapshotRow
-from storage.team_custody_repository import (
+from storage.team_custody_fsm import (
     STATE_CANCELLED,
     STATE_CLAIMED,
     STATE_COMPLETED,
     STATE_FAILED,
     STATE_HANDED_BACK,
     STATE_WITHDRAWN,
-    TeamCustodyRepository,
 )
+from storage.team_custody_repository import TeamCustodyRepository
 from tests.test_gateway_protocol1_work import _setup_gateway_stack
 from tests.test_protocol1_durable_receiver import (
     INSTALLATION,

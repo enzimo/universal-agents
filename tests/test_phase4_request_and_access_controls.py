@@ -266,7 +266,7 @@ def _make_task_ops(
 
 
 def _mark_handed_back(custody_repo: TeamCustodyRepository, *task_ids: str) -> None:
-    from storage.team_custody_repository import STATE_HANDED_BACK
+    from storage.team_custody_fsm import STATE_HANDED_BACK
 
     with custody_repo._connect() as conn:
         conn.begin_write()
@@ -966,7 +966,7 @@ async def test_c39_pending_access_withdrawals_deleted_on_terminal_transition_and
     orphaned rows are pruned and logged during TeamCustodyService.maintain(), and inserts against
     an already-terminal task are dropped and logged."""
 
-    from storage.team_custody_repository import STATE_CANCELLED
+    from storage.team_custody_fsm import STATE_CANCELLED
     from team_services.custody import TeamCustodyService
 
     now = datetime.now(timezone.utc)

@@ -32,11 +32,7 @@ from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapsho
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.enums import ProgressState, TaskHistoryImportance, TaskHistoryType, TaskQueryDecision
 from storage.runtime_custody import CustodyStore, RuntimeRecoveryConflict
-from storage.team_custody_repository import (
-    STATE_CLAIMED,
-    STATE_HANDED_BACK,
-    STATE_QUEUED,
-)
+from storage.team_custody_fsm import STATE_CLAIMED, STATE_HANDED_BACK, STATE_QUEUED
 
 _TERMINAL_PROGRESS_STATES = frozenset(
     {

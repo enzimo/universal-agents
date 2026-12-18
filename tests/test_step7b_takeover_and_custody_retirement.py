@@ -65,11 +65,8 @@ from storage.config import (
 from storage.protocol1_replay_ledger import ReplayStatus
 from storage.runtime_state_repository import create_runtime_state_repository
 from storage.schedule_occurrences import occurrence_index_columns
-from storage.team_custody_repository import (
-    LEGACY_CUSTODY_TABLE,
-    STATE_CLAIMED,
-    TeamCustodyRepository,
-)
+from storage.team_custody_fsm import STATE_CLAIMED
+from storage.team_custody_repository import LEGACY_CUSTODY_TABLE, TeamCustodyRepository
 from tests.protocol1_custody_support import (
     NOW,
     claim_custody_record,
@@ -1667,7 +1664,7 @@ def test_c28_retire_runtime_snapshots_closes_custody_and_upkeep_closes_ended_leg
 
     from storage.runtime_snapshot_maintenance import retire_runtime_snapshots
     from storage.task_archive_repository import create_task_archive_repository
-    from storage.team_custody_repository import STATE_CANCELLED, STATE_COMPLETED
+    from storage.team_custody_fsm import STATE_CANCELLED, STATE_COMPLETED
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path / "c28_retire", clock)
@@ -3266,7 +3263,7 @@ def test_c42_probe_t_leftover_queued_admitted_task_is_adopted_not_deleted(
     the queued task via the unified rule set and keeps it awaiting custody instead of deleting it."""
 
     from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
-    from storage.team_custody_repository import STATE_QUEUED
+    from storage.team_custody_fsm import STATE_QUEUED
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path / "c42_probe_t", clock)
@@ -3766,7 +3763,7 @@ def test_c47_probe_w_leftover_queued_without_waiting_mark_is_prepared_rearmed_an
        gone-lead inbox drains or deferred-message takeover."""
 
     from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
-    from storage.team_custody_repository import STATE_QUEUED
+    from storage.team_custody_fsm import STATE_QUEUED
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path / "c47_probe_w", clock)

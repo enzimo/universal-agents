@@ -57,7 +57,7 @@ from custom_messages.wire.values import parse_timestamp
 from storage.protocol1_durable_types import DeliveryRefused
 from id_generation import new_id
 from storage.agent_launch_repository import AgentLaunchRepository
-from storage.team_custody_repository import SCHEDULE_OCCURRENCE_REQUESTER, STATE_HANDED_BACK
+from storage.team_custody_fsm import SCHEDULE_OCCURRENCE_REQUESTER, STATE_HANDED_BACK
 from storage.worker_handback_repository import (
     CLOSED_TO_PENDING_CLOSE,
     HANDBACK_STATUS_CLOSED_CANCELLED,

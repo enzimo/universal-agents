@@ -92,7 +92,8 @@ from ua_kernel.auth_methods import tool_sign_in
 from custom_messages.contracts.chat_commands import link_command
 from storage.access_repository import AccessRepository
 from storage.config import StorageSettings
-from storage.team_custody_repository import STATE_CLAIMED, TeamCustodyRepository
+from storage.team_custody_fsm import STATE_CLAIMED
+from storage.team_custody_repository import TeamCustodyRepository
 
 logger = logging.getLogger(__name__)
 

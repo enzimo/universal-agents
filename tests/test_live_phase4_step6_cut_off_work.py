@@ -90,7 +90,7 @@ from storage.protocol1_replay_ledger import (
     ReplayStatus,
 )
 from storage.runtime_state_repository import create_runtime_state_repository
-from storage.team_custody_repository import STATE_CLAIMED, STATE_COMPLETED
+from storage.team_custody_fsm import STATE_CLAIMED, STATE_COMPLETED
 from team_services.custody import CLOCK_SKEW_SECONDS, CONNECTED_CUSTODY_WINDOW_SECONDS
 from team_services.sessions import SESSION_LIFETIME, session_key
 from tests.test_live_delegation_custody import (

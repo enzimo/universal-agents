@@ -96,7 +96,7 @@ from storage.protocol1_replay_ledger import (
     ReplayStatus,
 )
 from storage.runtime_state_repository import create_runtime_state_repository
-from storage.team_custody_repository import STATE_COMPLETED
+from storage.team_custody_fsm import STATE_COMPLETED
 from tests.protocol1_custody_support import NOW
 from tests.protocol1_custody_support import make_agent as _make_agent
 from tests.protocol1_custody_support import make_full_trust_env as _make_full_trust_env

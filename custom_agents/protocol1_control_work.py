@@ -131,7 +131,8 @@ from custom_transport.protocol1.work_blobs import (
     decode_protocol1_attachment,
     fetch_verified_blob,
 )
-from storage.team_custody_repository import STATE_CLAIMED, TeamCustodyRepository
+from storage.team_custody_fsm import STATE_CLAIMED
+from storage.team_custody_repository import TeamCustodyRepository
 
 _LOGGER = logging.getLogger(__name__)
 

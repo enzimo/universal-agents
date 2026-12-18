@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional, Protocol
 
-from storage.team_custody_repository import (
+from storage.team_custody_fsm import (
     STATE_CANCELLED,
     STATE_CLAIMED,
     STATE_COMPLETED,
@@ -18,8 +18,8 @@ from storage.team_custody_repository import (
     STATE_QUEUED,
     STATE_REJECTED,
     STATE_WITHDRAWN,
-    TeamTaskCustodyRecord,
 )
+from storage.team_custody_repository import TeamTaskCustodyRecord
 
 VALID_PROGRESS_STATES = frozenset(
     {

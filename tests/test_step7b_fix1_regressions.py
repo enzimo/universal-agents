@@ -75,13 +75,15 @@ from storage.config import (
 )
 from storage.protocol1_replay_ledger import ReplayStatus
 from storage.sql_dialect import SQLITE
-from storage.team_custody_repository import (
-    LEGACY_MIGRATION_REQUESTER,
+from storage.team_custody_fsm import (
     STATE_CANCELLED,
     STATE_CLAIMED,
     STATE_HANDED_BACK,
     STATE_QUEUED,
     STATE_WITHDRAWN,
+)
+from storage.team_custody_repository import (
+    LEGACY_MIGRATION_REQUESTER,
     CommandOutcome,
     CustodySequenceChanged,
     NewTaskCustodyRequest,

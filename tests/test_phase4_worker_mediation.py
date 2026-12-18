@@ -74,7 +74,7 @@ from custom_tools.providers.tool_loading import find_tools
 from custom_tools.runtime_context import get_agent_ref, set_agent_ref, task_work
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.runtime_state_repository import create_runtime_state_repository
-from storage.team_custody_repository import STATE_CLAIMED, STATE_HANDED_BACK
+from storage.team_custody_fsm import STATE_CLAIMED, STATE_HANDED_BACK
 
 
 class _AgentRefScope:

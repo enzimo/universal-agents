@@ -112,13 +112,8 @@ from storage.coordination_repository import (
 )
 from storage.operation_outcomes import OutcomeKeyTaken
 from storage.sql_dialect import POSTGRES, SqlDialect
-from storage.team_custody_repository import (
-    STATE_CLAIMED,
-    STATE_HANDED_BACK,
-    STATE_QUEUED,
-    TeamCustodyRepository,
-    TeamTaskCustodyRecord,
-)
+from storage.team_custody_fsm import STATE_CLAIMED, STATE_HANDED_BACK, STATE_QUEUED
+from storage.team_custody_repository import TeamCustodyRepository, TeamTaskCustodyRecord
 from storage.coordination_check_queries import (
     DEFAULT_COORDINATION_REASON as _FALLBACK_REASON,
     DEFAULT_COORDINATION_TITLE as _FALLBACK_TITLE,

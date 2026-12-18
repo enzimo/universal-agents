@@ -30,11 +30,7 @@ from storage.protocol1_replay_ledger import (
 )
 from storage import task_custody_repository as custody
 from storage.task_custody_repository import TaskCustodyFinished, TaskCustodyRow
-from storage.team_custody_repository import (
-    STATE_CLAIMED,
-    STATE_HANDED_BACK,
-    TERMINAL_CUSTODY_STATES,
-)
+from storage.team_custody_fsm import STATE_CLAIMED, STATE_HANDED_BACK, TERMINAL_CUSTODY_STATES
 from storage.runtime_snapshot_layout import (
     assemble_snapshot, canonical_json, parse_storage_header,
     payload_digest, split_snapshot,

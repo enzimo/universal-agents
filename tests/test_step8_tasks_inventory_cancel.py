@@ -69,15 +69,14 @@ from storage.config import SqliteStorageSettings, StorageSettings
 from storage.plan_repository import create_plan_repository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.runtime_state_repository import create_runtime_state_repository
-from storage.team_custody_repository import (
-    NewTaskCustodyRequest,
+from storage.team_custody_fsm import (
     STATE_CANCELLED,
     STATE_CLAIMED,
     STATE_COMPLETED,
     STATE_QUEUED,
     STATE_WITHDRAWN,
-    TeamCustodyRepository,
 )
+from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 from team_services.custody import TeamCustodyService, forwarded_stop_id
 from team_services.process import team_operations
 from team_services.stream_withdrawal import StreamWithdrawalService

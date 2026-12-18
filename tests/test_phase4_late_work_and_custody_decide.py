@@ -41,11 +41,10 @@ from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_replay_ledger import ReplayAdmission
 from storage.runtime_state_repository import create_runtime_state_repository
 from storage.sql_dialect import POSTGRES
+from storage.team_custody_fsm import STATE_CLAIMED, STATE_COMPLETED
 from storage.team_custody_repository import (
     LATE_WORK_STATUS_ADOPTED,
     LATE_WORK_STATUS_PENDING,
-    STATE_CLAIMED,
-    STATE_COMPLETED,
     TeamCustodyRepository,
 )
 from storage.team_late_work_sql import (

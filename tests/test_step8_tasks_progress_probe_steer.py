@@ -81,11 +81,8 @@ from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.team_custody_repository import (
-    STATE_CLAIMED,
-    PersonSteerRefused,
-    TeamCustodyRepository,
-)
+from storage.team_custody_fsm import STATE_CLAIMED
+from storage.team_custody_repository import PersonSteerRefused, TeamCustodyRepository
 from team_services.person_steering import PersonSteeringService, refusal_notice_id
 from team_services.process import mid_turn_steering_settings, team_operations
 from runtime_settings.task_blocker_rules import ACCESS_REQUESTS_BLOCKER
@@ -1681,7 +1678,8 @@ def test_item2_stop_root_tree_counts_only_own_stopped_by_stop_id(
 ) -> None:
     """Item 2 / C04 / C07: stop_root_tree and barrier rebuilds count only rows stopped by this command_id."""
 
-    from storage.team_custody_repository import STATE_QUEUED, NewTaskCustodyRequest
+    from storage.team_custody_fsm import STATE_QUEUED
+    from storage.team_custody_repository import NewTaskCustodyRequest
     from team_services.tasks import TeamTaskStopper
 
     with backend_storage(backend, tmp_path) as storage:

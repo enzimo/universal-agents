@@ -32,10 +32,8 @@ from protocol1_durable.durable_outbox import sign_durable_frame
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.schedule_worker_repository import ScheduleWorkerRepository
-from storage.team_custody_repository import (
-    EDGE_TERMINAL_VIEW_TTL_SECONDS,
-    TeamCustodyRepository,
-)
+from storage.team_custody_fsm import EDGE_TERMINAL_VIEW_TTL_SECONDS
+from storage.team_custody_repository import TeamCustodyRepository
 from team_services.scheduler import SchedulerOperations
 from team_services.team_view import TeamViewWriter, team_view_scheduled_occurrence_body
 from custom_messages.team_view_keys import TEAM_VIEW_RECORD, team_view_task_key

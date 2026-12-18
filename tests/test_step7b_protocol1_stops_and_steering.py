@@ -1182,7 +1182,7 @@ def test_c17_stop_while_awaiting_custody_then_confirmation_and_forwarded_stop_cl
     """C17: Stopping a task while awaiting_custody closes team_services custody when late confirmation + fwd stop arrive."""
 
     from custom_messages.wire.frame import Receiver, verify_frame
-    from storage.team_custody_repository import STATE_CANCELLED, STATE_WITHDRAWN
+    from storage.team_custody_fsm import STATE_CANCELLED, STATE_WITHDRAWN
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path, clock)

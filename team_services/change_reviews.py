@@ -45,7 +45,8 @@ from storage.change_cases import ChangeCaseRecord, ChangeCaseStore
 from storage.change_ledger import CaseState
 from storage.protocol1_durable_repository import NewDurableOutboxEntry
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
-from storage.team_custody_repository import STATE_CLAIMED, TeamCustodyRepository, TeamTaskCustodyRecord
+from storage.team_custody_fsm import STATE_CLAIMED
+from storage.team_custody_repository import TeamCustodyRepository, TeamTaskCustodyRecord
 from ua_kernel.ports.team_services import BlobServiceHandle
 from custom_messages.wire_helpers import valid_record_id
 

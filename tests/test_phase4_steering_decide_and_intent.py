@@ -39,7 +39,8 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.kinds import KINDS
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.values import parse_timestamp
-from storage.team_custody_repository import STATE_WITHDRAWN, TeamCustodyRepository
+from storage.team_custody_fsm import STATE_WITHDRAWN
+from storage.team_custody_repository import TeamCustodyRepository
 from storage.team_steering_sql import STEERING_STATE_DECIDED, STEERING_STATE_PASSED_ON
 from team_services.decisions_ahead import serialize_decisions_ahead
 from team_services.steering_decisions import SteeringDecisionService
