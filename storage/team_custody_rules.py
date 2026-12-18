@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from storage.team_custody_repository import STATE_CLAIMED, TERMINAL_CUSTODY_STATES
+from storage.team_custody_fsm import STATE_CLAIMED, TERMINAL_CUSTODY_STATES
 
 # Archive-time cleanup modes shared between task_custody and access_runtime.
 ARCHIVE_CLEANUP_NONE = "none"

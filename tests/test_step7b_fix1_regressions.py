@@ -75,13 +75,15 @@ from storage.config import (
 )
 from storage.protocol1_replay_ledger import ReplayStatus
 from storage.sql_dialect import SQLITE
-from storage.team_custody_repository import (
-    LEGACY_MIGRATION_REQUESTER,
+from storage.team_custody_fsm import (
     STATE_CANCELLED,
     STATE_CLAIMED,
     STATE_HANDED_BACK,
     STATE_QUEUED,
     STATE_WITHDRAWN,
+)
+from storage.team_custody_repository import (
+    LEGACY_MIGRATION_REQUESTER,
     CommandOutcome,
     CustodySequenceChanged,
     NewTaskCustodyRequest,
@@ -998,7 +1000,7 @@ async def test_f13_c52_adopted_task_gone_edge_bound_and_draining_cause(tmp_path:
         team_id="team_f13",
         is_team_lead=True,
         task_manager=tm,
-        _team_custody_repository=custody_repo,
+        stores=AgentStoreRegistry(team_custody_repository=custody_repo),
         protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
         _contract_drain=ContractDrain(
             reason="handover", started_at=NOW, cause=WIND_DOWN_PARTITION_HANDOVER

@@ -71,11 +71,7 @@ from storage.schedule_occurrences import (
     occurrence_index_columns,
 )
 from storage.sql_dialect import SQLITE
-from storage.team_custody_repository import (
-    STATE_CLAIMED,
-    STATE_HANDED_BACK,
-    STATE_QUEUED,
-)
+from storage.team_custody_fsm import STATE_CLAIMED, STATE_HANDED_BACK, STATE_QUEUED
 from storage.worker_handback_repository import (
     HANDBACK_STATUS_REDISPATCHED,
     HANDBACK_STATUS_SUPERSEDED,
@@ -1453,7 +1449,7 @@ def test_c25_subtask_delegated_inside_scheduled_run_hands_back_and_confirms_on_s
     from custom_messages.contracts.schedule_v1 import ScheduledMessage
     from custom_messages.wire.authority_bindings import AuthorityTokenRecord
     from custom_transport.protocol1.authority_tokens import root_task_token
-    from storage.team_custody_repository import STATE_QUEUED
+    from storage.team_custody_fsm import STATE_QUEUED
     from team_services.scheduler import SchedulerOperations
 
     clock = _FakeClock(NOW)

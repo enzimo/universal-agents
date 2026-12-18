@@ -1607,10 +1607,10 @@ MAX_R1_PRIVATE_FIELD_SITES = 0
 # in prod) literal names, two of which (`_remote_access_decider`, `_custody_window_guard` in
 # custom_agents.access_runtime) are inactive Protocol 1.1/1.2 enforcers left untouched.
 FROZEN_DYNAMIC_OWNER_PRIVATE_ATTR_SITES_BY_MODULE: dict[str, int] = {
-    "custom_agents.access_request_runtime": 4,
+    "custom_agents.access_request_runtime": 3,
     "custom_agents.access_runtime": 14,
     "custom_agents.access_workflows": 2,
-    "custom_agents.agent_host": 16,
+    "custom_agents.agent_host": 14,
     "custom_agents.agent_instantiation_service": 1,
     "custom_agents.agent_liveness": 2,
     "custom_agents.change_review_runtime": 5,
@@ -1626,9 +1626,6 @@ FROZEN_DYNAMIC_OWNER_PRIVATE_ATTR_SITES_BY_MODULE: dict[str, int] = {
     "custom_agents.orphaned_work_takeover": 2,
     "custom_agents.pending_report_runtime": 6,
     "custom_agents.person_model_runtime": 1,
-    "custom_agents.protocol1_control_work": 2,
-    "custom_agents.protocol1_reconnect_barrier": 2,
-    "custom_agents.protocol1_work": 10,
     "custom_agents.record_busy_enrichment": 1,
     "custom_agents.relayed_task_controls": 2,
     "custom_agents.runtime_configuration_context": 1,
@@ -1643,15 +1640,14 @@ FROZEN_DYNAMIC_OWNER_PRIVATE_ATTR_SITES_BY_MODULE: dict[str, int] = {
     "custom_agents.subtask_watchdog_runtime": 4,
     "custom_agents.task_queue_safety": 1,
     "custom_agents.task_steering_runtime": 2,
-    "custom_agents.task_terminalization_runtime": 4,
+    "custom_agents.task_terminalization_runtime": 3,
     "custom_agents.timed_wait_runtime": 5,
     "custom_agents.tool_loading": 2,
     "custom_agents.tool_setup_run_runtime": 6,
     "custom_agents.tool_sync": 1,
-    "custom_agents.verified_sender": 4,
+    "custom_agents.verified_sender": 3,
     "custom_agents.work_ledger": 1,
     "custom_agents.worker_handback_runtime": 4,
-    "custom_agents.worker_pool_controller": 1,
     "custom_agents.worker_pool_limits": 2,
     "custom_agents.worker_steering_hold": 5,
     "custom_tools.local_media_context_tool": 1,
@@ -1661,8 +1657,8 @@ FROZEN_DYNAMIC_OWNER_PRIVATE_ATTR_SITES_BY_MODULE: dict[str, int] = {
     "custom_tools.providers.telemetry": 2,
     "storage.tool_setup_run_repository": 2,
 }
-MAX_DYNAMIC_OWNER_PRIVATE_ATTR_NAMES = 76
-MAX_DYNAMIC_OWNER_PRIVATE_ATTR_SITES = 197
+MAX_DYNAMIC_OWNER_PRIVATE_ATTR_NAMES = 68
+MAX_DYNAMIC_OWNER_PRIVATE_ATTR_SITES = 177
 
 
 def _collect_owner_private_fields(trees_by_module: dict[str, ast.AST]) -> dict[str, set[str]]:
@@ -1900,7 +1896,7 @@ FROZEN_SILENT_BROAD_EXCEPTS_BY_FILE: dict[str, int] = {
     "custom_agents/openai_codex_models.py": 3,
     "custom_agents/pending_report_runtime.py": 2,
     "custom_agents/protocol1_control_work.py": 1,
-    "custom_agents/protocol1_work.py": 16,
+    "custom_agents/protocol1_work.py": 15,
     "custom_agents/record_busy_enrichment.py": 2,
     "custom_agents/runtime_recovery.py": 2,
     "custom_agents/schedule_install_client.py": 1,

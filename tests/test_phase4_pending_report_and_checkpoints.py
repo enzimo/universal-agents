@@ -1949,7 +1949,7 @@ async def test_r2_5_r2_7_r2_9_r2_10_digest_rework_action_id_cutoff_isolation_and
         _pending_report_runtime=rt,
         protocol1=AgentProtocol1Collaborators(
             agent_host=SimpleNamespace(is_connected=False, last_host_record_at=BASE_TIME - timedelta(minutes=10)),
-            work_bridge=SimpleNamespace(send_task_progress=_fake_send_progress, _blob_store=None),
+            work_bridge=SimpleNamespace(send_task_progress=_fake_send_progress, blob_store=None),
         ),
         task_manager=SimpleNamespace(get_task_info=lambda _tid: None),
         checkpoint_interval_seconds=30,

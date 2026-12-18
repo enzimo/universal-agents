@@ -88,6 +88,7 @@ from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
 from assistant_gateway.team_view_tasks import GatewayTeamViewTasks
 from custom_agents.agent_runtime_state import (
     AgentProtocol1Collaborators,
+    AgentStoreRegistry,
     AgentTurnExecutionState,
     AgentWorkerPoolState,
 )
@@ -1755,8 +1756,7 @@ async def test_live_operator_worker_pool_controller_scales_from_real_ua1_pool_wo
             team_id=TEAM,
             is_team_lead=True,
             task_manager=SimpleNamespace(storage_settings=storage, operations_runtime=TaskOperationRuntime()),
-            protocol1=AgentProtocol1Collaborators(local_team_runtime=local_runtime),
-            _protocol1_host=host_stub,
+            protocol1=AgentProtocol1Collaborators(agent_host=host_stub, local_team_runtime=local_runtime),
             worker_pool_state=AgentWorkerPoolState(
                 wait_started_at={},
                 missing_consumers_in_row={},
@@ -1943,11 +1943,12 @@ async def test_live_operator_confirmation_timeout_not_started_handback(
             is_team_lead=True,
             task_manager=lead_tm,
             deferred_inbox=SimpleNamespace(__len__=lambda _self: 0, capacity=16),
-            _protocol1_host=lead_host_stub,
+            protocol1=AgentProtocol1Collaborators(agent_host=lead_host_stub),
             logger=logging.getLogger("test.live.7a.lead"),
             team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0),
             schedule_workers=ScheduleWorkersConfig(),
             turn_execution=AgentTurnExecutionState(runtime_loop=None),
+            stores=AgentStoreRegistry(),
         )
         lead_bridge = build_agent_protocol1_work_bridge(
             lead_agent,

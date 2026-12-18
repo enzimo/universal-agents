@@ -90,7 +90,8 @@ from storage.protocol1_replay_ledger import (
     ReplayAdmission,
     ReplayStatus,
 )
-from storage.team_custody_repository import STATE_HANDED_BACK, TeamCustodyRepository
+from storage.team_custody_fsm import STATE_HANDED_BACK
+from storage.team_custody_repository import TeamCustodyRepository
 from tests.message_contract_support import NOW as FIXTURE_NOW
 from tests.protocol1_custody_support import (
     claim_custody_record,
@@ -3516,7 +3517,7 @@ async def test_c43_early_queued_timeout_handback_advances_custody_token_for_atte
     """C43: Early queued not_started handback advances custody_token from 0 -> 1 so attempt 2
     claimed by the same worker issues custody_token=2 >= min_custody_token(2) and confirms cleanly."""
 
-    from storage.team_custody_repository import STATE_FAILED
+    from storage.team_custody_fsm import STATE_FAILED
 
     clock = _FakeClock(NOW)
     env = _build_identities(tmp_path / "trust", clock)

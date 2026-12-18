@@ -677,7 +677,8 @@ async def test_a_handback_the_requester_has_not_finished_handling_fails_nothing(
 async def test_a_claim_that_arrives_after_the_exit_was_seen_finds_its_subtask_still_open(requester) -> None:
     """C07/C12: team custody already shows worker_b claimed the subtask, even before the requester recorded the claim."""
 
-    from storage.team_custody_repository import STATE_CLAIMED, TeamCustodyRepository
+    from storage.team_custody_fsm import STATE_CLAIMED
+    from storage.team_custody_repository import TeamCustodyRepository
 
     repo = TeamCustodyRepository(requester.task_manager.storage_settings)
     now_iso = datetime.now(timezone.utc).isoformat()

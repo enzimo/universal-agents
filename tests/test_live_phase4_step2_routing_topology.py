@@ -408,8 +408,7 @@ def _make_agent_harness(
         team_id=TEAM,
         is_team_lead=is_lead,
         task_manager=task_manager,
-        _team_view_reader=team_view_reader,
-        protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
+        protocol1=AgentProtocol1Collaborators(work_bridge=bridge, default_edge=EDGE_ID),
         _people_directory=people_repo,
         logger=logging.getLogger(f"test.live_p4s2.agent.{agent_id}"),
         authorization_config={"enabled": False},
@@ -418,7 +417,6 @@ def _make_agent_harness(
         _process_host=host,
         should_exit=asyncio.Event(),
         pending_work=AgentPendingWorkState(owned_tasks=set()),
-        _protocol1_default_edge=EDGE_ID,
     )
     return {
         "agent": agent_stub,

@@ -65,11 +65,8 @@ from storage.config import (
 from storage.protocol1_replay_ledger import ReplayStatus
 from storage.runtime_state_repository import create_runtime_state_repository
 from storage.schedule_occurrences import occurrence_index_columns
-from storage.team_custody_repository import (
-    LEGACY_CUSTODY_TABLE,
-    STATE_CLAIMED,
-    TeamCustodyRepository,
-)
+from storage.team_custody_fsm import STATE_CLAIMED
+from storage.team_custody_repository import LEGACY_CUSTODY_TABLE, TeamCustodyRepository
 from tests.protocol1_custody_support import (
     NOW,
     claim_custody_record,
@@ -1335,7 +1332,7 @@ def test_c26_c03_gate_live_holder_with_open_custody_window_keeps_active_runtime_
         w2_bridge._custody_decide_sender = _send_decide
         w2_bridge._session_ready = True
         worker_2.protocol1.work_bridge = w2_bridge
-        worker_2._protocol1_host = w2_host
+        worker_2.protocol1.agent_host = w2_host
 
         await runtime_recovery.recover_runtime_after_restart(worker_2)
         coord = w2_bridge.custody_coordinator
@@ -1667,7 +1664,7 @@ def test_c28_retire_runtime_snapshots_closes_custody_and_upkeep_closes_ended_leg
 
     from storage.runtime_snapshot_maintenance import retire_runtime_snapshots
     from storage.task_archive_repository import create_task_archive_repository
-    from storage.team_custody_repository import STATE_CANCELLED, STATE_COMPLETED
+    from storage.team_custody_fsm import STATE_CANCELLED, STATE_COMPLETED
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path / "c28_retire", clock)
@@ -1868,7 +1865,7 @@ def test_c30_probe_f_same_runtime_restart_with_real_message_host_takes_over_imme
         bridge._custody_decide_sender = _send
         bridge._session_ready = True
         worker_2.protocol1.work_bridge = bridge
-        worker_2._protocol1_host = w2_host
+        worker_2.protocol1.agent_host = w2_host
 
         await runtime_recovery.recover_runtime_after_restart(worker_2)
         env["js"].published.clear()
@@ -1971,7 +1968,7 @@ def test_c31_probe_e_delayed_takeover_on_running_agent_never_clobbers_executing_
         bridge._custody_decide_sender = _send
         bridge._session_ready = True
         worker_2.protocol1.work_bridge = bridge
-        worker_2._protocol1_host = w2_host
+        worker_2.protocol1.agent_host = w2_host
 
         await runtime_recovery.recover_runtime_after_restart(worker_2)
         coord = bridge.custody_coordinator
@@ -2572,7 +2569,7 @@ async def _prepare_same_runtime_takeover_pair(
     bridge._team_lead_id_provider = lambda: "lead_1"
     bridge._session_ready = True
     worker_2.protocol1.work_bridge = bridge
-    worker_2._protocol1_host = w2_host
+    worker_2.protocol1.agent_host = w2_host
     return worker_1, worker_2, bridge, decide_calls
 
 
@@ -3266,7 +3263,7 @@ def test_c42_probe_t_leftover_queued_admitted_task_is_adopted_not_deleted(
     the queued task via the unified rule set and keeps it awaiting custody instead of deleting it."""
 
     from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
-    from storage.team_custody_repository import STATE_QUEUED
+    from storage.team_custody_fsm import STATE_QUEUED
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path / "c42_probe_t", clock)
@@ -3461,7 +3458,7 @@ def test_c43_probe_q_gateway_answer_defers_durably_across_second_restart_and_tas
         bridge_3._custody_decide_sender = _send_3
         bridge_3._session_ready = True
         worker_3.protocol1.work_bridge = bridge_3
-        worker_3._protocol1_host = host_3
+        worker_3.protocol1.agent_host = host_3
 
         await runtime_recovery.recover_runtime_after_restart(worker_3)
         await bridge_3.rearm_awaiting_tasks_if_ready()
@@ -3766,7 +3763,7 @@ def test_c47_probe_w_leftover_queued_without_waiting_mark_is_prepared_rearmed_an
        gone-lead inbox drains or deferred-message takeover."""
 
     from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
-    from storage.team_custody_repository import STATE_QUEUED
+    from storage.team_custody_fsm import STATE_QUEUED
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path / "c47_probe_w", clock)

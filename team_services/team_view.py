@@ -50,9 +50,8 @@ from custom_messages.wire_text import AGENT_ID_RE as _AGENT_ID_RE, utc as _utc
 from custom_transport.protocol1.state_records import StateRecords, rising_sequence
 from custom_transport.protocol1.team_agents import READER_STOPPED, TeamAgent, TeamAgents
 from storage.objective_repository import ObjectiveRepository
+from storage.team_custody_fsm import EDGE_TERMINAL_VIEW_TTL_SECONDS, STATE_HANDED_BACK
 from storage.team_custody_repository import (
-    EDGE_TERMINAL_VIEW_TTL_SECONDS,
-    STATE_HANDED_BACK,
     TeamCustodyRepository,
     TeamTaskCustodyRecord,
     is_untransferred_legacy_migration,

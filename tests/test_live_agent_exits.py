@@ -226,11 +226,8 @@ async def test_the_lead_withdraws_and_fails_only_what_nobody_took_from_a_departe
     from storage.delegated_task_repository import DelegatedTaskRepository
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
-    from storage.team_custody_repository import (
-        STATE_CLAIMED,
-        STATE_WITHDRAWN,
-        TeamCustodyRepository,
-    )
+    from storage.team_custody_fsm import STATE_CLAIMED, STATE_WITHDRAWN
+    from storage.team_custody_repository import TeamCustodyRepository
     from team_services.custody import TeamCustodyService
     from team_services.stream_withdrawal import StreamWithdrawalService
     from team_services.team_view import TeamViewTaskWriter
@@ -317,7 +314,7 @@ async def test_the_lead_withdraws_and_fails_only_what_nobody_took_from_a_departe
             lead = stand_in(lead_id, "TeamLead", "TeamArchitect", is_lead=True,
                             pending=[by_name("sub_taken"), by_name("sub_untaken")])
             lead._delegated_task_repository = records
-            lead._team_custody_repository = custody_repo
+            lead.stores.team_custody_repository = custody_repo
             worker = stand_in(worker_id, "Researcher-1", "Researcher", is_lead=False)
             lead_host.attach(lead, agent_type="TeamArchitect", definition=DEFINITION, nc=lead_nc, state=("idle", True))
             worker_host.attach(worker, agent_type="Researcher", definition=DEFINITION, nc=worker_nc, state=("idle", True))

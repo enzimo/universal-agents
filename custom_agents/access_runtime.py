@@ -73,7 +73,7 @@ from custom_agents._ports import (
     TOOL_TELEMETRY_CAPTURE_PORT,
     WORKER_STEERING_HOLD_PORT,
 )
-from storage.team_custody_repository import TERMINAL_CUSTODY_STATES
+from storage.team_custody_fsm import TERMINAL_CUSTODY_STATES
 from storage.team_custody_rules import (
     ARCHIVE_CLEANUP_NONE,
     ARCHIVE_CLEANUP_TASK_ENDED,
@@ -1210,7 +1210,7 @@ def live_custody_token_for_task(agent: Any, task_id: str | None) -> int | None:
     never falling back to a stale cached token on the coordinator.
     """
 
-    from storage.team_custody_repository import STATE_CLAIMED
+    from storage.team_custody_fsm import STATE_CLAIMED
 
     tid = str(task_id or "").strip()
     if not tid:

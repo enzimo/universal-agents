@@ -357,11 +357,7 @@ async def _still_waiting(agent: Any, task_id: str, departed_id: str) -> bool:
 
     from custom_agents._ports import DELEGATED_WORK_RUNTIME_PORT, PROTOCOL1_CONTROL_WORK_PORT
     from storage.delegated_task_repository import DELEGATED_QUEUED
-    from storage.team_custody_repository import (
-        STATE_EXPIRED_UNSENT,
-        STATE_QUEUED,
-        STATE_WITHDRAWN,
-    )
+    from storage.team_custody_fsm import STATE_EXPIRED_UNSENT, STATE_QUEUED, STATE_WITHDRAWN
 
     def kept(why: str, event: str, holder: Optional[str] = None) -> bool:
         agent.logger.info("[%s] A subtask sent to the departed agent's mailbox is not failed: %s. event=%s "

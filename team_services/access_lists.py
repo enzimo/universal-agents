@@ -42,11 +42,8 @@ from custom_messages.wire.encoding import format_timestamp
 from storage.protocol1_durable_types import DurableOutboxHandle
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.protocol1_durable_repository import NewDurableOutboxEntry
-from storage.team_custody_repository import (
-    STATE_CLAIMED,
-    TeamCustodyRepository,
-    TeamTaskCustodyRecord,
-)
+from storage.team_custody_fsm import STATE_CLAIMED
+from storage.team_custody_repository import TeamCustodyRepository, TeamTaskCustodyRecord
 
 _LOGGER = logging.getLogger(__name__)
 

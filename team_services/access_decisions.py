@@ -68,12 +68,8 @@ from storage.protocol1_durable_types import DurableOutboxHandle
 from storage.protocol1_durable_types import DeferDelivery, DurableDelivery
 from storage.access_repository import AccessRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
-from storage.team_custody_repository import (
-    STATE_CLAIMED,
-    STATE_HANDED_BACK,
-    STATE_QUEUED,
-    TeamCustodyRepository,
-)
+from storage.team_custody_fsm import STATE_CLAIMED, STATE_HANDED_BACK, STATE_QUEUED
+from storage.team_custody_repository import TeamCustodyRepository
 from storage.ledger_facts import TeamLedgerFactPublisher, access_decided_fact, normalize_fact_id
 from team_services.people import GATEWAY_ROLE
 from custom_messages.wire_helpers import valid_agent_id, valid_record_id

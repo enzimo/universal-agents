@@ -88,12 +88,8 @@ from storage.access_workflow_repository import (
     WorkflowConflict,
 )
 from storage.config import resolve_storage_settings
-from storage.team_custody_repository import (
-    STATE_CANCELLED,
-    STATE_HANDED_BACK,
-    STATE_QUEUED,
-    TeamCustodyRepository,
-)
+from storage.team_custody_fsm import STATE_CANCELLED, STATE_HANDED_BACK, STATE_QUEUED
+from storage.team_custody_repository import TeamCustodyRepository
 from storage.tool_setup_run_repository import ToolSetupRunRepository, run_repository_for_agent
 from tests.access_workflow_support import BINARY, TEAM, ToolCall, needs_cedar, run_tool, use_signed_contexts
 from tests.custody_access_support import make_custody_agent, seed_custody_row

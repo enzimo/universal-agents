@@ -66,7 +66,8 @@ from custom_messages.wire.frame import VerifiedFrame
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
 from custom_transport.protocol1.identity import HostIdentity
-from storage.team_custody_repository import STATE_HANDED_BACK, TeamCustodyRepository
+from storage.team_custody_fsm import STATE_HANDED_BACK
+from storage.team_custody_repository import TeamCustodyRepository
 from storage.protocol1_durable_types import OperationFamily
 
 SCHEDULER_ADDRESS = "svc.scheduler"

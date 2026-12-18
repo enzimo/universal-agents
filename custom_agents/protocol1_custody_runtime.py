@@ -52,7 +52,7 @@ from custom_messages.wire.values import parse_timestamp
 from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused
 from custom_transport.protocol1.live import utc_now
 from storage.delegated_task_repository import ClaimOutcome, DelegatedTaskRepository
-from storage.team_custody_repository import (
+from storage.team_custody_fsm import (
     STATE_CANCELLED,
     STATE_CLAIMED,
     STATE_EXPIRED_UNSENT,
@@ -60,9 +60,8 @@ from storage.team_custody_repository import (
     STATE_QUEUED,
     STATE_WITHDRAWN,
     TERMINAL_CUSTODY_STATES,
-    TeamCustodyRepository,
-    TeamTaskCustodyRecord,
 )
+from storage.team_custody_repository import TeamCustodyRepository, TeamTaskCustodyRecord
 
 _LOGGER = logging.getLogger(__name__)
 

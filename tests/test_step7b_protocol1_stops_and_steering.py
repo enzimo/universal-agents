@@ -580,7 +580,7 @@ def test_protocol1_task_steer_hold_guidance_with_blobs_and_release(tmp_path: Pat
             clock=lambda: clock.now,
         )
         worker_bridge._blob_store = blobs
-        control_coord = worker._protocol1_control_coordinator
+        control_coord = worker.protocol1.control_coordinator
 
         async def _steer_handler(decoded: Any, verified: Any, admission: ReplayAdmission) -> ReplayStatus:
             await control_coord.handle_task_steer(
@@ -1039,7 +1039,7 @@ def test_task_steer_and_task_stop_authorization_refusals(
         g_deliv_2 = lead_to_worker_delivery(
             env, clock, "task.steer", guidance_body, receiver_agent="worker_2", receiver_host_key="w2_id"
         )
-        res_dup_g = await worker_2._protocol1_control_coordinator.handle_task_steer(
+        res_dup_g = await worker_2.protocol1.control_coordinator.handle_task_steer(
             decode_task_steer(g_deliv_2.verified),
             g_deliv_2.verified,
             agent=worker_2,
@@ -1182,7 +1182,7 @@ def test_c17_stop_while_awaiting_custody_then_confirmation_and_forwarded_stop_cl
     """C17: Stopping a task while awaiting_custody closes team_services custody when late confirmation + fwd stop arrive."""
 
     from custom_messages.wire.frame import Receiver, verify_frame
-    from storage.team_custody_repository import STATE_CANCELLED, STATE_WITHDRAWN
+    from storage.team_custody_fsm import STATE_CANCELLED, STATE_WITHDRAWN
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path, clock)

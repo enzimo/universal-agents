@@ -26,7 +26,7 @@ from functools import partial
 from typing import Any, Optional
 
 from custom_agents.agent_liveness import LivenessPurpose, owner_liveness
-from storage.team_custody_repository import STATE_CLAIMED
+from storage.team_custody_fsm import STATE_CLAIMED
 
 logger = logging.getLogger(__name__)
 

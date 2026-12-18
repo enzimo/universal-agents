@@ -529,7 +529,7 @@ async def test_dispatch_agent_protocol1_outbound_forwards_decisions_ahead_for_le
 
     class _FakeBridge:
         agent_id = "lead_1"
-        _blob_store = None
+        blob_store = None
 
         async def send_delegated_task_request(self, **kwargs: Any) -> None:
             captured.append(kwargs)

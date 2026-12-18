@@ -1632,6 +1632,12 @@ class GatewayProtocol1WorkBridge:
         # Self-reaping per-task locks serializing terminal task.result dedupe checks (C01, C09).
         self._task_result_locks = _PerTaskLockRegistry()
 
+    @property
+    def blob_store(self) -> Optional[BlobStore]:
+        """Read-only access to the Protocol 1 blob store bound to this gateway work bridge."""
+
+        return self._blob_store
+
     def _clear_admin_notify_no_target(self, edge_id: Optional[str] = None) -> None:
         """Remove recorded AdminNotifyNoTarget events once admin targets exist or deliver (C44)."""
 

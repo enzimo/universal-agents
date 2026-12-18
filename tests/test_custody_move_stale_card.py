@@ -1951,7 +1951,7 @@ async def test_f2_delayed_reassigned_from_former_holder_never_touches_successors
 ) -> None:
     """F2: delayed custody.moved(reassigned) at former holder A never withdraws B's request on cancel or takeover."""
     from access_control.requests import is_custody_move_withdrawal
-    from storage.team_custody_repository import STATE_CANCELLED
+    from storage.team_custody_fsm import STATE_CANCELLED
 
     async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
         return True

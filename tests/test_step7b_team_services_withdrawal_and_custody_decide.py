@@ -44,7 +44,7 @@ from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.live import build_frame
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
-from storage.team_custody_repository import (
+from storage.team_custody_fsm import (
     EDGE_TERMINAL_VIEW_TTL_SECONDS,
     SCHEDULE_OCCURRENCE_REQUESTER,
     STATE_CANCELLED,

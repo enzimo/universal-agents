@@ -66,10 +66,8 @@ from storage.task_activity_types import (
 from custom_messages.contracts.access_v2 import AccessRequestV1
 from custom_messages.enums import MessageMetaType
 from storage.runtime_state_repository import HeldTaskRecords
-from storage.team_custody_repository import (
-    STATE_CLAIMED,
-    TeamTaskCustodyRecord,
-)
+from storage.team_custody_fsm import STATE_CLAIMED
+from storage.team_custody_repository import TeamTaskCustodyRecord
 from custom_messages.wire_text import utc as _utc
 
 _LOGGER = logging.getLogger(__name__)

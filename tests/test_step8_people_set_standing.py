@@ -69,7 +69,8 @@ from storage.person_departure_repository import (
 )
 from storage.pinned_memory_repository import create_pinned_memory_repository
 from storage.task_archive_repository import create_task_archive_repository
-from storage.team_custody_repository import STATE_CLAIMED, STATE_WITHDRAWN, TeamCustodyRepository
+from storage.team_custody_fsm import STATE_CLAIMED, STATE_WITHDRAWN
+from storage.team_custody_repository import TeamCustodyRepository
 from team_services.dead_letters import PersonDataDeleteReply, TeamPersonDepartureService
 from team_services.objectives import ObjectiveOperations
 from team_services.person_standing import PEOPLE_SET_STANDING_KIND, PersonStandingOperations

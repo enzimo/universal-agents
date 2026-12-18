@@ -81,11 +81,8 @@ from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.team_custody_repository import (
-    STATE_CLAIMED,
-    PersonSteerRefused,
-    TeamCustodyRepository,
-)
+from storage.team_custody_fsm import STATE_CLAIMED
+from storage.team_custody_repository import PersonSteerRefused, TeamCustodyRepository
 from team_services.person_steering import PersonSteeringService, refusal_notice_id
 from team_services.process import mid_turn_steering_settings, team_operations
 from runtime_settings.task_blocker_rules import ACCESS_REQUESTS_BLOCKER
@@ -1526,7 +1523,6 @@ def test_item1_admit_request_buffered_steer_replay_handles_defer_delivery_and_pr
 
     from datetime import timezone
 
-    from custom_agents import protocol1_work
     from custom_agents.protocol1_work import (
         DecodedProtocol1TaskRequest,
         build_agent_protocol1_work_bridge,
@@ -1626,7 +1622,7 @@ def test_item1_admit_request_buffered_steer_replay_handles_defer_delivery_and_pr
     async def _run() -> None:
         # Case A: DeferDelivery on steer #1 is caught and logged; steer #2 replays and on_admitted() runs.
         agent_a, bridge_a, admitted_a = _setup_bridge(tmp_path / "case_a", "task_item1_defer")
-        coord_a = agent_a._protocol1_control_coordinator
+        coord_a = agent_a.protocol1.control_coordinator
         coord_a._early_steers["task_item1_defer"] = [
             _buffered_steer("task_item1_defer", "steer_defer_1"),
             _buffered_steer("task_item1_defer", "steer_ok_2"),
@@ -1639,7 +1635,9 @@ def test_item1_admit_request_buffered_steer_replay_handles_defer_delivery_and_pr
                 raise DeferDelivery(delay_seconds=1.0, reason="warming_up")
             applied_a.append(decoded.steer_id)
 
-        monkeypatch.setattr(protocol1_work, "apply_protocol1_task_steer", _apply_a)
+        import custom_agents.protocol1_work_bridge.inbound as protocol1_work_inbound
+
+        monkeypatch.setattr(protocol1_work_inbound, "apply_protocol1_task_steer", _apply_a)
         decoded_a, admission_a = _decoded_req("task_item1_defer")
         with caplog.at_level(logging.WARNING):
             status_a = await bridge_a._on_task_request(decoded_a, admission_a)
@@ -1651,7 +1649,7 @@ def test_item1_admit_request_buffered_steer_replay_handles_defer_delivery_and_pr
         # Case B: RuntimeError on steer #1 propagates directly (no UnboundLocalError);
         # steer #2 does not replay and on_admitted() does not run (A1 / C06).
         agent_b, bridge_b, admitted_b = _setup_bridge(tmp_path / "case_b", "task_item1_err")
-        coord_b = agent_b._protocol1_control_coordinator
+        coord_b = agent_b.protocol1.control_coordinator
         coord_b._early_steers["task_item1_err"] = [
             _buffered_steer("task_item1_err", "steer_boom_1"),
             _buffered_steer("task_item1_err", "steer_skipped_2"),
@@ -1664,7 +1662,7 @@ def test_item1_admit_request_buffered_steer_replay_handles_defer_delivery_and_pr
                 raise RuntimeError("boom_from_steer_replay")
             applied_b.append(decoded.steer_id)
 
-        monkeypatch.setattr(protocol1_work, "apply_protocol1_task_steer", _apply_b)
+        monkeypatch.setattr(protocol1_work_inbound, "apply_protocol1_task_steer", _apply_b)
         decoded_b, admission_b = _decoded_req("task_item1_err")
         with pytest.raises(RuntimeError, match="boom_from_steer_replay"):
             await bridge_b._on_task_request(decoded_b, admission_b)
@@ -1680,7 +1678,8 @@ def test_item2_stop_root_tree_counts_only_own_stopped_by_stop_id(
 ) -> None:
     """Item 2 / C04 / C07: stop_root_tree and barrier rebuilds count only rows stopped by this command_id."""
 
-    from storage.team_custody_repository import STATE_QUEUED, NewTaskCustodyRequest
+    from storage.team_custody_fsm import STATE_QUEUED
+    from storage.team_custody_repository import NewTaskCustodyRequest
     from team_services.tasks import TeamTaskStopper
 
     with backend_storage(backend, tmp_path) as storage:

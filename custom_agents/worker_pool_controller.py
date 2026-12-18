@@ -698,7 +698,8 @@ class WorkerPoolController:
     def _protocol1_host(self) -> Any:
         from custom_agents.agent_requests import process_host
 
-        host = getattr(self.agent, "_protocol1_host", None)
+        protocol1 = getattr(self.agent, "protocol1", None)
+        host = getattr(protocol1, "agent_host", None) if protocol1 is not None else None
         if host is None:
             candidate = process_host()
             if candidate is not None and getattr(candidate, "team", None) == self.team_id:

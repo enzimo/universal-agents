@@ -48,9 +48,7 @@ from storage.protocol1_durable_repository import Protocol1DurableOutboxRepositor
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
 from storage.runtime_state_repository import create_runtime_state_repository
 from storage.schedule_occurrences import ScheduleOccurrenceV1
-from storage.team_custody_repository import (
-    LEGACY_CUSTODY_TABLE as LEGACY_TABLE,
-    LEGACY_MIGRATION_REQUESTER,
+from storage.team_custody_fsm import (
     STATE_CANCELLED,
     STATE_CLAIMED,
     STATE_COMPLETED,
@@ -59,6 +57,10 @@ from storage.team_custody_repository import (
     STATE_HANDED_BACK,
     STATE_QUEUED,
     STATE_WITHDRAWN,
+)
+from storage.team_custody_repository import (
+    LEGACY_CUSTODY_TABLE as LEGACY_TABLE,
+    LEGACY_MIGRATION_REQUESTER,
     NewTaskCustodyRequest,
     TeamCustodyRepository,
 )
@@ -3007,7 +3009,7 @@ def test_f11_team_view_ordering_7d_ttl_startup_reconcile_retry_and_f28_already_h
     """F11 & F28(DI-7): UA1_TEAM_VIEW syncs before custody.confirmed publish, terminal edge TTL is 7 days,
     failed reconcile_startup retries until it succeeds, and already_holder updates holder_runtime_id + view."""
 
-    from storage.team_custody_repository import EDGE_TERMINAL_VIEW_TTL_SECONDS
+    from storage.team_custody_fsm import EDGE_TERMINAL_VIEW_TTL_SECONDS
 
     assert EDGE_TERMINAL_VIEW_TTL_SECONDS == 7 * 24 * 60 * 60
 
