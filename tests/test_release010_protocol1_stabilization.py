@@ -1130,7 +1130,7 @@ async def test_a1_2_team_services_and_lead_decisions_ahead_over_6s_outage_no_dou
 
     # C21: If a ledger hits the 20-page scan cap without returning a short page or finding
     # decision_ahead_used, log event=decision_ahead_lookup_page_cap instead of failing silently.
-    from custom_agents.protocol1_work import _root_already_forwarded_by_decision_ahead
+    from custom_agents.protocol1_work_bridge.helpers import root_already_forwarded_by_decision_ahead
 
     class _FullPageLedger:
         def list_labels(self, *, task_id: str) -> list[Any]:
@@ -1166,7 +1166,7 @@ async def test_a1_2_team_services_and_lead_decisions_ahead_over_6s_outage_no_dou
     )
     caplog.clear()
     with caplog.at_level(logging.WARNING):
-        assert await _root_already_forwarded_by_decision_ahead(cap_bridge, "root_cap_1") is False
+        assert await root_already_forwarded_by_decision_ahead(cap_bridge, "root_cap_1") is False
     assert "event=decision_ahead_lookup_page_cap" in caplog.text
 
 

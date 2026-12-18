@@ -1892,7 +1892,7 @@ FROZEN_SILENT_BROAD_EXCEPTS_BY_FILE: dict[str, int] = {
     "custom_agents/openai_codex_models.py": 3,
     "custom_agents/pending_report_runtime.py": 2,
     "custom_agents/protocol1_control_work.py": 1,
-    "custom_agents/protocol1_work.py": 16,
+    "custom_agents/protocol1_work.py": 15,
     "custom_agents/record_busy_enrichment.py": 2,
     "custom_agents/runtime_recovery.py": 2,
     "custom_agents/schedule_install_client.py": 1,

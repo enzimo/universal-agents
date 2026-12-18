@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,10 +14,23 @@ from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
 from custom_agents.protocol1_custody_runtime import CONFIRMATION_TIMEOUT_REASON
 from custom_agents.protocol1_work_bridge import (
     AgentBridgeHostContext,
+    AgentBridgeInboundWorkHandler,
     AgentBridgeOutboundCoordinator,
+    AgentBridgeSetupAndEscalationHandler,
+    derive_escalation_provenance_meta,
 )
+from custom_messages.contracts.credentials_v1 import (
+    DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
+    SecureCredentialCollectionResult,
+)
+from custom_messages.contracts.envelope_v1 import MessageEnvelope
+from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+from custom_messages.contracts.task_v1 import Task, TaskQuery
+from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
 from custom_transport.protocol1.identity import HostIdentity
 from storage.config import SqliteStorageSettings, StorageSettings
+from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused
+from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 
 NOW = datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -265,3 +279,316 @@ def test_build_agent_protocol1_work_bridge_wires_context_and_outbound_live(
     assert bridge.outbox is not None
     assert bridge.reconnect_barrier is not None
     assert bridge.custody_coordinator is not None
+
+
+def _make_verified(
+    *,
+    cert_roles: tuple[str, ...] = ("gateway",),
+    issuer_agent: Optional[str] = None,
+    session_role: Optional[str] = None,
+    authority: Any = None,
+    message_id: str = "msg_1",
+) -> Any:
+    return SimpleNamespace(
+        certificate=SimpleNamespace(roles=cert_roles),
+        frame=SimpleNamespace(
+            issuer=SimpleNamespace(agent=issuer_agent),
+            message_id=message_id,
+            idempotency_key=f"idem_{message_id}",
+        ),
+        session=SimpleNamespace(agent_role=session_role) if session_role is not None else None,
+        authority=authority,
+    )
+
+
+def _make_replay_admission(scope: str, key: str = "rk_1", digest: str = "dig_1") -> ReplayAdmission:
+    return ReplayAdmission(
+        receiver_scope=scope,
+        installation="inst_1",
+        runtime="rt_1",
+        membership_epoch=1,
+        message_id=key,
+        kind="task.request",
+        frame_digest=digest,
+        idempotency_key=f"idem_{key}",
+        admitted_at_utc=NOW,
+        keep_until_utc=NOW,
+    )
+
+
+@pytest.mark.asyncio
+async def test_setup_escalation_handler_validates_and_admits_setup_escalation_and_question_closed(
+    tmp_path: Path,
+) -> None:
+    agent, host = _make_agent_and_host(tmp_path, is_lead=False, agent_id="worker_1")
+    admitted_envelopes: list[MessageEnvelope] = []
+    wakes: list[str] = []
+    task_infos: dict[str, Any] = {}
+    task_queries: dict[str, list[TaskQuery]] = {}
+    pending_pauses: dict[str, Any] = {}
+
+    async def _admit_with_replay(env: MessageEnvelope, *, replay_admission: ReplayAdmission) -> ReplayStatus:
+        admitted_envelopes.append(env)
+        return ReplayStatus.NEW
+
+    agent.task_manager = SimpleNamespace(
+        storage_settings=agent.task_manager.storage_settings,
+        get_task_info=lambda tid: task_infos.get(tid),
+        is_terminal_state=lambda state: state in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED},
+        get_pending_recoverable_pause=lambda tid: pending_pauses.get(tid),
+        get_task_queries=lambda tid: task_queries.get(tid, []),
+        runtime_state_store=None,
+    )
+    agent.deferred_inbox = SimpleNamespace(admit_with_replay=_admit_with_replay)
+
+    pending_takeovers: set[str] = set()
+    custody_coord = SimpleNamespace(has_pending_pre_adoption_takeover=lambda tid: tid in pending_takeovers)
+    ctx = AgentBridgeHostContext(agent=agent, host=host, clock=lambda: NOW)
+    handler = AgentBridgeSetupAndEscalationHandler(
+        ctx,
+        custody_coordinator=custody_coord,
+        on_admitted=lambda: wakes.append("woke"),
+    )
+
+    # 1. Gateway answer without root_task authority is refused; with pending takeover is deferred.
+    gw_decoded = SimpleNamespace(task_id="t_root", question_id="q_1", canonical_user_id="p_1", envelope=None)
+    with pytest.raises(DeliveryRefused):
+        handler.validate_task_answer(_make_verified(cert_roles=("gateway",), authority=None), gw_decoded)
+
+    good_auth = SimpleNamespace(token=SimpleNamespace(bound_to=SimpleNamespace(type="root_task", id="t_root")))
+    pending_takeovers.add("t_root")
+    with pytest.raises(DeferDelivery, match="pending_custody_takeover"):
+        handler.validate_task_answer(_make_verified(cert_roles=("gateway",), authority=good_auth), gw_decoded)
+    pending_takeovers.clear()
+
+    # 2. Waiting worker setup answer: authorized for requester/lead, refused for stranger, translated on admit.
+    task_infos["t_work"] = SimpleNamespace(
+        task=Task(
+            task_id="t_work",
+            parent_task_id="t_parent",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="work",
+        ),
+        header=MessageHeader(
+            message_id="m_h",
+            from_agent_id="lead_99",
+            to_routing_path="worker_1",
+            response_routing_key="lead_99",
+            agent_signature="",
+        ),
+        meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        state=ProgressState.WAITING,
+    )
+    handler.pending_setup_requests[("t_work", "setup_custom_1")] = ("github", "gh_token")
+    setup_query = TaskQuery(
+        task_id="t_work",
+        task_query_id="setup_custom_1",
+        query_type=MessageMetaType.RESPONSE,
+        message="",
+    )
+    setup_decoded = SimpleNamespace(
+        task_id="t_work",
+        question_id="setup_custom_1",
+        canonical_user_id=None,
+        envelope=MessageEnvelope(
+            msg_content=setup_query,
+            msg_header=task_infos["t_work"].header,
+            msg_meta=MessageMeta(),
+        ),
+    )
+    with pytest.raises(DeliveryRefused):
+        handler.validate_task_answer(
+            _make_verified(cert_roles=("worker_host",), issuer_agent="other_worker", session_role="worker"),
+            setup_decoded,
+        )
+    handler.validate_task_answer(
+        _make_verified(cert_roles=("lead_host",), issuer_agent="lead_99", session_role="lead"),
+        setup_decoded,
+    )
+    status = await handler.admit_answer(setup_decoded, _make_replay_admission(ctx.replay_scope))
+    assert status is ReplayStatus.NEW
+    assert ("t_work", "setup_custom_1") not in handler.pending_setup_requests
+    assert isinstance(admitted_envelopes[-1].msg_content, SecureCredentialCollectionResult)
+    assert admitted_envelopes[-1].msg_content.service_name == "github"
+    assert admitted_envelopes[-1].msg_content.credential_key == "gh_token"
+    assert admitted_envelopes[-1].msg_content.error == DELEGATE_CREDENTIAL_REQUEST_REFUSAL
+    assert wakes == ["woke"]
+
+    # 3. validate_question_closed blocks forged close of RECOVERABLE_RUNTIME_PAUSE and ignores absent tasks.
+    absent_close: Any = SimpleNamespace(
+        task_id="t_missing",
+        question_id="q_1",
+        reason="request_ended",
+        sender_kind="lead_host",
+        sender_agent_id="lead_99",
+    )
+    assert handler.validate_question_closed(_make_verified(cert_roles=("lead_host",), issuer_agent="lead_99"), absent_close) is False
+
+    pending_pauses["t_work"] = SimpleNamespace(query_id="pause_q_1")
+    pause_close: Any = SimpleNamespace(
+        task_id="t_work",
+        question_id="pause_q_1",
+        reason="request_ended",
+        sender_kind="lead_host",
+        sender_agent_id="lead_99",
+    )
+    with pytest.raises(DeliveryRefused):
+        handler.validate_question_closed(_make_verified(cert_roles=("lead_host",), issuer_agent="lead_99"), pause_close)
+
+    # 4. emit_question_closed_for_rows sends via bridge on lead and logs warning on failure.
+    lead_agent, lead_host = _make_agent_and_host(tmp_path, is_lead=True, agent_id="lead_1")
+    lead_ctx = AgentBridgeHostContext(agent=lead_agent, host=lead_host, clock=lambda: NOW)
+    closed_calls: list[dict[str, Any]] = []
+
+    async def _send_q_closed(**kwargs: Any) -> None:
+        if kwargs["question_id"] == "q_fail":
+            raise RuntimeError("boom")
+        closed_calls.append(kwargs)
+
+    lead_ctx.attach_bridge(SimpleNamespace(send_question_closed=_send_q_closed))
+    lead_handler = AgentBridgeSetupAndEscalationHandler(
+        lead_ctx,
+        custody_coordinator=custody_coord,
+        on_admitted=lambda: None,
+    )
+    sent = await lead_handler.emit_question_closed_for_rows(
+        [
+            SimpleNamespace(question_id="q_ok", task_id="t1", peer_target="agent", peer_id="w1"),
+            SimpleNamespace(question_id="q_fail", task_id="t1", peer_target="agent", peer_id="w2"),
+        ],
+        reason="request_ended",
+    )
+    assert sent == 1
+    assert closed_calls[0]["question_id"] == "q_ok"
+
+
+@pytest.mark.asyncio
+async def test_inbound_work_handler_tracks_pool_roots_defers_wind_down_and_early_stop(
+    tmp_path: Path,
+) -> None:
+    from custom_agents.protocol1_control_work import Protocol1ControlCoordinator
+
+    agent, host = _make_agent_and_host(tmp_path, is_lead=False, named_agent_type="coder", agent_id="worker_1")
+    received_req_kwargs: list[dict[str, Any]] = []
+
+    async def _handle_task_request(**kwargs: Any) -> ReplayStatus:
+        received_req_kwargs.append(kwargs)
+        return ReplayStatus.NEW
+
+    agent.handle_task_request = _handle_task_request
+    agent.should_exit = None
+    agent.stores = SimpleNamespace(schedule_store=None)
+
+    ctx = AgentBridgeHostContext(agent=agent, host=host, clock=lambda: NOW)
+    control_coord = Protocol1ControlCoordinator(
+        agent_id=ctx.agent_id,
+        task_lock_registry=ctx.shared_task_locks,
+        clock=lambda: NOW,
+        logger=ctx.logger,
+    )
+    pending_takeovers: set[str] = set()
+    custody_coord = SimpleNamespace(has_pending_pre_adoption_takeover=lambda tid: tid in pending_takeovers)
+    wakes: list[str] = []
+    inbound = AgentBridgeInboundWorkHandler(
+        ctx,
+        control_coordinator=control_coord,
+        custody_coordinator=custody_coord,
+        on_admitted=lambda: wakes.append("woke"),
+        emit_claim_on_admit=True,
+    )
+
+    def _make_req_decoded(task_id: str, *, from_pool: bool = True) -> Any:
+        task = Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="do work")
+        env = MessageEnvelope(
+            msg_content=task,
+            msg_header=MessageHeader(
+                message_id=f"m_{task_id}",
+                from_agent_id="lead_99",
+                to_routing_path="worker_1",
+                response_routing_key="lead_99",
+                agent_signature="",
+            ),
+            msg_meta=MessageMeta(),
+        )
+        return SimpleNamespace(
+            envelope=env,
+            from_pool=from_pool,
+            reply_edge=None,
+            stored_at=NOW.isoformat(),
+            root_task_id=task_id,
+            origin="person_request",
+            thread_record=None,
+            intent_text="fix bug",
+            deadline_at=None,
+            deadline_rule=None,
+        )
+
+    # 1. Winding-down worker defers admission back to JetStream.
+    agent.protocol1.lease_loss_wind_down = SimpleNamespace()
+    with pytest.raises(DeferDelivery, match="agent_draining_or_winding_down"):
+        await inbound.admit_request(_make_req_decoded("t_wind"), _make_replay_admission(ctx.replay_scope, "k_wind"))
+    agent.protocol1.lease_loss_wind_down = None
+
+    # 2. Normal pool root admission tracks deferred pool root task and passes intent_text.
+    status = await inbound.admit_request(_make_req_decoded("t_pool_1", from_pool=True), _make_replay_admission(ctx.replay_scope, "k_p1"))
+    assert status is ReplayStatus.NEW
+    assert inbound.has_deferred_pool_root_task("t_pool_1") is True
+    assert received_req_kwargs[-1]["request_intent_text"] == "fix bug"
+    assert wakes == []  # emit_claim_on_admit=True defers wake until custody confirmation
+    inbound.discard_deferred_pool_root_task("t_pool_1")
+    assert inbound.has_deferred_pool_root_task("t_pool_1") is False
+
+    # 3. Early-stopped request is dropped and recorded standalone without calling handle_task_request.
+    control_coord.record_task_stopped("t_stopped", response_sent=True)
+    before_calls = len(received_req_kwargs)
+    stopped_status = await inbound.admit_request(
+        _make_req_decoded("t_stopped", from_pool=False),
+        _make_replay_admission(ctx.replay_scope, "k_stop"),
+    )
+    assert stopped_status is ReplayStatus.NEW
+    assert len(received_req_kwargs) == before_calls
+
+    # 4. Handback defers before mutating when takeover is pending on task_id.
+    pending_takeovers.add("t_hb_1")
+    hb_decoded: Any = SimpleNamespace(task_id="t_hb_1", handback_id="hb_1", sender_agent_id="worker_2")
+    with pytest.raises(DeferDelivery, match="pending_custody_takeover"):
+        await inbound.handle_task_handback(
+            hb_decoded,
+            _make_verified(cert_roles=("worker_host",), issuer_agent="worker_2"),
+            _make_replay_admission(ctx.replay_scope, "k_hb1"),
+        )
+
+
+def test_derive_escalation_provenance_meta_logs_warning_on_bad_authority_json(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    agent = SimpleNamespace(
+        task_manager=None,
+        stores=SimpleNamespace(schedule_store=None),
+    )
+    custody_repo = SimpleNamespace(
+        get=lambda _team, _tid: SimpleNamespace(
+            conversation_id="conv_1",
+            objective_id=None,
+            delivery_ref="ref_1",
+            schedule_id=None,
+            person_ref="pref_1",
+            authority_token_json="{not-valid-json",
+        )
+    )
+    with caplog.at_level(logging.WARNING):
+        meta = derive_escalation_provenance_meta(
+            agent,
+            team_id="team_p2b",
+            worker_task_id="t_worker_1",
+            provenance=SimpleNamespace(parent_task_id=None, root_task_id=None, schedule_id=None, origin="person_request"),
+            team_custody_repo=custody_repo,
+            person_resolver=lambda _pref: "person_1",
+            base_meta=MessageMeta(),
+        )
+    assert meta.conversation_id == "conv_1"
+    assert meta.gateway_context is not None
+    assert meta.gateway_context.delivery_ref == "ref_1"
+    assert meta.gateway_context.canonical_user_id == "person_1"
+    assert meta.gateway_context.task_context is None
+    assert "event=protocol1_escalation_authority_parse_failed" in caplog.text
