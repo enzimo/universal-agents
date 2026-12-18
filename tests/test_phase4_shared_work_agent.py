@@ -3,7 +3,7 @@
 - Trusted resource-key builder (custom_agents.shared_work_keys)
 - Real root-task & delegated-subtask authority resolution (C35, custom_agents.task_authority)
 - Concrete JSON schema & key descriptor docs (C36)
-- Shared external-text quoting replacing raw fields in place (C37, custom_agents.shared_work_text)
+- Shared external-text quoting replacing raw fields in place (C37, ua_kernel.shared_work_text)
 - C38: step_tool_call_id + replay guard prevent repeated toolUseId across steps from reusing ended waits
 - C39: narrow defer budget releases unwanted grants before max_deliveries; held fallback timeout is
   replaced by incoming claim_granted (or unwanted grant released)
@@ -75,16 +75,15 @@ from custom_agents.shared_work_runtime import (
     stage_shared_work_wait,
     wait_ended_already_recorded,
 )
-from custom_agents.shared_work_text import (
-    EXTERNAL_TEXT_NOTICE,
-    sanitize_shared_work_reply,
-)
+from ua_kernel.shared_work_text import EXTERNAL_TEXT_NOTICE, sanitize_shared_work_reply
 from custom_agents.strands_parts import StrandsParts
 from custom_agents.task_human_interaction_blockers import (
-    SHARED_WORK_WAIT_BLOCKER,
     get_human_interaction_blocker,
-    is_shared_work_wait_blocker,
     record_human_interaction_blocker,
+)
+from runtime_settings.task_blocker_rules import (
+    SHARED_WORK_WAIT_BLOCKER,
+    is_shared_work_wait_blocker,
 )
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import (
@@ -112,7 +111,7 @@ from custom_tools.providers.shared_work import (
     shared_work,
 )
 from custom_tools.runtime_context import set_agent_ref, task_work
-from protocol1_durable.durable_receiver import DeferDelivery, DurableDelivery
+from storage.protocol1_durable_types import DeferDelivery, DurableDelivery
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_replay_ledger import (
     Protocol1ReplayLedger,
@@ -3134,10 +3133,7 @@ def test_c57_shared_work_tool_check_reply_quotes_same_person_note_title() -> Non
     """C57: sanitize_shared_work_reply quotes same_person note titles (collapsing newlines) and
     keeps another_member notes minimal via the single shared quoter."""
 
-    from custom_agents.shared_work_text import (
-        EXTERNAL_TEXT_NOTICE,
-        sanitize_shared_work_reply,
-    )
+    from ua_kernel.shared_work_text import EXTERNAL_TEXT_NOTICE, sanitize_shared_work_reply
     from custom_messages.wire.frame import body_model
 
     adapter = body_model("shared_work.check.reply")[0]
@@ -3325,7 +3321,7 @@ def test_pr298_f4_f10_f11_f13_agent_regressions(tmp_path: Path, monkeypatch: pyt
         format_wait_ended_resume_note,
         format_wait_ended_tool_result,
     )
-    from custom_agents.shared_work_text import EXTERNAL_TEXT_NOTICE
+    from ua_kernel.shared_work_text import EXTERNAL_TEXT_NOTICE
 
     # F4: resolve_resource_key on canonical file:... keys MUST NOT probe disk for users/<other>/...
     ws = tmp_path / "ws"

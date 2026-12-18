@@ -34,7 +34,6 @@ from custom_agents.shared_work_context import (
 )
 from custom_agents.shared_work_keys import resolve_resource_key
 from custom_agents.shared_work_runtime import (
-    SHARED_WORK_WAIT_KIND,
     clear_wait_pausing,
     find_started_shared_work_wait,
     format_wait_ended_tool_result,
@@ -42,12 +41,10 @@ from custom_agents.shared_work_runtime import (
     wait_ended_already_recorded,
     wait_target_summary,
 )
-from custom_agents.shared_work_text import sanitize_shared_work_reply
+from ua_kernel.shared_work_text import SHARED_WORK_WAIT_KIND, sanitize_shared_work_reply
 from custom_agents.task_authority import resolve_active_root_task_authority
-from custom_agents.task_human_interaction_blockers import (
-    get_human_interaction_blocker,
-    is_shared_work_wait_blocker,
-)
+from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
+from runtime_settings.task_blocker_rules import is_shared_work_wait_blocker
 from ua_kernel.provider_contract import ToolProvider
 from custom_tools.runtime_context import bound_task_id, get_agent_ref
 from id_generation import new_id

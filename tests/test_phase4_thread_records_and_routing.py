@@ -51,7 +51,7 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
 from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
 from custom_messages.wire.encoding import format_timestamp
-from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
+from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 from default_values import AGENT_DEFAULTS
 from runtime_settings.agents import AgentRuntimeDefaultsSettings, AgentRuntimeOverrideSettings
 from storage import sqlite_connection as sqlite_conn_mod

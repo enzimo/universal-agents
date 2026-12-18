@@ -1462,7 +1462,7 @@ async def test_a3_steering_seen_progress_receipt_updates_team_services_and_emits
     )
 
     # Team services ingests the verified task.progress copy through TeamCustodyService -> emits ledger.fact(steering_seen)!
-    from protocol1_durable.durable_receiver import DurableDelivery
+    from storage.protocol1_durable_types import DurableDelivery
 
     stack["js"].published.clear()
     await stack["custody"].handle_task_progress_copy(

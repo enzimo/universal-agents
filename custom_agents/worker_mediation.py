@@ -735,7 +735,7 @@ async def try_forward_relayed_task_answer(
         WorkLedgerLabelStateUpdate,
         WorkLedgerWaitClose,
     )
-    from protocol1_durable.durable_receiver import DeliveryRefused
+    from storage.protocol1_durable_types import DeliveryRefused
 
     from custom_messages.wire.frame import wire_dump, wire_optional
     from custom_messages.wire.models import TaskAnswerBody

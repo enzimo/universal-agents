@@ -66,7 +66,7 @@ from instance_upgrades.gateway_work import (
     _UpgradeContext,
     _write_pending_report,
 )
-from protocol1_durable.durable_receiver import DeferDelivery
+from storage.protocol1_durable_types import DeferDelivery
 from storage.access_repository import AccessRepository
 from storage.config import (
     SqliteStorageSettings,

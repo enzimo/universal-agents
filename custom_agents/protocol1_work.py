@@ -183,21 +183,16 @@ from custom_transport.protocol1.contract_files import transport as contract_tran
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from protocol1_durable.durable_outbox import (
     ExpiredCallback,
-    IdempotentOutboxEntry,
     OUTBOX_BACKOFF_SECONDS,
     Protocol1DurableOutbox,
     PublishAttemptResult,
     REASON_PENDING_SIGN_UNRECOVERABLE,
     jetstream_for_host,
 )
+from storage.protocol1_durable_types import IdempotentOutboxEntry
 from custom_transport.nats_pull import delivery_count
-from protocol1_durable.durable_receiver import (
-    DeferDelivery,
-    DeliveryRefused,
-    DurableConsumerSpec,
-    DurableDelivery,
-    Protocol1DurableReceiver,
-)
+from protocol1_durable.durable_receiver import DurableConsumerSpec, Protocol1DurableReceiver
+from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.knowledge_blobs import BlobStore
 from custom_transport.protocol1.live import utc_now

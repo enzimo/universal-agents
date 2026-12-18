@@ -57,11 +57,11 @@ from custom_agents.protocol1_control_work import (
 )
 from custom_agents.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
 from custom_agents.task_human_interaction_blockers import (
-    ACCESS_REQUEST_BLOCKER,
     clear_human_interaction_blocker,
     clear_stale_access_blocker,
     get_human_interaction_blocker,
 )
+from runtime_settings.task_blocker_rules import ACCESS_REQUEST_BLOCKER
 from custom_agents.task_state_transitions import resume_access_wait_from_directive
 from custom_messages.contracts.access_v2 import AccessRequestStatus, AccessRequestV1
 from custom_messages.contracts.task_v1 import TaskSteering, access_interrupt_request_ids
@@ -477,7 +477,7 @@ async def handle_access_decision(
     # C02: Check task_info and in-flight custody takeover BEFORE calling on_access_decided so a
     # set_up_tools run is deferred while adoption restores task_info instead of being stopped.
     if task_info is None and pending_holder is not None:
-        from protocol1_durable.durable_receiver import DeferDelivery
+        from storage.protocol1_durable_types import DeferDelivery
 
         logger.info(
             "Deferring access.decision while custody takeover adoption is in flight. "
@@ -566,7 +566,7 @@ async def _resume_without_live_turn(
             and await run(manager.is_executing_state, current_info.state)
             and not _already_resumed_request(current_info, request.request_id)
         ):
-            from protocol1_durable.durable_receiver import DeferDelivery
+            from storage.protocol1_durable_types import DeferDelivery
 
             logger.info(
                 "Deferring early access.decision while the executing task stages its access wait. "

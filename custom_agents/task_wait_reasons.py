@@ -106,7 +106,7 @@ from custom_agents.runtime_task_controls import is_explicit_queue_pause
 from custom_agents.task_manager_plans import plan_execution_active
 from custom_agents.task_message_runtime import SECURE_CREDENTIAL_RESULT_EVENT
 from custom_agents.requester_waits import RUNNING_STATES, last_started_at, waits_on_requester
-from custom_agents.task_human_interaction_blockers import (
+from runtime_settings.task_blocker_rules import (
     ACCESS_REQUEST_BLOCKER,
     answer_held,
     is_setup_run_blocker,
@@ -114,7 +114,7 @@ from custom_agents.task_human_interaction_blockers import (
     is_timed_wait_blocker,
 )
 from custom_agents.shared_work_runtime import shared_work_wait_running
-from custom_agents.timed_waits import timer_running, utc_now
+from runtime_settings.timed_wait_rules import timer_running, utc_now
 from custom_messages.records.tool_setup_runs import (
     PENDING as SETUP_PIECE_PENDING,
     PIECE_ACCESS,

@@ -56,7 +56,7 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.frame import body_model
 from custom_transport.protocol1.team_agents import TeamAgents
-from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
+from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.gateway_state_repository import create_gateway_state_repository
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus

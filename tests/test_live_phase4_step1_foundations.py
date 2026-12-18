@@ -681,7 +681,7 @@ async def test_live_operator_mode_full_team_view_watch_digest_and_gateway_offlin
             )
 
             # Minimal read-only command family so GatewayTeamCommandService gets a real svc.team reply.
-            from team_services.service import OperationFamily
+            from storage.protocol1_durable_types import OperationFamily
 
             async def _tasks_progress_handler(_verified: Any) -> dict[str, Any]:
                 return {"outcome": "ok", "state": "active", "children": []}

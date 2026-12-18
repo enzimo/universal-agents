@@ -5,12 +5,8 @@ from functools import partial
 from typing import Any
 
 from custom_agents.schedule_observations import record_run_observation
-from custom_agents.schedule_store import (
-    OwnerGuard,
-    ScheduleStore,
-    ScheduleWriteConflict,
-    owner_canonical_user_id_for_schedule,
-)
+from custom_agents.schedule_store import OwnerGuard, ScheduleStore, ScheduleWriteConflict
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_agents.structured_llm_messages import (
     StructuredAgentTurnDecision,
     StructuredTaskPayload,

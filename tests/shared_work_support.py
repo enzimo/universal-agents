@@ -26,7 +26,7 @@ from custom_messages.contracts.access_v2 import (
     TeamPersonV1,
 )
 from custom_messages.wire.encoding import format_timestamp
-from protocol1_durable.durable_receiver import DurableDelivery
+from storage.protocol1_durable_types import DurableDelivery
 from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_replay_ledger import ReplayAdmission

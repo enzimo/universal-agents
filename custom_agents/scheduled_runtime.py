@@ -26,11 +26,8 @@ from custom_agents.conversation_runtime import (
     start_new_conversation,
 )
 from custom_agents.history_cleanup import followup_conversation_deleted
-from custom_agents.heartbeat_store import (
-    HeartbeatStore,
-    is_heartbeat_launcher,
-    item_conversation_for_run,
-)
+from custom_agents.heartbeat_store import HeartbeatStore, item_conversation_for_run
+from access_control.schedule_ownership import is_heartbeat_launcher
 from custom_agents.internal_improvement_runtime import (
     enqueue_internal_improvement_job,
 )
@@ -72,9 +69,9 @@ from custom_agents.schedule_store import (
     AdvanceOutcome,
     claimed_occurrence_changed,
     compute_next_fire_at,
-    owner_canonical_user_id_for_schedule,
     schedule_stopped_reason,
 )
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from storage.schedule_permits import is_system_managed_schedule
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope

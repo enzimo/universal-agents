@@ -94,11 +94,10 @@ from custom_agents.protocol1_work import (
 )
 from custom_agents.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
 from custom_agents.task_human_interaction_blockers import (
-    ACCESS_REQUEST_BLOCKER,
-    SETUP_RUN_BLOCKER,
     get_human_interaction_blocker,
     record_human_interaction_blocker,
 )
+from runtime_settings.task_blocker_rules import ACCESS_REQUEST_BLOCKER, SETUP_RUN_BLOCKER
 from custom_agents.task_manager import TaskManager
 from custom_agents.tool_setup_run_runtime import run_repository
 from custom_messages.contracts.access_v2 import (

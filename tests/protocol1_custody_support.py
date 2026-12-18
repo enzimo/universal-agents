@@ -73,7 +73,7 @@ from custom_transport.protocol1.live import build_frame
 from custom_transport.protocol1.state_records import StateRecords
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from protocol1_durable.durable_receiver import DurableDelivery
+from storage.protocol1_durable_types import DurableDelivery
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository

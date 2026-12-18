@@ -54,7 +54,7 @@ from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from access_control.people_directory import PersonNow
 from custom_agents.access_runtime import send_runtime_notice_once
 from storage.schedule_permits import is_system_managed_schedule
-from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_agents.task_context_runtime import people_directory
 from custom_messages.contracts.access_v2 import AccessNoticeKind, PersonStanding
 from custom_messages.contracts.schedule_v1 import ScheduledMessage

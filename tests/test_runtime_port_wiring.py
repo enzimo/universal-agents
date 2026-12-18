@@ -685,18 +685,30 @@ def test_cp5_protocol1_hooks_and_custom_tools_ports_fail_closed_and_dispatch_bef
 def test_cp6a_agent_service_ports_fail_closed_then_round_trip(
     clear_all_port_slots: None,
 ) -> None:
-    """CP6a DP6/DP8/DP12 agent-service PortSlots fail closed unwired and round-trip once wired."""
+    """Cohesive DP6/DP8/DP12 agent-service PortSlots fail closed unwired, round-trip, and preserve defaults (C48-C50)."""
     from custom_agents._ports import (
         BROKER_CREDENTIAL_METADATA_PORT,
-        CONVERSATION_TURN_PORT,
-        OBSERVATION_TELEMETRY_PORT,
+        CONTEXT_DUMP_MAINTENANCE_PORT,
+        CONVERSATION_ATTACHMENTS_PORT,
+        CONVERSATION_FINALIZE_PORT,
+        HISTORY_CLEANUP_PORT,
+        RUNTIME_TRACING_PORT,
+        TEAM_VIEW_READER_FACTORY_PORT,
+        TURN_CALLBACK_FACTORY_PORT,
     )
+    from custom_agents.activity_callbacks import ActivityPhaseCallbackHandler
+    from custom_agents.team_view_reader import TeamViewReader
     from runtime_wiring import wire_agent_ports
 
     cp6a_slots = (
         BROKER_CREDENTIAL_METADATA_PORT,
-        OBSERVATION_TELEMETRY_PORT,
-        CONVERSATION_TURN_PORT,
+        RUNTIME_TRACING_PORT,
+        CONTEXT_DUMP_MAINTENANCE_PORT,
+        TURN_CALLBACK_FACTORY_PORT,
+        TEAM_VIEW_READER_FACTORY_PORT,
+        CONVERSATION_ATTACHMENTS_PORT,
+        CONVERSATION_FINALIZE_PORT,
+        HISTORY_CLEANUP_PORT,
     )
     for slot in cp6a_slots:
         with pytest.raises(UnwiredPortError):
@@ -707,27 +719,68 @@ def test_cp6a_agent_service_ports_fail_closed_then_round_trip(
     # DP6 credential metadata port
     assert callable(BROKER_CREDENTIAL_METADATA_PORT.require().read_credential_metadata_readonly)
 
-    # DP12 observation/telemetry port
-    obs = OBSERVATION_TELEMETRY_PORT.require()
-    trace_id, span_id = obs.current_trace_context()
+    # DP12 tracing port
+    tracing = RUNTIME_TRACING_PORT.require()
+    trace_id, span_id = tracing.current_trace_context()
     assert trace_id is None or isinstance(trace_id, str)
     assert span_id is None or isinstance(span_id, str)
-    with obs.start_runtime_span("cp6a_test_span", enabled=False):
+    with tracing.start_runtime_span("cp6a_test_span", enabled=False):
         pass
-    merged = obs.merge_context_debug_dump_config(None)
-    assert isinstance(merged, dict) and merged["enabled"] is False
-    assert callable(obs.create_terminal_reasoning_handler())
-    assert callable(obs.create_activity_phase_handler(emit_activity=lambda *a, **kw: None, task_id="task_cp6a"))
 
-    # DP8 conversation turn port
-    conv = CONVERSATION_TURN_PORT.require()
-    assert conv.is_unavailable_upload(object()) is False
-    assert callable(conv.task_attachments_inventory)
-    assert callable(conv.locate_upload)
-    assert callable(conv.resolve_agent_blob_store)
-    assert callable(conv.maybe_notify_conversation_summary_trimmed)
-    assert callable(conv.finalize_conversation_turn)
-    assert callable(conv.create_history_cleanup_service)
+    # DP12 context-dump maintenance port
+    dump_maint = CONTEXT_DUMP_MAINTENANCE_PORT.require()
+    merged = dump_maint.merge_context_debug_dump_config(None)
+    assert isinstance(merged, dict) and merged["enabled"] is False
+    assert callable(dump_maint.prune_context_dumps)
+
+    # DP12 turn callback factory port + C50 default preservation
+    callbacks = TURN_CALLBACK_FACTORY_PORT.require()
+    assert callable(callbacks.create_terminal_reasoning_handler())
+    def noop_emit(*_a: object, **_kw: object) -> None:
+        return None
+    via_port_cb = callbacks.create_activity_phase_handler(emit_activity=noop_emit, task_id="task_cp6a")
+    direct_cb = ActivityPhaseCallbackHandler(emit_activity=noop_emit, task_id="task_cp6a")
+    assert getattr(via_port_cb, "thinking_debounce_seconds") == direct_cb.thinking_debounce_seconds
+    assert getattr(via_port_cb, "thinking_max_chars") == direct_cb.thinking_max_chars
+
+    # DP12 team-view reader factory port + C50 default preservation
+    via_port_reader = TEAM_VIEW_READER_FACTORY_PORT.require().create_team_view_reader("team_cp6a")
+    direct_reader = TeamViewReader("team_cp6a")
+    assert getattr(via_port_reader, "_max_cursors") == direct_reader._max_cursors
+    assert getattr(via_port_reader, "_max_inactive_sequences") == direct_reader._max_inactive_sequences
+    assert getattr(via_port_reader, "_liveness_interval_seconds") == direct_reader._liveness_interval_seconds
+
+    # DP8 cohesive ports
+    att = CONVERSATION_ATTACHMENTS_PORT.require()
+    assert att.is_unavailable_upload(object()) is False
+    assert callable(att.task_attachments_inventory)
+    assert callable(att.locate_upload)
+    assert callable(att.resolve_agent_blob_store)
+
+    fin = CONVERSATION_FINALIZE_PORT.require()
+    assert callable(fin.maybe_notify_conversation_summary_trimmed)
+    assert callable(fin.finalize_conversation_turn)
+
+    assert callable(HISTORY_CLEANUP_PORT.require().create_history_cleanup_service)
+
+
+def test_cp6b_team_services_task_activity_port_fail_closed_and_defaults(
+    clear_all_port_slots: None,
+) -> None:
+    """CP6b TASK_ACTIVITY_READER_FACTORY_PORT fails closed unwired, round-trips, and preserves defaults (C50)."""
+    from runtime_wiring import wire_team_services_ports
+    from team_services._ports import TASK_ACTIVITY_READER_FACTORY_PORT
+    from team_services.task_activity import TaskActivityReader
+
+    with pytest.raises(UnwiredPortError):
+        TASK_ACTIVITY_READER_FACTORY_PORT.require()
+
+    wire_team_services_ports()
+    via_port = TASK_ACTIVITY_READER_FACTORY_PORT.require().create_task_activity_reader(team_id="team_cp6b")
+    direct = TaskActivityReader(team_id="team_cp6b")
+    assert getattr(via_port, "_activity_max_len") == direct._activity_max_len
+    assert callable(via_port.read_root)
+    assert callable(via_port.read_roots)
 
 
 

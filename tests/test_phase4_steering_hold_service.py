@@ -29,7 +29,7 @@ import pytest
 
 from custom_messages.wire.frame import body_model
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox
-from protocol1_durable.durable_receiver import DurableDelivery
+from storage.protocol1_durable_types import DurableDelivery
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission
 from storage.team_custody_repository import TeamCustodyRepository

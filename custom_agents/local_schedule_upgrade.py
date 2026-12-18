@@ -14,7 +14,7 @@ from custom_agents.local_schedule_policy import (
     is_memory_review_timer,
     supports_local_worker,
 )
-from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_messages.contracts.runtime_v1 import (
     MEM_REVIEW_AGENT_TYPE,
     TEAM_ARCHITECT_AGENT_TYPE,

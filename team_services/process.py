@@ -119,7 +119,8 @@ from access_control.authority_verifier import AuthorityTokenVerifier
 from config_loader import lead_memory_config
 from team_services.profile import team_services_profile
 from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
-from team_services.service import OperationFamily, TeamServices, Upkeep
+from team_services.service import TeamServices
+from storage.protocol1_durable_types import OperationFamily, Upkeep
 from team_services.serving import mark_serving
 from team_services.sessions import SessionService
 

@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Optional
 from uuid import uuid4
 
-from custom_agents._ports import OBSERVATION_TELEMETRY_PORT
+from custom_agents._ports import RUNTIME_TRACING_PORT
 from custom_messages.contracts.routing_v1 import PERSON_GATEWAY_FIELDS
 from custom_messages.enums import RequesterType
 from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
@@ -1057,7 +1057,7 @@ def build_turn_record(
         output_tokens=out_tok,
         total_tokens=tot_tok,
     )
-    active_trace_id, active_span_id = OBSERVATION_TELEMETRY_PORT.require().current_trace_context()
+    active_trace_id, active_span_id = RUNTIME_TRACING_PORT.require().current_trace_context()
     clean_failover_reason: Optional[str] = None
     if failover_reason:
         clean_failover_reason, _, _ = redact_and_cap_preview(
@@ -1170,7 +1170,7 @@ def build_action_record(
 
     has_input = precomputed_input is not None or tool_input is not None
     has_output = precomputed_output is not None or tool_output is not None
-    active_trace_id, active_span_id = OBSERVATION_TELEMETRY_PORT.require().current_trace_context()
+    active_trace_id, active_span_id = RUNTIME_TRACING_PORT.require().current_trace_context()
 
     return {
         "action_id": str(action_id),

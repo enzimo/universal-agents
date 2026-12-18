@@ -32,10 +32,10 @@ from custom_agents.access_workflow_runtime import (
 from custom_agents.access_workflows import workflow_service_for
 from custom_agents.protocol1_control_work import DecodedAccessDecision
 from custom_agents.task_human_interaction_blockers import (
-    ACCESS_REQUEST_BLOCKER,
     clear_answered_blocker,
     get_human_interaction_blocker,
 )
+from runtime_settings.task_blocker_rules import ACCESS_REQUEST_BLOCKER
 from custom_messages.contracts.access_v2 import (
     AccessRequestStatus,
     AccessReviewChoice,

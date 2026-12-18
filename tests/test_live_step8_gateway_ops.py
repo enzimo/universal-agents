@@ -136,7 +136,7 @@ from team_services.dead_letters import (
 from team_services.objectives import ObjectiveOperations
 from team_services.person_standing import PersonStandingOperations
 from team_services.person_steering import PersonSteeringService
-from team_services.service import OperationFamily
+from storage.protocol1_durable_types import OperationFamily
 from team_services.stream_withdrawal import StreamWithdrawalService
 from team_services.task_activity import TaskActivityReader
 from team_services.tasks import TaskOperations, TeamTaskStopper

@@ -71,11 +71,7 @@ from custom_transport.protocol1.delivery_refs import (
 )
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.live import LiveHost, LiveReplayRecord, utc_now
-from protocol1_durable.durable_receiver import (
-    DeferDelivery,
-    DeliveryRefused,
-    DurableDelivery,
-)
+from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused, DurableDelivery
 from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings

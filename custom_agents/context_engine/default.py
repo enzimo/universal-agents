@@ -23,7 +23,7 @@ from custom_agents.context_engine.thread_renderer import (
     BudgetedThreadContextRenderer,
     BudgetedThreadContextRendererConfig,
 )
-from custom_agents._ports import CONVERSATION_TURN_PORT
+from custom_agents._ports import CONVERSATION_ATTACHMENTS_PORT
 from ua_kernel.ports.conversation import CONVERSATION_ATTACHMENTS_SECTION
 from ua_kernel.ports.conversation import CompactionResult
 from custom_agents.filtered_tool_result_context import (
@@ -885,7 +885,7 @@ class DefaultContextEngine:
             )
             return ""
         listed_now = list(getattr(request.incoming_content, "attachments", None) or [])
-        return CONVERSATION_TURN_PORT.require().task_attachments_inventory(
+        return CONVERSATION_ATTACHMENTS_PORT.require().task_attachments_inventory(
             self.task_manager,
             task_info,
             self.conversation_store,

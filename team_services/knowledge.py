@@ -20,7 +20,7 @@ They run on the team's database through ``knowledge_base.service``:
   transaction: what it changed, by id, and the review kinds the person confirmed, never
   page text. The reply shows the page as readers see it once the change is committed, so
   it is built from the receipt after the commit, on the first try and on every retry alike
-  (``team_services.outcomes``). When building or storing that reply fails after commit,
+  (``storage.command_outcomes``). When building or storing that reply fails after commit,
   the request is answered as unknown (``AnswerUnknown``, ``handler_failed``), never as
   refused.
 - **Long text and large pages travel via ``UA1_BLOBS`` (decision 77).** Incoming
@@ -98,9 +98,9 @@ from knowledge_base.service import PERSONAL_OVERLAP_KIND, DraftInput, KnowledgeS
 from ua_kernel.knowledge.vocabulary import ActorKind, ContributionKind, KnowledgeSpace, PageStatus
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.operation_outcomes import RECEIPT_KEY, CommandOutcome
-from team_services.outcomes import AnswerUnknown, CommandOnce
+from storage.command_outcomes import AnswerUnknown, CommandOnce
 from team_services.people import CommandPerson, PersonCheck, command_person
-from team_services.service import OperationFamily
+from storage.protocol1_durable_types import OperationFamily
 
 KNOWLEDGE_ACTIONS = (
     "list", "read", "history", "write", "add_note", "archive", "revert", "merge",

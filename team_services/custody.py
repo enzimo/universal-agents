@@ -50,11 +50,7 @@ from custom_messages.wire.models import (
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.values import parse_timestamp
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox
-from protocol1_durable.durable_receiver import (
-    DeferDelivery,
-    DeliveryRefused,
-    DurableDelivery,
-)
+from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.state_records import StateRecords
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.blob_index_repository import AllowedRequestHolderRole
@@ -88,7 +84,7 @@ from team_services.decisions_ahead import (
     parse_decisions_ahead,
     serialize_decisions_ahead,
 )
-from team_services.ledger_facts import (
+from storage.ledger_facts import (
     TeamLedgerFactPublisher,
     custody_confirmed_fact,
     decision_ahead_used_fact,
@@ -98,7 +94,7 @@ from team_services.ledger_facts import (
 )
 from team_services.sessions import AGENT_SESSION, session_key
 from team_services.stream_withdrawal import StreamWithdrawalService
-from team_services.team_view import TeamViewTaskWriter
+from ua_kernel.ports.team_services import TeamViewTaskWriterHandle
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -707,7 +703,7 @@ class TeamCustodyService:
         *,
         team_id: str,
         repository: TeamCustodyRepository,
-        team_view: TeamViewTaskWriter,
+        team_view: TeamViewTaskWriterHandle,
         outbox_fn: Callable[[], Optional[Protocol1DurableOutbox]],
         installation_fn: Callable[[], Optional[str]],
         blobs: Optional[BlobService] = None,
@@ -843,7 +839,7 @@ class TeamCustodyService:
         return self._repository
 
     @property
-    def team_view(self) -> TeamViewTaskWriter:
+    def team_view(self) -> TeamViewTaskWriterHandle:
         return self._team_view
 
     async def _publish_entry_best_effort(self, entry: Optional[DurableOutboxEntry]) -> None:

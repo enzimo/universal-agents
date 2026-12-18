@@ -29,21 +29,20 @@ from custom_agents import (
     runtime_recovery,
     scheduled_runtime,
 )
-from custom_agents import timed_waits as timed_waits_rules
+from runtime_settings import timed_wait_rules as timed_waits_rules
 from custom_agents.task_human_interaction_blockers import (
-    TIMED_WAIT_BLOCKER,
-    answer_held,
     get_human_interaction_blocker,
     mark_answer_held,
     record_human_interaction_blocker,
 )
+from runtime_settings.task_blocker_rules import TIMED_WAIT_BLOCKER, answer_held
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import resume_interrupted_task_turn
 from custom_agents.timed_wait_runtime import (
     resume_due_timed_waits,
     seconds_until_next_resume,
 )
-from custom_agents.timed_waits import (
+from runtime_settings.timed_wait_rules import (
     TIMED_WAIT_STARTED_EVENT,
     WAIT_TOOL_NAME,
     WaitLedger,

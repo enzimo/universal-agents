@@ -52,10 +52,8 @@ from custom_agents.task_custody import (
     archived_task_request_cleanup_mode,
     load_archived_task_custody_row,
 )
-from custom_agents.task_human_interaction_blockers import (
-    ACCESS_REQUEST_BLOCKER,
-    record_human_interaction_blocker,
-)
+from custom_agents.task_human_interaction_blockers import record_human_interaction_blocker
+from runtime_settings.task_blocker_rules import ACCESS_REQUEST_BLOCKER
 from custom_agents.task_manager import TaskManager, confirm_protocol1_custody_from_row
 from custom_agents.task_terminalization_runtime import finish_terminal_task_without_reply
 from custom_agents.tool_setup_run_runtime import run_repository

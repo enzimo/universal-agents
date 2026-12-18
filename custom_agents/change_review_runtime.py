@@ -38,11 +38,13 @@ from typing import Any
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
 from custom_agents.task_human_interaction_blockers import (
-    CHANGE_REVIEW_DECISION_RESPONSE_KIND,
-    blocker_change_review_request_id,
     clear_human_interaction_blocker,
     clear_stale_change_review_blocker,
     get_human_interaction_blocker,
+)
+from runtime_settings.task_blocker_rules import (
+    CHANGE_REVIEW_DECISION_RESPONSE_KIND,
+    blocker_change_review_request_id,
     is_change_review_blocker,
 )
 from custom_agents.task_state_transitions import resume_change_review_wait_from_directive
@@ -444,7 +446,7 @@ async def _resume_change_review_without_live_turn(
             and await run(manager.is_executing_state, current_info.state)
             and not _already_resumed_change_review(current_info, request_id)
         ):
-            from protocol1_durable.durable_receiver import DeferDelivery
+            from storage.protocol1_durable_types import DeferDelivery
 
             logger.info(
                 "Deferring early change-review access.decision while the executing task stages its wait. "
@@ -534,7 +536,7 @@ async def handle_change_review_decision(
         else resolve_pending_takeover_from_holder(agent, task_id, include_adopted=True, task_info=task_info)
     )
     if task_info is None and pending_holder is not None:
-        from protocol1_durable.durable_receiver import DeferDelivery
+        from storage.protocol1_durable_types import DeferDelivery
 
         logger.info(
             "Deferring change-review access.decision while custody takeover adoption is in flight. "
@@ -565,7 +567,7 @@ async def handle_change_review_decision(
                 and await run(manager.is_executing_state, task_info.state)
                 and not _already_resumed_change_review(task_info, decision.request_id)
             ):
-                from protocol1_durable.durable_receiver import DeferDelivery
+                from storage.protocol1_durable_types import DeferDelivery
 
                 raise DeferDelivery(delay_seconds=0.5, reason="change_review_wait_not_staged")
             logger.warning(

@@ -46,7 +46,7 @@ from protocol1_durable.durable_outbox import (
     Protocol1DurableOutbox,
     sign_durable_frame,
 )
-from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
+from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository

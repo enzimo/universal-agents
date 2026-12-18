@@ -22,11 +22,7 @@ from custom_agents.agent_requests import ask_team
 from custom_agents.change_writers import resolve_coordination_root_task_id, verified_work
 from custom_agents.shared_work_context import record_coordination_write_refused
 from custom_agents.shared_work_keys import file_path_to_resource_key
-from custom_agents.shared_work_text import (
-    EXTERNAL_TEXT_NOTICE,
-    sanitize_seen_claim,
-    sanitize_seen_note,
-)
+from ua_kernel.shared_work_text import EXTERNAL_TEXT_NOTICE, sanitize_seen_claim, sanitize_seen_note
 from custom_agents.task_authority import resolve_active_root_task_authority
 from custom_messages.enums import ChangeRefusal
 from custom_agents._ports import TOOL_CALL_SCOPE_PORT, TURN_CONTEXT_PORT

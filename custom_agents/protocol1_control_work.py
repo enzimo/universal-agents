@@ -118,7 +118,7 @@ from custom_transport.protocol1.blobs import (
     BlobTooLarge,
 )
 from protocol1_durable.durable_outbox import PublishAttemptResult
-from protocol1_durable.durable_receiver import DeliveryRefused
+from storage.protocol1_durable_types import DeliveryRefused
 from custom_transport.protocol1.knowledge_blobs import BlobStore
 from custom_transport.protocol1.live import utc_now
 from custom_transport.protocol1.work_blobs import (
@@ -1548,7 +1548,7 @@ async def apply_protocol1_task_steer(
         send_steering_seen_progress_best_effort,
     )
 
-    _record_guidance_history, _saved_proactive_guidance, mid_turn_steering_enabled = (
+    record_guidance_history, saved_proactive_guidance, mid_turn_steering_enabled = (
         _resolve_task_steering_hooks()
     )
 
@@ -1653,7 +1653,7 @@ async def apply_protocol1_task_steer(
             await _record_hold_cleared_on_refusal(agent, task_id=task_id, decoded=decoded)
         raise DeliveryRefused("task_unknown", task_id=task_id)
     seen = agent.turn_execution.processed_task_steering_ids
-    _saved, saved_keys = _saved_proactive_guidance(task_info)
+    _saved, saved_keys = saved_proactive_guidance(task_info)
     if decoded.steer_id in seen or decoded.steer_id in saved_keys:
         if _clear_matching_hold():
             schedule_pending_work(agent)
@@ -1685,7 +1685,7 @@ async def apply_protocol1_task_steer(
         person_steering_id=decoded.person_steering_id,
         guidance_source=decoded.guidance_source,
     )
-    recorded = await _record_guidance_history(agent, task_id, steering, applied=False)
+    recorded = await record_guidance_history(agent, task_id, steering, applied=False)
     if not recorded:
         if _clear_matching_hold():
             await _record_hold_cleared_on_refusal(agent, task_id=task_id, decoded=decoded)
@@ -2275,7 +2275,7 @@ class Protocol1ControlCoordinator:
             if task_info is None:
                 if pending_from_holder is not None:
                     # C43: Keep protocol 1 task.steer durable in JetStream until pre-adoption takeover settles!
-                    from protocol1_durable.durable_receiver import DeferDelivery
+                    from storage.protocol1_durable_types import DeferDelivery
 
                     raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
                 archived = await _run_tm_op(
@@ -2293,7 +2293,7 @@ class Protocol1ControlCoordinator:
                     # CON-7: keep person_as_is task.steer durable in JetStream rather than buffering/ACKing
                     # early so refusal propagation (delivery.refused -> person.notify) and subtask-forwarding
                     # DeferDelivery stay on the durable control receiver path.
-                    from protocol1_durable.durable_receiver import DeferDelivery
+                    from storage.protocol1_durable_types import DeferDelivery
 
                     raise DeferDelivery(delay_seconds=0.5, reason="person_steer_task_not_admitted")
                 self._buffer_early_steer(decoded)
@@ -2390,7 +2390,7 @@ class Protocol1ControlCoordinator:
                 and pending_from_holder is not None
                 and row.holder_agent_id == pending_from_holder
             ):
-                from protocol1_durable.durable_receiver import DeferDelivery
+                from storage.protocol1_durable_types import DeferDelivery
 
                 self._logger.info(
                     "Deferring access.decision while custody takeover against previous holder is in flight. "

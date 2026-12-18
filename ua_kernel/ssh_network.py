@@ -1,4 +1,4 @@
-"""Pure SSH hostname validation and shared execution/SSH contract constants."""
+"""Pure SSH hostname validation and shared SSH contract constants."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import re
 
 _HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
-PROCESS_RUN_ID_ENV = "UA_PROCESS_RUN_ID"
 MAX_PTY_WRITE_BYTES = 65536
 SSH_DISABLED_MESSAGE = "execution_control.ssh.enabled is false."
 SSH_SINGLE_REQUEST_ENDED_MESSAGE = (

@@ -47,7 +47,7 @@ from custom_agents.paused_wait_resume import (
     resume_from_note,
 )
 from custom_agents.pending_work_runtime import schedule_pending_work
-from custom_agents.shared_work_text import (
+from ua_kernel.shared_work_text import (
     EXTERNAL_TEXT_NOTICE,
     SHARED_WORK_WAIT_ENDED_EVENT,
     SHARED_WORK_WAIT_KIND,
@@ -60,12 +60,14 @@ from custom_agents.task_authority import (
     match_root_task_authority,
 )
 from custom_agents.task_human_interaction_blockers import (
-    SHARED_WORK_WAIT_BLOCKER,
-    answer_held,
     get_human_interaction_blocker,
-    is_shared_work_wait_blocker,
     record_human_interaction_blocker,
     remove_answer_mark,
+)
+from runtime_settings.task_blocker_rules import (
+    SHARED_WORK_WAIT_BLOCKER,
+    answer_held,
+    is_shared_work_wait_blocker,
 )
 from custom_agents.task_state_transitions import record_blocker_with_history
 from custom_messages.contracts.task_v1 import TaskSteering
@@ -860,7 +862,7 @@ async def _resume_matched_wait(
     run_ops = manager.operations_runtime.run
     if await run_ops(manager.is_executing_state, task_info.state):
         if not fallback:
-            from protocol1_durable.durable_receiver import DeferDelivery
+            from storage.protocol1_durable_types import DeferDelivery
 
             raise DeferDelivery(0.25, reason=f"shared_work_wait_task_executing:{wait_id}")
         return False
@@ -1034,7 +1036,7 @@ async def handle_wait_ended(
         if not budget_exhausted and (
             frame_expires_at is None or moment < frame_expires_at.astimezone(timezone.utc)
         ):
-            from protocol1_durable.durable_receiver import DeferDelivery
+            from storage.protocol1_durable_types import DeferDelivery
 
             if is_executing or task_info.state in (ProgressState.ACCEPTED, ProgressState.PARTIAL):
                 logger.info(

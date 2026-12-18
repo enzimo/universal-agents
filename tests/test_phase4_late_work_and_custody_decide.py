@@ -36,7 +36,7 @@ from custom_tools.providers.custody import decide_late_work, reassign_subtask_cu
 from custom_tools.runtime_context import set_agent_ref
 from custom_transport.protocol1.authority_tokens import command_token, root_task_token
 from custom_transport.protocol1.live import build_frame
-from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
+from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_replay_ledger import ReplayAdmission
 from storage.runtime_state_repository import create_runtime_state_repository

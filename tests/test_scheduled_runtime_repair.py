@@ -55,7 +55,7 @@ async def test_provider_retry_cannot_be_claimed_by_sibling_worker(tmp_path):
     (ScheduleManagementClass.SYSTEM, SystemScheduleKind.UNCLASSIFIED),
 ])
 def test_heartbeat_name_does_not_grant_launcher_behavior(management, kind):
-    from custom_agents.heartbeat_store import is_heartbeat_launcher
+    from access_control.schedule_ownership import is_heartbeat_launcher
 
     schedule = ScheduledMessage(
         schedule_name="heartbeat:personal", management_class=management, system_schedule_kind=kind,

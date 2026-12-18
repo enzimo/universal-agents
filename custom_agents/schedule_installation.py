@@ -21,10 +21,10 @@ from custom_agents.schedule_conversation_context import ensure_dedicated_schedul
 from custom_agents.schedule_store import (
     SCHEDULE_KEPT,
     ScheduleClaimScope,
-    owner_canonical_user_id_for_schedule,
     prepare_schedule_for_add,
     schedule_claim_scope_for_agent,
 )
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from ua_kernel.turn_errors import TurnActionRefused
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage

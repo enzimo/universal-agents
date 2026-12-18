@@ -54,7 +54,7 @@ from custom_agents.protocol1_delegation import (
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.frame import VerifiedFrame
 from custom_messages.wire.values import parse_timestamp
-from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused
+from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused
 from custom_transport.protocol1.live import utc_now
 from storage.delegated_task_repository import ClaimOutcome, DelegatedTaskRepository
 from storage.team_custody_repository import (

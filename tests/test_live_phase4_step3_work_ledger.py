@@ -146,7 +146,7 @@ from storage.protocol1_replay_ledger import (
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 from team_services.access_decisions import TeamAccessDecisionService
 from team_services.custody import TeamCustodyService
-from team_services.ledger_facts import (
+from storage.ledger_facts import (
     TeamLedgerFactPublisher,
     custody_confirmed_fact,
     normalize_fact_id,

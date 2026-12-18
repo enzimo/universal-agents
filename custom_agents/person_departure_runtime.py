@@ -70,7 +70,11 @@ from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from access_control.people import team_work_owner
 from access_control.people_directory import PeopleDirectory, PersonNow
 from ua_kernel.safe_open import UnsafePath
-from custom_agents.heartbeat_store import HeartbeatStore, is_heartbeat_launcher
+from ua_kernel.ports.team_services import (
+    HeartbeatStoreDepartureHandle,
+    ScheduleStoreLookupHandle,
+)
+from access_control.schedule_ownership import is_heartbeat_launcher
 from storage.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
@@ -78,7 +82,7 @@ from storage.schedule_permits import (
     effective_system_schedule_kind,
     is_system_managed_schedule,
 )
-from custom_agents.schedule_store import ScheduleStore, owner_canonical_user_id_for_schedule
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_agents.task_context_runtime import people_directory
 from custom_messages.contracts.access_v2 import AccessNoticeKind, PersonStanding
 from custom_messages.contracts.control_v1 import (
@@ -133,8 +137,8 @@ class DepartureDependencies:
     actor_principal_id: str
     people: PeopleDirectory
     departures: PersonDepartureRepository
-    schedule_store: ScheduleStore
-    heartbeat_store: HeartbeatStore
+    schedule_store: ScheduleStoreLookupHandle
+    heartbeat_store: HeartbeatStoreDepartureHandle
     layout: Optional[InstanceLayout]
     security_layer_mode: str
     stop_person_tasks: Callable[[str, str, str], Awaitable[tuple[int, list[str]]]]

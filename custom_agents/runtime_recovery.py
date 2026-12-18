@@ -836,7 +836,7 @@ async def _replay_deferred_takeover_messages(agent: Any, task_id: str) -> None:
             info = await agent.task_manager.operations_runtime.run(agent.task_manager.get_task_info, task_id)
             if info is not None:
                 from custom_agents.protocol1_control_work import apply_protocol1_task_steer
-                from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused
+                from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused
 
                 blob_store = getattr(agent, "_protocol1_blob_store", None) or getattr(bridge, "blob_store", None)
                 for buffered_steer in early_steers:

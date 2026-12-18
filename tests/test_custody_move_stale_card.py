@@ -50,11 +50,10 @@ from custom_agents.protocol1_custody_runtime import (
 )
 from custom_agents.protocol1_delegation import DecodedCustodyMoved
 from custom_agents.task_human_interaction_blockers import (
-    ACCESS_REQUEST_BLOCKER,
-    SETUP_RUN_BLOCKER,
     get_human_interaction_blocker,
     record_human_interaction_blocker,
 )
+from runtime_settings.task_blocker_rules import ACCESS_REQUEST_BLOCKER, SETUP_RUN_BLOCKER
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
@@ -2414,7 +2413,7 @@ async def test_f5_adopted_setup_run_blocker_rebinds_waiting_access_requests_on_c
     """F5: an adopted set_up_tools task (SETUP_RUN_BLOCKER) rebinds its waiting PIECE_ACCESS request on confirm so task end withdraws it."""
     from strands.interrupt import InterruptException
 
-    from custom_agents.task_human_interaction_blockers import SETUP_RUN_BLOCKER
+    from runtime_settings.task_blocker_rules import SETUP_RUN_BLOCKER
     from custom_messages.contracts.routing_v1 import GatewayContext
     from custom_messages.enums import ProgressState
     from custom_tools.providers.tool_setup import set_up_tools

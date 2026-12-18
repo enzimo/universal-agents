@@ -45,7 +45,8 @@ from custom_tools.providers._runtime import (
     _schedule_store,
 )
 from custom_agents.schedule_fields import schedule_memory_now
-from custom_agents.schedule_store import OwnerGuard, owner_canonical_user_id_for_schedule
+from custom_agents.schedule_store import OwnerGuard
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_tools.providers.schedules import _owned_or_denial, _resolve_active_schedule_id
 
 _MEMORY_NOTIFICATION_REASON_MARKERS = (

@@ -40,7 +40,7 @@ from custom_messages.wire.partitions import agent_partition
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import AuthorityKey, TrustStore, sign_state
 from custom_transport.protocol1.authority_tokens import command_token, root_task_token
-from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
+from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.live import build_frame
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus

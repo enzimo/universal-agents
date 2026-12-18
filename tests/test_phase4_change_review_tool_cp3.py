@@ -55,10 +55,8 @@ from custom_agents.protocol1_control_work import (
     decode_access_decision,
 )
 from custom_agents.runtime_snapshot_codec import capture_runtime_snapshot
-from custom_agents.task_human_interaction_blockers import (
-    CHANGE_REVIEW_BLOCKER,
-    get_human_interaction_blocker,
-)
+from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
+from runtime_settings.task_blocker_rules import CHANGE_REVIEW_BLOCKER
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_state_transitions import clear_answered_blocker_with_resume_note
 from custom_agents.task_steering_runtime import (
@@ -1314,7 +1312,7 @@ async def test_f6_remote_worker_defers_early_withdrawn_person_message_during_int
     from custom_agents.access_request_runtime import handle_access_decision
     from custom_agents.change_review_runtime import is_change_review_decision
     from custom_agents.protocol1_control_work import DecodedAccessDecision
-    from protocol1_durable.durable_receiver import DeferDelivery
+    from storage.protocol1_durable_types import DeferDelivery
 
     remote_agent, _ = _make_agent(tmp_path, agent_id="worker-remote-f6", task_id="task_f6_rem", with_storage=False)
     monkeypatch.setattr(change_review_runtime, "change_case_store_for_agent", lambda _a: None)

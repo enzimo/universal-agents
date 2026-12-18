@@ -523,7 +523,7 @@ async def test_agent_bridge_receives_gateway_results_and_refuses_non_gateway_sen
     # Defense-in-depth: bridge handler itself also refuses non-gateway verified frames with DeliveryRefused("not_holder").
     from dataclasses import replace
 
-    from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
+    from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 
     verified_gw = verify_frame(
         gw_setup.frame_bytes,
@@ -973,7 +973,7 @@ async def test_non_lead_worker_bridge_refuses_credential_form_and_tool_setup_res
     from unittest.mock import AsyncMock
 
     from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
-    from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
+    from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 
     clock = _FakeClock()
     trust, gw_id, _lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)

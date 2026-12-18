@@ -1,7 +1,8 @@
-"""Cross-layer port Protocol and key constant for DP12 observation, telemetry, debug dumps, and team view (CP6a)."""
+"""Cohesive cross-layer port Protocols for tracing, context dumps, turn callbacks, and team-view reader (C48, C49, C50)."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager
@@ -12,8 +13,36 @@ from typing import Any, Protocol, TextIO
 CONTEXT_DEBUG_DUMP_INVOCATION_KEY = "universal_agents.context_debug"
 
 
-class ObservationTelemetryPort(Protocol):
-    """Port implemented by DP12 observation/telemetry modules (``otel_runtime``, ``context_debug_dump``, ``activity_callbacks``, ``team_view_reader``)."""
+class StrandsCallbackHandler(Protocol):
+    """Strands callback handler callable invoked with streaming turn events."""
+
+    def __call__(self, **kwargs: Any) -> Any: ...
+
+
+class ContextDebugDumpPluginProtocol(Protocol):
+    """Minimal context-debug-dump plugin handle read by ``LLMTurnExecutor`` (``custom_agents.context_debug_dump.ContextDebugDumpPlugin``)."""
+
+    enabled: bool
+    model_call_observer_status: dict[str, Any]
+
+    def dump_strands_prompt_input(
+        self,
+        request: Any,
+        assembly: Any,
+        *,
+        strands_prompt_input: Any,
+        attempt: int,
+    ) -> None: ...
+
+
+class TeamViewReaderHandle(Protocol):
+    """Running Protocol 1 team-view cache handle (``custom_agents.team_view_reader.TeamViewReader``)."""
+
+    async def run(self, host: Any, stop: asyncio.Event) -> None: ...
+
+
+class RuntimeTracingPort(Protocol):
+    """Port implemented by ``custom_agents.otel_runtime`` (DP12) for active trace context and spans."""
 
     def current_trace_context(self) -> tuple[str | None, str | None]: ...
 
@@ -25,16 +54,55 @@ class ObservationTelemetryPort(Protocol):
         attributes: dict[str, Any] | None = None,
     ) -> AbstractContextManager[None]: ...
 
+
+class ContextDumpMaintenancePort(Protocol):
+    """Port implemented by ``custom_agents.context_debug_dump`` (DP12) for maintenance config & pruning."""
+
     def merge_context_debug_dump_config(self, value: Any) -> dict[str, Any]: ...
 
     def prune_context_dumps(
         self,
         output_dir: Path,
         *,
-        retention_days: int = 14,
+        retention_days: int | None = None,
         now: float | None = None,
         logger: logging.Logger | None = None,
     ) -> Any: ...
+
+
+class TurnCallbackFactoryPort(Protocol):
+    """Port implemented by ``custom_agents.activity_callbacks`` (DP12) for Strands turn callbacks."""
+
+    def create_activity_phase_handler(
+        self,
+        *,
+        emit_activity: Callable[..., None],
+        task_id: str | None,
+        resolve_name: Any = None,
+        is_team_lead: bool = False,
+        thinking_debounce_seconds: float | None = None,
+        thinking_max_chars: int | None = None,
+        monotonic: Callable[[], float] | None = None,
+    ) -> StrandsCallbackHandler: ...
+
+    def create_terminal_reasoning_handler(
+        self,
+        *,
+        stream: TextIO | None = None,
+        label: str | None = None,
+    ) -> StrandsCallbackHandler: ...
+
+    def create_terminal_reasoning_diagnostics_handler(
+        self,
+        *,
+        logger: Any,
+        agent_id: str,
+        task_id: str | None,
+    ) -> StrandsCallbackHandler: ...
+
+
+class TeamViewReaderFactoryPort(Protocol):
+    """Port implemented by ``custom_agents.team_view_reader`` (DP12) to build the Protocol 1 team-view reader."""
 
     def create_team_view_reader(
         self,
@@ -44,41 +112,20 @@ class ObservationTelemetryPort(Protocol):
         trust_fn: Callable[[], Any] | None = None,
         fetch_trust_fn: Callable[[bytes], Awaitable[bool]] | None = None,
         clock: Callable[[], datetime] | None = None,
-        max_inactive_sequences: int = 10_000,
-        max_cursors: int = 2_048,
-        liveness_interval_seconds: float = 5.0,
+        max_inactive_sequences: int | None = None,
+        max_cursors: int | None = None,
+        liveness_interval_seconds: float | None = None,
         logger: logging.Logger | None = None,
-    ) -> Any: ...
-
-    def create_activity_phase_handler(
-        self,
-        *,
-        emit_activity: Callable[..., None],
-        task_id: str | None,
-        resolve_name: Any = None,
-        is_team_lead: bool = False,
-        thinking_debounce_seconds: float = 1.5,
-        thinking_max_chars: int = 180,
-        monotonic: Callable[[], float] | None = None,
-    ) -> Any: ...
-
-    def create_terminal_reasoning_handler(
-        self,
-        *,
-        stream: TextIO | None = None,
-        label: str = "[provider reasoning] ",
-    ) -> Any: ...
-
-    def create_terminal_reasoning_diagnostics_handler(
-        self,
-        *,
-        logger: Any,
-        agent_id: str,
-        task_id: str | None,
-    ) -> Any: ...
+    ) -> TeamViewReaderHandle: ...
 
 
 __all__ = [
     "CONTEXT_DEBUG_DUMP_INVOCATION_KEY",
-    "ObservationTelemetryPort",
+    "ContextDebugDumpPluginProtocol",
+    "ContextDumpMaintenancePort",
+    "RuntimeTracingPort",
+    "StrandsCallbackHandler",
+    "TeamViewReaderFactoryPort",
+    "TeamViewReaderHandle",
+    "TurnCallbackFactoryPort",
 ]

@@ -68,13 +68,13 @@ from team_services.decisions_ahead import (
     find_decision_ahead,
     parse_decisions_ahead,
 )
-from team_services.ledger_facts import (
+from storage.ledger_facts import (
     TeamLedgerFactPublisher,
     decision_ahead_used_fact,
     hold_timed_out_fact,
     normalize_fact_id,
 )
-from team_services.service import OperationFamily
+from storage.protocol1_durable_types import OperationFamily
 
 _LOGGER = logging.getLogger(__name__)
 

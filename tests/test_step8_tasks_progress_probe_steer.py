@@ -76,7 +76,7 @@ from custom_transport.protocol1.authority_tokens import command_token
 from custom_transport.protocol1.blobs import BlobOwner
 from custom_transport.protocol1.live import build_frame
 from custom_transport.protocol1.work_blobs import encode_protocol1_attachment
-from protocol1_durable.durable_receiver import DeliveryRefused
+from storage.protocol1_durable_types import DeliveryRefused
 from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
@@ -88,7 +88,7 @@ from storage.team_custody_repository import (
 )
 from team_services.person_steering import PersonSteeringService, refusal_notice_id
 from team_services.process import mid_turn_steering_settings, team_operations
-from team_services.task_activity import ACCESS_REQUESTS_BLOCKER
+from runtime_settings.task_blocker_rules import ACCESS_REQUESTS_BLOCKER
 from team_services.tasks import (
     STEER_FEATURE_OFF,
     STEER_FILE_REFUSED,
@@ -479,7 +479,7 @@ def test_tasks_steer_refusals_retries_and_feature_off(backend: str, tmp_path: Pa
             assert len(_outbox_entries(env["outbox_repo"], "task.steer")) == 2
 
             # The holder changed between the check and the store: not_started, nothing stored.
-            from team_services.outcomes import CommandOnce
+            from storage.command_outcomes import CommandOnce
 
             row = repo.get(TEAM, "root_files")
             assert row is not None and row.state == STATE_CLAIMED
@@ -1131,7 +1131,7 @@ def test_f14_accept_person_steer_rejects_stopping_task_and_concurrent_duplicate_
 ) -> None:
     """F14 / COR-6 / CON-6 / COR-7 / DOC-8: stop_requested rejected under lock; concurrent duplicate returns duplicate=True."""
 
-    from team_services.outcomes import CommandOnce
+    from storage.command_outcomes import CommandOnce
 
     with backend_storage(backend, tmp_path) as storage:
         env = _setup_env(storage, tmp_path)
@@ -1468,7 +1468,7 @@ def test_f15_early_person_as_is_task_steer_defers_instead_of_buffering(tmp_path:
         Protocol1ControlCoordinator,
     )
     from custom_agents.task_manager import TaskManager
-    from protocol1_durable.durable_receiver import DeferDelivery
+    from storage.protocol1_durable_types import DeferDelivery
 
     manager = TaskManager(db_path=str(tmp_path / "f15.db"))
     manager.set_owner_identity("lead_1", "TeamArchitect", TEAM, "TeamArchitect")
@@ -1539,7 +1539,7 @@ def test_item1_admit_request_buffered_steer_replay_handles_defer_delivery_and_pr
     )
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType
-    from protocol1_durable.durable_receiver import DeferDelivery
+    from storage.protocol1_durable_types import DeferDelivery
     from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
     from tests.test_turn_action_outbox import _make_agent as _make_outbox_agent
 

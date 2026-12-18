@@ -12,25 +12,27 @@ import pytest
 from custom_agents import paused_wait_resume
 from custom_agents.agent_runtime_state import AgentTurnExecutionState
 from custom_agents.task_human_interaction_blockers import (
+    clear_answer_marks,
+    clear_answered_blocker,
+    clear_human_interaction_blocker,
+    get_human_interaction_blocker,
+    mark_answer_held,
+    record_human_interaction_blocker,
+    remove_answer_mark,
+)
+from runtime_settings.task_blocker_rules import (
     ACCESS_REQUEST_BLOCKER,
     ANSWER_HELD_AT_KEY,
     ANSWER_HELD_BY_KEY,
     SETUP_RUN_BLOCKER,
     TIMED_WAIT_BLOCKER,
     answer_held,
-    clear_answer_marks,
-    clear_answered_blocker,
-    clear_human_interaction_blocker,
-    get_human_interaction_blocker,
     is_setup_run_blocker,
     is_timed_wait_blocker,
     is_wait_blocker,
-    mark_answer_held,
-    record_human_interaction_blocker,
-    remove_answer_mark,
 )
 from custom_agents.task_manager import TaskManager
-from custom_agents.timed_waits import TIMED_WAIT_RESPONSE_KIND
+from runtime_settings.timed_wait_rules import TIMED_WAIT_RESPONSE_KIND
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.enums import (
@@ -613,7 +615,7 @@ async def test_c15_failed_live_clear_unmarks_record_so_next_pass_resumes_once(
     from unittest.mock import AsyncMock
 
     from custom_agents import task_steering_runtime, timed_wait_runtime
-    from custom_agents import timed_waits as timed_waits_rules
+    from runtime_settings import timed_wait_rules as timed_waits_rules
     from custom_tools.tool_stop import ToolStop
 
     base = datetime(2026, 11, 26, 6, 0, 0, tzinfo=timezone.utc)

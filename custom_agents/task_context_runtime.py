@@ -160,7 +160,7 @@ def _system_schedule_owner(agent: Any, schedule_id: str | None, *, task_id: str)
     """The system-managed schedule the verified context names and its stored owner, or None (logged)."""
 
     from storage.schedule_permits import is_system_managed_schedule
-    from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
+    from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 
     store = agent.stores.schedule_store
     schedule = store.get_scheduled_message(schedule_id) if store is not None and schedule_id else None

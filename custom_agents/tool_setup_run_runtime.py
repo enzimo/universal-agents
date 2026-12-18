@@ -105,13 +105,11 @@ from custom_agents.paused_wait_resume import (
 )
 from custom_agents.task_custody import holds_task_custody
 from custom_agents.task_human_interaction_blockers import (
-    SETUP_RUN_BLOCKER,
-    answer_held,
     get_human_interaction_blocker,
-    is_setup_run_blocker,
     record_human_interaction_blocker,
     remove_answer_mark,
 )
+from runtime_settings.task_blocker_rules import SETUP_RUN_BLOCKER, answer_held, is_setup_run_blocker
 from custom_messages.records.tool_setup_runs import (
     ACCESS_REQUESTED_CODE,
     FAILED,

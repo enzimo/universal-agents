@@ -72,7 +72,7 @@ from custom_agents.agent_runtime_state import (
     AgentWorkerPoolState,
 )
 from custom_agents.delegated_work_runtime import send_task_claim
-from custom_agents.heartbeat_store import is_heartbeat_launcher
+from access_control.schedule_ownership import is_heartbeat_launcher
 from custom_agents.relayed_task_controls import RELAYED_HANDLERS
 from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
 from custom_agents.schedule_store import (

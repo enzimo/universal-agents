@@ -62,7 +62,7 @@ class Relays:
         return {kind: self.handle for kind in RELAYED_KINDS}
 
     def family(self) -> Any:
-        from team_services.service import OperationFamily
+        from storage.protocol1_durable_types import OperationFamily
 
         return OperationFamily(self.handlers(), side_by_side=frozenset(RELAYED_KINDS))
 

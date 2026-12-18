@@ -54,7 +54,7 @@ from custom_messages.contracts.worker_handback_v1 import (
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.values import parse_timestamp
-from protocol1_durable.durable_receiver import DeliveryRefused
+from storage.protocol1_durable_types import DeliveryRefused
 from id_generation import new_id
 from storage.agent_launch_repository import AgentLaunchRepository
 from storage.team_custody_repository import SCHEDULE_OCCURRENCE_REQUESTER, STATE_HANDED_BACK
@@ -905,7 +905,7 @@ async def _process_safely(
     *,
     delegated_already_requeued: bool = False,
 ) -> None:
-    from protocol1_durable.durable_receiver import DeferDelivery
+    from storage.protocol1_durable_types import DeferDelivery
 
     async with _handback_lock(agent, handback.handback_id):
         try:

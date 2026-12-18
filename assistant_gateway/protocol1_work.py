@@ -167,20 +167,15 @@ from custom_transport.protocol1.blobs import (
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from protocol1_durable.durable_outbox import (
     ExpiredCallback,
-    IdempotentOutboxEntry,
     OUTBOX_BACKOFF_SECONDS,
     Protocol1DurableOutbox,
     PublishAttemptResult,
     jetstream_for_host,
     sign_durable_frame,
 )
-from protocol1_durable.durable_receiver import (
-    DeliveryRefusalReason,
-    DeliveryRefused,
-    DurableConsumerSpec,
-    DurableDelivery,
-    Protocol1DurableReceiver,
-)
+from storage.protocol1_durable_types import IdempotentOutboxEntry
+from protocol1_durable.durable_receiver import DurableConsumerSpec, Protocol1DurableReceiver
+from storage.protocol1_durable_types import DeliveryRefusalReason, DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.knowledge_blobs import BlobStore
 from custom_transport.protocol1.live import ServiceUnavailable, utc_now

@@ -125,7 +125,7 @@ from custom_transport.protocol1.authority_tokens import (
 )
 from custom_transport.protocol1.live import NO_ANSWER_IN_TIME, ServiceUnavailable
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
+from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.delegated_task_repository import DELEGATED_FAILED, DelegatedTaskRepository

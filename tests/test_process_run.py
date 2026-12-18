@@ -30,7 +30,7 @@ from runtime_hosting.process_run import (
     process_start_ticks,
     recorded_process_state,
 )
-from ua_kernel.ssh_network import PROCESS_RUN_ID_ENV
+from ua_kernel.execution_constants import PROCESS_RUN_ID_ENV
 
 ROOT = Path(__file__).resolve().parents[1]
 GONE, ALIVE, UNKNOWN = (

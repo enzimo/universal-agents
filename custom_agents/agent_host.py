@@ -1174,9 +1174,9 @@ class AgentProcessHost:
             tracker.on_change(self._wake_partitions)
             self._spawn(lambda: tracker.run(stop), "partition_watch")
             self._spawn(lambda: self._partition_coordinator(stop), "partition_coordinator")
-            from custom_agents._ports import OBSERVATION_TELEMETRY_PORT
+            from custom_agents._ports import TEAM_VIEW_READER_FACTORY_PORT
 
-            reader = self.team_view_reader = OBSERVATION_TELEMETRY_PORT.require().create_team_view_reader(
+            reader = self.team_view_reader = TEAM_VIEW_READER_FACTORY_PORT.require().create_team_view_reader(
                 self.team, logger=self.logger
             )
             self._spawn(lambda: reader.run(self.host, stop), "team_view_reader")

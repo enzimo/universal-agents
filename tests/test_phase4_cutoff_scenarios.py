@@ -81,11 +81,8 @@ from custom_messages.wire.trust import sign_state
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.live import build_frame
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox
-from protocol1_durable.durable_receiver import (
-    DurableConsumerSpec,
-    DurableDelivery,
-    Protocol1DurableReceiver,
-)
+from protocol1_durable.durable_receiver import DurableConsumerSpec, Protocol1DurableReceiver
+from storage.protocol1_durable_types import DurableDelivery
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.delegated_task_repository import DelegatedTaskRepository
 from storage.protocol1_durable_repository import (
@@ -1536,7 +1533,7 @@ def test_c38_deferred_control_frame_releases_barrier_steady_traffic_and_rotation
         NatsTransportConfig,
         _ConnectionLifecycle,
     )
-    from protocol1_durable.durable_receiver import DeferDelivery
+    from storage.protocol1_durable_types import DeferDelivery
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path, clock)

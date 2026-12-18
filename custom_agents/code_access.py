@@ -97,7 +97,7 @@ from custom_messages.contracts.access_v2 import (
     TargetKind,
     TargetRefV1,
 )
-from ua_kernel.ssh_network import PROCESS_RUN_ID_ENV
+from ua_kernel.execution_constants import PROCESS_RUN_ID_ENV
 from ua_kernel.instance_layout import WorkspaceScope
 
 logger = logging.getLogger(__name__)

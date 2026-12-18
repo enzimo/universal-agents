@@ -51,7 +51,7 @@ from functools import partial
 from typing import Any, Literal
 
 from ua_kernel.identity_defaults import ISSUER_SCHEDULER
-from custom_agents import timed_waits as timed_waits_rules
+from runtime_settings import timed_wait_rules as timed_waits_rules
 from custom_agents.liveness_observation import MAX_SCHEDULER_SLEEP_SECONDS
 from custom_agents.task_terminalization_runtime import terminalized_despite_error
 from custom_agents.paused_wait_resume import (
@@ -64,15 +64,17 @@ from custom_agents.paused_wait_resume import (
 )
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.task_human_interaction_blockers import (
-    TIMED_WAIT_BLOCKER,
-    answer_held,
     get_human_interaction_blocker,
-    is_timed_wait_blocker,
     record_human_interaction_blocker,
     remove_answer_mark,
 )
+from runtime_settings.task_blocker_rules import (
+    TIMED_WAIT_BLOCKER,
+    answer_held,
+    is_timed_wait_blocker,
+)
 from custom_agents.task_state_transitions import record_blocker_with_history
-from custom_agents.timed_waits import (
+from runtime_settings.timed_wait_rules import (
     TIMED_WAIT_ENDED_EVENT,
     TIMED_WAIT_REFUSED_RESPONSE_KIND,
     TIMED_WAIT_RESPONSE_KIND,

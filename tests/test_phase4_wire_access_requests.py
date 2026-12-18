@@ -465,7 +465,7 @@ async def test_team_access_request_service_waiting_hand_down_already_held_refuse
     from custom_messages.wire.frame import body_model
     from custom_messages.wire.refusals import FrameRefused
     from protocol1_durable.durable_outbox import Protocol1DurableOutbox
-    from protocol1_durable.durable_receiver import DeliveryRefused
+    from storage.protocol1_durable_types import DeliveryRefused
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
     from storage.team_custody_repository import TeamCustodyRepository
@@ -792,7 +792,7 @@ async def test_gateway_access_review_wire_and_poll_c04_dedup(tmp_path: Path) -> 
     from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
     from custom_messages.contracts.access_v2 import AccessLevel
     from protocol1_durable.durable_outbox import Protocol1DurableOutbox
-    from protocol1_durable.durable_receiver import DeliveryRefused
+    from storage.protocol1_durable_types import DeliveryRefused
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
     from tests.test_protocol1_trust_kernel import example_identity

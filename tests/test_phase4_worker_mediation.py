@@ -852,7 +852,7 @@ async def test_relay_worker_question_to_person_routes_strictly_to_person_and_ret
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from custom_agents.label_intent import LabelIntentError
-    from protocol1_durable.durable_receiver import DeliveryRefused
+    from storage.protocol1_durable_types import DeliveryRefused
 
     db_path = tmp_path / "lead_relay.db"
     root_tid, worker_tid, worker_qid = "task-root-relay-1", "task-sub-relay-1", "q-worker-relay-1"

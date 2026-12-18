@@ -163,7 +163,7 @@ def _require_own_schedule(agent: Any, person_id: str) -> None:
     """
 
     from custom_agents.access_runtime import verified_task_context
-    from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
+    from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 
     context = verified_task_context(agent)
     schedule_id = getattr(context, "schedule_id", None) if context is not None else None

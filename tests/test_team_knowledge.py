@@ -48,7 +48,7 @@ from storage.knowledge_repository import create_knowledge_repository
 from storage.pinned_memory_repository import create_pinned_memory_repository
 from storage.operation_outcomes import is_receipt
 from team_services.blobs import BlobOperations, BlobService
-from team_services.outcomes import AnswerUnknown
+from storage.command_outcomes import AnswerUnknown
 from team_services.knowledge import (
     KNOWLEDGE_KINDS,
     KnowledgeOperations,
@@ -814,7 +814,7 @@ async def test_a_refused_change_stays_refused_when_repeated(team: Team) -> None:
 
 @pytest.mark.asyncio
 async def test_a_change_whose_reply_cannot_be_built_is_answered_as_unknown(tmp_path: Path, caplog) -> None:
-    """The change is made, so the request is never answered as refused (team_services.outcomes)."""
+    """The change is made, so the request is never answered as refused (storage.command_outcomes)."""
 
     team = Team(tmp_path, knowledge=LONG_PAGES)
     await team.write("alice", title="Runbook", body="Check the workers.")

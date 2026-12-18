@@ -73,11 +73,7 @@ from custom_transport.protocol1.blobs import sha256_unpadded
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.live import LiveHost
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from protocol1_durable.durable_receiver import (
-    DeferDelivery,
-    DeliveryRefused,
-    DurableDelivery,
-)
+from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused, DurableDelivery
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.delegated_task_repository import (
     DELEGATED_FAILED,

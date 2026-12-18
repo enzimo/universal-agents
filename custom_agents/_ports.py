@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 from ua_kernel.port_slot import PortSlot
-from ua_kernel.ports.conversation import ConversationTurnPort
+from ua_kernel.ports.conversation import (
+    ConversationAttachmentsPort,
+    ConversationFinalizePort,
+    HistoryCleanupPort,
+)
 from ua_kernel.ports.credentials import BrokerCredentialMetadataPort
 from ua_kernel.ports.errors import ProcessKind
 from ua_kernel.ports.folder_sandbox import FolderPolicyPort, SandboxWorkspaceIOPort
 from ua_kernel.ports.gateway_attachments import GatewayAttachmentReaderPort
 from ua_kernel.ports.model_runtime import ModelRuntimeRefreshPort
-from ua_kernel.ports.observation import ObservationTelemetryPort
+from ua_kernel.ports.observation import (
+    ContextDumpMaintenancePort,
+    RuntimeTracingPort,
+    TeamViewReaderFactoryPort,
+    TurnCallbackFactoryPort,
+)
 from ua_kernel.ports.protocol1_hooks import (
     Protocol1AccessDecisionPort,
     Protocol1RecoveryHooksPort,
@@ -369,8 +378,8 @@ BROKER_CREDENTIAL_METADATA_PORT: PortSlot[BrokerCredentialMetadataPort] = PortSl
     ),
 )
 
-OBSERVATION_TELEMETRY_PORT: PortSlot[ObservationTelemetryPort] = PortSlot(
-    "custom_agents.observation_telemetry",
+RUNTIME_TRACING_PORT: PortSlot[RuntimeTracingPort] = PortSlot(
+    "custom_agents.runtime_tracing",
     required_for=frozenset(
         {
             ProcessKind.ADAPTER_HOST,
@@ -388,8 +397,103 @@ OBSERVATION_TELEMETRY_PORT: PortSlot[ObservationTelemetryPort] = PortSlot(
     ),
 )
 
-CONVERSATION_TURN_PORT: PortSlot[ConversationTurnPort] = PortSlot(
-    "custom_agents.conversation_turn",
+CONTEXT_DUMP_MAINTENANCE_PORT: PortSlot[ContextDumpMaintenancePort] = PortSlot(
+    "custom_agents.context_dump_maintenance",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
+TURN_CALLBACK_FACTORY_PORT: PortSlot[TurnCallbackFactoryPort] = PortSlot(
+    "custom_agents.turn_callback_factory",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
+TEAM_VIEW_READER_FACTORY_PORT: PortSlot[TeamViewReaderFactoryPort] = PortSlot(
+    "custom_agents.team_view_reader_factory",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
+CONVERSATION_ATTACHMENTS_PORT: PortSlot[ConversationAttachmentsPort] = PortSlot(
+    "custom_agents.conversation_attachments",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
+CONVERSATION_FINALIZE_PORT: PortSlot[ConversationFinalizePort] = PortSlot(
+    "custom_agents.conversation_finalize",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
+HISTORY_CLEANUP_PORT: PortSlot[HistoryCleanupPort] = PortSlot(
+    "custom_agents.history_cleanup",
     required_for=frozenset(
         {
             ProcessKind.ADAPTER_HOST,
@@ -409,23 +513,28 @@ CONVERSATION_TURN_PORT: PortSlot[ConversationTurnPort] = PortSlot(
 
 __all__ = [
     "BROKER_CREDENTIAL_METADATA_PORT",
-    "CONVERSATION_TURN_PORT",
+    "CONTEXT_DUMP_MAINTENANCE_PORT",
+    "CONVERSATION_ATTACHMENTS_PORT",
+    "CONVERSATION_FINALIZE_PORT",
     "FOLDER_POLICY_PORT",
     "GATEWAY_ATTACHMENT_READER_PORT",
+    "HISTORY_CLEANUP_PORT",
     "KNOWLEDGE_TOOL_PROVIDER_PORT",
     "MODEL_RUNTIME_REFRESH_PORT",
-    "OBSERVATION_TELEMETRY_PORT",
     "PROTOCOL1_ACCESS_DECISION_PORT",
     "PROTOCOL1_RECOVERY_HOOKS_PORT",
     "PROTOCOL1_TASK_STEERING_PORT",
     "PROTOCOL1_TASK_STOP_PORT",
     "PROTOCOL1_TOOL_SETUP_EXPIRY_PORT",
     "PROTOCOL1_WORK_HOOKS_PORT",
+    "RUNTIME_TRACING_PORT",
     "SANDBOX_WORKSPACE_IO_PORT",
     "TEAM_IMPORT_REVIEW_CLEANUP_PORT",
+    "TEAM_VIEW_READER_FACTORY_PORT",
     "TOOL_CALL_SCOPE_PORT",
     "TOOL_CATALOG_PORT",
     "TOOL_STOP_PORT",
+    "TURN_CALLBACK_FACTORY_PORT",
     "TURN_CONTEXT_PORT",
     "WORKSPACE_SCOPE_PORT",
 ]

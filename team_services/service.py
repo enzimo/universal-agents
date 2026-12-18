@@ -12,35 +12,12 @@ while the team services serve, which runs with theirs (``team_services.process``
 
 from __future__ import annotations
 
-import asyncio
-from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Coroutine, Iterable, Mapping, Optional
+from typing import Any, Iterable
 
 from custom_messages.wire.frame import VerifiedFrame
 from custom_transport.protocol1.live import Unsupported
+from storage.protocol1_durable_types import BackgroundRunner, Handler, OperationFamily, Upkeep
 from team_services.sessions import SessionService
-
-
-Handler = Callable[[VerifiedFrame], Awaitable[dict[str, Any]]]
-Upkeep = Callable[[], Awaitable[None]]
-BackgroundRunner = Callable[[asyncio.Event], Coroutine[Any, Any, None]]
-
-
-@dataclass(frozen=True)
-class OperationFamily:
-    """One family of people's commands: its handlers, the kinds that run side by side, and its upkeep."""
-
-    handlers: Mapping[str, Handler]
-    side_by_side: frozenset[str] = field(default_factory=frozenset)
-    upkeep: Optional[Upkeep] = None
-    # Called by the process after requests drain, before its connection closes.
-    close: Optional[Callable[[], None]] = None
-    # Called by the process after acquiring the team lock and before serving svc.team.
-    prepare: Optional[Upkeep] = None
-    # Long-running background task started once serving and cancelled immediately on LockLost or stop.
-    run: Optional[BackgroundRunner] = None
-    # Which protocol 1 service address serves these handlers ("svc.team" or "svc.scheduler").
-    address: str = "svc.team"
 
 
 class TeamServices:

@@ -2095,7 +2095,7 @@ slot. Every path that runs a turn (the queue, a turn resumed after a sign-in or
 access decision, a resume with a directive) therefore ends a failed turn
 through `custom_agents.turn_failure_runtime`, and so does the outbox's retry
 of an interrupted batch when an action is refused for good
-(`custom_agents.turn_action_refusal`). A turn whose final answer the runtime
+(`ua_kernel.turn_errors`). A turn whose final answer the runtime
 held back returns a request naming its own task; the end-of-turn handling
 (`task_message_runtime._keep_held_answer_state`) leaves the task in the state
 its hold saved (waiting for delegated work, a question or a runtime plan;

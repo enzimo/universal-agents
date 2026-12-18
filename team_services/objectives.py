@@ -108,7 +108,7 @@ from storage.schedule_permits import (
     build_schedule_mutation_permit,
     is_system_managed_schedule,
 )
-from custom_agents.person_schedule_controls import schedule_owned_by
+from access_control.schedule_ownership import schedule_owned_by
 from storage.durable_owner_scope_repository import DurableOwnerScopeRepository
 from storage.heartbeat_changes import HeartbeatWriter
 from storage.objective_changes import ObjectiveWriter
@@ -117,16 +117,16 @@ from storage.schedule_changes import ScheduleWriter
 from storage.objective_work_repository import ObjectiveWorkRepository
 from storage.plan_repository import PlanRepository
 from storage.team_custody_repository import TeamCustodyRepository
-from team_services.outcomes import CommandOnce
+from storage.command_outcomes import CommandOnce
 from team_services.people import (
     CommandPerson,
     ROOT_TASK_BINDING,
     command_person,
 )
-from team_services.service import OperationFamily
+from storage.protocol1_durable_types import OperationFamily
 from team_services.tasks import TeamTaskStopper
 from team_services.team_view import TeamViewWriter
-from team_services.wire_helpers import (
+from custom_messages.wire_helpers import (
     AGENT_TYPE_RE as _AGENT_TYPE_RE,
     RECORD_ID_RE as _RECORD_ID_RE,
     message_reply as _message_reply,

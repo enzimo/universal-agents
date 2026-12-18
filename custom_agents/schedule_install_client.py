@@ -24,9 +24,9 @@ from custom_agents.schedule_store import (
     SCHEDULE_INSTALLED,
     SCHEDULE_REPLACED,
     ScheduleWriteConflict,
-    owner_canonical_user_id_for_schedule,
     schedule_record_digest,
 )
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.enums import ChangeRefusal, ScheduleManagementClass
 from custom_messages.wire.encoding import format_timestamp

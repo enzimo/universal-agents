@@ -14,10 +14,8 @@ from custom_agents.internal_improvement_runtime import (
     prepare_internal_improvement_schedule_for_manager,
 )
 from custom_agents.manager_bootstrap_runtime import run_manager_bootstrap
-from custom_agents.schedule_store import (
-    ScheduleStore,
-    owner_canonical_user_id_for_schedule,
-)
+from custom_agents.schedule_store import ScheduleStore
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_agents.task_operation_runtime import TaskOperationRuntime
 from custom_messages.contracts.runtime_v1 import (
     INTERNAL_IMPROVEMENT_AGENT_TYPE,

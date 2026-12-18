@@ -48,7 +48,7 @@ from custom_agents.task_terminalization_runtime import (
     run_fail_task,
     valid_custody_token,
 )
-from custom_agents._ports import CONVERSATION_TURN_PORT
+from custom_agents._ports import CONVERSATION_FINALIZE_PORT
 from custom_agents.model_failover_runtime import ProviderFailoverRequeued
 from custom_agents.model_keys import tell_administrators_about_key_problem
 from custom_agents.pending_work_runtime import schedule_pending_work
@@ -165,7 +165,7 @@ def _log_turn_failure(agent: Any, task_id: str, error: Exception) -> None:
             agent.id, task_id, error.waits, error.limit,
         )
     elif isinstance(error, TurnActionRefused):
-        # The refusing code logged its own event with its ids (custom_agents.turn_action_refusal).
+        # The refusing code logged its own event with its ids (ua_kernel.turn_errors).
         logger.warning(
             "[%s] A refused action ended its task. event=turn_action_refused task_id=%s error_type=%s outcome=failed",
             agent.id, task_id, type(error).__name__,
@@ -238,7 +238,7 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
             # Either another agent took the task over or it was already terminalized
             # concurrently (e.g. cancelled/completed): do not finalize or reply twice.
             return
-        await CONVERSATION_TURN_PORT.require().finalize_conversation_turn(
+        await CONVERSATION_FINALIZE_PORT.require().finalize_conversation_turn(
             conversation_store=agent.stores.conversation_store,
             conversation_compactor=agent.stores.conversation_compactor,
             conversation_artifact_offloader=agent.stores.conversation_artifact_offloader,

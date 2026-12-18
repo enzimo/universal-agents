@@ -13,7 +13,7 @@ from custom_tools.non_interactive_shell import (
 from custom_agents.code_access import REASON_NO_AGENT, embedded_commands
 from custom_tools.path_policy import WORKSPACE_PATH_DENIED
 from ua_kernel.ports.folder_sandbox import PathPolicyError
-from ua_kernel.ssh_network import PROCESS_RUN_ID_ENV
+from ua_kernel.execution_constants import PROCESS_RUN_ID_ENV
 from tests.task_work_support import set_agent_ref
 from ua_kernel.instance_layout import InstanceLayout
 from custom_tools.shell_execution import (

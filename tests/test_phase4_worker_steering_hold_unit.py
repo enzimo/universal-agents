@@ -53,7 +53,7 @@ from custom_messages.enums import (
 from custom_messages.wire.encoding import format_timestamp
 from custom_tools.runtime_context import task_work
 from default_values import MAX_STEERING_HOLD_SECONDS
-from protocol1_durable.durable_receiver import DeliveryRefused
+from storage.protocol1_durable_types import DeliveryRefused
 
 
 class _DummyOutput(BaseModel):

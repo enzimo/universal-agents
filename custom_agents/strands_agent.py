@@ -4046,7 +4046,7 @@ class UniversalAgent(BaseModel):
                 )
             return True
         except TurnActionRefused as refused:
-            # A refused action (a repeated final answer, custom_agents.turn_action_refusal)
+            # A refused action (a repeated final answer, ua_kernel.turn_errors)
             # ends its task here as in a turn: re-raised, it left the task RETRYING
             # with the main slot held, and nobody was told.
             if lease is not None:

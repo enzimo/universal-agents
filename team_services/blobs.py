@@ -70,7 +70,7 @@ from storage.blob_index_repository import (
 )
 from storage.config import StorageSettings
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
-from team_services.service import OperationFamily
+from storage.protocol1_durable_types import OperationFamily
 
 LEAD_HOST_ROLE = "lead_host"
 BLOB_KINDS = ("blobs.register",)

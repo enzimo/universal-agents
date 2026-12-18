@@ -26,7 +26,7 @@ from storage.schedule_permits import (
     build_schedule_mutation_permit,
     schedule_control_state_digest,
 )
-from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
 from custom_messages.contracts.schedule_worker_v1 import (
     ScheduleWorkerBindingV1,

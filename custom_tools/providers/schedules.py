@@ -64,9 +64,9 @@ from custom_agents.schedule_store import (
     OwnerGuard,
     ScheduleStore,
     ScheduleWriteConflict,
-    owner_canonical_user_id_for_schedule,
     schedule_record_digest,
 )
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_agents.system_schedule_changes import STATUS_APPROVAL_REQUIRED, change_schedule
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import (

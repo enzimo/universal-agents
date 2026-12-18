@@ -56,10 +56,8 @@ from custom_agents.control_runtime import (
 )
 from custom_agents.pending_work_runtime import start_owned_task
 from custom_agents.sdk.strands.turn_tool_stop import ANSWERED_TASK_FINISHED_REASON, HANDBACK_REASON
-from custom_agents.task_human_interaction_blockers import (
-    get_human_interaction_blocker,
-    is_timed_wait_blocker,
-)
+from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
+from runtime_settings.task_blocker_rules import is_timed_wait_blocker
 from custom_agents.task_records import TaskInfo
 from custom_agents.task_steering_runtime import discard_task_steering_state
 from custom_agents.task_terminalization_runtime import (

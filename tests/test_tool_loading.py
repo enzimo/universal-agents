@@ -434,11 +434,11 @@ def test_c09_direct_index_call_wait_pauses_resumes_once_and_records_wait_in_ledg
 ) -> None:
     from datetime import datetime, timedelta, timezone
     from strands import Agent
-    from custom_agents import timed_waits as timed_waits_rules
+    from runtime_settings import timed_wait_rules as timed_waits_rules
     from custom_agents.access_runtime import AccessDecisionHook
     from custom_agents.task_manager import TaskManager
     from custom_agents.timed_wait_runtime import stage_timed_wait
-    from custom_agents.timed_waits import (
+    from runtime_settings.timed_wait_rules import (
         TIMED_WAIT_KIND,
         TIMED_WAIT_RESPONSE_KIND,
         WAIT_TOOL_NAME,

@@ -64,8 +64,8 @@ from custom_messages.wire.frame import AUTHORITY_AT, VerifiedFrame
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
 from custom_messages.wire.partitions import agent_partition
 from custom_messages.wire.refusals import FrameRefused
-from protocol1_durable.durable_outbox import Protocol1DurableOutbox
-from protocol1_durable.durable_receiver import DeferDelivery, DurableDelivery
+from storage.protocol1_durable_types import DurableOutboxHandle
+from storage.protocol1_durable_types import DeferDelivery, DurableDelivery
 from storage.access_repository import AccessRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
 from storage.team_custody_repository import (
@@ -74,13 +74,9 @@ from storage.team_custody_repository import (
     STATE_QUEUED,
     TeamCustodyRepository,
 )
-from team_services.ledger_facts import (
-    TeamLedgerFactPublisher,
-    access_decided_fact,
-    normalize_fact_id,
-)
+from storage.ledger_facts import TeamLedgerFactPublisher, access_decided_fact, normalize_fact_id
 from team_services.people import GATEWAY_ROLE
-from team_services.wire_helpers import valid_agent_id, valid_record_id
+from custom_messages.wire_helpers import valid_agent_id, valid_record_id
 from custom_messages.wire_text import utc
 
 _LOGGER = logging.getLogger(__name__)
@@ -297,7 +293,7 @@ class TeamAccessDecisionService:
         access_repository: AccessRepository,
         people: PeopleDirectory,
         custody_repository: TeamCustodyRepository,
-        outbox_fn: Callable[[], Optional[Protocol1DurableOutbox]],
+        outbox_fn: Callable[[], Optional[DurableOutboxHandle]],
         installation_fn: Callable[[], Optional[str]],
         replay_ledger: Protocol1ReplayLedger,
         change_reviews: Optional[Any] = None,
@@ -534,7 +530,7 @@ class TeamAccessDecisionService:
         self,
         delivery: DurableDelivery,
         *,
-        outbox: Protocol1DurableOutbox,
+        outbox: DurableOutboxHandle,
         installation: str,
         request_id: str,
         task_id: str,
@@ -601,7 +597,7 @@ class TeamAccessDecisionService:
 
     def _extract_refused_decision_context(
         self,
-        outbox: Protocol1DurableOutbox,
+        outbox: DurableOutboxHandle,
         *,
         refused_message_id: str,
         sender_agent_id: str,

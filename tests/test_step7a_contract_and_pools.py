@@ -35,12 +35,8 @@ from custom_messages.wire.queues import (
 from custom_messages.wire.trust import sign_state
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from protocol1_durable.durable_outbox import sign_durable_frame
-from protocol1_durable.durable_receiver import (
-    DeferDelivery,
-    DurableConsumerSpec,
-    DurableDelivery,
-    Protocol1DurableReceiver,
-)
+from protocol1_durable.durable_receiver import DurableConsumerSpec, Protocol1DurableReceiver
+from storage.protocol1_durable_types import DeferDelivery, DurableDelivery
 from installation_authority.expected_hosts import ExpectedHost
 from installation_authority.queues import QueueTopology
 from installation_authority.service import InstallationAuthority

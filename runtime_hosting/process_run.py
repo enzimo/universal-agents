@@ -49,7 +49,7 @@ from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
-from ua_kernel.ssh_network import PROCESS_RUN_ID_ENV
+from ua_kernel.execution_constants import PROCESS_RUN_ID_ENV
 
 logger = logging.getLogger(__name__)
 

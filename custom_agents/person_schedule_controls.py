@@ -20,33 +20,19 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from access_control.ownership import PRIVATE_READ, RESOURCE_SCHEDULE, private_access
+from access_control.ownership import PRIVATE_READ
 from storage.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
     ScheduleMutationPermit,
     build_schedule_mutation_permit,
 )
-from custom_agents.schedule_store import ScheduleStore, owner_canonical_user_id_for_schedule
+from custom_agents.schedule_store import ScheduleStore
 from custom_messages.contracts.schedule_v1 import ScheduledMessage, ScheduleWorkerAssignmentV1
 from storage.operation_outcomes import CommandOutcome
 from storage.schedule_changes import ScheduleWriter
 
 SCHEDULE_ACTIONS = ("pause", "resume", "disable", "remove")
-
-
-def schedule_owned_by(schedule: Any, *, person_id: str, action: str) -> bool:
-    """Whether the person owns the schedule for this action (a missing schedule is nobody's)."""
-
-    if schedule is None:
-        return False
-    return private_access(
-        person_id=person_id,
-        owner_id=owner_canonical_user_id_for_schedule(schedule),
-        resource_type=RESOURCE_SCHEDULE,
-        resource_id=schedule.schedule_id,
-        action=action,
-    ).allowed
 
 
 def person_schedule_permit(
@@ -163,6 +149,5 @@ __all__ = [
     "SCHEDULE_ACTIONS",
     "apply_person_schedule_change",
     "person_schedule_permit",
-    "schedule_owned_by",
     "schedule_worker_assignment",
 ]

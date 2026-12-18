@@ -90,8 +90,8 @@ from storage.pinned_memory_repository import (
     PinnedMemoryWriteResult,
 )
 from team_services.people import CommandPerson, command_person
-from team_services.service import OperationFamily
-from team_services.wire_helpers import record_busy_reply
+from storage.protocol1_durable_types import OperationFamily
+from custom_messages.wire_helpers import record_busy_reply
 
 # The reply model of memory.show, which checks one carried fact.
 _FACT_REPLY = body_model("memory.show.reply")[0]

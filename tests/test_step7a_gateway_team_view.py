@@ -20,12 +20,8 @@ from custom_messages.wire.frame import Receiver
 from custom_messages.wire.kinds import PROTOCOL
 from custom_messages.wire.trust import sign_state
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox
-from protocol1_durable.durable_receiver import (
-    DeliveryRefused,
-    DurableConsumerSpec,
-    DurableDelivery,
-    Protocol1DurableReceiver,
-)
+from protocol1_durable.durable_receiver import DurableConsumerSpec, Protocol1DurableReceiver
+from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.state_records import rising_sequence
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.protocol1_replay_ledger import ReplayStatus

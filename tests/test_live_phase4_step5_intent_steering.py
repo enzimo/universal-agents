@@ -90,7 +90,7 @@ from storage.team_steering_sql import STEERING_STATE_WITH_LEAD
 from team_services.custody import TeamCustodyService
 from team_services.custody_operations import CustodyOperations
 from team_services.person_steering import PersonSteeringService
-from team_services.service import OperationFamily
+from storage.protocol1_durable_types import OperationFamily
 from team_services.steering_decisions import SteeringDecisionService
 from team_services.stream_withdrawal import StreamWithdrawalService
 from team_services.task_activity import TaskActivityReader

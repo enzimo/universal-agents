@@ -2690,7 +2690,7 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
 
         # C43: Protocol 1 deliveries (task.result, gateway task.answer, task.steer) raise DeferDelivery
         # in the bridge so they remain durable in JetStream while takeover is pending.
-        from protocol1_durable.durable_receiver import DeferDelivery
+        from storage.protocol1_durable_types import DeferDelivery
 
         answer_delivery = lead_to_worker_delivery(
             env,
@@ -3342,7 +3342,7 @@ def test_c43_probe_q_gateway_answer_defers_durably_across_second_restart_and_tas
 
     from custom_messages.contracts.task_v1 import TaskQuery
     from custom_messages.enums import ProgressState
-    from protocol1_durable.durable_receiver import DeferDelivery
+    from storage.protocol1_durable_types import DeferDelivery
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path / "c43_probe_q", clock)

@@ -63,7 +63,7 @@ from instance_upgrades.gateway_work import (
     _convert_worker_task_handbacks,
     _UpgradeContext,
 )
-from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused
+from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused
 from storage.delegated_task_repository import DelegatedTaskRepository
 from storage.protocol1_replay_ledger import ReplayStatus
 from storage.schedule_occurrences import (
@@ -2007,7 +2007,7 @@ def test_c27_misrouted_handback_on_worker_refuses_delivery_and_unauthorized_clos
         _close_handback_custody,
         handle_protocol1_task_handback,
     )
-    from protocol1_durable.durable_receiver import DeliveryRefused
+    from storage.protocol1_durable_types import DeliveryRefused
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path / "c27_misrouted", clock)

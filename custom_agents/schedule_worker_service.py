@@ -39,7 +39,7 @@ from custom_agents.schedule_readiness import (
     prepare_schedule_access,
 )
 from custom_agents.schedule_repair_guidance import KNOWN_CAPABILITY_BLOCKER
-from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from access_control.entities import schedule_subject
 from custom_messages.contracts.access_v2 import (
     AccessLevel,

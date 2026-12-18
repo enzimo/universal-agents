@@ -115,23 +115,19 @@ from ua_kernel.ports.tool_stop import ToolStopHandle
 from ua_kernel.turn_errors import TurnActionRefused
 from custom_agents.turn_failure_runtime import UnroutableTaskInterruptError, settle_failed_turn
 from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
-from custom_agents.shared_work_text import (
-    SHARED_WORK_WAIT_KIND,
-    SHARED_WORK_WAIT_RESPONSE_KIND,
-)
-from custom_agents.timed_waits import TIMED_WAIT_KIND, TIMED_WAIT_RESPONSE_KIND
+from ua_kernel.shared_work_text import SHARED_WORK_WAIT_KIND, SHARED_WORK_WAIT_RESPONSE_KIND
+from runtime_settings.timed_wait_rules import TIMED_WAIT_KIND, TIMED_WAIT_RESPONSE_KIND
 from custom_messages.contracts.task_v1 import entry_written_by_this_task
 from custom_messages.records.tool_setup_runs import (
     TOOL_SETUP_RUN_KIND,
     TOOL_SETUP_RUN_RESPONSE_KIND,
 )
 from custom_agents.task_human_interaction_blockers import (
-    ACCESS_REQUEST_BLOCKER,
-    CHANGE_REVIEW_BLOCKER,
     clear_answered_blocker,
     clear_human_interaction_blocker,
     record_human_interaction_blocker,
 )
+from runtime_settings.task_blocker_rules import ACCESS_REQUEST_BLOCKER, CHANGE_REVIEW_BLOCKER
 from custom_agents.task_state_transitions import clear_answered_blocker_with_resume_note
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.routing_v1 import (
@@ -1731,7 +1727,7 @@ def _task_steer_answer_channel(agent: Any, keep_files: ProtocolFilesKeeper, raw_
         task_info: Any = None,
         kept_now: Sequence[UserTaskAttachment] = (),
     ) -> None:
-        from protocol1_durable.durable_receiver import DeliveryRefused
+        from storage.protocol1_durable_types import DeliveryRefused
 
         _warn_files_kept_for_refused_message(agent, task_info, steering, kept_now)
         agent.logger.warning(
@@ -1770,7 +1766,7 @@ async def apply_person_task_steer(
 
     # Imported here: the gateway's command-line runs import this module and must not load
     # the protocol 1 wire models (tests/test_gateway_message_host.py).
-    from protocol1_durable.durable_receiver import DeliveryRefused
+    from storage.protocol1_durable_types import DeliveryRefused
 
     task_id = task_info.task.task_id
     text = (decoded.guidance_text or "").strip()

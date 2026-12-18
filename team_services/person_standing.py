@@ -33,14 +33,19 @@ from typing import Any, Optional
 
 from ua_kernel.person_roles import is_administrator
 from access_control.people_directory import PeopleDirectory
-from custom_agents.heartbeat_store import HeartbeatStore
+from ua_kernel.ports.team_services import (
+    HeartbeatStoreDepartureHandle,
+    PersonDepartureCleanupHandle,
+    PersonStandingObjectivesHandle,
+    PersonStandingStopperHandle,
+    ScheduleStoreLookupHandle,
+)
 from custom_agents.person_departure_runtime import (
     DepartureDependencies,
     DepartureSweep,
     settle_departed_people_with_deps,
     settle_person_with_deps,
 )
-from custom_agents.schedule_store import ScheduleStore
 from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1
 from custom_messages.contracts.control_v1 import PersonWorkOutcomeV1
 from custom_messages.wire.frame import VerifiedFrame, body_model
@@ -50,13 +55,10 @@ from storage.access_repository import AccessRepository
 from storage.objective_repository import ObjectiveRepository
 from storage.person_departure_repository import PersonDepartureLockTimeout, PersonDepartureRepository
 from storage.team_custody_repository import TeamCustodyRepository
-from team_services.dead_letters import TeamPersonDepartureService
-from team_services.objectives import ObjectiveOperations
-from team_services.outcomes import CommandOnce
+from storage.command_outcomes import CommandOnce
 from team_services.people import command_person
-from team_services.service import OperationFamily
-from team_services.tasks import TeamTaskStopper
-from team_services.wire_helpers import (
+from storage.protocol1_durable_types import OperationFamily
+from custom_messages.wire_helpers import (
     RECORD_ID_RE as _RECORD_ID_RE,
     message_reply as _message_reply,
 )
@@ -83,13 +85,13 @@ class PersonStandingOperations:
         team_id: str,
         people: PeopleDirectory,
         custody_repository: TeamCustodyRepository,
-        stopper: TeamTaskStopper,
-        objectives: ObjectiveOperations,
+        stopper: PersonStandingStopperHandle,
+        objectives: PersonStandingObjectivesHandle,
         objective_repository: ObjectiveRepository,
         departure_repository: PersonDepartureRepository,
-        schedule_store: ScheduleStore,
-        heartbeat_store: HeartbeatStore,
-        departure_service: Optional[TeamPersonDepartureService],
+        schedule_store: ScheduleStoreLookupHandle,
+        heartbeat_store: HeartbeatStoreDepartureHandle,
+        departure_service: Optional[PersonDepartureCleanupHandle],
         access_repository: AccessRepository,
         layout: Optional[InstanceLayout],
         security_layer_mode: str = "broker",

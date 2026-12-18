@@ -243,7 +243,7 @@ class _Export:
     )
 
     def schedules(self) -> list[str]:
-        from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
+        from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
         from ua_kernel.transfer.errors import TransferError
 
         store = _schedule_store(self.source.config)
@@ -644,7 +644,7 @@ def _plan_session(record: ScheduleTransferRecordV2, known: _Known) -> _Outcome:
 def _schedule_problem(schedule: "ScheduledMessage", known: _Known) -> str:
     """Why the schedule does not travel ("" when it does)."""
 
-    from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
+    from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
     from custom_messages.enums import SystemScheduleKind
 
     kind = schedule.effective_system_schedule_kind
@@ -668,7 +668,7 @@ def _schedule_problem(schedule: "ScheduledMessage", known: _Known) -> str:
 def _schedule_attention(
     schedule: "ScheduledMessage", entry: CarriedScheduleV2, known: _Known
 ) -> list[str]:
-    from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
+    from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 
     reasons = []
     owner = owner_canonical_user_id_for_schedule(schedule)
@@ -772,7 +772,7 @@ def _plan_heartbeat_item(record: ScheduleTransferRecordV2, known: _Known) -> _Ou
 def _plan_binding(record: ScheduleTransferRecordV2, known: _Known) -> _Outcome:
     from custom_agents.schedule_execution_identity import execution_digest
     from storage.schedule_permits import is_system_managed_schedule
-    from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
+    from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
     from custom_messages.contracts.schedule_worker_v1 import ScheduleWorkerBindingV1
 
     binding = ScheduleWorkerBindingV1.model_validate(record.document)

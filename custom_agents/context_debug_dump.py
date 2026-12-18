@@ -949,8 +949,6 @@ class ContextDebugDumpWriter:
 class ContextDebugDumpPlugin:
     """Context-engine plugin that owns context debug dump lifecycle calls."""
 
-    INVOCATION_CONTEXT_KEY = CONTEXT_DEBUG_DUMP_INVOCATION_KEY
-
     def __init__(
         self,
         *,
@@ -1105,7 +1103,7 @@ class ContextDebugDumpPlugin:
             return
         try:
             invocation_state = getattr(context, "invocation_state", None) or {}
-            invocation_metadata = invocation_state.get(self.INVOCATION_CONTEXT_KEY) or {}
+            invocation_metadata = invocation_state.get(CONTEXT_DEBUG_DUMP_INVOCATION_KEY) or {}
             key = (
                 str(invocation_metadata.get("task_id") or "no_task"),
                 str(invocation_metadata.get("correlation_id") or "no_corr"),

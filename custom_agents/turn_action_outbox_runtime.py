@@ -1040,7 +1040,7 @@ async def _schedule_turn_action_recovery(
         reason=f"Action {action_id} failed before later actions ran.",
     )
 
-    # Another attempt would meet the same refusal (custom_agents.turn_action_refusal or Layer 2 topology guard, C28).
+    # Another attempt would meet the same refusal (ua_kernel.turn_errors or Layer 2 topology guard, C28).
     # Short-label intent errors (C37) cannot succeed on blind automatic_retry either, so skip automatic_retry
     # and go directly into model recovery with ``valid_labels`` attached to ``failure_report``.
     from custom_agents.label_intent import LabelIntentError

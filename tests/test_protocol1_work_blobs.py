@@ -71,7 +71,7 @@ from custom_transport.protocol1.blobs import (
 )
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
 from custom_transport.protocol1.knowledge_blobs import TeamServicesBlobStore
-from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
+from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.access_repository import AccessRepository
 from storage.blob_index_repository import BlobIndexRepository

@@ -65,10 +65,10 @@ from custom_agents.schedule_store import (
     ScheduleStore,
     compute_next_fire_at,
     fill_cron_timezone,
-    owner_canonical_user_id_for_schedule,
     schedule_changed_since_read,
     schedule_record_digest,
 )
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_messages.contracts.schedule_v1 import ScheduledMessage, ScheduleTaskMemory
 from custom_messages.contracts.schedule_worker_v1 import (
     ScheduleCapabilityRequirementsV1,

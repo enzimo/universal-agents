@@ -1,4 +1,4 @@
-"""DPc lazy-delegating singleton adapters for DP6, DP8, and DP12 agent service ports (CP6a)."""
+"""DPc lazy-delegating singleton adapters for cohesive DP6, DP8, and DP12 agent service ports (CP6a, C48-C50)."""
 
 from __future__ import annotations
 
@@ -8,15 +8,31 @@ from collections.abc import Awaitable, Callable, Iterable
 from contextlib import AbstractContextManager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, TextIO, TypeGuard
 
 from custom_agents._ports import (
     BROKER_CREDENTIAL_METADATA_PORT,
-    CONVERSATION_TURN_PORT,
-    OBSERVATION_TELEMETRY_PORT,
+    CONTEXT_DUMP_MAINTENANCE_PORT,
+    CONVERSATION_ATTACHMENTS_PORT,
+    CONVERSATION_FINALIZE_PORT,
+    HISTORY_CLEANUP_PORT,
+    RUNTIME_TRACING_PORT,
+    TEAM_VIEW_READER_FACTORY_PORT,
+    TURN_CALLBACK_FACTORY_PORT,
 )
 from ua_kernel.credential_scopes import CredentialOwnerScope
 from ua_kernel.port_slot import PortSlot
+from ua_kernel.ports.conversation import (
+    CompactionResult,
+    HistoryCleanupServiceHandle,
+    LocatedUploadProtocol,
+    UnavailableUploadProtocol,
+    UploadFolderProtocol,
+)
+from ua_kernel.ports.observation import (
+    StrandsCallbackHandler,
+    TeamViewReaderHandle,
+)
 
 
 class _BrokerCredentialMetadataAdapter:
@@ -40,8 +56,8 @@ class _BrokerCredentialMetadataAdapter:
         )
 
 
-class _ObservationTelemetryAdapter:
-    """Lazy-delegating DPc adapter for ``ObservationTelemetryPort`` (DP12 observation/telemetry modules)."""
+class _RuntimeTracingAdapter:
+    """Lazy-delegating DPc adapter for ``RuntimeTracingPort`` (DP12 ``custom_agents.otel_runtime``)."""
 
     def current_trace_context(self) -> tuple[str | None, str | None]:
         from custom_agents.otel_runtime import current_trace_context
@@ -59,6 +75,10 @@ class _ObservationTelemetryAdapter:
 
         return start_runtime_span(name, enabled=enabled, attributes=attributes)
 
+
+class _ContextDumpMaintenanceAdapter:
+    """Lazy-delegating DPc adapter for ``ContextDumpMaintenancePort`` (DP12 ``custom_agents.context_debug_dump``)."""
+
     def merge_context_debug_dump_config(self, value: Any) -> dict[str, Any]:
         from custom_agents.context_debug_dump import merge_context_debug_dump_config
 
@@ -68,47 +88,26 @@ class _ObservationTelemetryAdapter:
         self,
         output_dir: Path,
         *,
-        retention_days: int = 14,
+        retention_days: int | None = None,
         now: float | None = None,
         logger: logging.Logger | None = None,
     ) -> Any:
         from custom_agents.context_debug_dump import prune_context_dumps
 
-        return prune_context_dumps(
-            output_dir,
-            retention_days=retention_days,
-            now=now,
-            logger=logger,
-        )
-
-    def create_team_view_reader(
-        self,
-        team: str,
-        *,
-        records_fn: Callable[[], Any] | None = None,
-        trust_fn: Callable[[], Any] | None = None,
-        fetch_trust_fn: Callable[[bytes], Awaitable[bool]] | None = None,
-        clock: Callable[[], datetime] | None = None,
-        max_inactive_sequences: int = 10_000,
-        max_cursors: int = 2_048,
-        liveness_interval_seconds: float = 5.0,
-        logger: logging.Logger | None = None,
-    ) -> Any:
-        from custom_agents.team_view_reader import TeamViewReader
-
         kwargs: dict[str, Any] = {
-            "records_fn": records_fn,
-            "trust_fn": trust_fn,
-            "fetch_trust_fn": fetch_trust_fn,
-            "max_inactive_sequences": max_inactive_sequences,
-            "max_cursors": max_cursors,
-            "liveness_interval_seconds": liveness_interval_seconds,
+            k: v
+            for k, v in (
+                ("retention_days", retention_days),
+                ("now", now),
+                ("logger", logger),
+            )
+            if v is not None
         }
-        if clock is not None:
-            kwargs["clock"] = clock
-        if logger is not None:
-            kwargs["logger"] = logger
-        return TeamViewReader(team, **kwargs)
+        return prune_context_dumps(output_dir, **kwargs)
+
+
+class _TurnCallbackFactoryAdapter:
+    """Lazy-delegating DPc adapter for ``TurnCallbackFactoryPort`` (DP12 ``custom_agents.activity_callbacks``)."""
 
     def create_activity_phase_handler(
         self,
@@ -117,33 +116,43 @@ class _ObservationTelemetryAdapter:
         task_id: str | None,
         resolve_name: Any = None,
         is_team_lead: bool = False,
-        thinking_debounce_seconds: float = 1.5,
-        thinking_max_chars: int = 180,
+        thinking_debounce_seconds: float | None = None,
+        thinking_max_chars: int | None = None,
         monotonic: Callable[[], float] | None = None,
-    ) -> Any:
+    ) -> StrandsCallbackHandler:
         from custom_agents.activity_callbacks import ActivityPhaseCallbackHandler
 
-        kwargs: dict[str, Any] = {
-            "emit_activity": emit_activity,
-            "task_id": task_id,
-            "resolve_name": resolve_name,
-            "is_team_lead": is_team_lead,
-            "thinking_debounce_seconds": thinking_debounce_seconds,
-            "thinking_max_chars": thinking_max_chars,
+        optional_kwargs: dict[str, Any] = {
+            k: v
+            for k, v in (
+                ("thinking_debounce_seconds", thinking_debounce_seconds),
+                ("thinking_max_chars", thinking_max_chars),
+                ("monotonic", monotonic),
+            )
+            if v is not None
         }
-        if monotonic is not None:
-            kwargs["monotonic"] = monotonic
-        return ActivityPhaseCallbackHandler(**kwargs)
+        return ActivityPhaseCallbackHandler(
+            emit_activity=emit_activity,
+            task_id=task_id,
+            resolve_name=resolve_name,
+            is_team_lead=is_team_lead,
+            **optional_kwargs,
+        )
 
     def create_terminal_reasoning_handler(
         self,
         *,
         stream: TextIO | None = None,
-        label: str = "[provider reasoning] ",
-    ) -> Any:
+        label: str | None = None,
+    ) -> StrandsCallbackHandler:
         from custom_agents.activity_callbacks import TerminalReasoningCallbackHandler
 
-        return TerminalReasoningCallbackHandler(stream=stream, label=label)
+        optional_kwargs: dict[str, Any] = {
+            k: v
+            for k, v in (("stream", stream), ("label", label))
+            if v is not None
+        }
+        return TerminalReasoningCallbackHandler(**optional_kwargs)
 
     def create_terminal_reasoning_diagnostics_handler(
         self,
@@ -151,7 +160,7 @@ class _ObservationTelemetryAdapter:
         logger: Any,
         agent_id: str,
         task_id: str | None,
-    ) -> Any:
+    ) -> StrandsCallbackHandler:
         from custom_agents.activity_callbacks import TerminalReasoningDiagnosticsCallbackHandler
 
         return TerminalReasoningDiagnosticsCallbackHandler(
@@ -161,8 +170,43 @@ class _ObservationTelemetryAdapter:
         )
 
 
-class _ConversationTurnAdapter:
-    """Lazy-delegating DPc adapter for ``ConversationTurnPort`` (DP8 conversation modules)."""
+class _TeamViewReaderFactoryAdapter:
+    """Lazy-delegating DPc adapter for ``TeamViewReaderFactoryPort`` (DP12 ``custom_agents.team_view_reader``)."""
+
+    def create_team_view_reader(
+        self,
+        team: str,
+        *,
+        records_fn: Callable[[], Any] | None = None,
+        trust_fn: Callable[[], Any] | None = None,
+        fetch_trust_fn: Callable[[bytes], Awaitable[bool]] | None = None,
+        clock: Callable[[], datetime] | None = None,
+        max_inactive_sequences: int | None = None,
+        max_cursors: int | None = None,
+        liveness_interval_seconds: float | None = None,
+        logger: logging.Logger | None = None,
+    ) -> TeamViewReaderHandle:
+        from custom_agents.team_view_reader import TeamViewReader
+
+        optional_kwargs: dict[str, Any] = {
+            k: v
+            for k, v in (
+                ("records_fn", records_fn),
+                ("trust_fn", trust_fn),
+                ("fetch_trust_fn", fetch_trust_fn),
+                ("clock", clock),
+                ("max_inactive_sequences", max_inactive_sequences),
+                ("max_cursors", max_cursors),
+                ("liveness_interval_seconds", liveness_interval_seconds),
+                ("logger", logger),
+            )
+            if v is not None
+        }
+        return TeamViewReader(team, **optional_kwargs)
+
+
+class _ConversationAttachmentsAdapter:
+    """Lazy-delegating DPc adapter for ``ConversationAttachmentsPort`` (DP8 ``custom_agents.conversation_attachments``)."""
 
     def task_attachments_inventory(
         self,
@@ -188,25 +232,28 @@ class _ConversationTurnAdapter:
     def locate_upload(
         self,
         attachment: Any,
-        upload_folder: Any = None,
+        upload_folder: UploadFolderProtocol | None = None,
         *,
         task_id: str,
         conversation_id: str | None,
         blob_store: Any = None,
         loop: asyncio.AbstractEventLoop | None = None,
-    ) -> Any:
-        from custom_agents.conversation_attachments import locate_upload
+    ) -> LocatedUploadProtocol | UnavailableUploadProtocol:
+        from custom_agents.conversation_attachments import UploadFolder, locate_upload
 
+        resolved_folder = (
+            upload_folder if isinstance(upload_folder, UploadFolder) or upload_folder is None else UploadFolder(upload_folder.path)
+        )
         return locate_upload(
             attachment,
-            upload_folder,
+            resolved_folder,
             task_id=task_id,
             conversation_id=conversation_id,
             blob_store=blob_store,
             loop=loop,
         )
 
-    def is_unavailable_upload(self, located: Any) -> bool:
+    def is_unavailable_upload(self, located: object) -> TypeGuard[UnavailableUploadProtocol]:
         from custom_agents.conversation_attachments import UnavailableUpload
 
         return isinstance(located, UnavailableUpload)
@@ -219,12 +266,16 @@ class _ConversationTurnAdapter:
 
         return resolve_agent_blob_store(agent)
 
+
+class _ConversationFinalizeAdapter:
+    """Lazy-delegating DPc adapter for ``ConversationFinalizePort`` (DP8 ``custom_agents.conversation_runtime``)."""
+
     def maybe_notify_conversation_summary_trimmed(
         self,
         *,
         conversation_store: Any,
         conversation_id: str | None,
-        compaction_result: Any,
+        compaction_result: CompactionResult,
         task_id: str | None,
         parent_task_id: str | None,
         msg_meta: Any,
@@ -237,22 +288,27 @@ class _ConversationTurnAdapter:
     ) -> Awaitable[bool]:
         from custom_agents.conversation_runtime import maybe_notify_conversation_summary_trimmed
 
-        kwargs: dict[str, Any] = {
-            "conversation_store": conversation_store,
-            "conversation_id": conversation_id,
-            "compaction_result": compaction_result,
-            "task_id": task_id,
-            "parent_task_id": parent_task_id,
-            "msg_meta": msg_meta,
-            "msg_header": msg_header,
-            "agent_id": agent_id,
-            "agent_name": agent_name,
-            "publish": publish,
-            "operations_runtime": operations_runtime,
+        optional_kwargs: dict[str, Any] = {
+            k: v
+            for k, v in (
+                ("operations_runtime", operations_runtime),
+                ("logger", logger),
+            )
+            if v is not None
         }
-        if logger is not None:
-            kwargs["logger"] = logger
-        return maybe_notify_conversation_summary_trimmed(**kwargs)
+        return maybe_notify_conversation_summary_trimmed(
+            conversation_store=conversation_store,
+            conversation_id=conversation_id,
+            compaction_result=compaction_result,
+            task_id=task_id,
+            parent_task_id=parent_task_id,
+            msg_meta=msg_meta,
+            msg_header=msg_header,
+            agent_id=agent_id,
+            agent_name=agent_name,
+            publish=publish,
+            **optional_kwargs,
+        )
 
     def finalize_conversation_turn(
         self,
@@ -291,28 +347,47 @@ class _ConversationTurnAdapter:
             agent_name=agent_name,
         )
 
-    def create_history_cleanup_service(self, agent: Any) -> Any:
+
+class _HistoryCleanupAdapter:
+    """Lazy-delegating DPc adapter for ``HistoryCleanupPort`` (DP8 ``custom_agents.history_cleanup``)."""
+
+    def create_history_cleanup_service(self, agent: Any) -> HistoryCleanupServiceHandle:
         from custom_agents.history_cleanup import HistoryCleanupService
 
         return HistoryCleanupService(agent)
 
 
 _BROKER_CREDENTIAL_METADATA_ADAPTER = _BrokerCredentialMetadataAdapter()
-_OBSERVATION_TELEMETRY_ADAPTER = _ObservationTelemetryAdapter()
-_CONVERSATION_TURN_ADAPTER = _ConversationTurnAdapter()
+_RUNTIME_TRACING_ADAPTER = _RuntimeTracingAdapter()
+_CONTEXT_DUMP_MAINTENANCE_ADAPTER = _ContextDumpMaintenanceAdapter()
+_TURN_CALLBACK_FACTORY_ADAPTER = _TurnCallbackFactoryAdapter()
+_TEAM_VIEW_READER_FACTORY_ADAPTER = _TeamViewReaderFactoryAdapter()
+_CONVERSATION_ATTACHMENTS_ADAPTER = _ConversationAttachmentsAdapter()
+_CONVERSATION_FINALIZE_ADAPTER = _ConversationFinalizeAdapter()
+_HISTORY_CLEANUP_ADAPTER = _HistoryCleanupAdapter()
 
 AGENT_SERVICES_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
     BROKER_CREDENTIAL_METADATA_PORT,
-    OBSERVATION_TELEMETRY_PORT,
-    CONVERSATION_TURN_PORT,
+    RUNTIME_TRACING_PORT,
+    CONTEXT_DUMP_MAINTENANCE_PORT,
+    TURN_CALLBACK_FACTORY_PORT,
+    TEAM_VIEW_READER_FACTORY_PORT,
+    CONVERSATION_ATTACHMENTS_PORT,
+    CONVERSATION_FINALIZE_PORT,
+    HISTORY_CLEANUP_PORT,
 )
 
 
 def wire_agent_services_ports() -> None:
-    """Bind all DP6, DP8, and DP12 agent-service PortSlots with stable singletons (CP6a)."""
+    """Bind all cohesive DP6, DP8, and DP12 agent-service PortSlots with stable singletons."""
     BROKER_CREDENTIAL_METADATA_PORT.bind(_BROKER_CREDENTIAL_METADATA_ADAPTER)
-    OBSERVATION_TELEMETRY_PORT.bind(_OBSERVATION_TELEMETRY_ADAPTER)
-    CONVERSATION_TURN_PORT.bind(_CONVERSATION_TURN_ADAPTER)
+    RUNTIME_TRACING_PORT.bind(_RUNTIME_TRACING_ADAPTER)
+    CONTEXT_DUMP_MAINTENANCE_PORT.bind(_CONTEXT_DUMP_MAINTENANCE_ADAPTER)
+    TURN_CALLBACK_FACTORY_PORT.bind(_TURN_CALLBACK_FACTORY_ADAPTER)
+    TEAM_VIEW_READER_FACTORY_PORT.bind(_TEAM_VIEW_READER_FACTORY_ADAPTER)
+    CONVERSATION_ATTACHMENTS_PORT.bind(_CONVERSATION_ATTACHMENTS_ADAPTER)
+    CONVERSATION_FINALIZE_PORT.bind(_CONVERSATION_FINALIZE_ADAPTER)
+    HISTORY_CLEANUP_PORT.bind(_HISTORY_CLEANUP_ADAPTER)
 
 
 __all__ = [

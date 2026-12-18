@@ -61,7 +61,11 @@ from custom_agents.litellm_compatibility import (
     api_base_hostname,
     uses_litellm_compatible_schema,
 )
-from ua_kernel.ports.observation import CONTEXT_DEBUG_DUMP_INVOCATION_KEY
+from ua_kernel.ports.conversation import UploadFolderProtocol
+from ua_kernel.ports.observation import (
+    CONTEXT_DEBUG_DUMP_INVOCATION_KEY,
+    ContextDebugDumpPluginProtocol,
+)
 from ua_kernel.provider_errors import (
     ProviderConnectivityError,
     ProviderTimeoutError,
@@ -84,8 +88,10 @@ from custom_agents.structured_llm_messages import (
     ModelWorkerTurnDecision,
 )
 from custom_agents._ports import (
-    CONVERSATION_TURN_PORT,
-    OBSERVATION_TELEMETRY_PORT,
+    CONVERSATION_ATTACHMENTS_PORT,
+    CONVERSATION_FINALIZE_PORT,
+    RUNTIME_TRACING_PORT,
+    TURN_CALLBACK_FACTORY_PORT,
     TURN_CONTEXT_PORT,
 )
 from ua_kernel.ports.tool_stop import ToolStopHandle
@@ -494,7 +500,7 @@ def _attachment_image_format(attachment: Any, path: Path) -> ImageFormat | None:
 
 async def _direct_image_input(
     attachment: UserTaskAttachment,
-    upload_folder: Optional[Any] = None,
+    upload_folder: Optional[UploadFolderProtocol] = None,
     *,
     task_id: str,
     conversation_id: Optional[str],
@@ -513,15 +519,15 @@ async def _direct_image_input(
     filename = attachment.filename or attachment_id or "image"
     content_type = _attachment_content_type(attachment)
     noted: dict[str, Any] = {"attachment_id": attachment_id, "filename": filename}
-    conversation_port = CONVERSATION_TURN_PORT.require()
-    located = conversation_port.locate_upload(
+    attachments_port = CONVERSATION_ATTACHMENTS_PORT.require()
+    located = attachments_port.locate_upload(
         attachment,
         upload_folder,
         task_id=task_id,
         conversation_id=conversation_id,
         blob_store=blob_store,
     )
-    if conversation_port.is_unavailable_upload(located):
+    if attachments_port.is_unavailable_upload(located):
         return [], {**noted, "status": "skipped", "reason": located.reason}
     image_format = _attachment_image_format(attachment, located.path)
     if image_format is None:
@@ -819,7 +825,7 @@ class LLMTurnExecutor:
         settings: Callable[[], TurnRuntimeSettings],
         model: Callable[[], Agent | None],
         context: Callable[[], ContextEngine | None],
-        debug_dump: Callable[[], Any],
+        debug_dump: Callable[[], ContextDebugDumpPluginProtocol | None],
         logger: logging.Logger,
         tasks: TurnTaskOperations,
         effects: TurnRuntimeEffects,
@@ -1104,7 +1110,7 @@ class LLMTurnExecutor:
         images = self._direct_images(msg_content)
         if not images:
             return [], []
-        blob_store, _loop = CONVERSATION_TURN_PORT.require().resolve_agent_blob_store(self.settings)
+        blob_store, _loop = CONVERSATION_ATTACHMENTS_PORT.require().resolve_agent_blob_store(self.settings)
         task_id = str(getattr(msg_content, "task_id", "") or "")
         blocks: list[ContentBlock] = []
         diagnostics: list[dict[str, Any]] = []
@@ -1639,7 +1645,7 @@ class LLMTurnExecutor:
         incoming_content = getattr(request, "incoming_content", None)
         incoming_meta = getattr(request, "incoming_meta", None)
         incoming_header = getattr(request, "incoming_header", None)
-        return await CONVERSATION_TURN_PORT.require().maybe_notify_conversation_summary_trimmed(
+        return await CONVERSATION_FINALIZE_PORT.require().maybe_notify_conversation_summary_trimmed(
             conversation_store=conversation_store,
             conversation_id=getattr(incoming_meta, "conversation_id", None),
             compaction_result=compaction_result,
@@ -2684,11 +2690,11 @@ class LLMTurnExecutor:
                 model_diagnostics.get("model_config_params"), max_chars=800
             ),
         )
-        observation_port = OBSERVATION_TELEMETRY_PORT.require()
+        callback_factory = TURN_CALLBACK_FACTORY_PORT.require()
         if terminal_reasoning_enabled:
-            callbacks.append(observation_port.create_terminal_reasoning_handler())
+            callbacks.append(callback_factory.create_terminal_reasoning_handler())
             callbacks.append(
-                observation_port.create_terminal_reasoning_diagnostics_handler(
+                callback_factory.create_terminal_reasoning_diagnostics_handler(
                     logger=self.logger,
                     agent_id=self.settings.id,
                     task_id=turn.active_task_id,
@@ -2698,7 +2704,7 @@ class LLMTurnExecutor:
         turn.first_token_tracker = _FirstTokenTracker()
         callbacks.append(turn.first_token_tracker)
         callbacks.append(
-            observation_port.create_activity_phase_handler(
+            callback_factory.create_activity_phase_handler(
                 emit_activity=self.effects.emit_activity_event,
                 task_id=turn.active_task_id,
                 resolve_name=self.resolve_tool_name,
@@ -2864,8 +2870,8 @@ class LLMTurnExecutor:
     async def _invoke_model(self, turn: _TurnState) -> None:
         from custom_agents.telemetry_capture import snapshot_strands_metrics
 
-        observation_port = OBSERVATION_TELEMETRY_PORT.require()
-        with observation_port.start_runtime_span(
+        tracing_port = RUNTIME_TRACING_PORT.require()
+        with tracing_port.start_runtime_span(
             "process_llm_interaction",
             enabled=self.settings.otel_enabled and self.settings.otel_enable_traces,
             attributes=turn.span_attributes,
@@ -2919,7 +2925,7 @@ class LLMTurnExecutor:
                     call_error_kind: Optional[str] = None
                     invocation_span_attrs = {**turn.span_attributes, "ua.turn_id": call_turn_id}
                     defer_failed_telemetry = False
-                    with observation_port.start_runtime_span(
+                    with tracing_port.start_runtime_span(
                         "llm_invocation",
                         enabled=self.settings.otel_enabled and self.settings.otel_enable_traces,
                         attributes=invocation_span_attrs,

@@ -49,7 +49,7 @@ from custom_messages.wire.frame import VerifiedFrame, wire_dump, wire_optional
 from custom_messages.wire.kinds import KINDS, REQUESTER_KINDS, TOPOLOGIES
 from custom_messages.wire.models import RecipientAdministrators, RecipientPerson, TaskRequestBody, WireModel
 from custom_messages.wire.topology import DOWN, NOT_CHECKED, PERSON, edge_allowed
-from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused
+from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused
 
 _LOGGER = logging.getLogger(__name__)
 _TEAM_TOPOLOGIES_YAML = (

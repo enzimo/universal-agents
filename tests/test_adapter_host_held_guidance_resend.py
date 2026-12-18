@@ -29,7 +29,7 @@ from custom_agents.conversation_attachments import TaskAttachments
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.task_v1 import TaskSteering
 from custom_messages.enums import TaskSteeringType
-from protocol1_durable.durable_receiver import DeliveryRefused
+from storage.protocol1_durable_types import DeliveryRefused
 from tests.test_adapter_host_files_upgrade import (  # noqa: F401
     CONTENT,
     _held_copy,

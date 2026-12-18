@@ -55,10 +55,10 @@ from custom_agents.protocol1_control_work import (
 from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
 from custom_agents.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
 from custom_agents.task_human_interaction_blockers import (
-    ACCESS_REQUEST_BLOCKER,
     get_human_interaction_blocker,
     record_human_interaction_blocker,
 )
+from runtime_settings.task_blocker_rules import ACCESS_REQUEST_BLOCKER
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_runtime_state import TurnStartNotes, release_turn_start_notes
 from custom_agents.task_steering_runtime import send_interrupt_request_for_result
@@ -96,11 +96,7 @@ from custom_messages.wire.frame import (
 )
 from custom_messages.wire.trust import sign_state
 from protocol1_durable.durable_outbox import sign_durable_frame
-from protocol1_durable.durable_receiver import (
-    DeferDelivery,
-    DeliveryRefused,
-    DurableDelivery,
-)
+from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused, DurableDelivery
 from storage.config import (
     SqliteStorageSettings,
     StorageSettings,

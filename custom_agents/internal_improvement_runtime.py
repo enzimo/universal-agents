@@ -52,7 +52,7 @@ from custom_agents.output_retention import (
     grace_notice,
     remove_old_outputs_and_record,
 )
-from custom_agents._ports import OBSERVATION_TELEMETRY_PORT, TEAM_IMPORT_REVIEW_CLEANUP_PORT
+from custom_agents._ports import CONTEXT_DUMP_MAINTENANCE_PORT, TEAM_IMPORT_REVIEW_CLEANUP_PORT
 from custom_agents.scratch_retention import prune_scratch_folders
 from custom_agents.skill_installation import prune_expired_skill_staging
 from python_env_lifecycle import prune_request_environments
@@ -828,8 +828,8 @@ async def prune_context_dumps_for_maintenance(agent: Any, schedule_id: str) -> s
 
     from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
-    observation = OBSERVATION_TELEMETRY_PORT.require()
-    dump_config = observation.merge_context_debug_dump_config(
+    context_dump = CONTEXT_DUMP_MAINTENANCE_PORT.require()
+    dump_config = context_dump.merge_context_debug_dump_config(
         (getattr(agent, "debug", None) or {}).get("context_dump")
     )
     try:
@@ -847,7 +847,7 @@ async def prune_context_dumps_for_maintenance(agent: Any, schedule_id: str) -> s
         return "Context debug dump cleanup did not run because this runtime has no instance folder layout; report it."
     try:
         result = await asyncio.to_thread(
-            observation.prune_context_dumps,
+            context_dump.prune_context_dumps,
             layout.diagnostics_dir / "context_dumps",
             retention_days=retention_days,
             logger=agent.logger,
@@ -1065,7 +1065,7 @@ async def ensure_maintenance_worker(agent: Any, schedule: ScheduledMessage, occu
     """
     from custom_agents.agent_instantiation_service import AgentInstantiationService
     from custom_agents import delegation_runtime
-    from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
+    from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 
     if await delegation_runtime._probe_live_named_agent_type(agent, INTERNAL_IMPROVEMENT_AGENT_TYPE) is not None:
         return True

@@ -57,8 +57,8 @@ from storage.team_custody_repository import (
     TeamTaskCustodyRecord,
     is_untransferred_legacy_migration,
 )
-from team_services.service import OperationFamily
-from team_services.wire_helpers import AGENT_TYPE_RE as _AGENT_TYPE_RE
+from storage.protocol1_durable_types import OperationFamily
+from custom_messages.wire_helpers import AGENT_TYPE_RE as _AGENT_TYPE_RE
 
 _LOGGER = logging.getLogger(__name__)
 DEFAULT_TOPOLOGY = "hub_and_spoke"

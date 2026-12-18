@@ -56,7 +56,7 @@ from custom_transport.nats_adapter import NatsTransportAdapter
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.blobs import BlobOwner, sha256_unpadded
 from custom_transport.protocol1.work_blobs import encode_protocol1_attachment
-from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
+from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 from storage.delegated_task_repository import DelegatedTaskRepository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import (

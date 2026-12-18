@@ -87,11 +87,11 @@ from custom_agents.task_custody import (
     load_archived_task_custody_row,
 )
 from storage.team_custody_repository import TERMINAL_CUSTODY_STATES
-from custom_agents.task_human_interaction_blockers import (
+from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
+from runtime_settings.task_blocker_rules import (
     ACCESS_REQUEST_BLOCKER,
     SETUP_RUN_BLOCKER,
     blocker_request_ids,
-    get_human_interaction_blocker,
 )
 from custom_agents.task_manager_ports import (
     CUSTODY_MOVED_REASSIGNED,

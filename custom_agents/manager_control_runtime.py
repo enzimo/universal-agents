@@ -17,7 +17,8 @@ from typing import Any, Optional
 from access_control.ownership import RESOURCE_TASK, private_access
 from custom_agents.control_runtime import stop_task_execution
 from custom_agents.execution_lanes import runs_in_parallel_lane
-from custom_agents.task_human_interaction_blockers import (
+from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
+from runtime_settings.task_blocker_rules import (
     ACCESS_REQUESTS_BLOCKER,
     CHANGE_REVIEW_BLOCKER_TEXT,
     PAUSE_BLOCKER_FALLBACK,
@@ -25,12 +26,11 @@ from custom_agents.task_human_interaction_blockers import (
     WAITING_BLOCKER,
     answer_held,
     blocker_request_ids,
-    get_human_interaction_blocker,
     is_change_review_blocker,
     is_timed_wait_blocker,
 )
 from custom_messages.contracts.task_v1 import CHANGE_REVIEW_CASE_ID_KEY
-from custom_agents.timed_waits import wait_status_summary
+from runtime_settings.timed_wait_rules import wait_status_summary
 from custom_messages.contracts.control_v1 import (
     RuntimeWorkCancellationReceipt,
     RuntimeWorkChildSummary,

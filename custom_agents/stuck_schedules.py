@@ -52,8 +52,8 @@ from custom_agents.schedule_store import (
     DEFAULT_SCHEDULE_CLAIM_TTL_SECONDS,
     is_final_run,
     is_finishing,
-    owner_canonical_user_id_for_schedule,
 )
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_agents.stuck_work import (
     MISSED_RUN_NOTICE_REASON,
     ChatRoute,

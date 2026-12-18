@@ -27,7 +27,7 @@ from collections.abc import Iterable, Mapping
 from datetime import datetime
 from typing import Any
 
-from custom_agents.timed_waits import parse_utc
+from runtime_settings.timed_wait_rules import parse_utc
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import ProgressState
 

@@ -24,7 +24,7 @@ from custom_agents import (
     timed_wait_runtime,
     tool_setup_run_runtime,
 )
-from custom_agents import timed_waits as timed_waits_rules
+from runtime_settings import timed_wait_rules as timed_waits_rules
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
     AgentProtocol1Collaborators,
@@ -38,13 +38,15 @@ from custom_agents.pool_intake import may_take_pool_task
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.strands_parts import StrandsParts
 from custom_agents.task_human_interaction_blockers import (
+    get_human_interaction_blocker,
+    mark_answer_held,
+    record_human_interaction_blocker,
+)
+from runtime_settings.task_blocker_rules import (
     ACCESS_REQUEST_BLOCKER,
     SETUP_RUN_BLOCKER,
     TIMED_WAIT_BLOCKER,
     answer_held,
-    get_human_interaction_blocker,
-    mark_answer_held,
-    record_human_interaction_blocker,
 )
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import (
@@ -59,7 +61,7 @@ from custom_agents.timed_wait_runtime import (
     seconds_until_next_resume,
     stage_timed_wait,
 )
-from custom_agents.timed_waits import (
+from runtime_settings.timed_wait_rules import (
     TIMED_WAIT_ENDED_EVENT,
     TIMED_WAIT_KIND,
     TIMED_WAIT_RESPONSE_KIND,

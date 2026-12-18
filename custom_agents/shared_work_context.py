@@ -39,7 +39,7 @@ from custom_agents.change_writers import (
     resolve_coordination_root_task_id,
     verified_work_for_meta,
 )
-from custom_agents.shared_work_text import SHARED_WORK_WAIT_ENDED_EVENT
+from ua_kernel.shared_work_text import SHARED_WORK_WAIT_ENDED_EVENT
 from custom_agents.task_authority import extract_authority_token_from_meta, match_root_task_authority
 from custom_messages.enums import TaskHistoryImportance, TaskHistoryType
 from id_generation import new_id

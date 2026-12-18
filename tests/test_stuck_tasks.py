@@ -45,11 +45,10 @@ from custom_agents.stuck_tasks import (
     report_stuck_tasks,
 )
 from custom_agents.task_human_interaction_blockers import (
-    ANSWER_HELD_AT_KEY,
-    ANSWER_HELD_BY_KEY,
     clear_human_interaction_blocker,
     record_human_interaction_blocker,
 )
+from runtime_settings.task_blocker_rules import ANSWER_HELD_AT_KEY, ANSWER_HELD_BY_KEY
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import (
     GUIDANCE_ACCEPTED_EVENT,
@@ -58,7 +57,7 @@ from custom_agents.task_steering_runtime import (
     INTERRUPT_WAITS_ON_REQUESTER_KEY,
 )
 from custom_agents.task_wait_reasons import SavedWork, WaitReason, saved_wait_reason
-from custom_agents.timed_waits import WAIT_TOOL_NAME, timed_wait_record
+from runtime_settings.timed_wait_rules import WAIT_TOOL_NAME, timed_wait_record
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessRequestStatus,
@@ -1239,7 +1238,7 @@ async def test_a2_unreadable_setup_run_and_missing_interrupt_id_timed_wait_repor
 
     import json
 
-    from custom_agents.timed_waits import TIMED_WAIT_KIND
+    from runtime_settings.timed_wait_rules import TIMED_WAIT_KIND
 
     now = datetime.now(timezone.utc)
     setup_repo = ToolSetupRunRepository(lead.task_manager.storage_settings)
@@ -1347,7 +1346,7 @@ async def test_a2_unreadable_setup_run_and_missing_interrupt_id_timed_wait_repor
 async def test_a3_missing_access_request_row_is_reported_as_waiting_on_nothing(lead):
     """A3: a WAITING task whose access_request blocker points to a deleted row is reported, while a live WAITING row is not."""
 
-    from custom_agents.task_human_interaction_blockers import ACCESS_REQUEST_BLOCKER
+    from runtime_settings.task_blocker_rules import ACCESS_REQUEST_BLOCKER
     from custom_messages.contracts.access_v2 import AccessRequestStatus
 
     now = datetime.now(timezone.utc)
