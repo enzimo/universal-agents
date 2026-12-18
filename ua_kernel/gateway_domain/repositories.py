@@ -33,6 +33,7 @@ from ua_kernel.gateway_domain.request_state import (
 from ua_kernel.gateway_domain.sessions import (
     LockSavedAskSessionResult,
     ParallelSettingOutcome,
+    SessionBusyStatus,
     SessionConversationListRecord,
     SessionConversationRecord,
     SessionListRecord,
@@ -140,7 +141,7 @@ class SessionRepository(Protocol):
         limit: int = 50,
     ) -> list[tuple[str, str]]: ...
 
-    def get_session_busy_reason(self, session_key: str) -> str | None: ...
+    def get_session_busy_status(self, session_key: str) -> SessionBusyStatus | None: ...
 
     def find_announced_access_review_sessions(
         self,

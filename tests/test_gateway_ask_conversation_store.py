@@ -853,6 +853,7 @@ async def test_lock_saved_ask_sequence_delivery_acceptance_and_schedule_migratio
         display_name="Alice",
     )
     assert while_pending.outcome is WebSavedAskSessionLockOutcome.DELIVERY_PENDING
+    assert while_pending.delivery_available_after == "2026-12-17T22:05:00+00:00"
     assert while_pending.fresh_session is None
     assert repo.get_session(ask_key).saved_knowledge_page is None  # type: ignore[union-attr]
     repo.mark_delivery_delivered(delivery_id)

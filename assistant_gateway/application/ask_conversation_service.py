@@ -13,6 +13,7 @@ import asyncio
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import logging
 from typing import Any
 
@@ -59,7 +60,10 @@ ASK_HISTORY_LIMIT = 25
 _MAX_SEQUENCE_ADVANCE_ATTEMPTS = 3
 
 REQUEST_OPEN_TEXT = "Wait for the current reply to finish before starting a new conversation."
-DELIVERY_PENDING_TEXT = "A reply is still arriving in this conversation. Wait a moment and try again."
+DELIVERY_PENDING_TEXT = (
+    "A scheduled message for this conversation is waiting for quiet hours to end. "
+    "You can start a new conversation after it arrives."
+)
 NOT_ASK_THREAD_TEXT = "Only Knowledge Ask conversations can be saved here."
 THREAD_NOT_FOUND_TEXT = "Thread not found."
 CONVERSATION_CHANGED_TEXT = (
@@ -97,6 +101,7 @@ class AskConversationSaveRefused:
     message: str
     status: int
     reason_code: str | None = None
+    available_after: str | None = None
 
 
 @dataclass(frozen=True)
@@ -384,7 +389,10 @@ class GatewayAskConversationService:
                 saved_page=session.saved_knowledge_page,
             )
         if target.busy_reason is not None:
-            return self._busy_refusal(target.busy_reason)
+            return self._busy_refusal(
+                target.busy_reason,
+                available_after=target.delivery_available_after,
+            )
 
         return await self._save_and_lock_loop(
             owner=owner,
@@ -418,13 +426,37 @@ class GatewayAskConversationService:
         )
 
     @staticmethod
-    def _busy_refusal(reason: str) -> AskConversationSaveRefused:
+    def _format_delivery_pending_message(available_after: str | None) -> str:
+        raw = str(available_after or "").strip()
+        if not raw:
+            return DELIVERY_PENDING_TEXT
+        try:
+            normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+            parsed = datetime.fromisoformat(normalized)
+        except ValueError:
+            return DELIVERY_PENDING_TEXT
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        when_utc = parsed.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        return (
+            f"A scheduled message for this conversation is waiting for quiet hours to end "
+            f"(at {when_utc}). You can start a new conversation after it arrives."
+        )
+
+    @classmethod
+    def _busy_refusal(
+        cls,
+        reason: str,
+        *,
+        available_after: str | None = None,
+    ) -> AskConversationSaveRefused:
         if reason == "delivery_pending":
             return AskConversationSaveRefused(
                 code="delivery_pending",
-                message=DELIVERY_PENDING_TEXT,
+                message=cls._format_delivery_pending_message(available_after),
                 status=409,
                 reason_code="delivery_pending",
+                available_after=available_after,
             )
         return AskConversationSaveRefused(
             code="request_open",
@@ -496,11 +528,16 @@ class GatewayAskConversationService:
             event_cursor=cursor,
         )
 
-    def _lock_refusal(self, outcome: WebSavedAskSessionLockOutcome) -> AskConversationSaveRefused:
+    def _lock_refusal(
+        self,
+        outcome: WebSavedAskSessionLockOutcome,
+        *,
+        available_after: str | None = None,
+    ) -> AskConversationSaveRefused:
         if outcome is WebSavedAskSessionLockOutcome.REQUEST_OPEN:
             return self._busy_refusal("request_open")
         if outcome is WebSavedAskSessionLockOutcome.DELIVERY_PENDING:
-            return self._busy_refusal("delivery_pending")
+            return self._busy_refusal("delivery_pending", available_after=available_after)
         return AskConversationSaveRefused(
             code="not_found",
             message=THREAD_NOT_FOUND_TEXT,
@@ -580,7 +617,10 @@ class GatewayAskConversationService:
                     lock_result.latest_session_sequence,
                 )
                 continue
-            return self._lock_refusal(lock_result.outcome)
+            return self._lock_refusal(
+                lock_result.outcome,
+                available_after=lock_result.delivery_available_after,
+            )
 
         LOGGER.warning(
             "Ask conversation could not be locked because messages kept arriving. "

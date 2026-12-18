@@ -1127,3 +1127,89 @@ async def test_ask_history_returns_newest_25_conversations_not_parts(tmp_path: P
         assert hist_25_body["total"] == 27
         assert len(hist_25_body["items"]) == 25
         assert hist_25_body["items"][0]["page"] == newest_slug
+
+
+@pytest.mark.asyncio
+async def test_deferred_delivery_refusal_explains_quiet_hours_and_earliest_release_time(
+    tmp_path: Path,
+) -> None:
+    """C33: pending quiet-hours deliveries explain what is waiting and when quiet hours end."""
+
+    stack = _build_ask_stack(tmp_path)
+    async with TestClient(TestServer(stack.app.build_app())) as client:
+        hdrs = await _sign_in(client, "token_alice")
+        r_ask = await client.post("/api/web-chat/knowledge/ask-thread", headers=hdrs)
+        assert r_ask.status == 201
+        ask_session = (await r_ask.json())["session"]
+        ask_key = ask_session["session_key"]
+        ask_conv = ask_session["conversation_id"]
+
+        _append_msg(
+            stack.store,
+            owner="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            role=TRANSCRIPT_ROLE_USER,
+            content="Remind me about tomorrow's release checklist.",
+            created_at_utc="2026-12-17T23:30:00Z",
+        )
+        _append_msg(
+            stack.store,
+            owner="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            role=TRANSCRIPT_ROLE_ASSISTANT,
+            content="Scheduled your release checklist reminder.",
+            created_at_utc="2026-12-17T23:30:05Z",
+        )
+
+        # Two deferred deliveries held for quiet hours: refusal reports the earliest available_after.
+        later_id = stack.store.add_deferred_delivery(
+            session_key=ask_key,
+            origin_kind="scheduled",
+            payload={"message": "Later reminder"},
+            rendered_text="Later reminder",
+            available_after="2026-12-18T08:30:00+00:00",
+            correlation_id="corr_deferred_later",
+            owner_canonical_user_id="alice",
+        )
+        earlier_id = stack.store.add_deferred_delivery(
+            session_key=ask_key,
+            origin_kind="scheduled",
+            payload={"message": "Morning checklist"},
+            rendered_text="Morning checklist",
+            available_after="2026-12-18T07:00:00+00:00",
+            correlation_id="corr_deferred_earlier",
+            owner_canonical_user_id="alice",
+        )
+
+        refused = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": ask_key},
+            headers=hdrs,
+        )
+        assert refused.status == 409
+        body = await refused.json()
+        assert body["status"] == "refused"
+        assert body["error"]["code"] == "delivery_pending"
+        assert body["reason_code"] == "delivery_pending"
+        assert body["available_after"] == "2026-12-18T07:00:00+00:00"
+        assert "quiet hours" in body["error"]["message"].lower()
+        assert "2026-12-18 07:00 UTC" in body["error"]["message"]
+        # Thread remains unlocked and usable.
+        stored_session = stack.store.get_session(ask_key)
+        assert stored_session is not None
+        assert stored_session.saved_knowledge_page is None
+
+        # Once the held deliveries arrive, starting a new conversation succeeds cleanly.
+        stack.store.mark_delivery_delivered(earlier_id)
+        stack.store.mark_delivery_delivered(later_id)
+        ok = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": ask_key},
+            headers=hdrs,
+        )
+        assert ok.status == 200
+        ok_body = await ok.json()
+        assert ok_body["saved"] is True
+        assert ok_body["previous_session_key"] == ask_key

@@ -56,6 +56,7 @@ function harness() {
     normalizeThreadTitle: value => String(value || ""),
     threadFromSeed: seed => ({ ...seed, messages: [], transientItems: [], historyLoaded: false }),
     saveThreads() {}, renderThreads() {}, clearSystemError() { return false; },
+    safeSavedKnowledgeUrl: url => (String(url || "").trim().startsWith("/knowledge") ? String(url || "").trim() : ""),
     renderMessages(options) { renders.push({ active: sandbox.sharedState.activeThreadId, options }); },
     appendSystemError(...args) { errors.push(args); },
     mergeTranscriptMessages(thread, messages) { thread.messages.push(...messages); },
@@ -68,7 +69,7 @@ function harness() {
     } },
   };
   sandbox.activeThread = () => sandbox.sharedState.threads.find(t => t.id === sandbox.sharedState.activeThreadId);
-  loadFunctions(sandbox, ["parseApiResponse", "fetchSessions", "hydrateThread", "ensureActiveThreadHistory",
+  loadFunctions(sandbox, ["parseApiResponse", "applySavedAskState", "fetchSessions", "hydrateThread", "ensureActiveThreadHistory",
     "historyRequestIsCurrent", "loadEarlierHistory"]);
   return { sandbox, calls, renders, errors, sessions };
 }

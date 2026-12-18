@@ -82,6 +82,9 @@ function harness() {
     renderActiveThreadCoordinationStatus() {},
     clearSystemError() { return false; },
     appendSystemError(target, source, message, retry) { errors.push({ target, source, message, retry }); },
+    isSavedAskThread: item => Boolean(item && item.savedKnowledgePage),
+    safeSavedKnowledgeUrl: url => (String(url || "").trim().startsWith("/knowledge") ? String(url || "").trim() : ""),
+    renderSavedThreadState() {},
     ensureActiveThreadHistory: () => Promise.resolve(),
     requestClient: { async fetch(url, init = {}) {
       if (init.method === "PATCH") {
@@ -95,12 +98,15 @@ function harness() {
       if (server.gate) await server.gate;
       if (server.failReads) return { ok: false, status: 503, json: async () => ({}) };
       return { ok: true, json: async () => ({
-        sessions: server.sessions, event_cursor: "snapshot", threads_revision: server.revision,
+        sessions: server.sessions,
+        archived_sessions: server.archivedSessions || [],
+        event_cursor: "snapshot",
+        threads_revision: server.revision,
       }) };
     } },
   };
   loadFunctions(sandbox, [
-    "fetchSessions", "threadIsBusy", "workingKey", "coordinationKey", "applyThreadStates", "applyServerThreadRow", "applyEventToThreadRow",
+    "fetchSessions", "threadIsBusy", "workingKey", "coordinationKey", "applySavedAskState", "applyThreadStates", "applyServerThreadRow", "applyEventToThreadRow",
     "restoreWokeThreadWhenRead", "changeThreadPlacement", "runThreadPlacement", "sendThreadPlacement",
     "threadChangeRequest", "refusalReason", "threadChangeFailure", "threadForSession", "quotedThreadTitle",
   ]);
@@ -212,6 +218,7 @@ test("fresh Web Chat defaults Run concurrently to on in HTML and chat.js, and re
       chatSubmission: { isPreparing: () => false },
     },
     activeThread: () => current,
+    isSavedAskThread: item => Boolean(item && item.savedKnowledgePage),
   };
   loadFunctions(switchSandbox, ["threadIsBusy", "pendingReplyCount", "threadRequestOpen", "renderParallelSwitch"]);
 
@@ -243,6 +250,13 @@ test("fresh Web Chat defaults Run concurrently to on in HTML and chat.js, and re
   assert.equal(toggle.disabled, false);
   assert.equal(classes.has("is-error"), true);
   assert.equal(attrs.role, "alert");
+
+  // Saved Ask thread locks the switch with a read-only explanation.
+  current = { id: "t3", parallelThread: true, parallelSaving: false, parallelError: "", serverRequestOpen: false, pendingReply: false, pendingReplyCount: 0, serverBusy: false, savedKnowledgePage: "personal/ask-20261218-0100-topic" };
+  switchSandbox.renderParallelSwitch();
+  assert.equal(toggle.disabled, true);
+  assert.equal(message.textContent, "Saved Ask conversations are read-only.");
+  assert.equal(message.hidden, false);
 });
 
 test("a rename on another device reloads the thread list once", async () => {
@@ -324,6 +338,7 @@ function listHarness() {
     attention: { refresh() {} },
     hideThreadTitleTooltip() {},
     saveThreads() {},
+    renderSavedThreadState() {},
     renderActiveThreadCoordinationStatus() {},
     shellState: { threadPreview: { refresh() {} } },
   };
@@ -1200,6 +1215,7 @@ function memoryHarness() {
     saveThreads() {},
     renderThreads() {},
     renderMessages(options) { renderCalls.push(options || {}); },
+    safeSavedKnowledgeUrl: url => (String(url || "").trim().startsWith("/knowledge") ? String(url || "").trim() : ""),
     requestClient: {
       fetch(url) {
         fetchCalls.push(url);
@@ -1212,6 +1228,7 @@ function memoryHarness() {
   loadFunctions(sandbox, [
     "activeThread",
     "threadForSession",
+    "applySavedAskState",
     "normalizeMessageList",
     "mergeTranscriptMessages",
     "openBrokerItemIdSet",
@@ -1794,4 +1811,92 @@ test("F2 & F4: clearThreadListOverlays resets window/pill state and live-progres
   assert.match(css, /\.live-progress-bubble\.live-progress-offwindow\s*\{[^}]*display:\s*none;/s);
   assert.match(source, /liveProgressBubble\.classList\.toggle\("live-progress-offwindow",\s*liveProgressOffWindow\)/);
   assert.match(source, /liveProgressBubble\.setAttribute\("aria-hidden",\s*"true"\)/);
+});
+
+test("Web Chat merges archived saved Ask sessions, reacts to saved_ask_sessions events, and locks the composer with a page link (A4)", async () => {
+  const { sandbox, server, thread, page } = harness();
+  server.archivedSessions = [{
+    session_key: "ask_saved_1",
+    conversation_id: "conv_ask_saved_1",
+    session_alias: "Ask · Knowledge · Alice",
+    updated_at: "2026-12-18T01:00:00Z",
+    saved_knowledge_page: "personal/ask-20261218-0100-topic-abcdef",
+    saved_knowledge_url: "/knowledge?space=personal&page=ask-20261218-0100-topic-abcdef",
+  }];
+  await sandbox.fetchSessions();
+  const saved = thread("ask_saved_1");
+  assert.ok(saved, "archived saved Ask session is loaded into threads");
+  assert.equal(saved.savedKnowledgePage, "personal/ask-20261218-0100-topic-abcdef");
+  assert.equal(saved.savedKnowledgeUrl, "/knowledge?space=personal&page=ask-20261218-0100-topic-abcdef");
+
+  // Live event page reporting saved_ask_sessions marks a previously active thread immediately.
+  sandbox.applyThreadStates({
+    ...page([], server.revision),
+    saved_ask_sessions: [{
+      session_key: "alpha",
+      saved_knowledge_page: "personal/ask-20261218-0200-alpha-123456",
+      saved_knowledge_url: "/knowledge?space=personal&page=ask-20261218-0200-alpha-123456",
+    }],
+  });
+  assert.equal(thread("alpha").savedKnowledgePage, "personal/ask-20261218-0200-alpha-123456");
+  assert.equal(thread("alpha").savedKnowledgeUrl, "/knowledge?space=personal&page=ask-20261218-0200-alpha-123456");
+
+  // renderSavedThreadState shows the read-only banner + validated link and disables composer controls.
+  const banner = { hidden: true };
+  const bannerText = { textContent: "" };
+  const bannerAttrs = {};
+  const bannerLink = { hidden: true, setAttribute(k, v) { bannerAttrs[k] = String(v); } };
+  const inputControl = { disabled: false, placeholder: "Type your message here..." };
+  const sendControl = { disabled: false };
+  const attachControl = { disabled: false };
+  const parallelControl = { disabled: false };
+  const formClasses = new Set();
+  const form = {
+    classList: { toggle(name, on) { if (on) formClasses.add(name); else formClasses.delete(name); } },
+    querySelectorAll() { return [attachControl, inputControl, sendControl, parallelControl]; },
+  };
+  let active = saved;
+  let clearedAttachments = 0;
+  const bannerSandbox = {
+    document: {
+      getElementById(id) {
+        if (id === "thread-saved-banner") return banner;
+        if (id === "thread-saved-banner-text") return bannerText;
+        if (id === "thread-saved-banner-link") return bannerLink;
+        return null;
+      },
+    },
+    sharedState: { messageForm: form, messageInput: inputControl },
+    shellState: {
+      separateRequest: parallelControl,
+      chatSubmission: { isPreparing: () => false },
+      pendingAttachments: [{ name: "draft.txt" }],
+    },
+    activeThread: () => active,
+    isSavedAskThread: item => Boolean(item && item.savedKnowledgePage),
+    safeSavedKnowledgeUrl: url => (String(url || "").trim().startsWith("/knowledge") ? String(url || "").trim() : ""),
+    clearPendingAttachments() { clearedAttachments += 1; bannerSandbox.shellState.pendingAttachments = []; },
+  };
+  loadFunctions(bannerSandbox, ["renderSavedThreadState"]);
+
+  bannerSandbox.renderSavedThreadState();
+  assert.equal(banner.hidden, false);
+  assert.match(bannerText.textContent, /saved to your personal Knowledge Base and is read-only/);
+  assert.equal(bannerAttrs.href, "/knowledge?space=personal&page=ask-20261218-0100-topic-abcdef");
+  assert.equal(bannerLink.hidden, false);
+  assert.equal(formClasses.has("is-read-only"), true);
+  assert.equal(inputControl.disabled, true);
+  assert.equal(sendControl.disabled, true);
+  assert.equal(attachControl.disabled, true);
+  assert.equal(clearedAttachments, 1);
+
+  // Switching to an ordinary thread restores composer controls and hides the banner.
+  active = thread("beta");
+  bannerSandbox.renderSavedThreadState();
+  assert.equal(banner.hidden, true);
+  assert.equal(formClasses.has("is-read-only"), false);
+  assert.equal(inputControl.disabled, false);
+  assert.equal(sendControl.disabled, false);
+  assert.equal(attachControl.disabled, false);
+  assert.equal(inputControl.placeholder, "Type your message here...");
 });

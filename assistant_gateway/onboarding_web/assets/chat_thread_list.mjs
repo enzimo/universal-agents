@@ -14,6 +14,7 @@ export const THREAD_SECTION = Object.freeze({
   RECENT: "recent",
   SNOOZED: "snoozed",
   DISMISSED: "dismissed",
+  ARCHIVED: "archived",
 });
 
 export const SECTION_ORDER = Object.freeze([
@@ -22,6 +23,7 @@ export const SECTION_ORDER = Object.freeze([
   THREAD_SECTION.RECENT,
   THREAD_SECTION.SNOOZED,
   THREAD_SECTION.DISMISSED,
+  THREAD_SECTION.ARCHIVED,
 ]);
 
 export const SECTION_LABELS = Object.freeze({
@@ -30,6 +32,7 @@ export const SECTION_LABELS = Object.freeze({
   [THREAD_SECTION.RECENT]: "Recent",
   [THREAD_SECTION.SNOOZED]: "Snoozed",
   [THREAD_SECTION.DISMISSED]: "Dismissed",
+  [THREAD_SECTION.ARCHIVED]: "Archived",
 });
 
 // The gateway's `list_state` values (web_chat_threads.ThreadListState).
@@ -61,7 +64,9 @@ export const NEEDS_YOU_DESCRIPTIONS = Object.freeze({
 
 // Sections that settle to the bottom of the list, start collapsed, and show
 // compact one-line rows.
-export const SETTLED_SECTIONS = Object.freeze(new Set([THREAD_SECTION.SNOOZED, THREAD_SECTION.DISMISSED]));
+export const SETTLED_SECTIONS = Object.freeze(
+  new Set([THREAD_SECTION.SNOOZED, THREAD_SECTION.DISMISSED, THREAD_SECTION.ARCHIVED]),
+);
 const COLLAPSED_BY_DEFAULT = SETTLED_SECTIONS;
 // Sections shown even when empty: Recent is where new chats appear.
 const ALWAYS_SHOWN = new Set([THREAD_SECTION.RECENT]);
@@ -186,7 +191,17 @@ export const SNIPPET_MAX_CHARACTERS = 160;
 // What a message with only a file and no file name shows.
 export const ATTACHMENT_SNIPPET = "Attachment";
 
+export function isSavedAskThread(thread) {
+  return Boolean(thread && thread.savedKnowledgePage);
+}
+
+export function safeSavedKnowledgeUrl(url) {
+  const value = String(url || "").trim();
+  return value === "/knowledge" || value.startsWith("/knowledge?") ? value : "";
+}
+
 export function threadSection(thread) {
+  if (isSavedAskThread(thread)) return THREAD_SECTION.ARCHIVED;
   if (thread.needsYou) return THREAD_SECTION.NEEDS_YOU;
   if (thread.listState === LIST_STATE.SNOOZED) return THREAD_SECTION.SNOOZED;
   if (thread.listState === LIST_STATE.DISMISSED) return THREAD_SECTION.DISMISSED;
@@ -466,6 +481,11 @@ const SECTION_ICON_SHAPES = Object.freeze({
     { tag: "rect", attrs: { x: "2.3", y: "3", width: "11.4", height: "2.6", rx: "0.7" } },
     { tag: "path", attrs: { d: "M3.4 5.6h9.2v6.6a1 1 0 0 1-1 1H4.4a1 1 0 0 1-1-1V5.6Z" } },
     { tag: "path", attrs: { d: "M6.5 8.8h3" } },
+  ]),
+  [THREAD_SECTION.ARCHIVED]: Object.freeze([
+    { tag: "path", attrs: { d: "M3.5 2.5h7.2l1.8 1.8v9.2a.8.8 0 0 1-.8.8H3.5a.8.8 0 0 1-.8-.8V3.3a.8.8 0 0 1 .8-.8Z" } },
+    { tag: "path", attrs: { d: "M5.4 7.2h5.2" } },
+    { tag: "path", attrs: { d: "M5.4 10h3.6" } },
   ]),
 });
 

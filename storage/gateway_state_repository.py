@@ -57,6 +57,7 @@ from ua_kernel.gateway_domain.sessions import (
     ParallelSettingOutcome,
     SavedAskSessionLockedError,
     SessionAliasAlreadyExistsError,
+    SessionBusyStatus,
     SessionConversationListRecord,
     SessionConversationRecord,
     SessionListRecord,
@@ -444,7 +445,7 @@ class GatewayStateRepository(
         limit: int = 50,
     ) -> list[tuple[str, str]]: ...
 
-    def get_session_busy_reason(self, session_key: str) -> str | None: ...
+    def get_session_busy_status(self, session_key: str) -> SessionBusyStatus | None: ...
 
     def find_announced_access_review_sessions(
         self,
@@ -3283,7 +3284,9 @@ class _RelationalGatewayStateRepository:
             transaction.commit()
         return outcome
 
-    def _session_busy_reason_in_conn(self, conn: Any, session_key: str) -> str | None:
+    def _session_busy_status_in_conn(
+        self, conn: Any, session_key: str
+    ) -> SessionBusyStatus | None:
         bind = self._dialect.bind
         running_row = conn.execute(
             f"""
@@ -3294,24 +3297,29 @@ class _RelationalGatewayStateRepository:
             (session_key, RUN_STATE_RUNNING),
         ).fetchone()
         if running_row is not None:
-            return LockSavedAskSessionOutcome.REQUEST_OPEN.value
+            return SessionBusyStatus(reason=LockSavedAskSessionOutcome.REQUEST_OPEN.value)
         pending_delivery = conn.execute(
             f"""
-            SELECT 1 FROM gateway_deliveries
+            SELECT COUNT(1) AS pending_count, MIN(available_after) AS next_available_after
+            FROM gateway_deliveries
             WHERE session_key = {bind} AND status = 'pending'
-            LIMIT 1
             """,
             (session_key,),
         ).fetchone()
-        if pending_delivery is not None:
-            return LockSavedAskSessionOutcome.DELIVERY_PENDING.value
+        if pending_delivery is not None and int(pending_delivery["pending_count"] or 0) > 0:
+            raw_after = pending_delivery["next_available_after"]
+            available_after = str(raw_after).strip() if raw_after else None
+            return SessionBusyStatus(
+                reason=LockSavedAskSessionOutcome.DELIVERY_PENDING.value,
+                delivery_available_after=available_after or None,
+            )
         return None
 
-    def get_session_busy_reason(self, session_key: str) -> str | None:
-        """Return ``'request_open'`` or ``'delivery_pending'`` when a session has in-flight work."""
+    def get_session_busy_status(self, session_key: str) -> SessionBusyStatus | None:
+        """Return why a session has in-flight work, including earliest pending delivery time."""
 
         with self._connect() as conn:
-            return self._session_busy_reason_in_conn(conn, session_key)
+            return self._session_busy_status_in_conn(conn, session_key)
 
     def _diagnose_lock_saved_ask_refusal(
         self,
@@ -3333,9 +3341,12 @@ class _RelationalGatewayStateRepository:
                 outcome=LockSavedAskSessionOutcome.ALREADY_LOCKED,
                 saved_knowledge_page=str(existing_page),
             )
-        busy_reason = self._session_busy_reason_in_conn(conn, session_key)
-        if busy_reason is not None:
-            return LockSavedAskSessionResult(outcome=LockSavedAskSessionOutcome(busy_reason))
+        busy_status = self._session_busy_status_in_conn(conn, session_key)
+        if busy_status is not None:
+            return LockSavedAskSessionResult(
+                outcome=LockSavedAskSessionOutcome(busy_status.reason),
+                delivery_available_after=busy_status.delivery_available_after,
+            )
         seq_row = conn.execute(
             f"""
             SELECT COALESCE(MAX(session_sequence), 0) AS max_seq

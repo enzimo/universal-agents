@@ -30,6 +30,7 @@ from ua_kernel.gateway_domain.request_state import (
 )
 from ua_kernel.gateway_domain.sessions import (
     LockSavedAskSessionResult,
+    SessionBusyStatus,
     SessionConversationListRecord,
     SessionConversationRecord,
     SessionListRecord,
@@ -392,8 +393,8 @@ class GatewayStateStore:
             limit=limit,
         )
 
-    def get_session_busy_reason(self, session_key: str) -> str | None:
-        return self._repository.get_session_busy_reason(session_key)
+    def get_session_busy_status(self, session_key: str) -> SessionBusyStatus | None:
+        return self._repository.get_session_busy_status(session_key)
 
     def resolve_session_reference(
         self,

@@ -102,6 +102,20 @@ test("the menu offers Pin, Snooze, Dismiss, Rename and Delete, or Unpin and Rest
   assert.deepEqual(snooze.submenu.map(item => item.label),
     ["For 1 hour", "Until this evening", "Until tomorrow", "Until next week", "Pick a time…"]);
   assert.equal(snooze.note, "Comes back early if the team posts.");
+
+  // Locked saved Ask threads only offer opening their saved knowledge page.
+  const savedAsk = {
+    ...THREAD,
+    savedKnowledgePage: "personal/ask-20261218-0100-topic",
+    savedKnowledgeUrl: "/knowledge?space=personal&page=ask-20261218-0100-topic",
+  };
+  assert.deepEqual(threadMenuItems(savedAsk, NOW, () => ""), [
+    { id: THREAD_MENU_ACTION.OPEN_SAVED_PAGE, label: "Open saved page" },
+  ]);
+  assert.deepEqual(
+    threadMenuItems({ ...savedAsk, savedKnowledgeUrl: "javascript:alert(1)" }, NOW, () => ""),
+    [],
+  );
 });
 
 test("a right-click opens the menu with the first item focused, and Escape closes it back to the row", () => {

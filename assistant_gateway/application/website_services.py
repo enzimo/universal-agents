@@ -655,13 +655,20 @@ class WebsiteSessionApplication:
             if record is None:
                 return AskSessionSaveTarget(status="not_found")
         busy_reason: Literal["request_open", "delivery_pending"] | None = None
+        delivery_available_after: str | None = None
         if record.saved_knowledge_page is None:
             if record.session_key in self._awaiting_reply_session_keys():
                 busy_reason = "request_open"
             else:
-                stored_busy = self._session_repository.get_session_busy_reason(record.session_key)
-                if stored_busy in {"request_open", "delivery_pending"}:
-                    busy_reason = cast(Literal["request_open", "delivery_pending"], stored_busy)
+                stored_busy = self._session_repository.get_session_busy_status(record.session_key)
+                if stored_busy is not None and stored_busy.reason in {
+                    "request_open",
+                    "delivery_pending",
+                }:
+                    busy_reason = cast(
+                        Literal["request_open", "delivery_pending"], stored_busy.reason
+                    )
+                    delivery_available_after = stored_busy.delivery_available_after
         return AskSessionSaveTarget(
             status="ok",
             session=AskSessionSnapshotV1(
@@ -674,6 +681,7 @@ class WebsiteSessionApplication:
                 saved_knowledge_page=record.saved_knowledge_page,
             ),
             busy_reason=busy_reason,
+            delivery_available_after=delivery_available_after,
         )
 
     @staticmethod
@@ -1377,6 +1385,7 @@ class WebsiteSessionApplication:
                     outcome=WebSavedAskSessionLockOutcome(stored.outcome.value),
                     saved_knowledge_page=stored.saved_knowledge_page,
                     latest_session_sequence=stored.latest_session_sequence,
+                    delivery_available_after=stored.delivery_available_after,
                 )
             # Reuse find_or_create_knowledge_ask_session inside the same transaction so
             # concurrent tabs/retries never create duplicate Ask threads and every scheduled

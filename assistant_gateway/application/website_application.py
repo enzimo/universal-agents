@@ -711,6 +711,7 @@ class WebSavedAskSessionLockResult:
     saved_knowledge_page: str | None = None
     latest_session_sequence: int | None = None
     fresh_session: GatewaySession | None = None
+    delivery_available_after: str | None = None
 
 
 class AskSessionSnapshotV1(WebsiteContractV1):
@@ -764,6 +765,7 @@ class AskSessionSaveTarget:
     status: Literal["ok", "not_found", "not_ask_thread"]
     session: AskSessionSnapshotV1 | None = None
     busy_reason: Literal["request_open", "delivery_pending"] | None = None
+    delivery_available_after: str | None = None
 
 
 class WebTranscriptKnowledgeViewSummaryV1(WebsiteContractV1):

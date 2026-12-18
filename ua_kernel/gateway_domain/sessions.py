@@ -41,12 +41,21 @@ class LockSavedAskSessionOutcome(StrEnum):
 
 
 @dataclass(frozen=True)
+class SessionBusyStatus:
+    """Why a session currently refuses locking (``request_open`` or ``delivery_pending``)."""
+
+    reason: str
+    delivery_available_after: str | None = None
+
+
+@dataclass(frozen=True)
 class LockSavedAskSessionResult:
     """Outcome of ``lock_saved_ask_session``, naming the saved knowledge page when locked."""
 
     outcome: LockSavedAskSessionOutcome
     saved_knowledge_page: str | None = None
     latest_session_sequence: int | None = None
+    delivery_available_after: str | None = None
 
 
 class SavedAskSessionLockedError(ValueError):

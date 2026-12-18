@@ -25,6 +25,32 @@ export const PROPOSAL_WORDS = Object.freeze({
 export const SPACE_WORDS = Object.freeze({ team: "Team page", personal: "Personal page" });
 // Above this many line pairs the diff would be slow; the page shows before and after instead.
 export const DIFF_LIMIT = 250000;
+const FRONT_MATTER_OPEN = /^---[ \t]*\r?\n/;
+const FRONT_MATTER_CLOSE = /^---[ \t]*$/;
+const ASK_CONVERSATION_TOP_KEY = /^ask_conversation[ \t]*:/;
+
+/**
+ * Whether raw Markdown starts with a leading YAML front-matter block carrying
+ * a top-level `ask_conversation:` key (mirrors `visual_language.ask_conversation`).
+ */
+export function hasSavedAskFrontMatter(body) {
+  const source = String(body || "");
+  const open = source.match(FRONT_MATTER_OPEN);
+  if (!open) return false;
+  const lines = source.slice(open[0].length).split(/\r?\n/);
+  let foundKey = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (FRONT_MATTER_CLOSE.test(lines[i])) return foundKey;
+    if (ASK_CONVERSATION_TOP_KEY.test(lines[i])) foundKey = true;
+  }
+  return false;
+}
+
+/** Whether a Knowledge page record is a read-only saved Ask conversation. */
+export function isSavedAskPage(page) {
+  if (!page || typeof page !== "object") return false;
+  return Boolean(page.ask_conversation) || hasSavedAskFrontMatter(page.body);
+}
 
 /** "How-to", "Reference": a page type as a word. */
 export function pageTypeWord(value) {

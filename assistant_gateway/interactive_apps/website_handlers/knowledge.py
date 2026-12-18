@@ -395,6 +395,8 @@ class WebsiteKnowledgeHandlers:
             details: dict[str, Any] = {}
             if outcome.reason_code:
                 details["reason_code"] = outcome.reason_code
+            if outcome.available_after:
+                details["available_after"] = outcome.available_after
             return self.operations._permission_json_response(
                 {
                     "status": "refused",
