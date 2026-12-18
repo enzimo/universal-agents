@@ -1399,33 +1399,7 @@ _ALLOWED_UPGRADE_SQL_WRITERS = frozenset(
         "instance_upgrades.gateway_work",
     }
 )
-FROZEN_MULTI_WRITER_SQL_TABLES: dict[str, frozenset[str]] = {
-    "completed_tasks": frozenset({"storage.history_cleanup_repository", "storage.task_archive_repository"}),
-    "conversation_artifacts": frozenset({"storage.conversation_repository", "storage.history_cleanup_repository"}),
-    "conversation_context_epochs": frozenset({"storage.conversation_repository", "storage.history_cleanup_repository"}),
-    "conversation_task_links": frozenset({
-        "storage.conversation_repository",
-        "storage.history_cleanup_repository",
-        "storage.manager_retention",
-    }),
-    "conversation_thread_tags": frozenset({"storage.conversation_repository", "storage.history_cleanup_repository"}),
-    "conversation_threads": frozenset({
-        "storage.conversation_repository",
-        "storage.history_cleanup_repository",
-        "storage.manager_retention",
-    }),
-    "conversation_turn_tags": frozenset({
-        "storage.conversation_repository",
-        "storage.history_cleanup_repository",
-        "storage.manager_retention",
-    }),
-    "memory_review_jobs": frozenset({
-        "storage.history_cleanup_repository",
-        "storage.memory_review_cleanup_repository",
-        "storage.memory_review_repository",
-        "storage.person_departure_repository",
-    }),
-}
+FROZEN_MULTI_WRITER_SQL_TABLES: dict[str, frozenset[str]] = {}
 # Pre-existing multi-writer tables written via imported table-name constants outside the 15-table scope.
 # Shrink-only: no new table or writer may be added here.
 FROZEN_IMPORTED_CONST_MULTI_WRITER_TABLES: dict[str, frozenset[str]] = {
@@ -1468,9 +1442,7 @@ _ALLOWED_DYNAMIC_BULK_DELETER_TABLES: dict[str, frozenset[str]] = {
             "access_request_claims",
             "access_requests",
             "access_workflow_events_v2",
-            "completed_tasks",
             "conversation_context_epochs",
-            "conversation_thread_tags",
             "task_state_snapshots",
             "task_turn_deltas",
         }
@@ -1835,6 +1807,44 @@ def test_single_writer_sql_table_ratchet() -> None:
     _assert_dynamic_writer_target_tables(trees, package_modules=package_modules)
 
 
+def _extract_string_collection(
+    val: ast.AST,
+    resolved_strings: dict[str, str],
+    resolved_collections: dict[str, tuple[str, ...]],
+) -> tuple[str, ...] | None:
+    if (
+        isinstance(val, ast.Call)
+        and isinstance(val.func, ast.Name)
+        and val.func.id in {"frozenset", "set", "tuple"}
+        and len(val.args) == 1
+    ):
+        val = val.args[0]
+    if not isinstance(val, (ast.Tuple, ast.List, ast.Set)):
+        return None
+    collected: list[str] = []
+    for elt in val.elts:
+        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+            collected.append(elt.value)
+        elif isinstance(elt, ast.Name) and elt.id in resolved_strings:
+            collected.append(resolved_strings[elt.id])
+        elif (
+            isinstance(elt, ast.Starred)
+            and isinstance(elt.value, ast.Name)
+            and elt.value.id in resolved_collections
+        ):
+            collected.extend(resolved_collections[elt.value.id])
+        elif (
+            isinstance(elt, (ast.Tuple, ast.List))
+            and elt.elts
+            and isinstance(elt.elts[0], ast.Constant)
+            and isinstance(elt.elts[0].value, str)
+        ):
+            collected.append(elt.elts[0].value)
+        else:
+            return None
+    return tuple(collected) if collected else None
+
+
 def _module_string_collection_constants(
     tree: ast.AST,
     resolved_strings: dict[str, str],
@@ -1843,43 +1853,156 @@ def _module_string_collection_constants(
     out: dict[str, tuple[str, ...]] = {}
     if not isinstance(tree, ast.Module):
         return out
+    bodies: list[list[ast.stmt]] = [tree.body]
     for stmt in tree.body:
-        name: str | None = None
-        val: ast.AST | None = None
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-            name, val = stmt.targets[0].id, stmt.value
-        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-            name, val = stmt.target.id, stmt.value
-        if not name or val is None:
-            continue
-        if (
-            isinstance(val, ast.Call)
-            and isinstance(val.func, ast.Name)
-            and val.func.id in {"frozenset", "set", "tuple"}
-            and len(val.args) == 1
-        ):
-            val = val.args[0]
-        if not isinstance(val, (ast.Tuple, ast.List, ast.Set)):
-            continue
-        collected: list[str] = []
-        valid = True
-        for elt in val.elts:
-            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                collected.append(elt.value)
-            elif isinstance(elt, ast.Name) and elt.id in resolved_strings:
-                collected.append(resolved_strings[elt.id])
-            elif (
-                isinstance(elt, ast.Starred)
-                and isinstance(elt.value, ast.Name)
-                and elt.value.id in resolved_collections
-            ):
-                collected.extend(resolved_collections[elt.value.id])
-            else:
-                valid = False
-                break
-        if valid and collected:
-            out[name] = tuple(collected)
+        if isinstance(stmt, ast.ClassDef):
+            bodies.append(stmt.body)
+    for body in bodies:
+        for stmt in body:
+            name: str | None = None
+            val: ast.AST | None = None
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                name, val = stmt.targets[0].id, stmt.value
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                name, val = stmt.target.id, stmt.value
+            if not name or val is None:
+                continue
+            extracted = _extract_string_collection(val, resolved_strings, resolved_collections)
+            if extracted is not None:
+                out[name] = extracted
     return out
+
+
+def _resolve_table_arg(
+    expr: ast.AST | None,
+    resolved_strings: dict[str, str],
+) -> str | None:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    if isinstance(expr, ast.Name) and expr.id in resolved_strings:
+        return resolved_strings[expr.id]
+    return None
+
+
+def _collect_manager_retention_dynamic_tables(
+    tree: ast.AST,
+    resolved_strings: dict[str, str],
+) -> set[str]:
+    tables: set[str] = set()
+    unresolved: list[str] = []
+    # Track `_run_per_group_cap` body so its internal `_delete_by_single_key(..., table, ...)`
+    # forwarding call is covered by every caller of `_run_per_group_cap(table=...)`.
+    per_group_internal_calls: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "_run_per_group_cap":
+            for inner in ast.walk(node):
+                if (
+                    isinstance(inner, ast.Call)
+                    and isinstance(inner.func, ast.Name)
+                    and inner.func.id == "_delete_by_single_key"
+                ):
+                    per_group_internal_calls.add(id(inner))
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
+            continue
+        if node.func.id == "_delete_by_single_key":
+            if id(node) in per_group_internal_calls:
+                continue
+            arg: ast.AST | None = node.args[2] if len(node.args) >= 3 else None
+            if arg is None:
+                for kw in node.keywords:
+                    if kw.arg == "table":
+                        arg = kw.value
+                        break
+            val = _resolve_table_arg(arg, resolved_strings)
+            if val is None:
+                unresolved.append(f"storage.manager_retention:{node.lineno} _delete_by_single_key")
+            else:
+                tables.add(val)
+        elif node.func.id == "_run_per_group_cap":
+            arg = None
+            for kw in node.keywords:
+                if kw.arg == "table":
+                    arg = kw.value
+                    break
+            if arg is None and len(node.args) >= 3:
+                arg = node.args[2]
+            val = _resolve_table_arg(arg, resolved_strings)
+            if val is None:
+                unresolved.append(f"storage.manager_retention:{node.lineno} _run_per_group_cap")
+            else:
+                tables.add(val)
+    assert not unresolved, f"Unresolved dynamic table target(s) in storage.manager_retention: {unresolved}"
+    return tables
+
+
+def _collect_own_table_dynamic_targets(
+    mod: str,
+    tree: ast.AST,
+    *,
+    resolved_strings: dict[str, str],
+    resolved_collections: dict[str, tuple[str, ...]],
+) -> set[str]:
+    """Fail-closed collector for every table iterable feeding a dynamic SQL write in an own-table module."""
+
+    targets: set[str] = set()
+    unresolved: list[str] = []
+
+    def _resolve_iterable(iter_node: ast.AST) -> tuple[str, ...] | None:
+        if isinstance(iter_node, ast.Name) and iter_node.id in resolved_collections:
+            return resolved_collections[iter_node.id]
+        if (
+            isinstance(iter_node, ast.Attribute)
+            and isinstance(iter_node.value, ast.Name)
+            and iter_node.value.id in {"self", "cls"}
+            and iter_node.attr in resolved_collections
+        ):
+            return resolved_collections[iter_node.attr]
+        return _extract_string_collection(iter_node, resolved_strings, resolved_collections)
+
+    def _has_dynamic_sql_write(subtree: ast.AST) -> bool:
+        for child in ast.walk(subtree):
+            if isinstance(child, ast.JoinedStr):
+                raw = "".join(
+                    p.value if isinstance(p, ast.Constant) and isinstance(p.value, str) else "{DYNAMIC}"
+                    for p in child.values
+                )
+                if _SQL_DYN_WRITE_RE.search(raw):
+                    return True
+        return False
+
+    for node in ast.walk(tree):
+        # 1. `for table in ...` / `for table, col in ...` loops containing a dynamic SQL write.
+        if isinstance(node, ast.For) and _has_dynamic_sql_write(node):
+            target_names: set[str] = set()
+            if isinstance(node.target, ast.Name):
+                target_names.add(node.target.id)
+            elif isinstance(node.target, ast.Tuple) and node.target.elts and isinstance(node.target.elts[0], ast.Name):
+                target_names.add(node.target.elts[0].id)
+            if "table" in target_names or "table_name" in target_names:
+                resolved = _resolve_iterable(node.iter)
+                if resolved is None:
+                    unresolved.append(f"{mod}:{node.lineno} for-loop over {ast.unparse(node.iter)}")
+                else:
+                    targets.update(resolved)
+        # 2. Comprehensions/generators (e.g. `sum(conn.execute(f"DELETE FROM {table}...") for table in self._PERSON_TABLES)`).
+        elif isinstance(node, (ast.GeneratorExp, ast.ListComp, ast.SetComp)) and _has_dynamic_sql_write(node.elt):
+            for gen in node.generators:
+                if isinstance(gen.target, ast.Name) and gen.target.id in {"table", "table_name"}:
+                    resolved = _resolve_iterable(gen.iter)
+                    if resolved is None:
+                        unresolved.append(f"{mod}:{node.lineno} comprehension over {ast.unparse(gen.iter)}")
+                    else:
+                        targets.update(resolved)
+    # 3. Also inspect every module/class table tuple whose name ends with `_TABLES` (e.g. `_PERSON_SESSION_TABLES`,
+    #    `_PERSON_TABLES`, `_AUTHORITY_TABLES`) so adding a foreign table to any such tuple fails immediately.
+    for const_name, values in resolved_collections.items():
+        if const_name.endswith("_TABLES"):
+            targets.update(values)
+
+    assert not unresolved, f"Unresolved dynamic SQL write iterable(s) in own-table writer {mod}: {unresolved}"
+    return targets
 
 
 def _assert_dynamic_writer_target_tables(
@@ -1905,50 +2028,70 @@ def _assert_dynamic_writer_target_tables(
         c.update(_module_string_collection_constants(trees[mod], s, c))
         return s, c
 
-    # 1. Cross-table dynamic bulk deleters: collect target tables from each module's iteration source.
+    # 1. Cross-table dynamic bulk deleters: fail closed on missing constants or unresolved call targets.
     actual_bulk: dict[str, set[str]] = {}
     _, hc_col = _resolved_for("storage.history_cleanup_repository")
-    actual_bulk["storage.history_cleanup_repository"] = set(hc_col.get("_MEMORY_GRAPH_TASK_TABLES", ()))
+    hc_tables = hc_col.get("_MEMORY_GRAPH_TASK_TABLES")
+    assert hc_tables, "storage.history_cleanup_repository._MEMORY_GRAPH_TASK_TABLES missing or unresolvable"
+    actual_bulk["storage.history_cleanup_repository"] = set(hc_tables)
 
-    mr_tables: set[str] = set()
-    for node in ast.walk(trees["storage.manager_retention"]):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "_delete_by_single_key"
-            and len(node.args) >= 3
-            and isinstance(node.args[2], ast.Constant)
-            and isinstance(node.args[2].value, str)
-        ):
-            mr_tables.add(node.args[2].value)
-    actual_bulk["storage.manager_retention"] = mr_tables
+    mr_str, _ = _resolved_for("storage.manager_retention")
+    actual_bulk["storage.manager_retention"] = _collect_manager_retention_dynamic_tables(
+        trees["storage.manager_retention"], mr_str
+    )
 
     pd_str, pd_col = _resolved_for("storage.person_departure_repository")
-    pd_tables: set[str] = set(pd_col.get("KNOWLEDGE_PERSONAL_TABLES", ()))
+    pd_personal = pd_col.get("KNOWLEDGE_PERSONAL_TABLES")
+    assert pd_personal, "KNOWLEDGE_PERSONAL_TABLES missing or unresolvable in storage.person_departure_repository"
+    pd_tables: set[str] = set(pd_personal)
+    pd_unresolved: list[str] = []
+    # Track the single known list-comp `[_RecordSet(table, ...) for table in KNOWLEDGE_PERSONAL_TABLES]`.
+    known_personal_comp_calls: set[int] = set()
     for node in ast.walk(trees["storage.person_departure_repository"]):
         if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "_RecordSet"
-            and node.args
+            isinstance(node, ast.ListComp)
+            and len(node.generators) == 1
+            and isinstance(node.generators[0].iter, ast.Name)
+            and node.generators[0].iter.id == "KNOWLEDGE_PERSONAL_TABLES"
+            and isinstance(node.elt, ast.Call)
+            and isinstance(node.elt.func, ast.Name)
+            and node.elt.func.id == "_RecordSet"
         ):
-            arg0 = node.args[0]
-            if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
-                pd_tables.add(arg0.value)
-            elif isinstance(arg0, ast.Name) and arg0.id in pd_str:
-                pd_tables.add(pd_str[arg0.id])
+            known_personal_comp_calls.add(id(node.elt))
+    for node in ast.walk(trees["storage.person_departure_repository"]):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_RecordSet":
+            if id(node) in known_personal_comp_calls:
+                continue
+            arg0: ast.AST | None = node.args[0] if node.args else None
+            if arg0 is None:
+                for kw in node.keywords:
+                    if kw.arg == "table":
+                        arg0 = kw.value
+                        break
+            val = _resolve_table_arg(arg0, pd_str)
+            if val is None:
+                pd_unresolved.append(f"storage.person_departure_repository:{node.lineno} _RecordSet")
+            else:
+                pd_tables.add(val)
+    assert not pd_unresolved, f"Unresolved _RecordSet table target(s): {pd_unresolved}"
     actual_bulk["storage.person_departure_repository"] = pd_tables
 
     rr_str, _ = _resolved_for("storage.retention_rules")
     rr_tables: set[str] = set()
+    rr_unresolved: list[str] = []
     for node in ast.walk(trees["storage.retention_rules"]):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "RetentionRule":
+            tbl_expr: ast.AST | None = None
             for kw in node.keywords:
                 if kw.arg == "table":
-                    if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
-                        rr_tables.add(kw.value.value)
-                    elif isinstance(kw.value, ast.Name) and kw.value.id in rr_str:
-                        rr_tables.add(rr_str[kw.value.id])
+                    tbl_expr = kw.value
+                    break
+            val = _resolve_table_arg(tbl_expr, rr_str)
+            if val is None:
+                rr_unresolved.append(f"storage.retention_rules:{node.lineno} RetentionRule")
+            else:
+                rr_tables.add(val)
+    assert not rr_unresolved, f"Unresolved RetentionRule table target(s): {rr_unresolved}"
     actual_bulk["storage.retention_runner"] = rr_tables
 
     for mod, expected_tables in sorted(_ALLOWED_DYNAMIC_BULK_DELETER_TABLES.items()):
@@ -1958,10 +2101,11 @@ def _assert_dynamic_writer_target_tables(
             label=f"dynamic bulk-deleter target table for {mod}",
         )
 
-    # 2. Hold-restorer target tables must match _HOLDABLE_TABLES exactly (shrink-only).
-    actual_holdable = set(pd_col.get("_HOLDABLE_TABLES", ()))
+    # 2. Hold-restorer target tables must exist and match _HOLDABLE_TABLES exactly (shrink-only).
+    holdable = pd_col.get("_HOLDABLE_TABLES")
+    assert holdable, "storage.person_departure_repository._HOLDABLE_TABLES missing or unresolvable"
     _assert_shrink_only_set(
-        actual_holdable,
+        set(holdable),
         _ALLOWED_DYNAMIC_HOLD_RESTORER_TABLES,
         label="dynamic hold-restorer target table",
     )
@@ -1992,25 +2136,15 @@ def _assert_dynamic_writer_target_tables(
         for comp in _OWN_TABLE_SCHEMA_COMPANIONS.get(mod, ()):
             owned.update(creators_by_mod[comp])
         mod_str, mod_col = _resolved_for(mod)
-        # Check every table tuple / for-table-in-(...) literal in the module that names a created table
-        # actually belongs to `owned`.
-        foreign_loop_tables: set[str] = set()
-        for node in ast.walk(trees[mod]):
-            if isinstance(node, ast.For) and isinstance(node.target, ast.Name) and node.target.id == "table":
-                iter_node = node.iter
-                if isinstance(iter_node, (ast.Tuple, ast.List, ast.Set)):
-                    for elt in iter_node.elts:
-                        val = (
-                            elt.value
-                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-                            else mod_str.get(elt.id)
-                            if isinstance(elt, ast.Name)
-                            else None
-                        )
-                        if val in all_created_tables and val not in owned:
-                            foreign_loop_tables.add(val)
-        assert not foreign_loop_tables, (
-            f"Own-table dynamic SQL writer {mod} iterates foreign table(s): {sorted(foreign_loop_tables)}"
+        dynamic_targets = _collect_own_table_dynamic_targets(
+            mod,
+            trees[mod],
+            resolved_strings=mod_str,
+            resolved_collections=mod_col,
+        )
+        foreign_targets = {tbl for tbl in dynamic_targets if tbl in all_created_tables and tbl not in owned}
+        assert not foreign_targets, (
+            f"Own-table dynamic SQL writer {mod} targets foreign table(s): {sorted(foreign_targets)}"
         )
 
 
@@ -3878,6 +4012,27 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
         ("custom_agents.sneaky_concat", "UPDATE"): 1,
         ("custom_agents.sneaky_concat", "INSERT"): 1,
     }
+    # Also verify fail-closed dynamic target-table collectors catch both probe cases:
+    # (a) manager_retention passing a new table through _run_per_group_cap(table=...)
+    mr_probe_tree = ast.parse(
+        "def _run_per_group_cap(s, *, table):\n"
+        "    return _delete_by_single_key(c, d, table, 'id', [])\n"
+        "def prune(s):\n"
+        "    return _run_per_group_cap(s, table='sneaky_table')\n"
+    )
+    assert "sneaky_table" in _collect_manager_retention_dynamic_tables(mr_probe_tree, {})
+    # (b) own-table writer targeting a foreign table via a class tuple + generator comprehension
+    own_probe_tree = ast.parse(
+        "class Repo:\n"
+        "    _PERSON_TABLES = ('gateway_sessions', 'foreign_table')\n"
+        "    def clear(self, conn):\n"
+        "        return sum(conn.execute(f'DELETE FROM {table} WHERE id = 1').rowcount for table in self._PERSON_TABLES)\n"
+    )
+    own_probe_cols = _module_string_collection_constants(own_probe_tree, {}, {})
+    own_probe_targets = _collect_own_table_dynamic_targets(
+        "storage.fake_own", own_probe_tree, resolved_strings={}, resolved_collections=own_probe_cols
+    )
+    assert "foreign_table" in own_probe_targets
     # Also verify pure imported-constant non-owner write lands in imported_multi when no literal non-owner exists
     imp_only_trees = {
         "storage.alpha": sql_trees["storage.alpha"],

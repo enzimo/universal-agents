@@ -14,7 +14,11 @@ from typing import Any
 import pytest
 
 from storage.config import resolve_storage_settings
-from storage.conversation_repository import SqliteConversationRepository
+from storage.conversation_repository import (
+    SqliteConversationRepository,
+    delete_conversation_turn_batch_in_tx,
+    prune_conversation_turns_for_cleanup_in_tx,
+)
 from storage.deferred_messages_sql import (
     check_deferred_message,
     delete_deferred_messages_row_in_tx,
@@ -31,6 +35,19 @@ from storage.gateway_state_repository import (
     rebuild_thread_trail,
     record_request_agent,
 )
+from storage.history_cleanup_repository import (
+    ConversationSelectionV1,
+    HistoryCleanupPlanV1,
+    HistoryCleanupRepository,
+)
+from storage.memory_review_cleanup_repository import MemoryReviewCleanupRepository
+from storage.memory_review_repository import (
+    SqliteMemoryReviewRepository,
+    delete_memory_review_job_in_tx,
+    delete_memory_review_jobs_by_ids_in_tx,
+    delete_memory_review_jobs_for_conversation_turns_in_tx,
+    update_memory_review_job_status_in_tx,
+)
 from storage.multi_user_owner_migration import (
     GATEWAY_OWNER_TABLES,
     migrate_legacy_null_owner_rows,
@@ -46,7 +63,7 @@ from storage.objective_work_repository import (
     delete_objective_work_record_in_tx,
     rebind_objective_work_owner_in_tx,
 )
-from storage.person_departure_repository import PersonDepartureRepository
+from storage.person_departure_repository import _HOLDABLE_TABLES, PersonDepartureRepository
 from storage.plan_repository import (
     SqlitePlanRepository,
     delete_plan_record_in_tx,
@@ -65,6 +82,11 @@ from storage.schedule_repository import (
 )
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.sqlite_connection import connect_sqlite
+from storage.task_archive_repository import (
+    SqliteTaskArchiveRepository,
+    delete_completed_tasks_by_ids_in_tx,
+    delete_completed_tasks_for_owner_in_tx,
+)
 from ua_kernel.gateway_domain.agent_trail import TrailAgent
 
 
@@ -499,6 +521,10 @@ def test_person_departure_hold_restore_only_restores_previously_held_rows(
     # Restoring before holding inserts nothing.
     assert dep_repo.restore_person_records("team-1", "alice") == 0
 
+    # Verify _HOLDABLE_TABLES matches _held_record_sets exactly when the person has conversations.
+    with connect_sqlite(db_path, row_factory=sqlite3.Row) as conn:
+        assert {rs.table for rs in dep_repo._held_record_sets(conn, "alice")} == _HOLDABLE_TABLES
+
     held_count = dep_repo.hold_person_records("team-1", "alice", at=now)
     assert held_count >= 2
     assert dep_repo.held_row_count("team-1", "alice") == held_count
@@ -557,6 +583,11 @@ def test_person_departure_hold_restore_only_restores_previously_held_rows(
         assert (
             conn.execute("SELECT COUNT(*) FROM person_departure_sweeps WHERE team_id = 'team-rogue'").fetchone()[0]
             == 0
+        )
+        # Refusal must be non-destructive: the refused row remains in person_held_rows for inspection.
+        assert (
+            conn.execute("SELECT COUNT(*) FROM person_held_rows WHERE held_row_id = 'held-rogue-1'").fetchone()[0]
+            == 1
         )
 
     # PostgreSQL SQL parity for delete_retired_owner_snapshot_in_tx.
@@ -757,3 +788,268 @@ def test_execution_schedule_and_owner_scope_in_tx_commands_rollback_and_postgres
             "SELECT objective_record_id, owner_agent_id, owner_named_agent_type FROM objectives WHERE objective_id = 'obj-adopt-1'"
         ).fetchone()
     assert tuple(row) == ("runtime-old-1::obj-adopt-1", "runtime-old-1", "old_lead")
+
+
+def test_history_cleanup_memory_review_and_retention_rollback_and_postgres_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify PostgreSQL SQL parity and real SQLite post-write rollback across history cleanup and review purge."""
+
+    # 1. PostgreSQL SQL parity for task_archive, conversation, and memory_review in-tx commands.
+    pg_ta = _RecordingPostgresConn(scripted_results=[_RecordingResult(rowcount=2), _RecordingResult(rowcount=2)])
+    assert (
+        delete_completed_tasks_for_owner_in_tx(
+            pg_ta, POSTGRES, owner_canonical_user_id="alice", task_ids=["t1", "t2"]
+        )
+        == 2
+    )
+    assert delete_completed_tasks_by_ids_in_tx(pg_ta, POSTGRES, ["t1", "t2"]) == 2
+    assert pg_ta.statements == [
+        ("DELETE FROM completed_tasks WHERE owner_canonical_user_id = %s AND task_id IN (%s, %s)", ("alice", "t1", "t2")),
+        ("DELETE FROM completed_tasks WHERE task_id IN (%s, %s)", ("t1", "t2")),
+    ]
+
+    pg_conv = _RecordingPostgresConn(
+        scripted_results=[
+            _RecordingResult(rows=[(1,)]),  # matching guard
+            _RecordingResult(rowcount=1),  # conversation_task_links
+            _RecordingResult(rowcount=1),  # conversation_turn_tags
+            _RecordingResult(rowcount=1),  # conversation_context_epochs
+            _RecordingResult(rowcount=1),  # conversation_artifacts
+            _RecordingResult(rows=[]),  # no remaining turns
+            _RecordingResult(rowcount=1),  # conversation_thread_tags
+            _RecordingResult(rowcount=1),  # conversation_threads
+        ]
+    )
+    matched, conv_counts = prune_conversation_turns_for_cleanup_in_tx(
+        pg_conv,
+        POSTGRES,
+        conversation_id="conv-1",
+        through_turn_index=2,
+        selected_at="2026-01-02T00:00:00+00:00",
+        keep_from=None,
+        existing_tables={
+            "conversation_task_links",
+            "conversation_turn_tags",
+            "conversation_context_epochs",
+            "conversation_artifacts",
+            "conversation_thread_tags",
+            "conversation_threads",
+        },
+    )
+    assert matched is True
+    assert conv_counts["conversation_threads"] == 1
+    assert pg_conv.statements[1][0].startswith("DELETE FROM conversation_task_links WHERE conversation_id = %s")
+    assert pg_conv.statements[-1] == ("DELETE FROM conversation_threads WHERE conversation_id = %s", ("conv-1",))
+
+    pg_ret = _RecordingPostgresConn(
+        scripted_results=[
+            _RecordingResult(rowcount=1),  # delete link
+            _RecordingResult(rowcount=1),  # delete turn tag
+            _RecordingResult(rows=[("conv-1",)]),  # SELECT conversation_threads FOR UPDATE
+            _RecordingResult(rows=[]),  # remaining turn check
+            _RecordingResult(rows=[]),  # remaining artifact check
+            _RecordingResult(rowcount=1),  # DELETE conversation_threads
+            _RecordingResult(rowcount=1),  # DELETE conversation_thread_tags
+            _RecordingResult(rowcount=1),  # DELETE conversation_context_epochs
+        ]
+    )
+    links_del, ret_related = delete_conversation_turn_batch_in_tx(
+        pg_ret,
+        POSTGRES,
+        items=[("conv-1", "task-1", 1)],
+        has_turn_tags=True,
+        has_threads=True,
+        has_artifacts=True,
+        has_thread_tags=True,
+        has_epochs=True,
+    )
+    assert links_del == 1 and ret_related["conversation_threads"] == 1
+    assert pg_ret.statements[2] == (
+        "SELECT conversation_id FROM conversation_threads WHERE conversation_id = %s FOR UPDATE",
+        ("conv-1",),
+    )
+
+    pg_mr = _RecordingPostgresConn(
+        scripted_results=[
+            _RecordingResult(rowcount=1),
+            _RecordingResult(rowcount=1),
+            _RecordingResult(rowcount=1),
+            _RecordingResult(rowcount=1),
+        ]
+    )
+    assert (
+        delete_memory_review_jobs_for_conversation_turns_in_tx(
+            pg_mr, POSTGRES, conversation_id="conv-1", through_turn_index=2
+        )
+        == 1
+    )
+    assert (
+        update_memory_review_job_status_in_tx(
+            pg_mr,
+            POSTGRES,
+            team_id="team-1",
+            review_job_id="job-1",
+            status="purged",
+            error_text="expired",
+            updated_at="2026-01-02T00:00:00+00:00",
+        )
+        == 1
+    )
+    assert delete_memory_review_job_in_tx(pg_mr, POSTGRES, team_id="team-1", review_job_id="job-1") == 1
+    assert delete_memory_review_jobs_by_ids_in_tx(pg_mr, POSTGRES, ["job-2"]) == 1
+    assert pg_mr.statements == [
+        ("DELETE FROM memory_review_jobs WHERE conversation_id = %s AND turn_index <= %s", ("conv-1", 2)),
+        (
+            "UPDATE memory_review_jobs SET status=%s, error_text=%s, updated_at=%s WHERE review_job_id=%s AND owner_team_id=%s",
+            ("purged", "expired", "2026-01-02T00:00:00+00:00", "job-1", "team-1"),
+        ),
+        ("DELETE FROM memory_review_jobs WHERE owner_team_id=%s AND review_job_id=%s", ("team-1", "job-1")),
+        ("DELETE FROM memory_review_jobs WHERE review_job_id=%s", ("job-2",)),
+    ]
+
+    # 2. Real SQLite post-write rollback for HistoryCleanupRepository.delete_manager_records:
+    # inject failure inside delete_memory_review_jobs_for_conversation_turns_in_tx AFTER
+    # prune_conversation_turns_for_cleanup_in_tx has already deleted conversation rows.
+    db_path = str(tmp_path / "cleanup.db")
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": db_path}})
+    conv_repo = SqliteConversationRepository(db_path, artifacts_dir=tmp_path / "artifacts")
+    SqliteTaskArchiveRepository(db_path)
+    mr_repo = SqliteMemoryReviewRepository(db_path)
+    hc_repo = HistoryCleanupRepository(settings)
+
+    conv_repo.ensure_thread(
+        conversation_id="conv-clean",
+        root_task_id="task-clean-1",
+        owner_agent_id="agent-1",
+        owner_agent_name="Agent One",
+        requester_name="Alice",
+        requester_id="alice",
+        team_id="team-1",
+        owner_canonical_user_id="alice",
+        subject_preview="Cleanup test",
+    )
+    conv_repo.append_turn(
+        conversation_id="conv-clean",
+        task_id="task-clean-1",
+        followup_to_task_id=None,
+        owner_agent_id="agent-1",
+        requester_name="Alice",
+        requester_id="alice",
+        correlation_id="corr-clean-1",
+        problem_text="Cleanup test",
+        owner_canonical_user_id="alice",
+    )
+    plan = HistoryCleanupPlanV1(
+        order_id="order-rollback-1",
+        team_id="team-1",
+        person_id="alice",
+        actor_agent_id="agent-1",
+        actor_agent_type="lead",
+        source_task_id="task-source-1",
+        authority_mode="person_approval",
+        what="both",
+        created_at="2026-01-01T00:00:00+00:00",
+        expires_at="2099-01-02T00:00:00+00:00",
+        selected_at="2099-01-01T00:00:00+00:00",
+        conversations=[
+            ConversationSelectionV1(
+                conversation_id="conv-clean",
+                through_turn_index=5,
+                whole=True,
+                turns=1,
+                first_at="2026-01-01T00:00:00+00:00",
+                last_at="2026-01-01T00:00:00+00:00",
+            )
+        ],
+    )
+    hc_repo.save_plan(plan, at=datetime(2026, 1, 1, tzinfo=timezone.utc))
+    assert hc_repo.start_deleting(
+        plan.order_id,
+        approval={"approved_by": "alice"},
+        artifact_paths=[],
+        at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+
+    from storage import history_cleanup_repository as hcr
+
+    def _fail_mr_cleanup(*_args: Any, **_kwargs: Any) -> int:
+        raise RuntimeError("injected memory review failure after conversation delete")
+
+    monkeypatch.setattr(hcr, "delete_memory_review_jobs_for_conversation_turns_in_tx", _fail_mr_cleanup)
+    with pytest.raises(RuntimeError, match="injected memory review failure"):
+        hc_repo.delete_manager_records(plan, task_ids=[], turn_task_ids=["task-clean-1"])
+
+    # Conversation rows MUST still exist because the transaction rolled back.
+    with connect_sqlite(db_path) as conn:
+        assert (
+            conn.execute("SELECT COUNT(*) FROM conversation_task_links WHERE conversation_id = 'conv-clean'").fetchone()[0]
+            == 1
+        )
+        assert (
+            conn.execute("SELECT COUNT(*) FROM conversation_threads WHERE conversation_id = 'conv-clean'").fetchone()[0]
+            == 1
+        )
+
+    # 3. Real SQLite post-write rollback for MemoryReviewCleanupRepository.maintain(operation='purge'):
+    # inject failure inside delete_memory_review_job_in_tx AFTER status update + event insert ran.
+    cleanup_repo = MemoryReviewCleanupRepository(settings)
+    archived_time = "2025-01-01T00:00:00+00:00"
+    with connect_sqlite(db_path) as conn:
+        conn.begin_write()
+        conn.execute(
+            "INSERT INTO memory_review_jobs "
+            "(review_job_id, owner_team_id, owner_named_agent_type, conversation_id, task_id, turn_index, "
+            "source_payload_json, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "mrj-purge-1",
+                "team-1",
+                "worker",
+                "conv-clean",
+                "task-clean-1",
+                1,
+                json.dumps({"canonical_user_id": "alice"}),
+                "archived",
+                archived_time,
+                archived_time,
+            ),
+        )
+        conn.commit()
+    inspected = cleanup_repo.inspect("team-1")
+    from custom_messages.contracts.common_v1 import contract_sha256
+
+    digest = contract_sha256({"jobs": inspected})
+    from storage import memory_review_cleanup_repository as mrcr
+
+    def _fail_purge_delete(*_args: Any, **_kwargs: Any) -> int:
+        raise RuntimeError("injected purge delete failure after status update")
+
+    monkeypatch.setattr(mrcr, "delete_memory_review_job_in_tx", _fail_purge_delete)
+    with pytest.raises(RuntimeError, match="injected purge delete failure"):
+        cleanup_repo.maintain(
+            "team-1",
+            ["mrj-purge-1"],
+            operation="purge",
+            expected_digest=digest,
+            actor_id="admin-1",
+            reason="retention elapsed",
+            now=datetime(2026, 6, 1, tzinfo=timezone.utc),
+            retention_days=30,
+        )
+
+    # Status must remain 'archived' and zero cleanup events committed.
+    with connect_sqlite(db_path) as conn:
+        assert (
+            conn.execute("SELECT status FROM memory_review_jobs WHERE review_job_id = 'mrj-purge-1'").fetchone()[0]
+            == "archived"
+        )
+        has_events = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_review_cleanup_events'"
+            ).fetchone()
+            is not None
+        )
+        if has_events:
+            assert conn.execute("SELECT COUNT(*) FROM memory_review_cleanup_events").fetchone()[0] == 0
+    assert mr_repo.get_review_job("mrj-purge-1") is not None

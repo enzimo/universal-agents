@@ -500,8 +500,9 @@ def delete_objective_work_record_in_tx(
     """Delete one superseded objective-work row by primary key inside the caller's transaction.
 
     Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
-    PostgreSQL callers run inside an open transaction without committing here
-    and acquire no extra advisory lock.
+    PostgreSQL callers run inside an open transaction without committing here.
+    Note: startup owner-scope reconciliation and orphaned-objective adoption
+    call this without ``ObjectiveRepository.objective_lifecycle_lock``.
     """
 
     template = _OBJECTIVE_WORK_DELETE_SQL_BY_TABLE.get(table_name)
@@ -524,8 +525,9 @@ def rebind_objective_work_owner_in_tx(
     """Rebind one objective-work row to its durable owner key inside the caller's transaction.
 
     Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
-    PostgreSQL callers run inside an open transaction without committing here
-    and acquire no extra advisory lock.
+    PostgreSQL callers run inside an open transaction without committing here.
+    Note: startup owner-scope reconciliation and orphaned-objective adoption
+    call this without ``ObjectiveRepository.objective_lifecycle_lock``.
     """
 
     template = _OBJECTIVE_WORK_REBIND_SQL_BY_TABLE.get(table_name)

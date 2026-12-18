@@ -1252,8 +1252,9 @@ def delete_objective_record_in_tx(conn: Any, dialect: SqlDialect, *, objective_r
     """Delete one superseded ``objectives`` row by primary key inside the caller's transaction.
 
     Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
-    PostgreSQL callers run inside an open transaction without committing here
-    and acquire no extra advisory lock.
+    PostgreSQL callers run inside an open transaction without committing here.
+    Note: startup owner-scope reconciliation and orphaned-objective adoption
+    call this without ``ObjectiveRepository.objective_lifecycle_lock``.
     """
 
     cur = conn.execute(
@@ -1275,8 +1276,9 @@ def rebind_objective_owner_in_tx(
     """Rebind one ``objectives`` row to its durable owner key inside the caller's transaction.
 
     Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
-    PostgreSQL callers run inside an open transaction without committing here
-    and acquire no extra advisory lock.
+    PostgreSQL callers run inside an open transaction without committing here.
+    Note: startup owner-scope reconciliation and orphaned-objective adoption
+    call this without ``ObjectiveRepository.objective_lifecycle_lock``.
     """
 
     bind = dialect.bind
@@ -1300,8 +1302,9 @@ def update_objective_manager_scope_in_tx(
     """Update manager scope columns on an adopted ``objectives`` row inside the caller's transaction.
 
     Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
-    PostgreSQL callers run inside an open transaction without committing here
-    and acquire no extra advisory lock.
+    PostgreSQL callers run inside an open transaction without committing here.
+    Note: orphaned-objective adoption calls this without
+    ``ObjectiveRepository.objective_lifecycle_lock``.
     """
 
     bind = dialect.bind

@@ -1551,8 +1551,11 @@ def apply_schedule_worker_target_in_tx(conn: Any, dialect: SqlDialect, schedule:
     Preserves due time, active claims, run counts, and schedule memory; only the
     guarded control-state target columns are updated.
     Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
-    PostgreSQL callers must already hold a ``FOR UPDATE`` row lock on the
-    target ``scheduled_messages`` row and acquire no extra advisory lock here.
+    PostgreSQL callers must already hold ``FOR UPDATE`` on an existing
+    ``scheduled_messages`` row. ``ScheduleRepository``'s
+    ``scheduled_messages:<id>`` advisory lock (which guards against duplicate
+    first-inserts of a missing row) is not needed because the target row already
+    exists and is row-locked.
     """
 
     p = dialect.bind

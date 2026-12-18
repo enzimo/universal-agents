@@ -9,7 +9,7 @@ import logging
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Optional, Protocol
+from typing import Any, Optional, Protocol, Sequence
 
 from id_generation import new_id
 
@@ -943,3 +943,100 @@ def create_memory_review_repository(
     raise NotImplementedError(
         f"MemoryReviewRepository has no implementation for backend {storage_settings.backend!r}."
     )
+
+
+def delete_memory_review_jobs_for_conversation_turns_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    conversation_id: str,
+    through_turn_index: int,
+) -> int:
+    """Delete ``memory_review_jobs`` rows for cleaned-up conversation turns inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here.
+    Note: ``MemoryReviewRepository`` serializes job creation via
+    ``MEMORY_REVIEW_WRITE_LOCK_KEY``; history cleanup runs without that
+    advisory lock, and no advisory lock is added here to preserve lock order.
+    """
+
+    p = dialect.bind
+    cur = conn.execute(
+        f"DELETE FROM memory_review_jobs WHERE conversation_id = {p} AND turn_index <= {p}",
+        (conversation_id, through_turn_index),
+    )
+    return max(0, int(cur.rowcount or 0))
+
+
+def update_memory_review_job_status_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    review_job_id: str,
+    status: str,
+    error_text: str,
+    updated_at: str,
+) -> int:
+    """Update a ``memory_review_jobs`` row's status during review cleanup inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers (``MemoryReviewCleanupRepository.transaction``) hold
+    ``LOCK TABLE memory_review_jobs, memory_review_cleanup_events IN SHARE ROW
+    EXCLUSIVE MODE`` rather than ``MEMORY_REVIEW_WRITE_LOCK_KEY``, and no extra
+    advisory lock is acquired here.
+    """
+
+    p = dialect.bind
+    cur = conn.execute(
+        f"UPDATE memory_review_jobs SET status={p}, error_text={p}, updated_at={p} "
+        f"WHERE review_job_id={p} AND owner_team_id={p}",
+        (status, error_text, updated_at, review_job_id, team_id),
+    )
+    return max(0, int(cur.rowcount or 0))
+
+
+def delete_memory_review_job_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    review_job_id: str,
+) -> int:
+    """Delete one purged ``memory_review_jobs`` row inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers (``MemoryReviewCleanupRepository.transaction``) hold
+    ``LOCK TABLE memory_review_jobs, memory_review_cleanup_events IN SHARE ROW
+    EXCLUSIVE MODE`` rather than ``MEMORY_REVIEW_WRITE_LOCK_KEY``, and no extra
+    advisory lock is acquired here.
+    """
+
+    p = dialect.bind
+    cur = conn.execute(
+        f"DELETE FROM memory_review_jobs WHERE owner_team_id={p} AND review_job_id={p}",
+        (team_id, review_job_id),
+    )
+    return max(0, int(cur.rowcount or 0))
+
+
+def delete_memory_review_jobs_by_ids_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    review_job_ids: Sequence[str],
+) -> int:
+    """Delete ``memory_review_jobs`` rows matching ``review_job_ids`` inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here.
+    Note: ``PersonDepartureRepository.delete_memory_review_jobs`` runs without
+    ``MEMORY_REVIEW_WRITE_LOCK_KEY``; no extra advisory lock is acquired here.
+    """
+
+    p = dialect.bind
+    total = 0
+    for job_id in review_job_ids:
+        cur = conn.execute(f"DELETE FROM memory_review_jobs WHERE review_job_id={p}", (job_id,))
+        total += max(0, int(cur.rowcount or 0))
+    return total

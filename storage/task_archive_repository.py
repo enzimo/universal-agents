@@ -8,7 +8,7 @@ import logging
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, List, Optional, Protocol
+from typing import Any, List, Optional, Protocol, Sequence
 
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 
@@ -587,3 +587,68 @@ def create_task_archive_repository(
     raise NotImplementedError(
         f"TaskArchiveRepository has no implementation for backend {storage_settings.backend!r}."
     )
+
+
+def delete_completed_tasks_for_owner_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    owner_canonical_user_id: str,
+    task_ids: Sequence[str],
+    batch_size: int = 200,
+) -> int:
+    """Delete ``completed_tasks`` rows for one owner and task ID batch inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here.
+    ``TaskArchiveRepository`` uses no advisory write lock; no extra advisory
+    lock is acquired here.
+    """
+
+    ids = [str(task_id) for task_id in task_ids if task_id]
+    if not ids:
+        return 0
+    bind = dialect.bind
+    total = 0
+    step = max(1, int(batch_size))
+    for i in range(0, len(ids), step):
+        batch = ids[i : i + step]
+        marks = ", ".join(bind for _ in batch)
+        cur = conn.execute(
+            f"DELETE FROM completed_tasks WHERE owner_canonical_user_id = {bind} AND task_id IN ({marks})",
+            (owner_canonical_user_id, *batch),
+        )
+        total += max(0, int(cur.rowcount or 0))
+    return total
+
+
+def delete_completed_tasks_by_ids_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    task_ids: Sequence[str],
+    *,
+    batch_size: int = 200,
+) -> int:
+    """Delete ``completed_tasks`` rows matching ``task_ids`` inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here.
+    ``TaskArchiveRepository`` uses no advisory write lock; no extra advisory
+    lock is acquired here.
+    """
+
+    ids = [str(task_id) for task_id in dict.fromkeys(task_ids) if task_id]
+    if not ids:
+        return 0
+    bind = dialect.bind
+    total = 0
+    step = max(1, int(batch_size))
+    for i in range(0, len(ids), step):
+        batch = ids[i : i + step]
+        marks = ", ".join(bind for _ in batch)
+        cur = conn.execute(
+            f"DELETE FROM completed_tasks WHERE task_id IN ({marks})",
+            tuple(batch),
+        )
+        total += max(0, int(cur.rowcount or 0))
+    return total

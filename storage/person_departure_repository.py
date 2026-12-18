@@ -68,6 +68,7 @@ from storage.knowledge_repository import (
     KNOWLEDGE_RECEIPTS_PERSON_COLUMN,
     KNOWLEDGE_RECEIPTS_TABLE,
 )
+from storage.memory_review_repository import delete_memory_review_jobs_by_ids_in_tx
 from storage.change_ledger_schema import (
     CHANGE_CASES_TABLE,
     CHANGE_LEDGER_TABLE,
@@ -507,15 +508,13 @@ class PersonDepartureRepository:
     def delete_memory_review_jobs(self, person_id: str) -> int:
         """Delete memory-review jobs made for the person (``source_payload_json.canonical_user_id``)."""
 
-        p = self.dialect.bind
         with self._connect() as conn:
             if not self._table_exists(conn, "memory_review_jobs"):
                 return 0
             conn.begin_write()
             rows = conn.execute("SELECT review_job_id, source_payload_json FROM memory_review_jobs").fetchall()
-            job_ids = [row[0] for row in rows if _payload_person(row[1]) == person_id]
-            for job_id in job_ids:
-                conn.execute(f"DELETE FROM memory_review_jobs WHERE review_job_id={p}", (job_id,))
+            job_ids = [str(row[0]) for row in rows if _payload_person(row[1]) == person_id]
+            delete_memory_review_jobs_by_ids_in_tx(conn, self.dialect, job_ids)
             conn.commit()
         return len(job_ids)
 
@@ -570,24 +569,44 @@ class PersonDepartureRepository:
 
         A row whose key exists again is kept as it is now (logged), and a
         column the table no longer has is dropped (logged): the schema may
-        have changed while the rows were held.
+        have changed while the rows were held. A row whose ``source_table`` is
+        not in ``_HOLDABLE_TABLES`` is refused and left in ``person_held_rows``
+        so it is never silently discarded.
         """
 
         p = self.dialect.bind
+        lock = " FOR UPDATE" if self.dialect is POSTGRES else ""
         restored = 0
         with self._connect() as conn:
             conn.begin_write()
-            # Deleted and returned in one statement (see ``_take``), so a row
-            # held meanwhile is never deleted without being restored.
             rows = conn.execute(
-                f"DELETE FROM person_held_rows WHERE team_id={p} AND person_id={p} "
-                "RETURNING position, source_table, row_json",
+                f"SELECT held_row_id, position, source_table, row_json FROM person_held_rows "
+                f"WHERE team_id={p} AND person_id={p} ORDER BY position{lock}",
                 (team_id, person_id),
             ).fetchall()
             columns_by_table: dict[str, set[str]] = {}
+            consumed_ids: list[str] = []
             # By position: a PostgreSQL row iterates over its column names.
-            for row in sorted(rows, key=lambda row: int(row[0])):
-                restored += self._restore_row(conn, str(row[1]), json.loads(row[2]), columns_by_table, person_id)
+            for row in rows:
+                held_row_id = str(row[0])
+                source_table = str(row[2])
+                if source_table not in _HOLDABLE_TABLES:
+                    logger.warning(
+                        "A held row named a table that departure hold never writes; the row was kept held. "
+                        "event=person_held_row_table_not_holdable person_id=%s table=%s",
+                        person_id,
+                        source_table,
+                    )
+                    continue
+                restored += self._restore_row(
+                    conn, source_table, json.loads(row[3]), columns_by_table, person_id
+                )
+                consumed_ids.append(held_row_id)
+            for held_row_id in consumed_ids:
+                conn.execute(
+                    f"DELETE FROM person_held_rows WHERE held_row_id={p}",
+                    (held_row_id,),
+                )
             conn.commit()
         return restored
 
