@@ -1,6 +1,6 @@
 {
   "record": "agent_session",
-  "protocol": "1.4",
+  "protocol": "1.5",
   "key": "session.install_example.team_example.s-researcher-2-1",
   "writer": {
     "type": "host",
@@ -25,5 +25,5 @@
   },
   "algorithm": "ed25519",
   "body_digest": "JXNgkItumI6a-XeKkRaG9AwCSzwpLNIug6mgBoJ70Zg",
-  "signature": "FdyZGEvr0HrhqqodjDiUQ7JGcKjlKBNtMFBXwkpkiBFngn1XjAxF8eJTDpNqJ5wCi85MBhJId0CCBjY3Fq4RCw"
+  "signature": "stTn7o54HcVlwnFaiWUvosJOmHOqt7Xmbfi_Y7F9IS9GCQqG1Sf44NhCuEpo5mUVWDN-ZWR8EKi0Al9aCKxSBA"
 }

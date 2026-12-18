@@ -1,5 +1,5 @@
 {
-  "protocol": "1.4",
+  "protocol": "1.5",
   "kind": "knowledge.reject_contribution",
   "message_id": "01928f3a-7b2c-7488-8000-000000000488",
   "idempotency_key": "knowledge.reject_contribution:ZmelDrOpa9QZwOAxaFgZQppXoN01WCfrsg50ylcECb0",
@@ -52,5 +52,5 @@
     "reason": "The proposal repeats the existing release checklist."
   },
   "body_digest": "NeDv-lfmpx6C9mFmo3aWc6KefKC8dLx-5zy3MxdKDKU",
-  "signature": "pdBs0_j0i6eKyeq89VcFZ7PxWoToeIu25qfDbYNNOuDkvnhme6a9NvC8e-Hf2EmJzYGubtVF4C02oY4xoKWgDg"
+  "signature": "ZaR3_5XCRDvRTFnCORvdeB1Nuv0UwER64CKehs0lekqKczM1vIl3FA6KQz_29UcXuYPjn6c8y5UAV8DGXM_2Cw"
 }

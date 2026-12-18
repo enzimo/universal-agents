@@ -1,5 +1,5 @@
 {
-  "protocol": "1.4",
+  "protocol": "1.5",
   "kind": "agent.resume",
   "message_id": "01928f3a-7b2c-7f51-8000-000000000f51",
   "idempotency_key": "agent.resume:BKsP_apdpfLb6T8sWv5ztCVV15TkMQVi7OMvDWSXFuY",
@@ -28,5 +28,5 @@
     "reason": "Example reason"
   },
   "body_digest": "1kALOl9nlkMYLoqmYWYI-4ceMNA4eNzsp-Rc2NDmY8c",
-  "signature": "ar7WhcxzjW0olYirT7SDKtLDnK55-Dw3FPd4IaXILIq3JgyDdF4o4UcHKKJZEhxlhMQjfk9aiutJ-btV5aN_Dg"
+  "signature": "mq4K5saAda6KpAFlEvk3_JypQPDNwj-ALvh6c0DAznv6RUvMsOJ9uX9d798N1EISoN3tAepi9-6yapVo0gQFDg"
 }

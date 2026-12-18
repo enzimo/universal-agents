@@ -1,6 +1,6 @@
 {
   "record": "agent_session",
-  "protocol": "1.4",
+  "protocol": "1.5",
   "key": "session.install_peer.team_peer.s-peer-lead-1",
   "writer": {
     "type": "host",
@@ -25,5 +25,5 @@
   },
   "algorithm": "ed25519",
   "body_digest": "kUqeFt5IDeTXMY-lsxk_UIBY_d3o_3BP3hg8JOw2yKE",
-  "signature": "ZLiFj5T5uNH_CSW19XOCKhSHAbI3XVDaoiWBeug7aHM4ZaD5gWE3VQv1ebnc8v-i_TLcjdz0KWlygrcoiEuoDw"
+  "signature": "Xiz10MZ897ZJ7ORMXoXLk2x4ld-M-neXoLmV6p3gROs8flcCWcxuT0N2p9iMZ7smsOlNihqcEzutlN7oek7OCA"
 }

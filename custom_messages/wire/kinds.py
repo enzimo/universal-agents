@@ -5,11 +5,11 @@ from __future__ import annotations
 from custom_messages.wire import models
 from custom_messages.wire.spec import KindSpec, StateSpec, TokenBinding
 
-PROTOCOL = '1.4'
+PROTOCOL = '1.5'
 # The digest of the contract these files were generated from: informational for released
 # labels, and compared with a peer's while the label ends in -pre (README, "Versions").
 # Generated files are not contract sources, so naming it here does not change it.
-CONTRACT_SHA256 = '679a4e7d5573d280f8ab247db645973e52d69143d8dca9cb16c1c1ce6e0959dd'
+CONTRACT_SHA256 = '1fb728d911fa9761113b573b87729495c67d976f013319590b90cf4da92679eb'
 SIGNING_DOMAIN = 'universal-agents/message-frame/v1'
 STATE_SIGNING_DOMAIN = 'universal-agents/state-record/v1'
 AUTHORITY_TOKEN_DOMAIN = 'universal-agents/authority-token/v1'
@@ -1610,7 +1610,7 @@ KINDS: dict[str, KindSpec] = {
         wakes_model='never',
         rendering='none',
         body_shape={'properties': {'request_id': None, 'space': None, 'status': None, 'query': None, 'offset': None, 'limit': None, 'page_type': None, 'tag': None}},
-        reply_shape={'one_of': 'outcome', 'variants': {'ok': {'properties': {'outcome': None, 'pages': {'items': {'properties': {'space': None, 'page': None, 'title': None, 'page_type': None, 'summary': None, 'tags': {'items': None}, 'status': None, 'seen_version': None, 'updated_at': None, 'snippet': {'one_of': 'type', 'variants': {'inline': {'properties': {'type': None, 'text': None}}, 'blob': {'properties': {'type': None, 'ref': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}}}}}}}}, 'total': None, 'next_offset': None}}, 'not_allowed': {'properties': {'outcome': None, 'message': None}}, 'feature_off': {'properties': {'outcome': None, 'message': None}}, 'personal_space_unavailable': {'properties': {'outcome': None, 'message': None}}, 'runtime_error': {'properties': {'outcome': None, 'message': None}}}},
+        reply_shape={'one_of': 'outcome', 'variants': {'ok': {'properties': {'outcome': None, 'pages': {'items': {'properties': {'space': None, 'page': None, 'title': None, 'page_type': None, 'summary': None, 'tags': {'items': None}, 'status': None, 'seen_version': None, 'updated_at': None, 'snippet': {'one_of': 'type', 'variants': {'inline': {'properties': {'type': None, 'text': None}}, 'blob': {'properties': {'type': None, 'ref': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}}}}}, 'ask_conversation': {'properties': {'started_at': None, 'ended_at': None, 'message_count': None, 'part': None, 'part_count': None, 'last_page_title': None}}}}}, 'total': None, 'next_offset': None}}, 'not_allowed': {'properties': {'outcome': None, 'message': None}}, 'feature_off': {'properties': {'outcome': None, 'message': None}}, 'personal_space_unavailable': {'properties': {'outcome': None, 'message': None}}, 'runtime_error': {'properties': {'outcome': None, 'message': None}}}},
         verification='standard',
     ),
     'knowledge.list_contributions': KindSpec(
@@ -1843,6 +1843,35 @@ KINDS: dict[str, KindSpec] = {
         rendering='none',
         body_shape={'properties': {'request_id': None, 'space': None, 'page': None, 'to_revision': None, 'seen_version': None, 'reason': None}},
         reply_shape={'one_of': 'outcome', 'variants': {'ok': {'properties': {'outcome': None, 'page': {'one_of': 'type', 'variants': {'inline': {'properties': {'type': None, 'space': None, 'page': None, 'title': None, 'page_type': None, 'summary': None, 'tags': {'items': None}, 'status': None, 'seen_version': None, 'updated_at': None, 'content': {'one_of': 'type', 'variants': {'inline': {'properties': {'type': None, 'text': None}}, 'blob': {'properties': {'type': None, 'ref': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}}}}}, 'created_at': None, 'updated_by': {'one_of': 'kind', 'variants': {'agent': {'properties': {'kind': None, 'agent_type': None}}, 'person': {'properties': {'kind': None, 'person': None}}, 'system': {'properties': {'kind': None}}}}, 'frozen_until': None, 'shown_revision': None, 'shown_by': {'one_of': 'kind', 'variants': {'agent': {'properties': {'kind': None, 'agent_type': None}}, 'person': {'properties': {'kind': None, 'person': None}}, 'system': {'properties': {'kind': None}}}}, 'backlinks': {'items': {'properties': {'space': None, 'page': None, 'title': None, 'page_type': None, 'summary': None, 'tags': {'items': None}, 'status': None, 'seen_version': None, 'updated_at': None}}}, 'open_notes': {'items': {'properties': {'note_id': None, 'content': {'one_of': 'type', 'variants': {'inline': {'properties': {'type': None, 'text': None}}, 'blob': {'properties': {'type': None, 'ref': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}}}}}, 'created_at': None, 'created_by': {'one_of': 'kind', 'variants': {'agent': {'properties': {'kind': None, 'agent_type': None}}, 'person': {'properties': {'kind': None, 'person': None}}, 'system': {'properties': {'kind': None}}}}}}}, 'pending_contributions': {'items': {'properties': {'contribution_id': None, 'kind': None, 'created_at': None}}}, 'links': {'items': {'properties': {'written': None, 'space': None, 'page': None, 'exists': None}}}, 'redirected_from': None}}, 'blob': {'properties': {'type': None, 'ref': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}}}}}}}, 'not_found': {'properties': {'outcome': None, 'message': None}}, 'not_allowed': {'properties': {'outcome': None, 'message': None}}, 'feature_off': {'properties': {'outcome': None, 'message': None}}, 'page_exists': {'properties': {'outcome': None, 'current_version': None, 'message': None}}, 'merged': {'properties': {'outcome': None, 'merged_into': None, 'message': None}}, 'sensitive_content': {'properties': {'outcome': None, 'review_flags': {'items': {'properties': {'kind': None, 'label': None, 'field': None, 'line': None, 'column': None}}}, 'message': None}}, 'personal_space_unavailable': {'properties': {'outcome': None, 'message': None}}, 'invalid_request': {'properties': {'outcome': None, 'message': None}}, 'changed_since_read': {'properties': {'outcome': None, 'current_version': None, 'message': None}}, 'change_conflict': {'properties': {'outcome': None, 'case_id': None, 'brief': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}, 'message': None}}, 'request_closed': {'properties': {'outcome': None, 'request_state': None, 'message': None}}, 'needs_person_decision': {'properties': {'outcome': None, 'case_id': None, 'message': None}}, 'record_busy': {'properties': {'outcome': None, 'retry_at': None, 'claim': {'properties': {'claim_id': None, 'resource': None, 'ends_at': None, 'whose': None, 'notes_total': None}}, 'message': None}}, 'runtime_error': {'properties': {'outcome': None, 'message': None}}}},
+        verification='standard',
+    ),
+    'knowledge.save_ask_conversation': KindSpec(
+        name='knowledge.save_ask_conversation',
+        delivery_class='request_reply',
+        addresses={'team_services': 'svc.team'},
+        copies=(),
+        idempotency=('/body/request_id',),
+        body_model=models.KnowledgeSaveAskConversationBodyAdapter,
+        reply_model=models.KnowledgeSaveAskConversationReplyAdapter,
+        reply_errors=('not_allowed', 'feature_off', 'page_exists', 'merged', 'sensitive_content', 'personal_space_unavailable', 'invalid_request', 'runtime_error'),
+        senders=('gateway',),
+        senders_by_target={},
+        receivers=('team_services',),
+        expiry_seconds=30,
+        authority='required',
+        authority_by_target={},
+        authority_binding=(TokenBinding(type='command', at='/body/request_id', senders=('gateway',)),),
+        body_rules=(),
+        execution_slot=False,
+        accepted_while_paused=True,
+        priority='normal',
+        routing='team',
+        topology_edges=('none',),
+        ledger='none',
+        wakes_model='never',
+        rendering='none',
+        body_shape={'properties': {'request_id': None, 'page': None, 'title': None, 'summary': None, 'tags': {'items': None}, 'content': {'one_of': 'type', 'variants': {'inline': {'properties': {'type': None, 'text': None}}, 'blob': {'properties': {'type': None, 'ref': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}}}}}}},
+        reply_shape={'one_of': 'outcome', 'variants': {'ok': {'properties': {'outcome': None, 'page': {'one_of': 'type', 'variants': {'inline': {'properties': {'type': None, 'space': None, 'page': None, 'title': None, 'page_type': None, 'summary': None, 'tags': {'items': None}, 'status': None, 'seen_version': None, 'updated_at': None, 'content': {'one_of': 'type', 'variants': {'inline': {'properties': {'type': None, 'text': None}}, 'blob': {'properties': {'type': None, 'ref': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}}}}}, 'created_at': None, 'updated_by': {'one_of': 'kind', 'variants': {'agent': {'properties': {'kind': None, 'agent_type': None}}, 'person': {'properties': {'kind': None, 'person': None}}, 'system': {'properties': {'kind': None}}}}, 'frozen_until': None, 'shown_revision': None, 'shown_by': {'one_of': 'kind', 'variants': {'agent': {'properties': {'kind': None, 'agent_type': None}}, 'person': {'properties': {'kind': None, 'person': None}}, 'system': {'properties': {'kind': None}}}}, 'backlinks': {'items': {'properties': {'space': None, 'page': None, 'title': None, 'page_type': None, 'summary': None, 'tags': {'items': None}, 'status': None, 'seen_version': None, 'updated_at': None}}}, 'open_notes': {'items': {'properties': {'note_id': None, 'content': {'one_of': 'type', 'variants': {'inline': {'properties': {'type': None, 'text': None}}, 'blob': {'properties': {'type': None, 'ref': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}}}}}, 'created_at': None, 'created_by': {'one_of': 'kind', 'variants': {'agent': {'properties': {'kind': None, 'agent_type': None}}, 'person': {'properties': {'kind': None, 'person': None}}, 'system': {'properties': {'kind': None}}}}}}}, 'pending_contributions': {'items': {'properties': {'contribution_id': None, 'kind': None, 'created_at': None}}}, 'links': {'items': {'properties': {'written': None, 'space': None, 'page': None, 'exists': None}}}, 'redirected_from': None}}, 'blob': {'properties': {'type': None, 'ref': {'properties': {'sha256': None, 'size': None, 'media_type': None, 'name': None}}}}}}}}, 'not_allowed': {'properties': {'outcome': None, 'message': None}}, 'feature_off': {'properties': {'outcome': None, 'message': None}}, 'page_exists': {'properties': {'outcome': None, 'current_version': None, 'message': None}}, 'merged': {'properties': {'outcome': None, 'merged_into': None, 'message': None}}, 'sensitive_content': {'properties': {'outcome': None, 'review_flags': {'items': {'properties': {'kind': None, 'label': None, 'field': None, 'line': None, 'column': None}}}, 'message': None}}, 'personal_space_unavailable': {'properties': {'outcome': None, 'message': None}}, 'invalid_request': {'properties': {'outcome': None, 'message': None}}, 'runtime_error': {'properties': {'outcome': None, 'message': None}}}},
         verification='standard',
     ),
     'knowledge.unfreeze': KindSpec(

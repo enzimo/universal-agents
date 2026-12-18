@@ -3058,6 +3058,17 @@ class KnowledgeListBody(WireModel):
     tag: Union[Annotated[str, StringConstraints(min_length=1, max_length=80)], MISSING] = Field(default=MISSING)
 
 
+class AskConversationSummary(WireModel):
+    "Compact metadata parsed from a saved Ask conversation page's ask_conversation front-matter block."
+
+    started_at: Timestamp
+    ended_at: Timestamp
+    message_count: Annotated[int, Field(ge=1, le=9007199254740991)]
+    part: Union[Annotated[int, Field(ge=1, le=9007199254740991)], MISSING] = Field(default=MISSING)
+    part_count: Union[Annotated[int, Field(ge=2, le=9007199254740991)], MISSING] = Field(default=MISSING)
+    last_page_title: Union[Annotated[str, StringConstraints(min_length=1, max_length=160)], MISSING] = Field(default=MISSING)
+
+
 class PageSummary(WireModel):
     space: Literal['team', 'personal']
     page: Annotated[str, StringConstraints(min_length=1, max_length=240)]
@@ -3069,6 +3080,7 @@ class PageSummary(WireModel):
     seen_version: RecordVersion
     updated_at: Timestamp
     snippet: Union[TextContent, MISSING] = Field(default=MISSING)
+    ask_conversation: Union[AskConversationSummary, MISSING] = Field(default=MISSING)
 
 
 class KnowledgeListReplyOk(WireModel):
@@ -3273,6 +3285,28 @@ class KnowledgeRevertReplyOk(WireModel):
 
 
 class KnowledgeRevertReplySensitiveContent(WireModel):
+    outcome: Literal['sensitive_content']
+    review_flags: Annotated[list[ReviewFlag], Field(max_length=100)]
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class KnowledgeSaveAskConversationBody(WireModel):
+    "Save a signed-in person's Ask conversation as a read-only personal knowledge page."
+
+    request_id: RecordId
+    page: Annotated[str, StringConstraints(min_length=1, max_length=80)]
+    title: Annotated[str, StringConstraints(min_length=1, max_length=1000)]
+    summary: Union[Annotated[str, StringConstraints(min_length=0, max_length=4000)], MISSING] = Field(default=MISSING)
+    tags: Annotated[list[Annotated[str, StringConstraints(min_length=1, max_length=80)]], Field(min_length=1, max_length=100)]
+    content: TextContent
+
+
+class KnowledgeSaveAskConversationReplyOk(WireModel):
+    outcome: Literal['ok']
+    page: Page
+
+
+class KnowledgeSaveAskConversationReplySensitiveContent(WireModel):
     outcome: Literal['sensitive_content']
     review_flags: Annotated[list[ReviewFlag], Field(max_length=100)]
     message: Union[ShortText, MISSING] = Field(default=MISSING)
@@ -7176,6 +7210,8 @@ KnowledgeResolveNoteBodyAdapter = LazyTypeAdapter(lambda: KnowledgeResolveNoteBo
 KnowledgeResolveNoteReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeResolveNoteReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorRuntimeError], Field(discriminator='outcome')])
 KnowledgeRevertBodyAdapter = LazyTypeAdapter(lambda: KnowledgeRevertBody)
 KnowledgeRevertReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeRevertReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorPageExistsWithVersion, ReplyErrorMergedWithTarget, KnowledgeRevertReplySensitiveContent, ReplyErrorPersonalSpaceUnavailable, ReplyErrorInvalidRequest, ReplyErrorChangedSinceReadRecordVersion, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+KnowledgeSaveAskConversationBodyAdapter = LazyTypeAdapter(lambda: KnowledgeSaveAskConversationBody)
+KnowledgeSaveAskConversationReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeSaveAskConversationReplyOk, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorPageExistsWithVersion, ReplyErrorMergedWithTarget, KnowledgeSaveAskConversationReplySensitiveContent, ReplyErrorPersonalSpaceUnavailable, ReplyErrorInvalidRequest, ReplyErrorRuntimeError], Field(discriminator='outcome')])
 KnowledgeUnfreezeBodyAdapter = LazyTypeAdapter(lambda: KnowledgeUnfreezeBody)
 KnowledgeUnfreezeReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeUnfreezeReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorPersonalSpaceUnavailable, ReplyErrorInvalidRequest, ReplyErrorRuntimeError], Field(discriminator='outcome')])
 KnowledgeWithdrawContributionBodyAdapter = LazyTypeAdapter(lambda: KnowledgeWithdrawContributionBody)

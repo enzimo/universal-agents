@@ -1,5 +1,5 @@
 {
-  "protocol": "1.4",
+  "protocol": "1.5",
   "kind": "federation_invites.list",
   "message_id": "01928f3a-7b2c-7836-8000-000000000836",
   "idempotency_key": "federation_invites.list:dn4ycxKB1a7QIs1slnV9Q1pqplGalGJtqG36MqPya2w",
@@ -28,5 +28,5 @@
     "limit": 50
   },
   "body_digest": "E5TVa4ybhOAuMWtnDjZQ6Ootd9ON5AuwswJMmsV8IDI",
-  "signature": "5usFGX3rkYcPl39nCH43TG6CTsGu_p5kab4Gaj14SJ7jjWsFRdodrGRXc36pINCsfgnTMRQzlDEsKAkawIGdBQ"
+  "signature": "bTSJQxYWdDnVVrzzVbsJ8pD6rYng-Ttss5yiR4jJE2yiIBRIWUb53dNBZOiJR2LH6r3ZfiipQtoquQgPrByTBA"
 }
