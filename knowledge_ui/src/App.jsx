@@ -1,0 +1,901 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  NOT_REGISTERED_MESSAGE,
+  PERSON_CHANGED_MESSAGE,
+  SIGN_IN_REDIRECT_URL,
+  createKnowledgeApiClient,
+  formatFailureMessage,
+} from "./api/session.mjs";
+import { extractToc } from "./markdown/index.mjs";
+import {
+  FONTS,
+  THEMES,
+  WIDTHS,
+  applyPreferencesToDocument,
+  formatLocationUrl,
+  loadPreferences,
+  parseLocationState,
+  savePreferences,
+  titleFromSlug,
+} from "./workspace/preferences.mjs";
+import { formatRefusalMessage } from "./workspace/proposals.mjs";
+import { Sidebar } from "./components/Sidebar.jsx";
+import { TocRail } from "./components/TocRail.jsx";
+import { ArticleReader } from "./components/ArticleReader.jsx";
+import { RevisionDiffView } from "./components/RevisionDiffView.jsx";
+import { WikiHealthView } from "./components/WikiHealthView.jsx";
+import { ProposalsView } from "./components/ProposalsView.jsx";
+import { CommandPalette } from "./components/CommandPalette.jsx";
+import { PageEditorShell } from "./components/PageEditorShell.jsx";
+import { QuietMarkdownEditor } from "./editor/QuietMarkdownEditor.jsx";
+
+export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {}) {
+  const [prefs, setPrefs] = useState(() => applyPreferencesToDocument(loadPreferences()));
+  const [bootState, setBootState] = useState({ status: "loading", session: null, error: "" });
+  const [sessionBanner, setSessionBanner] = useState(null);
+
+  const initialLoc = useMemo(() => parseLocationState(window.location.search), []);
+  const [view, setView] = useState(initialLoc.view); // "article" | "proposals" | "health"
+  const [space, setSpace] = useState(initialLoc.space);
+  const [selectedSlug, setSelectedSlug] = useState(initialLoc.page);
+  const [selectedRevision, setSelectedRevision] = useState(initialLoc.revision);
+
+  // Directory state
+  const [dirStatus, setDirStatus] = useState("active");
+  const [dirQuery, setDirQuery] = useState("");
+  const [dirOffset, setDirOffset] = useState(0);
+  const [dirPages, setDirPages] = useState([]);
+  const [dirTotal, setDirTotal] = useState(0);
+  const [loadingList, setLoadingList] = useState(false);
+  const [listTick, setListTick] = useState(0);
+
+  // Active article & mode state
+  const [page, setPage] = useState(null);
+  const [loadingPage, setLoadingPage] = useState(false);
+  const [pageError, setPageError] = useState("");
+  const [pageNotFound, setPageNotFound] = useState(false);
+  const [pageTick, setPageTick] = useState(0);
+
+  const [subMode, setSubMode] = useState("read"); // "read" | "history" | "edit" | "create"
+  const [createSeed, setCreateSeed] = useState(null);
+  const [createSeedSeq, setCreateSeedSeq] = useState(0);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [statusNotice, setStatusNotice] = useState("");
+
+  // Proposals badge, palette, export, TOC active slug
+  const [pendingProposals, setPendingProposals] = useState(0);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportNotice, setExportNotice] = useState("");
+  const [activeHeadingSlug, setActiveHeadingSlug] = useState("");
+
+  const previewCacheRef = useRef(new Map());
+  const editorDirtyRef = useRef(false);
+  const currentUrlRef = useRef(formatLocationUrl(initialLoc));
+  const subModeRef = useRef(subMode);
+  subModeRef.current = subMode;
+  const activeNavRef = useRef({
+    view: initialLoc.view,
+    space: initialLoc.space,
+    slug: initialLoc.page,
+    revision: initialLoc.revision,
+  });
+  activeNavRef.current = { view, space, slug: selectedSlug, revision: selectedRevision };
+  const latestActionRef = useRef(0);
+
+  const markNavigation = useCallback(nextNav => {
+    latestActionRef.current += 1;
+    activeNavRef.current = nextNav;
+    setActionBusy(false);
+  }, []);
+
+  const isSameActiveArticle = useCallback((targetSpace, targetSlug, expectedRevision = null) => {
+    if (activeNavRef.current.view !== "article") return false;
+    if (activeNavRef.current.space !== targetSpace) return false;
+    if (activeNavRef.current.slug !== targetSlug) return false;
+    if (subModeRef.current === "create" || subModeRef.current === "edit") return false;
+    const currentRev = activeNavRef.current.revision ?? null;
+    return currentRev === null || (expectedRevision !== null && currentRev === expectedRevision);
+  }, []);
+
+  const handleEditorDirtyChange = useCallback(dirty => {
+    editorDirtyRef.current = Boolean(dirty);
+  }, []);
+
+  const confirmDiscardDraft = useCallback(() => {
+    if (!editorDirtyRef.current) return true;
+    if (typeof window.confirm !== "function") return true;
+    const ok = window.confirm("You have unsaved changes. Discard your draft?");
+    if (ok) editorDirtyRef.current = false;
+    return ok;
+  }, []);
+
+  const handleUnauthorized = useCallback(info => {
+    if (info?.reason === "person_changed") {
+      // Unmount the entire workspace immediately so no views, topbar name,
+      // proposal lists, or background timers survive an account switch (C69, C72).
+      latestActionRef.current += 1;
+      activeNavRef.current = { view: "none", space: "", slug: "", revision: null };
+      subModeRef.current = "read";
+      previewCacheRef.current.clear();
+      editorDirtyRef.current = false;
+      setActionBusy(false);
+      setSessionBanner(null);
+      setPage(null);
+      setDirPages([]);
+      setDirTotal(0);
+      setPendingProposals(0);
+      setSubMode("read");
+      setCreateSeed(null);
+      setBootState({
+        status: "person_changed",
+        session: null,
+        error: PERSON_CHANGED_MESSAGE,
+      });
+      return;
+    }
+    setSessionBanner({
+      kind: "expired",
+      message:
+        "Your sign-in session expired. Sign in again in Web Chat, then retry saving — your open draft is still here.",
+    });
+  }, []);
+
+  const handleSessionRestored = useCallback(() => {
+    setSessionBanner(prev => (prev?.kind === "expired" ? null : prev));
+  }, []);
+
+  const apiClient = useMemo(
+    () =>
+      createKnowledgeApiClient({
+        onUnauthorized: handleUnauthorized,
+        onSessionRestored: handleSessionRestored,
+      }),
+    [handleUnauthorized, handleSessionRestored],
+  );
+
+  // Sync preferences to DOM + localStorage
+  const updatePrefs = useCallback(nextPrefs => {
+    const saved = savePreferences(nextPrefs);
+    applyPreferencesToDocument(saved);
+    setPrefs(saved);
+  }, []);
+
+  // Bootstrap session on mount
+  useEffect(() => {
+    let cancelled = false;
+    apiClient
+      .bootstrap()
+      .then(res => {
+        if (cancelled) return;
+        setBootState({ status: res.status, session: res.session || null, error: "" });
+      })
+      .catch(err => {
+        if (cancelled) return;
+        setBootState({
+          status: "error",
+          session: null,
+          error: formatFailureMessage(err, "Could not start the Knowledge workspace."),
+        });
+      });
+    return () => {
+      cancelled = true;
+      apiClient.reset();
+    };
+  }, [apiClient]);
+
+  // Global Cmd/Ctrl+K shortcut
+  useEffect(() => {
+    function onKeyDown(e) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen(o => !o);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  // Warn before closing or refreshing the tab while a draft has unsaved changes (C77.2).
+  useEffect(() => {
+    function onBeforeUnload(e) {
+      if (!editorDirtyRef.current) return undefined;
+      e.preventDefault();
+      e.returnValue = "";
+      return "";
+    }
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
+
+  // Browser Back/Forward support
+  useEffect(() => {
+    function onPopState() {
+      if (!confirmDiscardDraft()) {
+        window.history.pushState(null, "", currentUrlRef.current);
+        return;
+      }
+      const next = parseLocationState(window.location.search);
+      currentUrlRef.current = formatLocationUrl(next);
+      const wasCreate = subModeRef.current === "create";
+      subModeRef.current = "read";
+      markNavigation({
+        view: next.view,
+        space: next.space,
+        slug: next.page,
+        revision: next.revision,
+      });
+      setView(next.view);
+      setSpace(next.space);
+      setSelectedSlug(next.page);
+      setSelectedRevision(next.revision);
+      setSubMode("read");
+      if (wasCreate) setPageTick(t => t + 1);
+    }
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [confirmDiscardDraft, markNavigation]);
+
+  const pushUrl = useCallback((next, { replace = false } = {}) => {
+    const url = formatLocationUrl(next);
+    currentUrlRef.current = url;
+    if (window.location.pathname + window.location.search === url) return;
+    if (replace) window.history.replaceState(null, "", url);
+    else window.history.pushState(null, "", url);
+  }, []);
+
+  // Load proposal counts gently once ready
+  useEffect(() => {
+    if (bootState.status !== "ready") return undefined;
+    const ac = new AbortController();
+    const fetchCounts = () => {
+      apiClient
+        .counts({ signal: ac.signal })
+        .then(res => {
+          if (!ac.signal.aborted && typeof res?.pending_proposals === "number") {
+            setPendingProposals(res.pending_proposals);
+          }
+        })
+        .catch(() => {});
+    };
+    fetchCounts();
+    const timer = setInterval(fetchCounts, 30000);
+    return () => {
+      clearInterval(timer);
+      ac.abort();
+    };
+  }, [bootState.status, apiClient]);
+
+  // Load sidebar directory (abortable on query/space/status change)
+  useEffect(() => {
+    if (bootState.status !== "ready") return undefined;
+    const ac = new AbortController();
+    const timer = setTimeout(() => {
+      setLoadingList(true);
+      apiClient
+        .listPages({
+          space,
+          status: dirStatus,
+          query: dirQuery.trim(),
+          offset: dirOffset,
+          signal: ac.signal,
+        })
+        .then(res => {
+          if (ac.signal.aborted) return;
+          setDirPages(Array.isArray(res?.pages) ? res.pages : []);
+          setDirTotal(Number(res?.total ?? 0));
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!ac.signal.aborted) setLoadingList(false);
+        });
+    }, dirQuery ? 120 : 0);
+    return () => {
+      clearTimeout(timer);
+      ac.abort();
+    };
+  }, [bootState.status, apiClient, space, dirStatus, dirQuery, dirOffset, listTick]);
+
+  // Load current article (subMode intentionally excluded so entering Edit never refetches and flips isDirty, F6).
+  useEffect(() => {
+    if (bootState.status !== "ready" || view !== "article") return undefined;
+    if (subModeRef.current === "create") return undefined;
+    const ac = new AbortController();
+    setLoadingPage(true);
+    setPageError("");
+    setPageNotFound(false);
+    apiClient
+      .readPage(space, selectedSlug, { revision: selectedRevision, signal: ac.signal })
+      .then(res => {
+        if (ac.signal.aborted) return;
+        const loaded = res?.page || null;
+        setPage(loaded);
+        if (loaded) {
+          previewCacheRef.current.set(`${loaded.space}/${loaded.page}`, loaded);
+        }
+      })
+      .catch(err => {
+        if (ac.signal.aborted) return;
+        if (err?.status === 404 || err?.code === "not_found") {
+          setPage(null);
+          setPageNotFound(true);
+        } else {
+          setPageError(formatFailureMessage(err, "Could not load this page."));
+        }
+      })
+      .finally(() => {
+        if (!ac.signal.aborted) setLoadingPage(false);
+      });
+    return () => ac.abort();
+  }, [bootState.status, apiClient, view, space, selectedSlug, selectedRevision, pageTick]);
+
+  const headings = useMemo(() => {
+    if (view !== "article" || subMode !== "read" || !page?.body) return [];
+    return extractToc(page.body);
+  }, [view, subMode, page?.body]);
+
+  useEffect(() => {
+    if (headings.length === 0 || typeof IntersectionObserver !== "function") {
+      setActiveHeadingSlug("");
+      return undefined;
+    }
+    setActiveHeadingSlug(headings[0]?.slug || "");
+    const els = Array.from(document.querySelectorAll("[data-heading-slug]"));
+    if (els.length === 0) return undefined;
+    const observer = new IntersectionObserver(
+      entries => {
+        const visible = entries.find(e => e.isIntersecting);
+        if (visible?.target) {
+          const slug = visible.target.getAttribute("data-heading-slug") || "";
+          if (slug) setActiveHeadingSlug(slug);
+        }
+      },
+      { rootMargin: "0px 0px -70% 0px", threshold: 0.1 },
+    );
+    for (const el of els) observer.observe(el);
+    return () => observer.disconnect();
+  }, [headings]);
+
+  const openPage = useCallback(
+    (targetSpace, targetSlug, revision = null) => {
+      if (!confirmDiscardDraft()) return;
+      const nextSpace = targetSpace === "personal" ? "personal" : "team";
+      const nextSlug = String(targetSlug || "home").trim() || "home";
+      const wasCreate = subModeRef.current === "create";
+      subModeRef.current = "read";
+      markNavigation({ view: "article", space: nextSpace, slug: nextSlug, revision });
+      setView("article");
+      setSpace(nextSpace);
+      setSelectedSlug(nextSlug);
+      setSelectedRevision(revision);
+      setSubMode("read");
+      setStatusNotice("");
+      if (wasCreate) setPageTick(t => t + 1);
+      pushUrl({ view: "article", space: nextSpace, page: nextSlug, revision });
+    },
+    [pushUrl, confirmDiscardDraft, markNavigation],
+  );
+
+  const openCreateMissingPage = useCallback(
+    (targetSpace, targetSlug) => {
+      if (!confirmDiscardDraft()) return;
+      const nextSpace = targetSpace === "personal" ? "personal" : "team";
+      const cleanSlug = String(targetSlug || "").trim();
+      subModeRef.current = "create";
+      markNavigation({ view: "article", space: nextSpace, slug: cleanSlug, revision: null });
+      setView("article");
+      setSpace(nextSpace);
+      setCreateSeed({
+        slug: cleanSlug,
+        title: cleanSlug === "home" ? "Home" : titleFromSlug(cleanSlug),
+        body: "",
+      });
+      setCreateSeedSeq(s => s + 1);
+      setSubMode("create");
+      setStatusNotice("");
+    },
+    [confirmDiscardDraft, markNavigation],
+  );
+
+  const handleSelectSpace = useCallback(
+    nextSpace => {
+      if (!confirmDiscardDraft()) return;
+      setDirOffset(0);
+      setDirQuery("");
+      setDirStatus("active");
+      openPage(nextSpace, "home", null);
+    },
+    [openPage, confirmDiscardDraft],
+  );
+
+  const handleSelectView = useCallback(
+    nextView => {
+      if (!confirmDiscardDraft()) return;
+      const wasCreate = subModeRef.current === "create";
+      subModeRef.current = "read";
+      markNavigation({ view: nextView, space, slug: selectedSlug, revision: null });
+      setView(nextView);
+      setSubMode("read");
+      setStatusNotice("");
+      if (wasCreate && nextView === "article") setPageTick(t => t + 1);
+      pushUrl({ view: nextView, space, page: selectedSlug, revision: null });
+    },
+    [pushUrl, space, selectedSlug, confirmDiscardDraft, markNavigation],
+  );
+
+  const handleArchive = useCallback(async () => {
+    if (!page) return;
+    const targetSpace = page.space;
+    const targetSlug = page.page;
+    const targetTitle = page.title;
+    const actionId = ++latestActionRef.current;
+    setActionBusy(true);
+    setPageError("");
+    try {
+      const res = await apiClient.archivePage(targetSpace, targetSlug, {
+        base_revision: page.revision,
+      });
+      setListTick(t => t + 1);
+      if (!isSameActiveArticle(targetSpace, targetSlug)) return;
+      if (res?.page) setPage(res.page);
+      setStatusNotice(`Archived "${targetTitle}".`);
+    } catch (err) {
+      if (isSameActiveArticle(targetSpace, targetSlug)) {
+        setPageError(formatRefusalMessage(err, "The page was not archived."));
+      }
+    } finally {
+      if (latestActionRef.current === actionId) setActionBusy(false);
+    }
+  }, [apiClient, page, isSameActiveArticle]);
+
+  const handleRestore = useCallback(async () => {
+    if (!page) return;
+    const isHistorical =
+      Number(page.shown_revision || 0) > 0 && Number(page.shown_revision) !== Number(page.revision);
+    if (isHistorical) return;
+    const targetSpace = page.space;
+    const targetSlug = page.page;
+    const targetTitle = page.title;
+    const actionId = ++latestActionRef.current;
+    setActionBusy(true);
+    setPageError("");
+    try {
+      const res = await apiClient.savePage(targetSpace, targetSlug, {
+        title: page.title,
+        summary: page.summary || "",
+        tags: page.tags || [],
+        body: page.body || "",
+        base_revision: page.revision,
+      });
+      setListTick(t => t + 1);
+      if (!isSameActiveArticle(targetSpace, targetSlug)) return;
+      if (res?.page) setPage(res.page);
+      setDirStatus("active");
+      setStatusNotice(`Restored "${targetTitle}".`);
+    } catch (err) {
+      if (isSameActiveArticle(targetSpace, targetSlug)) {
+        setPageError(formatRefusalMessage(err, "The page was not restored."));
+      }
+    } finally {
+      if (latestActionRef.current === actionId) setActionBusy(false);
+    }
+  }, [apiClient, page, isSameActiveArticle]);
+
+  const handleRevert = useCallback(
+    async targetRevision => {
+      if (!page) return;
+      const targetSpace = page.space;
+      const targetSlug = page.page;
+      const startedRevision = activeNavRef.current.revision ?? null;
+      const actionId = ++latestActionRef.current;
+      setActionBusy(true);
+      setPageError("");
+      try {
+        const res = await apiClient.revertPage(targetSpace, targetSlug, {
+          revision: targetRevision,
+          base_revision: page.revision,
+        });
+        setListTick(t => t + 1);
+        if (!isSameActiveArticle(targetSpace, targetSlug, startedRevision)) return;
+        const nextPage = res?.page || page;
+        setPage(nextPage);
+        setSelectedRevision(null);
+        subModeRef.current = "read";
+        setSubMode("read");
+        pushUrl({ view: "article", space: nextPage.space, page: nextPage.page, revision: null }, { replace: true });
+        setStatusNotice(`Reverted "${nextPage.title}" to revision r${targetRevision}.`);
+      } catch (err) {
+        if (isSameActiveArticle(targetSpace, targetSlug, startedRevision)) {
+          setPageError(formatRefusalMessage(err, "The page was not reverted."));
+        }
+      } finally {
+        if (latestActionRef.current === actionId) setActionBusy(false);
+      }
+    },
+    [apiClient, page, pushUrl, isSameActiveArticle],
+  );
+
+  const handleDownloadExport = useCallback(
+    async ({ format, space: exportSpace }) => {
+      setExportBusy(true);
+      setExportNotice("");
+      try {
+        const result = await apiClient.downloadExport({
+          format,
+          space: exportSpace,
+          includeArchived: false,
+          includeNotes: true,
+        });
+        const objectUrl = URL.createObjectURL(result.blob);
+        try {
+          const link = document.createElement("a");
+          link.href = objectUrl;
+          link.download = result.filename || `knowledge-${exportSpace}-${format}.zip`;
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+        } finally {
+          setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+        }
+        const notes = [`Exported ${result.pageCount} page(s) as ${result.filename}.`];
+        if (result.truncated) {
+          notes.push(`Truncated to ${result.pageLimit} of ${result.totalAvailable} pages.`);
+        }
+        if (result.incomplete || result.failedReads > 0) {
+          notes.push(
+            result.failedReads > 0
+              ? `Some pages changed while exporting (${result.failedReads} could not be read).`
+              : "Some pages changed while exporting.",
+          );
+        }
+        setExportNotice(notes.join(" "));
+      } catch (err) {
+        setExportNotice(formatFailureMessage(err, "Could not build the Knowledge Base export."));
+      } finally {
+        setExportBusy(false);
+      }
+    },
+    [apiClient],
+  );
+
+  const jumpToHeading = useCallback(slug => {
+    setActiveHeadingSlug(slug);
+    const els = document.querySelectorAll("[data-heading-slug]");
+    for (const el of els) {
+      if (el.getAttribute("data-heading-slug") === slug) {
+        el.scrollIntoView({ behavior: "smooth", block: "start" });
+        break;
+      }
+    }
+  }, []);
+
+  if (bootState.status !== "ready") {
+    const messages = {
+      loading: "Loading Knowledge Workspace…",
+      unauthenticated: "Sign in through Web Chat to open the Knowledge Workspace.",
+      enrollment_required: "Finish setting up your permanent sign-in token in Web Chat first.",
+      not_registered: NOT_REGISTERED_MESSAGE,
+      person_changed: PERSON_CHANGED_MESSAGE,
+      knowledge_disabled: "The Knowledge Base is currently turned off for this assistant.",
+      error: bootState.error || "Could not open the Knowledge Workspace.",
+    };
+    return (
+      <main style={{ maxWidth: 560, margin: "12vh auto", padding: 24 }}>
+        <div className="kb-card" data-testid="boot-gate" data-boot-status={bootState.status}>
+          <h1 style={{ marginTop: 0, fontSize: "1.4rem" }}>Knowledge Workspace</h1>
+          <p>{messages[bootState.status] || "Loading…"}</p>
+          {bootState.status === "person_changed" ? (
+            <div style={{ display: "flex", gap: 10 }}>
+              <button
+                type="button"
+                className="kb-btn kb-btn-primary"
+                onClick={() => window.location.reload()}
+                data-testid="reload-account-btn"
+              >
+                Reload
+              </button>
+            </div>
+          ) : bootState.status !== "loading" ? (
+            <div style={{ display: "flex", gap: 10 }}>
+              <a href={SIGN_IN_REDIRECT_URL} className="kb-btn kb-btn-primary">
+                Open Web Chat
+              </a>
+              <button type="button" className="kb-btn" onClick={() => window.location.reload()}>
+                Retry
+              </button>
+            </div>
+          ) : null}
+        </div>
+      </main>
+    );
+  }
+
+  return (
+    <div className="kb-shell" data-testid="knowledge-workspace">
+      <Sidebar
+        assistantName={bootState.session?.assistantName}
+        view={view}
+        space={space}
+        status={dirStatus}
+        query={dirQuery}
+        pages={dirPages}
+        total={dirTotal}
+        offset={dirOffset}
+        loadingList={loadingList}
+        selectedSlug={selectedSlug}
+        pendingProposals={pendingProposals}
+        exportBusy={exportBusy}
+        exportNotice={exportNotice}
+        onSelectView={handleSelectView}
+        onSelectSpace={handleSelectSpace}
+        onChangeStatus={next => {
+          setDirStatus(next);
+          setDirOffset(0);
+        }}
+        onChangeQuery={next => {
+          setDirQuery(next);
+          setDirOffset(0);
+        }}
+        onChangeOffset={setDirOffset}
+        onSelectPage={(s, slug) => openPage(s, slug, null)}
+        onNewPage={() => openCreateMissingPage(space, "")}
+        onOpenPalette={() => setPaletteOpen(true)}
+        onDownloadExport={handleDownloadExport}
+      />
+
+      <main className="kb-main">
+        <div className="kb-topbar" aria-label="Reading controls">
+          <div className="kb-brand-sub">
+            {bootState.session?.displayName ? `Signed in as ${bootState.session.displayName}` : "Knowledge Workspace"}
+          </div>
+          <div className="kb-pref-group">
+            <select
+              className="kb-select"
+              style={{ width: "auto", padding: "4px 8px", fontSize: "0.82rem" }}
+              aria-label="Theme"
+              value={prefs.theme}
+              onChange={e => updatePrefs({ ...prefs, theme: e.target.value })}
+              data-testid="theme-select"
+            >
+              {THEMES.map(t => (
+                <option key={t.id} value={t.id}>
+                  {t.label}
+                </option>
+              ))}
+            </select>
+            <select
+              className="kb-select"
+              style={{ width: "auto", padding: "4px 8px", fontSize: "0.82rem" }}
+              aria-label="Font family"
+              value={prefs.font}
+              onChange={e => updatePrefs({ ...prefs, font: e.target.value })}
+              data-testid="font-select"
+            >
+              {FONTS.map(f => (
+                <option key={f.id} value={f.id}>
+                  {f.label}
+                </option>
+              ))}
+            </select>
+            <select
+              className="kb-select"
+              style={{ width: "auto", padding: "4px 8px", fontSize: "0.82rem" }}
+              aria-label="Reading width"
+              value={prefs.width}
+              onChange={e => updatePrefs({ ...prefs, width: e.target.value })}
+              data-testid="width-select"
+            >
+              {WIDTHS.map(w => (
+                <option key={w.id} value={w.id}>
+                  {w.label}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div className="kb-main-inner">
+          {sessionBanner ? (
+            <div className="kb-banner kb-banner-error" role="alert" data-testid="session-banner">
+              <span>{sessionBanner.message}</span>
+              <div style={{ display: "flex", gap: 8 }}>
+                {sessionBanner.kind === "person_changed" ? (
+                  <button
+                    type="button"
+                    className="kb-btn kb-btn-primary kb-btn-sm"
+                    onClick={() => window.location.reload()}
+                  >
+                    Reload
+                  </button>
+                ) : (
+                  <a
+                    href={SIGN_IN_REDIRECT_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="kb-btn kb-btn-primary kb-btn-sm"
+                  >
+                    Sign in (new tab)
+                  </a>
+                )}
+              </div>
+            </div>
+          ) : null}
+
+          {statusNotice ? (
+            <div className="kb-banner kb-banner-ok" role="status">
+              <span>{statusNotice}</span>
+            </div>
+          ) : null}
+
+          {view === "health" ? (
+            <WikiHealthView
+              apiClient={apiClient}
+              initialSpace={space}
+              onOpenPage={(s, slug) => openPage(s, slug, null)}
+              onCreateMissingPage={openCreateMissingPage}
+            />
+          ) : view === "proposals" ? (
+            <ProposalsView
+              apiClient={apiClient}
+              onCountsChanged={setPendingProposals}
+              onOpenPage={(s, slug) => openPage(s, slug, null)}
+            />
+          ) : subMode === "create" || subMode === "edit" ? (
+            <PageEditorShell
+              key={
+                subMode === "create"
+                  ? `create:${space}:${createSeed?.slug || ""}:${createSeedSeq}`
+                  : `edit:${page?.space || space}:${page?.page || selectedSlug}:${page?.revision ?? 0}`
+              }
+              mode={subMode}
+              space={space}
+              theme={prefs.theme}
+              initialPage={subMode === "create" ? createSeed : page}
+              apiClient={apiClient}
+              VisualEditorComponent={VisualEditorComponent}
+              onDirtyChange={handleEditorDirtyChange}
+              onSaved={(savedPage, { detached = false } = {}) => {
+                setListTick(t => t + 1);
+                const nextSpace = savedPage.space || space;
+                if (detached || (subModeRef.current !== "edit" && subModeRef.current !== "create")) {
+                  if (isSameActiveArticle(nextSpace, savedPage.page)) {
+                    setPage(savedPage);
+                  }
+                  return;
+                }
+                const wasEdit = subModeRef.current === "edit";
+                subModeRef.current = "read";
+                markNavigation({
+                  view: "article",
+                  space: nextSpace,
+                  slug: savedPage.page,
+                  revision: null,
+                });
+                setSessionBanner(null);
+                setPage(savedPage);
+                setSpace(nextSpace);
+                setSelectedSlug(savedPage.page);
+                setSelectedRevision(null);
+                setSubMode("read");
+                setStatusNotice(`Saved "${savedPage.title}".`);
+                pushUrl(
+                  { view: "article", space: nextSpace, page: savedPage.page, revision: null },
+                  { replace: wasEdit },
+                );
+              }}
+              onCancel={() => {
+                const wasCreate = subModeRef.current === "create";
+                subModeRef.current = "read";
+                setSubMode("read");
+                setCreateSeed(null);
+                if (wasCreate) setPageTick(t => t + 1);
+              }}
+            />
+          ) : subMode === "history" && page ? (
+            <RevisionDiffView
+              page={page}
+              apiClient={apiClient}
+              onClose={() => {
+                subModeRef.current = "read";
+                setSubMode("read");
+              }}
+              onOpenRevision={rev => openPage(page.space, page.page, rev)}
+              onRevert={handleRevert}
+              actionBusy={actionBusy}
+            />
+          ) : loadingPage ? (
+            <p className="kb-brand-sub">Loading article…</p>
+          ) : pageError ? (
+            <div className="kb-banner kb-banner-error" role="alert">
+              <span>{pageError}</span>
+              <button type="button" className="kb-btn kb-btn-sm" onClick={() => setPageTick(t => t + 1)}>
+                Retry
+              </button>
+            </div>
+          ) : pageNotFound ? (
+            <div className="kb-card" data-testid="missing-page-card">
+              <h1 style={{ marginTop: 0, fontSize: "1.45rem" }}>
+                {selectedSlug === "home"
+                  ? `No ${space === "personal" ? "Personal" : "Team"} Home page yet`
+                  : `Page "${selectedSlug}" does not exist yet`}
+              </h1>
+              <p className="kb-brand-sub">
+                {selectedSlug === "home"
+                  ? "Create a Home page as the starting point for this space, or pick another page from the sidebar."
+                  : "You can create this page now or choose an existing page from the directory."}
+              </p>
+              <button
+                type="button"
+                className="kb-btn kb-btn-primary"
+                onClick={() => openCreateMissingPage(space, selectedSlug)}
+                data-testid="create-missing-page-btn"
+              >
+                {selectedSlug === "home" ? "Create Home page" : `Create "${titleFromSlug(selectedSlug)}"`}
+              </button>
+            </div>
+          ) : (
+            <ArticleReader
+              page={page}
+              theme={prefs.theme}
+              apiClient={apiClient}
+              previewCacheRef={previewCacheRef}
+              onOpenPage={(s, slug, rev = null) => openPage(s, slug, rev)}
+              onCreateMissingPage={openCreateMissingPage}
+              onEdit={() => {
+                subModeRef.current = "edit";
+                setSubMode("edit");
+              }}
+              onOpenHistory={() => {
+                if (selectedRevision !== null) {
+                  setSelectedRevision(null);
+                  pushUrl(
+                    { view: "article", space, page: selectedSlug, revision: null },
+                    { replace: true },
+                  );
+                }
+                subModeRef.current = "history";
+                setSubMode("history");
+              }}
+              onArchive={handleArchive}
+              onRestore={handleRestore}
+              onRevertToShown={handleRevert}
+              onRefresh={() => setPageTick(t => t + 1)}
+              onOpenProposals={() => handleSelectView("proposals")}
+              onNoteAdded={updated => {
+                if (
+                  updated &&
+                  activeNavRef.current.view === "article" &&
+                  activeNavRef.current.space === updated.space &&
+                  activeNavRef.current.slug === updated.page
+                ) {
+                  setPage(updated);
+                }
+              }}
+              actionBusy={actionBusy}
+            />
+          )}
+        </div>
+      </main>
+
+      <TocRail
+        headings={headings}
+        activeSlug={activeHeadingSlug}
+        page={view === "article" && subMode === "read" ? page : null}
+        onJumpHeading={jumpToHeading}
+      />
+
+      <CommandPalette
+        open={paletteOpen}
+        space={space}
+        prefs={prefs}
+        apiClient={apiClient}
+        onClose={() => setPaletteOpen(false)}
+        onOpenPage={(s, slug) => openPage(s, slug, null)}
+        onNewPage={() => openCreateMissingPage(space, "")}
+        onSelectView={handleSelectView}
+        onUpdatePrefs={updatePrefs}
+        onDownloadExport={handleDownloadExport}
+      />
+    </div>
+  );
+}

@@ -1808,6 +1808,21 @@ knowledge base), plus task history:
   deleted with the person's reviews on departure. They are runtime control
   state and are not transferred, because pending reviews are not transferred.
   The team transfer `knowledge` section carries redirects from version 2.
+  An open-format exporter (`knowledge_base/exporter.py` for pure bundle models,
+  Markdown vault and static HTML rendering, and deterministic ZIP building;
+  `knowledge_base/export_offline.py` for read-only store collection and safe
+  atomic folder/ZIP writes; `assistant_gateway/knowledge_export_cli.py` for
+  `assistant_cli knowledge export` and `scripts/export_knowledge.py`, which
+  reads `instance_config.yaml` so `knowledge_base` never imports the gateway) runs in
+  two modes over one shared renderer: offline CLI exports call
+  `KnowledgeRepository.export_snapshot` inside a single read-only transaction
+  under `storage.read_only.read_only_repositories()` (never creating or mutating
+  tables), while browser downloads build an `ExportBundle` through the existing
+  `knowledge.*` commands and call `build_export_zip_bytes` without importing
+  store or CLI modules. Static HTML rendering uses `markdown-it-py` (raw HTML
+  disabled, explicit URL allowlist, `img-src 'none'` with remote images rendered
+  as labelled links, no inline scripts or inline styles) so offline exports work
+  from `file://` with zero runtime dependencies.
   People use it from the Web Chat Knowledge page (see "Knowledge page" below).
   Live privacy scenarios (`tests/test_live_knowledge_privacy_scenarios.py`,
   opt-in with `RUN_LIVE_KNOWLEDGE_PRIVACY=1`) run real agents and the curator
@@ -6957,10 +6972,31 @@ After publishing or withdrawing a proposal, the refreshed list supplies the
 count. If navigation discards that list or the list read fails, a fresh count
 read updates the badge without changing the viewer. Replies from an earlier
 sign-in cannot start these reads in the next person's session.
-The store lives in the team's database, so the gateway's routes
-(`website_handlers/knowledge.py`) send one `knowledge.*` command per request to
-the team services (`assistant_gateway/application/knowledge_pages.py`, converted
-by `knowledge_wire.py`), like Settings memories. The command names its person only
+The store lives in the team's database, so the gateway's page, note, history and
+proposal routes (`website_handlers/knowledge.py`) send one `knowledge.*` command
+per request to the team services (`assistant_gateway/application/knowledge_pages.py`,
+converted by `knowledge_wire.py`), like Settings memories. Two aggregate routes —
+`GET /api/web-chat/knowledge/health` (Wiki Health) and
+`GET /api/web-chat/knowledge/export` (authenticated Markdown vault or static HTML
+ZIP download) — live in `assistant_gateway/application/knowledge_health.py` and
+fan out bounded `knowledge.list` and `knowledge.read` commands through the same
+`GatewayKnowledgePages` boundary (at most 500 pages and 1,000 returned findings
+per category with exact total counts for health, 200 pages and
+100 merged-page redirect lookups for browser export, 6 concurrent reads,
+single-flight per-person health scans with 60-second reuse, a 90-second scan
+timeout, and a target-bounded link-scan cache of at most 2,048 page revisions
+and 100,000 targets, a 50 MiB uncompressed export size limit checked before and while
+rendering, at most 2 concurrent exports gateway-wide, off-loop link scanning
+and archive rendering, and client-disconnect cancellation that stops worker
+threads and keeps each export slot held until its thread exits). Because `knowledge.read`
+returns at most the 5 newest open notes per page (`OPEN_NOTES_READ_LIMIT = 5`),
+Wiki Health labels capped counts as "5 or more" and browser exports note that
+limit in their manifest and README while pointing to `assistant_cli knowledge export`
+for full offline exports (including revision history and all notes). Standalone
+editorial workspace shells and static assets are served at `/knowledge` and
+`/knowledge-assets/*` with a strict local-only CSP, `Cache-Control: no-store`,
+`safe_open` containment, and compression for text assets, keeping `/webchat?view=knowledge`
+intact. The command names its person only
 by their opaque reference in the authority token: the team services build a person
 actor (`ActorKind.PERSON`) from it (`team_services/knowledge.py`), so `personal/`
 is always the signed-in person's own space. They check the ownership rule

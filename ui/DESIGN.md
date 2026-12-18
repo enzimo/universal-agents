@@ -1565,6 +1565,100 @@ knowledge pages. It applies the existing rules; it adds none.
   words (the page changed after it was proposed, its name was taken), and the
   list and count re-read.
 
+## Standalone Knowledge Workspace (`/knowledge`)
+
+`/knowledge` is the standalone editorial Knowledge workspace served alongside
+`/webchat?view=knowledge`. Both views share the same authenticated Knowledge API
+and rules, and each links to the other so people can switch freely without
+losing the classic Web Chat view.
+
+- **Intentional editorial palette and tokens:** Unlike Web Chat's dark metallic
+  shell, `/knowledge` uses a dedicated long-form reading and writing palette
+  with four themes — **Paper** (light, default), **Ink** (dark), **Warm Sepia**,
+  and **High Contrast** — plus **Sans / Serif** typography and **Normal / Wide**
+  reading width controls stored per browser in `localStorage` under
+  `ua.knowledge.workspace.prefs.v1`. Diagrams in both the reader and editor
+  re-render to match light and dark themes. The full token list (about 28 CSS
+  variables per theme, including diff and syntax-highlight colors) lives in
+  `knowledge_ui/src/styles/workspace.css`; the core tokens are:
+
+  | Theme (`data-theme`) | Background (`--kb-bg`) | Panel (`--kb-surface`) | Text (`--kb-ink`) | Muted text (`--kb-ink-muted`) | Accent (`--kb-accent`) | Border (`--kb-border`) | Red link / danger (`--kb-redlink`) |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | **Paper** (`paper`, default) | `#f8f7f3` | `#ffffff` | `#1e1d1a` | `#5f5b52` | `#1d5c8b` | `#e3dfd4` | `#b42318` |
+  | **Ink** (`ink`) | `#141518` | `#1b1d22` | `#ebe8e0` | `#a3a097` | `#7ab8f5` | `#2e323c` | `#f8857d` |
+  | **Warm Sepia** (`sepia`) | `#f3ede0` | `#fbf7ee` | `#2c241b` | `#6c5e4d` | `#8c4a1c` | `#dcd2bc` | `#a63228` |
+  | **High Contrast** (`contrast`) | `#000000` | `#0a0a0a` | `#ffffff` | `#d4d4d4` | `#ffd60a` | `#6b6b6b` | `#ff6b6b` |
+
+  - **Font stacks (`data-font`):** **Sans** (`sans`, default) uses
+    `-apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", Roboto, Helvetica, Arial, sans-serif`.
+    **Serif** (`serif`) uses `"Iowan Old Style", "Palatino Linotype", Palatino, Georgia, Cambria, "Times New Roman", serif`
+    for body copy (and the same stack without `"Times New Roman"` for headings).
+  - **Reading measures and layout breakpoints:** Reading width (`--kb-measure`)
+    is `74ch` in **Normal** (`data-width="normal"`) and `108ch` in **Wide**
+    (`data-width="wide"`). Responsive layout breakpoints collapse the right-hand
+    table-of-contents rail at `1120px` and stack the left sidebar at `780px`.
+- **Where `/knowledge` leaves the general rules:** To keep long-form reading
+  and writing calm and legible, `/knowledge` intentionally departs from five
+  general rules in this file while keeping the rest intact:
+  - *Typography (system sans + serif):* puts system UI fonts ahead of Inter and
+    offers a serif reading option rather than requiring Inter everywhere.
+  - *Accent color:* uses warm brown (`#8c4a1c`) in Warm Sepia and high-contrast
+    yellow (`#ffd60a`) in High Contrast instead of ocean blue in every theme.
+  - *Dark theme options:* offers Ink and High Contrast as opt-in dark reading
+    themes alongside the Paper light default.
+  - *Background and chrome:* uses a flat editorial canvas and solid panels with
+    no polygonal mesh backdrop and no frosted glass layers.
+  - *Appearance preference storage:* stores its theme, font, and width choices
+    per browser under `ua.knowledge.workspace.prefs.v1` rather than mirroring
+    the onboarding appearance preset.
+  - *What stays the same:* errors appear in red at the top of the part the
+    person is working in, section headings use Title Case, all status and
+    confirmation copy follows the plain-language rules, and disabled controls
+    explain themselves with inline text rather than native browser tooltips.
+- **Zero external requests:** All JavaScript, CSS, syntax-highlighting grammars,
+  Mermaid rendering (`securityLevel: "strict"`), and KaTeX math fonts are
+  bundled locally under `/knowledge-assets/`. The gateway serves `/knowledge`
+  and its assets with `Cache-Control: no-store` and a strict Content Security
+  Policy (`default-src 'self'`, `script-src 'self'`, `font-src 'self'`,
+  `img-src 'self' data: blob:`, `object-src 'none'`, `frame-ancestors 'none'`,
+  `base-uri 'none'`).
+- **Three-column layout:**
+  - **Left sidebar:** Space navigation (**Team**, **Personal**, **My proposals**
+    with pending count badge, and **Wiki Health**), **New page** button,
+    `Cmd/Ctrl+K` quick switcher trigger, active/archived filter, paginated
+    search directory, **Export ZIP** menu (Obsidian/Quiet Markdown vault or
+    self-contained offline HTML), and links to **Web Chat** (`/webchat`) and
+    **Classic view** (`/webchat?view=knowledge`).
+  - **Center pane:** The editorial article reader, the visual/raw Markdown
+    editor, the **History & Visual Diff** view, **My proposals**, or **Wiki
+    Health**.
+  - **Right rail:** Sticky **On this page** table of contents highlighting the
+    active section alongside article link context.
+- **Wikipedia-style browsing:** Rendered articles support KaTeX inline and block
+  math, sanitized Mermaid diagrams, syntax-highlighted code blocks, callouts,
+  GFM tables, task lists, and footnotes. Hovering an existing `[[wikilink]]`
+  opens a preview card with the linked page's summary. Clicking a red link to a
+  missing page opens the new-page editor pre-filled with that page's name and
+  title. `Cmd/Ctrl+K` opens the command palette for switching pages, changing
+  themes or width, opening Wiki Health, or exporting a ZIP archive.
+- **Visual Markdown editor and Raw Markdown toggle:** Editing opens a TipTap
+  (ProseMirror) live Markdown editor backed by a deterministic round-trip codec
+  with Markdown typing shortcuts, a `/` block-insert menu, `[[` wikilink
+  autocomplete, a floating selection toolbar, and a one-click **Raw Markdown**
+  source toggle. The **Table:** control bar stays mounted in the visual editor
+  with its buttons disabled and an inline status hint outside a table (and `- Row`
+  disabled in the header row) so clicking or dragging into a cell never shifts
+  the page underneath the pointer. Pasting HTML preserves literal
+  code identifiers without running Markdown shortcuts over pasted markup. Pages
+  whose Markdown contains unmodeled structures either isolate them as opaque
+  blocks or open directly in **Raw Markdown** with a clear status notice.
+- **Workflow parity:** Create, Edit, Archive, Restore, Revert, two-step
+  confirmations, `409` edit-conflict side-by-side diffs, `422`
+  sensitive-content and `409` review-flag confirmations, open notes, **My
+  proposals** single and bulk publish/withdraw, and **Publishing without
+  asking** follow the same rules and plain-language messages as
+  `/webchat?view=knowledge`.
+
 ## Workspace Files
 
 - `/webchat?view=files` is **Workspace Files**. Every signed-in person can open

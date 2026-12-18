@@ -8,16 +8,18 @@ approved 120-second per-test timeout exception.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import threading
 from typing import Any
 
 import pytest
 
-from tests.web_chat_browser_fixture import start_web_chat_fixture
+from tests.web_chat_browser_fixture import WebChatFixtureServer, start_web_chat_fixture
 
 requires_chromium = pytest.mark.skipif(
     os.environ.get("RUN_CHROMIUM_TESTS") != "1",
@@ -31,10 +33,20 @@ def _node_command(probe_script: Path, base_url: str, shots_dir: Path) -> list[st
     return ["node", str(probe_script), base_url, str(shots_dir)]
 
 
-def run_web_chat_probe(probe_script: Path, shots_dir: Path, *, timeout: int = 180) -> Any:
-    """Serve the minimal Web Chat fixture, run ``probe_script``, assert zero unhandled routes, and return JSON."""
+def run_web_chat_probe(
+    probe_script: Path,
+    shots_dir: Path,
+    *,
+    timeout: int = 180,
+    start_fixture: Callable[[], tuple[WebChatFixtureServer, threading.Thread]] = start_web_chat_fixture,
+) -> Any:
+    """Serve a Web Chat fixture, run ``probe_script``, assert zero unhandled routes, and return JSON.
 
-    server, thread = start_web_chat_fixture()
+    ``start_fixture`` picks the fixture: the Web Chat one by default, or one that
+    extends it, such as ``tests.knowledge_browser_fixture.start_knowledge_fixture``.
+    """
+
+    server, thread = start_fixture()
     try:
         try:
             result = subprocess.run(

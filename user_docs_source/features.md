@@ -327,6 +327,110 @@ person-request attachments, question-answer attachments, result and notice files
 request or answer text, so long pages,
 revisions, notes, and proposals open and save directly in Web Chat without truncation.
 
+#### The Knowledge workspace
+
+Open `/knowledge` (or select **Open Knowledge workspace** on the **Knowledge** page of Web Chat) for a standalone,
+distraction-free reading and writing view alongside `/webchat?view=knowledge`. It uses your
+existing Web Chat sign-in session, renders everything locally with no external network requests,
+and supports every page, history, note, and proposal workflow from the classic view.
+
+- **Reading and navigation**: browse **Team** and **Personal** pages from the left sidebar, jump
+  between sections with the sticky **On this page** outline on the right, hover over a
+  `[[wikilink]]` to preview that page, and click a red link to create a missing page with its
+  page name and title already filled in. Pages render local LaTeX math, sanitized Mermaid
+  diagrams, syntax-highlighted code blocks, callouts, footnotes, tables, and task lists.
+- **Quick switcher**: press `Cmd+K` (macOS) or `Ctrl+K` (Windows and Linux) anywhere in
+  `/knowledge` to search pages, switch between **Wiki Health** and **My proposals**, change
+  themes, or start an export.
+- **Themes and reading controls**: switch between **Paper** (light), **Ink** (dark),
+  **Warm Sepia**, and **High Contrast** themes, choose **Sans** or **Serif** text, and toggle
+  **Normal** or **Wide** reading width from the top bar. Preferences stay saved in your browser.
+- **Visual and Raw Markdown editing**: select **Edit** or **New page** to write in the live
+  Markdown editor with Markdown typing shortcuts, a `/` insert menu (headings, callouts, tables,
+  code blocks, math, diagrams, dividers), `[[` wikilink autocomplete, and a formatting toolbar.
+  Switch to **Raw Markdown** at any time to edit the plain text directly. Pages that contain
+  Markdown syntax the visual editor does not edit directly (such as reference-style links,
+  jagged tables, raw HTML, or comments) either keep those blocks untouched as raw blocks or open
+  in Raw Markdown automatically so saving never reformats them.
+- **History and visual diff**: select **History & Diff** on any page to inspect earlier revisions
+  side by side with line-by-line additions and removals, read an earlier revision, or revert.
+- **Wiki Health**: open **Wiki Health** from the sidebar or `Cmd/Ctrl+K` to scan **Team**,
+  **Personal**, or **All spaces** for broken `[[wikilinks]]` (with one-click **Create page**),
+  orphan pages, stale pages (180 or more days without updates), open notes, and frozen pages.
+  Scans check up to 500 pages and keep a cached snapshot for up to 60 seconds. Changes made in the
+  browser (saving, creating, archiving, reverting, or adding a note) clear the snapshot
+  automatically; changes made by agents appear after at most 60 seconds, or right away when you
+  select **Refresh**.
+- **Browser ZIP export and limits**: select **Export** in the sidebar (or from `Cmd/Ctrl+K`) to
+  download a ZIP archive of your current space as an **Obsidian / Quiet Markdown vault** or an
+  **Offline static HTML wiki**. Browser exports are capped at **200 pages**, **50 MiB**
+  uncompressed, and up to the **5 newest open notes** per page, and omit full revision history.
+  If your knowledge base is larger, if you need every open note, or if you want full revision
+  history (`--include-history`), use the offline command-line exporter below.
+
+#### Exporting knowledge pages
+
+You can export your knowledge base to open formats that work outside Universal Agents,
+whether the instance is running or stopped. This produces a human-readable copy for
+Obsidian, Quiet.md, or offline browser reading — it is not a team backup that can be
+imported into another instance (use [Moving a team to a fresh instance](team-transfer.md)
+for full team transfers).
+
+Export a team's pages as an Obsidian/Quiet Markdown vault (default):
+
+```bash
+.venv/bin/python -m assistant_cli knowledge export \
+  --config <instance-root>/instance_config.yaml \
+  --output ./kb-vault
+```
+
+Export as a self-contained offline static HTML wiki (or add `--zip` for a single archive):
+
+```bash
+.venv/bin/python -m assistant_cli knowledge export \
+  --config <instance-root>/instance_config.yaml \
+  --output ./kb-html \
+  --format html
+```
+
+Inside a Docker container, run the command against the container's `/data/instance_config.yaml`
+and write to a folder under `/data` (or another mounted host volume):
+
+```bash
+docker exec -it <container> python -m assistant_cli knowledge export \
+  --config /data/instance_config.yaml \
+  --output /data/exports/kb-vault
+```
+
+Exported folders and files use restricted permissions (`0700` for folders and `0600` for
+files) and are owned by the user the container runs as (usually `root`). On a Linux host,
+pass `--user "$(id -u):$(id -g)"` to `docker exec` (if that user can read `/data`) or
+change the exported folder's owner on the host with `chown` before opening it as your
+normal account. When the instance is stopped, the database folder must be writable; run the
+command as the owner of the instance files or mount the data folder writable.
+
+- **Personal pages**: pass `--space personal --person-id <id>` or `--space all --person-id <id>`.
+  Run `/user list` in chat to find a person's ID.
+- **Optional content**: open notes are included unless you pass `--no-notes`. Archived
+  pages (`--include-archived`) and full revision history (`--include-history`) are opt-in.
+  Merged page names redirect to their kept target page and are not written as separate
+  archived files.
+- **Size limit**: offline CLI exports have no size cap by default. Pass `--max-size-mb <MiB>`
+  if you want the command to stop before writing more than that many MiB of uncompressed
+  files.
+- **Replacing a previous export**: `--overwrite` replaces an existing export folder only
+  when it carries the exporter's marker file and contains no extra files you added yourself.
+  Exported pages are written fresh on each run, so any edits made to those exported files
+  in the vault are replaced. An existing `.obsidian` folder (workspace and settings) is
+  carried across automatically, and operating-system metadata files (`.DS_Store`,
+  `Thumbs.db`, `desktop.ini`) are ignored instead of blocking refresh; if you added your
+  own notes to the folder, the command stops and names them so nothing is lost. If a file is
+  added to the folder while the export is running, it is not deleted: the earlier folder stays
+  next to the new one under a hidden name (`.<name>.ua-export-old-<id>`), and the command
+  prints a warning with its path.
+- **Standalone script**: `python3 scripts/export_knowledge.py` accepts the same flags as
+  `assistant_cli knowledge export`.
+
 ### Conversations
 
 Use the agent from the browser Web Chat, local CLI, Telegram, WhatsApp,

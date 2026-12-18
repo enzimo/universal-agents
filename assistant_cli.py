@@ -1698,6 +1698,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_team_parsers(subparsers)
 
+    from assistant_gateway.knowledge_export_cli import add_knowledge_parsers
+
+    add_knowledge_parsers(subparsers)
+
     upgrade = subparsers.add_parser(
         "upgrade",
         help="One-time steps for an instance upgraded in place (the launcher runs them at the first start)",
@@ -6658,6 +6662,12 @@ def main() -> None:
 
         _load_cli_env_file(getattr(args, "env", None))
         run_team_command(args)
+        return
+    if args.command == "knowledge":
+        from assistant_gateway.knowledge_export_cli import run_knowledge_command
+
+        _load_cli_env_file(getattr(args, "env", None))
+        run_knowledge_command(args)
         return
     if args.command == "upgrade":
         if args.upgrade_command == "authority-tokens":

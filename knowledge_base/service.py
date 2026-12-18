@@ -80,6 +80,8 @@ from storage.knowledge_repository import utc_text
 from ua_kernel.knowledge.vocabulary import (
     CONTRIBUTION_ID_PREFIX,
     DEFAULT_PAGE_TYPE,
+    DEFAULT_STALE_DAYS,
+    OPEN_NOTES_READ_LIMIT,
     ChangeKind,
     ContributionKind,
     ContributionStatus,
@@ -116,7 +118,7 @@ PUBLISHED_WITH_ADVANCE_APPROVAL: dict[ChangeKind, str] = {
 # The longest freeze a curator or person may set (a week).
 MAX_FREEZE_MINUTES = 7 * 24 * 60
 _PERSONAL_PAGES_COMPARED = 100
-_NOTES_SHOWN = 5
+_NOTES_SHOWN = OPEN_NOTES_READ_LIMIT
 _BACKLINKS_SHOWN = 20
 _CONTRIBUTIONS_SHOWN = 20
 # One page of the Web Chat Knowledge list (``browse``).
@@ -1011,9 +1013,9 @@ class KnowledgeService:
             team_id=actor.team_id, since=now - timedelta(hours=min(max(int(hours or 24), 1), 24 * 30)), now=now, limit=20
         )
 
-    def problems(self, actor: KnowledgeActor, *, stale_days: int = 180) -> PageProblems:
+    def problems(self, actor: KnowledgeActor, *, stale_days: int = DEFAULT_STALE_DAYS) -> PageProblems:
         self._require_enabled()
-        stale_before = self._clock() - timedelta(days=min(max(int(stale_days or 180), 1), 3650))
+        stale_before = self._clock() - timedelta(days=min(max(int(stale_days or DEFAULT_STALE_DAYS), 1), 3650))
         return self._repository.page_problems(team_id=actor.team_id, stale_before=stale_before, limit=50)
 
     # -- rules -------------------------------------------------------------------------

@@ -1,0 +1,383 @@
+{
+  "cases": [
+    {
+      "name": "free_text_team_target",
+      "source_space": "team",
+      "text": "See [[GitHub Release Process]] before tagging.",
+      "expected_links": [
+        {
+          "raw": "[[GitHub Release Process]]",
+          "raw_target": "GitHub Release Process",
+          "label": "GitHub Release Process",
+          "target_space": "team",
+          "target_slug": "github-release-process"
+        }
+      ]
+    },
+    {
+      "name": "aliased_link",
+      "source_space": "team",
+      "text": "Follow [[GitHub Release Process|the release guide]].",
+      "expected_links": [
+        {
+          "raw": "[[GitHub Release Process|the release guide]]",
+          "raw_target": "GitHub Release Process",
+          "label": "the release guide",
+          "target_space": "team",
+          "target_slug": "github-release-process"
+        }
+      ]
+    },
+    {
+      "name": "bare_slug_stays_in_personal_space",
+      "source_space": "personal",
+      "text": "My [[roadmap]] notes.",
+      "expected_links": [
+        {
+          "raw": "[[roadmap]]",
+          "raw_target": "roadmap",
+          "label": "roadmap",
+          "target_space": "personal",
+          "target_slug": "roadmap"
+        }
+      ]
+    },
+    {
+      "name": "team_prefix_from_personal_page",
+      "source_space": "personal",
+      "text": "Compare [[roadmap]] with [[team/roadmap|Team Roadmap]].",
+      "expected_links": [
+        {
+          "raw": "[[roadmap]]",
+          "raw_target": "roadmap",
+          "label": "roadmap",
+          "target_space": "personal",
+          "target_slug": "roadmap"
+        },
+        {
+          "raw": "[[team/roadmap|Team Roadmap]]",
+          "raw_target": "team/roadmap",
+          "label": "Team Roadmap",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        }
+      ]
+    },
+    {
+      "name": "team_page_cannot_link_to_personal_space",
+      "source_space": "team",
+      "text": "Private [[personal/diary]] and unknown [[other/page]] are ignored, [[home]] works.",
+      "expected_links": [
+        {
+          "raw": "[[home]]",
+          "raw_target": "home",
+          "label": "home",
+          "target_space": "team",
+          "target_slug": "home"
+        }
+      ]
+    },
+    {
+      "name": "inline_code_spans_ignored",
+      "source_space": "team",
+      "text": "Write `[[not-a-link]]` or `` `[[also-ignored]]` ``, then link [[real-page]].",
+      "expected_links": [
+        {
+          "raw": "[[real-page]]",
+          "raw_target": "real-page",
+          "label": "real-page",
+          "target_space": "team",
+          "target_slug": "real-page"
+        }
+      ]
+    },
+    {
+      "name": "fenced_code_blocks_ignored",
+      "source_space": "team",
+      "text": "Before [[before-page]]\n\n```markdown\n[[inside-backtick-fence]]\n```\n\n~~~text\n[[inside-tilde-fence]]\n~~~\n\nAfter [[after-page]]",
+      "expected_links": [
+        {
+          "raw": "[[before-page]]",
+          "raw_target": "before-page",
+          "label": "before-page",
+          "target_space": "team",
+          "target_slug": "before-page"
+        },
+        {
+          "raw": "[[after-page]]",
+          "raw_target": "after-page",
+          "label": "after-page",
+          "target_space": "team",
+          "target_slug": "after-page"
+        }
+      ]
+    },
+    {
+      "name": "table_row_aliased_link",
+      "source_space": "team",
+      "text": "| Page | Owner |\n| --- | --- |\n| [[roadmap|Team plan]] | ops |",
+      "expected_links": [
+        {
+          "raw": "[[roadmap|Team plan]]",
+          "raw_target": "roadmap",
+          "label": "Team plan",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        }
+      ]
+    },
+    {
+      "name": "table_row_escaped_pipe_link",
+      "source_space": "team",
+      "text": "| Page | Owner |\n| --- | --- |\n| [[roadmap\\|Team plan]] | ops |",
+      "expected_links": [
+        {
+          "raw": "[[roadmap\\|Team plan]]",
+          "raw_target": "roadmap",
+          "label": "Team plan",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        }
+      ]
+    },
+    {
+      "name": "stray_backticks_across_paragraphs",
+      "source_space": "team",
+      "text": "First paragraph has a stray ` backtick.\n\nSecond paragraph links to [[Roadmap]].\n\nThird paragraph has another stray ` backtick.",
+      "expected_links": [
+        {
+          "raw": "[[Roadmap]]",
+          "raw_target": "Roadmap",
+          "label": "Roadmap",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        }
+      ]
+    },
+    {
+      "name": "table_row_after_plain_line",
+      "source_space": "team",
+      "text": "| a | b |\n| --- | --- |\n| x | y |\nplain line\n| [[roadmap|Plan]] | z |",
+      "expected_links": [
+        {
+          "raw": "[[roadmap|Plan]]",
+          "raw_target": "roadmap",
+          "label": "Plan",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        }
+      ]
+    },
+    {
+      "name": "stray_backticks_across_list_items_and_heading",
+      "source_space": "team",
+      "text": "# Title with `\n- use ` as quote\n- see [[Roadmap]]\n- another ` here",
+      "expected_links": [
+        {
+          "raw": "[[Roadmap]]",
+          "raw_target": "Roadmap",
+          "label": "Roadmap",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        }
+      ]
+    },
+    {
+      "name": "indented_code_block_table_ignored",
+      "source_space": "team",
+      "text": "Intro text.\n\n    | a | b |\n    | --- | --- |\n    | [[roadmap|Plan]] | z |",
+      "expected_links": []
+    },
+    {
+      "name": "deeply_nested_list_12_levels",
+      "source_space": "team",
+      "text": "- L0 [[roadmap]]\n  - L1 [[roadmap]]\n    - L2 [[roadmap]]\n      - L3 [[roadmap]]\n        - L4 [[roadmap]]\n          - L5 [[roadmap]]\n            - L6 [[roadmap]]\n              - L7 [[roadmap]]\n                - L8 [[roadmap]]\n                  - L9 [[roadmap]]\n                    - L10 [[roadmap]]\n                      - L11 [[roadmap]]",
+      "expected_links": [
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"},
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"},
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"},
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"},
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"},
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"},
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"},
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"},
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"},
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"},
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"},
+        {"raw": "[[roadmap]]", "raw_target": "roadmap", "label": "roadmap", "target_space": "team", "target_slug": "roadmap"}
+      ]
+    },
+    {
+      "name": "table_row_stray_backticks_across_cells",
+      "source_space": "team",
+      "text": "| a | b | c |\n| --- | --- | --- |\n| use ` | [[roadmap|Plan]] | another ` |",
+      "expected_links": [
+        {
+          "raw": "[[roadmap|Plan]]",
+          "raw_target": "roadmap",
+          "label": "Plan",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        }
+      ]
+    },
+    {
+      "name": "math_spans_and_blocks_ignored",
+      "source_space": "team",
+      "text": "Series $\\mathbb{Z}[[x]]$ and block:\n\n$$\n[[Roadmap]]\n$$\n\nOutside [[home]] and price $5-$10 for [[budget]].",
+      "expected_links": [
+        {
+          "raw": "[[home]]",
+          "raw_target": "home",
+          "label": "home",
+          "target_space": "team",
+          "target_slug": "home"
+        },
+        {
+          "raw": "[[budget]]",
+          "raw_target": "budget",
+          "label": "budget",
+          "target_space": "team",
+          "target_slug": "budget"
+        }
+      ]
+    },
+    {
+      "name": "crlf_table_and_code_blocks",
+      "source_space": "team",
+      "text": "# Plan\r\n\r\nSee [[roadmap|Plan]].\r\n\r\n| Page | Note |\r\n| --- | --- |\r\n| [[roadmap|Table Plan]] | ok |\r\n\r\n```python\r\n[[ignored-in-crlf-code]]\r\n```\r\n\r\n- item 1\r\n- item 2\r\n",
+      "expected_links": [
+        {
+          "raw": "[[roadmap|Plan]]",
+          "raw_target": "roadmap",
+          "label": "Plan",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        },
+        {
+          "raw": "[[roadmap|Table Plan]]",
+          "raw_target": "roadmap",
+          "label": "Table Plan",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        }
+      ]
+    },
+    {
+      "name": "label_ending_in_dollar_sign",
+      "source_space": "team",
+      "text": "Prices: [[pricing-us|US$]] and [[pricing-ca|CA$]] lists.",
+      "expected_links": [
+        {
+          "raw": "[[pricing-us|US$]]",
+          "raw_target": "pricing-us",
+          "label": "US$",
+          "target_space": "team",
+          "target_slug": "pricing-us"
+        },
+        {
+          "raw": "[[pricing-ca|CA$]]",
+          "raw_target": "pricing-ca",
+          "label": "CA$",
+          "target_space": "team",
+          "target_slug": "pricing-ca"
+        }
+      ]
+    },
+    {
+      "name": "escaped_wikilink_ignored",
+      "source_space": "team",
+      "text": "Write \\[[roadmap]] literally, and \\\\[[roadmap]] as a real link.",
+      "expected_links": [
+        {
+          "raw": "[[roadmap]]",
+          "raw_target": "roadmap",
+          "label": "roadmap",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        }
+      ]
+    },
+    {
+      "name": "single_aliased_wikilink_above_table_separator",
+      "source_space": "team",
+      "text": "[[roadmap|Plan]]\n| --- | --- |\n| a | b |",
+      "expected_links": [
+        {
+          "raw": "[[roadmap|Plan]]",
+          "raw_target": "roadmap",
+          "label": "Plan",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        }
+      ]
+    },
+    {
+      "name": "table_row_code_span_even_backslashes_before_pipe",
+      "source_space": "team",
+      "text": "| Col |\n| --- |\n| `x \\\\| [[roadmap]]` |",
+      "expected_links": []
+    },
+    {
+      "name": "footnote_one_word_and_wikilink_definitions",
+      "source_space": "team",
+      "text": "Claim one.[^1] Claim two.[^src] Claim three.[^3]\n\n[^1]: https://example.test/source\n[^src]: [[roadmap]]\n[^3]: See the [[roadmap|Team Roadmap]] for details.",
+      "expected_links": [
+        {
+          "raw": "[[roadmap]]",
+          "raw_target": "roadmap",
+          "label": "roadmap",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        },
+        {
+          "raw": "[[roadmap|Team Roadmap]]",
+          "raw_target": "roadmap",
+          "label": "Team Roadmap",
+          "target_space": "team",
+          "target_slug": "roadmap"
+        }
+      ]
+    },
+    {
+      "name": "footnote_multiline_continuation_wikilink",
+      "source_space": "team",
+      "text": "Summary[^note].\n\n[^note]: First line\n  continues with [[release-process|Release Guide]].",
+      "expected_links": [
+        {
+          "raw": "[[release-process|Release Guide]]",
+          "raw_target": "release-process",
+          "label": "Release Guide",
+          "target_space": "team",
+          "target_slug": "release-process"
+        }
+      ]
+    }
+  ],
+  "known_limits": [
+    {
+      "name": "wikilink_inside_url",
+      "source_space": "team",
+      "text": "<http://example.com/[[roadmap]]> and [doc](http://example.com/[[roadmap]])",
+      "scanner_behavior": "Reports [[roadmap]] as a wikilink and rewrites it inside vault URLs.",
+      "renderer_behavior": "Renders an ordinary HTML link with no wikilink element.",
+      "note": "Documented known limit (C38): scanner does not parse full Markdown link/autolink URL syntax."
+    },
+    {
+      "name": "wikilink_inside_image_alt",
+      "source_space": "team",
+      "text": "![[roadmap]](picture.png) and ![[roadmap]][ref]\n\n[ref]: picture.png",
+      "scanner_behavior": "Reports [[roadmap]] as a wikilink.",
+      "renderer_behavior": "Parses Markdown image syntax rather than a wikilink.",
+      "note": "Documented known limit (C38): scanner does not parse Markdown image syntax."
+    },
+    {
+      "name": "wikilink_in_extra_table_column",
+      "source_space": "team",
+      "text": "| A |\n| --- |\n| one | [[roadmap]] |",
+      "scanner_behavior": "Reports [[roadmap]] as a wikilink.",
+      "renderer_behavior": "Drops cells beyond the header column count per GFM, so HTML shows nothing.",
+      "note": "Documented known limit (C38): scanner splits table rows without tracking header column counts."
+    }
+  ]
+}

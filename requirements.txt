@@ -49,6 +49,8 @@ aiohttp>=3.14.5
 opentelemetry-exporter-otlp-proto-http>=1.45.2
 croniter>=7.0.0
 dateparser>=1.5.1
+# Offline static HTML knowledge export (knowledge_base/export_html.py).
+markdown-it-py>=4.2.0
 Pygments>=2.21.0
 randomname>=0.2.1
 requests>=2.34.2

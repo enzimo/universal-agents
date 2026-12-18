@@ -178,7 +178,7 @@ export function createKnowledgeClient({ browser = globalThis, onUnauthorized } =
 }
 
 /** Plain words for refusal codes whose server text is written for agents. */
-const REFUSAL_TEXT = Object.freeze({
+export const REFUSAL_TEXT = Object.freeze({
   conflict: TEXT.CONFLICT,
   page_exists: TEXT.PAGE_EXISTS,
   not_found: TEXT.NOT_FOUND,
@@ -186,7 +186,7 @@ const REFUSAL_TEXT = Object.freeze({
 });
 const FLAGGED_CODES = new Set(["review_required", "sensitive_content"]);
 /** Why a proposal in a bulk decision still waits, for refusals whose single-decision words assume an open editor. */
-const BULK_REFUSAL_TEXT = Object.freeze({
+export const BULK_REFUSAL_TEXT = Object.freeze({
   conflict: TEXT.BULK_CONFLICT,
   page_exists: TEXT.BULK_PAGE_EXISTS,
   review_required: TEXT.BULK_REVIEW,
