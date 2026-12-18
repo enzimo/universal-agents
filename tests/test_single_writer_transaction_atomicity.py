@@ -1189,3 +1189,25 @@ def test_restore_held_records_with_deps_reports_unrestored_rows(tmp_path: Path) 
     assert outcome.restored_record_count == 0
     assert outcome.problems == ["1 held record(s) could not be put back and were kept for review."]
     assert dep_repo.held_row_count("team-1", "alice") == 1
+
+
+def test_table_parameter_helpers_refuse_foreign_tables_at_runtime(tmp_path: Path) -> None:
+    """Own-table helpers taking a table parameter refuse foreign tables at runtime."""
+
+    from storage.execution_control_repository import SqliteExecutionControlRepository
+    from storage.memory_graph_repository import SqliteMemoryGraphRepository
+
+    exec_repo = SqliteExecutionControlRepository(str(tmp_path / "exec.db"))
+    with pytest.raises(ValueError, match="not an allowed immutable execution table"):
+        exec_repo._put_immutable(
+            table="scheduled_messages",
+            id_column="schedule_id",
+            record_id="s-1",
+            model=None,  # type: ignore[arg-type]
+            model_type=object,  # type: ignore[arg-type]
+        )
+
+    mg_repo = SqliteMemoryGraphRepository(str(tmp_path / "mg.db"), vector_enabled=False)
+    with connect_sqlite(str(tmp_path / "mg.db")) as conn:
+        with pytest.raises(ValueError, match="not an allowed memory graph migration table"):
+            mg_repo._rename_or_copy_column(conn, "objectives", "old_col", "new_col", "TEXT")

@@ -1614,6 +1614,88 @@ def _resolve_import_from_module(
     return ".".join(prefix)
 
 
+def _resolve_sql_expr_str(
+    expr: ast.AST | None,
+    lc: dict[str, str],
+    ic: dict[str, str],
+    used_imported_tbls: set[str],
+) -> str:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    if isinstance(expr, ast.Name):
+        if expr.id in lc:
+            return lc[expr.id]
+        if expr.id in ic:
+            used_imported_tbls.add(ic[expr.id])
+            return ic[expr.id]
+    return "{DYNAMIC}"
+
+
+def _render_format_call_sql(
+    template: str,
+    call: ast.Call,
+    lc: dict[str, str],
+    ic: dict[str, str],
+    used_imported_tbls: set[str],
+) -> str:
+    kw_map = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
+    auto_idx = 0
+
+    def _repl(match: re.Match[str]) -> str:
+        nonlocal auto_idx
+        token = match.group(0)
+        if token in {"{{", "}}"}:
+            return token
+        field = match.group(1) or ""
+        field_key = field.split("!", 1)[0].split(":", 1)[0]
+        expr: ast.AST | None = None
+        if field_key == "":
+            if auto_idx < len(call.args):
+                expr = call.args[auto_idx]
+            auto_idx += 1
+        elif field_key.isdigit():
+            idx = int(field_key)
+            if idx < len(call.args):
+                expr = call.args[idx]
+        else:
+            expr = kw_map.get(field_key)
+        return _resolve_sql_expr_str(expr, lc, ic, used_imported_tbls)
+
+    return re.sub(r"\{\{|\}\}|\{([^{}]*)\}", _repl, template)
+
+
+def _render_percent_sql(
+    template: str,
+    rhs: ast.AST,
+    lc: dict[str, str],
+    ic: dict[str, str],
+    used_imported_tbls: set[str],
+) -> str:
+    pos_args: list[ast.AST] = list(rhs.elts) if isinstance(rhs, ast.Tuple) else [rhs]
+    kw_args: dict[str, ast.AST] = {}
+    if isinstance(rhs, ast.Dict):
+        for k, v in zip(rhs.keys, rhs.values):
+            if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                kw_args[k.value] = v
+    pos_idx = 0
+
+    def _repl(match: re.Match[str]) -> str:
+        nonlocal pos_idx
+        token = match.group(0)
+        if token == "%%":
+            return "%"
+        key = match.group(1)
+        expr: ast.AST | None = None
+        if key is not None:
+            expr = kw_args.get(key)
+        elif pos_idx < len(pos_args):
+            expr = pos_args[pos_idx]
+            pos_idx += 1
+        return _resolve_sql_expr_str(expr, lc, ic, used_imported_tbls)
+
+    return re.sub(r"%%|%(?:\(([^)]+)\))?[sdifr]", _repl, template)
+
+
 def _find_sql_multi_writer_violations(
     trees_by_module: dict[str, ast.AST],
     *,
@@ -1640,6 +1722,22 @@ def _find_sql_multi_writer_violations(
     imported_writers: dict[str, set[str]] = collections.defaultdict(set)
     dynamic_writes: collections.Counter[tuple[str, str]] = collections.Counter()
 
+    def _record_rendered_sql(module: str, text: str, used_imported_tbls: set[str]) -> None:
+        for tbl in _SQL_CREATE_RE.findall(text):
+            creators[tbl].add(module)
+        if re.search(r"\b(INSERT|UPDATE|DELETE|REPLACE)\b", text, re.IGNORECASE):
+            for tbl in _SQL_WRITE_RE.findall(text):
+                if tbl.upper() in _SQL_NOT_TABLES:
+                    continue
+                if tbl in used_imported_tbls:
+                    imported_writers[tbl].add(module)
+                else:
+                    literal_writers[tbl].add(module)
+            if not module.startswith("instance_upgrades."):
+                for match in _SQL_DYN_WRITE_RE.finditer(text):
+                    verb = (match.group(1) or match.group(2)).split()[0].upper()
+                    dynamic_writes[(module, verb)] += 1
+
     for module, tree in trees_by_module.items():
         lc = local_consts[module]
         ic = imported_consts[module]
@@ -1658,55 +1756,45 @@ def _find_sql_multi_writer_violations(
                 for part in node.values:
                     if isinstance(part, ast.Constant) and isinstance(part.value, str):
                         parts.append(part.value)
-                    elif isinstance(part, ast.FormattedValue) and isinstance(part.value, ast.Name):
-                        name = part.value.id
-                        if name in lc:
-                            parts.append(lc[name])
-                        elif name in ic:
-                            parts.append(ic[name])
-                            used_imported_tbls.add(ic[name])
-                        else:
-                            parts.append("{DYNAMIC}")
+                    elif isinstance(part, ast.FormattedValue):
+                        parts.append(_resolve_sql_expr_str(part.value, lc, ic, used_imported_tbls))
                     else:
                         parts.append("{DYNAMIC}")
-                text = "".join(parts)
-                for tbl in _SQL_CREATE_RE.findall(text):
-                    creators[tbl].add(module)
-                if re.search(r"\b(INSERT|UPDATE|DELETE|REPLACE)\b", text, re.IGNORECASE):
-                    for tbl in _SQL_WRITE_RE.findall(text):
-                        if tbl.upper() in _SQL_NOT_TABLES:
-                            continue
-                        if tbl in used_imported_tbls:
-                            imported_writers[tbl].add(module)
-                        else:
-                            literal_writers[tbl].add(module)
-                    if not module.startswith("instance_upgrades."):
-                        for match in _SQL_DYN_WRITE_RE.finditer(text):
-                            verb = (match.group(1) or match.group(2)).split()[0].upper()
-                            dynamic_writes[(module, verb)] += 1
+                _record_rendered_sql(module, "".join(parts), used_imported_tbls)
             elif (
-                not module.startswith("instance_upgrades.")
-                and isinstance(node, ast.BinOp)
-                and isinstance(node.op, (ast.Add, ast.Mod))
+                isinstance(node, ast.BinOp)
+                and isinstance(node.op, ast.Mod)
                 and isinstance(node.left, ast.Constant)
                 and isinstance(node.left.value, str)
             ):
-                prefix_match = _SQL_DYN_PREFIX_RE.search(node.left.value)
-                if prefix_match is not None:
-                    verb = prefix_match.group(1).split()[0].upper()
-                    dynamic_writes[(module, verb)] += 1
+                used_imported_tbls = set()
+                rendered = _render_percent_sql(node.left.value, node.right, lc, ic, used_imported_tbls)
+                _record_rendered_sql(module, rendered, used_imported_tbls)
             elif (
-                not module.startswith("instance_upgrades.")
-                and isinstance(node, ast.Call)
+                isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
                 and node.func.attr == "format"
                 and isinstance(node.func.value, ast.Constant)
                 and isinstance(node.func.value.value, str)
             ):
-                prefix_match = _SQL_DYN_PREFIX_RE.search(node.func.value.value)
+                used_imported_tbls = set()
+                rendered = _render_format_call_sql(node.func.value.value, node, lc, ic, used_imported_tbls)
+                _record_rendered_sql(module, rendered, used_imported_tbls)
+            elif (
+                isinstance(node, ast.BinOp)
+                and isinstance(node.op, ast.Add)
+                and isinstance(node.left, ast.Constant)
+                and isinstance(node.left.value, str)
+            ):
+                prefix_match = _SQL_DYN_PREFIX_RE.search(node.left.value)
                 if prefix_match is not None:
-                    verb = prefix_match.group(1).split()[0].upper()
-                    dynamic_writes[(module, verb)] += 1
+                    used_imported_tbls = set()
+                    rhs_val = _resolve_sql_expr_str(node.right, lc, ic, used_imported_tbls)
+                    if rhs_val != "{DYNAMIC}":
+                        _record_rendered_sql(module, node.left.value + rhs_val, used_imported_tbls)
+                    elif not module.startswith("instance_upgrades."):
+                        verb = prefix_match.group(1).split()[0].upper()
+                        dynamic_writes[(module, verb)] += 1
 
     prod_multi: dict[str, set[str]] = {}
     imported_multi: dict[str, set[str]] = {}
@@ -1986,21 +2074,28 @@ def _collect_own_table_dynamic_targets(
             return resolved_collections[iter_node.attr]
         return _extract_string_collection(iter_node, resolved_strings, resolved_collections)
 
+    def _if_guard_tables(if_node: ast.If, param_name: str) -> tuple[str, ...] | None:
+        test = if_node.test
+        if (
+            isinstance(test, ast.Compare)
+            and isinstance(test.left, ast.Name)
+            and test.left.id == param_name
+            and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.NotIn)
+            and len(test.comparators) == 1
+            and any(isinstance(stmt, ast.Raise) for stmt in ast.walk(ast.Module(body=if_node.body, type_ignores=[])))
+        ):
+            return _resolve_iterable(test.comparators[0])
+        return None
+
     # Index helper guard functions in this module: `def guard(param): if param not in CONST: raise ...`
     guard_fn_tables: dict[str, tuple[str, ...]] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef) and len(node.args.args) == 1:
             param_name = node.args.args[0].arg
             for sub in ast.walk(node):
-                if (
-                    isinstance(sub, ast.Compare)
-                    and isinstance(sub.left, ast.Name)
-                    and sub.left.id == param_name
-                    and len(sub.ops) == 1
-                    and isinstance(sub.ops[0], ast.NotIn)
-                    and len(sub.comparators) == 1
-                ):
-                    allowed = _resolve_iterable(sub.comparators[0])
+                if isinstance(sub, ast.If):
+                    allowed = _if_guard_tables(sub, param_name)
                     if allowed is not None:
                         guard_fn_tables[node.name] = allowed
                         break
@@ -2040,17 +2135,12 @@ def _collect_own_table_dynamic_targets(
         return False
 
     def _resolve_param_from_fn(fn_node: ast.FunctionDef, param_name: str, lineno: int) -> tuple[str, ...] | None:
-        # 1. Check for an explicit in-function guard check (`if param not in CONST:` or `guard_fn(param)`).
+        # Require an explicit runtime membership guard (`if param not in CONST: raise ...` or
+        # `guard_fn(param)` against a pinned module/class constant). In-module call-site scans are
+        # intentionally NOT accepted, because another module could still pass a foreign table.
         for sub in ast.walk(fn_node):
-            if (
-                isinstance(sub, ast.Compare)
-                and isinstance(sub.left, ast.Name)
-                and sub.left.id == param_name
-                and len(sub.ops) == 1
-                and isinstance(sub.ops[0], ast.NotIn)
-                and len(sub.comparators) == 1
-            ):
-                allowed = _resolve_iterable(sub.comparators[0])
+            if isinstance(sub, ast.If):
+                allowed = _if_guard_tables(sub, param_name)
                 if allowed is not None:
                     return allowed
             if (
@@ -2063,41 +2153,10 @@ def _collect_own_table_dynamic_targets(
             ):
                 return guard_fn_tables[sub.func.id]
 
-        # 2. Resolve every in-module call to `fn_node.name` by positional or keyword argument.
-        pos_args = [a.arg for a in fn_node.args.args]
-        if pos_args and pos_args[0] in {"self", "cls"}:
-            pos_args = pos_args[1:]
-        pos_index = pos_args.index(param_name) if param_name in pos_args else None
-
-        call_values: list[str] = []
-        call_count = 0
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            callee: str | None = None
-            if isinstance(node.func, ast.Name):
-                callee = node.func.id
-            elif isinstance(node.func, ast.Attribute):
-                callee = node.func.attr
-            if callee != fn_node.name:
-                continue
-            call_count += 1
-            arg_expr: ast.AST | None = None
-            for kw in node.keywords:
-                if kw.arg == param_name:
-                    arg_expr = kw.value
-                    break
-            if arg_expr is None and pos_index is not None and pos_index < len(node.args):
-                arg_expr = node.args[pos_index]
-            resolved_arg = _resolve_table_arg(arg_expr, resolved_strings)
-            if resolved_arg is None:
-                unresolved.append(f"{mod}:{node.lineno} call to {fn_node.name}({param_name}=...)")
-                return None
-            call_values.append(resolved_arg)
-        if call_count == 0:
-            unresolved.append(f"{mod}:{lineno} parameter {param_name!r} of {fn_node.name} has no in-module callers or guard")
-            return None
-        return tuple(call_values)
+        unresolved.append(
+            f"{mod}:{lineno} parameter {param_name!r} of {fn_node.name} lacks a runtime membership guard"
+        )
+        return None
 
     for node in ast.walk(tree):
         if not isinstance(node, ast.JoinedStr):
@@ -4140,23 +4199,32 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
         ("custom_agents.sneaky_dyn", "UPDATE"): 1,
         ("custom_agents.sneaky_dyn", "DELETE"): 1,
     }
-    # Also verify non-f-string dynamic SQL writes (+, .format, %) are caught.
+    # Also verify non-f-string dynamic SQL writes (+, .format, %) AND constant .format/% writes are caught.
     non_fstring_trees = {
+        "storage.conv_owner": ast.parse("CREATE = 'CREATE TABLE conversation_threads (id INT)'\n"),
         "custom_agents.sneaky_concat": ast.parse(
-            "def f(tbl):\n"
+            "def f(tbl, bind):\n"
             "    a = 'DELETE FROM ' + tbl + ' WHERE id = 1'\n"
-            "    b = 'UPDATE {} '.format(tbl)\n"
-            "    c = 'INSERT INTO %s' % tbl\n"
-            "    return a, b, c\n"
+            "    b = 'UPDATE {} SET x = 1 WHERE id = {}'.format(tbl, bind)\n"
+            "    c = 'INSERT INTO %s (id) VALUES (?)' % tbl\n"
+            "    d = 'DELETE FROM {} WHERE id = {}'.format('conversation_threads', bind)\n"
+            "    return a, b, c, d\n"
+        ),
+        "custom_agents.sneaky_pct_const": ast.parse(
+            "def g(bind):\n"
+            "    return 'DELETE FROM %s WHERE id = ?' % 'conversation_threads'\n"
         ),
     }
-    _, _, _, non_fstring_dyn = _find_sql_multi_writer_violations(non_fstring_trees)
+    const_fmt_multi, _, _, non_fstring_dyn = _find_sql_multi_writer_violations(non_fstring_trees)
     assert non_fstring_dyn == {
         ("custom_agents.sneaky_concat", "DELETE"): 1,
         ("custom_agents.sneaky_concat", "UPDATE"): 1,
         ("custom_agents.sneaky_concat", "INSERT"): 1,
     }
-    # Also verify fail-closed dynamic target-table collectors catch both probe cases:
+    assert const_fmt_multi == {
+        "conversation_threads": {"custom_agents.sneaky_concat", "custom_agents.sneaky_pct_const"}
+    }
+    # Also verify fail-closed dynamic target-table collectors catch all probe cases:
     # (a) manager_retention passing a new table through _run_per_group_cap(table=...)
     mr_probe_tree = ast.parse(
         "def _run_per_group_cap(s, *, table):\n"
@@ -4187,30 +4255,37 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
         "storage.fake_alt", alt_var_tree, resolved_strings={}, resolved_collections={}
     )
     assert "scheduled_messages" in alt_var_targets
-    # (d) own-table writer helper receiving table as a parameter called with a foreign table
-    param_tree = ast.parse(
+    # (d) own-table writer helper receiving table as a parameter WITHOUT a runtime membership guard
+    #     must fail closed even when in-module callers only pass owned tables (blocks cross-module calls).
+    unguarded_param_tree = ast.parse(
         "class Repo:\n"
         "    def _put(self, conn, *, table):\n"
         "        conn.execute(f'INSERT INTO {table} (id) VALUES (1)')\n"
         "    def save(self, conn):\n"
-        "        self._put(conn, table='objectives')\n"
+        "        self._put(conn, table='owned_t')\n"
     )
-    param_targets = _collect_own_table_dynamic_targets(
-        "storage.fake_param", param_tree, resolved_strings={}, resolved_collections={}
-    )
-    assert "objectives" in param_targets
-    # (e) own-table writer helper receiving table as a parameter with an unresolvable caller fails closed
-    bad_param_tree = ast.parse(
-        "class Repo:\n"
-        "    def _put(self, conn, *, table):\n"
-        "        conn.execute(f'INSERT INTO {table} (id) VALUES (1)')\n"
-        "    def save(self, conn, dynamic_name):\n"
-        "        self._put(conn, table=dynamic_name)\n"
-    )
-    with pytest.raises(AssertionError, match="Unresolved dynamic SQL write target"):
+    with pytest.raises(AssertionError, match="lacks a runtime membership guard"):
         _collect_own_table_dynamic_targets(
-            "storage.fake_bad_param", bad_param_tree, resolved_strings={}, resolved_collections={}
+            "storage.fake_param", unguarded_param_tree, resolved_strings={}, resolved_collections={}
         )
+    # (e) own-table writer helper with a runtime membership guard resolves to its allowlist constant
+    #     and surfaces any foreign table in that constant.
+    guarded_param_tree = ast.parse(
+        "class Repo:\n"
+        "    _ALLOWED = frozenset({'owned_t', 'objectives'})\n"
+        "    def _put(self, conn, *, table):\n"
+        "        if table not in self._ALLOWED:\n"
+        "            raise ValueError(table)\n"
+        "        conn.execute(f'INSERT INTO {table} (id) VALUES (1)')\n"
+    )
+    guarded_param_cols = _module_string_collection_constants(guarded_param_tree, {}, {})
+    guarded_targets = _collect_own_table_dynamic_targets(
+        "storage.fake_guarded_param",
+        guarded_param_tree,
+        resolved_strings={},
+        resolved_collections=guarded_param_cols,
+    )
+    assert "objectives" in guarded_targets
     # (f) own-table writer parameter guarded by a dict constant catches foreign dict keys
     dict_guard_tree = ast.parse(
         "TABLE_COLS = {'owned_t': ('id',), 'conversation_threads': ('id',)}\n"

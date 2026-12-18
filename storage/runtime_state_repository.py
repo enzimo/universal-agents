@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
+from storage.sql_dialect import POSTGRES, SqlDialect
 
 import logging
 import json
@@ -39,17 +39,17 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Collection, List, Optional, Protocol, Sequence
 
-from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
-
 from .config import StorageSettings
 from .postgres_connection import (
     PostgresConnection,
-    connect_postgres,
     ensure_storage_parent_dir,
     redact_postgres_dsn,
-    validate_postgres_connection,
 )
-from .runtime import describe_storage_capabilities, require_repository_backend
+from .repository_base import (
+    PostgresRepositoryMixin,
+    SqliteRepositoryMixin,
+    create_backend_repository,
+)
 from .deferred_messages_sql import (
     check_deferred_message,
     delete_deferred_messages_row_in_tx,
@@ -3592,10 +3592,14 @@ class _RelationalRuntimeStateRepository:
             )
 
 
-class SqliteRuntimeStateRepository(_RelationalRuntimeStateRepository):
+class SqliteRuntimeStateRepository(SqliteRepositoryMixin, _RelationalRuntimeStateRepository):
     """SQLite lifecycle and database-specific operations."""
 
-    _dialect = SQLITE
+    # An agent's task runtime is written many times per task and acted on
+    # outside the agent only through what it sends, so in an agent process
+    # its commits are flushed before each send (storage.sqlite_connection,
+    # "Flushing before sending").
+    _sqlite_defer_flush = True
 
     def __init__(
         self,
@@ -3604,33 +3608,20 @@ class SqliteRuntimeStateRepository(_RelationalRuntimeStateRepository):
         *,
         authority_verifier: Any = None,
     ):
-        self._db_path = db_path
-        self._logger = logger or logging.getLogger(__name__)
         self._authority_verifier = authority_verifier
-        self._init_schema()
-
-
-    def _connect(self) -> sqlite3.Connection:
-        # An agent's task runtime is written many times per task and acted on
-        # outside the agent only through what it sends, so in an agent process
-        # its commits are flushed before each send (storage.sqlite_connection,
-        # "Flushing before sending").
-        return connect_sqlite(self._db_path, logger=self._logger, defer_flush=True)
+        super().__init__(db_path, logger=logger)
 
     def _connect_durable(self) -> sqlite3.Connection:
         # Stable agent identities are rare writes that must be durable on disk
         # immediately (synchronous=FULL) before any session or recovery runs.
         return connect_sqlite(self._db_path, logger=self._logger, defer_flush=False)
 
-
     def _begin_recovery(self, conn: sqlite3.Connection | PostgresConnection) -> None:
         conn.execute("BEGIN IMMEDIATE")
 
 
-class PostgresRuntimeStateRepository(_RelationalRuntimeStateRepository):
+class PostgresRuntimeStateRepository(PostgresRepositoryMixin, _RelationalRuntimeStateRepository):
     """Postgres implementation for runtime snapshot persistence."""
-
-    _dialect = POSTGRES
 
     _recovery_lock_clause = " FOR UPDATE"
 
@@ -3646,15 +3637,8 @@ class PostgresRuntimeStateRepository(_RelationalRuntimeStateRepository):
         *,
         authority_verifier: Any = None,
     ):
-        self._dsn = dsn
-        self._db_path = ""
-        self._logger = logger or logging.getLogger(__name__)
         self._authority_verifier = authority_verifier
-        validate_postgres_connection(self._dsn)
-        self._init_schema()
-
-    def _connect(self) -> PostgresConnection:
-        return connect_postgres(self._dsn)
+        super().__init__(dsn, logger=logger)
 
 
 def create_runtime_state_repository(
@@ -3663,26 +3647,13 @@ def create_runtime_state_repository(
     logger: Optional[logging.Logger] = None,
     authority_verifier: Any = None,
 ) -> RuntimeStateRepository:
-    capabilities = describe_storage_capabilities(storage_settings)
-    require_repository_backend(
+    return create_backend_repository(
         storage_settings,
         repository_name="RuntimeStateRepository",
-        capability_supported=capabilities.supports_runtime_repositories,
-    )
-    if storage_settings.backend == STORAGE_BACKEND_SQLITE and storage_settings.sqlite_path:
-        return SqliteRuntimeStateRepository(
-            storage_settings.sqlite_path,
-            logger=logger,
-            authority_verifier=authority_verifier,
-        )
-    if storage_settings.backend == STORAGE_BACKEND_POSTGRES and storage_settings.postgres_dsn:
-        return PostgresRuntimeStateRepository(
-            storage_settings.postgres_dsn,
-            logger=logger,
-            authority_verifier=authority_verifier,
-        )
-    raise NotImplementedError(
-        f"RuntimeStateRepository has no implementation for backend {storage_settings.backend!r}."
+        sqlite_cls=SqliteRuntimeStateRepository,
+        postgres_cls=PostgresRuntimeStateRepository,
+        logger=logger,
+        authority_verifier=authority_verifier,
     )
 
 

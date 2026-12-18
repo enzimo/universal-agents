@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from storage.read_only import repositories_are_read_only
 
-from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
+from storage.sql_dialect import POSTGRES, SqlDialect
 
 import logging
 from typing import Any, List, Optional, Protocol
@@ -12,17 +12,17 @@ from typing import Any, List, Optional, Protocol
 from custom_messages.records.objectives import ObjectiveWorkCheckpoint, ObjectiveWorkInstalledProfile, ObjectiveWorkPolicy, ObjectiveWorkProfileProposal, ObjectiveWorkSession
 from custom_messages.enums import ObjectiveWorkInstalledProfileStatus
 
-from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
 from .postgres_connection import (
-    connect_postgres,
     ensure_storage_parent_dir,
     redact_postgres_dsn,
-    validate_postgres_connection,
 )
-from .runtime import describe_storage_capabilities, require_repository_backend
+from .repository_base import (
+    PostgresRepositoryMixin,
+    SqliteRepositoryMixin,
+    create_backend_repository,
+)
 from .schema_setup import begin_schema_setup
-from .sqlite_connection import connect_sqlite
 
 
 class ObjectiveWorkRepository(Protocol):
@@ -409,52 +409,23 @@ class _RelationalObjectiveWorkRepository:
         return [ObjectiveWorkInstalledProfile.model_validate_json(row[0]) for row in rows]
 
 
-class SqliteObjectiveWorkRepository(_RelationalObjectiveWorkRepository):
+class SqliteObjectiveWorkRepository(SqliteRepositoryMixin, _RelationalObjectiveWorkRepository):
     """SQLite lifecycle and database-specific operations."""
 
-    _dialect = SQLITE
 
-    def __init__(self, db_path: str, logger: Optional[logging.Logger] = None):
-        self._db_path = db_path
-        self._dsn: Optional[str] = None
-        self._logger = logger or logging.getLogger(__name__)
-        self._init_schema()
-
-
-    def _connect(self) -> Any:
-        return connect_sqlite(self._db_path, logger=self._logger)
-
-
-class PostgresObjectiveWorkRepository(_RelationalObjectiveWorkRepository):
-    _dialect = POSTGRES
-
-    def __init__(self, dsn: str, logger: Optional[logging.Logger] = None):
-        self._dsn = dsn
-        self._db_path = ""
-        self._logger = logger or logging.getLogger(__name__)
-        validate_postgres_connection(dsn)
-        self._init_schema()
-
-    def _connect(self) -> Any:
-        assert self._dsn is not None
-        return connect_postgres(self._dsn)
+class PostgresObjectiveWorkRepository(PostgresRepositoryMixin, _RelationalObjectiveWorkRepository):
+    """Postgres implementation for bounded Objective execution persistence."""
 
 
 def create_objective_work_repository(
     settings: StorageSettings, *, logger: Optional[logging.Logger] = None
 ) -> ObjectiveWorkRepository:
-    capabilities = describe_storage_capabilities(settings)
-    require_repository_backend(
+    return create_backend_repository(
         settings,
         repository_name="ObjectiveWorkRepository",
-        capability_supported=capabilities.supports_runtime_repositories,
-    )
-    if settings.backend == STORAGE_BACKEND_SQLITE and settings.sqlite_path:
-        return SqliteObjectiveWorkRepository(settings.sqlite_path, logger=logger)
-    if settings.backend == STORAGE_BACKEND_POSTGRES and settings.postgres_dsn:
-        return PostgresObjectiveWorkRepository(settings.postgres_dsn, logger=logger)
-    raise NotImplementedError(
-        f"ObjectiveWorkRepository has no implementation for backend {settings.backend!r}."
+        sqlite_cls=SqliteObjectiveWorkRepository,
+        postgres_cls=PostgresObjectiveWorkRepository,
+        logger=logger,
     )
 
 

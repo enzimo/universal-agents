@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
+from storage.sql_dialect import POSTGRES, SqlDialect
 
 import json
 import logging
@@ -30,18 +30,17 @@ from storage.protocol1_replay_ledger import (
     ensure_replay_ledger_table,
 )
 
-from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
 from .postgres_connection import (
     CONVERSATION_TAG_WRITE_LOCK_KEY,
-    PostgresConnection,
-    connect_postgres,
     ensure_storage_parent_dir,
-    validate_postgres_connection,
 )
-from .runtime import describe_storage_capabilities, require_repository_backend
+from .repository_base import (
+    PostgresRepositoryMixin,
+    SqliteRepositoryMixin,
+    create_backend_repository,
+)
 from .schema_setup import begin_schema_setup
-from .sqlite_connection import connect_sqlite
 from .table_columns import ensure_column
 from .turn_attachments import (
     LegacyLocalAttachment,
@@ -2835,10 +2834,14 @@ class _RelationalConversationRepository:
         }
 
 
-class SqliteConversationRepository(_RelationalConversationRepository):
+class SqliteConversationRepository(SqliteRepositoryMixin, _RelationalConversationRepository):
     """SQLite lifecycle and database-specific operations."""
 
-    _dialect = SQLITE
+    # The task's conversation turns, written several times per task; in an
+    # agent process they are flushed before its next send
+    # (storage.sqlite_connection, "Flushing before sending").
+    _sqlite_row_factory = sqlite3.Row
+    _sqlite_defer_flush = True
 
     def __init__(
         self,
@@ -2847,23 +2850,14 @@ class SqliteConversationRepository(_RelationalConversationRepository):
         artifacts_dir: str | Path,
         logger: Optional[logging.Logger] = None,
     ) -> None:
-        self._db_path = db_path
-        self._logger = logger or logging.getLogger(__name__)
         self._artifacts_dir = Path(artifacts_dir)
-        self._init_schema()
+        super().__init__(db_path, logger=logger)
 
 
-    def _connect(self) -> sqlite3.Connection:
-        # The task's conversation turns, written several times per task; in an
-        # agent process they are flushed before its next send
-        # (storage.sqlite_connection, "Flushing before sending").
-        return connect_sqlite(self._db_path, logger=self._logger, row_factory=sqlite3.Row, defer_flush=True)
-
-
-class PostgresConversationRepository(_RelationalConversationRepository):
+class PostgresConversationRepository(PostgresRepositoryMixin, _RelationalConversationRepository):
     """Postgres implementation for durable conversation-thread persistence."""
 
-    _dialect = POSTGRES
+    _postgres_write_lock_key = CONVERSATION_TAG_WRITE_LOCK_KEY
 
     def __init__(
         self,
@@ -2872,15 +2866,8 @@ class PostgresConversationRepository(_RelationalConversationRepository):
         artifacts_dir: str | Path,
         logger: Optional[logging.Logger] = None,
     ) -> None:
-        self._dsn = dsn
-        self._db_path = ""
-        self._logger = logger or logging.getLogger(__name__)
         self._artifacts_dir = Path(artifacts_dir)
-        validate_postgres_connection(self._dsn)
-        self._init_schema()
-
-    def _connect(self) -> PostgresConnection:
-        return connect_postgres(self._dsn, write_lock_key=CONVERSATION_TAG_WRITE_LOCK_KEY)
+        super().__init__(dsn, logger=logger)
 
 
 def create_conversation_repository(
@@ -2896,26 +2883,13 @@ def create_conversation_repository(
     from the database path or the working directory.
     """
 
-    capabilities = describe_storage_capabilities(storage_settings)
-    require_repository_backend(
+    return create_backend_repository(
         storage_settings,
         repository_name="ConversationRepository",
-        capability_supported=capabilities.supports_runtime_repositories,
-    )
-    if storage_settings.backend == STORAGE_BACKEND_SQLITE and storage_settings.sqlite_path:
-        return SqliteConversationRepository(
-            storage_settings.sqlite_path,
-            logger=logger,
-            artifacts_dir=artifacts_dir,
-        )
-    if storage_settings.backend == STORAGE_BACKEND_POSTGRES and storage_settings.postgres_dsn:
-        return PostgresConversationRepository(
-            storage_settings.postgres_dsn,
-            logger=logger,
-            artifacts_dir=artifacts_dir,
-        )
-    raise NotImplementedError(
-        f"ConversationRepository has no implementation for backend {storage_settings.backend!r}."
+        sqlite_cls=SqliteConversationRepository,
+        postgres_cls=PostgresConversationRepository,
+        logger=logger,
+        artifacts_dir=artifacts_dir,
     )
 
 

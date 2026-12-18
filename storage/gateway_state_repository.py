@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from storage.read_only import repositories_are_read_only
 
-from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
+from storage.sql_dialect import POSTGRES, SqlDialect, is_integrity_error
 
 import json
 import logging
@@ -97,17 +97,17 @@ from ua_kernel.gateway_domain.repositories import (
 )
 from id_generation import new_id
 
-from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
 from .postgres_connection import (
     PostgresConnection,
-    connect_postgres,
     ensure_storage_parent_dir,
-    validate_postgres_connection,
 )
-from .runtime import describe_storage_capabilities, require_repository_backend
+from .repository_base import (
+    PostgresRepositoryMixin,
+    SqliteRepositoryMixin,
+    create_backend_repository,
+)
 from .schema_setup import begin_schema_setup
-from .sqlite_connection import connect_sqlite
 from .table_columns import ensure_column
 from .turn_attachments import relocate_steering_attachment
 
@@ -1391,7 +1391,7 @@ class _RelationalGatewayStateRepository:
     def _is_integrity_error(exc: Exception) -> bool:
         """Whether a write was refused by a constraint (each database names it differently)."""
 
-        raise NotImplementedError
+        return is_integrity_error(exc)
 
 
     def _connect(self) -> sqlite3.Connection | _BorrowedConnection:
@@ -6629,59 +6629,34 @@ class _RelationalGatewayStateRepository:
         return {str(row[0]) for row in rows}
 
 
-class SqliteGatewayStateRepository(_RelationalGatewayStateRepository):
+class SqliteGatewayStateRepository(_RelationalGatewayStateRepository, SqliteRepositoryMixin):
     """SQLite lifecycle and database-specific operations."""
 
-    _dialect = SQLITE
+    _sqlite_row_factory = sqlite3.Row
 
     def __init__(self, db_path: str, logger: Optional[logging.Logger] = None):
-        self._db_path = db_path
-        self._logger = logger or logging.getLogger(__name__)
-        self._active_transaction: ContextVar[_ActiveRepositoryTransaction | None] = (
-            ContextVar(
-                f"gateway_state_transaction_{id(self)}",
-                default=None,
-            )
+        self._active_transaction: ContextVar[_ActiveRepositoryTransaction | None] = ContextVar(
+            f"gateway_state_transaction_{id(self)}",
+            default=None,
         )
-        self._init_schema()
-
+        SqliteRepositoryMixin.__init__(self, db_path, logger=logger)
 
     def _open_connection(self) -> sqlite3.Connection:
-        return connect_sqlite(
-            self._db_path, logger=self._logger, row_factory=sqlite3.Row
-        )
+        return SqliteRepositoryMixin._connect(self)
 
 
-    @staticmethod
-    def _is_integrity_error(exc: Exception) -> bool:
-        return isinstance(exc, sqlite3.IntegrityError)
-
-
-class PostgresGatewayStateRepository(_RelationalGatewayStateRepository):
+class PostgresGatewayStateRepository(_RelationalGatewayStateRepository, PostgresRepositoryMixin):
     """Postgres implementation for gateway session and delivery state."""
 
-    _dialect = POSTGRES
-
     def __init__(self, dsn: str, logger: Optional[logging.Logger] = None):
-        self._dsn = dsn
-        self._db_path = ""
-        self._logger = logger or logging.getLogger(__name__)
-        self._active_transaction: ContextVar[_ActiveRepositoryTransaction | None] = (
-            ContextVar(
-                f"gateway_state_transaction_{id(self)}",
-                default=None,
-            )
+        self._active_transaction: ContextVar[_ActiveRepositoryTransaction | None] = ContextVar(
+            f"gateway_state_transaction_{id(self)}",
+            default=None,
         )
-        validate_postgres_connection(self._dsn)
-        self._init_schema()
+        PostgresRepositoryMixin.__init__(self, dsn, logger=logger)
 
     def _open_connection(self) -> PostgresConnection:
-        return connect_postgres(self._dsn)
-
-
-    @staticmethod
-    def _is_integrity_error(exc: Exception) -> bool:
-        return exc.__class__.__name__ in {"IntegrityError", "UniqueViolation"}
+        return PostgresRepositoryMixin._connect(self)
 
 
 def create_gateway_state_repository(
@@ -6689,24 +6664,10 @@ def create_gateway_state_repository(
     *,
     logger: Optional[logging.Logger] = None,
 ) -> GatewayStateRepository:
-    capabilities = describe_storage_capabilities(storage_settings)
-    require_repository_backend(
+    return create_backend_repository(
         storage_settings,
         repository_name="GatewayStateRepository",
-        capability_supported=capabilities.supports_runtime_repositories,
-    )
-    if (
-        storage_settings.backend == STORAGE_BACKEND_SQLITE
-        and storage_settings.sqlite_path
-    ):
-        return SqliteGatewayStateRepository(storage_settings.sqlite_path, logger=logger)
-    if (
-        storage_settings.backend == STORAGE_BACKEND_POSTGRES
-        and storage_settings.postgres_dsn
-    ):
-        return PostgresGatewayStateRepository(
-            storage_settings.postgres_dsn, logger=logger
-        )
-    raise NotImplementedError(
-        f"GatewayStateRepository has no implementation for backend {storage_settings.backend!r}."
+        sqlite_cls=SqliteGatewayStateRepository,
+        postgres_cls=PostgresGatewayStateRepository,
+        logger=logger,
     )

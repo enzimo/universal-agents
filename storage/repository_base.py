@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from typing import Any, Callable, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 
@@ -34,37 +34,26 @@ class SqliteRepositoryMixin:
     _sqlite_row_factory: Any = None
     _sqlite_defer_flush: bool = False
     _db_path: str
+    _dsn: str | None = None
     _logger: logging.Logger
+
+    if TYPE_CHECKING:
+
+        def _init_schema(self) -> None: ...
 
     def __init__(self, db_path: str, logger: logging.Logger | None = None) -> None:
         self._db_path = db_path
+        self._dsn = None
         self._logger = logger or logging.getLogger(self.__class__.__module__)
         self._init_schema()
 
-    def _init_schema(self) -> None:
-        raise NotImplementedError
-
     def _connect(self) -> Any:
-        if self._sqlite_row_factory is not None and self._sqlite_defer_flush:
-            return connect_sqlite(
-                self._db_path,
-                logger=self._logger,
-                row_factory=self._sqlite_row_factory,
-                defer_flush=True,
-            )
+        kwargs: dict[str, Any] = {"logger": self._logger}
         if self._sqlite_row_factory is not None:
-            return connect_sqlite(
-                self._db_path,
-                logger=self._logger,
-                row_factory=self._sqlite_row_factory,
-            )
+            kwargs["row_factory"] = self._sqlite_row_factory
         if self._sqlite_defer_flush:
-            return connect_sqlite(
-                self._db_path,
-                logger=self._logger,
-                defer_flush=True,
-            )
-        return connect_sqlite(self._db_path, logger=self._logger)
+            kwargs["defer_flush"] = True
+        return connect_sqlite(self._db_path, **kwargs)
 
 
 class PostgresRepositoryMixin:
@@ -81,15 +70,16 @@ class PostgresRepositoryMixin:
     _db_path: str
     _logger: logging.Logger
 
+    if TYPE_CHECKING:
+
+        def _init_schema(self) -> None: ...
+
     def __init__(self, dsn: str, logger: logging.Logger | None = None) -> None:
         self._dsn = dsn
         self._db_path = ""
         self._logger = logger or logging.getLogger(self.__class__.__module__)
         validate_postgres_connection(self._dsn)
         self._init_schema()
-
-    def _init_schema(self) -> None:
-        raise NotImplementedError
 
     def _connect(self) -> PostgresConnection:
         if self._postgres_write_lock_key is not None:

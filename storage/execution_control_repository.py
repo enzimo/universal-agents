@@ -1251,6 +1251,14 @@ class _RelationalExecutionControlRepository:
                 (record.status.value, _json(record), record_id),
             )
 
+    _IMMUTABLE_TABLES: frozenset[str] = frozenset(
+        {
+            "execution_code_artifacts",
+            "execution_build_attestations",
+            "execution_revisions",
+        }
+    )
+
     def _put_immutable(
         self,
         *,
@@ -1260,6 +1268,8 @@ class _RelationalExecutionControlRepository:
         model: _ModelT,
         model_type: type[_ModelT],
     ) -> _ModelT:
+        if table not in self._IMMUTABLE_TABLES:
+            raise ValueError(f"Table {table!r} is not an allowed immutable execution table.")
         payload = _json(model)
         with self._connect() as connection:
             connection.execute(
