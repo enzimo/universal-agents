@@ -15,7 +15,7 @@ from custom_agents.after_action_report_knowledge import (
 )
 from custom_agents.conversation_attachments import INVENTORY_LIMIT
 from custom_agents.conversation_compaction.synopsis import build_manual_epoch_summary_json
-from custom_agents.output_retention import SavedOutputRetention, with_deleted_outputs_marked
+from custom_agents.saved_output_retention import SavedOutputRetention, with_deleted_outputs_marked
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.enums import AfterActionReportReviewStatus
 from access_control.call_arg_rules.knowledge_aar import (

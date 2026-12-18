@@ -62,12 +62,12 @@ from custom_agents.objective_work_sessions import ObjectiveWorkSessionCoordinato
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.task_manager_objectives import ObjectiveCoordinator, ObjectiveSaveFailed
 from custom_agents.task_manager_plans import PlanCoordinator
-from custom_agents.task_manager_ports import (
+from storage.task_manager_ports import (
     ObjectiveCoordinatorOperations,
     ObjectiveWorkSessionCoordinatorOperations,
     PlanCoordinatorOperations,
 )
-from custom_agents.task_runtime_state import (
+from storage.task_runtime_state import (
     ObjectiveRuntimeState,
     PlanRuntimeState,
     RuntimeOwnerIdentity,

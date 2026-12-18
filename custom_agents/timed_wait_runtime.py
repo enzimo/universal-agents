@@ -45,23 +45,16 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from typing import Any, Literal
+from typing import Any
 
 from ua_kernel.identity_defaults import ISSUER_SCHEDULER
 from runtime_settings import timed_wait_rules as timed_waits_rules
 from custom_agents.liveness_observation import MAX_SCHEDULER_SLEEP_SECONDS
 from custom_agents.task_terminalization_runtime import terminalized_despite_error
-from custom_agents.paused_wait_resume import (
-    WaitLogSpec,
-    drop_paused_turn,
-    fail_unreadable_wait_task,
-    hand_answer_to_paused_turn,
-    paused_turn_waits,
-    resume_from_note,
-)
+from custom_agents.paused_wait_resume import drop_paused_turn, fail_unreadable_wait_task, hand_answer_to_paused_turn, paused_turn_waits, resume_from_note
+from storage.task_records import HopelessTimedWaitFailure, TimedWaitDecision, WaitLogSpec
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.task_human_interaction_blockers import (
     get_human_interaction_blocker,
@@ -367,18 +360,6 @@ async def _refuse_at_start(agent: Any, *, task_id: str, interrupt_id: str, refus
     )
     await run_ops(manager.enqueue_task, task_id, front=True)
     schedule_pending_work(agent)
-
-
-@dataclass(frozen=True)
-class TimedWaitDecision:
-    """Decision for one timed-wait interrupt, separated from the write and post-WAITING effects."""
-
-    action: Literal["record", "restore", "defer", "refuse", "skip"]
-    task_id: str
-    interrupt_id: str
-    record: dict[str, Any] | None = None
-    history_details: dict[str, Any] | None = None
-    refusal: str | None = None
 
 
 async def decide_timed_wait(
@@ -957,16 +938,6 @@ async def seconds_until_next_resume(agent: Any, *, now: datetime | None = None) 
 
 
 # -- wind-down early failure for timed waits past a shutdown deadline ------------------------
-
-
-@dataclass(frozen=True)
-class HopelessTimedWaitFailure:
-    """Outcome of failing a WAITING timed wait whose resume time outlasts a shutdown deadline."""
-
-    task_info: Any
-    resume_at: str
-    message: str
-    pending_subtasks: tuple[Any, ...] = ()
 
 
 def _hopeless_timed_wait_snapshot(

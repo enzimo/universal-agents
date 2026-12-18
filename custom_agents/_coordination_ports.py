@@ -87,15 +87,6 @@ class Protocol1ControlWorkPort(Protocol):
 class TaskCustodyPort(Protocol):
     """Port implemented by ``custom_agents.task_custody`` (DP3) for task-custody checks and archive cleanup."""
 
-    def archived_task_request_cleanup_mode(
-        self,
-        row: Any,
-        *,
-        archiving_agent_id: Optional[str],
-        requester_agent_id: Optional[str],
-        custody_lookup_failed: Optional[bool] = None,
-    ) -> str: ...
-
     def authoritatively_holds_custody(self, agent: Any, task_id: str) -> bool: ...
 
     def holds_task_custody(self, agent: Any, task_id: str) -> bool: ...
@@ -126,8 +117,6 @@ class WorkerSteeringHoldPort(Protocol):
         succeeded: Optional[bool] = None,
         cancelled: Optional[bool] = None,
     ) -> None: ...
-
-    def tool_call_action_key(self, event: Any) -> str: ...
 
 
 class PoolLimitHandle(Protocol):

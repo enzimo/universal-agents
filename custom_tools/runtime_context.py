@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Protocol
 
-from ua_kernel.turn_context import turn_scoped
+from runtime_hosting.turn_context import turn_scoped
 from ua_kernel.ports.turn_context import ActiveToolCall, TaskWork
 
 if TYPE_CHECKING:

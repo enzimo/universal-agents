@@ -67,7 +67,7 @@ from access_control.task_identity import resolve_task_identity
 from custom_messages.contracts.person_settings_v1 import PersonModelProfileV1
 from custom_messages.endpoints import EndpointKind, display_host
 from ua_kernel.provider_errors import ModelKeyError
-from ua_kernel.turn_context import turn_scoped
+from runtime_hosting.turn_context import turn_scoped
 from storage.access_repository import AccessRepository
 from storage.config import StorageSettings
 
@@ -269,7 +269,7 @@ def bundle_for_person(agent: Any, person_id: str | None) -> PersonModelBundle | 
 
 
 def _build_bundle(agent: Any, person_id: str, profile: PersonModelProfileV1) -> PersonModelBundle:
-    from custom_agents.runtime_paths import infer_instance_root
+    from runtime_settings.runtime_paths import infer_instance_root
     from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
 
     provider = factory_provider(profile.kind)
@@ -354,7 +354,7 @@ def active_bundle(agent: Any) -> PersonModelBundle | None:
     A record whose handling finished supplies none: work that kept a copy of
     the context after its turn ended, such as a timer, must not call a model
     with that person's key for another task (PR #57 review). Background work
-    also starts without the turn's record (``ua_kernel.turn_context``).
+    also starts without the turn's record (``runtime_hosting.turn_context``).
     """
 
     from custom_agents._ports import TURN_CONTEXT_PORT

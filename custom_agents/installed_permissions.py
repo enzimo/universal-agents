@@ -40,7 +40,7 @@ from custom_agents.installed_permission_registry import (
 from custom_messages.contracts.common_v1 import (
     utc_now,
 )
-from custom_agents.runtime_paths import resolve_runtime_instance_root
+from runtime_settings.runtime_paths import resolve_runtime_instance_root
 from id_generation import new_id, new_id_suffix
 from ua_kernel.instance_layout import InstanceLayout
 

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Coroutine, Iterable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Optional, TypeVar, Union
 
-from access_control._ports import PEOPLE_DIRECTORY_LOOKUP_PORT
+from access_catalog.skill_manifest import SkillScanResult
+from access_control._ports import PEOPLE_DIRECTORY_LOOKUP_PORT, SKILL_ACQUISITION_PORT
 from access_control.people_directory import PeopleDirectory
 from custom_agents._agent_service_ports import (
     LLMProfileHandle,
@@ -59,6 +62,7 @@ from custom_messages.contracts.model_keys_v1 import SavedEndpointsV1
 from custom_messages.contracts.routing_v1 import ManagerEscalationContext
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
+from custom_messages.contracts.tool_catalog_view import ToolCatalogView
 from runtime_settings.schedule_workers import ScheduleWorkersConfig
 from runtime_settings.worker_pools import WorkerPoolsConfig
 from storage.config import StorageSettings
@@ -75,14 +79,16 @@ _T = TypeVar("_T")
 
 
 class _ToolFunctionsCatalogAdapter:
-    def functions_of_tool_sets(self, catalog: Any, tool_set_ids: Iterable[str]) -> set[str]:
+    def functions_of_tool_sets(
+        self, catalog: ToolCatalogView, tool_set_ids: Iterable[str]
+    ) -> set[str]:
         from access_catalog.tool_functions import functions_of_tool_sets
 
         return functions_of_tool_sets(catalog, tool_set_ids)
 
     def functions_of_tools(
         self,
-        catalog: Any,
+        catalog: ToolCatalogView,
         tool_ids: Iterable[str],
         *,
         broker_enabled: bool | None = None,
@@ -117,6 +123,11 @@ class _VerifiedSenderAccessAdapter:
         if reached_at is not None:
             optional_kwargs["reached_at"] = reached_at
         return verified_meta_person_id(agent, meta, **optional_kwargs)
+
+    def task_lock_for(self, agent: Any, task_id: str) -> AbstractAsyncContextManager[Any]:
+        from custom_agents.access_request_runtime import task_lock_for
+
+        return task_lock_for(agent, task_id)
 
 
 class _ToolTelemetryCaptureAdapter:
@@ -425,26 +436,6 @@ class _Protocol1ControlWorkAdapter:
 
 
 class _TaskCustodyAdapter:
-    def archived_task_request_cleanup_mode(
-        self,
-        row: Any,
-        *,
-        archiving_agent_id: Optional[str],
-        requester_agent_id: Optional[str],
-        custody_lookup_failed: Optional[bool] = None,
-    ) -> str:
-        from custom_agents.task_custody import archived_task_request_cleanup_mode
-
-        optional_kwargs: dict[str, Any] = {}
-        if custody_lookup_failed is not None:
-            optional_kwargs["custody_lookup_failed"] = custody_lookup_failed
-        return archived_task_request_cleanup_mode(
-            row,
-            archiving_agent_id=archiving_agent_id,
-            requester_agent_id=requester_agent_id,
-            **optional_kwargs,
-        )
-
     def authoritatively_holds_custody(self, agent: Any, task_id: str) -> bool:
         from custom_agents.task_custody import authoritatively_holds_custody
 
@@ -509,11 +500,6 @@ class _WorkerSteeringHoldAdapter:
             call_key=call_key,
             **optional_kwargs,
         )
-
-    def tool_call_action_key(self, event: Any) -> str:
-        from custom_agents.worker_steering_hold import tool_call_action_key
-
-        return tool_call_action_key(event)
 
 
 class _WorkerPoolLimitsAdapter:
@@ -901,9 +887,9 @@ class _TaskResumeRuntimeAdapter:
         parent_task_info: Any,
         directive: str,
     ) -> None:
-        from custom_agents.task_resume_runtime import resume_task_with_directive
+        from custom_agents import task_resume_runtime
 
-        await resume_task_with_directive(agent, parent_task_info, directive)
+        await task_resume_runtime.resume_task_with_directive(agent, parent_task_info, directive)
 
 
 class _RuntimeRecoveryAdapter:
@@ -952,6 +938,52 @@ _TASK_STEERING_STATE_ADAPTER = _TaskSteeringStateAdapter()
 _DELEGATION_PROBE_ADAPTER = _DelegationProbeAdapter()
 _HEARTBEAT_STORE_ADAPTER = _HeartbeatStoreAdapter()
 _WORKER_MEDIATION_ADAPTER = _WorkerMediationAdapter()
+class _SkillAcquisitionAdapter:
+    def clone_public_github_repository(
+        self,
+        repository_url: str,
+        destination: Path,
+        *,
+        timeout_seconds: int | None = None,
+        max_repository_bytes: int | None = None,
+    ) -> str:
+        from custom_agents import skill_repository
+
+        kwargs: dict[str, Any] = {}
+        if timeout_seconds is not None:
+            kwargs["timeout_seconds"] = timeout_seconds
+        if max_repository_bytes is not None:
+            kwargs["max_repository_bytes"] = max_repository_bytes
+        return skill_repository.clone_public_github_repository(
+            repository_url, destination, **kwargs
+        )
+
+    def scan_skill_with_skillspector(
+        self,
+        skill_root: Path,
+        *,
+        scanner_executable: str,
+        safe_max_score: int | None = None,
+        timeout_seconds: int | None = None,
+        max_output_bytes: int | None = None,
+    ) -> SkillScanResult:
+        from custom_agents import skill_repository
+
+        kwargs: dict[str, Any] = {}
+        if safe_max_score is not None:
+            kwargs["safe_max_score"] = safe_max_score
+        if timeout_seconds is not None:
+            kwargs["timeout_seconds"] = timeout_seconds
+        if max_output_bytes is not None:
+            kwargs["max_output_bytes"] = max_output_bytes
+        return skill_repository.scan_skill_with_skillspector(
+            skill_root,
+            scanner_executable=scanner_executable,
+            **kwargs,
+        )
+
+
+_SKILL_ACQUISITION_ADAPTER = _SkillAcquisitionAdapter()
 _AGENT_LIVENESS_ADAPTER = _AgentLivenessAdapter()
 _PROTOCOL1_DELEGATION_ADAPTER = _Protocol1DelegationAdapter()
 _CUSTODY_LOSS_ADAPTER = _CustodyLossAdapter()
@@ -967,6 +999,7 @@ AGENT_COORDINATION_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
     TOOL_TELEMETRY_CAPTURE_PORT,
     MCP_HOSTING_ADMIN_FACTORY_PORT,
     PEOPLE_DIRECTORY_LOOKUP_PORT,
+    SKILL_ACQUISITION_PORT,
     MODEL_ENDPOINTS_QUERY_PORT,
     PERSON_MODEL_BUNDLE_PORT,
     TURN_LOOP_DISPATCH_PORT,
@@ -1005,6 +1038,11 @@ def wire_agent_coordination_ports() -> None:
     TOOL_TELEMETRY_CAPTURE_PORT.bind(_TOOL_TELEMETRY_CAPTURE_ADAPTER)
     MCP_HOSTING_ADMIN_FACTORY_PORT.bind(_MCP_HOSTING_ADMIN_FACTORY_ADAPTER)
     PEOPLE_DIRECTORY_LOOKUP_PORT.bind(_PEOPLE_DIRECTORY_LOOKUP_ADAPTER)
+    SKILL_ACQUISITION_PORT.bind(_SKILL_ACQUISITION_ADAPTER)
+    from custom_agents.access_runtime import ACTIVE_ACTION_TELEMETRY_CONTEXT_VAR
+    from runtime_hosting.turn_context import turn_scoped
+
+    turn_scoped(ACTIVE_ACTION_TELEMETRY_CONTEXT_VAR, ())
     MODEL_ENDPOINTS_QUERY_PORT.bind(_MODEL_ENDPOINTS_QUERY_ADAPTER)
     PERSON_MODEL_BUNDLE_PORT.bind(_PERSON_MODEL_BUNDLE_ADAPTER)
     TURN_LOOP_DISPATCH_PORT.bind(_TURN_LOOP_DISPATCH_ADAPTER)

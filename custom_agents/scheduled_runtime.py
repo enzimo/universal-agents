@@ -673,7 +673,7 @@ async def _prepared_heartbeat_run(
         )
         return None
 
-    from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
+    from storage.schedule_ids import expected_scheduled_run_task_id
 
     # Persisted launchers always have a due time. A directly constructed
     # launcher has only its creation time, which still identifies that fire.
@@ -797,7 +797,7 @@ async def _start_heartbeat_run(
     item, task, internal_header, internal_meta = run.item, run.task, run.header, run.meta
     admission = None
     if claim_token and not item.target_agent_type:
-        from custom_agents.schedule_execution_identity import execution_digest
+        from access_control.schedule_execution_identity import execution_digest
         from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
 
         occurrence_id = task.task_id.removeprefix("task_")
@@ -1234,7 +1234,7 @@ async def _prepare_system_timer(
     until the one-time upgrade (``custom_agents.local_schedule_upgrade``).
     """
 
-    from custom_agents.local_schedule_policy import local_system_timer_spec
+    from storage.schedule_ids import local_system_timer_spec
 
     spec = local_system_timer_spec(scheduled_message)
     if spec is None or spec.preparer is None:
@@ -1354,7 +1354,7 @@ def _fired_task(
     if schedule_admission is not None:
         task.task_id = schedule_admission.task_id
     elif is_recurring_schedule(scheduled_message) and task.parent_task_id is None:
-        from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
+        from storage.schedule_ids import expected_scheduled_run_task_id
 
         expected_task_id = expected_scheduled_run_task_id(scheduled_message)
         if expected_task_id is None:
@@ -1526,7 +1526,7 @@ def _person_id(owner: Any) -> Optional[str]:
 
 
 def _runs_for_nobody(scheduled_message: ScheduledMessage) -> bool:
-    from custom_agents.local_schedule_policy import local_system_timer_spec
+    from storage.schedule_ids import local_system_timer_spec
 
     spec = local_system_timer_spec(scheduled_message)
     return spec is not None and spec.system_work

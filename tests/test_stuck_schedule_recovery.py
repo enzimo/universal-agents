@@ -19,16 +19,13 @@ from datetime import timedelta
 
 import pytest
 
-from custom_agents.schedule_changes import (
-    ScheduleChangeRequestV1,
-    ScheduleUpdateV1,
-    prepare_schedule_change,
-)
+from custom_agents.schedule_changes import prepare_schedule_change
+from storage.schedule_change_types import ScheduleChangeRequestV1, ScheduleUpdateV1
 from custom_agents.schedule_execution_digest_upgrade import (
     _old_execution_digest,
 )
-from custom_agents.schedule_execution_identity import execution_digest
-from custom_agents.schedule_repair_guidance import (
+from access_control.schedule_execution_identity import execution_digest
+from runtime_settings.schedule_repair_guidance import (
     LAUNCH_LIVENESS_UNKNOWN,
     SCHEDULE_EXECUTION_CHANGED,
 )
@@ -150,7 +147,7 @@ def test_a_change_made_outside_an_authorized_path_still_waits_for_review(lead):
 
 
 def _refresh_with(lead, *, owner_id: str | None = None, delivery_ref: str | None = None, **gateway_fields):
-    from custom_agents.schedule_execution_identity import follow_authorized_change
+    from access_control.schedule_execution_identity import follow_authorized_change
     from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
     from storage.schedule_permits import (
         ScheduleMutationAuthorityMode,

@@ -28,7 +28,7 @@ from custom_agents.person_schedule_controls import (
 )
 from access_control.schedule_ownership import schedule_owned_by
 from custom_agents.schedule_conversation_context import schedule_conversation_seed_task_id
-from custom_agents.schedule_execution_identity import follow_authorized_change
+from access_control.schedule_execution_identity import follow_authorized_change
 from storage.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
@@ -36,18 +36,8 @@ from storage.schedule_permits import (
     build_schedule_mutation_permit,
     is_system_managed_schedule,
 )
-from custom_agents.schedule_store import (
-    SCHEDULE_INSTALLED,
-    SCHEDULE_REFRESHED,
-    SCHEDULE_REPLACED,
-    ScheduleInstallRefused,
-    ScheduleInstallResult,
-    ScheduleStore,
-    ScheduleWriteConflict,
-    compute_next_fire_at,
-    schedule_record_digest,
-    schedule_stopped_reason,
-)
+from custom_agents.schedule_store import SCHEDULE_INSTALLED, SCHEDULE_REFRESHED, SCHEDULE_REPLACED, ScheduleInstallRefused, ScheduleInstallResult, ScheduleStore, compute_next_fire_at, schedule_record_digest, schedule_stopped_reason
+from ua_kernel.task_errors import ScheduleWriteConflict
 from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import (

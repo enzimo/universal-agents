@@ -267,7 +267,7 @@ def _should_skip_export_entry(entry: Path, kind: SkillKind) -> bool:
 
 
 def _require_installed_unit_shape(unit: SkillUnitV1) -> dict[str, JsonValue]:
-    from access_catalog.skill_repository import is_valid_skill_name
+    from access_catalog.skill_manifest import is_valid_skill_name
 
     if not is_valid_skill_name(unit.name):
         raise ValueError(
@@ -398,7 +398,7 @@ class SkillsSection:
         return [self._check(unit, context) for unit in units]
 
     def _check(self, unit: SkillUnitV1, context: ImportContext) -> PlannedRecord:
-        from access_catalog.skill_repository import SkillRepositoryError
+        from access_catalog.skill_manifest import SkillRepositoryError
 
         try:
             if unit.kind is SkillKind.INSTALLED:
@@ -426,7 +426,7 @@ class SkillsSection:
         """Run the runtime's load-time check in memory without touching disk."""
 
         from custom_agents.skill_installation import verify_managed_skill_attestation_digest
-        from access_catalog.skill_repository import build_skill_tree_manifest_from_files
+        from access_catalog.skill_manifest import build_skill_tree_manifest_from_files
 
         attestation = _require_installed_unit_shape(unit)
         manifest = build_skill_tree_manifest_from_files(
@@ -523,7 +523,7 @@ class SkillsSection:
             verify_managed_skill_attestation_digest,
             verify_managed_skill_attestation_paths,
         )
-        from access_catalog.skill_repository import build_skill_tree_manifest
+        from access_catalog.skill_manifest import build_skill_tree_manifest
 
         raw_attestation = _require_installed_unit_shape(unit)
         destination = _checked_destination(installed, unit)

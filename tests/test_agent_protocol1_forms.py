@@ -763,8 +763,10 @@ async def test_c06_credential_form_result_duplicate_vs_terminal_ordering_and_unr
     use_broker_authority_verifier()
     manager = TaskManager(db_path=str(tmp_path / "c06_manager.db"))
     manager.set_owner_identity("lead_c06", "TeamArchitect", TEAM, "TeamArchitect")
+    from custom_agents import task_resume_runtime
+
     resume_mock = AsyncMock()
-    monkeypatch.setattr(task_message_runtime, "resume_task_with_directive", resume_mock)
+    monkeypatch.setattr(task_resume_runtime, "resume_task_with_directive", resume_mock)
 
     agent = SimpleNamespace(
         id="lead_c06",
@@ -1240,7 +1242,7 @@ async def test_credential_form_result_retry_after_transient_error_and_cross_lead
     async def _dispatch_b(e: MessageEnvelope) -> None:
         await handle_secure_credential_collection_result(agent_b, e.msg_content, e.msg_header, e.msg_meta)
 
-    with patch("custom_agents.task_message_runtime.resume_task_with_directive", side_effect=_flaky_resume):
+    with patch("custom_agents.task_resume_runtime.resume_task_with_directive", side_effect=_flaky_resume):
         assert await agent_b.deferred_inbox.drain(dispatch=_dispatch_b, available=lambda: True) is False
         assert len(agent_b.deferred_inbox) == 1
         assert await agent_b.deferred_inbox.drain(dispatch=_dispatch_b, available=lambda: True) is True
@@ -1403,7 +1405,7 @@ async def test_f6_expired_credential_form_request_admits_unavailable_and_unblock
 
         with (
             patch("custom_agents.task_message_runtime._publish_task_response", new=AsyncMock(side_effect=lambda _a, *, response_task, **_kw: response_task)),
-            patch("custom_agents.task_message_runtime.resume_task_with_directive", side_effect=_fake_resume),
+            patch("custom_agents.task_resume_runtime.resume_task_with_directive", side_effect=_fake_resume),
         ):
             assert await agent.deferred_inbox.drain(dispatch=_dispatch, available=lambda: True) is True
 

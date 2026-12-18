@@ -812,7 +812,7 @@ def test_cp6c_agent_tools_runtime_ports_fail_closed_then_round_trip(
     from custom_agents.skill_installation import SkillInstallScanEvidence
     from runtime_wiring import wire_agent_ports
 
-    # C57: Pydantic plan validation uses access_catalog.skill_repository directly and never raises UnwiredPortError.
+    # C57: Pydantic plan validation uses access_catalog.skill_manifest directly and never raises UnwiredPortError.
     with pytest.raises(ValidationError):
         SkillInstallScanEvidence.model_validate_json('{"report_sha256": "not-a-sha256"}')
 
@@ -916,6 +916,158 @@ def test_cp6d_agent_coordination_ports_fail_closed_then_round_trip(
     assert seen_kwargs == [{}, {}]
 
 
+@pytest.mark.asyncio
+async def test_cp6e_task_runtime_and_skill_acquisition_ports_fail_closed_and_omit_none_kwargs(
+    clear_all_port_slots: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CP6e DP4 task-runtime ports and SKILL_ACQUISITION_PORT fail closed, bind, and omit None optional kwargs."""
+    from pathlib import Path
+    from access_control._ports import SKILL_ACQUISITION_PORT
+    from custom_agents._ports import (
+        PAUSED_WAIT_RESUME_PORT,
+        PENDING_REPORT_RUNTIME_PORT,
+        TASK_FAILURE_REPLY_PORT,
+        TASK_MANAGER_CUSTODY_PORT,
+        TASK_STATE_TRANSITIONS_PORT,
+        TASK_TERMINALIZATION_PORT,
+    )
+    from runtime_wiring import wire_agent_ports
+    from runtime_wiring.task_runtime import TASK_RUNTIME_PORT_SLOTS
+
+    for slot in (*TASK_RUNTIME_PORT_SLOTS, SKILL_ACQUISITION_PORT):
+        with pytest.raises(UnwiredPortError):
+            slot.require()
+
+    wire_agent_ports()
+
+    for slot in (*TASK_RUNTIME_PORT_SLOTS, SKILL_ACQUISITION_PORT):
+        assert slot.require() is not None
+
+    seen_kwargs: list[dict[str, object]] = []
+
+    def fake_clone(url: str, dest: Path, **kw: object) -> str:
+        seen_kwargs.append(dict(kw))
+        return "0" * 40
+
+    def fake_scan(root: Path, *, scanner_executable: str, **kw: object) -> object:
+        seen_kwargs.append(dict(kw))
+        return object()
+
+    async def fake_finish_unarchived(agent: object, now_ts: str, **kw: object) -> list[object]:
+        seen_kwargs.append(dict(kw))
+        return []
+
+    async def fake_mark_notified(agent: object, manager: object, task_id: str, **kw: object) -> None:
+        seen_kwargs.append(dict(kw))
+
+    def fake_clear_blocker(manager: object, task_id: str, answers: object, **kw: object) -> tuple[bool, None]:
+        seen_kwargs.append(dict(kw))
+        return False, None
+
+    def fake_drop_held(agent: object, task_id: str, **kw: object) -> list[dict[str, object]]:
+        seen_kwargs.append(dict(kw))
+        return []
+
+    def fake_can_drop(manager: object, task_id: str, **kw: object) -> bool:
+        seen_kwargs.append(dict(kw))
+        return False
+
+    async def fake_resume_from_note(
+        agent: object,
+        *,
+        task_id: str,
+        kind: str,
+        wait_id: str,
+        note: str,
+        history: str,
+        history_details: dict[str, object],
+        **kw: object,
+    ) -> bool:
+        seen_kwargs.append(dict(kw))
+        return True
+
+    import custom_agents.paused_wait_resume as pwr_mod
+    import custom_agents.pending_report_runtime as prr_mod
+    import custom_agents.skill_repository as sr_mod
+    import custom_agents.task_manager as tm_mod
+    import custom_agents.task_state_transitions as tst_mod
+    import custom_agents.task_terminalization_runtime as ttr_mod
+
+    monkeypatch.setattr(sr_mod, "clone_public_github_repository", fake_clone)
+    monkeypatch.setattr(sr_mod, "scan_skill_with_skillspector", fake_scan)
+    monkeypatch.setattr(ttr_mod, "finish_unarchived_terminal_tasks", fake_finish_unarchived)
+    monkeypatch.setattr(ttr_mod, "mark_requester_notified_best_effort", fake_mark_notified)
+    monkeypatch.setattr(tst_mod, "clear_answered_blocker_with_resume_note", fake_clear_blocker)
+    monkeypatch.setattr(prr_mod, "drop_held_actions_for_custody_loss", fake_drop_held)
+    monkeypatch.setattr(tm_mod, "can_drop_protocol1_task", fake_can_drop)
+    monkeypatch.setattr(pwr_mod, "resume_from_note", fake_resume_from_note)
+
+    SKILL_ACQUISITION_PORT.require().clone_public_github_repository("https://github.com/o/r", Path("/tmp/x"))
+    SKILL_ACQUISITION_PORT.require().scan_skill_with_skillspector(Path("/tmp/x"), scanner_executable="s")
+    await TASK_TERMINALIZATION_PORT.require().finish_unarchived_terminal_tasks(object(), "2026-01-01T00:00:00Z")
+    await TASK_FAILURE_REPLY_PORT.require().mark_requester_notified_best_effort(object(), object(), "t1")
+    TASK_STATE_TRANSITIONS_PORT.require().clear_answered_blocker_with_resume_note(object(), "t1", ())
+    PENDING_REPORT_RUNTIME_PORT.require().drop_held_actions_for_custody_loss(object(), "t1")
+    TASK_MANAGER_CUSTODY_PORT.require().can_drop_protocol1_task(object(), "t1")
+    await PAUSED_WAIT_RESUME_PORT.require().resume_from_note(
+        object(),
+        task_id="t1",
+        kind="k",
+        wait_id="w1",
+        note="n",
+        history="h",
+        history_details={},
+    )
+    assert seen_kwargs == [{}, {}, {}, {}, {}, {}, {}, {}]
 
 
+def test_c60_detached_context_clears_active_action_telemetry_after_wiring(
+    clear_all_port_slots: None,
+) -> None:
+    """Inverting access_runtime -> runtime_hosting.turn_context keeps detached_context() clearing telemetry."""
+    from custom_agents.access_runtime import ACTIVE_ACTION_TELEMETRY_CONTEXT_VAR
+    from runtime_hosting.turn_context import detached_context
+    from runtime_wiring import wire_agent_ports
 
+    wire_agent_ports()
+    token = ACTIVE_ACTION_TELEMETRY_CONTEXT_VAR.set((("call_1", {"tool": "demo"}),))
+    try:
+        assert ACTIVE_ACTION_TELEMETRY_CONTEXT_VAR.get() == (("call_1", {"tool": "demo"}),)
+        detached = detached_context()
+        assert detached.run(ACTIVE_ACTION_TELEMETRY_CONTEXT_VAR.get) == ()
+        assert ACTIVE_ACTION_TELEMETRY_CONTEXT_VAR.get() == (("call_1", {"tool": "demo"}),)
+    finally:
+        ACTIVE_ACTION_TELEMETRY_CONTEXT_VAR.reset(token)
+
+
+def test_fresh_interpreter_process_kinds_fail_closed_and_wire_completely() -> None:
+    """In a fresh Python interpreter (no conftest.py), every ProcessKind fails closed then wires cleanly."""
+    import subprocess
+    import sys
+
+    script = """
+from runtime_wiring.bootstrap import assert_ports_wired, clear_all_ports, wire_ports
+from ua_kernel.ports.errors import ProcessKind, UnwiredPortError
+
+for kind in ProcessKind:
+    clear_all_ports()
+    try:
+        assert_ports_wired(kind)
+    except UnwiredPortError:
+        pass
+    else:
+        raise AssertionError(f"{kind} did not fail closed before wiring")
+    wire_ports(kind)
+    assert_ports_wired(kind)
+print("OK", len(ProcessKind))
+"""
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert res.returncode == 0, f"Fresh-interpreter wiring check failed:\n{res.stdout}\n{res.stderr}"
+    assert "OK " in res.stdout

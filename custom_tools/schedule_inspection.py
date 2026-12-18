@@ -8,7 +8,7 @@ caller decides the ``ScheduleView`` through ``access_control.ownership``.
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from custom_agents.schedule_changes import RECORD_DIGEST_KEY
+from storage.schedule_change_types import RECORD_DIGEST_KEY
 from custom_agents.schedule_store import ScheduleStore, is_finishing, schedule_record_digest
 from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_messages.contracts.schedule_v1 import ScheduledMessage

@@ -46,7 +46,7 @@ from custom_agents.otel_runtime import (
     shutdown_strands_otel,
 )
 from custom_agents.task_manager import TaskManager
-from custom_agents.task_records import TaskInfo
+from storage.task_records import TaskInfo
 from custom_agents.telemetry_capture import (
     TelemetryCaptureSettings,
     build_action_record,

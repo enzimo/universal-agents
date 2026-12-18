@@ -31,7 +31,7 @@ from runtime_settings.task_blocker_rules import (
     is_wait_blocker,
 )
 from custom_agents.task_queue_safety import is_ready
-from custom_agents.task_runtime_state import (
+from storage.task_runtime_state import (
     add_runtime_resume_directive,
     drop_resume_directive_blocks,
     restore_runtime_resume_directive,

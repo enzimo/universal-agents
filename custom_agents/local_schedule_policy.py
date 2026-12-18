@@ -16,27 +16,20 @@ from typing import Any, Protocol
 
 from custom_agents.agent_instantiation_service import default_type_allowed
 from ua_kernel.agent_roles import AgentStores, Protocol1Collaborators
-from custom_agents.schedule_definition_identity import (
-    authored_definition_digest,
-    build_definition_record,
+from runtime_settings.schedule_definition_rules import authored_definition_digest, build_definition_record
+from access_control.schedule_execution_identity import execution_digest
+from storage.schedule_ids import (
+    supports_local_worker,
 )
-from custom_agents.schedule_execution_identity import execution_digest
 from storage.schedule_permits import (
     ScheduleMutationAuthorityMode,
     build_schedule_mutation_permit,
     schedule_control_state_digest,
 )
 from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
-from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
 from custom_messages.contracts.schedule_worker_v1 import (
     ScheduleWorkerBindingV1,
     ScheduleWorkerPolicySpecV1,
-)
-from custom_messages.enums import ScheduleManagementClass, SystemScheduleKind
-from custom_messages.system_schedules import (
-    SystemScheduleKindSpec,
-    system_schedule_spec,
-    system_schedule_spec_for_name,
 )
 
 # Who saved a default startup policy: the team's trusted local schedule
@@ -46,45 +39,6 @@ LOCAL_SCHEDULE_RUNTIME = "local_schedule_runtime"
 
 def local_schedule_service_id(team_id: str) -> str:
     return f"{LOCAL_SCHEDULE_RUNTIME}:{team_id}"
-
-
-def local_system_timer_spec(schedule: Any) -> SystemScheduleKindSpec | None:
-    """The table row of a system root timer that an on-demand local worker runs; ``None`` for any other schedule.
-
-    Recognized by name, as before kinds existed, so an unclassified timer of a
-    ``local_worker`` kind still counts. A stored kind must belong to the same
-    agent type as the name's row. The timer may still be claimed by another
-    agent type (an old memory timer of TeamArchitect); ``supports_local_worker``
-    checks the claim.
-    """
-
-    if schedule.management_class != ScheduleManagementClass.SYSTEM or schedule.payload.parent_task_id:
-        return None
-    spec = system_schedule_spec_for_name(schedule.schedule_name)
-    if spec is None or not spec.local_worker:
-        return None
-    if schedule.system_schedule_kind in (None, SystemScheduleKind.UNCLASSIFIED):
-        return spec
-    stored = system_schedule_spec(schedule.system_schedule_kind)
-    if stored is None or not stored.local_worker or stored.agent_type != spec.agent_type:
-        return None
-    return spec
-
-
-def is_memory_review_timer(schedule: Any) -> bool:
-    """A local system timer of MemReviewAgent; the one-time upgrade moves old ones off TeamArchitect."""
-
-    spec = local_system_timer_spec(schedule)
-    return spec is not None and spec.agent_type == MEM_REVIEW_AGENT_TYPE
-
-
-def supports_local_worker(schedule: Any) -> bool:
-    if schedule.payload.parent_task_id:
-        return False
-    if schedule.management_class == ScheduleManagementClass.USER:
-        return True
-    spec = local_system_timer_spec(schedule)
-    return spec is not None and schedule.claim_named_agent_type == spec.agent_type
 
 
 class _LocalSchedulePolicyAgent(Protocol):

@@ -824,7 +824,7 @@ class UploadFolder:
         ``workspace_dir`` that ``infer_instance_root`` reads.
         """
 
-        from custom_agents.runtime_paths import infer_instance_root
+        from runtime_settings.runtime_paths import infer_instance_root
 
         return cls.for_instance(infer_instance_root(agent))
 

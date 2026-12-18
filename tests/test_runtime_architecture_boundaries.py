@@ -344,9 +344,9 @@ def test_resolved_runtime_import_cycles_cannot_return(
 
 # Ratchet 1: top-level module graph must stay strictly acyclic (0 SCCs), and
 # lazy-import module cycles (including nested */contracts/ packages) cannot grow.
-MAX_ALL_IMPORT_MODULE_SCCS = 1
-MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 29
-MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 29
+MAX_ALL_IMPORT_MODULE_SCCS = 0
+MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 0
+MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 0
 
 
 def _assert_shrink_only_counts(
@@ -1983,11 +1983,11 @@ def test_silent_broad_except_ratchet() -> None:
 # Ratchet 10: OS process execution module boundary (exact 37 frozen modules, shrink-only).
 FROZEN_OS_PROCESS_EXEC_MODULES = frozenset(
     {
-        "access_catalog.skill_repository",
         "access_control.cedar",
         "assistant_gateway.interactive_apps.photon",
         "assistant_gateway.onboarding_web.provider_process",
         "assistant_gateway.onboarding_web.server",
+        "custom_agents.skill_repository",
         "custom_agents.tool_script_runtime",
         "custom_tools.code_sandbox",
         "custom_tools.code_sandbox_exec",
@@ -2347,16 +2347,16 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "EXECUTION_TOOL_ID": "ua_kernel.execution_constants",
     "DEFAULT_TOOLS_WITH_AUTHORIZATION": "ua_kernel.agent_constants",
     "DEFAULT_TOOLS_WITHOUT_AUTHORIZATION": "ua_kernel.agent_constants",
-    "DEFAULT_SAFE_MAX_SCORE": "access_catalog.skill_repository",
-    "MAX_REPOSITORY_BYTES": "access_catalog.skill_repository",
-    "SCANNER_TIMEOUT_SECONDS": "access_catalog.skill_repository",
-    "SkillRepositoryError": "access_catalog.skill_repository",
-    "SkillSelectionRequired": "access_catalog.skill_repository",
-    "SkillScanRejected": "access_catalog.skill_repository",
-    "SkillCandidate": "access_catalog.skill_repository",
-    "SkillTreeEntry": "access_catalog.skill_repository",
-    "SkillTreeManifest": "access_catalog.skill_repository",
-    "SkillScanResult": "access_catalog.skill_repository",
+    "DEFAULT_SAFE_MAX_SCORE": "access_catalog.skill_manifest",
+    "MAX_REPOSITORY_BYTES": "access_catalog.skill_manifest",
+    "SCANNER_TIMEOUT_SECONDS": "access_catalog.skill_manifest",
+    "SkillRepositoryError": "access_catalog.skill_manifest",
+    "SkillSelectionRequired": "access_catalog.skill_manifest",
+    "SkillScanRejected": "access_catalog.skill_manifest",
+    "SkillCandidate": "access_catalog.skill_manifest",
+    "SkillTreeEntry": "access_catalog.skill_manifest",
+    "SkillTreeManifest": "access_catalog.skill_manifest",
+    "SkillScanResult": "access_catalog.skill_manifest",
     "StreamingToolUseUnwrapper": "access_catalog.tool_use_unwrap",
     "unwrap_tool_use": "access_catalog.tool_use_unwrap",
     "ToolCallLimitExceeded": "access_catalog.tool_call_limits",
@@ -2369,7 +2369,6 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "default_tool_ids": "access_catalog.default_tools",
     "default_tool_labels": "access_catalog.default_tools",
     "UnavailableUpload": "ua_kernel.ports.conversation",
-    "turn_scoped": "ua_kernel.turn_context",
     "SSHNetworkPolicy": "access_control.ssh_network",
     "LocalAddressChecker": "access_control.ssh_network",
     "SSHHostResolver": "access_control.ssh_network",
@@ -2396,11 +2395,11 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "shared_agent_base_prompt": "ua_kernel.agent_instructions",
     "team_backstory_hubnspoke": "ua_kernel.agent_instructions",
     "strip_access_prompt": "ua_kernel.agent_instructions",
-    "GENERATED_AGENT_RECORD_SCHEMA_VERSION": "custom_messages.contracts.generated_agent_v1",
-    "MAX_GENERATED_DEFAULT_TOOLS": "custom_messages.contracts.generated_agent_v1",
-    "GENERATED_AGENT_TEMPLATE_NAME": "custom_messages.contracts.generated_agent_v1",
-    "GeneratedAgentProvisioningRecordV1": "custom_messages.contracts.generated_agent_v1",
-    "validate_stored_agent_type_name": "custom_messages.contracts.generated_agent_v1",
+    "GENERATED_AGENT_RECORD_SCHEMA_VERSION": "custom_agents.team_composition",
+    "MAX_GENERATED_DEFAULT_TOOLS": "custom_agents.team_composition",
+    "GENERATED_AGENT_TEMPLATE_NAME": "custom_agents.team_composition",
+    "GeneratedAgentProvisioningRecordV1": "custom_agents.team_composition",
+    "validate_stored_agent_type_name": "custom_agents.team_composition",
     "BrokerNotConfigured": "custom_messages.contracts.model_key_errors",
     "BrokerUnreachable": "custom_messages.contracts.model_key_errors",
     "ModelKeyRejectedError": "custom_messages.contracts.model_key_errors",
@@ -2412,9 +2411,12 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "INTERNET_SET": "ua_kernel.agent_constants",
     "STANDARD_TOOL_SETS_BY_ROLE": "ua_kernel.agent_constants",
     "HOLD_ENDED_WITHOUT_WORD_NOTE": "ua_kernel.agent_constants",
-    "ARCHIVE_CLEANUP_NONE": "ua_kernel.agent_constants",
-    "ARCHIVE_CLEANUP_TASK_ENDED": "ua_kernel.agent_constants",
-    "ARCHIVE_CLEANUP_TASK_MOVED": "ua_kernel.agent_constants",
+    "ARCHIVE_CLEANUP_NONE": "storage.team_custody_rules",
+    "ARCHIVE_CLEANUP_TASK_ENDED": "storage.team_custody_rules",
+    "ARCHIVE_CLEANUP_TASK_MOVED": "storage.team_custody_rules",
+    "archived_task_request_cleanup_mode": "storage.team_custody_rules",
+    "tool_call_action_key": "ua_kernel.tool_action_keys",
+    "MCP_SERVERS_TOOL_SET": "ua_kernel.agent_constants",
     "LONG_TEXT_MAX": "ua_kernel.agent_constants",
     "AgentUnreachable": "ua_kernel.agent_request_errors",
     "AskBlocked": "ua_kernel.agent_request_errors",
@@ -2439,6 +2441,43 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "build_outgoing_meta": "runtime_settings.message_routing",
     "resolve_outgoing_routing": "runtime_settings.message_routing",
     "resolve_requester_routing_key": "runtime_settings.message_routing",
+    "AgentStopping": "ua_kernel.task_errors",
+    "RuntimeBatchInterrupted": "ua_kernel.task_errors",
+    "TaskRemovalNotAllowed": "ua_kernel.task_errors",
+    "ScheduleWriteConflict": "ua_kernel.task_errors",
+    "ScheduleNotFound": "ua_kernel.task_errors",
+    "NoScheduleChange": "ua_kernel.task_errors",
+    "ObjectiveWorkCompletionError": "custom_messages.contracts.objective_errors",
+    "FinishedTaskSummary": "custom_messages.contracts.task_control_v1",
+    "TaskControlCommand": "custom_messages.contracts.task_control_v1",
+    "LeftOutDelegation": "storage.task_records",
+    "WaitLogSpec": "storage.task_records",
+    "TerminalizationOutcome": "storage.task_records",
+    "ReworkMarker": "storage.task_records",
+    "HopelessTimedWaitFailure": "storage.task_records",
+    "TimedWaitDecision": "storage.task_records",
+    "CUSTODY_WINDOW_EXPIRED_HOLD_NOTE": "storage.team_custody_rules",
+    "valid_custody_token": "storage.team_custody_rules",
+    "derive_protocol1_custody_confirmation_from_row": "storage.team_custody_rules",
+    "task_response_root_task_id": "custom_messages.wire_helpers",
+    "task_query_response_root_task_id": "custom_messages.wire_helpers",
+    "PreparedScheduleChange": "storage.schedule_change_types",
+    "ScheduleChangeRequestV1": "storage.schedule_change_types",
+    "WorkerConfigurationRequestV1": "storage.schedule_change_types",
+    "turn_action_install_request_id": "storage.schedule_change_types",
+    "ChatRoute": "storage.stuck_work_types",
+    "Recovery": "storage.stuck_work_types",
+    "StuckFinding": "storage.stuck_work_types",
+    "StuckMessage": "storage.stuck_work_types",
+    "StaleFinding": "storage.stuck_work_types",
+    "expected_scheduled_run_task_id": "storage.schedule_ids",
+    "local_system_timer_spec": "storage.schedule_ids",
+    "is_memory_review_timer": "storage.schedule_ids",
+    "supports_local_worker": "storage.schedule_ids",
+    "definition_is_current": "runtime_settings.schedule_definition_rules",
+    "definition_source_of": "runtime_settings.schedule_definition_rules",
+    "launch_definition_digest": "runtime_settings.schedule_definition_rules",
+    "BUILD_LOCK_FILENAME": "ua_kernel.instance_layout",
 }
 
 
@@ -2468,6 +2507,33 @@ def test_moved_symbols_are_imported_only_from_canonical_owners() -> None:
     }
     offenders = _find_moved_symbol_reimport_violations(trees, _CANONICAL_MOVED_SYMBOL_OWNERS)
     assert offenders == [], f"Moved symbol(s) imported via non-owner shim: {offenders}"
+
+    # C62: Verify critical moved classes/functions keep their docstrings intact.
+    min_docstring_chars: dict[tuple[str, str], int] = {
+        ("custom_messages.contracts.mcp_hosting_v1", "HostedMCPStartError"): 400,
+        ("custom_messages.contracts.mcp_hosting_v1", "HostedMCPStartFailureV1"): 200,
+        ("custom_messages.contracts.mcp_hosting_v1", "start_failure_sentence"): 150,
+        ("ua_kernel.agent_request_errors", "SessionlessAgent"): 200,
+        ("ua_kernel.agent_request_errors", "AskBlocked"): 50,
+        ("storage.team_custody_rules", "archived_task_request_cleanup_mode"): 400,
+        ("storage.schedule_ids", "expected_scheduled_run_task_id"): 250,
+        ("storage.schedule_ids", "local_system_timer_spec"): 200,
+        ("storage.task_records", "LeftOutDelegation"): 150,
+        ("ua_kernel.task_errors", "ScheduleWriteConflict"): 50,
+        ("custom_messages.contracts.objective_errors", "ObjectiveWorkCompletionError"): 50,
+    }
+    for (mod_name, sym_name), min_len in sorted(min_docstring_chars.items()):
+        mod_path = REPO_ROOT / (mod_name.replace(".", "/") + ".py")
+        tree = _parsed_ast(mod_path)
+        found = None
+        for node in tree.body:
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == sym_name:
+                found = ast.get_docstring(node) or ""
+                break
+        assert found is not None and len(found) >= min_len, (
+            f"Moved symbol {mod_name}.{sym_name} lost its docstring rationale "
+            f"(got {len(found or '')} chars, expected >= {min_len})"
+        )
 
 
 def test_custom_transport_does_not_import_runtime_settings() -> None:
@@ -4049,7 +4115,7 @@ _FROZEN_UNRELATED_PRIVATE_NAME_USES: frozenset[tuple[str, str, str]] = frozenset
         ("assistant_gateway/gateway.py", "<str>", "_joined"),
         ("custom_agents/pending_report_runtime.py", "<str>", "_started_at"),
         ("custom_agents/protocol1_work.py", "<str>", "_logger"),
-        ("custom_agents/task_records.py", "instance", "_logger"),
+        ("storage/task_records.py", "instance", "_logger"),
         ("storage/objective_repository.py", "<str>", "_db_path"),
         ("team_services/custody.py", "self", "_schedule_store"),
         ("team_services/objectives.py", "self", "_schedule_store"),
@@ -4539,11 +4605,14 @@ def test_ua_kernel_ports_protocols_stay_narrow_and_public() -> None:
 
     # Consumer-layer port-Protocol modules obey the same A1 <=10 member & zero-private-name cap.
     consumer_port_protocol_files = (
+        "access_control/_ports.py",
         "access_control/execution_control_port.py",
         "access_control/change_service_ports.py",
         "custom_agents/_agent_service_ports.py",
         "custom_agents/_coordination_ports.py",
+        "custom_agents/_task_runtime_ports.py",
         "custom_agents/context_engine/_ports.py",
+        "custom_messages/contracts/tool_catalog_view.py",
         "secure_tools/_ports.py",
     )
     consumer_trees = {
@@ -4553,6 +4622,87 @@ def test_ua_kernel_ports_protocols_stay_narrow_and_public() -> None:
     assert consumer_violations == [], "Consumer-layer port Protocol violation(s):\n" + "\n".join(
         consumer_violations
     )
+
+    # C60: Enforce shrink-only lower-layer mutable-state ceiling across ALL ua_kernel/** and custom_messages/**.
+    frozen_lower_layer_mutable_state: dict[str, int] = {
+        "custom_messages/contracts/access_v2.py": 3,
+        "custom_messages/contracts/control_v1.py": 2,
+        "custom_messages/endpoints.py": 1,
+        "custom_messages/wire/kinds.py": 6,
+        "custom_messages/wire/models.py": 1,
+        "custom_messages/wire/queues.py": 8,
+        "custom_messages/wire/trust.py": 1,
+        "ua_kernel/auth_methods.py": 1,
+        "ua_kernel/conversation_delivery_states.py": 1,
+        "ua_kernel/instance_layout.py": 2,
+        "ua_kernel/knowledge/sensitive_content.py": 1,
+        "ua_kernel/provider_errors.py": 1,
+        "ua_kernel/transfer/titles.py": 3,
+    }
+    observed_lower_mutable: dict[str, int] = {}
+    for pkg in ("ua_kernel", "custom_messages"):
+        for path in sorted((REPO_ROOT / pkg).rglob("*.py")):
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            hits = _find_module_level_mutable_state_violations(_parsed_ast(path), rel)
+            if hits:
+                observed_lower_mutable[rel] = len(hits)
+    _assert_shrink_only_counts(
+        observed_lower_mutable,
+        frozen_lower_layer_mutable_state,
+        label="lower-layer (ua_kernel/custom_messages) module-level mutable state",
+    )
+
+    # C60: Pin every OS-process-exec module to its exact architectural DP layer (no cross-layer moves).
+    from tests.layer_order_map import EXPLICIT_MODULE_DP, SINGLE_DP_PACKAGE_MAP
+
+    pinned_os_exec_dps: dict[str, str] = {
+        "access_control.cedar": "DP5",
+        "assistant_gateway.interactive_apps.photon": "DP1",
+        "assistant_gateway.onboarding_web.provider_process": "DP1",
+        "assistant_gateway.onboarding_web.server": "DP1",
+        "custom_agents.skill_repository": "DP7a",
+        "custom_agents.tool_script_runtime": "DP7a",
+        "custom_tools.code_sandbox": "DP7s",
+        "custom_tools.code_sandbox_exec": "DP7s",
+        "custom_tools.non_interactive_shell": "DP7s",
+        "custom_tools.openshell_sandboxes": "DP7s",
+        "custom_tools.shell_execution": "DP7s",
+        "docker.distrust_compromised_roots": "DPc",
+        "docker.launch_headless": "DPc",
+        "docker.message_hosts": "DPc",
+        "docker.nats_service": "DP9s",
+        "docker.run_bundle": "DPc",
+        "instance_upgrades.gateway_work": "DP10",
+        "runtime_hosting.builds": "DP7s",
+        "runtime_hosting.execution_adapters": "DP7s",
+        "runtime_hosting.kubernetes": "DP7s",
+        "runtime_hosting.ssh": "DP7s",
+        "runtime_hosting.ssh_credentials": "DP7s",
+        "runtime_hosting.ssh_operations": "DP7s",
+        "secure_tool_broker.auth_flows": "DP6",
+        "secure_tool_broker.bitwarden_cli": "DP6",
+        "secure_tool_broker.cli_process": "DP6",
+        "secure_tool_broker.credential_catalog": "DP6",
+        "secure_tool_broker.credential_sources.bitwarden": "DP6",
+        "secure_tool_broker.credential_sources.keepass": "DP6",
+        "secure_tool_broker.credential_sources.onepassword": "DP6",
+        "secure_tool_broker.credential_sources.vault": "DP6",
+        "secure_tool_broker.credential_state_store": "DP6",
+        "secure_tool_broker.executors": "DP6",
+        "secure_tool_broker.google_workspace": "DP6",
+        "secure_tool_broker.installed_clis": "DP6",
+        "secure_tool_broker.mcp_hosting_runtime": "DP6",
+        "secure_tool_broker.sealbox_cli": "DP6",
+    }
+    assert set(pinned_os_exec_dps) == set(FROZEN_OS_PROCESS_EXEC_MODULES), (
+        "OS-process-exec DP pin map out of sync with FROZEN_OS_PROCESS_EXEC_MODULES"
+    )
+    os_exec_dp_drifts: list[str] = []
+    for mod, expected_dp in sorted(pinned_os_exec_dps.items()):
+        actual_dp = EXPLICIT_MODULE_DP.get(mod) or SINGLE_DP_PACKAGE_MAP.get(mod.split(".")[0], "UNKNOWN")
+        if actual_dp != expected_dp:
+            os_exec_dp_drifts.append(f"{mod}: expected {expected_dp}, got {actual_dp}")
+    assert not os_exec_dp_drifts, "OS process execution moved across DP layers:\n" + "\n".join(os_exec_dp_drifts)
 
 
 def test_cross_layer_edges_respect_layer_order() -> None:
@@ -5128,10 +5278,10 @@ _DELETED_MODULE_REFERENCES: dict[str, str] = {
     "custom_agents/shared_work_text.py": "ua_kernel/shared_work_text.py",
     "custom_agents.default_tools": "access_catalog.default_tools",
     "custom_agents/default_tools.py": "access_catalog/default_tools.py",
-    "custom_agents.skill_repository": "access_catalog.skill_repository",
-    "custom_agents/skill_repository.py": "access_catalog/skill_repository.py",
-    "ua_kernel.ports.skill_repository": "access_catalog.skill_repository",
-    "ua_kernel/ports/skill_repository.py": "access_catalog/skill_repository.py",
+    "access_catalog.skill_repository": "access_catalog.skill_manifest",
+    "access_catalog/skill_repository.py": "access_catalog/skill_manifest.py",
+    "ua_kernel.ports.skill_repository": "access_catalog.skill_manifest",
+    "ua_kernel/ports/skill_repository.py": "access_catalog/skill_manifest.py",
     "ua_kernel.ports.installed_cli": "secure_tools._ports",
     "ua_kernel/ports/installed_cli.py": "secure_tools/_ports.py",
     "custom_agents.execution_lanes": "runtime_hosting.execution_lanes",
@@ -5144,8 +5294,6 @@ _DELETED_MODULE_REFERENCES: dict[str, str] = {
     "team_services/outcomes.py": "storage/command_outcomes.py",
     "team_services.ledger_facts": "storage.ledger_facts",
     "team_services/ledger_facts.py": "storage/ledger_facts.py",
-    "runtime_hosting.turn_context": "ua_kernel.turn_context",
-    "runtime_hosting/turn_context.py": "ua_kernel/turn_context.py",
     "runtime_hosting.ssh_network": "access_control.ssh_network",
     "runtime_hosting/ssh_network.py": "access_control/ssh_network.py",
     "runtime_hosting.authorization": "access_control.execution_authorization",
@@ -5158,6 +5306,26 @@ _DELETED_MODULE_REFERENCES: dict[str, str] = {
     "custom_agents/thread_records.py": "storage/thread_records.py",
     "custom_agents.message_routing": "runtime_settings.message_routing",
     "custom_agents/message_routing.py": "runtime_settings/message_routing.py",
+    "custom_messages.contracts.generated_agent_v1": "custom_agents.team_composition",
+    "custom_messages/contracts/generated_agent_v1.py": "custom_agents/team_composition.py",
+    "custom_agents.task_records": "storage.task_records",
+    "custom_agents/task_records.py": "storage/task_records.py",
+    "custom_agents.task_runtime_state": "storage.task_runtime_state",
+    "custom_agents/task_runtime_state.py": "storage/task_runtime_state.py",
+    "custom_agents.task_wait_limit": "ua_kernel.task_wait_limit",
+    "custom_agents/task_wait_limit.py": "ua_kernel/task_wait_limit.py",
+    "custom_agents.scratch_retention": "storage.scratch_retention",
+    "custom_agents/scratch_retention.py": "storage/scratch_retention.py",
+    "custom_agents.schedule_repair_guidance": "runtime_settings.schedule_repair_guidance",
+    "custom_agents/schedule_repair_guidance.py": "runtime_settings/schedule_repair_guidance.py",
+    "custom_agents.schedule_execution_identity": "access_control.schedule_execution_identity",
+    "custom_agents/schedule_execution_identity.py": "access_control/schedule_execution_identity.py",
+    "custom_agents.runtime_paths": "runtime_settings.runtime_paths",
+    "custom_agents/runtime_paths.py": "runtime_settings/runtime_paths.py",
+    "custom_agents.output_retention": "custom_agents.saved_output_retention",
+    "custom_agents/output_retention.py": "custom_agents/saved_output_retention.py",
+    "custom_agents.task_manager_ports": "storage.task_manager_ports",
+    "custom_agents/task_manager_ports.py": "storage/task_manager_ports.py",
 }
 
 

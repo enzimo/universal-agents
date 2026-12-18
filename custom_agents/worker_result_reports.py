@@ -32,7 +32,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from custom_agents.task_records import TaskInfo
+from storage.task_records import TaskInfo
 from custom_messages.contracts.envelope_v1 import CommsMessage
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE

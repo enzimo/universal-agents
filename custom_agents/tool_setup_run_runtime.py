@@ -94,15 +94,8 @@ from functools import partial
 from typing import Any
 
 from custom_agents.access_workflow_setup_hooks import link_setup_request, record_setup_result
-from custom_agents.paused_wait_resume import (
-    WaitLogSpec,
-    append_wait_history,
-    drop_paused_turn,
-    fail_unreadable_wait_task,
-    hand_answer_to_paused_turn,
-    paused_turn_waits,
-    resume_from_note,
-)
+from custom_agents.paused_wait_resume import append_wait_history, drop_paused_turn, fail_unreadable_wait_task, hand_answer_to_paused_turn, paused_turn_waits, resume_from_note
+from storage.task_records import WaitLogSpec
 from custom_agents.task_custody import holds_task_custody
 from custom_agents.task_human_interaction_blockers import (
     get_human_interaction_blocker,

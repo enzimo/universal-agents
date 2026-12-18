@@ -38,7 +38,8 @@ import threading
 from collections.abc import Coroutine
 from typing import Any, Generic, TypeVar, cast
 
-from custom_agents.pending_work_runtime import AgentStopping, run_as_owned_task
+from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
+from ua_kernel.task_errors import AgentStopping
 from custom_agents._ports import TOOL_STOP_PORT, TURN_CONTEXT_PORT
 from ua_kernel.ports.tool_stop import ToolStopHandle
 from ua_kernel.ports.turn_context import TaskWork
@@ -185,7 +186,7 @@ class _TurnLoopCall(Generic[T]):
 
     def start(self) -> None:
         self._task = asyncio.get_running_loop().create_task(
-            run_as_owned_task(self._agent, self._coroutine, name=self._name), name=self._name
+            PENDING_WORK_RUNTIME_PORT.require().run_as_owned_task(self._agent, self._coroutine, name=self._name), name=self._name
         )
         self._task.add_done_callback(self._finish)
 

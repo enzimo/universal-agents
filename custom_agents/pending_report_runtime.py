@@ -57,6 +57,8 @@ from custom_messages.enums import ProgressState
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.models import TaskResultBody
+from storage.task_records import ReworkMarker
+from storage.team_custody_rules import CUSTODY_WINDOW_EXPIRED_HOLD_NOTE
 from custom_transport.protocol1.blobs import BlobError, BlobOwner, sha256_unpadded
 from custom_transport.protocol1.knowledge_blobs import BlobStore
 from custom_transport.protocol1.live import utc_now
@@ -83,11 +85,6 @@ _VALID_HELD_STATES = frozenset({"held", "outcome_unknown", "sent", "completed"})
 _PROTECTED_HELD_STATES = frozenset({"held", "outcome_unknown"})
 _NOTE_TEXT_MAX = 4000
 CUTOFF_DISCONNECT_GRACE_SECONDS = 30  # 3 host-record intervals (10s) so short NATS reconnect blips never fire cut-off deadlines (C32)
-
-CUSTODY_WINDOW_EXPIRED_HOLD_NOTE = (
-    "This host's custody window has expired while cut off. Outward and irreversible "
-    "actions are held until reconnection confirms custody; local workspace work may continue."
-)
 
 EVENT_ASSUMPTION_RECORDED = "assumption_recorded"
 EVENT_ASSUMPTION_REWORK_MARKED = "assumption_rework_marked"
@@ -359,18 +356,6 @@ def is_agent_host_cut_off(
     if task_id and is_task_custody_window_expired(agent, task_id, now=moment):
         return True
     return False
-
-
-@dataclass(frozen=True)
-class ReworkMarker:
-    """Dependent parts of a task marked for rework when an assumption is corrected (11A.10)."""
-
-    assumption_id: str
-    affects: tuple[str, ...]
-    correction_text: str
-    marked_at: str
-    steer_id: Optional[str] = None
-    resolved: bool = False
 
 
 @dataclass(frozen=True)

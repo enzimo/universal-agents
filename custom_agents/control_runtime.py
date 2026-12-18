@@ -16,17 +16,13 @@ from runtime_settings.message_routing import (
     resolve_requester_routing_key,
 )
 from custom_agents.sdk.strands.turn_tool_stop import TASK_STOPPED_REASON
-from custom_agents.task_manager import TaskInfo
+from storage.task_records import TaskInfo
 from custom_agents._ports import (
     DELEGATED_WORK_RUNTIME_PORT,
     PROTOCOL1_WORK_PORT,
     TASK_STEERING_STATE_PORT,
 )
-from custom_agents.task_terminalization_runtime import (
-    failure_reply_in_flight,
-    mark_requester_notified_best_effort,
-    run_cancel_task,
-)
+from custom_agents._ports import TASK_FAILURE_REPLY_PORT, TASK_TERMINALIZATION_PORT
 from custom_messages.contracts.control_v1 import (
     ControlInstruction,
     SystemStatusMessage,
@@ -364,7 +360,7 @@ async def _terminalize_cancelled_graph(
         key=lambda candidate: candidate.task.task_id == root_task_id,
     ):
         is_root = item.task.task_id == root_task_id
-        outcome = await run_cancel_task(
+        outcome = await TASK_TERMINALIZATION_PORT.require().run_cancel_task(
             agent,
             item.task.task_id,
             reason,
@@ -417,7 +413,7 @@ async def cancel_task_tree_locally(
     defer_root = send_response if defer_requester_notification is None else bool(defer_requester_notification)
     # Hold failure_reply_in_flight across the entire cancel -> reply -> mark_notified
     # window so non-spaced or spaced recovery sweeps cannot emit a second reply (C03).
-    in_flight_guard = failure_reply_in_flight(agent, task_id) if send_response else nullcontext()
+    in_flight_guard = TASK_FAILURE_REPLY_PORT.require().failure_reply_in_flight(agent, task_id) if send_response else nullcontext()
     with in_flight_guard:
         key = (id(agent), task_id)
         lock = _CANCELLATION_LOCKS.setdefault(key, asyncio.Lock())
@@ -466,7 +462,7 @@ async def cancel_task_tree_locally(
                 agent.task_manager.get_task_info, task_id
             )
             if remaining_info is not None and remaining_info.state == ProgressState.CANCELLED:
-                await mark_requester_notified_best_effort(
+                await TASK_FAILURE_REPLY_PORT.require().mark_requester_notified_best_effort(
                     agent,
                     agent.task_manager,
                     task_id,
@@ -700,7 +696,7 @@ async def stop_task_execution(
             )
     # Hold failure_reply_in_flight across interrupt + local cancellation + reply so a
     # non-spaced sweep cannot race between handle_interrupted_turn and stop_task_execution (C03).
-    in_flight_guard = failure_reply_in_flight(agent, task_id) if send_response else nullcontext()
+    in_flight_guard = TASK_FAILURE_REPLY_PORT.require().failure_reply_in_flight(agent, task_id) if send_response else nullcontext()
     try:
         with in_flight_guard:
             stopped = await _interrupt_active_execution(

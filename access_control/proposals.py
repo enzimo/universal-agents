@@ -54,12 +54,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from access_catalog.catalog import (
-    MCP_SERVERS_TOOL_SET,
     CatalogError,
     CatalogSource,
     ToolCatalog,
     builtin_tool_ids,
 )
+from ua_kernel.agent_constants import MCP_SERVERS_TOOL_SET
 from access_control.account_sharing import TeamAccountSharing, team_account_private_text
 from access_catalog.instance_tools import (
     ProposedToolFile,

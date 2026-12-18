@@ -6,7 +6,7 @@ A requirement names a tool catalog id and one of its catalog operations
 - the tool and the operation are in the catalog. A removed tool group or
   capability id such as ``builtin:web_research`` is not, so a saved schedule
   that still names one is blocked (``requirement_not_a_catalog_tool``) and
-  TeamLead re-saves it (``custom_agents.schedule_repair_guidance``). A blocked
+  TeamLead re-saves it (``runtime_settings.schedule_repair_guidance``). A blocked
   requirement carries ``detail`` and ``suggestions`` naming what to use
   instead, so the model can correct it in one step (``RequirementProblem``);
 - the worker type can reach the tool. With authorization on the tool list
@@ -41,9 +41,9 @@ from custom_agents.schedule_access import (
     ScheduleAccessCheck,
     requirement_resolution,
 )
-from custom_agents.schedule_definition_identity import schedule_definition_digest
-from custom_agents.schedule_repair_guidance import WORKER_AUTHORIZATION_MODE_CHANGED
-from custom_agents.schedule_execution_identity import execution_digest
+from runtime_settings.schedule_definition_rules import schedule_definition_digest
+from runtime_settings.schedule_repair_guidance import WORKER_AUTHORIZATION_MODE_CHANGED
+from access_control.schedule_execution_identity import execution_digest
 from custom_messages.contracts.access_v2 import AccountMode, ToolKind
 from custom_messages.contracts.schedule_worker_v1 import (
     ScheduleCapabilityRequirementV1,

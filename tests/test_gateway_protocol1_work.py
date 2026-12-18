@@ -2084,7 +2084,8 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
 
     from custom_agents.instance_delivery_context import configured_owner_route
     from custom_agents.protocol1_work import send_agent_outbound
-    from custom_agents.stuck_work import ChatRoute, StuckMessage, send_chat_notice
+    from custom_agents.stuck_work import send_chat_notice
+    from storage.stuck_work_types import ChatRoute, StuckMessage
     from custom_agents.task_manager import TaskManager
     from custom_messages.contracts.access_v2 import (
         PersonStanding,

@@ -95,13 +95,8 @@ from custom_agents.conversation_attachments import TaskAttachments, has_valid_bl
 from ua_kernel.durable_owner_scope import manager_durable_scope_id
 from custom_agents.liveness_observation import heartbeat_checks_deferred
 from custom_agents.task_steering_runtime import GUIDANCE_ACCEPTED_EVENT, GUIDANCE_STEERING_KEY
-from custom_agents.stuck_work import (
-    ChatRoute,
-    Recovery,
-    StuckFinding,
-    StuckMessage,
-    report_stuck_work,
-)
+from custom_agents.stuck_work import report_stuck_work
+from storage.stuck_work_types import ChatRoute, Recovery, StuckFinding, StuckMessage
 from custom_agents.task_context_runtime import context_verifier
 from custom_agents.task_wait_reasons import (
     PENDING_PAUSE,

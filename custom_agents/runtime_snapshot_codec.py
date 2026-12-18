@@ -14,8 +14,8 @@ from dataclasses import dataclass
 import logging
 from typing import Any
 
-from custom_agents.task_records import TaskInfo
-from custom_agents.task_runtime_state import (
+from storage.task_records import LeftOutDelegation, TaskInfo
+from storage.task_runtime_state import (
     TASK_SCOPED_FIELDS,
     ExecutionRuntimeState,
     ObjectiveRuntimeState,
@@ -50,19 +50,6 @@ class SnapshotSource:
     owner_agent_id: str
     updated_at: str | None
     snapshot: RuntimeSnapshotV3
-
-
-@dataclass(frozen=True)
-class LeftOutDelegation:
-    """A delegated task recovery left out with its parent; its worker should stop.
-
-    Another agent holds or finished the parent and runs it with delegations of
-    its own; this one would answer a requester that is gone
-    (``orphaned_subtasks.stop_left_out_delegations``).
-    """
-
-    parent_task_id: str
-    task_info: TaskInfo
 
 
 def capture_task(task: TaskInfo) -> TaskSnapshotRecord:

@@ -172,7 +172,7 @@ async def test_cancelled_task_cannot_start_between_queue_selection_and_terminali
 
     add(agent, "selected")
     assert agent.task_manager.get_next_task_to_process() == "selected"
-    from custom_agents.runtime_task_controls import TaskControlCommand
+    from custom_messages.contracts.task_control_v1 import TaskControlCommand
 
     request = TaskControlCommand(action="purge_tasks")
     assert await agent.task_manager.operations_runtime.run(

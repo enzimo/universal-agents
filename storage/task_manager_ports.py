@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, List, Optional, Protocol
 from ua_kernel.agent_roles import TaskLifecycleCallbacks
 
 from custom_messages.contracts.runtime_snapshot_v3 import RecoverablePauseRecord
-from custom_agents.task_records import TaskInfo
+from storage.task_records import TaskInfo
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import ExecutionDigest, Task, TaskHistoryEntry
 from custom_messages.records.objectives import ObjectiveEventRecord, ObjectiveRecord

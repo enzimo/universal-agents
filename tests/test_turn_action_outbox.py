@@ -1511,7 +1511,7 @@ def test_a_resumed_approval_turn_cancelled_at_shutdown_ends_its_tool_work_and_ke
     """Both rules meet here: a cancelled turn ends its commands (task stop), and a
     turn cancelled before its decision is recorded keeps the note it read."""
     from custom_agents import task_steering_runtime
-    from custom_agents.task_runtime_state import TurnStartNotes
+    from storage.task_runtime_state import TurnStartNotes
     from custom_messages.contracts.task_v1 import (
         TaskSteering,
         TaskSteeringInterruptRecord,
@@ -1594,7 +1594,7 @@ def test_a_resumed_approval_turn_cancelled_at_shutdown_ends_its_tool_work_and_ke
 
 def test_a_recorded_batch_and_its_released_note_are_saved_together(tmp_path) -> None:
     """A crash never keeps a note for a recorded decision, nor drops one for an unrecorded decision."""
-    from custom_agents.task_runtime_state import TurnStartNotes
+    from storage.task_runtime_state import TurnStartNotes
 
     manager = _make_task_manager(tmp_path)
     parent = _add_active_parent_task(manager)

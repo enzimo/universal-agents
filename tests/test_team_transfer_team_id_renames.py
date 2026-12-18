@@ -289,7 +289,7 @@ def test_schedules_follow_the_new_id_with_the_maintenance_schedule_and_another_t
         internal_improvement_task_id,
     )
     from custom_agents.local_schedule_policy import local_schedule_service_id
-    from custom_agents.schedule_execution_identity import execution_digest
+    from access_control.schedule_execution_identity import execution_digest
     from custom_messages.contracts.routing_v1 import MessageHeader
     from tests.test_team_transfer_schedules import _schedule
 
@@ -645,7 +645,7 @@ def test_objectives_imported_under_a_new_id_are_the_new_team_leads(tmp_path: Pat
 
 def test_a_specialist_imported_under_a_new_id_names_the_new_team_and_passes_the_runtimes_check(tmp_path: Path) -> None:
     from custom_agents.generated_agent_runtime import apply_generated_agent_provisioning
-    from custom_messages.contracts.generated_agent_v1 import GeneratedAgentProvisioningRecordV1
+    from custom_agents.team_composition import GeneratedAgentProvisioningRecordV1
     from tests.test_team_transfer_control import SECTIONS, _old_instance, _specialist
 
     config_path, config = _old_instance(tmp_path)
@@ -794,7 +794,7 @@ def test_schedules_imported_under_a_new_id_are_the_new_teams_and_its_runtime_fin
         internal_improvement_schedule_name,
     )
     from custom_agents.local_schedule_policy import local_schedule_service_id
-    from custom_agents.schedule_execution_identity import execution_digest
+    from access_control.schedule_execution_identity import execution_digest
     from storage.schedule_permits import (
         ScheduleMutationAuthorityMode,
         ScheduleMutationOperation,

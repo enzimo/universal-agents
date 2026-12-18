@@ -54,22 +54,14 @@ from custom_agents.control_runtime import (
     _interrupt_active_execution,
     request_subtask_stop,
 )
-from custom_agents.pending_work_runtime import start_owned_task
+from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
 from custom_agents.sdk.strands.turn_tool_stop import ANSWERED_TASK_FINISHED_REASON, HANDBACK_REASON
-from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
+from custom_agents._ports import TASK_HUMAN_BLOCKERS_PORT
 from runtime_settings.task_blocker_rules import is_timed_wait_blocker
-from custom_agents.task_records import TaskInfo
+from storage.task_records import TaskInfo
 from custom_agents.task_steering_runtime import discard_task_steering_state
-from custom_agents.task_terminalization_runtime import (
-    failure_reply_in_flight,
-    finish_unarchived_terminal_tasks,
-    mark_requester_notified_best_effort,
-    run_fail_task,
-)
-from custom_agents.timed_wait_runtime import (
-    fail_timed_wait_outlasting_deadline,
-    resume_due_timed_waits,
-)
+from custom_agents._ports import TASK_FAILURE_REPLY_PORT, TASK_TERMINALIZATION_PORT
+from custom_agents._ports import TIMED_WAIT_RUNTIME_PORT
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
@@ -225,7 +217,7 @@ def start_lease_loss_wind_down(
     )
     # Shutdown cancels and joins it; tasks not yet handed back stay saved
     # for same-role recovery.
-    state.task = start_owned_task(
+    state.task = PENDING_WORK_RUNTIME_PORT.require().start_owned_task(
         agent, partial(_run_wind_down, agent, state), name=f"{agent.id}:lease_loss_wind_down"
     )
     return state
@@ -418,7 +410,7 @@ async def _finish_pending_terminalizations_before_exit(
 ) -> None:
     """Finish any pending terminalizations before a winding-down worker exits."""
     try:
-        await finish_unarchived_terminal_tasks(
+        await TASK_TERMINALIZATION_PORT.require().finish_unarchived_terminal_tasks(
             agent,
             datetime.now(timezone.utc).isoformat(),
             spaced_pass=False,
@@ -544,10 +536,12 @@ async def _finish_answered_task(agent: Any, state: LeaseLossWindDown, task_id: s
     await _interrupt_active_execution(
         agent, root_task_id=task_id, graph_task_ids={task_id}, reason=ANSWERED_TASK_FINISHED_REASON
     )
-    from custom_agents import subtask_watchdog_runtime
+    from custom_agents._ports import SUBTASK_WATCHDOG_RUNTIME_PORT
 
     state.interrupting_task_ids.discard(task_id)
-    finished = await subtask_watchdog_runtime._complete_local_task_finalization_after_dispatch(agent, task_id=task_id)
+    finished = await SUBTASK_WATCHDOG_RUNTIME_PORT.require().complete_local_task_finalization_after_dispatch(
+        agent, task_id=task_id
+    )
     agent.logger.warning(
         "A running task's final answer was already sent; it was completed here "
         "instead of being handed back. event=worker_wind_down_answered_task_finished "
@@ -753,7 +747,7 @@ async def _send_wind_down_error_response(
             exc_info=True,
         )
     else:
-        await mark_requester_notified_best_effort(
+        await TASK_FAILURE_REPLY_PORT.require().mark_requester_notified_best_effort(
             agent,
             agent.task_manager,
             task_info.task.task_id,
@@ -780,9 +774,9 @@ async def _fail_hopeless_timed_waits(
     handled: set[str] = set()
     for task_info in candidates:
         task_id = task_info.task.task_id
-        with failure_reply_in_flight(agent, task_id):
+        with TASK_FAILURE_REPLY_PORT.require().failure_reply_in_flight(agent, task_id):
             try:
-                outcome = await fail_timed_wait_outlasting_deadline(
+                outcome = await TIMED_WAIT_RUNTIME_PORT.require().fail_timed_wait_outlasting_deadline(
                     agent,
                     task_id,
                     deadline=effective_cutoff,
@@ -838,7 +832,7 @@ async def _resume_due_timed_waits_safely(agent: Any, state: LeaseLossWindDown) -
     try:
         from custom_agents.shared_work_runtime import resume_due_shared_work_waits
 
-        timed_count = int(await resume_due_timed_waits(agent))
+        timed_count = int(await TIMED_WAIT_RUNTIME_PORT.require().resume_due_timed_waits(agent))
         shared_count = int(await resume_due_shared_work_waits(agent))
         return timed_count + shared_count
     except Exception:
@@ -914,7 +908,7 @@ async def _fail_waiting_task(
         (state.deadline - state.evidence.lease_lost_at_utc).total_seconds() / 60
     )
     blocker = await agent.task_manager.operations_runtime.run(
-        partial(get_human_interaction_blocker, agent.task_manager), task_id
+        partial(TASK_HUMAN_BLOCKERS_PORT.require().get_human_interaction_blocker, agent.task_manager), task_id
     )
     if is_timed_wait_blocker(blocker):
         message = _deadline_timed_wait_wind_down_message(state.evidence.cause, waited_minutes)
@@ -931,8 +925,8 @@ async def _fail_waiting_task(
     # (access_runtime.register_task_access_cleanup), so the person's Inbox
     # review closes too.
     now_iso = datetime.now(timezone.utc).isoformat()
-    with failure_reply_in_flight(agent, task_id):
-        outcome = await run_fail_task(
+    with TASK_FAILURE_REPLY_PORT.require().failure_reply_in_flight(agent, task_id):
+        outcome = await TASK_TERMINALIZATION_PORT.require().run_fail_task(
             agent,
             task_id,
             message,

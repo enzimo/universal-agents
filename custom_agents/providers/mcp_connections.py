@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Collection, Mapping, Sequence
 
 from custom_agents.access_runtime import acting_agent
-from custom_agents.runtime_paths import resolve_runtime_instance_root
+from runtime_settings.runtime_paths import resolve_runtime_instance_root
 from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeApprovalRecordV1
 from custom_messages.contracts.common_v1 import utc_now
 from id_generation import new_id_suffix

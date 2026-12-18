@@ -567,7 +567,7 @@ class ConversationStore:
         )
 
     def delete_artifacts_created_before(self, cutoff: str, *, limit: int) -> tuple[str, ...]:
-        """Delete the oldest artifact records created before ``cutoff``; their files' paths (``custom_agents.output_retention``)."""
+        """Delete the oldest artifact records created before ``cutoff``; their files' paths (``custom_agents.saved_output_retention``)."""
 
         return self._repository.delete_artifacts_created_before(cutoff, limit=limit)
 

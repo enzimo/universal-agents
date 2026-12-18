@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from custom_agents._agent_service_ports import (
+    DefaultToolsCatalogPort,
     GeneratedAgentProvisioningPort,
     InternalImprovementSchedulePort,
     McpHostingAdminFactoryPort,
@@ -38,9 +39,27 @@ from custom_agents._coordination_ports import (
     WorkingRequestsPort,
     WorkLedgerFactoryPort,
 )
+from custom_agents._task_runtime_ports import (
+    PausedWaitResumePort,
+    PendingReportRuntimePort,
+    PendingWorkRuntimePort,
+    ScheduleChangesRuntimePort,
+    ScheduledRunContextsPort,
+    SchedulePermitsRuntimePort,
+    StaleSchedulesPort,
+    StuckWorkRuntimePort,
+    TaskControlRuntimePort,
+    TaskFailureReplyPort,
+    TaskHumanBlockersPort,
+    TaskManagerCustodyPort,
+    TaskOperationRuntimePort,
+    TaskQueueRuntimePort,
+    TaskStateTransitionsPort,
+    TaskTerminalizationPort,
+    TimedWaitRuntimePort,
+)
 from ua_kernel.port_slot import PortSlot
 from ua_kernel.ports.agent_tools_runtime import (
-    DefaultToolsCatalogPort,
     ExecutionLanesRuntimePort,
     McpServerLoaderPort,
     SentFilesPort,
@@ -1257,6 +1276,313 @@ RUNTIME_RECOVERY_PORT: PortSlot[RuntimeRecoveryPort] = PortSlot(
     ),
 )
 
+PENDING_WORK_RUNTIME_PORT: PortSlot[PendingWorkRuntimePort] = PortSlot(
+    "custom_agents.pending_work_runtime",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+TASK_HUMAN_BLOCKERS_PORT: PortSlot[TaskHumanBlockersPort] = PortSlot(
+    "custom_agents.task_human_blockers",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+TASK_TERMINALIZATION_PORT: PortSlot[TaskTerminalizationPort] = PortSlot(
+    "custom_agents.task_terminalization",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+TASK_FAILURE_REPLY_PORT: PortSlot[TaskFailureReplyPort] = PortSlot(
+    "custom_agents.task_failure_reply",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+TASK_STATE_TRANSITIONS_PORT: PortSlot[TaskStateTransitionsPort] = PortSlot(
+    "custom_agents.task_state_transitions",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+PENDING_REPORT_RUNTIME_PORT: PortSlot[PendingReportRuntimePort] = PortSlot(
+    "custom_agents.pending_report_runtime",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+TASK_OPERATION_RUNTIME_PORT: PortSlot[TaskOperationRuntimePort] = PortSlot(
+    "custom_agents.task_operation_runtime",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+SCHEDULED_RUN_CONTEXTS_PORT: PortSlot[ScheduledRunContextsPort] = PortSlot(
+    "custom_agents.scheduled_run_contexts",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+STALE_SCHEDULES_PORT: PortSlot[StaleSchedulesPort] = PortSlot(
+    "custom_agents.stale_schedules",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+TIMED_WAIT_RUNTIME_PORT: PortSlot[TimedWaitRuntimePort] = PortSlot(
+    "custom_agents.timed_wait_runtime",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+TASK_MANAGER_CUSTODY_PORT: PortSlot[TaskManagerCustodyPort] = PortSlot(
+    "custom_agents.task_manager_custody",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+SCHEDULE_PERMITS_RUNTIME_PORT: PortSlot[SchedulePermitsRuntimePort] = PortSlot(
+    "custom_agents.schedule_permits_runtime",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+TASK_QUEUE_RUNTIME_PORT: PortSlot[TaskQueueRuntimePort] = PortSlot(
+    "custom_agents.task_queue_runtime",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+PAUSED_WAIT_RESUME_PORT: PortSlot[PausedWaitResumePort] = PortSlot(
+    "custom_agents.paused_wait_resume",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+TASK_CONTROL_RUNTIME_PORT: PortSlot[TaskControlRuntimePort] = PortSlot(
+    "custom_agents.task_control_runtime",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+SCHEDULE_CHANGES_RUNTIME_PORT: PortSlot[ScheduleChangesRuntimePort] = PortSlot(
+    "custom_agents.schedule_changes_runtime",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+STUCK_WORK_RUNTIME_PORT: PortSlot[StuckWorkRuntimePort] = PortSlot(
+    "custom_agents.stuck_work_runtime",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
 __all__ = [
     "AGENT_LIVENESS_PORT",
     "AGENT_REQUESTS_PORT",
@@ -1280,6 +1606,9 @@ __all__ = [
     "MODEL_ENDPOINTS_QUERY_PORT",
     "MODEL_OVERRIDE_APPLIER_PORT",
     "MODEL_RUNTIME_REFRESH_PORT",
+    "PAUSED_WAIT_RESUME_PORT",
+    "PENDING_REPORT_RUNTIME_PORT",
+    "PENDING_WORK_RUNTIME_PORT",
     "PERSON_MODEL_BUNDLE_PORT",
     "POOL_INTAKE_COOLDOWN_PORT",
     "PROTOCOL1_ACCESS_DECISION_PORT",
@@ -1295,14 +1624,28 @@ __all__ = [
     "RUNTIME_RECOVERY_PORT",
     "RUNTIME_TRACING_PORT",
     "SANDBOX_WORKSPACE_IO_PORT",
+    "SCHEDULED_RUN_CONTEXTS_PORT",
+    "SCHEDULE_CHANGES_RUNTIME_PORT",
+    "SCHEDULE_PERMITS_RUNTIME_PORT",
     "SENT_FILES_PORT",
     "SKILL_CATALOG_RUNTIME_PORT",
+    "STALE_SCHEDULES_PORT",
+    "STUCK_WORK_RUNTIME_PORT",
     "SUBTASK_WATCHDOG_RUNTIME_PORT",
+    "TASK_CONTROL_RUNTIME_PORT",
     "TASK_CUSTODY_PORT",
+    "TASK_FAILURE_REPLY_PORT",
+    "TASK_HUMAN_BLOCKERS_PORT",
+    "TASK_MANAGER_CUSTODY_PORT",
+    "TASK_OPERATION_RUNTIME_PORT",
+    "TASK_QUEUE_RUNTIME_PORT",
     "TASK_RESUME_RUNTIME_PORT",
+    "TASK_STATE_TRANSITIONS_PORT",
     "TASK_STEERING_STATE_PORT",
+    "TASK_TERMINALIZATION_PORT",
     "TEAM_IMPORT_REVIEW_CLEANUP_PORT",
     "TEAM_VIEW_READER_FACTORY_PORT",
+    "TIMED_WAIT_RUNTIME_PORT",
     "TOOL_CALL_SCOPE_PORT",
     "TOOL_CATALOG_PORT",
     "TOOL_FUNCTIONS_CATALOG_PORT",

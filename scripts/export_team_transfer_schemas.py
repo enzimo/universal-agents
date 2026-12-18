@@ -33,7 +33,7 @@ def section_payload_models() -> dict[str, tuple[type[BaseModel], ...]]:
     """Track persisted contracts inside generic records and their section ownership."""
     from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.agent_catalog import AgentCatalogDocument
-    from custom_messages.contracts.generated_agent_v1 import GeneratedAgentProvisioningRecordV1
+    from custom_agents.team_composition import GeneratedAgentProvisioningRecordV1
     from custom_agents.objective_work_config import ObjectiveWorkExecutionConfigLayer
     from custom_agents.pinned_memory_transfer import ExportedFactV1
     from custom_agents.team_composition import TeamCompositionConfig

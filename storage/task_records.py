@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Literal, Mapping, Optional, Sequence
 
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
@@ -187,4 +187,69 @@ class AfterActionReportRecordResult:
     stale: bool = False
     schedule_required: bool = False
     reason: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class LeftOutDelegation:
+    """A delegated task recovery left out with its parent; its worker should stop.
+
+    Another agent holds or finished the parent and runs it with delegations of
+    its own; this one would answer a requester that is gone
+    (``orphaned_subtasks.stop_left_out_delegations``).
+    """
+
+    parent_task_id: str
+    task_info: TaskInfo
+
+
+@dataclass(frozen=True)
+class WaitLogSpec:
+    """Logging names for one kind of locally-ended wait (setup run or timed wait)."""
+
+    label: str
+    dropped_event: str
+
+
+@dataclass(frozen=True, slots=True)
+class TerminalizationOutcome:
+    """Result of a caller-side terminalization call or post-error recovery."""
+
+    terminalized: bool
+    archived: bool = False
+    custody_lost: bool = False
+    aar_batches: tuple[Any, ...] = ()
+
+
+@dataclass(frozen=True)
+class ReworkMarker:
+    """Dependent parts of a task marked for rework when an assumption is corrected (11A.10)."""
+
+    assumption_id: str
+    affects: tuple[str, ...]
+    correction_text: str
+    marked_at: str
+    steer_id: Optional[str] = None
+    resolved: bool = False
+
+
+@dataclass(frozen=True)
+class HopelessTimedWaitFailure:
+    """Outcome of failing a WAITING timed wait whose resume time outlasts a shutdown deadline."""
+
+    task_info: Any
+    resume_at: str
+    message: str
+    pending_subtasks: tuple[Any, ...] = ()
+
+
+@dataclass(frozen=True)
+class TimedWaitDecision:
+    """Decision for one timed-wait interrupt, separated from the write and post-WAITING effects."""
+
+    action: Literal["record", "restore", "defer", "refuse", "skip"]
+    task_id: str
+    interrupt_id: str
+    record: dict[str, Any] | None = None
+    history_details: dict[str, Any] | None = None
+    refusal: str | None = None
 

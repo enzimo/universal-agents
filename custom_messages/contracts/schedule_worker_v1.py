@@ -46,7 +46,7 @@ ScheduleWorkerAuthorityMode = Literal["held_access", "agreement", "runtime_defau
 AccessHolder = Literal["worker_type", "owner"]
 # Why the launch store refused a new worker start (storage.agent_launch_repository);
 # a schedule blocked by one of them says so in its notice
-# (custom_agents.schedule_repair_guidance).
+# (runtime_settings.schedule_repair_guidance).
 TEAM_WORKER_CAPACITY_LIMIT = "team_worker_capacity_limit"
 AUTOMATIC_WORKER_CAPACITY_LIMIT = "automatic_worker_capacity_limit"
 WORKER_LAUNCH_RATE_LIMIT = "worker_launch_rate_limit"
@@ -146,7 +146,7 @@ class ScheduleCapabilityRequirementV1(WorkerContract):
     and capability ids such as ``builtin:web_research`` were removed (access
     plan Phase 7): a saved schedule that still names one is blocked with
     ``requirement_not_a_catalog_tool`` until TeamLead re-saves it
-    (``custom_agents.schedule_repair_guidance``).
+    (``runtime_settings.schedule_repair_guidance``).
     """
 
     capability_id: str = Field(min_length=1, max_length=240)

@@ -12,7 +12,6 @@ from pathlib import Path
 
 import pytest
 
-import custom_agents.skill_installation as skill_installation
 from custom_agents.skill_installation import (
     SkillInstallationService,
     verify_managed_skill_attestation,
@@ -42,8 +41,7 @@ def lead(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     layout.ensure_directories()
     agent.skills_dir = str(layout.skills_dir)
     monkeypatch.setattr(
-        skill_installation,
-        "scan_skill_with_skillspector",
+        "custom_agents.skill_repository.scan_skill_with_skillspector",
         lambda *args, **kwargs: _safe_scan_result(),
     )
     set_agent_ref(agent)

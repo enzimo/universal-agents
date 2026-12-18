@@ -85,7 +85,7 @@ def test_a_released_task_withdraws_its_access_requests_but_keeps_the_request_acc
     The request this agent's run waited on is withdrawn; access bound to the person's
     request stays, because the task goes on with its new holder."""
     from custom_agents import access_runtime
-    from custom_agents.task_manager_ports import CUSTODY_MOVED_REASSIGNED
+    from storage.task_manager_ports import CUSTODY_MOVED_REASSIGNED
 
     withdrawn: list[tuple[str, str, str | None]] = []
     service = SimpleNamespace(

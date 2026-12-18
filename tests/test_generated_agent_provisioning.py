@@ -25,7 +25,7 @@ from custom_agents import access_runtime
 from custom_agents.agent_catalog import load_agent_catalog
 from custom_agents.generated_agent_provisioning import GeneratedAgentProvisioningService
 from custom_agents.generated_agent_runtime import apply_generated_agent_provisioning
-from custom_messages.contracts.generated_agent_v1 import GeneratedAgentProvisioningRecordV1
+from custom_agents.team_composition import GeneratedAgentProvisioningRecordV1
 from custom_agents.team_composition import (
     generated_agent_bundle_root,
     load_team_composition,

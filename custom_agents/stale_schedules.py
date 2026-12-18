@@ -45,7 +45,6 @@ import hashlib
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from enum import StrEnum
 from typing import Any, Iterable, Mapping
 
 import asyncio
@@ -60,6 +59,7 @@ from custom_messages.contracts.access_v2 import AccessNoticeKind, PersonStanding
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.enums import ObjectiveStatus
 from runtime_settings.stale_schedules import StaleScheduleSettings
+from storage.stuck_work_types import ScheduleFacts, StaleAction, StaleFinding
 
 logger = logging.getLogger(__name__)
 
@@ -69,36 +69,6 @@ _OPEN_OBJECTIVE_STATES = frozenset(
     status.value
     for status in (ObjectiveStatus.PROPOSED, ObjectiveStatus.ACTIVE, ObjectiveStatus.PAUSED, ObjectiveStatus.BLOCKED)
 )
-
-
-class StaleAction(StrEnum):
-    TELL_OWNER = "tell_owner"
-    TELL_ADMINISTRATORS = "tell_administrators"
-
-
-@dataclass(frozen=True)
-class ScheduleFacts:
-    """What the rules look at, taken from one stored schedule."""
-
-    schedule_id: str
-    name: str
-    owner_id: str | None
-    system_managed: bool
-    enabled: bool
-    next_fire_at: datetime | None
-    paused_until: datetime | None
-    target_agent_type: str | None
-    objective_id: str | None
-
-
-@dataclass(frozen=True)
-class StaleFinding:
-    schedule: ScheduleFacts
-    action: StaleAction
-    reason: str
-
-    def line(self) -> str:
-        return f"- {self.schedule.name} ({self.schedule.schedule_id}): {self.reason}"
 
 
 @dataclass(frozen=True)

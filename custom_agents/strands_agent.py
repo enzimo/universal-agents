@@ -67,7 +67,7 @@ from custom_agents.custody_loss import install_custody_listeners
 from custom_agents.liveness_observation import LivenessObservation, SELF_REFRESH_SECONDS
 from custom_agents.agent_liveness import own_process_identity
 from storage.runtime_custody import DeferredMessageClaim, RuntimeCustodyLost
-from custom_agents.runtime_paths import (
+from runtime_settings.runtime_paths import (
     agent_layout,
     fill_missing_instance_paths,
     infer_instance_root,
@@ -130,7 +130,7 @@ from custom_agents.conversation_summary import (
     build_conversation_summary_generator,
 )
 from custom_agents.memory_review_store import MemoryReviewStore
-from custom_agents.output_retention import SavedOutputRetention
+from custom_agents.saved_output_retention import SavedOutputRetention
 from custom_agents.manager_bootstrap_runtime import resume_manager_data_cleanups, run_manager_bootstrap
 from custom_agents.sdk.strands.skills import (
     is_agent_skills_plugin,
@@ -255,7 +255,7 @@ from custom_agents import turn_action_outbox_runtime
 from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 from ua_kernel.turn_errors import TurnActionRefused
 from custom_agents.turn_failure_runtime import fail_task_after_turn_error
-from custom_agents.task_wait_limit import MAX_WAITS_PER_TASK
+from ua_kernel.task_wait_limit import MAX_WAITS_PER_TASK
 from custom_agents.task_steering_runtime import (
     resume_interrupted_task_turn,
 )
@@ -263,17 +263,15 @@ from custom_agents.provider_limits import handle_delegated_provider_limit
 from custom_agents.scheduled_runtime import PROVIDER_COOLDOWN_RETRY_MARKER
 from custom_transport.nats_adapter import NatsTransportAdapter
 from custom_transport.unexpected_close import UnexpectedCloseHandler
-from custom_agents.task_runtime_coordinator import (
-    RuntimeBatchInterrupted,
-    TaskRuntimeCoordinator,
-)
+from custom_agents.task_runtime_coordinator import TaskRuntimeCoordinator
+from ua_kernel.task_errors import RuntimeBatchInterrupted
 from ua_kernel.ports.agent_state import ScheduleStoreHandle
 from custom_agents.schedule_store import ScheduleStore, schedule_claim_scope_for_agent
 from custom_agents.structured_llm_messages import (
     TurnAction,
 )
 from custom_agents.task_manager import TaskInfo, TaskManager
-from custom_agents.task_records import task_answer_text
+from storage.task_records import task_answer_text
 from custom_messages.contracts.activity_v1 import TaskActivityEvent
 from custom_messages.contracts.control_v1 import (
     AgentCreationRequest,
@@ -605,7 +603,7 @@ class UniversalAgent(BaseModel):
         ge=0,
         description=(
             "``tool_policy.scratch_retention_days``: the manager deletes older files from scratch/ folders "
-            "when the internal-improvement maintenance schedule fires (custom_agents.scratch_retention); 0 keeps them."
+            "when the internal-improvement maintenance schedule fires (storage.scratch_retention); 0 keeps them."
         ),
     )
     output_retention_days: int = Field(
@@ -615,7 +613,7 @@ class UniversalAgent(BaseModel):
         description=(
             "``tool_policy.output_retention_days``: the manager deletes saved tool outputs written longer ago "
             "when the internal-improvement maintenance schedule fires, and the tools that read them say an "
-            "output was deleted under this period (custom_agents.output_retention); 0 keeps them."
+            "output was deleted under this period (custom_agents.saved_output_retention); 0 keeps them."
         ),
     )
     row_retention: Dict[str, int] = Field(

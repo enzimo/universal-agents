@@ -59,8 +59,8 @@ def schedule_worker_assignment(store: ScheduleStore, schedule: ScheduledMessage,
     side's team must not replace the schedule's persisted binding identity.
     """
 
-    from custom_agents.local_schedule_policy import local_system_timer_spec
-    from custom_agents.schedule_repair_guidance import person_explanation
+    from storage.schedule_ids import local_system_timer_spec
+    from runtime_settings.schedule_repair_guidance import person_explanation
     from custom_agents.stuck_schedules import not_running
 
     # A system timer an on-demand worker runs names its agent type (memory review: MemReviewAgent).

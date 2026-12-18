@@ -34,7 +34,7 @@ from custom_agents.skill_installation import (
     resolve_skill_installation_paths,
     verify_managed_skill_attestation_paths,
 )
-from access_catalog.skill_repository import verify_sha256
+from access_catalog.skill_manifest import verify_sha256
 from id_generation import new_id
 
 

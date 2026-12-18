@@ -6,20 +6,18 @@ import subprocess
 
 import pytest
 
-import access_catalog.skill_repository as skill_repository
-from access_catalog.skill_repository import (
+import custom_agents.skill_repository as skill_repository
+from access_catalog.skill_manifest import (
+    SkillRepositoryError,
+    SkillScanRejected,
+    SkillSelectionRequired,
     build_skill_tree_manifest,
     build_skill_tree_manifest_from_files,
     discover_skill_candidates,
     is_valid_skill_name,
-    scan_skill_with_skillspector,
     select_skill_candidate,
 )
-from access_catalog.skill_repository import (
-    SkillRepositoryError,
-    SkillScanRejected,
-    SkillSelectionRequired,
-)
+from custom_agents.skill_repository import scan_skill_with_skillspector
 from ua_kernel.skill_urls import validate_github_repository_url
 
 

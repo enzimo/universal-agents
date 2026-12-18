@@ -40,9 +40,9 @@ from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Sequence
 
-from custom_agents.pending_work_runtime import start_owned_task
+from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
 from custom_messages.contracts.routing_v1 import MessageHeader
-from custom_agents.runtime_snapshot_codec import LeftOutDelegation
+from storage.task_records import LeftOutDelegation
 
 logger = logging.getLogger(__name__)
 
@@ -120,7 +120,7 @@ def _on_owner_loop(agent: Any, make_coroutine: Any, *, name: str) -> None:
         except RuntimeError:
             logger.warning("No running loop to send stop messages on. event=parent_end_stop_unsent")
             return
-    loop.call_soon_threadsafe(partial(start_owned_task, agent, make_coroutine, name=name))
+    loop.call_soon_threadsafe(partial(PENDING_WORK_RUNTIME_PORT.require().start_owned_task, agent, make_coroutine, name=name))
 
 
 async def _send_stops(agent: Any, parent_task_id: str, pending: list[Any]) -> None:

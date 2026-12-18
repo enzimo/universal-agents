@@ -18,7 +18,7 @@ class AgentUnreachable(Exception):
 
 @dataclass(frozen=True)
 class AskBlocked:
-    """Why this process cannot ask for an agent now, and whether that passes by itself."""
+    """Why this process cannot ask for an agent now, and whether that passes by itself (module docstring)."""
 
     reason: str
     clears: bool
@@ -26,7 +26,12 @@ class AskBlocked:
 
 @dataclass(frozen=True)
 class SessionlessAgent:
-    """An agent a live host runs without a session, as that host's record lists it."""
+    """An agent a live host runs without a session, as that host's record lists it.
+
+    ``component`` is the host's own name for it (``<agent type>-<agent id>``, cut to 64
+    characters, or ``more-agents`` standing for the rest); ``code`` and ``why`` say why it
+    has no session. Such an agent answers no request, so nobody can ask what it runs.
+    """
 
     host: str
     component: str

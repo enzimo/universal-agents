@@ -13,7 +13,7 @@ from typing import Any
 
 from custom_agents._ports import TURN_CONTEXT_PORT
 from custom_agents.control_runtime import handle_interrupted_turn
-from custom_agents.task_records import TaskInfo
+from storage.task_records import TaskInfo
 from custom_agents.turn_failure_runtime import settle_failed_turn
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import ProgressState

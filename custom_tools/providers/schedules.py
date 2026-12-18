@@ -29,16 +29,9 @@ from pydantic import ValidationError
 from strands import tool
 
 from custom_agents.change_followups import after_saved_change
-from custom_agents.schedule_changes import (
-    RECORD_DIGEST_KEY,
-    REPORT_KEY,
-    RESULT_FLAGS,
-    SCHEDULE_NOT_FOUND,
-    ScheduleChangeRequestV1,
-    ScheduleNotFound,
-    ScheduleUpdateV1,
-    owned_schedule,
-)
+from custom_agents.schedule_changes import owned_schedule
+from storage.schedule_change_types import RECORD_DIGEST_KEY, REPORT_KEY, RESULT_FLAGS, SCHEDULE_NOT_FOUND, ScheduleChangeRequestV1, ScheduleUpdateV1
+from ua_kernel.task_errors import ScheduleNotFound
 from custom_agents.schedule_conversation_context import (
     ensure_dedicated_schedule_conversation,
 )
@@ -60,12 +53,8 @@ from custom_agents.schedule_observations import (
     SCHEDULE_FAILURE_OUTCOMES,
     record_run_observation,
 )
-from custom_agents.schedule_store import (
-    OwnerGuard,
-    ScheduleStore,
-    ScheduleWriteConflict,
-    schedule_record_digest,
-)
+from custom_agents.schedule_store import OwnerGuard, ScheduleStore, schedule_record_digest
+from ua_kernel.task_errors import ScheduleWriteConflict
 from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_agents.system_schedule_changes import STATUS_APPROVAL_REQUIRED, change_schedule
 from custom_messages.contracts.envelope_v1 import MessageEnvelope

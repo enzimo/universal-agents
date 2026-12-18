@@ -10,7 +10,7 @@ that a maintenance worker is available, so a worker that cannot start never
 skips them, and once per occurrence: the scheduler retries an occurrence
 whose worker did not start every 30 seconds, and the clean-ups are not
 repeated for it. The saved output cleanup also writes a record of each run
-(``custom_agents.output_retention.write_run_record``), from which the Status
+(``custom_agents.saved_output_retention.write_run_record``), from which the Status
 page warns when no run succeeded for two days.
 
 The clean-ups run only with this schedule. With
@@ -46,17 +46,17 @@ import logging
 from typing import Any, Mapping, Optional
 
 from custom_agents.conversation_runtime import start_new_conversation
-from custom_agents.output_retention import (
+from custom_agents.saved_output_retention import (
     OutputRetentionResult,
     ensure_run_record,
     grace_notice,
     remove_old_outputs_and_record,
 )
 from custom_agents._ports import CONTEXT_DUMP_MAINTENANCE_PORT, TEAM_IMPORT_REVIEW_CLEANUP_PORT
-from custom_agents.scratch_retention import prune_scratch_folders
+from storage.scratch_retention import prune_scratch_folders
 from custom_agents.skill_installation import prune_expired_skill_staging
 from python_env_lifecycle import prune_request_environments
-from custom_agents.scheduled_run_contexts import sign_system_run_async
+from custom_agents._ports import SCHEDULED_RUN_CONTEXTS_PORT
 from default_values import AGENT_DEFAULTS, RETENTION_DEFAULTS, TOOL_POLICY_DEFAULTS
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.execution_retention import build_execution_retention_handlers
@@ -514,7 +514,7 @@ async def enqueue_internal_improvement_job(
 
     python_sentence = await prune_python_envs_for_maintenance(agent, schedule_id)
     schedules_sentence = await check_schedules_for_maintenance(agent, schedule_id)
-    from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
+    from storage.schedule_ids import expected_scheduled_run_task_id
 
     task = scheduled_message.payload.model_copy(deep=True)
     occurrence_id = expected_scheduled_run_task_id(scheduled_message)
@@ -565,7 +565,7 @@ async def enqueue_internal_improvement_job(
     # System work for no person, naming this schedule: cross-process protocol 1 dispatches
     # require a real per-run root_task token bound to task.task_id (C04). Never dispatch unsigned.
     require_wire_token = agent.protocol1.work_bridge is not None
-    if not await sign_system_run_async(
+    if not await SCHEDULED_RUN_CONTEXTS_PORT.require().sign_system_run_async(
         agent,
         meta,
         schedule_id=schedule_id,
@@ -725,7 +725,7 @@ async def prune_scratch_for_maintenance(agent: Any, schedule_id: str) -> str:
 
     Trusted manager code does this before InternalImprovementAgent's review
     because the review is system work for no person and cannot open people's
-    folders (decision D6). See ``custom_agents.scratch_retention`` for the rules.
+    folders (decision D6). See ``storage.scratch_retention`` for the rules.
     """
 
     from custom_agents._ports import WORKSPACE_SCOPE_PORT
@@ -785,7 +785,7 @@ async def remove_old_outputs_for_maintenance(agent: Any, schedule_id: str) -> st
 
     Trusted manager code, for the same reason as scratch cleanup: the outputs
     are in ``state/``, ``dbs/`` and people's folders, which the review cannot
-    open. See ``custom_agents.output_retention`` for the rules.
+    open. See ``custom_agents.saved_output_retention`` for the rules.
     """
 
     from custom_agents._ports import WORKSPACE_SCOPE_PORT
@@ -1038,10 +1038,10 @@ async def check_schedules_for_maintenance(agent: Any, schedule_id: str) -> str:
     (``custom_agents.stale_schedules.check_schedules``).
     """
 
-    from custom_agents.stale_schedules import check_schedules
+    from custom_agents._ports import STALE_SCHEDULES_PORT
 
     try:
-        return await check_schedules(agent)
+        return await STALE_SCHEDULES_PORT.require().check_schedules(agent)
     except Exception:
         agent.logger.exception(
             "[%s] The stale-schedule check failed. event=stale_schedule_check_failed schedule_id=%s",

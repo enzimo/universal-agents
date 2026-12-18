@@ -3689,7 +3689,7 @@ async def _first_of(*events: asyncio.Event) -> None:
 def agent_definition_sha256(agent: _HostDefinitionAgent) -> str:
     """The agent's definition digest for its placement: the launch digest of its type's definition."""
 
-    from custom_agents.schedule_definition_identity import launch_definition_digest
+    from runtime_settings.schedule_definition_rules import launch_definition_digest
 
     runtime = agent.protocol1.local_team_runtime
     definition = runtime.resolve_definition(agent.named_agent_type) if runtime is not None else None
@@ -3969,7 +3969,7 @@ def attach_agent(agent: Any, adapter: Any) -> None:
         work_bridge = agent.protocol1.work_bridge
         if work_bridge is None and getattr(agent, "task_manager", None) is not None and getattr(agent, "deferred_inbox", None) is not None:
             from custom_agents.contract_drain_state import is_contract_draining
-            from custom_agents.pending_work_runtime import schedule_pending_work
+            from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
             from custom_agents.pool_intake import mailbox_has_room
             from custom_agents.protocol1_work import (
                 build_agent_protocol1_work_bridge,
@@ -3989,7 +3989,7 @@ def attach_agent(agent: Any, adapter: Any) -> None:
                         and not is_winding_down(agent)
                         and mailbox_has_room(agent)
                     ),
-                    on_admitted=lambda: schedule_pending_work(agent),
+                    on_admitted=lambda: PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent),
                     gone_agent_ids=gone_ids if getattr(agent, "is_team_lead", False) else (),
                     on_stopped=getattr(adapter, "record_stopped_receiver", None),
                     on_started=getattr(adapter, "clear_stopped_receiver", None),

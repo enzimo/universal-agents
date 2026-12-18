@@ -2853,8 +2853,8 @@ async def test_f12_custody_confirmed_callback_declared_on_task_manager_and_runs_
     tmp_path: Path,
 ) -> None:
     """F12: lifecycle_callbacks is declared on TaskManager and fires custody-confirmed hooks only when awaiting_custody first clears."""
-    from custom_agents.task_manager_ports import add_task_custody_confirmed_callback
-    from custom_agents.task_runtime_state import TaskLifecycleCallbackRegistry
+    from storage.task_manager_ports import add_task_custody_confirmed_callback
+    from storage.task_runtime_state import TaskLifecycleCallbackRegistry
 
     async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
         return True
@@ -2964,7 +2964,7 @@ def test_c12_missing_callback_and_predecessor_lookup_guards_log_warnings(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """C12: Missing lifecycle_callbacks or store.waiting_for_task_id logs a warning instead of skipping silently."""
-    from custom_agents.task_manager_ports import add_task_custody_confirmed_callback
+    from storage.task_manager_ports import add_task_custody_confirmed_callback
 
     with caplog.at_level(logging.WARNING):
         add_task_custody_confirmed_callback(SimpleNamespace(agent_id="agent-stub"), lambda _tid: None)

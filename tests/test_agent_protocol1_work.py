@@ -2125,7 +2125,8 @@ def test_c40_outbound_routes_real_gateway_queue_preserves_reply_edge_and_routes_
         send_agent_outbound,
     )
     from custom_agents.scheduled_runtime import _notify_user_of_coalesced_scheduled_fire
-    from custom_agents.stuck_work import ChatRoute, StuckMessage, send_chat_notice
+    from custom_agents.stuck_work import send_chat_notice
+    from storage.stuck_work_types import ChatRoute, StuckMessage
     from custom_agents.task_queue_notifications import _send_warning
     from custom_messages.contracts.credentials_v1 import (
         SecureCredentialCollectionRequest,

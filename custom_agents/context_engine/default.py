@@ -28,7 +28,7 @@ from custom_agents.context_engine._ports import FILTERED_TOOL_RESULT_CONTEXT_POR
 from ua_kernel.ports.conversation import CONVERSATION_ATTACHMENTS_SECTION
 from ua_kernel.ports.conversation import CompactionResult
 from custom_agents.instance_delivery_context import build_instance_delivery_context
-from custom_agents.output_retention import SavedOutputRetention
+from custom_agents.saved_output_retention import SavedOutputRetention
 from custom_agents.prompt_context_sanitization import (
     CURRENT_REQUEST_ATTACHMENT_LIMIT,
     render_current_request_context,

@@ -22,11 +22,8 @@ from custom_agents.agent_runtime_state import (
     AgentTurnExecutionState,
     AgentWorkerPoolState,
 )
-from custom_agents.pending_report_runtime import (
-    CUSTODY_WINDOW_EXPIRED_HOLD_NOTE,
-    PendingReportRuntime,
-    is_custody_window_expired,
-)
+from custom_agents.pending_report_runtime import PendingReportRuntime, is_custody_window_expired
+from storage.team_custody_rules import CUSTODY_WINDOW_EXPIRED_HOLD_NOTE
 from custom_agents.protocol1_work import (
     AgentProtocol1WorkBridge,
     build_task_result_body,

@@ -1016,10 +1016,8 @@ async def test_schedule_install_client_separate_installs_get_distinct_request_id
         extract_task_authority_token,
         install_schedule_via_team_services,
     )
-    from custom_agents.schedule_installation import (
-        create_schedule_from_turn_action,
-        turn_action_install_request_id,
-    )
+    from custom_agents.schedule_installation import create_schedule_from_turn_action
+    from storage.schedule_change_types import turn_action_install_request_id
     from custom_agents.schedule_store import schedule_record_digest
     from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
     from team_services.schedules import ScheduleOperations

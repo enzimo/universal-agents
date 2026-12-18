@@ -22,6 +22,7 @@ from collections.abc import Iterable
 from functools import lru_cache
 
 from access_catalog.catalog import ToolCatalog, load_catalog
+from custom_messages.contracts.tool_catalog_view import ToolCatalogView
 
 
 @lru_cache(maxsize=1)
@@ -31,7 +32,7 @@ def builtin_tool_catalog() -> ToolCatalog:
     return load_catalog(None)
 
 
-def default_tool_ids(agent_type: str, default_tools: Iterable[str], catalog: ToolCatalog) -> set[str]:
+def default_tool_ids(agent_type: str, default_tools: Iterable[str], catalog: ToolCatalogView) -> set[str]:
     """The catalog tool ids a definition's default tools name (tool sets expanded).
 
     An id that is neither a catalog tool nor a tool set is refused, naming it.

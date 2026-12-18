@@ -8,11 +8,13 @@ its real contract/config/storage return type with zero ``Any`` return erasure.
 from __future__ import annotations
 
 from collections.abc import Coroutine, Iterable, Mapping
+from contextlib import AbstractAsyncContextManager
 from typing import Any, Optional, Protocol, TypeVar
 
 from custom_messages.contracts.model_keys_v1 import SavedEndpointsV1
 from custom_messages.contracts.person_settings_v1 import PersonModelProfileV1
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
+from custom_messages.contracts.tool_catalog_view import ToolCatalogView
 from runtime_settings.schedule_workers import ScheduleWorkersConfig
 from ua_kernel.agent_roles import AgentContext, AgentPendingWorkHost
 from ua_kernel.ports.turn_context import TaskWork
@@ -21,14 +23,24 @@ from ua_kernel.telemetry_context import TelemetryContext
 _T = TypeVar("_T")
 
 
+class DefaultToolsCatalogPort(Protocol):
+    """Port implemented by ``access_catalog.default_tools`` (DP5) for built-in default tool catalog reads."""
+
+    def builtin_tool_catalog(self) -> ToolCatalogView: ...
+
+    def default_tool_ids(self, agent_type: str, default_tools: Iterable[str], catalog: ToolCatalogView) -> set[str]: ...
+
+    def default_tool_labels(self, default_tools: Iterable[str]) -> list[str]: ...
+
+
 class ToolFunctionsCatalogPort(Protocol):
     """Port implemented by ``access_catalog.tool_functions`` (DP5) for tool-to-function expansion."""
 
-    def functions_of_tool_sets(self, catalog: Any, tool_set_ids: Iterable[str]) -> set[str]: ...
+    def functions_of_tool_sets(self, catalog: ToolCatalogView, tool_set_ids: Iterable[str]) -> set[str]: ...
 
     def functions_of_tools(
         self,
-        catalog: Any,
+        catalog: ToolCatalogView,
         tool_ids: Iterable[str],
         *,
         broker_enabled: bool | None = None,
@@ -58,6 +70,8 @@ class VerifiedSenderAccessPort(Protocol):
         valid_at: Any = None,
         reached_at: Any = None,
     ) -> str | None: ...
+
+    def task_lock_for(self, agent: Any, task_id: str) -> AbstractAsyncContextManager[Any]: ...
 
 
 class TelemetryCaptureSettingsHandle(Protocol):
@@ -228,6 +242,7 @@ class WorkerLimitsQueryPort(Protocol):
 
 
 __all__ = [
+    "DefaultToolsCatalogPort",
     "GeneratedAgentProvisioningPort",
     "InternalImprovementSchedulePort",
     "LLMProfileHandle",

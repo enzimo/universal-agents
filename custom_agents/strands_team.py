@@ -1092,8 +1092,8 @@ def instantiate_agent_type(
         LAUNCH_IDENTITY_MISMATCH,
         MCP_LAUNCH_PROFILE_UNAVAILABLE,
     )
-    from custom_agents.schedule_repair_guidance import AGENT_DEFINITION_UNAVAILABLE
-    from custom_agents.schedule_definition_identity import launch_definition_digest
+    from runtime_settings.schedule_repair_guidance import AGENT_DEFINITION_UNAVAILABLE
+    from runtime_settings.schedule_definition_rules import launch_definition_digest
 
     config = load_agent_type_map().get(named_agent_type)
 

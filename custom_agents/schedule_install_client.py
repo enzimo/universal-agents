@@ -20,12 +20,8 @@ from typing import Any, Mapping, Optional
 
 from custom_agents.agent_requests import agent_blob_store, ask_team
 from custom_agents.task_authority import extract_authority_token_from_meta
-from custom_agents.schedule_store import (
-    SCHEDULE_INSTALLED,
-    SCHEDULE_REPLACED,
-    ScheduleWriteConflict,
-    schedule_record_digest,
-)
+from custom_agents.schedule_store import SCHEDULE_INSTALLED, SCHEDULE_REPLACED, schedule_record_digest
+from ua_kernel.task_errors import ScheduleWriteConflict
 from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.enums import ChangeRefusal, ScheduleManagementClass

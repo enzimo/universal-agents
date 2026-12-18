@@ -146,7 +146,7 @@ class _Schedules:
         waiting for review before the move still waits after it.
         """
 
-        from custom_agents.schedule_execution_identity import execution_digest
+        from access_control.schedule_execution_identity import execution_digest
 
         schedule_id, definition = document.get("schedule_id"), document.get("definition_digest")
         if not isinstance(schedule_id, str) or not isinstance(definition, str):

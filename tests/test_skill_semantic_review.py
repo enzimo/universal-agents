@@ -29,7 +29,7 @@ from custom_messages.contracts.model_key_errors import ModelKeyRejectedError, re
 from ua_kernel.provider_errors import ModelStreamTimeoutError
 from custom_agents.governance.authorized_operations import canonical_json_sha256, model_digest
 from custom_agents.skill_installation import SkillInstallationService, resolve_skill_installation_paths
-from access_catalog.skill_repository import build_skill_tree_manifest
+from access_catalog.skill_manifest import build_skill_tree_manifest
 from custom_messages.contracts.model_keys_v1 import KeySource
 from custom_messages.endpoints import EndpointKind
 from custom_tools.runtime_context import current_task_work, task_work
@@ -398,14 +398,14 @@ def test_apply_refuses_a_model_free_report_while_the_review_is_selected(installa
 
 
 def test_static_rejection_never_sends_skill_contents_to_the_model(installation, monkeypatch):
-    from custom_agents import skill_installation
-    from access_catalog.skill_repository import SkillScanRejected
+    from access_catalog.skill_manifest import SkillScanRejected
+    from custom_agents import skill_repository
 
     agent, service = installation
     def reject(*args, **kwargs):
         raise SkillScanRejected("Synthetic mandatory local rejection")
 
-    monkeypatch.setattr(skill_installation, "scan_skill_with_skillspector", reject)
+    monkeypatch.setattr(skill_repository, "scan_skill_with_skillspector", reject)
     with pytest.raises(SkillScanRejected, match="mandatory local rejection"):
         stage_in_turn(agent, service)
     assert not agent.strands_runtime.strands_model.calls

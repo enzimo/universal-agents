@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from custom_agents.schedule_repair_guidance import (
+from runtime_settings.schedule_repair_guidance import (
     SCHEDULE_EXECUTION_CHANGED,
     SCHEDULE_LAUNCH_INTENT_CHANGED,
 )

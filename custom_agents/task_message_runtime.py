@@ -30,12 +30,8 @@ from custom_agents._ports import TURN_CONTEXT_PORT
 from runtime_hosting.agent_execution import MAIN_LANE
 from custom_agents.control_runtime import handle_interrupted_turn
 from custom_agents.lease_loss_wind_down import may_start_next_task
-from custom_agents.pending_work_runtime import schedule_pending_work
-from custom_agents.task_terminalization_runtime import (
-    mark_requester_notified_best_effort,
-    mark_turn_finalized_best_effort,
-    run_fail_task,
-)
+from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
+from custom_agents._ports import TASK_FAILURE_REPLY_PORT, TASK_TERMINALIZATION_PORT
 from custom_agents.delegated_work_runtime import send_task_claim
 from custom_agents.task_custody import (
     CUSTODY_FINISHED_MEANWHILE,
@@ -87,18 +83,15 @@ from custom_messages.wire.authority_bindings import (
 )
 from custom_agents.task_context_runtime import sign_system_escalation
 from ua_kernel.provider_errors import PROVIDER_TIMEOUT_USER_MESSAGE
-from custom_agents.task_manager import TaskInfo
+from storage.task_records import TaskInfo
 from custom_agents.task_admission_runtime import report_failed_admission
-from custom_agents.task_queue_notifications import check_queue_pressure
+from custom_agents._ports import TASK_QUEUE_RUNTIME_PORT
 from custom_messages.contracts.runtime_snapshot_v3 import RecoverablePauseRecord
 from custom_agents.task_steering_runtime import (
     consume_pending_proactive_guidance_message,
 )
-from custom_agents.task_runtime_coordinator import (
-    task_query_response_root_task_id,
-    task_response_root_task_id,
-)
-from custom_agents.task_resume_runtime import resume_task_with_directive
+from custom_messages.wire_helpers import task_query_response_root_task_id, task_response_root_task_id
+from custom_agents._ports import TASK_RESUME_RUNTIME_PORT
 from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 from custom_agents.turn_failure_runtime import (
     fail_task_after_turn_error,
@@ -933,7 +926,7 @@ async def handle_secure_credential_collection_result(
             failure_summary = (
                 credential_result.error or credential_result.message or terminal_answer
             )
-            outcome = await run_fail_task(
+            outcome = await TASK_TERMINALIZATION_PORT.require().run_fail_task(
                 self,
                 parent_task_id,
                 failure_summary,
@@ -945,7 +938,7 @@ async def handle_secure_credential_collection_result(
             )
             if outcome.terminalized and not outcome.custody_lost:
                 # Response was already sent above; record notification if task stays unarchived.
-                await mark_requester_notified_best_effort(
+                await TASK_FAILURE_REPLY_PORT.require().mark_requester_notified_best_effort(
                     self,
                     self.task_manager,
                     parent_task_id,
@@ -970,7 +963,7 @@ async def handle_secure_credential_collection_result(
                 task_status=ProgressState.FAILED.value,
             )
             if outcome.terminalized and not outcome.custody_lost:
-                await mark_turn_finalized_best_effort(
+                await TASK_FAILURE_REPLY_PORT.require().mark_turn_finalized_best_effort(
                     self,
                     self.task_manager,
                     parent_task_id,
@@ -1010,7 +1003,7 @@ async def handle_secure_credential_collection_result(
                 f"{credential_result.status}. {credential_result.message}"
             ).strip(),
         )
-    await resume_task_with_directive(
+    await TASK_RESUME_RUNTIME_PORT.require().resume_task_with_directive(
         self,
         parent_task_info,
         _credential_result_resume_directive(credential_result),
@@ -1999,10 +1992,10 @@ async def handle_task_request(
 
     async def admit() -> bool:
         if replay_admission is not None:
-            from custom_agents.task_manager import admit_task_with_replay
+            from custom_agents._ports import TASK_MANAGER_CUSTODY_PORT
 
             added, status = await self.task_manager.operations_runtime.run(
-                partial(admit_task_with_replay, self.task_manager),
+                partial(TASK_MANAGER_CUSTODY_PORT.require().admit_task_with_replay, self.task_manager),
                 task_request,
                 msg_header,
                 normalized_meta,
@@ -2096,9 +2089,9 @@ async def handle_task_request(
             followup_to_task_id=getattr(normalized_meta, "followup_to_task_id", None),
         )
 
-    await check_queue_pressure(self)
+    await TASK_QUEUE_RUNTIME_PORT.require().check_queue_pressure(self)
     if not (protocol1_custody and awaiting_custody):
-        schedule_pending_work(self)
+        PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(self)
     return replay_status_box[-1] if replay_status_box else None
 
 

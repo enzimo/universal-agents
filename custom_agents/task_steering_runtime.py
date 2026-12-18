@@ -74,13 +74,13 @@ from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequ
 
 from strands.hooks import BeforeToolCallEvent, HookRegistry
 
-from custom_agents.commit_flushes import flush_local_pause_commits
+from custom_agents._ports import TASK_STATE_TRANSITIONS_PORT
 from custom_agents.conversation_attachments import (
     TaskAttachments,
     kept_message_files,
     sent_file_lines,
 )
-from custom_agents.pending_work_runtime import schedule_pending_work
+from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
 from custom_agents.prompt_context_sanitization import render_replied_message_lines
 from custom_agents.verified_sender import render_fenced_message_content
 from runtime_settings.requester_waits import (
@@ -106,7 +106,7 @@ from custom_agents.sdk.strands.turn_tool_stop import (
     invoke_with_tool_stop,
     stop_tool_calls,
 )
-from custom_agents.task_runtime_state import TurnStartNotes
+from storage.task_runtime_state import TurnStartNotes
 from runtime_hosting.execution_lanes import is_parallel_lane
 from custom_agents._ports import TURN_CONTEXT_PORT
 from ua_kernel.ports.turn_context import TaskWork
@@ -122,13 +122,8 @@ from custom_messages.records.tool_setup_runs import (
     TOOL_SETUP_RUN_KIND,
     TOOL_SETUP_RUN_RESPONSE_KIND,
 )
-from custom_agents.task_human_interaction_blockers import (
-    clear_answered_blocker,
-    clear_human_interaction_blocker,
-    record_human_interaction_blocker,
-)
+from custom_agents._ports import TASK_HUMAN_BLOCKERS_PORT
 from runtime_settings.task_blocker_rules import ACCESS_REQUEST_BLOCKER, CHANGE_REVIEW_BLOCKER
-from custom_agents.task_state_transitions import clear_answered_blocker_with_resume_note
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.routing_v1 import (
     MessageHeader,
@@ -290,7 +285,7 @@ async def discard_task_steering_state(
     task_manager = getattr(agent, "task_manager", None)
     if task_manager is not None:
         await task_manager.operations_runtime.run(
-            partial(clear_human_interaction_blocker, task_manager), task_id
+            partial(TASK_HUMAN_BLOCKERS_PORT.require().clear_human_interaction_blocker, task_manager), task_id
         )
     return _discard_task_steering_memory(agent, task_id=task_id, reason=reason)
 
@@ -354,7 +349,7 @@ def _register_terminal_task_steering_cleanup(agent: Any) -> None:
         def callback(task_id: str, state: ProgressState, _timestamp: str) -> None:
             # This callback is inside the synchronous task transaction owner.
             # Persist the blocker there, then hand SDK session state to its loop.
-            clear_human_interaction_blocker(agent.task_manager, task_id)
+            TASK_HUMAN_BLOCKERS_PORT.require().clear_human_interaction_blocker(agent.task_manager, task_id)
             cleanup = partial(
                 _discard_task_steering_memory,
                 agent,
@@ -668,7 +663,7 @@ async def _take_interrupt_response(
         await channel.accepted(steering, "Interrupt response accepted for live Strands resume.")
         # The Core NATS subscription must remain free to answer status and
         # stop requests while the resumed SDK turn runs.
-        schedule_pending_work(agent)
+        PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
         return ANSWER_TAKEN_LIVE
 
     if not restart_allowed:
@@ -688,7 +683,7 @@ async def _take_interrupt_response(
         if item.get("interrupt_id") or item.get("interruptId")
     ]
     await agent.task_manager.operations_runtime.run(
-        partial(clear_answered_blocker, agent.task_manager),
+        partial(TASK_HUMAN_BLOCKERS_PORT.require().clear_answered_blocker, agent.task_manager),
         task_id,
         _structured_answers(steering),
         answered_interrupt_ids=answered_ids,
@@ -721,7 +716,7 @@ async def _take_interrupt_response(
     )
     agent.turn_execution.processed_task_steering_ids.add(dedupe_key)
     await channel.accepted(steering, "Interrupt response accepted as durable recovery guidance.")
-    schedule_pending_work(agent)
+    PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
     return ANSWER_TAKEN_RECOVERY
 
 
@@ -858,11 +853,11 @@ async def _answer_not_taken(agent: Any, task_id: str, steering: TaskSteering, *,
         resume_without_paused_turn as resume_shared_work_wait_without_paused_turn,
     )
     from custom_agents._ports import TOOL_SETUP_RUN_PORT
-    from custom_agents.timed_wait_runtime import resume_without_paused_turn as resume_timed_wait_without_paused_turn
+    from custom_agents._ports import TIMED_WAIT_RUNTIME_PORT
 
     if await TOOL_SETUP_RUN_PORT.require().resume_without_paused_turn(agent, task_id, steering, why=why):
         return
-    if await resume_timed_wait_without_paused_turn(agent, task_id, steering, why=why):
+    if await TIMED_WAIT_RUNTIME_PORT.require().resume_without_paused_turn(agent, task_id, steering, why=why):
         return
     await resume_shared_work_wait_without_paused_turn(agent, task_id, steering, why=why)
 
@@ -893,7 +888,7 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
     if task_info is None:
         agent.turn_execution.interrupted_turn_sessions.pop(task_id, None)
         await agent.task_manager.operations_runtime.run(
-            partial(clear_human_interaction_blocker, agent.task_manager), task_id
+            partial(TASK_HUMAN_BLOCKERS_PORT.require().clear_human_interaction_blocker, agent.task_manager), task_id
         )
         return None
 
@@ -935,7 +930,7 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
         existing_start_notes.trailing_resume_directives if existing_start_notes is not None else ()
     )
     _cleared, timed_wait_note = await agent.task_manager.operations_runtime.run(
-        partial(clear_answered_blocker_with_resume_note, agent.task_manager),
+        partial(TASK_STATE_TRANSITIONS_PORT.require().clear_answered_blocker_with_resume_note, agent.task_manager),
         task_id,
         _structured_answers(steering),
         resumed_interrupt_ids=[item.interrupt_id for item in session.interrupts],
@@ -1300,7 +1295,7 @@ async def send_interrupt_request_for_result(
         assert isinstance(access_interrupt.reason, dict)
         waited_ids = access_interrupt_request_ids(access_interrupt.reason)
         await agent.task_manager.operations_runtime.run(
-            partial(record_human_interaction_blocker, agent.task_manager),
+            partial(TASK_HUMAN_BLOCKERS_PORT.require().record_human_interaction_blocker, agent.task_manager),
             task.task_id,
             {
                 "kind": ACCESS_REQUEST_BLOCKER,
@@ -1318,7 +1313,7 @@ async def send_interrupt_request_for_result(
         assert isinstance(cr_interrupt.reason, dict)
         cr_request_id = change_review_interrupt_request_id(cr_interrupt.reason)
         await agent.task_manager.operations_runtime.run(
-            partial(record_human_interaction_blocker, agent.task_manager),
+            partial(TASK_HUMAN_BLOCKERS_PORT.require().record_human_interaction_blocker, agent.task_manager),
             task.task_id,
             {
                 "kind": CHANGE_REVIEW_BLOCKER,
@@ -1353,7 +1348,7 @@ async def send_interrupt_request_for_result(
         # Stage timed waits (charge and blocker record) BEFORE ProgressState.WAITING
         # is persisted, just like access requests above, so a crash right after
         # WAITING can never leave a waiting task without its wait record.
-        from custom_agents.timed_wait_runtime import stage_timed_wait
+        from custom_agents._ports import TIMED_WAIT_RUNTIME_PORT
 
         deferred_by = (
             "tool_setup_run"
@@ -1364,7 +1359,7 @@ async def send_interrupt_request_for_result(
         for timed_wait in timed_waits:
             assert isinstance(timed_wait.reason, dict)
             timed_wait_decisions.append(
-                await stage_timed_wait(
+                await TIMED_WAIT_RUNTIME_PORT.require().stage_timed_wait(
                     agent,
                     task_id=task.task_id,
                     interrupt_id=timed_wait.interrupt_id,
@@ -1415,7 +1410,7 @@ async def send_interrupt_request_for_result(
     # requester message follows, so the send barrier may not flush the deferred
     # SQLite commits (decision 82) for hours. Flush once now so the saved pause
     # and WAITING survive a power loss.
-    await flush_local_pause_commits(
+    await TASK_STATE_TRANSITIONS_PORT.require().flush_local_pause_commits(
         logger,
         agent_id=str(agent.id),
         task_id=task.task_id,
@@ -1437,10 +1432,10 @@ async def send_interrupt_request_for_result(
 
         await TOOL_SETUP_RUN_PORT.require().start_run(agent, task_id=task.task_id, run_id=run_id)
     if timed_wait_decisions:
-        from custom_agents.timed_wait_runtime import finish_timed_wait
+        from custom_agents._ports import TIMED_WAIT_RUNTIME_PORT
 
         for decision in timed_wait_decisions:
-            await finish_timed_wait(agent, decision)
+            await TIMED_WAIT_RUNTIME_PORT.require().finish_timed_wait(agent, decision)
     if staged_shared_work_wait_ids:
         from custom_agents.shared_work_runtime import finish_shared_work_wait
 
@@ -1840,5 +1835,5 @@ async def apply_person_task_steer(
     assert accepted is not None
     seen.add(decoded.steer_id)
     agent.turn_execution.pending_proactive_task_steering.setdefault(task_id, []).append(accepted)
-    schedule_pending_work(agent)
+    PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
     return "guidance_applied"

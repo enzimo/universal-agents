@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Protocol
 
+from access_catalog.skill_manifest import SkillScanResult
 from access_control.change_service_ports import (
     HistoryCleanupPort,
     RuntimeRestartServicePort,
@@ -20,6 +22,29 @@ class PeopleDirectoryLookupPort(Protocol):
     """Port implemented by ``custom_agents.task_context_runtime`` (DP2t) for people-directory lookup."""
 
     def people_directory(self, agent: Any) -> PeopleDirectory: ...
+
+
+class SkillAcquisitionPort(Protocol):
+    """Port implemented by ``custom_agents.skill_repository`` (DP7a) for OS-process git clone and SkillSpector scanning."""
+
+    def clone_public_github_repository(
+        self,
+        repository_url: str,
+        destination: Path,
+        *,
+        timeout_seconds: int | None = None,
+        max_repository_bytes: int | None = None,
+    ) -> str: ...
+
+    def scan_skill_with_skillspector(
+        self,
+        skill_root: Path,
+        *,
+        scanner_executable: str,
+        safe_max_score: int | None = None,
+        timeout_seconds: int | None = None,
+        max_output_bytes: int | None = None,
+    ) -> SkillScanResult: ...
 
 MCP_RECORD_VALIDATION_PORT: PortSlot[McpRecordValidationPort] = PortSlot(
     "access_control.mcp_record_validation",
@@ -141,6 +166,26 @@ PEOPLE_DIRECTORY_LOOKUP_PORT: PortSlot[PeopleDirectoryLookupPort] = PortSlot(
     ),
 )
 
+SKILL_ACQUISITION_PORT: PortSlot[SkillAcquisitionPort] = PortSlot(
+    "access_control.skill_acquisition",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.BROKER,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
 __all__ = [
     "EXECUTION_CONTROL_SERVICE_FACTORY_PORT",
     "HISTORY_CLEANUP_PORT",
@@ -149,4 +194,6 @@ __all__ = [
     "PeopleDirectoryLookupPort",
     "RUNTIME_RESTART_SERVICE_PORT",
     "RUNTIME_SETTINGS_SERVICE_PORT",
+    "SKILL_ACQUISITION_PORT",
+    "SkillAcquisitionPort",
 ]

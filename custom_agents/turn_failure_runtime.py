@@ -41,18 +41,13 @@ from strands.types.exceptions import EventLoopException, MaxTokensReachedExcepti
 
 from custom_agents.strands_parts import task_strands_messages
 from custom_agents._ports import CUSTODY_LOSS_PORT, RUNTIME_RECOVERY_PORT
-from custom_agents.task_terminalization_runtime import (
-    failure_reply_in_flight,
-    mark_requester_notified_best_effort,
-    mark_turn_finalized_best_effort,
-    run_fail_task,
-    valid_custody_token,
-)
+from custom_agents._ports import TASK_FAILURE_REPLY_PORT, TASK_TERMINALIZATION_PORT
+from storage.team_custody_rules import valid_custody_token
 from custom_agents._ports import CONVERSATION_FINALIZE_PORT
 from custom_agents.model_failover_runtime import ProviderFailoverRequeued
 from custom_agents.model_keys import tell_administrators_about_key_problem
-from custom_agents.pending_work_runtime import schedule_pending_work
-from custom_agents.objective_work_completion import ObjectiveWorkCompletionError
+from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
+from custom_messages.contracts.objective_errors import ObjectiveWorkCompletionError
 from ua_kernel.provider_errors import (
     ModelKeyError,
     ProviderConnectivityError,
@@ -60,7 +55,7 @@ from ua_kernel.provider_errors import (
     iter_exception_chain,
 )
 from custom_agents.provider_limits import ProviderLimitExhausted
-from custom_agents.task_wait_limit import TaskWaitLimitReached
+from ua_kernel.task_wait_limit import TaskWaitLimitReached
 from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 from ua_kernel.turn_errors import TurnActionRefused
 from custom_messages.enums import ProgressState
@@ -224,8 +219,8 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
             task_info.task = task_info.task.model_copy(update={"failure": error.failure})
 
         await agent.task_manager.operations_runtime.run(_record_provider_failure)
-    with failure_reply_in_flight(agent, task_id):
-        outcome = await run_fail_task(
+    with TASK_FAILURE_REPLY_PORT.require().failure_reply_in_flight(agent, task_id):
+        outcome = await TASK_TERMINALIZATION_PORT.require().run_fail_task(
             agent,
             task_id,
             runtime_error,
@@ -252,7 +247,7 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
             summary_generator=agent.stores.conversation_summary_generator,
         )
         await agent.notify_context_after_turn(task_info=task_info, task_status=ProgressState.FAILED.value)
-        await mark_turn_finalized_best_effort(
+        await TASK_FAILURE_REPLY_PORT.require().mark_turn_finalized_best_effort(
             agent,
             agent.task_manager,
             task_id,
@@ -262,7 +257,7 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
         await agent.send_task_error_response(
             failed_task, task_info.header, task_info.meta, runtime_error, custody_token=resolved_token
         )
-        await mark_requester_notified_best_effort(
+        await TASK_FAILURE_REPLY_PORT.require().mark_requester_notified_best_effort(
             agent,
             agent.task_manager,
             task_id,
@@ -337,7 +332,7 @@ async def release_orphaned_slot_when_idle(agent: Any) -> bool:
     released = await release_orphaned_parallel_tasks(agent) or released
     if released:
         # Queued work starts now, not when unrelated traffic next wakes the drain.
-        schedule_pending_work(agent)
+        PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
     return released
 
 

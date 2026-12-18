@@ -19,13 +19,11 @@ from custom_agents.delegated_work_runtime import (
     record_publication,
     record_publish_sequence,
 )
-from custom_agents.pending_work_runtime import wake_pending_work_after
-from custom_agents.schedule_installation import (
-    create_schedule_from_turn_action,
-    turn_action_install_request_id,
-)
-from custom_agents.task_runtime_state import TurnStartNotes
-from custom_agents.task_records import TaskInfo, task_answer_text
+from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
+from custom_agents._ports import SCHEDULE_CHANGES_RUNTIME_PORT
+from storage.schedule_change_types import turn_action_install_request_id
+from storage.task_runtime_state import TurnStartNotes
+from storage.task_records import TaskInfo, task_answer_text
 from custom_agents.worker_result_reports import is_worker_result_report, prepare_worker_result_report
 from ua_kernel.conversation_delivery_states import (
     DELIVERY_STATE_NOTIFICATION_QUEUED,
@@ -54,7 +52,7 @@ from custom_agents.structured_llm_messages import (
     TaskResponseAction,
     TurnAction,
 )
-from custom_agents.task_runtime_coordinator import RuntimeBatchInterrupted
+from ua_kernel.task_errors import RuntimeBatchInterrupted
 from ua_kernel.turn_errors import TurnActionRefused
 from custom_agents.answer_files_helpers import result_with_answer_files
 from access_catalog.tool_call_limits import compact_debug_preview as _compact_debug_preview
@@ -1092,7 +1090,7 @@ async def _schedule_turn_action_recovery(
         )
         # The retry is saved above; a timer wakes the retained drain at the
         # retry time, and shutdown cancels the timer.
-        wake_pending_work_after(self, retry_delay)
+        PENDING_WORK_RUNTIME_PORT.require().wake_pending_work_after(self, retry_delay)
         raise TurnActionRecoveryScheduled(
             f"Runtime action {action_id} scheduled automatic retry after {type(exc).__name__}: {exc}"
         ) from exc
@@ -1364,10 +1362,10 @@ async def _record_delegation_before_publish(
 async def _complete_escalation_task_for_mediation(agent: Any, task_id: str) -> None:
     """Complete a lead's synthetic worker-escalation task through ``run_complete_task`` (C14, C20)."""
 
-    from custom_agents.task_terminalization_runtime import run_complete_task
+    from custom_agents._ports import TASK_TERMINALIZATION_PORT
 
     timestamp = datetime.now(timezone.utc).isoformat()
-    outcome = await run_complete_task(
+    outcome = await TASK_TERMINALIZATION_PORT.require().run_complete_task(
         agent,
         task_id,
         timestamp,
@@ -2133,7 +2131,7 @@ async def _execute_turn_action_record(
         # through the schedule tools (owner and version checks). Tie the install
         # request_id to this durable outbox record so retries across restarts hit
         # its stored outcome without colliding with any other install (C51).
-        await create_schedule_from_turn_action(
+        await SCHEDULE_CHANGES_RUNTIME_PORT.require().create_schedule_from_turn_action(
             self,
             content,
             msg_header=incoming_header,

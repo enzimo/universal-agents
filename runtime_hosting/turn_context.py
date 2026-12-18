@@ -28,7 +28,8 @@ _TURN_SCOPED: list[tuple[contextvars.ContextVar[Any], Any]] = []
 def turn_scoped(variable: contextvars.ContextVar[_T], empty: _T) -> contextvars.ContextVar[_T]:
     """Register a variable that belongs to one turn; ``empty`` is its value outside any turn."""
 
-    _TURN_SCOPED.append((variable, empty))
+    if not any(existing is variable for existing, _ in _TURN_SCOPED):
+        _TURN_SCOPED.append((variable, empty))
     return variable
 
 

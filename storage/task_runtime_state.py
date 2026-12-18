@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from custom_messages.enums import ProgressState
 
 from custom_messages.contracts.runtime_snapshot_v3 import PlanStepTaskLink, RecoverablePauseRecord, RecoveryTaskLink, RuntimeMailboxEventRecord, TaskRuntimeLeaseRecord, TaskStateProjectionRecord, TaskTerminalizationRecord, TurnActionBatchRecord, TurnActionOutboxRecord
-from custom_agents.task_records import TaskInfo
+from storage.task_records import TaskInfo
 from custom_messages.contracts.task_v1 import TaskQuery
 
 

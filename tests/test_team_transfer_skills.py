@@ -48,7 +48,7 @@ SECTIONS = (SettingsSection(), ControlSection(), SkillsSection())
 def _install(layout: Any, name: str) -> Path:
     """A reviewed install as SkillInstallationService.apply leaves it (tree plus attestation)."""
 
-    from access_catalog.skill_repository import build_skill_tree_manifest
+    from access_catalog.skill_manifest import build_skill_tree_manifest
 
     skill = layout.installed_skills_dir / name
     (skill / "scripts").mkdir(parents=True)
@@ -225,7 +225,7 @@ def _installed_record_and_members(
     *,
     executable: set[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, bytes]]:
-    from access_catalog.skill_repository import build_skill_tree_manifest_from_files
+    from access_catalog.skill_manifest import build_skill_tree_manifest_from_files
 
     exec_paths = executable or set()
     manifest = build_skill_tree_manifest_from_files(files.items())
@@ -889,7 +889,7 @@ def test_plan_import_performs_no_filesystem_writes_anywhere(
 
     # Load every module planning uses first, and write no bytecode, so imports do not write.
     import custom_agents.skill_installation  # noqa: F401
-    import access_catalog.skill_repository  # noqa: F401
+    import access_catalog.skill_manifest  # noqa: F401
 
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
     good_record, good_members = _installed_record_and_members(
@@ -1161,7 +1161,7 @@ def test_reviewed_skill_with_a_case_differing_file_and_folder_transfers(tmp_path
     """A reviewed install holding ``Docs`` and ``docs/a.md`` (accepted by the installer) still transfers."""
 
     from custom_agents.skill_installation import verify_managed_skill_attestation_paths
-    from access_catalog.skill_repository import build_skill_tree_manifest
+    from access_catalog.skill_manifest import build_skill_tree_manifest
 
     probe = tmp_path / "case-probe"
     probe.mkdir()

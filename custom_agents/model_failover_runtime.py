@@ -23,7 +23,7 @@ from custom_agents._ports import MODEL_RUNTIME_REFRESH_PORT
 from custom_agents.model_keys import last_call_used_personal_key
 from custom_agents.person_model_runtime import person_model_active
 from ua_kernel.provider_errors import ModelKeyError, classify_provider_error, iter_exception_chain
-from custom_agents.runtime_paths import agent_layout
+from runtime_settings.runtime_paths import agent_layout
 from custom_agents._ports import TURN_CONTEXT_PORT
 from ua_kernel.model_request_options import (
     LITELLM_API_MODE_CHAT_COMPLETIONS,

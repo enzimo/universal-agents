@@ -77,7 +77,7 @@ from runtime_settings.requester_waits import (
     STEERING_RELEASE_APPLIED_EVENT,
     SYNTHETIC_REFUSAL_CLEAR_REASON,
 )
-from custom_agents.task_human_interaction_blockers import clear_stale_access_blocker
+from custom_agents._ports import TASK_HUMAN_BLOCKERS_PORT
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.replied_message_v1 import (
     RepliedMessage,
@@ -1270,7 +1270,7 @@ async def _clear_stale_access_blocker(agent: Any, task_id: str) -> None:
     manager = getattr(agent, "task_manager", None)
     if manager is None:
         return
-    await _run_tm_op(manager, functools.partial(clear_stale_access_blocker, manager), task_id)
+    await _run_tm_op(manager, functools.partial(TASK_HUMAN_BLOCKERS_PORT.require().clear_stale_access_blocker, manager), task_id)
 
 
 def _resolve_task_steering_hooks() -> tuple[
@@ -1439,7 +1439,7 @@ async def _apply_steer_release(
 ) -> str:
     """Apply a verified ``task.steer(release)``, waking any held worker and sending ``steering_seen`` (C04, C09)."""
 
-    from custom_agents.pending_work_runtime import schedule_pending_work
+    from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
     from custom_agents.worker_steering_hold import (
         get_worker_hold_registry,
         send_steering_seen_progress_best_effort,
@@ -1485,7 +1485,7 @@ async def _apply_steer_release(
         summary="Steering hold released",
         logger=logger,
     )
-    schedule_pending_work(agent)
+    PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
     return "release_recorded"
 
 
@@ -1542,7 +1542,7 @@ async def apply_protocol1_task_steer(
       ``UA1_BLOBS`` attachments, queues guidance, emits ``steering_seen``, and wakes work.
     """
 
-    from custom_agents.pending_work_runtime import schedule_pending_work
+    from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
     from custom_agents.worker_steering_hold import (
         get_worker_hold_registry,
         send_steering_seen_progress_best_effort,
@@ -1656,7 +1656,7 @@ async def apply_protocol1_task_steer(
     _saved, saved_keys = saved_proactive_guidance(task_info)
     if decoded.steer_id in seen or decoded.steer_id in saved_keys:
         if _clear_matching_hold():
-            schedule_pending_work(agent)
+            PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
         return "duplicate_guidance"
 
     try:
@@ -1696,9 +1696,9 @@ async def apply_protocol1_task_steer(
     # expose the prior holder's checkpoint for fetching from UA1_BLOBS.
     if is_reassignment_checkpoint_steer and decoded.attachments:
         try:
-            from custom_agents.pending_report_runtime import get_pending_report_runtime
+            from custom_agents._ports import PENDING_REPORT_RUNTIME_PORT
 
-            cp_runtime = get_pending_report_runtime(agent)
+            cp_runtime = PENDING_REPORT_RUNTIME_PORT.require().get_pending_report_runtime(agent)
             if cp_runtime is not None:
                 for raw_att in decoded.attachments:
                     if not isinstance(raw_att, Mapping):
@@ -1732,9 +1732,9 @@ async def apply_protocol1_task_steer(
     # C23 + C30: Mark any declared assumptions referenced by this guidance for dependent rework.
     # Best-effort so a transient storage error never aborts hold release or steering_seen confirmation.
     try:
-        from custom_agents.pending_report_runtime import mark_steering_corrected_assumptions
+        from custom_agents._ports import PENDING_REPORT_RUNTIME_PORT
 
-        mark_steering_corrected_assumptions(
+        PENDING_REPORT_RUNTIME_PORT.require().mark_steering_corrected_assumptions(
             agent,
             task_id=task_id,
             guidance_text=text,
@@ -1759,7 +1759,7 @@ async def apply_protocol1_task_steer(
         summary="Steering guidance received",
         logger=logger,
     )
-    schedule_pending_work(agent)
+    PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
     return "guidance_applied"
 
 
@@ -1998,15 +1998,11 @@ class Protocol1ControlCoordinator:
                         decoded.task_id,
                     )
                     if archived is None or _archived_is_cancelled(archived):
-                        from custom_agents.task_terminalization_runtime import (
-                            _in_flight_failure_replies,
-                            failure_reply_in_flight,
-                            mark_requester_notified_best_effort,
-                        )
+                        from custom_agents._ports import TASK_FAILURE_REPLY_PORT
 
-                        if decoded.task_id in _in_flight_failure_replies(agent):
+                        if decoded.task_id in TASK_FAILURE_REPLY_PORT.require().in_flight_failure_replies(agent):
                             return "already_stopped"
-                        with failure_reply_in_flight(agent, decoded.task_id):
+                        with TASK_FAILURE_REPLY_PORT.require().failure_reply_in_flight(agent, decoded.task_id):
                             sent = await send_compensating_cancelled_result(
                                 agent,
                                 row=row,
@@ -2025,7 +2021,7 @@ class Protocol1ControlCoordinator:
                                     decoded.task_id,
                                 )
                                 if current_info is not None:
-                                    await mark_requester_notified_best_effort(
+                                    await TASK_FAILURE_REPLY_PORT.require().mark_requester_notified_best_effort(
                                         agent,
                                         agent.task_manager,
                                         decoded.task_id,
@@ -2052,14 +2048,10 @@ class Protocol1ControlCoordinator:
                 if is_terminal:
                     sent = False
                     if _task_obj_is_cancelled(task_info):
-                        from custom_agents.task_terminalization_runtime import (
-                            _in_flight_failure_replies,
-                            failure_reply_in_flight,
-                            mark_requester_notified_best_effort,
-                        )
+                        from custom_agents._ports import TASK_FAILURE_REPLY_PORT
 
-                        if decoded.task_id not in _in_flight_failure_replies(agent):
-                            with failure_reply_in_flight(agent, decoded.task_id):
+                        if decoded.task_id not in TASK_FAILURE_REPLY_PORT.require().in_flight_failure_replies(agent):
+                            with TASK_FAILURE_REPLY_PORT.require().failure_reply_in_flight(agent, decoded.task_id):
                                 sent = await send_compensating_cancelled_result(
                                     agent,
                                     row=row,
@@ -2072,7 +2064,7 @@ class Protocol1ControlCoordinator:
                                     coordinator = agent.protocol1.custody_coordinator
                                     if coordinator is not None:
                                         coordinator.clear_unconfirmed_stop_reply(decoded.task_id)
-                                    await mark_requester_notified_best_effort(
+                                    await TASK_FAILURE_REPLY_PORT.require().mark_requester_notified_best_effort(
                                         agent,
                                         agent.task_manager,
                                         decoded.task_id,
@@ -2139,11 +2131,9 @@ class Protocol1ControlCoordinator:
                             if sent:
                                 if coordinator is not None:
                                     coordinator.clear_unconfirmed_stop_reply(decoded.task_id)
-                                from custom_agents.task_terminalization_runtime import (
-                                    mark_requester_notified_best_effort,
-                                )
+                                from custom_agents._ports import TASK_FAILURE_REPLY_PORT
 
-                                await mark_requester_notified_best_effort(
+                                await TASK_FAILURE_REPLY_PORT.require().mark_requester_notified_best_effort(
                                     agent,
                                     agent.task_manager,
                                     decoded.task_id,

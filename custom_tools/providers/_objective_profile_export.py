@@ -12,7 +12,7 @@ from typing import Any, Dict
 import yaml
 
 from access_control.ownership import PRIVATE_READ
-from custom_agents.runtime_paths import agent_layout
+from runtime_settings.runtime_paths import agent_layout
 from custom_messages.enums import RequesterType
 from custom_messages.records.objectives import ObjectiveWorkProfile
 from custom_tools.providers._runtime import (

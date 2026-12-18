@@ -44,7 +44,7 @@ from storage.schedule_permits import (
     effective_system_schedule_kind,
     is_system_managed_schedule,
 )
-from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
+from storage.schedule_ids import expected_scheduled_run_task_id
 from custom_agents.schedule_store import (
     ScheduleStore,
     claimed_occurrence_changed,

@@ -29,6 +29,7 @@ from urllib.parse import SplitResult, urlsplit
 
 import yaml
 
+from ua_kernel.agent_constants import MCP_SERVERS_TOOL_SET
 from ua_kernel.cli_argv import argv_from_params
 from access_catalog.cli_tables import (
     CliPolicy,
@@ -97,7 +98,6 @@ BROKER_HOOK_HANDOFF_TOOL_IDS: frozenset[str] = frozenset(
 )
 # Every installed MCP server's tool joins this set (declared in functions.yaml;
 # members hold it as a standard set, access_control.standard_grants).
-MCP_SERVERS_TOOL_SET = "mcp_servers"
 _ACTION_MODES = {"command_table", "http", "linked_tool"}
 # Settings that hold the address of a service the instance runs itself, and
 # the address used when the caller does not pass the configured one. Only the

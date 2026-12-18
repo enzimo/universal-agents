@@ -57,7 +57,8 @@ from custom_agents.agent_instantiation_service import (
     REASON_KIND_STARTUP_TIMEOUT,
     start_reason_kind,
 )
-from custom_agents.stuck_work import Recovery, StuckFinding, StuckMessage, report_stuck_work
+from custom_agents._ports import STUCK_WORK_RUNTIME_PORT
+from storage.stuck_work_types import Recovery, StuckFinding, StuckMessage
 from custom_agents.worker_pool_limits import worker_pool_repository
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
@@ -419,7 +420,7 @@ class WorkerPoolIncidents:
                     kind,
                 )
         await self._close_cleared()
-        await report_stuck_work(
+        await STUCK_WORK_RUNTIME_PORT.require().report_stuck_work(
             self.agent,
             RecurringPoolProblems(self.agent, self.settings),
             notice_after=timedelta(0),

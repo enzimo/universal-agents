@@ -15,10 +15,10 @@ if TYPE_CHECKING:
     from custom_agents.task_manager_plans import PlanCoordinator
     from custom_agents.task_manager_runtime_operations import RuntimeOperationsCoordinator
     from custom_agents.task_manager_runtime_snapshots import RuntimeSnapshotCoordinator
-    from custom_agents.task_runtime_state import ArchivedLineageCache, TaskLifecycleCallbackRegistry
+    from storage.task_runtime_state import ArchivedLineageCache, TaskLifecycleCallbackRegistry
 
-from custom_agents.task_manager_ports import run_task_archive_callbacks
-from custom_agents.task_records import TaskInfo
+from storage.task_manager_ports import run_task_archive_callbacks
+from storage.task_records import TaskInfo, TerminalizationOutcome
 from custom_agents.task_state_transitions import entry_written_by_this_task
 from custom_messages.contracts.runtime_snapshot_v3 import (
     TERMINALIZED_TASK_STATES,
@@ -92,16 +92,6 @@ class TerminalizationResult:
     failed_effects: tuple[TerminalEffect, ...] = ()
     awaiting_custody_timed_out: bool = False
     awaiting_custody_archive_meta: Optional[AwaitingCustodyArchiveMeta] = None
-
-
-@dataclass(frozen=True, slots=True)
-class TerminalizationOutcome:
-    """Result of a caller-side terminalization call or post-error recovery."""
-
-    terminalized: bool
-    archived: bool = False
-    custody_lost: bool = False
-    aar_batches: tuple[Any, ...] = ()
 
 
 def _lineage_archive_id_for_task(manager: Any, task_id: str) -> Optional[str]:

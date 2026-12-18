@@ -21,10 +21,8 @@ from custom_agents.agent_runtime_state import (
     AgentStoreRegistry,
     AgentTurnExecutionState,
 )
-from custom_agents.pending_work_runtime import (
-    AgentStopping,
-    close_pending_work,
-)
+from custom_agents.pending_work_runtime import close_pending_work
+from ua_kernel.task_errors import AgentStopping
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.agent_coroutine_runtime import run_agent_coroutine
 from tests.broker_access_support import forget_task_context_keys

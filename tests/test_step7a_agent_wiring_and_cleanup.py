@@ -1367,8 +1367,8 @@ async def test_c31_deferred_report_and_question_drain_zero_legacy_custody_and_ze
     monkeypatch.setattr(
         lead_bridge, "send_task_claimed", AsyncMock(side_effect=lambda **kw: outbound_claims.append(kw))
     )
-    monkeypatch.setattr("custom_agents.task_message_runtime.schedule_pending_work", lambda _a: None)
-    monkeypatch.setattr("custom_agents.task_message_runtime.check_queue_pressure", AsyncMock())
+    monkeypatch.setattr("custom_agents.pending_work_runtime.schedule_pending_work", lambda _a: None)
+    monkeypatch.setattr("custom_agents.task_queue_notifications.check_queue_pressure", AsyncMock())
     monkeypatch.setattr(
         "custom_agents.task_message_runtime.resolve_meta_identity_strict_async",
         AsyncMock(
@@ -1593,7 +1593,7 @@ async def test_c32_default_task_query_id_routing_and_worker_setup_question_refus
     )
     worker_agent._deferred_inbox = SimpleNamespace(admit_with_replay=_worker_admit)
     monkeypatch.setattr(type(worker_agent), "refresh_self_agent_state", AsyncMock())
-    monkeypatch.setattr("custom_agents.task_message_runtime.schedule_pending_work", lambda _a: None)
+    monkeypatch.setattr("custom_agents.pending_work_runtime.schedule_pending_work", lambda _a: None)
 
     worker_bridge = build_agent_protocol1_work_bridge(
         worker_agent, _make_host(w1_id), inbox_ready=lambda: True, on_admitted=lambda: None
@@ -1708,7 +1708,7 @@ async def test_c32_default_task_query_id_routing_and_worker_setup_question_refus
     async def _capture_resume(_agent: Any, task_info: Any, directive: str) -> None:
         resumed_calls.append((task_info.task.task_id, directive))
 
-    monkeypatch.setattr("custom_agents.task_message_runtime.resume_task_with_directive", _capture_resume)
+    monkeypatch.setattr("custom_agents.task_resume_runtime.resume_task_with_directive", _capture_resume)
     await handle_secure_credential_collection_result(
         worker_agent, translated.msg_content, translated.msg_header, translated.msg_meta
     )
@@ -1758,8 +1758,8 @@ async def test_c33_post_restart_decision43_pool_root_task_finalizes_via_get_turn
         worker1, _make_host(w1_id, js=_FakeJetStream()), inbox_ready=lambda: True, on_admitted=lambda: None
     )
     monkeypatch.setattr(bridge1, "send_task_claimed", AsyncMock())
-    monkeypatch.setattr("custom_agents.task_message_runtime.schedule_pending_work", lambda _a: None)
-    monkeypatch.setattr("custom_agents.task_message_runtime.check_queue_pressure", AsyncMock())
+    monkeypatch.setattr("custom_agents.pending_work_runtime.schedule_pending_work", lambda _a: None)
+    monkeypatch.setattr("custom_agents.task_queue_notifications.check_queue_pressure", AsyncMock())
 
     pool_root_id = "pool_root_c33"
     req_signed = sign_durable_frame(

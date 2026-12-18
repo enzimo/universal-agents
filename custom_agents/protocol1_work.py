@@ -7082,9 +7082,9 @@ async def _fail_expired_credential_form_request(
         if callable(admit):
             await admit(synthetic_envelope)
             if hasattr(owner_agent, "pending_work") and hasattr(owner_agent, "should_exit"):
-                from custom_agents.pending_work_runtime import schedule_pending_work
+                from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
 
-                schedule_pending_work(owner_agent)
+                PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(owner_agent)
             return
         handle_result = getattr(owner_agent, "handle_secure_credential_collection_result", None)
         if callable(handle_result):
@@ -7224,14 +7224,14 @@ async def _fail_expired_delegated_task_request(
             resume_parent = getattr(owner_agent, "resume_parent_task_if_ready", None)
             if callable(resume_parent):
                 if hasattr(owner_agent, "pending_work") and hasattr(owner_agent, "should_exit"):
-                    from custom_agents.pending_work_runtime import start_owned_task
+                    from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
 
                     async def _run_parent_resume() -> None:
                         result = resume_parent(parent_task_id)
                         if inspect.isawaitable(result):
                             await result
 
-                    start_owned_task(
+                    PENDING_WORK_RUNTIME_PORT.require().start_owned_task(
                         owner_agent,
                         _run_parent_resume,
                         name=f"expired-delegation-resume:{parent_task_id}",
@@ -7241,9 +7241,9 @@ async def _fail_expired_delegated_task_request(
                     if inspect.isawaitable(result):
                         await result
             elif hasattr(owner_agent, "pending_work") and hasattr(owner_agent, "should_exit"):
-                from custom_agents.pending_work_runtime import schedule_pending_work
+                from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
 
-                schedule_pending_work(owner_agent)
+                PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(owner_agent)
 
     try:
         await _run_on_owner_agent_loop(
@@ -8299,9 +8299,9 @@ async def _resolve_delegated_task_authority(
         ) or task.task_id
         permit_matches_schedule = not permit_schedule_id or permit_schedule_id == sched_id
         if is_owner_permit and sched_id and permit_matches_schedule and getattr(agent, "is_team_lead", False):
-            from custom_agents.scheduled_run_contexts import sign_owner_escalation_for_protocol1
+            from custom_agents._ports import SCHEDULED_RUN_CONTEXTS_PORT
 
-            signed_meta = await sign_owner_escalation_for_protocol1(
+            signed_meta = await SCHEDULED_RUN_CONTEXTS_PORT.require().sign_owner_escalation_for_protocol1(
                 agent,
                 meta,
                 schedule_id=sched_id,
@@ -9136,7 +9136,7 @@ def _derive_escalation_provenance_meta(
         schedule_store = agent.stores.schedule_store
         schedule = schedule_store.get_scheduled_message(sched_id) if schedule_store is not None else None
         if schedule is not None and gw_ctx.task_context is None and gw_ctx.schedule_run is None:
-            from custom_agents.schedule_permits import attach_run_permit
+            from custom_agents._ports import SCHEDULE_PERMITS_RUNTIME_PORT
             from custom_messages.contracts.routing_v1 import PERSON_GATEWAY_FIELDS
 
             stored_ctx = getattr(getattr(schedule, "payload_meta", None), "gateway_context", None)
@@ -9146,7 +9146,7 @@ def _derive_escalation_provenance_meta(
                 for field_name in PERSON_GATEWAY_FIELDS:
                     if getattr(gw_ctx, field_name, None) is None:
                         setattr(gw_ctx, field_name, getattr(stored_ctx, field_name, None))
-            attach_run_permit(
+            SCHEDULE_PERMITS_RUNTIME_PORT.require().attach_run_permit(
                 agent,
                 meta,
                 schedule_id=sched_id,
@@ -9299,12 +9299,10 @@ def build_agent_protocol1_work_bridge(
         return True
 
     async def _on_custody_confirmed(tid: str) -> None:
-        from custom_agents.task_terminalization_runtime import (
-            finish_terminal_task_after_custody_confirmed,
-        )
+        from custom_agents._ports import TASK_TERMINALIZATION_PORT
 
         deferred_pool_root_tasks.discard(tid)
-        finished_terminal = await finish_terminal_task_after_custody_confirmed(agent, tid)
+        finished_terminal = await TASK_TERMINALIZATION_PORT.require().finish_terminal_task_after_custody_confirmed(agent, tid)
         fail_stale = _resolve_fail_stale_after_confirm_handler()
         failed_stale = False if finished_terminal else await fail_stale(agent, tid)
         refresh = getattr(agent, "refresh_self_agent_state", None)
@@ -9315,9 +9313,9 @@ def build_agent_protocol1_work_bridge(
             on_admitted()
 
     async def _on_terminal_custody_lost(tid: str, outcome: str) -> bool:
-        from custom_agents.task_terminalization_runtime import finish_terminal_task_without_reply
+        from custom_agents._ports import TASK_TERMINALIZATION_PORT
 
-        return await finish_terminal_task_without_reply(agent, tid, outcome=outcome)
+        return await TASK_TERMINALIZATION_PORT.require().finish_terminal_task_without_reply(agent, tid, outcome=outcome)
 
     async def _on_late_terminal_custody_confirmed(
         task: Any,
@@ -9331,13 +9329,13 @@ def build_agent_protocol1_work_bridge(
 
         if terminal_state == ProgressState.CANCELLED:
             from custom_agents.control_runtime import send_task_cancel_response
-            from custom_agents.task_terminalization_runtime import mark_requester_notified_best_effort
+            from custom_agents._ports import TASK_FAILURE_REPLY_PORT
 
             await send_task_cancel_response(
                 agent, task, header, meta, reason, custody_token=custody_token
             )
             control_coordinator.record_task_stopped(task.task_id, response_sent=True)
-            await mark_requester_notified_best_effort(
+            await TASK_FAILURE_REPLY_PORT.require().mark_requester_notified_best_effort(
                 agent,
                 agent.task_manager,
                 task.task_id,
@@ -9362,9 +9360,9 @@ def build_agent_protocol1_work_bridge(
             await _send_compensating_handback(task.task_id, reply_target, reply_id, custody_token)
 
     async def _on_terminal_result_task_closed(tid: str, refused_message_id: Optional[str]) -> bool:
-        from custom_agents.task_terminalization_runtime import handle_terminal_reply_task_closed
+        from custom_agents._ports import TASK_TERMINALIZATION_PORT
 
-        return await handle_terminal_reply_task_closed(
+        return await TASK_TERMINALIZATION_PORT.require().handle_terminal_reply_task_closed(
             agent, tid, refused_message_id=refused_message_id
         )
 
@@ -9380,9 +9378,9 @@ def build_agent_protocol1_work_bridge(
         deferred_pool_root_tasks.discard(tid)
         # Decision 51 / C39: Drop held outward actions on this holder's WorkLedger as soon as
         # custody moves away so at most one outward effect can occur.
-        from custom_agents.pending_report_runtime import drop_held_actions_for_custody_loss
+        from custom_agents._ports import PENDING_REPORT_RUNTIME_PORT
 
-        drop_held_actions_for_custody_loss(agent, tid, reason=reason)
+        PENDING_REPORT_RUNTIME_PORT.require().drop_held_actions_for_custody_loss(agent, tid, reason=reason)
         refresh = getattr(agent, "refresh_self_agent_state", None)
         if callable(refresh):
             should_exit = agent.should_exit
@@ -10058,7 +10056,7 @@ def build_agent_protocol1_work_bridge(
                 logger=agent_logger,
             )
         except DeliveryRefused:
-            from custom_agents.pending_report_runtime import resolve_cutoff_waiting_settings
+            from custom_agents._ports import PENDING_REPORT_RUNTIME_PORT
             from custom_agents.protocol1_late_work import handle_requester_late_work_arrival
 
             late_decision = await asyncio.to_thread(
@@ -10074,7 +10072,7 @@ def build_agent_protocol1_work_bridge(
                 receiver_agent_id=agent_id,
                 receiver_is_lead=is_lead,
                 now=clock(),
-                unreachable_overdue_seconds=resolve_cutoff_waiting_settings(agent)[0],
+                unreachable_overdue_seconds=PENDING_REPORT_RUNTIME_PORT.require().resolve_cutoff_waiting_settings(agent)[0],
                 logger=agent_logger,
             )
             if late_decision.action == "refuse_not_holder":
@@ -10245,11 +10243,9 @@ def build_agent_protocol1_work_bridge(
                 custody_repo=team_custody_repo,
             )
         if root_already_closed_by_da and owner_root_tid:
-            from custom_agents.task_terminalization_runtime import (
-                silent_complete_root_for_decision_ahead,
-            )
+            from custom_agents._ports import TASK_TERMINALIZATION_PORT
 
-            await silent_complete_root_for_decision_ahead(
+            await TASK_TERMINALIZATION_PORT.require().silent_complete_root_for_decision_ahead(
                 agent,
                 root_task_id=owner_root_tid,
                 now_iso=clock().isoformat(),
@@ -10492,7 +10488,7 @@ def build_agent_protocol1_work_bridge(
         except DeliveryRefused:
             if require_lead and not is_lead:
                 raise
-            from custom_agents.pending_report_runtime import resolve_cutoff_waiting_settings
+            from custom_agents._ports import PENDING_REPORT_RUNTIME_PORT
             from custom_agents.protocol1_late_work import handle_requester_late_work_arrival
 
             late_decision = await asyncio.to_thread(
@@ -10507,7 +10503,7 @@ def build_agent_protocol1_work_bridge(
                 receiver_agent_id=agent_id,
                 receiver_is_lead=is_lead,
                 now=clock(),
-                unreachable_overdue_seconds=resolve_cutoff_waiting_settings(agent)[0],
+                unreachable_overdue_seconds=PENDING_REPORT_RUNTIME_PORT.require().resolve_cutoff_waiting_settings(agent)[0],
                 logger=agent_logger,
             )
             if late_decision.action == "refuse_not_holder":
@@ -11055,9 +11051,7 @@ def build_agent_protocol1_work_bridge(
         replay_admission: ReplayAdmission,
         taken_over_from_agent_id: Optional[str] = None,
     ) -> ReplayStatus:
-        from custom_agents.task_terminalization_runtime import (
-            silent_complete_root_for_decision_ahead,
-        )
+        from custom_agents._ports import TASK_TERMINALIZATION_PORT
 
         status: ReplayStatus = await control_coordinator.handle_ledger_fact(
             agent,
@@ -11065,7 +11059,7 @@ def build_agent_protocol1_work_bridge(
             verified=verified,
             replay_admission=replay_admission,
             taken_over_from_agent_id=taken_over_from_agent_id,
-            on_decision_ahead_root_closed=lambda root_tid: silent_complete_root_for_decision_ahead(
+            on_decision_ahead_root_closed=lambda root_tid: TASK_TERMINALIZATION_PORT.require().silent_complete_root_for_decision_ahead(
                 agent,
                 root_task_id=root_tid,
                 now_iso=clock().isoformat(),

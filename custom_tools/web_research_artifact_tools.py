@@ -8,7 +8,7 @@ through the agent file library (``custom_tools.file_access``), which never
 follows a link.
 
 Result folders are deleted after the team's retention period
-(``tool_policy.output_retention_days``, ``custom_agents.output_retention``).
+(``tool_policy.output_retention_days``, ``custom_agents.saved_output_retention``).
 Their names start with the UTC time they were written, so inspecting a file of
 a result whose folder is gone and was written before the period answers that
 it was deleted under the retention policy, with ``retryable: false``.
@@ -27,7 +27,7 @@ from urllib.parse import urljoin
 
 from strands import tool
 
-from custom_agents.output_retention import (
+from custom_agents.saved_output_retention import (
     DELETED_OUTPUT_REASON,
     deleted_by_retention,
     deleted_output_note,

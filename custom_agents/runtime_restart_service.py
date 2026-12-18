@@ -97,8 +97,8 @@ from custom_messages.contracts.runtime_v1 import (
     RUNTIME_RESTART_SCOPES,
     TEAM_ARCHITECT_AGENT_TYPE,
 )
-from custom_agents.runtime_paths import resolve_runtime_instance_root
-from access_catalog.skill_repository import verify_sha256
+from runtime_settings.runtime_paths import resolve_runtime_instance_root
+from access_catalog.skill_manifest import verify_sha256
 from id_generation import new_id
 from ua_kernel.instance_layout import InstanceLayout
 

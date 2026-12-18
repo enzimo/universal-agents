@@ -48,7 +48,7 @@ from custom_messages.contracts.runtime_v1 import (
     TEAM_ARCHITECT_AGENT_TYPE,
 )
 from custom_agents._ports import GENERATED_AGENT_PROVISIONING_PORT
-from custom_messages.contracts.generated_agent_v1 import (
+from custom_agents.team_composition import (
     GENERATED_AGENT_TEMPLATE_NAME,
     MAX_GENERATED_DEFAULT_TOOLS,
     GeneratedAgentProvisioningRecordV1,
@@ -62,7 +62,7 @@ from custom_agents.team_composition import (
     validate_agent_type_name,
     write_generated_agent_bundle,
 )
-from custom_messages.contracts.generated_agent_v1 import validate_stored_agent_type_name
+from custom_agents.team_composition import validate_stored_agent_type_name
 from id_generation import new_id, new_id_suffix, operational_id
 
 

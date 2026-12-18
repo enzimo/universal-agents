@@ -602,7 +602,7 @@ async def test_a_draining_agents_scheduler_pass_still_runs_setup_run_recovery(mo
     async def nothing(_agent):
         return None
 
-    monkeypatch.setattr(scheduled_runtime, "resume_ended_setup_runs", recover)
+    monkeypatch.setattr("custom_agents.tool_setup_run_runtime.resume_ended_setup_runs", recover)
     monkeypatch.setattr(scheduled_runtime, "resume_decided_access_waits", nothing)
     monkeypatch.setattr(scheduled_runtime, "take_over_orphaned_work", nothing)
     monkeypatch.setattr(scheduled_runtime, "report_stuck_tasks", nothing)
@@ -2050,7 +2050,7 @@ async def test_c24_recovery_does_not_rebind_request_when_custody_lost_before_reb
         return custody_calls["n"] == 1
 
     monkeypatch.setattr(tool_setup_run_runtime, "holds_task_custody", _custody_lost_mid_recovery)
-    monkeypatch.setattr(access_runtime, "holds_task_custody", _custody_lost_mid_recovery)
+    monkeypatch.setattr("custom_agents.task_custody.holds_task_custody", _custody_lost_mid_recovery)
 
     await tool_setup_run_runtime.resume_ended_setup_runs(lead2, now=PASS, at_start=True)
     assert custody_calls["n"] >= 2

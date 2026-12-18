@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Any, Optional
+
+from custom_messages.contracts.task_v1 import Task, TaskQuery
 
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.ids import AGENT_TYPE
@@ -83,12 +85,30 @@ def record_busy_reply(details: Mapping[str, Any], message: str) -> Optional[dict
     return reply
 
 
+def task_response_root_task_id(
+    resolve_root: Callable[[Optional[str]], Optional[str]], task: Task
+) -> Optional[str]:
+    """Resolve the root task id for a completed/failed task response."""
+
+    return resolve_root(task.parent_task_id or task.task_id)
+
+
+def task_query_response_root_task_id(
+    resolve_root: Callable[[Optional[str]], Optional[str]], query: TaskQuery
+) -> Optional[str]:
+    """Resolve the root task id for a task-query response."""
+
+    return resolve_root(query.parent_task_id)
+
+
 __all__ = [
     "AGENT_TYPE_RE",
     "DEFAULT_EMPTY_MESSAGE_FALLBACK",
     "RECORD_ID_RE",
     "message_reply",
     "record_busy_reply",
+    "task_query_response_root_task_id",
+    "task_response_root_task_id",
     "valid_agent_id",
     "valid_agent_type",
     "valid_record_id",

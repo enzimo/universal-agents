@@ -23,13 +23,8 @@ from custom_agents.agent_runtime_state import (
     AgentStoreRegistry,
 )
 from custom_agents.schedule_store import ScheduleStore
-from custom_agents.stale_schedules import (
-    ScheduleFacts,
-    StaleCheckInputs,
-    check_schedules,
-    check_stale_schedules,
-    classify,
-)
+from custom_agents.stale_schedules import StaleCheckInputs, check_schedules, check_stale_schedules, classify
+from storage.stuck_work_types import ScheduleFacts
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import (
     AccessNoticeKind,

@@ -21,7 +21,7 @@ from custom_agents.agent_runtime_state import (
 from custom_agents.deferred_message_runtime import DeferredMessageInbox
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_manager import TaskManager
-from custom_agents.task_runtime_state import (
+from storage.task_runtime_state import (
     ArchivedLineageCache,
     TaskLifecycleCallbackRegistry,
 )

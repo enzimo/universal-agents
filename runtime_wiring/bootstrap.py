@@ -33,6 +33,10 @@ from runtime_wiring.protocol1_hooks import (
     PROTOCOL1_HOOK_PORT_SLOTS,
     wire_protocol1_hook_ports,
 )
+from runtime_wiring.task_runtime import (
+    TASK_RUNTIME_PORT_SLOTS,
+    wire_task_runtime_ports,
+)
 from runtime_wiring.team_services_ports import (
     TEAM_SERVICES_PORT_SLOTS,
     bind_team_services_ports,
@@ -49,6 +53,7 @@ ALL_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
     *AGENT_SERVICES_PORT_SLOTS,
     *AGENT_TOOLS_RUNTIME_PORT_SLOTS,
     *AGENT_COORDINATION_PORT_SLOTS,
+    *TASK_RUNTIME_PORT_SLOTS,
     *TEAM_SERVICES_PORT_SLOTS,
 )
 
@@ -89,6 +94,7 @@ def _wire_common_ports() -> None:
     wire_agent_services_ports()
     wire_agent_tools_runtime_ports()
     wire_agent_coordination_ports()
+    wire_task_runtime_ports()
     bind_team_services_ports()
 
 

@@ -60,7 +60,7 @@ from custom_agents.task_human_interaction_blockers import (
 )
 from runtime_settings.task_blocker_rules import ACCESS_REQUEST_BLOCKER
 from custom_agents.task_manager import TaskManager
-from custom_agents.task_runtime_state import TurnStartNotes, release_turn_start_notes
+from storage.task_runtime_state import TurnStartNotes, release_turn_start_notes
 from custom_agents.task_steering_runtime import send_interrupt_request_for_result
 from custom_agents.tool_setup_run_runtime import run_repository
 from custom_messages.contracts.access_v2 import (

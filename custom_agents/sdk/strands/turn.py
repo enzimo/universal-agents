@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from custom_agents.turn_failure_runtime import UnroutableTaskInterruptError
-from custom_agents.task_wait_limit import TaskWaitLimitReached
+from ua_kernel.task_wait_limit import TaskWaitLimitReached
 from ua_kernel.turn_errors import TurnActionRefused
 from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 
@@ -19,7 +19,7 @@ from uuid import uuid4
 from strands import Agent
 from custom_agents.context_engine import ContextEngine
 from custom_agents.model_turn import TurnDecisionOutcome
-from custom_agents.task_operation_runtime import TaskOperationRuntime
+from custom_agents._task_runtime_ports import TaskOperationRuntimeHandle
 from custom_agents.sdk.strands.turn_tool_stop import (
     TURN_CANCELLED_REASON,
     invoke_with_tool_stop,
@@ -27,7 +27,7 @@ from custom_agents.sdk.strands.turn_tool_stop import (
 )
 from custom_agents.sdk.strands.paused_tool_calls import call_paused
 from custom_agents.strands_parts import mark_paused
-from custom_agents.task_runtime_state import TurnStartNotes
+from storage.task_runtime_state import TurnStartNotes
 from custom_agents.sdk.strands.turn_ports import (
     TurnRuntimeSettings,
     TurnRuntimeEffects,
@@ -138,7 +138,7 @@ from custom_agents.turn_work_notes import (
 async def _apply_objective_work_invocation_limits(
     *,
     coordinator: Any,
-    runtime: TaskOperationRuntime,
+    runtime: TaskOperationRuntimeHandle,
     session: Any,
     invoke_kwargs: dict[str, Any],
     runtime_instruction_parts: list[str],
@@ -192,7 +192,7 @@ def _missing_skills_reason(missing_skills: list[str]) -> str:
 
 
 async def _saved_work_checkpoint(
-    *, coordinator: Any, runtime: TaskOperationRuntime, session: Any
+    *, coordinator: Any, runtime: TaskOperationRuntimeHandle, session: Any
 ) -> Any:
     """The checkpoint the work session already points to, if it has one."""
 
@@ -239,7 +239,7 @@ async def _finalize_objective_work_invocation(
     model: Agent,
     logger: logging.Logger,
     coordinator: Any,
-    runtime: TaskOperationRuntime,
+    runtime: TaskOperationRuntimeHandle,
     session: Any,
     result: Any,
     invocation_started: float,

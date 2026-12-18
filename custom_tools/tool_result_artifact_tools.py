@@ -1,7 +1,7 @@
 """Bounded inspection tools for offloaded tool-result artifacts.
 
 Saved tool results are deleted after the team's retention period
-(``tool_policy.output_retention_days``, ``custom_agents.output_retention``).
+(``tool_policy.output_retention_days``, ``custom_agents.saved_output_retention``).
 A result folder's name starts with the UTC time it was written, so a request
 for a result whose folder is gone and was written before the period gets a
 plain answer that it was deleted under the retention policy, with
@@ -25,7 +25,7 @@ from typing import Any, Dict, Optional
 
 from strands import tool
 
-from custom_agents.output_retention import (
+from custom_agents.saved_output_retention import (
     DELETED_OUTPUT_REASON,
     deleted_by_retention,
     deleted_output_note,

@@ -18,7 +18,7 @@ from typing import Any, Mapping
 
 from pydantic import ValidationError
 
-from custom_messages.contracts.generated_agent_v1 import (
+from custom_agents.team_composition import (
     GeneratedAgentProvisioningRecordV1,
 )
 from ua_kernel.atomic_io import sha256_bytes

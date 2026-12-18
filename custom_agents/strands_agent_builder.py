@@ -16,7 +16,7 @@ from __future__ import annotations
 import inspect
 from typing import Any, Dict, Optional
 
-from custom_agents.runtime_paths import agent_layout
+from runtime_settings.runtime_paths import agent_layout
 from custom_agents.context_debug_dump import register_context_debug_model_observer
 from custom_agents.person_model_runtime import PersonModelHook
 from custom_agents.protocol1_reconnect_barrier import ReconnectControlBarrierPlugin

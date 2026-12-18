@@ -15,7 +15,7 @@ import pytest
 
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.local_schedule_policy import local_schedule_service_id
-from custom_agents.schedule_execution_identity import execution_digest
+from access_control.schedule_execution_identity import execution_digest
 from storage.schedule_permits import (
     ScheduleMutationAuthorityMode,
     build_schedule_mutation_permit,

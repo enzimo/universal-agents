@@ -49,8 +49,9 @@ from custom_messages.contracts.runtime_v1 import (
 from custom_messages.contracts.common_v1 import (
     utc_now,
 )
-from custom_agents.runtime_paths import resolve_runtime_instance_root
-from access_catalog.skill_repository import (
+from runtime_settings.runtime_paths import resolve_runtime_instance_root
+from access_control._ports import SKILL_ACQUISITION_PORT
+from access_catalog.skill_manifest import (
     DEFAULT_SAFE_MAX_SCORE,
     MAX_REPOSITORY_BYTES,
     SCANNER_TIMEOUT_SECONDS,
@@ -58,11 +59,9 @@ from access_catalog.skill_repository import (
     SkillSelectionRequired,
     SkillTreeManifest,
     build_skill_tree_manifest,
-    clone_public_github_repository,
     copy_skill_to_quarantine,
     discover_skill_candidates,
     read_skill_name,
-    scan_skill_with_skillspector,
     select_skill_candidate,
     verify_sha256,
 )
@@ -488,7 +487,7 @@ class SkillInstallationService:
         artifact = quarantine / "artifact"
         quarantine.mkdir(mode=0o700)
         try:
-            commit_sha = clone_public_github_repository(
+            commit_sha = SKILL_ACQUISITION_PORT.require().clone_public_github_repository(
                 canonical_url,
                 checkout,
                 max_repository_bytes=settings.max_repository_bytes,
@@ -529,7 +528,7 @@ class SkillInstallationService:
                 raise ValueError(
                     f"Managed skill destination already exists: {destination}"
                 )
-            scan = scan_skill_with_skillspector(
+            scan = SKILL_ACQUISITION_PORT.require().scan_skill_with_skillspector(
                 artifact,
                 scanner_executable=settings.scanner_executable,
                 safe_max_score=settings.safe_max_score,
@@ -642,7 +641,7 @@ class SkillInstallationService:
             replaced_digest, changes = self._draft_replacement(
                 name, paths, destination, manifest, replace_existing=replace_existing
             )
-            scan = scan_skill_with_skillspector(
+            scan = SKILL_ACQUISITION_PORT.require().scan_skill_with_skillspector(
                 artifact,
                 scanner_executable=settings.scanner_executable,
                 safe_max_score=settings.safe_max_score,

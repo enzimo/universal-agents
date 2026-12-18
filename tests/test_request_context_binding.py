@@ -59,10 +59,8 @@ from custom_agents.protocol1_work import (
     TaskRequestBindingError,
     decode_task_request_envelope,
 )
-from custom_agents.schedule_occurrences import (
-    expected_scheduled_run_task_id,
-    prepare_occurrence,
-)
+from custom_agents.schedule_occurrences import prepare_occurrence
+from storage.schedule_ids import expected_scheduled_run_task_id
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_manager import TaskManager
@@ -165,7 +163,7 @@ DREF_2 = "dr_0123456789abcdef0124"
 def _reset_keys_and_scheduler(monkeypatch: pytest.MonkeyPatch):
     forget_task_context_keys()
     use_broker_authority_verifier()
-    monkeypatch.setattr(task_message_runtime, "schedule_pending_work", lambda _agent: None)
+    monkeypatch.setattr("custom_agents.pending_work_runtime.schedule_pending_work", lambda _agent: None)
     yield
     forget_task_context_keys()
 
@@ -2495,8 +2493,7 @@ async def test_expected_scheduled_run_task_id_matches_every_firing_path(
 
     monkeypatch.setattr(p1_work, "send_agent_outbound", _fake_send)
     monkeypatch.setattr(
-        internal_improvement_runtime,
-        "sign_system_run_async",
+        "custom_agents.scheduled_run_contexts.sign_system_run_async",
         AsyncMock(return_value=True),
     )
     lead.named_agent_type_queue_map = {"InternalImprovementAgent": f"{TEAM}_InternalImprovementAgent"}
@@ -2541,6 +2538,7 @@ def test_expected_scheduled_run_task_id_callers_raise_without_fallback(
     import custom_agents.schedule_occurrences as occ_mod
 
     monkeypatch.setattr(occ_mod, "expected_scheduled_run_task_id", lambda *_a, **_kw: None)
+    monkeypatch.setattr("storage.schedule_ids.expected_scheduled_run_task_id", lambda *_a, **_kw: None)
     with pytest.raises(ValueError, match="sched_c14"):
         prepare_occurrence(worker, worker_sched, "claim_1")
 

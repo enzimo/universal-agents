@@ -81,7 +81,7 @@ holders rather than private fields on the facade classes:
   `worker_pool_state` (`AgentWorkerPoolState`), and `runtime_housekeeping`
   (`AgentRuntimeHousekeepingState`), excluded from `repr()` and `model_dump()`
   so logs and serialized payloads never leak clients or stores.
-- `TaskManager` (`custom_agents.task_runtime_state`): `lifecycle_callbacks`
+- `TaskManager` (`storage.task_runtime_state`): `lifecycle_callbacks`
   (`TaskLifecycleCallbackRegistry`, isolating callback errors across archive,
   custody-confirmed, terminal, and release hooks) and `archived_lineage`
   (`ArchivedLineageCache`, an in-process bounded cache that survives snapshot
@@ -797,7 +797,7 @@ How the lanes run, and what they share (`custom_agents.execution_lanes_runtime`)
   before a backoff delay (5 s doubling to 300 s), since its work stays waiting.
 - Background work (the queue drain, the lane pass and its workers, delayed
   wake-ups) starts without the values of the turn that started it
-  (`ua_kernel.turn_context`): its task binding, lane, person's summary
+  (`runtime_hosting.turn_context`): its task binding, lane, person's summary
   model and model keys.
 - What is about the agent, not one Strands agent, is shared by all of them:
   MCP servers that failed to load (`custom_agents.mcp_server_tools.ServerFailures`,
@@ -884,7 +884,7 @@ with what a team-written agent definition declares
 (`custom_agents.schedule_definition_identity`): code releases never pause a
 schedule, while an edited team definition pauses it until the owner reviews the
 differences and TeamLead re-saves. A schedule's saved fingerprint
-(`custom_agents.schedule_execution_identity`) covers its task, owner, target and
+(`access_control.schedule_execution_identity`) covers its task, owner, target and
 delivery but not its run notes, which runs write themselves; paths that change a
 schedule with the authority a re-save needs (the owner's own edit, an approved
 change, the gateway moving a maintenance schedule to the person's current chat)
@@ -1602,7 +1602,7 @@ knowledge base), plus task history:
   from executable metadata without assigning an owner or rewriting the row.
 - Task history and execution digests store progress, delegation, failures, and
   recovery decisions. A task record belongs to the person its task verifiably
-  works for (`owner_person_id` in `custom_agents/task_records.py`), decided
+  works for (`owner_person_id` in `storage/task_records.py`), decided
   once when the task is admitted from its signed context or schedule run
   identity and kept in the runtime snapshot; work for no person has no owner.
   Subtasks and the plan step, recovery and Objective tasks the manager makes
@@ -2041,7 +2041,7 @@ fallback paths are logged rather than hidden.
 
 Task-scoped records (resume notes, pause records, tool-call overrides, blockers,
 Plan and Objective links, outbox and mailbox records) have one owner:
-`TASK_SCOPED_FIELDS` in `custom_agents/task_runtime_state.py` names the tasks
+`TASK_SCOPED_FIELDS` in `storage/task_runtime_state.py` names the tasks
 each entry belongs to. Removing a task forgets its entries through that table,
 also when a task leaves without ending (a lease-loss handback), and restore
 keeps a saved entry by the same rule, taking a task's entries only from the
@@ -2139,7 +2139,7 @@ A turn reads the note left for its task's next turn (an access decision, a
 delegation decision, a restart notice) and the requester's partial tool-call
 limit when it starts. They are released when the turn's decision is recorded,
 in the same save as its outbox batch (`TurnStartNotes` in
-`custom_agents/task_runtime_state.py`); a result saved outside the outbox (a
+`storage/task_runtime_state.py`); a result saved outside the outbox (a
 budget pause, a work-session yield) releases them when the turn returns. A turn
 that pauses for an approval keeps them until the resumed turn's decision is
 recorded. A cancel, failover or failure before the decision is recorded keeps
@@ -2171,7 +2171,7 @@ Copied child history stays available as history, but does not count as the
 parent's own work notes or waits.
 
 As a backstop, one task may send something out and wait for it at most five
-times (`MAX_WAITS_PER_TASK` in `custom_agents/task_wait_limit.py`): a
+times (`MAX_WAITS_PER_TASK` in `ua_kernel/task_wait_limit.py`): a
 delegation, an escalation, a question or a credential form. A turn that would
 start a sixth wait is refused before it sends anything, and the task fails with
 a plain explanation; for a scheduled run the person also gets a chat message.
@@ -2564,11 +2564,11 @@ internal-improvement maintenance schedule fires, trusted code in the manager
 deletes files there older than `tool_policy.scratch_retention_days` (21 by
 default, 0 turns it off) from every person's and the agents' `scratch/`,
 walking folders without following links, and gives InternalImprovementAgent
-the counts (`custom_agents/scratch_retention.py`).
+the counts (`storage/scratch_retention.py`).
 
 In the same step it deletes saved tool outputs written longer ago than
 `tool_policy.output_retention_days` (90 by default, 0 turns it off;
-`custom_agents/output_retention.py`). One period covers four kinds, all
+`custom_agents/saved_output_retention.py`). One period covers four kinds, all
 copies of what a tool returned that the tool can produce again: oversized tool
 results in `state/tool_results/` (a folder per result, `manifest.json`
 deleted first), long tool output offloaded from conversations (each
@@ -6238,7 +6238,7 @@ folder with `manifest.json` naming its agent, team and task, because
 `inspect_tool_result_artifact` is the only way an agent reads it back.
 Saved results, research results and offloaded conversation outputs are
 deleted after `tool_policy.output_retention_days`
-(`custom_agents/output_retention.py`). Their readers never retry or make up a
+(`custom_agents/saved_output_retention.py`). Their readers never retry or make up a
 deleted one, and call an output deleted only when the retention deleted it:
 the two inspection tools answer `deleted_by_retention` with `retryable: false`
 and a plain note when the result folder's name dates it before the period and
@@ -7998,7 +7998,7 @@ finish-import | export-requested`; guide: `user_docs_source/team-transfer.md`).
   names to a single folder name and file paths to relative paths inside their
   skill, and verifies reviewed installs in memory against their attested tree
   digest without writing or deleting on disk
-  (`access_catalog.skill_repository.build_skill_tree_manifest_from_files`,
+  (`access_catalog.skill_manifest.build_skill_tree_manifest_from_files`,
   `custom_agents.skill_installation.verify_managed_skill_attestation_digest`).
   These checks run before the unfinished-import marker is written. During apply,
   after the marker is written, each skill is staged and checked in a sibling

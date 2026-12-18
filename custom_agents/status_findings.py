@@ -15,7 +15,7 @@ from typing import Any
 
 from custom_agents._ports import MCP_SERVER_LOADER_PORT
 from ua_kernel.mcp_contracts import LoadFailure
-from custom_agents.stale_schedules import administrator_findings
+from custom_agents._ports import STALE_SCHEDULES_PORT
 from custom_messages.contracts.status_v1 import StatusFindingV1, StatusSeverity
 
 logger = logging.getLogger(__name__)
@@ -129,7 +129,7 @@ def _mcp_servers(agent: Any, agent_type: str) -> list[StatusFindingV1]:
 def _stale_schedules(agent: Any, agent_type: str) -> list[StatusFindingV1]:
     """Schedules the latest maintenance check left for administrators (only the agent that ran it has any)."""
 
-    findings = administrator_findings(str(getattr(agent, "team_id", "") or ""))
+    findings = STALE_SCHEDULES_PORT.require().administrator_findings(str(getattr(agent, "team_id", "") or ""))
     if not findings or not bool(getattr(agent, "is_team_lead", False)):
         return []
     return [
@@ -148,11 +148,11 @@ def _output_retention_overdue(agent: Any, agent_type: str) -> list[StatusFinding
     """The saved tool output cleanup has not succeeded for two days (only the team lead runs it).
 
     It runs before each internal-improvement maintenance run and records
-    each run (``custom_agents.output_retention.write_run_record``); a schedule
+    each run (``custom_agents.saved_output_retention.write_run_record``); a schedule
     that is off or paused, or a cleanup that keeps failing, shows here.
     """
 
-    from custom_agents.output_retention import RETENTION_SETTING, overdue_since, read_run_record, retention_days_of
+    from custom_agents.saved_output_retention import RETENTION_SETTING, overdue_since, read_run_record, retention_days_of
     from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
     if not bool(getattr(agent, "is_team_lead", False)):
@@ -190,10 +190,10 @@ def _output_retention_grace(agent: Any, agent_type: str) -> list[StatusFindingV1
     """During the grace period: when deletion starts and what the latest dry run found.
 
     Shown while the latest run was a dry run; it clears with the first run
-    that deletes (``custom_agents.output_retention.remove_old_outputs_and_record``).
+    that deletes (``custom_agents.saved_output_retention.remove_old_outputs_and_record``).
     """
 
-    from custom_agents.output_retention import read_run_record, retention_days_of, size_text
+    from custom_agents.saved_output_retention import read_run_record, retention_days_of, size_text
     from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
     if not bool(getattr(agent, "is_team_lead", False)) or retention_days_of(agent) <= 0:

@@ -1,4 +1,4 @@
-from custom_agents.task_runtime_state import (
+from storage.task_runtime_state import (
     ArchivedLineageCache,
     ExecutionRuntimeState,
     ObjectiveRuntimeState,
@@ -16,7 +16,8 @@ from custom_agents.task_state_transitions import (
     build_task_history_entry,
     mark_terminal_tracking_effect,
 )
-from custom_agents.task_manager_ports import (
+from storage.team_custody_rules import derive_protocol1_custody_confirmation_from_row
+from storage.task_manager_ports import (
     AfterActionReportCoordinatorOperations,
     PlanCoordinatorOperations,
     RuntimeOperationsCoordinatorOperations,
@@ -65,7 +66,7 @@ from custom_agents.task_manager_terminalization import TaskManagerTerminalizatio
 from custom_messages.contracts.runtime_snapshot_v3 import (
     RecoverablePauseRecord,
 )
-from custom_agents.task_records import TaskInfo
+from storage.task_records import TaskInfo
 from custom_agents.turn_work_notes import note_summary, render_earlier_turn_work, turn_work_notes
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import (
@@ -3137,23 +3138,6 @@ def confirm_protocol1_custody(
     if clear_awaiting and was_awaiting:
         run_task_custody_confirmed_callbacks(task_manager, task_id)
     return True
-
-
-def derive_protocol1_custody_confirmation_from_row(
-    info: Any,
-    custody_row: Any,
-) -> tuple[int, int, dict[str, Any]]:
-    """Derive ``(custody_token, sequence, custody_window)`` from a held-by-self ``team_services_task_custody`` row."""
-    info_token = int(getattr(info, "custody_token", 0) or 0)
-    info_seq = int(getattr(info, "custody_sequence", 0) or 0)
-    row_token = max(1, int(getattr(custody_row, "custody_token", 0) or info_token or 1))
-    row_seq = max(info_seq + 1, int(getattr(custody_row, "custody_sequence", 0) or 0))
-    row_window = dict(
-        getattr(custody_row, "custody_window", None)
-        or getattr(info, "custody_window", None)
-        or {}
-    )
-    return row_token, row_seq, row_window
 
 
 def confirm_protocol1_custody_from_row(

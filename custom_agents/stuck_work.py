@@ -43,7 +43,6 @@ stops the scheduler.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import partial
 from typing import Any, Callable, Protocol
@@ -54,8 +53,9 @@ from custom_agents.task_context_runtime import people_directory
 from custom_messages.contracts.access_v2 import AccessNoticeKind
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.enums import RequesterType
+from storage.stuck_work_types import ChatRoute, Recovery, StuckFinding, StuckMessage
 from storage.stuck_work_repository import (
     StuckSubjectKind,
     StuckWorkIncidentV1,
@@ -68,64 +68,6 @@ logger = logging.getLogger(__name__)
 STUCK_NOTICE_REASON = "work_stuck"
 RECOVERED_NOTICE_REASON = "work_recovered"
 MISSED_RUN_NOTICE_REASON = "schedule_run_missed"
-
-
-@dataclass(frozen=True)
-class ChatRoute:
-    """Where a person's chat messages go: the gateway route and their chat."""
-
-    routing_key: str
-    gateway_context: GatewayContext
-
-
-@dataclass(frozen=True)
-class StuckMessage:
-    """One notice: a short title and the full text (what is wrong, what to do)."""
-
-    title: str
-    text: str
-
-
-@dataclass(frozen=True)
-class StuckFinding:
-    """Something stuck right now, as a source sees it."""
-
-    subject_kind: StuckSubjectKind
-    subject_id: str
-    incident_key: str
-    reason: str
-    # When it began; a new incident keeps this as its first sight. A condition
-    # whose start is not saved anywhere gives the time it was first seen.
-    since: datetime
-    person_id: str | None
-    tell_administrators: bool
-    message: StuckMessage
-    chat_route: ChatRoute | None
-    # What administrators read instead, when ``message`` quotes the person's
-    # private work (a task's request text); None sends them ``message``.
-    administrator_message: StuckMessage | None = None
-    # How long the incident must stay open, from its first sight, before people
-    # are told; None uses the source's ``notice_after``. A condition seen anew
-    # on each pass uses this so that it must last without a break: a pass that
-    # no longer sees it closes the untold incident, and the wait starts over.
-    notice_after: timedelta | None = None
-    # key=value diagnostics added to the ``event=stuck_work_notified`` warning;
-    # never shown to people.
-    log_detail: str = ""
-    # The source cannot decide this pass whether it is stuck (for example, a
-    # record it needs could not be read, or the work is held by a live claim
-    # whose outcome is not known yet): an open incident for it stays exactly as
-    # it is, neither told nor closed, and no new one opens.
-    undetermined: bool = False
-
-
-@dataclass(frozen=True)
-class Recovery:
-    """What people hear when an incident closes, and where."""
-
-    message: StuckMessage
-    chat_route: ChatRoute | None
-    administrator_message: StuckMessage | None = None
 
 
 class StuckWorkSource(Protocol):

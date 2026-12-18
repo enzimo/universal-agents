@@ -127,7 +127,7 @@ def prune_scratch_folders(
 def person_area_folders(workspaces_dir: Path, leaf: str, counts: OldFilesRemoved) -> list[tuple[str, ...]]:
     """``agents/<leaf>`` and ``users/<folder>/<leaf>`` for every real person folder, relative to ``workspaces/``.
 
-    Shared with the saved output cleanup (``custom_agents.output_retention``,
+    Shared with the saved output cleanup (``custom_agents.saved_output_retention``,
     research folders). An entry of ``users/`` that is not a folder (a link,
     for example) is not a person folder; it is logged and left alone.
     """

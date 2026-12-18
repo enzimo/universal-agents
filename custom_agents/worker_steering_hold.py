@@ -32,6 +32,7 @@ Implements the worker side of ``11A.4`` intent-driven steering:
 from __future__ import annotations
 
 from ua_kernel.agent_constants import HOLD_ENDED_WITHOUT_WORD_NOTE
+from ua_kernel.tool_action_keys import tool_call_action_key
 
 import asyncio
 import contextlib
@@ -57,11 +58,8 @@ from access_catalog.catalog import (
     load_catalog,
 )
 from custom_messages.contracts.access_v2 import AccessLevel
-from custom_agents.pending_report_runtime import (
-    CUSTODY_WINDOW_EXPIRED_HOLD_NOTE,
-    get_pending_report_runtime,
-    is_task_custody_window_expired,
-)
+from custom_agents._ports import PENDING_REPORT_RUNTIME_PORT
+from storage.team_custody_rules import CUSTODY_WINDOW_EXPIRED_HOLD_NOTE
 from custom_agents.protocol1_delegation import (
     SHORT_TEXT_MAX,
     sanitize_action_type,
@@ -1252,10 +1250,10 @@ async def send_steering_seen_progress_best_effort(
     custody_token = int(getattr(task_info, "custody_token", 0) or 0)
     reply_target, reply_id = _reply_target_for_task(task_info)
     row = None
-    from custom_agents.protocol1_control_work import get_team_custody_repository
+    from custom_agents._ports import PROTOCOL1_CONTROL_WORK_PORT
 
     team_id = str(getattr(agent, "team_id", "") or "").strip()
-    repo = get_team_custody_repository(agent)
+    repo = PROTOCOL1_CONTROL_WORK_PORT.require().get_team_custody_repository(agent)
     if repo is not None and team_id:
         try:
             row = await asyncio.to_thread(repo.get, team_id, task_id)
@@ -1428,9 +1426,9 @@ def schedule_hold_deadline_wakeup(
         if registry.is_actively_held(task_id):
             return
         with contextlib.suppress(Exception):
-            from custom_agents.pending_work_runtime import schedule_pending_work
+            from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
 
-            schedule_pending_work(agent)
+            PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
 
     handle = loop.call_later(delay, _on_deadline)
     registry.register_deadline_handle(task_id, handle)
@@ -1552,17 +1550,6 @@ def mark_turn_ended_and_flush_safe_point(
     registry.track_background_task(flush_task)
 
 
-def tool_call_action_key(event: Any) -> str:
-    """Return a stable action identifier shared between ``BeforeToolCallEvent`` and ``AfterToolCallEvent``."""
-
-    tool_use = getattr(event, "tool_use", None)
-    if isinstance(tool_use, Mapping):
-        tool_use_id = str(tool_use.get("toolUseId") or "").strip()
-        if tool_use_id:
-            return tool_use_id
-    return f"call:{id(tool_use)}"
-
-
 def record_post_access_tool_begin(
     agent: Any,
     *,
@@ -1590,7 +1577,7 @@ def record_post_access_tool_begin(
         return False
     registry = get_worker_hold_registry(agent)
     registry.begin_tool(task_id, call_key, tool_name, outward=True)
-    runtime = get_pending_report_runtime(agent)
+    runtime = PENDING_REPORT_RUNTIME_PORT.require().get_pending_report_runtime(agent)
     if runtime is not None and runtime.ledger.get_task(task_id) is not None:
         try:
             runtime.begin_in_flight_outward_action(
@@ -1625,7 +1612,7 @@ def record_post_access_tool_end(
         return
     registry = get_worker_hold_registry(agent)
     registry.end_tool(task_id, call_key)
-    runtime = get_pending_report_runtime(agent)
+    runtime = PENDING_REPORT_RUNTIME_PORT.require().get_pending_report_runtime(agent)
     if runtime is not None:
         outcome = "cancelled" if cancelled else ("completed" if succeeded else "outcome_unknown")
         try:
@@ -1747,7 +1734,7 @@ class WorkerSteeringHoldPlugin:
             selected_tool=selected_tool,
         )
         steering_held = self._registry.should_hold_outward_actions(task_id)
-        window_expired = is_task_custody_window_expired(
+        window_expired = PENDING_REPORT_RUNTIME_PORT.require().is_task_custody_window_expired(
             self.runtime_agent,
             task_id,
             now=self._registry._clock(),
@@ -1781,7 +1768,7 @@ class WorkerSteeringHoldPlugin:
                 action_type=tool_name or "tool",
                 summary=hold_summary,
             )
-            pending_runtime = get_pending_report_runtime(self.runtime_agent)
+            pending_runtime = PENDING_REPORT_RUNTIME_PORT.require().get_pending_report_runtime(self.runtime_agent)
             if pending_runtime is not None and pending_runtime.ledger.get_task(task_id) is not None:
                 with contextlib.suppress(Exception):
                     pending_runtime.record_held_action(

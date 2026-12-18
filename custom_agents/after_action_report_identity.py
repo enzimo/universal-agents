@@ -57,7 +57,7 @@ from access_control.identity import IdentityRejected
 from access_control.task_identity import reported_task_person
 from custom_agents.access_runtime import authorization_enabled, runtime_access
 from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
-from custom_agents.task_records import ReportedWorkIdentity
+from storage.task_records import ReportedWorkIdentity
 from custom_messages.contracts.routing_v1 import GatewayContext
 from custom_messages.contracts.task_v1 import AfterActionReport
 from custom_messages.records.reviews import AfterActionReportReviewBatchRecord

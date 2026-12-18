@@ -294,7 +294,7 @@ async def _run_scheduler_pass_with_claiming(
     monkeypatch.setattr(scheduled_runtime, "observe_liveness", lambda _a: None)
     monkeypatch.setattr(scheduled_runtime, "check_queue_pressure", AsyncMock())
     monkeypatch.setattr(scheduled_runtime, "resume_decided_access_waits", AsyncMock(return_value=0))
-    monkeypatch.setattr(scheduled_runtime, "resume_ended_setup_runs", AsyncMock(return_value=0))
+    monkeypatch.setattr("custom_agents.tool_setup_run_runtime.resume_ended_setup_runs", AsyncMock(return_value=0))
     monkeypatch.setattr(scheduled_runtime, "process_pending_handbacks", AsyncMock())
     monkeypatch.setattr(scheduled_runtime, "take_over_orphaned_work", AsyncMock())
     monkeypatch.setattr(scheduled_runtime, "prune_departed_agent_rows_when_due", AsyncMock())

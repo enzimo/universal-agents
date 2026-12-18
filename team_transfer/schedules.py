@@ -770,7 +770,7 @@ def _plan_heartbeat_item(record: ScheduleTransferRecordV2, known: _Known) -> _Ou
 
 
 def _plan_binding(record: ScheduleTransferRecordV2, known: _Known) -> _Outcome:
-    from custom_agents.schedule_execution_identity import execution_digest
+    from access_control.schedule_execution_identity import execution_digest
     from storage.schedule_permits import is_system_managed_schedule
     from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
     from custom_messages.contracts.schedule_worker_v1 import ScheduleWorkerBindingV1

@@ -9,11 +9,8 @@ from custom_agents.agent_instantiation_service import (
     current_worker_limits,
     default_type_allowed,
 )
-from custom_agents.local_schedule_policy import (
-    install_schedule_default,
-    is_memory_review_timer,
-    supports_local_worker,
-)
+from custom_agents.local_schedule_policy import install_schedule_default
+from storage.schedule_ids import is_memory_review_timer, supports_local_worker
 from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_messages.contracts.runtime_v1 import (
     MEM_REVIEW_AGENT_TYPE,

@@ -60,7 +60,6 @@ from strands.tools.structured_output.structured_output_tool import StructuredOut
 from access_catalog.catalog import CatalogSource, ToolCatalog
 from access_control.cedar import CedarAccessClient
 from access_control.data_folders import folder_roots_provider
-from ua_kernel.turn_context import turn_scoped
 from access_control.decisions import AccessService, HandDownRefused, OperationCheck
 from access_control.entities import AgentPrincipal, PersonPrincipal, agent_role_resolver
 from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM, AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
@@ -77,19 +76,21 @@ from custom_agents._ports import (
     TOOL_TELEMETRY_CAPTURE_PORT,
     WORKER_STEERING_HOLD_PORT,
 )
-from ua_kernel.agent_constants import (
+from storage.team_custody_repository import TERMINAL_CUSTODY_STATES
+from storage.team_custody_rules import (
     ARCHIVE_CLEANUP_NONE,
     ARCHIVE_CLEANUP_TASK_ENDED,
     ARCHIVE_CLEANUP_TASK_MOVED,
+    archived_task_request_cleanup_mode,
 )
-from storage.team_custody_repository import TERMINAL_CUSTODY_STATES
-from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
+from ua_kernel.tool_action_keys import tool_call_action_key
+from custom_agents._ports import TASK_HUMAN_BLOCKERS_PORT
 from runtime_settings.task_blocker_rules import (
     ACCESS_REQUEST_BLOCKER,
     SETUP_RUN_BLOCKER,
     blocker_request_ids,
 )
-from custom_agents.task_manager_ports import (
+from storage.task_manager_ports import (
     CUSTODY_MOVED_REASSIGNED,
     add_task_archive_callback,
     add_task_custody_confirmed_callback,
@@ -1891,7 +1892,7 @@ def _adopted_task_request_ids(agent: Any, task_id: str) -> tuple[list[str], bool
     adopted request.
     """
 
-    blocker = get_human_interaction_blocker(agent.task_manager, task_id)
+    blocker = TASK_HUMAN_BLOCKERS_PORT.require().get_human_interaction_blocker(agent.task_manager, task_id)
     if blocker is None:
         return [], True
     kind = blocker.get("kind")
@@ -2183,7 +2184,7 @@ def _stop_archived_setup_runs(
 
     stopped = 0
     for run in runs:
-        mode = TASK_CUSTODY_PORT.require().archived_task_request_cleanup_mode(
+        mode = archived_task_request_cleanup_mode(
             custody_row,
             archiving_agent_id=agent.id,
             requester_agent_id=getattr(run, "agent_id", None),
@@ -2255,7 +2256,7 @@ def _clean_up_archived_task(agent: Any, task_id: str, status_label: str) -> None
         foreign_ended: list[Any] = []
         foreign_moved: list[Any] = []
         for request in waiting:
-            mode = TASK_CUSTODY_PORT.require().archived_task_request_cleanup_mode(
+            mode = archived_task_request_cleanup_mode(
                 custody_row,
                 archiving_agent_id=agent.id,
                 requester_agent_id=request.requester_agent_id,
@@ -2713,7 +2714,7 @@ def _recovery_cleanup_decision(
     row = None if custody_states is None else custody_states.get(task_id)
     if record is not None:
         archived_owner = getattr(record, "owner_agent_id", None)
-        mode = TASK_CUSTODY_PORT.require().archived_task_request_cleanup_mode(
+        mode = archived_task_request_cleanup_mode(
             row,
             archiving_agent_id=archived_owner,
             requester_agent_id=requester_agent_id,
@@ -3007,10 +3008,14 @@ def _is_turn_output(event: BeforeToolCallEvent) -> bool:
     return isinstance(getattr(event, "selected_tool", None), StructuredOutputTool)
 
 
-_active_action_telemetry_ctx: ContextVar[tuple[tuple[str, dict[str, Any]], ...]] = turn_scoped(
-    ContextVar("active_action_telemetry_ctx", default=()),
-    (),
+# Registered as turn-scoped by ``custom_agents.pending_work_runtime`` (DP4) and
+# ``runtime_wiring`` so ``runtime_hosting.turn_context.detached_context()``
+# always clears active action telemetry without an upward DP5 -> DP7s import.
+_active_action_telemetry_ctx: ContextVar[tuple[tuple[str, dict[str, Any]], ...]] = ContextVar(
+    "active_action_telemetry_ctx",
+    default=(),
 )
+ACTIVE_ACTION_TELEMETRY_CONTEXT_VAR = _active_action_telemetry_ctx
 
 
 def _clear_active_action_telemetry() -> None:
@@ -3409,7 +3414,7 @@ class AccessDecisionHook:
         hold_port.record_post_access_tool_begin(
             self.agent,
             task_id=resolved_task_id,
-            call_key=hold_port.tool_call_action_key(event),
+            call_key=tool_call_action_key(event),
             tool_name=function,
             arguments=arguments if isinstance(arguments, Mapping) else None,
             selected_tool=event.selected_tool,
@@ -3439,7 +3444,7 @@ class AccessDecisionHook:
             hold_port.record_post_access_tool_end(
                 self.agent,
                 task_id=resolved_task_id,
-                call_key=hold_port.tool_call_action_key(event),
+                call_key=tool_call_action_key(event),
                 succeeded=(exc is None),
                 cancelled=bool(getattr(event, "cancel_tool", False) or in_tool_denied),
             )

@@ -72,12 +72,12 @@ def runtime_layout(agent: Any = None) -> InstanceLayout:
     """The layout that holds this agent's runtime records (never ``None``).
 
     Unlike ``current_instance_layout`` this always answers, using the shared
-    inference rule (custom_agents.runtime_paths.infer_instance_root), because a
+    inference rule (runtime_settings.runtime_paths.infer_instance_root), because a
     tool that writes offloaded results or published sites needs a location
     even for an embedded agent.
     """
 
-    from custom_agents.runtime_paths import infer_instance_root
+    from runtime_settings.runtime_paths import infer_instance_root
 
     agent = agent if agent is not None else TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
     if agent is None:

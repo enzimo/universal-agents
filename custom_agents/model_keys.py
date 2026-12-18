@@ -74,7 +74,7 @@ from custom_messages.contracts.model_key_errors import (
     ModelKeyRejectedError,
 )
 from model_providers.endpoints import ModelEndpoint, embedding_endpoint
-from ua_kernel.turn_context import turn_scoped
+from runtime_hosting.turn_context import turn_scoped
 
 logger = logging.getLogger(__name__)
 

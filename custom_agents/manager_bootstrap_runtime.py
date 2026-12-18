@@ -13,7 +13,7 @@ from typing import Any, Callable, Optional
 
 from custom_agents._coordination_ports import HeartbeatStoreHandle
 from custom_agents._ports import HEARTBEAT_STORE_PORT
-from custom_agents.runtime_paths import agent_layout
+from runtime_settings.runtime_paths import agent_layout
 from custom_agents.pinned_memory_runtime import (
     PinnedMemoryActor,
     PinnedMemoryCommand,

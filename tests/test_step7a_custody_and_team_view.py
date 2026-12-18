@@ -1331,7 +1331,7 @@ def test_scheduler_run_context_sign_root_task_id_and_claim_purpose_authorization
             )
 
         # 1. Standard claim checks and binds root_task_id against the claimed occurrence's deterministic id.
-        from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
+        from storage.schedule_ids import expected_scheduled_run_task_id
 
         claimed_sched = store.get_scheduled_message("sched_user_1")
         assert claimed_sched is not None

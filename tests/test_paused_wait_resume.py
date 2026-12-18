@@ -513,7 +513,7 @@ def test_c01_clear_answered_blocker_with_resume_note_and_turn_start_notes_releas
     manager: TaskManager,
 ) -> None:
     """C01: clearing a timed-wait blocker saves its resume note atomically, and TurnStartNotes releases only it."""
-    from custom_agents.task_runtime_state import TurnStartNotes
+    from storage.task_runtime_state import TurnStartNotes
     from custom_agents.task_state_transitions import (
         clear_answered_blocker_with_resume_note,
     )
@@ -551,7 +551,7 @@ def test_c17_repeated_live_waits_keep_only_the_latest_live_wait_note(
     manager: TaskManager,
 ) -> None:
     """C17: consecutive live waits inside one turn replace the earlier live-wait note instead of accumulating."""
-    from custom_agents.task_runtime_state import TurnStartNotes
+    from storage.task_runtime_state import TurnStartNotes
     from custom_agents.task_state_transitions import (
         clear_answered_blocker_with_resume_note,
     )
@@ -702,7 +702,7 @@ async def test_c39_pending_recovery_directive_appends_without_overwriting_earlie
     from unittest.mock import AsyncMock
 
     from custom_agents import task_steering_runtime
-    from custom_agents.task_runtime_state import TurnStartNotes
+    from storage.task_runtime_state import TurnStartNotes
     from custom_tools.tool_stop import ToolStop
 
     # 1. Direct helper checks: None existing, append, deduplicate, and blank no-op.

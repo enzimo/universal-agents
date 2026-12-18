@@ -2,21 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any, Literal, Optional, Protocol
 
 from ua_kernel.mcp_contracts import LoadFailure
-
-
-class DefaultToolsCatalogPort(Protocol):
-    """Port implemented by ``access_catalog.default_tools`` (DP5) for built-in default tool catalog reads."""
-
-    def builtin_tool_catalog(self) -> Any: ...
-
-    def default_tool_ids(self, agent_type: str, default_tools: Iterable[str], catalog: Any) -> set[str]: ...
-
-    def default_tool_labels(self, default_tools: Iterable[str]) -> list[str]: ...
 
 
 class ExecutionLanesRuntimePort(Protocol):
@@ -149,7 +139,6 @@ class McpServerLoaderPort(Protocol):
 
 
 __all__ = [
-    "DefaultToolsCatalogPort",
     "ExecutionLanesRuntimePort",
     "McpServerLoaderHandle",
     "McpServerLoaderPort",

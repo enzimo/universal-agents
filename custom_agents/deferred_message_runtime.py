@@ -28,8 +28,8 @@ from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
 from storage.runtime_state_repository import DeferredMessageSnapshotRow, RuntimeStateRepository
 from default_values import AGENT_DEFAULTS
 from runtime_hosting.blocking_io import BlockingIOLane
-from ua_kernel.turn_context import turn_scoped
-from custom_agents.task_operation_runtime import submitting_task
+from runtime_hosting.turn_context import turn_scoped
+from custom_agents._ports import TASK_OPERATION_RUNTIME_PORT
 
 
 class DeferredInboxFull(RuntimeError):
@@ -80,7 +80,7 @@ def pending_deferred_handoff() -> Optional[DeferredHandoff]:
     handoff = _CURRENT_HANDOFF.get()
     if handoff is None or not handoff.pending or handoff.dispatch_task is None:
         return None
-    return handoff if submitting_task() is handoff.dispatch_task else None
+    return handoff if TASK_OPERATION_RUNTIME_PORT.require().submitting_task() is handoff.dispatch_task else None
 
 
 @dataclass(frozen=True)

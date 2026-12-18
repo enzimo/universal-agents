@@ -661,10 +661,8 @@ def _fail_persisted_runtime_task(
     reason: str,
 ) -> dict[str, object]:
     from custom_agents.task_manager import TaskManager
-    from custom_agents.task_manager_terminalization import (
-        TerminalizationOutcome,
-        run_fail_task_sync,
-    )
+    from custom_agents.task_manager_terminalization import run_fail_task_sync
+    from storage.task_records import TerminalizationOutcome
     from custom_messages.contracts.runtime_snapshot_v3 import TERMINALIZED_TASK_STATES
 
     operator_logger = logging.getLogger("TaskRuntimeOperator")

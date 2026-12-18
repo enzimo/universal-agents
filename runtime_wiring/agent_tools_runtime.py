@@ -22,6 +22,7 @@ from custom_agents._ports import (
     TOOL_SETUP_RUN_PORT,
 )
 from custom_agents.context_engine._ports import FILTERED_TOOL_RESULT_CONTEXT_PORT
+from custom_messages.contracts.tool_catalog_view import ToolCatalogView
 from runtime_settings.instance_config import GatewayInstanceConfig
 from ua_kernel.port_slot import PortSlot
 from ua_kernel.ports.agent_tools_runtime import (
@@ -33,12 +34,14 @@ from ua_kernel.ports.agent_tools_runtime import (
 class _DefaultToolsCatalogAdapter:
     """Lazy-delegating DPc adapter for ``DefaultToolsCatalogPort`` (DP5 ``access_catalog.default_tools``)."""
 
-    def builtin_tool_catalog(self) -> Any:
+    def builtin_tool_catalog(self) -> ToolCatalogView:
         from access_catalog.default_tools import builtin_tool_catalog
 
         return builtin_tool_catalog()
 
-    def default_tool_ids(self, agent_type: str, default_tools: Iterable[str], catalog: Any) -> set[str]:
+    def default_tool_ids(
+        self, agent_type: str, default_tools: Iterable[str], catalog: ToolCatalogView
+    ) -> set[str]:
         from access_catalog.default_tools import default_tool_ids
 
         return default_tool_ids(agent_type, default_tools, catalog)

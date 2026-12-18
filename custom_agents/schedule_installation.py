@@ -13,8 +13,6 @@ bootstrap (``internal_improvement_runtime.ensure_internal_improvement_schedule_f
 
 from __future__ import annotations
 
-import hashlib
-import re
 from typing import Any, Optional
 
 from custom_agents.schedule_conversation_context import ensure_dedicated_schedule_conversation
@@ -31,17 +29,6 @@ from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.enums import RequesterType
 
 
-_CONTRACT_RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
-
-
-def turn_action_install_request_id(action_id: str) -> str:
-    """Stable contract-valid ``schedules.install`` request id tied to one durable turn-action record (C51)."""
-
-    candidate = f"sched_install_{action_id}"
-    if _CONTRACT_RECORD_ID_RE.fullmatch(candidate):
-        return candidate
-    digest = hashlib.sha256(action_id.encode("utf-8")).hexdigest()[:24]
-    return f"sched_install_{digest}"
 
 
 class ScheduleActionInstallRefused(TurnActionRefused):

@@ -44,13 +44,13 @@ from strands.types.exceptions import (
 )
 
 from custom_agents.governance.authorized_operations import canonical_json_sha256
-from custom_agents.pending_work_runtime import AgentStopping
+from ua_kernel.task_errors import AgentStopping
 from ua_kernel.provider_errors import (
     ModelKeyError,
     classify_provider_error,
     iter_exception_chain,
 )
-from access_catalog.skill_repository import SkillTreeManifest, build_skill_tree_manifest
+from access_catalog.skill_manifest import SkillTreeManifest, build_skill_tree_manifest
 from custom_agents._ports import PERSON_MODEL_BUNDLE_PORT, TURN_CONTEXT_PORT, TURN_LOOP_DISPATCH_PORT
 from ua_kernel.turn_errors import TurnEnded
 from runtime_settings.skill_assessment import MAX_INPUT_BYTES_CEILING, SkillSemanticReviewSettings

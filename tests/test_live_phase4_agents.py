@@ -74,8 +74,11 @@ from assistant_gateway.protocol1_work import GatewayTaskAnswerDispatch
 from runtime_hosting.execution_lanes import parallel_lane
 from custom_agents.pending_report_runtime import is_custody_window_expired
 from custom_agents.prompt_context_sanitization import render_current_request_context
-from custom_agents.runtime_task_controls import TaskControlCommand, TaskRemovalNotAllowed, _authorize_removal
-from custom_agents.schedule_store import ScheduleStore, ScheduleWriteConflict, schedule_record_digest
+from custom_agents.runtime_task_controls import _authorize_removal
+from custom_messages.contracts.task_control_v1 import TaskControlCommand
+from ua_kernel.task_errors import TaskRemovalNotAllowed
+from custom_agents.schedule_store import ScheduleStore, schedule_record_digest
+from ua_kernel.task_errors import ScheduleWriteConflict
 from custom_agents.task_manager import TaskManager
 from custom_agents.verified_sender import render_verified_sender_line, resolve_verified_sender
 from custom_agents.work_ledger import (

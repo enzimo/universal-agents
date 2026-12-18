@@ -158,8 +158,7 @@ def _verify_keys(monkeypatch: pytest.MonkeyPatch):
 def _no_background_work(monkeypatch: pytest.MonkeyPatch):
     # Each test plays the turn itself; admission and accepted answers would
     # otherwise start the queue drain that runs a model turn.
-    monkeypatch.setattr(task_message_runtime, "schedule_pending_work", lambda _agent: None)
-    monkeypatch.setattr(task_steering_runtime, "schedule_pending_work", lambda _agent: None)
+    monkeypatch.setattr("custom_agents.pending_work_runtime.schedule_pending_work", lambda _agent: None)
 
 
 @pytest.fixture

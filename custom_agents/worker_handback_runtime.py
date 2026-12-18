@@ -500,12 +500,12 @@ async def _ensure_scheduled_redispatch_authority(
             closing_status=HANDBACK_STATUS_CLOSED_SCHEDULE_INACTIVE,
         )
 
-    from custom_agents.scheduled_run_contexts import sign_handback_redispatch_for_protocol1
+    from custom_agents._ports import SCHEDULED_RUN_CONTEXTS_PORT
     from custom_agents.task_context_runtime import run_owner
 
     updated_meta = meta.model_copy(deep=True)
     owner = await asyncio.to_thread(run_owner, agent, updated_meta)
-    ok, failure_reason = await sign_handback_redispatch_for_protocol1(
+    ok, failure_reason = await SCHEDULED_RUN_CONTEXTS_PORT.require().sign_handback_redispatch_for_protocol1(
         agent,
         updated_meta,
         schedule_id=schedule_id,
@@ -1705,14 +1705,14 @@ async def handle_protocol1_confirmation_timeout_handback(
         if callable(resume_parent):
             if hasattr(agent, "pending_work") and hasattr(agent, "should_exit"):
                 import inspect
-                from custom_agents.pending_work_runtime import start_owned_task
+                from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
 
                 async def _run_resume() -> None:
                     res = resume_parent(parent_task_id)
                     if inspect.isawaitable(res):
                         await res
 
-                start_owned_task(
+                PENDING_WORK_RUNTIME_PORT.require().start_owned_task(
                     agent,
                     _run_resume,
                     name=f"handback-cap-resume:{parent_task_id}",

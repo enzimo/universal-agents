@@ -90,11 +90,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, ClassVar, Iterator, Mapping
+from typing import Any, Callable, ClassVar, Iterator, Mapping
 
 from ua_kernel import safe_open
 from ua_kernel.safe_open import UnsafePath
-from custom_agents.scratch_retention import person_area_folders
+from storage.scratch_retention import person_area_folders
 from custom_messages.research_names import is_result_folder_name
 from default_values import TOOL_POLICY_DEFAULTS
 from old_file_cleanup import (
@@ -110,17 +110,14 @@ from old_file_cleanup import (
     remove_old_files,
     retention_cutoff,
 )
-from runtime_hosting.builds import BUILD_LOCK_FILENAME
 from ua_kernel.instance_layout import (
     AGENTS_DIRNAME,
+    BUILD_LOCK_FILENAME,
     EXECUTION_DIRNAME,
     EXECUTION_RUST_BUILDS_DIRNAME,
     PERSON_RESEARCH_DIRNAME,
     InstanceLayout,
 )
-
-if TYPE_CHECKING:
-    from custom_agents.conversation_store import ConversationStore
 
 logger = logging.getLogger(__name__)
 
@@ -236,7 +233,7 @@ def remove_old_outputs(
     layout: InstanceLayout,
     *,
     retention_days: int,
-    conversation_records: ConversationStore | None,
+    conversation_records: Any | None,
     now: float | None = None,
     dry_run: bool = False,
 ) -> OutputRetentionResult:
@@ -307,7 +304,7 @@ def remove_old_outputs_and_record(
     layout: InstanceLayout,
     *,
     retention_days: int,
-    conversation_records: ConversationStore | None,
+    conversation_records: Any | None,
     notify_grace: Callable[[OutputRetentionResult], None],
     now: float | None = None,
 ) -> OutputRetentionResult:
@@ -706,7 +703,7 @@ def _remove_old_research_results(workspaces_dir: Path, cutoff: float, now: float
 
 
 def _remove_old_conversation_artifacts(
-    records: ConversationStore | None,
+    records: Any | None,
     artifacts_dir: Path,
     cutoff: float,
     counts: OutputsRemoved,
@@ -737,7 +734,7 @@ def _remove_old_conversation_artifacts(
 
 
 def _count_recent_artifact_files(
-    records: ConversationStore, root_dir: Path, cutoff: float, cutoff_text: str, counts: OutputsRemoved
+    records: Any, root_dir: Path, cutoff: float, cutoff_text: str, counts: OutputsRemoved
 ) -> None:
     """Count expired records' files even when their mtimes changed; the age walk counts older files."""
 
@@ -757,7 +754,7 @@ def _count_recent_artifact_files(
 
 
 def _remove_old_artifact_records(
-    records: ConversationStore, root_dir: Path, cutoff: float, counts: OutputsRemoved
+    records: Any, root_dir: Path, cutoff: float, counts: OutputsRemoved
 ) -> None:
     """Records first, oldest first and in batches, then the files they named."""
 
@@ -944,7 +941,7 @@ class SavedOutputRetention:
 
     @classmethod
     def for_agent(cls, agent: Any) -> SavedOutputRetention:
-        from custom_agents.runtime_paths import agent_layout
+        from runtime_settings.runtime_paths import agent_layout
 
         return cls.for_layout(agent_layout(agent), retention_days_of(agent))
 

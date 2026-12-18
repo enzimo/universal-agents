@@ -21,24 +21,16 @@ from custom_agents.agent_instantiation_service import (
 )
 from custom_agents.pending_work_runtime import wake_scheduler
 from custom_agents.schedule_access import OWNER, ScheduleAccessCheck
-from custom_agents.schedule_changes import (
-    CONFIGURE_WORKER_ACTION,
-    PreparedScheduleChange,
-    ScheduleNotFound,
-    WorkerConfigurationRequestV1,
-    owned_schedule,
-    request_binding,
-)
-from custom_agents.schedule_definition_identity import (
-    build_definition_record,
-    schedule_definition_digest,
-)
+from custom_agents.schedule_changes import owned_schedule
+from storage.schedule_change_types import CONFIGURE_WORKER_ACTION, PreparedScheduleChange, WorkerConfigurationRequestV1, request_binding
+from ua_kernel.task_errors import ScheduleNotFound
+from runtime_settings.schedule_definition_rules import build_definition_record, schedule_definition_digest
 from storage.schedule_permits import ScheduleMutationPermit, schedule_control_state_digest
 from custom_agents.schedule_readiness import (
     effective_requirements,
     prepare_schedule_access,
 )
-from custom_agents.schedule_repair_guidance import KNOWN_CAPABILITY_BLOCKER
+from runtime_settings.schedule_repair_guidance import KNOWN_CAPABILITY_BLOCKER
 from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from access_control.entities import schedule_subject
 from custom_messages.contracts.access_v2 import (
@@ -127,7 +119,7 @@ class ScheduleWorkerService:
         """Build a policy change against the schedule as it is now (``configure_worker`` commits it)."""
 
         schedule = self.owned_schedule(request.schedule_id)
-        from custom_agents.local_schedule_policy import local_system_timer_spec, supports_local_worker
+        from storage.schedule_ids import local_system_timer_spec, supports_local_worker
 
         if not supports_local_worker(schedule):
             raise PermissionError("local_workers_require_supported_root_schedule")

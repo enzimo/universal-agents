@@ -7,12 +7,14 @@ from typing import Any, Awaitable, Callable, Dict, Optional, Protocol
 
 from strands.agent.agent_result import AgentResult
 
+from custom_agents._task_runtime_ports import (
+    ObjectiveWorkSessionCoordinatorHandle,
+    TaskOperationRuntimeHandle,
+)
 from custom_agents.model_failover_runtime import ModelFailoverOutcome
-from custom_agents.objective_work_sessions import ObjectiveWorkSessionCoordinator
 from custom_agents.structured_llm_messages import StructuredAgentTurnDecision
-from custom_agents.task_records import TaskInfo
-from custom_agents.task_operation_runtime import TaskOperationRuntime
-from custom_agents.task_runtime_state import TurnStartNotes
+from storage.task_records import TaskInfo
+from storage.task_runtime_state import TurnStartNotes
 from access_catalog.tool_call_limits import ToolCallLimitExceeded
 from ua_kernel.ports.tool_stop import ToolStopHandle
 from custom_messages.contracts.envelope_v1 import (
@@ -473,7 +475,7 @@ class PublishTurnMessage(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class TurnTaskOperations:
-    runtime: TaskOperationRuntime
+    runtime: TaskOperationRuntimeHandle
     append_history_entry: AppendHistoryEntryOperation
     # Read at turn start; released once the turn's decision is recorded (TurnStartNotes).
     read_partial_tool_call_limit: ReadPartialToolCallLimitOperation
@@ -487,4 +489,4 @@ class TurnTaskOperations:
     is_isolated_recovery_task: IsIsolatedRecoveryTaskOperation
     is_plan_step_task: IsPlanStepTaskOperation
     summarize_task_history_markdown: SummarizeTaskHistoryMarkdownOperation
-    objective_work_coordinator: ObjectiveWorkSessionCoordinator | None
+    objective_work_coordinator: ObjectiveWorkSessionCoordinatorHandle | None

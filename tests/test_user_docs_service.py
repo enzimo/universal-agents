@@ -9,7 +9,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from access_catalog.skill_repository import build_skill_tree_manifest
+from access_catalog.skill_manifest import build_skill_tree_manifest
 from user_docs.published_sites import (
     SITE_INDEX_FILENAME,
     PublishedSiteRecordV1,

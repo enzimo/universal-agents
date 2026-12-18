@@ -22,7 +22,7 @@ from custom_agents.conversation_attachments import (
     step_request,
 )
 from runtime_settings.message_routing import construct_header
-from custom_agents.task_manager import TaskInfo
+from storage.task_records import TaskInfo
 from custom_agents.task_transport import (
     task_request_transport_copy,
     task_response_history_transport_copy,

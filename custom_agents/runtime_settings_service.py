@@ -403,9 +403,9 @@ class RuntimeSettingsService:
                 # Stages the form of the address that answered a test (with or without /v1).
                 value = check_endpoint_change(self.agent, config, value)
             if path == SCHEDULE_WORKER_ELIGIBILITY_PATH:
-                from custom_agents.schedule_worker_settings import validate_worker_eligibility_change
+                from custom_agents._ports import SCHEDULE_CHANGES_RUNTIME_PORT
 
-                validate_worker_eligibility_change(self.agent, config.agent.schedule_workers, value)
+                SCHEDULE_CHANGES_RUNTIME_PORT.require().validate_worker_eligibility_change(self.agent, config.agent.schedule_workers, value)
             target_key = (path, resolved_agent_type, actual_path)
             if target_key in seen_targets:
                 raise ValueError(
@@ -1512,9 +1512,9 @@ class RuntimeSettingsService:
         # Validate against the current runtime before mutating any candidate state.
         for change in changes:
             if change.path == SCHEDULE_WORKER_ELIGIBILITY_PATH:
-                from custom_agents.schedule_worker_settings import validate_worker_eligibility_change
+                from custom_agents._ports import SCHEDULE_CHANGES_RUNTIME_PORT
 
-                validate_worker_eligibility_change(self.agent, config.agent.schedule_workers, change.value)
+                SCHEDULE_CHANGES_RUNTIME_PORT.require().validate_worker_eligibility_change(self.agent, config.agent.schedule_workers, change.value)
 
         for change in changes:
             path = change.actual_path

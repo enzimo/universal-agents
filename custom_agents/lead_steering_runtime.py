@@ -34,8 +34,8 @@ from custom_agents.lead_steering_context import (
     build_lead_steering_context,
     build_worker_intent_context,
 )
-from custom_agents.protocol1_control_work import get_team_custody_repository
-from custom_agents.task_queue_safety import enqueue_priority_task
+from custom_agents._ports import PROTOCOL1_CONTROL_WORK_PORT
+from custom_agents._ports import TASK_QUEUE_RUNTIME_PORT
 from custom_messages.enums import ProgressState, TaskHistoryImportance, TaskHistoryType
 from storage.team_custody_repository import TeamCustodyRepository
 from storage.team_steering_sql import (
@@ -194,7 +194,7 @@ def _inspect_and_promote_root_to_priority_queue(manager: Any, root_task_id: str)
             update_state(root_task_id, ProgressState.ACCEPTED, now_iso)
         else:
             info.state = ProgressState.ACCEPTED
-    return "queued" if enqueue_priority_task(manager, root_task_id) else "not_ready"
+    return "queued" if TASK_QUEUE_RUNTIME_PORT.require().enqueue_priority_task(manager, root_task_id) else "not_ready"
 
 
 async def request_priority_steering_turn(
@@ -240,9 +240,9 @@ async def request_priority_steering_turn(
             reason,
         )
         with contextlib.suppress(Exception):
-            from custom_agents.pending_work_runtime import schedule_pending_work
+            from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
 
-            schedule_pending_work(agent)
+            PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
         return True
     if outcome == "terminal":
         coord.clear_for_root(cleaned_root)
@@ -260,7 +260,7 @@ async def build_turn_steering_instruction(
     if not task_id or not bool(getattr(agent, "is_team_lead", False)):
         return None
     team_id = str(getattr(agent, "team_id", "") or "").strip()
-    repo = custody_repo or get_team_custody_repository(agent)
+    repo = custody_repo or PROTOCOL1_CONTROL_WORK_PORT.require().get_team_custody_repository(agent)
     if repo is None or not team_id:
         return None
     open_sessions = await asyncio.to_thread(repo.list_open_steering_sessions_for_root, team_id, task_id)
@@ -348,7 +348,7 @@ async def handle_post_steering_turn_check(
     if not had_open:
         return False
     team_id = str(getattr(agent, "team_id", "") or "").strip()
-    repo = custody_repo or get_team_custody_repository(agent)
+    repo = custody_repo or PROTOCOL1_CONTROL_WORK_PORT.require().get_team_custody_repository(agent)
     if repo is None or not team_id:
         return False
     open_sessions = await asyncio.to_thread(
@@ -445,7 +445,7 @@ async def recover_lead_steering_turns_after_restart(
     if not bool(getattr(agent, "is_team_lead", False)):
         return []
     team_id = str(getattr(agent, "team_id", "") or "").strip()
-    repo = custody_repo or get_team_custody_repository(agent)
+    repo = custody_repo or PROTOCOL1_CONTROL_WORK_PORT.require().get_team_custody_repository(agent)
     manager = getattr(agent, "task_manager", None)
     if repo is None or not team_id or manager is None:
         return []

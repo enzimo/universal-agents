@@ -42,7 +42,7 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable, Mapping
 from typing import Any, Protocol
 
-from custom_agents.task_runtime_state import TaskRuntimeState
+from storage.task_runtime_state import TaskRuntimeState
 from custom_messages.records.tool_setup_runs import (
     TOOL_SETUP_RUN_RESPONSE_KIND,
 )
