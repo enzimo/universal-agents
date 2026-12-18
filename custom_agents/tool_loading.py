@@ -92,27 +92,8 @@ TOOL_LIMIT_HOOK_ORDER = -40.0
 ON_REQUEST_TOOL_HOOK_ORDER = -10.0
 # Where an agent without Strands parts (one built without a model) keeps its record.
 _STATE_ATTRIBUTE = "_loaded_tools"
-# SKILL.md frontmatter: metadata: {ua-tools: "fn:access_workflows fn:changes"} names the groups a skill needs.
-SKILL_TOOLS_METADATA_KEY = "ua-tools"
 # Catalog tools owned by Strands plugins rather than providers; always called directly, never through call_tool.
 CALL_TOOL_PLUGIN_TOOLS = frozenset({"fn:skills"})
-
-
-def declared_skill_tool_ids(metadata: Any, *, skill_name: str = "") -> list[str]:
-    """The catalog tool ids a skill declares under ``ua-tools``, in order without repeats; [] when none or invalid."""
-
-    if not isinstance(metadata, dict) or SKILL_TOOLS_METADATA_KEY not in metadata:
-        return []
-    value = metadata[SKILL_TOOLS_METADATA_KEY]
-    if not isinstance(value, str):
-        logger.warning(
-            "A skill's ua-tools metadata is not a space-separated string; ignoring it. "
-            "event=skill_tools_metadata_invalid skill_name=%s value_type=%s",
-            skill_name,
-            type(value).__name__,
-        )
-        return []
-    return list(dict.fromkeys(value.split()))
 
 
 @dataclass
@@ -244,7 +225,7 @@ def offered_names(agent: Any, names: Iterable[str]) -> set[str]:
 def definition_tool_ids(agent: Any, catalog: Any) -> set[str]:
     """The catalog tools the agent's definition names in ``default_tools``; they stay shown."""
 
-    from custom_agents.default_tools import default_tool_ids
+    from access_catalog.default_tools import default_tool_ids
 
     agent_type = str(getattr(agent, "named_agent_type", "") or "")
     try:
@@ -779,9 +760,7 @@ __all__ = [
     "LoadedTools",
     "OBJECTIVES_TOOL_ID",
     "OnRequestToolHook",
-    "SKILL_TOOLS_METADATA_KEY",
     "ToolLimitHook",
-    "declared_skill_tool_ids",
     "definition_tool_ids",
     "group_callable_functions",
     "group_of",

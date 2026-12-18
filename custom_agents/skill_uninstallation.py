@@ -34,7 +34,7 @@ from custom_agents.skill_installation import (
     resolve_skill_installation_paths,
     verify_managed_skill_attestation_paths,
 )
-from custom_agents.skill_repository import verify_sha256
+from custom_agents._ports import SKILL_REPOSITORY_PORT
 from id_generation import new_id
 
 
@@ -105,7 +105,7 @@ class SkillUninstallPlan(BaseModel):
     def _validate_digest(cls, value: str, info: Any) -> str:
         if info.field_name == "plan_digest" and value == "":
             return value
-        return verify_sha256(value, field_name=info.field_name)
+        return SKILL_REPOSITORY_PORT.require().verify_sha256(value, field_name=info.field_name)
 
 
 class SkillUninstallationService:
@@ -163,7 +163,7 @@ class SkillUninstallationService:
         attestation_bytes = attestation_path.read_bytes()
         attestation = json.loads(attestation_bytes)
         installation_change_id = str(attestation.get("change_id") or "").strip()
-        installation_plan_digest = verify_sha256(
+        installation_plan_digest = SKILL_REPOSITORY_PORT.require().verify_sha256(
             attestation.get("plan_digest"), field_name="installation_plan_digest"
         )
         installation_receipt_path = (

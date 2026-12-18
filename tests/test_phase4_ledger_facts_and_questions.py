@@ -1,6 +1,6 @@
 """Deterministic tests for Phase 4 Step 3 (A2):
 - Exhaustive 133-kind registry-driven WorkLedger effect applier;
-- ``team_services/ledger_facts.py`` transactional outbox publisher (all 10 schema variants, C07)
+- ``storage/ledger_facts.py`` transactional outbox publisher (all 10 schema variants, C07)
   and agent consumer (``wakes_model="never"``, sender/audience checks, idempotent replay);
 - ``question.closed`` send/receive across all 6 contract reasons (``wakes_model="always"``,
   strictly fenced summary, WorkLedger Q/wait closure, idempotent by ``question_id``).

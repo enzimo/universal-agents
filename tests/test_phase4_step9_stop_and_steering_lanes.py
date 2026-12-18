@@ -28,11 +28,7 @@ from custom_agents.agent_runtime_state import (
     AgentRuntimeHousekeepingState,
     AgentTurnExecutionState,
 )
-from custom_agents.execution_lanes import (
-    MAX_PARALLEL_LANES,
-    lane_for_task,
-    parallel_lane,
-)
+from runtime_hosting.execution_lanes import MAX_PARALLEL_LANES, lane_for_task, parallel_lane
 from custom_agents.execution_lanes_runtime import (
     ParallelLanes,
     parallel_lanes_with_work,

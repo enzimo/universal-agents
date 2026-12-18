@@ -2,7 +2,7 @@
 
 Each running turn calls a Strands agent of its own: the agent's main one, or
 one built for a turn that runs beside it (a parallel thread's lane,
-``custom_agents.execution_lanes``). The hooks are built per Strands agent and
+``runtime_hosting.execution_lanes``). The hooks are built per Strands agent and
 find their task from the turn's work record, never from agent-wide state.
 
 Kept outside ``UniversalAgent``, whose size is capped

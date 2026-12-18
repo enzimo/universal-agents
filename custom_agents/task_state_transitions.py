@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Protocol
 
 from runtime_settings import timed_wait_rules as timed_waits_rules
-from custom_agents.execution_lanes import lane_for_task
+from runtime_hosting.execution_lanes import lane_for_task
 from custom_agents.task_human_interaction_blockers import (
     clear_human_interaction_blocker,
     should_clear_answered_blocker,
@@ -128,7 +128,7 @@ def apply_task_state_tracking(
         if new_state == ProgressState.IN_PROGRESS:
             manager.plan_state.final_review_pending_task_ids.discard(task_id)
         # A parallel request runs in its own lane beside the main slot
-        # (custom_agents.execution_lanes): it neither takes nor preempts it.
+        # (runtime_hosting.execution_lanes): it neither takes nor preempts it.
         if lane_for_task(manager, task_id) == MAIN_LANE:
             manager.take_main_slot(task_id, timestamp)
         if is_top_level:

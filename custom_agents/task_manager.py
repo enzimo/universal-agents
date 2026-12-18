@@ -143,7 +143,7 @@ class TaskManager(
     The agent runs one top-level task at a time in its main slot,
     ``task_state.current_in_progress_task_id``. A request sent in a parallel
     thread runs in a lane of its own beside it and never takes or preempts
-    that slot (``custom_agents.execution_lanes``). The task manager also limits
+    that slot (``runtime_hosting.execution_lanes``). The task manager also limits
     how many top-level tasks it tracks at once (``max_queued_top_level_tasks``).
     """
 
@@ -174,7 +174,7 @@ class TaskManager(
         self.execution_state = ExecutionRuntimeState()
         self.identity = RuntimeOwnerIdentity()
         # Whether parallel requests get lanes of their own; the team lead turns
-        # it on (custom_agents.execution_lanes).
+        # it on (runtime_hosting.execution_lanes).
         self.parallel_lanes_enabled = False
         self._max_queued_top_level_tasks = max_queued_top_level_tasks
         self._queue_warning_threshold = max(0, int(queue_warning_threshold or 0))

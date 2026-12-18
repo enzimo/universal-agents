@@ -124,7 +124,7 @@ class AgentTurnExecutionState(_PydanticInstanceHolder):
     running_turns: dict[asyncio.Task[Any], TaskWork] = field(default_factory=dict)
     runtime_loop: asyncio.AbstractEventLoop | None = None
     # One model turn at a time per lane: the main lane, and one lane per
-    # parallel request (runtime_hosting.agent_execution, custom_agents.execution_lanes).
+    # parallel request (runtime_hosting.agent_execution, runtime_hosting.execution_lanes).
     execution_lanes: AgentExecutionLanes | None = None
     # The parallel lanes' Strands agents, workers and retries (custom_agents.execution_lanes_runtime).
     parallel_lanes: ParallelLanesHandle | None = None  # custom_agents.execution_lanes_runtime.ParallelLanes

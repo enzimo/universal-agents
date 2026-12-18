@@ -783,6 +783,58 @@ def test_cp6b_team_services_task_activity_port_fail_closed_and_defaults(
     assert callable(via_port.read_roots)
 
 
+def test_cp6c_agent_tools_runtime_ports_fail_closed_then_round_trip(
+    clear_all_port_slots: None,
+) -> None:
+    """CP6c DP5/DP7a agent-tool runtime PortSlots fail closed unwired and round-trip once wired."""
+    from custom_agents._ports import (
+        DEFAULT_TOOLS_CATALOG_PORT,
+        EXECUTION_CONTROL_SERVICE_FACTORY_PORT,
+        EXECUTION_LANES_RUNTIME_PORT,
+        FILTERED_TOOL_RESULT_CONTEXT_PORT,
+        MCP_SERVER_LOADER_PORT,
+        SENT_FILES_PORT,
+        SKILL_CATALOG_RUNTIME_PORT,
+        SKILL_REPOSITORY_PORT,
+        TOOL_SETUP_RUN_PORT,
+    )
+    from runtime_wiring import wire_agent_ports
+
+    cp6c_slots = (
+        DEFAULT_TOOLS_CATALOG_PORT,
+        SKILL_REPOSITORY_PORT,
+        EXECUTION_LANES_RUNTIME_PORT,
+        TOOL_SETUP_RUN_PORT,
+        SKILL_CATALOG_RUNTIME_PORT,
+        FILTERED_TOOL_RESULT_CONTEXT_PORT,
+        SENT_FILES_PORT,
+        MCP_SERVER_LOADER_PORT,
+        EXECUTION_CONTROL_SERVICE_FACTORY_PORT,
+    )
+    for slot in cp6c_slots:
+        with pytest.raises(UnwiredPortError):
+            slot.require()
+
+    wire_agent_ports()
+
+    cat = DEFAULT_TOOLS_CATALOG_PORT.require().builtin_tool_catalog()
+    assert cat is not None
+    assert DEFAULT_TOOLS_CATALOG_PORT.require().default_tool_labels(()) == []
+    assert SKILL_REPOSITORY_PORT.require().verify_sha256("a" * 64, field_name="digest") == "a" * 64
+    assert callable(EXECUTION_LANES_RUNTIME_PORT.require().lane_of)
+    assert callable(TOOL_SETUP_RUN_PORT.require().on_access_decided)
+    assert callable(SKILL_CATALOG_RUNTIME_PORT.require().repair_agent_skill_catalog)
+    merged = FILTERED_TOOL_RESULT_CONTEXT_PORT.require().merge_inner_loop_context_config(None)
+    assert isinstance(merged, dict) and merged["enabled"] is True
+    assert callable(SENT_FILES_PORT.require().keep_sent_files)
+    from types import SimpleNamespace
+
+    assert MCP_SERVER_LOADER_PORT.require().server_loader(
+        SimpleNamespace(strands_runtime=SimpleNamespace(strands_parts=None))
+    ) is None
+    assert callable(EXECUTION_CONTROL_SERVICE_FACTORY_PORT.require().create_managed_execution_control)
+
+
 
 
 

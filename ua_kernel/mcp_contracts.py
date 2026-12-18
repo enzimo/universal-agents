@@ -26,6 +26,14 @@ class MCPConnectionLifecycle(StrEnum):
     REMOVED = "removed"
 
 
+class LoadFailure(StrEnum):
+    """Why one MCP server's tools are not loaded."""
+
+    REFUSED = "refused"  # the broker refused; waits for a change
+    NOT_ANSWERING = "not_answering"  # tried again on the schedule
+    GAVE_UP = "gave_up"  # administrators were told; waits for a change
+
+
 def normalize_mcp_private_hosts(values: Iterable[str]) -> tuple[str, ...]:
     """Normalize exact operator-owned private host exceptions."""
 

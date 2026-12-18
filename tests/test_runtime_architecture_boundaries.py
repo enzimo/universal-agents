@@ -345,8 +345,8 @@ def test_resolved_runtime_import_cycles_cannot_return(
 # Ratchet 1: top-level module graph must stay strictly acyclic (0 SCCs), and
 # lazy-import module cycles (including nested */contracts/ packages) cannot grow.
 MAX_ALL_IMPORT_MODULE_SCCS = 1
-MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 77
-MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 77
+MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 72
+MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 72
 
 
 def _assert_shrink_only_counts(
@@ -2338,6 +2338,37 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "owner_canonical_user_id_for_schedule": "access_control.schedule_ownership",
     "schedule_owned_by": "access_control.schedule_ownership",
     "is_heartbeat_launcher": "access_control.schedule_ownership",
+    "CALL_TOOL_NAME": "ua_kernel.tool_presentation_names",
+    "DESCRIBE_TOOLS_NAME": "ua_kernel.tool_presentation_names",
+    "NOTIFY_USER_NAME": "ua_kernel.tool_presentation_names",
+    "INDEX_MECHANISM_TOOLS": "ua_kernel.tool_presentation_names",
+    "SKILL_TOOLS_METADATA_KEY": "ua_kernel.skill_metadata",
+    "declared_skill_tool_ids": "ua_kernel.skill_metadata",
+    "LoadFailure": "ua_kernel.mcp_contracts",
+    "EXECUTION_TOOL_ID": "ua_kernel.execution_constants",
+    "DEFAULT_TOOLS_WITH_AUTHORIZATION": "ua_kernel.agent_constants",
+    "DEFAULT_TOOLS_WITHOUT_AUTHORIZATION": "ua_kernel.agent_constants",
+    "DEFAULT_SAFE_MAX_SCORE": "ua_kernel.ports.skill_repository",
+    "MAX_REPOSITORY_BYTES": "ua_kernel.ports.skill_repository",
+    "SCANNER_TIMEOUT_SECONDS": "ua_kernel.ports.skill_repository",
+    "SkillRepositoryError": "ua_kernel.ports.skill_repository",
+    "SkillSelectionRequired": "ua_kernel.ports.skill_repository",
+    "SkillScanRejected": "ua_kernel.ports.skill_repository",
+    "SkillCandidate": "ua_kernel.ports.skill_repository",
+    "SkillTreeEntry": "ua_kernel.ports.skill_repository",
+    "SkillTreeManifest": "ua_kernel.ports.skill_repository",
+    "SkillScanResult": "ua_kernel.ports.skill_repository",
+    "StreamingToolUseUnwrapper": "access_catalog.tool_use_unwrap",
+    "unwrap_tool_use": "access_catalog.tool_use_unwrap",
+    "ToolCallLimitExceeded": "access_catalog.tool_call_limits",
+    "ToolCallLimitCallbackHandler": "access_catalog.tool_call_limits",
+    "compact_debug_preview": "access_catalog.tool_call_limits",
+    "lane_for_task": "runtime_hosting.execution_lanes",
+    "is_parallel_lane": "runtime_hosting.execution_lanes",
+    "root_of_lane": "runtime_hosting.execution_lanes",
+    "builtin_tool_catalog": "access_catalog.default_tools",
+    "default_tool_ids": "access_catalog.default_tools",
+    "default_tool_labels": "access_catalog.default_tools",
 }
 
 
@@ -4999,3 +5030,48 @@ def test_all_main_and_spawned_children_are_wired_or_allowlisted() -> None:
         "Allowlisted standalone __main__ / operator script reaches PortSlot module(s) without wiring:\n"
         + "\n".join(slot_leaks)
     )
+
+
+_DELETED_MODULE_REFERENCES: dict[str, str] = {
+    "custom_agents.turn_action_refusal": "ua_kernel.turn_errors",
+    "custom_agents/turn_action_refusal.py": "ua_kernel/turn_errors.py",
+    "custom_agents.timed_waits": "runtime_settings.timed_wait_rules",
+    "custom_agents/timed_waits.py": "runtime_settings/timed_wait_rules.py",
+    "custom_agents.shared_work_text": "ua_kernel.shared_work_text",
+    "custom_agents/shared_work_text.py": "ua_kernel/shared_work_text.py",
+    "custom_agents.default_tools": "access_catalog.default_tools",
+    "custom_agents/default_tools.py": "access_catalog/default_tools.py",
+    "custom_agents.execution_lanes": "runtime_hosting.execution_lanes",
+    "custom_agents/execution_lanes.py": "runtime_hosting/execution_lanes.py",
+    "custom_agents.tool_use_unwrap": "access_catalog.tool_use_unwrap",
+    "custom_agents/tool_use_unwrap.py": "access_catalog/tool_use_unwrap.py",
+    "custom_agents.tool_call_limits": "access_catalog.tool_call_limits",
+    "custom_agents/tool_call_limits.py": "access_catalog/tool_call_limits.py",
+    "team_services.outcomes": "storage.command_outcomes",
+    "team_services/outcomes.py": "storage/command_outcomes.py",
+    "team_services.ledger_facts": "storage.ledger_facts",
+    "team_services/ledger_facts.py": "storage/ledger_facts.py",
+}
+
+
+def test_no_stale_deleted_module_references() -> None:
+    """Docs and production code must not point readers at deleted modules (C54)."""
+    patterns = [
+        (re.compile(rf"(?<![A-Za-z0-9_/]){re.escape(dead_ref)}(?![A-Za-z0-9_])"), dead_ref, replacement)
+        for dead_ref, replacement in _DELETED_MODULE_REFERENCES.items()
+    ]
+    targets = [
+        REPO_ROOT / "README_ARCHITECTURE.md",
+        REPO_ROOT / "AGENTS.md",
+        *_production_python_files(),
+    ]
+    hits: list[str] = []
+    for path in targets:
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        text = path.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for pat, dead_ref, replacement in patterns:
+                if pat.search(line):
+                    hits.append(f"{rel}:{lineno} names deleted module {dead_ref!r} (now {replacement!r})")
+    assert not hits, "Stale reference(s) to deleted module(s):\n" + "\n".join(hits[:25])
+

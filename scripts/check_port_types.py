@@ -22,9 +22,11 @@ STRICT_PORT_MYPY_TARGETS: tuple[str, ...] = (
     "ua_kernel/provider_errors.py",
     "ua_kernel/schedule_worker_defaults.py",
     "ua_kernel/shared_work_text.py",
+    "ua_kernel/skill_metadata.py",
     "ua_kernel/ssh_network.py",
     "ua_kernel/storage_backends.py",
     "ua_kernel/team_services_errors.py",
+    "ua_kernel/tool_presentation_names.py",
     "ua_kernel/turn_errors.py",
     "custom_messages/contracts/chat_commands.py",
     "custom_messages/decisions_ahead.py",
@@ -48,12 +50,16 @@ STRICT_PORT_MYPY_TARGETS: tuple[str, ...] = (
     "installation_authority/_ports.py",
     "instance_upgrades/registry.py",
     "access_catalog/_ports.py",
+    "access_catalog/default_tools.py",
+    "access_catalog/tool_call_limits.py",
+    "access_catalog/tool_use_unwrap.py",
     "access_control/_ports.py",
     "access_control/call_arg_rules",
     "access_control/proposals.py",
     "access_control/schedule_ownership.py",
     "mcp_control/broker_config.py",
     "runtime_hosting/_ports.py",
+    "runtime_hosting/execution_lanes.py",
     "secure_tools/_ports.py",
     "secure_tool_broker/_ports.py",
     "custom_agents/_ports.py",
@@ -65,19 +71,42 @@ STRICT_PORT_MYPY_TARGETS: tuple[str, ...] = (
     "team_services/_ports.py",
     "team_transfer/review_cleanup.py",
     "runtime_wiring",
+    "tests/port_conformance_check.py",
+)
+
+# Retyped consumer modules checked under mypy to guarantee zero call-site drift against handle Protocols (C53).
+RETYPED_CONSUMER_MYPY_TARGETS: tuple[str, ...] = (
+    "team_services/access_decisions.py",
+    "team_services/access_lists.py",
+    "team_services/access_requests.py",
+    "team_services/change_reviews.py",
+    "team_services/custody.py",
+    "team_services/person_standing.py",
+    "team_services/shared_work.py",
+    "team_services/tasks.py",
+    "custom_agents/person_departure_runtime.py",
 )
 
 
 def main() -> int:
     mypy_exe = Path(sys.executable).with_name("mypy")
-    cmd = [
-        str(mypy_exe) if mypy_exe.is_file() else "mypy",
+    exe = str(mypy_exe) if mypy_exe.is_file() else "mypy"
+    strict_cmd = [
+        exe,
         "--strict",
         "--follow-imports=silent",
         *STRICT_PORT_MYPY_TARGETS,
     ]
-    completed = subprocess.run(cmd, cwd=REPO_ROOT, check=False)
-    return completed.returncode
+    strict_res = subprocess.run(strict_cmd, cwd=REPO_ROOT, check=False)
+    if strict_res.returncode != 0:
+        return strict_res.returncode
+    consumer_cmd = [
+        exe,
+        "--follow-imports=silent",
+        *RETYPED_CONSUMER_MYPY_TARGETS,
+    ]
+    consumer_res = subprocess.run(consumer_cmd, cwd=REPO_ROOT, check=False)
+    return consumer_res.returncode
 
 
 if __name__ == "__main__":

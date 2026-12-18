@@ -38,7 +38,7 @@ from typing import Any
 
 from strands.hooks import BeforeModelCallEvent, HookProvider, HookRegistry
 
-from custom_agents.tool_presentation import CALL_TOOL_NAME
+from ua_kernel.tool_presentation_names import CALL_TOOL_NAME
 from custom_agents.tool_signatures import COMPACT_SIGNATURE_MAX_ENUM, signature
 from custom_messages.contracts.access_v2 import AccessLevel
 

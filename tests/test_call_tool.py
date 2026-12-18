@@ -36,17 +36,17 @@ from access_control.entities import PersonPrincipal
 from custom_agents import access_runtime
 from custom_agents.access_runtime import AccessDecisionHook
 from custom_agents.activity_callbacks import ActivityPhaseCallbackHandler
-from custom_agents.default_tools import builtin_tool_catalog
+from access_catalog.default_tools import builtin_tool_catalog
 from custom_agents.filtered_tool_result_context import (
     FilteredToolResultConversationManager,
 )
 from custom_agents.runtime_guardrails import RuntimeGuardrailsPlugin
 from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor
-from custom_agents.tool_call_limits import ToolCallLimitCallbackHandler
+from access_catalog.tool_call_limits import ToolCallLimitCallbackHandler
 from custom_agents.tool_calling import CALL_TOOL_NAME, CallToolHook
 from custom_agents.tool_loading import LoadedTools, OnRequestToolHook
 from custom_agents.tool_script_runtime import check_call
-from custom_agents.tool_use_unwrap import (
+from access_catalog.tool_use_unwrap import (
     MAX_TOOL_NAME_CHARS,
     ResolvedCall,
     checked_target_name,
@@ -1645,7 +1645,7 @@ def test_c06_streaming_unwrapper_and_callbacks_stay_fast_on_100kb_stream(
 ) -> None:
     import time
 
-    from custom_agents.tool_use_unwrap import StreamingToolUseUnwrapper
+    from access_catalog.tool_use_unwrap import StreamingToolUseUnwrapper
 
     payload_text = "x" * 100_000
     call_tool_json = json.dumps({"name": "file_write", "inputs": {"path": "team/a.txt", "content": payload_text}})
@@ -1678,7 +1678,7 @@ def test_c06_streaming_unwrapper_and_callbacks_stay_fast_on_100kb_stream(
         elapsed = time.perf_counter() - t0
         return elapsed, emitted, list(limits.tool_sequence)
 
-    monkeypatch.setattr("custom_agents.tool_use_unwrap.json.loads", counting_loads)
+    monkeypatch.setattr("access_catalog.tool_use_unwrap.json.loads", counting_loads)
     ct_elapsed, ct_emitted, ct_seq = _run_stream(CALL_TOOL_NAME, call_tool_json)
     assert ct_emitted == ["file_write"] and ct_seq == ["file_write"]
     # 3 handlers (unwrapper, limits, activity) parse at completion once each -> 3 calls total (not ~6,000).

@@ -2637,9 +2637,10 @@ class TeamCustodyService:
                 )
             elif result.record is not None:
                 await self._sync_view_best_effort(result.record, moment)
-        if hasattr(self._team_view, "depart_person_entries"):
+        depart_fn = getattr(self._team_view, "depart_person_entries", None)
+        if callable(depart_fn):
             try:
-                await self._team_view.depart_person_entries(
+                await depart_fn(
                     person_ref,
                     request_ids=departed_request_ids,
                     now=moment,

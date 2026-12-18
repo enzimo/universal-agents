@@ -23,19 +23,6 @@ from functools import lru_cache
 
 from access_catalog.catalog import ToolCatalog, load_catalog
 
-# What default tools mean, for the agent types TeamLead reads about
-# (get_available_agent_types and the agent-instantiation skill).
-DEFAULT_TOOLS_WITH_AUTHORIZATION = (
-    "Access follows the work: the agent starts with its role's standard tools, and "
-    "each task it is given gets a default tool when it needs it, from what TeamLead "
-    "may hand on for the person the task works for (TeamLead asks for that with "
-    "request_access and hand_on=true); otherwise the agent asks with request_access. "
-    "Access is usable on its next model call, with no restart."
-)
-DEFAULT_TOOLS_WITHOUT_AUTHORIZATION = (
-    "Authorization is off: the agent has these tools and its role's standard tools."
-)
-
 
 @lru_cache(maxsize=1)
 def builtin_tool_catalog() -> ToolCatalog:
@@ -77,8 +64,6 @@ def default_tool_labels(default_tools: Iterable[str]) -> list[str]:
 
 
 __all__ = [
-    "DEFAULT_TOOLS_WITHOUT_AUTHORIZATION",
-    "DEFAULT_TOOLS_WITH_AUTHORIZATION",
     "builtin_tool_catalog",
     "default_tool_ids",
     "default_tool_labels",

@@ -32,6 +32,10 @@ from runtime_settings.tool_presentation_contract import (
     TOOL_PRESENTATION_INDEX_AND_SCRIPTS,
     TOOL_PRESENTATIONS,
 )
+from ua_kernel.tool_presentation_names import (
+    INDEX_MECHANISM_TOOLS,
+    NOTIFY_USER_NAME,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -96,12 +100,6 @@ def scripts_enabled(agent: Any) -> bool:
 
 
 TOOL_SCRIPTS_TOOL_ID = "fn:tool_scripts"
-CALL_TOOL_NAME = "call_tool"
-DESCRIBE_TOOLS_NAME = "describe_tools"
-NOTIFY_USER_NAME = "notify_user"
-# Index-setup helpers kept available whenever a non-empty operator allowlist is used with the tool index,
-# and withheld in full_definitions where every shown tool already carries its full schema.
-INDEX_MECHANISM_TOOLS = frozenset({CALL_TOOL_NAME, DESCRIBE_TOOLS_NAME})
 
 def _lookup_thread_record(agent: Any, effective_tid: str) -> Any:
     """Resolve the active task's ``TaskThreadRecord`` via bridge ``_thread_record_store()`` or runtime store."""
@@ -361,10 +359,6 @@ def on_request_groups(agent: Any, catalog: Any) -> Mapping[str, frozenset[str]]:
 
 
 __all__ = [
-    "CALL_TOOL_NAME",
-    "DESCRIBE_TOOLS_NAME",
-    "INDEX_MECHANISM_TOOLS",
-    "NOTIFY_USER_NAME",
     "index_enabled",
     "on_request_groups",
     "presentation",

@@ -22,7 +22,9 @@ class StrandsCallbackHandler(Protocol):
 class ContextDebugDumpPluginProtocol(Protocol):
     """Minimal context-debug-dump plugin handle read by ``LLMTurnExecutor`` (``custom_agents.context_debug_dump.ContextDebugDumpPlugin``)."""
 
-    enabled: bool
+    @property
+    def enabled(self) -> bool: ...
+
     model_call_observer_status: dict[str, Any]
 
     def dump_strands_prompt_input(

@@ -20,6 +20,10 @@ from runtime_wiring.agent_services import (
     wire_agent_services_ports,
 )
 from runtime_wiring.agent_tools import AGENT_TOOLS_PORT_SLOTS, wire_agent_tools_ports
+from runtime_wiring.agent_tools_runtime import (
+    AGENT_TOOLS_RUNTIME_PORT_SLOTS,
+    wire_agent_tools_runtime_ports,
+)
 from runtime_wiring.lower_stack import LOWER_STACK_PORT_SLOTS, wire_lower_stack_ports
 from runtime_wiring.protocol1_hooks import (
     PROTOCOL1_HOOK_PORT_SLOTS,
@@ -39,6 +43,7 @@ ALL_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
     *AGENT_TOOLS_PORT_SLOTS,
     *PROTOCOL1_HOOK_PORT_SLOTS,
     *AGENT_SERVICES_PORT_SLOTS,
+    *AGENT_TOOLS_RUNTIME_PORT_SLOTS,
     *TEAM_SERVICES_PORT_SLOTS,
 )
 
@@ -77,6 +82,7 @@ def _wire_common_ports() -> None:
     wire_agent_tools_ports()
     wire_protocol1_hook_ports()
     wire_agent_services_ports()
+    wire_agent_tools_runtime_ports()
     bind_team_services_ports()
 
 

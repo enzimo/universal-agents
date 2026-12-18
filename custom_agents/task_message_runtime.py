@@ -54,7 +54,7 @@ from custom_agents.conversation_attachments import (
     log_refused_files,
     without_incoming_files_entries,
 )
-from custom_agents.sent_files_runtime import keep_escalation_result_files, keep_sent_files
+from custom_agents._ports import SENT_FILES_PORT
 from custom_agents.conversation_runtime import (
     ensure_task_conversation_context,
     finalize_conversation_turn,
@@ -1542,7 +1542,7 @@ async def _accept_answer_files(
         valid_at=message_stored_at,
         reached_at=message_stored_at,
     )
-    kept = await keep_sent_files(
+    kept = await SENT_FILES_PORT.require().keep_sent_files(
         self,
         task_info,
         task_query.attachments,
@@ -2245,7 +2245,7 @@ async def check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
     """Start the next queued task of ``lane`` and run its turn; the caller holds that lane.
 
     The main lane takes ordinary work while its slot is free; a parallel
-    request's lane takes only that request's tasks (custom_agents.execution_lanes).
+    request's lane takes only that request's tasks (runtime_hosting.execution_lanes).
     """
     if lane == MAIN_LANE and not self.paused:
         # The caller holds the main lane, so no main turn runs now: a task still
@@ -2663,7 +2663,7 @@ async def _handle_task_response(
         return
     # The result of an escalation may bring the files the person sent the
     # team lead for it; they become the waiting task's own before it resumes.
-    await keep_escalation_result_files(self, subtask_info, sub_task_response)
+    await SENT_FILES_PORT.require().keep_escalation_result_files(self, subtask_info, sub_task_response)
 
     if sub_task_response.task_state:
         next_state = sub_task_response.task_state[-1][0]

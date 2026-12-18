@@ -582,7 +582,7 @@ async def _interrupt_active_execution(
 ) -> Optional[TaskWork]:
     """Stop the running turns that belong to the graph; wait, bounded, until they ended.
 
-    Several turns may run at once (``custom_agents.execution_lanes``); only
+    Several turns may run at once (``runtime_hosting.execution_lanes``); only
     those working on the graph's tasks are stopped, found by their own work
     records (``custom_agents.turn_registry.running_turn_works``), never through an
     agent-wide current task. Each turn's commands are asked to stop before

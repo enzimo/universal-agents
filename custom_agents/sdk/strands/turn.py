@@ -42,7 +42,7 @@ from pydantic import BaseModel, ValidationError
 from strands.agent.agent_result import AgentResult
 from strands.handlers.callback_handler import CompositeCallbackHandler
 
-from custom_agents.tool_use_unwrap import NameResolver, StreamingToolUseUnwrapper
+from access_catalog.tool_use_unwrap import NameResolver, StreamingToolUseUnwrapper
 from custom_agents.context_engine import (
     AssembledContext,
     ContextAssemblyRequest,
@@ -95,7 +95,7 @@ from custom_agents._ports import (
     TURN_CONTEXT_PORT,
 )
 from ua_kernel.ports.tool_stop import ToolStopHandle
-from custom_agents.tool_call_limits import (
+from access_catalog.tool_call_limits import (
     ToolCallLimitExceeded,
     ToolCallLimitCallbackHandler,
     compact_debug_preview as _compact_debug_preview,

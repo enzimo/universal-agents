@@ -927,7 +927,7 @@ class SchedulesSection:
     # 6: the payload's GatewayContext can mark a request from a parallel thread
     #    (GatewayContext.parallel_thread). A schedule created in a parallel
     #    thread keeps the mark, so its runs get parallel lanes of their own
-    #    (custom_agents.execution_lanes).
+    #    (runtime_hosting.execution_lanes).
     # 7: protocol 1 authority tokens replace SignedTaskContextV1 / SignedSchedulePermitV1,
     #    and GatewayContext gains opaque delivery_ref. Export strips runtime credentials and
     #    source delivery_ref, resolves delivery_ref into scheduled_target + session, carries

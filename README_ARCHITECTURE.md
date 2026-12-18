@@ -720,7 +720,7 @@ change saved during the person-setup check is not missed. Messages carry no
 setting, the thread keeps its conversation and model history either way, and
 new threads (New Chat, `/new`) start with it on. The
 team lead runs each such request in an execution lane of its own
-(`custom_agents.execution_lanes` decides the lane,
+(`runtime_hosting.execution_lanes` decides the lane,
 `custom_agents.execution_lanes_runtime` runs the lanes,
 `runtime_hosting.agent_execution` allows one turn per lane): its
 turns run at the same time as the main lane's and other parallel lanes', up to
@@ -814,7 +814,7 @@ How the lanes run, and what they share (`custom_agents.execution_lanes_runtime`)
   busy, the team lead still claims the schedules set up in a parallel thread,
   so their runs start on time beside other work (owner, 2026-10-29). The
   schedule row records this (`scheduled_messages.parallel_thread`, from
-  `custom_agents.execution_lanes.schedule_runs_in_parallel_lane`, the same
+  `runtime_hosting.execution_lanes.schedule_runs_in_parallel_lane`, the same
   rule as the lane choice for running requests), and
   `scheduled_runtime._schedule_claim_scope` limits the claim to such rows. At
   the limit of four, such a run waits in the queue like any other parallel
@@ -2188,7 +2188,7 @@ settings format.
 Any agent task, including a scheduled job run, can pause itself for a fixed
 number of whole minutes and continue in the same task when the timer ends.
 The feature uses two catalog tools (`custom_tools/providers/timed_waits.py`,
-pure rules in `custom_agents/timed_waits.py`, runtime in
+pure rules in `runtime_settings/timed_wait_rules.py`, runtime in
 `custom_agents/timed_wait_runtime.py`):
 
 - `wait(minutes, reason)` is catalog tool `fn:wait` in the standard
@@ -6028,7 +6028,7 @@ and address the warning instead. A schedule update that saves an expiration
 in the past succeeds and reports that the expired schedule was removed.
 
 Agent definitions are declarative and list the tools a type works with as tool
-catalog ids or tool set ids (`default_tools`, `custom_agents/default_tools.py`);
+catalog ids or tool set ids (`default_tools`, `access_catalog/default_tools.py`);
 the catalog maps them to reviewed callables (`access_catalog/tool_functions.py`).
 YAML and model output cannot register arbitrary imports, commands, endpoints,
 or credentials as trusted tools. Default tools grant nothing. With
@@ -6113,7 +6113,7 @@ when unheld); an active `StructuredOutputTool` turn decision is rewritten in
 place so Strands `extract_result` captures it instead of derailing on a refusal;
 `describe_tools` and `find_tools` forward directly; recursion into `call_tool`
 and `use_tools` stays refused. While streaming tool inputs,
-`StreamingToolUseUnwrapper` (`custom_agents/tool_use_unwrap.py`) caches partial
+`StreamingToolUseUnwrapper` (`access_catalog/tool_use_unwrap.py`) caches partial
 target extraction per `toolUseId` in O(1) and parses JSON once at completion so
 large inputs do not stall the event loop and repeated `"name"` keys report only
 the function that runs. Direct calls by name to indexed functions also run
@@ -9457,7 +9457,7 @@ lock, before changing anything, and stores the reply under the team and the comm
 retry key (the frame's idempotency key) in the same transaction as the change
 (`CommandOutcome`, passed to the memory, knowledge and conversation stores' writes). A repeat is looked
 up first, so it gets its stored reply even if its body would no longer pass the checks;
-the knowledge and topic commands look again after a failure (`team_services.outcomes`), which
+the knowledge and topic commands look again after a failure (`storage.command_outcomes`), which
 finds a change whose commit's acknowledgement was lost. Every final
 refusal is stored too, in a transaction of its own (a refused person, refused access, a
 wrong command, a change the store refused), except outcomes that ask for a retry
@@ -9478,7 +9478,7 @@ built from the receipt after the commit, on the first try and every retry alike;
 gets the same outcome for the same records, shown as they are then. When the reply
 cannot be built, the change is already made, so the request is answered
 `handler_failed` (result unknown), never as refused
-(`team_services.outcomes.AnswerUnknown`). The table is created when a store that uses it opens, so an older database gets
+(`storage.command_outcomes.AnswerUnknown`). The table is created when a store that uses it opens, so an older database gets
 it at its first start on this version.
 
 **People's commands from the gateway** (`assistant_gateway.application.team_commands`):
@@ -9772,7 +9772,7 @@ counters persist transactionally with task state and survive restarts and handba
 - **Registry-driven ledger effects and `ledger.fact`:** `custom_agents.work_ledger_effects` maps
   every wire message kind in `KINDS` to a deterministic effect (`WorkLedgerChanges`), ensuring
   inbound and outbound frames keep labels, waits, and recent events aligned with runtime state.
-  `team_services.ledger_facts` (`TeamLedgerFactPublisher`) commits durable signed `ledger.fact`
+  `storage.ledger_facts` (`TeamLedgerFactPublisher`) commits durable signed `ledger.fact`
   frames atomically with custody and access-withdrawal transactions on `work.control.<agent>`.
   Receiving agents apply `ledger.fact` atomically with replay admission via
   `Protocol1ControlCoordinator.handle_ledger_fact` without waking the model (`wakes_model: never`).
@@ -10087,14 +10087,14 @@ frames, and adds zero-turn fixed-message reminders:
   live `claims` and `waiting_for` per task, and covered agent/scheduled/system record mutations
   propagate `ChangeRefusal.RECORD_BUSY` (while exempting direct `ChangeWriterKind.PERSON` actions)
   and `record_removed` wakes.
-- **Agent `shared_work` tool, waits, covered-write enrichment, Phase D `claims_seen`, and UI (`custom_tools.providers.shared_work`, `custom_agents.shared_work_runtime`, `custom_agents.shared_work_keys`, `custom_agents.shared_work_context`, `custom_agents.shared_work_text`, `custom_agents.record_busy_enrichment`, `custom_agents.protocol1_control_work`, `assistant_gateway.application.website_tasks`, `assistant_gateway/onboarding_web/assets/task_controls.js`):**
+- **Agent `shared_work` tool, waits, covered-write enrichment, Phase D `claims_seen`, and UI (`custom_tools.providers.shared_work`, `custom_agents.shared_work_runtime`, `custom_agents.shared_work_keys`, `custom_agents.shared_work_context`, `ua_kernel.shared_work_text`, `custom_agents.record_busy_enrichment`, `custom_agents.protocol1_control_work`, `assistant_gateway.application.website_tasks`, `assistant_gateway/onboarding_web/assets/task_controls.js`):**
   Agents use `shared_work` (catalog tool `fn:shared_work`, read/write levels in
   `ua_definitions/access/tools/functions.yaml`) with trusted resource-key derivation
   (`custom_agents.shared_work_keys`, never probing the filesystem before authorization), durable
   `WaitReason.SHARED_WORK_WAIT` waits that wake via `work.control.<agent>` even while an agent's
   work inbox is busy, prompt context and periodic renewal reminders
   (`custom_agents.shared_work_context`), quoted external text sanitization
-  (`custom_agents.shared_work_text`), host-side `shared_work.check` enrichment for
+  (`ua_kernel.shared_work_text`), host-side `shared_work.check` enrichment for
   `ChangeRefusal.RECORD_BUSY` across file/knowledge/memory/schedule/objective/heartbeat write
   tools (`custom_agents.record_busy_enrichment`), and Phase D pre-execution checks on `shell` and
   `python_env` (`check_writable_folder_claims`, pausing once with

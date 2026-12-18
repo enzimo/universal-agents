@@ -489,10 +489,10 @@ async def handle_access_decision(
         )
         raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
 
-    from custom_agents.tool_setup_run_runtime import on_access_decided
+    from custom_agents._ports import TOOL_SETUP_RUN_PORT
 
     # A set_up_tools run waits for this request together with its setup pages.
-    if await on_access_decided(agent, request):
+    if await TOOL_SETUP_RUN_PORT.require().on_access_decided(agent, request):
         return "tool_setup_run_handled"
 
     if task_info is None:

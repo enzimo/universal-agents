@@ -50,7 +50,8 @@ from ua_kernel.provider_errors import (
     classify_provider_error,
     iter_exception_chain,
 )
-from custom_agents.skill_repository import SkillTreeManifest, build_skill_tree_manifest
+from custom_agents._ports import SKILL_REPOSITORY_PORT
+from ua_kernel.ports.skill_repository import SkillTreeManifest
 from custom_agents.turn_registry import run_on_turn_loop, turn_has_ended
 from ua_kernel.turn_errors import TurnEnded
 from custom_agents._ports import TURN_CONTEXT_PORT
@@ -327,7 +328,7 @@ def validate_decision(decision: SemanticDecision, paths: set[str]) -> str:
 def _require_unchanged_turn_and_files(agent: Any, root: Path, manifest: SkillTreeManifest) -> None:
     """After the answer: the reviewed files are the planned ones and the turn still runs."""
 
-    if build_skill_tree_manifest(root) != manifest:
+    if SKILL_REPOSITORY_PORT.require().build_skill_tree_manifest(root) != manifest:
         raise AssessmentIncomplete(AssessmentReason.ARTIFACT_CHANGED)
     if turn_has_ended(agent, TURN_CONTEXT_PORT.require().current_task_work()):
         raise AssessmentIncomplete(AssessmentReason.TURN_FINISHED)

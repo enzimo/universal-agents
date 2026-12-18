@@ -13,7 +13,8 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 
-from custom_agents.mcp_server_tools import LoadFailure, server_loader
+from custom_agents._ports import MCP_SERVER_LOADER_PORT
+from ua_kernel.mcp_contracts import LoadFailure
 from custom_agents.stale_schedules import administrator_findings
 from custom_messages.contracts.status_v1 import StatusFindingV1, StatusSeverity
 
@@ -100,7 +101,7 @@ def _skill_catalog(agent: Any, agent_type: str) -> list[StatusFindingV1]:
 
 
 def _mcp_servers(agent: Any, agent_type: str) -> list[StatusFindingV1]:
-    loader = server_loader(agent)
+    loader = MCP_SERVER_LOADER_PORT.require().server_loader(agent)
     if loader is None:
         return []
     findings = []

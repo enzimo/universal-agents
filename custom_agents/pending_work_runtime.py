@@ -31,7 +31,7 @@ message, scheduler enqueues and outbox retries each started their own drain).
   (``runtime_hosting.turn_context.detached_context``): each piece of work
   binds its own task. Before, a drain started inside one request's turn kept
   that request bound and replayed another request's saved actions as its own.
-- Parallel requests run in lanes of their own (``custom_agents.execution_lanes``).
+- Parallel requests run in lanes of their own (``runtime_hosting.execution_lanes``).
   Every wake-up also runs the retained pass that starts a worker for each
   parallel lane with work waiting (``execution_lanes_runtime.start_parallel_lanes``),
   so a parallel request starts while the main lane runs a turn. A lane's

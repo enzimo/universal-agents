@@ -21,7 +21,7 @@ from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
     AgentTurnExecutionState,
 )
-from custom_agents.execution_lanes import (
+from runtime_hosting.execution_lanes import (
     executing_parallel_task_ids,
     is_parallel_request,
     lane_for_task,

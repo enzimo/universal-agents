@@ -55,9 +55,7 @@ from custom_agents.structured_llm_messages import (
 from custom_agents.task_runtime_coordinator import RuntimeBatchInterrupted
 from ua_kernel.turn_errors import TurnActionRefused
 from custom_agents.answer_files_helpers import result_with_answer_files
-from custom_agents.tool_call_limits import (
-    compact_debug_preview as _compact_debug_preview,
-)
+from access_catalog.tool_call_limits import compact_debug_preview as _compact_debug_preview
 from custom_messages.contracts.control_v1 import NoOpMessage
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,

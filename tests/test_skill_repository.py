@@ -8,15 +8,17 @@ import pytest
 
 import custom_agents.skill_repository as skill_repository
 from custom_agents.skill_repository import (
-    SkillRepositoryError,
-    SkillScanRejected,
-    SkillSelectionRequired,
     build_skill_tree_manifest,
     build_skill_tree_manifest_from_files,
     discover_skill_candidates,
     is_valid_skill_name,
     scan_skill_with_skillspector,
     select_skill_candidate,
+)
+from ua_kernel.ports.skill_repository import (
+    SkillRepositoryError,
+    SkillScanRejected,
+    SkillSelectionRequired,
 )
 from ua_kernel.skill_urls import validate_github_repository_url
 

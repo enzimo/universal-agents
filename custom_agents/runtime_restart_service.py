@@ -104,7 +104,7 @@ from custom_messages.contracts.runtime_v1 import (
     TEAM_ARCHITECT_AGENT_TYPE,
 )
 from custom_agents.runtime_paths import resolve_runtime_instance_root
-from custom_agents.skill_repository import verify_sha256
+from custom_agents._ports import SKILL_REPOSITORY_PORT
 from id_generation import new_id
 from ua_kernel.instance_layout import InstanceLayout
 
@@ -326,7 +326,7 @@ class RuntimeRestartPlan(BaseModel):
     def _validate_digests(cls, value: str, info: Any) -> str:
         if info.field_name == "plan_digest" and value == "":
             return value
-        return verify_sha256(value, field_name=info.field_name)
+        return SKILL_REPOSITORY_PORT.require().verify_sha256(value, field_name=info.field_name)
 
 
 @dataclass(frozen=True)

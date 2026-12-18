@@ -52,7 +52,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from access_catalog.catalog import ToolCatalog, load_catalog, mcp_tool_id
-from custom_agents.tool_loading import SKILL_TOOLS_METADATA_KEY
+from ua_kernel.skill_metadata import SKILL_TOOLS_METADATA_KEY
 from ua_kernel.provider_contract import tool_name
 
 SKILL_FILE = "SKILL.md"

@@ -59,7 +59,7 @@ from custom_agents.agent_runtime_state import (
     AgentTurnExecutionState,
 )
 from custom_agents.agent_state_store import AgentStateStore
-from custom_agents.execution_lanes import parallel_lane
+from runtime_hosting.execution_lanes import parallel_lane
 from custom_agents.execution_lanes_runtime import ParallelLanes, run_parallel_lane
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_manager import TaskManager

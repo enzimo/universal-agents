@@ -22,7 +22,7 @@ from strands.interrupt import _InterruptState
 from strands.models.model import Model
 from strands.types.tools import ToolContext
 
-from custom_agents.default_tools import builtin_tool_catalog
+from access_catalog.default_tools import builtin_tool_catalog
 from custom_agents.sdk.strands.changes_first import NOT_RUN_TEXT, ChangesFirstToolExecutor
 from custom_messages.enums import ChangeRecordKind
 
@@ -246,7 +246,8 @@ class _UnwrapForTestHook(HookProvider):
         registry.add_callback(BeforeToolCallEvent, self._before, order=-200.0)
 
     def _before(self, event: BeforeToolCallEvent) -> None:
-        from custom_agents.tool_use_unwrap import CALL_TOOL_NAME, resolve_tool_use
+        from ua_kernel.tool_presentation_names import CALL_TOOL_NAME
+        from access_catalog.tool_use_unwrap import resolve_tool_use
 
         if event.tool_use.get("name") != CALL_TOOL_NAME:
             return

@@ -27,7 +27,7 @@ Strands' ``HookOrder.SDK_FIRST`` at ``-100``):
   tracking) use ``unwrap_tool_use`` so they observe ``F`` instead of
   ``call_tool``.
 
-Both helpers live in the leaf module ``custom_agents.tool_use_unwrap``, which
+Both helpers live in the leaf module ``access_catalog.tool_use_unwrap``, which
 also checks the shape of every target name: ``call_tool``'s ``name`` is free
 text, so only a name that looks like a tool function name is ever logged,
 shown to the person or stored in task notes.
@@ -62,9 +62,10 @@ from strands.tools.structured_output.structured_output_tool import StructuredOut
 
 from custom_agents.runtime_guardrails import STRUCTURED_OUTPUT_TOOL_NAMES
 from custom_agents.tool_loading import CALL_TOOL_PLUGIN_TOOLS, group_callable_functions, offered
-from custom_agents.tool_presentation import CALL_TOOL_NAME, index_enabled, scripts_enabled, withheld_functions
+from custom_agents.tool_presentation import index_enabled, scripts_enabled, withheld_functions
+from ua_kernel.tool_presentation_names import CALL_TOOL_NAME
 from custom_agents.tool_signatures import append_signature_hint_on_error
-from custom_agents.tool_use_unwrap import (
+from access_catalog.tool_use_unwrap import (
     checked_target_name,
     clear_original_tool_uses,
     discard_original_tool_use,

@@ -2088,10 +2088,10 @@ async def _resume_ended_setup_runs(agent: Any) -> None:
     another message contract, which takes no gone agent's work over, resumes
     only its own.
     """
-    from custom_agents.tool_setup_run_runtime import resume_ended_setup_runs
+    from custom_agents._ports import TOOL_SETUP_RUN_PORT
 
     try:
-        await resume_ended_setup_runs(agent, at_start=True)
+        await TOOL_SETUP_RUN_PORT.require().resume_ended_setup_runs(agent, at_start=True)
     except Exception:
         agent.logger.exception(
             "Could not resume tasks whose setup run ended during the restart. "

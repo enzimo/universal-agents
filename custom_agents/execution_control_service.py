@@ -57,11 +57,9 @@ from storage.execution_control_repository import (
     ExecutionControlRepository,
     create_execution_control_repository,
 )
+from ua_kernel.execution_constants import EXECUTION_TOOL_ID
 
 
-# The catalog tool whose operations this service performs; activations name
-# the operation used (``<tool>#<function>``) so the runtime can decide it again.
-EXECUTION_TOOL_ID = "fn:execution_control"
 CREATE_JOB_FUNCTION = "create_execution_job"
 SET_JOB_ENABLED_FUNCTION = "set_execution_job_enabled"
 CREATE_SSH_SESSION_FUNCTION = "create_execution_ssh_session"
@@ -592,7 +590,6 @@ class ExecutionControlService:
 __all__ = [
     "CREATE_JOB_FUNCTION",
     "CREATE_SSH_SESSION_FUNCTION",
-    "EXECUTION_TOOL_ID",
     "SET_JOB_ENABLED_FUNCTION",
     "ExecutionControlService",
     "execution_operation",

@@ -221,7 +221,7 @@ def test_direct_index_call_runs_when_cap_is_full_without_loading_group(storage, 
     from custom_agents.access_runtime import AccessDecisionHook
     from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor
     from custom_agents.tool_calling import CallToolHook
-    from custom_agents.default_tools import builtin_tool_catalog
+    from access_catalog.default_tools import builtin_tool_catalog
     from runtime_settings.tool_presentation_contract import TOOL_PRESENTATION_INDEX_AND_SCRIPTS
     from tests.test_call_tool import ScriptedStepsModel, _result_text, _tool_results_by_step
 

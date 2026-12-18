@@ -60,7 +60,7 @@ from custom_agents.shared_work_runtime import (
     seconds_until_next_shared_work_fallback,
 )
 from custom_agents.timed_wait_runtime import resume_due_timed_waits, seconds_until_next_resume
-from custom_agents.tool_setup_run_runtime import resume_ended_setup_runs
+from custom_agents._ports import TOOL_SETUP_RUN_PORT
 from custom_agents.orphaned_work_takeover import take_over_orphaned_work
 from custom_agents.agent_liveness import prune_departed_agent_rows_when_due
 from custom_agents.turn_failure_runtime import release_orphaned_slot_when_idle
@@ -2062,7 +2062,7 @@ async def _scheduler_pass(
     # A task whose set_up_tools run ended without resuming it (a lost wake-up,
     # a run that is not stored) is resumed from its record.
     try:
-        await resume_ended_setup_runs(agent)
+        await TOOL_SETUP_RUN_PORT.require().resume_ended_setup_runs(agent)
     except Exception:
         agent.logger.exception(
             "Could not check for setup runs that ended without resuming their task. "
@@ -2169,7 +2169,7 @@ async def _schedule_claim_scope(agent: Any) -> tuple[bool, bool]:
     Due schedules are claimed while the main lane is free, where most runs
     execute. While it is busy, the team lead still claims schedules set up in
     a parallel thread: each of their runs gets a parallel lane of its own
-    (custom_agents.execution_lanes) and does not wait for other work (owner,
+    (runtime_hosting.execution_lanes) and does not wait for other work (owner,
     2026-10-29). At the limit of parallel lanes such a run waits in the queue
     like any other parallel request. Before, every claim waited for the main
     lane, so these runs started late whenever ordinary work was running.

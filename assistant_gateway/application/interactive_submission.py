@@ -563,7 +563,7 @@ class GatewayInteractiveSubmissionService:
                     manager_agent_id=manager_id,
                     # A request admitted while its thread is set to Run
                     # concurrently may run beside the lead's other work
-                    # (custom_agents.execution_lanes).
+                    # (runtime_hosting.execution_lanes).
                     parallel_thread=parallel_thread,
                     # Vouches for the request's files (sent_files_access).
                     root_task_id=task.task_id,

@@ -22,7 +22,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from custom_agents.tool_presentation import CALL_TOOL_NAME
+from ua_kernel.tool_presentation_names import CALL_TOOL_NAME
 
 NameResolver = Callable[[str], str]
 
@@ -120,7 +120,7 @@ def _default_group_target(name: str) -> str:
 
     if ":" not in name:
         return name
-    from custom_agents.default_tools import builtin_tool_catalog
+    from access_catalog.default_tools import builtin_tool_catalog
 
     return builtin_tool_catalog().single_function_group_target(name)
 

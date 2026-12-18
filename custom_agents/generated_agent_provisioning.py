@@ -32,7 +32,7 @@ from pydantic import (
 from access_catalog.catalog import ToolCatalog
 from access_control.changes import ChangeApproval
 from custom_agents.access_runtime import ActingAgent, acting_agent, runtime_access
-from custom_agents.default_tools import builtin_tool_catalog
+from access_catalog.default_tools import builtin_tool_catalog
 from custom_agents.governance.authorized_operations import (
     FilePlanStore,
     GovernanceAuditEvent,

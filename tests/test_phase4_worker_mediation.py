@@ -33,11 +33,8 @@ from custom_agents.thread_records import (
 from custom_agents.tool_calling import CallToolHook
 from custom_agents.tool_index import ToolIndexHook, callable_functions
 from custom_agents.tool_loading import LoadedTools, shown_names
-from custom_agents.tool_presentation import (
-    NOTIFY_USER_NAME,
-    topology_withheld_functions,
-    withheld_functions,
-)
+from custom_agents.tool_presentation import topology_withheld_functions, withheld_functions
+from ua_kernel.tool_presentation_names import NOTIFY_USER_NAME
 from custom_agents.tool_sync import GrantToolSync, MCPServerSync, startup_tools
 from custom_agents.work_ledger import (
     LABEL_KIND_SUBTASK,

@@ -2345,7 +2345,7 @@ async def test_c41_parallel_thread_starts_while_main_lane_busy_full_queue_and_an
 
     from unittest.mock import AsyncMock
 
-    from custom_agents.execution_lanes import MAIN_LANE, lane_for_task
+    from runtime_hosting.execution_lanes import MAIN_LANE, lane_for_task
     from custom_agents.pending_work_runtime import (
         close_pending_work,
         schedule_pending_work,

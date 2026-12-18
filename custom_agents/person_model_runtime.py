@@ -15,7 +15,7 @@ How a turn uses it, without touching the agent's own model settings:
 - **One turn's choice.** The person's model belongs to the turn, in its work
   record (``custom_tools.runtime_context.TaskWork.person_model``), never to
   the agent: an agent may run several turns at once for different people
-  (``custom_agents.execution_lanes``), and each must use its own person's
+  (``runtime_hosting.execution_lanes``), and each must use its own person's
   model, key and context window. The built models are cached per agent
   (``PersonModelState``).
 - **Choosing it.** ``select_turn_model`` runs at the start of a turn, once the

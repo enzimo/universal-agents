@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal, Optional, Protocol
 
-from custom_messages.wire.frame import VerifiedFrame
-from storage.protocol1_durable_repository import DurableOutboxEntry, NewDurableOutboxEntry
-from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
+from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+from storage.protocol1_durable_repository import (
+    DurableOutboxEntry,
+    NewDurableOutboxEntry,
+    Protocol1DurableOutboxRepository,
+)
+from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
 
 DeliveryRefusalReason = Literal[
     "edge_not_allowed",
@@ -127,10 +131,10 @@ class DurableOutboxHandle(Protocol):
     def owner_scope(self) -> str: ...
 
     @property
-    def partitions(self) -> int: ...
+    def partitions(self) -> Optional[int]: ...
 
     @property
-    def repository(self) -> Any: ...
+    def repository(self) -> Protocol1DurableOutboxRepository: ...
 
     def prepare_entry(
         self,
@@ -143,37 +147,52 @@ class DurableOutboxHandle(Protocol):
         authority: Optional[Mapping[str, Any]] = None,
         copy_authority: Optional[Mapping[str, Any]] = None,
         lifetime_seconds: Optional[int] = None,
+        issued_at: Optional[datetime] = None,
         correlation: Optional[Mapping[str, Any]] = None,
         traceparent: Optional[str] = None,
         tracestate: Optional[str] = None,
-        idempotency_key_override: Optional[str] = None,
-        deferred: bool = False,
     ) -> NewDurableOutboxEntry: ...
 
     def get_entry(self, message_id: str) -> Optional[DurableOutboxEntry]: ...
 
     def signal_wakeup(self) -> None: ...
 
-    def publish_entry(self, entry: DurableOutboxEntry) -> Awaitable[Any]: ...
-
-    def enqueue_and_publish_with_replay_ledger(
+    async def publish_entry(
         self,
-        entries: Any,
+        message_id: str,
         *,
-        replay_ledger: Any,
-        replay_key: Any,
-        status: ReplayStatus = ...,
-        expires_at_utc: Optional[datetime] = None,
-        now_utc: Optional[datetime] = None,
-    ) -> Awaitable[Any]: ...
+        wait_if_in_flight: bool = True,
+    ) -> Any: ...
 
-    def publish_or_enqueue_idempotent(
+    async def enqueue_and_publish_with_replay_ledger(
+        self,
+        *,
+        replay_ledger: Protocol1ReplayLedger,
+        replay_admission: ReplayAdmission,
+        kind: str,
+        team: str,
+        body: Mapping[str, Any],
+        audience: Mapping[str, Any],
+        agent: Optional[str] = None,
+        authority: Optional[Mapping[str, Any]] = None,
+        copy_authority: Optional[Mapping[str, Any]] = None,
+        lifetime_seconds: Optional[int] = None,
+        correlation: Optional[Mapping[str, Any]] = None,
+        traceparent: Optional[str] = None,
+        tracestate: Optional[str] = None,
+        delay_publish_until_utc: Optional[datetime] = None,
+        replay_lookup: Optional[Callable[[ReplayKey], Optional[str]]] = None,
+        extra_entries: Sequence[NewDurableOutboxEntry] = (),
+    ) -> tuple[ReplayStatus, Optional[Any]]: ...
+
+    async def publish_or_enqueue_idempotent(
         self,
         *,
         kind: str,
         idempotency_key: str,
-        build_entry: Callable[[], IdempotentOutboxEntry],
-    ) -> Awaitable[Any]: ...
+        build_entry: Callable[[], Awaitable[IdempotentOutboxEntry] | IdempotentOutboxEntry],
+        publish_now: bool = True,
+    ) -> Any: ...
 
 
 __all__ = [

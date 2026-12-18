@@ -398,7 +398,7 @@ class SkillsSection:
         return [self._check(unit, context) for unit in units]
 
     def _check(self, unit: SkillUnitV1, context: ImportContext) -> PlannedRecord:
-        from custom_agents.skill_repository import SkillRepositoryError
+        from ua_kernel.ports.skill_repository import SkillRepositoryError
 
         try:
             if unit.kind is SkillKind.INSTALLED:

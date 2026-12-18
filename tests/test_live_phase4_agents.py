@@ -71,7 +71,7 @@ from access_control.inbox import StoredAccessInbox
 from access_control.requests import AccessRequests
 from access_control.starter_profiles import apply_starter_profile
 from assistant_gateway.protocol1_work import GatewayTaskAnswerDispatch
-from custom_agents.execution_lanes import parallel_lane
+from runtime_hosting.execution_lanes import parallel_lane
 from custom_agents.pending_report_runtime import is_custody_window_expired
 from custom_agents.prompt_context_sanitization import render_current_request_context
 from custom_agents.runtime_task_controls import TaskControlCommand, TaskRemovalNotAllowed, _authorize_removal

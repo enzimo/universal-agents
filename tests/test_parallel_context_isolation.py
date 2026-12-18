@@ -19,7 +19,7 @@ from strands import Agent
 from strands.models.model import Model
 
 from custom_agents.conversation_compaction import RecursiveLargeTextArtifactOffloader
-from custom_agents.execution_lanes import parallel_lane
+from runtime_hosting.execution_lanes import parallel_lane
 from custom_agents.pending_work_runtime import close_pending_work
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,

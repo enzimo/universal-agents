@@ -398,7 +398,7 @@ class GatewayContext(BaseModel):
         description=(
             "The request was sent in a thread the person started with Web Chat's Launch "
             "parallel thread: the team lead may run it at the same time as its other work "
-            "(custom_agents.execution_lanes). Scheduling only; it grants nothing."
+            "(runtime_hosting.execution_lanes). Scheduling only; it grants nothing."
         ),
     )
 

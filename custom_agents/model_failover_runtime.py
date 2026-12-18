@@ -852,7 +852,7 @@ def _turn_model_outdated(agent: Any) -> bool:
 
     Its call then used a model the agent has since left, usually because
     another turn already switched after the same outage. Turns run at once in
-    parallel lanes (``custom_agents.execution_lanes``): two failing on one
+    parallel lanes (``runtime_hosting.execution_lanes``): two failing on one
     outage must switch once, not twice, possibly back to the failing model
     (PR #57 review), and a success on the old model says nothing about the
     current one. A turn takes the current model at its next model call

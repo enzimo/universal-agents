@@ -243,7 +243,7 @@ async def _load_declared_tool_groups(runtime_agent: Any, skill: Any) -> str:
     use_tools otherwise).
     """
 
-    from custom_agents.tool_loading import declared_skill_tool_ids
+    from ua_kernel.skill_metadata import declared_skill_tool_ids
 
     metadata = getattr(skill, "metadata", None)
     if runtime_agent is None or not declared_skill_tool_ids(metadata, skill_name=skill.name):

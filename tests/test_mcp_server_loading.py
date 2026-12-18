@@ -43,10 +43,8 @@ from strands.tools.registry import ToolRegistry
 from access_control.caller_tokens import CALLER_MANAGER
 from custom_agents import access_runtime
 from custom_agents.providers.mcp_hosting import MCPHostingAdministration
-from custom_agents.mcp_server_tools import (
-    LoadFailure,
-    server_status,
-)
+from custom_agents.mcp_server_tools import server_status
+from ua_kernel.mcp_contracts import LoadFailure
 from custom_agents.sdk.strands import mcp as strands_mcp
 from custom_agents.tool_sync import MCPServerSync
 from custom_messages.contracts.access_v2 import (

@@ -133,7 +133,7 @@ def running_turn_task_ids(agent: AgentContext) -> list[str]:
 def executing_task_ids(agent: AgentContext) -> set[str]:
     """The tasks executing now: the main slot's, parallel requests whose lanes are held, and running turns."""
 
-    from custom_agents.execution_lanes import root_of_lane
+    from runtime_hosting.execution_lanes import root_of_lane
 
     current = agent.task_manager.current_task_id
     parallel_roots = {
@@ -316,10 +316,10 @@ def pin_turn_strands(agent: AgentContext) -> Any:
         return agent.strands_runtime.strands_parts
     parts = work.strands
     if parts is None or parts.generation != agent.strands_runtime.strands_generation:
-        from custom_agents.execution_lanes_runtime import strands_parts_for_lane
+        from custom_agents._ports import EXECUTION_LANES_RUNTIME_PORT
         from runtime_hosting.agent_execution import current_lane
 
-        work.strands = strands_parts_for_lane(agent, current_lane())
+        work.strands = EXECUTION_LANES_RUNTIME_PORT.require().strands_parts_for_lane(agent, current_lane())
     return work.strands
 
 

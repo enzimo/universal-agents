@@ -32,7 +32,7 @@ from typing import Any, Optional
 from custom_agents.delegated_work_runtime import (
     delegated_tasks, open_delegations_for_owned_parents, waits_for_owned_parents,
 )
-from custom_agents.execution_lanes_runtime import lane_of
+from custom_agents._ports import EXECUTION_LANES_RUNTIME_PORT
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE, MessageHeader, MessageMeta
@@ -71,7 +71,7 @@ async def wake_parent_for_decision(agent: Any, *, parent_task_id: str, directive
 
     The decision is taken while holding the parent's execution lane: the main
     lane, or its request's own lane for a request from a parallel thread
-    (``custom_agents.execution_lanes``). The turn it runs asks for that same
+    (``runtime_hosting.execution_lanes``). The turn it runs asks for that same
     lane, and an owner holding one lane may not ask for another. The callers
     (the scheduler pass and the claim handler) hold no lane, or already hold
     the parent's lane when a worker's result is handled in it, so a delegated
@@ -84,7 +84,7 @@ async def wake_parent_for_decision(agent: Any, *, parent_task_id: str, directive
 
     manager = agent.task_manager
     run = manager.operations_runtime.run
-    async with agent.execution_scope(await lane_of(agent, parent_task_id)):
+    async with agent.execution_scope(await EXECUTION_LANES_RUNTIME_PORT.require().lane_of(agent, parent_task_id)):
         resumed = await run(
             partial(
                 manager.runtime_operations_coordinator.try_transition_task_state,
@@ -214,7 +214,9 @@ async def wake_due_check_backs(agent: Any, *, now: Optional[datetime] = None) ->
     for wait in await run(partial(waits_for_owned_parents, agent)):
         if wait.check_back_at_utc is None or wait.check_back_at_utc > moment:
             continue
-        if agent.turn_execution.execution_lanes.lane_busy(await lane_of(agent, wait.parent_task_id)):
+        if agent.turn_execution.execution_lanes.lane_busy(
+            await EXECUTION_LANES_RUNTIME_PORT.require().lane_of(agent, wait.parent_task_id)
+        ):
             continue
         if not await run(
             partial(repository.take_due_check_back, str(agent.team_id), wait.parent_task_id, now=moment)

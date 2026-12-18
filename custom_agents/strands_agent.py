@@ -154,7 +154,7 @@ from custom_agents.request_prompt_context import (
 )
 from custom_agents.otel_runtime import configure_strands_otel, current_trace_context
 from custom_agents.runtime_model_switch import probe_strands_model
-from custom_agents.tool_call_limits import (
+from access_catalog.tool_call_limits import (
     ToolCallLimitExceeded,
     collect_recent_strands_tool_transcript,
     compact_debug_preview as _compact_debug_preview,
@@ -238,7 +238,7 @@ from custom_agents.pending_work_runtime import (
     schedule_pending_work,
     start_owned_task,
 )
-from custom_agents.execution_lanes import lane_for_message
+from runtime_hosting.execution_lanes import lane_for_message
 from custom_agents.execution_lanes_runtime import (
     ParallelLanes,
     continue_main_lane,
@@ -1224,7 +1224,7 @@ class UniversalAgent(BaseModel):
         # pass when that holder lets go (pending_work_runtime).
         self.turn_execution.execution_lanes.on_release = partial(release_lane, self)
         # The team lead receives people's requests: those sent in a parallel
-        # thread get lanes of their own (custom_agents.execution_lanes).
+        # thread get lanes of their own (runtime_hosting.execution_lanes).
         self.task_manager.parallel_lanes_enabled = bool(self.is_team_lead)
 
         self.strands_runtime.configured_model_provider = self.model_provider
@@ -1875,7 +1875,7 @@ class UniversalAgent(BaseModel):
                 logger=self.logger,
                 configuration=lambda: dict(self.runtime_coordinator or {}),
                 # Each drain runs in the execution lane of its root task, and
-                # the handlers take that lane themselves (custom_agents.execution_lanes).
+                # the handlers take that lane themselves (runtime_hosting.execution_lanes).
                 available=lambda: not (self.paused or self.should_exit.is_set()),
                 runtime=self.task_manager.runtime_operations_coordinator,
                 operations_runtime=self.task_manager.operations_runtime,
@@ -4657,7 +4657,7 @@ class UniversalAgent(BaseModel):
 
         if info_type == ControlType.STATUS_REQUEST_FULL:
             diagnostic_dict["current_task_id"] = current_task_id
-            # Several turns may run at once (custom_agents.execution_lanes).
+            # Several turns may run at once (runtime_hosting.execution_lanes).
             diagnostic_dict["running_task_ids"] = running_turn_task_ids(self)
             diagnostic_dict["execution_lanes"] = self.turn_execution.execution_lanes.held_lanes()
             if current_task_status is not None:
@@ -5248,7 +5248,7 @@ class UniversalAgent(BaseModel):
                 f"(bound: {getattr(work, 'task_id', None)}); wrap its handling in runtime_context.task_work."
             )
         # The turn runs in its task's execution lane; its runner usually holds
-        # it already (custom_agents.execution_lanes). execution_scope announces
+        # it already (runtime_hosting.execution_lanes). execution_scope announces
         # busy once per held lane if the outer holder has not already done so (C25).
         async with self.execution_scope(await lane_of(self, task_id)):
             # A fresh turn must reread guidance whose previous turn ended

@@ -5,15 +5,15 @@ from __future__ import annotations
 from typing import Iterable, Optional
 
 from ua_kernel.agent_constants import MESSAGE_FILL_NAME
-from custom_agents.default_tools import (
+from custom_agents._ports import DEFAULT_TOOLS_CATALOG_PORT
+from ua_kernel.agent_constants import (
     DEFAULT_TOOLS_WITH_AUTHORIZATION,
     DEFAULT_TOOLS_WITHOUT_AUTHORIZATION,
-    default_tool_labels,
 )
 from ua_kernel.provider_contract import dedupe_tools, tool_name
 from ua_kernel.access_tool_names import ACCESS_TOOL_NAMES
 from ua_kernel.access_tool_names import AUTHORIZATION_ONLY_WORKFLOW_TOOL_NAMES
-from custom_agents.tool_presentation import INDEX_MECHANISM_TOOLS
+from ua_kernel.tool_presentation_names import INDEX_MECHANISM_TOOLS
 
 # Tools that make no sense with authorization off (decision D8, trusted
 # single-person mode): there is nothing to ask for or hand on. Publishing and
@@ -97,7 +97,7 @@ def create_agent_description(
     display_name = agent_config.get("display_name")
     role = agent_config.get("role", "No role defined")
     description = agent_config.get("description")
-    labels = default_tool_labels(agent_config.get("default_tools") or ())
+    labels = DEFAULT_TOOLS_CATALOG_PORT.require().default_tool_labels(agent_config.get("default_tools") or ())
     tools_str = (
         "\n".join(f"  - {label}" for label in labels)
         if labels

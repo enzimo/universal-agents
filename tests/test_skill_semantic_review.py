@@ -403,14 +403,14 @@ def test_apply_refuses_a_model_free_report_while_the_review_is_selected(installa
 
 
 def test_static_rejection_never_sends_skill_contents_to_the_model(installation, monkeypatch):
-    from custom_agents import skill_installation
-    from custom_agents.skill_repository import SkillScanRejected
+    from custom_agents import skill_repository
+    from ua_kernel.ports.skill_repository import SkillScanRejected
 
     agent, service = installation
     def reject(*args, **kwargs):
         raise SkillScanRejected("Synthetic mandatory local rejection")
 
-    monkeypatch.setattr(skill_installation, "scan_skill_with_skillspector", reject)
+    monkeypatch.setattr(skill_repository, "scan_skill_with_skillspector", reject)
     with pytest.raises(SkillScanRejected, match="mandatory local rejection"):
         stage_in_turn(agent, service)
     assert not agent.strands_runtime.strands_model.calls

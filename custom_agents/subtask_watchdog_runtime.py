@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from custom_agents.agent_runtime_state import parse_iso_timestamp
-from custom_agents.execution_lanes_runtime import lane_of
+from custom_agents._ports import EXECUTION_LANES_RUNTIME_PORT
 from custom_agents.strands_parts import task_strands_messages
 from custom_agents._ports import TURN_CONTEXT_PORT
 from custom_messages.records.task_results import TaskResultUpdate
@@ -479,7 +479,7 @@ async def evaluate_subtask_standins(
                     parent_task_id,
                 )
             continue
-        if lanes.lane_busy(await lane_of(agent, parent_task_id)):
+        if lanes.lane_busy(await EXECUTION_LANES_RUNTIME_PORT.require().lane_of(agent, parent_task_id)):
             continue
         directive_items = [(lbl, sid, h, st, rs) for lbl, sid, h, st, rs, _ in items]
         all_reasons = list(dict.fromkeys(r for _, _, _, _, rs, _ in items for r in rs))
@@ -1563,8 +1563,10 @@ async def _recover_stalled_subtasks(self) -> None:
             continue
         # The parent's execution lane runs a turn now; a later pass looks
         # again. Other requests' lanes are not held back by it
-        # (custom_agents.execution_lanes).
-        if self.turn_execution.execution_lanes.lane_busy(await lane_of(self, parent_task_id)):
+        # (runtime_hosting.execution_lanes).
+        if self.turn_execution.execution_lanes.lane_busy(
+            await EXECUTION_LANES_RUNTIME_PORT.require().lane_of(self, parent_task_id)
+        ):
             continue
         waiting_in_queue, claimed_at = await _queue_tracking(self, holders, subtask_info)
         if waiting_in_queue:

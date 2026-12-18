@@ -41,7 +41,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from access_catalog.catalog import change_operation
 from access_control.changes import ChangeApproval
 from access_control.entities import operation_id
-from custom_agents.execution_control_service import EXECUTION_TOOL_ID, ExecutionControlService
+from ua_kernel.ports.agent_tools_runtime import (
+    ManagedExecutionControlHandle,
+    SSHExecutionControlHandle,
+)
+from ua_kernel.execution_constants import EXECUTION_TOOL_ID
 from custom_agents.governance.authorized_operations import FilePlanStore, GovernanceAuditEvent, model_digest
 from custom_agents.governance.runtime_adapters import LoggingGovernanceAuditSink
 from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeProposalV1, summary_line
@@ -84,7 +88,10 @@ from runtime_hosting.ssh_network import (
     SSHNetworkPolicy,
     validate_ssh_host,
 )
-from custom_agents._ports import BROKER_CREDENTIAL_METADATA_PORT
+from custom_agents._ports import (
+    BROKER_CREDENTIAL_METADATA_PORT,
+    EXECUTION_CONTROL_SERVICE_FACTORY_PORT,
+)
 from ua_kernel.credential_scopes import CredentialOwnerScope
 from ua_kernel.instance_layout import RUNTIME_DIRNAME
 
@@ -244,9 +251,18 @@ class _ExecutionChanges:
     kind: str
     label: str
 
-    def __init__(self, agent: Any, *, execution: ExecutionControlService | None = None) -> None:
+    def __init__(
+        self,
+        agent: Any,
+        *,
+        execution: ManagedExecutionControlHandle | SSHExecutionControlHandle | None = None,
+    ) -> None:
         self.agent = agent
-        self.execution = execution if execution is not None else ExecutionControlService(agent)
+        self.execution: Any = (
+            execution
+            if execution is not None
+            else EXECUTION_CONTROL_SERVICE_FACTORY_PORT.require().create_managed_execution_control(agent)
+        )
         self.audit = LoggingGovernanceAuditSink()
 
     def _plans_dir(self, name: str) -> Path:
@@ -768,7 +784,7 @@ class SSHTargetEnrollChangeService(_ExecutionChanges):
         self,
         agent: Any,
         *,
-        execution: ExecutionControlService | None = None,
+        execution: SSHExecutionControlHandle | None = None,
         resolver: SSHHostResolver | None = None,
         local_address_checker: LocalAddressChecker | None = None,
         host_key_prober: Callable[[str, int, int], Mapping[str, Any] | Any] | None = None,

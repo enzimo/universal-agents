@@ -2,7 +2,7 @@
 
 The task manager has one main execution slot (``current_in_progress_task_id``);
 a request sent in a parallel thread runs in a lane of its own instead
-(``custom_agents.execution_lanes``). A task claims its slot by moving to
+(``runtime_hosting.execution_lanes``). A task claims its slot by moving to
 IN_PROGRESS just before its model turn runs,
 and gives it back when the turn's result moves it on (completed, waiting,
 failed). Every path that runs a turn must therefore also handle a failed
@@ -65,7 +65,7 @@ from custom_agents.task_wait_limit import TaskWaitLimitReached
 from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
 from ua_kernel.turn_errors import TurnActionRefused
 from custom_messages.enums import ProgressState
-from custom_agents.execution_lanes import executing_parallel_task_ids, lane_for_task
+from runtime_hosting.execution_lanes import executing_parallel_task_ids, lane_for_task
 from runtime_hosting.agent_execution import MAIN_LANE
 
 MODEL_OUTPUT_LIMIT_MESSAGE = (
@@ -352,7 +352,7 @@ async def release_orphaned_parallel_tasks(agent: Any) -> bool:
 
     lanes = agent.turn_execution.execution_lanes
     manager = agent.task_manager
-    # Only the team lead opens parallel lanes (custom_agents.execution_lanes).
+    # Only the team lead opens parallel lanes (runtime_hosting.execution_lanes).
     if lanes is None or getattr(agent, "paused", False) or not getattr(manager, "parallel_lanes_enabled", False):
         return False
     released = False

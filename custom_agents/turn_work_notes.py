@@ -43,7 +43,7 @@ import json
 from typing import Any, Iterable, Mapping, Optional
 
 from custom_agents.structured_llm_messages import is_worker_result_escalation
-from custom_agents.tool_use_unwrap import NameResolver, unwrap_tool_use
+from access_catalog.tool_use_unwrap import NameResolver, unwrap_tool_use
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry, TaskQuery, entry_written_by_this_task
 from custom_messages.enums import MessageMetaType

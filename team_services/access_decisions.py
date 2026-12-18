@@ -849,7 +849,7 @@ class TeamAccessDecisionService:
                     actor=SubjectRefV1(kind=SubjectKind.TEAM, id=self._team_id),
                     at=self._clock(),
                 )
-            decision_body = {
+            decision_body: dict[str, Any] = {
                 "request_id": request.request_id,
                 "task_id": task_id,
                 "status": {

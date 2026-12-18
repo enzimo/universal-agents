@@ -16,7 +16,7 @@ from typing import Any, Optional
 
 from access_control.ownership import RESOURCE_TASK, private_access
 from custom_agents.control_runtime import stop_task_execution
-from custom_agents.execution_lanes import runs_in_parallel_lane
+from runtime_hosting.execution_lanes import runs_in_parallel_lane
 from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
 from runtime_settings.task_blocker_rules import (
     ACCESS_REQUESTS_BLOCKER,

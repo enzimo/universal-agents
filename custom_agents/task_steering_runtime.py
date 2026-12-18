@@ -107,7 +107,7 @@ from custom_agents.sdk.strands.turn_tool_stop import (
     stop_tool_calls,
 )
 from custom_agents.task_runtime_state import TurnStartNotes
-from custom_agents.execution_lanes import is_parallel_lane
+from runtime_hosting.execution_lanes import is_parallel_lane
 from custom_agents._ports import TURN_CONTEXT_PORT
 from ua_kernel.ports.turn_context import TaskWork
 from runtime_hosting.agent_execution import current_lane
@@ -242,9 +242,9 @@ def ensure_fresh_strands_agent_for_new_turn(
     if is_parallel_lane(lane):
         # A parallel request's turn calls its lane's own agent, built afresh
         # when an interrupt still holds the old one (execution_lanes_runtime.strands_parts_for_lane).
-        from custom_agents.execution_lanes_runtime import strands_parts_for_lane
+        from custom_agents._ports import EXECUTION_LANES_RUNTIME_PORT
 
-        work.strands = strands_parts_for_lane(agent, lane)
+        work.strands = EXECUTION_LANES_RUNTIME_PORT.require().strands_parts_for_lane(agent, lane)
         return False
     current = agent.strands_runtime.strands_parts
     session_owners = _session_holders(agent, current)
@@ -857,10 +857,10 @@ async def _answer_not_taken(agent: Any, task_id: str, steering: TaskSteering, *,
     from custom_agents.shared_work_runtime import (
         resume_without_paused_turn as resume_shared_work_wait_without_paused_turn,
     )
+    from custom_agents._ports import TOOL_SETUP_RUN_PORT
     from custom_agents.timed_wait_runtime import resume_without_paused_turn as resume_timed_wait_without_paused_turn
-    from custom_agents.tool_setup_run_runtime import resume_without_paused_turn
 
-    if await resume_without_paused_turn(agent, task_id, steering, why=why):
+    if await TOOL_SETUP_RUN_PORT.require().resume_without_paused_turn(agent, task_id, steering, why=why):
         return
     if await resume_timed_wait_without_paused_turn(agent, task_id, steering, why=why):
         return
@@ -1335,12 +1335,12 @@ async def send_interrupt_request_for_result(
         # Stage setup runs (blocker record and run.interrupt_id) BEFORE
         # ProgressState.WAITING is persisted, matching access requests and
         # timed waits so a crash around WAITING never leaves an unblocked task.
-        from custom_agents.tool_setup_run_runtime import stage_run
+        from custom_agents._ports import TOOL_SETUP_RUN_PORT
 
         for setup_run in setup_runs:
             assert isinstance(setup_run.reason, dict)
             staged_setup_run_ids.append(
-                await stage_run(
+                await TOOL_SETUP_RUN_PORT.require().stage_run(
                     agent,
                     task_id=task.task_id,
                     interrupt_id=setup_run.interrupt_id,
@@ -1433,9 +1433,9 @@ async def send_interrupt_request_for_result(
         await resume_live_change_review_interrupt_if_decided(agent, task.task_id)
     for run_id in staged_setup_run_ids:
         # set_up_tools paused the turn (now waiting); trusted code announces the workflow and opens its pages.
-        from custom_agents.tool_setup_run_runtime import start_run
+        from custom_agents._ports import TOOL_SETUP_RUN_PORT
 
-        await start_run(agent, task_id=task.task_id, run_id=run_id)
+        await TOOL_SETUP_RUN_PORT.require().start_run(agent, task_id=task.task_id, run_id=run_id)
     if timed_wait_decisions:
         from custom_agents.timed_wait_runtime import finish_timed_wait
 

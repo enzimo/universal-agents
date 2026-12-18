@@ -53,7 +53,7 @@ from access_control.schedule_ownership import owner_canonical_user_id_for_schedu
 from typing import TYPE_CHECKING, Any, Callable, List, Mapping, Optional, TypedDict
 
 from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
-from custom_agents.execution_lanes import schedule_runs_in_parallel_lane
+from runtime_hosting.execution_lanes import schedule_runs_in_parallel_lane
 from custom_agents.schedule_fields import schedule_memory_now, trim_schedule_memory_ledger
 from storage.runtime_custody import DeferredMessageClaim
 from storage.schedule_permits import (

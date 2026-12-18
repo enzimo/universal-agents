@@ -33,7 +33,8 @@ from ua_kernel.ports.tool_catalog import MCP_LOADS_ON_ITS_OWN
 from ua_kernel.provider_contract import ToolProvider, tool_name
 from custom_tools.runtime_context import get_agent_ref
 from custom_tools.tool_search import document, rank
-from custom_agents.tool_presentation import CALL_TOOL_NAME, on_request_groups, withheld_functions
+from custom_agents.tool_presentation import on_request_groups, withheld_functions
+from ua_kernel.tool_presentation_names import CALL_TOOL_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -587,7 +588,7 @@ def load_skill_tool_groups(agent: Any, skill_name: str, metadata: Any) -> str:
     """
 
     from custom_agents.access_runtime import runtime_access
-    from custom_agents.tool_loading import declared_skill_tool_ids
+    from ua_kernel.skill_metadata import declared_skill_tool_ids
 
     declared = declared_skill_tool_ids(metadata, skill_name=skill_name)
     if not declared:

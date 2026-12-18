@@ -424,7 +424,7 @@ class DeferredMessageInbox:
         """Dispatch in order; consume requests at admission and other messages at completion.
 
         ``select`` limits the pass to the messages one execution lane handles
-        (``custom_agents.execution_lanes``); the others keep their places for
+        (``runtime_hosting.execution_lanes``); the others keep their places for
         their own lane. Keep failed or cancelled work and end the pass without
         a tight retry loop. If the row turns out to belong to another agent,
         every message is dropped here and the pass ends (``RuntimeCustodyLost``).
@@ -568,7 +568,7 @@ def may_resume_a_turn(envelope: MessageEnvelope) -> bool:
 
     Such a message is always saved to the deferred inbox and handled by the
     execution lane of the task it concerns (``custom_agents.protocol1_work``,
-    ``custom_agents.execution_lanes``), never inside the delivery callback: the
+    ``runtime_hosting.execution_lanes``), never inside the delivery callback: the
     mailbox waits for each callback, so a turn there held back every other
     message, such as a new request for a parallel thread.
     """
