@@ -1812,13 +1812,26 @@ def _extract_string_collection(
     resolved_strings: dict[str, str],
     resolved_collections: dict[str, tuple[str, ...]],
 ) -> tuple[str, ...] | None:
+    if isinstance(val, ast.Dict):
+        keys: list[str] = []
+        for key in val.keys:
+            if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                keys.append(key.value)
+            elif isinstance(key, ast.Name) and key.id in resolved_strings:
+                keys.append(resolved_strings[key.id])
+            else:
+                return None
+        return tuple(keys) if keys else None
     if (
         isinstance(val, ast.Call)
         and isinstance(val.func, ast.Name)
         and val.func.id in {"frozenset", "set", "tuple"}
         and len(val.args) == 1
     ):
-        val = val.args[0]
+        arg = val.args[0]
+        if isinstance(arg, ast.Name) and arg.id in resolved_collections:
+            return resolved_collections[arg.id]
+        val = arg
     if not isinstance(val, (ast.Tuple, ast.List, ast.Set)):
         return None
     collected: list[str] = []
@@ -1944,10 +1957,22 @@ def _collect_own_table_dynamic_targets(
     resolved_strings: dict[str, str],
     resolved_collections: dict[str, tuple[str, ...]],
 ) -> set[str]:
-    """Fail-closed collector for every table iterable feeding a dynamic SQL write in an own-table module."""
+    """Fail-closed backward resolver from every dynamic SQL write site in an own-table module.
+
+    Starting at each f-string dynamic SQL write, inspects the interpolated table
+    expression regardless of variable name and traces its binding backwards
+    through enclosing loops/comprehensions, module/class constants, dict-key
+    guards (e.g. ``_require_transfer_table``), and in-module callers for
+    function-parameter table names. Any unresolvable target fails closed.
+    """
 
     targets: set[str] = set()
     unresolved: list[str] = []
+
+    parent_map: dict[int, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parent_map[id(child)] = parent
 
     def _resolve_iterable(iter_node: ast.AST) -> tuple[str, ...] | None:
         if isinstance(iter_node, ast.Name) and iter_node.id in resolved_collections:
@@ -1961,47 +1986,166 @@ def _collect_own_table_dynamic_targets(
             return resolved_collections[iter_node.attr]
         return _extract_string_collection(iter_node, resolved_strings, resolved_collections)
 
-    def _has_dynamic_sql_write(subtree: ast.AST) -> bool:
-        for child in ast.walk(subtree):
-            if isinstance(child, ast.JoinedStr):
-                raw = "".join(
-                    p.value if isinstance(p, ast.Constant) and isinstance(p.value, str) else "{DYNAMIC}"
-                    for p in child.values
-                )
-                if _SQL_DYN_WRITE_RE.search(raw):
-                    return True
+    # Index helper guard functions in this module: `def guard(param): if param not in CONST: raise ...`
+    guard_fn_tables: dict[str, tuple[str, ...]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and len(node.args.args) == 1:
+            param_name = node.args.args[0].arg
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.Compare)
+                    and isinstance(sub.left, ast.Name)
+                    and sub.left.id == param_name
+                    and len(sub.ops) == 1
+                    and isinstance(sub.ops[0], ast.NotIn)
+                    and len(sub.comparators) == 1
+                ):
+                    allowed = _resolve_iterable(sub.comparators[0])
+                    if allowed is not None:
+                        guard_fn_tables[node.name] = allowed
+                        break
+
+    def _dynamic_table_exprs(fstr: ast.JoinedStr) -> list[ast.expr]:
+        """Return every FormattedValue expression positioned as a dynamic SQL write target."""
+
+        # Build a placeholder string with indexed tokens so we locate exact expressions.
+        parts: list[str] = []
+        expr_by_idx: dict[int, ast.expr] = {}
+        for idx, part in enumerate(fstr.values):
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                parts.append(part.value)
+            elif isinstance(part, ast.FormattedValue):
+                if isinstance(part.value, ast.Name) and part.value.id in resolved_strings:
+                    parts.append(resolved_strings[part.value.id])
+                else:
+                    parts.append(f"{{DYN_{idx}}}")
+                    expr_by_idx[idx] = part.value
+        rendered = "".join(parts)
+        dyn_re = re.compile(
+            r"\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|DELETE\s+FROM|REPLACE\s+INTO)\s+[\"`]?\{DYN_(\d+)\}"
+            r"|\bUPDATE\s+[\"`]?\{DYN_(\d+)\}\s+SET\b",
+            re.IGNORECASE,
+        )
+        found: list[ast.expr] = []
+        for match in dyn_re.finditer(rendered):
+            idx_str = match.group(1) or match.group(2)
+            found.append(expr_by_idx[int(idx_str)])
+        return found
+
+    def _target_binds_name(target: ast.AST, var_name: str) -> bool:
+        if isinstance(target, ast.Name):
+            return target.id == var_name
+        if isinstance(target, ast.Tuple) and target.elts and isinstance(target.elts[0], ast.Name):
+            return target.elts[0].id == var_name
         return False
 
-    for node in ast.walk(tree):
-        # 1. `for table in ...` / `for table, col in ...` loops containing a dynamic SQL write.
-        if isinstance(node, ast.For) and _has_dynamic_sql_write(node):
-            target_names: set[str] = set()
-            if isinstance(node.target, ast.Name):
-                target_names.add(node.target.id)
-            elif isinstance(node.target, ast.Tuple) and node.target.elts and isinstance(node.target.elts[0], ast.Name):
-                target_names.add(node.target.elts[0].id)
-            if "table" in target_names or "table_name" in target_names:
-                resolved = _resolve_iterable(node.iter)
-                if resolved is None:
-                    unresolved.append(f"{mod}:{node.lineno} for-loop over {ast.unparse(node.iter)}")
-                else:
-                    targets.update(resolved)
-        # 2. Comprehensions/generators (e.g. `sum(conn.execute(f"DELETE FROM {table}...") for table in self._PERSON_TABLES)`).
-        elif isinstance(node, (ast.GeneratorExp, ast.ListComp, ast.SetComp)) and _has_dynamic_sql_write(node.elt):
-            for gen in node.generators:
-                if isinstance(gen.target, ast.Name) and gen.target.id in {"table", "table_name"}:
-                    resolved = _resolve_iterable(gen.iter)
-                    if resolved is None:
-                        unresolved.append(f"{mod}:{node.lineno} comprehension over {ast.unparse(gen.iter)}")
-                    else:
-                        targets.update(resolved)
-    # 3. Also inspect every module/class table tuple whose name ends with `_TABLES` (e.g. `_PERSON_SESSION_TABLES`,
-    #    `_PERSON_TABLES`, `_AUTHORITY_TABLES`) so adding a foreign table to any such tuple fails immediately.
-    for const_name, values in resolved_collections.items():
-        if const_name.endswith("_TABLES"):
-            targets.update(values)
+    def _resolve_param_from_fn(fn_node: ast.FunctionDef, param_name: str, lineno: int) -> tuple[str, ...] | None:
+        # 1. Check for an explicit in-function guard check (`if param not in CONST:` or `guard_fn(param)`).
+        for sub in ast.walk(fn_node):
+            if (
+                isinstance(sub, ast.Compare)
+                and isinstance(sub.left, ast.Name)
+                and sub.left.id == param_name
+                and len(sub.ops) == 1
+                and isinstance(sub.ops[0], ast.NotIn)
+                and len(sub.comparators) == 1
+            ):
+                allowed = _resolve_iterable(sub.comparators[0])
+                if allowed is not None:
+                    return allowed
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Name)
+                and sub.func.id in guard_fn_tables
+                and len(sub.args) == 1
+                and isinstance(sub.args[0], ast.Name)
+                and sub.args[0].id == param_name
+            ):
+                return guard_fn_tables[sub.func.id]
 
-    assert not unresolved, f"Unresolved dynamic SQL write iterable(s) in own-table writer {mod}: {unresolved}"
+        # 2. Resolve every in-module call to `fn_node.name` by positional or keyword argument.
+        pos_args = [a.arg for a in fn_node.args.args]
+        if pos_args and pos_args[0] in {"self", "cls"}:
+            pos_args = pos_args[1:]
+        pos_index = pos_args.index(param_name) if param_name in pos_args else None
+
+        call_values: list[str] = []
+        call_count = 0
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            callee: str | None = None
+            if isinstance(node.func, ast.Name):
+                callee = node.func.id
+            elif isinstance(node.func, ast.Attribute):
+                callee = node.func.attr
+            if callee != fn_node.name:
+                continue
+            call_count += 1
+            arg_expr: ast.AST | None = None
+            for kw in node.keywords:
+                if kw.arg == param_name:
+                    arg_expr = kw.value
+                    break
+            if arg_expr is None and pos_index is not None and pos_index < len(node.args):
+                arg_expr = node.args[pos_index]
+            resolved_arg = _resolve_table_arg(arg_expr, resolved_strings)
+            if resolved_arg is None:
+                unresolved.append(f"{mod}:{node.lineno} call to {fn_node.name}({param_name}=...)")
+                return None
+            call_values.append(resolved_arg)
+        if call_count == 0:
+            unresolved.append(f"{mod}:{lineno} parameter {param_name!r} of {fn_node.name} has no in-module callers or guard")
+            return None
+        return tuple(call_values)
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.JoinedStr):
+            continue
+        for expr in _dynamic_table_exprs(node):
+            if not isinstance(expr, ast.Name):
+                unresolved.append(f"{mod}:{node.lineno} non-name dynamic table expression {ast.unparse(expr)}")
+                continue
+            var_name = expr.id
+            cur: ast.AST | None = node
+            resolved: tuple[str, ...] | None = None
+            found_binding = False
+            while cur is not None:
+                parent = parent_map.get(id(cur))
+                if isinstance(parent, ast.For) and _target_binds_name(parent.target, var_name):
+                    found_binding = True
+                    resolved = _resolve_iterable(parent.iter)
+                    if resolved is None:
+                        unresolved.append(f"{mod}:{node.lineno} loop {var_name!r} over {ast.unparse(parent.iter)}")
+                    break
+                if isinstance(parent, (ast.GeneratorExp, ast.ListComp, ast.SetComp)):
+                    for gen in parent.generators:
+                        if _target_binds_name(gen.target, var_name):
+                            found_binding = True
+                            resolved = _resolve_iterable(gen.iter)
+                            if resolved is None:
+                                unresolved.append(
+                                    f"{mod}:{node.lineno} comprehension {var_name!r} over {ast.unparse(gen.iter)}"
+                                )
+                            break
+                    if found_binding:
+                        break
+                if isinstance(parent, ast.FunctionDef):
+                    all_params = {
+                        *(a.arg for a in parent.args.args),
+                        *(a.arg for a in parent.args.kwonlyargs),
+                    }
+                    if var_name in all_params:
+                        found_binding = True
+                        resolved = _resolve_param_from_fn(parent, var_name, node.lineno)
+                    break
+                cur = parent
+            if not found_binding:
+                unresolved.append(f"{mod}:{node.lineno} unbound dynamic table variable {var_name!r}")
+            elif resolved is not None:
+                targets.update(resolved)
+
+    assert not unresolved, f"Unresolved dynamic SQL write target(s) in own-table writer {mod}: {unresolved}"
     return targets
 
 
@@ -4033,6 +4177,55 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
         "storage.fake_own", own_probe_tree, resolved_strings={}, resolved_collections=own_probe_cols
     )
     assert "foreign_table" in own_probe_targets
+    # (c) own-table writer loop using an arbitrary variable name (`tbl`)
+    alt_var_tree = ast.parse(
+        "def clear(conn):\n"
+        "    for tbl in ('owned_t', 'scheduled_messages'):\n"
+        "        conn.execute(f'DELETE FROM {tbl} WHERE id = 1')\n"
+    )
+    alt_var_targets = _collect_own_table_dynamic_targets(
+        "storage.fake_alt", alt_var_tree, resolved_strings={}, resolved_collections={}
+    )
+    assert "scheduled_messages" in alt_var_targets
+    # (d) own-table writer helper receiving table as a parameter called with a foreign table
+    param_tree = ast.parse(
+        "class Repo:\n"
+        "    def _put(self, conn, *, table):\n"
+        "        conn.execute(f'INSERT INTO {table} (id) VALUES (1)')\n"
+        "    def save(self, conn):\n"
+        "        self._put(conn, table='objectives')\n"
+    )
+    param_targets = _collect_own_table_dynamic_targets(
+        "storage.fake_param", param_tree, resolved_strings={}, resolved_collections={}
+    )
+    assert "objectives" in param_targets
+    # (e) own-table writer helper receiving table as a parameter with an unresolvable caller fails closed
+    bad_param_tree = ast.parse(
+        "class Repo:\n"
+        "    def _put(self, conn, *, table):\n"
+        "        conn.execute(f'INSERT INTO {table} (id) VALUES (1)')\n"
+        "    def save(self, conn, dynamic_name):\n"
+        "        self._put(conn, table=dynamic_name)\n"
+    )
+    with pytest.raises(AssertionError, match="Unresolved dynamic SQL write target"):
+        _collect_own_table_dynamic_targets(
+            "storage.fake_bad_param", bad_param_tree, resolved_strings={}, resolved_collections={}
+        )
+    # (f) own-table writer parameter guarded by a dict constant catches foreign dict keys
+    dict_guard_tree = ast.parse(
+        "TABLE_COLS = {'owned_t': ('id',), 'conversation_threads': ('id',)}\n"
+        "def _require(table):\n"
+        "    if table not in TABLE_COLS:\n"
+        "        raise ValueError(table)\n"
+        "def import_rows(conn, table):\n"
+        "    _require(table)\n"
+        "    conn.execute(f'INSERT INTO {table} (id) VALUES (1)')\n"
+    )
+    dict_guard_cols = _module_string_collection_constants(dict_guard_tree, {}, {})
+    dict_guard_targets = _collect_own_table_dynamic_targets(
+        "storage.fake_dict_guard", dict_guard_tree, resolved_strings={}, resolved_collections=dict_guard_cols
+    )
+    assert "conversation_threads" in dict_guard_targets
     # Also verify pure imported-constant non-owner write lands in imported_multi when no literal non-owner exists
     imp_only_trees = {
         "storage.alpha": sql_trees["storage.alpha"],

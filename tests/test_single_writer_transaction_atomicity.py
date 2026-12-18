@@ -1053,3 +1053,139 @@ def test_history_cleanup_memory_review_and_retention_rollback_and_postgres_parit
         if has_events:
             assert conn.execute("SELECT COUNT(*) FROM memory_review_cleanup_events").fetchone()[0] == 0
     assert mr_repo.get_review_job("mrj-purge-1") is not None
+
+
+def test_manager_retention_quiet_scheduled_runs_rollback_after_conversation_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If completed_tasks delete raises AFTER conversation deletes in quiet_scheduled_runs, everything rolls back."""
+
+    from storage import manager_retention as mr
+    from storage.retention_rules import RetentionProcess, RetentionSettingGroup, rules_for_owner
+    from storage.retention_runner import RetentionRuleContext
+
+    db_path = str(tmp_path / "retention_rollback.db")
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": db_path}})
+    conv_repo = SqliteConversationRepository(db_path, artifacts_dir=tmp_path / "artifacts")
+    ta_repo = SqliteTaskArchiveRepository(db_path)
+
+    old_iso = "2026-01-01T00:00:00+00:00"
+    conv_repo.ensure_thread(
+        conversation_id="conv-timer-1",
+        root_task_id="task-timer-1",
+        owner_agent_id="agent-1",
+        owner_agent_name="Agent One",
+        requester_name="Schedule",
+        requester_id="sched-1",
+        team_id="team-1",
+        owner_canonical_user_id="alice",
+        subject_preview="Quiet timer",
+    )
+    conv_repo.append_turn(
+        conversation_id="conv-timer-1",
+        task_id="task-timer-1",
+        followup_to_task_id=None,
+        owner_agent_id="agent-1",
+        requester_name="Schedule",
+        requester_id="sched-1",
+        correlation_id="corr-timer-1",
+        problem_text="Quiet timer",
+        owner_canonical_user_id="alice",
+        requester_type="timer_req",
+        delivery_mode="suppressed",
+        delivery_state="suppressed",
+        task_status="completed",
+    )
+    conv_repo.tag_turn(
+        conversation_id="conv-timer-1",
+        turn_index=1,
+        tag="routine",
+        team_id="team-1",
+        canonical_user_id="alice",
+    )
+    ta_repo.save_completed_task(
+        archive_id="arch-timer-1",
+        task_id="task-timer-1",
+        owner_agent_id="agent-1",
+        owner_agent_name="Agent One",
+        team_id="team-1",
+        task_json='{"task_id": "task-timer-1"}',
+        status="completed",
+        owner_canonical_user_id="alice",
+    )
+    with connect_sqlite(db_path) as conn:
+        conn.begin_write()
+        conn.execute(
+            "UPDATE conversation_task_links SET created_at = ?, updated_at = ? WHERE task_id = 'task-timer-1'",
+            (old_iso, old_iso),
+        )
+        conn.commit()
+
+    def _fail_completed(*_args: Any, **_kwargs: Any) -> int:
+        raise RuntimeError("injected completed_tasks failure after conversation delete")
+
+    monkeypatch.setattr(mr, "delete_completed_tasks_by_ids_in_tx", _fail_completed)
+    rule = next(r for r in rules_for_owner(RetentionProcess.MANAGER) if r.rule_id == "quiet_scheduled_runs")
+    ctx = RetentionRuleContext(
+        rule=rule,
+        now=datetime(2026, 6, 1, tzinfo=timezone.utc),
+        cutoff=datetime(2026, 5, 1, tzinfo=timezone.utc),
+        retention_days=14,
+        dry_run=False,
+        batch_size=100,
+        deadline_monotonic=float("inf"),
+    )
+    handler = mr.build_manager_retention_handlers(settings)["quiet_scheduled_runs"]
+    with pytest.raises(RuntimeError, match="injected completed_tasks failure"):
+        handler(ctx)
+
+    # Links, turn tag, thread, and completed task MUST all still exist after rollback.
+    with connect_sqlite(db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM conversation_task_links WHERE task_id = 'task-timer-1'").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM conversation_turn_tags WHERE conversation_id = 'conv-timer-1'").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM conversation_threads WHERE conversation_id = 'conv-timer-1'").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM completed_tasks WHERE task_id = 'task-timer-1'").fetchone()[0] == 1
+    _ = RetentionSettingGroup.QUIET_SCHEDULED_RUNS
+
+
+def test_restore_held_records_with_deps_reports_unrestored_rows(tmp_path: Path) -> None:
+    """When held rows cannot be restored and remain in person_held_rows, runtime reports a problem."""
+
+    import asyncio
+    from types import SimpleNamespace
+
+    from custom_agents.person_departure_runtime import _restore_held_records_with_deps
+    from custom_messages.contracts.control_v1 import PersonWorkOutcomeV1
+    from storage.person_departure_repository import PersonDepartureRepository
+
+    db_path = str(tmp_path / "restore_problem.db")
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": db_path}})
+    dep_repo = PersonDepartureRepository(settings)
+    now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    dep_repo.record_hold("team-1", "alice", at=now, hold_until=datetime(2026, 7, 1, tzinfo=timezone.utc))
+    dep_repo.mark_restored("team-1", "alice", at=now)
+
+    with connect_sqlite(db_path) as conn:
+        conn.begin_write()
+        conn.execute(
+            "INSERT INTO person_held_rows (held_row_id, team_id, person_id, position, source_table, row_json, held_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "held-unrestorable-1",
+                "team-1",
+                "alice",
+                0,
+                "person_departure_sweeps",
+                json.dumps({"team_id": "team-rogue"}),
+                now.isoformat(),
+            ),
+        )
+        conn.commit()
+
+    deps = SimpleNamespace(departures=dep_repo, team_id="team-1", layout=None)
+    outcome = PersonWorkOutcomeV1(person_id="alice", standing="active")
+    asyncio.run(_restore_held_records_with_deps(deps, "alice", outcome))
+
+    assert outcome.restored_record_count == 0
+    assert outcome.problems == ["1 held record(s) could not be put back and were kept for review."]
+    assert dep_repo.held_row_count("team-1", "alice") == 1

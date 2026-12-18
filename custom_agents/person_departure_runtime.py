@@ -725,6 +725,11 @@ async def _restore_held_records_with_deps(
             person_id,
             restored,
         )
+    remaining_held = await asyncio.to_thread(store.held_row_count, team_id, person_id)
+    if remaining_held:
+        outcome.problems.append(
+            f"{remaining_held} held record(s) could not be put back and were kept for review."
+        )
 
 
 # -- everyone: the safety net and the purge ----------------------------------------------------
