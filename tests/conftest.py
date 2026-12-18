@@ -47,6 +47,11 @@ _CHECKOUT_ENTRIES_AT_START: set[str] = set()
 def pytest_sessionstart(session: pytest.Session) -> None:
     global _CHECKOUT_ENTRIES_AT_START
     _CHECKOUT_ENTRIES_AT_START = top_level_entries(PROJECT_ROOT)
+    # Wire runtime ports before test collection so module-level skipif probes
+    # (e.g. sandbox_refusal() in tests/test_tool_scripts.py) see the real wiring.
+    from runtime_wiring import wire_all_runtime_ports
+
+    wire_all_runtime_ports()
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:

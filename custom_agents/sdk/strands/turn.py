@@ -90,7 +90,7 @@ from custom_agents.structured_llm_messages import (
     ModelWorkerTurnDecision,
 )
 from custom_agents._ports import TURN_CONTEXT_PORT
-from custom_tools.tool_stop import ToolStop
+from ua_kernel.ports.tool_stop import ToolStopHandle
 from custom_agents.tool_call_limits import (
     ToolCallLimitExceeded,
     ToolCallLimitCallbackHandler,
@@ -251,7 +251,7 @@ async def _finalize_objective_work_invocation(
     tool_call_limit_handler: Optional[ToolCallLimitCallbackHandler],
     msg_content: ContentType,
     active_task_id: Optional[str],
-    tool_stop: ToolStop,
+    tool_stop: ToolStopHandle,
     resolve_tool_name: Optional[NameResolver] = None,
 ) -> Optional[Task]:
     """Account one bounded invocation and produce a durable-yield response if needed.
@@ -800,7 +800,7 @@ class _TurnState:
     strands_invocation_attempt: int = field(init=False)
     reasoning_summary_repair_attempted: bool = field(init=False)
     # The turn's stop for its tool commands, from set_active_execution_context.
-    tool_stop: ToolStop | None = None
+    tool_stop: ToolStopHandle | None = None
     # What the turn read for itself at its start (TurnStartNotes). The outbox
     # releases it with the decision's batch, an approval pause hands it to the
     # interrupted session, and any other returned result releases it at return.
@@ -866,7 +866,7 @@ class LLMTurnExecutor:
             await stop_tool_calls(turn.tool_stop, self.logger, reason=TURN_CANCELLED_REASON)
 
     @staticmethod
-    def _require_tool_stop(turn: _TurnState) -> ToolStop:
+    def _require_tool_stop(turn: _TurnState) -> ToolStopHandle:
         if turn.tool_stop is None:
             raise RuntimeError("LLM turn requires the ToolStop set with its execution context.")
         return turn.tool_stop

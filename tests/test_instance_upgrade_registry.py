@@ -73,7 +73,7 @@ def test_default_upgrade_registry_preserves_exact_golden_phase_order() -> None:
         if p.stem not in {"__init__", "_ports", "registry"}
     }
     covered_modules = {
-        getattr(step, "source_module")
+        step.source_module
         for phase in UPGRADE_PHASE_ORDER
         for step in registry.steps_for_phase(phase)
     }
@@ -222,6 +222,7 @@ def test_unhandled_or_reordered_early_preflight_step_raises_in_both_launchers(
     unknown_step = SimpleNamespace(
         step_id="future_unknown_step",
         phase=UpgradePhase.EARLY_PREFLIGHT,
+        source_module="future_unknown_step",
         is_pending=lambda _ctx: False,
         run=lambda _ctx: None,
     )
@@ -489,10 +490,43 @@ def test_early_preflight_protocol1_refusal_gates_nats_auth_cleanup_in_launch_hea
     assert config_path.read_text(encoding="utf-8") == original_yaml
 
 
+def test_run_bundle_refuses_unfinished_import_even_with_passed_protocol1_record(
+    tmp_path: Path,
+) -> None:
+    """C34: run_bundle.check_ids_then_upgrade_config refuses an unfinished import before check_due, leaving team.env and config untouched."""
+    import docker.run_bundle as run_bundle
+
+    config, config_path = _make_config(tmp_path)
+    # Write a passed protocol1_ids record (simulating a prior 0.10 start) AND an unfinished team import marker.
+    passed_record = config.layout.protocol1_ids_check_path
+    passed_record.parent.mkdir(parents=True, exist_ok=True)
+    passed_record.write_text(json.dumps({"team_id": str(config.manager.team_id)}), encoding="utf-8")
+
+    import_marker = config.layout.team_import_marker_path
+    import_marker.parent.mkdir(parents=True, exist_ok=True)
+    import_marker.write_text("{}\n", encoding="utf-8")
+
+    env_path = config.instance_root_path / "team.env"
+    original_env = "OPENAI_API_KEY=sk-keep\nNATS_USER=legacy-user\nNATS_PASSWORD=legacy-pass\n"
+    env_path.write_text(original_env, encoding="utf-8")
+    original_config = config_path.read_text(encoding="utf-8")
+
+    refusal = run_bundle.check_ids_then_upgrade_config(
+        config,
+        {},
+        env_path=env_path,
+        allow_bundled_nats_auth_cleanup=True,
+    )
+    assert refusal is not None and refusal.startswith("event=team_import_unfinished")
+    assert env_path.read_text(encoding="utf-8") == original_env
+    assert config_path.read_text(encoding="utf-8") == original_config
+
+
 def test_instance_upgrade_registry_rejects_duplicate_step_ids() -> None:
     step = SimpleNamespace(
         step_id="dup",
         phase=UpgradePhase.EARLY_PREFLIGHT,
+        source_module="dup",
         is_pending=lambda _ctx: False,
         run=lambda _ctx: None,
     )

@@ -154,7 +154,6 @@ from secure_tool_broker.sealbox_runtime import (
     resolve_sealbox_runtime_config,
     sealbox_server_env,
 )
-from storage.config import StorageSettings
 from storage.memory_graph_repository import create_memory_graph_repository
 from storage.sqlite_connection import prepare_sqlite_database
 from runtime_hosting.manifest_rendering import write_runtime_manifests
@@ -281,33 +280,6 @@ def _render_instance_config_migration_notice(
         f"Headless startup migrated {config_path.name} from schema_version {original_version} "
         f"to {migrated_version}.{backup_suffix}"
     )
-
-
-def protocol1_id_check_refusal(
-    config: GatewayInstanceConfig,
-    find_store: Callable[[], StorageSettings | None],
-    *,
-    allow_bundled_nats_auth_cleanup: bool = False,
-) -> str | None:
-    """The id check before anything changes (``instance_upgrades.registry``): its refusal, or None.
-
-    ``config`` is the saved file read without upgrading it on disk; ``find_store`` gives
-    the team's store and is called only when the whole check runs. A catalog or store that
-    cannot be read, or a store that cannot be found, refuses the start as well.
-    """
-
-    from instance_upgrades.registry import default_upgrade_registry
-    from ua_kernel.ports.upgrades import UpgradeStepContext
-
-    result = default_upgrade_registry().step_by_id("protocol1_ids").run(
-        UpgradeStepContext(
-            config=config,
-            find_store=find_store,
-            allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
-            logger=LOGGER,
-        )
-    )
-    return result.refusal
 
 
 def check_protocol1_ids(

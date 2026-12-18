@@ -794,9 +794,9 @@ class SSHTargetEnrollChangeService(_ExecutionChanges):
             else:
                 public_key = str(getattr(raw, "host_key_public_key", "") or "").strip()
         else:
-            from custom_tools.broker_execution_ssh import call_execution_ssh_broker_sync
+            from custom_agents._ports import TOOL_CATALOG_PORT
 
-            probed = call_execution_ssh_broker_sync(
+            probed = TOOL_CATALOG_PORT.require().call_execution_ssh_broker_sync(
                 "probe_execution_ssh_host_key",
                 {"host": host, "port": port, "timeout_seconds": timeout_seconds},
                 reason=f"Probe SSH host key for {host}:{port} before staging enrollment.",
@@ -1234,9 +1234,13 @@ class SSHInteractionChangeService(_ExecutionChanges):
     label = "SSH delegation change"
 
     def _known_agent_types(self) -> frozenset[str]:
-        from custom_tools.agent_team_port import current_agent_type_map
+        from custom_agents._ports import TOOL_CATALOG_PORT
 
-        return frozenset(str(key).strip() for key in current_agent_type_map() if str(key).strip())
+        return frozenset(
+            str(key).strip()
+            for key in TOOL_CATALOG_PORT.require().current_agent_type_map()
+            if str(key).strip()
+        )
 
     def _plan_store(self) -> FilePlanStore[SSHInteractionChangePlan]:
         return FilePlanStore(

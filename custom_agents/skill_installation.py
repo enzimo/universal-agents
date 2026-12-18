@@ -613,12 +613,12 @@ class SkillInstallationService:
         settings = self._settings()
         self._require_enabled(settings)
         actor, task_id = self._staging_identity()
-        from custom_tools import file_access
-        from custom_tools.path_policy import readable_skill_dir
+        from custom_agents._ports import SANDBOX_WORKSPACE_IO_PORT
 
-        location, entry = file_access.status(draft_path, agent=self.agent)
+        sandbox_io = SANDBOX_WORKSPACE_IO_PORT.require()
+        location, entry = sandbox_io.file_status(draft_path, agent=self.agent)
         source = location.path
-        if readable_skill_dir(source, self.agent) is not None:
+        if sandbox_io.readable_skill_dir(source, self.agent) is not None:
             # Installed skills are readable, but a proposal must be a copy the
             # agent edited in its own folders, so the diff shows what changed.
             raise ValueError(
@@ -1210,11 +1210,11 @@ class SkillInstallationService:
             "skillspector_report": scan_report,
             "semantic_review": semantic_report,
         }
-        from custom_tools import file_access
+        from custom_agents._ports import SANDBOX_WORKSPACE_IO_PORT
 
         # The task's folders are writable by agents' code, so the copy is
         # written through the file library, never through a planted link.
-        return file_access.write_bytes(
+        return SANDBOX_WORKSPACE_IO_PORT.require().file_write_bytes(
             task_home / "skill_scans" / f"{change_id}.json",
             (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8"),
             agent=self.agent,

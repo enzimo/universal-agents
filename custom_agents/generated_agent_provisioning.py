@@ -327,10 +327,10 @@ class GeneratedAgentProvisioningService:
                 f"Generated agent definition already exists: {final_path}"
             )
 
-        from custom_tools.agent_catalog_port import lookup_agent_type
+        from custom_agents.agent_catalog import lookup_agent_type_summary
 
         if (
-            lookup_agent_type(
+            lookup_agent_type_summary(
                 (),
                 agent_type=normalized_type,
                 include_configured=True,
@@ -821,9 +821,9 @@ class GeneratedAgentProvisioningService:
         catalog_path: Path,
         manifest_path: Path,
     ) -> None:
-        from custom_tools.agent_catalog_port import lookup_agent_type
+        from custom_agents.agent_catalog import lookup_agent_type_summary
 
-        definition = lookup_agent_type(
+        definition = lookup_agent_type_summary(
             [catalog_path],
             agent_type=plan.agent_type,
             include_configured=True,

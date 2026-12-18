@@ -1,0 +1,35 @@
+"""Pure agent-catalog summary dataclass and lookup Protocol shared across layers (P17)."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+
+@dataclass(frozen=True)
+class AgentTypeCatalogSummary:
+    agent_type: str
+    display_name: str
+    role: str
+    description: str
+    source_paths: tuple[str, ...]
+    default_tools: tuple[str, ...]
+    runtime_config: dict[str, Any]
+
+
+class AgentCatalogLookup(Protocol):
+    def __call__(
+        self,
+        additional_paths: Iterable[str | Path],
+        *,
+        agent_type: str,
+        include_configured: bool,
+    ) -> AgentTypeCatalogSummary | None: ...
+
+
+__all__ = [
+    "AgentCatalogLookup",
+    "AgentTypeCatalogSummary",
+]

@@ -17,6 +17,14 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from ua_kernel.instance_layout import InstanceLayout, WorkspaceScope
+from ua_kernel.ports.tool_stop import ToolStopHandle
+
+
+class StrandsPartsHandle(Protocol):
+    """Minimal structural view of a turn's ``StrandsParts`` holder (C36)."""
+
+    @property
+    def agent(self) -> Any: ...
 
 
 @dataclass
@@ -44,8 +52,8 @@ class TaskWork:
 
     task_id: str | None
     turn_owner: asyncio.Task[Any] | None = None
-    tool_stop: Any = None
-    strands: Any = None
+    tool_stop: ToolStopHandle | None = None
+    strands: StrandsPartsHandle | None = None
     person_model: Any = None
     context_assembly: Any = None
     handling_finished: bool = False
@@ -140,6 +148,7 @@ class WorkspaceScopePort(Protocol):
 
 __all__ = [
     "ActiveToolCall",
+    "StrandsPartsHandle",
     "TaskWork",
     "ToolCallScopePort",
     "TurnContextPort",

@@ -1615,7 +1615,7 @@ class RuntimeSettingsService:
             source_path, yaml.safe_dump(payload, sort_keys=False).encode("utf-8")
         )
 
-        from custom_tools.agent_catalog_port import lookup_agent_type
+        from custom_agents.agent_catalog import lookup_agent_type_summary
         from custom_agents.team_composition import (
             generated_agent_bundle_root,
             load_team_composition,
@@ -1627,7 +1627,7 @@ class RuntimeSettingsService:
             config=composition,
         )
         if (
-            lookup_agent_type(
+            lookup_agent_type_summary(
                 [generated_root],
                 agent_type=target_agent_type,
                 include_configured=True,

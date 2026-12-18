@@ -137,9 +137,9 @@ def _catalog_function_tool(agent: Any, name: str) -> Any | None:
     from custom_agents.access_runtime import authorization_enabled
 
     if authorization_enabled(getattr(agent, "authorization_config", None)):
-        from custom_tools.tool_lookup import trusted_tools
+        from custom_agents._ports import TOOL_CATALOG_PORT
 
-        return trusted_tools().get(name)
+        return TOOL_CATALOG_PORT.require().trusted_tools().get(name)
     return next((item for item in getattr(agent, "tools", ()) or () if tool_name(item) == name), None)
 
 
@@ -396,7 +396,7 @@ class CallToolHook(HookProvider):
             return target
         agent_id = getattr(self.agent, "id", None)
         if target.startswith("mcp:"):
-            from custom_tools.providers.tool_loading import MCP_LOADS_ON_ITS_OWN
+            from ua_kernel.ports.tool_catalog import MCP_LOADS_ON_ITS_OWN
 
             logger.info(
                 "call_tool refused an MCP server group id. event=call_tool_mcp_refused agent_id=%s target=%s tool_use_id=%s",
@@ -443,12 +443,18 @@ class CallToolHook(HookProvider):
                 tool_use_id or None,
             )
             return fn_name
+        from custom_agents._ports import TOOL_CATALOG_PORT
         from custom_agents.access_runtime import authorization_enabled
         from custom_agents.strands_parts import current_parts
         from custom_agents.tool_index import group_index_text, held_functions
-        from custom_tools.tool_lookup import trusted_tools
 
-        lines = group_index_text(catalog, target, candidates, trusted_tools(), scripts=scripts_enabled(self.agent))
+        lines = group_index_text(
+            catalog,
+            target,
+            candidates,
+            TOOL_CATALOG_PORT.require().trusted_tools(),
+            scripts=scripts_enabled(self.agent),
+        )
         access_note = ""
         parts = current_parts(self.agent)
         sync = getattr(parts, "sync", None) if parts is not None else None
@@ -529,7 +535,7 @@ class CallToolHook(HookProvider):
                 target,
                 tool_use_id or None,
             )
-            from custom_tools.providers.tool_loading import MCP_LOADS_ON_ITS_OWN
+            from ua_kernel.ports.tool_catalog import MCP_LOADS_ON_ITS_OWN
 
             event.cancel_tool = (
                 f"{target} is an MCP server tool and cannot be called through call_tool; call {target} directly. "

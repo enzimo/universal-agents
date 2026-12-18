@@ -20,6 +20,7 @@ STRICT_PORT_MYPY_TARGETS: tuple[str, ...] = (
     "ua_kernel/storage_backends.py",
     "custom_messages/contracts/chat_commands.py",
     "custom_messages/endpoints.py",
+    "custom_messages/research_names.py",
     "custom_transport/bundled_nats_monitor.py",
     "storage/_ports.py",
     "runtime_settings/_ports.py",

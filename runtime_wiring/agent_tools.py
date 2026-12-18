@@ -1,18 +1,30 @@
-"""DPc lazy-delegating singleton adapters wiring ``custom_tools`` ports for ``custom_agents`` (CP3a)."""
+"""DPc lazy-delegating singleton adapters wiring ``custom_tools`` ports for ``custom_agents`` (CP3a-CP3bc)."""
 
 from __future__ import annotations
 
+import asyncio
+import os
+import signal
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from custom_agents._ports import (
+    FOLDER_POLICY_PORT,
+    KNOWLEDGE_TOOL_PROVIDER_PORT,
+    SANDBOX_WORKSPACE_IO_PORT,
     TOOL_CALL_SCOPE_PORT,
+    TOOL_CATALOG_PORT,
+    TOOL_STOP_PORT,
     TURN_CONTEXT_PORT,
     WORKSPACE_SCOPE_PORT,
 )
 from ua_kernel.instance_layout import InstanceLayout, WorkspaceScope
 from ua_kernel.port_slot import PortSlot
+from ua_kernel.ports.agent_catalog import AgentTypeCatalogSummary
+from ua_kernel.ports.sandbox import SandboxedCommandProtocol
+from ua_kernel.ports.tool_stop import EndedGroup, ToolStopHandle
 from ua_kernel.ports.turn_context import ActiveToolCall, TaskWork
 
 
@@ -146,22 +158,404 @@ class _WorkspaceScopeAdapter:
         return workspace_scope.current_workspace_scope(agent)
 
 
+class _ToolStopAdapter:
+    """Lazy-delegating DPc adapter for P16 ``ToolStopPort`` (DP7a ``custom_tools.tool_stop``)."""
+
+    def create_tool_stop(self, agent_id: str, task_id: str | None) -> ToolStopHandle:
+        from custom_tools import tool_stop
+
+        return cast(ToolStopHandle, tool_stop.ToolStop(agent_id=agent_id, task_id=task_id))
+
+    def start_cleanup(
+        self,
+        tool_stop_handle: ToolStopHandle,
+        cleanup: Callable[[], Coroutine[Any, Any, None]],
+    ) -> asyncio.Task[None]:
+        return cast(asyncio.Task[None], cast(Any, tool_stop_handle).start_cleanup(cleanup))
+
+    def signal_process_groups(
+        self,
+        tool_stop_handle: ToolStopHandle,
+        sig: signal.Signals,
+    ) -> tuple[EndedGroup, ...]:
+        return cast(tuple[EndedGroup, ...], cast(Any, tool_stop_handle).signal_process_groups(sig))
+
+    def live_process_groups(self, tool_stop_handle: ToolStopHandle) -> tuple[EndedGroup, ...]:
+        return cast(tuple[EndedGroup, ...], cast(Any, tool_stop_handle).live_process_groups())
+
+
+class _FolderPolicyAdapter:
+    """Lazy-delegating DPc adapter for P18 ``FolderPolicyPort`` (DP7s ``custom_tools.path_rules``)."""
+
+    def workspaces_root(self, agent: Any = None) -> Path:
+        from custom_tools import path_rules
+
+        return path_rules.workspaces_root(agent)
+
+    def configured_data_folders(self, agent: Any = None) -> tuple[Any, ...]:
+        from custom_tools import path_rules
+
+        return path_rules.configured_data_folders(agent)
+
+    def lazy_data_folders(self, agent: Any = None) -> Callable[[], tuple[Any, ...]]:
+        from custom_tools import path_rules
+
+        return path_rules.lazy_data_folders(agent)
+
+    def is_same_or_child(self, path: Path, parent: Path) -> bool:
+        from custom_tools import path_rules
+
+        return path_rules.is_same_or_child(path, parent)
+
+    def resolve_in_scope(self, path: str | Path, scope: WorkspaceScope) -> Path:
+        from custom_tools import path_rules
+
+        return path_rules.resolve_in_scope(path, scope)
+
+    def resolve_shell_work_dir_in_scope(
+        self,
+        base_dir: str | Path,
+        override: str | None,
+        *,
+        scope: WorkspaceScope,
+        layout: InstanceLayout | None,
+        data_folders: Any,
+        shares_decided: bool = False,
+    ) -> str:
+        from custom_tools import path_rules
+
+        return path_rules.resolve_shell_work_dir_in_scope(
+            base_dir,
+            override,
+            scope=scope,
+            layout=layout,
+            data_folders=data_folders,
+            shares_decided=shares_decided,
+        )
+
+    def validate_shell_command_path_tokens_in_scope(
+        self,
+        command: str,
+        *,
+        cwd: str,
+        scope: WorkspaceScope,
+        layout: InstanceLayout | None,
+        data_folders: Any,
+        shares_decided: bool = False,
+    ) -> None:
+        from custom_tools import path_rules
+
+        path_rules.validate_shell_command_path_tokens_in_scope(
+            command,
+            cwd=cwd,
+            scope=scope,
+            layout=layout,
+            data_folders=data_folders,
+            shares_decided=shares_decided,
+        )
+
+    def resolve_python_env_path_in_scope(
+        self,
+        env_dir: Path,
+        raw_path: str | None,
+        *,
+        default: str,
+        scope: WorkspaceScope,
+        layout: InstanceLayout | None,
+        data_folders: Any,
+        for_write: bool = False,
+        shares_decided: bool = False,
+    ) -> Path:
+        from custom_tools import path_rules
+
+        return path_rules.resolve_python_env_path_in_scope(
+            env_dir,
+            raw_path,
+            default=default,
+            scope=scope,
+            layout=layout,
+            data_folders=data_folders,
+            for_write=for_write,
+            shares_decided=shares_decided,
+        )
+
+    def inspect_python_source_in_scope(
+        self,
+        source: str,
+        *,
+        path: str | None = None,
+        base_dir: Path | None = None,
+        scope: WorkspaceScope | None = None,
+        layout: InstanceLayout | None = None,
+    ) -> dict[str, Any]:
+        from custom_tools import path_rules
+
+        return path_rules.inspect_python_source_in_scope(
+            source,
+            path=path,
+            base_dir=base_dir,
+            scope=scope,
+            layout=layout,
+        )
+
+    def plan_folder_checks_detailed(
+        self,
+        raw_items: Sequence[tuple[str | Path, bool, bool | None]],
+        *,
+        scope: WorkspaceScope,
+        layout: InstanceLayout | None,
+        data_folders: tuple[Any, ...],
+        shares_decided: bool = True,
+    ) -> Any:
+        from custom_tools import path_rules
+
+        return path_rules.plan_folder_checks_detailed(
+            raw_items,
+            scope=scope,
+            layout=layout,
+            data_folders=data_folders,
+            shares_decided=shares_decided,
+        )
+
+
+class _SandboxWorkspaceIOAdapter:
+    """Lazy-delegating DPc adapter for P19 ``SandboxWorkspaceIOPort`` (DP7s ``custom_tools``)."""
+
+    def ensure_allowed_path(
+        self,
+        path: str,
+        *,
+        for_write: bool = False,
+        agent: Any = None,
+        data_folders: Any = None,
+    ) -> Path:
+        from custom_tools import path_policy
+
+        return path_policy.ensure_allowed_path(
+            path,
+            for_write=for_write,
+            agent=agent,
+            data_folders=data_folders,
+        )
+
+    def readable_skill_dir(self, resolved: Path, agent: Any = None) -> Path | None:
+        from custom_tools import path_policy
+
+        return path_policy.readable_skill_dir(resolved, agent=agent)
+
+    def file_status(self, raw: str | Path, *, agent: Any = None) -> tuple[Any, os.stat_result | None]:
+        from custom_tools import file_access
+
+        return file_access.status(raw, agent=agent)
+
+    def file_write_bytes(
+        self,
+        raw: str | Path,
+        data: bytes,
+        *,
+        create_directories: bool = True,
+        agent: Any = None,
+    ) -> Any:
+        from custom_tools import file_access
+
+        return file_access.write_bytes(
+            raw,
+            data,
+            create_directories=create_directories,
+            agent=agent,
+        )
+
+    def prepare_sandboxed_command(
+        self,
+        argv: tuple[str, ...],
+        *,
+        task_roots: Sequence[str],
+        env: Mapping[str, str],
+        settings_env: Mapping[str, str] | None = None,
+        network: bool,
+        read_only_roots: Sequence[str] = (),
+        granted_read_roots: Sequence[str] = (),
+        unconfined: bool = False,
+        scratch_dir: str | None = None,
+        block_sockets: bool = False,
+    ) -> SandboxedCommandProtocol:
+        from custom_tools import code_sandbox
+
+        return cast(
+            SandboxedCommandProtocol,
+            code_sandbox.prepare_sandboxed_command(
+                argv,
+                task_roots=task_roots,
+                env=env,
+                settings_env=settings_env,
+                network=network,
+                read_only_roots=read_only_roots,
+                granted_read_roots=granted_read_roots,
+                unconfined=unconfined,
+                scratch_dir=scratch_dir,
+                block_sockets=block_sockets,
+            ),
+        )
+
+    def tool_script_sandbox_refusal(self, env: Mapping[str, str] | None = None) -> str | None:
+        from custom_tools import code_sandbox
+
+        return code_sandbox.tool_script_sandbox_refusal(env)
+
+    def delete_person_sandbox(
+        self,
+        openshell: str,
+        person_id: str,
+        env: Mapping[str, str],
+    ) -> bool:
+        from custom_tools import openshell_sandboxes
+
+        return openshell_sandboxes.delete_person_sandbox(openshell, person_id, env)
+
+
+class _ToolCatalogAdapter:
+    """Lazy-delegating DPc adapter for P17b/P27d ``ToolCatalogPort`` (DP7a ``custom_tools``)."""
+
+    def trusted_tools(self) -> Mapping[str, Any]:
+        from custom_tools import tool_lookup
+
+        return tool_lookup.trusted_tools()
+
+    def all_provider_tools(self) -> tuple[Any, ...]:
+        from custom_tools import registry
+
+        return tuple(registry.ALL_PROVIDER_TOOLS)
+
+    def load_skill_tool_groups(self, agent: Any, skill_name: str, metadata: Any) -> str:
+        from custom_tools.providers import tool_loading
+
+        return tool_loading.load_skill_tool_groups(agent, skill_name, metadata)
+
+    def skill_tools_fallback_note(self, agent: Any, tool_ids: list[str]) -> str:
+        from custom_tools.providers import tool_loading
+
+        return tool_loading.skill_tools_fallback_note(agent, tool_ids)
+
+    def create_team_comms(self) -> Any:
+        from custom_tools import comms_tools
+
+        return comms_tools.TeamComms()
+
+    def build_runtime_pressure_snapshot(self, agent: Any, task_id: str) -> dict[str, Any]:
+        from custom_tools.providers import diagnostics
+
+        return diagnostics.build_runtime_pressure_snapshot(agent, task_id)
+
+    def build_runtime_pressure_snapshot_async(
+        self,
+        agent: Any,
+        task_id: str,
+    ) -> Awaitable[dict[str, Any]]:
+        from custom_tools.providers import diagnostics
+
+        return diagnostics.build_runtime_pressure_snapshot_async(agent, task_id)
+
+    def call_execution_ssh_broker_sync(
+        self,
+        action: str,
+        payload: Mapping[str, Any],
+        *,
+        reason: str,
+        timeout_seconds: float = 30.0,
+    ) -> dict[str, Any]:
+        from custom_tools import broker_execution_ssh
+
+        return broker_execution_ssh.call_execution_ssh_broker_sync(
+            action,
+            payload,
+            reason=reason,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def current_agent_type_map(self) -> Mapping[str, dict[str, Any]]:
+        from custom_tools import agent_team_port
+
+        return agent_team_port.current_agent_type_map()
+
+
+class _KnowledgeToolProviderAdapter:
+    """Lazy-delegating DPc adapter for P35d ``KnowledgeToolProviderPort`` (DP7a ``custom_tools.providers.knowledge``)."""
+
+    def knowledge_actor(self, agent: Any) -> Any:
+        from custom_tools.providers import knowledge
+
+        return knowledge.knowledge_actor(agent)
+
+    def knowledge_service(self, agent: Any) -> Any:
+        from custom_tools.providers import knowledge
+
+        return knowledge.knowledge_service(agent)
+
+    def knowledge_write_tool_name(self) -> str:
+        from custom_tools.providers import knowledge
+
+        return str(knowledge.knowledge_write.tool_name)
+
+
+def _lazy_lookup_agent_type_summary(
+    additional_paths: Iterable[str | Path],
+    *,
+    agent_type: str,
+    include_configured: bool,
+) -> AgentTypeCatalogSummary | None:
+    from custom_agents.agent_catalog import lookup_agent_type_summary
+
+    return lookup_agent_type_summary(
+        additional_paths,
+        agent_type=agent_type,
+        include_configured=include_configured,
+    )
+
+
+def _lazy_load_agent_type_map() -> Mapping[str, dict[str, Any]]:
+    from custom_agents.agent_catalog import load_agent_type_map
+
+    return load_agent_type_map()
+
+
 _TURN_CONTEXT_ADAPTER = _TurnContextAdapter()
 _TOOL_CALL_SCOPE_ADAPTER = _ToolCallScopeAdapter()
 _WORKSPACE_SCOPE_ADAPTER = _WorkspaceScopeAdapter()
+_TOOL_STOP_ADAPTER = _ToolStopAdapter()
+_FOLDER_POLICY_ADAPTER = _FolderPolicyAdapter()
+_SANDBOX_WORKSPACE_IO_ADAPTER = _SandboxWorkspaceIOAdapter()
+_TOOL_CATALOG_ADAPTER = _ToolCatalogAdapter()
+_KNOWLEDGE_TOOL_PROVIDER_ADAPTER = _KnowledgeToolProviderAdapter()
 
 AGENT_TOOLS_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
     TURN_CONTEXT_PORT,
     TOOL_CALL_SCOPE_PORT,
     WORKSPACE_SCOPE_PORT,
+    TOOL_STOP_PORT,
+    FOLDER_POLICY_PORT,
+    SANDBOX_WORKSPACE_IO_PORT,
+    TOOL_CATALOG_PORT,
+    KNOWLEDGE_TOOL_PROVIDER_PORT,
 )
 
 
 def wire_agent_tools_ports() -> None:
-    """Bind all ``custom_agents`` -> ``custom_tools`` turn-context and scope ports."""
+    """Bind all ``custom_agents`` -> ``custom_tools`` ports and relocated tool-catalog hooks."""
     TURN_CONTEXT_PORT.bind(_TURN_CONTEXT_ADAPTER)
     TOOL_CALL_SCOPE_PORT.bind(_TOOL_CALL_SCOPE_ADAPTER)
     WORKSPACE_SCOPE_PORT.bind(_WORKSPACE_SCOPE_ADAPTER)
+    TOOL_STOP_PORT.bind(_TOOL_STOP_ADAPTER)
+    FOLDER_POLICY_PORT.bind(_FOLDER_POLICY_ADAPTER)
+    SANDBOX_WORKSPACE_IO_PORT.bind(_SANDBOX_WORKSPACE_IO_ADAPTER)
+    TOOL_CATALOG_PORT.bind(_TOOL_CATALOG_ADAPTER)
+    KNOWLEDGE_TOOL_PROVIDER_PORT.bind(_KNOWLEDGE_TOOL_PROVIDER_ADAPTER)
+
+    # Relocated from custom_agents/agent_catalog.py and custom_agents/strands_team.py (A2).
+    from custom_tools.agent_catalog_port import configure_agent_catalog_lookup
+    from custom_tools.agent_team_port import configure_agent_type_source
+
+    configure_agent_catalog_lookup(_lazy_lookup_agent_type_summary)
+    configure_agent_type_source(_lazy_load_agent_type_map)
 
 
 __all__ = [

@@ -23,13 +23,12 @@ import re
 import shlex
 import threading
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from access_control.data_folders import DataFolderRegistry, protected_locations
-from access_control.decisions import FolderCheck
+from access_control.decisions import FolderCheck, PlannedFolderChecks
 from access_control.folders import DataFolder, FolderIdError, FolderRoots, folder_chain
 from access_control.sensitive_paths import SENSITIVE_PATH_DENIED, sensitive_reason
 from custom_messages.contracts.access_v2 import AccessLevel
@@ -46,6 +45,7 @@ from access_control.call_arg_rules.shell import (
 )
 from custom_tools.runtime_context import get_agent_ref
 from ua_kernel.instance_layout import USERS_DIRNAME, InstanceLayout, WorkspaceScope
+from ua_kernel.ports.folder_sandbox import PathPolicyError
 from storage.access_repository import AccessRepository
 from storage.config import StorageSettings
 
@@ -54,14 +54,6 @@ PERSON_WORKSPACE_DENIED = "person_workspace_denied"
 PROTECTED_RUNTIME_CONTROL_DENIED = "protected_runtime_control_denied"
 TEAM_SKILL_READ_ONLY = "team_skill_read_only"
 DATA_FOLDER_READ_ONLY = "data_folder_read_only"
-
-
-class PathPolicyError(PermissionError):
-    """A local filesystem-policy denial that is independent of Cedar authority."""
-
-    def __init__(self, message: str, *, reason_code: str) -> None:
-        super().__init__(message)
-        self.reason_code = reason_code
 
 
 def _env_path(*names: str) -> str:
@@ -383,15 +375,6 @@ def collect_folder_checks(
         )
         checked_paths.append(real)
     return checks, checked_paths
-
-
-@dataclass(frozen=True)
-class PlannedFolderChecks:
-    """Normalized ``FolderCheck`` items for valid paths plus the first local path-policy/syntax failure."""
-
-    checks: tuple[FolderCheck, ...] = ()
-    invalid_reason: str | None = None
-    invalid_reason_code: str | None = None
 
 
 def plan_folder_checks_detailed(

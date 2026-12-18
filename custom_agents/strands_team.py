@@ -69,7 +69,6 @@ from custom_transport.unexpected_close import (
     UnexpectedCloseSignal,
     format_error_summary,
 )
-from custom_tools.agent_team_port import configure_agent_type_source
 from storage.config import resolve_storage_settings
 
 SECURE_CREDENTIAL_WORKFLOWS_SKILL_DIR = (
@@ -486,9 +485,6 @@ def _transport_agent_kwargs(config: dict[str, Any]) -> dict[str, Any]:
 # catalog ids) live in YAML catalogs; the catalog maps them to trusted Strands
 # functions (custom_agents.agent_catalog).
 AGENT_TYPE_MAP: Dict[str, Dict] = load_agent_type_map()
-# Tools list the catalogs as they are now, so a specialist TeamLead creates is
-# listed at once; launches read them the same way (resolve_definition below).
-configure_agent_type_source(load_agent_type_map)
 
 
 def create_strands_agent(config: dict):

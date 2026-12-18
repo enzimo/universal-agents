@@ -95,7 +95,7 @@ from typing import TYPE_CHECKING, Any, Callable, ClassVar, Iterator, Mapping
 from ua_kernel import safe_open
 from ua_kernel.safe_open import UnsafePath
 from custom_agents.scratch_retention import person_area_folders
-from custom_tools.research_names import is_result_folder_name
+from custom_messages.research_names import is_result_folder_name
 from default_values import TOOL_POLICY_DEFAULTS
 from old_file_cleanup import (
     FOLDER_FLAGS,

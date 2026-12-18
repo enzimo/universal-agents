@@ -51,7 +51,7 @@ from access_control.call_arg_rules.web_research import (
 )
 from custom_tools.path_policy import PathPolicyError
 from custom_tools.research_identity import ResearchIdentity, research_identity
-from custom_tools.research_names import result_folder_name
+from custom_messages.research_names import result_folder_name
 from custom_tools.runtime_context import get_agent_ref
 
 # Requests go through the secure tool broker, which adds the Brave key of the

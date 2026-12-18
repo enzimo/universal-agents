@@ -345,8 +345,8 @@ def test_resolved_runtime_import_cycles_cannot_return(
 # Ratchet 1: top-level module graph must stay strictly acyclic (0 SCCs), and
 # lazy-import module cycles (including nested */contracts/ packages) cannot grow.
 MAX_ALL_IMPORT_MODULE_SCCS = 1
-MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 80
-MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 80
+MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 77
+MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 77
 
 
 def _assert_shrink_only_counts(
@@ -1322,10 +1322,10 @@ def test_phase02_deleted_orphan_modules_stay_deleted() -> None:
 
 
 # Ratchet 2: Package-level SCC and 2-cycle caps (shrink-only, including nested */contracts/).
-MAX_TOP_LEVEL_PKG_SCC = 6
-MAX_TOP_LEVEL_PKG_TWO_CYCLES = 2
-MAX_ALL_IMPORT_PKG_SCC = 6
-MAX_ALL_IMPORT_PKG_TWO_CYCLES = 5
+MAX_TOP_LEVEL_PKG_SCC = 5
+MAX_TOP_LEVEL_PKG_TWO_CYCLES = 1
+MAX_ALL_IMPORT_PKG_SCC = 5
+MAX_ALL_IMPORT_PKG_TWO_CYCLES = 4
 
 
 def _package_cycle_metrics(module_graph: dict[str, set[str]]) -> tuple[int, int]:
@@ -2202,10 +2202,10 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "RequestState": "storage.change_ledger_schema",
     "ledger_table_statements": "storage.change_ledger_schema",
     "ensure_ledger_tables": "storage.change_ledger_schema",
-    "is_result_folder_name": "custom_tools.research_names",
-    "result_folder_name": "custom_tools.research_names",
-    "task_folder_name": "custom_tools.research_names",
-    "safe_slug": "custom_tools.research_names",
+    "is_result_folder_name": "custom_messages.research_names",
+    "result_folder_name": "custom_messages.research_names",
+    "task_folder_name": "custom_messages.research_names",
+    "safe_slug": "custom_messages.research_names",
     "ACCESS_TOOL_NAMES": "ua_kernel.access_tool_names",
     "security_layer_mode": "runtime_settings.security",
     "website_base_url": "runtime_settings.network",

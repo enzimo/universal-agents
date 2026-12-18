@@ -234,7 +234,13 @@ class NatsAuthInspectUpgradeStep:
 
 
 class Protocol1IdsUpgradeStep:
-    """EARLY_PREFLIGHT step verifying all persisted IDs fit Protocol 1 caps before anything changes."""
+    """EARLY_PREFLIGHT step verifying all persisted IDs fit Protocol 1 caps before anything changes.
+
+    An unfinished team import (``team_import_marker_path``) is refused via
+    ``require_finished_import`` before ``check_due`` in both ``launch_headless`` and
+    ``run_bundle``, so even when an earlier ``protocol1_ids`` record already passed,
+    ``run_bundle`` refuses cleanly without modifying ``team.env`` or ``instance_config.yaml``.
+    """
 
     step_id: Final[str] = "protocol1_ids"
     phase: Final[UpgradePhase] = UpgradePhase.EARLY_PREFLIGHT
@@ -260,7 +266,7 @@ class Protocol1IdsUpgradeStep:
         from ua_kernel.transfer.errors import TransferError
 
         # Mode 1: caller already loaded the saved config and supplied a lazy find_store
-        # (protocol1_id_check_refusal and run_bundle.check_ids_then_upgrade_config).
+        # (run_bundle.check_ids_then_upgrade_config).
         if context.config is not None:
             if context.find_store is None:
                 raise RuntimeError("Protocol1IdsUpgradeStep requires context.find_store when context.config is set.")

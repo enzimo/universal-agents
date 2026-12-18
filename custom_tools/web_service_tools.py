@@ -48,7 +48,7 @@ from access_control.call_arg_rules.web_research import (
     strict_screenshot_viewport_dimension,
 )
 from custom_tools.research_identity import ResearchIdentity, research_identity
-from custom_tools.research_names import result_folder_name
+from custom_messages.research_names import result_folder_name
 from runtime_settings.services import CRAWL4AI_URL_SETTING, configured_crawl4ai_base_url
 
 

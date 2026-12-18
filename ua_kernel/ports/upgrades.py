@@ -76,6 +76,10 @@ class UpgradeStep(Protocol):
     def phase(self) -> UpgradePhase:
         """Startup phase in which this step runs."""
 
+    @property
+    def source_module(self) -> str:
+        """Backing ``instance_upgrades`` module name for this upgrade step."""
+
     def is_pending(self, context: UpgradeStepContext) -> bool:
         """Return whether this step still has work to run for ``context``."""
 

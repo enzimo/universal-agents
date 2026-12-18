@@ -23,10 +23,13 @@ from access_control.folders import (
     FolderRoots,
     normalize_folder_id,
 )
-from custom_tools.path_policy import PathPolicyError, ensure_allowed_path
-from custom_tools.path_rules import is_same_or_child, lazy_data_folders
-from custom_agents._ports import TURN_CONTEXT_PORT
-from custom_agents._ports import WORKSPACE_SCOPE_PORT
+from custom_agents._ports import (
+    FOLDER_POLICY_PORT,
+    SANDBOX_WORKSPACE_IO_PORT,
+    TURN_CONTEXT_PORT,
+    WORKSPACE_SCOPE_PORT,
+)
+from ua_kernel.ports.folder_sandbox import PathPolicyError
 from storage.coordination_repository import (
     is_folder_key,
     safe_validate_resource_key,
@@ -74,14 +77,17 @@ def file_path_to_resource_key(
 
     resolved_agent = agent if agent is not None else TURN_CONTEXT_PORT.require().get_agent_ref()
     scope = WORKSPACE_SCOPE_PORT.require().current_workspace_scope(resolved_agent)
-    load_data = lazy_data_folders(resolved_agent)
+    folder_policy = FOLDER_POLICY_PORT.require()
+    load_data = folder_policy.lazy_data_folders(resolved_agent)
     try:
-        real = ensure_allowed_path(raw_text, for_write=False, agent=resolved_agent, data_folders=load_data)
+        real = SANDBOX_WORKSPACE_IO_PORT.require().ensure_allowed_path(
+            raw_text, for_write=False, agent=resolved_agent, data_folders=load_data
+        )
     except PathPolicyError as exc:
         raise ValueError(str(exc)) from exc
 
     real_workspaces = Path(os.path.realpath(scope.workspaces_dir))
-    data_folders = () if is_same_or_child(real, real_workspaces) else load_data()
+    data_folders = () if folder_policy.is_same_or_child(real, real_workspaces) else load_data()
     roots = FolderRoots(real_workspaces, data_folders)
     target_id = roots.folder_id_of(real)
     if target_id is None:

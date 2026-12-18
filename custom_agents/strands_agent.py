@@ -331,8 +331,7 @@ from custom_messages.system_schedules import (
     PROVIDER_OVERLOAD_RETRY_SCHEDULE_NAME_PREFIX,
 )
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
-from custom_tools.comms_tools import TeamComms
-from custom_agents._ports import TURN_CONTEXT_PORT
+from custom_agents._ports import TOOL_CATALOG_PORT, TURN_CONTEXT_PORT
 from custom_agents.strands_parts import StrandsParts, task_strands_messages, turn_strands_agent
 from custom_agents.tool_loading import LoadedTools
 from custom_agents.strands_agent_builder import build_strands_parts
@@ -528,8 +527,9 @@ class UniversalAgent(BaseModel):
     )
 
     # Communication utilities
-    team_comms: TeamComms = Field(
-        default_factory=TeamComms, description="Team communications object"
+    team_comms: Any = Field(
+        default_factory=lambda: TOOL_CATALOG_PORT.require().create_team_comms(),
+        description="Team communications object",
     )
 
     # Agent state management
@@ -4713,12 +4713,8 @@ class UniversalAgent(BaseModel):
         pressure_snapshot: Dict[str, Any] = {}
         pressure_error: Optional[str] = None
         try:
-            from custom_tools.providers.diagnostics import (
-                build_runtime_pressure_snapshot,
-            )
-
             if current_task_id:
-                pressure_snapshot = build_runtime_pressure_snapshot(
+                pressure_snapshot = TOOL_CATALOG_PORT.require().build_runtime_pressure_snapshot(
                     self, current_task_id
                 )
         except Exception as exc:
@@ -4750,12 +4746,8 @@ class UniversalAgent(BaseModel):
         pressure_snapshot: Dict[str, Any] = {}
         pressure_error: Optional[str] = None
         try:
-            from custom_tools.providers.diagnostics import (
-                build_runtime_pressure_snapshot_async,
-            )
-
             if current_task_id:
-                pressure_snapshot = await build_runtime_pressure_snapshot_async(
+                pressure_snapshot = await TOOL_CATALOG_PORT.require().build_runtime_pressure_snapshot_async(
                     self, current_task_id
                 )
         except Exception as exc:

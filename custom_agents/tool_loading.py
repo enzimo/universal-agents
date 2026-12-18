@@ -709,9 +709,9 @@ class OnRequestToolHook(HookProvider):
         from custom_agents.access_runtime import authorization_enabled
 
         if authorization_enabled(getattr(self.agent, "authorization_config", None)):
-            from custom_tools.tool_lookup import trusted_tools
+            from custom_agents._ports import TOOL_CATALOG_PORT
 
-            return trusted_tools().get(name)
+            return TOOL_CATALOG_PORT.require().trusted_tools().get(name)
         return next((item for item in getattr(self.agent, "tools", ()) or () if tool_name(item) == name), None)
 
     def _script_call(self, event: BeforeToolCallEvent, name: str) -> None:
@@ -752,10 +752,12 @@ def unknown_tool_refusal(agent: Any, registry: Any, name: str) -> str | None:
 
     import difflib
 
+    from custom_agents._ports import TOOL_CATALOG_PORT
     from custom_agents.runtime_guardrails import TURN_ACTION_TYPES
-    from custom_tools.tool_lookup import trusted_tools
 
-    known = set(trusted_tools()) | (registry_names(registry) if registry is not None else set())
+    known = set(TOOL_CATALOG_PORT.require().trusted_tools()) | (
+        registry_names(registry) if registry is not None else set()
+    )
     if not name or name in known or name in TURN_ACTION_TYPES:
         return None
     closest = difflib.get_close_matches(name, sorted(known), n=3, cutoff=0.5)

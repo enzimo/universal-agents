@@ -112,9 +112,9 @@ class ScriptRun:
 def sandbox_refusal() -> str | None:
     """Why the sandbox cannot hold a tool script here, or None when it can."""
 
-    from custom_tools.code_sandbox import tool_script_sandbox_refusal
+    from custom_agents._ports import SANDBOX_WORKSPACE_IO_PORT
 
-    return tool_script_sandbox_refusal()
+    return SANDBOX_WORKSPACE_IO_PORT.require().tool_script_sandbox_refusal()
 
 
 def check_call(agent: Any, catalog: Any, name: Any, inputs: Any, held: set[str]) -> str | None:
@@ -122,15 +122,15 @@ def check_call(agent: Any, catalog: Any, name: Any, inputs: Any, held: set[str])
 
     import difflib
 
+    from custom_agents._ports import TOOL_CATALOG_PORT
     from custom_agents.tool_index import script_inputs
     from custom_agents.tool_loading import offered_names
-    from custom_tools.tool_lookup import trusted_tools
 
     if not isinstance(name, str) or not name:
         return "A tool call needs a function name."
     if not isinstance(inputs, dict):
         return f"{name}'s inputs must be given by name."
-    tools = trusted_tools()
+    tools = TOOL_CATALOG_PORT.require().trusted_tools()
     if name not in tools:
         closest = difflib.get_close_matches(name, sorted(tools), n=3, cutoff=0.5)
         hint = f" The closest names are: {', '.join(closest)}." if closest else ""
@@ -369,7 +369,7 @@ async def run_script(
 def _sandbox_settings() -> dict[str, str]:
     """Only sandbox mode and protected-root locations; never operator extra paths."""
 
-    from custom_tools.code_sandbox import ENV_CODE_SANDBOX_MODE
+    from runtime_settings.code_sandbox_contract import ENV_CODE_SANDBOX_MODE
 
     keys = (
         ENV_CODE_SANDBOX_MODE,
@@ -382,8 +382,7 @@ def _sandbox_settings() -> dict[str, str]:
 async def _run_in(scratch: Path, session: _Session, code: str, tool_stop: Any) -> None:
     """Start the sandboxed runner in ``scratch`` and serve it; every descriptor and the process end here."""
 
-    from custom_agents._ports import TOOL_CALL_SCOPE_PORT
-    from custom_tools.code_sandbox import prepare_sandboxed_command
+    from custom_agents._ports import SANDBOX_WORKSPACE_IO_PORT, TOOL_CALL_SCOPE_PORT
 
     shutil.copyfile(TOOL_CALL_SCOPE_PORT.require().tool_script_runner_path(), scratch / RUNNER_FILE)
     (scratch / SCRIPT_FILE).write_text(code, encoding="utf-8")
@@ -392,7 +391,7 @@ async def _run_in(scratch: Path, session: _Session, code: str, tool_stop: Any) -
     process: asyncio.subprocess.Process | None = None
     child_ends = [request_write, reply_read]
     try:
-        command = prepare_sandboxed_command(
+        command = SANDBOX_WORKSPACE_IO_PORT.require().prepare_sandboxed_command(
             (
                 sys.executable, "-I", "-S", str(scratch / RUNNER_FILE),
                 str(request_write), str(reply_read), str(scratch / SCRIPT_FILE),

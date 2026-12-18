@@ -43,7 +43,7 @@ from access_control.call_arg_rules.knowledge_aar import (
     aar_review_matches_person,
     lesson_problem,
 )
-from custom_tools.providers.knowledge import knowledge_service, knowledge_actor, knowledge_write
+from custom_agents._ports import KNOWLEDGE_TOOL_PROVIDER_PORT
 from custom_messages.records.knowledge import (
     KnowledgeError,
     KnowledgeWriteKey,
@@ -69,7 +69,7 @@ class LessonRefused(Exception):
 def save_review_lesson(agent: Any, review: AfterActionReportReviewRecord, lesson: KnowledgeLesson) -> str:
     """Write the lesson for the review's person; the note to record on the review. Raises ``LessonRefused``."""
 
-    actor = knowledge_actor(agent)
+    actor = KNOWLEDGE_TOOL_PROVIDER_PORT.require().knowledge_actor(agent)
     if not aar_review_matches_person(review, actor.work_person_id):
         logger.warning(
             "Refused to save a review's lesson for another person's work. event=aar_knowledge_person_mismatch "
@@ -86,7 +86,7 @@ def save_review_lesson(agent: Any, review: AfterActionReportReviewRecord, lesson
                 "error_code": CODE_PERSON_MISMATCH,
             }
         )
-    decision = decide_call(agent, knowledge_write.tool_name, {"page": lesson.page})
+    decision = decide_call(agent, KNOWLEDGE_TOOL_PROVIDER_PORT.require().knowledge_write_tool_name(), {"page": lesson.page})
     if decision is not None and not decision.allowed:
         raise LessonRefused(json.loads(refusal_text(decision)))
     # The stored review's identity, not a model-supplied operation id, binds
@@ -97,7 +97,7 @@ def save_review_lesson(agent: Any, review: AfterActionReportReviewRecord, lesson
         payload_digest=hashlib.sha256(payload.encode("utf-8")).hexdigest(),
     )
     try:
-        result = knowledge_service(agent).write(
+        result = KNOWLEDGE_TOOL_PROVIDER_PORT.require().knowledge_service(agent).write(
             actor,
             lesson.page,
             DraftInput(title=lesson.title, body=lesson.body, summary=lesson.summary),

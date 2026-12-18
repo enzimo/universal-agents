@@ -150,6 +150,15 @@ class FolderCheck:
     hand_on_for_task: bool = False
 
 
+@dataclass(frozen=True)
+class PlannedFolderChecks:
+    """Normalized ``FolderCheck`` items for valid paths plus the first local path-policy/syntax failure."""
+
+    checks: tuple[FolderCheck, ...] = ()
+    invalid_reason: str | None = None
+    invalid_reason_code: str | None = None
+
+
 class MissingEvaluatedGrantsError(RuntimeError):
     """Cedar matched grant ids that were missing from the evaluated grant list."""
 
@@ -3461,6 +3470,7 @@ __all__ = [
     "AccessDenied",
     "AccessService",
     "FolderCheck",
+    "PlannedFolderChecks",
     "FolderTargetRefused",
     "HandDownBlockedInside",
     "HandDownDiskCheck",

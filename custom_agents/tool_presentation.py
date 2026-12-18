@@ -25,7 +25,7 @@ import threading
 from collections.abc import Mapping
 from typing import Any
 
-from custom_tools.code_sandbox import tool_script_sandbox_refusal
+from custom_agents._ports import SANDBOX_WORKSPACE_IO_PORT
 from runtime_settings.tool_presentation_contract import (
     DEFAULT_TOOL_PRESENTATION,
     TOOL_PRESENTATION_FULL_DEFINITIONS,
@@ -88,7 +88,7 @@ def scripts_enabled(agent: Any) -> bool:
 
     if presentation(agent) != TOOL_PRESENTATION_INDEX_AND_SCRIPTS:
         return False
-    refusal = tool_script_sandbox_refusal()
+    refusal = SANDBOX_WORKSPACE_IO_PORT.require().tool_script_sandbox_refusal()
     if refusal is not None:
         _log_scripts_unavailable_once(refusal)
         return False

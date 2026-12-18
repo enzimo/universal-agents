@@ -85,9 +85,9 @@ TOOL_SYNC_HOOK_ORDER = -100.0  # before other model-call hooks look at the tool 
 def provider_tools() -> dict[str, Any]:
     """Every trusted function tool, by name."""
 
-    from custom_tools.registry import ALL_PROVIDER_TOOLS
+    from custom_agents._ports import TOOL_CATALOG_PORT
 
-    return {tool_name(tool): tool for tool in ALL_PROVIDER_TOOLS}
+    return {tool_name(tool): tool for tool in TOOL_CATALOG_PORT.require().all_provider_tools()}
 
 
 def standard_functions(agent: Any) -> set[str]:

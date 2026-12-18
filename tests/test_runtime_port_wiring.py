@@ -480,3 +480,49 @@ def test_cp3a_agent_tool_ports_round_trip_and_fail_closed_when_unwired(
     assert TOOL_CALL_SCOPE_PORT.require().in_tool_script() is False
     assert TOOL_CALL_SCOPE_PORT.require().tool_script_runner_path().name == "tool_script_runner.py"
 
+
+def test_cp3bc_tool_stop_folder_sandbox_and_catalog_ports_fail_closed_and_round_trip(
+    clear_all_port_slots: None,
+) -> None:
+    """CP3bc PortSlots fail closed when unwired and wire tool_stop, folder/sandbox, catalog, and relocated hooks."""
+    from custom_agents._ports import (
+        FOLDER_POLICY_PORT,
+        KNOWLEDGE_TOOL_PROVIDER_PORT,
+        SANDBOX_WORKSPACE_IO_PORT,
+        TOOL_CATALOG_PORT,
+        TOOL_STOP_PORT,
+    )
+    from custom_tools.agent_catalog_port import lookup_agent_type
+    from custom_tools.agent_team_port import current_agent_type_map
+    from runtime_wiring import wire_agent_ports
+
+    for slot in (
+        TOOL_STOP_PORT,
+        FOLDER_POLICY_PORT,
+        SANDBOX_WORKSPACE_IO_PORT,
+        TOOL_CATALOG_PORT,
+        KNOWLEDGE_TOOL_PROVIDER_PORT,
+    ):
+        with pytest.raises(UnwiredPortError):
+            slot.require()
+
+    wire_agent_ports()
+
+    stop = TOOL_STOP_PORT.require().create_tool_stop("agent_cp3bc", "task_cp3bc")
+    assert stop.agent_id == "agent_cp3bc"
+    assert stop.task_id == "task_cp3bc"
+    assert stop.is_requested() is False
+    assert stop.request("test_stop") is True
+    assert stop.is_requested() is True
+    assert stop.reason == "test_stop"
+
+    assert FOLDER_POLICY_PORT.require().is_same_or_child(Path("/a/b"), Path("/a")) is True
+    assert FOLDER_POLICY_PORT.require().is_same_or_child(Path("/c/b"), Path("/a")) is False
+    assert len(TOOL_CATALOG_PORT.require().all_provider_tools()) > 0
+    assert KNOWLEDGE_TOOL_PROVIDER_PORT.require().knowledge_write_tool_name() == "knowledge_write"
+
+    # Relocated configure_agent_catalog_lookup and configure_agent_type_source hooks work after wire_agent_ports().
+    assert isinstance(current_agent_type_map(), dict)
+    assert lookup_agent_type((), agent_type="__nonexistent_agent_type_cp3bc__") is None
+
+

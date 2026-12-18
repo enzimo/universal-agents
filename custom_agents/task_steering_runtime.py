@@ -111,7 +111,7 @@ from custom_agents.execution_lanes import is_parallel_lane
 from custom_agents._ports import TURN_CONTEXT_PORT
 from ua_kernel.ports.turn_context import TaskWork
 from runtime_hosting.agent_execution import current_lane
-from custom_tools.tool_stop import ToolStop
+from ua_kernel.ports.tool_stop import ToolStopHandle
 from custom_agents.turn_action_refusal import TurnActionRefused
 from custom_agents.turn_failure_runtime import UnroutableTaskInterruptError, settle_failed_turn
 from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
@@ -1016,7 +1016,7 @@ def _as_provider_timeout(error: Exception) -> Exception:
 
 
 async def _call_until_guidance_read(
-    agent: Any, session: StrandsInterruptedTurnSession, prompt: Any, tool_stop: ToolStop
+    agent: Any, session: StrandsInterruptedTurnSession, prompt: Any, tool_stop: ToolStopHandle
 ) -> Any:
     """Call the paused turn's Strands agent, and again while guidance is unread after a call that did not pause.
 
@@ -1081,7 +1081,7 @@ async def _run_resumed_turn(
     steering: TaskSteering,
     task_info: Any,
     response_blocks: list[dict[str, Any]],
-    tool_stop: ToolStop,
+    tool_stop: ToolStopHandle,
 ) -> Optional[Any]:
     """Answer the SDK interrupt, then apply the turn's decision (or its work session's yield) to the task."""
 

@@ -7,31 +7,10 @@ loading, which prevents the former catalog/tool import cycle.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable, Protocol
 
-
-@dataclass(frozen=True)
-class AgentTypeCatalogSummary:
-    agent_type: str
-    display_name: str
-    role: str
-    description: str
-    source_paths: tuple[str, ...]
-    default_tools: tuple[str, ...]
-    runtime_config: dict[str, Any]
-
-
-class AgentCatalogLookup(Protocol):
-    def __call__(
-        self,
-        additional_paths: Iterable[str | Path],
-        *,
-        agent_type: str,
-        include_configured: bool,
-    ) -> AgentTypeCatalogSummary | None: ...
-
+from ua_kernel.ports.agent_catalog import AgentCatalogLookup, AgentTypeCatalogSummary
 
 _catalog_lookup: AgentCatalogLookup | None = None
 

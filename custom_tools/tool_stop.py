@@ -54,48 +54,25 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, Coroutine, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from custom_tools.runtime_context import get_agent_ref
+from ua_kernel.ports.tool_stop import (
+    BACKGROUND_KILL_GRACE_SECONDS,
+    BACKGROUND_TERM_GRACE_SECONDS,
+    TOOL_STOP_GRACE_SECONDS,
+    TOOL_STOP_STATE_KEY,
+    EndedGroup,
+    RunningToolCall,
+)
 
 logger = logging.getLogger(__name__)
-
-# The key under which a turn's ToolStop travels in Strands' invocation_state.
-TOOL_STOP_STATE_KEY = "ua_tool_stop"
-
-# How long a stopped turn waits for its running tool calls to end. A stopped
-# command gets SIGTERM, then SIGKILL after one second; reaping it and joining
-# its two output readers takes up to about three more seconds
-# (custom_tools.shell_execution). The rest is margin, for example for the
-# OpenShell client to end its remote command.
-TOOL_STOP_GRACE_SECONDS = 10.0
-
-# How long processes a stopped turn's commands left behind get after SIGTERM
-# before SIGKILL, the same as the supervisor gives a running command.
-BACKGROUND_TERM_GRACE_SECONDS = 1.0
-
-# SIGKILL is delivered asynchronously. Observe exit before acknowledging the
-# stop, with a bound for processes stuck in uninterruptible kernel work.
-BACKGROUND_KILL_GRACE_SECONDS = 1.0
 
 # How often the waits look again. They poll on the event loop rather than
 # waiting in a thread, so a wait that is given up never leaves a thread behind.
 _POLL_SECONDS = 0.05
-
-
-@dataclass(frozen=True)
-class RunningToolCall:
-    """One tool call that is still running, for the wait and its log lines."""
-
-    tool_name: str
-    tool_use_id: str
-    thread_name: str
-    started_monotonic: float
-
-    def running_seconds(self) -> float:
-        return round(time.monotonic() - self.started_monotonic, 3)
 
 
 @dataclass(frozen=True)
@@ -110,15 +87,6 @@ class _StartedGroup:
     pgid: int
     leader_start: int
     tool_name: str
-
-
-@dataclass(frozen=True)
-class EndedGroup:
-    """Processes of one recorded group that were signalled, for the log."""
-
-    pgid: int
-    tool_name: str
-    pids: tuple[int, ...] = field(default=())
 
 
 @dataclass(frozen=True)

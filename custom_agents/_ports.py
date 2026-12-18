@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from ua_kernel.port_slot import PortSlot
 from ua_kernel.ports.errors import ProcessKind
+from ua_kernel.ports.folder_sandbox import FolderPolicyPort, SandboxWorkspaceIOPort
 from ua_kernel.ports.model_runtime import ModelRuntimeRefreshPort
+from ua_kernel.ports.tool_catalog import KnowledgeToolProviderPort, ToolCatalogPort
+from ua_kernel.ports.tool_stop import ToolStopPort
 from ua_kernel.ports.turn_context import (
     ToolCallScopePort,
     TurnContextPort,
@@ -87,9 +90,109 @@ WORKSPACE_SCOPE_PORT: PortSlot[WorkspaceScopePort] = PortSlot(
     ),
 )
 
+TOOL_STOP_PORT: PortSlot[ToolStopPort] = PortSlot(
+    "custom_agents.tool_stop",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
+FOLDER_POLICY_PORT: PortSlot[FolderPolicyPort] = PortSlot(
+    "custom_agents.folder_policy",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
+SANDBOX_WORKSPACE_IO_PORT: PortSlot[SandboxWorkspaceIOPort] = PortSlot(
+    "custom_agents.sandbox_workspace_io",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
+TOOL_CATALOG_PORT: PortSlot[ToolCatalogPort] = PortSlot(
+    "custom_agents.tool_catalog",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
+KNOWLEDGE_TOOL_PROVIDER_PORT: PortSlot[KnowledgeToolProviderPort] = PortSlot(
+    "custom_agents.knowledge_tool_provider",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
 __all__ = [
+    "FOLDER_POLICY_PORT",
+    "KNOWLEDGE_TOOL_PROVIDER_PORT",
     "MODEL_RUNTIME_REFRESH_PORT",
+    "SANDBOX_WORKSPACE_IO_PORT",
     "TOOL_CALL_SCOPE_PORT",
+    "TOOL_CATALOG_PORT",
+    "TOOL_STOP_PORT",
     "TURN_CONTEXT_PORT",
     "WORKSPACE_SCOPE_PORT",
 ]

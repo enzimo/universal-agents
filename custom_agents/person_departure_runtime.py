@@ -86,11 +86,8 @@ from custom_messages.contracts.control_v1 import (
     PersonWorkOutcomeV1,
 )
 from custom_messages.system_schedules import is_person_system_schedule
-from custom_tools.openshell_sandboxes import (
-    ENV_SANDBOX_NAME,
-    OpenShellSandboxError,
-    delete_person_sandbox,
-)
+from custom_agents._ports import SANDBOX_WORKSPACE_IO_PORT
+from runtime_settings.openshell_naming import ENV_SANDBOX_NAME, OpenShellSandboxError
 from env_secrets import PROCESS_OPENSHELL_CLI, environment_for
 from id_generation import new_id
 from ua_kernel.instance_layout import InstanceLayout
@@ -677,7 +674,9 @@ def _delete_sandbox_with_deps(
     try:
         # SEC-3: strip team_services secrets (NATS_*, POSTGRES_DSN, etc.) before invoking openshell CLI.
         cli_env = environment_for(PROCESS_OPENSHELL_CLI, active_env)
-        outcome.sandbox_deleted = delete_person_sandbox(openshell, person_id, cli_env)
+        outcome.sandbox_deleted = SANDBOX_WORKSPACE_IO_PORT.require().delete_person_sandbox(
+            openshell, person_id, cli_env
+        )
     except (OpenShellSandboxError, OSError) as exc:
         logger.error(
             "Could not delete a removed person's OpenShell sandbox. event=person_departure_sandbox_delete_failed "

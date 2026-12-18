@@ -101,6 +101,7 @@ from access_control.decisions import (
     UNCONFINED_EXECUTION_OPERATION,
     UNCONFINED_EXECUTION_TOOL_ID,
     FolderCheck,
+    PlannedFolderChecks,
     OperationCheck,
 )
 from access_control.entities import AgentPrincipal, PersonPrincipal, operation_id
@@ -167,19 +168,7 @@ from access_control.call_arg_rules.web_research import (
     normalize_exa_urls,
     screenshot_reaches_broker,
 )
-from custom_tools.path_rules import (
-    PlannedFolderChecks,
-    configured_data_folders,
-    current_instance_layout,
-    inspect_python_source_in_scope,
-    lazy_data_folders,
-    plan_folder_checks_detailed,
-    resolve_in_scope,
-    resolve_python_env_path_in_scope,
-    resolve_shell_work_dir_in_scope,
-    validate_shell_command_path_tokens_in_scope,
-    workspaces_root,
-)
+from custom_agents._ports import FOLDER_POLICY_PORT, WORKSPACE_SCOPE_PORT
 from runtime_hosting.authorization import (
     ExecutionAccessGuard,
     ExecutionAuthorizationDenied,
@@ -280,7 +269,7 @@ def _shell_item_passes_early_checks(
         return True, False
     if scope is not None and default_work_dir is not None:
         try:
-            cmd_work_dir = resolve_shell_work_dir_in_scope(
+            cmd_work_dir = FOLDER_POLICY_PORT.require().resolve_shell_work_dir_in_scope(
                 default_work_dir,
                 cmd_opts.get("work_dir"),
                 scope=scope,
@@ -288,7 +277,7 @@ def _shell_item_passes_early_checks(
                 data_folders=data_folders,
                 shares_decided=False,
             )
-            validate_shell_command_path_tokens_in_scope(
+            FOLDER_POLICY_PORT.require().validate_shell_command_path_tokens_in_scope(
                 cmd_str,
                 cwd=cmd_work_dir,
                 scope=scope,
@@ -325,11 +314,11 @@ def _shell_extra_ops(
     data_folders: Any = ()
     resolved_work_dir: str | None = None
     if agent is not None:
-        scope = workspace_scope(workspaces_root(agent), person_id)
-        layout = current_instance_layout(agent)
-        data_folders = lazy_data_folders(agent)
+        scope = workspace_scope(FOLDER_POLICY_PORT.require().workspaces_root(agent), person_id)
+        layout = WORKSPACE_SCOPE_PORT.require().current_instance_layout(agent)
+        data_folders = FOLDER_POLICY_PORT.require().lazy_data_folders(agent)
         try:
-            resolved_work_dir = resolve_shell_work_dir_in_scope(
+            resolved_work_dir = FOLDER_POLICY_PORT.require().resolve_shell_work_dir_in_scope(
                 args.get("work_dir") or str(scope.home),
                 None,
                 scope=scope,
@@ -402,7 +391,7 @@ def _safe_inspect_env_script(
     except (UnsafePath, OSError, UnicodeDecodeError):
         return False
     rel_to_env = script_path.resolve().relative_to(env_dir.resolve()).as_posix()
-    inspection = inspect_python_source_in_scope(
+    inspection = FOLDER_POLICY_PORT.require().inspect_python_source_in_scope(
         source, path=rel_to_env, base_dir=env_dir, scope=scope, layout=layout
     )
     return not inspection.get("errors")
@@ -417,7 +406,7 @@ def _python_env_run_passes_early_checks(
     data_folders: Any,
 ) -> bool:
     try:
-        run_work_dir = resolve_python_env_path_in_scope(
+        run_work_dir = FOLDER_POLICY_PORT.require().resolve_python_env_path_in_scope(
             env_dir,
             args.get("work_dir"),
             default=".",
@@ -439,7 +428,7 @@ def _python_env_run_passes_early_checks(
         executable = tokens[0]
         if "/" in executable or "\\" in executable:
             try:
-                resolve_python_env_path_in_scope(
+                FOLDER_POLICY_PORT.require().resolve_python_env_path_in_scope(
                     env_dir,
                     str(run_work_dir / executable)
                     if not Path(executable).expanduser().is_absolute()
@@ -460,7 +449,7 @@ def _python_env_run_passes_early_checks(
             else str(run_work_dir / script_arg)
         )
         try:
-            target = resolve_python_env_path_in_scope(
+            target = FOLDER_POLICY_PORT.require().resolve_python_env_path_in_scope(
                 env_dir,
                 script_raw,
                 default=DEFAULT_PYTHON_CODE_PATH,
@@ -476,7 +465,7 @@ def _python_env_run_passes_early_checks(
 
     try:
         normalize_python_env_args(args.get("args"))
-        target = resolve_python_env_path_in_scope(
+        target = FOLDER_POLICY_PORT.require().resolve_python_env_path_in_scope(
             env_dir,
             args.get("path"),
             default=DEFAULT_PYTHON_CODE_PATH,
@@ -534,7 +523,7 @@ def _python_env_extra_ops(
         slug = resolve_python_env_slug(args.get("env_name"), context_id=context_id)
     except ValueError:
         return ()
-    scope = workspace_scope(workspaces_root(agent), person_id)
+    scope = workspace_scope(FOLDER_POLICY_PORT.require().workspaces_root(agent), person_id)
     if not scope.home.is_dir():
         return ()
     if action == "run":
@@ -543,8 +532,8 @@ def _python_env_extra_ops(
             args,
             env_dir=env_dir,
             scope=scope,
-            layout=current_instance_layout(agent),
-            data_folders=lazy_data_folders(agent),
+            layout=WORKSPACE_SCOPE_PORT.require().current_instance_layout(agent),
+            data_folders=FOLDER_POLICY_PORT.require().lazy_data_folders(agent),
         ):
             return ()
     return (OperationCheck(resolution=UNCONFINED_RESOLUTION, hand_on_for_task=True),)
@@ -1339,7 +1328,7 @@ def _plan_web_artifact_inspect(
         return ()
     items: list[_RawPathItem] = [(path, False, True)]
     try:
-        resolved = resolve_in_scope(path, scope)
+        resolved = FOLDER_POLICY_PORT.require().resolve_in_scope(path, scope)
     except (OSError, ValueError):
         return tuple(items)
     if os.path.isdir(resolved):
@@ -1480,18 +1469,18 @@ def folder_check_plan_for_call(
     if planner is None:
         return PlannedFolderChecks()
     args = arguments if isinstance(arguments, Mapping) else {}
-    scope = workspace_scope(workspaces_root(agent), person_id)
+    scope = workspace_scope(FOLDER_POLICY_PORT.require().workspaces_root(agent), person_id)
     raw_items = (
         _plan_python_env(agent, scope, args, context_id=context_id)
         if function == "python_env"
         else planner(agent, scope, args)
     )
     plan = (
-        plan_folder_checks_detailed(
+        FOLDER_POLICY_PORT.require().plan_folder_checks_detailed(
             raw_items,
             scope=scope,
-            layout=current_instance_layout(agent),
-            data_folders=configured_data_folders(agent),
+            layout=WORKSPACE_SCOPE_PORT.require().current_instance_layout(agent),
+            data_folders=FOLDER_POLICY_PORT.require().configured_data_folders(agent),
             shares_decided=True,
         )
         if raw_items

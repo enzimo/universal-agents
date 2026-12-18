@@ -50,14 +50,15 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
 
-from custom_tools.tool_stop import (
+from custom_agents._ports import TOOL_STOP_PORT
+from ua_kernel.ports.tool_stop import (
     BACKGROUND_KILL_GRACE_SECONDS,
     BACKGROUND_TERM_GRACE_SECONDS,
     TOOL_STOP_GRACE_SECONDS,
     TOOL_STOP_STATE_KEY,
     EndedGroup,
     RunningToolCall,
-    ToolStop,
+    ToolStopHandle,
 )
 
 _POLL_SECONDS = 0.05
@@ -76,7 +77,7 @@ CUSTODY_LOST_REASON = "custody_lost"
 TURN_CANCELLED_REASON = "turn_cancelled"
 
 
-def _invocation_keywords(invoke_kwargs: Mapping[str, Any], tool_stop: ToolStop) -> dict[str, Any]:
+def _invocation_keywords(invoke_kwargs: Mapping[str, Any], tool_stop: ToolStopHandle) -> dict[str, Any]:
     """The keywords for one Strands call of a turn: its own, the stop, a fresh state.
 
     ``invoke_kwargs`` is left as it is; the call's ``invocation_state`` is a new
@@ -109,7 +110,7 @@ async def invoke_with_tool_stop(
     model: Any,
     prompt: Any,
     *,
-    tool_stop: ToolStop,
+    tool_stop: ToolStopHandle,
     invoke_kwargs: Mapping[str, Any],
     callback_handler: Callable[..., Any],
     logger: logging.Logger,
@@ -137,7 +138,7 @@ async def invoke_with_tool_stop(
     return result
 
 
-async def stop_tool_calls(tool_stop: ToolStop, logger: logging.Logger, *, reason: str) -> None:
+async def stop_tool_calls(tool_stop: ToolStopHandle, logger: logging.Logger, *, reason: str) -> None:
     """Finish one bounded cleanup even if its caller is cancelled again.
 
     A control stop can overlap shutdown or a lease-loss handback. Shielding
@@ -146,7 +147,7 @@ async def stop_tool_calls(tool_stop: ToolStop, logger: logging.Logger, *, reason
     """
 
     tool_stop.request(reason)
-    cleanup = tool_stop.start_cleanup(lambda: _finish_tool_stop(tool_stop, logger))
+    cleanup = TOOL_STOP_PORT.require().start_cleanup(tool_stop, lambda: _finish_tool_stop(tool_stop, logger))
     cancellation = None
     while not cleanup.done():
         try:
@@ -158,7 +159,7 @@ async def stop_tool_calls(tool_stop: ToolStop, logger: logging.Logger, *, reason
         raise cancellation
 
 
-async def _finish_tool_stop(tool_stop: ToolStop, logger: logging.Logger) -> None:
+async def _finish_tool_stop(tool_stop: ToolStopHandle, logger: logging.Logger) -> None:
     """The turn's single cleanup, joined by every stop path."""
 
     if tool_stop.running():
@@ -166,7 +167,7 @@ async def _finish_tool_stop(tool_stop: ToolStop, logger: logging.Logger) -> None
     await _end_leftover_processes(tool_stop, logger)
 
 
-async def _wait_for_tool_calls(tool_stop: ToolStop, logger: logging.Logger) -> None:
+async def _wait_for_tool_calls(tool_stop: ToolStopHandle, logger: logging.Logger) -> None:
     still_running = await tool_stop.wait_until_idle(TOOL_STOP_GRACE_SECONDS)
     if still_running:
         # A process the supervisor started is ended within seconds, so what is
@@ -192,18 +193,19 @@ async def _wait_for_tool_calls(tool_stop: ToolStop, logger: logging.Logger) -> N
     )
 
 
-async def _end_leftover_processes(tool_stop: ToolStop, logger: logging.Logger) -> None:
+async def _end_leftover_processes(tool_stop: ToolStopHandle, logger: logging.Logger) -> None:
     """End processes the turn's commands left running in their process groups.
 
     Each pass reads /proc once, in a worker thread, so the agent's event loop
     keeps serving other work however many commands the turn ran.
     """
 
-    terminated = await asyncio.to_thread(tool_stop.signal_process_groups, signal.SIGTERM)
+    tool_stop_port = TOOL_STOP_PORT.require()
+    terminated = await asyncio.to_thread(tool_stop_port.signal_process_groups, tool_stop, signal.SIGTERM)
     if not terminated:
         return
     await _wait_for_process_groups(tool_stop, BACKGROUND_TERM_GRACE_SECONDS)
-    killed = await asyncio.to_thread(tool_stop.signal_process_groups, signal.SIGKILL)
+    killed = await asyncio.to_thread(tool_stop_port.signal_process_groups, tool_stop, signal.SIGKILL)
     remaining = await _wait_for_process_groups(tool_stop, BACKGROUND_KILL_GRACE_SECONDS) if killed else ()
     if remaining:
         logger.warning(
@@ -226,16 +228,17 @@ async def _end_leftover_processes(tool_stop: ToolStop, logger: logging.Logger) -
     )
 
 
-async def _wait_for_process_groups(tool_stop: ToolStop, grace_seconds: float) -> tuple[EndedGroup, ...]:
+async def _wait_for_process_groups(tool_stop: ToolStopHandle, grace_seconds: float) -> tuple[EndedGroup, ...]:
     """Observe group exit without blocking the loop or waiting without a bound."""
 
+    tool_stop_port = TOOL_STOP_PORT.require()
     deadline = time.monotonic() + grace_seconds
     while time.monotonic() < deadline:
-        still_live = await asyncio.to_thread(tool_stop.live_process_groups)
+        still_live = await asyncio.to_thread(tool_stop_port.live_process_groups, tool_stop)
         if not still_live:
             return ()
         await asyncio.sleep(_POLL_SECONDS)
-    return await asyncio.to_thread(tool_stop.live_process_groups)
+    return await asyncio.to_thread(tool_stop_port.live_process_groups, tool_stop)
 
 
 def _describe_groups(groups: tuple[EndedGroup, ...]) -> str:
@@ -244,7 +247,7 @@ def _describe_groups(groups: tuple[EndedGroup, ...]) -> str:
     )
 
 
-def _report_tool_calls_after_return(tool_stop: ToolStop, logger: logging.Logger) -> None:
+def _report_tool_calls_after_return(tool_stop: ToolStopHandle, logger: logging.Logger) -> None:
     running = tool_stop.running()
     if running:
         logger.warning(

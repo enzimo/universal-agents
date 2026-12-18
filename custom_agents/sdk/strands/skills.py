@@ -248,17 +248,20 @@ async def _load_declared_tool_groups(runtime_agent: Any, skill: Any) -> str:
     metadata = getattr(skill, "metadata", None)
     if runtime_agent is None or not declared_skill_tool_ids(metadata, skill_name=skill.name):
         return ""
-    from custom_tools.providers.tool_loading import load_skill_tool_groups, skill_tools_fallback_note
+    from custom_agents._ports import TOOL_CATALOG_PORT
 
+    tool_catalog = TOOL_CATALOG_PORT.require()
     try:
-        return await asyncio.to_thread(load_skill_tool_groups, runtime_agent, skill.name, metadata)
+        return await asyncio.to_thread(tool_catalog.load_skill_tool_groups, runtime_agent, skill.name, metadata)
     except Exception:  # noqa: BLE001 - the skill's instructions matter more than preloading its tools
         _LOGGER.exception(
             "Could not load the tool groups a skill declares. event=skill_tool_groups_failed agent_id=%s skill_name=%s",
             getattr(runtime_agent, "id", None),
             skill.name,
         )
-        return skill_tools_fallback_note(runtime_agent, declared_skill_tool_ids(metadata, skill_name=skill.name))
+        return tool_catalog.skill_tools_fallback_note(
+            runtime_agent, declared_skill_tool_ids(metadata, skill_name=skill.name)
+        )
 
 
 async def _record_objective_work_skill_activation(

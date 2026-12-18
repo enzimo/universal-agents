@@ -39,9 +39,9 @@ from collections.abc import Coroutine
 from typing import Any, Generic, TypeVar, cast
 
 from custom_agents.pending_work_runtime import AgentStopping, run_as_owned_task
-from custom_agents._ports import TURN_CONTEXT_PORT
+from custom_agents._ports import TOOL_STOP_PORT, TURN_CONTEXT_PORT
+from ua_kernel.ports.tool_stop import ToolStopHandle
 from ua_kernel.ports.turn_context import TaskWork
-from custom_tools.tool_stop import ToolStop
 from ua_kernel.agent_roles import AgentContext, AgentPendingWorkHost
 
 logger = logging.getLogger(__name__)
@@ -80,7 +80,7 @@ def _turn_request_id(agent: Any, task_id: str | None) -> str | None:
     return decide(agent, task_id)
 
 
-def start_turn(agent: AgentContext, task_id: str | None) -> ToolStop:
+def start_turn(agent: AgentContext, task_id: str | None) -> ToolStopHandle:
     """Start the model turn of the bound task's work; returns the turn's new ToolStop.
 
     Runs in the asyncio task that runs the model call. The runner bound the
@@ -98,7 +98,7 @@ def start_turn(agent: AgentContext, task_id: str | None) -> ToolStop:
     if owner is None:
         raise RuntimeError("A model turn needs an owning asyncio task.")
     work.turn_owner = owner
-    work.tool_stop = ToolStop(agent_id=agent.id, task_id=task_id)
+    work.tool_stop = TOOL_STOP_PORT.require().create_tool_stop(agent_id=agent.id, task_id=task_id)
     # Which person's request the turn serves, once per turn (custom_agents.working_requests); never raises.
     work.request_task_id = _turn_request_id(agent, task_id)
     agent.turn_execution.running_turns[owner] = work
