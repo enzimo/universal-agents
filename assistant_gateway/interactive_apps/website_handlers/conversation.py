@@ -40,7 +40,10 @@ from assistant_gateway.application.gateway_application import (
     GatewayApplicationResponse,
     GatewaySession,
 )
-from assistant_gateway.application.transcript_service import TranscriptCursorError
+from assistant_gateway.application.transcript_service import (
+    TranscriptCursorError,
+    record_sent_knowledge_view_summary,
+)
 from assistant_gateway.application.web_chat_threads import InvalidThreadPlacement, thread_list_payload
 from assistant_gateway.application.website_application import (
     WEB_CHAT_CHAT_ID,
@@ -977,11 +980,18 @@ class WebsiteConversationHandlers:
             reply_kwargs["knowledge_view"] = knowledge_view
         response = await self.application.reply_to_pending_query(**reply_kwargs)
         if getattr(response, "knowledge_view_sent", False) and knowledge_view is not None:
-            updated = self.application.transcripts.record_knowledge_view_summary(
-                owner_canonical_user_id=owner,
-                session_key=session_key,
+            sent_view = knowledge_view
+            updated = record_sent_knowledge_view_summary(
+                lambda: self.application.transcripts.record_knowledge_view_summary(
+                    owner_canonical_user_id=owner,
+                    session_key=session_key,
+                    message_id=accepted.message_id,
+                    knowledge_view=sent_view,
+                ),
                 message_id=accepted.message_id,
-                knowledge_view=knowledge_view,
+                session_key=session_key,
+                correlation_id=getattr(response, "correlation_id", None) or waiting_question_id,
+                logger=self._logger,
             )
             if updated is not None:
                 accepted = updated

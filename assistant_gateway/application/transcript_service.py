@@ -6,9 +6,10 @@ import base64
 import hashlib
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, TypeVar
 
 from assistant_gateway.application.gateway_application import (
     GatewayApplicationResponse,
@@ -89,6 +90,40 @@ def summarize_knowledge_view(
         block_count=len(view.blocks_in_view),
         selection_char_count=view.selection.char_count if view.selection is not None else 0,
     )
+
+
+_T = TypeVar("_T")
+_LOGGER = logging.getLogger(__name__)
+
+
+def record_sent_knowledge_view_summary(
+    writer: Callable[[], _T | None],
+    *,
+    message_id: str,
+    session_key: str,
+    correlation_id: str | None = None,
+    logger: logging.Logger | None = None,
+) -> _T | None:
+    """Write the display-only knowledge view summary without turning a sent message into an error.
+
+    The summary is written only after the message has already been sent to the team lead;
+    if the secondary database write fails (for example due to transient lock contention),
+    log a warning and continue so the caller still waits for and records the lead's reply.
+    """
+
+    try:
+        return writer()
+    except Exception:
+        (logger or _LOGGER).warning(
+            "Failed to persist display-only knowledge view summary after send. "
+            "event=gateway_knowledge_view_summary_write_failed message_id=%s "
+            "session_key=%s correlation_id=%s",
+            message_id,
+            session_key,
+            correlation_id or "-",
+            exc_info=True,
+        )
+        return None
 
 
 class TranscriptTaskAttachmentInput(Protocol):
@@ -404,14 +439,16 @@ class GatewayTranscriptService:
     def set_knowledge_view_summary(
         self,
         *,
+        session_key: str,
         message_id: str,
         knowledge_view_summary: TranscriptKnowledgeViewSummary | None,
     ) -> GatewayTranscriptMessage | None:
-        """Persist or clear the display-only knowledge view summary on an accepted user message."""
+        """Persist or clear the display-only knowledge view summary on an accepted user message in ``session_key``."""
 
         return self._repository.set_transcript_message_knowledge_view_summary(
             message_id,
             knowledge_view_summary,
+            session_key=session_key,
         )
 
     def append_gateway_response(

@@ -711,13 +711,14 @@ def test_locked_saved_ask_session_is_not_exported_and_schedule_moves_to_fresh_as
         conversation_id="conv_sched_moved",
         owner_canonical_user_id="usr_ana",
     )
-    lock_1 = repo.lock_saved_ask_session(
-        "sess_ask_locked_1",
-        saved_knowledge_page="personal/ask-20261217-2200-moved",
-        expected_last_session_sequence=0,
-        replacement_session_key="sess_ask_fresh",
-    )
-    assert lock_1.outcome is LockSavedAskSessionOutcome.LOCKED
+    with repo.session_transaction():
+        lock_1 = repo.lock_saved_ask_session(
+            "sess_ask_locked_1",
+            saved_knowledge_page="personal/ask-20261217-2200-moved",
+            expected_last_session_sequence=0,
+        )
+        assert lock_1.outcome is LockSavedAskSessionOutcome.LOCKED
+        assert repo.reassign_scheduled_targets("sess_ask_locked_1", "sess_ask_fresh") == 1
 
     # Schedule 2 has NO gateway_scheduled_targets row, only an opaque delivery_ref pointing at a locked Ask thread.
     source = export_source(config_path)

@@ -1045,3 +1045,91 @@ async def test_lock_saved_ask_sequence_delivery_acceptance_and_schedule_migratio
     recorded_target = repo.get_scheduled_target("sched_from_ref")
     assert recorded_target is not None
     assert recorded_target.session_key == fresh_key
+
+
+def test_record_knowledge_view_summary_cannot_modify_other_thread_or_assistant_message(
+    settings: StorageSettings,
+) -> None:
+    """C29: knowledge view summary update checks session_key and role='user' inside SQL BEFORE mutating."""
+
+    from assistant_gateway.application.gateway_application import GatewayApplicationResponse
+
+    repo = create_gateway_state_repository(settings, logger=logging.getLogger("test.c29"))
+    web_sessions, web_transcripts, _transcript_service = _build_services(repo)
+
+    alice_ask = web_sessions.find_or_create_knowledge_ask_session(
+        owner_canonical_user_id="alice",
+        display_name="Alice",
+    ).session
+    bob_ask = web_sessions.find_or_create_knowledge_ask_session(
+        owner_canonical_user_id="bob",
+        display_name="Bob",
+    ).session
+
+    alice_msg_tuple = web_transcripts.record_local_user_message(
+        owner_canonical_user_id="alice",
+        session_key=alice_ask.session_key,
+        conversation_id=alice_ask.conversation_id,
+        client_request_id="cid-alice-c29",
+        user_text="Alice question",
+        attachments=(),
+    )
+    assert alice_msg_tuple is not None
+    alice_msg, _ = alice_msg_tuple
+
+    bob_msg_tuple = web_transcripts.record_local_user_message(
+        owner_canonical_user_id="bob",
+        session_key=bob_ask.session_key,
+        conversation_id=bob_ask.conversation_id,
+        client_request_id="cid-bob-c29",
+        user_text="Bob question",
+        attachments=(),
+    )
+    assert bob_msg_tuple is not None
+    bob_reply = web_transcripts.record_local_response(
+        owner_canonical_user_id="bob",
+        session_key=bob_ask.session_key,
+        client_request_id="cid-bob-c29",
+        response=GatewayApplicationResponse(
+            text="Bob reply",
+            correlation_id="cid-bob-c29",
+            conversation_id=bob_ask.conversation_id,
+            message_type="response",
+        ),
+    )
+    assert bob_reply is not None
+
+    bob_view = KnowledgeView(
+        page="team/x",
+        revision=2,
+        title="Bob View",
+        section_heading=None,
+        section_slug=None,
+        section_pinned=False,
+        blocks_in_view=[],
+        selection=None,
+    )
+
+    # Bob passes his own session_key with Alice's message_id: refused AND Alice's row stays unchanged.
+    cross_thread = web_transcripts.record_knowledge_view_summary(
+        owner_canonical_user_id="bob",
+        session_key=bob_ask.session_key,
+        message_id=alice_msg.message_id,
+        knowledge_view=bob_view,
+    )
+    assert cross_thread is None
+    alice_stored = repo.get_transcript_message(alice_msg.message_id)
+    assert alice_stored is not None
+    assert alice_stored.knowledge_view_summary is None
+
+    # Passing an assistant message_id in Bob's own thread is also refused (role = 'user' only).
+    assistant_attempt = web_transcripts.record_knowledge_view_summary(
+        owner_canonical_user_id="bob",
+        session_key=bob_ask.session_key,
+        message_id=bob_reply.message_id,
+        knowledge_view=bob_view,
+    )
+    assert assistant_attempt is None
+    bob_reply_stored = repo.get_transcript_message(bob_reply.message_id)
+    assert bob_reply_stored is not None
+    assert bob_reply_stored.knowledge_view_summary is None

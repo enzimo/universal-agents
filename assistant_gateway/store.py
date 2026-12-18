@@ -456,13 +456,11 @@ class GatewayStateStore:
         *,
         saved_knowledge_page: str,
         expected_last_session_sequence: int,
-        replacement_session_key: Optional[str] = None,
     ) -> LockSavedAskSessionResult:
         return self._repository.lock_saved_ask_session(
             session_key,
             saved_knowledge_page=saved_knowledge_page,
             expected_last_session_sequence=expected_last_session_sequence,
-            replacement_session_key=replacement_session_key,
         )
 
     def reassign_scheduled_targets(

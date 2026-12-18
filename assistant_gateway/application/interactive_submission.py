@@ -50,6 +50,7 @@ from assistant_gateway.application.transcript_service import (
     GatewayTranscriptService,
     TranscriptRequestRecord,
     gateway_response_from_transcript,
+    record_sent_knowledge_view_summary,
     summarize_knowledge_view,
 )
 from ua_kernel.gateway_domain.transcript import (
@@ -338,9 +339,17 @@ class GatewayInteractiveSubmissionService:
             )
         response = await self._guidance.deliver(correlation_id)
         if accepted is not None and response.knowledge_view_sent and request.knowledge_view is not None:
-            self._transcript.set_knowledge_view_summary(
+            view = request.knowledge_view
+            record_sent_knowledge_view_summary(
+                lambda: self._transcript.set_knowledge_view_summary(
+                    session_key=thread.session.session_key,
+                    message_id=accepted.message_id,
+                    knowledge_view_summary=summarize_knowledge_view(view),
+                ),
                 message_id=accepted.message_id,
-                knowledge_view_summary=summarize_knowledge_view(request.knowledge_view),
+                session_key=thread.session.session_key,
+                correlation_id=correlation_id,
+                logger=self._logger,
             )
         return self._append_response(
             session=thread.session,
@@ -660,9 +669,17 @@ class GatewayInteractiveSubmissionService:
                 )
             # The team lead has the request and works on it first; the agent trail shows that at once.
             if accepted_message_id is not None and task.knowledge_view is not None:
-                self._transcript.set_knowledge_view_summary(
+                task_view = task.knowledge_view
+                record_sent_knowledge_view_summary(
+                    lambda: self._transcript.set_knowledge_view_summary(
+                        session_key=session.session_key,
+                        message_id=accepted_message_id,
+                        knowledge_view_summary=summarize_knowledge_view(task_view),
+                    ),
                     message_id=accepted_message_id,
-                    knowledge_view_summary=summarize_knowledge_view(task.knowledge_view),
+                    session_key=session.session_key,
+                    correlation_id=correlation_id,
+                    logger=self._logger,
                 )
             self._request_sent(task.task_id)
             self._logger.info(

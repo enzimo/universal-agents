@@ -777,11 +777,20 @@ class GatewayThreadGuidance:
         if not released:
             return
         if attempt.outcome != GuidanceDelivery.ACCEPTED and self._transcripts is not None:
-            await asyncio.to_thread(
-                self._transcripts.clear_transcript_message_knowledge_view_summary_by_correlation,
-                session_key=held.session_key,
-                correlation_id=held.correlation_id,
-            )
+            try:
+                await asyncio.to_thread(
+                    self._transcripts.clear_transcript_message_knowledge_view_summary_by_correlation,
+                    session_key=held.session_key,
+                    correlation_id=held.correlation_id,
+                )
+            except Exception:
+                self._logger.warning(
+                    "Failed to clear display-only knowledge view summary on unused guidance. "
+                    "event=gateway_knowledge_view_summary_clear_failed session_key=%s correlation_id=%s",
+                    held.session_key,
+                    held.correlation_id,
+                    exc_info=True,
+                )
         self._logger.info(
             "Guidance settled. event=gateway_guidance_settled correlation_id=%s "
             "target_correlation_id=%s outcome=%s status=%s",

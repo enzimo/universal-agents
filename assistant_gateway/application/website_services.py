@@ -1581,10 +1581,11 @@ class WebsiteTranscriptApplication:
         if session is None:
             return None
         updated = self._transcript.set_knowledge_view_summary(
+            session_key=session.session_key,
             message_id=message_id,
             knowledge_view_summary=summarize_knowledge_view(knowledge_view),
         )
-        if updated is None or updated.session_key != session.session_key:
+        if updated is None:
             return None
         return self._message_view(updated)
 

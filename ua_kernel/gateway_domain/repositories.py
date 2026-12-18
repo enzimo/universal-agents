@@ -233,14 +233,13 @@ class SessionRepository(Protocol):
         *,
         saved_knowledge_page: str,
         expected_last_session_sequence: int,
-        replacement_session_key: str | None = None,
     ) -> LockSavedAskSessionResult:
         """Archive and permanently lock a Knowledge Ask thread linked to its saved page.
 
         Requires no newer transcript message beyond ``expected_last_session_sequence``,
-        no running request, and no pending delivery. When ``replacement_session_key``
-        is given, moves any ``gateway_scheduled_targets`` rows off ``session_key`` in
-        the same transaction.
+        no running request, and no pending delivery. Callers that move scheduled
+        targets off the locked thread do so via ``reassign_scheduled_targets`` inside
+        ``session_transaction()``.
         """
         ...
 
@@ -593,8 +592,10 @@ class TranscriptRepository(Protocol):
         self,
         message_id: str,
         knowledge_view_summary: TranscriptKnowledgeViewSummary | None,
+        *,
+        session_key: str,
     ) -> GatewayTranscriptMessage | None:
-        """Set or clear the display-only knowledge view summary on an existing message."""
+        """Set or clear the display-only knowledge view summary on an existing user message in ``session_key``."""
         ...
 
     def clear_transcript_message_knowledge_view_summary_by_correlation(

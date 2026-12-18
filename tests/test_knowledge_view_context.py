@@ -2191,6 +2191,8 @@ async def test_gateway_interactive_submission_clarification_and_guidance_carry_k
 @pytest.mark.asyncio
 async def test_knowledge_view_summary_persisted_only_when_sent_and_lock_acceptance_race(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """C07/C25 + C04/C26: view summary stored only when sent across all paths; acceptance refuses locked thread."""
 
@@ -2726,5 +2728,99 @@ async def test_knowledge_view_summary_persisted_only_when_sent_and_lock_acceptan
         )
         is None
     )
+
+    # (C30) A failing display-only view-summary write must never turn a sent message into an error:
+    # test new request, guidance, and clarification answer paths.
+    original_set_summary = store.transcript_repository.set_transcript_message_knowledge_view_summary
+
+    def _boom_summary(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("sqlite3.OperationalError: database is locked")
+
+    monkeypatch.setattr(
+        store.transcript_repository,
+        "set_transcript_message_knowledge_view_summary",
+        _boom_summary,
+    )
+    try:
+        running_before_c30 = requests.running_request(
+            session_key=ask_session.session_key,
+            conversation_id=ask_session.conversation_id,
+        )
+        if running_before_c30 is not None:
+            requests.finish(running_before_c30.correlation_id)
+        with caplog.at_level(logging.WARNING):
+            # 1) New request: still waits for and returns the lead's reply and records it in transcript.
+            resp_c30_new = await submission.submit(
+                GatewayInteractiveSubmissionRequest(
+                    text="New request while summary write fails",
+                    session_key=ask_session.session_key,
+                    conversation_id=ask_session.conversation_id,
+                    route=GatewayRequestRoute(
+                        channel_name=DELIVERY_CHANNEL_WEBSITE,
+                        user_id="person_alice",
+                        chat_id=WEB_CHAT_CHAT_ID,
+                        original_message_id="cid-c30-new",
+                        canonical_user_id="person_alice",
+                    ),
+                    knowledge_view=view,
+                )
+            )
+            assert resp_c30_new.text == "Lead answered."
+            c30_new_user = _user_msg("cid-c30-new")
+            assert c30_new_user.knowledge_view_summary is None
+            c30_new_msgs = store.transcript_repository.list_transcript_messages(
+                owner_canonical_user_id="person_alice",
+                session_key=ask_session.session_key,
+                before_session_sequence=None,
+                limit=50,
+            )
+            assert any(
+                x.reply_to_message_id == c30_new_user.message_id and x.content == "Lead answered."
+                for x in c30_new_msgs
+            )
+
+            # 2) Guidance while the above request is still open: still returns and records the answer.
+            steer_response.clear()
+            steer_response.update({"outcome": "ok", "state": "accepted"})
+            resp_c30_guid = await submission.submit(
+                GatewayInteractiveSubmissionRequest(
+                    text="Guidance while summary write fails",
+                    session_key=ask_session.session_key,
+                    conversation_id=ask_session.conversation_id,
+                    route=GatewayRequestRoute(
+                        channel_name=DELIVERY_CHANNEL_WEBSITE,
+                        user_id="person_alice",
+                        chat_id=WEB_CHAT_CHAT_ID,
+                        original_message_id="cid-c30-guid",
+                        canonical_user_id="person_alice",
+                    ),
+                    knowledge_view=view,
+                )
+            )
+            assert resp_c30_guid.knowledge_view_sent is True
+            assert _user_msg("cid-c30-guid").knowledge_view_summary is None
+
+            # 3) Clarification answer: still calls record_local_response and returns the reply.
+            clar_view_sent_flag = True
+            resp_c30_clar, msgs_c30_clar = await conv_handler._submit_web_chat_turn(
+                owner="person_alice",
+                session_key=ask_session.session_key,
+                conversation_id=ask_session.conversation_id,
+                client_request_id="cid-c30-clar",
+                text="Clarification while summary write fails",
+                task_text="Clarification while summary write fails",
+                attachments=(),
+                waiting_question_id="q_wait_c30",
+                knowledge_view=view,
+            )
+            assert resp_c30_clar.text == "Got your clarification."
+            assert any(m.content == "Got your clarification." for m in msgs_c30_clar)
+        assert caplog.text.count("event=gateway_knowledge_view_summary_write_failed") == 3
+    finally:
+        monkeypatch.setattr(
+            store.transcript_repository,
+            "set_transcript_message_knowledge_view_summary",
+            original_set_summary,
+        )
 
 

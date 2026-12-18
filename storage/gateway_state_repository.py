@@ -530,7 +530,6 @@ class GatewayStateRepository(
         *,
         saved_knowledge_page: str,
         expected_last_session_sequence: int,
-        replacement_session_key: Optional[str] = None,
     ) -> LockSavedAskSessionResult: ...
 
     def reassign_scheduled_targets(
@@ -3148,7 +3147,6 @@ class _RelationalGatewayStateRepository:
         *,
         saved_knowledge_page: str,
         expected_last_session_sequence: int,
-        replacement_session_key: Optional[str] = None,
     ) -> LockSavedAskSessionResult:
         """Archive and permanently lock a saved Ask thread when its saved transcript is still current.
 
@@ -3158,8 +3156,9 @@ class _RelationalGatewayStateRepository:
         transcript acceptance) so lock and acceptance serialize cleanly. Idempotent:
         if the thread is already locked, preserves the existing ``saved_knowledge_page``
         link and returns ``ALREADY_LOCKED``. Clears placement flags and any active
-        channel-session pointer, and moves ``gateway_scheduled_targets`` to
-        ``replacement_session_key`` when provided, all in the same transaction.
+        channel-session pointer. Callers moving ``gateway_scheduled_targets`` onto a
+        fresh unlocked Ask thread call ``reassign_scheduled_targets`` inside
+        ``session_transaction()``.
         """
 
         page_ref = str(saved_knowledge_page or "").strip()
@@ -3222,13 +3221,6 @@ class _RelationalGatewayStateRepository:
                         f"DELETE FROM gateway_channel_sessions WHERE session_key = {bind}",
                         (session_key,),
                     )
-                    if replacement_session_key is not None:
-                        self._reassign_scheduled_targets_in_conn(
-                            conn,
-                            from_session_key=session_key,
-                            to_session_key=replacement_session_key,
-                            now=now,
-                        )
                     transaction.commit()
                     return LockSavedAskSessionResult(
                         outcome=LockSavedAskSessionOutcome.LOCKED,
@@ -3240,16 +3232,6 @@ class _RelationalGatewayStateRepository:
                     session_key=session_key,
                     expected_last_session_sequence=int(expected_last_session_sequence),
                 )
-                if (
-                    outcome.outcome == LockSavedAskSessionOutcome.ALREADY_LOCKED
-                    and replacement_session_key is not None
-                ):
-                    self._reassign_scheduled_targets_in_conn(
-                        conn,
-                        from_session_key=session_key,
-                        to_session_key=replacement_session_key,
-                        now=now,
-                    )
             transaction.commit()
         return outcome
 
@@ -3307,38 +3289,19 @@ class _RelationalGatewayStateRepository:
                 outcome=LockSavedAskSessionOutcome.SEQUENCE_ADVANCED,
                 latest_session_sequence=max_seq,
             )
-        return LockSavedAskSessionResult(outcome=LockSavedAskSessionOutcome.REQUEST_OPEN)
-
-    def _reassign_scheduled_targets_in_conn(
-        self,
-        conn: Any,
-        *,
-        from_session_key: str,
-        to_session_key: str,
-        now: str,
-    ) -> int:
-        if from_session_key == to_session_key:
-            return 0
-        bind = self._dialect.bind
-        target = conn.execute(
-            f"SELECT saved_knowledge_page FROM gateway_sessions WHERE session_key = {bind}",
-            (to_session_key,),
-        ).fetchone()
-        if target is None:
-            raise ValueError(f"Replacement session {to_session_key!r} does not exist.")
-        if target["saved_knowledge_page"] is not None:
-            raise SavedAskSessionLockedError(
-                "Scheduled targets cannot be moved onto a locked saved Ask thread."
-            )
-        cursor = conn.execute(
-            f"""
-            UPDATE gateway_scheduled_targets
-            SET session_key = {bind}, updated_at = {bind}
-            WHERE session_key = {bind}
-            """,
-            (to_session_key, now, from_session_key),
+        self._logger.warning(
+            "Conditional lock_saved_ask_session update matched no row and no refusal cause "
+            "remained; treating as SEQUENCE_ADVANCED so the caller can rebuild and retry. "
+            "event=gateway_lock_saved_ask_refusal_inconclusive session_key=%s "
+            "expected_last_session_sequence=%s max_seq=%s",
+            session_key,
+            expected_last_session_sequence,
+            max_seq,
         )
-        return int(cursor.rowcount or 0)
+        return LockSavedAskSessionResult(
+            outcome=LockSavedAskSessionOutcome.SEQUENCE_ADVANCED,
+            latest_session_sequence=max_seq,
+        )
 
     def reassign_scheduled_targets(
         self,
@@ -3347,15 +3310,31 @@ class _RelationalGatewayStateRepository:
     ) -> int:
         """Move any ``gateway_scheduled_targets`` rows off one session onto an unlocked session."""
 
+        if from_session_key == to_session_key:
+            return 0
+        bind = self._dialect.bind
         now = utc_now_iso()
         with _RepositoryTransaction(self) as transaction:
             with self._connect() as conn:
-                moved = self._reassign_scheduled_targets_in_conn(
-                    conn,
-                    from_session_key=from_session_key,
-                    to_session_key=to_session_key,
-                    now=now,
+                target = conn.execute(
+                    f"SELECT saved_knowledge_page FROM gateway_sessions WHERE session_key = {bind}",
+                    (to_session_key,),
+                ).fetchone()
+                if target is None:
+                    raise ValueError(f"Replacement session {to_session_key!r} does not exist.")
+                if target["saved_knowledge_page"] is not None:
+                    raise SavedAskSessionLockedError(
+                        "Scheduled targets cannot be moved onto a locked saved Ask thread."
+                    )
+                cursor = conn.execute(
+                    f"""
+                    UPDATE gateway_scheduled_targets
+                    SET session_key = {bind}, updated_at = {bind}
+                    WHERE session_key = {bind}
+                    """,
+                    (to_session_key, now, from_session_key),
                 )
+                moved = int(cursor.rowcount or 0)
             transaction.commit()
         return moved
 
@@ -5078,8 +5057,10 @@ class _RelationalGatewayStateRepository:
         self,
         message_id: str,
         knowledge_view_summary: Optional[TranscriptKnowledgeViewSummary],
+        *,
+        session_key: str,
     ) -> Optional[GatewayTranscriptMessage]:
-        """Set or clear the display-only knowledge view summary on an existing transcript message."""
+        """Set or clear the display-only knowledge view summary on an existing user message in ``session_key``."""
 
         bind = self._dialect.bind
         encoded = _transcript_knowledge_view_summary_json(knowledge_view_summary)
@@ -5089,9 +5070,11 @@ class _RelationalGatewayStateRepository:
                 UPDATE gateway_transcript_messages
                 SET knowledge_view_summary_json = {bind}
                 WHERE message_id = {bind}
+                  AND session_key = {bind}
+                  AND role = 'user'
                 RETURNING {_TRANSCRIPT_MESSAGE_COLUMNS}
                 """,
-                (encoded, message_id),
+                (encoded, message_id, session_key),
             ).fetchone()
             conn.commit()
         if row is None:
