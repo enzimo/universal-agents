@@ -1060,10 +1060,10 @@ test("Feature 4(a): client-side LIVE_PROGRESS_MAX_STEPS=30 caps rendered DOM ite
 
   const oversizedSteps = Array.from({ length: 55 }, (_, i) => ({
     id: `step-${i}`,
-    kind: "thinking",
-    activity_type: "thinking",
+    kind: "step",
+    activity_type: "tool_phase",
     stage: "running",
-    summary: `Thought number ${i}.`,
+    summary: `Step number ${i}.`,
     created_at: "2026-12-13T04:00:00Z",
   }));
 
@@ -1094,6 +1094,75 @@ test("Feature 4(a): client-side LIVE_PROGRESS_MAX_STEPS=30 caps rendered DOM ite
   assert.equal(stepNodes.length, 30);
   assert.equal(stepNodes[0].getAttribute("data-step-id"), "step-25");
   assert.equal(stepNodes[29].getAttribute("data-step-id"), "step-54");
+});
+
+test("consecutive streamed thinking chunks coalesce in place with zero delay and split cleanly around tool steps", async () => {
+  const { doc, browser } = makeFakeDocument({ reducedMotion: true, uiMotion: "off" });
+  const lifecycle = makeFakeLifecycle();
+  const storage = makeMemoryStorage();
+
+  const payloads = [
+    {
+      active: true,
+      stage: "running",
+      delegated_total: 0,
+      delegated_responded: 0,
+      source: "activity_collector",
+      steps: [
+        { id: "t1", kind: "thinking", activity_type: "thinking", stage: "running", summary: "I'm" },
+      ],
+    },
+    {
+      active: true,
+      stage: "running",
+      delegated_total: 0,
+      delegated_responded: 0,
+      source: "activity_collector",
+      steps: [
+        { id: "t1", kind: "thinking", activity_type: "thinking", stage: "running", summary: "I'm" },
+        { id: "t2", kind: "thinking", activity_type: "thinking", stage: "running", summary: "going to save the PNG locally." },
+        { id: "s1", kind: "step", activity_type: "tool_phase", stage: "running", summary: "Researching references." },
+        { id: "t3", kind: "thinking", activity_type: "thinking", stage: "running", summary: "I've saved the" },
+        { id: "t4", kind: "thinking", activity_type: "thinking", stage: "running", summary: "file and will attach it now." },
+      ],
+    },
+  ];
+  let idx = 0;
+
+  const controller = createLiveProgressController({
+    browser,
+    document: doc,
+    lifecycle,
+    storage,
+    requestClient: {
+      async fetch() {
+        return jsonResponse(payloads[Math.min(idx++, payloads.length - 1)]);
+      },
+    },
+    getContext: () => ({ authenticated: true, sessionKey: "s-coalesce", busy: true, serverBusy: true }),
+  });
+
+  // First poll displays the initial fragment immediately with no delay.
+  controller.sync();
+  await flushMicrotasks();
+  let nodes = controller.getElement().querySelectorAll((n) => n.hasAttribute("data-step-id"));
+  assert.equal(nodes.length, 1);
+  assert.equal(nodes[0].getAttribute("data-step-id"), "t1");
+  assert.equal(nodes[0].textContent, "I'm");
+  const initialThinkingNode = nodes[0];
+
+  // Next poll updates the same DOM node in place and starts a fresh thinking node after the tool step.
+  await lifecycle.runNextTimer();
+  await flushMicrotasks();
+  nodes = controller.getElement().querySelectorAll((n) => n.hasAttribute("data-step-id"));
+  assert.equal(nodes.length, 3);
+  assert.equal(nodes[0], initialThinkingNode);
+  assert.equal(nodes[0].getAttribute("data-step-id"), "t1");
+  assert.equal(nodes[0].textContent, "I'm going to save the PNG locally.");
+  assert.equal(nodes[1].getAttribute("data-step-id"), "s1");
+  assert.equal(nodes[1].textContent, "Researching references.");
+  assert.equal(nodes[2].getAttribute("data-step-id"), "t3");
+  assert.equal(nodes[2].textContent, "I've saved the file and will attach it now.");
 });
 
 test("Feature 4(e) & C05: formatWaitElapsed and findActiveWaitingStepId handle minutes/hours, multi-round waits, and skip fallback tp: steps", () => {

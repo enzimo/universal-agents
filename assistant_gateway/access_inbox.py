@@ -190,6 +190,9 @@ class GatewayAccessInboxSettings:
     protected_locations: tuple[Any, ...] = ()
     # Configured addresses of the instance's own services (the Crawl4AI web tool).
     service_urls: Any = None
+    # Operational Inbox notice kinds muted by operator/TeamLead setting (gateway.inbox_muted_notice_kinds).
+    inbox_muted_notice_kinds: tuple[str, ...] = ()
+    config_path: Path | None = None
 
 
 class GatewayAccessRequestsSource:
@@ -358,6 +361,9 @@ class GatewayAccessInbox:
             mcp_store=self._mcp_store if settings.instance_root else None,
         )
         self._source.appliers[ACCESS_PROPOSAL_KIND] = self.proposals
+        self._muted_cache_key: tuple[int, int] | None = None
+        self._muted_cache_value: tuple[str, ...] = tuple(settings.inbox_muted_notice_kinds)
+        self._muted_cache_lock = threading.Lock()
         # Set by the gateway: opens and watches the account link forms an
         # approved proposal asks for (assistant_gateway.application.tool_setup).
         self._tool_setups: Any = None
@@ -396,6 +402,47 @@ class GatewayAccessInbox:
             lead_agent_type=settings.lead_agent_type,
             authorization_enabled=settings.authorization_enabled,
         )
+
+    def _muted_notice_kinds(self) -> tuple[str, ...]:
+        """Current muted Inbox notice kinds, reloading instance_config.yaml on change so TeamLead updates apply immediately."""
+
+        config_path = self._settings.config_path
+        if config_path is None:
+            return tuple(self._settings.inbox_muted_notice_kinds)
+        try:
+            stat = config_path.stat()
+        except OSError:
+            return tuple(self._settings.inbox_muted_notice_kinds)
+        cache_key = (stat.st_mtime_ns, stat.st_size)
+        with self._muted_cache_lock:
+            if self._muted_cache_key == cache_key:
+                return self._muted_cache_value
+        try:
+            import yaml
+            from custom_messages.contracts.access_v2 import normalize_muted_inbox_notice_kinds
+
+            raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+            gateway_section = raw.get("gateway") if isinstance(raw, Mapping) else None
+            raw_muted = (
+                gateway_section.get("inbox_muted_notice_kinds")
+                if isinstance(gateway_section, Mapping)
+                else None
+            )
+            muted = tuple(normalize_muted_inbox_notice_kinds(raw_muted))
+        except (OSError, ValueError) as exc:
+            self._logger.warning(
+                "Could not reload gateway.inbox_muted_notice_kinds from %s (%s); keeping previous muted list. "
+                "event=inbox_muted_notice_kinds_reload_failed path=%s error=%s",
+                config_path,
+                exc,
+                config_path,
+                exc,
+            )
+            return self._muted_cache_value
+        with self._muted_cache_lock:
+            self._muted_cache_key = cache_key
+            self._muted_cache_value = muted
+            return muted
 
     @property
     def tool_setups(self) -> Any:
@@ -1357,6 +1404,7 @@ class GatewayAccessInbox:
             unread_only=notices.unread_only,
             offset=notices.offset,
             limit=notices.limit,
+            muted_kinds=self._muted_notice_kinds(),
         )
         return {
             "reviews": reviews,
@@ -1384,7 +1432,7 @@ class GatewayAccessInbox:
         decidable += len(self._waiting_change_review_views(person_id))
         unread = store.notice_page(
             self._settings.team_id, person_id=person_id, roles=_notice_roles(person),
-            unread_only=True, offset=0, limit=0,
+            unread_only=True, offset=0, limit=0, muted_kinds=self._muted_notice_kinds(),
         ).unread
         return {"decidable_requests": decidable, "unread_notices": unread}
 
@@ -1707,12 +1755,14 @@ class GatewayAccessInbox:
             return {"marked": 0, "unread_notices": 0}
         requests = self.requests()
         store, roles = requests.service.store, _notice_roles(person)
+        muted_kinds = self._muted_notice_kinds()
         marked = store.mark_notices_read(
             self._settings.team_id, person_id=person_id, roles=roles, notice_ids=notice_ids,
-            at=requests.service.clock(),
+            at=requests.service.clock(), muted_kinds=muted_kinds,
         )
         unread = store.notice_page(
-            self._settings.team_id, person_id=person_id, roles=roles, unread_only=True, offset=0, limit=0
+            self._settings.team_id, person_id=person_id, roles=roles, unread_only=True, offset=0, limit=0,
+            muted_kinds=muted_kinds,
         ).unread
         return {"marked": marked, "unread_notices": unread}
 
@@ -2148,6 +2198,14 @@ def access_inbox_settings(config: Any) -> GatewayAccessInboxSettings:
             broker_credentials=getattr(config, "broker_credentials_path", None),
         ),
         service_urls=web_service_urls(config.web_services) if hasattr(config, "web_services") else None,
+        inbox_muted_notice_kinds=tuple(
+            getattr(getattr(config, "gateway", None), "inbox_muted_notice_kinds", ()) or ()
+        ),
+        config_path=(
+            Path(config.config_path)
+            if getattr(config, "config_path", None)
+            else (Path(config.instance_root_path) / "instance_config.yaml")
+        ),
     )
 
 

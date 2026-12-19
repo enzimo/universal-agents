@@ -681,6 +681,9 @@ def _registry_lock(paths: MCPConnectionPaths) -> Iterator[None]:
         handle.close()
 
 
+registry_lock = _registry_lock
+
+
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{new_id_suffix()}.tmp")
@@ -1294,6 +1297,7 @@ __all__ = [
     "descriptor_from_server_config",
     "normalize_mcp_transport",
     "reconcile_instance_mcp_connections",
+    "registry_lock",
     "resolve_mcp_connection_paths",
     "resolve_mcp_server_url",
     "resolve_record_source_config",

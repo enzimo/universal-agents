@@ -11,6 +11,7 @@ export const LIVE_WORKING_STATUS_STORAGE_KEY = "ua.webchat.liveWorkingStatus.v1"
 export const DEFAULT_POLL_INTERVAL_MS = 2000;
 export const MAX_BACKOFF_INTERVAL_MS = 16000;
 export const LIVE_PROGRESS_MAX_STEPS = 30;
+export const LIVE_PROGRESS_THINKING_MAX_CHARS = 1600;
 export const WAIT_ELAPSED_REFRESH_INTERVAL_MS = 15000;
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -204,6 +205,32 @@ function normalizeStep(rawStep, index) {
   return { id, kind, activityType, stage, createdAt, summary };
 }
 
+function mergeThinkingSummary(existing, incoming, maxChars = LIVE_PROGRESS_THINKING_MAX_CHARS) {
+  const left = String(existing || "").trim();
+  const right = String(incoming || "").trim();
+  if (!right) {
+    return left;
+  }
+  let combined;
+  if (!left || right === left) {
+    combined = right;
+  } else if (left.endsWith(right) && right.length >= 16) {
+    combined = left;
+  } else {
+    combined = `${left} ${right}`;
+  }
+  if (combined.length <= maxChars) {
+    return combined;
+  }
+  const keepLen = Math.max(1, maxChars - 2);
+  let tail = combined.slice(-keepLen);
+  const firstSpace = tail.indexOf(" ");
+  if (firstSpace > 0 && firstSpace < Math.floor(keepLen / 2)) {
+    tail = tail.slice(firstSpace + 1);
+  }
+  return `… ${tail.trimStart()}`;
+}
+
 function normalizeSnapshot(payload) {
   if (!payload || typeof payload !== "object") {
     return null;
@@ -213,9 +240,21 @@ function normalizeSnapshot(payload) {
   const steps = [];
   rawSteps.forEach((item, index) => {
     const normalized = normalizeStep(item, index);
-    if (normalized) {
-      steps.push(normalized);
+    if (!normalized) {
+      return;
     }
+    const previous = steps.length ? steps[steps.length - 1] : null;
+    if (previous && previous.kind === "thinking" && normalized.kind === "thinking") {
+      // Coalesce consecutive thinking chunks between tool/delegation phases so streamed
+      // sentence fragments stay on one flowing line and update in place without delay.
+      steps[steps.length - 1] = {
+        ...previous,
+        stage: normalized.stage || previous.stage,
+        summary: mergeThinkingSummary(previous.summary, normalized.summary),
+      };
+      return;
+    }
+    steps.push(normalized);
   });
   // Enforce the explicit client-side 30-step cap here so renderSnapshot only
   // receives bounded snapshots (C11).

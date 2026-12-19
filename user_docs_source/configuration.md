@@ -626,7 +626,15 @@ gateway:
   storage_warnings:
     person_step_gb: 5   # 0 turns personal storage notices off
     team_step_gb: 5     # 0 turns team-owned storage notices off
+  inbox_muted_notice_kinds: []  # e.g. ["queued_message_expiring"] to hide noisy operational notices from Inbox
 ```
+
+To hide specific operational notice types from the Inbox and unread badge while
+keeping structured logs and the Status page active, list their kinds under
+`gateway.inbox_muted_notice_kinds` (or ask TeamLead to propose adding or
+removing a notice kind — changes take effect immediately without a restart).
+Security-critical notices (`hand_down`, `credential_captured`,
+`credential_expired`, and `account_link_needed`) cannot be muted.
 
 Team-owned data — team knowledge pages and all their revisions, the team memory
 graph (`memory_*` tables), `workspaces/team/`, and `workspaces/agents/`
