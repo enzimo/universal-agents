@@ -65,12 +65,8 @@ from custom_messages.enums import (
 )
 from custom_messages.records.objectives import ObjectiveEventRecord
 from storage.config import resolve_storage_settings
-from storage.team_custody_repository import (
-    STATE_CANCELLED,
-    STATE_CLAIMED,
-    STATE_FAILED,
-    TeamCustodyRepository,
-)
+from storage.team_custody_fsm import STATE_CANCELLED, STATE_CLAIMED, STATE_FAILED
+from storage.team_custody_repository import TeamCustodyRepository
 from tests.protocol1_custody_support import (
     make_decoded_custody_confirmed,
     make_decoded_custody_moved,

@@ -644,7 +644,7 @@ def attach_agent_protocol1_work(
     if not hasattr(agent, "runtime_housekeeping"):
         agent.runtime_housekeeping = AgentRuntimeHousekeepingState()
     agent.protocol1.work_bridge = bridge
-    agent._protocol1_default_edge = default_edge
+    agent.protocol1.default_edge = default_edge
     return AgentProtocol1TestHarness(
         bridge=bridge,
         js=js,

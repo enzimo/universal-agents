@@ -556,7 +556,6 @@ async def _run_power_loss_scenario(
                             return _lead_roster_entry if aid == reply_route else None
 
                     lead_team_view_reader = _VerifiedLeadTeamViewReader()
-                    agent2._team_view_reader = lead_team_view_reader
 
                     async with LiveNatsClient(team_id, transport=transport_cfg_2, servers=[nats_url_2]):
                         agent2_task = await _start_agent(agent2)

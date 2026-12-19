@@ -382,7 +382,7 @@ async def test_c56_queue_pressure_and_safety_notices_skip_missing_delivery_ref_w
     manager.set_owner_identity("lead", "Lead", "test_team", "TeamArchitect")
     agent = _make_agent(tmp_path, task_manager=manager)
     agent.instance_config_path = str(config_path)
-    agent._protocol1_default_edge = "web"
+    agent.protocol1.default_edge = "web"
     bridge = _protocol1_bridge_for_agent(agent)
     sent_notifies: list[dict] = []
 

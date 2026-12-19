@@ -35,7 +35,8 @@ from custom_messages.wire.frame import Receiver, sign_frame, verify_frame
 from custom_transport.protocol1.authority_tokens import command_token
 from custom_transport.protocol1.live import build_frame
 from storage.person_departure_repository import PersonDepartureLockTimeout, PersonDepartureRepository
-from storage.team_custody_repository import STATE_QUEUED, TeamCustodyRepository
+from storage.team_custody_fsm import STATE_QUEUED
+from storage.team_custody_repository import TeamCustodyRepository
 from team_services.person_steering import PersonSteeringService
 from team_services.tasks import TaskOperations
 from tests.protocol1_work_support import attach_gateway_protocol1_work

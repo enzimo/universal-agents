@@ -75,6 +75,7 @@ from custom_agents import access_runtime
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
     AgentProtocol1Collaborators,
+    AgentStoreRegistry,
     AgentRuntimeHousekeepingState,
     AgentTurnExecutionState,
 )
@@ -261,9 +262,11 @@ def _make_live_agent(
         task_manager=manager,
         instance_root=layout.root,
         instance_config_path=None,
-        _protocol1_control_coordinator=control,
-        _team_custody_repository=custody_repo,
-        protocol1=AgentProtocol1Collaborators(work_bridge=None),
+        protocol1=AgentProtocol1Collaborators(
+            control_coordinator=control,
+            work_bridge=None,
+        ),
+        stores=AgentStoreRegistry(team_custody_repository=custody_repo),
         turn_execution=AgentTurnExecutionState(
             interrupted_turn_sessions={},
             pending_interrupt_responses={},

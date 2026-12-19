@@ -646,11 +646,6 @@ def test_cp5_protocol1_hooks_and_custom_tools_ports_fail_closed_and_dispatch_bef
         protocol1_control_work._resolve_task_steering_hooks,
         protocol1_work._resolve_expired_tool_setup_handler,
         protocol1_work._resolve_expired_delegation_handler,
-        protocol1_work._resolve_pool_root_finalizer,
-        protocol1_work._resolve_confirmation_timeout_handback_handler,
-        protocol1_work._resolve_protocol1_task_handback_handler,
-        protocol1_work._resolve_fail_stale_after_confirm_handler,
-        protocol1_work._resolve_adopt_approved_takeover_handler,
     ):
         with pytest.raises(UnwiredPortError) as exc_info:
             resolver()
@@ -667,11 +662,14 @@ def test_cp5_protocol1_hooks_and_custom_tools_ports_fail_closed_and_dispatch_bef
     assert callable(rec) and callable(saved) and callable(mid_turn)
     assert callable(protocol1_work._resolve_expired_tool_setup_handler())
     assert callable(protocol1_work._resolve_expired_delegation_handler())
-    assert callable(protocol1_work._resolve_pool_root_finalizer())
-    assert callable(protocol1_work._resolve_confirmation_timeout_handback_handler())
-    assert callable(protocol1_work._resolve_protocol1_task_handback_handler())
-    assert callable(protocol1_work._resolve_fail_stale_after_confirm_handler())
-    assert callable(protocol1_work._resolve_adopt_approved_takeover_handler())
+    # C17: Verify the direct port methods invoked by protocol1_work_bridge/{inbound,control}.py.
+    work_hooks = PROTOCOL1_WORK_HOOKS_PORT.require()
+    recovery_hooks = PROTOCOL1_RECOVERY_HOOKS_PORT.require()
+    assert callable(work_hooks.finalize_pool_root_task)
+    assert callable(work_hooks.handle_confirmation_timeout_handback)
+    assert callable(work_hooks.handle_protocol1_task_handback)
+    assert callable(recovery_hooks.fail_stale_after_confirm)
+    assert callable(recovery_hooks.adopt_approved_takeover)
 
     # custom_tools DP7s slots round-trip cleanly.
     with TOOLS_TURN_CONTEXT_PORT.require().task_work("task_cp5"):

@@ -47,11 +47,11 @@ from custom_transport.protocol1.state_records import StateRecords, require_recor
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.operation_outcomes import CommandOutcome, OutcomeAlreadyStored, OutcomeKeyTaken
 from storage.protocol1_durable_repository import NewDurableOutboxEntry
+from storage.team_custody_fsm import STATE_CLAIMED
 from storage.team_custody_repository import (
     CustodyDecideRefused,
     CustodySequenceChanged,
     LateWorkRecord,
-    STATE_CLAIMED,
     TeamTaskCustodyRecord,
 )
 from team_services.custody import (

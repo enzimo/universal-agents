@@ -59,15 +59,15 @@ from storage.protocol1_replay_ledger import (
 )
 from storage.runtime_custody import RuntimeRecoveryConflict
 from storage.runtime_state_repository import TaskRuntimeSnapshotRow
-from storage.team_custody_repository import (
+from storage.team_custody_fsm import (
     STATE_CANCELLED,
     STATE_CLAIMED,
     STATE_COMPLETED,
     STATE_FAILED,
     STATE_HANDED_BACK,
     STATE_WITHDRAWN,
-    TeamCustodyRepository,
 )
+from storage.team_custody_repository import TeamCustodyRepository
 from tests.test_gateway_protocol1_work import _setup_gateway_stack
 from tests.test_protocol1_durable_receiver import (
     INSTALLATION,
@@ -221,13 +221,13 @@ def _fake_agent(
         recovery_retry_deadline_seconds=lambda: None,
         should_exit=SimpleNamespace(is_set=lambda: False),
         protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
-        _team_custody_repository=custody_repo,
         stores=AgentStoreRegistry(
             conversation_store=None,
             conversation_compactor=None,
             conversation_artifact_offloader=None,
             conversation_summary_generator=None,
             schedule_store=SimpleNamespace(worker_records=None, get_earliest_fire_time=lambda **_kw: None),
+            team_custody_repository=custody_repo,
         ),
     )
 

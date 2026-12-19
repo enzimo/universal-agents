@@ -37,8 +37,8 @@ from custom_messages.wire.models import (
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.values import parse_timestamp
 from storage.protocol1_durable_repository import DurableOutboxEntry, NewDurableOutboxEntry
+from storage.team_custody_fsm import STATE_CLAIMED
 from storage.team_custody_repository import (
-    STATE_CLAIMED,
     CustodyStopResult,
     IntentSetRefused,
     SteeringDecisionDispatch,

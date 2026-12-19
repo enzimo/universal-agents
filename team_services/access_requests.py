@@ -45,11 +45,8 @@ from storage.protocol1_durable_types import DurableOutboxHandle
 from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused, DurableDelivery
 from storage.protocol1_durable_repository import NewDurableOutboxEntry
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
-from storage.team_custody_repository import (
-    STATE_CLAIMED,
-    TeamCustodyRepository,
-    TeamTaskCustodyRecord,
-)
+from storage.team_custody_fsm import STATE_CLAIMED
+from storage.team_custody_repository import TeamCustodyRepository, TeamTaskCustodyRecord
 from team_services.access_decisions import parse_lead_withdraw_note
 from storage.ledger_facts import (
     TeamLedgerFactPublisher,

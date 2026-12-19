@@ -5218,7 +5218,7 @@ class UniversalAgent(BaseModel):
             instance_root=self.instance_root,
             is_team_lead=bool(self.is_team_lead),
             max_waits_per_task=MAX_WAITS_PER_TASK,
-            blob_store=getattr(self.protocol1.work_bridge, "_blob_store", None),
+            blob_store=getattr(self.protocol1.work_bridge, "blob_store", None),
         ))
 
     def _transform_turn_result(

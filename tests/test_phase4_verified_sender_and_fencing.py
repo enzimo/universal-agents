@@ -582,8 +582,9 @@ def test_default_context_engine_end_to_end_verified_sender_and_fencing(tmp_path:
         is_team_lead=True,
         task_manager=tm,
         logger=logging.getLogger("test.a3.lead"),
-        _team_view_reader=roster_reader,
-        protocol1=AgentProtocol1Collaborators(work_bridge=None),
+        protocol1=AgentProtocol1Collaborators(
+            work_bridge=SimpleNamespace(current_team_view_reader=lambda: roster_reader)
+        ),
         _people_directory=None,
     )
 
@@ -1143,7 +1144,6 @@ def test_c24_verified_sender_logs_warnings_caches_people_store_and_resolves_once
         team_id=TEAM,
         is_team_lead=True,
         task_manager=tm,
-        _team_view_reader=None,
         protocol1=AgentProtocol1Collaborators(work_bridge=None),
         logger=logging.getLogger("test.c24.cache"),
     )
@@ -1164,7 +1164,7 @@ def test_c24_verified_sender_logs_warnings_caches_people_store_and_resolves_once
     caplog.clear()
     fake_bridge = SimpleNamespace(
         agent_id="worker_1",
-        _current_team_view_reader=lambda: SimpleNamespace(
+        current_team_view_reader=lambda: SimpleNamespace(
             snapshot=lambda: (_ for _ in ()).throw(RuntimeError("snapshot down"))
         ),
         _team_lead_id_provider=lambda: (_ for _ in ()).throw(RuntimeError("provider down")),
@@ -1491,7 +1491,7 @@ def test_f6_build_verified_sender_line_reads_task_query_id_and_question_row(tmp_
         team_id=TEAM,
         is_team_lead=True,
         task_manager=SimpleNamespace(runtime_state_store=store),
-        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(_current_team_view_reader=lambda: fake_reader)),
+        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(current_team_view_reader=lambda: fake_reader)),
         logger=logging.getLogger("test.f6"),
     )
     line = build_verified_sender_line_for_agent(

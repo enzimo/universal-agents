@@ -16,6 +16,7 @@ import pytest
 import custom_agents.task_steering_runtime as task_steering_runtime
 from custom_agents.agent_runtime_state import (
     AgentProtocol1Collaborators,
+    AgentStoreRegistry,
     AgentTurnExecutionState,
 )
 from custom_agents.lead_steering_context import build_worker_intent_context
@@ -229,7 +230,7 @@ async def test_a4_priority_lead_steering_turn_runs_next_after_settled_turn_with_
         team_id=TEAM,
         is_team_lead=True,
         task_manager=tm,
-        _team_custody_repository=custody,
+        stores=AgentStoreRegistry(team_custody_repository=custody),
         turn_execution=AgentTurnExecutionState(),
         logger=logging.getLogger("test.a4.lead"),
     )
@@ -330,7 +331,7 @@ async def test_a4_c32_c06_delegation_intent_propagation_durable_admission_prompt
         named_agent_type="TeamArchitect",
         task_manager=lead_tm,
         protocol1=AgentProtocol1Collaborators(work_bridge=_RecordingBridge()),
-        _team_custody_repository=custody,
+        stores=AgentStoreRegistry(team_custody_repository=custody),
     )
     subtask_env = MessageEnvelope(
         msg_content=Task(

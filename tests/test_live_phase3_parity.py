@@ -3319,7 +3319,7 @@ async def test_live_gateway_to_lead_real_admission_and_refusal_end_to_end(
     )
     from custom_agents import access_runtime, task_message_runtime
     from custom_messages.contracts.replied_message_v1 import RepliedMessage
-    from storage.team_custody_repository import STATE_REJECTED
+    from storage.team_custody_fsm import STATE_REJECTED
     from tests.test_request_context_binding import _make_lead
 
     clear_spelling_cache()

@@ -246,7 +246,7 @@ async def test_run_holder_cutoff_pass_awaits_task_info_skips_escalation_and_uses
         task_manager=tm,
         _work_ledger=ledger,
         protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(
-            _blob_store=blobs,
+            blob_store=blobs,
             send_task_progress=_send_task_progress,
         )),
         checkpoint_interval_seconds=60,

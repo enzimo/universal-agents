@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from collections.abc import Mapping
+from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from typing import Any, Optional, Protocol
 
@@ -194,7 +195,20 @@ class AgentProtocol1WorkBridgeHandle(Protocol):
     """Concrete owner: ``custom_agents.protocol1_work.AgentProtocol1WorkBridge``."""
 
     @property
+    def blob_store(self) -> Optional[Any]: ...
+
+    @property
+    def outbox(self) -> Any: ...
+
+    @property
+    def reconnect_barrier(self) -> Optional[Any]: ...
+
+    @property
     def custody_coordinator(self) -> Optional[Any]: ...
+
+    def current_team_view_reader(self) -> Any: ...
+
+    def attach_reconnect_barrier(self, barrier: Any) -> None: ...
 
     async def rearm_awaiting_tasks_if_ready(self) -> int: ...
 
@@ -206,6 +220,32 @@ class Protocol1CustodyCoordinatorHandle(Protocol):
 
     @property
     def active_timer_count(self) -> int: ...
+
+
+class Protocol1ControlCoordinatorHandle(Protocol):
+    """Concrete owner: ``custom_agents.protocol1_control_work.Protocol1ControlCoordinator``."""
+
+    def record_task_stopped(self, task_id: str, *, response_sent: bool = False) -> None: ...
+
+    def is_task_stopped(self, task_id: str) -> bool: ...
+
+    def has_sent_stop_response(self, task_id: str) -> bool: ...
+
+    def task_lock_for(self, task_id: str, *, agent: Any = None) -> AbstractAsyncContextManager[Any]: ...
+
+
+class ReconnectControlBarrierHandle(Protocol):
+    """Concrete owner: ``custom_agents.protocol1_reconnect_barrier.ReconnectControlBarrier``."""
+
+    @property
+    def is_armed(self) -> bool: ...
+
+    @property
+    def is_blocking_admissions(self) -> bool: ...
+
+    def arm_on_reconnect(self, *, reason: str = "reconnected", start_watcher: bool = True) -> None: ...
+
+    def release(self, *, reason: str = "caught_up") -> None: ...
 
 
 class CustodyReleaseHandle(Protocol):
@@ -253,8 +293,10 @@ __all__ = [
     "LivenessObservationHandle",
     "MemoryReviewStoreHandle",
     "ParallelLanesHandle",
+    "Protocol1ControlCoordinatorHandle",
     "Protocol1CustodyCoordinatorHandle",
     "QueuePressureNotificationsHandle",
+    "ReconnectControlBarrierHandle",
     "ScheduleStoreHandle",
     "ServerFailuresHandle",
     "SkillCatalogRuntimeStateHandle",

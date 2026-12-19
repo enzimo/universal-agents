@@ -71,7 +71,8 @@ from storage.durable_owner_scope_repository import create_durable_owner_scope_re
 from storage.objective_repository import create_objective_repository
 from storage.objective_work_repository import create_objective_work_repository
 from storage.plan_repository import create_plan_repository
-from storage.team_custody_repository import STATE_WITHDRAWN, TeamCustodyRepository
+from storage.team_custody_fsm import STATE_WITHDRAWN
+from storage.team_custody_repository import TeamCustodyRepository
 from team_services.objectives import OBJECTIVE_KINDS, ObjectiveOperations, _TeamObjectiveManager
 from team_services.process import team_operations
 from tests.test_pinned_memory_stale_edits import BACKENDS

@@ -601,12 +601,11 @@ def _make_worker_stub(
         is_team_lead=is_team_lead,
         task_manager=tm,
         logger=logging.getLogger(logger_name),
-        _protocol1_control_coordinator=control,
         protocol1=AgentProtocol1Collaborators(
             custody_coordinator=coord,
+            control_coordinator=control,
             work_bridge=None,
         ),
-        _team_custody_repository=custody_repo,
         team_comms=None,
         deferred_inbox=None,
         _active_turn_registry=None,
@@ -638,6 +637,7 @@ def _make_worker_stub(
         should_exit=asyncio.Event(),
         stores=AgentStoreRegistry(
             conversation_store=None,
+            team_custody_repository=custody_repo,
             conversation_compactor=None,
             conversation_summary_generator=None,
             conversation_artifact_offloader=None,

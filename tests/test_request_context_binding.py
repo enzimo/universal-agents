@@ -111,13 +111,8 @@ from storage.protocol1_replay_ledger import (
     ReplayStatus,
 )
 from storage.schedule_occurrences import ensure_occurrence_schema
-from storage.team_custody_repository import (
-    STATE_CLAIMED,
-    STATE_QUEUED,
-    STATE_REJECTED,
-    NewTaskCustodyRequest,
-    TeamCustodyRepository,
-)
+from storage.team_custody_fsm import STATE_CLAIMED, STATE_QUEUED, STATE_REJECTED
+from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 from team_services.custody import TeamCustodyService
 from team_services.work_inbox import TeamWorkInbox
 from tests.broker_access_support import (

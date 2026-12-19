@@ -1548,7 +1548,7 @@ async def run_holder_cutoff_pass(
     clock_fn = getattr(agent, "_clock", None)
     moment = _utc(now) if now is not None else _utc(clock_fn() if callable(clock_fn) else utc_now())
     interval = resolve_checkpoint_interval_seconds(agent)
-    blobs = getattr(bridge, "_blob_store", None)
+    blobs = getattr(bridge, "blob_store", None)
     open_tasks = runtime.ledger.list_tasks(open_only=True)
 
     for task in open_tasks:

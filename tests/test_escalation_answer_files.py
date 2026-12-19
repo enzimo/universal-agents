@@ -1077,11 +1077,14 @@ async def test_f15_protocol1_escalation_answer_with_attachment_admits_onto_task_
             admitted_envelopes.append(envelope)
             return ReplayStatus.NEW
 
+    from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
+
     worker_stub = SimpleNamespace(
         id="worker_1",
         team_id=team_id,
         is_team_lead=False,
         named_agent_type="Researcher",
+        protocol1=AgentProtocol1Collaborators(),
         task_manager=tm,
         deferred_inbox=_FakeInbox(),
         logger=logging.getLogger("test.f15"),

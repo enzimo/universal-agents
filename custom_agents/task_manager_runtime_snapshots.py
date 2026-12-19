@@ -48,11 +48,7 @@ from typing import Any, Callable, Collection, Dict, List, Optional, Sequence
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
 
 from custom_agents.runtime_state_store import TaskRuntimeSnapshotRow
-from storage.team_custody_repository import (
-    STATE_CLAIMED,
-    STATE_HANDED_BACK,
-    TERMINAL_CUSTODY_STATES,
-)
+from storage.team_custody_fsm import STATE_CLAIMED, STATE_HANDED_BACK, TERMINAL_CUSTODY_STATES
 
 
 def _keep_terminal_despite_cancellation_tombstone(

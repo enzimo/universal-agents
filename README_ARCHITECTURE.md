@@ -130,6 +130,58 @@ lazily only on catalog reads), and any missing binding fails startup synchronous
 before NATS subscriptions, HTTP servers, or worker pools start
 (`tests/test_runtime_port_wiring.py`).
 
+### Core runtime decomposition (custody state machine, Protocol 1 work bridge, and `MessageEnvelope`)
+
+Three core runtime boundaries are separated so state transitions, message routing,
+and persistence remain independently testable without SQL or NATS coupling:
+
+- **Pure custody transition state machine (`storage/team_custody_fsm.py`):**
+  All claim, handback, and reassignment decision rules (fencing tokens, idempotent
+  replays, withdrawal and terminal refusals, takeover handoffs, and transaction
+  commit/rollback/replay directives) live as pure, side-effect-free functions
+  (`decide_claim_transition`, `decide_handback_transition`,
+  `decide_reassign_transition`) verified by exhaustive transition-table tests
+  (`tests/test_team_custody_fsm.py`). `storage/team_custody_repository.py` keeps the
+  canonical public constants/types and executes the returned plans inside its
+  SQLite/PostgreSQL transactions with unchanged table schemas and stored rows.
+- **Decomposed Protocol 1 work bridge (`custom_agents/protocol1_work_bridge/`):**
+  `build_agent_protocol1_work_bridge()` in `custom_agents/protocol1_work.py` is a
+  thin composition factory (`<= 200` lines) wiring five focused collaborator
+  classes plus a pure leaf helper module:
+  - `AgentBridgeHostContext` (`context.py`): host/repository/lock setup, read-only
+    `blob_store`, topology/lead resolution, and bridge binding;
+  - `AgentBridgeOutboundCoordinator` (`outbound.py`): outbox lifecycle, attachment
+    loading, timeout/compensating handbacks, `custody.decide` / `access.withdraw`
+    sends, and expiry routing;
+  - `AgentBridgeSetupAndEscalationHandler` (`setup_escalation.py`): pending setup
+    requests, `task.answer` / `question.closed` validation, worker questions, and
+    credential/tool-setup results;
+  - `AgentBridgeInboundWorkHandler` (`inbound.py`): `task.request` admission under
+    the shared per-task lock, deferred pool-root tracking, delegated results, claims,
+    handbacks, reports, progress, and accounts;
+  - `AgentBridgeControlHandler` (`control.py`): `Protocol1ControlCoordinator` and
+    `Protocol1CustodyCoordinator` ownership plus control/steering/cancellation and
+    custody lifecycle callbacks.
+  `AgentProtocol1WorkBridge` exposes read-only `blob_store`, `outbox`,
+  `reconnect_barrier`, and `current_team_view_reader()` public accessors, while
+  bridge-owned agent state lives on typed fields of `AgentProtocol1Collaborators`
+  (`agent_host`, `control_coordinator`, `pending_setup_requests`, `default_edge`,
+  `gateway_route_cache`, `reconnect_barrier`) and `AgentStoreRegistry`
+  (`team_custody_repository`) rather than dynamic private attributes on
+  `UniversalAgent`.
+- **`MessageEnvelope` audit (`custom_messages/contracts/envelope_v1.py`):**
+  Protocol 1 NATS/JetStream wire traffic uses typed `contracts/messages/v1/` bodies
+  exclusively (`custom_messages.wire.*`); zero modules in `custom_transport/`,
+  `protocol1_durable/`, `team_services/`, or `installation_authority/` import
+  `MessageEnvelope` (enforced by test). Dead-letter streams may still hold legacy
+  `MessageEnvelope` copies from earlier releases, and
+  `custom_transport.protocol1.dead_letters` reads them as raw dicts for
+  person-departure clean-up. `MessageEnvelope` stays intentionally as the
+  in-process runtime message container across `assistant_gateway/` and `custom_agents/`
+  and as the persisted JSON payload format in `agent_deferred_messages.messages_json`
+  and `gateway_deliveries.payload_json`, so the current release still reads envelopes
+  stored by 0.9.x and earlier 0.10.x releases without schema churn.
+
 ## How a request runs
 
 1. A channel adapter sends text, files, or an app event to the gateway.
@@ -10061,7 +10113,7 @@ frames, and adds zero-turn fixed-message reminders:
   `holder_agent_id` when `decisions_ahead` closes the root row (`decision_ahead_forwarded_at` /
   `decision_ahead_result_forwarded`) and accepts a matching late lead `completed`/`partial` root
   `task.result` copy idempotently without creating former-holder or late-work rows;
-  (2) the lead (`custom_agents/protocol1_work.py::_root_already_forwarded_by_decision_ahead`)
+  (2) the lead (`custom_agents/protocol1_work_bridge/helpers.py::root_already_forwarded_by_decision_ahead`)
   consults both durable root custody state and its paged `WorkLedger` (`decision_ahead_used`
   facts) before publishing a root `task.result`; and
   (3) the gateway (`gateway_requests` in `storage/gateway_state_repository.py` and

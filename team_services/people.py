@@ -33,7 +33,8 @@ from custom_messages.wire.frame import AUTHORITY_AT, COMMAND_BINDING, VerifiedFr
 from custom_messages.wire.ids import AGENT_ID
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import HostCertificate
-from storage.team_custody_repository import STATE_CLAIMED, TeamCustodyRepository
+from storage.team_custody_fsm import STATE_CLAIMED
+from storage.team_custody_repository import TeamCustodyRepository
 
 # The registry's role for the gateway's host, the only sender of people's own commands.
 GATEWAY_ROLE = "gateway"

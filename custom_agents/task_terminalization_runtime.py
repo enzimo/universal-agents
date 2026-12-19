@@ -38,7 +38,7 @@ from storage.team_custody_rules import valid_custody_token
 from custom_messages.contracts.runtime_snapshot_v3 import TERMINALIZED_TASK_STATES
 from custom_messages.enums import ProgressState
 from storage.runtime_custody import RuntimeCustodyLost
-from storage.team_custody_repository import STATE_CLAIMED, STATE_HANDED_BACK
+from storage.team_custody_fsm import STATE_CLAIMED, STATE_HANDED_BACK
 
 logger = logging.getLogger(__name__)
 
@@ -1220,7 +1220,8 @@ async def _notify_single_cancelled_candidate(
             type(exc).__name__,
         )
         return False
-    control_coord = getattr(agent, "_protocol1_control_coordinator", None)
+    protocol1 = getattr(agent, "protocol1", None)
+    control_coord = getattr(protocol1, "control_coordinator", None) if protocol1 is not None else None
     if control_coord is not None and callable(getattr(control_coord, "record_task_stopped", None)):
         control_coord.record_task_stopped(task_id, response_sent=True)
     await mark_requester_notified_best_effort(

@@ -1384,7 +1384,8 @@ def test_f3_unclaimed_custody_defers_and_not_holder_refusal_reroutes_across_and_
     from protocol1_durable.durable_outbox import sign_durable_frame
     from custom_transport.protocol1.identity import HostIdentity, HostKeys
     from storage.operation_outcomes import CommandOutcome
-    from storage.team_custody_repository import NewTaskCustodyRequest, STATE_HANDED_BACK, STATE_QUEUED
+    from storage.team_custody_fsm import STATE_HANDED_BACK, STATE_QUEUED
+    from storage.team_custody_repository import NewTaskCustodyRequest
 
     worker_host_id = example_identity("worker-host-1", "test-worker-key-1", 3)
 

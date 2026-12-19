@@ -2466,7 +2466,8 @@ async def test_cp7_custody_service_and_custody_operations_shared_work_hooks(
     from storage.coordination_repository import WORK_CLAIMS_TABLE, WORK_WAITS_TABLE
     from storage.protocol1_durable_repository import NewDurableOutboxEntry, Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission
-    from storage.team_custody_repository import STATE_CLAIMED, TeamCustodyRepository
+    from storage.team_custody_fsm import STATE_CLAIMED
+    from storage.team_custody_repository import TeamCustodyRepository
     from team_services.custody import TeamCustodyService
     from team_services.custody_operations import CustodyOperations
 

@@ -1661,8 +1661,10 @@ def test_protocol1_bridge_dispatch_for_fact_summary_and_conversation_window(
         user_name_postfix="user",
         memory_config={},
         logger=logging.getLogger("test_p1_bridge"),
-        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(send_delegated_task_request=_fake_send_delegated)),
-        _protocol1_host=None,
+        protocol1=AgentProtocol1Collaborators(
+            agent_host=None,
+            work_bridge=SimpleNamespace(send_delegated_task_request=_fake_send_delegated),
+        ),
         team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=AssertionError("legacy send used"))),
         task_manager=None,
         worker_pool_state=AgentWorkerPoolState(),
@@ -2055,12 +2057,8 @@ def test_protocol1_memory_review_closes_custody_and_team_lead_accepts_quietly(
     from custom_messages.wire.frame import Receiver
     from protocol1_durable.durable_outbox import sign_durable_frame
     from storage.protocol1_replay_ledger import ReplayStatus
-    from storage.team_custody_repository import (
-        STATE_CLAIMED,
-        STATE_COMPLETED,
-        NewTaskCustodyRequest,
-        TeamCustodyRepository,
-    )
+    from storage.team_custody_fsm import STATE_CLAIMED, STATE_COMPLETED
+    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
     from tests.test_step7a_custody_runtime_and_bridge import (
         INSTALLATION,
         _build_identities,

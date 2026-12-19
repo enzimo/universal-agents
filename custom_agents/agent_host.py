@@ -3999,8 +3999,8 @@ def attach_agent(agent: Any, adapter: Any) -> None:
             work_bridge = _build_work_bridge()
             agent.protocol1.work_bridge = work_bridge
             rebuild_bridge: Optional[Callable[[], Any]] = _build_work_bridge
-            if not getattr(agent, "_protocol1_default_edge", None):
-                agent._protocol1_default_edge = default_reply_edge_for_team(
+            if not agent.protocol1.default_edge:
+                agent.protocol1.default_edge = default_reply_edge_for_team(
                     host.layout, str(getattr(agent, "team_id", "") or host.team)
                 )
             set_dispatcher = getattr(
