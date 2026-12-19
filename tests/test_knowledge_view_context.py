@@ -968,9 +968,7 @@ async def test_task_steer_decode_and_runtime_propagate_knowledge_view(
         build_task_steer_body,
         decode_task_steer,
     )
-    from custom_agents.task_steering_runtime import apply_person_task_steer, register_protocol1_steering_hooks
-
-    register_protocol1_steering_hooks()
+    from custom_agents.task_steering_runtime import apply_person_task_steer
     from custom_messages.contracts.task_v1 import Task, TaskSteering
     from custom_messages.enums import ProgressState
     from custom_messages.wire import models
@@ -1518,13 +1516,8 @@ async def test_woken_lead_steering_turn_deduplicates_knowledge_view() -> None:
 
     from custom_agents.lead_steering_runtime import build_turn_steering_instruction
     from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
-    from custom_agents.task_steering_runtime import (
-        consume_pending_proactive_guidance_message,
-        register_protocol1_steering_hooks,
-    )
+    from custom_agents.task_steering_runtime import consume_pending_proactive_guidance_message
     from storage.team_steering_sql import SteeringSessionRecord
-
-    register_protocol1_steering_hooks()
 
     view_1 = parse_knowledge_view(_valid_view_dict())
     view_2 = KnowledgeView(
