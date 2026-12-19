@@ -126,7 +126,7 @@ from storage.team_custody_repository import TeamCustodyRepository
 from team_services.objectives import ObjectiveOperations
 from team_services.person_standing import PersonStandingOperations
 from team_services.tasks import TeamTaskStopper
-from custom_messages.records.knowledge import KnowledgeActor
+from custom_messages.records.knowledge import CODE_NOT_FOUND, KnowledgeActor, KnowledgeError
 from knowledge_base.service import DraftInput, KnowledgeService
 from ua_kernel.knowledge.vocabulary import ActorKind
 from runtime_settings.knowledge import KnowledgeSettings
@@ -664,7 +664,12 @@ def _give_knowledge(world: World, person_id: str) -> None:
         base_revision=tea.revision, source_revision=more.revision,
     )
     knowledge.write(actor, f"team/idea-{person_id}", DraftInput(title="Idea", body="A team idea."))
-    knowledge.write(_knowledge_actor(), "team/handbook", DraftInput(title="Handbook", body="How the team works."))
+    try:
+        knowledge.read(_knowledge_actor(), "team/handbook")
+    except KnowledgeError as exc:
+        if exc.code != CODE_NOT_FOUND:
+            raise
+        knowledge.write(_knowledge_actor(), "team/handbook", DraftInput(title="Handbook", body="How the team works."))
 
 
 def _rows(world: World, table: str, where: str, *params: str) -> int:
@@ -1965,7 +1970,13 @@ def _seed_saved_ask_page_for_departure(
     )
 
     knowledge = _knowledge(world)
-    actor = _knowledge_actor(person_id)
+    actor = KnowledgeActor(
+        kind=ActorKind.PERSON,
+        actor_id=person_id,
+        team_id=TEAM,
+        display_name=person_id.title(),
+        work_person_id=person_id,
+    )
     meta = AskConversationMeta(
         thread_id=thread_id,
         conversation_id=f"conv_{thread_id}",
@@ -2060,13 +2071,15 @@ def test_person_removal_permanently_deletes_saved_ask_pages_keeps_other_personal
     assert [hit.page.reference() for hit in knowledge.search(_knowledge_actor(), query="handbook")] == ["team/handbook"]
 
     # Retry / second removal sweep is a clean no-op.
-    second_outcome = asyncio.run(settle_person_with_deps(world.departure_deps(), MIA))
+    second_outcome = asyncio.run(settle_person_with_deps(world.departure_deps, MIA))
     assert second_outcome.saved_ask_pages_deleted == 0
     assert second_outcome.problems == []
 
     # Restore brings back Mia's ordinary personal pages ('personal/tea'), NEVER her saved Ask pages.
     restore_reply = world.restore(ADAM, MIA)
-    assert "Restored their folder." in restore_reply
+    assert restore_reply.startswith("Added Mia (mia) back to the team as a member.")
+    assert "record(s) of their personal memory, own knowledge pages and conversations." in restore_reply
+    assert "Not done" not in restore_reply
     assert [hit.page.reference() for hit in knowledge.search(_knowledge_actor(MIA), query="green tea")] == ["personal/tea"]
     assert knowledge.search(_knowledge_actor(MIA), query="miaaskactive") == []
     assert knowledge.search(_knowledge_actor(MIA), query="miaaskarchived") == []
@@ -2121,7 +2134,9 @@ def test_person_removal_saved_ask_delete_failure_prevents_holding_saved_ask_page
 
     first_reply = world.remove(ADAM, MIA)
     assert "saved Ask conversation pages" in first_reply
-    # Must NOT have been moved into person_held_rows!
+    # Failed deletion stops the hold step: saved Ask page stays unheld for retry and nothing enters person_held_rows.
+    assert world.departures.held_row_count(TEAM, MIA) == 0
+    assert _rows(world, "knowledge_pages", "page_id = ?", saved.page_id) == 1
     assert _rows(
         world,
         "person_held_rows",
@@ -2132,9 +2147,10 @@ def test_person_removal_saved_ask_delete_failure_prevents_holding_saved_ask_page
     ) == 0
 
     # Retry sweep succeeds, permanently deletes the saved Ask page, and holds the ordinary personal page.
-    retry_outcome = asyncio.run(settle_person_with_deps(world.departure_deps(), MIA))
+    retry_outcome = asyncio.run(settle_person_with_deps(world.departure_deps, MIA))
     assert retry_outcome.problems == []
     assert retry_outcome.saved_ask_pages_deleted == 1
+    assert retry_outcome.held_record_count > 0
     assert _rows(world, "knowledge_pages", "page_id = ?", saved.page_id) == 0
     assert _rows(
         world,
