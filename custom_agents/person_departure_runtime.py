@@ -90,21 +90,19 @@ from custom_messages.contracts.control_v1 import (
     PersonWorkOutcomeV1,
 )
 from custom_messages.system_schedules import is_person_system_schedule
-from custom_agents._ports import SANDBOX_WORKSPACE_IO_PORT
+from custom_agents._ports import (
+    SANDBOX_WORKSPACE_IO_PORT,
+    SAVED_ASK_PAGE_DELETER_FACTORY_PORT,
+)
 from runtime_settings.openshell_naming import ENV_SANDBOX_NAME, OpenShellSandboxError
 from env_secrets import PROCESS_OPENSHELL_CLI, environment_for
 from id_generation import new_id
-from knowledge_base.service import (
-    KnowledgeService,
-    SAVED_ASK_DELETE_REASON_PERSON_REMOVAL,
-)
-from runtime_settings.knowledge import KnowledgeSettings
 from ua_kernel.instance_layout import InstanceLayout
-from storage.config import StorageSettings
-from storage.knowledge_repository import (
-    create_knowledge_repository,
-    knowledge_pages_table_exists,
+from ua_kernel.ports.knowledge import (
+    SAVED_ASK_DELETE_REASON_PERSON_REMOVAL,
+    SavedAskPageDeleterHandle,
 )
+from storage.config import StorageSettings
 from storage.objective_repository import ObjectiveRepository
 from storage.person_departure_repository import (
     DepartureSweepRecord,
@@ -155,7 +153,7 @@ class DepartureDependencies:
     delete_person_team_data: Callable[[str, Optional[str]], Awaitable[list[str]]]
     send_notice_once: Callable[..., Any]
     objective_repository: Optional[ObjectiveRepository] = None
-    knowledge_service: Optional[KnowledgeService] = None
+    saved_ask_page_deleter: Optional[SavedAskPageDeleterHandle] = None
     env: Optional[Mapping[str, str]] = None
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
 
@@ -559,15 +557,11 @@ def _forget_records_with_deps(
     _hold_records_with_deps(deps, person_id, outcome, person=person)
 
 
-def _resolve_knowledge_service(deps: DepartureDependencies) -> KnowledgeService | None:
-    if deps.knowledge_service is not None:
-        return deps.knowledge_service
-    storage = deps.departures.settings
-    if not knowledge_pages_table_exists(storage):
-        return None
-    return KnowledgeService(
-        create_knowledge_repository(storage),
-        settings=KnowledgeSettings(enabled=True),
+def _resolve_saved_ask_page_deleter(deps: DepartureDependencies) -> SavedAskPageDeleterHandle | None:
+    if deps.saved_ask_page_deleter is not None:
+        return deps.saved_ask_page_deleter
+    return SAVED_ASK_PAGE_DELETER_FACTORY_PORT.require().create_saved_ask_page_deleter(
+        deps.departures.settings,
         clock=deps.clock,
     )
 
@@ -584,10 +578,10 @@ def _delete_saved_ask_pages_with_deps(
     """
 
     try:
-        service = _resolve_knowledge_service(deps)
-        if service is None:
+        deleter = _resolve_saved_ask_page_deleter(deps)
+        if deleter is None:
             return True
-        deleted = service.permanently_delete_saved_ask_pages(
+        deleted = deleter.permanently_delete_saved_ask_pages(
             team_id=deps.team_id,
             owner_person_id=person_id,
             reason=SAVED_ASK_DELETE_REASON_PERSON_REMOVAL,

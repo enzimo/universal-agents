@@ -66,11 +66,9 @@ from custom_messages.contracts.access_v2 import (
 )
 from custom_messages.enums import ScheduleManagementClass
 from id_generation import new_id
-from knowledge_base.service import (
-    KnowledgeService,
-    SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP,
-)
+from knowledge_base.service import KnowledgeService
 from runtime_settings.knowledge import KnowledgeSettings
+from ua_kernel.ports.knowledge import SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP
 from storage.access_repository import AccessRepository
 from storage.config import StorageSettings
 from storage.history_cleanup_repository import (

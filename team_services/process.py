@@ -1024,7 +1024,7 @@ def team_operations(
             departure_service=departure,
             access_repository=access_repo,
             layout=config.layout,
-            knowledge_service=knowledge.service,
+            saved_ask_page_deleter=knowledge.service,
             security_layer_mode=config.security_layer.mode,
             clock=clock,
             logger=_LOGGER,

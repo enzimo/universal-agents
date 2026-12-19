@@ -608,7 +608,7 @@ def test_permanent_delete_saved_ask_pages_clears_revisions_notes_links_and_fts(t
     """Narrow permanent delete removes saved Ask pages (active + archived), revisions, notes, links, events, and FTS."""
 
     import sqlite3
-    from knowledge_base.service import (
+    from ua_kernel.ports.knowledge import (
         SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP,
         SAVED_ASK_DELETE_REASON_PERSON_REMOVAL,
     )
@@ -764,7 +764,7 @@ def test_permanent_delete_saved_ask_pages_refuses_ordinary_team_other_person_and
 ) -> None:
     """Narrow permanent delete fails closed on non-saved pages, other people's pages, team pages, and bad reasons."""
 
-    from knowledge_base.service import SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP
+    from ua_kernel.ports.knowledge import SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP
 
     alice = person("alice")
     bob = person("bob")
@@ -832,11 +832,9 @@ def test_f3_f20_pre_upgrade_key_only_and_tag_only_pages_stay_ordinary_in_overlap
     """F3/F20: pre-upgrade pages with only ask_conversation: key or only reserved tag stay ordinary, editable, overlap-checked, and never deleted."""
 
     from custom_messages.records.knowledge import KnowledgeActor
-    from knowledge_base.service import (
-        PERSONAL_OVERLAP_KIND,
-        SAVED_ASK_DELETE_REASON_PERSON_REMOVAL,
-    )
+    from knowledge_base.service import PERSONAL_OVERLAP_KIND
     from ua_kernel.knowledge.vocabulary import ActorKind
+    from ua_kernel.ports.knowledge import SAVED_ASK_DELETE_REASON_PERSON_REMOVAL
 
     alice = person("alice")
     lead = KnowledgeActor(

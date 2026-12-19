@@ -96,6 +96,10 @@ from ua_kernel.knowledge.vocabulary import (
 from knowledge_base.component_fences import validate_ua_component_fences
 from runtime_settings.knowledge import KnowledgeSettings
 from ua_kernel.knowledge.limits import KnowledgeWriteLimits
+from ua_kernel.ports.knowledge import (
+    SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP,
+    SAVED_ASK_PERMANENT_DELETE_REASONS,
+)
 from visual_language.ask_conversation import (
     ASK_CONVERSATION_PART_TAG,
     ASK_CONVERSATION_TAG,
@@ -1955,14 +1959,7 @@ def _kind_label(kind: str) -> str:
     return _KIND_LABELS.get(kind, kind.replace("_", " "))
 
 
-SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP = "history_cleanup"
-SAVED_ASK_DELETE_REASON_PERSON_REMOVAL = "person_removal"
-SAVED_ASK_PERMANENT_DELETE_REASONS = frozenset(
-    {SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP, SAVED_ASK_DELETE_REASON_PERSON_REMOVAL}
-)
-
 __all__ = [
-    "DeletedSavedAskPages",
     "DraftInput",
     "KnowledgeService",
     "MAX_FREEZE_MINUTES",
@@ -1971,9 +1968,6 @@ __all__ = [
     "PUBLISHED_WITH_ADVANCE_APPROVAL",
     "PageLink",
     "PageView",
-    "SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP",
-    "SAVED_ASK_DELETE_REASON_PERSON_REMOVAL",
-    "SAVED_ASK_PERMANENT_DELETE_REASONS",
     "WriteResult",
 ]
 

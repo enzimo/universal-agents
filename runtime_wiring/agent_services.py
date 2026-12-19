@@ -17,6 +17,7 @@ from custom_agents._ports import (
     CONVERSATION_FINALIZE_PORT,
     MODEL_RUNTIME_REFRESH_PORT,
     RUNTIME_TRACING_PORT,
+    SAVED_ASK_PAGE_DELETER_FACTORY_PORT,
     TEAM_VIEW_READER_FACTORY_PORT,
     TURN_CALLBACK_FACTORY_PORT,
 )
@@ -29,6 +30,7 @@ from ua_kernel.ports.conversation import (
     UnavailableUpload,
     UploadFolderProtocol,
 )
+from ua_kernel.ports.knowledge import SavedAskPageDeleterHandle
 from ua_kernel.ports.observation import (
     ContextDumpPruneResultProtocol,
     StrandsCallbackHandler,
@@ -353,6 +355,31 @@ class _ModelRuntimeRefreshAdapter:
         return refresh_team_endpoint(agent)
 
 
+class _SavedAskPageDeleterFactoryAdapter:
+    """Lazy-delegating DPc adapter for ``SavedAskPageDeleterFactoryPort`` (DP8 ``knowledge_base.service``)."""
+
+    def create_saved_ask_page_deleter(
+        self,
+        storage: Any,
+        *,
+        clock: Callable[[], datetime],
+    ) -> SavedAskPageDeleterHandle | None:
+        from knowledge_base.service import KnowledgeService
+        from runtime_settings.knowledge import KnowledgeSettings
+        from storage.knowledge_repository import (
+            create_knowledge_repository,
+            knowledge_pages_table_exists,
+        )
+
+        if not knowledge_pages_table_exists(storage):
+            return None
+        return KnowledgeService(
+            create_knowledge_repository(storage),
+            settings=KnowledgeSettings(enabled=True),
+            clock=clock,
+        )
+
+
 _BROKER_CREDENTIAL_METADATA_ADAPTER = _BrokerCredentialMetadataAdapter()
 _RUNTIME_TRACING_ADAPTER = _RuntimeTracingAdapter()
 _CONTEXT_DUMP_MAINTENANCE_ADAPTER = _ContextDumpMaintenanceAdapter()
@@ -361,6 +388,7 @@ _TEAM_VIEW_READER_FACTORY_ADAPTER = _TeamViewReaderFactoryAdapter()
 _CONVERSATION_ATTACHMENTS_ADAPTER = _ConversationAttachmentsAdapter()
 _CONVERSATION_FINALIZE_ADAPTER = _ConversationFinalizeAdapter()
 _MODEL_RUNTIME_REFRESH_ADAPTER = _ModelRuntimeRefreshAdapter()
+_SAVED_ASK_PAGE_DELETER_FACTORY_ADAPTER = _SavedAskPageDeleterFactoryAdapter()
 
 _AGENT_SERVICES_BINDINGS: tuple[tuple[PortSlot[Any], Any], ...] = (
     (BROKER_CREDENTIAL_METADATA_PORT, _BROKER_CREDENTIAL_METADATA_ADAPTER),
@@ -371,6 +399,7 @@ _AGENT_SERVICES_BINDINGS: tuple[tuple[PortSlot[Any], Any], ...] = (
     (CONVERSATION_ATTACHMENTS_PORT, _CONVERSATION_ATTACHMENTS_ADAPTER),
     (CONVERSATION_FINALIZE_PORT, _CONVERSATION_FINALIZE_ADAPTER),
     (MODEL_RUNTIME_REFRESH_PORT, _MODEL_RUNTIME_REFRESH_ADAPTER),
+    (SAVED_ASK_PAGE_DELETER_FACTORY_PORT, _SAVED_ASK_PAGE_DELETER_FACTORY_ADAPTER),
 )
 
 AGENT_SERVICES_PORT_SLOTS: tuple[PortSlot[Any], ...] = tuple(

@@ -955,10 +955,11 @@ def test_history_cleanup_crash_between_saved_ask_delete_and_journal_reports_plan
 
     from assistant_gateway.history_cleanup import notice_text
     from custom_agents.history_cleanup import carry_out_manager_part
-    from knowledge_base.service import KnowledgeService, SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP
+    from knowledge_base.service import KnowledgeService
     from runtime_settings.knowledge import KnowledgeSettings
     from storage.knowledge_repository import create_knowledge_repository
     from ua_kernel.gateway_domain.history import GatewayHistoryDeleted
+    from ua_kernel.ports.knowledge import SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP
 
     agent = _agent(tmp_path, authorization_enabled=False)
     person = _person(agent)

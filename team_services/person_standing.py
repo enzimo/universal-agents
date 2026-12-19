@@ -50,8 +50,8 @@ from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1
 from custom_messages.contracts.control_v1 import PersonWorkOutcomeV1
 from custom_messages.wire.frame import VerifiedFrame, body_model
 from custom_messages.wire.refusals import FrameRefused
-from knowledge_base.service import KnowledgeService
 from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.ports.knowledge import SavedAskPageDeleterHandle
 from storage.access_repository import AccessRepository
 from storage.objective_repository import ObjectiveRepository
 from storage.person_departure_repository import PersonDepartureLockTimeout, PersonDepartureRepository
@@ -95,7 +95,7 @@ class PersonStandingOperations:
         departure_service: Optional[PersonDepartureCleanupHandle],
         access_repository: AccessRepository,
         layout: Optional[InstanceLayout],
-        knowledge_service: Optional[KnowledgeService] = None,
+        saved_ask_page_deleter: Optional[SavedAskPageDeleterHandle] = None,
         security_layer_mode: str = "broker",
         env: Optional[Mapping[str, str]] = None,
         actor_principal_id: str = "team_services",
@@ -115,7 +115,7 @@ class PersonStandingOperations:
         self._departure_service = departure_service
         self._access_repository = access_repository
         self._layout = layout
-        self._knowledge_service = knowledge_service
+        self._saved_ask_page_deleter = saved_ask_page_deleter
         self._security_layer_mode = str(security_layer_mode or "").strip().lower()
         self._env = env
         self._actor_principal_id = actor_principal_id
@@ -145,7 +145,7 @@ class PersonStandingOperations:
             delete_person_team_data=self._delete_person_team_data,
             send_notice_once=self._send_notice_once,
             objective_repository=self._objective_repository,
-            knowledge_service=self._knowledge_service,
+            saved_ask_page_deleter=self._saved_ask_page_deleter,
             env=self._env,
             clock=self._clock,
         )
