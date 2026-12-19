@@ -178,11 +178,11 @@ class PromptBoundedAgentSkills(AgentSkills if AgentSkills is not None else objec
             available = ", ".join(skills)
             return f"Skill '{skill_name}' not found. Available skills: {available}"
 
-        from custom_tools.runtime_context import get_agent_ref
+        from custom_agents._ports import TURN_CONTEXT_PORT
 
         # Skills grant nothing (access plan section 4.3): loading one needs no
         # decision. An installed skill must still match its installation.
-        runtime_agent = get_agent_ref()
+        runtime_agent = TURN_CONTEXT_PORT.require().get_agent_ref()
         if runtime_agent is not None and found.path is not None:
             from custom_agents.skill_installation import verify_managed_skill_attestation
 
@@ -243,22 +243,25 @@ async def _load_declared_tool_groups(runtime_agent: Any, skill: Any) -> str:
     use_tools otherwise).
     """
 
-    from custom_agents.tool_loading import declared_skill_tool_ids
+    from ua_kernel.skill_metadata import declared_skill_tool_ids
 
     metadata = getattr(skill, "metadata", None)
     if runtime_agent is None or not declared_skill_tool_ids(metadata, skill_name=skill.name):
         return ""
-    from custom_tools.providers.tool_loading import load_skill_tool_groups, skill_tools_fallback_note
+    from custom_agents._ports import TOOL_CATALOG_PORT
 
+    tool_catalog = TOOL_CATALOG_PORT.require()
     try:
-        return await asyncio.to_thread(load_skill_tool_groups, runtime_agent, skill.name, metadata)
+        return await asyncio.to_thread(tool_catalog.load_skill_tool_groups, runtime_agent, skill.name, metadata)
     except Exception:  # noqa: BLE001 - the skill's instructions matter more than preloading its tools
         _LOGGER.exception(
             "Could not load the tool groups a skill declares. event=skill_tool_groups_failed agent_id=%s skill_name=%s",
             getattr(runtime_agent, "id", None),
             skill.name,
         )
-        return skill_tools_fallback_note(runtime_agent, declared_skill_tool_ids(metadata, skill_name=skill.name))
+        return tool_catalog.skill_tools_fallback_note(
+            runtime_agent, declared_skill_tool_ids(metadata, skill_name=skill.name)
+        )
 
 
 async def _record_objective_work_skill_activation(
@@ -266,11 +269,11 @@ async def _record_objective_work_skill_activation(
 ) -> None:
     if runtime_agent is None:
         return
-    from custom_tools.runtime_context import bound_task_id
+    from custom_agents._ports import TURN_CONTEXT_PORT
 
     task_manager = getattr(runtime_agent, "task_manager", None)
     task_id = str(
-        bound_task_id() or ""
+        TURN_CONTEXT_PORT.require().bound_task_id() or ""
     ).strip()
     coordinator = getattr(task_manager, "objective_work_coordinator", None)
     if task_id and coordinator is not None:

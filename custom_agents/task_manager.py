@@ -1,4 +1,4 @@
-from custom_agents.task_runtime_state import (
+from storage.task_runtime_state import (
     ArchivedLineageCache,
     ExecutionRuntimeState,
     ObjectiveRuntimeState,
@@ -16,7 +16,8 @@ from custom_agents.task_state_transitions import (
     build_task_history_entry,
     mark_terminal_tracking_effect,
 )
-from custom_agents.task_manager_ports import (
+from storage.team_custody_rules import derive_protocol1_custody_confirmation_from_row
+from storage.task_manager_ports import (
     AfterActionReportCoordinatorOperations,
     PlanCoordinatorOperations,
     RuntimeOperationsCoordinatorOperations,
@@ -65,7 +66,7 @@ from custom_agents.task_manager_terminalization import TaskManagerTerminalizatio
 from custom_messages.contracts.runtime_snapshot_v3 import (
     RecoverablePauseRecord,
 )
-from custom_agents.task_records import TaskInfo
+from storage.task_records import TaskInfo
 from custom_agents.turn_work_notes import note_summary, render_earlier_turn_work, turn_work_notes
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import (
@@ -143,7 +144,7 @@ class TaskManager(
     The agent runs one top-level task at a time in its main slot,
     ``task_state.current_in_progress_task_id``. A request sent in a parallel
     thread runs in a lane of its own beside it and never takes or preempts
-    that slot (``custom_agents.execution_lanes``). The task manager also limits
+    that slot (``runtime_hosting.execution_lanes``). The task manager also limits
     how many top-level tasks it tracks at once (``max_queued_top_level_tasks``).
     """
 
@@ -174,7 +175,7 @@ class TaskManager(
         self.execution_state = ExecutionRuntimeState()
         self.identity = RuntimeOwnerIdentity()
         # Whether parallel requests get lanes of their own; the team lead turns
-        # it on (custom_agents.execution_lanes).
+        # it on (runtime_hosting.execution_lanes).
         self.parallel_lanes_enabled = False
         self._max_queued_top_level_tasks = max_queued_top_level_tasks
         self._queue_warning_threshold = max(0, int(queue_warning_threshold or 0))
@@ -2053,7 +2054,7 @@ class TaskManager(
         if created_bucket:
             self.task_state.task_to_taskquery_list[parent_task_id] = []
         self.task_state.task_to_taskquery_list[parent_task_id].append(task_query)
-        from custom_agents.thread_records import build_task_query_thread_changes
+        from storage.thread_records import build_task_query_thread_changes
 
         query_thread_changes = build_task_query_thread_changes(
             team_id=self.identity.team_id,
@@ -2221,7 +2222,7 @@ class TaskManager(
         try:
             # Subtasks have their own admission boundary before history or
             # Plan/Objective side effects can describe them as accepted work.
-            from custom_agents.thread_records import build_subtask_thread_changes
+            from storage.thread_records import build_subtask_thread_changes
 
             subtask_thread_changes = build_subtask_thread_changes(
                 team_id=self.identity.team_id,
@@ -3114,7 +3115,7 @@ def confirm_protocol1_custody(
             if update:
                 info.meta.gateway_context = gw.model_copy(update=update)
     try:
-        from custom_agents.thread_records import build_custody_confirmed_authority_changes
+        from storage.thread_records import build_custody_confirmed_authority_changes
 
         authority_thread_changes = build_custody_confirmed_authority_changes(
             task_id=task_id,
@@ -3141,23 +3142,6 @@ def confirm_protocol1_custody(
     if clear_awaiting and was_awaiting:
         run_task_custody_confirmed_callbacks(task_manager, task_id)
     return True
-
-
-def derive_protocol1_custody_confirmation_from_row(
-    info: Any,
-    custody_row: Any,
-) -> tuple[int, int, dict[str, Any]]:
-    """Derive ``(custody_token, sequence, custody_window)`` from a held-by-self ``team_services_task_custody`` row."""
-    info_token = int(getattr(info, "custody_token", 0) or 0)
-    info_seq = int(getattr(info, "custody_sequence", 0) or 0)
-    row_token = max(1, int(getattr(custody_row, "custody_token", 0) or info_token or 1))
-    row_seq = max(info_seq + 1, int(getattr(custody_row, "custody_sequence", 0) or 0))
-    row_window = dict(
-        getattr(custody_row, "custody_window", None)
-        or getattr(info, "custody_window", None)
-        or {}
-    )
-    return row_token, row_seq, row_window
 
 
 def confirm_protocol1_custody_from_row(

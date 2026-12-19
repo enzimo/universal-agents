@@ -6,11 +6,11 @@ Settings of the saved instance configuration (``instance_config.yaml``):
   days the gateway keeps files people send in any chat app, deleted by its
   cleanup (``assistant_gateway.upload_retention``) from its next run;
 - ``tool_policy.scratch_retention_days``: days files stay in scratch/ folders,
-  deleted by the manager's maintenance run (``custom_agents.scratch_retention``);
+  deleted by the manager's maintenance run (``storage.scratch_retention``);
 - ``tool_policy.output_retention_days``: days saved tool outputs are kept
   (oversized tool results, long tool output offloaded from conversations,
   research results and execution run folders), deleted by the manager's
-  maintenance run (``custom_agents.output_retention``). The manager reads its
+  maintenance run (``custom_agents.saved_output_retention``). The manager reads its
   settings when it starts, so a change to these two applies after the next
   restart;
 - ``retention.*`` (``quiet_scheduled_runs_days``, ``audit_history_days``,

@@ -22,7 +22,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from access_control.folders import DataFolder, FolderIdError, FolderRoots
-from access_control.standard_grants import INTERNET_SET, INTERNET_TOOL_ID
+from access_control.standard_grants import INTERNET_TOOL_ID
+from ua_kernel.agent_constants import INTERNET_SET
 from custom_agents import access_request_runtime, access_runtime, folder_access
 from custom_agents.agent_runtime_state import AgentTurnExecutionState
 from custom_agents.code_access import (

@@ -33,7 +33,6 @@ execution slot.
 from __future__ import annotations
 
 import logging
-import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -806,9 +805,9 @@ async def fail_after_worker_losses(
         limit,
         ",".join(record.holders),
     )
-    from custom_agents import subtask_watchdog_runtime
+    from custom_agents._ports import SUBTASK_WATCHDOG_RUNTIME_PORT
 
-    await subtask_watchdog_runtime._fail_subtask_and_reconcile_parent(
+    await SUBTASK_WATCHDOG_RUNTIME_PORT.require().fail_subtask_and_reconcile_parent(
         agent,
         parent_task_id=record.parent_task_id,
         subtask_info=subtask,
@@ -892,18 +891,6 @@ async def stop_delegated_task(
     return True
 
 
-def register_expired_delegation_hook() -> None:
-    """Register the expired delegated ``task.request`` handler (one-way import into ``protocol1_work``)."""
-
-    from custom_agents.protocol1_work import register_expired_delegation_handler
-
-    register_expired_delegation_handler(end_unpublished_delegation)
-
-
-if "custom_agents.protocol1_work" in sys.modules:
-    register_expired_delegation_hook()
-
-
 __all__ = [
     "NEVER_PUBLISHED_REASON",
     "TASK_ALREADY_ENDED_REASON",
@@ -918,7 +905,6 @@ __all__ = [
     "record_publication",
     "record_publish_sequence",
     "register_delegated_task_endings",
-    "register_expired_delegation_hook",
     "report_held_delegated_tasks",
     "send_task_claim",
     "send_worker_stop",

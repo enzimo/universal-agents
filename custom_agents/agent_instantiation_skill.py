@@ -11,10 +11,10 @@ from pathlib import Path
 from typing import Any
 
 from default_values import AGENT_DEFAULTS
-from custom_agents.default_tools import (
+from access_catalog.default_tools import default_tool_labels
+from ua_kernel.agent_constants import (
     DEFAULT_TOOLS_WITH_AUTHORIZATION,
     DEFAULT_TOOLS_WITHOUT_AUTHORIZATION,
-    default_tool_labels,
 )
 from custom_agents.team_templates import summarize_team_templates
 from ua_kernel.instance_layout import InstanceLayout

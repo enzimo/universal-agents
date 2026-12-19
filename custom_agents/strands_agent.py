@@ -39,7 +39,7 @@ import os
 import re
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from typing import Any, AsyncIterator, Callable, Dict, List, Literal, Mapping, Optional, Tuple, Union
+from typing import Annotated, Any, AsyncIterator, Callable, Dict, List, Literal, Mapping, Optional, Tuple, Union
 
 import randomname
 from default_values import (
@@ -67,19 +67,21 @@ from custom_agents.custody_loss import install_custody_listeners
 from custom_agents.liveness_observation import LivenessObservation, SELF_REFRESH_SECONDS
 from custom_agents.agent_liveness import own_process_identity
 from storage.runtime_custody import DeferredMessageClaim, RuntimeCustodyLost
-from custom_agents.runtime_paths import (
+from runtime_settings.runtime_paths import (
     agent_layout,
     fill_missing_instance_paths,
     infer_instance_root,
 )
 from custom_agents.model_runtime_profile import (
-    MODEL_CAPABILITY_FIELDS,
-    MODEL_TUNING_FIELDS,
     RuntimeLLMProfile,
     runtime_llm_profile_from_agent,
 )
+from ua_kernel.model_request_options import (
+    MODEL_CAPABILITY_FIELDS,
+    MODEL_TUNING_FIELDS,
+)
 from env_secrets import get_env_with_file_fallback
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SkipValidation, TypeAdapter
 from strands import Agent
 from strands.agent.agent_result import AgentResult
 
@@ -116,7 +118,7 @@ from custom_agents.memory_plugins.manager import MemoryPluginManager
 from runtime_settings.governance import MAX_RETENTION_DAYS
 from runtime_settings.memory import MemoryConfig
 from runtime_settings.timed_waits import TimedWaitLimits
-from custom_agents.agent_instructions import MESSAGE_FILL_NAME
+from ua_kernel.agent_constants import MESSAGE_FILL_NAME
 from custom_agents.agent_result_transformers import load_agent_result_transformer
 from custom_agents.agent_state_store import AgentStateStore
 from custom_agents.conversation_runtime import (
@@ -128,7 +130,7 @@ from custom_agents.conversation_summary import (
     build_conversation_summary_generator,
 )
 from custom_agents.memory_review_store import MemoryReviewStore
-from custom_agents.output_retention import SavedOutputRetention
+from custom_agents.saved_output_retention import SavedOutputRetention
 from custom_agents.manager_bootstrap_runtime import resume_manager_data_cleanups, run_manager_bootstrap
 from custom_agents.sdk.strands.skills import (
     is_agent_skills_plugin,
@@ -139,7 +141,7 @@ from custom_agents.skill_catalog_runtime import (
     SkillCatalogRuntimeState,
     repair_agent_skill_catalog,
 )
-from custom_agents.message_routing import (
+from runtime_settings.message_routing import (
     build_outgoing_meta,
     construct_header,
     resolve_outgoing_routing,
@@ -152,7 +154,7 @@ from custom_agents.request_prompt_context import (
 )
 from custom_agents.otel_runtime import configure_strands_otel, current_trace_context
 from custom_agents.runtime_model_switch import probe_strands_model
-from custom_agents.tool_call_limits import (
+from access_catalog.tool_call_limits import (
     ToolCallLimitExceeded,
     collect_recent_strands_tool_transcript,
     compact_debug_preview as _compact_debug_preview,
@@ -236,7 +238,7 @@ from custom_agents.pending_work_runtime import (
     schedule_pending_work,
     start_owned_task,
 )
-from custom_agents.execution_lanes import lane_for_message
+from runtime_hosting.execution_lanes import lane_for_message
 from custom_agents.execution_lanes_runtime import (
     ParallelLanes,
     continue_main_lane,
@@ -250,10 +252,10 @@ from custom_agents import model_failover_runtime
 from custom_agents import delegation_runtime
 from custom_agents import subtask_watchdog_runtime
 from custom_agents import turn_action_outbox_runtime
-from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
-from custom_agents.turn_action_refusal import TurnActionRefused
+from ua_kernel.turn_errors import TurnActionRecoveryScheduled
+from ua_kernel.turn_errors import TurnActionRefused
 from custom_agents.turn_failure_runtime import fail_task_after_turn_error
-from custom_agents.task_wait_limit import MAX_WAITS_PER_TASK
+from ua_kernel.task_wait_limit import MAX_WAITS_PER_TASK
 from custom_agents.task_steering_runtime import (
     resume_interrupted_task_turn,
 )
@@ -261,16 +263,15 @@ from custom_agents.provider_limits import handle_delegated_provider_limit
 from custom_agents.scheduled_runtime import PROVIDER_COOLDOWN_RETRY_MARKER
 from custom_transport.nats_adapter import NatsTransportAdapter
 from custom_transport.unexpected_close import UnexpectedCloseHandler
-from custom_agents.task_runtime_coordinator import (
-    RuntimeBatchInterrupted,
-    TaskRuntimeCoordinator,
-)
+from custom_agents.task_runtime_coordinator import TaskRuntimeCoordinator
+from ua_kernel.task_errors import RuntimeBatchInterrupted
+from ua_kernel.ports.agent_state import ScheduleStoreHandle
 from custom_agents.schedule_store import ScheduleStore, schedule_claim_scope_for_agent
 from custom_agents.structured_llm_messages import (
     TurnAction,
 )
 from custom_agents.task_manager import TaskInfo, TaskManager
-from custom_agents.task_records import task_answer_text
+from storage.task_records import task_answer_text
 from custom_messages.contracts.activity_v1 import TaskActivityEvent
 from custom_messages.contracts.control_v1 import (
     AgentCreationRequest,
@@ -329,8 +330,8 @@ from custom_messages.system_schedules import (
     PROVIDER_OVERLOAD_RETRY_SCHEDULE_NAME_PREFIX,
 )
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
-from custom_tools.comms_tools import TeamComms
-from custom_tools.runtime_context import current_task_work, task_work
+from custom_agents._ports import TOOL_CATALOG_PORT, TURN_CONTEXT_PORT
+from ua_kernel.ports.tool_catalog import TeamCommsHandle
 from custom_agents.strands_parts import StrandsParts, task_strands_messages, turn_strands_agent
 from custom_agents.tool_loading import LoadedTools
 from custom_agents.strands_agent_builder import build_strands_parts
@@ -526,8 +527,9 @@ class UniversalAgent(BaseModel):
     )
 
     # Communication utilities
-    team_comms: TeamComms = Field(
-        default_factory=TeamComms, description="Team communications object"
+    team_comms: Annotated[TeamCommsHandle, SkipValidation] = Field(
+        default_factory=lambda: TOOL_CATALOG_PORT.require().create_team_comms(),
+        description="Team communications object",
     )
 
     # Agent state management
@@ -601,7 +603,7 @@ class UniversalAgent(BaseModel):
         ge=0,
         description=(
             "``tool_policy.scratch_retention_days``: the manager deletes older files from scratch/ folders "
-            "when the internal-improvement maintenance schedule fires (custom_agents.scratch_retention); 0 keeps them."
+            "when the internal-improvement maintenance schedule fires (storage.scratch_retention); 0 keeps them."
         ),
     )
     output_retention_days: int = Field(
@@ -611,7 +613,7 @@ class UniversalAgent(BaseModel):
         description=(
             "``tool_policy.output_retention_days``: the manager deletes saved tool outputs written longer ago "
             "when the internal-improvement maintenance schedule fires, and the tools that read them say an "
-            "output was deleted under this period (custom_agents.output_retention); 0 keeps them."
+            "output was deleted under this period (custom_agents.saved_output_retention); 0 keeps them."
         ),
     )
     row_retention: Dict[str, int] = Field(
@@ -1221,7 +1223,7 @@ class UniversalAgent(BaseModel):
         # pass when that holder lets go (pending_work_runtime).
         self.turn_execution.execution_lanes.on_release = partial(release_lane, self)
         # The team lead receives people's requests: those sent in a parallel
-        # thread get lanes of their own (custom_agents.execution_lanes).
+        # thread get lanes of their own (runtime_hosting.execution_lanes).
         self.task_manager.parallel_lanes_enabled = bool(self.is_team_lead)
 
         self.strands_runtime.configured_model_provider = self.model_provider
@@ -1872,7 +1874,7 @@ class UniversalAgent(BaseModel):
                 logger=self.logger,
                 configuration=lambda: dict(self.runtime_coordinator or {}),
                 # Each drain runs in the execution lane of its root task, and
-                # the handlers take that lane themselves (custom_agents.execution_lanes).
+                # the handlers take that lane themselves (runtime_hosting.execution_lanes).
                 available=lambda: not (self.paused or self.should_exit.is_set()),
                 runtime=self.task_manager.runtime_operations_coordinator,
                 operations_runtime=self.task_manager.operations_runtime,
@@ -2503,7 +2505,7 @@ class UniversalAgent(BaseModel):
             custody_token=custody_token,
         )
 
-    def ensure_schedule_store(self) -> ScheduleStore:
+    def ensure_schedule_store(self) -> ScheduleStoreHandle:
         if self.stores.schedule_store is None:
             self.stores.schedule_store = ScheduleStore(
                 db_path=self.task_manager.db_path,
@@ -3933,7 +3935,7 @@ class UniversalAgent(BaseModel):
         for due_record in due_records:
             if await lane_of(self, due_record.source_task_id) != lane:
                 continue
-            with task_work(due_record.source_task_id):
+            with TURN_CONTEXT_PORT.require().task_work(due_record.source_task_id):
                 if await self._retry_due_turn_action_batch(due_record):
                     return True
         return False
@@ -4043,7 +4045,7 @@ class UniversalAgent(BaseModel):
                 )
             return True
         except TurnActionRefused as refused:
-            # A refused action (a repeated final answer, custom_agents.turn_action_refusal)
+            # A refused action (a repeated final answer, ua_kernel.turn_errors)
             # ends its task here as in a turn: re-raised, it left the task RETRYING
             # with the main slot held, and nobody was told.
             if lease is not None:
@@ -4295,7 +4297,7 @@ class UniversalAgent(BaseModel):
         return self.should_exit
 
     def ensure_nats_transport_adapter(self) -> NatsTransportAdapter:
-        adapter = self.team_comms._ensure_nats_adapter(self.team_id)
+        adapter = self.team_comms.ensure_nats_adapter(self.team_id)
         adapter.team_id = self.team_id or DEFAULT_TEAM_ID
         return adapter
 
@@ -4550,27 +4552,6 @@ class UniversalAgent(BaseModel):
 
     async def connect(self):
         """Connect to NATS/JetStream and consume messages until exit."""
-        from custom_agents.access_request_runtime import register_protocol1_access_decision_hook
-        from custom_agents.control_runtime import register_protocol1_stop_executor_hook
-        from custom_agents.delegated_work_runtime import register_expired_delegation_hook
-        from custom_agents.pool_intake import register_pool_ready_hook
-        from custom_agents.runtime_recovery import (
-            register_post_adoption_hooks,
-            register_protocol1_recovery_hooks,
-        )
-        from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
-        from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
-        from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
-
-        register_protocol1_access_decision_hook()
-        register_protocol1_stop_executor_hook()
-        register_protocol1_steering_hooks()
-        register_protocol1_recovery_hooks()
-        register_post_adoption_hooks(report_restored_work=report_restored_work)
-        register_expired_delegation_hook()
-        register_pool_ready_hook()
-        register_pool_root_finalizer_hook()
-        register_confirmation_timeout_handback_hook()
         await self._connect_nats()
 
     def _assemble_self_status(
@@ -4609,10 +4590,9 @@ class UniversalAgent(BaseModel):
             diagnostic_dict["runtime_repair_anomaly_counts"] = dict(
                 sorted(self._runtime_repair_anomaly_counts.items())
             )
-        if self.strands_runtime.skill_catalog_runtime_state.last_error:
-            diagnostic_dict["skill_catalog_refresh_error"] = (
-                self.strands_runtime.skill_catalog_runtime_state.last_error
-            )
+        skill_catalog_state = self.strands_runtime.skill_catalog_runtime_state
+        if skill_catalog_state is not None and skill_catalog_state.last_error:
+            diagnostic_dict["skill_catalog_refresh_error"] = skill_catalog_state.last_error
         if pressure_snapshot:
             diagnostic_dict["runtime_pressure"] = pressure_snapshot
         if pressure_error:
@@ -4675,7 +4655,7 @@ class UniversalAgent(BaseModel):
 
         if info_type == ControlType.STATUS_REQUEST_FULL:
             diagnostic_dict["current_task_id"] = current_task_id
-            # Several turns may run at once (custom_agents.execution_lanes).
+            # Several turns may run at once (runtime_hosting.execution_lanes).
             diagnostic_dict["running_task_ids"] = running_turn_task_ids(self)
             diagnostic_dict["execution_lanes"] = self.turn_execution.execution_lanes.held_lanes()
             if current_task_status is not None:
@@ -4711,12 +4691,8 @@ class UniversalAgent(BaseModel):
         pressure_snapshot: Dict[str, Any] = {}
         pressure_error: Optional[str] = None
         try:
-            from custom_tools.providers.diagnostics import (
-                build_runtime_pressure_snapshot,
-            )
-
             if current_task_id:
-                pressure_snapshot = build_runtime_pressure_snapshot(
+                pressure_snapshot = TOOL_CATALOG_PORT.require().build_runtime_pressure_snapshot(
                     self, current_task_id
                 )
         except Exception as exc:
@@ -4748,12 +4724,8 @@ class UniversalAgent(BaseModel):
         pressure_snapshot: Dict[str, Any] = {}
         pressure_error: Optional[str] = None
         try:
-            from custom_tools.providers.diagnostics import (
-                build_runtime_pressure_snapshot_async,
-            )
-
             if current_task_id:
-                pressure_snapshot = await build_runtime_pressure_snapshot_async(
+                pressure_snapshot = await TOOL_CATALOG_PORT.require().build_runtime_pressure_snapshot_async(
                     self, current_task_id
                 )
         except Exception as exc:
@@ -5246,7 +5218,7 @@ class UniversalAgent(BaseModel):
             instance_root=self.instance_root,
             is_team_lead=bool(self.is_team_lead),
             max_waits_per_task=MAX_WAITS_PER_TASK,
-            blob_store=getattr(self.protocol1.work_bridge, "_blob_store", None),
+            blob_store=getattr(self.protocol1.work_bridge, "blob_store", None),
         ))
 
     def _transform_turn_result(
@@ -5267,14 +5239,14 @@ class UniversalAgent(BaseModel):
         and the caller's later steps all read their task from it.
         """
         task_id = self._history_task_id_for_content(msg_content)
-        work = current_task_work()
+        work = TURN_CONTEXT_PORT.require().current_task_work()
         if work is None or work.task_id != task_id:
             raise RuntimeError(
                 f"A model turn for task {task_id} was started outside its task's work record "
                 f"(bound: {getattr(work, 'task_id', None)}); wrap its handling in runtime_context.task_work."
             )
         # The turn runs in its task's execution lane; its runner usually holds
-        # it already (custom_agents.execution_lanes). execution_scope announces
+        # it already (runtime_hosting.execution_lanes). execution_scope announces
         # busy once per held lane if the outer holder has not already done so (C25).
         async with self.execution_scope(await lane_of(self, task_id)):
             # A fresh turn must reread guidance whose previous turn ended

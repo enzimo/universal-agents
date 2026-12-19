@@ -27,7 +27,7 @@ Strands' ``HookOrder.SDK_FIRST`` at ``-100``):
   tracking) use ``unwrap_tool_use`` so they observe ``F`` instead of
   ``call_tool``.
 
-Both helpers live in the leaf module ``custom_agents.tool_use_unwrap``, which
+Both helpers live in the leaf module ``access_catalog.tool_use_unwrap``, which
 also checks the shape of every target name: ``call_tool``'s ``name`` is free
 text, so only a name that looks like a tool function name is ever logged,
 shown to the person or stored in task notes.
@@ -62,9 +62,10 @@ from strands.tools.structured_output.structured_output_tool import StructuredOut
 
 from custom_agents.runtime_guardrails import STRUCTURED_OUTPUT_TOOL_NAMES
 from custom_agents.tool_loading import CALL_TOOL_PLUGIN_TOOLS, group_callable_functions, offered
-from custom_agents.tool_presentation import CALL_TOOL_NAME, index_enabled, scripts_enabled, withheld_functions
+from custom_agents.tool_presentation import index_enabled, scripts_enabled, withheld_functions
+from ua_kernel.tool_presentation_names import CALL_TOOL_NAME
 from custom_agents.tool_signatures import append_signature_hint_on_error
-from custom_agents.tool_use_unwrap import (
+from access_catalog.tool_use_unwrap import (
     checked_target_name,
     clear_original_tool_uses,
     discard_original_tool_use,
@@ -137,9 +138,9 @@ def _catalog_function_tool(agent: Any, name: str) -> Any | None:
     from custom_agents.access_runtime import authorization_enabled
 
     if authorization_enabled(getattr(agent, "authorization_config", None)):
-        from custom_tools.tool_lookup import trusted_tools
+        from custom_agents._ports import TOOL_CATALOG_PORT
 
-        return trusted_tools().get(name)
+        return TOOL_CATALOG_PORT.require().trusted_tools().get(name)
     return next((item for item in getattr(agent, "tools", ()) or () if tool_name(item) == name), None)
 
 
@@ -396,7 +397,7 @@ class CallToolHook(HookProvider):
             return target
         agent_id = getattr(self.agent, "id", None)
         if target.startswith("mcp:"):
-            from custom_tools.providers.tool_loading import MCP_LOADS_ON_ITS_OWN
+            from ua_kernel.ports.tool_catalog import MCP_LOADS_ON_ITS_OWN
 
             logger.info(
                 "call_tool refused an MCP server group id. event=call_tool_mcp_refused agent_id=%s target=%s tool_use_id=%s",
@@ -443,12 +444,18 @@ class CallToolHook(HookProvider):
                 tool_use_id or None,
             )
             return fn_name
+        from custom_agents._ports import TOOL_CATALOG_PORT
         from custom_agents.access_runtime import authorization_enabled
         from custom_agents.strands_parts import current_parts
         from custom_agents.tool_index import group_index_text, held_functions
-        from custom_tools.tool_lookup import trusted_tools
 
-        lines = group_index_text(catalog, target, candidates, trusted_tools(), scripts=scripts_enabled(self.agent))
+        lines = group_index_text(
+            catalog,
+            target,
+            candidates,
+            TOOL_CATALOG_PORT.require().trusted_tools(),
+            scripts=scripts_enabled(self.agent),
+        )
         access_note = ""
         parts = current_parts(self.agent)
         sync = getattr(parts, "sync", None) if parts is not None else None
@@ -529,7 +536,7 @@ class CallToolHook(HookProvider):
                 target,
                 tool_use_id or None,
             )
-            from custom_tools.providers.tool_loading import MCP_LOADS_ON_ITS_OWN
+            from ua_kernel.ports.tool_catalog import MCP_LOADS_ON_ITS_OWN
 
             event.cancel_tool = (
                 f"{target} is an MCP server tool and cannot be called through call_tool; call {target} directly. "
@@ -577,7 +584,6 @@ class CallToolHook(HookProvider):
 __all__ = [
     "CALL_TOOL_EXCLUDED_FUNCTIONS",
     "CALL_TOOL_HOOK_ORDER",
-    "CALL_TOOL_NAME",
     "CALL_TOOL_TOOL_LOADING_FORWARDED",
     "CallToolHook",
 ]

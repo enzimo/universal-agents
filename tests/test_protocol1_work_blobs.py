@@ -71,7 +71,7 @@ from custom_transport.protocol1.blobs import (
 )
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
 from custom_transport.protocol1.knowledge_blobs import TeamServicesBlobStore
-from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
+from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.access_repository import AccessRepository
 from storage.blob_index_repository import BlobIndexRepository
@@ -982,8 +982,7 @@ async def test_c57_scheduled_run_blobs_carry_person_and_request_headers_and_dele
     agent_stub = SimpleNamespace(
         id=LEAD_ID,
         team_id=TEAM,
-        protocol1=AgentProtocol1Collaborators(work_bridge=h["agent_bridge"]),
-        _protocol1_default_edge=EDGE_ID,
+        protocol1=AgentProtocol1Collaborators(work_bridge=h["agent_bridge"], default_edge=EDGE_ID),
         task_manager=None,
     )
 
@@ -1168,6 +1167,8 @@ async def test_c58_build_agent_bridge_uses_host_blob_store_and_marshals_across_t
     try:
         chart_file = _alice_workspace_file(h, "two_loop.png", b"\x89PNG\r\n\x1a\ntwo-loop-bytes")
 
+        from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
+
         agent_stub = SimpleNamespace(
             id=LEAD_ID,
             team_id=TEAM,
@@ -1175,6 +1176,7 @@ async def test_c58_build_agent_bridge_uses_host_blob_store_and_marshals_across_t
             logger=logging.getLogger("test.work_blobs.c58"),
             instance_root=str(h["config"].instance_root),
             instance_config_path=str(Path(h["config"].instance_root) / "instance_config.yaml"),
+            protocol1=AgentProtocol1Collaborators(),
             task_manager=SimpleNamespace(
                 db_path=str(tmp_path / "shared.db"),
                 storage_settings=h["storage"],
@@ -1496,7 +1498,6 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
         GatewayThreadGuidanceSettings,
     )
     from assistant_gateway.runtime_ports import SystemGatewayClock
-    from custom_agents import task_steering_runtime
     from custom_agents.protocol1_control_work import (
         DecodedTaskSteer,
         apply_protocol1_task_steer,
@@ -1730,7 +1731,6 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
             sender_is_lead=False,
             expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
         )
-        task_steering_runtime.register_protocol1_steering_hooks()
         await apply_protocol1_task_steer(
             lead,
             task_info=lead.task_manager.get_task_info("task_root_c61"),
@@ -1752,7 +1752,7 @@ async def test_c63_transient_blob_read_errors_wrap_as_blob_error_without_crashin
     import nats.errors
     import nats.js.errors
 
-    from custom_agents.agent_requests import AgentUnreachable
+    from ua_kernel.agent_request_errors import AgentUnreachable
     from custom_agents.conversation_attachments import (
         UPLOAD_UNREADABLE,
         LocatedUpload,

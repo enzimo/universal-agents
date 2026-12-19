@@ -73,7 +73,7 @@ def _fact_key(fact: "ExportedFactV1") -> str:
 def memory_config(config: "GatewayInstanceConfig") -> dict[str, Any]:
     """The memory limits of the team lead, which owns the pinned memory store (``lead_memory_config``)."""
 
-    from runtime_settings.runtime_config import lead_memory_config
+    from config_loader import lead_memory_config
 
     return lead_memory_config(config)
 

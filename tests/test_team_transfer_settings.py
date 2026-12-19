@@ -1241,3 +1241,45 @@ def test_version_32_export_drops_retired_mcp_legacy_sse_and_config_upgrade_retir
                 "mcp": {"legacy_sse": {"enabled": False}},
             }
         )
+
+
+def test_settings_v34_carries_inbox_muted_notice_kinds_and_v33_defaults_empty(
+    tmp_path: Path,
+) -> None:
+    """Settings v34 carries gateway.inbox_muted_notice_kinds; v33 exports default to []."""
+
+    from runtime_settings.instance_config import GatewayInstanceConfig
+
+    class ExportedAsV33(SettingsSection):
+        schema_version = 33
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            records = [SettingV1(path=("heartbeat", "enabled"), value=False)]
+            return SectionExport(records=[record.model_dump(mode="json") for record in records])
+
+    path_v33, _ = _old_instance(tmp_path / "src-v33")
+    target_v33 = tmp_path / "from-v33"
+    plan_v33 = _import(
+        _export(tmp_path / "src-v33", path_v33, ExportedAsV33()),
+        target_v33,
+        dry_run=False,
+    )
+    assert not plan_v33.by_outcome(RecordOutcome.REFUSED)
+    imported_v33 = GatewayInstanceConfig.load(target_v33 / "instance_config.yaml")
+    assert imported_v33.gateway.inbox_muted_notice_kinds == []
+
+    path_v34, cfg_v34 = _old_instance(tmp_path / "src-v34")
+    cfg_v34.gateway.inbox_muted_notice_kinds = ["queued_message_expiring", "storage_usage"]
+    cfg_v34.save(path_v34)
+    target_v34 = tmp_path / "from-v34"
+    plan_v34 = _import(
+        _export(tmp_path / "src-v34", path_v34, SettingsSection()),
+        target_v34,
+        dry_run=False,
+    )
+    assert not plan_v34.by_outcome(RecordOutcome.REFUSED)
+    imported_v34 = GatewayInstanceConfig.load(target_v34 / "instance_config.yaml")
+    assert imported_v34.gateway.inbox_muted_notice_kinds == [
+        "queued_message_expiring",
+        "storage_usage",
+    ]

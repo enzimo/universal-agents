@@ -1,4 +1,4 @@
-"""Trusted cleanup of saved tool outputs (custom_agents.output_retention).
+"""Trusted cleanup of saved tool outputs (custom_agents.saved_output_retention).
 
 Real folders of a temporary instance and a real SQLite task database. Each
 kind is deleted a moment after its retention period and kept a moment before
@@ -22,7 +22,7 @@ from types import SimpleNamespace
 import pytest
 
 from custom_agents.conversation_store import ConversationStore
-from custom_agents.output_retention import (
+from custom_agents.saved_output_retention import (
     GRACE_DAYS,
     OutputKind,
     remove_old_outputs,
@@ -30,7 +30,7 @@ from custom_agents.output_retention import (
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
 from old_file_cleanup import SECONDS_PER_DAY
-from runtime_hosting.builds import BUILD_LOCK_FILENAME
+from ua_kernel.instance_layout import BUILD_LOCK_FILENAME
 from ua_kernel.instance_layout import InstanceLayout
 from storage.config import resolve_storage_settings
 from storage.task_archive_repository import create_task_archive_repository
@@ -388,7 +388,7 @@ def _every_kind(layout: InstanceLayout, store: ConversationStore) -> dict[str, P
 
 
 def _graced(layout: InstanceLayout, store: ConversationStore, moment: float, *, days: int = DAYS):
-    from custom_agents.output_retention import remove_old_outputs_and_record
+    from custom_agents.saved_output_retention import remove_old_outputs_and_record
 
     return remove_old_outputs_and_record(layout, retention_days=days, conversation_records=store, now=moment, notify_grace=lambda result: None)
 
@@ -421,7 +421,7 @@ def test_nothing_is_deleted_during_the_grace_period_and_deletion_starts_after_it
 
 
 def _retention(layout: InstanceLayout, days: int = DAYS):
-    from custom_agents.output_retention import SavedOutputRetention
+    from custom_agents.saved_output_retention import SavedOutputRetention
 
     return SavedOutputRetention.for_layout(layout, days)
 

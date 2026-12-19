@@ -33,7 +33,7 @@ from custom_agents.agent_runtime_state import (
     AgentWorkerPoolState,
 )
 from custom_agents.schedule_store import ScheduleStore
-from custom_agents.timed_waits import (
+from runtime_settings.timed_wait_rules import (
     LONG_WAIT_TOOL_ID,
     LONG_WAIT_TOOL_NAME,
     WAIT_TOOL_ID,

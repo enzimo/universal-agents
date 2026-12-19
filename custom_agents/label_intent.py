@@ -12,13 +12,10 @@ import logging
 import re
 from typing import Any, Mapping, Optional
 
-from custom_agents.work_ledger import (
-    LabelResolutionError,
-    LedgerVisibilityScope,
-    WorkLedger,
-    WorkLedgerLabelRow,
-    parse_label_ref,
-)
+from custom_agents._coordination_ports import WorkLedgerHandle
+from custom_agents._ports import WORK_LEDGER_FACTORY_PORT
+from storage.work_ledger_sql import WorkLedgerLabelRow
+from storage.work_ledger_types import LabelResolutionError, LedgerVisibilityScope, parse_label_ref
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -57,7 +54,7 @@ def is_forbidden_raw_transport_id(raw_ref: str) -> bool:
     return bool(_FORBIDDEN_TRANSPORT_RE.match(cleaned))
 
 
-def work_ledger_for_agent(agent: Any) -> Optional[WorkLedger]:
+def work_ledger_for_agent(agent: Any) -> Optional[WorkLedgerHandle]:
     """Return a ``WorkLedger`` facade for ``agent`` when runtime storage is available."""
 
     tm = getattr(agent, "task_manager", None)
@@ -73,7 +70,7 @@ def work_ledger_for_agent(agent: Any) -> Optional[WorkLedger]:
         or not agent_id.strip()
     ):
         return None
-    return WorkLedger(
+    return WORK_LEDGER_FACTORY_PORT.require().create_work_ledger(
         repository=store,
         team_id=team_id.strip(),
         owner_agent_id=agent_id.strip(),
@@ -88,9 +85,9 @@ def visibility_scope_for_agent(
 ) -> Optional[LedgerVisibilityScope]:
     """Build a fail-closed ``LedgerVisibilityScope`` from verified turn identity (F4, F9)."""
 
-    from access_control.authority_verifier import IdentityRejected
+    from ua_kernel.ports.identity import IdentityRejected
     from custom_agents.access_runtime import verified_person_id
-    from custom_tools.runtime_context import bound_task_id
+    from custom_agents._ports import TURN_CONTEXT_PORT
 
     try:
         person_id = verified_person_id(agent)
@@ -102,7 +99,7 @@ def visibility_scope_for_agent(
             exc,
         )
         person_id = None
-    raw_tid = str(task_id or bound_task_id() or "").strip() or None
+    raw_tid = str(task_id or TURN_CONTEXT_PORT.require().bound_task_id() or "").strip() or None
     if not person_id and not raw_tid:
         return None
     resolved_tid = raw_tid
@@ -162,14 +159,14 @@ def resolve_target_reference(
     are resolved strictly inside ``visibility_scope_for_agent(agent)``.
     """
 
-    from custom_tools.runtime_context import bound_task_id
+    from custom_agents._ports import TURN_CONTEXT_PORT
 
     cleaned = str(raw_ref or "").strip()
     if not cleaned:
         raise LabelIntentError("empty_reference", "Provide a target work label or ID.")
 
     ledger = work_ledger_for_agent(agent)
-    effective_tid = str(current_task_id or bound_task_id() or "").strip() or None
+    effective_tid = str(current_task_id or TURN_CONTEXT_PORT.require().bound_task_id() or "").strip() or None
     scope = visibility_scope_for_agent(agent, task_id=effective_tid)
 
     if is_forbidden_raw_transport_id(cleaned):

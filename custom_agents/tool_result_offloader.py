@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from custom_tools.runtime_context import bound_task_id
+from custom_agents._ports import TURN_CONTEXT_PORT
 import hashlib
 import json
 import logging
@@ -14,7 +14,7 @@ from typing import Any, Dict, Literal, Optional, Union
 
 from strands.hooks import AfterToolCallEvent, HookRegistry
 
-from custom_tools.tool_script_context import in_tool_script
+from custom_agents._ports import TOOL_CALL_SCOPE_PORT
 
 from custom_agents.structured_llm_messages import ModelWorkerTurnDecision
 from custom_agents.token_estimation import count_message_tokens, truncate_to_token_budget
@@ -198,7 +198,7 @@ class TaskAwareWorkspaceStorage:
         """Who a saved result belongs to: the agent, its team and its current task."""
 
         task_manager = getattr(agent, "task_manager", None) or self.task_manager
-        task_id = bound_task_id()
+        task_id = TURN_CONTEXT_PORT.require().bound_task_id()
         task_info = None
         if task_manager is not None and task_id:
             try:
@@ -258,7 +258,7 @@ class TaskAwareToolResultOffloader:
     def _after_tool_call(self, event: AfterToolCallEvent) -> None:
         if not self.config.enabled:
             return
-        if in_tool_script():
+        if TOOL_CALL_SCOPE_PORT.require().in_tool_script():
             # The result goes to the tool script, not the model; the script's
             # own result is offloaded like any other (custom_tools.tool_script_context).
             return

@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import Any
 from custom_agents.sdk.strands.skills import list_agent_skill_names
 from custom_agents.strands_parts import turn_strands_agent
 
-if TYPE_CHECKING:
-    from custom_agents.strands_agent import UniversalAgent
 
 
-def missing_objective_work_skills(agent: "UniversalAgent") -> list[str]:
+def missing_objective_work_skills(agent: Any) -> list[str]:
     required_skills = {
         name.casefold(): name
         for name in agent.task_manager.objective_work_config.required_skills

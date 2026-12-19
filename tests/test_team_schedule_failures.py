@@ -12,7 +12,7 @@ import pytest
 
 from assistant_gateway.application.commands.manager_control import ManagerControlCommandRequest
 from assistant_gateway.application.schedule_management import ScheduleControlRefused
-from assistant_gateway.application.team_commands import TeamServicesUnavailable
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from runtime_settings.instance_config import GatewayInstanceConfig
 from access_control.people_directory import PeopleDirectory
 from custom_messages.wire.sizes import REPLY_BODY_MAX_BYTES, encoded_size

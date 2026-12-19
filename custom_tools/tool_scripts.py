@@ -43,7 +43,7 @@ async def run_tool_script(code: str, tool_context: ToolContext) -> dict[str, Any
     """
 
     from custom_agents.tool_script_runtime import TOOL_SCRIPT_NAME, ScriptRefused, run_script
-    from custom_agents.tool_use_unwrap import original_tool_use_for
+    from access_catalog.tool_use_unwrap import original_tool_use_for
 
     with tracked_tool_call(tool_context, TOOL_SCRIPT_NAME) as tool_stop:
         if tool_stop is not None and tool_stop.is_requested():

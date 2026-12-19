@@ -14,7 +14,7 @@ following links
 send a control file to a person.
 
 The copy lives where the person's files live, so trusted maintenance deletes
-it with the rest of ``scratch/`` (``custom_agents.scratch_retention``). Agents'
+it with the rest of ``scratch/`` (``storage.scratch_retention``). Agents'
 code can write that folder too, so the copy is not trusted as it stands: every
 reader (chat channels, the adapter host, the web transcript download) reads it
 through ``StagedAttachmentReader``, which opens it below its folder without

@@ -57,17 +57,15 @@ from custom_messages.enums import ProgressState
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.models import TaskResultBody
+from storage.task_records import ReworkMarker
 from custom_transport.protocol1.blobs import BlobError, BlobOwner, sha256_unpadded
 from custom_transport.protocol1.knowledge_blobs import BlobStore
 from custom_transport.protocol1.live import utc_now
 from custom_transport.protocol1.work_blobs import store_checkpoint_blob
-from default_values import (
-    AGENT_DEFAULTS,
-    MAX_CHECKPOINT_INTERVAL_SECONDS,
-    MAX_UNREACHABLE_OVERDUE_SECONDS,
-    MIN_CHECKPOINT_INTERVAL_SECONDS,
-    MIN_UNREACHABLE_OVERDUE_SECONDS,
-    VALID_CUTOFF_DEADLINE_ACTIONS,
+from default_values import VALID_CUTOFF_DEADLINE_ACTIONS
+from runtime_settings.cutoff_waiting_rules import (
+    resolve_checkpoint_interval_seconds,
+    resolve_cutoff_deadline_action,
 )
 from storage.work_ledger_sql import (
     WorkLedgerChanges,
@@ -83,11 +81,6 @@ _VALID_HELD_STATES = frozenset({"held", "outcome_unknown", "sent", "completed"})
 _PROTECTED_HELD_STATES = frozenset({"held", "outcome_unknown"})
 _NOTE_TEXT_MAX = 4000
 CUTOFF_DISCONNECT_GRACE_SECONDS = 30  # 3 host-record intervals (10s) so short NATS reconnect blips never fire cut-off deadlines (C32)
-
-CUSTODY_WINDOW_EXPIRED_HOLD_NOTE = (
-    "This host's custody window has expired while cut off. Outward and irreversible "
-    "actions are held until reconnection confirms custody; local workspace work may continue."
-)
 
 EVENT_ASSUMPTION_RECORDED = "assumption_recorded"
 EVENT_ASSUMPTION_REWORK_MARKED = "assumption_rework_marked"
@@ -184,67 +177,6 @@ def _upsert_held_action_preserving_protected(
         aid,
     )
     return items
-
-
-def resolve_cutoff_waiting_settings(agent: Any) -> tuple[int, int, str]:
-    """Resolve ``(unreachable_overdue_seconds, checkpoint_interval_seconds, cutoff_deadline_action)`` from ``agent``.
-
-    Single canonical resolver used by both ``subtask_watchdog_runtime`` and
-    ``pending_report_runtime`` so ``UniversalAgent`` fields and config/settings dicts agree.
-    """
-
-    overdue: Optional[int] = None
-    checkpoint: Optional[int] = None
-    action: Optional[str] = None
-    if agent is not None:
-        sources = (
-            agent,
-            getattr(agent, "config", None),
-            getattr(agent, "agent_settings", None),
-            getattr(agent, "team_settings", None),
-            getattr(agent, "team_config", None),
-            getattr(agent, "runtime_settings", None),
-        )
-        for source in sources:
-            if source is None:
-                continue
-            if isinstance(source, Mapping):
-                raw_o = source.get("unreachable_overdue_seconds")
-                raw_c = source.get("checkpoint_interval_seconds")
-                raw_a = source.get("cutoff_deadline_action")
-            else:
-                raw_o = getattr(source, "unreachable_overdue_seconds", None)
-                raw_c = getattr(source, "checkpoint_interval_seconds", None)
-                raw_a = getattr(source, "cutoff_deadline_action", None)
-            if overdue is None and isinstance(raw_o, int) and not isinstance(raw_o, bool) and raw_o > 0:
-                overdue = max(MIN_UNREACHABLE_OVERDUE_SECONDS, min(int(raw_o), MAX_UNREACHABLE_OVERDUE_SECONDS))
-            if checkpoint is None and isinstance(raw_c, int) and not isinstance(raw_c, bool) and raw_c > 0:
-                checkpoint = max(MIN_CHECKPOINT_INTERVAL_SECONDS, min(int(raw_c), MAX_CHECKPOINT_INTERVAL_SECONDS))
-            if action is None and isinstance(raw_a, str) and raw_a.strip() in VALID_CUTOFF_DEADLINE_ACTIONS:
-                action = raw_a.strip()
-            if overdue is not None and checkpoint is not None and action is not None:
-                break
-    return (
-        overdue if overdue is not None else int(AGENT_DEFAULTS.unreachable_overdue_seconds.value),
-        checkpoint if checkpoint is not None else int(AGENT_DEFAULTS.checkpoint_interval_seconds.value),
-        action if action is not None else str(AGENT_DEFAULTS.cutoff_deadline_action.value),
-    )
-
-
-def resolve_checkpoint_interval_seconds(agent: Any, override: Optional[int] = None) -> int:
-    """Resolve ``checkpoint_interval_seconds`` clamped to ``[MIN, MAX_CHECKPOINT_INTERVAL_SECONDS]`` (<= 5m)."""
-
-    if isinstance(override, int) and not isinstance(override, bool):
-        return max(MIN_CHECKPOINT_INTERVAL_SECONDS, min(MAX_CHECKPOINT_INTERVAL_SECONDS, int(override)))
-    return resolve_cutoff_waiting_settings(agent)[1]
-
-
-def resolve_cutoff_deadline_action(agent: Any, override: Optional[str] = None) -> str:
-    """Resolve the team default ``cutoff_deadline_action`` (``partial_result`` | ``continue`` | ``stop``)."""
-
-    if isinstance(override, str) and override.strip() in VALID_CUTOFF_DEADLINE_ACTIONS:
-        return override.strip()
-    return resolve_cutoff_waiting_settings(agent)[2]
 
 
 def is_custody_window_expired(
@@ -359,18 +291,6 @@ def is_agent_host_cut_off(
     if task_id and is_task_custody_window_expired(agent, task_id, now=moment):
         return True
     return False
-
-
-@dataclass(frozen=True)
-class ReworkMarker:
-    """Dependent parts of a task marked for rework when an assumption is corrected (11A.10)."""
-
-    assumption_id: str
-    affects: tuple[str, ...]
-    correction_text: str
-    marked_at: str
-    steer_id: Optional[str] = None
-    resolved: bool = False
 
 
 @dataclass(frozen=True)
@@ -1628,7 +1548,7 @@ async def run_holder_cutoff_pass(
     clock_fn = getattr(agent, "_clock", None)
     moment = _utc(now) if now is not None else _utc(clock_fn() if callable(clock_fn) else utc_now())
     interval = resolve_checkpoint_interval_seconds(agent)
-    blobs = getattr(bridge, "_blob_store", None)
+    blobs = getattr(bridge, "blob_store", None)
     open_tasks = runtime.ledger.list_tasks(open_only=True)
 
     for task in open_tasks:
@@ -1854,7 +1774,6 @@ async def _finalize_cutoff_deadline_stop(
 
 
 __all__ = [
-    "CUSTODY_WINDOW_EXPIRED_HOLD_NOTE",
     "CUTOFF_DISCONNECT_GRACE_SECONDS",
     "DeadlineEvaluationResult",
     "EVENT_ASSUMPTION_RECORDED",
@@ -1867,7 +1786,6 @@ __all__ = [
     "OwedOutput",
     "PendingReportRuntime",
     "PendingReportSnapshot",
-    "ReworkMarker",
     "get_pending_report_runtime",
     "is_agent_host_cut_off",
     "is_custody_window_expired",
@@ -1875,8 +1793,5 @@ __all__ = [
     "mark_steering_corrected_assumptions",
     "reconcile_task_in_flight_on_recovery",
     "normalize_action_id",
-    "resolve_checkpoint_interval_seconds",
-    "resolve_cutoff_deadline_action",
-    "resolve_cutoff_waiting_settings",
     "run_holder_cutoff_pass",
 ]

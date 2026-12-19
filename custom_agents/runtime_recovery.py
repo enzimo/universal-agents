@@ -14,9 +14,10 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 from functools import partial
-from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence
 
-from custom_agents.agent_liveness import LivenessPurpose, gone_owner_ids, parse_utc
+from custom_agents.agent_liveness import LivenessPurpose, gone_owner_ids
+from runtime_settings.timed_wait_rules import parse_utc
 from custom_agents.agent_runtime_state import parse_iso_timestamp
 from custom_agents.orphaned_subtasks import stop_left_out_delegations
 from custom_agents.stable_agent_identity import is_restarting_active_stable_agent
@@ -24,28 +25,14 @@ from custom_agents.task_human_interaction_blockers import (
     clear_answer_marks,
     has_pending_human_interaction,
 )
-from custom_agents.task_records import TaskInfo
-from custom_agents.task_terminalization_runtime import (
-    custody_coordinator_for_agent as _custody_coordinator,
-    failure_reply_in_flight,
-    finish_terminal_task_without_reply,
-    finish_unarchived_terminal_tasks,
-    has_terminalization_record,
-    is_terminal_requester_notified,
-    lookup_durable_cancellation,
-    mark_requester_notified_best_effort,
-    run_fail_task,
-    valid_custody_token,
-)
+from storage.task_records import TaskInfo
+from custom_agents.task_terminalization_runtime import custody_coordinator_for_agent as _custody_coordinator, failure_reply_in_flight, finish_terminal_task_without_reply, finish_unarchived_terminal_tasks, has_terminalization_record, is_terminal_requester_notified, lookup_durable_cancellation, mark_requester_notified_best_effort, run_fail_task
+from storage.team_custody_rules import valid_custody_token
 from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.enums import ProgressState, TaskHistoryImportance, TaskHistoryType, TaskQueryDecision
 from storage.runtime_custody import CustodyStore, RuntimeRecoveryConflict
-from storage.team_custody_repository import (
-    STATE_CLAIMED,
-    STATE_HANDED_BACK,
-    STATE_QUEUED,
-)
+from storage.team_custody_fsm import STATE_CLAIMED, STATE_HANDED_BACK, STATE_QUEUED
 
 _TERMINAL_PROGRESS_STATES = frozenset(
     {
@@ -484,20 +471,6 @@ def pending_takeover_source_owners(agent: Any) -> frozenset[str]:
     return frozenset()
 
 
-_REPORT_RESTORED_WORK_HOOK: Optional[Callable[[Any], Any]] = None
-
-
-def register_post_adoption_hooks(
-    *,
-    report_restored_work: Optional[Callable[[Any], Any]] = None,
-) -> None:
-    """Register post-adoption hooks without introducing module import cycles (C35, C36, C45)."""
-
-    global _REPORT_RESTORED_WORK_HOOK
-    if report_restored_work is not None:
-        _REPORT_RESTORED_WORK_HOOK = report_restored_work
-
-
 def _trigger_gone_lead_protocol1_drains(
     agent: Any,
     *,
@@ -850,7 +823,7 @@ async def _replay_deferred_takeover_messages(agent: Any, task_id: str) -> None:
             info = await agent.task_manager.operations_runtime.run(agent.task_manager.get_task_info, task_id)
             if info is not None:
                 from custom_agents.protocol1_control_work import apply_protocol1_task_steer
-                from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused
+                from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused
 
                 blob_store = getattr(agent, "_protocol1_blob_store", None) or getattr(bridge, "blob_store", None)
                 for buffered_steer in early_steers:
@@ -1276,9 +1249,11 @@ async def adopt_approved_protocol1_task(
         # C35b: Replay any non-durable guidance / early steers that arrived before adoption committed.
         await _replay_deferred_takeover_messages(agent, task_id)
         # C35c / C45(4): Run departed-targets check only for tasks adopted after start; log hook failures.
-        if adopted_now and callable(_REPORT_RESTORED_WORK_HOOK):
+        if adopted_now:
             try:
-                _REPORT_RESTORED_WORK_HOOK(agent)
+                from custom_agents._ports import PROTOCOL1_WORK_HOOKS_PORT
+
+                PROTOCOL1_WORK_HOOKS_PORT.require().report_restored_work(agent)
             except Exception as exc:  # noqa: BLE001 - best-effort departed-target check
                 agent.logger.warning(
                     "Post-adoption departed-target check failed. "
@@ -2100,10 +2075,10 @@ async def _resume_ended_setup_runs(agent: Any) -> None:
     another message contract, which takes no gone agent's work over, resumes
     only its own.
     """
-    from custom_agents.tool_setup_run_runtime import resume_ended_setup_runs
+    from custom_agents._ports import TOOL_SETUP_RUN_PORT
 
     try:
-        await resume_ended_setup_runs(agent, at_start=True)
+        await TOOL_SETUP_RUN_PORT.require().resume_ended_setup_runs(agent, at_start=True)
     except Exception:
         agent.logger.exception(
             "Could not resume tasks whose setup run ended during the restart. "
@@ -2138,17 +2113,3 @@ async def _resume_due_timed_waits(agent: Any) -> None:
             "event=shared_work_wait_recovery_failed agent_id=%s",
             agent.id,
         )
-
-
-def register_protocol1_recovery_hooks() -> None:
-    """Register recovery callbacks on ``protocol1_work`` without an import cycle (C36, C44, C45)."""
-
-    from custom_agents.protocol1_work import register_protocol1_recovery_handlers
-
-    register_protocol1_recovery_handlers(
-        fail_stale_after_confirm=fail_stale_task_after_custody_confirmed,
-        adopt_approved_takeover=adopt_approved_protocol1_task,
-        on_takeover_settled=handle_takeover_settled,
-        on_adopted_task_gone=handle_adopted_task_gone,
-        on_adopted_task_draining=handle_adopted_task_draining,
-    )

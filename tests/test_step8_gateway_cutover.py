@@ -22,7 +22,8 @@ import pytest
 from assistant_gateway.application.identity_service import ResolvedGatewayUser
 from assistant_gateway.application.operational_control import GatewayStopControlRequest
 from assistant_gateway.application.task_progress import GatewayTaskProgressRequest
-from assistant_gateway.application.team_commands import TeamCommandRefused, TeamServicesUnavailable
+from assistant_gateway.application.team_commands import TeamCommandRefused
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from runtime_settings.instance_config import GatewayInstanceConfig
 from ua_kernel.gateway_domain.request_state import RUN_STATE_RUNNING
 from assistant_gateway.gateway import UserGateway
@@ -34,7 +35,8 @@ from custom_messages.wire.frame import Receiver, sign_frame, verify_frame
 from custom_transport.protocol1.authority_tokens import command_token
 from custom_transport.protocol1.live import build_frame
 from storage.person_departure_repository import PersonDepartureLockTimeout, PersonDepartureRepository
-from storage.team_custody_repository import STATE_QUEUED, TeamCustodyRepository
+from storage.team_custody_fsm import STATE_QUEUED
+from storage.team_custody_repository import TeamCustodyRepository
 from team_services.person_steering import PersonSteeringService
 from team_services.tasks import TaskOperations
 from tests.protocol1_work_support import attach_gateway_protocol1_work

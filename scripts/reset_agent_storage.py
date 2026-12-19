@@ -202,7 +202,14 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _prepare_operator_script_process() -> None:
+    from runtime_wiring import wire_operator_script_ports
+
+    wire_operator_script_ports()
+
+
 def main() -> int:
+    _prepare_operator_script_process()
     parser = _build_parser()
     args = parser.parse_args()
 

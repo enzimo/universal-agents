@@ -48,12 +48,12 @@ from custom_agents.work_ledger import (
     LABEL_KIND_QUESTION,
     LABEL_KIND_REPORT,
     LABEL_KIND_SUBTASK,
-    LedgerVisibilityScope,
     WorkLedger,
     WorkLedgerChanges,
     WorkLedgerEventAppend,
     WorkLedgerWaitUpsert,
 )
+from storage.work_ledger_types import LedgerVisibilityScope
 from custom_agents.work_ledger_digest import (
     MAX_DIGEST_CHARS,
     build_work_ledger_digest,
@@ -1333,7 +1333,7 @@ async def test_c37_turn_action_delegate_attachment_a1_resolution_and_no_auto_ret
 
     # 3. _schedule_turn_action_recovery skips automatic_retry for LabelIntentError, routes
     # directly into model_recovery, and includes valid_labels in failure_report!
-    from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
+    from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 
     marked_statuses: list[str] = []
     marked_recoverabilities: list[str] = []
@@ -1459,7 +1459,7 @@ def test_f4_f6_f9_lead_task_query_child_scope_inbound_q_label_and_resumed_reques
     4) query_scoped_ledger_events_on_conn enforces filter_scope even when task_id is specified.
     """
 
-    from access_control.authority_verifier import IdentityRejected
+    from ua_kernel.ports.identity import IdentityRejected
     from custom_agents.work_ledger_effects import build_ledger_effect_changes
     from storage.work_ledger_sql import WorkLedgerEventAppend
 

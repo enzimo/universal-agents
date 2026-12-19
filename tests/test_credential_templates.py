@@ -7,7 +7,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from ua_kernel import safe_open
 from secure_tool_broker import credential_catalog
-from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_templates import (
     load_credential_templates,
     render_credential_template_request,

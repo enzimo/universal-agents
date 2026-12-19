@@ -10,7 +10,6 @@ never credentials or page addresses.
 
 from __future__ import annotations
 
-import sqlite3
 from typing import Any
 
 from pydantic import ValidationError
@@ -23,10 +22,8 @@ from custom_messages.records.tool_setup_runs import (
 )
 from custom_messages.contracts.access_workflow_v2 import utc_now
 from storage.config import StorageSettings
-from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
+from storage.repository_base import DualBackendStore
 from storage.schema_setup import begin_schema_setup
-from storage.sql_dialect import POSTGRES, SQLITE
-from storage.sqlite_connection import connect_sqlite
 
 RUN_TABLE = "tool_setup_runs"
 
@@ -55,13 +52,12 @@ def _parse_row(payload_json: str, *, run_id: str | None = None, task_id: str | N
         ) from exc
 
 
-class ToolSetupRunRepository:
+class ToolSetupRunRepository(DualBackendStore):
     def __init__(self, settings: StorageSettings) -> None:
-        self.settings = settings
-        self.dialect = POSTGRES if settings.postgres_dsn else SQLITE
-        if not settings.postgres_dsn and not settings.sqlite_path:
-            raise ValueError("Tool setup runs need SQLite or PostgreSQL.")
-        ensure_storage_parent_dir(settings.sqlite_path)
+        self._init_storage(
+            settings,
+            missing_storage_message="Tool setup runs need SQLite or PostgreSQL.",
+        )
         with self._connect() as conn:
             begin_schema_setup(conn, __name__)
             conn.execute(f"""CREATE TABLE IF NOT EXISTS {RUN_TABLE} (
@@ -76,11 +72,6 @@ class ToolSetupRunRepository:
             conn.execute(f"CREATE INDEX IF NOT EXISTS tool_setup_runs_task ON {RUN_TABLE}(team_id, task_id)")
             conn.execute(f"CREATE INDEX IF NOT EXISTS tool_setup_runs_status ON {RUN_TABLE}(team_id, status)")
             conn.commit()
-
-    def _connect(self) -> Any:
-        if self.settings.postgres_dsn:
-            return connect_postgres(self.settings.postgres_dsn)
-        return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row)
 
     def get(self, run_id: str) -> ToolSetupRunV1 | None:
         with self._connect() as conn:

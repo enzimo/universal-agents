@@ -25,9 +25,9 @@ from secure_tool_broker.credential_catalog import (
 )
 from secure_tool_broker.credential_catalog_store import (
     CredentialCatalogStore,
-    CredentialOwnerScope,
     resolve_catalog_db_path,
 )
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_diagnostics import (
     CREDENTIAL_VALUE_UNAVAILABLE,
     credential_resolution_failure,

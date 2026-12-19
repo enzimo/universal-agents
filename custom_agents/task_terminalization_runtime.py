@@ -29,25 +29,18 @@ from custom_agents.custody_loss import custody_moved
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.task_manager_terminalization import (
     MIN_SPACED_RETRY_INTERVAL_SECONDS,
-    TerminalizationOutcome,
     _elapsed_seconds,
     saved_as_terminal,
     spaced_retry_anchor,
 )
+from storage.task_records import TerminalizationOutcome
+from storage.team_custody_rules import valid_custody_token
 from custom_messages.contracts.runtime_snapshot_v3 import TERMINALIZED_TASK_STATES
 from custom_messages.enums import ProgressState
 from storage.runtime_custody import RuntimeCustodyLost
-from storage.team_custody_repository import STATE_CLAIMED, STATE_HANDED_BACK
+from storage.team_custody_fsm import STATE_CLAIMED, STATE_HANDED_BACK
 
 logger = logging.getLogger(__name__)
-
-
-def valid_custody_token(task_info: Any) -> int | None:
-    """Return a positive integer Protocol 1 custody token from ``task_info``, or ``None``."""
-    raw = getattr(task_info, "custody_token", None)
-    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
-        return raw
-    return None
 
 
 def custody_coordinator_for_agent(agent: Any) -> Any:
@@ -115,13 +108,18 @@ async def lookup_durable_cancellation(
         return None
 
 
-def _in_flight_failure_replies(agent: Any) -> frozenset[str]:
+def in_flight_failure_replies(agent: Any) -> frozenset[str]:
+    """Return task ids currently inside a ``failure_reply_in_flight`` guard on ``agent``."""
+
     in_flight = getattr(agent, "_in_flight_failure_reply_task_ids", None)
     if isinstance(in_flight, dict):
         return frozenset(tid for tid, count in in_flight.items() if count > 0)
     if isinstance(in_flight, set):
         return frozenset(in_flight)
     return frozenset()
+
+
+_in_flight_failure_replies = in_flight_failure_replies
 
 
 @contextmanager
@@ -1222,7 +1220,8 @@ async def _notify_single_cancelled_candidate(
             type(exc).__name__,
         )
         return False
-    control_coord = getattr(agent, "_protocol1_control_coordinator", None)
+    protocol1 = getattr(agent, "protocol1", None)
+    control_coord = getattr(protocol1, "control_coordinator", None) if protocol1 is not None else None
     if control_coord is not None and callable(getattr(control_coord, "record_task_stopped", None)):
         control_coord.record_task_stopped(task_id, response_sent=True)
     await mark_requester_notified_best_effort(
@@ -1572,7 +1571,6 @@ async def handle_terminal_reply_task_closed(
 
 
 __all__ = [
-    "TerminalizationOutcome",
     "custody_coordinator_for_agent",
     "failure_reply_in_flight",
     "finish_terminal_task_after_custody_confirmed",
@@ -1591,5 +1589,4 @@ __all__ = [
     "saved_as_terminal",
     "seconds_until_next_terminalization_retry",
     "terminalized_despite_error",
-    "valid_custody_token",
 ]

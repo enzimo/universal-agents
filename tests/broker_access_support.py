@@ -550,9 +550,9 @@ def store_account_link(
     from secure_tool_broker.credential_catalog import CatalogCredential
     from secure_tool_broker.credential_catalog_store import (
         CredentialCatalogStore,
-        CredentialOwnerScope,
         resolve_catalog_db_path,
     )
+    from ua_kernel.credential_scopes import CredentialOwnerScope
 
     built = account_link(tool_id, credential_key, **kwargs)
     if ensure_catalog_entry and os.getenv("SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH"):

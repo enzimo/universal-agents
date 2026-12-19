@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -37,6 +37,7 @@ from storage.postgres_connection import (
     connect_postgres,
     ensure_storage_parent_dir,
 )
+from storage.row_codecs import as_utc as _utc, iso_utc_fixed as _iso_utc
 from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.sqlite_connection import connect_sqlite
@@ -106,16 +107,6 @@ class ReplayAdmission:
             admitted_at_utc=now_utc,
             keep_until_utc=keep_until,
         )
-
-
-def _utc(moment: datetime) -> datetime:
-    if moment.tzinfo is None:
-        return moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc)
-
-
-def _iso_utc(moment: datetime) -> str:
-    return _utc(moment).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def ensure_replay_ledger_table(conn: Any, dialect: SqlDialect) -> None:

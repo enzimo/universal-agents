@@ -2,7 +2,7 @@
 
 The task manager has one main execution slot (``current_in_progress_task_id``);
 a request sent in a parallel thread runs in a lane of its own instead
-(``custom_agents.execution_lanes``). A task claims its slot by moving to
+(``runtime_hosting.execution_lanes``). A task claims its slot by moving to
 IN_PROGRESS just before its model turn runs,
 and gives it back when the turn's result moves it on (completed, waiting,
 failed). Every path that runs a turn must therefore also handle a failed
@@ -40,31 +40,26 @@ from typing import Any
 from strands.types.exceptions import EventLoopException, MaxTokensReachedException
 
 from custom_agents.strands_parts import task_strands_messages
-from custom_agents.custody_loss import custody_moved
-from custom_agents.task_terminalization_runtime import (
-    failure_reply_in_flight,
-    mark_requester_notified_best_effort,
-    mark_turn_finalized_best_effort,
-    run_fail_task,
-    valid_custody_token,
-)
-from custom_agents.conversation_runtime import finalize_conversation_turn
+from custom_agents._ports import CUSTODY_LOSS_PORT, RUNTIME_RECOVERY_PORT
+from custom_agents._ports import TASK_FAILURE_REPLY_PORT, TASK_TERMINALIZATION_PORT
+from storage.team_custody_rules import valid_custody_token
+from custom_agents._ports import CONVERSATION_FINALIZE_PORT
 from custom_agents.model_failover_runtime import ProviderFailoverRequeued
-from custom_agents.model_keys import ModelKeyError, tell_administrators_about_key_problem
-from custom_agents.pending_work_runtime import schedule_pending_work
-from custom_agents.objective_work_completion import ObjectiveWorkCompletionError
-from custom_agents.provider_error_runtime import (
+from custom_agents.model_keys import tell_administrators_about_key_problem
+from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
+from custom_messages.contracts.objective_errors import ObjectiveWorkCompletionError
+from ua_kernel.provider_errors import (
+    ModelKeyError,
     ProviderConnectivityError,
     ProviderTimeoutError,
     iter_exception_chain,
 )
 from custom_agents.provider_limits import ProviderLimitExhausted
-from custom_agents.runtime_recovery import fail_recovered_executing_task
-from custom_agents.task_wait_limit import TaskWaitLimitReached
-from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
-from custom_agents.turn_action_refusal import TurnActionRefused
+from ua_kernel.task_wait_limit import TaskWaitLimitReached
+from ua_kernel.turn_errors import TurnActionRecoveryScheduled
+from ua_kernel.turn_errors import TurnActionRefused
 from custom_messages.enums import ProgressState
-from custom_agents.execution_lanes import executing_parallel_task_ids, lane_for_task
+from runtime_hosting.execution_lanes import executing_parallel_task_ids, lane_for_task
 from runtime_hosting.agent_execution import MAIN_LANE
 
 MODEL_OUTPUT_LIMIT_MESSAGE = (
@@ -164,7 +159,7 @@ def _log_turn_failure(agent: Any, task_id: str, error: Exception) -> None:
             agent.id, task_id, error.waits, error.limit,
         )
     elif isinstance(error, TurnActionRefused):
-        # The refusing code logged its own event with its ids (custom_agents.turn_action_refusal).
+        # The refusing code logged its own event with its ids (ua_kernel.turn_errors).
         logger.warning(
             "[%s] A refused action ended its task. event=turn_action_refused task_id=%s error_type=%s outcome=failed",
             agent.id, task_id, type(error).__name__,
@@ -207,7 +202,7 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
     failed or answered here: its new owner runs it and answers.
     """
 
-    if custody_moved(agent, task_id, error):
+    if CUSTODY_LOSS_PORT.require().custody_moved(agent, task_id, error):
         _log_custody_moved(agent, task_id, error)
         return
     _log_turn_failure(agent, task_id, error)
@@ -224,8 +219,8 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
             task_info.task = task_info.task.model_copy(update={"failure": error.failure})
 
         await agent.task_manager.operations_runtime.run(_record_provider_failure)
-    with failure_reply_in_flight(agent, task_id):
-        outcome = await run_fail_task(
+    with TASK_FAILURE_REPLY_PORT.require().failure_reply_in_flight(agent, task_id):
+        outcome = await TASK_TERMINALIZATION_PORT.require().run_fail_task(
             agent,
             task_id,
             runtime_error,
@@ -237,7 +232,7 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
             # Either another agent took the task over or it was already terminalized
             # concurrently (e.g. cancelled/completed): do not finalize or reply twice.
             return
-        await finalize_conversation_turn(
+        await CONVERSATION_FINALIZE_PORT.require().finalize_conversation_turn(
             conversation_store=agent.stores.conversation_store,
             conversation_compactor=agent.stores.conversation_compactor,
             conversation_artifact_offloader=agent.stores.conversation_artifact_offloader,
@@ -252,7 +247,7 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
             summary_generator=agent.stores.conversation_summary_generator,
         )
         await agent.notify_context_after_turn(task_info=task_info, task_status=ProgressState.FAILED.value)
-        await mark_turn_finalized_best_effort(
+        await TASK_FAILURE_REPLY_PORT.require().mark_turn_finalized_best_effort(
             agent,
             agent.task_manager,
             task_id,
@@ -262,7 +257,7 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
         await agent.send_task_error_response(
             failed_task, task_info.header, task_info.meta, runtime_error, custody_token=resolved_token
         )
-        await mark_requester_notified_best_effort(
+        await TASK_FAILURE_REPLY_PORT.require().mark_requester_notified_best_effort(
             agent,
             agent.task_manager,
             task_id,
@@ -308,7 +303,7 @@ async def release_orphaned_execution_slot(agent: Any) -> bool:
         task_id,
         holder.state.value,
     )
-    await fail_recovered_executing_task(
+    await RUNTIME_RECOVERY_PORT.require().fail_recovered_executing_task(
         agent,
         holder,
         now_ts=datetime.now(timezone.utc).isoformat(),
@@ -337,7 +332,7 @@ async def release_orphaned_slot_when_idle(agent: Any) -> bool:
     released = await release_orphaned_parallel_tasks(agent) or released
     if released:
         # Queued work starts now, not when unrelated traffic next wakes the drain.
-        schedule_pending_work(agent)
+        PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
     return released
 
 
@@ -351,7 +346,7 @@ async def release_orphaned_parallel_tasks(agent: Any) -> bool:
 
     lanes = agent.turn_execution.execution_lanes
     manager = agent.task_manager
-    # Only the team lead opens parallel lanes (custom_agents.execution_lanes).
+    # Only the team lead opens parallel lanes (runtime_hosting.execution_lanes).
     if lanes is None or getattr(agent, "paused", False) or not getattr(manager, "parallel_lanes_enabled", False):
         return False
     released = False
@@ -370,7 +365,7 @@ async def release_orphaned_parallel_tasks(agent: Any) -> bool:
                 task_id,
                 lane,
             )
-            await fail_recovered_executing_task(
+            await RUNTIME_RECOVERY_PORT.require().fail_recovered_executing_task(
                 agent,
                 holder,
                 now_ts=datetime.now(timezone.utc).isoformat(),
@@ -387,7 +382,6 @@ __all__ = [
     "MODEL_OUTPUT_LIMIT_MESSAGE",
     "ORPHANED_SLOT_MESSAGE",
     "TURN_HANDED_OFF",
-    "TaskWaitLimitReached",
     "UnroutableTaskInterruptError",
     "fail_task_after_turn_error",
     "release_orphaned_execution_slot",

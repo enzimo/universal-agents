@@ -135,7 +135,7 @@ class SessionRecord:
     owner_canonical_user_id: str | None = None
     # The thread's Run concurrently setting in Web Chat: a request admitted
     # while it is on may run at the same time as the team lead's other work
-    # (custom_agents.execution_lanes). Changed only through
+    # (runtime_hosting.execution_lanes). Changed only through
     # ``set_session_parallel``; stored as an integer column.
     parallel_thread: bool = True
     # Set when a Knowledge Ask thread has been saved to a read-only personal

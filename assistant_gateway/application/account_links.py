@@ -43,7 +43,7 @@ from assistant_gateway.application.ports import (
     GatewaySecureBrokerRefusal,
 )
 from custom_messages.contracts.access_v2 import AccountLinkRequestV1, LinkOwnerKind, LinkPurpose
-from secure_tools.chat_commands import link_command
+from custom_messages.contracts.chat_commands import link_command
 
 
 AccountLinkOwner = Literal["team", "person"]

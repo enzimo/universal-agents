@@ -8,7 +8,7 @@ through the agent file library (``custom_tools.file_access``), which never
 follows a link.
 
 Result folders are deleted after the team's retention period
-(``tool_policy.output_retention_days``, ``custom_agents.output_retention``).
+(``tool_policy.output_retention_days``, ``custom_agents.saved_output_retention``).
 Their names start with the UTC time they were written, so inspecting a file of
 a result whose folder is gone and was written before the period answers that
 it was deleted under the retention policy, with ``retryable: false``.
@@ -27,7 +27,7 @@ from urllib.parse import urljoin
 
 from strands import tool
 
-from custom_agents.output_retention import (
+from custom_agents.saved_output_retention import (
     DELETED_OUTPUT_REASON,
     deleted_by_retention,
     deleted_output_note,
@@ -42,16 +42,16 @@ from custom_tools.broker_web_requests import (
     is_missing_key,
     send_web_request,
 )
-from custom_tools.call_arg_rules import (
+from access_control.call_arg_rules.web_research import (
     BRAVE_CONTEXT_THRESHOLD_MODES,
     BRAVE_LLM_CONTEXT_PATH,
     BRAVE_SAFESEARCH_VALUES,
     BRAVE_SEARCH_BASE_URL,
     BRAVE_WEB_SEARCH_PATH,
 )
-from custom_tools.path_policy import PathPolicyError
+from ua_kernel.ports.folder_sandbox import PathPolicyError
 from custom_tools.research_identity import ResearchIdentity, research_identity
-from custom_tools.research_names import result_folder_name
+from custom_messages.research_names import result_folder_name
 from custom_tools.runtime_context import get_agent_ref
 
 # Requests go through the secure tool broker, which adds the Brave key of the

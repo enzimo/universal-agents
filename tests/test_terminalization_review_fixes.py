@@ -65,12 +65,8 @@ from custom_messages.enums import (
 )
 from custom_messages.records.objectives import ObjectiveEventRecord
 from storage.config import resolve_storage_settings
-from storage.team_custody_repository import (
-    STATE_CANCELLED,
-    STATE_CLAIMED,
-    STATE_FAILED,
-    TeamCustodyRepository,
-)
+from storage.team_custody_fsm import STATE_CANCELLED, STATE_CLAIMED, STATE_FAILED
+from storage.team_custody_repository import TeamCustodyRepository
 from tests.protocol1_custody_support import (
     make_decoded_custody_confirmed,
     make_decoded_custody_moved,
@@ -595,7 +591,7 @@ async def test_f4_stale_custody_moved_and_late_refusal_preserve_held_terminal_ta
 
 class _AwaitingHost(TaskManagerTerminalizationMixin):
     def __init__(self) -> None:
-        from custom_agents.task_runtime_state import ArchivedLineageCache, TaskLifecycleCallbackRegistry
+        from storage.task_runtime_state import ArchivedLineageCache, TaskLifecycleCallbackRegistry
 
         self.logger = logging.getLogger("f5_test")
         self.lifecycle_callbacks = TaskLifecycleCallbackRegistry()
@@ -1639,7 +1635,7 @@ async def test_c19_pr277_confirm_callbacks_and_release_reason_coexist_with_c17_t
     tmp_path: Path,
 ) -> None:
     """C19: Merged PR #277 confirm-time callbacks and release_reason coexist with C17 late-confirm closing."""
-    from custom_agents.task_manager_ports import (
+    from storage.task_manager_ports import (
         CUSTODY_MOVED_REASSIGNED,
         add_task_custody_confirmed_callback,
     )

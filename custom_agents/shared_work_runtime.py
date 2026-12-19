@@ -36,21 +36,15 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Any, Optional
 
-from custom_agents.agent_liveness import parse_utc
+from runtime_settings.timed_wait_rules import parse_utc
 from custom_agents.agent_requests import ask_team
 from custom_agents.liveness_observation import MAX_SCHEDULER_SLEEP_SECONDS
-from custom_agents.paused_wait_resume import (
-    WaitLogSpec,
-    drop_paused_turn,
-    hand_answer_to_paused_turn,
-    paused_turn_waits,
-    resume_from_note,
-)
-from custom_agents.pending_work_runtime import schedule_pending_work
-from custom_agents.shared_work_text import (
+from custom_agents._ports import PAUSED_WAIT_RESUME_PORT
+from storage.task_records import WaitLogSpec
+from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
+from ua_kernel.shared_work_text import (
     EXTERNAL_TEXT_NOTICE,
     SHARED_WORK_WAIT_ENDED_EVENT,
-    SHARED_WORK_WAIT_KIND,
     SHARED_WORK_WAIT_RESPONSE_KIND,
     SHARED_WORK_WAIT_STARTED_EVENT,
     sanitize_seen_note,
@@ -59,15 +53,13 @@ from custom_agents.task_authority import (
     extract_authority_token_from_meta,
     match_root_task_authority,
 )
-from custom_agents.task_human_interaction_blockers import (
+from custom_agents._ports import TASK_HUMAN_BLOCKERS_PORT
+from runtime_settings.task_blocker_rules import (
     SHARED_WORK_WAIT_BLOCKER,
     answer_held,
-    get_human_interaction_blocker,
     is_shared_work_wait_blocker,
-    record_human_interaction_blocker,
-    remove_answer_mark,
 )
-from custom_agents.task_state_transitions import record_blocker_with_history
+from custom_agents._ports import TASK_STATE_TRANSITIONS_PORT
 from custom_messages.contracts.task_v1 import TaskSteering
 from custom_messages.enums import ProgressState, TaskSteeringStatus, TaskSteeringType
 from id_generation import new_id
@@ -503,10 +495,10 @@ async def stage_shared_work_wait(
         already_started = find_started_shared_work_wait(task_info, call_id) if call_id else None
         now_iso = utc_now().isoformat()
         if already_started is not None:
-            await run_ops(partial(record_human_interaction_blocker, manager), task_id, blocker)
+            await run_ops(partial(TASK_HUMAN_BLOCKERS_PORT.require().record_human_interaction_blocker, manager), task_id, blocker)
         else:
             await run_ops(
-                partial(record_blocker_with_history, manager),
+                partial(TASK_STATE_TRANSITIONS_PORT.require().record_blocker_with_history, manager),
                 task_id,
                 blocker,
                 history_summary=f"Paused waiting on shared work ({summary}).",
@@ -540,7 +532,7 @@ async def finish_shared_work_wait(agent: Any, wait_id: str, *, task_id: str = ""
             run_ops = manager.operations_runtime.run
             async with _lock(agent, task_id):
                 task_info = await run_ops(manager.get_task_info, task_id)
-                blocker = await run_ops(partial(get_human_interaction_blocker, manager), task_id)
+                blocker = await run_ops(partial(TASK_HUMAN_BLOCKERS_PORT.require().get_human_interaction_blocker, manager), task_id)
                 if (
                     task_info is not None
                     and not await run_ops(manager.is_terminal_state, task_info.state)
@@ -766,7 +758,7 @@ async def _resume_matched_wait(
     claim_id = str(claim_obj.get("claim_id") or "") if claim_obj is not None else ""
     expired = is_claim_already_expired(ended, now=now)
 
-    if interrupt_id and paused_turn_waits(agent, task_id, interrupt_id):
+    if interrupt_id and PAUSED_WAIT_RESUME_PORT.require().paused_turn_waits(agent, task_id, interrupt_id):
         if answer_held(blocker, str(agent.id)):
             # C44: Duplicate delivery of the exact same claim_granted while its real answer is
             # already held must NOT release the claim the task is about to use!
@@ -804,7 +796,7 @@ async def _resume_matched_wait(
                     fallback=False,
                 )
                 agent.turn_execution.pending_interrupt_responses[task_id] = steering
-                schedule_pending_work(agent)
+                PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
                 logger.info(
                     "Replaced held local fallback timed_out answer with real claim_granted. "
                     "event=shared_work_wait_answer_held task_id=%s wait_id=%s why=%s claim_id=%s replaced=True",
@@ -834,7 +826,7 @@ async def _resume_matched_wait(
             fallback=fallback,
             handed_on=handed_on,
         )
-        held = await hand_answer_to_paused_turn(
+        held = await PAUSED_WAIT_RESUME_PORT.require().hand_answer_to_paused_turn(
             agent,
             task_id=task_id,
             kind=SHARED_WORK_WAIT_BLOCKER,
@@ -860,13 +852,13 @@ async def _resume_matched_wait(
     run_ops = manager.operations_runtime.run
     if await run_ops(manager.is_executing_state, task_info.state):
         if not fallback:
-            from protocol1_durable.durable_receiver import DeferDelivery
+            from storage.protocol1_durable_types import DeferDelivery
 
             raise DeferDelivery(0.25, reason=f"shared_work_wait_task_executing:{wait_id}")
         return False
 
     note = format_wait_ended_resume_note(blocker, ended, now=now, fallback=fallback)
-    resumed = await resume_from_note(
+    resumed = await PAUSED_WAIT_RESUME_PORT.require().resume_from_note(
         agent,
         task_id=task_id,
         kind=SHARED_WORK_WAIT_BLOCKER,
@@ -998,7 +990,7 @@ async def handle_wait_ended(
                 )
             return False
 
-        blocker = await run_ops(partial(get_human_interaction_blocker, manager), task_id)
+        blocker = await run_ops(partial(TASK_HUMAN_BLOCKERS_PORT.require().get_human_interaction_blocker, manager), task_id)
         if is_shared_work_wait_blocker(blocker, wait_id):
             assert blocker is not None
             return await _resume_matched_wait(
@@ -1034,7 +1026,7 @@ async def handle_wait_ended(
         if not budget_exhausted and (
             frame_expires_at is None or moment < frame_expires_at.astimezone(timezone.utc)
         ):
-            from protocol1_durable.durable_receiver import DeferDelivery
+            from storage.protocol1_durable_types import DeferDelivery
 
             if is_executing or task_info.state in (ProgressState.ACCEPTED, ProgressState.PARTIAL):
                 logger.info(
@@ -1111,7 +1103,7 @@ async def resume_due_shared_work_waits(
             task_info = await run_ops(manager.get_task_info, task_id)
             if task_info is None or await run_ops(manager.is_terminal_state, task_info.state):
                 continue
-            blocker = await run_ops(partial(get_human_interaction_blocker, manager), task_id)
+            blocker = await run_ops(partial(TASK_HUMAN_BLOCKERS_PORT.require().get_human_interaction_blocker, manager), task_id)
             if blocker is None or not is_shared_work_wait_blocker(blocker):
                 continue
             if not is_shared_work_wait_fallback_due(blocker, moment):
@@ -1204,13 +1196,13 @@ async def resume_without_paused_turn(
     moment = utc_now()
 
     async with _lock(agent, task_id):
-        blocker = await run_ops(partial(get_human_interaction_blocker, manager), task_id)
+        blocker = await run_ops(partial(TASK_HUMAN_BLOCKERS_PORT.require().get_human_interaction_blocker, manager), task_id)
         if not is_shared_work_wait_blocker(blocker, wait_id):
             return False
         assert blocker is not None
         interrupt_id = str(blocker.get("interrupt_id") or "")
-        drop_paused_turn(agent, task_id, interrupt_id, why=why, log=_SHARED_WORK_WAIT_LOG)
-        await run_ops(partial(remove_answer_mark, manager), task_id, SHARED_WORK_WAIT_BLOCKER, wait_id)
+        PAUSED_WAIT_RESUME_PORT.require().drop_paused_turn(agent, task_id, interrupt_id, why=why, log=_SHARED_WORK_WAIT_LOG)
+        await run_ops(partial(TASK_HUMAN_BLOCKERS_PORT.require().remove_answer_mark, manager), task_id, SHARED_WORK_WAIT_BLOCKER, wait_id)
         task_info = await run_ops(manager.get_task_info, task_id)
         if task_info is None or await run_ops(manager.is_terminal_state, task_info.state):
             return False
@@ -1233,10 +1225,6 @@ __all__ = [
     "MAX_WAIT_ENDED_DEFERS",
     "MAX_WAIT_ENDED_DEFER_SECONDS",
     "OVERDUE_GRACE_SECONDS",
-    "SHARED_WORK_WAIT_ENDED_EVENT",
-    "SHARED_WORK_WAIT_KIND",
-    "SHARED_WORK_WAIT_RESPONSE_KIND",
-    "SHARED_WORK_WAIT_STARTED_EVENT",
     "clear_wait_pausing",
     "ends_by_of",
     "find_started_shared_work_wait",

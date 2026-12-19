@@ -27,12 +27,14 @@ from ua_kernel.atomic_io import atomic_write_bytes, sha256_bytes
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_agents.model_keys import process_model_keys
 from custom_agents.model_runtime_profile import (
-    MODEL_CAPABILITY_FIELDS,
     MODEL_PROFILE_FIELDS,
-    MODEL_TUNING_FIELDS,
     RuntimeLLMProfile,
     runtime_llm_profile_from_agent,
     stale_model_fields,
+)
+from ua_kernel.model_request_options import (
+    MODEL_CAPABILITY_FIELDS,
+    MODEL_TUNING_FIELDS,
 )
 from ua_kernel.redaction import redact_text
 
@@ -225,7 +227,7 @@ class RuntimeLLMOverrideApplier:
             lookup_configured_model_capabilities,
             lookup_configured_model_request_constraints,
         )
-        from custom_agents.xai_oauth_auth import is_xai_oauth_provider, resolve_xai_oauth_model_id
+        from ua_kernel.model_request_options import is_xai_oauth_provider, resolve_xai_oauth_model_id
         from default_values import LLM_DEFAULTS
         from runtime_settings.projection import _project_model
 

@@ -31,6 +31,7 @@ LOGGER = logging.getLogger(__name__)
 
 LIVE_PROGRESS_DEFAULT_CACHE_TTL_SECONDS = 2.0
 LIVE_PROGRESS_MAX_STEPS = 30
+LIVE_PROGRESS_THINKING_MAX_CHARS = 1600
 _MAX_CACHE_ENTRIES = 512
 _MAX_DELEGATION_ROOTS = 512
 _MAX_LOGGED_MISMATCHES = 256
@@ -64,6 +65,35 @@ def _sanitize_text(value: Any, *, max_chars: int = 240) -> str:
     return collapsed[: max_chars - 1].rstrip() + "…"
 
 
+def _merge_thinking_summary(
+    existing: str,
+    incoming: str,
+    *,
+    max_chars: int = LIVE_PROGRESS_THINKING_MAX_CHARS,
+) -> str:
+    """Join consecutive streamed thinking chunks into one flowing block without dropping the tail."""
+
+    left = existing.strip()
+    right = incoming.strip()
+    if not right:
+        return left
+    if not left or right == left:
+        combined = right
+    elif left.endswith(right) and len(right) >= 16:
+        combined = left
+    else:
+        combined = f"{left} {right}"
+    if len(combined) <= max_chars:
+        return combined
+    # Keep the latest thoughts when a single uninterrupted thinking run exceeds the cap.
+    keep_len = max(1, max_chars - 2)
+    tail = combined[-keep_len:]
+    first_space = tail.find(" ")
+    if 0 < first_space < keep_len // 2:
+        tail = tail[first_space + 1 :]
+    return f"… {tail.lstrip()}"
+
+
 def _parse_collector_steps(raw_steps: Any) -> tuple[WebChatLiveProgressStepV1, ...]:
     if not isinstance(raw_steps, list):
         return ()
@@ -71,14 +101,31 @@ def _parse_collector_steps(raw_steps: Any) -> tuple[WebChatLiveProgressStepV1, .
     for index, item in enumerate(raw_steps):
         if not isinstance(item, Mapping):
             continue
-        summary = _sanitize_text(item.get("summary"), max_chars=240)
-        if not summary:
-            continue
         raw_kind = str(item.get("kind") or "step").strip().lower()
         kind: Literal["thinking", "step", "delegation"] = (
             raw_kind if raw_kind in _ALLOWED_STEP_KINDS else "step"  # type: ignore[assignment]
         )
+        max_len = LIVE_PROGRESS_THINKING_MAX_CHARS if kind == "thinking" else 240
+        summary = _sanitize_text(item.get("summary"), max_chars=max_len)
+        if not summary:
+            continue
         activity_type = _sanitize_text(item.get("activity_type") or "tool_phase", max_chars=80) or "tool_phase"
+        stage = _sanitize_text(item.get("stage") or "running", max_chars=80) or "running"
+        if (
+            parsed
+            and kind == "thinking"
+            and parsed[-1].kind == "thinking"
+        ):
+            # Coalesce consecutive thinking chunks between tool/delegation phases into one
+            # flowing block while keeping the earliest id and created_at so the UI updates in place.
+            previous = parsed[-1]
+            parsed[-1] = previous.model_copy(
+                update={
+                    "stage": stage,
+                    "summary": _merge_thinking_summary(previous.summary, summary),
+                }
+            )
+            continue
         if (
             parsed
             and activity_type == "waiting_on_agent"
@@ -87,7 +134,6 @@ def _parse_collector_steps(raw_steps: Any) -> tuple[WebChatLiveProgressStepV1, .
             # Defensively collapse consecutive waiting_on_agent duplicates while
             # keeping the earliest step id and created_at timestamp.
             continue
-        stage = _sanitize_text(item.get("stage") or "running", max_chars=80) or "running"
         step_id = _sanitize_text(item.get("id") or f"step-{index}", max_chars=240) or f"step-{index}"
         created_at = _sanitize_text(item.get("created_at"), max_chars=80) or None
         tool_name = _sanitize_text(item.get("tool_name"), max_chars=120) or None

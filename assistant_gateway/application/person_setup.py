@@ -30,7 +30,7 @@ import re
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
-from secure_tools.chat_commands import OWN_MODEL_COMMAND, SETUP_COMMAND
+from custom_messages.contracts.chat_commands import OWN_MODEL_COMMAND, SETUP_COMMAND
 
 TEAM_KEYS_COMMAND = "/user team-keys"
 # One folder name below team/ (the same rule as data folder names).

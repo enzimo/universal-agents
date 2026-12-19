@@ -314,7 +314,7 @@ def test_a_long_team_id_moves_through_the_command_line_under_a_new_id(
 ) -> None:
     import team_transfer.review_web as review_web
     from runtime_settings.instance_config import GatewayInstanceConfig
-    from custom_agents.generated_agent_runtime import GeneratedAgentProvisioningRecordV1
+    from custom_agents.team_composition import GeneratedAgentProvisioningRecordV1
     from custom_agents.installed_permissions import InstalledPermissionService, resolve_installed_permission_paths
     from custom_agents.internal_improvement_runtime import internal_improvement_schedule_id
     from custom_agents.schedule_store import ScheduleStore

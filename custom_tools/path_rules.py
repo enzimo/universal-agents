@@ -23,27 +23,29 @@ import re
 import shlex
 import threading
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from access_control.data_folders import DataFolderRegistry, protected_locations
-from access_control.decisions import FolderCheck
+from access_control.decisions import FolderCheck, PlannedFolderChecks
 from access_control.folders import DataFolder, FolderIdError, FolderRoots, folder_chain
 from access_control.sensitive_paths import SENSITIVE_PATH_DENIED, sensitive_reason
 from custom_messages.contracts.access_v2 import AccessLevel
-from custom_tools.call_arg_rules import (
+from access_control.call_arg_rules.python_env import (
     RISKY_ATTR_CALLS,
     RISKY_CALL_NAMES,
     RISKY_IMPORTS,
-    SAFE_SHELL_DEVICE_PATHS,
     SECRET_LITERAL_PATTERNS,
+)
+from access_control.call_arg_rules.shell import (
+    SAFE_SHELL_DEVICE_PATHS,
     looks_like_shell_path_token,
     strip_redirection_prefix,
 )
-from custom_tools.runtime_context import get_agent_ref
+from custom_tools._ports import TOOLS_TURN_CONTEXT_PORT
 from ua_kernel.instance_layout import USERS_DIRNAME, InstanceLayout, WorkspaceScope
+from ua_kernel.ports.folder_sandbox import PathPolicyError
 from storage.access_repository import AccessRepository
 from storage.config import StorageSettings
 
@@ -52,14 +54,6 @@ PERSON_WORKSPACE_DENIED = "person_workspace_denied"
 PROTECTED_RUNTIME_CONTROL_DENIED = "protected_runtime_control_denied"
 TEAM_SKILL_READ_ONLY = "team_skill_read_only"
 DATA_FOLDER_READ_ONLY = "data_folder_read_only"
-
-
-class PathPolicyError(PermissionError):
-    """A local filesystem-policy denial that is independent of Cedar authority."""
-
-    def __init__(self, message: str, *, reason_code: str) -> None:
-        super().__init__(message)
-        self.reason_code = reason_code
 
 
 def _env_path(*names: str) -> str:
@@ -73,7 +67,7 @@ def _env_path(*names: str) -> str:
 def workspaces_root(agent: Any = None) -> Path:
     """``<instance_root>/workspaces`` for this runtime."""
 
-    agent = agent if agent is not None else get_agent_ref()
+    agent = agent if agent is not None else TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
     raw = str(getattr(agent, "workspace_dir", "") or "").strip() or _env_path(
         "AGENT_WORKSPACE_DIR", "WORKSPACE_DIR"
     )
@@ -89,7 +83,7 @@ def current_instance_layout(agent: Any = None) -> InstanceLayout | None:
     applies to it, because its root would otherwise contain its own work area.
     """
 
-    agent = agent if agent is not None else get_agent_ref()
+    agent = agent if agent is not None else TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
     raw = str(getattr(agent, "instance_root", "") or "").strip() or _env_path(
         "TEAM_INSTANCE_ROOT"
     )
@@ -140,7 +134,7 @@ def configured_data_folders(agent: Any = None) -> tuple[DataFolder, ...]:
     use without a restart.
     """
 
-    agent = agent if agent is not None else get_agent_ref()
+    agent = agent if agent is not None else TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
     storage = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
     team_id = str(getattr(agent, "team_id", "") or "")
     if storage is None or not team_id:
@@ -381,15 +375,6 @@ def collect_folder_checks(
         )
         checked_paths.append(real)
     return checks, checked_paths
-
-
-@dataclass(frozen=True)
-class PlannedFolderChecks:
-    """Normalized ``FolderCheck`` items for valid paths plus the first local path-policy/syntax failure."""
-
-    checks: tuple[FolderCheck, ...] = ()
-    invalid_reason: str | None = None
-    invalid_reason_code: str | None = None
 
 
 def plan_folder_checks_detailed(
@@ -747,8 +732,6 @@ __all__ = [
     "DataFoldersProvider",
     "PERSON_WORKSPACE_DENIED",
     "PROTECTED_RUNTIME_CONTROL_DENIED",
-    "PathPolicyError",
-    "PlannedFolderChecks",
     "SENSITIVE_PATH_DENIED",
     "TEAM_SKILL_READ_ONLY",
     "WORKSPACE_PATH_DENIED",

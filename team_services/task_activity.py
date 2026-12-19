@@ -16,7 +16,7 @@ services build them from three stores they share with the agents:
    task's saved progress state, ``objective_work_session_id``, a pending recoverable
    pause, the latest clarifying question still unanswered, the task's wait record
    (access request, timed wait, tool setup run) and whether the task waits for its
-   requester's answer (``custom_agents.requester_waits``).
+   requester's answer (``runtime_settings.requester_waits``).
 3. Waiting access requests asked from any task of the request
    (``AccessRepository.list_waiting_requests_for_tasks``, index ``access_requests_task``),
    so a worker's request waiting in the Inbox shows too.
@@ -43,12 +43,11 @@ would give are left out; the rest of the reply still answers.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Mapping, Optional, Protocol, Sequence
 
-from custom_agents.requester_waits import saved_task_waits_on_requester
-from custom_agents.task_human_interaction_blockers import (
+from runtime_settings.requester_waits import saved_task_waits_on_requester
+from runtime_settings.task_blocker_rules import (
     ACCESS_REQUESTS_BLOCKER,
     PAUSE_BLOCKER_FALLBACK,
     REQUIRED_INPUT_BLOCKER,
@@ -57,24 +56,19 @@ from custom_agents.task_human_interaction_blockers import (
     blocker_request_ids,
     is_timed_wait_blocker,
 )
-from custom_agents.timed_waits import parse_utc, wait_status_summary
+from runtime_settings.timed_wait_rules import parse_utc, wait_status_summary
+from storage.task_activity_types import (
+    RootActivity,
+    RootTree,
+    VALID_PROGRESS_STATES,
+    custody_progress_state,
+)
 from custom_messages.contracts.access_v2 import AccessRequestV1
 from custom_messages.enums import MessageMetaType
 from storage.runtime_state_repository import HeldTaskRecords
-from storage.team_custody_repository import (
-    STATE_CANCELLED,
-    STATE_CLAIMED,
-    STATE_COMPLETED,
-    STATE_EXPIRED_UNSENT,
-    STATE_FAILED,
-    STATE_HANDED_BACK,
-    STATE_PARTIAL,
-    STATE_QUEUED,
-    STATE_REJECTED,
-    STATE_WITHDRAWN,
-    TeamTaskCustodyRecord,
-)
-from team_services.wire_helpers import utc as _utc
+from storage.team_custody_fsm import STATE_CLAIMED
+from storage.team_custody_repository import TeamTaskCustodyRecord
+from custom_messages.wire_text import utc as _utc
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -87,46 +81,6 @@ STATE_CHANGED_ACTIVITY = "Task state changed to {state}."
 
 # Progress states a root shows with the generic waiting blocker (``WAITING_BLOCKER``).
 _WAITING_STATES = frozenset({"waiting", "paused"})
-
-VALID_PROGRESS_STATES = frozenset(
-    {
-        "abandoned",
-        "accepted",
-        "cancelled",
-        "completed",
-        "finalizing_plan",
-        "failed",
-        "in_progress",
-        "not_started",
-        "partial",
-        "paused",
-        "preparing",
-        "retrying",
-        "undefined",
-        "waiting",
-    }
-)
-
-_FALLBACK_PROGRESS_STATE: Mapping[str, str] = {
-    STATE_QUEUED: "not_started",
-    STATE_CLAIMED: "in_progress",
-    STATE_HANDED_BACK: "retrying",
-    STATE_COMPLETED: "completed",
-    STATE_PARTIAL: "partial",
-    STATE_FAILED: "failed",
-    STATE_CANCELLED: "cancelled",
-    STATE_REJECTED: "abandoned",
-    STATE_EXPIRED_UNSENT: "abandoned",
-    STATE_WITHDRAWN: "cancelled",
-}
-
-
-def custody_progress_state(record: TeamTaskCustodyRecord) -> str:
-    """The wire ``progress_state`` custody alone gives for a row."""
-
-    if record.progress_state in VALID_PROGRESS_STATES:
-        return record.progress_state
-    return _FALLBACK_PROGRESS_STATE.get(record.state, "undefined")
 
 
 def _collapse(value: Any, max_len: int) -> Optional[str]:
@@ -146,31 +100,6 @@ class HeldTaskRecordsReader(Protocol):
     """The runtime store's per-task read of a holder's saved records (``storage.runtime_state_repository``)."""
 
     def read_held_task_records(self, owner_agent_id: str, task_id: str) -> HeldTaskRecords: ...
-
-
-@dataclass(frozen=True)
-class RootActivity:
-    """The facts shown for one request's root task (module docstring)."""
-
-    root_task_id: str
-    state: str
-    latest_activity_at: datetime
-    latest_activity: str
-    blocker: Optional[str] = None
-    objective_work_session_id: Optional[str] = None
-    # The holder's saved record of the task says it waits for its requester's answer.
-    waits_on_requester: bool = False
-    # Whether the holder's saved records of the root were found.
-    held_records_found: bool = False
-
-
-@dataclass(frozen=True)
-class RootTree:
-    """One request: its root row (or the newest row when the root row is not readable) and its tasks."""
-
-    root_task_id: str
-    root_row: TeamTaskCustodyRecord
-    rows: Sequence[TeamTaskCustodyRecord]
 
 
 class TaskActivityReader:
@@ -358,17 +287,9 @@ class TaskActivityReader:
 
 
 __all__ = [
-    "ACCESS_REQUESTS_BLOCKER",
     "HeldTaskRecordsReader",
-    "PAUSE_BLOCKER_FALLBACK",
-    "REQUIRED_INPUT_BLOCKER",
-    "RootActivity",
-    "RootTree",
     "STATE_ACTIVITY",
     "STOP_REQUESTED_ACTIVITY",
     "TaskActivityReader",
-    "VALID_PROGRESS_STATES",
-    "WAITING_BLOCKER",
     "WaitingAccessRequests",
-    "custody_progress_state",
 ]

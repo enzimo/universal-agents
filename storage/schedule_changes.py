@@ -10,7 +10,6 @@ and expiration pruning are runtime upkeep and pass no ``ScheduleWriter``.
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
@@ -24,6 +23,7 @@ from storage.change_ledger import (
     PlannedChange,
     RecordRef,
 )
+from storage.row_codecs import json_loads_dict as _load_json_dict
 
 SCHEDULE_LEDGER_FIELDS = (
     "schedule_name",
@@ -64,18 +64,6 @@ class ScheduleWriter:
     @classmethod
     def person(cls, team_id: str, person_id: str) -> "ScheduleWriter":
         return cls(team_id=team_id, writer=ChangeWriter(ChangeWriterKind.PERSON, person_id=person_id))
-
-
-def _load_json_dict(raw: Any) -> dict[str, Any]:
-    if not raw:
-        return {}
-    if isinstance(raw, dict):
-        return raw
-    try:
-        parsed = json.loads(str(raw))
-        return parsed if isinstance(parsed, dict) else {}
-    except (TypeError, ValueError):
-        return {}
 
 
 def _extract_instruction(schedule_doc: Mapping[str, Any], payload_doc: Mapping[str, Any]) -> str:

@@ -53,14 +53,43 @@ def test_recovery_commit_failure_preserves_the_original_snapshot(tmp_path, monke
     load = getattr(repo, f"load_{state_kind}_by_owner")
     sources = load("original")
     replacement = replace(sources[0], owner_agent_id="replacement")
-    original_delete = repo._delete_rows_with_connection
-
-    def fail_after_delete(*args):
-        original_delete(*args)
-        raise RuntimeError("crash before replacement insert")
-
     with monkeypatch.context() as patcher:
-        patcher.setattr(repo, "_delete_rows_with_connection", fail_after_delete)
+        if state_kind == "task_runtime":
+            original_delete = repo._delete_task_runtime_rows_with_connection
+
+            def fail_after_delete(*args):
+                original_delete(*args)
+                raise RuntimeError("crash before replacement insert")
+
+            patcher.setattr(repo, "_delete_task_runtime_rows_with_connection", fail_after_delete)
+        else:
+            original_connect = repo._connect
+
+            class _CrashBeforeInsertConn:
+                def __init__(self, inner):
+                    self._inner = inner
+                    self._deleted = False
+
+                def __enter__(self):
+                    self._inner.__enter__()
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return self._inner.__exit__(exc_type, exc, tb)
+
+                def execute(self, sql, params=()):
+                    if "DELETE FROM agent_deferred_messages" in sql:
+                        res = self._inner.execute(sql, params)
+                        self._deleted = True
+                        return res
+                    if self._deleted and "INSERT INTO agent_deferred_messages" in sql:
+                        raise RuntimeError("crash before replacement insert")
+                    return self._inner.execute(sql, params)
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+            patcher.setattr(repo, "_connect", lambda: _CrashBeforeInsertConn(original_connect()))
         with pytest.raises(RuntimeError, match="crash before"):
             getattr(repo, f"commit_{state_kind}_recovery")(sources=sources, replacement=replacement)
     assert load("original") == sources

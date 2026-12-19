@@ -14,7 +14,7 @@ import yaml
 from custom_agents import access_runtime
 from custom_agents.sdk.strands import mcp as strands_mcp
 from mcp_control import transports as mcp_transports
-from mcp_control.hosting import HostedMCPStartError
+from custom_messages.contracts.mcp_hosting_v1 import HostedMCPStartError
 from storage.config import resolve_storage_settings
 from tests.change_approval_support import SignedTaskManager, use_signed_contexts
 
@@ -282,7 +282,7 @@ async def test_brokered_invocation_names_the_agent_and_its_signed_person(
             "result": {"content": [{"type": "text", "text": "answer"}], "isError": False},
         }
 
-    monkeypatch.setattr(strands_mcp, "get_agent_ref", lambda: agent)
+    monkeypatch.setattr("custom_tools.runtime_context.get_agent_ref", lambda: agent)
     monkeypatch.setattr(client, "_post", fake_post)
     monkeypatch.setattr(client, "_handle_tool_result", lambda tool_use_id, _result: {"toolUseId": tool_use_id})
 
@@ -316,7 +316,7 @@ async def test_brokered_invocation_without_an_agent_is_refused_before_the_broker
         posted.append((suffix, payload))
         return {}
 
-    monkeypatch.setattr(strands_mcp, "get_agent_ref", lambda: None)
+    monkeypatch.setattr("custom_tools.runtime_context.get_agent_ref", lambda: None)
     monkeypatch.setattr(client, "_post", fake_post)
     monkeypatch.setattr(
         client, "_handle_tool_execution_error", lambda tool_use_id, error: {"toolUseId": tool_use_id, "error": str(error)}
@@ -345,7 +345,7 @@ async def test_brokered_discovery_names_only_the_connection_version_and_agent_ty
         observed["payload"] = payload
         return _empty_discovery_response()
 
-    monkeypatch.setattr(strands_mcp, "get_agent_ref", lambda: agent)
+    monkeypatch.setattr("custom_tools.runtime_context.get_agent_ref", lambda: agent)
     monkeypatch.setattr(client, "_post", fake_post)
 
     assert await client.load_tools() == []
@@ -407,7 +407,7 @@ async def test_a_call_to_a_hosted_server_that_could_not_start_tells_the_model_wh
 ) -> None:
     client = _brokered_client()
     agent = _web_research_agent(tmp_path, monkeypatch)
-    monkeypatch.setattr(strands_mcp, "get_agent_ref", lambda: agent)
+    monkeypatch.setattr("custom_tools.runtime_context.get_agent_ref", lambda: agent)
     _broker_answers(monkeypatch, 503, _start_failed_answer())
 
     with caplog.at_level(logging.WARNING, logger=strands_mcp.LOGGER.name):

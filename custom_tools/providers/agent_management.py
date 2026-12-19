@@ -3,7 +3,7 @@
 import json
 from typing import Any
 import logging
-from typing import TYPE_CHECKING, Optional
+from typing import Optional
 
 from ua_kernel.agent_roles import AgentIdentity
 
@@ -21,8 +21,6 @@ from custom_tools.runtime_context import (
     get_agent_ref,
 )
 
-if TYPE_CHECKING:
-    from custom_agents.strands_agent import UniversalAgent
 
 
 from custom_agents.agent_coroutine_runtime import run_agent_coroutine
@@ -42,7 +40,7 @@ logger = logging.getLogger(__name__)
 
 
 def _instantiate_agent_request(
-    agent: "UniversalAgent",
+    agent: Any,
     agent_type: str,
     team_id: str,
     mcp_profile_names: Optional[list[str]] = None,

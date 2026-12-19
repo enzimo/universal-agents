@@ -187,7 +187,8 @@ class ChannelBridge:
             ]
 
         if action.action_type == "list_cron_jobs":
-            from assistant_gateway.application.team_commands import TeamCommandRefused, TeamServicesUnavailable
+            from assistant_gateway.application.team_commands import TeamCommandRefused
+            from ua_kernel.team_services_errors import TeamServicesUnavailable
 
             try:
                 jobs = await self.application.list_scheduled_jobs(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from storage.read_only import repositories_are_read_only
 
-from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
+from storage.sql_dialect import POSTGRES, SqlDialect, is_integrity_error
 
 import json
 import logging
@@ -12,7 +12,6 @@ import sqlite3
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import asdict
-from datetime import datetime, timezone
 from typing import Any, Callable, Iterator, Optional, Protocol, Sequence, cast
 
 from ua_kernel.gateway_domain.delivery import (
@@ -20,7 +19,17 @@ from ua_kernel.gateway_domain.delivery import (
     DeliveryRecord,
     ScheduledTargetRecord,
 )
-from ua_kernel.gateway_domain.agent_trail import trail_agent
+from ua_kernel.gateway_domain.agent_trail import (
+    TRAIL_REQUESTS_READ,
+    AgentTrailUnreadable,
+    TrailAgent,
+    decode_request_agents,
+    encode_request_agents,
+    encode_thread_trail,
+    thread_trail,
+    trail_agent,
+    with_agent,
+)
 from ua_kernel.gateway_domain.history import ConversationCut, GatewayHistoryDeleted, GatewayHistoryScope
 from ua_kernel.gateway_domain.identity import (
     GatewayPersonRecordsDeleted,
@@ -94,24 +103,216 @@ from ua_kernel.gateway_domain.repositories import (
 )
 from id_generation import new_id
 
-from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
 from .postgres_connection import (
     PostgresConnection,
-    connect_postgres,
     ensure_storage_parent_dir,
-    validate_postgres_connection,
 )
-from .runtime import describe_storage_capabilities, require_repository_backend
+from .repository_base import (
+    PostgresRepositoryMixin,
+    SqliteRepositoryMixin,
+    create_backend_repository,
+)
+from .row_codecs import json_dumps_compact, json_dumps_sorted, utc_now_iso
 from .schema_setup import begin_schema_setup
-from .sqlite_connection import connect_sqlite
 from .table_columns import ensure_column
 from .turn_attachments import relocate_steering_attachment
-from .gateway_agent_trails import rebuild_thread_trail, record_request_agent, would_record
+
+# Web Chat agent-trail persistence invariants:
+# 1. Request membership: every request admitted as a thread's request carries a
+#    non-null ``run_state`` (running, then finished), and nothing else does.
+#    ``GatewayRequestService.record`` rewrites ``request_kind`` and ``created_at``
+#    on the request's row for answers, setup pages, and credential forms, so
+#    matching by ``active_task_id`` and ``run_state IS NOT NULL`` keeps all
+#    person requests included regardless of kind, including late agent records
+#    arriving after the request finished. ``first_agent_at`` is written once
+#    when the first agent is recorded and never overwritten.
+# 2. Lock ordering and deadlock freedom: SQLite callers hold ``BEGIN IMMEDIATE``;
+#    PostgreSQL ``record_request_agent`` locks the ``gateway_requests`` row
+#    ``FOR UPDATE`` first and then locks the ``gateway_sessions`` row
+#    ``FOR UPDATE`` inside ``rebuild_thread_trail``. History cleanup deletes
+#    requests before rebuilding sessions, and recording holds no prior locks,
+#    so the two paths take locks in the same order and cannot deadlock; a
+#    request deleted first by cleanup is simply not found.
+# 3. Rebuild cost: ``rebuild_thread_trail`` reads every recorded request of the
+#    thread via the session index, running only when a new agent type is added
+#    or after cleanup, never on thread-list page reads.
 
 
-def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+def _trail_row_lock(dialect: SqlDialect) -> str:
+    # SQLite has no row locks; the caller's BEGIN IMMEDIATE already serializes writers.
+    return " FOR UPDATE" if dialect is POSTGRES else ""
+
+
+def _decode_trail_agents(
+    raw: str | None,
+    correlation_id: str,
+    logger: logging.Logger,
+) -> tuple[TrailAgent, ...] | None:
+    try:
+        return decode_request_agents(raw)
+    except AgentTrailUnreadable as error:
+        logger.warning(
+            "A request's recorded agents are unreadable; the thread's trail leaves them out. "
+            "event=gateway_request_agents_unreadable correlation_id=%s error=%s",
+            correlation_id,
+            error,
+        )
+        return None
+
+
+def _trail_request_row(conn: Any, dialect: SqlDialect, active_task_id: str, *, lock: bool) -> Any:
+    """The person's request whose task is ``active_task_id``, or None."""
+
+    bind = dialect.bind
+    return conn.execute(
+        f"""
+        SELECT correlation_id, session_key, agent_types_json FROM gateway_requests
+        WHERE active_task_id = {bind} AND run_state IS NOT NULL
+        LIMIT 1{_trail_row_lock(dialect) if lock else ""}
+        """,
+        (active_task_id,),
+    ).fetchone()
+
+
+def would_record(conn: Any, dialect: SqlDialect, *, active_task_id: str, agent: TrailAgent) -> bool:
+    """Whether recording ``agent`` could change anything, read without locks; ``record_request_agent`` decides."""
+
+    row = _trail_request_row(conn, dialect, active_task_id, lock=False)
+    if row is None:
+        return False
+    try:
+        return with_agent(decode_request_agents(row["agent_types_json"]), agent) is not None
+    except AgentTrailUnreadable:
+        return True  # the locked path logs it
+
+
+def record_request_agent(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    active_task_id: str,
+    agent: TrailAgent,
+    logger: logging.Logger,
+    now: str,
+) -> str | None:
+    """Add ``agent`` to the person's request whose task is ``active_task_id``; return its session key when added.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL locks the ``gateway_requests`` row with ``FOR UPDATE`` first,
+    then locks the ``gateway_sessions`` row with ``FOR UPDATE`` inside
+    ``rebuild_thread_trail``, matching history cleanup's lock order with no
+    extra advisory lock.
+    """
+
+    bind = dialect.bind
+    row = _trail_request_row(conn, dialect, active_task_id, lock=True)
+    if row is None:
+        return None
+    agents = _decode_trail_agents(row["agent_types_json"], str(row["correlation_id"]), logger)
+    added = with_agent(agents, agent) if agents is not None else None
+    if added is None:
+        return None
+    conn.execute(
+        f"""
+        UPDATE gateway_requests SET agent_types_json = {bind}, first_agent_at = COALESCE(first_agent_at, {bind})
+        WHERE correlation_id = {bind}
+        """,
+        (encode_request_agents(added), now, row["correlation_id"]),
+    )
+    session_key = str(row["session_key"])
+    rebuild_thread_trail(conn, dialect, session_key, logger=logger)
+    return session_key
+
+
+def rebuild_thread_trail(conn: Any, dialect: SqlDialect, session_key: str, *, logger: logging.Logger) -> None:
+    """Recompute one thread's stored trail from its recorded requests inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL locks the ``gateway_sessions`` row with ``FOR UPDATE`` before
+    reading its requests, acquiring no extra advisory lock.
+    """
+
+    bind = dialect.bind
+    session = conn.execute(
+        f"SELECT session_key FROM gateway_sessions WHERE session_key = {bind}{_trail_row_lock(dialect)}",
+        (session_key,),
+    ).fetchone()
+    if session is None:
+        return
+    rows = conn.execute(
+        f"""
+        SELECT correlation_id, agent_types_json FROM gateway_requests
+        WHERE session_key = {bind} AND run_state IS NOT NULL AND agent_types_json IS NOT NULL
+        ORDER BY first_agent_at, correlation_id
+        """,
+        (session_key,),
+    ).fetchall()
+    # An unreadable list still counts as the person's turn; its agents are left out (logged).
+    recorded = [_decode_trail_agents(row["agent_types_json"], str(row["correlation_id"]), logger) or () for row in rows]
+    trail = thread_trail(list(reversed(recorded[-TRAIL_REQUESTS_READ:])), recorded)
+    conn.execute(
+        f"UPDATE gateway_sessions SET agent_trail_json = {bind} WHERE session_key = {bind}",
+        (encode_thread_trail(trail) if trail.entries else None, session_key),
+    )
+
+
+GATEWAY_OWNER_TABLES: tuple[str, ...] = (
+    "gateway_sessions",
+    "gateway_session_conversations",
+    "gateway_requests",
+    "gateway_deliveries",
+    "gateway_attachments",
+    "gateway_questions",
+    "gateway_scheduled_targets",
+)
+
+# Literal per-table SQL templates so static single-writer checks inspect every
+# target directly while keeping dispatch concise.
+_GATEWAY_OWNER_UPDATE_SQL_BY_TABLE: dict[str, str] = {
+    "gateway_sessions": (
+        "UPDATE gateway_sessions SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL"
+    ),
+    "gateway_session_conversations": (
+        "UPDATE gateway_session_conversations SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL"
+    ),
+    "gateway_requests": (
+        "UPDATE gateway_requests SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL"
+    ),
+    "gateway_deliveries": (
+        "UPDATE gateway_deliveries SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL"
+    ),
+    "gateway_attachments": (
+        "UPDATE gateway_attachments SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL"
+    ),
+    "gateway_questions": (
+        "UPDATE gateway_questions SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL"
+    ),
+    "gateway_scheduled_targets": (
+        "UPDATE gateway_scheduled_targets SET owner_canonical_user_id = {bind} WHERE owner_canonical_user_id IS NULL"
+    ),
+}
+
+
+def assign_unowned_gateway_rows_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    table: str,
+    owner_canonical_user_id: str,
+) -> int:
+    """Assign rows with a NULL ``owner_canonical_user_id`` in one gateway-owned table inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here
+    and acquire no extra advisory lock.
+    """
+
+    template = _GATEWAY_OWNER_UPDATE_SQL_BY_TABLE.get(table)
+    if template is None:
+        raise ValueError(f"Unsupported gateway owner migration table: {table!r}")
+    cursor = conn.execute(template.format(bind=dialect.bind), (owner_canonical_user_id,))
+    return max(0, int(cursor.rowcount))
 
 
 # The columns of a SessionRecord. Readers name them instead of SELECT *, so
@@ -194,7 +395,7 @@ def _holder_required(
 
 
 def _json_dumps(value: Optional[dict[str, Any]]) -> str:
-    return json.dumps(value or {}, sort_keys=True)
+    return json_dumps_sorted(value or {})
 
 
 def _parse_pending_delivery_refs(value: Any) -> tuple[str, ...]:
@@ -212,11 +413,7 @@ def _parse_pending_delivery_refs(value: Any) -> tuple[str, ...]:
 def _transcript_attachment_json(
     references: tuple[TranscriptAttachmentReference, ...],
 ) -> str:
-    return json.dumps(
-        [asdict(reference) for reference in references],
-        separators=(",", ":"),
-        sort_keys=True,
-    )
+    return json_dumps_compact([asdict(reference) for reference in references])
 
 
 def _transcript_knowledge_view_summary_json(
@@ -1300,7 +1497,7 @@ class _RelationalGatewayStateRepository:
     def _is_integrity_error(exc: Exception) -> bool:
         """Whether a write was refused by a constraint (each database names it differently)."""
 
-        raise NotImplementedError
+        return is_integrity_error(exc)
 
 
     def _connect(self) -> sqlite3.Connection | _BorrowedConnection:
@@ -1385,7 +1582,7 @@ class _RelationalGatewayStateRepository:
             ensure_column(conn, "gateway_sessions", "hidden_as", "TEXT", logger=self._logger)
             ensure_column(conn, "gateway_sessions", "hidden_until", "TEXT", logger=self._logger)
             # Web Chat's agent trail: a copy rebuilt from the thread's requests whenever their agents change
-            # (storage.gateway_agent_trails). Not carried by the team transfer, like the requests themselves.
+            # Web Chat's thread agent trail. Not carried by the team transfer, like the requests themselves.
             ensure_column(conn, "gateway_sessions", "agent_trail_json", "TEXT", logger=self._logger)
             ensure_column(
                 conn, "gateway_sessions", "hidden_at_sequence", "INTEGER", logger=self._logger
@@ -1451,7 +1648,7 @@ class _RelationalGatewayStateRepository:
             # Dedicated durable marker proving at most one terminal task.result is delivered for one root task (C01).
             ensure_column(conn, "gateway_requests", "answered_message_id", "TEXT", logger=self._logger)
             ensure_column(conn, "gateway_requests", "answered_at", "TEXT", logger=self._logger)
-            # Agents name a request by its task (storage.gateway_agent_trails.record_request_agent). Created after
+            # Agents name a request by its task (record_request_agent). Created after
             # the column's ensure_column, so a store from before active_task_id opens too.
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_gateway_requests_active_task ON gateway_requests(active_task_id)"
@@ -3939,9 +4136,9 @@ class _RelationalGatewayStateRepository:
         """Record that ``agent_type`` worked on the person's request of ``active_task_id`` (Web Chat's agent trail).
 
         The session key of the thread whose trail changed, or None when nothing changed: the type was already
-        recorded, or the id names no request of this gateway (storage.gateway_agent_trails). Raises
+        recorded, or the id names no request of this gateway. Raises
         ``ValueError`` for an agent type the stored list could not be read back with, before writing. A plain read
-        decides first, so an id that changes nothing never takes the write lock (review F15).
+        decides first, so an id that changes nothing never takes the write lock.
         """
 
         agent = trail_agent(agent_type, lead)
@@ -6815,7 +7012,7 @@ class _RelationalGatewayStateRepository:
 
     def _rebuild_agent_trails(self, conn: Any, scope: GatewayHistoryScope) -> None:
         """Rebuild the agent trail of each of the person's threads that has one, so deleted requests leave no
-        triangles (storage.gateway_agent_trails)."""
+        triangles."""
 
         bind = self._dialect.bind
         rows = conn.execute(
@@ -7047,59 +7244,42 @@ class _RelationalGatewayStateRepository:
         return {str(row[0]) for row in rows}
 
 
-class SqliteGatewayStateRepository(_RelationalGatewayStateRepository):
-    """SQLite lifecycle and database-specific operations."""
+class SqliteGatewayStateRepository(_RelationalGatewayStateRepository, SqliteRepositoryMixin):
+    """SQLite lifecycle and database-specific operations.
 
-    _dialect = SQLITE
+    ``_RelationalGatewayStateRepository`` must precede ``SqliteRepositoryMixin`` so its
+    borrowed-transaction ``_connect()`` wins over the mixin's raw ``_connect()``.
+    """
+
+    _sqlite_row_factory = sqlite3.Row
 
     def __init__(self, db_path: str, logger: Optional[logging.Logger] = None):
-        self._db_path = db_path
-        self._logger = logger or logging.getLogger(__name__)
-        self._active_transaction: ContextVar[_ActiveRepositoryTransaction | None] = (
-            ContextVar(
-                f"gateway_state_transaction_{id(self)}",
-                default=None,
-            )
+        self._active_transaction: ContextVar[_ActiveRepositoryTransaction | None] = ContextVar(
+            f"gateway_state_transaction_{id(self)}",
+            default=None,
         )
-        self._init_schema()
-
+        SqliteRepositoryMixin.__init__(self, db_path, logger=logger)
 
     def _open_connection(self) -> sqlite3.Connection:
-        return connect_sqlite(
-            self._db_path, logger=self._logger, row_factory=sqlite3.Row
-        )
+        return SqliteRepositoryMixin._connect(self)
 
 
-    @staticmethod
-    def _is_integrity_error(exc: Exception) -> bool:
-        return isinstance(exc, sqlite3.IntegrityError)
+class PostgresGatewayStateRepository(_RelationalGatewayStateRepository, PostgresRepositoryMixin):
+    """Postgres implementation for gateway session and delivery state.
 
-
-class PostgresGatewayStateRepository(_RelationalGatewayStateRepository):
-    """Postgres implementation for gateway session and delivery state."""
-
-    _dialect = POSTGRES
+    ``_RelationalGatewayStateRepository`` must precede ``PostgresRepositoryMixin`` so its
+    borrowed-transaction ``_connect()`` wins over the mixin's raw ``_connect()``.
+    """
 
     def __init__(self, dsn: str, logger: Optional[logging.Logger] = None):
-        self._dsn = dsn
-        self._db_path = ""
-        self._logger = logger or logging.getLogger(__name__)
-        self._active_transaction: ContextVar[_ActiveRepositoryTransaction | None] = (
-            ContextVar(
-                f"gateway_state_transaction_{id(self)}",
-                default=None,
-            )
+        self._active_transaction: ContextVar[_ActiveRepositoryTransaction | None] = ContextVar(
+            f"gateway_state_transaction_{id(self)}",
+            default=None,
         )
-        validate_postgres_connection(self._dsn)
-        self._init_schema()
+        PostgresRepositoryMixin.__init__(self, dsn, logger=logger)
 
     def _open_connection(self) -> PostgresConnection:
-        return connect_postgres(self._dsn)
-
-
-    @staticmethod
-    def _is_integrity_error(exc: Exception) -> bool:
-        return exc.__class__.__name__ in {"IntegrityError", "UniqueViolation"}
+        return PostgresRepositoryMixin._connect(self)
 
 
 def create_gateway_state_repository(
@@ -7107,24 +7287,10 @@ def create_gateway_state_repository(
     *,
     logger: Optional[logging.Logger] = None,
 ) -> GatewayStateRepository:
-    capabilities = describe_storage_capabilities(storage_settings)
-    require_repository_backend(
+    return create_backend_repository(
         storage_settings,
         repository_name="GatewayStateRepository",
-        capability_supported=capabilities.supports_runtime_repositories,
-    )
-    if (
-        storage_settings.backend == STORAGE_BACKEND_SQLITE
-        and storage_settings.sqlite_path
-    ):
-        return SqliteGatewayStateRepository(storage_settings.sqlite_path, logger=logger)
-    if (
-        storage_settings.backend == STORAGE_BACKEND_POSTGRES
-        and storage_settings.postgres_dsn
-    ):
-        return PostgresGatewayStateRepository(
-            storage_settings.postgres_dsn, logger=logger
-        )
-    raise NotImplementedError(
-        f"GatewayStateRepository has no implementation for backend {storage_settings.backend!r}."
+        sqlite_cls=SqliteGatewayStateRepository,
+        postgres_cls=PostgresGatewayStateRepository,
+        logger=logger,
     )

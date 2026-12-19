@@ -30,7 +30,7 @@ from secure_tool_broker.credential_catalog import (
     load_catalog,
     resolve_credential_write_source,
 )
-from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_expiry import (
     CREDENTIAL_EXPIRY_UNSUPPORTED_SOURCE,
     CUSTOM_EXPIRY_OPTION,

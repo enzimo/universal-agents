@@ -116,10 +116,11 @@ from custom_agents.conversation_store import ConversationStore
 from custom_agents.heartbeat_store import HeartbeatStore
 from id_generation import HEARTBEAT_SOURCE_ID_PREFIX, operational_id
 from access_control.authority_verifier import AuthorityTokenVerifier
-from runtime_settings.runtime_config import lead_memory_config
+from config_loader import lead_memory_config
 from team_services.profile import team_services_profile
 from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
-from team_services.service import OperationFamily, TeamServices, Upkeep
+from team_services.service import TeamServices
+from storage.protocol1_durable_types import OperationFamily, Upkeep
 from team_services.serving import mark_serving
 from team_services.sessions import SessionService
 

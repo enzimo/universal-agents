@@ -455,7 +455,7 @@ async def test_build_lead_steering_context_renders_all_open_sessions_fenced_acco
         team_id=TEAM,
         is_team_lead=True,
         task_manager=tm,
-        _team_custody_repository=custody,
+        stores=AgentStoreRegistry(team_custody_repository=custody),
         protocol1=AgentProtocol1Collaborators(),
         worker_pool_state=AgentWorkerPoolState(),
         runtime_housekeeping=AgentRuntimeHousekeepingState(),
@@ -725,7 +725,7 @@ async def test_priority_lead_steering_turn_c10_single_undecided_and_b4_restart_r
         team_id=TEAM,
         is_team_lead=True,
         task_manager=tm,
-        _team_custody_repository=custody,
+        stores=AgentStoreRegistry(team_custody_repository=custody),
         turn_execution=AgentTurnExecutionState(),
         logger=logging.getLogger("test.cp8.lead"),
         protocol1=AgentProtocol1Collaborators(),
@@ -769,7 +769,7 @@ async def test_priority_lead_steering_turn_c10_single_undecided_and_b4_restart_r
         team_id=TEAM,
         is_team_lead=True,
         task_manager=tm_restarted,
-        _team_custody_repository=custody,
+        stores=AgentStoreRegistry(team_custody_repository=custody),
         turn_execution=AgentTurnExecutionState(),
         logger=logging.getLogger("test.cp8.lead_restarted"),
         protocol1=AgentProtocol1Collaborators(),
@@ -1141,7 +1141,7 @@ async def test_f7_resume_interrupted_task_turn_runs_post_steering_check_except_o
     by the real post-steering check when resume_interrupted_task_turn settles (unless shutdown-cancelled)."""
 
     from custom_agents.lead_steering_runtime import request_priority_steering_turn
-    from custom_agents.task_human_interaction_blockers import TIMED_WAIT_BLOCKER
+    from runtime_settings.task_blocker_rules import TIMED_WAIT_BLOCKER
     from custom_agents.task_manager import TaskManager
     from custom_agents.task_steering_runtime import (
         StrandsInterruptedTurnSession,
@@ -1149,7 +1149,7 @@ async def test_f7_resume_interrupted_task_turn_runs_post_steering_check_except_o
         TaskSteeringType,
         _resume_interrupted_task_turn,
     )
-    from custom_tools.runtime_context import TaskWork
+    from ua_kernel.ports.turn_context import TaskWork
 
     tm = TaskManager(
         storage_settings=StorageSettings(

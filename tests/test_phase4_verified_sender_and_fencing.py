@@ -34,7 +34,8 @@ from custom_agents.protocol1_routing import load_topology_contact_texts
 from custom_agents.strands_agent_builder import build_strands_parts
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import _guidance_block
-from custom_agents.thread_records import DEFAULT_THREAD_TOPOLOGY, TaskThreadRecordRow
+from storage.thread_record_sql import TaskThreadRecordRow
+from storage.thread_records import DEFAULT_THREAD_TOPOLOGY
 from custom_agents.verified_sender import (
     VERIFIED_IDENTITY_START_MARKER,
     build_verified_sender_line_for_agent,
@@ -581,8 +582,9 @@ def test_default_context_engine_end_to_end_verified_sender_and_fencing(tmp_path:
         is_team_lead=True,
         task_manager=tm,
         logger=logging.getLogger("test.a3.lead"),
-        _team_view_reader=roster_reader,
-        protocol1=AgentProtocol1Collaborators(work_bridge=None),
+        protocol1=AgentProtocol1Collaborators(
+            work_bridge=SimpleNamespace(current_team_view_reader=lambda: roster_reader)
+        ),
         _people_directory=None,
     )
 
@@ -1142,7 +1144,6 @@ def test_c24_verified_sender_logs_warnings_caches_people_store_and_resolves_once
         team_id=TEAM,
         is_team_lead=True,
         task_manager=tm,
-        _team_view_reader=None,
         protocol1=AgentProtocol1Collaborators(work_bridge=None),
         logger=logging.getLogger("test.c24.cache"),
     )
@@ -1163,7 +1164,7 @@ def test_c24_verified_sender_logs_warnings_caches_people_store_and_resolves_once
     caplog.clear()
     fake_bridge = SimpleNamespace(
         agent_id="worker_1",
-        _current_team_view_reader=lambda: SimpleNamespace(
+        current_team_view_reader=lambda: SimpleNamespace(
             snapshot=lambda: (_ for _ in ()).throw(RuntimeError("snapshot down"))
         ),
         _team_lead_id_provider=lambda: (_ for _ in ()).throw(RuntimeError("provider down")),
@@ -1490,7 +1491,7 @@ def test_f6_build_verified_sender_line_reads_task_query_id_and_question_row(tmp_
         team_id=TEAM,
         is_team_lead=True,
         task_manager=SimpleNamespace(runtime_state_store=store),
-        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(_current_team_view_reader=lambda: fake_reader)),
+        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(current_team_view_reader=lambda: fake_reader)),
         logger=logging.getLogger("test.f6"),
     )
     line = build_verified_sender_line_for_agent(
@@ -1508,7 +1509,7 @@ def test_f9_agent_instructions_actor_sanitization_and_fenced_epoch_summary(tmp_p
     """F9: shared_agent_base_prompt has no stale msg_meta mention; build_compact_history sanitizes
     actor names; _render_epoch fences epoch.summary_markdown against section injection."""
 
-    from custom_agents.agent_instructions import shared_agent_base_prompt
+    from ua_kernel.agent_instructions import shared_agent_base_prompt
     from custom_messages.enums import (
         TaskHistoryImportance,
         TaskHistorySource,

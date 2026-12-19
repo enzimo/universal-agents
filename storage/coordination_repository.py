@@ -50,6 +50,7 @@ from storage.operation_outcomes import (
 )
 from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
 from storage.read_only import repositories_are_read_only
+from storage.row_codecs import parse_utc as _parse_utc_codec
 from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.sqlite_connection import connect_sqlite
@@ -234,13 +235,7 @@ class BusyClaimInfo:
 
 
 def parse_utc(raw: datetime | str) -> datetime:
-    if isinstance(raw, datetime):
-        parsed = raw
-    else:
-        parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+    return _parse_utc_codec(raw)
 
 
 def format_storage_utc(value: datetime | str) -> str:
@@ -1378,7 +1373,7 @@ class CoordinationRepository:
             raise ValueError("CoordinationRepository requires sqlite_path for SQLite backend.")
         return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row, logger=logger)
 
-    # -- OutcomeStore interface for team_services.outcomes.CommandOnce (C05) -----------
+    # -- OutcomeStore interface for storage.command_outcomes.CommandOnce (C05) -----------
 
     def stored_command_outcome(self, command_outcome: CommandOutcome) -> Optional[StoredOutcome]:
         with self.connect() as conn:

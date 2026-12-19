@@ -16,7 +16,14 @@ sys.path.insert(0, str(ROOT))
 logger = logging.getLogger(__name__)
 
 
+def _prepare_operator_script_process() -> None:
+    from runtime_wiring import wire_operator_script_ports
+
+    wire_operator_script_ports()
+
+
 def main() -> None:
+    _prepare_operator_script_process()
     installed = {dist.metadata["Name"].lower() for dist in importlib.metadata.distributions()}
     development_tools = {
         "coverage", "complexipy", "mkdocs", "mkdocs-material", "mypy",
@@ -42,7 +49,7 @@ def main() -> None:
 
     from config_loader import load_config
     from custom_agents.conversation_store import ConversationStore
-    from custom_agents.memory_plugins.config import normalize_memory_config
+    from runtime_settings.memory_config import normalize_memory_config
 
     config = load_config(None, search_default_paths=False)
     normalize_memory_config(config.get("agent.memory", {}))

@@ -158,9 +158,9 @@ async def drain_agent(
             )
         state.announced = True
     if can_hand_back and state.task is None:
-        from custom_agents.pending_work_runtime import start_owned_task
+        from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
 
-        state.task = start_owned_task(
+        state.task = PENDING_WORK_RUNTIME_PORT.require().start_owned_task(
             agent,
             partial(_wind_down_after_running_turns, agent, state, exit_on_complete=worker),
             name=f"{agent.id}:contract_drain",

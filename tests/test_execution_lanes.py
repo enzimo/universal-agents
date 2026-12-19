@@ -2,7 +2,7 @@
 
 The team lead runs a request a person sent in a thread set to Run concurrently
 in Web Chat beside its other work; everything else shares the main
-lane, one turn at a time (custom_agents.execution_lanes,
+lane, one turn at a time (runtime_hosting.execution_lanes,
 runtime_hosting.agent_execution).
 """
 
@@ -21,7 +21,7 @@ from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
     AgentTurnExecutionState,
 )
-from custom_agents.execution_lanes import (
+from runtime_hosting.execution_lanes import (
     executing_parallel_task_ids,
     is_parallel_request,
     lane_for_task,

@@ -39,7 +39,7 @@ from assistant_gateway.application.team_exports import (
     UPGRADE_USAGE,
 )
 from assistant_gateway.application.transient_presentation import GatewayTransientAction
-from secure_tools.chat_commands import UPGRADE_COMMAND
+from custom_messages.contracts.chat_commands import UPGRADE_COMMAND
 from ua_kernel.transfer.export_requests import (
     TEAM_EXPORT_PAGE_METHOD,
     TEAM_EXPORT_PAGE_PROVIDER,

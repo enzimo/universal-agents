@@ -29,7 +29,7 @@ from storage.config import resolve_storage_settings
 from storage.knowledge_repository import create_knowledge_repository
 from team_services.blobs import BlobService
 from team_services.knowledge import KNOWLEDGE_KINDS, KnowledgeOperations
-from team_services.outcomes import AnswerUnknown
+from storage.command_outcomes import AnswerUnknown
 from team_services.process import team_operations
 from tests.team_services_support import checked_reply, stand_in_frame
 from tests.test_protocol1_blobs import FakeJetStream

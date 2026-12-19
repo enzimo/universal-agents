@@ -23,10 +23,10 @@ transaction as the deleted rows. A retry resumes its file/vector effects
 without running the SQL deletion again, even when a conversation has since
 started afresh and reused its turn indexes.
 
-This module writes other repositories' tables directly, on purpose, as
-``storage.person_departure_repository`` does: the manager's part is one
-transaction over several tables of this database. Identifiers come only from
-the constants below.
+The manager deletes conversation, archived-task, and memory-review records by
+calling each owning repository's in-transaction command on the same connection,
+and bulk-deletes memory-graph task tables from ``_MEMORY_GRAPH_TASK_TABLES`` in
+the same transaction so all tables commit or roll back atomically.
 """
 
 from __future__ import annotations
@@ -35,7 +35,6 @@ import json
 import logging
 import os
 import stat
-import sqlite3
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from enum import StrEnum
@@ -48,10 +47,12 @@ from ua_kernel import safe_open
 from ua_kernel.safe_open import UnsafePath
 
 from storage.config import StorageSettings
-from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
+from storage.conversation_repository import prune_conversation_turns_for_cleanup_in_tx
+from storage.memory_review_repository import delete_memory_review_jobs_for_conversation_turns_in_tx
+from storage.repository_base import DualBackendStore
 from storage.schema_setup import begin_schema_setup
-from storage.sql_dialect import POSTGRES, SQLITE
-from storage.sqlite_connection import connect_sqlite
+from storage.sql_dialect import table_exists
+from storage.task_archive_repository import delete_completed_tasks_for_owner_in_tx
 
 logger = logging.getLogger(__name__)
 
@@ -352,13 +353,11 @@ def task_ids_to_delete(
     ]
 
 
-class HistoryCleanupRepository:
+class HistoryCleanupRepository(DualBackendStore):
     """Orders (module docstring) and the manager's records of one person's history."""
 
     def __init__(self, settings: StorageSettings) -> None:
-        self.settings = settings
-        self.dialect = POSTGRES if settings.postgres_dsn else SQLITE
-        ensure_storage_parent_dir(settings.sqlite_path)
+        self._init_storage(settings, missing_storage_message=None)
         with self._connect() as conn:
             begin_schema_setup(conn, __name__)
             conn.execute(f"""CREATE TABLE IF NOT EXISTS {ORDERS_TABLE} (
@@ -376,18 +375,8 @@ class HistoryCleanupRepository:
             )
             conn.commit()
 
-    def _connect(self) -> Any:
-        if self.settings.postgres_dsn:
-            return connect_postgres(self.settings.postgres_dsn)
-        return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row)
-
     def _table_exists(self, conn: Any, table: str) -> bool:
-        p = self.dialect.bind
-        if self.dialect is POSTGRES:
-            sql = f"SELECT 1 FROM pg_catalog.pg_class WHERE oid=to_regclass({p}) AND relkind IN ('r', 'p')"
-        else:
-            sql = f"SELECT 1 FROM sqlite_master WHERE type='table' AND name={p}"
-        return conn.execute(sql, (table,)).fetchone() is not None
+        return table_exists(conn, self.dialect, table)
 
     # -- orders ------------------------------------------------------------------------
 
@@ -498,7 +487,7 @@ class HistoryCleanupRepository:
         p = self.dialect.bind
         with self._connect() as conn:
             conn.begin_write()
-            lock = " FOR UPDATE" if self.dialect is POSTGRES else ""
+            lock = " FOR UPDATE" if self.dialect.is_postgres else ""
             row = conn.execute(
                 f"SELECT status, manager_result_json FROM {ORDERS_TABLE} WHERE order_id={p}{lock}",
                 (order_id,),
@@ -656,11 +645,7 @@ class HistoryCleanupRepository:
         """The person's finished tasks: id, the task it was delegated from, when it finished, and its size."""
 
         p = self.dialect.bind
-        parent = (
-            "CAST(task_data AS JSONB) ->> 'parent_task_id'"
-            if self.dialect is POSTGRES
-            else "json_extract(task_data, '$.parent_task_id')"
-        )
+        parent = self.dialect.json_text_field("task_data", "parent_task_id")
         with self._connect() as conn:
             if not self._table_exists(conn, "completed_tasks"):
                 return []
@@ -724,7 +709,7 @@ class HistoryCleanupRepository:
         p = self.dialect.bind
         with self._connect() as conn:
             conn.begin_write()
-            lock = " FOR UPDATE" if self.dialect is POSTGRES else ""
+            lock = self.dialect.for_update
             row = conn.execute(
                 f"SELECT status, manager_result_json FROM {ORDERS_TABLE} WHERE order_id={p}{lock}", (plan.order_id,)
             ).fetchone()
@@ -755,18 +740,17 @@ class HistoryCleanupRepository:
             }
             if plan.deletes_conversations:
                 for item in plan.conversations:
-                    self._delete_conversation_turns(conn, item, plan.selected_at, tables, add)
+                    self._delete_conversation_turns(conn, item, plan.selected_at, tables, counts)
                 self._delete_memory_graph_rows(conn, plan, turn_tasks, tables, add)
             if plan.deletes_tasks and "completed_tasks" in tables:
-                for batch in _batches(deleted_tasks):
-                    marks = ", ".join(p for _ in batch)
-                    add(
-                        "completed_tasks",
-                        conn.execute(
-                            f"DELETE FROM completed_tasks WHERE owner_canonical_user_id = {p} AND task_id IN ({marks})",
-                            (plan.person_id, *batch),
-                        ),
-                    )
+                deleted_completed = delete_completed_tasks_for_owner_in_tx(
+                    conn,
+                    self.dialect,
+                    owner_canonical_user_id=plan.person_id,
+                    task_ids=deleted_tasks,
+                )
+                if deleted_completed > 0:
+                    counts["completed_tasks"] = counts.get("completed_tasks", 0) + deleted_completed
             conn.execute(
                 f"UPDATE {ORDERS_TABLE} SET manager_result_json={p} WHERE order_id={p}",
                 (json.dumps({
@@ -780,84 +764,37 @@ class HistoryCleanupRepository:
         return counts
 
     def _delete_conversation_turns(
-        self, conn: Any, item: ConversationSelectionV1, selected_at: str, tables: set[str], add: Any
+        self, conn: Any, item: ConversationSelectionV1, selected_at: str, tables: set[str], counts: dict[str, int]
     ) -> None:
-        p = self.dialect.bind
-        conversation = (item.conversation_id,)
-        through = (item.conversation_id, item.through_turn_index)
-        # Another approved order can have removed these turns before this
-        # transaction starts. Reused indexes then belong to a fresh thread.
-        if "conversation_task_links" in tables and conn.execute(
-            f"SELECT 1 FROM conversation_task_links WHERE conversation_id={p} AND turn_index<={p} "
-            f"AND created_at<{p} LIMIT 1", (*through, selected_at)
-        ).fetchone() is None:
-            return
-        if "conversation_task_links" in tables:
-            add(
-                "conversation_task_links",
-                conn.execute(
-                    f"DELETE FROM conversation_task_links WHERE conversation_id = {p} AND turn_index <= {p} "
-                    f"AND created_at < {p}", (*through, selected_at)
-                ),
-            )
-        if "conversation_turn_tags" in tables:
-            add(
-                "conversation_turn_tags",
-                conn.execute(
-                    f"DELETE FROM conversation_turn_tags WHERE conversation_id = {p} AND turn_index <= {p}", through
-                ),
-            )
-        if "memory_review_jobs" in tables:
-            add(
-                "memory_review_jobs",
-                conn.execute(f"DELETE FROM memory_review_jobs WHERE conversation_id = {p} AND turn_index <= {p}", through),
-            )
-        # Every summary of the conversation covers its earliest turns, which
-        # are the ones deleted, so none may stay; the kept turns are shown in
-        # full until the conversation is compacted again.
-        if "conversation_context_epochs" in tables:
-            add(
-                "conversation_context_epochs",
-                conn.execute(f"DELETE FROM conversation_context_epochs WHERE conversation_id = {p}", conversation),
-            )
-        if "conversation_artifacts" in tables:
-            add(
-                "conversation_artifacts",
-                conn.execute(
-                    f"DELETE FROM conversation_artifacts WHERE conversation_id = {p} AND COALESCE(created_at, '') < {p}",
-                    (item.conversation_id, item.keep_from or selected_at),
-                ),
-            )
-        if "conversation_threads" not in tables:
-            return
-        remaining = conn.execute(
-            f"SELECT task_id, COALESCE(problem_text, '') AS problem_text FROM conversation_task_links "
-            f"WHERE conversation_id = {p} ORDER BY turn_index LIMIT 1",
-            conversation,
-        ).fetchone() if "conversation_task_links" in tables else None
-        if remaining is None:
-            if "conversation_thread_tags" in tables:
-                add(
-                    "conversation_thread_tags",
-                    conn.execute(f"DELETE FROM conversation_thread_tags WHERE conversation_id = {p}", conversation),
-                )
-            add(
-                "conversation_threads",
-                conn.execute(f"DELETE FROM conversation_threads WHERE conversation_id = {p}", conversation),
-            )
-            return
-        # Partly deleted: the thread's summary and compaction state came from
-        # the deleted turns too, and its title from the first of them.
-        conn.execute(
-            "UPDATE conversation_threads SET synopsis_json = NULL, synopsis_markdown = NULL, "
-            "summarized_through_turn_index = 0, compaction_state_json = NULL, last_compacted_at = NULL, "
-            f"subject_preview = {p}, root_task_id = {p} WHERE conversation_id = {p}",
-            (
-                str(remaining["problem_text"]).strip()[:160] or None,
-                str(remaining["task_id"]),
-                item.conversation_id,
-            ),
+        """Delete one conversation's selected turns and linked review jobs inside the caller's transaction.
+
+        Table lock order: ``conversation_task_links`` -> ``conversation_turn_tags`` ->
+        ``conversation_context_epochs`` -> ``conversation_artifacts`` ->
+        ``conversation_threads`` / ``conversation_thread_tags`` -> ``memory_review_jobs``
+        (with ``completed_tasks`` deleted afterward in ``delete_manager_records``).
+        """
+        matched, conv_counts = prune_conversation_turns_for_cleanup_in_tx(
+            conn,
+            self.dialect,
+            conversation_id=item.conversation_id,
+            through_turn_index=item.through_turn_index,
+            selected_at=selected_at,
+            keep_from=item.keep_from,
+            existing_tables=tables,
         )
+        if not matched:
+            return
+        for table_name, deleted_count in conv_counts.items():
+            counts[table_name] = counts.get(table_name, 0) + deleted_count
+        if "memory_review_jobs" in tables:
+            deleted_jobs = delete_memory_review_jobs_for_conversation_turns_in_tx(
+                conn,
+                self.dialect,
+                conversation_id=item.conversation_id,
+                through_turn_index=item.through_turn_index,
+            )
+            if deleted_jobs > 0:
+                counts["memory_review_jobs"] = counts.get("memory_review_jobs", 0) + deleted_jobs
 
     def _delete_memory_graph_rows(
         self, conn: Any, plan: HistoryCleanupPlanV1, turn_task_ids: list[str], tables: set[str], add: Any

@@ -16,7 +16,7 @@ from mcp_control.registry import (
 )
 from runtime_hosting.artifacts import FilesystemArtifactStore
 from runtime_hosting.controller_loop import supervise_execution_controller
-from runtime_hosting.authorization import ExecutionAccessGuard
+from access_control.execution_authorization import ExecutionAccessGuard
 from runtime_hosting.execution_adapters import (
     BatchExecutionAdapter,
     LocalBatchExecutionAdapter,

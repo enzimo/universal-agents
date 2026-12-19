@@ -87,20 +87,17 @@ from typing import Any, Iterable
 
 from pydantic import ValidationError
 
-from access_control.authority_verifier import IdentityRejected, VerifiedTaskToken
+from access_control.authority_verifier import VerifiedTaskToken
+from ua_kernel.ports.identity import IdentityRejected
 from custom_agents.instance_delivery_context import configured_owner_route, has_delivery_ref
-from custom_agents.agent_liveness import LivenessPurpose, owner_liveness, parse_utc, retain_decisions
+from custom_agents.agent_liveness import LivenessPurpose, owner_liveness, retain_decisions
+from runtime_settings.timed_wait_rules import parse_utc
 from custom_agents.conversation_attachments import TaskAttachments, has_valid_blob_ref
 from ua_kernel.durable_owner_scope import manager_durable_scope_id
 from custom_agents.liveness_observation import heartbeat_checks_deferred
 from custom_agents.task_steering_runtime import GUIDANCE_ACCEPTED_EVENT, GUIDANCE_STEERING_KEY
-from custom_agents.stuck_work import (
-    ChatRoute,
-    Recovery,
-    StuckFinding,
-    StuckMessage,
-    report_stuck_work,
-)
+from custom_agents.stuck_work import report_stuck_work
+from storage.stuck_work_types import ChatRoute, Recovery, StuckFinding, StuckMessage
 from custom_agents.task_context_runtime import context_verifier
 from custom_agents.task_wait_reasons import (
     PENDING_PAUSE,

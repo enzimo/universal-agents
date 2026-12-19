@@ -18,36 +18,41 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from strands import Agent
 
-    from custom_agents.agent_host import AgentProcessHost
-    from custom_agents.agent_state_store import AgentStateStore
     from custom_agents.agent_team_runtime import LocalAgentTeamRuntime
-    from custom_agents.context_debug_dump import ContextDebugDumpPlugin
     from custom_agents.context_engine.base import ContextEngine
-    from custom_agents.conversation_compaction import ConversationCompactor
-    from custom_agents.conversation_store import ConversationStore
-    from custom_agents.conversation_summary import ConversationSummaryGenerator
-    from custom_agents.custody_loss import CustodyRelease
-    from custom_agents.execution_lanes_runtime import ParallelLanes
-    from custom_agents.lead_steering_runtime import LeadSteeringTurnCoordinator
-    from custom_agents.lease_loss_wind_down import LeaseLossWindDown
-    from custom_agents.liveness_observation import LivenessObservation
-    from custom_agents.mcp_server_tools import ServerFailures
-    from custom_agents.memory_review_store import MemoryReviewStore
     from custom_agents.person_model_runtime import PersonModelState
-    from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
-    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
-    from custom_agents.schedule_store import ScheduleStore
-    from custom_agents.skill_catalog_runtime import SkillCatalogRuntimeState
     from custom_agents.strands_parts import StrandsParts
-    from custom_agents.task_queue_notifications import QueuePressureNotifications
-    from custom_agents.task_steering_runtime import StrandsInterruptedTurnSession
-    from custom_agents.worker_steering_hold import WorkerHoldRegistry
     from custom_messages.contracts.task_v1 import TaskSteering
-    from custom_tools.runtime_context import TaskWork
     from runtime_hosting.agent_execution import AgentExecutionLanes
     from storage.knowledge_repository import KnowledgeRepository
     from storage.memory_graph_repository import MemoryGraphRepository
     from storage.pinned_memory_repository import PinnedMemoryRepository
+    from storage.team_custody_repository import TeamCustodyRepository
+    from ua_kernel.ports.agent_state import (
+        AgentProcessHostHandle,
+        AgentProtocol1WorkBridgeHandle,
+        AgentStateStoreHandle,
+        ConversationCompactorHandle,
+        ConversationStoreHandle,
+        ConversationSummaryGeneratorHandle,
+        CustodyReleaseHandle,
+        InterruptedTurnSessionHandle,
+        LeadSteeringCoordinatorHandle,
+        LeaseLossWindDownHandle,
+        LivenessObservationHandle,
+        MemoryReviewStoreHandle,
+        ParallelLanesHandle,
+        Protocol1ControlCoordinatorHandle,
+        Protocol1CustodyCoordinatorHandle,
+        QueuePressureNotificationsHandle,
+        ReconnectControlBarrierHandle,
+        ScheduleStoreHandle,
+        ServerFailuresHandle,
+        SkillCatalogRuntimeStateHandle,
+        WorkerHoldRegistryHandle,
+    )
+    from ua_kernel.ports.observation import ContextDebugDumpPluginProtocol
+    from ua_kernel.ports.turn_context import TaskWork
 
 
 class _PydanticInstanceHolder:
@@ -66,27 +71,28 @@ class _PydanticInstanceHolder:
 class AgentStoreRegistry(_PydanticInstanceHolder):
     """Persistence stores and repositories owned by a UniversalAgent instance."""
 
-    agent_state_store: AgentStateStore | None = None
-    schedule_store: ScheduleStore | None = None
-    conversation_store: ConversationStore | None = None
-    conversation_compactor: ConversationCompactor | None = None
-    conversation_artifact_offloader: Any = None
-    conversation_summary_generator: ConversationSummaryGenerator | None = None
-    memory_review_store: MemoryReviewStore | None = None
+    agent_state_store: AgentStateStoreHandle | None = None  # custom_agents.agent_state_store.AgentStateStore
+    schedule_store: ScheduleStoreHandle | None = None  # custom_agents.schedule_store.ScheduleStore
+    conversation_store: ConversationStoreHandle | None = None  # custom_agents.conversation_store.ConversationStore
+    conversation_compactor: ConversationCompactorHandle | None = None  # custom_agents.conversation_compaction.ConversationCompactor
+    conversation_artifact_offloader: Any = None  # custom_agents.conversation_compaction.ConversationArtifactOffloader
+    conversation_summary_generator: ConversationSummaryGeneratorHandle | None = None  # custom_agents.conversation_summary.ConversationSummaryGenerator
+    memory_review_store: MemoryReviewStoreHandle | None = None  # custom_agents.memory_review_store.MemoryReviewStore
     pinned_memory_repository: PinnedMemoryRepository | None = None
     knowledge_repository: KnowledgeRepository | None = None
     memory_graph_repository: MemoryGraphRepository | None = None
     memory_graph_degraded_reason: str | None = None
+    team_custody_repository: TeamCustodyRepository | None = None
 
     def snapshot_llm_components(
         self,
-    ) -> tuple[ConversationCompactor | None, ConversationSummaryGenerator | None]:
+    ) -> tuple[ConversationCompactorHandle | None, ConversationSummaryGeneratorHandle | None]:
         """Capture store-owned LLM components rebuilt on model/endpoint changes (C07)."""
         return (self.conversation_compactor, self.conversation_summary_generator)
 
     def restore_llm_components(
         self,
-        snapshot: tuple[ConversationCompactor | None, ConversationSummaryGenerator | None],
+        snapshot: tuple[ConversationCompactorHandle | None, ConversationSummaryGeneratorHandle | None],
     ) -> None:
         """Restore store-owned LLM components after a failed model/endpoint rebuild (C07)."""
         self.conversation_compactor, self.conversation_summary_generator = snapshot
@@ -122,11 +128,11 @@ class AgentTurnExecutionState(_PydanticInstanceHolder):
     running_turns: dict[asyncio.Task[Any], TaskWork] = field(default_factory=dict)
     runtime_loop: asyncio.AbstractEventLoop | None = None
     # One model turn at a time per lane: the main lane, and one lane per
-    # parallel request (runtime_hosting.agent_execution, custom_agents.execution_lanes).
+    # parallel request (runtime_hosting.agent_execution, runtime_hosting.execution_lanes).
     execution_lanes: AgentExecutionLanes | None = None
     # The parallel lanes' Strands agents, workers and retries (custom_agents.execution_lanes_runtime).
-    parallel_lanes: ParallelLanes | None = None
-    interrupted_turn_sessions: dict[str, StrandsInterruptedTurnSession] = field(default_factory=dict)
+    parallel_lanes: ParallelLanesHandle | None = None  # custom_agents.execution_lanes_runtime.ParallelLanes
+    interrupted_turn_sessions: dict[str, InterruptedTurnSessionHandle] = field(default_factory=dict)  # custom_agents.task_steering_runtime.StrandsInterruptedTurnSession
     pending_interrupt_responses: dict[str, TaskSteering] = field(default_factory=dict)
     pending_proactive_task_steering: dict[str, list[TaskSteering]] = field(default_factory=dict)
     processed_task_steering_ids: set[str] = field(default_factory=set)
@@ -134,8 +140,8 @@ class AgentTurnExecutionState(_PydanticInstanceHolder):
     # Person steering sessions whose page view this turn's guidance block already
     # showed, so the lead steering context does not repeat it (Protocol 1.4).
     consumed_turn_guidance_view_sessions: dict[str, frozenset[str]] = field(default_factory=dict)
-    lead_steering_coordinator: LeadSteeringTurnCoordinator | None = None
-    worker_hold_registry: WorkerHoldRegistry | None = None
+    lead_steering_coordinator: LeadSteeringCoordinatorHandle | None = None  # custom_agents.lead_steering_runtime.LeadSteeringTurnCoordinator
+    worker_hold_registry: WorkerHoldRegistryHandle | None = None  # custom_agents.worker_steering_hold.WorkerHoldRegistry
 
 
 @dataclass(slots=True, repr=False)
@@ -153,11 +159,11 @@ class AgentStrandsRuntimeState(_PydanticInstanceHolder):
     # A person's own model for the current turn (custom_agents.person_model_runtime).
     person_models: PersonModelState | None = None
     context_engine: ContextEngine | None = None
-    context_debug_dump_plugin: ContextDebugDumpPlugin | None = None
+    context_debug_dump_plugin: ContextDebugDumpPluginProtocol | None = None  # custom_agents.context_debug_dump.ContextDebugDumpPlugin
     # MCP servers that failed to load, shared by all its Strands agents (mcp_server_tools.ServerFailures).
-    mcp_server_failures: ServerFailures | None = None
+    mcp_server_failures: ServerFailuresHandle | None = None  # custom_agents.mcp_server_tools.ServerFailures
     skills_fingerprint: tuple[tuple[str, int, int], ...] | None = None
-    skill_catalog_runtime_state: SkillCatalogRuntimeState | None = None
+    skill_catalog_runtime_state: SkillCatalogRuntimeStateHandle | None = None  # custom_agents.skill_catalog_runtime.SkillCatalogRuntimeState
     configured_model_provider: str | None = None
     configured_model_id: str | None = None
     persistent_model_capabilities: dict[str, Any] | None = None
@@ -170,7 +176,7 @@ class AgentStrandsRuntimeState(_PydanticInstanceHolder):
         Agent | None,
         StrandsParts | None,
         int,
-        ContextDebugDumpPlugin | None,
+        ContextDebugDumpPluginProtocol | None,
         tuple[tuple[str, int, int], ...] | None,
     ]:
         """Capture Strands runtime parts rebuilt on model/endpoint changes (C07)."""
@@ -192,7 +198,7 @@ class AgentStrandsRuntimeState(_PydanticInstanceHolder):
             Agent | None,
             StrandsParts | None,
             int,
-            ContextDebugDumpPlugin | None,
+            ContextDebugDumpPluginProtocol | None,
             tuple[tuple[str, int, int], ...] | None,
         ],
     ) -> None:
@@ -212,18 +218,23 @@ class AgentStrandsRuntimeState(_PydanticInstanceHolder):
 class AgentProtocol1Collaborators(_PydanticInstanceHolder):
     """Protocol 1 host, work bridge, custody, and local-team runtime collaborators."""
 
-    agent_host: AgentProcessHost | None = None
-    work_bridge: AgentProtocol1WorkBridge | None = None
-    custody_coordinator: Protocol1CustodyCoordinator | None = None
+    agent_host: AgentProcessHostHandle | None = None  # custom_agents.agent_host.AgentProcessHost
+    work_bridge: AgentProtocol1WorkBridgeHandle | None = None  # custom_agents.protocol1_work.AgentProtocol1WorkBridge
+    custody_coordinator: Protocol1CustodyCoordinatorHandle | None = None  # custom_agents.protocol1_custody_runtime.Protocol1CustodyCoordinator
+    control_coordinator: Protocol1ControlCoordinatorHandle | None = None  # custom_agents.protocol1_control_work.Protocol1ControlCoordinator
+    pending_setup_requests: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
+    default_edge: str | None = None
+    gateway_route_cache: tuple[str, str | None] | None = None
+    reconnect_barrier: ReconnectControlBarrierHandle | None = None  # custom_agents.protocol1_reconnect_barrier.ReconnectControlBarrier
     # Saved work this agent released after another agent took it over
     # (custom_agents.custody_loss); set when the agent connects.
-    custody_release: CustodyRelease | None = None
+    custody_release: CustodyReleaseHandle | None = None  # custom_agents.custody_loss.CustodyRelease
     local_team_runtime: LocalAgentTeamRuntime | None = None
     worker_launch: Any = None
     worker_ready: bool = False
-    queue_pressure_notifications: QueuePressureNotifications | None = None
+    queue_pressure_notifications: QueuePressureNotificationsHandle | None = None  # custom_agents.task_queue_notifications.QueuePressureNotifications
     # Set once this worker loses its launch lease; see lease_loss_wind_down.
-    lease_loss_wind_down: LeaseLossWindDown | None = None
+    lease_loss_wind_down: LeaseLossWindDownHandle | None = None  # custom_agents.lease_loss_wind_down.LeaseLossWindDown
 
 
 @dataclass(slots=True, repr=False)
@@ -251,7 +262,7 @@ class AgentWorkerPoolState(_PydanticInstanceHolder):
 class AgentRuntimeHousekeepingState(_PydanticInstanceHolder):
     """Liveness, team directory, periodic sweep, and stop-reason tracking state."""
 
-    liveness_observation: LivenessObservation | None = None
+    liveness_observation: LivenessObservationHandle | None = None  # custom_agents.liveness_observation.LivenessObservation
     agent_id_by_name: dict[str, str] = field(default_factory=dict)
     # Names two live agents share now, with their holders (custom_agents.team_directory).
     ambiguous_team_names: dict[str, tuple[str, ...]] = field(default_factory=dict)

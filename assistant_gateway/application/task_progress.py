@@ -32,8 +32,8 @@ from assistant_gateway.application.team_commands import (
     GatewayTeamCommandService,
     TeamCommandRefused,
     TeamServicesNoAnswer,
-    TeamServicesUnavailable,
 )
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from ua_kernel.gateway_domain.message_types import TASK_PROGRESS_STATUS_MESSAGE_TYPE
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 

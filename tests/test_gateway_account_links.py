@@ -37,7 +37,7 @@ from assistant_gateway.runtime_ports import SystemGatewayClock
 from assistant_gateway.store import GatewayStateStore
 from custom_messages.contracts.access_v2 import AccountLinkRequestV1, LinkOwnerKind, LinkPurpose
 from access_control.caller_tokens import CALLER_GATEWAY
-from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.service import SecureToolBrokerService
 from tests.broker_access_support import BROKER_ROOT, TEST_TEAM, caller_token
 from tests.test_account_links import (  # noqa: F401 - pytest fixtures

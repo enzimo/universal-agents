@@ -13,7 +13,7 @@ from custom_agents.conversation_compaction.synopsis import (
     render_synopsis_markdown,
 )
 from custom_agents.conversation_summary import strip_redundant_answer_from_context_summary
-from custom_agents.output_retention import with_deleted_outputs_marked
+from custom_agents.saved_output_retention import with_deleted_outputs_marked
 from custom_agents.person_model_runtime import new_summary_agent
 from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
 

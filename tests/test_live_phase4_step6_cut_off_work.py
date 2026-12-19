@@ -46,6 +46,7 @@ from access_control.authority_verifier import (
 from custom_agents.agent_runtime_state import (
     AgentProtocol1Collaborators,
     AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
     AgentTurnExecutionState,
 )
 from custom_agents.deferred_message_runtime import (
@@ -89,7 +90,7 @@ from storage.protocol1_replay_ledger import (
     ReplayStatus,
 )
 from storage.runtime_state_repository import create_runtime_state_repository
-from storage.team_custody_repository import STATE_CLAIMED, STATE_COMPLETED
+from storage.team_custody_fsm import STATE_CLAIMED, STATE_COMPLETED
 from team_services.custody import CLOCK_SKEW_SECONDS, CONNECTED_CUSTODY_WINDOW_SECONDS
 from team_services.sessions import SESSION_LIFETIME, session_key
 from tests.test_live_delegation_custody import (
@@ -469,7 +470,7 @@ async def test_live_worker_disconnect_outbox_resign_dedupe_and_reconnect_control
             person_resolver=_resolve_person,
             clock=clock,
         )
-        w1_bridge_2._reconnect_barrier = w1_barrier
+        w1_bridge_2.attach_reconnect_barrier(w1_barrier)
         # Build real receivers on live JetStream FIRST (matching production startup), then arm the barrier!
         w1_dlq = DeadLetterSetter(w1_live_2)
         w1_control_rx, _w1_inbox_rx = w1_bridge_2.build_receivers(
@@ -706,6 +707,8 @@ async def test_live_late_work_adoption_and_non_holder_refusal_a5(
                 stop_reply_owner_counts={},
             ),
             _guidance_pass_on_failures={},
+            protocol1=AgentProtocol1Collaborators(),
+            stores=AgentStoreRegistry(),
             paused=False,
             should_exit=asyncio.Event(),
             main_lane_busy=False,

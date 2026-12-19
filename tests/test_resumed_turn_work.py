@@ -23,7 +23,7 @@ from custom_agents.task_steering_runtime import (
     StrandsInterruptedTurnSession,
     _run_resumed_turn,
 )
-from custom_agents.task_wait_limit import TaskWaitLimitReached
+from ua_kernel.task_wait_limit import TaskWaitLimitReached
 from custom_agents.turn_work_notes import ENDED_BY_WAIT, note_details, turn_work_notes
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskSteering

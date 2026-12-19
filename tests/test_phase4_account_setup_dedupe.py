@@ -34,7 +34,8 @@ from ua_kernel.gateway_domain.request_state import (
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.store import GatewayStateStore
 from custom_agents.runtime_state_store import RuntimeStateStore
-from custom_agents.work_ledger import LedgerVisibilityScope, WorkLedger
+from custom_agents.work_ledger import WorkLedger
+from storage.work_ledger_types import LedgerVisibilityScope
 from custom_agents.work_ledger_digest import build_work_ledger_digest
 from custom_agents.work_ledger_effects import build_ledger_effect_changes
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest

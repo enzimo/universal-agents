@@ -47,9 +47,9 @@ def context_verifier(agent: Any = None) -> AuthorityTokenVerifier:
     process_verifier = get_process_verifier()
     if process_verifier is not None:
         return process_verifier
-    from custom_agents.agent_requests import process_host
+    from custom_agents._ports import AGENT_REQUESTS_PORT
 
-    return AuthorityTokenVerifier(process_host)
+    return AuthorityTokenVerifier(lambda: AGENT_REQUESTS_PORT.require().process_host())
 
 
 @lru_cache(maxsize=4)
@@ -160,7 +160,7 @@ def _system_schedule_owner(agent: Any, schedule_id: str | None, *, task_id: str)
     """The system-managed schedule the verified context names and its stored owner, or None (logged)."""
 
     from storage.schedule_permits import is_system_managed_schedule
-    from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
+    from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 
     store = agent.stores.schedule_store
     schedule = store.get_scheduled_message(schedule_id) if store is not None and schedule_id else None
@@ -192,7 +192,7 @@ def sign_system_escalation(agent: Any, meta: Any, *, task_id: str) -> Any:
     when this does not apply or is refused (logged).
     """
 
-    from custom_agents.schedule_permits import attach_owner_permit
+    from custom_agents._ports import SCHEDULE_PERMITS_RUNTIME_PORT
 
     gateway_context = getattr(meta, "gateway_context", None)
     if not getattr(agent, "is_team_lead", False) or getattr(meta, "manager_escalation", None) is None:
@@ -216,7 +216,7 @@ def sign_system_escalation(agent: Any, meta: Any, *, task_id: str) -> Any:
     for name in PERSON_GATEWAY_FIELDS:
         setattr(signed.gateway_context, name, getattr(stored_context, name, None))
     signed.gateway_context.canonical_user_id = owner
-    if not attach_owner_permit(agent, signed, schedule_id=schedule.schedule_id, person_id=owner):
+    if not SCHEDULE_PERMITS_RUNTIME_PORT.require().attach_owner_permit(agent, signed, schedule_id=schedule.schedule_id, person_id=owner):
         _refuse_escalation("owner_permit_missing", schedule.schedule_id, task_id)
         return meta
     logger.info(
@@ -243,7 +243,7 @@ def sign_for_maintenance_owner(
     ``ScheduleRunIdentityV1`` without holding a signing key in the lead.
     """
 
-    from custom_agents.schedule_permits import attach_owner_permit
+    from custom_agents._ports import SCHEDULE_PERMITS_RUNTIME_PORT
     from custom_messages.contracts.routing_v1 import GatewayContext
 
     if not getattr(agent, "is_team_lead", False):
@@ -264,7 +264,7 @@ def sign_for_maintenance_owner(
     for name in PERSON_GATEWAY_FIELDS:
         setattr(signed.gateway_context, name, getattr(stored_context, name, None))
     signed.gateway_context.canonical_user_id = owner
-    if not attach_owner_permit(agent, signed, schedule_id=schedule_id, person_id=owner):
+    if not SCHEDULE_PERMITS_RUNTIME_PORT.require().attach_owner_permit(agent, signed, schedule_id=schedule_id, person_id=owner):
         _refuse_escalation("owner_permit_missing", schedule_id, task_id)
         return meta
     logger.info(
@@ -292,7 +292,7 @@ def sign_memory_review(agent: Any, meta: Any, *, person_id: str, review_job_id: 
     usable permit yet (the job then stays queued for that schedule's next run).
     """
 
-    from custom_agents.schedule_permits import attach_run_permit
+    from custom_agents._ports import SCHEDULE_PERMITS_RUNTIME_PORT
     from custom_messages.contracts.routing_v1 import GatewayContext
 
     schedule = _conversation_review_schedule(agent, person_id, review_job_id=review_job_id)
@@ -308,7 +308,7 @@ def sign_memory_review(agent: Any, meta: Any, *, person_id: str, review_job_id: 
     for name in PERSON_GATEWAY_FIELDS:
         setattr(signed.gateway_context, name, getattr(stored_context, name, None))
     signed.gateway_context.canonical_user_id = person_id
-    if not attach_run_permit(agent, signed, schedule_id=schedule.schedule_id, person_id=person_id):
+    if not SCHEDULE_PERMITS_RUNTIME_PORT.require().attach_run_permit(agent, signed, schedule_id=schedule.schedule_id, person_id=person_id):
         logger.info(
             "A memory review sent after a turn has no usable schedule permit yet, so it waits for the "
             "person's next conversation review run. event=memory_review_not_signed reason=run_permit_missing "

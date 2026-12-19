@@ -23,7 +23,6 @@ from custom_agents.agent_runtime_state import (
 )
 from custom_agents.live_controls import _may_probe_task
 from custom_agents.protocol1_routing import (
-    DEFAULT_THREAD_TOPOLOGY,
     KINDS,
     REQUESTER_KINDS,
     TOPOLOGIES,
@@ -39,14 +38,13 @@ from custom_agents.protocol1_routing import (
 from custom_agents.protocol1_work import AgentProtocol1WorkBridge, send_agent_outbound
 from custom_agents.runtime_state_store import RuntimeStateStore
 from custom_agents.task_manager import TaskManager
-from custom_agents.thread_records import (
-    ResolvedTarget,
+from storage.thread_record_sql import (
     TaskThreadDelegationRow,
     TaskThreadQuestionRow,
     TaskThreadRecordRow,
-    ThreadRecordChanges,
-    ThreadRecordStore,
 )
+from storage.thread_records import DEFAULT_THREAD_TOPOLOGY, ResolvedTarget, ThreadRecordStore
+from storage.thread_record_sql import ThreadRecordChanges
 from custom_agents.turn_action_outbox_runtime import _schedule_turn_action_recovery
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,
@@ -78,11 +76,7 @@ from custom_tools.runtime_context import _agent_ctx, set_agent_ref, task_work
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.live import build_frame, request_subject
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from protocol1_durable.durable_receiver import (
-    DeferDelivery,
-    DeliveryRefused,
-    DurableDelivery,
-)
+from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused, DurableDelivery
 from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
@@ -962,8 +956,7 @@ async def test_c05_notify_user_refuses_delegated_worker_plainly_and_allows_direc
         instance_config_path=str(cfg_path),
         workspace_dir=str(cfg.layout.workspaces_dir),
         task_manager=fake_tm,
-        protocol1=AgentProtocol1Collaborators(work_bridge=worker_bridge),
-        _protocol1_default_edge="web",
+        protocol1=AgentProtocol1Collaborators(work_bridge=worker_bridge, default_edge="web"),
         turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
         should_exit=asyncio.Event(),
         pending_work=AgentPendingWorkState(owned_tasks=set()),

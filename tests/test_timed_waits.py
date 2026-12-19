@@ -13,10 +13,10 @@ import pytest
 from strands.interrupt import Interrupt, InterruptException, _InterruptState
 from strands.types.tools import ToolContext
 
-from custom_agents import timed_waits as timed_waits_rules
+from runtime_settings import timed_wait_rules as timed_waits_rules
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.task_manager import TaskManager
-from custom_agents.timed_waits import (
+from runtime_settings.timed_wait_rules import (
     LONG_WAIT_TOOL_NAME,
     TIMED_WAIT_KIND,
     TIMED_WAIT_RESPONSE_KIND,

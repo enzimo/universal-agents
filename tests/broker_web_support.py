@@ -27,7 +27,7 @@ from access_control.entities import agent_role_resolver
 from custom_messages.contracts.access_v2 import AccountLinkV1, LinkOwnerKind, SubjectKind, SubjectRefV1
 from secure_tool_broker import credential_catalog
 from secure_tool_broker.access_gate import BrokerAccessGate
-from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.service import SecureToolBrokerService
 from tests.broker_access_support import (
     BROKER_ROOT,

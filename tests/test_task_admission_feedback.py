@@ -63,7 +63,7 @@ def _protocol1_task_request_delivery(
     )
     from custom_messages.wire.models import AuthorityToken, Frame
     from protocol1_durable.durable_outbox import sign_durable_frame
-    from protocol1_durable.durable_receiver import DurableDelivery
+    from storage.protocol1_durable_types import DurableDelivery
     from storage.protocol1_replay_ledger import ReplayAdmission
     from tests.broker_access_support import broker_gateway_identity
 
@@ -312,7 +312,7 @@ async def test_decision_52_admission_refuses_token_already_expired_at_stored_at(
     stored_at = now - timedelta(minutes=1)
 
     from access_control.ownership import request_context_id
-    from protocol1_durable.durable_receiver import DeliveryRefused
+    from storage.protocol1_durable_types import DeliveryRefused
 
     task_id = "task_d52_expired_at_store"
     token_dict = root_task_token(
@@ -382,7 +382,7 @@ async def test_c56_queue_pressure_and_safety_notices_skip_missing_delivery_ref_w
     manager.set_owner_identity("lead", "Lead", "test_team", "TeamArchitect")
     agent = _make_agent(tmp_path, task_manager=manager)
     agent.instance_config_path = str(config_path)
-    agent._protocol1_default_edge = "web"
+    agent.protocol1.default_edge = "web"
     bridge = _protocol1_bridge_for_agent(agent)
     sent_notifies: list[dict] = []
 

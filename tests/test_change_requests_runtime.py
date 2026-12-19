@@ -12,7 +12,8 @@ from uuid import uuid4
 import pytest
 
 import storage.change_ledger as ledger
-from access_control.authority_verifier import IdentityRejected, use_process_verifier
+from access_control.authority_verifier import use_process_verifier
+from ua_kernel.ports.identity import IdentityRejected
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3, TaskSnapshotRecord
 from custom_messages.contracts.task_v1 import Task

@@ -415,7 +415,10 @@ def is_restarting_active_stable_agent(
     (``_recovered_previous_agent_ids``), and non-stable ephemeral workers remain eligible.
     """
 
-    from custom_agents.agent_liveness import lookup_owner_status, owner_gone_after, parse_utc
+    from custom_agents._ports import AGENT_LIVENESS_PORT
+    from runtime_settings.timed_wait_rules import parse_utc
+
+    liveness_port = AGENT_LIVENESS_PORT.require()
 
     if not owner_agent_id:
         return False
@@ -439,7 +442,7 @@ def is_restarting_active_stable_agent(
     if last_seen is not None:
         proof_times.append(last_seen.replace(tzinfo=timezone.utc) if last_seen.tzinfo is None else last_seen)
     else:
-        status = lookup_owner_status(agent, owner_agent_id)
+        status = liveness_port.lookup_owner_status(agent, owner_agent_id)
         parsed_seen = None if status is None else parse_utc(status.last_seen_at)
         if parsed_seen is not None:
             proof_times.append(parsed_seen)
@@ -462,7 +465,7 @@ def is_restarting_active_stable_agent(
     if not proof_times:
         return False
     latest_proof = max(proof_times)
-    return (moment - latest_proof) < owner_gone_after(agent)
+    return (moment - latest_proof) < liveness_port.owner_gone_after(agent)
 
 
 def _agent_exiting(should_exit: Any) -> bool:

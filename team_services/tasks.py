@@ -66,8 +66,9 @@ from access_control.ownership import (
 )
 from access_control.people_directory import PeopleDirectory
 from ua_kernel.durable_owner_scope import manager_durable_scope_id
-from custom_agents.person_schedule_controls import schedule_owned_by
-from custom_agents.schedule_store import ScheduleStore
+from access_control.schedule_ownership import schedule_owned_by
+from team_services._ports import TASK_ACTIVITY_READER_FACTORY_PORT
+from ua_kernel.ports.team_services import ScheduleStoreLookupHandle, TaskActivityReaderProtocol
 from custom_messages.contracts.access_v2 import AccessRequestStatus
 from custom_messages.contracts.knowledge_view_v1 import (
     KnowledgeViewValidationError,
@@ -97,7 +98,7 @@ from storage.coordination_repository import (
 )
 from storage.plan_repository import PlanRepository
 from storage.runtime_state_repository import RuntimeStateRepository
-from storage.team_custody_repository import (
+from storage.team_custody_fsm import (
     STATE_CANCELLED,
     STATE_CLAIMED,
     STATE_COMPLETED,
@@ -108,6 +109,8 @@ from storage.team_custody_repository import (
     STATE_QUEUED,
     STATE_REJECTED,
     STATE_WITHDRAWN,
+)
+from storage.team_custody_repository import (
     PersonSteerRefused,
     RequestControlRefused,
     TeamCustodyRepository,
@@ -126,34 +129,34 @@ from team_services.access_decisions import (
     lead_withdraw_note_tag,
 )
 from team_services.custody import TeamCustodyService
-from team_services.outcomes import CommandOnce
+from storage.command_outcomes import CommandOnce
 from team_services.people import CommandPerson, command_person
 from team_services.person_steering import (
     PersonSteeringService,
     verify_attachments_owned_by_person,
 )
-from team_services.service import OperationFamily
+from storage.protocol1_durable_types import OperationFamily
 from team_services.steering_decisions import (
     SteeringDecisionService,
     verify_lead_root_authority,
 )
-from team_services.task_activity import (
-    RootActivity,
-    RootTree,
-    TaskActivityReader,
-    custody_progress_state,
-)
+from storage.task_activity_types import TaskActivityReaderHandle
+from storage.task_activity_types import RootActivity, RootTree, custody_progress_state
 from team_services.wire_helpers import (
-    DEFAULT_EMPTY_MESSAGE_FALLBACK,
-    DEFAULT_MESSAGE_MAX_CHARS as _MAX_MESSAGE_CHARS,
     coordination_claim_wire as _coordination_claim_wire,
     coordination_wait_target_wire as _coordination_wait_target_wire,
+)
+from custom_messages.wire_helpers import (
+    DEFAULT_EMPTY_MESSAGE_FALLBACK,
     message_reply as _message_reply,
-    short_text,
-    utc as _utc,
     valid_agent_id as _valid_agent_id,
     valid_agent_type as _valid_agent_type,
     valid_record_id as _valid_record_id,
+)
+from custom_messages.wire_text import (
+    DEFAULT_MESSAGE_MAX_CHARS as _MAX_MESSAGE_CHARS,
+    short_text,
+    utc as _utc,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -871,9 +874,9 @@ class TaskOperations:
         custody_service: TeamCustodyService,
         stopper: TeamTaskStopper,
         people: PeopleDirectory,
-        schedule_store: Optional[ScheduleStore] = None,
+        schedule_store: Optional[ScheduleStoreLookupHandle] = None,
         plan_repository: Optional[PlanRepository] = None,
-        activity: Optional[TaskActivityReader] = None,
+        activity: Optional[TaskActivityReaderHandle | TaskActivityReaderProtocol] = None,
         steering: Optional[PersonSteeringService] = None,
         steering_decisions: Optional[SteeringDecisionService] = None,
         mid_turn_steering_for: Optional[MidTurnSteeringFor] = None,
@@ -896,7 +899,9 @@ class TaskOperations:
         self._plan_repository = plan_repository
         self._change_reviews = change_reviews
         self._coordination_repository = coordination_repository
-        self._activity = activity or TaskActivityReader(team_id=team_id, clock=clock, logger=logger)
+        self._activity = activity or TASK_ACTIVITY_READER_FACTORY_PORT.require().create_task_activity_reader(
+            team_id=team_id, clock=clock, logger=logger
+        )
         self._steering = steering
         self._steering_decisions = steering_decisions
         self._mid_turn_steering_for = mid_turn_steering_for
@@ -1590,7 +1595,7 @@ class TaskOperations:
         as the holder checks it (``task_steering_runtime.mid_turn_steering_enabled``). An
         answer to the task's own question was taken with the setting off before Step 8
         (the gateway's interrupt answer), so a task whose saved record waits for its
-        requester takes it either way (``custom_agents.requester_waits``).
+        requester takes it either way (``runtime_settings.requester_waits``).
         """
 
         if self._mid_turn_steering_for is None:

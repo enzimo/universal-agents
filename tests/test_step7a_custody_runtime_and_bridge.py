@@ -20,12 +20,7 @@ from custom_agents.agent_runtime_state import (
     AgentTurnExecutionState,
     AgentWorkerPoolState,
 )
-from custom_agents.delegated_work_runtime import (
-    delegated_tasks,
-    record_publication,
-    register_expired_delegation_hook,
-)
-from custom_agents.pool_intake import register_pool_ready_hook
+from custom_agents.delegated_work_runtime import delegated_tasks, record_publication
 from custom_agents.protocol1_custody_runtime import (
     CONFIRMATION_TIMEOUT_REASON,
     Protocol1CustodyCoordinator,
@@ -52,10 +47,6 @@ from custom_agents.protocol1_work import (
     handle_agent_outbox_expired,
 )
 from custom_agents.task_manager import TaskManager, admit_task_with_replay
-from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
-from custom_agents.worker_handback_runtime import (
-    register_confirmation_timeout_handback_hook,
-)
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
 from custom_messages.contracts.redispatch_v1 import (
     DispatchedActionNoteV1,
@@ -82,11 +73,7 @@ from custom_transport.protocol1.blobs import sha256_unpadded
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.live import LiveHost
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from protocol1_durable.durable_receiver import (
-    DeferDelivery,
-    DeliveryRefused,
-    DurableDelivery,
-)
+from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused, DurableDelivery
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.delegated_task_repository import (
     DELEGATED_FAILED,
@@ -103,7 +90,8 @@ from storage.protocol1_replay_ledger import (
     ReplayAdmission,
     ReplayStatus,
 )
-from storage.team_custody_repository import STATE_HANDED_BACK, TeamCustodyRepository
+from storage.team_custody_fsm import STATE_HANDED_BACK
+from storage.team_custody_repository import TeamCustodyRepository
 from tests.message_contract_support import NOW as FIXTURE_NOW
 from tests.protocol1_custody_support import (
     claim_custody_record,
@@ -117,10 +105,6 @@ from tests.test_protocol1_durable_receiver import (
     example_identity,
 )
 
-register_expired_delegation_hook()
-register_pool_ready_hook()
-register_pool_root_finalizer_hook()
-register_confirmation_timeout_handback_hook()
 
 NOW = FIXTURE_NOW
 
@@ -3533,7 +3517,7 @@ async def test_c43_early_queued_timeout_handback_advances_custody_token_for_atte
     """C43: Early queued not_started handback advances custody_token from 0 -> 1 so attempt 2
     claimed by the same worker issues custody_token=2 >= min_custody_token(2) and confirms cleanly."""
 
-    from storage.team_custody_repository import STATE_FAILED
+    from storage.team_custody_fsm import STATE_FAILED
 
     clock = _FakeClock(NOW)
     env = _build_identities(tmp_path / "trust", clock)

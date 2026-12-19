@@ -16,8 +16,8 @@ from assistant_gateway.application.route_context import GatewayRouteContextV1
 from assistant_gateway.application.team_commands import (
     TeamCommandRefused,
     TeamServicesNoAnswer,
-    TeamServicesUnavailable,
 )
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from assistant_gateway.attachment_media import (
     attachment_disposition_for_content_type,
     attachment_response_content_type,
@@ -29,7 +29,7 @@ from assistant_gateway.application.command_help import (
 from assistant_gateway.application.transient_presentation import GatewayTransientAction
 from assistant_gateway.application.commands.account_link import ACCOUNT_LINK_COMMAND
 from secure_tools.broker_pages import card_view_url
-from secure_tools.chat_commands import UPGRADE_COMMAND
+from custom_messages.contracts.chat_commands import UPGRADE_COMMAND
 from ua_kernel.gateway_domain.message_types import (
     ACCOUNT_LINK_COMMAND_MESSAGE_TYPE,
     AUTH_COMMAND_MESSAGE_TYPE,

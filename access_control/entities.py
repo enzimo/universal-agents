@@ -31,9 +31,11 @@ from custom_messages.contracts.access_v2 import (
     TargetRefV1,
 )
 
-AGENT_ROLE_TEAM_LEAD = "team_lead"
-AGENT_ROLE_WORKER = "worker"
-AGENT_ROLE_SYSTEM = "system"
+from ua_kernel.agent_constants import (
+    AGENT_ROLE_SYSTEM,
+    AGENT_ROLE_TEAM_LEAD,
+    AGENT_ROLE_WORKER,
+)
 ADMIN_ROLE = PERSON_ROLE_ADMIN
 BLOCK_POLICY_PREFIX = "block:"
 FILE_BLOCK_POLICY_PREFIX = "block-file:"
@@ -380,9 +382,6 @@ def grant_links(grant: GrantV1) -> list[dict[str, Any]]:
 
 __all__ = [
     "agent_role_resolver",
-    "AGENT_ROLE_SYSTEM",
-    "AGENT_ROLE_TEAM_LEAD",
-    "AGENT_ROLE_WORKER",
     "AgentPrincipal",
     "BLOCK_POLICY_PREFIX",
     "FILE_BLOCK_POLICY_PREFIX",

@@ -24,17 +24,12 @@ from strands.types.exceptions import ContextWindowOverflowException
 from custom_agents import access_runtime
 from custom_agents import skill_semantic_review as semantic
 from custom_agents.agent_runtime_state import AgentStrandsRuntimeState
-from custom_agents.model_keys import (
-    ModelKeyNotAllowedError,
-    ModelKeyRejectedError,
-    ResolvedKey,
-    own_model_needed_message,
-    rejection_message,
-)
-from custom_agents.provider_error_runtime import ModelStreamTimeoutError
+from custom_agents.model_keys import ModelKeyNotAllowedError, ResolvedKey, own_model_needed_message
+from custom_messages.contracts.model_key_errors import ModelKeyRejectedError, rejection_message
+from ua_kernel.provider_errors import ModelStreamTimeoutError
 from custom_agents.governance.authorized_operations import canonical_json_sha256, model_digest
 from custom_agents.skill_installation import SkillInstallationService, resolve_skill_installation_paths
-from custom_agents.skill_repository import build_skill_tree_manifest
+from access_catalog.skill_manifest import build_skill_tree_manifest
 from custom_messages.contracts.model_keys_v1 import KeySource
 from custom_messages.endpoints import EndpointKind
 from custom_tools.runtime_context import current_task_work, task_work
@@ -403,14 +398,14 @@ def test_apply_refuses_a_model_free_report_while_the_review_is_selected(installa
 
 
 def test_static_rejection_never_sends_skill_contents_to_the_model(installation, monkeypatch):
-    from custom_agents import skill_installation
-    from custom_agents.skill_repository import SkillScanRejected
+    from access_catalog.skill_manifest import SkillScanRejected
+    from custom_agents import skill_repository
 
     agent, service = installation
     def reject(*args, **kwargs):
         raise SkillScanRejected("Synthetic mandatory local rejection")
 
-    monkeypatch.setattr(skill_installation, "scan_skill_with_skillspector", reject)
+    monkeypatch.setattr(skill_repository, "scan_skill_with_skillspector", reject)
     with pytest.raises(SkillScanRejected, match="mandatory local rejection"):
         stage_in_turn(agent, service)
     assert not agent.strands_runtime.strands_model.calls

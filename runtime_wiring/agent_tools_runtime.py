@@ -1,0 +1,240 @@
+"""DPc lazy-delegating singleton adapters for DP5/DP7a agent-tool runtime ports (CP6c, C57-C59)."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Optional
+
+if TYPE_CHECKING:
+    from strands.agent.conversation_manager.conversation_manager import ConversationManager
+
+from custom_agents._ports import (
+    EXECUTION_LANES_RUNTIME_PORT,
+    FILTERED_TOOL_RESULT_CONTEXT_PORT,
+    MCP_SERVER_LOADER_PORT,
+    SENT_FILES_PORT,
+    SKILL_CATALOG_RUNTIME_PORT,
+    TOOL_SETUP_RUN_PORT,
+)
+from ua_kernel.port_slot import PortSlot
+from ua_kernel.ports.errors import ProcessKind
+from ua_kernel.ports.agent_tools_runtime import (
+    McpServerLoaderHandle,
+    WorkspaceArtifactStorageHandle,
+)
+
+
+class _ExecutionLanesRuntimeAdapter:
+    """Lazy-delegating DPc adapter for ``ExecutionLanesRuntimePort`` (DP7a ``custom_agents.execution_lanes_runtime``)."""
+
+    async def lane_of(self, agent: Any, task_id: Optional[str]) -> str:
+        from custom_agents.execution_lanes_runtime import lane_of
+
+        return await lane_of(agent, task_id)
+
+    def strands_parts_for_lane(self, agent: Any, lane: Optional[str]) -> Any:
+        from custom_agents.execution_lanes_runtime import strands_parts_for_lane
+
+        return strands_parts_for_lane(agent, lane)
+
+
+class _ToolSetupRunAdapter:
+    """Lazy-delegating DPc adapter for ``ToolSetupRunPort`` (DP7a ``custom_agents.tool_setup_run_runtime``)."""
+
+    async def on_access_decided(self, agent: Any, request: Any, *, wake: bool | None = None) -> bool:
+        from custom_agents.tool_setup_run_runtime import on_access_decided
+
+        optional_kwargs: dict[str, Any] = {}
+        if wake is not None:
+            optional_kwargs["wake"] = wake
+        return await on_access_decided(agent, request, **optional_kwargs)
+
+    async def resume_ended_setup_runs(
+        self,
+        agent: Any,
+        *,
+        now: float | None = None,
+        at_start: bool | None = None,
+    ) -> int:
+        from custom_agents.tool_setup_run_runtime import resume_ended_setup_runs
+
+        optional_kwargs: dict[str, Any] = {}
+        if now is not None:
+            optional_kwargs["now"] = now
+        if at_start is not None:
+            optional_kwargs["at_start"] = at_start
+        return await resume_ended_setup_runs(agent, **optional_kwargs)
+
+    async def resume_without_paused_turn(
+        self,
+        agent: Any,
+        task_id: str,
+        steering: Any,
+        *,
+        why: str,
+    ) -> bool:
+        from custom_agents.tool_setup_run_runtime import resume_without_paused_turn
+
+        return await resume_without_paused_turn(agent, task_id, steering, why=why)
+
+    async def stage_run(
+        self,
+        agent: Any,
+        *,
+        task_id: str,
+        interrupt_id: str,
+        reason: dict[str, Any],
+        msg_meta: Any,
+    ) -> str:
+        from custom_agents.tool_setup_run_runtime import stage_run
+
+        return await stage_run(
+            agent,
+            task_id=task_id,
+            interrupt_id=interrupt_id,
+            reason=reason,
+            msg_meta=msg_meta,
+        )
+
+    async def start_run(self, agent: Any, *, task_id: str, run_id: str) -> None:
+        from custom_agents.tool_setup_run_runtime import start_run
+
+        await start_run(agent, task_id=task_id, run_id=run_id)
+
+
+class _SkillCatalogRuntimeAdapter:
+    """Lazy-delegating DPc adapter for ``SkillCatalogRuntimePort`` (DP7a ``custom_agents.skill_catalog_runtime``)."""
+
+    async def apply_managed_skill_catalog_change(self, agent: Any, notification: Any) -> bool:
+        from custom_agents.skill_catalog_runtime import apply_managed_skill_catalog_change
+
+        return await apply_managed_skill_catalog_change(agent, notification)
+
+    async def repair_agent_skill_catalog(self, agent: Any, *, reason: str) -> bool:
+        from custom_agents.skill_catalog_runtime import repair_agent_skill_catalog
+
+        return await repair_agent_skill_catalog(agent, reason=reason)
+
+    async def publish_managed_skill_catalog_notification(
+        self,
+        agent: Any,
+        result: Mapping[str, Any],
+        *,
+        operation: Literal["install", "uninstall"],
+    ) -> Any:
+        from custom_agents.skill_catalog_runtime import publish_managed_skill_catalog_notification
+
+        return await publish_managed_skill_catalog_notification(agent, result, operation=operation)
+
+    async def refresh_agent_skill_catalog(
+        self,
+        agent: Any,
+        *,
+        force: bool,
+        reason: str,
+    ) -> Any:
+        from custom_agents.skill_catalog_runtime import refresh_agent_skill_catalog
+
+        return await refresh_agent_skill_catalog(agent, force=force, reason=reason)
+
+
+class _FilteredToolResultContextAdapter:
+    """Lazy-delegating DPc adapter for ``FilteredToolResultContextPort`` (DP7a ``custom_agents.filtered_tool_result_context``)."""
+
+    def merge_inner_loop_context_config(self, config: Optional[dict[str, Any]]) -> dict[str, Any]:
+        from custom_agents.filtered_tool_result_context import merge_inner_loop_context_config
+
+        return merge_inner_loop_context_config(config)
+
+    def create_filtered_tool_result_manager(
+        self,
+        *,
+        config: Optional[dict[str, Any]] = None,
+        storage: WorkspaceArtifactStorageHandle,
+        logger_: Optional[logging.Logger] = None,
+        model: Any = None,
+    ) -> ConversationManager | None:
+        from custom_agents.filtered_tool_result_context import FilteredToolResultConversationManager
+
+        return FilteredToolResultConversationManager(
+            config=config,
+            storage=storage,
+            logger_=logger_,
+            model=model,
+        )
+
+
+class _SentFilesAdapter:
+    """Lazy-delegating DPc adapter for ``SentFilesPort`` (DP7a ``custom_agents.sent_files_runtime``)."""
+
+    async def keep_sent_files(
+        self,
+        agent: Any,
+        task_info: Any,
+        attachments: Sequence[Any],
+        decision: Any,
+        *,
+        message_id: str,
+        message_type: str,
+        subject: str,
+    ) -> Optional[list[Any]]:
+        from custom_agents.sent_files_runtime import keep_sent_files
+
+        return await keep_sent_files(
+            agent,
+            task_info,
+            attachments,
+            decision,
+            message_id=message_id,
+            message_type=message_type,
+            subject=subject,
+        )
+
+    async def keep_escalation_result_files(self, agent: Any, subtask_info: Any, result: Any) -> None:
+        from custom_agents.sent_files_runtime import keep_escalation_result_files
+
+        await keep_escalation_result_files(agent, subtask_info, result)
+
+
+class _McpServerLoaderAdapter:
+    """Lazy-delegating DPc adapter for ``McpServerLoaderPort`` (DP7a ``custom_agents.mcp_server_tools``)."""
+
+    def server_loader(self, agent: Any) -> McpServerLoaderHandle | None:
+        from custom_agents.mcp_server_tools import server_loader
+
+        return server_loader(agent)
+
+
+_EXECUTION_LANES_RUNTIME_ADAPTER = _ExecutionLanesRuntimeAdapter()
+_TOOL_SETUP_RUN_ADAPTER = _ToolSetupRunAdapter()
+_SKILL_CATALOG_RUNTIME_ADAPTER = _SkillCatalogRuntimeAdapter()
+_FILTERED_TOOL_RESULT_CONTEXT_ADAPTER = _FilteredToolResultContextAdapter()
+_SENT_FILES_ADAPTER = _SentFilesAdapter()
+_MCP_SERVER_LOADER_ADAPTER = _McpServerLoaderAdapter()
+
+_AGENT_TOOLS_RUNTIME_BINDINGS: tuple[tuple[PortSlot[Any], Any], ...] = (
+    (EXECUTION_LANES_RUNTIME_PORT, _EXECUTION_LANES_RUNTIME_ADAPTER),
+    (TOOL_SETUP_RUN_PORT, _TOOL_SETUP_RUN_ADAPTER),
+    (SKILL_CATALOG_RUNTIME_PORT, _SKILL_CATALOG_RUNTIME_ADAPTER),
+    (FILTERED_TOOL_RESULT_CONTEXT_PORT, _FILTERED_TOOL_RESULT_CONTEXT_ADAPTER),
+    (SENT_FILES_PORT, _SENT_FILES_ADAPTER),
+    (MCP_SERVER_LOADER_PORT, _MCP_SERVER_LOADER_ADAPTER),
+)
+
+AGENT_TOOLS_RUNTIME_PORT_SLOTS: tuple[PortSlot[Any], ...] = tuple(
+    slot for slot, _ in _AGENT_TOOLS_RUNTIME_BINDINGS
+)
+
+
+def wire_agent_tools_runtime_ports(kind: ProcessKind | None = None) -> None:
+    """Bind cohesive DP5/DP7a agent-tool runtime PortSlots required for ``kind``."""
+    for slot, adapter in _AGENT_TOOLS_RUNTIME_BINDINGS:
+        if kind is None or kind in slot.required_for:
+            slot.bind(adapter)
+
+
+__all__ = [
+    "AGENT_TOOLS_RUNTIME_PORT_SLOTS",
+    "wire_agent_tools_runtime_ports",
+]

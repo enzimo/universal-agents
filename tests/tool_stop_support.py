@@ -11,7 +11,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from custom_tools.tool_stop import TOOL_STOP_STATE_KEY, ToolStop
+from custom_tools.tool_stop import ToolStop
+from ua_kernel.ports.tool_stop import TOOL_STOP_STATE_KEY
 
 
 def tool_context(stop: ToolStop | None = None, *, tool_use_id: str = "test-tool-use") -> SimpleNamespace:

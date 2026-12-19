@@ -36,14 +36,9 @@ from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Awaitable, Callable, Optional, Protocol
 
-from custom_agents.task_manager import (
-    advance_protocol1_custody_sequence,
-    can_drop_protocol1_task,
-    confirm_protocol1_custody,
-    derive_protocol1_custody_confirmation_from_row,
-    drop_unconfirmed_protocol1_task,
-)
-from custom_agents.task_manager_ports import CUSTODY_MOVED_REASSIGNED
+from custom_agents._ports import TASK_MANAGER_CUSTODY_PORT
+from storage.team_custody_rules import derive_protocol1_custody_confirmation_from_row
+from storage.task_manager_ports import CUSTODY_MOVED_REASSIGNED
 from custom_agents.protocol1_delegation import (
     DecodedCustodyConfirmed,
     DecodedCustodyMoved,
@@ -54,10 +49,10 @@ from custom_agents.protocol1_delegation import (
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.frame import VerifiedFrame
 from custom_messages.wire.values import parse_timestamp
-from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused
+from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused
 from custom_transport.protocol1.live import utc_now
 from storage.delegated_task_repository import ClaimOutcome, DelegatedTaskRepository
-from storage.team_custody_repository import (
+from storage.team_custody_fsm import (
     STATE_CANCELLED,
     STATE_CLAIMED,
     STATE_EXPIRED_UNSENT,
@@ -65,9 +60,8 @@ from storage.team_custody_repository import (
     STATE_QUEUED,
     STATE_WITHDRAWN,
     TERMINAL_CUSTODY_STATES,
-    TeamCustodyRepository,
-    TeamTaskCustodyRecord,
 )
+from storage.team_custody_repository import TeamCustodyRepository, TeamTaskCustodyRecord
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -85,7 +79,7 @@ CONFIRMATION_TIMEOUT_REASON = "custody_confirmation_timeout"
 _EDGE_ROUTE_PREFIX = "edge:"
 
 # Authoritative wire reasons on ``custody.moved`` (C28, C29).
-# ``CUSTODY_MOVED_REASSIGNED`` is imported from ``custom_agents.task_manager_ports`` and re-exported here.
+# ``CUSTODY_MOVED_REASSIGNED`` is imported from ``storage.task_manager_ports`` and re-exported here.
 CUSTODY_MOVED_CLAIMED_ELSEWHERE = "claimed_elsewhere"
 CUSTODY_MOVED_ADOPTED_ELSEWHERE = "adopted_elsewhere"
 CUSTODY_MOVED_WITHDRAWN = "withdrawn"
@@ -973,7 +967,7 @@ class Protocol1CustodyCoordinator:
         """Apply ``drop_unconfirmed_protocol1_task``'s guards before archiving a terminal task (F4)."""
         if not self._has_terminalization_record(task_id):
             return False
-        return can_drop_protocol1_task(
+        return TASK_MANAGER_CUSTODY_PORT.require().can_drop_protocol1_task(
             self._task_manager,
             task_id,
             sequence=sequence,
@@ -1039,7 +1033,7 @@ class Protocol1CustodyCoordinator:
         if self._on_before_confirm is not None:
             staged = await run_tm_op(
                 self._task_manager,
-                partial(confirm_protocol1_custody, self._task_manager),
+                partial(TASK_MANAGER_CUSTODY_PORT.require().confirm_protocol1_custody, self._task_manager),
                 task_id,
                 custody_token=custody_token,
                 sequence=sequence,
@@ -1062,7 +1056,7 @@ class Protocol1CustodyCoordinator:
 
         applied = await run_tm_op(
             self._task_manager,
-            partial(confirm_protocol1_custody, self._task_manager),
+            partial(TASK_MANAGER_CUSTODY_PORT.require().confirm_protocol1_custody, self._task_manager),
             task_id,
             custody_token=custody_token,
             sequence=sequence,
@@ -1094,7 +1088,7 @@ class Protocol1CustodyCoordinator:
             await self._invoke_callback(self._on_confirmed, task_id)
             await run_tm_op(
                 self._task_manager,
-                partial(advance_protocol1_custody_sequence, self._task_manager),
+                partial(TASK_MANAGER_CUSTODY_PORT.require().advance_protocol1_custody_sequence, self._task_manager),
                 task_id,
                 sequence=sequence,
             )
@@ -1322,7 +1316,7 @@ class Protocol1CustodyCoordinator:
                     if handled_terminal
                     else await run_tm_op(
                         self._task_manager,
-                        partial(drop_unconfirmed_protocol1_task, self._task_manager),
+                        partial(TASK_MANAGER_CUSTODY_PORT.require().drop_unconfirmed_protocol1_task, self._task_manager),
                         task_id,
                         sequence=buffered.sequence,
                         require_unconfirmed=False,
@@ -1622,7 +1616,7 @@ class Protocol1CustodyCoordinator:
 
                 dropped = await run_tm_op(
                     self._task_manager,
-                    partial(drop_unconfirmed_protocol1_task, self._task_manager),
+                    partial(TASK_MANAGER_CUSTODY_PORT.require().drop_unconfirmed_protocol1_task, self._task_manager),
                     task_id,
                     sequence=None,
                     require_unconfirmed=True,
@@ -1914,7 +1908,7 @@ class Protocol1CustodyCoordinator:
                 if handled_terminal
                 else await run_tm_op(
                     self._task_manager,
-                    partial(drop_unconfirmed_protocol1_task, self._task_manager),
+                    partial(TASK_MANAGER_CUSTODY_PORT.require().drop_unconfirmed_protocol1_task, self._task_manager),
                     decoded.task_id,
                     sequence=decoded.sequence,
                     require_unconfirmed=False,
@@ -1967,7 +1961,7 @@ class Protocol1CustodyCoordinator:
                 if handled_terminal
                 else await run_tm_op(
                     self._task_manager,
-                    partial(drop_unconfirmed_protocol1_task, self._task_manager),
+                    partial(TASK_MANAGER_CUSTODY_PORT.require().drop_unconfirmed_protocol1_task, self._task_manager),
                     task_id,
                     sequence=None,
                     require_unconfirmed=True,
@@ -3475,7 +3469,6 @@ __all__ = [
     "CUSTODY_MOVED_ADOPTED_ELSEWHERE",
     "CUSTODY_MOVED_CANCELLED",
     "CUSTODY_MOVED_CLAIMED_ELSEWHERE",
-    "CUSTODY_MOVED_REASSIGNED",
     "CUSTODY_MOVED_RELEASE_REASONS",
     "CUSTODY_MOVED_STOP_DELEGATED_REASONS",
     "CUSTODY_MOVED_WITHDRAWN",

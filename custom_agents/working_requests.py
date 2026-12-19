@@ -29,7 +29,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from access_control.authority_verifier import IdentityRejected
+from ua_kernel.ports.identity import IdentityRejected
 from access_control.task_identity import resolve_task_identity
 from custom_messages.wire.authority_bindings import GATEWAY_ISSUER_ROLE
 

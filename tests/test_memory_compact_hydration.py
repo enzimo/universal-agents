@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from custom_agents.memory_plugins.base import MemoryPluginContext
-from custom_agents.memory_plugins.config import DEFAULT_MEMORY_CONFIG
+from runtime_settings.memory_config import DEFAULT_MEMORY_CONFIG
 from custom_agents.memory_plugins.hydration import (
     FACT_SUMMARY_MARKER,
     CorememHydrationPlugin,

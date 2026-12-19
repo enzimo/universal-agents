@@ -81,11 +81,8 @@ from custom_messages.wire.trust import sign_state
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.live import build_frame
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox
-from protocol1_durable.durable_receiver import (
-    DurableConsumerSpec,
-    DurableDelivery,
-    Protocol1DurableReceiver,
-)
+from protocol1_durable.durable_receiver import DurableConsumerSpec, Protocol1DurableReceiver
+from storage.protocol1_durable_types import DurableDelivery
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.delegated_task_repository import DelegatedTaskRepository
 from storage.protocol1_durable_repository import (
@@ -99,7 +96,7 @@ from storage.protocol1_replay_ledger import (
     ReplayStatus,
 )
 from storage.runtime_state_repository import create_runtime_state_repository
-from storage.team_custody_repository import STATE_COMPLETED
+from storage.team_custody_fsm import STATE_COMPLETED
 from tests.protocol1_custody_support import NOW
 from tests.protocol1_custody_support import make_agent as _make_agent
 from tests.protocol1_custody_support import make_full_trust_env as _make_full_trust_env
@@ -338,7 +335,7 @@ def test_c02_bridge_check_inbox_and_pool_ready_gated_by_reconnect_barrier() -> N
         barrier.arm_on_reconnect(reason="nats_reconnected")
 
         bridge = AgentProtocol1WorkBridge.__new__(AgentProtocol1WorkBridge)
-        bridge._reconnect_barrier = barrier
+        bridge.attach_reconnect_barrier(barrier)
         bridge._host_accepting_work = lambda: True
         bridge._inbox_ready = None
         bridge._pool_ready = None
@@ -990,12 +987,13 @@ def test_scenario_07_remote_installation_other_team_standin_and_outbox(tmp_path:
             id="lead_1",
             team_id=TEAM,
             _work_ledger=ledger,
-            _team_view_reader=_EmptyTeamView(),
             stores=AgentStoreRegistry(),
             turn_execution=AgentTurnExecutionState(),
             logger=logging.getLogger("test.s7"),
             task_manager=SimpleNamespace(),
-            protocol1=AgentProtocol1Collaborators(),
+            protocol1=AgentProtocol1Collaborators(
+                work_bridge=SimpleNamespace(current_team_view_reader=lambda: _EmptyTeamView())
+            ),
             worker_pool_state=AgentWorkerPoolState(),
             runtime_housekeeping=AgentRuntimeHousekeepingState(),
         )
@@ -1536,7 +1534,7 @@ def test_c38_deferred_control_frame_releases_barrier_steady_traffic_and_rotation
         NatsTransportConfig,
         _ConnectionLifecycle,
     )
-    from protocol1_durable.durable_receiver import DeferDelivery
+    from storage.protocol1_durable_types import DeferDelivery
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path, clock)
@@ -1605,7 +1603,7 @@ def test_c38_deferred_control_frame_releases_barrier_steady_traffic_and_rotation
         )
         barrier.attach_control_receiver(control_rx)
         bridge = AgentProtocol1WorkBridge.__new__(AgentProtocol1WorkBridge)
-        bridge._reconnect_barrier = barrier
+        bridge.attach_reconnect_barrier(barrier)
         bridge._host_accepting_work = lambda: True
         bridge._inbox_ready = None
         bridge._pool_ready = None
@@ -1714,9 +1712,7 @@ def test_c39_real_bridge_host_reconnect_wiring_applies_signed_stop_before_model_
     from strands.hooks import BeforeModelCallEvent, HookRegistry
 
     from custom_agents.agent_host import AgentProcessHost
-    from custom_agents.control_runtime import register_protocol1_stop_executor_hook
 
-    register_protocol1_stop_executor_hook()
     from custom_agents.protocol1_reconnect_barrier import get_reconnect_barrier
     from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
     from custom_messages.enums import ProgressState
@@ -1813,10 +1809,10 @@ def test_c39_real_bridge_host_reconnect_wiring_applies_signed_stop_before_model_
             partition_count=env["store"].partition_count,
         )
 
-        # Verify production wiring: shared barrier on worker IS bridge._reconnect_barrier AND observes real control_rx!
+        # Verify production wiring: shared barrier on worker IS bridge.reconnect_barrier AND observes real control_rx!
         barrier = get_reconnect_barrier(worker, create=False)
         assert barrier is not None
-        assert barrier is worker_bridge._reconnect_barrier
+        assert barrier is worker_bridge.reconnect_barrier
         assert barrier._control_rx is control_rx
 
         # Wire real NatsTransportAdapter -> real AgentProcessHost._arm_hosted_reconnect_barriers!

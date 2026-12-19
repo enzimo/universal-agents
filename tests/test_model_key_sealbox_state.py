@@ -5,7 +5,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from secure_tool_broker.credential_catalog_store import CredentialCatalogStore, CredentialOwnerScope
+from secure_tool_broker.credential_catalog_store import CredentialCatalogStore
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_sources import sealbox
 from secure_tool_broker.credential_state import credential_owner_context
 from secure_tool_broker.credential_state_store import read_credential_state, write_credential_state

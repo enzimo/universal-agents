@@ -62,6 +62,7 @@ from custom_agents.agent_host import LEAD_HOST_ROLES
 from custom_agents.agent_requests import configure_process_host
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
+    AgentProtocol1Collaborators,
     AgentTurnExecutionState,
 )
 from custom_agents.context_engine import (
@@ -88,7 +89,7 @@ from custom_agents.protocol1_work import (
 )
 from custom_agents.task_manager import TaskManager
 from custom_agents.team_view_reader import TeamViewReader
-from custom_agents.thread_records import DEFAULT_THREAD_TOPOLOGY
+from storage.thread_records import DEFAULT_THREAD_TOPOLOGY
 from custom_agents.work_ledger import (
     LABEL_KIND_ATTACHMENT,
     LABEL_KIND_QUESTION,
@@ -146,7 +147,7 @@ from storage.protocol1_replay_ledger import (
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 from team_services.access_decisions import TeamAccessDecisionService
 from team_services.custody import TeamCustodyService
-from team_services.ledger_facts import (
+from storage.ledger_facts import (
     TeamLedgerFactPublisher,
     custody_confirmed_fact,
     normalize_fact_id,
@@ -371,7 +372,6 @@ def _make_agent_node(
         team_id=TEAM,
         is_team_lead=is_lead,
         task_manager=task_manager,
-        _team_view_reader=team_view_reader,
         _people_directory=people_repo,
         logger=logging.getLogger(f"test.live_p4s3.agent.{agent_id}"),
         authorization_config={"enabled": False},
@@ -379,7 +379,7 @@ def _make_agent_node(
         _process_host=host,
         should_exit=asyncio.Event(),
         pending_work=AgentPendingWorkState(owned_tasks=set()),
-        _protocol1_default_edge=EDGE_ID,
+        protocol1=AgentProtocol1Collaborators(default_edge=EDGE_ID),
     )
 
     async def _on_handback(

@@ -33,11 +33,8 @@ from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.state_records import StateRecords
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.protocol1_durable_repository import NewDurableOutboxEntry
-from storage.team_custody_repository import (
-    STATE_CLAIMED,
-    TeamCustodyRepository,
-    TeamTaskCustodyRecord,
-)
+from storage.team_custody_fsm import STATE_CLAIMED
+from storage.team_custody_repository import TeamCustodyRepository, TeamTaskCustodyRecord
 from team_services.access_lists import TaskAccessListBuilder, task_access_list_content_digest
 from team_services.custody import (
     CONNECTED_CUSTODY_WINDOW_SECONDS,

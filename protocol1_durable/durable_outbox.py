@@ -78,6 +78,7 @@ from storage.protocol1_durable_repository import (
     OutboxStatus,
     Protocol1DurableOutboxRepository,
 )
+from storage.protocol1_durable_types import IdempotentOutboxEntry
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
 
 _LOGGER = logging.getLogger(__name__)
@@ -116,22 +117,6 @@ class DurableFrameTooLarge(DurableOutboxError):
 
 class DurableHeadersTooLarge(DurableOutboxError):
     """Encoded NATS header block exceeds the contract's ``MAX_HEADER_BYTES`` limit."""
-
-
-@dataclass(frozen=True)
-class IdempotentOutboxEntry:
-    """Frame parameters returned lazily by ``publish_or_enqueue_idempotent`` only when signing is needed."""
-
-    team: str
-    body: Mapping[str, Any]
-    audience: Mapping[str, Any]
-    agent: Optional[str] = None
-    authority: Optional[Mapping[str, Any]] = None
-    copy_authority: Optional[Mapping[str, Any]] = None
-    lifetime_seconds: Optional[int] = None
-    correlation: Optional[Mapping[str, Any]] = None
-    traceparent: Optional[str] = None
-    tracestate: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -2017,7 +2002,6 @@ __all__ = [
     "DurableHeadersTooLarge",
     "DurableOutboxError",
     "ExpiredCallback",
-    "IdempotentOutboxEntry",
     "JS_ERR_STREAM_FULL",
     "MAX_TRACESTATE_CHARS",
     "OUTBOX_BACKOFF_SECONDS",

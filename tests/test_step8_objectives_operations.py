@@ -71,7 +71,8 @@ from storage.durable_owner_scope_repository import create_durable_owner_scope_re
 from storage.objective_repository import create_objective_repository
 from storage.objective_work_repository import create_objective_work_repository
 from storage.plan_repository import create_plan_repository
-from storage.team_custody_repository import STATE_WITHDRAWN, TeamCustodyRepository
+from storage.team_custody_fsm import STATE_WITHDRAWN
+from storage.team_custody_repository import TeamCustodyRepository
 from team_services.objectives import OBJECTIVE_KINDS, ObjectiveOperations, _TeamObjectiveManager
 from team_services.process import team_operations
 from tests.test_pinned_memory_stale_edits import BACKENDS
@@ -1551,7 +1552,7 @@ def test_c22_delete_retry_after_deleted_commit_before_command_once_save(
         )
 
         # Simulate crash right after _finish_deletion_locked commits DELETED, before CommandOnce persists the reply.
-        from team_services.outcomes import CommandOnce
+        from storage.command_outcomes import CommandOnce
 
         orig_store = CommandOnce.store_applied
         crashed = {"done": False}
@@ -1636,7 +1637,7 @@ def test_f5_objective_control_retries_all_five_actions_and_guards_deleted_summar
 ) -> None:
     """F5 / COR-1 / CON-2: all 5 control actions converge on retry before CommandOnce, second-pass delete overwrites deletion_operation_id, stop_by_objective error is retryable, and DELETED summary is protected."""
 
-    from team_services.outcomes import CommandOnce
+    from storage.command_outcomes import CommandOnce
 
     with backend_storage(backend, tmp_path) as storage:
         env = _objective_env(storage, tmp_path)

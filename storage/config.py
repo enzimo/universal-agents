@@ -7,18 +7,20 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from ua_kernel.storage_backends import (
+    DEFAULT_SQLITE_STORAGE_PATH,
+    DEFAULT_SQLITE_VECTOR_ENABLED,
+    DEFAULT_SQLITE_VECTOR_PROVIDER,
+    DEFAULT_SQLITE_VECTOR_REQUIRE_EXTENSION,
+    DEFAULT_STORAGE_BACKEND,
     STORAGE_BACKEND_POSTGRES,
     STORAGE_BACKEND_POSTGRESQL_ALIAS,
     STORAGE_BACKEND_SQLITE,
     SUPPORTED_STORAGE_BACKENDS,
 )
-from default_values import STORAGE_DEFAULTS
-
-DEFAULT_SQLITE_STORAGE_PATH = STORAGE_DEFAULTS.task_history_db_path.value
 
 
 def _normalize_backend(raw_backend: Optional[str]) -> str:
-    backend = str(raw_backend or STORAGE_DEFAULTS.backend.value).strip().lower()
+    backend = str(raw_backend or DEFAULT_STORAGE_BACKEND).strip().lower()
     if backend == STORAGE_BACKEND_POSTGRESQL_ALIAS:
         backend = STORAGE_BACKEND_POSTGRES
     if backend not in SUPPORTED_STORAGE_BACKENDS:
@@ -58,9 +60,9 @@ def _resolve_sqlite_path(
 
 @dataclass(frozen=True)
 class SqliteVectorStorageSettings:
-    enabled: bool = STORAGE_DEFAULTS.sqlite_vector_enabled.value
-    provider: str = STORAGE_DEFAULTS.sqlite_vector_provider.value
-    require_extension: bool = STORAGE_DEFAULTS.sqlite_vector_require_extension.value
+    enabled: bool = DEFAULT_SQLITE_VECTOR_ENABLED
+    provider: str = DEFAULT_SQLITE_VECTOR_PROVIDER
+    require_extension: bool = DEFAULT_SQLITE_VECTOR_REQUIRE_EXTENSION
 
 
 @dataclass(frozen=True)
@@ -112,12 +114,12 @@ def resolve_storage_settings(
 
     if backend == STORAGE_BACKEND_SQLITE:
         provider = str(
-            sqlite_vector_cfg.get("provider") or STORAGE_DEFAULTS.sqlite_vector_provider.value
+            sqlite_vector_cfg.get("provider") or DEFAULT_SQLITE_VECTOR_PROVIDER
         ).strip()
-        if provider != STORAGE_DEFAULTS.sqlite_vector_provider.value:
+        if provider != DEFAULT_SQLITE_VECTOR_PROVIDER:
             raise ValueError(
                 f"Unsupported storage.sqlite.vector.provider {provider!r}. "
-                f"Expected {STORAGE_DEFAULTS.sqlite_vector_provider.value!r}."
+                f"Expected {DEFAULT_SQLITE_VECTOR_PROVIDER!r}."
             )
         return StorageSettings(
             backend=backend,
@@ -130,17 +132,17 @@ def resolve_storage_settings(
                     enabled=_bool_setting(
                         sqlite_vector_cfg.get(
                             "enabled",
-                            STORAGE_DEFAULTS.sqlite_vector_enabled.value,
+                            DEFAULT_SQLITE_VECTOR_ENABLED,
                         ),
-                        default=STORAGE_DEFAULTS.sqlite_vector_enabled.value,
+                        default=DEFAULT_SQLITE_VECTOR_ENABLED,
                     ),
                     provider=provider,
                     require_extension=_bool_setting(
                         sqlite_vector_cfg.get(
                             "require_extension",
-                            STORAGE_DEFAULTS.sqlite_vector_require_extension.value,
+                            DEFAULT_SQLITE_VECTOR_REQUIRE_EXTENSION,
                         ),
-                        default=STORAGE_DEFAULTS.sqlite_vector_require_extension.value,
+                        default=DEFAULT_SQLITE_VECTOR_REQUIRE_EXTENSION,
                     ),
                 ),
             ),

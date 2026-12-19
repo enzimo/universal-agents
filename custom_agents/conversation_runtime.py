@@ -52,8 +52,8 @@ from ua_kernel.conversation_delivery_states import (
     DELIVERY_STATE_NOT_APPLICABLE,
     DELIVERY_STATE_PENDING_GATEWAY,
 )
+from ua_kernel.ports.agent_state import ConversationSummaryGeneratorHandle
 from custom_agents.conversation_summary import (
-    ConversationSummaryGenerator,
     TurnSummaryRequest,
     build_turn_summary as build_turn_summary,
     stringify_task_answer,
@@ -624,7 +624,7 @@ async def finalize_conversation_turn(
     agent_id: str,
     team_id: Optional[str],
     named_agent_type: Optional[str],
-    summary_generator: Optional[ConversationSummaryGenerator] = None,
+    summary_generator: Optional[ConversationSummaryGeneratorHandle] = None,
     publish: Optional[Callable[..., Awaitable[Any]]] = None,
     agent_name: Optional[str] = None,
 ) -> None:
@@ -677,7 +677,7 @@ def _finalize_conversation_turn(
     agent_id: str,
     team_id: Optional[str],
     named_agent_type: Optional[str],
-    summary_generator: Optional[ConversationSummaryGenerator] = None,
+    summary_generator: Optional[ConversationSummaryGeneratorHandle] = None,
 ) -> Any:
     if (
         conversation_store is None

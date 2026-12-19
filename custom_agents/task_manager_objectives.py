@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from custom_agents.task_manager_ports import ObjectiveChange, ObjectiveCoordinatorOperations
-from custom_agents.task_runtime_state import RuntimeOwnerIdentity
-from custom_agents.task_runtime_state import ObjectiveRuntimeState
-from custom_agents.task_runtime_state import PlanRuntimeState
-from custom_agents.task_runtime_state import TaskRuntimeState
-from custom_agents.task_runtime_state import cache_plan_objective, cache_task_objective
+from storage.task_manager_ports import ObjectiveChange, ObjectiveCoordinatorOperations
+from storage.task_runtime_state import RuntimeOwnerIdentity
+from storage.task_runtime_state import ObjectiveRuntimeState
+from storage.task_runtime_state import PlanRuntimeState
+from storage.task_runtime_state import TaskRuntimeState
+from storage.task_runtime_state import cache_plan_objective, cache_task_objective
 import logging
 from storage.change_ledger import ChangeRefused
 from storage.durable_owner_scope_repository import DurableOwnerScopeRepository
@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence
 
-from custom_agents.task_records import TaskInfo
+from storage.task_records import TaskInfo
 from custom_agents.task_manager_terminalization import run_fail_task_sync
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task

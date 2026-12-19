@@ -2462,11 +2462,12 @@ async def test_cp7_custody_service_and_custody_operations_shared_work_hooks(
 ) -> None:
     """C31: real TeamCustodyService & CustodyOperations drive SharedWorkOperations hooks across all 4 cases."""
 
-    from protocol1_durable.durable_receiver import DurableDelivery
+    from storage.protocol1_durable_types import DurableDelivery
     from storage.coordination_repository import WORK_CLAIMS_TABLE, WORK_WAITS_TABLE
     from storage.protocol1_durable_repository import NewDurableOutboxEntry, Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission
-    from storage.team_custody_repository import STATE_CLAIMED, TeamCustodyRepository
+    from storage.team_custody_fsm import STATE_CLAIMED
+    from storage.team_custody_repository import TeamCustodyRepository
     from team_services.custody import TeamCustodyService
     from team_services.custody_operations import CustodyOperations
 
@@ -3241,7 +3242,7 @@ async def test_c43_subtask_completion_keeps_request_claim_and_terminal_holder_ca
     but may NOT release another task's claim."""
 
     from custom_messages.wire.frame import ReplayKey, VerifiedFrame
-    from protocol1_durable.durable_receiver import DurableDelivery
+    from storage.protocol1_durable_types import DurableDelivery
     from storage.coordination_repository import (
         WORK_CLAIMS_TABLE,
         WORK_WAITS_TABLE,

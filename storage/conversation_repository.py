@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
+from storage.sql_dialect import POSTGRES, SqlDialect
 
 import json
 import logging
@@ -30,18 +30,18 @@ from storage.protocol1_replay_ledger import (
     ensure_replay_ledger_table,
 )
 
-from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
 from .postgres_connection import (
     CONVERSATION_TAG_WRITE_LOCK_KEY,
-    PostgresConnection,
-    connect_postgres,
     ensure_storage_parent_dir,
-    validate_postgres_connection,
 )
-from .runtime import describe_storage_capabilities, require_repository_backend
+from .repository_base import (
+    PostgresRepositoryMixin,
+    SqliteRepositoryMixin,
+    create_backend_repository,
+)
+from .row_codecs import utc_now_iso
 from .schema_setup import begin_schema_setup
-from .sqlite_connection import connect_sqlite
 from .table_columns import ensure_column
 from .turn_attachments import (
     LegacyLocalAttachment,
@@ -58,10 +58,6 @@ from .turn_attachments import (
 
 # Maximum number of context epochs retained per conversation (newest kept).
 MAX_CONTEXT_EPOCHS_PER_CONVERSATION = 20
-
-
-def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 def _normalize_created_at_filter(
@@ -2562,7 +2558,7 @@ class _RelationalConversationRepository:
         ``cutoff`` is an ISO 8601 UTC time in the same form as ``created_at``
         (``utc_now_iso``), so the text comparison orders them by time.
         Returns the files the records named, for the caller to delete
-        (``custom_agents.output_retention``): the record goes first, so a file
+        (``custom_agents.saved_output_retention``): the record goes first, so a file
         that cannot be removed is left without a record, which the cleanup
         removes by its age later, never a record without its file. The turns
         that mention an artifact keep its summary.
@@ -2835,10 +2831,14 @@ class _RelationalConversationRepository:
         }
 
 
-class SqliteConversationRepository(_RelationalConversationRepository):
+class SqliteConversationRepository(SqliteRepositoryMixin, _RelationalConversationRepository):
     """SQLite lifecycle and database-specific operations."""
 
-    _dialect = SQLITE
+    # The task's conversation turns, written several times per task; in an
+    # agent process they are flushed before its next send
+    # (storage.sqlite_connection, "Flushing before sending").
+    _sqlite_row_factory = sqlite3.Row
+    _sqlite_defer_flush = True
 
     def __init__(
         self,
@@ -2847,23 +2847,14 @@ class SqliteConversationRepository(_RelationalConversationRepository):
         artifacts_dir: str | Path,
         logger: Optional[logging.Logger] = None,
     ) -> None:
-        self._db_path = db_path
-        self._logger = logger or logging.getLogger(__name__)
         self._artifacts_dir = Path(artifacts_dir)
-        self._init_schema()
+        super().__init__(db_path, logger=logger)
 
 
-    def _connect(self) -> sqlite3.Connection:
-        # The task's conversation turns, written several times per task; in an
-        # agent process they are flushed before its next send
-        # (storage.sqlite_connection, "Flushing before sending").
-        return connect_sqlite(self._db_path, logger=self._logger, row_factory=sqlite3.Row, defer_flush=True)
-
-
-class PostgresConversationRepository(_RelationalConversationRepository):
+class PostgresConversationRepository(PostgresRepositoryMixin, _RelationalConversationRepository):
     """Postgres implementation for durable conversation-thread persistence."""
 
-    _dialect = POSTGRES
+    _postgres_write_lock_key = CONVERSATION_TAG_WRITE_LOCK_KEY
 
     def __init__(
         self,
@@ -2872,15 +2863,8 @@ class PostgresConversationRepository(_RelationalConversationRepository):
         artifacts_dir: str | Path,
         logger: Optional[logging.Logger] = None,
     ) -> None:
-        self._dsn = dsn
-        self._db_path = ""
-        self._logger = logger or logging.getLogger(__name__)
         self._artifacts_dir = Path(artifacts_dir)
-        validate_postgres_connection(self._dsn)
-        self._init_schema()
-
-    def _connect(self) -> PostgresConnection:
-        return connect_postgres(self._dsn, write_lock_key=CONVERSATION_TAG_WRITE_LOCK_KEY)
+        super().__init__(dsn, logger=logger)
 
 
 def create_conversation_repository(
@@ -2896,24 +2880,252 @@ def create_conversation_repository(
     from the database path or the working directory.
     """
 
-    capabilities = describe_storage_capabilities(storage_settings)
-    require_repository_backend(
+    return create_backend_repository(
         storage_settings,
         repository_name="ConversationRepository",
-        capability_supported=capabilities.supports_runtime_repositories,
+        sqlite_cls=SqliteConversationRepository,
+        postgres_cls=PostgresConversationRepository,
+        logger=logger,
+        artifacts_dir=artifacts_dir,
     )
-    if storage_settings.backend == STORAGE_BACKEND_SQLITE and storage_settings.sqlite_path:
-        return SqliteConversationRepository(
-            storage_settings.sqlite_path,
-            logger=logger,
-            artifacts_dir=artifacts_dir,
+
+
+def prune_conversation_turns_for_cleanup_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    conversation_id: str,
+    through_turn_index: int,
+    selected_at: str,
+    keep_from: str | None,
+    existing_tables: set[str],
+) -> tuple[bool, dict[str, int]]:
+    """Delete selected conversation turns and dependent conversation records inside the caller's transaction.
+
+    Returns ``(matched, deleted_counts_by_table)``. ``matched`` is False when
+    another approved cleanup order already removed those turns before this
+    transaction started (preventing deletion of reused turn indexes on a fresh
+    thread).
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here.
+    Note: ``ConversationRepository`` uses ``CONVERSATION_TAG_WRITE_LOCK_KEY``
+    for tag/turn writes; history cleanup opens a plain PostgreSQL connection
+    without that advisory lock, and no advisory lock is added here. This
+    command deletes ``conversation_task_links`` -> ``conversation_turn_tags``
+    -> ``conversation_context_epochs`` -> ``conversation_artifacts`` ->
+    ``conversation_threads`` / ``conversation_thread_tags`` before the caller
+    deletes ``memory_review_jobs`` and ``completed_tasks``.
+    """
+
+    p = dialect.bind
+    conversation = (conversation_id,)
+    through = (conversation_id, through_turn_index)
+    counts: dict[str, int] = {}
+
+    def _add(table: str, cursor: Any) -> None:
+        n = int(getattr(cursor, "rowcount", 0) or 0)
+        if n > 0:
+            counts[table] = counts.get(table, 0) + n
+
+    if (
+        "conversation_task_links" in existing_tables
+        and conn.execute(
+            f"SELECT 1 FROM conversation_task_links WHERE conversation_id={p} AND turn_index<={p} "
+            f"AND created_at<{p} LIMIT 1",
+            (*through, selected_at),
+        ).fetchone()
+        is None
+    ):
+        return False, counts
+
+    if "conversation_task_links" in existing_tables:
+        _add(
+            "conversation_task_links",
+            conn.execute(
+                f"DELETE FROM conversation_task_links WHERE conversation_id = {p} AND turn_index <= {p} "
+                f"AND created_at < {p}",
+                (*through, selected_at),
+            ),
         )
-    if storage_settings.backend == STORAGE_BACKEND_POSTGRES and storage_settings.postgres_dsn:
-        return PostgresConversationRepository(
-            storage_settings.postgres_dsn,
-            logger=logger,
-            artifacts_dir=artifacts_dir,
+    if "conversation_turn_tags" in existing_tables:
+        _add(
+            "conversation_turn_tags",
+            conn.execute(
+                f"DELETE FROM conversation_turn_tags WHERE conversation_id = {p} AND turn_index <= {p}",
+                through,
+            ),
         )
-    raise NotImplementedError(
-        f"ConversationRepository has no implementation for backend {storage_settings.backend!r}."
+    # Every summary of the conversation covers its earliest turns, which are
+    # the ones deleted, so none may stay; kept turns are shown in full until
+    # the conversation is compacted again.
+    if "conversation_context_epochs" in existing_tables:
+        _add(
+            "conversation_context_epochs",
+            conn.execute(
+                f"DELETE FROM conversation_context_epochs WHERE conversation_id = {p}",
+                conversation,
+            ),
+        )
+    if "conversation_artifacts" in existing_tables:
+        _add(
+            "conversation_artifacts",
+            conn.execute(
+                f"DELETE FROM conversation_artifacts WHERE conversation_id = {p} AND COALESCE(created_at, '') < {p}",
+                (conversation_id, keep_from or selected_at),
+            ),
+        )
+    if "conversation_threads" not in existing_tables:
+        return True, counts
+    remaining = (
+        conn.execute(
+            f"SELECT task_id, COALESCE(problem_text, '') AS problem_text FROM conversation_task_links "
+            f"WHERE conversation_id = {p} ORDER BY turn_index LIMIT 1",
+            conversation,
+        ).fetchone()
+        if "conversation_task_links" in existing_tables
+        else None
     )
+    if remaining is None:
+        if "conversation_thread_tags" in existing_tables:
+            _add(
+                "conversation_thread_tags",
+                conn.execute(
+                    f"DELETE FROM conversation_thread_tags WHERE conversation_id = {p}",
+                    conversation,
+                ),
+            )
+        _add(
+            "conversation_threads",
+            conn.execute(
+                f"DELETE FROM conversation_threads WHERE conversation_id = {p}",
+                conversation,
+            ),
+        )
+        return True, counts
+
+    # Partly deleted: the thread's summary and compaction state came from the
+    # deleted turns too, and its title from the first of them.
+    conn.execute(
+        "UPDATE conversation_threads SET synopsis_json = NULL, synopsis_markdown = NULL, "
+        "summarized_through_turn_index = 0, compaction_state_json = NULL, last_compacted_at = NULL, "
+        f"subject_preview = {p}, root_task_id = {p} WHERE conversation_id = {p}",
+        (
+            str(remaining["problem_text"]).strip()[:160] or None,
+            str(remaining["task_id"]),
+            conversation_id,
+        ),
+    )
+    return True, counts
+
+
+def delete_conversation_turn_batch_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    items: Sequence[tuple[str, str, int]],
+    has_turn_tags: bool,
+    has_threads: bool,
+    has_artifacts: bool,
+    has_thread_tags: bool,
+    has_epochs: bool,
+) -> tuple[int, dict[str, int]]:
+    """Delete a batch of ``(conversation_id, task_id, turn_index)`` rows and any newly emptied threads.
+
+    Returns ``(links_deleted, related_deleted_counts_by_table)``.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers hold ``CONVERSATION_TAG_WRITE_LOCK_KEY`` (via the
+    retention rule's ``postgres_write_lock_key`` on ``conn.begin_write()``) and
+    this command locks each candidate ``conversation_threads`` row
+    ``FOR UPDATE`` before checking emptiness under READ COMMITTED. No extra
+    advisory lock is acquired here.
+    """
+
+    p = dialect.bind
+    links_deleted = 0
+    related: dict[str, int] = {}
+
+    def _add(table: str, count: int) -> None:
+        if count > 0:
+            related[table] = related.get(table, 0) + count
+
+    for conv_id, task_id, _turn_index in items:
+        cur = conn.execute(
+            f"DELETE FROM conversation_task_links WHERE conversation_id = {p} AND task_id = {p}",
+            (conv_id, task_id),
+        )
+        links_deleted += int(cur.rowcount or 0)
+
+    if has_turn_tags:
+        turn_tags_deleted = 0
+        for conv_id, _task_id, turn_index in items:
+            cur = conn.execute(
+                f"DELETE FROM conversation_turn_tags WHERE conversation_id = {p} AND turn_index = {p}",
+                (conv_id, turn_index),
+            )
+            turn_tags_deleted += int(cur.rowcount or 0)
+        _add("conversation_turn_tags", turn_tags_deleted)
+
+    conv_ids = list(dict.fromkeys(item[0] for item in items))
+    if has_threads and conv_ids:
+        deleted_thread_ids: list[str] = []
+        threads_deleted = 0
+        artifact_guard = (
+            "AND NOT EXISTS (SELECT 1 FROM conversation_artifacts a "
+            "WHERE a.conversation_id = conversation_threads.conversation_id) "
+            if has_artifacts
+            else ""
+        )
+        for conv_id in conv_ids:
+            if dialect == POSTGRES:
+                # Lock candidate thread row before checking emptiness under READ COMMITTED.
+                locked = conn.execute(
+                    f"SELECT conversation_id FROM conversation_threads "
+                    f"WHERE conversation_id = {p} FOR UPDATE",
+                    (conv_id,),
+                ).fetchone()
+                if locked is None:
+                    continue
+            remaining_turn = conn.execute(
+                f"SELECT 1 FROM conversation_task_links WHERE conversation_id = {p} LIMIT 1",
+                (conv_id,),
+            ).fetchone()
+            if remaining_turn is not None:
+                continue
+            if has_artifacts:
+                remaining_artifact = conn.execute(
+                    f"SELECT 1 FROM conversation_artifacts WHERE conversation_id = {p} LIMIT 1",
+                    (conv_id,),
+                ).fetchone()
+                if remaining_artifact is not None:
+                    continue
+            cur = conn.execute(
+                f"DELETE FROM conversation_threads "
+                f"WHERE conversation_id = {p} "
+                f"AND NOT EXISTS (SELECT 1 FROM conversation_task_links l "
+                f"WHERE l.conversation_id = conversation_threads.conversation_id) "
+                f"{artifact_guard}",
+                (conv_id,),
+            )
+            removed_here = int(cur.rowcount or 0)
+            if removed_here > 0:
+                threads_deleted += removed_here
+                deleted_thread_ids.append(conv_id)
+        if deleted_thread_ids:
+            _add("conversation_threads", threads_deleted)
+            marks = ", ".join(p for _ in deleted_thread_ids)
+            if has_thread_tags:
+                cur = conn.execute(
+                    f"DELETE FROM conversation_thread_tags WHERE conversation_id IN ({marks})",
+                    tuple(deleted_thread_ids),
+                )
+                _add("conversation_thread_tags", int(cur.rowcount or 0))
+            if has_epochs:
+                cur = conn.execute(
+                    f"DELETE FROM conversation_context_epochs WHERE conversation_id IN ({marks})",
+                    tuple(deleted_thread_ids),
+                )
+                _add("conversation_context_epochs", int(cur.rowcount or 0))
+
+    return links_deleted, related

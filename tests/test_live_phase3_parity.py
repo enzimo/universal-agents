@@ -84,13 +84,8 @@ from access_control.authority_verifier import (
 )
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
-from access_control.entities import (
-    AGENT_ROLE_TEAM_LEAD,
-    AGENT_ROLE_WORKER,
-    AgentPrincipal,
-    PersonPrincipal,
-    agent_role_resolver,
-)
+from access_control.entities import AgentPrincipal, PersonPrincipal, agent_role_resolver
+from ua_kernel.agent_constants import AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
 from access_control.folders import clear_spelling_cache
 from access_control.inbox import StoredAccessInbox
 from access_control.ownership import request_context_id
@@ -218,10 +213,10 @@ from custom_transport.protocol1.nats_operator import (
 from custom_transport.protocol1.state_records import StateRecords
 from docker import message_hosts
 from docker.nats_service import (
-    BUNDLED_NATS_STORE_DIR_ENV,
     contract_server_settings,
     write_local_nats_server_config,
 )
+from ua_kernel.nats_service_config import BUNDLED_NATS_STORE_DIR_ENV
 from installation_authority.revocation import AccountBaseClaims, OperatorModeRevoker
 from installation_authority.service import InstallationAuthority
 from instance_upgrades.authority_tokens import (
@@ -3324,7 +3319,7 @@ async def test_live_gateway_to_lead_real_admission_and_refusal_end_to_end(
     )
     from custom_agents import access_runtime, task_message_runtime
     from custom_messages.contracts.replied_message_v1 import RepliedMessage
-    from storage.team_custody_repository import STATE_REJECTED
+    from storage.team_custody_fsm import STATE_REJECTED
     from tests.test_request_context_binding import _make_lead
 
     clear_spelling_cache()

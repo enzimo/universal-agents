@@ -9,6 +9,8 @@ and scrubbed across both streaming reads and complete transcripts.
 
 from __future__ import annotations
 
+from ua_kernel.ssh_network import FORBIDDEN_EXTRA_SECRET_FIELDS
+
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -34,19 +36,14 @@ from custom_messages.contracts.execution_v1 import (
     OwnerScopeV1,
     ssh_public_key_sha256_fingerprint,
 )
-from runtime_hosting.ssh_network import ssh_host_key_alias
-from secure_tool_broker.credential_catalog import ResolvedCredentialField, resolve_secret_field
-from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
-from secure_tool_broker.fd_wait import wait_readable
+from runtime_hosting._ports import BROKER_CREDENTIAL_RESOLUTION_PORT
+from access_control.ssh_network import ssh_host_key_alias
+from ua_kernel.fd_wait import wait_readable
 from ua_kernel.redaction import redact_text
-from secure_tools.providers import ToolResult
 
 CATALOG_BINDING_PREFIX = "catalog:"
 SSH_EPHEMERAL_DIR_PREFIX = "ua-ssh-"
 MIN_EXACT_SCRUB_SECRET_LENGTH = 6
-FORBIDDEN_EXTRA_SECRET_FIELDS: frozenset[str] = frozenset(
-    {"admin_password", "ssh_private_key", "ssh_passphrase"}
-)
 
 _LOGGER = logging.getLogger(__name__)
 _REDACTED_TEXT = "[REDACTED]"
@@ -1192,25 +1189,13 @@ def _default_catalog_secret_resolver(
     field_name: str,
     owner: OwnerScopeV1,
 ) -> str | None:
-    scope = (
-        CredentialOwnerScope.user(owner.owner_id)
-        if owner.scope_kind == OwnerScopeKind.USER
-        else CredentialOwnerScope.team(owner.team_id)
-    )
-    resolved = resolve_secret_field(
+    return BROKER_CREDENTIAL_RESOLUTION_PORT.require().resolve_ssh_secret_field(
         credential_key,
         field_name,
-        scope=scope,
+        owner_scope_kind=owner.scope_kind.value,
+        owner_id=owner.owner_id,
+        team_id=owner.team_id,
     )
-    if isinstance(resolved, ToolResult):
-        error_code = (resolved.content or {}).get("error_code") if isinstance(resolved.content, dict) else None
-        if error_code == "credential_field_missing":
-            return None
-        raise PermissionError(
-            f"Could not resolve SSH credential {credential_key!r}.{field_name}: {resolved.error or error_code}"
-        )
-    assert isinstance(resolved, ResolvedCredentialField)
-    return resolved.value or None
 
 
 def make_catalog_secret_resolver() -> SecretFieldResolver:
@@ -1855,7 +1840,6 @@ class CompositeSSHCredentialMaterialProvider:
 
 __all__ = [
     "CATALOG_BINDING_PREFIX",
-    "FORBIDDEN_EXTRA_SECRET_FIELDS",
     "MIN_EXACT_SCRUB_SECRET_LENGTH",
     "SSH_EPHEMERAL_DIR_PREFIX",
     "CatalogSSHCredentialMaterialProvider",

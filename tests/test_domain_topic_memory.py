@@ -4,7 +4,7 @@ from pathlib import Path
 
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.memory_plugins.base import MemoryPluginContext
-from custom_agents.memory_plugins.config import normalize_memory_config
+from runtime_settings.memory_config import normalize_memory_config
 from custom_agents.memory_plugins.hydration import DomainTopicRecallPlugin
 from custom_messages.contracts.routing_v1 import MessageMeta
 from custom_messages.contracts.task_v1 import Task

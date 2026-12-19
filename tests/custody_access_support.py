@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from typing import Any, Sequence
 from uuid import uuid4
 
-from access_control.entities import AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
+from ua_kernel.agent_constants import AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
 from custom_agents import access_runtime
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
@@ -26,7 +26,8 @@ from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, 
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
 from storage.config import resolve_storage_settings
-from storage.team_custody_repository import STATE_QUEUED, TeamCustodyRepository
+from storage.team_custody_fsm import STATE_QUEUED
+from storage.team_custody_repository import TeamCustodyRepository
 from tests.broker_access_support import signed_task_token
 from tests.protocol1_custody_support import claim_custody_record, make_new_custody_request
 

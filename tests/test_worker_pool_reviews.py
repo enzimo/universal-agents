@@ -66,7 +66,7 @@ def world(tmp_path, monkeypatch):
         told.append(source.findings(now))
 
     monkeypatch.setattr(reviews, "open_review", record_review)
-    monkeypatch.setattr(reviews, "report_stuck_work", capture_stuck_work)
+    monkeypatch.setattr("custom_agents.stuck_work.report_stuck_work", capture_stuck_work)
     return SimpleNamespace(agent=agent, opened=opened, told=told)
 
 

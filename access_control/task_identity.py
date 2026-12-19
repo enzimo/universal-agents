@@ -64,15 +64,14 @@ from typing import Any, Callable, Mapping, Protocol
 from access_control.authority_verifier import (
     AuthorityTokenVerifier,
     FETCHABLE_REFUSAL_CODES,
-    IdentityRejected,
     IssuerRequirement,
-    REFUSAL_BAD_AUTHORITY,
     REFUSAL_EXPIRED,
     REFUSAL_INVALID_PERMIT,
     REFUSAL_MALFORMED,
     REFUSAL_MISSING,
     VerifiedTaskToken,
 )
+from ua_kernel.ports.identity import IdentityRejected, REFUSAL_BAD_AUTHORITY
 from access_control.people_directory import PeopleDirectory, PeopleStore, PersonNow
 from custom_messages.contracts.access_v2 import (
     ScheduleRunIdentityV1,

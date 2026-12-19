@@ -68,7 +68,7 @@ def _specialist(control: Path, agent_type: str, *, team_id: str) -> Path:
     import hashlib
     from datetime import datetime, timedelta, timezone
 
-    from custom_agents.generated_agent_runtime import GeneratedAgentProvisioningRecordV1
+    from custom_agents.team_composition import GeneratedAgentProvisioningRecordV1
     from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeApprovalRecordV1
 
     bundle = control / "agent_bundles" / "team_lead_generated" / agent_type

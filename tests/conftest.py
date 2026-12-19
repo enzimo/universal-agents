@@ -47,6 +47,11 @@ _CHECKOUT_ENTRIES_AT_START: set[str] = set()
 def pytest_sessionstart(session: pytest.Session) -> None:
     global _CHECKOUT_ENTRIES_AT_START
     _CHECKOUT_ENTRIES_AT_START = top_level_entries(PROJECT_ROOT)
+    # Wire runtime ports before test collection so module-level skipif probes
+    # (e.g. sandbox_refusal() in tests/test_tool_scripts.py) see the real wiring.
+    from runtime_wiring import wire_all_runtime_ports
+
+    wire_all_runtime_ports()
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
@@ -389,3 +394,24 @@ def _wire_test_agent_blob_stores(monkeypatch: pytest.MonkeyPatch) -> Generator[N
         support = sys.modules.get("tests.conversation_attachment_support")
         if support is not None:
             support.clear_test_blob_stores()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _wire_runtime_ports_for_test_session() -> Generator[None, None, None]:
+    """Wire DPc runtime ports once per pytest session without eager heavy-module imports."""
+    from runtime_wiring import wire_all_runtime_ports
+
+    wire_all_runtime_ports()
+    yield
+
+
+@pytest.fixture
+def clear_all_port_slots() -> Generator[None, None, None]:
+    """Explicitly clear all registered PortSlots for fail-closed tests and restore afterward."""
+    from runtime_wiring import clear_all_ports, wire_all_runtime_ports
+
+    clear_all_ports()
+    try:
+        yield
+    finally:
+        wire_all_runtime_ports()

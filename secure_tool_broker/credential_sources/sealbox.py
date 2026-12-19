@@ -7,10 +7,10 @@ from typing import Any, Mapping
 
 from secure_tool_broker.auth_models import AuthStatus
 from secure_tool_broker.credential_catalog_store import (
-    CredentialOwnerScope,
     expired_sealbox_record_keys,
     pending_dropped_sealbox_keys_readonly,
 )
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_diagnostics import CREDENTIAL_EXPIRED
 from secure_tool_broker.credential_state import active_credential_owner_id
 from secure_tool_broker.credential_sources.base import (

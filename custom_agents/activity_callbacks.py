@@ -9,7 +9,7 @@ import sys
 import time
 from typing import Any, Callable, Dict, Optional, TextIO
 
-from custom_agents.tool_use_unwrap import NameResolver, StreamingToolUseUnwrapper
+from access_catalog.tool_use_unwrap import NameResolver, StreamingToolUseUnwrapper
 from custom_messages.enums import TaskActivityStage, TaskActivityType
 from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
 
@@ -394,6 +394,18 @@ class ActivityPhaseCallbackHandler:
         else:
             raw_chunk = self._thinking_buffer
             self._thinking_buffer = ""
+        # Keep overflow beyond thinking_max_chars buffered on streaming flushes so
+        # long sentences flow across consecutive chunks without mid-sentence "..." drops.
+        if not force and len(raw_chunk) > self.thinking_max_chars:
+            fit_split = _last_whitespace_split(raw_chunk[: self.thinking_max_chars + 1])
+            if fit_split > 0:
+                remainder = raw_chunk[fit_split:]
+                raw_chunk = raw_chunk[:fit_split]
+                self._thinking_buffer = (
+                    f"{remainder}{self._thinking_buffer}"
+                    if self._thinking_buffer
+                    else remainder
+                )
         snippet, blocked = _sanitize_thinking_with_findings(
             raw_chunk,
             max_chars=self.thinking_max_chars,

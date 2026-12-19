@@ -40,7 +40,7 @@ from assistant_gateway.application.commands.context import (
 from assistant_gateway.application.link_results import GatewayLinkResultWatches
 from assistant_gateway.application.ports import GatewaySecureBroker
 from assistant_gateway.application.transient_presentation import GatewayTransientAction
-from secure_tools.chat_commands import MODEL_KEY_COMMAND, OWN_MODEL_COMMAND
+from custom_messages.contracts.chat_commands import MODEL_KEY_COMMAND, OWN_MODEL_COMMAND
 from assistant_gateway.application.model_keys import (
     MODEL_KEY_PROVIDER,
     PERSONAL_KEY_METHOD,

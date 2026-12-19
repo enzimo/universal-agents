@@ -18,7 +18,7 @@ from custom_tools.providers.execution_control import (
     plan_managed_execution_service,
 )
 from tests.task_work_support import set_agent_ref
-from runtime_hosting.authorization import ExecutionAccessGuard
+from access_control.execution_authorization import ExecutionAccessGuard
 from custom_messages.contracts.execution_v1 import (
     ArtifactKind,
     ArtifactReferenceV1,

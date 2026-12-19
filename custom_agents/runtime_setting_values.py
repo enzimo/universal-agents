@@ -156,7 +156,18 @@ _VALUE_COERCERS: dict[str, ValueCoercer] = {
 
 
 def _validate_choice(value: Any, definition: RuntimeSettingValueSpec) -> None:
-    if value is None or not definition.choices or value in definition.choices:
+    if value is None or not definition.choices:
+        return
+    if definition.value_type == "list_str" and isinstance(value, list):
+        invalid = [item for item in value if item not in definition.choices]
+        if not invalid:
+            return
+        raise ValueError(
+            f"Runtime setting {definition.path!r} contains unsupported value(s) "
+            f"{', '.join(repr(item) for item in invalid)}. Allowed values: "
+            f"{', '.join(definition.choices)}."
+        )
+    if value in definition.choices:
         return
     raise ValueError(
         f"Runtime setting {definition.path!r} must be one of: "
@@ -210,7 +221,14 @@ def coerce_runtime_setting_value(
         raise ValueError(
             f"Unsupported runtime setting value type {definition.value_type!r}."
         )
-    normalized = coercer(value, definition)
+    if definition.path == "gateway.inbox_muted_notice_kinds":
+        from custom_messages.contracts.access_v2 import (
+            normalize_muted_inbox_notice_kinds,
+        )
+
+        normalized = normalize_muted_inbox_notice_kinds(value)
+    else:
+        normalized = coercer(value, definition)
     _validate_choice(normalized, definition)
     _validate_numeric_range(normalized, definition)
     _validate_encoded_size(normalized, definition)

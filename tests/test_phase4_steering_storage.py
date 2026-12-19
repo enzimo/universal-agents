@@ -16,10 +16,10 @@ from storage.config import SqliteStorageSettings, StorageSettings, resolve_stora
 from storage.operation_outcomes import CommandOutcome
 from storage.protocol1_durable_repository import NewDurableOutboxEntry, Protocol1DurableOutboxRepository
 from storage.sql_dialect import POSTGRES, SQLITE
+from storage.team_custody_fsm import STATE_COMPLETED
 from storage.team_custody_repository import (
     NewTaskCustodyRequest,
     PERSON_STEER_RETENTION,
-    STATE_COMPLETED,
     TeamCustodyRepository,
 )
 from storage.team_steering_sql import (

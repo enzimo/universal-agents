@@ -5,7 +5,7 @@ The person sets it per thread with the switch below Send in Web Chat (owner,
 request is open in the thread's conversation, and gives each request the
 setting it has when the request is admitted (``GatewayContext.parallel_thread``).
 The team lead runs a request with the setting on beside its other work
-(custom_agents.execution_lanes). These tests use the real gateway, so they
+(runtime_hosting.execution_lanes). These tests use the real gateway, so they
 check what reaches the team lead, not only what the gateway stores.
 """
 

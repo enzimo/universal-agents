@@ -10,10 +10,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Literal
 
-from custom_agents.skill_catalog_runtime import (
-    publish_managed_skill_catalog_notification,
-    refresh_agent_skill_catalog,
-)
+from custom_agents._ports import SKILL_CATALOG_RUNTIME_PORT
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +18,7 @@ logger = logging.getLogger(__name__)
 async def reload_agent_skills(agent: Any) -> None:
     """Rebuild the current SDK cache; the team's agents get the skills.changed event."""
 
-    await refresh_agent_skill_catalog(
+    await SKILL_CATALOG_RUNTIME_PORT.require().refresh_agent_skill_catalog(
         agent,
         force=True,
         reason="local_managed_skill_mutation",
@@ -54,7 +51,7 @@ async def reload_runtime_skills_after_change(
             type(exc).__name__,
         )
     try:
-        notification = await publish_managed_skill_catalog_notification(
+        notification = await SKILL_CATALOG_RUNTIME_PORT.require().publish_managed_skill_catalog_notification(
             agent,
             result,
             operation=operation,

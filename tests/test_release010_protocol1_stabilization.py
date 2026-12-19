@@ -43,7 +43,7 @@ from custom_agents.protocol1_work import (
 )
 from custom_agents.task_manager import TaskManager
 from custom_agents.team_view_reader import TeamViewReader
-from custom_agents.thread_records import (
+from storage.thread_records import (
     DisallowedTopologyError,
     build_thread_record_from_protocol1_request,
 )
@@ -56,7 +56,7 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.frame import body_model
 from custom_transport.protocol1.team_agents import TeamAgents
-from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
+from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.gateway_state_repository import create_gateway_state_repository
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
@@ -65,7 +65,7 @@ from storage.team_custody_repository import (
     TeamCustodyRepository,
 )
 from team_services.custody import TeamCustodyService
-from team_services.decisions_ahead import DECISION_FORWARD_RESULT
+from custom_messages.decisions_ahead import DECISION_FORWARD_RESULT
 from team_services.team_view import TeamViewWriter
 from tests.test_phase4_team_view import _setup_writer_env
 
@@ -937,8 +937,8 @@ async def test_a1_2_team_services_and_lead_decisions_ahead_over_6s_outage_no_dou
         protocol1=AgentProtocol1Collaborators(
             work_bridge=fake_bridge,
             custody_coordinator=fake_bridge.custody_coordinator,
+            default_edge="web",
         ),
-        _protocol1_default_edge="web",
         worker_pool_state=AgentWorkerPoolState(),
         runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
@@ -1112,8 +1112,8 @@ async def test_a1_2_team_services_and_lead_decisions_ahead_over_6s_outage_no_dou
         protocol1=AgentProtocol1Collaborators(
             work_bridge=remote_bridge,
             custody_coordinator=remote_bridge.custody_coordinator,
+            default_edge="web",
         ),
-        _protocol1_default_edge="web",
         worker_pool_state=AgentWorkerPoolState(),
         runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
@@ -1130,7 +1130,7 @@ async def test_a1_2_team_services_and_lead_decisions_ahead_over_6s_outage_no_dou
 
     # C21: If a ledger hits the 20-page scan cap without returning a short page or finding
     # decision_ahead_used, log event=decision_ahead_lookup_page_cap instead of failing silently.
-    from custom_agents.protocol1_work import _root_already_forwarded_by_decision_ahead
+    from custom_agents.protocol1_work_bridge.helpers import root_already_forwarded_by_decision_ahead
 
     class _FullPageLedger:
         def list_labels(self, *, task_id: str) -> list[Any]:
@@ -1166,7 +1166,7 @@ async def test_a1_2_team_services_and_lead_decisions_ahead_over_6s_outage_no_dou
     )
     caplog.clear()
     with caplog.at_level(logging.WARNING):
-        assert await _root_already_forwarded_by_decision_ahead(cap_bridge, "root_cap_1") is False
+        assert await root_already_forwarded_by_decision_ahead(cap_bridge, "root_cap_1") is False
     assert "event=decision_ahead_lookup_page_cap" in caplog.text
 
 
@@ -1311,9 +1311,9 @@ def _build_worker_stop_harness(
         turn_execution=AgentTurnExecutionState(running_turns={}),
         _active_turn_registry=None,
         finalize_conversation_turn=AsyncMock(),
-        _protocol1_control_coordinator=control_coord,
         protocol1=AgentProtocol1Collaborators(
             custody_coordinator=None,
+            control_coordinator=control_coord,
             work_bridge=None,
         ),
         logger=logging.getLogger("test.a1_4.agent"),
@@ -1389,9 +1389,7 @@ async def test_a1_4_stop_before_custody_confirmed_sends_cancelled_result_once_an
     a cancelled task.result carrying the confirmed custody_token (never task.handback(not_started)),
     and duplicate stop / redelivered confirm send no second result."""
 
-    from custom_agents.control_runtime import register_protocol1_stop_executor_hook
 
-    register_protocol1_stop_executor_hook()
     h = _build_worker_stop_harness(tmp_path, "a1_4_inproc.db", monkeypatch=monkeypatch)
     tm: TaskManager = h["tm"]
     task_id = "task_stop_before_confirm_1"
@@ -1469,9 +1467,7 @@ async def test_a1_4_stop_before_confirm_survives_restart_with_live_terminalizati
     (CANCELLED, requester_notified=False) is still live. Case 2 verifies the in-process (non-restart)
     post-forced-archive recovery path via AwaitingCustodyArchiveMeta."""
 
-    from custom_agents.control_runtime import register_protocol1_stop_executor_hook
 
-    register_protocol1_stop_executor_hook()
 
     # Case 1: Restart while TaskTerminalizationRecord(CANCELLED, requester_notified=False) is still live.
     h1 = _build_worker_stop_harness(tmp_path, "a1_4_restart_live.db", monkeypatch=monkeypatch)
@@ -1580,9 +1576,7 @@ async def test_a1_4_compensating_send_clears_unconfirmed_stop_reply_so_late_conf
     """C05: When handle_task_stop already answered via send_compensating_cancelled_result,
     clear_unconfirmed_stop_reply + requester_notified ensure late custody.confirmed sends no duplicate."""
 
-    from custom_agents.control_runtime import register_protocol1_stop_executor_hook
 
-    register_protocol1_stop_executor_hook()
     h = _build_worker_stop_harness(tmp_path, "a1_4_comp.db", monkeypatch=monkeypatch)
     custody_repo = TeamCustodyRepository(h["settings"])
     task_id = "task_comp_stop_1"
@@ -2076,10 +2070,6 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
         lead_host_profile,
         startup_agent_host_profile,
     )
-    from custom_agents.control_runtime import register_protocol1_stop_executor_hook
-    from custom_agents.worker_handback_runtime import (
-        register_confirmation_timeout_handback_hook,
-    )
     from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
     from custom_messages.wire.queues import agent_consumers, team_consumers
     from custom_transport.protocol1.contract_files import (
@@ -2097,8 +2087,6 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
     from tests.operator_nats_support import operator_nats_installation
     from ua_kernel.instance_layout import InstanceLayout
 
-    register_protocol1_stop_executor_hook()
-    register_confirmation_timeout_handback_hook()
     team_id = new_id("team_a14")[:20]
     layout = InstanceLayout.at(tmp_path / "instance")
     lead_profile = lead_host_profile(team_id, ("TeamArchitect",), 2)
@@ -2238,7 +2226,6 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
             is_team_lead=False,
             task_manager=worker_tm,
             deferred_inbox=SimpleNamespace(__len__=lambda _self: 0, capacity=16),
-            _protocol1_host=worker_host,
             team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0),
             schedule_workers=ScheduleWorkersConfig(),
             turn_execution=AgentTurnExecutionState(
@@ -2246,7 +2233,6 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
                 pending_proactive_task_steering={},
                 running_turns={},
             ),
-            _team_custody_repository=None,
             _active_turn_registry=None,
             refresh_self_agent_state=AsyncMock(),
             notify_context_after_turn=AsyncMock(),
@@ -2266,7 +2252,7 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
                 conversation_summary_generator=None,
                 conversation_artifact_offloader=None,
             ),
-            protocol1=AgentProtocol1Collaborators(),
+            protocol1=AgentProtocol1Collaborators(agent_host=worker_host),
             worker_pool_state=AgentWorkerPoolState(),
         )
         worker_bridge = build_agent_protocol1_work_bridge(
@@ -2277,7 +2263,7 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
         )
         worker_agent_stub.protocol1.work_bridge = worker_bridge
         worker_coord = worker_agent_stub.protocol1.custody_coordinator
-        worker_control = worker_agent_stub._protocol1_control_coordinator
+        worker_control = worker_agent_stub.protocol1.control_coordinator
         assert worker_coord is not None and worker_control is not None
 
         bridge_stop = asyncio.Event()
@@ -2413,11 +2399,6 @@ async def test_f1_confirmed_cancelled_transient_send_failure_and_crash_retry_via
     keeps the task unarchived until send_task_cancel_response succeeds and then archives it."""
 
     from custom_agents import task_terminalization_runtime
-    from custom_agents.control_runtime import register_protocol1_stop_executor_hook
-    from custom_agents.runtime_recovery import register_protocol1_recovery_hooks
-    from custom_agents.worker_handback_runtime import (
-        register_confirmation_timeout_handback_hook,
-    )
     from custom_messages.wire.authority_bindings import (
         AuthorityTokenAudienceRecord,
         AuthorityTokenBoundToRootTaskRecord,
@@ -2426,9 +2407,6 @@ async def test_f1_confirmed_cancelled_transient_send_failure_and_crash_retry_via
     )
     from runtime_settings.agents import ScheduleWorkersConfig
 
-    register_protocol1_stop_executor_hook()
-    register_protocol1_recovery_hooks()
-    register_confirmation_timeout_handback_hook()
     db_path = tmp_path / "f1_cancel_retry.db"
     settings = _sqlite_settings(tmp_path, "f1_cancel_retry.db")
 
@@ -2488,7 +2466,6 @@ async def test_f1_confirmed_cancelled_transient_send_failure_and_crash_retry_via
             is_team_lead=False,
             task_manager=tm,
             deferred_inbox=SimpleNamespace(__len__=lambda _self: 0, capacity=16),
-            _protocol1_host=host_stub,
             team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0),
             schedule_workers=ScheduleWorkersConfig(),
             turn_execution=AgentTurnExecutionState(
@@ -2496,7 +2473,6 @@ async def test_f1_confirmed_cancelled_transient_send_failure_and_crash_retry_via
                 pending_proactive_task_steering={},
                 running_turns={},
             ),
-            _team_custody_repository=None,
             _active_turn_registry=None,
             refresh_self_agent_state=AsyncMock(),
             notify_context_after_turn=AsyncMock(),
@@ -2517,7 +2493,7 @@ async def test_f1_confirmed_cancelled_transient_send_failure_and_crash_retry_via
                 conversation_summary_generator=None,
                 conversation_artifact_offloader=None,
             ),
-            protocol1=AgentProtocol1Collaborators(),
+            protocol1=AgentProtocol1Collaborators(agent_host=host_stub),
             worker_pool_state=AgentWorkerPoolState(),
         )
         bridge = build_agent_protocol1_work_bridge(
@@ -2527,7 +2503,7 @@ async def test_f1_confirmed_cancelled_transient_send_failure_and_crash_retry_via
             on_admitted=lambda: None,
         )
         agent_stub.protocol1.work_bridge = bridge
-        return agent_stub, agent_stub._protocol1_control_coordinator, agent_stub.protocol1.custody_coordinator
+        return agent_stub, agent_stub.protocol1.control_coordinator, agent_stub.protocol1.custody_coordinator
 
     agent1, ctrl1, coord1 = _make_stub_with_bridge(tm1)
     stop_v = _make_stop_verified(task_id, stop_id="stop_f1_1", reason="Cancelled pre-confirm")
@@ -2654,14 +2630,7 @@ async def test_c30_awaiting_custody_cancel_with_send_response_marks_notified_so_
     """C30: When an awaiting_custody=True task is cancelled via cancel_task_tree_locally(send_response=True),
     requester_notified is marked True so a later custody.confirmed archives without sending a second reply."""
 
-    from custom_agents.control_runtime import (
-        cancel_task_tree_locally,
-        register_protocol1_stop_executor_hook,
-    )
-    from custom_agents.runtime_recovery import register_protocol1_recovery_hooks
-    from custom_agents.worker_handback_runtime import (
-        register_confirmation_timeout_handback_hook,
-    )
+    from custom_agents.control_runtime import cancel_task_tree_locally
     from custom_messages.wire.authority_bindings import (
         AuthorityTokenAudienceRecord,
         AuthorityTokenBoundToRootTaskRecord,
@@ -2670,9 +2639,6 @@ async def test_c30_awaiting_custody_cancel_with_send_response_marks_notified_so_
     )
     from runtime_settings.agents import ScheduleWorkersConfig
 
-    register_protocol1_stop_executor_hook()
-    register_protocol1_recovery_hooks()
-    register_confirmation_timeout_handback_hook()
     db_path = tmp_path / "c30_cancel_once.db"
     settings = _sqlite_settings(tmp_path, "c30_cancel_once.db")
 
@@ -2730,7 +2696,6 @@ async def test_c30_awaiting_custody_cancel_with_send_response_marks_notified_so_
         is_team_lead=False,
         task_manager=tm,
         deferred_inbox=SimpleNamespace(__len__=lambda _self: 0, capacity=16),
-        _protocol1_host=host_stub,
         team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0),
         schedule_workers=ScheduleWorkersConfig(),
         turn_execution=AgentTurnExecutionState(
@@ -2738,7 +2703,6 @@ async def test_c30_awaiting_custody_cancel_with_send_response_marks_notified_so_
             pending_proactive_task_steering={},
             running_turns={},
         ),
-        _team_custody_repository=None,
         _active_turn_registry=None,
         refresh_self_agent_state=AsyncMock(),
         notify_context_after_turn=AsyncMock(),

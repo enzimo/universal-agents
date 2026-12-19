@@ -411,8 +411,8 @@ def test_postgres_memory_review_repository_uses_write_lock_key_and_begin_write(m
         seen_lock_keys.append(write_lock_key)
         return _FakeConn()
 
-    monkeypatch.setattr("storage.memory_review_repository.validate_postgres_connection", lambda _dsn: None)
-    monkeypatch.setattr("storage.memory_review_repository.connect_postgres", _fake_connect)
+    monkeypatch.setattr("storage.repository_base.validate_postgres_connection", lambda _dsn: None)
+    monkeypatch.setattr("storage.repository_base.connect_postgres", _fake_connect)
     monkeypatch.setattr("storage.memory_review_repository.begin_schema_setup", lambda *_args, **_kwargs: None)
     monkeypatch.setattr("storage.memory_review_repository.ensure_column", lambda *_args, **_kwargs: None)
 

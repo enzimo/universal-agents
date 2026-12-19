@@ -8,7 +8,7 @@ context and ACP-backed service adapters.
 
 Why the task comes from a context variable (``TaskWork``): an agent can run
 several model turns at once (threads set to Run concurrently,
-``custom_agents.execution_lanes``). Each runner of a turn binds the task's work
+``runtime_hosting.execution_lanes``). Each runner of a turn binds the task's work
 record for the whole handling of that task, the model turn and the saving of
 its result (``task_work``). Strands runs hooks in the turn's asyncio task and
 starts tool calls with a copy of its context (``asyncio.create_task``,
@@ -19,20 +19,16 @@ grants and model keys of whichever turn started last.
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 from runtime_hosting.turn_context import turn_scoped
+from ua_kernel.ports.turn_context import ActiveToolCall, TaskWork
 
 if TYPE_CHECKING:
-    from custom_agents.strands_agent import UniversalAgent
-    from custom_agents.strands_parts import StrandsParts
     from custom_messages.contracts.routing_v1 import MessageMeta
-    from custom_tools.tool_stop import ToolStop
 
 
 class TaskManagerHolder(Protocol):
@@ -42,64 +38,7 @@ class TaskManagerHolder(Protocol):
     def task_manager(self) -> Any: ...
 
 
-_agent_ctx: ContextVar[UniversalAgent | None] = ContextVar("agent_ctx", default=None)
-
-
-@dataclass
-class TaskWork:
-    """One task's handling by this agent: its model turn and the saving of its result.
-
-    The runner creates it (``task_work``); the model turn fills in the rest
-    when it starts (``custom_agents.turn_registry.start_turn``), and the
-    runner reads them back afterwards, such as the turn's Strands messages.
-
-    - ``turn_owner``: the asyncio task running the model call; a stop cancels it.
-    - ``tool_stop``: the turn's stop for its tool commands (``custom_tools.tool_stop``).
-    - ``strands``: the Strands agent the turn calls, with its own tool state
-      (``custom_agents.strands_parts.StrandsParts``).
-    - ``person_model``: the person's own model while the turn uses it
-      (``custom_agents.person_model_runtime``).
-    - ``context_assembly``: the turn's latest prompt assembly, for
-      ``get_context_status``.
-    - ``handling_finished``: the runner left its scope. Inherited timer
-      callbacks may keep the record, but its SDK agent can have been reused
-      by another task, so its transcript is no longer safe to archive.
-    - ``request_task_id``: the person's request the turn runs for, decided once
-      when it starts (``custom_agents.working_requests``), for the agent's record.
-    """
-
-    task_id: str | None
-    turn_owner: asyncio.Task[Any] | None = None
-    tool_stop: ToolStop | None = None
-    strands: StrandsParts | None = None
-    person_model: Any = None
-    context_assembly: Any = None
-    handling_finished: bool = False
-    request_task_id: str | None = None
-
-
-@dataclass(frozen=True)
-class ActiveToolCall:
-    """Per-call identity and operation id propagated from the access hook into the tool.
-
-    Carries no authorization authority: in-tool enforcement points still evaluate
-    ``AccessService`` / Cedar fresh on every check, passing ``operation_id`` so
-    one-time grants already taken by this call's pre-tool hook are kept without
-    spending a second use, and ``hook_consumed_grant_ids`` so unplanned
-    post-spend refusals or extra consumptions are logged. Calls the hook does
-    not decide (such as ``decided_elsewhere`` tools inside a ``run_tool_script``
-    call) push a frame with ``operation_id=None`` so in-tool checks never
-    inherit an outer call's id.
-    """
-
-    task_id: str | None
-    identity_key: tuple[Any, ...] | None
-    operation_id: str | None
-    call_key: str
-    function_name: str = ""
-    hook_consumed_grant_ids: frozenset[str] = frozenset()
-
-
+_agent_ctx: ContextVar[Any | None] = ContextVar("agent_ctx", default=None)
 _task_work: ContextVar[TaskWork | None] = turn_scoped(ContextVar("task_work", default=None), None)
 _active_tool_calls: ContextVar[tuple[ActiveToolCall, ...]] = turn_scoped(
     ContextVar("active_tool_calls", default=()), ()
@@ -141,12 +80,12 @@ def active_tool_call() -> ActiveToolCall | None:
     return stack[-1] if stack else None
 
 
-def set_agent_ref(agent: UniversalAgent | None) -> None:
+def set_agent_ref(agent: Any | None) -> None:
     """Set or clear the agent for the current asynchronous or thread context."""
     _agent_ctx.set(agent)
 
 
-def get_agent_ref() -> UniversalAgent | None:
+def get_agent_ref() -> Any | None:
     """Return the agent executing the current tool invocation, if configured."""
     return _agent_ctx.get()
 

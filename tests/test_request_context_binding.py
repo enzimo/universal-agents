@@ -59,10 +59,8 @@ from custom_agents.protocol1_work import (
     TaskRequestBindingError,
     decode_task_request_envelope,
 )
-from custom_agents.schedule_occurrences import (
-    expected_scheduled_run_task_id,
-    prepare_occurrence,
-)
+from custom_agents.schedule_occurrences import prepare_occurrence
+from storage.schedule_ids import expected_scheduled_run_task_id
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_manager import TaskManager
@@ -100,11 +98,7 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import FrameRefused, Receiver, verify_frame
 from custom_transport.protocol1.authority_tokens import root_task_token
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from protocol1_durable.durable_receiver import (
-    DeferDelivery,
-    DeliveryRefused,
-    DurableDelivery,
-)
+from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused, DurableDelivery
 from storage.config import (
     SqliteStorageSettings,
     StorageSettings,
@@ -117,13 +111,8 @@ from storage.protocol1_replay_ledger import (
     ReplayStatus,
 )
 from storage.schedule_occurrences import ensure_occurrence_schema
-from storage.team_custody_repository import (
-    STATE_CLAIMED,
-    STATE_QUEUED,
-    STATE_REJECTED,
-    NewTaskCustodyRequest,
-    TeamCustodyRepository,
-)
+from storage.team_custody_fsm import STATE_CLAIMED, STATE_QUEUED, STATE_REJECTED
+from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 from team_services.custody import TeamCustodyService
 from team_services.work_inbox import TeamWorkInbox
 from tests.broker_access_support import (
@@ -169,7 +158,7 @@ DREF_2 = "dr_0123456789abcdef0124"
 def _reset_keys_and_scheduler(monkeypatch: pytest.MonkeyPatch):
     forget_task_context_keys()
     use_broker_authority_verifier()
-    monkeypatch.setattr(task_message_runtime, "schedule_pending_work", lambda _agent: None)
+    monkeypatch.setattr("custom_agents.pending_work_runtime.schedule_pending_work", lambda _agent: None)
     yield
     forget_task_context_keys()
 
@@ -2499,8 +2488,7 @@ async def test_expected_scheduled_run_task_id_matches_every_firing_path(
 
     monkeypatch.setattr(p1_work, "send_agent_outbound", _fake_send)
     monkeypatch.setattr(
-        internal_improvement_runtime,
-        "sign_system_run_async",
+        "custom_agents.scheduled_run_contexts.sign_system_run_async",
         AsyncMock(return_value=True),
     )
     lead.named_agent_type_queue_map = {"InternalImprovementAgent": f"{TEAM}_InternalImprovementAgent"}
@@ -2545,6 +2533,7 @@ def test_expected_scheduled_run_task_id_callers_raise_without_fallback(
     import custom_agents.schedule_occurrences as occ_mod
 
     monkeypatch.setattr(occ_mod, "expected_scheduled_run_task_id", lambda *_a, **_kw: None)
+    monkeypatch.setattr("storage.schedule_ids.expected_scheduled_run_task_id", lambda *_a, **_kw: None)
     with pytest.raises(ValueError, match="sched_c14"):
         prepare_occurrence(worker, worker_sched, "claim_1")
 

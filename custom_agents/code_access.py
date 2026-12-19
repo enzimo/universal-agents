@@ -97,7 +97,7 @@ from custom_messages.contracts.access_v2 import (
     TargetKind,
     TargetRefV1,
 )
-from runtime_hosting.process_run import PROCESS_RUN_ID_ENV
+from ua_kernel.execution_constants import PROCESS_RUN_ID_ENV
 from ua_kernel.instance_layout import WorkspaceScope
 
 logger = logging.getLogger(__name__)
@@ -590,9 +590,9 @@ def code_access(
             mounts[level].append(path)
     network_allowed = planner.network()
     if network_allowed and planner.task_id:
-        from custom_agents.pending_report_runtime import is_task_custody_window_expired
+        from custom_agents._ports import PENDING_REPORT_RUNTIME_PORT
 
-        if is_task_custody_window_expired(agent, planner.task_id):
+        if PENDING_REPORT_RUNTIME_PORT.require().is_task_custody_window_expired(agent, planner.task_id):
             network_allowed = False
             notes.append(
                 "Sandbox network access disabled while this task's custody window is expired (Decision 51)."

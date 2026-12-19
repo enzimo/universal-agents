@@ -38,10 +38,14 @@ import threading
 from collections.abc import Coroutine
 from typing import Any, Generic, TypeVar, cast
 
-from custom_agents.pending_work_runtime import AgentStopping, run_as_owned_task
-from custom_tools.runtime_context import TaskWork, current_task_work
-from custom_tools.tool_stop import ToolStop
+from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
+from ua_kernel.task_errors import AgentStopping
+from custom_agents._ports import TOOL_STOP_PORT, TURN_CONTEXT_PORT
+from ua_kernel.ports.tool_stop import ToolStopHandle
+from ua_kernel.ports.turn_context import TaskWork
 from ua_kernel.agent_roles import AgentContext, AgentPendingWorkHost
+
+from ua_kernel.turn_errors import TurnEnded
 
 logger = logging.getLogger(__name__)
 
@@ -60,10 +64,6 @@ TURN_POLL_SECONDS = 0.25
 TURN_WORK_CANCEL_GRACE_SECONDS = 5.0
 
 
-class TurnEnded(RuntimeError):
-    """The bound task's model turn ended or was asked to stop (or none runs), so its work did not run to the end."""
-
-
 def _report_state(agent: Any) -> None:
     """Tell the agent's host its state and the requests its turns run for (``UniversalAgent.report_record_state``,
     ``custom_agents.agent_host``); called through the agent so this module imports no host code."""
@@ -74,12 +74,12 @@ def _report_state(agent: Any) -> None:
 
 
 def _turn_request_id(agent: Any, task_id: str | None) -> str | None:
-    from custom_agents.working_requests import turn_request_id as decide
+    from custom_agents._ports import WORKING_REQUESTS_PORT
 
-    return decide(agent, task_id)
+    return WORKING_REQUESTS_PORT.require().turn_request_id(agent, task_id)
 
 
-def start_turn(agent: AgentContext, task_id: str | None) -> ToolStop:
+def start_turn(agent: AgentContext, task_id: str | None) -> ToolStopHandle:
     """Start the model turn of the bound task's work; returns the turn's new ToolStop.
 
     Runs in the asyncio task that runs the model call. The runner bound the
@@ -87,7 +87,7 @@ def start_turn(agent: AgentContext, task_id: str | None) -> ToolStop:
     handling; the turn records itself there and in ``agent.turn_execution.running_turns``.
     """
 
-    work = current_task_work()
+    work = TURN_CONTEXT_PORT.require().current_task_work()
     if work is None or work.task_id != task_id:
         raise RuntimeError(
             f"The turn of task {task_id} started without its task's work record "
@@ -97,7 +97,7 @@ def start_turn(agent: AgentContext, task_id: str | None) -> ToolStop:
     if owner is None:
         raise RuntimeError("A model turn needs an owning asyncio task.")
     work.turn_owner = owner
-    work.tool_stop = ToolStop(agent_id=agent.id, task_id=task_id)
+    work.tool_stop = TOOL_STOP_PORT.require().create_tool_stop(agent_id=agent.id, task_id=task_id)
     # Which person's request the turn serves, once per turn (custom_agents.working_requests); never raises.
     work.request_task_id = _turn_request_id(agent, task_id)
     agent.turn_execution.running_turns[owner] = work
@@ -134,7 +134,7 @@ def running_turn_task_ids(agent: AgentContext) -> list[str]:
 def executing_task_ids(agent: AgentContext) -> set[str]:
     """The tasks executing now: the main slot's, parallel requests whose lanes are held, and running turns."""
 
-    from custom_agents.execution_lanes import root_of_lane
+    from runtime_hosting.execution_lanes import root_of_lane
 
     current = agent.task_manager.current_task_id
     parallel_roots = {
@@ -186,7 +186,7 @@ class _TurnLoopCall(Generic[T]):
 
     def start(self) -> None:
         self._task = asyncio.get_running_loop().create_task(
-            run_as_owned_task(self._agent, self._coroutine, name=self._name), name=self._name
+            PENDING_WORK_RUNTIME_PORT.require().run_as_owned_task(self._agent, self._coroutine, name=self._name), name=self._name
         )
         self._task.add_done_callback(self._finish)
 
@@ -242,7 +242,7 @@ def run_on_turn_loop(agent: AgentPendingWorkHost, coroutine: Coroutine[Any, Any,
         raise _refuse_turn_work(
             coroutine, RuntimeError(f"{name} must start from a tool's worker thread, not an event loop thread.")
         )
-    work = current_task_work()
+    work = TURN_CONTEXT_PORT.require().current_task_work()
     # start_turn sets the owner and the ToolStop together; a record without both has no turn.
     if work is None or work.turn_owner is None or work.tool_stop is None or turn_has_ended(agent, work):
         raise _refuse_turn_work(coroutine, TurnEnded(f"The model turn ended, so {name} was not started."))
@@ -312,22 +312,21 @@ def pin_turn_strands(agent: AgentContext) -> Any:
     Outside a turn the main parts serve.
     """
 
-    work = current_task_work()
+    work = TURN_CONTEXT_PORT.require().current_task_work()
     if work is None:
         return agent.strands_runtime.strands_parts
     parts = work.strands
     if parts is None or parts.generation != agent.strands_runtime.strands_generation:
-        from custom_agents.execution_lanes_runtime import strands_parts_for_lane
+        from custom_agents._ports import EXECUTION_LANES_RUNTIME_PORT
         from runtime_hosting.agent_execution import current_lane
 
-        work.strands = strands_parts_for_lane(agent, current_lane())
+        work.strands = EXECUTION_LANES_RUNTIME_PORT.require().strands_parts_for_lane(agent, current_lane())
     return work.strands
 
 
 __all__ = [
     "TURN_POLL_SECONDS",
     "TURN_WORK_CANCEL_GRACE_SECONDS",
-    "TurnEnded",
     "end_turn",
     "executing_task_ids",
     "pin_turn_strands",

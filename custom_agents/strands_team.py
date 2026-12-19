@@ -35,7 +35,7 @@ from custom_agents.agent_instantiation_skill import (
 )
 from custom_agents.agent_team_runtime import LocalAgentTeamRuntime
 from custom_messages.contracts.schedule_worker_v1 import AgentLaunchResultV1, AgentLaunchV1
-from custom_agents.agent_instructions import strip_access_prompt
+from ua_kernel.agent_instructions import strip_access_prompt
 from custom_agents.agent_catalog import load_agent_type_map
 from custom_agents.access_runtime import authorization_enabled
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
@@ -63,13 +63,12 @@ from custom_agents.sdk.strands.mcp import (
 )
 from custom_agents.sdk.strands.skills import build_skills_plugin
 from custom_agents.workspace_prompt_context import build_workspace_prompt_context
-from custom_tools.runtime_context import set_agent_ref
+from custom_agents._ports import TURN_CONTEXT_PORT
 from custom_transport.unexpected_close import (
     DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS,
     UnexpectedCloseSignal,
     format_error_summary,
 )
-from custom_tools.agent_team_port import configure_agent_type_source
 from storage.config import resolve_storage_settings
 
 SECURE_CREDENTIAL_WORKFLOWS_SKILL_DIR = (
@@ -486,9 +485,6 @@ def _transport_agent_kwargs(config: dict[str, Any]) -> dict[str, Any]:
 # catalog ids) live in YAML catalogs; the catalog maps them to trusted Strands
 # functions (custom_agents.agent_catalog).
 AGENT_TYPE_MAP: Dict[str, Dict] = load_agent_type_map()
-# Tools list the catalogs as they are now, so a specialist TeamLead creates is
-# listed at once; launches read them the same way (resolve_definition below).
-configure_agent_type_source(load_agent_type_map)
 
 
 def create_strands_agent(config: dict):
@@ -1096,8 +1092,8 @@ def instantiate_agent_type(
         LAUNCH_IDENTITY_MISMATCH,
         MCP_LAUNCH_PROFILE_UNAVAILABLE,
     )
-    from custom_agents.schedule_repair_guidance import AGENT_DEFINITION_UNAVAILABLE
-    from custom_agents.schedule_definition_identity import launch_definition_digest
+    from runtime_settings.schedule_repair_guidance import AGENT_DEFINITION_UNAVAILABLE
+    from runtime_settings.schedule_definition_rules import launch_definition_digest
 
     config = load_agent_type_map().get(named_agent_type)
 
@@ -1287,7 +1283,7 @@ def instantiate_agent_type(
                 threading.current_thread().name,
             )
             # Set agent reference inside the thread so tools have correct context
-            set_agent_ref(agent)
+            TURN_CONTEXT_PORT.require().set_agent_ref(agent)
             asyncio.run(_connect_with_optional_idle_ttl())
         except BaseException as exc:
             # BaseException too: a CancelledError that ends the worker is a

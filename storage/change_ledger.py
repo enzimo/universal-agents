@@ -94,11 +94,8 @@ from typing import Any
 
 from pydantic import MISSING
 
-from access_control.authority_verifier import (
-    AuthorityTokenVerifier,
-    IdentityRejected,
-    get_process_verifier,
-)
+from storage._ports import AUTHORITY_VERIFIER_PORT
+from ua_kernel.ports.identity import AuthorityTokenVerifierProtocol, IdentityRejected
 from custom_messages.wire.authority_bindings import (
     AuthorityTokenBoundToRootTaskRecord,
     AuthorityTokenRecord,
@@ -110,21 +107,15 @@ from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
 from storage.change_ledger_schema import (
     ALL_FIELDS,
     CHANGE_CASES_TABLE,
-    CHANGE_LEDGER_TABLE,
-    CHANGE_PERSON_COLUMN,
-    CHANGE_REQUESTS_TABLE,
     CHANGE_REVIEWS_TABLE,
-    NOTICED_POSITION_COLUMN,
     OPENED_BY_CONFLICT,
-    RECORD_LABEL_COLUMN,
-    ROOT_TASK_ID_COLUMN,
     RequestState,
     ensure_ledger_tables,
 )
 from storage.config import StorageSettings
 from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
 from storage.read_only import repositories_are_read_only
-from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
+from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect, table_exists
 from storage.sqlite_connection import connect_sqlite
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 
@@ -507,14 +498,7 @@ def schedule_run_token_digest(context_id: str, permit: AuthorityTokenRecord) -> 
 
 
 def _table_exists_safe(conn: Any, dialect: SqlDialect, table_name: str) -> bool:
-    if dialect is POSTGRES:
-        row = conn.execute("SELECT to_regclass(%s)", (table_name,)).fetchone()
-        return row is not None and row[0] is not None
-    row = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (table_name,),
-    ).fetchone()
-    return row is not None
+    return table_exists(conn, dialect, table_name)
 
 
 def _parse_activity_timestamp(raw: str | None, fallback: datetime) -> datetime:
@@ -677,7 +661,7 @@ def record_task_request_state(
     team_id: str | None,
     task: TaskSnapshotRecord,
     now: datetime,
-    verifier: AuthorityTokenVerifier | None = None,
+    verifier: AuthorityTokenVerifierProtocol | None = None,
     previous_state: ProgressState | None = None,
 ) -> None:
     """Save a root request or person scheduled run's lifecycle with its task (R1, R3, C01).
@@ -809,7 +793,8 @@ def record_task_request_state(
         run_digest = schedule_run_token_digest(run_request_id, schedule_run.permit)
         if _reuse_admitted(run_request_id, run_digest, verified_schedule_id=permit_schedule_id):
             return
-        active_verifier = verifier or get_process_verifier() or AuthorityTokenVerifier(None)
+        port = AUTHORITY_VERIFIER_PORT.require()
+        active_verifier = verifier or port.get_process_verifier() or port.default_verifier()
         try:
             verified_permit = active_verifier.verify_schedule_permit(
                 schedule_run.permit,
@@ -851,7 +836,8 @@ def record_task_request_state(
     if isinstance(signed.bound_to, AuthorityTokenBoundToRootTaskRecord):
         if _reuse_admitted(signed.bound_to.request_id, token_digest, verified_schedule_id=signed_schedule_id):
             return
-    active_verifier = verifier or get_process_verifier() or AuthorityTokenVerifier(None)
+    port = AUTHORITY_VERIFIER_PORT.require()
+    active_verifier = verifier or port.get_process_verifier() or port.default_verifier()
     try:
         verified = active_verifier.verify_historical_root_task(
             signed,
@@ -2105,13 +2091,7 @@ def _escalated(
 
 
 __all__ = [
-    "ALL_FIELDS",
     "BRIEF_VALUE_LIMIT",
-    "CHANGE_CASES_TABLE",
-    "CHANGE_LEDGER_TABLE",
-    "CHANGE_PERSON_COLUMN",
-    "CHANGE_REQUESTS_TABLE",
-    "CHANGE_REVIEWS_TABLE",
     "COUNTED_WRITERS",
     "CaseState",
     "ChangeRefused",
@@ -2123,17 +2103,13 @@ __all__ = [
     "ESCALATION_WINDOW",
     "LEDGER_LOCK_TIMEOUT_MS",
     "LEDGER_RETENTION",
-    "NOTICED_POSITION_COLUMN",
     "OPENED_BY_CONFLICT",
     "OPENED_BY_ESCALATION",
     "OPENED_BY_OVERLAP",
     "PERSON_DECIDED_CASE_STATES",
     "PendingReview",
     "PlannedChange",
-    "RECORD_LABEL_COLUMN",
-    "ROOT_TASK_ID_COLUMN",
     "RecordRef",
-    "RequestState",
     "UnnoticedChange",
     "advance_noticed_positions",
     "check_change",

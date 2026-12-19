@@ -94,24 +94,15 @@ from functools import partial
 from typing import Any
 
 from custom_agents.access_workflow_setup_hooks import link_setup_request, record_setup_result
-from custom_agents.paused_wait_resume import (
-    WaitLogSpec,
-    append_wait_history,
-    drop_paused_turn,
-    fail_unreadable_wait_task,
-    hand_answer_to_paused_turn,
-    paused_turn_waits,
-    resume_from_note,
-)
+from custom_agents.paused_wait_resume import append_wait_history, drop_paused_turn, fail_unreadable_wait_task, hand_answer_to_paused_turn, paused_turn_waits, resume_from_note
+from storage.task_records import WaitLogSpec
 from custom_agents.task_custody import holds_task_custody
 from custom_agents.task_human_interaction_blockers import (
-    SETUP_RUN_BLOCKER,
-    answer_held,
     get_human_interaction_blocker,
-    is_setup_run_blocker,
     record_human_interaction_blocker,
     remove_answer_mark,
 )
+from runtime_settings.task_blocker_rules import SETUP_RUN_BLOCKER, answer_held, is_setup_run_blocker
 from custom_messages.records.tool_setup_runs import (
     ACCESS_REQUESTED_CODE,
     FAILED,
@@ -653,7 +644,7 @@ def workflow_link(workflow_id: str) -> str:
 def _chat_envelope(agent: Any, content: Any, task_info: Any, *, key: str, correlation_id: str | None = None) -> Any:
     """A message for the chat of the person the task works for (the gateway's route; see person_chat_route)."""
 
-    from custom_agents.message_routing import person_chat_route
+    from runtime_settings.message_routing import person_chat_route
 
     meta = task_info.meta
     route = person_chat_route(
@@ -1643,7 +1634,7 @@ def outcome_for(agent: Any, run: ToolSetupRunV1) -> dict[str, Any]:
     return outcome(run, _names(agent, run))
 
 
-async def _advance_expired_tool_setup_run(
+async def advance_expired_tool_setup_run(
     owner_agent: Any,
     expired_result: ToolSetupResultV1,
     task_id: str,
@@ -1666,23 +1657,13 @@ async def _advance_expired_tool_setup_run(
         await continue_after_page_result(owner_agent, expired_result, applied, header, meta)
 
 
-def register_outbox_expiry_hook() -> None:
-    """Register the expired ``tool.setup.request`` outbox handler (one-way import into ``protocol1_work``)."""
-
-    from custom_agents.protocol1_work import register_expired_tool_setup_handler
-
-    register_expired_tool_setup_handler(_advance_expired_tool_setup_run)
-
-
-register_outbox_expiry_hook()
-
-
 __all__ = [
     "AppliedPageResult",
     "PageResultOutcome",
     "RUN_SAVE_ATTEMPTS",
     "UNREADABLE_SETUP_RUN_MESSAGE",
     "advance",
+    "advance_expired_tool_setup_run",
     "apply_page_result",
     "complete_access_steps",
     "complete_open_access_steps_for_task",
@@ -1694,7 +1675,6 @@ __all__ = [
     "reconcile_own_workflow",
     "reconcile_setup_run",
     "record_denial",
-    "register_outbox_expiry_hook",
     "resume_ended_setup_runs",
     "resume_without_paused_turn",
     "run_repository",

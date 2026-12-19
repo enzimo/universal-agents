@@ -66,7 +66,7 @@ from custom_agents.agent_runtime_state import (
     AgentProtocol1Collaborators,
     AgentTurnExecutionState,
 )
-from custom_agents.message_routing import (
+from runtime_settings.message_routing import (
     build_outgoing_meta,
     construct_header,
     resolve_outgoing_routing,
@@ -94,9 +94,9 @@ from custom_agents.structured_llm_messages import (
 )
 from custom_agents.task_manager import TaskManager
 from custom_agents.team_view_reader import TeamViewReader
-from custom_agents.thread_records import (
+from storage.thread_record_sql import TaskThreadRecordRow
+from storage.thread_records import (
     DEFAULT_THREAD_TOPOLOGY,
-    TaskThreadRecordRow,
     ThreadRecordStore,
 )
 from custom_agents.turn_action_outbox_runtime import (
@@ -131,7 +131,7 @@ from custom_transport.protocol1.team_agents import TeamAgent
 from docker import message_hosts
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
 from protocol1_durable.durable_outbox import sign_durable_frame
-from protocol1_durable.durable_receiver import DurableDelivery
+from storage.protocol1_durable_types import DurableDelivery
 from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
@@ -408,8 +408,7 @@ def _make_agent_harness(
         team_id=TEAM,
         is_team_lead=is_lead,
         task_manager=task_manager,
-        _team_view_reader=team_view_reader,
-        protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
+        protocol1=AgentProtocol1Collaborators(work_bridge=bridge, default_edge=EDGE_ID),
         _people_directory=people_repo,
         logger=logging.getLogger(f"test.live_p4s2.agent.{agent_id}"),
         authorization_config={"enabled": False},
@@ -418,7 +417,6 @@ def _make_agent_harness(
         _process_host=host,
         should_exit=asyncio.Event(),
         pending_work=AgentPendingWorkState(owned_tasks=set()),
-        _protocol1_default_edge=EDGE_ID,
     )
     return {
         "agent": agent_stub,

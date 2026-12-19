@@ -277,9 +277,9 @@ async def _fail_in_order(agent: Any, untaken: list[_Untaken]) -> None:
                                   "and its parent task goes on. event=team_agent_left_subtask_failed agent_id=%s "
                                   "task_id=%s subtask_id=%s departed_agent_id=%s reason=%s", agent.id, agent.id,
                                   parent_task_id, task_id, departed_id, reason)
-            from custom_agents import subtask_watchdog_runtime
+            from custom_agents._ports import SUBTASK_WATCHDOG_RUNTIME_PORT
 
-            await subtask_watchdog_runtime._fail_subtask_and_reconcile_parent(
+            await SUBTASK_WATCHDOG_RUNTIME_PORT.require().fail_subtask_and_reconcile_parent(
                 agent,
                 parent_task_id=parent_task_id,
                 subtask_info=subtask_info,
@@ -355,14 +355,9 @@ async def _still_waiting(agent: Any, task_id: str, departed_id: str) -> bool:
     and withdraws any remaining stream message.
     """
 
-    from custom_agents.delegated_work_runtime import delegated_tasks, send_worker_stop
-    from custom_agents.protocol1_control_work import get_team_custody_repository
+    from custom_agents._ports import DELEGATED_WORK_RUNTIME_PORT, PROTOCOL1_CONTROL_WORK_PORT
     from storage.delegated_task_repository import DELEGATED_QUEUED
-    from storage.team_custody_repository import (
-        STATE_EXPIRED_UNSENT,
-        STATE_QUEUED,
-        STATE_WITHDRAWN,
-    )
+    from storage.team_custody_fsm import STATE_EXPIRED_UNSENT, STATE_QUEUED, STATE_WITHDRAWN
 
     def kept(why: str, event: str, holder: Optional[str] = None) -> bool:
         agent.logger.info("[%s] A subtask sent to the departed agent's mailbox is not failed: %s. event=%s "
@@ -372,8 +367,8 @@ async def _still_waiting(agent: Any, task_id: str, departed_id: str) -> bool:
 
     def _read_records() -> tuple[Any, Any]:
         team_id = str(agent.team_id)
-        record = delegated_tasks(agent).get(team_id, task_id)
-        custody_repo = get_team_custody_repository(agent)
+        record = DELEGATED_WORK_RUNTIME_PORT.require().delegated_tasks(agent).get(team_id, task_id)
+        custody_repo = PROTOCOL1_CONTROL_WORK_PORT.require().get_team_custody_repository(agent)
         custody_row = custody_repo.get(team_id, task_id) if custody_repo is not None else None
         return record, custody_row
 
@@ -400,7 +395,7 @@ async def _still_waiting(agent: Any, task_id: str, departed_id: str) -> bool:
     elif record.status != DELEGATED_QUEUED:
         return kept("its delegated record is no longer queued", "team_agent_left_subtask_kept")
     try:
-        await send_worker_stop(
+        await DELEGATED_WORK_RUNTIME_PORT.require().send_worker_stop(
             agent,
             worker_agent_id=None,
             task_id=task_id,
@@ -424,16 +419,19 @@ async def live_named_agent(agent: Any, named_agent_type: Optional[str], target_a
     while that clears by itself, and otherwise raises ``AgentUnreachable`` with that reason.
     """
 
-    from custom_agents.agent_requests import AgentUnreachable, ask_agent, cannot_ask
+    from custom_agents._ports import AGENT_REQUESTS_PORT
+
+    requests_port = AGENT_REQUESTS_PORT.require()
+    from ua_kernel.agent_request_errors import AgentUnreachable
 
     start_seconds = NAMED_AGENT_START_SECONDS if start_seconds is None else start_seconds
     loop = asyncio.get_running_loop()
     deadline = loop.time() + start_seconds
     if ask:
-        blocked = cannot_ask(agent, need_view=True)
+        blocked = requests_port.cannot_ask(agent, need_view=True)
         while blocked is not None and blocked.clears and loop.time() < deadline:
             await asyncio.sleep(VIEW_POLL_SECONDS)
-            blocked = cannot_ask(agent, need_view=True)
+            blocked = requests_port.cannot_ask(agent, need_view=True)
         if blocked is not None:
             raise _requester_cannot_ask(agent, target_agent_name, AgentUnreachable(blocked.reason,
                                                                                    clears=blocked.clears))
@@ -451,7 +449,7 @@ async def live_named_agent(agent: Any, named_agent_type: Optional[str], target_a
         return status
     timeout = max(0.1, float(getattr(agent, "subtask_status_probe_timeout_seconds", None) or 5.0))
     try:
-        reply = await ask_agent(agent, "agent.status", {"level": "basic"}, str(status.self_id), timeout=timeout)
+        reply = await requests_port.ask_agent(agent, "agent.status", {"level": "basic"}, str(status.self_id), timeout=timeout)
     except AgentUnreachable as error:  # this agent cannot ask now (its session went meanwhile): not the target's doing
         raise _requester_cannot_ask(agent, target_agent_name, error) from error
     except Exception as error:  # noqa: BLE001 - no answer, a refusal or a broken reply: it cannot take the task now
@@ -490,9 +488,9 @@ def live_agent_status(agent: Any, named_agent_type: Optional[str],
     leaves out the warning that the view is not known yet, for callers that look again.
     """
 
-    from custom_agents.agent_requests import team_view
+    from custom_agents._ports import AGENT_REQUESTS_PORT
 
-    view = team_view()
+    view = AGENT_REQUESTS_PORT.require().team_view()
     if view is None:
         if not quiet:
             agent.logger.warning("[%s] The team's agents are not known yet (this process has not joined, or runs "

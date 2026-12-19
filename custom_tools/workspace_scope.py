@@ -29,7 +29,7 @@ from custom_tools.path_rules import (
     current_instance_layout,
     workspaces_root,
 )
-from custom_tools.runtime_context import get_agent_ref
+from custom_tools._ports import TOOLS_TURN_CONTEXT_PORT
 from ua_kernel.instance_layout import (
     InstanceLayout,
     WorkspaceScope,
@@ -54,7 +54,7 @@ def task_person_id(agent: Any) -> str | None:
 def current_workspace_scope(agent: Any = None) -> WorkspaceScope:
     """Folders for the current tool call's task."""
 
-    agent = agent if agent is not None else get_agent_ref()
+    agent = agent if agent is not None else TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
     person = task_person_id(agent) if agent is not None else None
     return workspace_scope(workspaces_root(agent), person)
 
@@ -72,14 +72,14 @@ def runtime_layout(agent: Any = None) -> InstanceLayout:
     """The layout that holds this agent's runtime records (never ``None``).
 
     Unlike ``current_instance_layout`` this always answers, using the shared
-    inference rule (custom_agents.runtime_paths.infer_instance_root), because a
+    inference rule (runtime_settings.runtime_paths.infer_instance_root), because a
     tool that writes offloaded results or published sites needs a location
     even for an embedded agent.
     """
 
-    from custom_agents.runtime_paths import infer_instance_root
+    from runtime_settings.runtime_paths import infer_instance_root
 
-    agent = agent if agent is not None else get_agent_ref()
+    agent = agent if agent is not None else TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
     if agent is None:
         return InstanceLayout.at(_env_path("TEAM_INSTANCE_ROOT") or os.getcwd())
     return InstanceLayout.at(infer_instance_root(agent))

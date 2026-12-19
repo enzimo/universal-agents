@@ -58,13 +58,8 @@ from access_control.authority_verifier import (
 )
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
-from access_control.entities import (
-    AGENT_ROLE_TEAM_LEAD,
-    AGENT_ROLE_WORKER,
-    AgentPrincipal,
-    PersonPrincipal,
-    agent_role_resolver,
-)
+from access_control.entities import AgentPrincipal, PersonPrincipal, agent_role_resolver
+from ua_kernel.agent_constants import AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
 from access_control.folders import clear_spelling_cache
 from access_control.grant_entries import lasting_order
 from access_control.inbox import StoredAccessInbox
@@ -76,10 +71,11 @@ from assistant_gateway.access_inbox import (
 )
 from assistant_gateway.access_setup import MembershipRoles
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
-from custom_agents import access_request_runtime, access_runtime
+from custom_agents import access_runtime
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
     AgentProtocol1Collaborators,
+    AgentStoreRegistry,
     AgentRuntimeHousekeepingState,
     AgentTurnExecutionState,
 )
@@ -92,13 +88,12 @@ from custom_agents.protocol1_work import (
     DecodedProtocol1TaskRequest,
     create_agent_protocol1_work_bridge,
 )
-from custom_agents.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
+from runtime_settings.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
 from custom_agents.task_human_interaction_blockers import (
-    ACCESS_REQUEST_BLOCKER,
-    SETUP_RUN_BLOCKER,
     get_human_interaction_blocker,
     record_human_interaction_blocker,
 )
+from runtime_settings.task_blocker_rules import ACCESS_REQUEST_BLOCKER, SETUP_RUN_BLOCKER
 from custom_agents.task_manager import TaskManager
 from custom_agents.tool_setup_run_runtime import run_repository
 from custom_messages.contracts.access_v2 import (
@@ -267,9 +262,11 @@ def _make_live_agent(
         task_manager=manager,
         instance_root=layout.root,
         instance_config_path=None,
-        _protocol1_control_coordinator=control,
-        _team_custody_repository=custody_repo,
-        protocol1=AgentProtocol1Collaborators(work_bridge=None),
+        protocol1=AgentProtocol1Collaborators(
+            control_coordinator=control,
+            work_bridge=None,
+        ),
+        stores=AgentStoreRegistry(team_custody_repository=custody_repo),
         turn_execution=AgentTurnExecutionState(
             interrupted_turn_sessions={},
             pending_interrupt_responses={},
@@ -454,7 +451,6 @@ async def _step9_live_env(
 
     clear_spelling_cache()
     access_runtime._runtime_access.cache_clear()
-    access_request_runtime.register_protocol1_access_decision_hook()
 
     now = utc_now()
     trust_env = _issue_live_trust(tmp_path / f"trust_{tag}", now)

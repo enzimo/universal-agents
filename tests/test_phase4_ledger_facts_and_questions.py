@@ -1,6 +1,6 @@
 """Deterministic tests for Phase 4 Step 3 (A2):
 - Exhaustive 133-kind registry-driven WorkLedger effect applier;
-- ``team_services/ledger_facts.py`` transactional outbox publisher (all 10 schema variants, C07)
+- ``storage/ledger_facts.py`` transactional outbox publisher (all 10 schema variants, C07)
   and agent consumer (``wakes_model="never"``, sender/audience checks, idempotent replay);
 - ``question.closed`` send/receive across all 6 contract reasons (``wakes_model="always"``,
   strictly fenced summary, WorkLedger Q/wait closure, idempotent by ``question_id``).
@@ -38,7 +38,7 @@ from custom_agents.protocol1_work import (
     build_agent_protocol1_work_bridge,
 )
 from custom_agents.runtime_state_store import RuntimeStateStore
-from custom_agents.thread_records import build_task_query_thread_changes
+from storage.thread_records import build_task_query_thread_changes
 from custom_agents.work_ledger import (
     LABEL_KIND_QUESTION,
     LABEL_KIND_REPORT,
@@ -82,7 +82,7 @@ from protocol1_durable.durable_outbox import (
     Protocol1DurableOutbox,
     PublishAttemptResult,
 )
-from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
+from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
@@ -95,7 +95,7 @@ from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRe
 from storage.thread_record_sql import TaskThreadDelegationRow, ThreadRecordChanges
 from team_services.access_decisions import TeamAccessDecisionService
 from team_services.custody import TeamCustodyService
-from team_services.ledger_facts import (
+from storage.ledger_facts import (
     LEDGER_FACT_KIND,
     TeamLedgerFactPublisher,
     access_decided_fact,
@@ -1868,7 +1868,7 @@ async def test_f1_delegated_child_ledger_facts_surface_in_lead_digest_and_inspec
     from custom_messages.contracts.routing_v1 import MessageMeta
     from custom_tools.providers.work_ledger import inspect_work_ledger
     from custom_tools.runtime_context import set_agent_ref, task_work
-    from team_services.ledger_facts import (
+    from storage.ledger_facts import (
         access_decided_fact,
         access_requested_fact,
         custody_confirmed_fact,
@@ -2004,7 +2004,7 @@ async def test_f5_stale_question_closed_skips_ledger_mutation_and_closed_wait_no
     close_ledger_wait_on_conn refuses to overwrite an already-closed wait."""
 
     from custom_agents.protocol1_work import AgentProtocol1WorkBridge
-    from protocol1_durable.durable_receiver import DurableDelivery
+    from storage.protocol1_durable_types import DurableDelivery
     from storage.work_ledger_sql import WorkLedgerWaitClose, WorkLedgerWaitUpsert
 
     store = RuntimeStateStore(db_path=str(tmp_path / "f5.db"))

@@ -39,8 +39,8 @@ from ua_kernel.gateway_domain.sessions import SessionRecord
 from assistant_gateway.application.team_commands import (
     GatewayTeamCommandService,
     TeamCommandRefused,
-    TeamServicesUnavailable,
 )
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from custom_messages.contracts.control_v1 import (
     PinnedMemoryCommandPayload,
     PinnedMemoryCommandResultPayload,

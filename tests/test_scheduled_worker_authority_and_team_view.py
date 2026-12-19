@@ -12,10 +12,8 @@ import pytest
 
 from access_control.people_directory import PeopleDirectory
 from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
-from custom_agents.protocol1_routing import (
-    DeliveryRefused,
-    enforce_inbound_topology_on_gateway,
-)
+from custom_agents.protocol1_routing import enforce_inbound_topology_on_gateway
+from storage.protocol1_durable_types import DeliveryRefused
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.scheduled_runtime import _enqueue_owner_run
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
@@ -34,17 +32,11 @@ from protocol1_durable.durable_outbox import sign_durable_frame
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.schedule_worker_repository import ScheduleWorkerRepository
-from storage.team_custody_repository import (
-    EDGE_TERMINAL_VIEW_TTL_SECONDS,
-    TeamCustodyRepository,
-)
+from storage.team_custody_fsm import EDGE_TERMINAL_VIEW_TTL_SECONDS
+from storage.team_custody_repository import TeamCustodyRepository
 from team_services.scheduler import SchedulerOperations
-from team_services.team_view import (
-    TEAM_VIEW_RECORD,
-    TeamViewWriter,
-    team_view_scheduled_occurrence_body,
-    team_view_task_key,
-)
+from team_services.team_view import TeamViewWriter, team_view_scheduled_occurrence_body
+from custom_messages.team_view_keys import TEAM_VIEW_RECORD, team_view_task_key
 from tests.test_phase4_team_view import (
     INSTALLATION,
     NOW,

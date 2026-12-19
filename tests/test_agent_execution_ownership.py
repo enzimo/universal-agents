@@ -257,13 +257,12 @@ async def test_a_turn_reports_busy_when_it_starts_and_idle_when_it_ends(host, dr
 
 @pytest.mark.asyncio
 async def test_a_fresh_turn_reloads_guidance_after_the_prior_turn_fails(host, monkeypatch):
-    from custom_agents import task_steering_runtime
     from custom_agents.task_steering_runtime import (
         apply_person_task_steer,
         consume_pending_proactive_guidance_message,
     )
 
-    monkeypatch.setattr(task_steering_runtime, "schedule_pending_work", lambda _agent: None)
+    monkeypatch.setattr("custom_agents.pending_work_runtime.schedule_pending_work", lambda _agent: None)
     task = add_task(host, "guided")
     host.mid_turn_steering = {"enabled": True}
     host.turn_execution.pending_proactive_task_steering = {}

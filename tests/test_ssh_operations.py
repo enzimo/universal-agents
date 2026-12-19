@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 
 from runtime_hosting.artifacts import FilesystemArtifactStore
-from runtime_hosting.authorization import (
+from access_control.execution_authorization import (
     ExecutionAuthorizationDenied,
     SSHCallerContext,
 )
@@ -40,7 +40,7 @@ from runtime_hosting.ssh import (
     SSHSessionBroker,
     SSHSessionUnavailable,
 )
-from runtime_hosting.ssh_network import SSHNetworkPolicy, SSHNetworkPolicyError
+from access_control.ssh_network import SSHNetworkPolicy, SSHNetworkPolicyError
 from runtime_hosting.ssh_operations import build_tar_gz_bundle
 from storage.execution_control_repository import SqliteExecutionControlRepository
 from tests.execution_access_support import activation as build_activation

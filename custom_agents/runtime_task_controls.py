@@ -16,11 +16,9 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from custom_messages.contracts.common_v1 import contract_sha256
-from pydantic import BaseModel, Field
-from typing import Literal
-from id_generation import new_id
-from custom_messages.contracts.control_v1 import RuntimeWorkSummary, RuntimeWorkCancellationReceipt
+from custom_messages.contracts.task_control_v1 import FinishedTaskSummary, TaskControlCommand
 from custom_messages.contracts.task_v1 import Task
+from ua_kernel.task_errors import TaskRemovalNotAllowed
 
 QUEUE_PAUSE_EVENT = "task_queue_explicit_pause"
 
@@ -30,36 +28,6 @@ if TYPE_CHECKING:
 
 # The reply contract allows at most this many cancellation receipts.
 TASK_PURGE_MAX = 100
-
-
-class FinishedTaskSummary(BaseModel):
-    task_id: str
-    state: str
-    problem_statement: str
-    owner_agent_id: str | None = None
-    owner_agent_name: str | None = None
-    finished_at: str | None = None
-    answer: str = ""
-
-
-class TaskControlCommand(BaseModel):
-    """An internal task operation on the agent's loop; never a durable message."""
-    command_id: str = Field(default_factory=lambda: new_id("task_control"))
-    action: Literal["list_tasks", "list_finished_tasks", "remove_task", "purge_tasks"]
-    scope: Literal["user"] = "user"
-    target_task_id: str | None = None
-    inventory_digest: str | None = None
-    task_offset: int = Field(default=0, ge=0)
-    task_limit: int = Field(default=20, ge=1, le=20)
-    reason: str = "Task removal requested by its authenticated owner."
-    roots: list[RuntimeWorkSummary] = Field(default_factory=list)
-    cancellation_receipts: list[RuntimeWorkCancellationReceipt] = Field(default_factory=list)
-    finished_tasks: list[FinishedTaskSummary] = Field(default_factory=list)
-    task_total: int = 0
-    queued_task_count: int = 0
-    current_task_count: int = 0
-    success: bool | None = None
-    message: str = ""
 
 
 def has_explicit_queue_pause(manager: Any, task_id: str) -> bool:
@@ -135,14 +103,6 @@ def _queue_snapshot(manager: Any, roots: list[Any]) -> list[dict[str, Any]]:
             row["root_task_id"],
         ),
     )
-
-
-class TaskRemovalNotAllowed(PermissionError):
-    """Raised when ``_authorize_removal`` refuses task removal for ownership/permission reasons."""
-
-    def __init__(self, message: str = "Task removal requires its owner's authorization.", *, reason: str = "") -> None:
-        super().__init__(message)
-        self.reason = reason
 
 
 def _authorize_removal(root: Any, command: TaskControlCommand, *, person: "CommandPerson") -> None:

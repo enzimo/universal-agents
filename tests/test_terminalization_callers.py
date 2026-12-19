@@ -34,7 +34,7 @@ from custom_agents.custody_loss import CustodyRelease
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_manager_terminalization import MIN_SPACED_RETRY_INTERVAL_SECONDS
-from custom_agents.task_records import ReportedWorkIdentity
+from storage.task_records import ReportedWorkIdentity
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import AfterActionReport, Task
 from custom_messages.contracts.worker_handback_v1 import WIND_DOWN_LEASE_LOST

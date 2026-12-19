@@ -204,7 +204,7 @@ def _owner_context(owner: CredentialOwnerV1) -> ContextManager[None]:
 
 
 def _catalog_scope(owner: CredentialOwnerV1) -> Any:
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+    from ua_kernel.credential_scopes import CredentialOwnerScope
 
     return CredentialOwnerScope.team(owner.owner_id) if owner.kind == TEAM_OWNER else CredentialOwnerScope.user(owner.owner_id)
 

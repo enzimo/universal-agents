@@ -52,11 +52,11 @@ import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from enum import StrEnum
 from typing import Any
 
 import httpx
 
+from ua_kernel.mcp_contracts import LoadFailure
 from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from custom_agents.access_runtime import send_runtime_notice_once
 from custom_messages.contracts.access_v2 import AccessNoticeKind
@@ -109,12 +109,6 @@ def error_text(exc: BaseException) -> str:
     else:
         text = str(exc) or type(exc).__name__
     return " ".join(text.split())[:MAX_ERROR_TEXT]
-
-
-class LoadFailure(StrEnum):
-    REFUSED = "refused"  # the broker refused; waits for a change
-    NOT_ANSWERING = "not_answering"  # tried again on the schedule
-    GAVE_UP = "gave_up"  # administrators were told; waits for a change
 
 
 @dataclass(frozen=True)
@@ -294,7 +288,7 @@ class MCPServerTools:
         return any(failure.due(now) for tool_id, failure in self._failures.items() if tool_id in self._shown)
 
     def _active_records(self) -> dict[str, Any]:
-        from mcp_control.registry import MCPConnectionLifecycle
+        from ua_kernel.mcp_contracts import MCPConnectionLifecycle
 
         return {
             record.descriptor.capability_id: record
@@ -455,7 +449,6 @@ def register_dynamic(agent: Any, registry: Any, tools: Iterable[Any], *, tool_id
 
 __all__ = [
     "LATER_RETRY_GAP",
-    "LoadFailure",
     "MCPServerTools",
     "RETRY_GAPS",
     "server_loader",

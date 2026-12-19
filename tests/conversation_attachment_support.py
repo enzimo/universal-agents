@@ -218,7 +218,7 @@ async def _answer(agent, task_id: str, answer: str) -> None:
 async def follow_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _FollowUp:
     # The test plays each turn itself, so admission does not start the queue
     # drain that would run a model turn in the background.
-    monkeypatch.setattr(task_message_runtime, "schedule_pending_work", lambda _agent: None)
+    monkeypatch.setattr("custom_agents.pending_work_runtime.schedule_pending_work", lambda _agent: None)
     layout = InstanceLayout.at(tmp_path / "instance")
     layout.ensure_directories()
     stored = store_inbound_attachment_bytes_with_policy(

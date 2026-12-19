@@ -54,7 +54,7 @@ from custom_messages.contracts.access_v2 import (
     injections_match,
 )
 from custom_messages.contracts.tool_setup_spec_v1 import ExternalSetupStepV1
-from secure_tools.chat_commands import link_command
+from custom_messages.contracts.chat_commands import link_command
 
 _ROW_TEXT_LIMIT = 1600
 _DESCRIBED_TOOL_FIELDS = frozenset(

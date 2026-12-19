@@ -39,11 +39,7 @@ from custom_messages.wire.frame import FrameRefused
 from custom_messages.wire.models import MISSING
 from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from protocol1_durable.durable_receiver import (
-    DeferDelivery,
-    DeliveryRefused,
-    DurableDelivery,
-)
+from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.state_records import require_record_key
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.access_repository import AccessRepository
@@ -52,9 +48,7 @@ from storage.protocol1_durable_repository import Protocol1DurableOutboxRepositor
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
 from storage.runtime_state_repository import create_runtime_state_repository
 from storage.schedule_occurrences import ScheduleOccurrenceV1
-from storage.team_custody_repository import (
-    LEGACY_CUSTODY_TABLE as LEGACY_TABLE,
-    LEGACY_MIGRATION_REQUESTER,
+from storage.team_custody_fsm import (
     STATE_CANCELLED,
     STATE_CLAIMED,
     STATE_COMPLETED,
@@ -63,6 +57,10 @@ from storage.team_custody_repository import (
     STATE_HANDED_BACK,
     STATE_QUEUED,
     STATE_WITHDRAWN,
+)
+from storage.team_custody_repository import (
+    LEGACY_CUSTODY_TABLE as LEGACY_TABLE,
+    LEGACY_MIGRATION_REQUESTER,
     NewTaskCustodyRequest,
     TeamCustodyRepository,
 )
@@ -70,7 +68,8 @@ from team_services.custody import TeamCustodyService
 from team_services.dead_letters import TeamPersonDepartureService
 from team_services.scheduler import SchedulerOperations
 from team_services.schedules import ScheduleOperations
-from team_services.team_view import TeamViewTaskWriter, team_view_task_key
+from team_services.team_view import TeamViewTaskWriter
+from custom_messages.team_view_keys import team_view_task_key
 from team_services.work_inbox import TeamWorkInbox
 from tests.broker_access_support import (
     broker_gateway_identity,
@@ -1334,7 +1333,7 @@ def test_scheduler_run_context_sign_root_task_id_and_claim_purpose_authorization
             )
 
         # 1. Standard claim checks and binds root_task_id against the claimed occurrence's deterministic id.
-        from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
+        from storage.schedule_ids import expected_scheduled_run_task_id
 
         claimed_sched = store.get_scheduled_message("sched_user_1")
         assert claimed_sched is not None
@@ -3010,7 +3009,7 @@ def test_f11_team_view_ordering_7d_ttl_startup_reconcile_retry_and_f28_already_h
     """F11 & F28(DI-7): UA1_TEAM_VIEW syncs before custody.confirmed publish, terminal edge TTL is 7 days,
     failed reconcile_startup retries until it succeeds, and already_holder updates holder_runtime_id + view."""
 
-    from storage.team_custody_repository import EDGE_TERMINAL_VIEW_TTL_SECONDS
+    from storage.team_custody_fsm import EDGE_TERMINAL_VIEW_TTL_SECONDS
 
     assert EDGE_TERMINAL_VIEW_TTL_SECONDS == 7 * 24 * 60 * 60
 

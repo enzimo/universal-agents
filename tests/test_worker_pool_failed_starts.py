@@ -41,7 +41,7 @@ from custom_agents.agent_instantiation_service import (
     start_failure_reason,
 )
 from custom_agents.agent_runtime_state import AgentWorkerPoolState
-from custom_agents.schedule_repair_guidance import SCHEDULE_LAUNCH_INTENT_CHANGED
+from runtime_settings.schedule_repair_guidance import SCHEDULE_LAUNCH_INTENT_CHANGED
 from custom_agents.schedule_worker_controller import ScheduleWorkerController
 from custom_agents.task_operation_runtime import TaskOperationRuntime
 from custom_agents.worker_pool_controller import (
@@ -340,7 +340,8 @@ def _raised_codes(module) -> dict[str, int]:
     import inspect
     import re
 
-    from custom_agents import agent_instantiation_service, schedule_repair_guidance
+    from custom_agents import agent_instantiation_service
+    from runtime_settings import schedule_repair_guidance
 
     namespaces = (module, agent_instantiation_service, schedule_repair_guidance)
     found: dict[str, int] = {}
@@ -482,7 +483,7 @@ def _spawn(lead, monkeypatch, connect):
 
     from config_loader import Config
     from custom_agents import strands_team
-    from custom_agents.schedule_definition_identity import launch_definition_digest
+    from runtime_settings.schedule_definition_rules import launch_definition_digest
 
     worker = _ThreadWorker(lead, connect)
 
@@ -649,7 +650,7 @@ async def test_a_schedules_own_rule_above_a_maximum_does_not_count_against_the_t
 def _configured_schedule_start(lead, monkeypatch, *, rules: dict, config: dict):
     """A scheduled start of the test lead's schedule "job", saved with ``rules``, then ``config`` in force."""
 
-    from custom_agents.schedule_definition_identity import launch_definition_digest
+    from runtime_settings.schedule_definition_rules import launch_definition_digest
     from custom_messages.contracts.schedule_worker_v1 import ScheduleWorkerPolicySpecV1
     from tests.test_schedule_worker_service import configure
 

@@ -60,7 +60,7 @@ from live_nats_client import LiveNatsClient
 from strands.models import Model
 from test_live_multi_agent_state_boundaries import _start_agent, _stop_agents, _wait_for
 
-from custom_agents import timed_waits as timed_waits_rules
+from runtime_settings import timed_wait_rules as timed_waits_rules
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.structured_llm_messages import (
     ModelAgentTurnDecision,
@@ -69,7 +69,7 @@ from custom_agents.structured_llm_messages import (
 )
 from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
 from custom_agents.task_manager import TaskManager
-from custom_agents.timed_waits import WaitLedger
+from runtime_settings.timed_wait_rules import WaitLedger
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
@@ -81,11 +81,8 @@ from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
 from custom_tools.providers.timed_waits import wait
 from custom_tools.runtime_context import set_agent_ref
 from id_generation import new_id
-from runtime_hosting.process_run import (
-    PROCESS_RUN_ID_ENV,
-    PROCESS_RUN_PROVEN_ENV,
-    current_process_identity,
-)
+from runtime_hosting.process_run import PROCESS_RUN_PROVEN_ENV, current_process_identity
+from ua_kernel.execution_constants import PROCESS_RUN_ID_ENV
 from runtime_settings.projection import _project_transport
 from runtime_settings.transport import TransportSettings
 from storage import resolve_storage_settings
@@ -559,7 +556,6 @@ async def _run_power_loss_scenario(
                             return _lead_roster_entry if aid == reply_route else None
 
                     lead_team_view_reader = _VerifiedLeadTeamViewReader()
-                    agent2._team_view_reader = lead_team_view_reader
 
                     async with LiveNatsClient(team_id, transport=transport_cfg_2, servers=[nats_url_2]):
                         agent2_task = await _start_agent(agent2)

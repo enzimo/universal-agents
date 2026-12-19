@@ -5,10 +5,10 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from custom_agents.conversation_compaction.base import (
-    CompactionResult,
     ConversationCompactionConfig,
     ConversationCompactor,
 )
+from ua_kernel.ports.conversation import CompactionResult
 from custom_agents.conversation_compaction.synopsis import (
     MAX_SYNOPSIS_LIST_ENTRIES,
     build_context_epoch_delta,
@@ -17,7 +17,7 @@ from custom_agents.conversation_compaction.synopsis import (
     render_synopsis_markdown,
 )
 from custom_agents.conversation_store import ConversationStore
-from custom_agents.output_retention import with_deleted_outputs_marked
+from custom_agents.saved_output_retention import with_deleted_outputs_marked
 from custom_agents.conversation_summary import strip_redundant_answer_from_context_summary
 from storage.conversation_repository import is_memory_review_turn
 

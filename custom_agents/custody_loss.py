@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 
 from custom_agents.turn_registry import running_turn_task_ids
-from custom_agents.provider_error_runtime import iter_exception_chain
+from ua_kernel.provider_errors import iter_exception_chain
 from custom_agents.sdk.strands.turn_tool_stop import CUSTODY_LOST_REASON
 from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
 

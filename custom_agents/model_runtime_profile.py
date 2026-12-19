@@ -8,29 +8,12 @@ from pydantic import BaseModel, ConfigDict, field_validator
 
 from ua_kernel.model_request_options import (
     LITELLM_API_MODE_CHAT_COMPLETIONS,
+    MODEL_CAPABILITY_FIELDS,
+    MODEL_TUNING_FIELDS,
     normalize_litellm_api_mode,
     normalize_reasoning_summary,
 )
 
-
-# How many tools one request to a model may carry (custom_agents.tool_loading).
-# A fact about the model, set only in model_capabilities maps, never per agent
-# type. OpenAI models refuse more than 128, so that is the default for a model
-# without an entry.
-MODEL_TOOL_LIMIT_FIELD = "max_tools_per_request"
-DEFAULT_MAX_TOOLS_PER_REQUEST = 128
-
-MODEL_CAPABILITY_FIELDS = (
-    "supports_image_input",
-    "supports_audio_input",
-    "supports_file_input",
-)
-MODEL_TUNING_FIELDS = (
-    "reasoning_effort",
-    "reasoning_summary",
-    "litellm_api_mode",
-    "context_window_tokens",
-)
 MODEL_PROFILE_FIELDS = (
     "provider",
     "model_id",

@@ -11,10 +11,8 @@ import pytest
 
 from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
 from custom_agents.prompt_context_sanitization import render_current_request_context
-from custom_agents.protocol1_delegation import (
-    LONG_TEXT_MAX,
-    build_delegated_task_request_body,
-)
+from custom_agents.protocol1_delegation import build_delegated_task_request_body
+from ua_kernel.agent_constants import LONG_TEXT_MAX
 from custom_agents.protocol1_work import decode_task_request_envelope
 from custom_messages.contracts.routing_v1 import MessageMeta
 from custom_messages.contracts.task_v1 import Task
@@ -187,7 +185,7 @@ def test_c05_oversized_delegation_instructions_refused_and_root_request_propagat
 
 @pytest.mark.asyncio
 async def test_build_outgoing_meta_propagates_root_request_blob_ref_for_nested_delegations() -> None:
-    from custom_agents.message_routing import build_outgoing_meta
+    from runtime_settings.message_routing import build_outgoing_meta
 
     root_blob = {
         "blob_id": "blob_root_nested",
@@ -979,7 +977,7 @@ async def test_c26_short_root_request_ref_persists_across_restart_and_blob_failu
 
     from custom_agents.protocol1_work import dispatch_agent_protocol1_outbound
     from custom_agents.runtime_state_store import RuntimeStateStore
-    from custom_agents.thread_records import ThreadRecordStore
+    from storage.thread_records import ThreadRecordStore
     from custom_messages.contracts.routing_v1 import (
         GatewayContext,
         MessageHeader,

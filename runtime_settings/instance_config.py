@@ -47,10 +47,10 @@ from runtime_settings.interactive_app_identifiers import (
     BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID,
 )
 from storage.config import (
-    DEFAULT_SQLITE_STORAGE_PATH,
     StorageSettings,
     resolve_storage_settings,
 )
+from ua_kernel.storage_backends import DEFAULT_SQLITE_STORAGE_PATH
 from runtime_settings.agent_types import AgentTypeRuntimeSettings
 from runtime_settings.access_workflows import AccessWorkflowSettings
 from runtime_settings.agents import AgentRuntimeDefaultsSettings
@@ -450,6 +450,7 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "gateway.storage_warnings.team_step_gb": "Administrators get one silent Inbox notice when team-owned stored data (team knowledge pages and revisions, memory graph, workspaces/team, and workspaces/agents) passes each multiple of this many GB (1 GB = 1,000,000,000 bytes); the manager measures it daily. 0 turns these notices off.",
     "gateway.storage_warnings.nearing_limit_percent": "The Status page warns, and administrators get one Inbox notice, when a disk the instance uses or the message server's storage reaches this percent of its limit.",
     "gateway.storage_warnings.nearly_full_percent": "At this percent of its limit the Status page reports a problem and administrators get another notice. Must be above nearing_limit_percent.",
+    "gateway.inbox_muted_notice_kinds": "Operational Inbox notice kinds (such as queued_message_expiring, storage_usage, or work_stuck) to hide from the Inbox and unread badge while keeping logs and the Status page active. Security-critical notices cannot be muted.",
     "state": "Manager, task-history, schedule, and heartbeat state settings.",
     "state.storage": "Manager/task-history/schedule persistence store.",
     "state.storage.backend": "Manager store backend: sqlite or postgres.",
@@ -1813,12 +1814,14 @@ def resolve_team_composition_startup_agents(
 ) -> list[StartupAgentSettings]:
     """Single source of truth for effective startup agents combining config.yaml, TEAM_AGENTS.yaml, and required agents."""
 
-    from custom_agents.team_composition import load_team_composition
+    from runtime_settings._ports import TEAM_COMPOSITION_PORT
 
+    # Resolve the wired port outside the broad except block so an unwired port fails closed (C01).
+    team_composition_port = TEAM_COMPOSITION_PORT.require()
     base_agents = ensure_required_startup_agents(config.gateway.startup_agents)
     try:
         composition_path = config.layout.team_composition_path
-        composition = load_team_composition(composition_path)
+        startup_snapshot = team_composition_port.load_startup_agents(composition_path)
     except Exception as exc:
         if logger is not None:
             logger.warning(
@@ -1835,12 +1838,12 @@ def resolve_team_composition_startup_agents(
             count=agent.count,
             enabled=agent.enabled,
         )
-        for agent in composition.startup_agents.agents
+        for agent in startup_snapshot.agents
     ]
     if not composition_agents:
         return base_agents
 
-    if composition.startup_agents.mode == "replace":
+    if startup_snapshot.mode == "replace":
         return ensure_required_startup_agents(composition_agents)
 
     merged: dict[str, StartupAgentSettings] = {}
@@ -1989,6 +1992,16 @@ class ManagerTargetSettings(BaseModel):
     storage: StateStorageSettings = Field(default_factory=StateStorageSettings)
     users: GatewayUsersSettings = Field(default_factory=GatewayUsersSettings)
     storage_warnings: StorageWarningSettings = Field(default_factory=StorageWarningSettings)
+    inbox_muted_notice_kinds: list[str] = Field(default_factory=list)
+
+    @field_validator("inbox_muted_notice_kinds", mode="before")
+    @classmethod
+    def _validate_inbox_muted_notice_kinds(cls, value: Any) -> list[str]:
+        from custom_messages.contracts.access_v2 import (
+            normalize_muted_inbox_notice_kinds,
+        )
+
+        return normalize_muted_inbox_notice_kinds(value)
 
     @field_validator("startup_agents")
     @classmethod
@@ -2831,11 +2844,11 @@ class GatewayInstanceConfig(BaseModel):
         writers use ``load_saved``.
         """
 
+        from runtime_settings._ports import TEAM_IMPORT_GUARD_PORT
         from runtime_settings.deployment_environment import apply_deployment_environment
-        from team_transfer.runtime_guard import require_finished_import
 
         saved = cls.load_saved(path)
-        require_finished_import(saved.layout)
+        TEAM_IMPORT_GUARD_PORT.require().require_finished_import(saved.layout)
         return apply_deployment_environment(saved, os.environ if env is None else env)
 
 

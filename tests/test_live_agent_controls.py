@@ -30,7 +30,9 @@ from custom_agents.agent_host import (
     startup_agent_host_profile,
 )
 from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
     AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
     AgentTurnExecutionState,
 )
 from custom_agents.live_controls import LIVE_CONTROL_HANDLERS
@@ -80,6 +82,8 @@ def stand_in(agent_id: str, name: str, agent_type: str, *, is_lead: bool, pendin
         is_executing=False, current_task=None, should_exit=asyncio.Event(), turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
         known_agents=AgentStatusMap(), runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}), logger=logging.getLogger(f"test.{agent_id}"),
         fail_subtask_spy=AsyncMock(), tasks={},
+        stores=AgentStoreRegistry(),
+        protocol1=AgentProtocol1Collaborators(),
         _delegated_task_repository=SimpleNamespace(get=lambda team_id, task_id: None),
     )
 

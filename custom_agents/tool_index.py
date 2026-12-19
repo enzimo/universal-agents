@@ -38,7 +38,7 @@ from typing import Any
 
 from strands.hooks import BeforeModelCallEvent, HookProvider, HookRegistry
 
-from custom_agents.tool_presentation import CALL_TOOL_NAME
+from ua_kernel.tool_presentation_names import CALL_TOOL_NAME
 from custom_agents.tool_signatures import COMPACT_SIGNATURE_MAX_ENUM, signature
 from custom_messages.contracts.access_v2 import AccessLevel
 
@@ -286,16 +286,21 @@ class ToolIndexHook(HookProvider):
             self._injected = ""
 
     def current_text(self) -> str:
+        from custom_agents._ports import TOOL_CATALOG_PORT
         from custom_agents.access_runtime import runtime_access
         from custom_agents.tool_loading import shown_names
         from custom_agents.tool_presentation import scripts_enabled
-        from custom_tools.tool_lookup import trusted_tools
 
         catalog = runtime_access(self.agent).catalog
         callable_now = callable_functions(self.agent, catalog, self.parts)
         # Shown in full before anything loads: the core, the definition's groups, kept-shown functions.
         indexed = callable_now - shown_names(self.agent, catalog, callable_now, at_start=True)
-        return index_text(catalog, indexed, trusted_tools(), scripts=scripts_enabled(self.agent))
+        return index_text(
+            catalog,
+            indexed,
+            TOOL_CATALOG_PORT.require().trusted_tools(),
+            scripts=scripts_enabled(self.agent),
+        )
 
 
 def held_functions(agent: Any, parts: Any) -> set[str]:

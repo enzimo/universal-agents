@@ -109,7 +109,7 @@ from custom_transport.protocol1.contract_files import transport as contract_tran
 from custom_transport.protocol1.dead_letters import DeadLetterSetter, dlq_stream_name
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from protocol1_durable.durable_receiver import DeliveryRefused
+from storage.protocol1_durable_types import DeliveryRefused
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.knowledge_blobs import ClientBlobStore
 from custom_transport.protocol1.live import LiveHost, utc_now

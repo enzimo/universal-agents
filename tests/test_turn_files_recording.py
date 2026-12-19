@@ -65,7 +65,7 @@ from custom_agents.conversation_summary import (
 from custom_agents.protocol1_control_work import (
     verify_and_keep_protocol1_steer_attachments,
 )
-from custom_agents.requester_waits import (
+from runtime_settings.requester_waits import (
     INTERRUPT_REQUEST_EVENT,
     INTERRUPT_WAITS_ON_REQUESTER_KEY,
 )
@@ -96,7 +96,7 @@ from custom_tools.providers.diagnostics import get_recovery_context
 from custom_tools.providers.heartbeat import get_task_history_window
 from custom_transport.protocol1.blob_errors import BlobNotFound
 from custom_transport.protocol1.work_blobs import encode_protocol1_attachment
-from protocol1_durable.durable_receiver import DeliveryRefused
+from storage.protocol1_durable_types import DeliveryRefused
 from tests.broker_access_support import (
     forget_task_context_keys,
     signed_task_token,
@@ -158,8 +158,7 @@ def _verify_keys(monkeypatch: pytest.MonkeyPatch):
 def _no_background_work(monkeypatch: pytest.MonkeyPatch):
     # Each test plays the turn itself; admission and accepted answers would
     # otherwise start the queue drain that runs a model turn.
-    monkeypatch.setattr(task_message_runtime, "schedule_pending_work", lambda _agent: None)
-    monkeypatch.setattr(task_steering_runtime, "schedule_pending_work", lambda _agent: None)
+    monkeypatch.setattr("custom_agents.pending_work_runtime.schedule_pending_work", lambda _agent: None)
 
 
 @pytest.fixture
@@ -270,7 +269,7 @@ async def _send(agent, steering: TaskSteering, *, blob_store: Any = None) -> str
         if blob_store is not None
         else (
             get_test_blob_store(agent)
-            or getattr(agent.protocol1.work_bridge, "_blob_store", None)
+            or getattr(agent.protocol1.work_bridge, "blob_store", None)
             or _TEST_BLOBS
         ),
     )

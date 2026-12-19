@@ -52,7 +52,7 @@ from storage.team_custody_repository import (
     TeamCustodyRepository,
 )
 from team_services.access_decisions import TeamAccessDecisionService
-from team_services.ledger_facts import LEDGER_FACT_KIND
+from storage.ledger_facts import LEDGER_FACT_KIND
 from team_services.tasks import TASK_KINDS, TaskOperations
 from team_services.team_view import _derive_request_state
 from tests.shared_work_support import (
@@ -266,7 +266,7 @@ def _make_task_ops(
 
 
 def _mark_handed_back(custody_repo: TeamCustodyRepository, *task_ids: str) -> None:
-    from storage.team_custody_repository import STATE_HANDED_BACK
+    from storage.team_custody_fsm import STATE_HANDED_BACK
 
     with custody_repo._connect() as conn:
         conn.begin_write()
@@ -648,7 +648,7 @@ async def test_c34_access_withdraw_retry_before_once_final_and_deferred_handback
        atomically in the same claim transaction and the pending row is cleared.
     """
 
-    from protocol1_durable.durable_receiver import DurableDelivery
+    from storage.protocol1_durable_types import DurableDelivery
     from storage.protocol1_replay_ledger import ReplayAdmission
     from team_services.custody import TeamCustodyService
 
@@ -966,7 +966,7 @@ async def test_c39_pending_access_withdrawals_deleted_on_terminal_transition_and
     orphaned rows are pruned and logged during TeamCustodyService.maintain(), and inserts against
     an already-terminal task are dropped and logged."""
 
-    from storage.team_custody_repository import STATE_CANCELLED
+    from storage.team_custody_fsm import STATE_CANCELLED
     from team_services.custody import TeamCustodyService
 
     now = datetime.now(timezone.utc)

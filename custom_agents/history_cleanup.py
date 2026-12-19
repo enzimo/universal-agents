@@ -49,7 +49,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from access_control.entities import AGENT_ROLE_TEAM_LEAD, agent_type_id
+from access_control.entities import agent_type_id
+from ua_kernel.agent_constants import AGENT_ROLE_TEAM_LEAD
 from access_control.ownership import PRIVATE_DELETE, RESOURCE_CONVERSATION, private_access
 from access_control.changes import ChangeApproval
 from custom_agents.governance.authorized_operations import model_digest
@@ -203,7 +204,7 @@ def _require_own_schedule(agent: Any, person_id: str) -> None:
     """
 
     from custom_agents.access_runtime import verified_task_context
-    from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
+    from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 
     context = verified_task_context(agent)
     schedule_id = getattr(context, "schedule_id", None) if context is not None else None
@@ -229,10 +230,10 @@ def _require_own_schedule(agent: Any, person_id: str) -> None:
 
 def _current_conversations(agent: Any) -> set[str]:
     from custom_agents.access_runtime import verified_task_context
-    from custom_tools.runtime_context import active_task_context
+    from custom_agents._ports import TURN_CONTEXT_PORT
 
     found: set[str] = set()
-    _task_id, meta = active_task_context(agent)
+    _task_id, meta = TURN_CONTEXT_PORT.require().active_task_context(agent)
     conversation = getattr(meta, "conversation_id", None)
     if conversation:
         found.add(str(conversation))

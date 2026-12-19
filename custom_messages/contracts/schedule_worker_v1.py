@@ -46,7 +46,7 @@ ScheduleWorkerAuthorityMode = Literal["held_access", "agreement", "runtime_defau
 AccessHolder = Literal["worker_type", "owner"]
 # Why the launch store refused a new worker start (storage.agent_launch_repository);
 # a schedule blocked by one of them says so in its notice
-# (custom_agents.schedule_repair_guidance).
+# (runtime_settings.schedule_repair_guidance).
 TEAM_WORKER_CAPACITY_LIMIT = "team_worker_capacity_limit"
 AUTOMATIC_WORKER_CAPACITY_LIMIT = "automatic_worker_capacity_limit"
 WORKER_LAUNCH_RATE_LIMIT = "worker_launch_rate_limit"
@@ -136,6 +136,9 @@ class ScheduleWorkerPolicySpecV1(WorkerContract):
         return value
 
 
+# Note: the repair-guidance module now lives at runtime_settings.schedule_repair_guidance;
+# the class docstring below keeps its original wording because model_json_schema() is
+# fingerprinted by team-transfer schedules/11 and scheduled-workers/v1 schemas (C64).
 class ScheduleCapabilityRequirementV1(WorkerContract):
     """One tool a schedule needs: a tool catalog id and one of its operations.
 

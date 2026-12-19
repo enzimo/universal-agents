@@ -19,7 +19,7 @@ from custom_agents.agent_runtime_state import (
     AgentTurnExecutionState,
     AgentWorkerPoolState,
 )
-from custom_agents.provider_error_runtime import (
+from ua_kernel.provider_errors import (
     PROVIDER_TIMEOUT_USER_MESSAGE,
     ProviderTimeoutError,
 )
@@ -394,7 +394,7 @@ def _delegate(agent, manager, parent, *, named_type, agent_name=None):
 def test_the_requesters_reason_says_whether_trying_again_can_help(clears, then) -> None:
     """C11: a draining process or one without a message host stays so; a session that is opening does not."""
 
-    from custom_agents.agent_requests import AgentUnreachable
+    from ua_kernel.agent_request_errors import AgentUnreachable
     from custom_agents.delegation_runtime import requester_cannot_ask_detail
 
     detail = requester_cannot_ask_detail(AgentUnreachable("the reason", clears=clears))
@@ -405,8 +405,8 @@ def test_the_requesters_reason_says_whether_trying_again_can_help(clears, then) 
 def test_a_delegation_by_name_the_lead_cannot_ask_for_yet_is_refused_with_the_leads_reason(tmp_path) -> None:
     """F10: when the lead's own session is not open, the worker was not checked and is not called gone."""
 
-    from custom_agents.agent_requests import AgentUnreachable
-    from custom_agents.strands_agent import TurnActionRecoveryScheduled
+    from ua_kernel.agent_request_errors import AgentUnreachable
+    from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 
     manager = _make_task_manager(tmp_path)
     parent = _add_active_parent_task(manager)
@@ -666,7 +666,7 @@ def test_credential_and_signup_actions_persist_parent_task_id_across_restart_wit
     repair_code,
 ) -> None:
     """_supply_reply_linkage persists parent_task_id in the outbox and avoids repair anomalies."""
-    from custom_agents.strands_agent import TurnActionRecoveryScheduled
+    from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 
     manager = _make_task_manager(tmp_path)
     parent = _add_active_parent_task(manager)
@@ -773,7 +773,7 @@ def test_credential_and_signup_from_incoming_task_query_and_non_task_link_parent
     payload_key,
 ) -> None:
     """Non-Task incoming messages (TaskQuery and SecureCredentialCollectionResult) fill parent_task_id from source_task_id; first attempt and replay agree."""
-    from custom_agents.strands_agent import TurnActionRecoveryScheduled
+    from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 
     # Part 1: incoming TaskQuery — _supply_reply_linkage fills parent_task_id from
     # _history_task_id_for_content before outbox save (even though _validate_task_turn_llm_output
@@ -1047,7 +1047,7 @@ def test_credential_and_signup_mismatched_parent_task_id_overwritten_and_recorde
     request_id_key,
 ) -> None:
     """Supplied mismatched parent_task_id is overwritten from source task, recorded once, and replay agrees."""
-    from custom_agents.strands_agent import TurnActionRecoveryScheduled
+    from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 
     manager = _make_task_manager(tmp_path)
     parent = _add_active_parent_task(manager)
@@ -1297,7 +1297,7 @@ def test_publish_timeout_schedules_automatic_retry_without_model_reentry(
         ]
     )
 
-    from custom_agents.strands_agent import TurnActionRecoveryScheduled
+    from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 
     with pytest.raises(TurnActionRecoveryScheduled):
         asyncio.run(
@@ -1351,7 +1351,7 @@ def test_partial_failure_blocks_later_actions_and_builds_inline_recovery_brief(
         ]
     )
 
-    from custom_agents.strands_agent import TurnActionRecoveryScheduled
+    from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 
     with pytest.raises(TurnActionRecoveryScheduled):
         asyncio.run(
@@ -1511,7 +1511,7 @@ def test_a_resumed_approval_turn_cancelled_at_shutdown_ends_its_tool_work_and_ke
     """Both rules meet here: a cancelled turn ends its commands (task stop), and a
     turn cancelled before its decision is recorded keeps the note it read."""
     from custom_agents import task_steering_runtime
-    from custom_agents.task_runtime_state import TurnStartNotes
+    from storage.task_runtime_state import TurnStartNotes
     from custom_messages.contracts.task_v1 import (
         TaskSteering,
         TaskSteeringInterruptRecord,
@@ -1594,7 +1594,7 @@ def test_a_resumed_approval_turn_cancelled_at_shutdown_ends_its_tool_work_and_ke
 
 def test_a_recorded_batch_and_its_released_note_are_saved_together(tmp_path) -> None:
     """A crash never keeps a note for a recorded decision, nor drops one for an unrecorded decision."""
-    from custom_agents.task_runtime_state import TurnStartNotes
+    from storage.task_runtime_state import TurnStartNotes
 
     manager = _make_task_manager(tmp_path)
     parent = _add_active_parent_task(manager)

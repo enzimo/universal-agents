@@ -42,7 +42,7 @@ from typing import Any
 from custom_agents.access_runtime import send_runtime_notice_once
 from custom_agents.instance_delivery_context import configured_owner_route, has_delivery_ref
 from storage.schedule_permits import is_system_managed_schedule
-from custom_agents.schedule_repair_guidance import (
+from runtime_settings.schedule_repair_guidance import (
     SCHEDULE_OVERDUE_UNCLAIMED,
     SCHEDULE_OWNER_NOT_VOUCHED,
     administrators_act,
@@ -52,17 +52,10 @@ from custom_agents.schedule_store import (
     DEFAULT_SCHEDULE_CLAIM_TTL_SECONDS,
     is_final_run,
     is_finishing,
-    owner_canonical_user_id_for_schedule,
 )
-from custom_agents.stuck_work import (
-    MISSED_RUN_NOTICE_REASON,
-    ChatRoute,
-    Recovery,
-    StuckFinding,
-    StuckMessage,
-    report_stuck_work,
-    send_chat_notice,
-)
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
+from custom_agents.stuck_work import MISSED_RUN_NOTICE_REASON, report_stuck_work, send_chat_notice
+from storage.stuck_work_types import ChatRoute, Recovery, StuckFinding, StuckMessage
 from custom_messages.contracts.access_v2 import AccessNoticeKind
 from storage.stuck_work_repository import StuckSubjectKind, StuckWorkIncidentV1
 from time_presentation import format_user_timestamp

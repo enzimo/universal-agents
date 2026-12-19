@@ -15,7 +15,7 @@ from custom_messages.contracts.access_v2 import AccountLinkV1, LinkOwnerKind
 from secure_tool_broker import credential_catalog as catalog
 from secure_tool_broker import hub_cli_executor as executor
 from secure_tool_broker import xurl_executor
-from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_state import (
     broker_credential_file,
     credential_owner_context,

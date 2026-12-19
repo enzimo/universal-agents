@@ -108,7 +108,7 @@ from storage.access_repository import AccessRepository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from team_services.blobs import BlobService
 from team_services.people import GATEWAY_ROLE, command_person
-from team_services.service import OperationFamily
+from storage.protocol1_durable_types import OperationFamily
 
 _LOGGER = logging.getLogger(__name__)
 

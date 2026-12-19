@@ -17,10 +17,8 @@ from secure_tool_broker.credential_catalog import (
     load_catalog,
     save_catalog,
 )
-from secure_tool_broker.credential_catalog_store import (
-    CredentialCatalogStore,
-    CredentialOwnerScope,
-)
+from secure_tool_broker.credential_catalog_store import CredentialCatalogStore
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_state import (
     active_credential_owner_id,
     credential_owner_context,

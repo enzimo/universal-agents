@@ -14,22 +14,24 @@ from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Protocol
 
-from custom_agents import timed_waits as timed_waits_rules
-from custom_agents.execution_lanes import lane_for_task
+from runtime_settings import timed_wait_rules as timed_waits_rules
+from runtime_hosting.execution_lanes import lane_for_task
 from custom_agents.task_human_interaction_blockers import (
+    clear_human_interaction_blocker,
+    should_clear_answered_blocker,
+    unmark_wait_record,
+)
+from runtime_settings.task_blocker_rules import (
     ACCESS_REQUEST_BLOCKER,
     CHANGE_REVIEW_BLOCKER,
     blocker_change_review_request_id,
     blocker_request_ids,
-    clear_human_interaction_blocker,
     is_shared_work_wait_blocker,
     is_timed_wait_blocker,
     is_wait_blocker,
-    should_clear_answered_blocker,
-    unmark_wait_record,
 )
 from custom_agents.task_queue_safety import is_ready
-from custom_agents.task_runtime_state import (
+from storage.task_runtime_state import (
     add_runtime_resume_directive,
     drop_resume_directive_blocks,
     restore_runtime_resume_directive,
@@ -126,7 +128,7 @@ def apply_task_state_tracking(
         if new_state == ProgressState.IN_PROGRESS:
             manager.plan_state.final_review_pending_task_ids.discard(task_id)
         # A parallel request runs in its own lane beside the main slot
-        # (custom_agents.execution_lanes): it neither takes nor preempts it.
+        # (runtime_hosting.execution_lanes): it neither takes nor preempts it.
         if lane_for_task(manager, task_id) == MAIN_LANE:
             manager.take_main_slot(task_id, timestamp)
         if is_top_level:
@@ -534,10 +536,10 @@ def clear_answered_blocker_with_resume_note(
     now_iso = moment.isoformat()
     if is_shared_work:
         from custom_agents.shared_work_runtime import (
-            SHARED_WORK_WAIT_ENDED_EVENT,
             format_wait_ended_resume_note,
             is_claim_already_expired,
         )
+        from ua_kernel.shared_work_text import SHARED_WORK_WAIT_ENDED_EVENT
 
         answer_map: Mapping[str, Any] = {}
         for _iid, resp in answers:

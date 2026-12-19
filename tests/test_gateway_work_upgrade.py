@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,7 +31,9 @@ from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
 from custom_transport.protocol1.host_keys import ensure_host_keys
 from custom_transport.protocol1.work_blobs import canonical_sha256_b64url
-from docker.launch_headless import prepare_gateway_work_for_launch
+from docker import launch_headless
+from instance_upgrades.registry import default_upgrade_registry
+from ua_kernel.ports.upgrades import UpgradeStepContext
 from installation_authority.expected_hosts import (
     ExpectedHost,
     read_expected_hosts,
@@ -64,6 +67,30 @@ def _make_config(tmp_path: Path, *, team_id: str = TEAM) -> GatewayInstanceConfi
     cfg.manager.response_queue_name = f"{team_id}_gateway_response"
     cfg.save()
     return cfg
+
+
+def _run_gateway_work_step(
+    config: GatewayInstanceConfig,
+    config_path: Path,
+    inherited_env: dict[str, str],
+) -> Callable[[], None] | None:
+    return (
+        default_upgrade_registry()
+        .step_by_id("gateway_work")
+        .run(
+            UpgradeStepContext(
+                config=config,
+                config_path=config_path,
+                inherited_env=inherited_env,
+                cli_entrypoint=launch_headless.resolve_python_entrypoint(
+                    launch_headless.REPO_ROOT / "assistant_cli.py"
+                ),
+                run_child=launch_headless._run_upgrade_child,
+                logger=launch_headless.LOGGER,
+            )
+        )
+        .hook
+    )
 
 
 def _seed_legacy_tables(config: GatewayInstanceConfig) -> dict[str, Any]:
@@ -484,8 +511,8 @@ def test_fresh_instance_writes_marker_without_touching_nats_and_second_start_is_
         nats_called = True
         raise AssertionError("Fresh instance should not touch NATS")
 
-    # prepare_gateway_work_for_launch on a fresh instance writes the marker without NATS and returns None.
-    hook = prepare_gateway_work_for_launch(config, config.config_path, {})
+    # The gateway_work registry step on a fresh instance writes the marker without NATS and returns None.
+    hook = _run_gateway_work_step(config, config.config_path, {})
     assert hook is None
     assert gateway_work_upgrade_done(config)
     assert not has_pending_gateway_work_report(config)
@@ -543,7 +570,7 @@ def test_upgrade_converts_all_agent_chat_fields_legacy_attachments_and_notifies_
     refs = DeliveryRefs.load(config.layout, TEAM)
 
     # First-start launch hook returns a callable on an existing instance without the marker.
-    hook = prepare_gateway_work_for_launch(config, config.config_path, {})
+    hook = _run_gateway_work_step(config, config.config_path, {})
     assert hook is not None
 
     result = upgrade_gateway_work(config, check_nats=False, mark_nats_clean=True, now=NOW)
@@ -734,7 +761,7 @@ def test_upgrade_converts_all_agent_chat_fields_legacy_attachments_and_notifies_
     assert "msg_def_receipt" in notice.summary
 
     # Second start changes nothing and returns None from launcher hook.
-    assert prepare_gateway_work_for_launch(config, config.config_path, {}) is None
+    assert _run_gateway_work_step(config, config.config_path, {}) is None
     res2 = upgrade_gateway_work(config, check_nats=False, now=NOW)
     assert res2.already_done is True
 
@@ -1125,7 +1152,7 @@ def test_pending_report_recovers_notice_after_crash_and_cli_subcommand_works(
     )
     assert has_pending_gateway_work_report(config)
     # Launcher sees the pending report and schedules the upgrade hook.
-    assert prepare_gateway_work_for_launch(config, config.config_path, {}) is not None
+    assert _run_gateway_work_step(config, config.config_path, {}) is not None
 
     # Run via real CLI subcommand (`assistant_cli.py upgrade gateway-work --config ... --skip-nats`).
     repo_root = Path(__file__).resolve().parents[1]
@@ -1149,7 +1176,7 @@ def test_pending_report_recovers_notice_after_crash_and_cli_subcommand_works(
     # F4 (F-01): --skip-nats upgrades local DBs and delivers pending notices, but leaves
     # nats_checked=False so the next normal online start still inspects/deletes legacy streams.
     assert not gateway_work_upgrade_done(config)
-    assert prepare_gateway_work_for_launch(config, config.config_path, {}) is not None
+    assert _run_gateway_work_step(config, config.config_path, {}) is not None
     assert not has_pending_gateway_work_report(config)
 
     notices = [
@@ -1189,7 +1216,7 @@ def test_pending_report_recovers_notice_after_crash_and_cli_subcommand_works(
     assert online_res.already_done is False
     assert online_res.counts.legacy_streams_deleted == 2
     assert gateway_work_upgrade_done(config)
-    assert prepare_gateway_work_for_launch(config, config.config_path, {}) is None
+    assert _run_gateway_work_step(config, config.config_path, {}) is None
     del monkeypatch
 
 
@@ -1840,7 +1867,7 @@ def test_stage2_upgrade_from_step6a_instance_drains_forms_preserves_active_defer
         encoding="utf-8",
     )
     assert has_existing_instance_state(clean_cfg) is True
-    assert prepare_gateway_work_for_launch(clean_cfg, clean_cfg.config_path, {}) is not None
+    assert _run_gateway_work_step(clean_cfg, clean_cfg.config_path, {}) is not None
     clean_res = upgrade_gateway_work(
         clean_cfg,
         drain_work_stream=lambda _c, _n: (0, 0, 0, []),

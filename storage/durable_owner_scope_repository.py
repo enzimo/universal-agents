@@ -23,6 +23,20 @@ from custom_messages.records.plans import PlanRecord
 
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
+from .objective_repository import (
+    delete_objective_record_in_tx,
+    rebind_objective_owner_in_tx,
+    update_objective_manager_scope_in_tx,
+)
+from .objective_work_repository import (
+    delete_objective_work_record_in_tx,
+    rebind_objective_work_owner_in_tx,
+)
+from .plan_repository import (
+    delete_plan_record_in_tx,
+    rebind_plan_owner_in_tx,
+    update_plan_manager_scope_in_tx,
+)
 from .postgres_connection import connect_postgres, validate_postgres_connection
 from .runtime import describe_storage_capabilities, require_repository_backend
 from .sqlite_connection import connect_sqlite
@@ -302,11 +316,8 @@ class DurableOwnerScopeRepository:
                     archived_at,
                 ),
             )
-            deleted = conn.execute(
-                f"DELETE FROM {row.table_name} WHERE {row.record_id_column}={conn.dialect.bind}",
-                (row.old_record_id,),
-            )
-            if deleted.rowcount != 1:
+            deleted_count = cls._delete_owned_row_in_tx(conn, row)
+            if deleted_count != 1:
                 raise RuntimeError(
                     "Durable manager owner reconciliation lost a superseded row: "
                     f"table={row.table_name} record_id={row.old_record_id}."
@@ -401,21 +412,60 @@ class DurableOwnerScopeRepository:
                 collision.reason,
             )
 
+    @staticmethod
+    def _delete_owned_row_in_tx(conn: Any, row: _OwnerRow) -> int:
+        if row.table_name == "objectives":
+            return delete_objective_record_in_tx(
+                conn,
+                conn.dialect,
+                objective_record_id=row.old_record_id,
+            )
+        if row.table_name == "plans":
+            return delete_plan_record_in_tx(
+                conn,
+                conn.dialect,
+                plan_record_id=row.old_record_id,
+            )
+        return delete_objective_work_record_in_tx(
+            conn,
+            conn.dialect,
+            table_name=row.table_name,
+            record_id=row.old_record_id,
+        )
+
     @classmethod
     def _apply_rows(cls, conn: Any, rows: list[_OwnerRow], owner: str) -> None:
         for row in rows:
-            updated = conn.execute(
-                f"UPDATE {row.table_name} SET {row.record_id_column}={conn.dialect.bind}, "
-                f"owner_agent_id={conn.dialect.bind}, {row.data_column}={conn.dialect.bind} "
-                f"WHERE {row.record_id_column}={conn.dialect.bind}",
-                (
-                    row.new_record_id,
-                    owner,
-                    cls._with_durable_owner(row.model_type, row.data_json, owner),
-                    row.old_record_id,
-                ),
-            )
-            if updated.rowcount != 1:
+            rewritten = cls._with_durable_owner(row.model_type, row.data_json, owner)
+            if row.table_name == "objectives":
+                updated_count = rebind_objective_owner_in_tx(
+                    conn,
+                    conn.dialect,
+                    old_record_id=row.old_record_id,
+                    new_record_id=row.new_record_id,
+                    owner_agent_id=owner,
+                    objective_data_json=rewritten,
+                )
+            elif row.table_name == "plans":
+                updated_count = rebind_plan_owner_in_tx(
+                    conn,
+                    conn.dialect,
+                    old_record_id=row.old_record_id,
+                    new_record_id=row.new_record_id,
+                    owner_agent_id=owner,
+                    plan_data_json=rewritten,
+                )
+            else:
+                updated_count = rebind_objective_work_owner_in_tx(
+                    conn,
+                    conn.dialect,
+                    table_name=row.table_name,
+                    old_record_id=row.old_record_id,
+                    new_record_id=row.new_record_id,
+                    owner_agent_id=owner,
+                    data_json=rewritten,
+                )
+            if updated_count != 1:
                 raise RuntimeError(
                     "Durable manager owner reconciliation lost its target row: "
                     f"table={row.table_name} record_id={row.old_record_id}."
@@ -913,31 +963,21 @@ class DurableOwnerScopeRepository:
             self._apply_rows(conn, plan_rows, durable_owner_agent_id)
             for rows in work_rows.values():
                 self._apply_rows(conn, rows, durable_owner_agent_id)
-            conn.execute(
-                f"""
-                UPDATE objectives
-                SET team_id={self._dialect.bind}, owner_named_agent_type={self._dialect.bind}
-                WHERE objective_id={self._dialect.bind} AND owner_agent_id={self._dialect.bind}
-                """,
-                (
-                    team_id,
-                    named_agent_type,
-                    objective_id,
-                    durable_owner_agent_id,
-                ),
+            update_objective_manager_scope_in_tx(
+                conn,
+                self._dialect,
+                objective_id=objective_id,
+                owner_agent_id=durable_owner_agent_id,
+                team_id=team_id,
+                owner_named_agent_type=named_agent_type,
             )
-            conn.execute(
-                f"""
-                UPDATE plans
-                SET team_id={self._dialect.bind}, owner_named_agent_type={self._dialect.bind}
-                WHERE objective_id={self._dialect.bind} AND owner_agent_id={self._dialect.bind}
-                """,
-                (
-                    team_id,
-                    named_agent_type,
-                    objective_id,
-                    durable_owner_agent_id,
-                ),
+            update_plan_manager_scope_in_tx(
+                conn,
+                self._dialect,
+                objective_id=objective_id,
+                owner_agent_id=durable_owner_agent_id,
+                team_id=team_id,
+                owner_named_agent_type=named_agent_type,
             )
 
         result = UserObjectiveAdoption(

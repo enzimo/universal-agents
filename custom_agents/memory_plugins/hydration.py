@@ -5,7 +5,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from custom_agents.memory_plugins.base import MemoryHydrationSection, MemoryPluginContext
-from custom_agents.memory_plugins.config import fact_summary_min_chars, plugin_settings
+from runtime_settings.memory_config import fact_summary_min_chars, plugin_settings
 from storage.pinned_memory_repository import COREMEM_BANK, USERMEM_BANK
 from time_presentation import format_user_date, resolve_user_timezone
 from topic_tags import TopicTagInputError, extract_topic_tags, normalize_topic_tag

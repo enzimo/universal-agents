@@ -50,43 +50,43 @@ from custom_messages.wire.models import (
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.values import parse_timestamp
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox
-from protocol1_durable.durable_receiver import (
-    DeferDelivery,
-    DeliveryRefused,
-    DurableDelivery,
-)
+from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.state_records import StateRecords
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.blob_index_repository import AllowedRequestHolderRole
 from storage.protocol1_durable_repository import DurableOutboxEntry, NewDurableOutboxEntry
 from storage.protocol1_replay_ledger import ReplayStatus
+from storage.team_custody_fsm import (
+    STATE_CANCELLED,
+    STATE_CLAIMED,
+    STATE_REJECTED,
+    STATE_WITHDRAWN,
+)
 from storage.team_custody_repository import (
     CustodyRequestRefused,
     CustodyStopResult,
     LateWorkRecord,
     NewTaskCustodyRequest,
-    STATE_CANCELLED,
-    STATE_CLAIMED,
-    STATE_REJECTED,
-    STATE_WITHDRAWN,
     ScheduleOccurrenceHandbackSeed,
     TeamCustodyRepository,
     TeamTaskCustodyRecord,
     is_untransferred_legacy_migration,
 )
-from team_services.blobs import BlobService
-from team_services.decisions_ahead import (
+from custom_messages.decisions_ahead import (
     DECISION_FORWARD_PROGRESS,
     DECISION_FORWARD_RESULT,
     DecisionAheadValidationError,
+    validate_decisions_ahead,
+)
+from team_services.blobs import BlobService
+from team_services.decisions_ahead import (
     build_forwarded_progress_notify_body,
     build_forwarded_root_task_result_body,
     find_decision_ahead,
     parse_decisions_ahead,
     serialize_decisions_ahead,
-    validate_decisions_ahead,
 )
-from team_services.ledger_facts import (
+from storage.ledger_facts import (
     TeamLedgerFactPublisher,
     custody_confirmed_fact,
     decision_ahead_used_fact,
@@ -96,7 +96,7 @@ from team_services.ledger_facts import (
 )
 from team_services.sessions import AGENT_SESSION, session_key
 from team_services.stream_withdrawal import StreamWithdrawalService
-from team_services.team_view import TeamViewTaskWriter
+from ua_kernel.ports.team_services import TeamViewTaskWriterHandle
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -705,7 +705,7 @@ class TeamCustodyService:
         *,
         team_id: str,
         repository: TeamCustodyRepository,
-        team_view: TeamViewTaskWriter,
+        team_view: TeamViewTaskWriterHandle,
         outbox_fn: Callable[[], Optional[Protocol1DurableOutbox]],
         installation_fn: Callable[[], Optional[str]],
         blobs: Optional[BlobService] = None,
@@ -841,7 +841,7 @@ class TeamCustodyService:
         return self._repository
 
     @property
-    def team_view(self) -> TeamViewTaskWriter:
+    def team_view(self) -> TeamViewTaskWriterHandle:
         return self._team_view
 
     async def _publish_entry_best_effort(self, entry: Optional[DurableOutboxEntry]) -> None:
@@ -2639,9 +2639,10 @@ class TeamCustodyService:
                 )
             elif result.record is not None:
                 await self._sync_view_best_effort(result.record, moment)
-        if hasattr(self._team_view, "depart_person_entries"):
+        depart_fn = getattr(self._team_view, "depart_person_entries", None)
+        if callable(depart_fn):
             try:
-                await self._team_view.depart_person_entries(
+                await depart_fn(
                     person_ref,
                     request_ids=departed_request_ids,
                     now=moment,

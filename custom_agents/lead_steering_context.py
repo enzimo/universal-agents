@@ -18,8 +18,8 @@ import json
 import logging
 from typing import Any, Collection, Mapping, Optional, Sequence
 
+from custom_agents._ports import PROTOCOL1_CONTROL_WORK_PORT
 from custom_agents.prompt_context_sanitization import render_knowledge_view_lines
-from custom_agents.protocol1_control_work import get_team_custody_repository
 from custom_agents.verified_sender import (
     render_fenced_message_content,
     sanitize_single_line_metadata,
@@ -371,7 +371,7 @@ def build_lead_steering_context(
     """
 
     team_id = str(getattr(agent, "team_id", "") or "").strip()
-    repo = custody_repo or get_team_custody_repository(agent)
+    repo = custody_repo or PROTOCOL1_CONTROL_WORK_PORT.require().get_team_custody_repository(agent)
     open_sessions: list[SteeringSessionRecord]
     if sessions is not None:
         open_sessions = list(sessions)

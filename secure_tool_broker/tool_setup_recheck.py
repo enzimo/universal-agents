@@ -50,7 +50,7 @@ from custom_messages.contracts.access_v2 import (
 )
 from secure_tool_broker.tool_setup_status import record_status, tool_status_entry
 from ua_kernel.auth_methods import tool_sign_in
-from secure_tools.chat_commands import link_command
+from custom_messages.contracts.chat_commands import link_command
 
 LOGGER = logging.getLogger(__name__)
 

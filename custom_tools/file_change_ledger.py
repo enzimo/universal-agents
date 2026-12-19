@@ -47,11 +47,11 @@ from access_control.folders import FolderRoots
 from ua_kernel.safe_open import REASON_TOO_LARGE, UnsafePath
 from custom_agents.change_writers import agent_change_writer
 from custom_messages.enums import ChangeRecordKind
-from custom_tools import file_access
+import custom_tools.file_access as file_access
+from custom_tools._ports import RECORD_BUSY_ENRICHMENT_PORT, TOOLS_TURN_CONTEXT_PORT
 from custom_tools.file_access import FileLocation, MAX_MOVE_BYTES, _for_writing, _safely, locate
 from custom_tools.path_policy import ensure_allowed_path
 from custom_tools.path_rules import is_same_or_child, lazy_data_folders
-from custom_tools.runtime_context import get_agent_ref
 from custom_tools.workspace_scope import current_workspace_scope
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.change_ledger_schema import ALL_FIELDS, ensure_ledger_tables
@@ -307,7 +307,7 @@ def checked_write_bytes(
 ) -> FileLocation:
     """Write ``data`` to ``raw`` with short-lock single-transaction ledger enforcement (C05, C15, C17)."""
 
-    resolved_agent = agent if agent is not None else get_agent_ref()
+    resolved_agent = agent if agent is not None else TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
     ctx = _ledger_context(resolved_agent)
     if ctx is None:
         return file_access.write_bytes(raw, data, create_directories=create_directories, agent=resolved_agent)
@@ -425,7 +425,7 @@ def checked_move_file(
 ) -> tuple[FileLocation, FileLocation]:
     """Copy or move one file with short-lock ledger checks (C05, C15, C17, C20)."""
 
-    resolved_agent = agent if agent is not None else get_agent_ref()
+    resolved_agent = agent if agent is not None else TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
     ctx = _ledger_context(resolved_agent)
     if ctx is None:
         return file_access.move_file(source, destination, keep_original=keep_original, agent=resolved_agent)
@@ -564,7 +564,7 @@ def checked_move_file(
 def checked_remove_env_tree(env_dir: Path, *, agent: Any = None) -> FileLocation:
     """Check and record removals for tracked user files under a Python env without holding the DB lock during rmtree (C15, C17)."""
 
-    resolved_agent = agent if agent is not None else get_agent_ref()
+    resolved_agent = agent if agent is not None else TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref()
     ctx = _ledger_context(resolved_agent)
     if ctx is None:
         return file_access.remove_tree(env_dir, agent=resolved_agent)
@@ -685,9 +685,9 @@ def checked_remove_env_tree(env_dir: Path, *, agent: Any = None) -> FileLocation
 def file_refusal_result(refusal: ChangeRefused) -> dict[str, Any]:
     """Format a ``ChangeRefused`` from a covered file tool with structured reason_code, case_id, and brief."""
 
-    from custom_agents.record_busy_enrichment import refusal_details
-
-    details = refusal_details(get_agent_ref(), refusal.reason, refusal.details)
+    details = RECORD_BUSY_ENRICHMENT_PORT.require().refusal_details(
+        TOOLS_TURN_CONTEXT_PORT.require().get_agent_ref(), refusal.reason, refusal.details
+    )
     payload: dict[str, Any] = {
         "error": refusal.message,
         "error_code": refusal.reason.value,

@@ -31,7 +31,7 @@ from custom_tools.providers import execution_control as tools
 from custom_tools.providers.changes import apply_change
 from tests.task_work_support import set_agent_ref
 from runtime_hosting.artifacts import FilesystemArtifactStore
-from runtime_hosting.authorization import (
+from access_control.execution_authorization import (
     ExecutionAccessGuard,
     ExecutionAuthorizationDenied,
     SSHCallerContext,
@@ -187,11 +187,9 @@ async def test_an_agreement_session_is_refused_once_authorization_is_on(tmp_path
 @pytest_asyncio.fixture
 async def lead(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest):
     use_signed_contexts(monkeypatch)
-    from custom_tools import agent_team_port
 
     monkeypatch.setattr(
-        agent_team_port,
-        "_agent_type_source",
+        "custom_tools.agent_team_port.current_agent_type_map",
         lambda: {"TeamArchitect": {}, "CodeWritingAgent": {}, "WebResearchAgent": {}},
     )
     instance = execution_instance(tmp_path, authorization_enabled=getattr(request, "param", True))
@@ -265,7 +263,7 @@ async def test_ssh_target_enrollment_and_bounded_delegation_end_to_end_with_real
     )
     from custom_agents.execution_control_service import ExecutionControlService
     from custom_messages.contracts.access_v2 import AccessReviewChoice
-    from runtime_hosting.authorization import SSHCallerContext, SSHCapability
+    from access_control.execution_authorization import SSHCallerContext, SSHCapability
     from custom_messages.contracts.execution_v1 import (
         SSHSecretRecipe,
         SSHTargetLifecycle,
@@ -274,11 +272,9 @@ async def test_ssh_target_enrollment_and_bounded_delegation_end_to_end_with_real
     )
 
     use_signed_contexts(monkeypatch)
-    from custom_tools import agent_team_port
 
     monkeypatch.setattr(
-        agent_team_port,
-        "_agent_type_source",
+        "custom_tools.agent_team_port.current_agent_type_map",
         lambda: {"TeamArchitect": {}, "CodeWritingAgent": {}, "WebResearchAgent": {}},
     )
     instance = execution_instance(tmp_path, authorization_enabled=True)
@@ -592,7 +588,7 @@ async def test_ssh_target_enrollment_and_bounded_delegation_end_to_end_with_real
 def test_execution_access_guard_password_bootstrap_latch_and_host_key_mismatch() -> None:
     """A3 & A4: Guard refuses password bootstrap when disabled/latched and fails closed on host-key mismatch."""
 
-    from runtime_hosting.authorization import SSHCallerContext, SSHCapability
+    from access_control.execution_authorization import SSHCallerContext, SSHCapability
     from custom_messages.contracts.execution_v1 import (
         EnrolledSSHTargetV1,
         SSHDelegationBoundsV1,
@@ -745,11 +741,9 @@ def test_ssh_delegation_expiry_runs_from_approval_time_and_rechecks_lowered_cap(
     from custom_agents.execution_control_service import ExecutionControlService
 
     use_signed_contexts(monkeypatch)
-    from custom_tools import agent_team_port
 
     monkeypatch.setattr(
-        agent_team_port,
-        "_agent_type_source",
+        "custom_tools.agent_team_port.current_agent_type_map",
         lambda: {"TeamArchitect": {}, "CodeWritingAgent": {}},
     )
     instance = execution_instance(tmp_path, authorization_enabled=False)
@@ -835,14 +829,12 @@ def test_ssh_target_enrollment_rejects_bad_credential_shapes_and_uses_readonly_c
         CatalogSourceRef,
         CredentialCatalog,
     )
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+    from ua_kernel.credential_scopes import CredentialOwnerScope
 
     use_signed_contexts(monkeypatch)
-    from custom_tools import agent_team_port
 
     monkeypatch.setattr(
-        agent_team_port,
-        "_agent_type_source",
+        "custom_tools.agent_team_port.current_agent_type_map",
         lambda: {"TeamArchitect": {}, "CodeWritingAgent": {}},
     )
     instance = execution_instance(tmp_path, authorization_enabled=False)
@@ -1062,11 +1054,9 @@ def test_ssh_delegation_rejects_unknown_agent_types_invalid_targets_expired_sess
     )
 
     use_signed_contexts(monkeypatch)
-    from custom_tools import agent_team_port
 
     monkeypatch.setattr(
-        agent_team_port,
-        "_agent_type_source",
+        "custom_tools.agent_team_port.current_agent_type_map",
         lambda: {"TeamArchitect": {}, "CodeWritingAgent": {}},
     )
     instance = execution_instance(tmp_path, authorization_enabled=False)
@@ -1291,7 +1281,7 @@ def test_ssh_delegation_rejects_unknown_agent_types_invalid_targets_expired_sess
 def test_execution_access_guard_requires_caller_and_strict_person_matching() -> None:
     """C45 & C44: Guard refuses missing caller on new capabilities, missing person_id, and Windows sudo."""
 
-    from runtime_hosting.authorization import SSHCallerContext, SSHCapability
+    from access_control.execution_authorization import SSHCallerContext, SSHCapability
     from custom_messages.contracts.execution_v1 import (
         EnrolledSSHTargetV1,
         OwnerScopeKind,
@@ -1716,9 +1706,9 @@ async def test_ssh_deleted_credential_at_apply_and_unreadable_catalog_report_cle
     from secure_tool_broker.credential_catalog import CredentialCatalog
     from secure_tool_broker.credential_catalog_store import (
         CredentialCatalogReadError,
-        CredentialOwnerScope,
         load_scope_readonly,
     )
+    from ua_kernel.credential_scopes import CredentialOwnerScope
 
     use_signed_contexts(monkeypatch)
     instance = execution_instance(tmp_path, authorization_enabled=True)
@@ -1865,7 +1855,8 @@ def test_ssh_delegation_uses_agent_type_port_and_refuses_when_unconfigured(
 
     from custom_agents.execution_changes import SSHInteractionChangeService
     from custom_agents.execution_control_service import ExecutionControlService
-    from custom_tools import agent_team_port
+    from custom_tools._ports import AGENT_TYPE_SOURCE_PORT
+    from ua_kernel.ports.errors import UnwiredPortError
 
     use_signed_contexts(monkeypatch)
     instance = execution_instance(tmp_path, authorization_enabled=False)
@@ -1874,34 +1865,34 @@ def test_ssh_delegation_uses_agent_type_port_and_refuses_when_unconfigured(
     session = exec_service.create_ssh_session(target_id=SSH_TARGET_ID, agreement_confirmed=True)
 
     # Unconfigured agent-type source refuses delegation instead of scanning YAML files.
-    monkeypatch.setattr(agent_team_port, "_agent_type_source", None)
-    with pytest.raises(RuntimeError, match="Agent types are not configured"):
-        SSHInteractionChangeService(lead).stage(
-            session_id=session.session_id,
-            reason="Delegate without configured port",
-            ttl_seconds=300,
-            delegated_agent_type="CodeWritingAgent",
-            allow_commands=True,
-        )
+    with AGENT_TYPE_SOURCE_PORT.override(None):
+        with pytest.raises(UnwiredPortError, match="custom_tools.agent_type_source"):
+            SSHInteractionChangeService(lead).stage(
+                session_id=session.session_id,
+                reason="Delegate without configured port",
+                ttl_seconds=300,
+                delegated_agent_type="CodeWritingAgent",
+                allow_commands=True,
+            )
 
     # Configured agent-type source is the single authority (accepts configured types, rejects others).
-    monkeypatch.setattr(agent_team_port, "_agent_type_source", lambda: {"CustomOpsWorker": {}})
-    with pytest.raises(ValueError, match="Unknown agent type"):
-        SSHInteractionChangeService(lead).stage(
+    with AGENT_TYPE_SOURCE_PORT.override(lambda: {"CustomOpsWorker": {}}):
+        with pytest.raises(ValueError, match="Unknown agent type"):
+            SSHInteractionChangeService(lead).stage(
+                session_id=session.session_id,
+                reason="Builtin YAML type absent from configured port",
+                ttl_seconds=300,
+                delegated_agent_type="CodeWritingAgent",
+                allow_commands=True,
+            )
+        staged = SSHInteractionChangeService(lead).stage(
             session_id=session.session_id,
-            reason="Builtin YAML type absent from configured port",
+            reason="Configured specialist type",
             ttl_seconds=300,
-            delegated_agent_type="CodeWritingAgent",
+            delegated_agent_type="CustomOpsWorker",
             allow_commands=True,
         )
-    staged = SSHInteractionChangeService(lead).stage(
-        session_id=session.session_id,
-        reason="Configured specialist type",
-        ttl_seconds=300,
-        delegated_agent_type="CustomOpsWorker",
-        allow_commands=True,
-    )
-    assert staged["status"] == "staged"
+        assert staged["status"] == "staged"
 
 
 @needs_cedar
@@ -1912,7 +1903,8 @@ async def test_agent_ssh_tools_end_to_end_delegated_worker_primitives_and_shutdo
 ) -> None:
     """End-to-end real Cedar + SQLite + live SecureToolBrokerService test (C71, C74, C75, C76)."""
 
-    from custom_tools.file_access import FILE_TOO_LARGE, NOT_A_REGULAR_FILE, PathPolicyError
+    from custom_tools.file_access import FILE_TOO_LARGE, NOT_A_REGULAR_FILE
+    from ua_kernel.ports.folder_sandbox import PathPolicyError
     from custom_tools.providers import _execution_ssh
     from custom_tools.workspace_scope import current_workspace_scope
     from custom_messages.contracts.execution_v1 import ssh_public_key_sha256_fingerprint
@@ -2269,7 +2261,7 @@ async def test_c71_manager_env_cannot_resolve_sealbox_secret_while_secure_broker
         CatalogSourceRef,
         CredentialCatalog,
     )
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+    from ua_kernel.credential_scopes import CredentialOwnerScope
 
     use_signed_contexts(monkeypatch)
     keygen_dir = tmp_path / "keys"
@@ -2495,13 +2487,11 @@ async def test_c72_two_threads_two_event_loops_revoke_and_shutdown(
         TargetKind,
         TargetRefV1,
     )
-    from custom_tools import agent_team_port
     from tests.change_approval_support import owner
 
     use_signed_contexts(monkeypatch)
     monkeypatch.setattr(
-        agent_team_port,
-        "_agent_type_source",
+        "custom_tools.agent_team_port.current_agent_type_map",
         lambda: {"TeamArchitect": {}, "CodeWritingAgent": {}},
     )
 
@@ -2826,7 +2816,7 @@ async def test_c77_live_killswitch_and_settings_reload_without_restarting_broker
         # Even if an older agent process still thinks ssh.enabled is True (bypassing local preflight),
         # the broker itself refuses over HTTP with ssh_disabled!
         from custom_tools.broker_execution_ssh import ExecutionSSHBrokerError, call_execution_ssh_broker
-        from runtime_hosting.authorization import SSH_DISABLED_NEXT_STEP
+        from access_control.execution_authorization import SSH_DISABLED_NEXT_STEP
 
         set_agent_ref(lead)
         with pytest.raises(ExecutionSSHBrokerError) as broker_exc:
@@ -2887,7 +2877,7 @@ async def test_c78_nonblocking_pty_write_limit_timeout_read_close_race_and_no_th
     import concurrent.futures
     import sys
     import time
-    from runtime_hosting.ssh import MAX_PTY_WRITE_BYTES
+    from ua_kernel.ssh_network import MAX_PTY_WRITE_BYTES
 
     # Stand-in ssh that puts stdin PTY into raw mode and stops reading, so PTY buffers fill up.
     stalled_ssh = tmp_path / "stalled-ssh"
@@ -3468,7 +3458,7 @@ async def test_c82_tightened_network_rules_and_removed_pinned_target_stop_live_w
     from custom_agents.execution_changes import SSHTargetEnrollChangeService
     from custom_agents.execution_control_service import ExecutionControlService
     from custom_messages.contracts.execution_v1 import SSHTargetLifecycle, SSHTargetPlatform
-    from runtime_hosting.ssh_network import SSHNetworkPolicy
+    from access_control.ssh_network import SSHNetworkPolicy
     from runtime_settings.execution import ExecutionSSHTargetSettings
     from secure_tool_broker import credential_catalog
     from secure_tool_broker.credential_catalog import (
@@ -3477,7 +3467,7 @@ async def test_c82_tightened_network_rules_and_removed_pinned_target_stop_live_w
         CatalogSourceRef,
         CredentialCatalog,
     )
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+    from ua_kernel.credential_scopes import CredentialOwnerScope
 
     use_signed_contexts(monkeypatch)
     extract_root = tmp_path / "c82_extract"
@@ -3568,7 +3558,7 @@ async def test_c82_tightened_network_rules_and_removed_pinned_target_stop_live_w
         resolve_calls["count"] += 1
         return list(_test_resolver(host, port))
 
-    monkeypatch.setattr("runtime_hosting.ssh_network.default_ssh_host_resolver", _test_resolver)
+    monkeypatch.setattr("access_control.ssh_network.default_ssh_host_resolver", _test_resolver)
 
     def _cfg(rt: Any) -> None:
         rt.broker.revocation_poll_interval_seconds = 0.05
@@ -3752,12 +3742,8 @@ def test_c83_startup_revision_race_shared_strings_and_removed_unused_helper(
 
     from runtime_settings.instance_config import GatewayInstanceConfig
     import custom_tools.broker_execution_ssh as broker_client
-    from runtime_hosting.authorization import (
-        SSH_DISABLED_MESSAGE,
-        SSH_DISABLED_NEXT_STEP,
-        SSHDisabledError,
-        SSHSettingsUnusableError,
-    )
+    from access_control.execution_authorization import SSH_DISABLED_NEXT_STEP, SSHSettingsUnusableError
+    from ua_kernel.ssh_network import SSH_DISABLED_MESSAGE, SSHDisabledError
     from ua_kernel.instance_layout import InstanceLayout
     from secure_tool_broker.execution_ssh import ExecutionSSHSettingsSource, classify_ssh_error
 
@@ -3816,7 +3802,7 @@ async def test_c84_shared_binding_pinned_target_enforcement_and_inflight_open_ra
         ssh_public_key_sha256_fingerprint,
     )
     from runtime_hosting.ssh import ConfiguredSSHCredentialMaterialProvider
-    from runtime_hosting.ssh_network import SSHNetworkPolicy
+    from access_control.ssh_network import SSHNetworkPolicy
     from runtime_settings.execution import ExecutionSSHSettings
 
     use_signed_contexts(monkeypatch)
@@ -4117,7 +4103,7 @@ async def test_c85_plan_unusable_config_startup_delete_and_start_disabled_enable
     from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_tools.broker_execution_ssh import ExecutionSSHBrokerError, call_execution_ssh_broker
     from custom_tools.providers import _execution_ssh as tools
-    from runtime_hosting.authorization import SSH_DISABLED_NEXT_STEP
+    from access_control.execution_authorization import SSH_DISABLED_NEXT_STEP
     from ua_kernel.instance_layout import InstanceLayout
     from secure_tool_broker.execution_ssh import ExecutionSSHSettingsSource
 
@@ -4391,7 +4377,7 @@ async def test_c87_inflight_recheck_run_sudo_enroll_key_and_unmonitored_open(
     import threading
     from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_tools.providers import _execution_ssh as tools
-    from runtime_hosting.authorization import ExecutionAuthorizationDenied
+    from access_control.execution_authorization import ExecutionAuthorizationDenied
     from custom_messages.contracts.execution_v1 import (
         EnrolledSSHTargetV1,
         InteractiveSessionStatus,
@@ -4404,7 +4390,7 @@ async def test_c87_inflight_recheck_run_sudo_enroll_key_and_unmonitored_open(
         SSHCredentialMaterial,
         SSHSessionBroker,
     )
-    from runtime_hosting.ssh_network import SSHNetworkPolicy
+    from access_control.ssh_network import SSHNetworkPolicy
     from runtime_settings.execution import ExecutionSSHSettings, ExecutionSSHTargetSettings
     from storage.execution_control_repository import SqliteExecutionControlRepository
 
@@ -4893,7 +4879,7 @@ async def test_c88_enforce_settings_partial_flag_preserves_unchecked_axes(tmp_pa
         SSHCredentialMaterial,
         SSHSessionBroker,
     )
-    from runtime_hosting.ssh_network import SSHNetworkPolicy
+    from access_control.ssh_network import SSHNetworkPolicy
     from runtime_settings.execution import ExecutionSSHSettings
     from storage.execution_control_repository import SqliteExecutionControlRepository
 
@@ -5018,7 +5004,7 @@ async def test_c89_settings_lock_no_rollback_and_shutdown_safety(
         SSHCredentialMaterial,
         SSHSessionUnavailable,
     )
-    from runtime_hosting.ssh_network import SSHNetworkPolicy
+    from access_control.ssh_network import SSHNetworkPolicy
     from runtime_settings.execution import ExecutionSSHSettings, ExecutionSSHTargetSettings
 
     use_signed_contexts(monkeypatch)
@@ -5329,8 +5315,7 @@ async def test_f1_single_task_grant_lifetime_task_allows_lead_and_delegated_work
 
     from custom_agents.execution_control_service import ExecutionControlService
     from custom_messages.contracts.access_v2 import AccessLevel, GrantLifetime
-    from custom_tools import agent_team_port
-    from runtime_hosting.authorization import SSHCallerContext, SSHCapability
+    from access_control.execution_authorization import SSHCallerContext, SSHCapability
     from custom_messages.contracts.execution_v1 import (
         ChangeApprovalMode,
         ChangeApprovalRecordV1,
@@ -5342,8 +5327,7 @@ async def test_f1_single_task_grant_lifetime_task_allows_lead_and_delegated_work
 
     use_signed_contexts(monkeypatch)
     monkeypatch.setattr(
-        agent_team_port,
-        "_agent_type_source",
+        "custom_tools.agent_team_port.current_agent_type_map",
         lambda: {"TeamArchitect": {}, "CodeWritingAgent": {}},
     )
     instance = execution_instance(tmp_path, authorization_enabled=True)
@@ -5486,7 +5470,7 @@ async def test_f4_cancellation_during_enforcement_and_monitor_tick_serialization
         SSHCredentialMaterial,
         SSHSessionBroker,
     )
-    from runtime_hosting.ssh_network import SSHNetworkPolicy
+    from access_control.ssh_network import SSHNetworkPolicy
     from runtime_settings.execution import ExecutionSSHSettings
 
     use_signed_contexts(monkeypatch)
@@ -5678,7 +5662,7 @@ async def test_f6_f10_terminal_session_lifecycle_and_open_preclaim_checks(
 
     from custom_agents.execution_changes import SSHInteractionChangeService
     from custom_agents.execution_control_service import ExecutionControlService
-    from runtime_hosting.authorization import SSHCallerContext
+    from access_control.execution_authorization import SSHCallerContext
     from custom_messages.contracts.execution_v1 import (
         ArtifactKind,
         ArtifactReferenceV1,
@@ -6371,7 +6355,7 @@ async def test_ssh_recipe_only_delegation_end_to_end_real_cedar(
         assert applied_sudo_and_recipe["status"] == "applied", applied_sudo_and_recipe
 
         # 4. C05(3): Long host + full capability list clamps Inbox title safely to <= 400 chars.
-        from runtime_hosting import ssh_network
+        from access_control import ssh_network
 
         long_host = ".".join(["subhost" + "a" * 50] * 4) + ".example.com"  # ~243 chars
         assert len(long_host) <= 255

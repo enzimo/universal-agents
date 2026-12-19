@@ -20,6 +20,10 @@ SHARED_SANDBOX_SUFFIX = "shared"
 _MAX_NAME_LENGTH = 63  # sandbox names follow DNS label rules
 
 
+class OpenShellSandboxError(RuntimeError):
+    """The person's OpenShell sandbox could not be found or created."""
+
+
 def _label(value: str) -> str:
     return re.sub(r"[^a-z0-9-]+", "-", value.lower()).strip("-")
 
@@ -61,6 +65,7 @@ def is_instance_sandbox(prefix: str | None, name: str) -> bool:
 __all__ = [
     "DEFAULT_SANDBOX_PREFIX",
     "ENV_SANDBOX_NAME",
+    "OpenShellSandboxError",
     "SHARED_SANDBOX_SUFFIX",
     "is_instance_sandbox",
     "sandbox_name",

@@ -45,7 +45,7 @@ from assistant_gateway.inbound_attachments import (
     InboundAttachmentStoragePolicy,
     store_inbound_attachment_bytes_with_policy,
 )
-from custom_agents import task_message_runtime, task_steering_runtime
+from custom_agents import pending_work_runtime
 from custom_agents.conversation_attachments import (
     UPLOAD_CORRUPTED,
 )
@@ -96,8 +96,7 @@ def _verify_keys(monkeypatch: pytest.MonkeyPatch):
 @pytest.fixture(autouse=True)
 def _quiet_runtime(monkeypatch: pytest.MonkeyPatch):
     # Each test plays the turns itself: no queue drain.
-    monkeypatch.setattr(task_message_runtime, "schedule_pending_work", lambda _agent: None)
-    monkeypatch.setattr(task_steering_runtime, "schedule_pending_work", lambda _agent: None)
+    monkeypatch.setattr(pending_work_runtime, "schedule_pending_work", lambda _agent: None)
 
 
 @pytest.fixture

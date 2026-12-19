@@ -38,10 +38,8 @@ from custom_agents.agent_runtime_state import (
     AgentWorkerPoolState,
 )
 from custom_agents.protocol1_control_work import DecodedAccessDecision
-from custom_agents.task_human_interaction_blockers import (
-    ACCESS_REQUEST_BLOCKER,
-    get_human_interaction_blocker,
-)
+from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker
+from runtime_settings.task_blocker_rules import ACCESS_REQUEST_BLOCKER
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import (
     INTERRUPT_REQUEST_EVENT,

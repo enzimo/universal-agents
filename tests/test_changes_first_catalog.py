@@ -16,7 +16,7 @@ from strands import Agent
 from strands.interrupt import _InterruptState
 
 from custom_agents import access_runtime
-from custom_agents.default_tools import builtin_tool_catalog
+from access_catalog.default_tools import builtin_tool_catalog
 from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor
 from custom_messages.contracts.access_v2 import AccessLevel, AccessReviewChoice
 from custom_messages.enums import ChangeRecordKind

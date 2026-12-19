@@ -25,10 +25,10 @@ from mcp_control.operation_levels import (
     record_discovered_hints,
 )
 from mcp_control.registry import (
-    MCPConnectionLifecycle,
     MCPOperationDefinitionV1,
     reconcile_instance_mcp_connections,
 )
+from ua_kernel.mcp_contracts import MCPConnectionLifecycle
 
 READ, WRITE, FULL = AccessLevel.READ, AccessLevel.WRITE, AccessLevel.FULL
 

@@ -37,8 +37,8 @@ from assistant_gateway.application.route_context import GatewayRouteContextV1
 from assistant_gateway.application.team_commands import (
     TeamCommandRefused,
     TeamServicesNoAnswer,
-    TeamServicesUnavailable,
 )
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from custom_messages.contracts.control_v1 import (
     KNOWLEDGE_PAGE_SIZE,
     KnowledgeCommandAction,

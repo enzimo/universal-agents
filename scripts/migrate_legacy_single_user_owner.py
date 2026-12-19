@@ -116,7 +116,14 @@ def _require_existing_sqlite_file(label: str, settings: StorageSettings) -> None
         raise FileNotFoundError(f"{label} SQLite DB does not exist: {db_path}")
 
 
+def _prepare_operator_script_process() -> None:
+    from runtime_wiring import wire_operator_script_ports
+
+    wire_operator_script_ports()
+
+
 def main() -> int:
+    _prepare_operator_script_process()
     args = _parse_args()
     _load_dotenv_file(args.env_file)
 

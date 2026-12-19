@@ -26,12 +26,12 @@ import logging
 from functools import partial
 from typing import Any
 
-from custom_agents.schedule_execution_identity import execution_digest
-from custom_agents.schedule_repair_guidance import (
+from access_control.schedule_execution_identity import execution_digest
+from runtime_settings.schedule_repair_guidance import (
     SCHEDULE_EXECUTION_CHANGED,
     SCHEDULE_LAUNCH_INTENT_CHANGED,
 )
-from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_messages.contracts.schedule_v1 import ScheduleMemoryPolicy
 from custom_messages.contracts.schedule_worker_v1 import worker_digest
 

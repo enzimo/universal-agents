@@ -12,7 +12,7 @@ from custom_agents.context_engine.base import (
     ContextCompactionReason,
     TurnFinalizationRequest,
 )
-from custom_agents.conversation_compaction.base import CompactionResult
+from ua_kernel.ports.conversation import CompactionResult
 from rotating_log import append_rotating_log
 
 DEFAULT_LIFECYCLE_LOG_MAX_BYTES = 50 * 1024 * 1024

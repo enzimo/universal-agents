@@ -66,7 +66,7 @@ from instance_upgrades.gateway_work import (
     _UpgradeContext,
     _write_pending_report,
 )
-from protocol1_durable.durable_receiver import DeferDelivery
+from storage.protocol1_durable_types import DeferDelivery
 from storage.access_repository import AccessRepository
 from storage.config import (
     SqliteStorageSettings,
@@ -75,13 +75,15 @@ from storage.config import (
 )
 from storage.protocol1_replay_ledger import ReplayStatus
 from storage.sql_dialect import SQLITE
-from storage.team_custody_repository import (
-    LEGACY_MIGRATION_REQUESTER,
+from storage.team_custody_fsm import (
     STATE_CANCELLED,
     STATE_CLAIMED,
     STATE_HANDED_BACK,
     STATE_QUEUED,
     STATE_WITHDRAWN,
+)
+from storage.team_custody_repository import (
+    LEGACY_MIGRATION_REQUESTER,
     CommandOutcome,
     CustodySequenceChanged,
     NewTaskCustodyRequest,
@@ -998,7 +1000,7 @@ async def test_f13_c52_adopted_task_gone_edge_bound_and_draining_cause(tmp_path:
         team_id="team_f13",
         is_team_lead=True,
         task_manager=tm,
-        _team_custody_repository=custody_repo,
+        stores=AgentStoreRegistry(team_custody_repository=custody_repo),
         protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
         _contract_drain=ContractDrain(
             reason="handover", started_at=NOW, cause=WIND_DOWN_PARTITION_HANDOVER
@@ -2222,13 +2224,11 @@ async def test_c57_con4_interleaved_task_stop_races_register_awaiting_no_claim_s
     tmp_path: Path,
 ) -> None:
     """Interleaving handle_task_stop against register_awaiting_task under shared lock prevents claim emission."""
-    from custom_agents.control_runtime import register_protocol1_stop_executor_hook
     from custom_agents.protocol1_control_work import (
         DecodedTaskStop,
         Protocol1ControlCoordinator,
     )
 
-    register_protocol1_stop_executor_hook()
 
     settings = _sqlite(tmp_path, "c57_con4.db")
     repo = TeamCustodyRepository(settings)

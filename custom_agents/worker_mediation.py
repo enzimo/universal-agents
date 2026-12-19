@@ -140,7 +140,7 @@ def resolve_current_subtask_holder(
 ) -> SubtaskHolderResolution:
     """Resolve the subtask's live custody holder at send time, never trusting a frozen agent_id (C06, C15)."""
 
-    from storage.team_custody_repository import (
+    from storage.team_custody_fsm import (
         STATE_CLAIMED,
         STATE_HANDED_BACK,
         STATE_QUEUED,
@@ -735,7 +735,7 @@ async def try_forward_relayed_task_answer(
         WorkLedgerLabelStateUpdate,
         WorkLedgerWaitClose,
     )
-    from protocol1_durable.durable_receiver import DeliveryRefused
+    from storage.protocol1_durable_types import DeliveryRefused
 
     from custom_messages.wire.frame import wire_dump, wire_optional
     from custom_messages.wire.models import TaskAnswerBody

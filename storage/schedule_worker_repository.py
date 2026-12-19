@@ -13,12 +13,13 @@ from storage.schedule_occurrences import (
     ensure_occurrence_schema,
     occurrence_index_columns,
 )
+from storage.schedule_repository import apply_schedule_worker_target_in_tx
 
 import json
 import logging
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -34,9 +35,11 @@ from custom_messages.contracts.schedule_worker_v1 import (
     occurrence_identity,
 )
 from storage.config import StorageSettings
-from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
+from storage.postgres_connection import connect_postgres
+from storage.repository_base import DualBackendStore
+from storage.row_codecs import as_utc as _as_utc, parse_utc as _occurrence_time
 from storage.schema_setup import begin_schema_setup
-from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
+from storage.sql_dialect import POSTGRES, SqlDialect
 from storage.sqlite_connection import connect_sqlite
 from storage.database_clock import database_now
 
@@ -166,13 +169,12 @@ def schedule_from_row(row: Any) -> ScheduledMessage:
     return schedule.model_copy(update={**overrides, "enabled": bool(row["enabled"])})
 
 
-class ScheduleWorkerRepository:
+class ScheduleWorkerRepository(DualBackendStore):
     def __init__(self, settings: StorageSettings) -> None:
-        self.settings = settings
-        self.dialect = POSTGRES if settings.postgres_dsn else SQLITE
         if repositories_are_read_only():
+            self._init_storage(settings, missing_storage_message=None, ensure_parent_dir=False)
             return
-        ensure_storage_parent_dir(settings.sqlite_path)
+        self._init_storage(settings, missing_storage_message=None)
         with self._connect() as conn:
             begin_schema_setup(conn, __name__)
             conn.execute("""CREATE TABLE IF NOT EXISTS schedule_worker_bindings (
@@ -198,11 +200,6 @@ class ScheduleWorkerRepository:
                 review_generation INTEGER NOT NULL DEFAULT 0, review_at TEXT
             )""")
             conn.commit()
-
-    def _connect(self) -> Any:
-        if self.settings.postgres_dsn:
-            return connect_postgres(self.settings.postgres_dsn)
-        return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row)
 
     def get_definition_record(
         self, schedule_id: str, team_id: str
@@ -425,19 +422,9 @@ class ScheduleWorkerRepository:
             return pending
 
     def _apply_target(self, conn: Any, schedule: ScheduledMessage) -> None:
-        p = self.dialect.bind
         # Preserve due time, claims, counts and memory. Only the guarded control
         # candidate is replaced; firing bookkeeping owns the other columns.
-        conn.execute(
-            f"UPDATE scheduled_messages SET claim_named_agent_type={p},claim_agent_id={p},schedule_json={p},enabled={p} WHERE schedule_id={p}",
-            (
-                schedule.claim_named_agent_type,
-                schedule.claim_agent_id,
-                schedule.model_dump_json(),
-                int(schedule.enabled),
-                schedule.schedule_id,
-            ),
-        )
+        apply_schedule_worker_target_in_tx(conn, self.dialect, schedule)
 
     def apply_pending(self, schedule_id: str, team_id: str) -> bool:
         p = self.dialect.bind
@@ -1480,15 +1467,6 @@ def _require_record_for(
         record.policy_revision,
     ) != (binding.schedule_id, binding.team_id, binding.revision):
         raise ScheduleWorkerConflict("definition_record_does_not_match_policy")
-
-
-def _as_utc(value: datetime) -> datetime:
-    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
-
-
-def _occurrence_time(value: str) -> datetime:
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    return _as_utc(parsed)
 
 
 def _is_later_own_run(payload_json: str, cutoff: datetime) -> bool:

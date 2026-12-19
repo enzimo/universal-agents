@@ -59,8 +59,8 @@ from assistant_gateway.application.person_lifecycle import (
 from assistant_gateway.application.team_commands import (
     GatewayTeamCommandService,
     TeamCommandRefused,
-    TeamServicesUnavailable,
 )
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from assistant_gateway.file_sharing import GatewayFileSharing
 from assistant_gateway.people_directory_sync import PeopleDirectorySync
 from assistant_gateway.person_departure import (

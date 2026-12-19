@@ -42,8 +42,6 @@ from storage.db_locks import (
     release_sqlite_lease,
 )
 
-from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
-
 from custom_messages.enums import ChangeRefusal, ObjectiveStatus
 from custom_messages.records.objectives import ObjectiveRecord, objective_version
 from storage.change_ledger import (
@@ -65,15 +63,16 @@ from storage.objective_changes import (
 
 from .config import StorageSettings
 from .postgres_connection import (
-    PostgresConnection,
     connect_postgres,
     ensure_storage_parent_dir,
     redact_postgres_dsn,
-    validate_postgres_connection,
 )
-from .runtime import describe_storage_capabilities, require_repository_backend
+from .repository_base import (
+    PostgresRepositoryMixin,
+    SqliteRepositoryMixin,
+    create_backend_repository,
+)
 from .schema_setup import begin_schema_setup
-from .sqlite_connection import connect_sqlite
 from .table_columns import ensure_column
 
 
@@ -1124,19 +1123,8 @@ class _RelationalObjectiveRepository:
         raise NotImplementedError
 
 
-class SqliteObjectiveRepository(_RelationalObjectiveRepository):
+class SqliteObjectiveRepository(SqliteRepositoryMixin, _RelationalObjectiveRepository):
     """SQLite lifecycle and database-specific operations."""
-
-    _dialect = SQLITE
-
-    def __init__(self, db_path: str, logger: Optional[logging.Logger] = None):
-        self._db_path = db_path
-        self._logger = logger or logging.getLogger(__name__)
-        self._init_schema()
-
-
-    def _connect(self) -> Any:
-        return connect_sqlite(self._db_path, logger=self._logger)
 
     @contextlib.contextmanager
     def objective_lifecycle_lock(
@@ -1176,20 +1164,8 @@ class SqliteObjectiveRepository(_RelationalObjectiveRepository):
                 )
 
 
-class PostgresObjectiveRepository(_RelationalObjectiveRepository):
+class PostgresObjectiveRepository(PostgresRepositoryMixin, _RelationalObjectiveRepository):
     """Postgres implementation for durable objective persistence."""
-
-    _dialect = POSTGRES
-
-    def __init__(self, dsn: str, logger: Optional[logging.Logger] = None):
-        self._dsn = dsn
-        self._db_path = ""
-        self._logger = logger or logging.getLogger(__name__)
-        validate_postgres_connection(self._dsn)
-        self._init_schema()
-
-    def _connect(self) -> PostgresConnection:
-        return connect_postgres(self._dsn)
 
     @contextlib.contextmanager
     def objective_lifecycle_lock(
@@ -1233,16 +1209,81 @@ def create_objective_repository(
     *,
     logger: Optional[logging.Logger] = None,
 ) -> ObjectiveRepository:
-    capabilities = describe_storage_capabilities(storage_settings)
-    require_repository_backend(
+    return create_backend_repository(
         storage_settings,
         repository_name="ObjectiveRepository",
-        capability_supported=capabilities.supports_runtime_repositories,
+        sqlite_cls=SqliteObjectiveRepository,
+        postgres_cls=PostgresObjectiveRepository,
+        logger=logger,
     )
-    if storage_settings.backend == STORAGE_BACKEND_SQLITE and storage_settings.sqlite_path:
-        return SqliteObjectiveRepository(storage_settings.sqlite_path, logger=logger)
-    if storage_settings.backend == STORAGE_BACKEND_POSTGRES and storage_settings.postgres_dsn:
-        return PostgresObjectiveRepository(storage_settings.postgres_dsn, logger=logger)
-    raise NotImplementedError(
-        f"ObjectiveRepository has no implementation for backend {storage_settings.backend!r}."
+
+
+def delete_objective_record_in_tx(conn: Any, dialect: SqlDialect, *, objective_record_id: str) -> int:
+    """Delete one superseded ``objectives`` row by primary key inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here.
+    Note: startup owner-scope reconciliation and orphaned-objective adoption
+    call this without ``ObjectiveRepository.objective_lifecycle_lock``.
+    """
+
+    cur = conn.execute(
+        f"DELETE FROM objectives WHERE objective_record_id={dialect.bind}",
+        (objective_record_id,),
     )
+    return int(cur.rowcount or 0)
+
+
+def rebind_objective_owner_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    old_record_id: str,
+    new_record_id: str,
+    owner_agent_id: str,
+    objective_data_json: str,
+) -> int:
+    """Rebind one ``objectives`` row to its durable owner key inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here.
+    Note: startup owner-scope reconciliation and orphaned-objective adoption
+    call this without ``ObjectiveRepository.objective_lifecycle_lock``.
+    """
+
+    bind = dialect.bind
+    cur = conn.execute(
+        f"UPDATE objectives SET objective_record_id={bind}, owner_agent_id={bind}, objective_data={bind} "
+        f"WHERE objective_record_id={bind}",
+        (new_record_id, owner_agent_id, objective_data_json, old_record_id),
+    )
+    return int(cur.rowcount or 0)
+
+
+def update_objective_manager_scope_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    objective_id: str,
+    owner_agent_id: str,
+    team_id: str,
+    owner_named_agent_type: str,
+) -> int:
+    """Update manager scope columns on an adopted ``objectives`` row inside the caller's transaction.
+
+    Locking precondition: SQLite callers must already hold ``BEGIN IMMEDIATE``;
+    PostgreSQL callers run inside an open transaction without committing here.
+    Note: orphaned-objective adoption calls this without
+    ``ObjectiveRepository.objective_lifecycle_lock``.
+    """
+
+    bind = dialect.bind
+    cur = conn.execute(
+        f"""
+        UPDATE objectives
+        SET team_id={bind}, owner_named_agent_type={bind}
+        WHERE objective_id={bind} AND owner_agent_id={bind}
+        """,
+        (team_id, owner_named_agent_type, objective_id, owner_agent_id),
+    )
+    return int(cur.rowcount or 0)

@@ -359,7 +359,7 @@ def test_c09_complete_task_objective_review_save_failed_then_retry_opens_one_aar
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """C09: ObjectiveSaveFailed once during complete_task review retries cleanly with 1 review event and 1 AAR window."""
-    from custom_agents.task_records import ReportedWorkIdentity
+    from storage.task_records import ReportedWorkIdentity
     from custom_messages.contracts.task_v1 import AfterActionReport
 
     mgr = _manager(tmp_path, "c09_review_aar")
@@ -737,7 +737,7 @@ def test_aar_completion_window_returned_on_retry_and_scheduled_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """When history fails once in complete_task, Pass 2 still returns the unscheduled AAR batch once."""
-    from custom_agents.task_records import ReportedWorkIdentity
+    from storage.task_records import ReportedWorkIdentity
     from custom_messages.contracts.task_v1 import AfterActionReport
 
     mgr = _manager(tmp_path, "aar_retry")

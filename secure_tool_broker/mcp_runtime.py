@@ -46,20 +46,13 @@ from env_secrets import (
 )
 from mcp_control import sdk_compat
 from mcp_control.operation_levels import normalize_hints, record_discovered_hints
-from mcp_control.hosting import (
-    MCPHostedServerStore,
-    hosted_server_id_of,
-    hosted_source_locator,
-    resolve_hosted_broker_config,
-    resolve_mcp_hosting_paths,
-)
+from mcp_control.hosting import MCPHostedServerStore, resolve_hosted_broker_config, resolve_mcp_hosting_paths
+from custom_messages.contracts.mcp_hosting_v1 import hosted_server_id_of, hosted_source_locator
 from mcp_control.registry import (
     OPERATOR_CONFIGURED_MCP_SOURCES,
     operation_permitted_by_descriptor,
-    MCPConnectionLifecycle,
     MCPConnectionRecordV1,
     MCPConnectionStore,
-    MCPConnectionTransport,
     MCPOperationDefinitionV1,
     resolve_mcp_connection_paths,
     resolve_mcp_server_url,
@@ -67,6 +60,7 @@ from mcp_control.registry import (
     validate_mcp_descriptor_endpoint,
     validate_mcp_network_target,
 )
+from ua_kernel.mcp_contracts import MCPConnectionLifecycle, MCPConnectionTransport
 from access_catalog.catalog import mcp_tool_id
 from access_control.caller_tokens import BrokerCaller
 from custom_messages.contracts.access_v2 import AccountLinkV1, InjectionPlacement, injections_match
@@ -79,7 +73,7 @@ from secure_tool_broker.access_gate import (
     outdated_link_next_step,
 )
 from secure_tool_broker.mcp_client import BrokerMCPClient
-from secure_tool_broker.mcp_config import BrokerMCPConfig
+from mcp_control.broker_config import BrokerMCPConfig
 from secure_tool_broker.mcp_hosting_runtime import MCPHostedProcessSupervisor
 from secure_tool_broker.tool_setup_tracking import note_mcp_worked
 

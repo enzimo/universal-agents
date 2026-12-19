@@ -11,7 +11,8 @@ With ``semantic_review.mode: task_model`` the review fails closed:
   a running turn there is no model to use. A staging thread that outlived its
   stopped turn would otherwise review a person's skill with the team's model.
 - It runs on that turn's own event loop
-  (``custom_agents.turn_registry.run_on_turn_loop``), with the turn's model
+  (dispatched via ``TURN_LOOP_DISPATCH_PORT`` to
+  ``custom_agents.turn_registry.run_on_turn_loop``), with the turn's model
   object and per-call key binding, and it is cancelled when the turn stops.
 - Every way it can end without a full answer gives an ``incomplete`` report
   with one ``AssessmentReason`` (``_classify_failure``). Only ``mode: off``
@@ -31,7 +32,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
@@ -45,18 +45,15 @@ from strands.types.exceptions import (
 )
 
 from custom_agents.governance.authorized_operations import canonical_json_sha256
-from custom_agents.model_key_errors import ModelKeyError
-from custom_agents.pending_work_runtime import AgentStopping
-from custom_agents.provider_error_runtime import (
-    is_provider_connectivity_error,
-    is_provider_key_rejected_error,
-    is_provider_overload_error,
-    is_provider_timeout_error,
+from ua_kernel.task_errors import AgentStopping
+from ua_kernel.provider_errors import (
+    ModelKeyError,
+    classify_provider_error,
     iter_exception_chain,
 )
-from custom_agents.skill_repository import SkillTreeManifest, build_skill_tree_manifest
-from custom_agents.turn_registry import TurnEnded, run_on_turn_loop, turn_has_ended
-from custom_tools.runtime_context import current_task_work
+from access_catalog.skill_manifest import SkillTreeManifest, build_skill_tree_manifest
+from custom_agents._ports import PERSON_MODEL_BUNDLE_PORT, TURN_CONTEXT_PORT, TURN_LOOP_DISPATCH_PORT
+from ua_kernel.turn_errors import TurnEnded
 from runtime_settings.skill_assessment import MAX_INPUT_BYTES_CEILING, SkillSemanticReviewSettings
 
 SEMANTIC_POLICY_VERSION = "skill-semantic-review-v1"
@@ -231,14 +228,12 @@ def _task_model(agent: Any) -> tuple[Any, str, str]:
     its model calls.
     """
 
-    from custom_agents.person_model_runtime import active_bundle
-
-    work = current_task_work()
+    work = TURN_CONTEXT_PORT.require().current_task_work()
     if work is None:
         raise AssessmentIncomplete(AssessmentReason.TASK_MODEL_UNAVAILABLE)
-    if turn_has_ended(agent, work):
+    if TURN_LOOP_DISPATCH_PORT.require().turn_has_ended(agent, work):
         raise AssessmentIncomplete(AssessmentReason.TURN_FINISHED)
-    personal = active_bundle(agent)
+    personal = PERSON_MODEL_BUNDLE_PORT.require().active_bundle(agent)
     if personal is not None:
         return personal.model, personal.profile.model_id, str(personal.provider)
     strands = getattr(getattr(work, "strands", None), "agent", None)
@@ -300,7 +295,7 @@ def _invoke_model(agent: Any, model: Any, prompt: str) -> SemanticDecision:
     )
     # Not reviewer(...): Strands runs a sync call on a fresh loop in another
     # thread, where a client bound to the turn's loop fails (module docstring).
-    result = run_on_turn_loop(
+    result = TURN_LOOP_DISPATCH_PORT.require().run_on_turn_loop(
         agent,
         reviewer.invoke_async(
             prompt, structured_output_model=SemanticDecision, limits={"turns": REVIEW_TURN_LIMIT}
@@ -332,7 +327,7 @@ def _require_unchanged_turn_and_files(agent: Any, root: Path, manifest: SkillTre
 
     if build_skill_tree_manifest(root) != manifest:
         raise AssessmentIncomplete(AssessmentReason.ARTIFACT_CHANGED)
-    if turn_has_ended(agent, current_task_work()):
+    if TURN_LOOP_DISPATCH_PORT.require().turn_has_ended(agent, TURN_CONTEXT_PORT.require().current_task_work()):
         raise AssessmentIncomplete(AssessmentReason.TURN_FINISHED)
 
 
@@ -347,12 +342,12 @@ _FAILURE_TYPES: tuple[tuple[tuple[type[BaseException], ...], AssessmentReason], 
     ((StructuredOutputException, ValidationError), AssessmentReason.MODEL_OUTPUT_INVALID),
     ((ModelThrottledException,), AssessmentReason.MODEL_BUSY),
 )
-# Provider failures recognised by the classifiers the turn's failover uses.
-_FAILURE_CLASSIFIERS: tuple[tuple[Callable[[BaseException], bool], AssessmentReason], ...] = (
-    (is_provider_key_rejected_error, AssessmentReason.MODEL_KEY_REJECTED),
-    (is_provider_timeout_error, AssessmentReason.MODEL_TIMED_OUT),
-    (is_provider_connectivity_error, AssessmentReason.MODEL_UNREACHABLE),
-    (is_provider_overload_error, AssessmentReason.MODEL_BUSY),
+# Provider failures recognised by the single-pass classifier, in review-reason precedence order.
+_FAILURE_FLAG_REASONS: tuple[tuple[str, AssessmentReason], ...] = (
+    ("key_rejected", AssessmentReason.MODEL_KEY_REJECTED),
+    ("timeout", AssessmentReason.MODEL_TIMED_OUT),
+    ("connectivity", AssessmentReason.MODEL_UNREACHABLE),
+    ("overload", AssessmentReason.MODEL_BUSY),
 )
 
 
@@ -373,8 +368,9 @@ def _classify_failure(error: Exception) -> tuple[AssessmentReason, str, str]:
         if matched is not None:
             return _matched_failure(reason, matched)
     root_cause = type(chain[-1]).__name__
-    for classifier, reason in _FAILURE_CLASSIFIERS:
-        if classifier(error):
+    classified = classify_provider_error(error)
+    for flag, reason in _FAILURE_FLAG_REASONS:
+        if getattr(classified, flag):
             return reason, "", root_cause
     return AssessmentReason.MODEL_CALL_FAILED, "", root_cause
 
@@ -382,11 +378,11 @@ def _classify_failure(error: Exception) -> tuple[AssessmentReason, str, str]:
 def _matched_failure(reason: AssessmentReason, matched: BaseException) -> tuple[AssessmentReason, str, str]:
     """The reason, detail and class name for an exception ``_FAILURE_TYPES`` matched."""
 
-    from custom_agents.model_keys import ModelKeyRejectedError
+    from custom_messages.contracts.model_key_errors import ModelKeyRejectedError
 
     detail = ""
     if isinstance(matched, ModelKeyError):
-        # Written for the person, naming who fixes it; it never holds a key (model_key_errors).
+        # Written for the person, naming who fixes it; it never holds a key (ua_kernel.provider_errors).
         detail = str(matched)[:_DETAIL_LIMIT]
         if isinstance(matched, ModelKeyRejectedError):
             reason = AssessmentReason.MODEL_KEY_REJECTED

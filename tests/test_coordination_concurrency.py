@@ -22,12 +22,8 @@ import pytest
 from custom_agents.agent_runtime_state import AgentTurnExecutionState
 from custom_agents.execution_lanes_runtime import parallel_lanes_with_work
 from custom_agents.lead_steering_runtime import LeadSteeringTurnCoordinator
-from custom_agents.schedule_store import (
-    SCHEDULE_CHANGED,
-    ScheduleStore,
-    ScheduleWriteConflict,
-    schedule_record_digest,
-)
+from custom_agents.schedule_store import SCHEDULE_CHANGED, ScheduleStore, schedule_record_digest
+from ua_kernel.task_errors import ScheduleWriteConflict
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_queue_safety import next_ready_task
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
@@ -49,12 +45,12 @@ from storage.change_ledger import (
     PlannedChange,
     RecordRef,
     check_change,
-    ensure_ledger_tables,
     open_request,
     record_change,
     save_review,
     work_writer,
 )
+from storage.change_ledger_schema import ensure_ledger_tables
 from storage.config import resolve_storage_settings
 from storage.coordination_repository import (
     WORK_CLAIMS_TABLE,

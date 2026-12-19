@@ -36,7 +36,7 @@ except ImportError:
     load_dotenv = None
 
 from runtime_settings.instance_config import GatewayInstanceConfig
-from runtime_settings.runtime_config import (
+from config_loader import (
     build_runtime_config_from_instance_config as _build_runtime_config_from_instance_config,
     is_instance_config_document,
     non_empty_env as _non_empty_env,
@@ -426,7 +426,7 @@ def _verified_deferred_task_owner(
     for nobody.
     """
 
-    from access_control.authority_verifier import IdentityRejected
+    from ua_kernel.ports.identity import IdentityRejected
     from access_control.task_identity import ScheduleRunLookup, resolve_task_identity
 
     gateway_context = getattr(msg_meta, "gateway_context", None)
@@ -661,10 +661,8 @@ def _fail_persisted_runtime_task(
     reason: str,
 ) -> dict[str, object]:
     from custom_agents.task_manager import TaskManager
-    from custom_agents.task_manager_terminalization import (
-        TerminalizationOutcome,
-        run_fail_task_sync,
-    )
+    from custom_agents.task_manager_terminalization import run_fail_task_sync
+    from storage.task_records import TerminalizationOutcome
     from custom_messages.contracts.runtime_snapshot_v3 import TERMINALIZED_TASK_STATES
 
     operator_logger = logging.getLogger("TaskRuntimeOperator")
@@ -983,8 +981,16 @@ def _ensure_config_ready(config_path: str | None) -> Optional[str]:
     return str(status.path)
 
 
+def _prepare_agent_process() -> None:
+    """Wire all runtime ports and verify startup completeness before starting an agent."""
+    from runtime_wiring import wire_agent_ports
+
+    wire_agent_ports()
+
+
 def run_with_args(args: argparse.Namespace) -> None:
     """Start a NATS-backed Strands agent from parsed CLI args."""
+    _prepare_agent_process()
     if args.env and load_dotenv:
         load_dotenv(args.env)
         logger.info(f"Loaded environment variables from {args.env}")
@@ -1100,8 +1106,8 @@ def run_with_args(args: argparse.Namespace) -> None:
     }
 
     # Get LLM settings from config/env (can be overridden by CLI for the explicitly started agent)
-    from custom_agents.strands_model_factory import normalize_model_provider
-    from custom_agents.xai_oauth_auth import resolve_xai_oauth_model_id
+    from ua_kernel.model_request_options import normalize_model_provider
+    from ua_kernel.model_request_options import resolve_xai_oauth_model_id
 
     configured_model_provider = normalize_model_provider(agent_runtime_settings['model_provider'])
     model_provider = normalize_model_provider(args.model_provider or configured_model_provider)

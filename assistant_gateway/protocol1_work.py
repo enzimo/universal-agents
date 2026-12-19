@@ -58,10 +58,8 @@ from assistant_gateway.application.delivery_projection import (
 )
 from assistant_gateway.application.manager_client import GatewayManagerClient
 from assistant_gateway.application.ports import GatewayMessageServerReconnecting
-from assistant_gateway.application.team_commands import (
-    TeamServicesNoAnswer,
-    TeamServicesUnavailable,
-)
+from assistant_gateway.application.team_commands import TeamServicesNoAnswer
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from ua_kernel.gateway_domain.protocol1_ports import (
     AccessDecisionPersonRefMissing,
     AdminNotifyNoTarget,
@@ -173,20 +171,15 @@ from custom_transport.protocol1.blobs import (
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from protocol1_durable.durable_outbox import (
     ExpiredCallback,
-    IdempotentOutboxEntry,
     OUTBOX_BACKOFF_SECONDS,
     Protocol1DurableOutbox,
     PublishAttemptResult,
     jetstream_for_host,
     sign_durable_frame,
 )
-from protocol1_durable.durable_receiver import (
-    DeliveryRefusalReason,
-    DeliveryRefused,
-    DurableConsumerSpec,
-    DurableDelivery,
-    Protocol1DurableReceiver,
-)
+from storage.protocol1_durable_types import IdempotentOutboxEntry
+from protocol1_durable.durable_receiver import DurableConsumerSpec, Protocol1DurableReceiver
+from storage.protocol1_durable_types import DeliveryRefusalReason, DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.knowledge_blobs import BlobStore
 from custom_transport.protocol1.live import ServiceUnavailable, utc_now
@@ -1638,6 +1631,12 @@ class GatewayProtocol1WorkBridge:
         self._flushed_unsigned_generation: Optional[int] = None
         # Self-reaping per-task locks serializing terminal task.result dedupe checks (C01, C09).
         self._task_result_locks = _PerTaskLockRegistry()
+
+    @property
+    def blob_store(self) -> Optional[BlobStore]:
+        """Read-only access to the Protocol 1 blob store bound to this gateway work bridge."""
+
+        return self._blob_store
 
     def _clear_admin_notify_no_target(self, edge_id: Optional[str] = None) -> None:
         """Remove recorded AdminNotifyNoTarget events once admin targets exist or deliver (C44)."""

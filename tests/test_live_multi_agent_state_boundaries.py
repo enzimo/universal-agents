@@ -70,7 +70,7 @@ from custom_messages.enums import (
 from custom_transport.nats_adapter import NatsTransportAdapter
 from id_generation import new_id, new_id_suffix
 from runtime_settings.projection import _project_transport
-from runtime_settings.runtime_config import load_runtime_config_file
+from config_loader import load_runtime_config_file
 from storage import resolve_storage_settings
 from tests.broker_access_support import (
     forget_task_context_keys,
@@ -403,7 +403,7 @@ def _agent(
     )
     if is_lead:
         agent.is_team_lead = True
-        # Construction reads the flag to turn on parallel lanes (custom_agents.execution_lanes).
+        # Construction reads the flag to turn on parallel lanes (runtime_hosting.execution_lanes).
         agent.task_manager.parallel_lanes_enabled = True
     return agent
 
@@ -1281,7 +1281,7 @@ async def test_live_worker_manager_escalation_round_trips_through_team_architect
     user_route = new_id("usr_mgr_esc")
     # Stand in for this team's configured gateway route. The worker's reply
     # route is deliberately different, so a question sent there cannot pass.
-    monkeypatch.setattr("custom_agents.message_routing.person_chat_route", lambda *args, **kwargs: user_route)
+    monkeypatch.setattr("runtime_settings.message_routing.person_chat_route", lambda *args, **kwargs: user_route)
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)

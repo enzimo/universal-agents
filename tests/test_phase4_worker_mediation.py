@@ -25,19 +25,16 @@ from custom_agents.structured_llm_messages import (
     ModelTaskQueryPayload,
     TaskQueryAction,
 )
-from custom_agents.thread_records import (
+from storage.thread_record_sql import TaskThreadRecordRow
+from storage.thread_records import (
     DEFAULT_THREAD_TOPOLOGY,
     TaskThreadRecord,
-    TaskThreadRecordRow,
 )
 from custom_agents.tool_calling import CallToolHook
 from custom_agents.tool_index import ToolIndexHook, callable_functions
 from custom_agents.tool_loading import LoadedTools, shown_names
-from custom_agents.tool_presentation import (
-    NOTIFY_USER_NAME,
-    topology_withheld_functions,
-    withheld_functions,
-)
+from custom_agents.tool_presentation import topology_withheld_functions, withheld_functions
+from ua_kernel.tool_presentation_names import NOTIFY_USER_NAME
 from custom_agents.tool_sync import GrantToolSync, MCPServerSync, startup_tools
 from custom_agents.work_ledger import (
     LABEL_KIND_SUBTASK,
@@ -77,7 +74,7 @@ from custom_tools.providers.tool_loading import find_tools
 from custom_tools.runtime_context import get_agent_ref, set_agent_ref, task_work
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.runtime_state_repository import create_runtime_state_repository
-from storage.team_custody_repository import STATE_CLAIMED, STATE_HANDED_BACK
+from storage.team_custody_fsm import STATE_CLAIMED, STATE_HANDED_BACK
 
 
 class _AgentRefScope:
@@ -852,7 +849,7 @@ async def test_relay_worker_question_to_person_routes_strictly_to_person_and_ret
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from custom_agents.label_intent import LabelIntentError
-    from protocol1_durable.durable_receiver import DeliveryRefused
+    from storage.protocol1_durable_types import DeliveryRefused
 
     db_path = tmp_path / "lead_relay.db"
     root_tid, worker_tid, worker_qid = "task-root-relay-1", "task-sub-relay-1", "q-worker-relay-1"

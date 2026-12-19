@@ -31,7 +31,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Sequence
 
-from ua_kernel.cli_argv import argv_from_params
 from access_catalog.cli_tables import (
     CliPolicy,
     CommandFileRules,
@@ -327,7 +326,6 @@ __all__ = [
     "REASON_COMMAND_LINE_REJECTED",
     "REASON_FLAG_BLOCKED",
     "REASON_LOCAL_FILE_REJECTED",
-    "argv_from_params",
     "check_command_line",
     "check_installed_command_line",
 ]

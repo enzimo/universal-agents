@@ -26,7 +26,7 @@ from custom_tools.code_sandbox import (
     release_sandboxed_command,
 )
 from runtime_hosting.artifacts import FilesystemArtifactStore
-from runtime_hosting.authorization import ExecutionAccessGuard
+from access_control.execution_authorization import ExecutionAccessGuard
 from custom_messages.contracts.execution_v1 import (
     ExecutionActivationKind,
     InteractiveSessionStatus,
@@ -46,13 +46,13 @@ from runtime_hosting.ssh import (
     sweep_stale_ssh_ephemeral_dirs,
 )
 from runtime_hosting.ssh_credentials import (
-    FORBIDDEN_EXTRA_SECRET_FIELDS,
     _ASKPASS_HELPER_PATH,
     _read_proc_start_time,
     build_ssh_subprocess_env,
     is_short_secret,
 )
-from runtime_hosting.ssh_network import ValidatedSSHHost, ssh_host_key_alias
+from ua_kernel.ssh_network import FORBIDDEN_EXTRA_SECRET_FIELDS
+from access_control.ssh_network import ValidatedSSHHost, ssh_host_key_alias
 from ua_kernel.instance_layout import InstanceLayout
 from secure_tool_broker import credential_catalog, credential_sources
 from secure_tool_broker.credential_catalog import (
@@ -61,7 +61,7 @@ from secure_tool_broker.credential_catalog import (
     CatalogSourceRef,
     CredentialCatalog,
 )
-from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_templates import (
     load_credential_templates,
     render_credential_template_request,

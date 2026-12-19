@@ -36,8 +36,6 @@ from custom_agents.work_ledger import (
     MAX_SNAPSHOT_HELD_ACTIONS,
     MAX_SNAPSHOT_HISTORY_SUMMARY,
     MAX_SNAPSHOT_QUESTIONS,
-    LabelResolutionError,
-    LedgerVisibilityScope,
     WorkLedger,
     WorkLedgerChanges,
     WorkLedgerEventAppend,
@@ -48,8 +46,8 @@ from custom_agents.work_ledger import (
     build_admission_work_ledger_changes,
     is_task_in_own_request,
     is_task_visible,
-    parse_label_ref,
 )
+from storage.work_ledger_types import LabelResolutionError, LedgerVisibilityScope, parse_label_ref
 from custom_messages.contracts.redispatch_v1 import DispatchedActionNoteV1, TaskRedispatchNoticeV1
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.runtime_snapshot_v3 import (

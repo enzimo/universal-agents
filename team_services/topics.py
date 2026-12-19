@@ -25,9 +25,9 @@ from access_control.people_directory import PeopleDirectory
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import VerifiedFrame, body_model
 from storage.operation_outcomes import CommandOutcome
-from team_services.outcomes import CommandOnce
+from storage.command_outcomes import CommandOnce
 from team_services.people import CommandPerson, command_person
-from team_services.service import OperationFamily
+from storage.protocol1_durable_types import OperationFamily
 from topic_tags import TopicTagInputError
 
 TOPIC_KINDS = ("topics.list_tags", "topics.find_threads", "topics.tag_thread")

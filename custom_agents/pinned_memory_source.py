@@ -190,7 +190,7 @@ def read_config_document(config_path: str) -> tuple[Path, dict[str, Any]]:
 
 def _is_instance_config(data: Mapping[str, Any]) -> bool:
     # The same test every version used to tell the two file kinds apart
-    # (runtime_settings.runtime_config.is_instance_config_document).
+    # (config_loader.is_instance_config_document).
     return {"instance_name", "instance_root"}.issubset(data)
 
 

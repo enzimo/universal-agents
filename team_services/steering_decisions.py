@@ -37,8 +37,8 @@ from custom_messages.wire.models import (
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.values import parse_timestamp
 from storage.protocol1_durable_repository import DurableOutboxEntry, NewDurableOutboxEntry
+from storage.team_custody_fsm import STATE_CLAIMED
 from storage.team_custody_repository import (
-    STATE_CLAIMED,
     CustodyStopResult,
     IntentSetRefused,
     SteeringDecisionDispatch,
@@ -49,22 +49,15 @@ from storage.team_custody_repository import (
     TeamTaskCustodyRecord,
 )
 from team_services.custody import TeamCustodyService
-from team_services.ledger_facts import (
-    TeamLedgerFactPublisher,
-    intent_changed_fact,
-    normalize_fact_id,
-)
-from team_services.outcomes import AnswerUnknown, CommandOnce
+from storage.ledger_facts import TeamLedgerFactPublisher, intent_changed_fact, normalize_fact_id
+from storage.command_outcomes import AnswerUnknown, CommandOnce
 from team_services.person_steering import (
     PERSON_GUIDANCE_SOURCE,
     PersonSteeringService,
     verify_attachments_owned_by_person,
 )
-from team_services.wire_helpers import (
-    message_reply as _message_reply,
-    short_text as _short_text,
-    utc as _utc,
-)
+from custom_messages.wire_helpers import message_reply as _message_reply
+from custom_messages.wire_text import short_text as _short_text, utc as _utc
 
 _LOGGER = logging.getLogger(__name__)
 

@@ -1,31 +1,21 @@
-"""Narrow port exposing the team's current agent definitions to tools.
+"""Narrow port exposing the team's current agent definitions to tools (C39).
 
-The team runtime installs a source that reads the definition catalogs on each
-call, so a specialist created while the runtime runs is listed at once, the
-same way launches resolve it (``LocalAgentTeamRuntime.resolve_definition``).
+Backed by ``custom_tools._ports.AGENT_TYPE_SOURCE_PORT`` wired in
+``runtime_wiring/agent_tools.py`` so startup verification (``assert_ports_wired``)
+and ``clear_all_ports`` cover it with no module-level mutable global.
 """
 
 from __future__ import annotations
 
-from typing import Any, Callable, Mapping
+from collections.abc import Mapping
+from typing import Any
 
-
-_agent_type_source: Callable[[], Mapping[str, dict[str, Any]]] | None = None
-
-
-def configure_agent_type_source(
-    source: Callable[[], Mapping[str, dict[str, Any]]],
-) -> None:
-    """Install the team runtime's definition source during composition."""
-    global _agent_type_source
-    _agent_type_source = source
+from custom_tools._ports import AGENT_TYPE_SOURCE_PORT
 
 
 def current_agent_type_map() -> Mapping[str, dict[str, Any]]:
     """Every agent type the team can start now, read from the definition catalogs."""
-    if _agent_type_source is None:
-        raise RuntimeError(
-            "Agent types are not configured; initialize the Strands team "
-            "runtime before invoking team-dependent tools."
-        )
-    return _agent_type_source()
+    return AGENT_TYPE_SOURCE_PORT.require()()
+
+
+__all__ = ["current_agent_type_map"]

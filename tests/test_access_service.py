@@ -25,7 +25,8 @@ from access_control.decisions import (
     HandDownRefused,
     OperationCheck,
 )
-from access_control.entities import AGENT_ROLE_SYSTEM, AgentPrincipal, PersonPrincipal, schedule_subject
+from access_control.entities import AgentPrincipal, PersonPrincipal, schedule_subject
+from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM
 from custom_messages.contracts.access_v2 import (
     AccessDecisionV1,
     AccessLevel,
@@ -1382,7 +1383,8 @@ def test_held_use_match_criteria_and_repository_roundtrip(world):
 
 def test_decide_all_broker_claimable_prefers_backing_scope_for_tool_set_and_mixed_grants(world, monkeypatch):
     from access_catalog.http_routes import classify_http_request
-    from access_control.standard_grants import INTERNET_SET, standard_grants as real_standard_grants
+    from access_control.standard_grants import standard_grants as real_standard_grants
+    from ua_kernel.agent_constants import INTERNET_SET
 
     service, clock = world
     monkeypatch.setattr(
@@ -1554,7 +1556,8 @@ def test_concurrent_person_one_time_conflict_retry_preserves_broker_claimable(wo
     import threading
 
     from access_catalog.http_routes import classify_http_request
-    from access_control.standard_grants import INTERNET_SET, standard_grants as real_standard_grants
+    from access_control.standard_grants import standard_grants as real_standard_grants
+    from ua_kernel.agent_constants import INTERNET_SET
 
     service, clock = world
     monkeypatch.setattr(

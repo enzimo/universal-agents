@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
+from storage.sql_dialect import SqlDialect
 
 import logging
 import sqlite3
@@ -17,18 +17,17 @@ from custom_messages.solution_variation import (
     SolutionVariationStatus,
 )
 
-from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
 from .postgres_connection import (
-    PostgresConnection,
-    connect_postgres,
     ensure_storage_parent_dir,
     redact_postgres_dsn,
-    validate_postgres_connection,
 )
-from .runtime import describe_storage_capabilities, require_repository_backend
+from .repository_base import (
+    PostgresRepositoryMixin,
+    SqliteRepositoryMixin,
+    create_backend_repository,
+)
 from .schema_setup import begin_schema_setup
-from .sqlite_connection import connect_sqlite
 
 
 @dataclass(frozen=True)
@@ -932,35 +931,12 @@ class _RelationalSolutionVariationRepository:
             return cursor.rowcount == 1
 
 
-class SqliteSolutionVariationRepository(_RelationalSolutionVariationRepository):
+class SqliteSolutionVariationRepository(SqliteRepositoryMixin, _RelationalSolutionVariationRepository):
     """SQLite lifecycle and database-specific operations."""
 
-    _dialect = SQLITE
 
-    def __init__(self, db_path: str, logger: Optional[logging.Logger] = None):
-        self._db_path = db_path
-        self._logger = logger or logging.getLogger(__name__)
-        self._init_schema()
-
-
-    def _connect(self) -> sqlite3.Connection:
-        return connect_sqlite(self._db_path, logger=self._logger)
-
-
-class PostgresSolutionVariationRepository(_RelationalSolutionVariationRepository):
+class PostgresSolutionVariationRepository(PostgresRepositoryMixin, _RelationalSolutionVariationRepository):
     """PostgreSQL lifecycle over shared record operations and native SQL."""
-
-    _dialect = POSTGRES
-
-    def __init__(self, dsn: str, logger: Optional[logging.Logger] = None):
-        self._dsn = dsn
-        self._db_path = ""
-        self._logger = logger or logging.getLogger(__name__)
-        validate_postgres_connection(self._dsn)
-        self._init_schema()
-
-    def _connect(self) -> PostgresConnection:
-        return connect_postgres(self._dsn)
 
 
 def create_solution_variation_repository(
@@ -968,29 +944,10 @@ def create_solution_variation_repository(
     *,
     logger: Optional[logging.Logger] = None,
 ) -> SolutionVariationRepository:
-    capabilities = describe_storage_capabilities(storage_settings)
-    require_repository_backend(
+    return create_backend_repository(
         storage_settings,
         repository_name="SolutionVariationRepository",
-        capability_supported=capabilities.supports_runtime_repositories,
-    )
-    if (
-        storage_settings.backend == STORAGE_BACKEND_SQLITE
-        and storage_settings.sqlite_path
-    ):
-        return SqliteSolutionVariationRepository(
-            storage_settings.sqlite_path,
-            logger=logger,
-        )
-    if (
-        storage_settings.backend == STORAGE_BACKEND_POSTGRES
-        and storage_settings.postgres_dsn
-    ):
-        return PostgresSolutionVariationRepository(
-            storage_settings.postgres_dsn,
-            logger=logger,
-        )
-    raise NotImplementedError(
-        "SolutionVariationRepository has no implementation for backend "
-        f"{storage_settings.backend!r}."
+        sqlite_cls=SqliteSolutionVariationRepository,
+        postgres_cls=PostgresSolutionVariationRepository,
+        logger=logger,
     )

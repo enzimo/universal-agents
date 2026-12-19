@@ -9,7 +9,7 @@ from custom_agents.memory_review_runtime import (
     enqueue_fact_summary_review_job,
 )
 from custom_agents.memory_plugins.base import MemoryMaintenanceEvent, PruneResult, ReviewJobRef, VerifiedPersonOf
-from custom_agents.memory_plugins.config import bank_automatic_creation_enabled
+from runtime_settings.memory_config import bank_automatic_creation_enabled
 from storage.pinned_memory_repository import COREMEM_BANK, USERMEM_BANK
 from topic_tags import extract_topic_tags
 

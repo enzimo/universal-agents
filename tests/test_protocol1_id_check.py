@@ -280,7 +280,15 @@ def test_a_store_that_cannot_be_read_stops_the_start(tmp_path) -> None:
 
     with pytest.raises(Protocol1IdCheckFailed, match="The stored records could not be read"):
         stored_agent_ids_over_cap(storage, TEAM)
-    refusal = launch_headless.protocol1_id_check_refusal(_config(tmp_path), lambda: storage)
+    from instance_upgrades.registry import default_upgrade_registry
+    from ua_kernel.ports.upgrades import UpgradeStepContext
+
+    refusal = (
+        default_upgrade_registry()
+        .step_by_id("protocol1_ids")
+        .run(UpgradeStepContext(config=_config(tmp_path), find_store=lambda: storage))
+        .refusal
+    )
     assert refusal is not None and "event=protocol1_ids_check_failed" in refusal
 
 
@@ -340,7 +348,15 @@ def test_a_team_whose_import_did_not_finish_is_not_read(tmp_path, monkeypatch) -
     monkeypatch.setattr("instance_upgrades.protocol1_ids.catalog_definitions",
                         lambda *_args: pytest.fail("a half-imported team was read"))
 
-    refusal = launch_headless.protocol1_id_check_refusal(config, lambda: _sqlite(tmp_path))
+    from instance_upgrades.registry import default_upgrade_registry
+    from ua_kernel.ports.upgrades import UpgradeStepContext
+
+    refusal = (
+        default_upgrade_registry()
+        .step_by_id("protocol1_ids")
+        .run(UpgradeStepContext(config=config, find_store=lambda: _sqlite(tmp_path)))
+        .refusal
+    )
 
     assert refusal is not None and refusal.startswith("event=team_import_unfinished The team import into")
     assert not config.layout.protocol1_ids_check_path.exists()

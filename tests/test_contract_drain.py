@@ -256,7 +256,7 @@ async def test_contract_drain_pool_worker_fails_hopeless_timed_wait_only_once_wi
         get_human_interaction_blocker,
         record_human_interaction_blocker,
     )
-    from custom_agents.timed_waits import WAIT_TOOL_NAME, timed_wait_record
+    from runtime_settings.timed_wait_rules import WAIT_TOOL_NAME, timed_wait_record
     from tests.test_lease_loss_wind_down import _add, _wait_for_exit, _worker
 
     start = datetime.now(timezone.utc)
@@ -339,7 +339,7 @@ async def test_contract_drain_team_lead_keeps_long_timed_wait_without_early_fail
         get_human_interaction_blocker,
         record_human_interaction_blocker,
     )
-    from custom_agents.timed_waits import WAIT_TOOL_NAME, timed_wait_record
+    from runtime_settings.timed_wait_rules import WAIT_TOOL_NAME, timed_wait_record
     from tests.test_lease_loss_wind_down import _add, _worker
 
     start = datetime.now(timezone.utc)

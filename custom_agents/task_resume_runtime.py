@@ -11,9 +11,9 @@ import asyncio
 from datetime import datetime, timezone
 from typing import Any
 
-from custom_tools.runtime_context import task_work
+from custom_agents._ports import TURN_CONTEXT_PORT
 from custom_agents.control_runtime import handle_interrupted_turn
-from custom_agents.task_records import TaskInfo
+from storage.task_records import TaskInfo
 from custom_agents.turn_failure_runtime import settle_failed_turn
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import ProgressState
@@ -28,7 +28,7 @@ async def resume_task_with_directive(self: Any, parent_task_info: TaskInfo, dire
     """
 
     # The task's handling: its turn and the saving of its result (runtime_context.task_work).
-    with task_work(parent_task_info.task.task_id):
+    with TURN_CONTEXT_PORT.require().task_work(parent_task_info.task.task_id):
         await _resume_task_with_directive(self, parent_task_info, directive)
 
 

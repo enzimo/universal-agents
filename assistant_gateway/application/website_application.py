@@ -851,7 +851,7 @@ class WebChatLiveProgressStepV1(WebsiteContractV1):
     kind: Literal["thinking", "step", "delegation"]
     activity_type: str = Field(min_length=1, max_length=80)
     stage: str = Field(min_length=1, max_length=80)
-    summary: str = Field(min_length=1, max_length=240)
+    summary: str = Field(min_length=1, max_length=2000)
     created_at: str | None = Field(default=None, max_length=80)
     tool_name: str | None = Field(default=None, max_length=120)
 

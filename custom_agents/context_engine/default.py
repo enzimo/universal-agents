@@ -5,9 +5,10 @@ import threading
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
-from strands.agent.conversation_manager.conversation_manager import ConversationManager
+if TYPE_CHECKING:
+    from strands.agent.conversation_manager.conversation_manager import ConversationManager
 
 from custom_agents.context_engine.base import (
     AssembledContext,
@@ -23,18 +24,12 @@ from custom_agents.context_engine.thread_renderer import (
     BudgetedThreadContextRenderer,
     BudgetedThreadContextRendererConfig,
 )
-from custom_agents.conversation_attachments import (
-    CONVERSATION_ATTACHMENTS_SECTION,
-    TaskAttachments,
-    inventory_text,
-)
-from custom_agents.conversation_compaction.base import CompactionResult
-from custom_agents.filtered_tool_result_context import (
-    FilteredToolResultConversationManager,
-    merge_inner_loop_context_config,
-)
+from custom_agents._ports import CONVERSATION_ATTACHMENTS_PORT
+from custom_agents._ports import FILTERED_TOOL_RESULT_CONTEXT_PORT
+from ua_kernel.ports.conversation import CONVERSATION_ATTACHMENTS_SECTION
+from ua_kernel.ports.conversation import CompactionResult
 from custom_agents.instance_delivery_context import build_instance_delivery_context
-from custom_agents.output_retention import SavedOutputRetention
+from custom_agents.saved_output_retention import SavedOutputRetention
 from custom_agents.prompt_context_sanitization import (
     CURRENT_REQUEST_ATTACHMENT_LIMIT,
     render_current_request_context,
@@ -45,7 +40,7 @@ from custom_agents.verified_sender import (
     resolve_verified_sender,
 )
 from custom_agents.token_estimation import count_text_tokens
-from custom_agents.tool_result_offloader import TaskAwareWorkspaceStorage
+from ua_kernel.ports.agent_tools_runtime import WorkspaceArtifactStorageHandle
 from custom_agents.workspace_prompt_context import build_workspace_turn_context
 from ua_kernel.instance_layout import InstanceLayout, workspace_scope
 
@@ -166,7 +161,9 @@ class DefaultContextEngine:
         self.model = model
         self.hard_limit_behavior = (hard_limit_behavior or "error").strip().lower()
         self.task_runtime_timing = dict(task_runtime_timing or {})
-        self.inner_loop_context = merge_inner_loop_context_config(inner_loop_context)
+        self.inner_loop_context = FILTERED_TOOL_RESULT_CONTEXT_PORT.require().merge_inner_loop_context_config(
+            inner_loop_context
+        )
         self.workspace_dir = workspace_dir or "."
         self.instance_root = instance_root
         self.is_team_lead = bool(is_team_lead)
@@ -831,13 +828,13 @@ class DefaultContextEngine:
         self._notify_plugins("post_invocation", request, assembly, **kwargs)
 
     def build_inner_loop_conversation_manager(
-        self, storage: TaskAwareWorkspaceStorage
+        self, storage: WorkspaceArtifactStorageHandle
     ) -> ConversationManager | None:
         """The inner-loop manager, saving results in ``storage`` (the per-call offloader's)."""
 
         if not self.inner_loop_context.get("enabled", True):
             return None
-        return FilteredToolResultConversationManager(
+        return FILTERED_TOOL_RESULT_CONTEXT_PORT.require().create_filtered_tool_result_manager(
             config=self.inner_loop_context,
             storage=storage,
             logger_=self.logger,
@@ -888,10 +885,11 @@ class DefaultContextEngine:
             )
             return ""
         listed_now = list(getattr(request.incoming_content, "attachments", None) or [])
-        return inventory_text(
-            TaskAttachments.for_task(
-                self.task_manager, task_info, self.conversation_store, is_team_lead=self.is_team_lead
-            ),
+        return CONVERSATION_ATTACHMENTS_PORT.require().task_attachments_inventory(
+            self.task_manager,
+            task_info,
+            self.conversation_store,
+            is_team_lead=self.is_team_lead,
             exclude_ids=[attachment.attachment_id for attachment in listed_now[:CURRENT_REQUEST_ATTACHMENT_LIMIT]],
         )
 
@@ -1008,9 +1006,9 @@ class DefaultContextEngine:
                 and isinstance(agent_id, str)
                 and agent_id.strip()
             ):
-                from custom_agents.work_ledger import WorkLedger
+                from custom_agents._ports import WORK_LEDGER_FACTORY_PORT
 
-                ledger = WorkLedger(
+                ledger = WORK_LEDGER_FACTORY_PORT.require().create_work_ledger(
                     repository=store,
                     team_id=team_id.strip(),
                     owner_agent_id=agent_id.strip(),

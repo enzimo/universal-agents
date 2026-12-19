@@ -12,4 +12,12 @@ ACCESS_TOOL_NAMES: frozenset[str] = frozenset(
     )
 )
 
-__all__ = ["ACCESS_TOOL_NAMES"]
+# Tool name exposed only when authorization is on (hidden otherwise by custom_agents.team_config_helpers).
+WORKFLOW_BATCH_TOOL_NAME = "request_access_workflow_approvals"
+AUTHORIZATION_ONLY_WORKFLOW_TOOL_NAMES: frozenset[str] = frozenset((WORKFLOW_BATCH_TOOL_NAME,))
+
+__all__ = [
+    "ACCESS_TOOL_NAMES",
+    "AUTHORIZATION_ONLY_WORKFLOW_TOOL_NAMES",
+    "WORKFLOW_BATCH_TOOL_NAME",
+]

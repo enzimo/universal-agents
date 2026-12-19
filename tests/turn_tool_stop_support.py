@@ -23,7 +23,7 @@ from typing import Any
 from strands import Agent
 from strands.models.model import Model
 
-from custom_agents.context_debug_dump import ContextDebugDumpPlugin
+from ua_kernel.ports.observation import CONTEXT_DEBUG_DUMP_INVOCATION_KEY
 from custom_agents.runtime_guardrails import RuntimeGuardrailsPlugin
 from custom_agents.structured_llm_messages import (
     MODEL_WORKER_TURN_DECISION_FORCE_PROMPT,
@@ -42,7 +42,7 @@ def turn_invoke_kwargs(task_id: str = "task-1") -> dict[str, Any]:
         "structured_output_prompt": MODEL_WORKER_TURN_DECISION_FORCE_PROMPT,
         "invocation_state": {
             RuntimeGuardrailsPlugin._TURN_DECISION_CONTEXT_KEY: dict(context, expected_tool_name="turn_decision"),
-            ContextDebugDumpPlugin.INVOCATION_CONTEXT_KEY: dict(context),
+            CONTEXT_DEBUG_DUMP_INVOCATION_KEY: dict(context),
         },
     }
 

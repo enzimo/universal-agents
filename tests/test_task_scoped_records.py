@@ -1,4 +1,4 @@
-"""Task-scoped records have one owner (custom_agents.task_runtime_state.TASK_SCOPED_FIELDS).
+"""Task-scoped records have one owner (storage.task_runtime_state.TASK_SCOPED_FIELDS).
 
 Real TaskManager on SQLite. Reproduces the 2026-10-17 finding: remove_task
 left resume notes, pause records, tool-call overrides, blockers and Plan and
@@ -18,7 +18,7 @@ from custom_agents.task_human_interaction_blockers import (
     record_human_interaction_blocker,
 )
 from custom_agents.task_manager import TaskManager
-from custom_agents.task_runtime_state import (
+from storage.task_runtime_state import (
     TASK_SCOPED_FIELDS,
     TASK_STRUCTURE_FIELDS,
     ExecutionRuntimeState,
