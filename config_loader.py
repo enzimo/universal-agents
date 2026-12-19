@@ -94,7 +94,7 @@ from runtime_settings.projection import (
 logger = logging.getLogger(__name__)
 
 
-CONFIG_SCHEMA_VERSION = 16
+CONFIG_SCHEMA_VERSION = 17
 
 
 DIRECTLY_COMPATIBLE_CONFIG_VERSIONS = {CONFIG_SCHEMA_VERSION}
@@ -464,6 +464,13 @@ def _migrate_config_dict(
             + ("; mcp.legacy_sse removed" if removed else "")
         )
         version = 16
+
+    if version == 16:
+        migrated["schema_version"] = 17
+        applied_steps.append(
+            "16 -> 17: prompt caching settings joined llm.prompt_caching (existing files inherit defaults)"
+        )
+        version = 17
 
     refuse_removed_access_settings(migrated)
     refuse_retired_presence_setting(migrated)
@@ -1623,6 +1630,20 @@ def load_runtime_config_file(path: str | Path) -> Config:
     return load_config(str(config_path), search_default_paths=False)
 
 
+def _dump_instance_agent_type_settings(settings: Any) -> dict[str, Any]:
+    dumped = settings.model_dump(mode="json", exclude_none=True)
+    if (
+        settings.llm is not None
+        and settings.llm.prompt_caching is not None
+        and "upkeep_reasoning_effort" in settings.llm.prompt_caching.model_fields_set
+        and settings.llm.prompt_caching.upkeep_reasoning_effort is None
+    ):
+        dumped.setdefault("llm", {}).setdefault("prompt_caching", {})[
+            "upkeep_reasoning_effort"
+        ] = None
+    return dumped
+
+
 def build_runtime_config_from_instance_config(
     instance_config: Any,
 ) -> Config:
@@ -1637,6 +1658,9 @@ def build_runtime_config_from_instance_config(
     manager_storage = instance_config.resolve_manager_storage_settings(env=os.environ)
 
     llm_cfg = instance_config.llm.model_dump(mode="json", exclude_none=True)
+    # Preserve explicit null upkeep_reasoning_effort (operator cleared the cap).
+    if instance_config.llm.prompt_caching.upkeep_reasoning_effort is None:
+        llm_cfg.setdefault("prompt_caching", {})["upkeep_reasoning_effort"] = None
     # An unspecified capability means model discovery owns the value; false is
     # an explicit operator override and must survive this projection.
     for name in (
@@ -1677,7 +1701,7 @@ def build_runtime_config_from_instance_config(
             },
         },
         "agent_types": {
-            agent_type: settings.model_dump(mode="json", exclude_none=True)
+            agent_type: _dump_instance_agent_type_settings(settings)
             for agent_type, settings in instance_config.agent_types.items()
         },
         "network": instance_config.network.model_dump(mode="json", exclude_none=True),

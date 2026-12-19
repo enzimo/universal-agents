@@ -462,6 +462,23 @@ class LlmDefaultValues:
         "Default OpenAI-compatible LiteLLM API base URL.",
         onboarding_overridable=False,
     )
+    prompt_caching: DefaultValue[dict[str, Any]] = default_value(
+        {
+            "enabled": True,
+            "strategy": "auto",
+            "ttl": "auto",
+            "upkeep_reasoning_effort": "low",
+        },
+        (
+            "Provider prompt caching policy: enabled turns prompt caching on or off; "
+            "strategy selects Strands' cache-point strategy ('auto' or 'anthropic'); "
+            "ttl chooses cache lifetime ('auto' uses 1h for interactive team-lead turns "
+            "and 5m for workers and scheduled runs, or set '5m'/'1h' explicitly); "
+            "upkeep_reasoning_effort caps reasoning effort for background maintenance "
+            "calls ('low', 'medium', or null)."
+        ),
+        onboarding_overridable=False,
+    )
     failover: DefaultValue[dict[str, Any]] = default_value(
         {
             "enabled": False,

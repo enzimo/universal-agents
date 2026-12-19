@@ -36,7 +36,11 @@ from runtime_settings.governance import ToolPolicySettings
 from runtime_settings.interactive_apps import InteractiveAppsSettings
 from runtime_settings.network import NetworkSettings
 from runtime_settings.appearance import OnboardingAppearanceSettings, UISettings
-from runtime_settings.models import OpenAICodexSettings, XAIOAuthSettings
+from runtime_settings.models import (
+    OpenAICodexSettings,
+    PromptCachingSettings,
+    XAIOAuthSettings,
+)
 from runtime_settings.security import SecurityLayerSettings, normalize_security_layer_mode
 from runtime_settings.voice import VoiceSettings
 from runtime_settings.workspace import WorkspaceSettings
@@ -233,6 +237,9 @@ class OnboardingTemplate:
     xai_oauth: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(LLM_DEFAULTS.xai_oauth.value))
     compaction_model_provider: str = ""
     compaction_model_id: str = ""
+    llm_prompt_caching: dict[str, Any] = field(
+        default_factory=lambda: copy.deepcopy(LLM_DEFAULTS.prompt_caching.value)
+    )
     llm_failover: dict[str, Any] = field(default_factory=lambda: copy.deepcopy(LLM_DEFAULTS.failover.value))
     embedding_provider: Optional[str] = EMBEDDING_DEFAULTS.provider.value
     embedding_model_id: Optional[str] = EMBEDDING_DEFAULTS.model_id.value
@@ -337,6 +344,12 @@ def load_base_onboarding_template(base_config_path: str | None) -> OnboardingTem
         xai_oauth=copy.deepcopy(cfg.get("llm.xai_oauth", LLM_DEFAULTS.xai_oauth.value) or {}),
         compaction_model_provider=cfg.get("llm.compaction_model_provider", "") or "",
         compaction_model_id=cfg.get("llm.compaction_model_id", "") or "",
+        llm_prompt_caching=PromptCachingSettings.model_validate(
+            _deep_merge_dict(
+                LLM_DEFAULTS.prompt_caching.value,
+                cfg.get("llm.prompt_caching", {}) or {},
+            )
+        ).model_dump(mode="json"),
         llm_failover=copy.deepcopy(cfg.get("llm.failover", LLM_DEFAULTS.failover.value) or {}),
         embedding_provider=cfg.get("embedding.provider", EMBEDDING_DEFAULTS.provider.value) or "",
         embedding_model_id=cfg.get("embedding.model_id", EMBEDDING_DEFAULTS.model_id.value) or "",
@@ -485,6 +498,19 @@ def normalize_onboarding_answers(raw_answers: Mapping[str, Any], template: Any) 
         or getattr(template, "model_provider", "")
         or "litellm"
     )
+    raw_prompt_caching = raw_answers.get("llm_prompt_caching")
+    llm_prompt_caching = (
+        _deep_merge_dict(
+            getattr(template, "llm_prompt_caching", None)
+            or LLM_DEFAULTS.prompt_caching.value,
+            raw_prompt_caching,
+        )
+        if isinstance(raw_prompt_caching, Mapping)
+        else copy.deepcopy(
+            getattr(template, "llm_prompt_caching", None)
+            or LLM_DEFAULTS.prompt_caching.value
+        )
+    )
     raw_failover = raw_answers.get("llm_failover")
     llm_failover = (
         _deep_merge_dict(getattr(template, "llm_failover", None) or LLM_DEFAULTS.failover.value, raw_failover)
@@ -618,6 +644,7 @@ def normalize_onboarding_answers(raw_answers: Mapping[str, Any], template: Any) 
             getattr(template, "supports_file_input", None),
         ),
         "model_capabilities": model_capabilities,
+        "llm_prompt_caching": llm_prompt_caching,
         "llm_failover": llm_failover,
         "embedding_enabled": _bool_value(
             raw_answers.get("embedding_enabled"),
@@ -1160,6 +1187,9 @@ def _apply_template_llm(config: GatewayInstanceConfig, template: OnboardingTempl
     )
     config.llm.compaction_model_provider = str(template.compaction_model_provider or "") or None
     config.llm.compaction_model_id = str(template.compaction_model_id or "") or None
+    config.llm.prompt_caching = PromptCachingSettings.model_validate(
+        copy.deepcopy(template.llm_prompt_caching or LLM_DEFAULTS.prompt_caching.value)
+    )
     config.llm.failover = copy.deepcopy(template.llm_failover or LLM_DEFAULTS.failover.value)
 
 
@@ -1224,6 +1254,10 @@ def _apply_answers_to_config(config: GatewayInstanceConfig, answers: Mapping[str
     config.llm.model_capabilities = copy.deepcopy(
         answers.get("model_capabilities") or LLM_DEFAULTS.model_capabilities.value
     )
+    if answers.get("llm_prompt_caching") is not None:
+        config.llm.prompt_caching = PromptCachingSettings.model_validate(
+            copy.deepcopy(answers["llm_prompt_caching"])
+        )
     config.llm.failover = copy.deepcopy(answers.get("llm_failover") or LLM_DEFAULTS.failover.value)
     config.agent.memory_graph_enabled = bool(answers.get("embedding_enabled", False))
     if config.agent.memory_graph_enabled:

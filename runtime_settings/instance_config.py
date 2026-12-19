@@ -126,7 +126,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_INSTANCE_ROOT = Path.home() / GATEWAY_DEFAULTS.instance_root_name.value
 
 
-INSTANCE_CONFIG_SCHEMA_VERSION = 18
+INSTANCE_CONFIG_SCHEMA_VERSION = 19
 
 
 DIRECTLY_COMPATIBLE_INSTANCE_CONFIG_VERSIONS = {INSTANCE_CONFIG_SCHEMA_VERSION}
@@ -294,6 +294,13 @@ def _drop_incidental_config_nulls(data: Dict[str, Any]) -> Dict[str, Any]:
     for path in _EXPLICIT_NULL_PUBLIC_PORT_PATHS:
         if _nested_config_value(data, path) is None:
             _set_nested_config_value(sanitized, path, None)
+    if (
+        _nested_config_value(data, ("llm", "prompt_caching", "upkeep_reasoning_effort"))
+        is None
+    ):
+        _set_nested_config_value(
+            sanitized, ("llm", "prompt_caching", "upkeep_reasoning_effort"), None
+        )
     # A model catalog's null request option disables an inherited setting.
     # Dropping it would change the model request after a settings save.
     model_paths: list[tuple[str, ...]] = [("llm", "model_capabilities")]
@@ -909,6 +916,11 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "llm.xai_oauth.auth_store_path": "Universal Agents-owned xAI OAuth token store path. Tokens are never stored in YAML.",
     "llm.xai_oauth.refresh_skew_seconds": "Maximum proactive refresh window for xAI OAuth access tokens.",
     "llm.xai_oauth.refresh_timeout_seconds": "HTTP timeout for xAI OAuth discovery, device login, and token refresh requests.",
+    "llm.prompt_caching": "Provider prompt caching settings for model requests.",
+    "llm.prompt_caching.enabled": "Enable provider prompt caching (cache points on Anthropic/Bedrock/LiteLLM Claude routes and cache routing keys on OpenAI/xAI routes). Turning this off disables prompt caching globally.",
+    "llm.prompt_caching.strategy": "Strands cache-point strategy: auto (default) or anthropic.",
+    "llm.prompt_caching.ttl": "Cache lifetime: auto uses 1h for interactive team-lead turns and 5m for workers and scheduled runs; set 5m or 1h explicitly. Note: 1h cache writes cost more per write than 5m on Anthropic/Bedrock when turns are spaced more than 1h apart.",
+    "llm.prompt_caching.upkeep_reasoning_effort": "Reasoning effort cap for background maintenance calls (compaction, summaries, memory review): low, medium, or null for no cap.",
     "llm.failover": "Runtime-owned model-provider failover policy.",
     "llm.failover.enabled": "Master switch for cross-provider failover. false keeps same-provider behavior.",
     "llm.failover.same_provider_retry": "Same-provider throttling retry configuration used before cross-provider failover.",
@@ -1659,6 +1671,13 @@ def _migrate_instance_config_dict(
             + ("; mcp.legacy_sse removed" if removed else "")
         )
         version = 18
+
+    if version == 18:
+        migrated["schema_version"] = 19
+        applied_steps.append(
+            "18 -> 19: prompt caching settings joined llm.prompt_caching (existing files inherit defaults)"
+        )
+        version = 19
 
     return migrated, tuple(applied_steps)
 
@@ -2729,9 +2748,27 @@ class GatewayInstanceConfig(BaseModel):
             ):
                 if field_name not in explicit_security_fields:
                     security_layer_payload.pop(field_name, None)
-        return _drop_empty_agent_type_overrides(
-            _drop_incidental_config_nulls(sanitized)
-        )
+        cleaned = _drop_incidental_config_nulls(sanitized)
+        for agent_type, settings in self.agent_types.items():
+            if (
+                settings.llm is not None
+                and settings.llm.prompt_caching is not None
+                and "upkeep_reasoning_effort"
+                in settings.llm.prompt_caching.model_fields_set
+                and settings.llm.prompt_caching.upkeep_reasoning_effort is None
+            ):
+                _set_nested_config_value(
+                    cleaned,
+                    (
+                        "agent_types",
+                        agent_type,
+                        "llm",
+                        "prompt_caching",
+                        "upkeep_reasoning_effort",
+                    ),
+                    None,
+                )
+        return _drop_empty_agent_type_overrides(cleaned)
 
     @property
     def source_revision(self) -> str | None:

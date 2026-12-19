@@ -167,7 +167,8 @@ class SettingsSection:
     #     debug_preview_max_chars (default 4096), and otlp_ingest_enabled (default True) joined it.
     # 33: retired mcp.legacy_sse settings left it (legacy MCP SSE transport was removed).
     # 34: gateway.inbox_muted_notice_kinds (default [], muted operational Inbox notice kinds) joined it.
-    schema_version: ClassVar[int] = 34
+    # 35: llm.prompt_caching (enabled, strategy, ttl, upkeep_reasoning_effort) joined it.
+    schema_version: ClassVar[int] = 35
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = SettingV1
@@ -912,10 +913,13 @@ __all__ = [
 # exports drop those keys on import.
 # V34 added gateway.inbox_muted_notice_kinds (default []); older exports omit it and take []
 # while explicit choices travel unchanged.
+# V35 added llm.prompt_caching (enabled=True, strategy='auto', ttl='auto',
+# upkeep_reasoning_effort='low') and per-agent-type llm.prompt_caching overrides; older exports
+# omit it and take the current defaults while explicit choices travel unchanged.
 
 
 def _upgraded_settings(records: SectionRecords) -> SectionRecords:
-    """An older export's records as version 34 reads them: retired settings dropped, a replica count as a whole number."""
+    """An older export's records as version 35 reads them: retired settings dropped, a replica count as a whole number."""
 
     retired = {
         RETIRED_PRESENCE_SETTING,
@@ -935,6 +939,6 @@ def _upgraded_settings(records: SectionRecords) -> SectionRecords:
     return upgraded
 
 
-for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33):
+for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34):
     SECTION_UPGRADES[(SettingsSection.name, _source, SettingsSection.schema_version)] = _upgraded_settings
 TEAM_ID_RENAMES[SettingsSection.name] = _renamed_team_settings

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 import copy
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional
 from urllib.parse import urlparse
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 from ua_kernel.model_request_options import (
@@ -124,6 +124,55 @@ class XAIOAuthSettings(BaseModel):
         return max(5.0, float(value))
 
 
+class PromptCachingSettings(BaseModel):
+    enabled: bool = LLM_DEFAULTS.prompt_caching.value["enabled"]
+    strategy: Literal["auto", "anthropic"] = LLM_DEFAULTS.prompt_caching.value[
+        "strategy"
+    ]
+    ttl: Literal["auto", "5m", "1h"] = LLM_DEFAULTS.prompt_caching.value["ttl"]
+    upkeep_reasoning_effort: Optional[Literal["low", "medium"]] = (
+        LLM_DEFAULTS.prompt_caching.value["upkeep_reasoning_effort"]
+    )
+
+    @field_validator("strategy", "ttl", mode="before")
+    @classmethod
+    def _normalize_required_choices(cls, value: Any, info: ValidationInfo) -> Any:
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized:
+                return normalized
+        if value in (None, ""):
+            return LLM_DEFAULTS.prompt_caching.value[str(info.field_name)]
+        return value
+
+    @field_validator("upkeep_reasoning_effort", mode="before")
+    @classmethod
+    def _normalize_upkeep_reasoning_effort(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            return normalized or None
+        return value
+
+
+class PromptCachingOverrideSettings(BaseModel):
+    enabled: Optional[bool] = None
+    strategy: Optional[Literal["auto", "anthropic"]] = None
+    ttl: Optional[Literal["auto", "5m", "1h"]] = None
+    upkeep_reasoning_effort: Optional[Literal["low", "medium"]] = None
+
+    @field_validator("strategy", "ttl", "upkeep_reasoning_effort", mode="before")
+    @classmethod
+    def _normalize_optional_choices(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            return normalized or None
+        return value
+
+
 class AgentTypeLLMOverrideSettings(BaseModel):
     provider: Optional[str] = None
     model_id: Optional[str] = None
@@ -147,6 +196,7 @@ class AgentTypeLLMOverrideSettings(BaseModel):
     xai_oauth: Optional[XAIOAuthSettings] = None
     compaction_model_provider: Optional[str] = None
     compaction_model_id: Optional[str] = None
+    prompt_caching: Optional[PromptCachingOverrideSettings] = None
     failover: Optional[Dict[str, Any]] = None
 
     @field_validator(
@@ -282,6 +332,9 @@ class InstanceLLMSettings(BaseModel):
     xai_oauth: XAIOAuthSettings = Field(default_factory=XAIOAuthSettings)
     compaction_model_provider: Optional[str] = None
     compaction_model_id: Optional[str] = None
+    prompt_caching: PromptCachingSettings = Field(
+        default_factory=PromptCachingSettings
+    )
     failover: Dict[str, Any] = Field(
         default_factory=lambda: copy.deepcopy(LLM_DEFAULTS.failover.value)
     )
@@ -308,6 +361,13 @@ class InstanceLLMSettings(BaseModel):
     @classmethod
     def _normalize_litellm_api_mode(cls, value: Any) -> str:
         return normalize_litellm_api_mode(value)
+
+    @field_validator("prompt_caching", mode="before")
+    @classmethod
+    def _coerce_empty_prompt_caching(cls, value: Any) -> Any:
+        if value is None:
+            return {}
+        return value
 
     @field_validator("failover", mode="before")
     @classmethod
