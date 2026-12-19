@@ -3,7 +3,7 @@
 from __future__ import annotations
 from typing import Any
 from pydantic import BaseModel, Field, field_validator
-from custom_agents.external_skills import normalize_external_skill_repository_urls
+from ua_kernel.skill_urls import normalize_external_skill_repository_urls
 from default_values import WORKSPACE_DEFAULTS
 from runtime_settings.skill_assessment import SkillSemanticReviewSettings
 

@@ -19,12 +19,12 @@ from config_loader import (
     lookup_configured_model_capabilities,
     lookup_configured_model_request_constraints,
 )
-from custom_agents.endpoint_refresh import refresh_team_endpoint
+from custom_agents._ports import MODEL_RUNTIME_REFRESH_PORT
 from custom_agents.model_keys import last_call_used_personal_key
 from custom_agents.person_model_runtime import person_model_active
-from custom_agents.provider_error_runtime import is_model_key_error, is_provider_failover_eligible_error
-from custom_agents.runtime_paths import agent_layout
-from custom_tools.runtime_context import current_task_work
+from ua_kernel.provider_errors import ModelKeyError, classify_provider_error, iter_exception_chain
+from runtime_settings.runtime_paths import agent_layout
+from custom_agents._ports import TURN_CONTEXT_PORT
 from ua_kernel.model_request_options import (
     LITELLM_API_MODE_CHAT_COMPLETIONS,
     normalize_litellm_api_mode,
@@ -642,7 +642,7 @@ def _activate_lease(
 
 def refresh_runtime_llm_selection(agent: Any) -> None:
     # A switched team endpoint applies here, between turns (custom_agents.endpoint_refresh).
-    refresh_team_endpoint(agent)
+    MODEL_RUNTIME_REFRESH_PORT.require().refresh_team_endpoint(agent)
     cfg = _config(agent)
     if not bool(cfg.get("enabled")):
         state_path = _state_path(agent, cfg)
@@ -732,11 +732,11 @@ def _provider_error_summary(error: BaseException, *, max_chars: int = 700) -> st
 
 
 def is_failover_eligible_error(agent: Any, error: BaseException) -> bool:
-    if is_model_key_error(error):
+    if any(isinstance(current, ModelKeyError) for current in iter_exception_chain(error)):
         return False
     if isinstance(error, ModelThrottledException):
         return True
-    return is_provider_failover_eligible_error(error)
+    return classify_provider_error(error).failover_eligible
 
 
 def _record_failure(
@@ -852,14 +852,14 @@ def _turn_model_outdated(agent: Any) -> bool:
 
     Its call then used a model the agent has since left, usually because
     another turn already switched after the same outage. Turns run at once in
-    parallel lanes (``custom_agents.execution_lanes``): two failing on one
+    parallel lanes (``runtime_hosting.execution_lanes``): two failing on one
     outage must switch once, not twice, possibly back to the failing model
     (PR #57 review), and a success on the old model says nothing about the
     current one. A turn takes the current model at its next model call
     (``turn_registry.pin_turn_strands``).
     """
 
-    work = current_task_work()
+    work = TURN_CONTEXT_PORT.require().current_task_work()
     parts = getattr(work, "strands", None)
     generation = agent.strands_runtime.strands_generation
     return parts is not None and generation is not None and parts.generation != generation

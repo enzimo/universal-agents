@@ -22,9 +22,9 @@ from access_control.authority_verifier import (
     REFUSAL_PERMIT_NOT_ALLOWED,
     REFUSAL_PERSON_INACTIVE,
     AuthorityTokenVerifier,
-    IdentityRejected,
     use_process_verifier,
 )
+from ua_kernel.ports.identity import IdentityRejected
 from access_control.caller_tokens import CALLER_MANAGER, BrokerCaller
 from access_control.ownership import request_context_id, sent_files_access
 from access_control.task_identity import (
@@ -710,8 +710,8 @@ def test_bootstrap_only_lead_host_admission_fetches_gateway_cert_on_demand_c12(
     monkeypatch.setattr("custom_agents.task_message_runtime._admit_with_custody", _admit_immediate)
     monkeypatch.setattr("custom_agents.task_message_runtime.apply_redispatch_notice", AsyncMock(return_value=True))
     monkeypatch.setattr("custom_agents.task_message_runtime.send_task_claim", AsyncMock())
-    monkeypatch.setattr("custom_agents.task_message_runtime.check_queue_pressure", AsyncMock())
-    monkeypatch.setattr("custom_agents.task_message_runtime.schedule_pending_work", lambda _a: None)
+    monkeypatch.setattr("custom_agents.task_queue_notifications.check_queue_pressure", AsyncMock())
+    monkeypatch.setattr("custom_agents.pending_work_runtime.schedule_pending_work", lambda _a: None)
 
     task = Task(task_id="task_lead_boot", task_type=MessageMetaType.REQUEST, problem_statement="hello")
     token = _gw_token(root_task_id="task_lead_boot", request_id=request_context_id(task))
@@ -756,8 +756,8 @@ def test_bootstrap_only_worker_delegated_admission_warms_trust_for_sync_tool_hoo
     monkeypatch.setattr("custom_agents.task_message_runtime._admit_with_custody", _admit_immediate)
     monkeypatch.setattr("custom_agents.task_message_runtime.apply_redispatch_notice", AsyncMock(return_value=True))
     monkeypatch.setattr("custom_agents.task_message_runtime.send_task_claim", AsyncMock())
-    monkeypatch.setattr("custom_agents.task_message_runtime.check_queue_pressure", AsyncMock())
-    monkeypatch.setattr("custom_agents.task_message_runtime.schedule_pending_work", lambda _a: None)
+    monkeypatch.setattr("custom_agents.task_queue_notifications.check_queue_pressure", AsyncMock())
+    monkeypatch.setattr("custom_agents.pending_work_runtime.schedule_pending_work", lambda _a: None)
 
     token = _gw_token(root_task_id="task_root_1", request_id="message_context_root_1")
     subtask = Task(

@@ -66,7 +66,7 @@ class _ExecutionGate:
 def _lead(tmp_path, monkeypatch, *, children: int, interactive: bool = True, parallel: bool = False):
     manager = TaskManager(db_path=str(tmp_path / "lead.db"))
     manager.set_owner_identity("lead", "lead", "team", "TeamArchitect")
-    # Only the team lead opens parallel lanes (custom_agents.execution_lanes).
+    # Only the team lead opens parallel lanes (runtime_hosting.execution_lanes).
     manager.parallel_lanes_enabled = parallel
     context = GatewayContext(
         canonical_user_id="jordan",

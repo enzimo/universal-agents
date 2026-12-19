@@ -5,20 +5,8 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Mapping
 import os
-from custom_agents.runtime_snapshot_codec import (
-    ALREADY_FINISHED,
-    FINISHED_BY_ANOTHER_AGENT,
-    HELD_BY_ANOTHER_AGENT,
-    NOT_IN_ADOPTION_BATCH,
-    LeftOutDelegation,
-    SnapshotSource,
-    capture_runtime_snapshot,
-    capture_task,
-    extract_remaining_snapshot,
-    merge_adopted_workflow_state,
-    restore_snapshot_state,
-    shallow_clone_workflow_state,
-)
+from custom_agents.runtime_snapshot_codec import ALREADY_FINISHED, FINISHED_BY_ANOTHER_AGENT, HELD_BY_ANOTHER_AGENT, NOT_IN_ADOPTION_BATCH, SnapshotSource, capture_runtime_snapshot, capture_task, extract_remaining_snapshot, merge_adopted_workflow_state, restore_snapshot_state, shallow_clone_workflow_state
+from storage.task_records import LeftOutDelegation
 from custom_messages.contracts.runtime_snapshot_v3 import (
     TERMINALIZED_TASK_STATES,
     TaskSnapshotRecord,
@@ -33,8 +21,8 @@ from storage.runtime_snapshot_layout import (
 )
 from pydantic_core import to_jsonable_python
 
-from custom_agents.task_manager_ports import RuntimeSnapshotCoordinatorOperations
-from custom_agents.task_runtime_state import (
+from storage.task_manager_ports import RuntimeSnapshotCoordinatorOperations
+from storage.task_runtime_state import (
     ExecutionRuntimeState,
     ObjectiveRuntimeState,
     PlanRuntimeState,

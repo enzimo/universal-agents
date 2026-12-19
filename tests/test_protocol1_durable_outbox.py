@@ -952,7 +952,7 @@ def test_outbox_idempotency_index_and_lookup_helpers(tmp_path: Path) -> None:
     """C06 / C07: idempotency index exists and lookup helpers distinguish active vs published entries."""
 
     import sqlite3
-    from protocol1_durable.durable_outbox import IdempotentOutboxEntry
+    from storage.protocol1_durable_types import IdempotentOutboxEntry
 
     db_path = tmp_path / "outbox_idem.db"
     repo = _sqlite_repo(tmp_path, "outbox_idem.db")

@@ -48,10 +48,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from typing import TYPE_CHECKING, Any, Callable, List, Mapping, Optional, TypedDict
 
 from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
-from custom_agents.execution_lanes import schedule_runs_in_parallel_lane
+from ua_kernel.task_errors import ScheduleWriteConflict
+from runtime_hosting.execution_lanes import schedule_runs_in_parallel_lane
 from custom_agents.schedule_fields import schedule_memory_now, trim_schedule_memory_ledger
 from storage.runtime_custody import DeferredMessageClaim
 from storage.schedule_permits import (
@@ -91,15 +94,6 @@ logger = logging.getLogger(__name__)
 SCHEDULE_CHANGED = ChangeRefusal.CHANGED_SINCE_READ.value
 SCHEDULE_GONE = "schedule_not_found"
 SCHEDULE_OWNER_CHANGED = "schedule_owner_changed"
-
-
-class ScheduleWriteConflict(RuntimeError):
-    """A schedule write was refused: the schedule is gone, or changed since the caller read it."""
-
-    def __init__(self, reason_code: str, schedule_id: str, message: str) -> None:
-        super().__init__(message)
-        self.reason_code = reason_code
-        self.schedule_id = schedule_id
 
 
 class AdvanceOutcome(StrEnum):
@@ -185,13 +179,6 @@ def schedule_claim_scope_for_agent(agent: Any, *, task_local: bool = False) -> S
         "claim_named_agent_type": named_agent_type,
         "claim_agent_id": getattr(agent, "id", None) if task_local or not named_agent_type else None,
     }
-
-
-def owner_canonical_user_id_for_schedule(msg: "ScheduledMessage") -> Optional[str]:
-    meta = getattr(msg, "payload_meta", None)
-    gateway_context = getattr(meta, "gateway_context", None) if meta is not None else None
-    value = getattr(gateway_context, "canonical_user_id", None) if gateway_context is not None else None
-    return str(value or "").strip() or None
 
 
 def apply_persisted_schedule_owner(
@@ -1405,7 +1392,7 @@ class ScheduleStore:
 
     @property
     def command_outcomes(self) -> Any:
-        """Where people's schedule commands keep their outcomes (``team_services.outcomes.OutcomeStore``)."""
+        """Where people's schedule commands keep their outcomes (``storage.command_outcomes.OutcomeStore``)."""
 
         return self._repository
 

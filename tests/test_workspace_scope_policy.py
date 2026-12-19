@@ -13,13 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from custom_tools.path_policy import (
-    PERSON_WORKSPACE_DENIED,
-    PROTECTED_RUNTIME_CONTROL_DENIED,
-    TEAM_SKILL_READ_ONLY,
-    PathPolicyError,
-    ensure_allowed_path,
-)
+from custom_tools.path_policy import PERSON_WORKSPACE_DENIED, PROTECTED_RUNTIME_CONTROL_DENIED, TEAM_SKILL_READ_ONLY, ensure_allowed_path
+from ua_kernel.ports.folder_sandbox import PathPolicyError
 from tests.task_work_support import set_agent_ref
 from custom_tools.workspace_scope import current_workspace_scope
 from ua_kernel.instance_layout import InstanceLayout

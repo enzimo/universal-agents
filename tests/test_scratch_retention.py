@@ -1,4 +1,4 @@
-"""Trusted cleanup of scratch folders (custom_agents.scratch_retention).
+"""Trusted cleanup of scratch folders (storage.scratch_retention).
 
 Old files are deleted from every users/*/scratch and agents/scratch; new files,
 everything outside scratch/, and anything reached through a link stay.
@@ -13,7 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from custom_agents.scratch_retention import SECONDS_PER_DAY, prune_scratch_folders
+from storage.scratch_retention import prune_scratch_folders
+from old_file_cleanup import SECONDS_PER_DAY
 from ua_kernel.instance_layout import InstanceLayout
 
 NOW = time.time()

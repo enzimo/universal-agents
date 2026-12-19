@@ -10,7 +10,7 @@ from custom_messages.contracts.execution_v1 import (
     validate_ssh_host_syntax,
     validate_ssh_username,
 )
-from runtime_hosting.ssh_network import normalize_ssh_hostname
+from ua_kernel.ssh_network import normalize_ssh_hostname
 
 
 class ExecutionControlRunnerSettings(BaseModel):

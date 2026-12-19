@@ -295,7 +295,7 @@ def render_incoming_message_summary(
             lines.append(f"- Error count: {len(content.errors)}")
         if content.execution_history:
             lines.append(f"- Execution history entries: {len(content.execution_history)}")
-        from custom_agents.shared_work_context import (
+        from ua_kernel.shared_work_text import (
             extract_coordination_events_from_task,
             render_coordination_events_line,
         )
@@ -352,11 +352,11 @@ def render_incoming_message_summary(
 
         escalation = getattr(meta, "manager_escalation", None)
         if escalation is not None:
-            from custom_agents.worker_mediation import render_worker_need_context
+            from custom_agents._ports import WORKER_MEDIATION_PORT
 
             # Typed worker mediation details + choices/proposals stay strictly fenced (A2, C08).
             lines.extend(
-                render_worker_need_context(
+                WORKER_MEDIATION_PORT.require().render_worker_need_context(
                     escalation,
                     ledger=work_ledger,
                     root_task_id=root_task_id,

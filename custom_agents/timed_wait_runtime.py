@@ -45,34 +45,29 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from typing import Any, Literal
+from typing import Any
 
 from ua_kernel.identity_defaults import ISSUER_SCHEDULER
-from custom_agents import timed_waits as timed_waits_rules
+from runtime_settings import timed_wait_rules as timed_waits_rules
 from custom_agents.liveness_observation import MAX_SCHEDULER_SLEEP_SECONDS
 from custom_agents.task_terminalization_runtime import terminalized_despite_error
-from custom_agents.paused_wait_resume import (
-    WaitLogSpec,
-    drop_paused_turn,
-    fail_unreadable_wait_task,
-    hand_answer_to_paused_turn,
-    paused_turn_waits,
-    resume_from_note,
-)
+from custom_agents.paused_wait_resume import drop_paused_turn, fail_unreadable_wait_task, hand_answer_to_paused_turn, paused_turn_waits, resume_from_note
+from storage.task_records import HopelessTimedWaitFailure, TimedWaitDecision, WaitLogSpec
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.task_human_interaction_blockers import (
-    TIMED_WAIT_BLOCKER,
-    answer_held,
     get_human_interaction_blocker,
-    is_timed_wait_blocker,
     record_human_interaction_blocker,
     remove_answer_mark,
 )
+from runtime_settings.task_blocker_rules import (
+    TIMED_WAIT_BLOCKER,
+    answer_held,
+    is_timed_wait_blocker,
+)
 from custom_agents.task_state_transitions import record_blocker_with_history
-from custom_agents.timed_waits import (
+from runtime_settings.timed_wait_rules import (
     TIMED_WAIT_ENDED_EVENT,
     TIMED_WAIT_REFUSED_RESPONSE_KIND,
     TIMED_WAIT_RESPONSE_KIND,
@@ -88,7 +83,7 @@ from custom_agents.timed_waits import (
 )
 from custom_messages.contracts.task_v1 import TaskSteering
 from custom_messages.enums import ProgressState, TaskSteeringStatus, TaskSteeringType
-from custom_tools.runtime_context import active_schedule_run, active_signed_task_context
+from custom_agents._ports import TURN_CONTEXT_PORT
 
 logger = logging.getLogger(__name__)
 UNREADABLE_TIMED_WAIT_MESSAGE = (
@@ -185,7 +180,7 @@ def _verified_scheduler_schedule_id(
     from custom_agents.access_runtime import resolve_meta_identity, verified_task_context
 
     has_active_identity = (
-        active_signed_task_context(agent) is not None or active_schedule_run(agent) is not None
+        TURN_CONTEXT_PORT.require().active_signed_task_context(agent) is not None or TURN_CONTEXT_PORT.require().active_schedule_run(agent) is not None
     )
     has_meta_identity = (
         getattr(getattr(meta, "gateway_context", None), "task_context", None) is not None
@@ -365,18 +360,6 @@ async def _refuse_at_start(agent: Any, *, task_id: str, interrupt_id: str, refus
     )
     await run_ops(manager.enqueue_task, task_id, front=True)
     schedule_pending_work(agent)
-
-
-@dataclass(frozen=True)
-class TimedWaitDecision:
-    """Decision for one timed-wait interrupt, separated from the write and post-WAITING effects."""
-
-    action: Literal["record", "restore", "defer", "refuse", "skip"]
-    task_id: str
-    interrupt_id: str
-    record: dict[str, Any] | None = None
-    history_details: dict[str, Any] | None = None
-    refusal: str | None = None
 
 
 async def decide_timed_wait(
@@ -957,16 +940,6 @@ async def seconds_until_next_resume(agent: Any, *, now: datetime | None = None) 
 # -- wind-down early failure for timed waits past a shutdown deadline ------------------------
 
 
-@dataclass(frozen=True)
-class HopelessTimedWaitFailure:
-    """Outcome of failing a WAITING timed wait whose resume time outlasts a shutdown deadline."""
-
-    task_info: Any
-    resume_at: str
-    message: str
-    pending_subtasks: tuple[Any, ...] = ()
-
-
 def _hopeless_timed_wait_snapshot(
     agent: Any,
     manager: Any,
@@ -1077,8 +1050,6 @@ async def fail_timed_wait_outlasting_deadline(
 
 
 __all__ = [
-    "HopelessTimedWaitFailure",
-    "TimedWaitDecision",
     "UNREADABLE_TIMED_WAIT_MESSAGE",
     "check_schedule_next_run",
     "decide_timed_wait",

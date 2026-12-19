@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from access_control.authority_verifier import IdentityRejected
+from ua_kernel.ports.identity import IdentityRejected
 from access_control.task_identity import ScheduleRunLookup, job_schedule_id, resolve_task_identity
 from custom_agents.schedule_store import ScheduleStore
 from custom_messages.contracts.access_v2 import (

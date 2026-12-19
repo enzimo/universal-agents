@@ -58,17 +58,17 @@ from secure_tool_broker.credential_catalog import (
     CatalogCredential,
     CatalogCredentialField,
     CatalogSourceRef,
-    CredentialOwnerScope,
     api_request,
     bind_for_openshell,
     get_credential_metadata,
     read_credential_metadata_readonly,
     resolve_secret_field,
 )
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_diagnostics import CREDENTIAL_EXPIRED
 from secure_tool_broker.credential_expiry import format_expiry_label, format_utc_timestamp
 from secure_tool_broker.credential_transfer import export_credentials
-from secure_tool_broker.mcp_config import BrokerMCPConfig
+from mcp_control.broker_config import BrokerMCPConfig
 from secure_tool_broker.mcp_runtime import BrokerMCPRuntime, MCPAccessRefused
 from secure_tool_broker.tool_setup_status import tool_status_entry
 from secure_tools.hub_providers import AUTH_STATUS, HF_PROVIDER

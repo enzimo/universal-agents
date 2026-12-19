@@ -16,7 +16,7 @@ from custom_agents.task_authority import (
     active_bound_root_task_id as _active_bound_root_task_id,
     resolve_active_root_task_authority,
 )
-from custom_tools.runtime_context import bound_task_id
+from custom_agents._ports import TURN_CONTEXT_PORT
 from id_generation import new_id
 
 _LOGGER = logging.getLogger(__name__)
@@ -172,7 +172,7 @@ async def withdraw_request_access(
             require_own_request=True,
         )
     else:
-        current = bound_task_id()
+        current = TURN_CONTEXT_PORT.require().bound_task_id()
         if current:
             tm = getattr(agent, "task_manager", None)
             if tm is not None:

@@ -5,10 +5,7 @@ from functools import partial
 from time import monotonic
 from typing import Any
 
-from custom_agents.internal_improvement_runtime import (
-    build_internal_improvement_schedule,
-    prepare_internal_improvement_schedule_for_manager,
-)
+from custom_agents._ports import INTERNAL_IMPROVEMENT_SCHEDULE_PORT
 from runtime_settings.review_cleanup import ReviewCleanupSettings
 from storage.memory_review_cleanup_repository import MemoryReviewCleanupRepository
 
@@ -65,9 +62,10 @@ def scan_review_cleanup(
     if pending:
         # Install the existing maintenance route even if no InternalImprovement
         # worker has run yet. Never re-enable or replace an existing schedule.
-        schedule = build_internal_improvement_schedule(agent)
+        schedule_port = INTERNAL_IMPROVEMENT_SCHEDULE_PORT.require()
+        schedule = schedule_port.build_internal_improvement_schedule(agent)
         if schedule is not None:
-            schedule = prepare_internal_improvement_schedule_for_manager(
+            schedule = schedule_port.prepare_internal_improvement_schedule_for_manager(
                 agent, schedule
             )
             if schedule is not None:

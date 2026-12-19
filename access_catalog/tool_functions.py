@@ -32,6 +32,7 @@ from collections.abc import Iterable
 
 from access_catalog.catalog import ToolCatalog, missing_operation
 from custom_messages.contracts.access_v2 import GrantKind, GrantV1, TargetKind, ToolKind
+from custom_messages.contracts.tool_catalog_view import ToolCatalogView
 
 BROKER_DISPATCHER = "secure_cli"
 PROCEDURE_DISPATCHER = "invoke_installed_permission"
@@ -63,7 +64,7 @@ def _tool_ids_of_target(catalog: ToolCatalog, kind: TargetKind, target_id: str) 
     return set()
 
 
-def functions_of_tools(catalog: ToolCatalog, tool_ids: Iterable[str], *, broker_enabled: bool = True) -> set[str]:
+def functions_of_tools(catalog: ToolCatalogView, tool_ids: Iterable[str], *, broker_enabled: bool = True) -> set[str]:
     """The Strands function names for these catalog tools (see the module docstring)."""
 
     wanted = set(tool_ids)
@@ -97,7 +98,7 @@ def mcp_tool_ids(catalog: ToolCatalog, tool_ids: Iterable[str]) -> set[str]:
     return {tool_id for tool_id in tool_ids if (tool := catalog.tools.get(tool_id)) is not None and tool.kind is ToolKind.MCP}
 
 
-def functions_of_tool_sets(catalog: ToolCatalog, tool_set_ids: Iterable[str]) -> set[str]:
+def functions_of_tool_sets(catalog: ToolCatalogView, tool_set_ids: Iterable[str]) -> set[str]:
     tool_ids = {tool.tool_id for set_id in tool_set_ids for tool in catalog.tools_in_set(set_id)}
     return functions_of_tools(catalog, tool_ids)
 

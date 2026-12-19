@@ -403,7 +403,6 @@ __all__ = [
     "TeamIdRename",
     "TransferSection",
     "encrypt_section",
-    "encrypted_member",
     "holds_no_team_id",
     "read_section_records",
     "renamed_records",

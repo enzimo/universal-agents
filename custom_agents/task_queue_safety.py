@@ -6,7 +6,7 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Protocol
 
-from custom_agents.execution_lanes import lane_for_task
+from runtime_hosting.execution_lanes import lane_for_task
 from custom_messages.contracts.task_v1 import entry_written_by_this_task
 from custom_messages.enums import ProgressState, TaskHistoryImportance, TaskHistoryType
 from runtime_hosting.agent_execution import MAIN_LANE
@@ -127,7 +127,7 @@ def reconcile_queue(manager: _QueueSafetyHost) -> None:
 
 
 def next_ready_task(manager: _QueueSafetyHost, lane: str = MAIN_LANE) -> str | None:
-    """Take the first ready task of ``lane`` off the queue (``custom_agents.execution_lanes``).
+    """Take the first ready task of ``lane`` off the queue (``runtime_hosting.execution_lanes``).
 
     The main lane takes one only while the main slot is free; a parallel
     lane's own holder asks only when its lane is free. Tasks of other lanes

@@ -120,7 +120,7 @@ class TeamComms(BaseModel):
         if self.nats_adapter is not None:
             self.nats_adapter.team_id = team_id or self.team_id or "NO_TEAM"
 
-    def _ensure_nats_adapter(self, team_id: Optional[str] = None) -> NatsTransportAdapter:
+    def ensure_nats_adapter(self, team_id: Optional[str] = None) -> NatsTransportAdapter:
         if self.nats_adapter is None:
             self.nats_adapter = NatsTransportAdapter(
                 config=nats_transport_config_from_settings(

@@ -26,16 +26,12 @@ from functools import partial
 from typing import Any, Awaitable, Callable, Optional, Union
 
 
-from custom_tools.runtime_context import task_work
+from custom_agents._ports import TURN_CONTEXT_PORT
 from runtime_hosting.agent_execution import MAIN_LANE
 from custom_agents.control_runtime import handle_interrupted_turn
 from custom_agents.lease_loss_wind_down import may_start_next_task
-from custom_agents.pending_work_runtime import schedule_pending_work
-from custom_agents.task_terminalization_runtime import (
-    mark_requester_notified_best_effort,
-    mark_turn_finalized_best_effort,
-    run_fail_task,
-)
+from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
+from custom_agents._ports import TASK_FAILURE_REPLY_PORT, TASK_TERMINALIZATION_PORT
 from custom_agents.delegated_work_runtime import send_task_claim
 from custom_agents.task_custody import (
     CUSTODY_FINISHED_MEANWHILE,
@@ -54,21 +50,21 @@ from custom_agents.conversation_attachments import (
     log_refused_files,
     without_incoming_files_entries,
 )
-from custom_agents.sent_files_runtime import keep_escalation_result_files, keep_sent_files
+from custom_agents._ports import SENT_FILES_PORT
 from custom_agents.conversation_runtime import (
     ensure_task_conversation_context,
     finalize_conversation_turn,
     record_task_conversation_history,
 )
 from custom_agents.history_cleanup import followup_conversation_deleted
-from custom_agents.message_routing import (
+from runtime_settings.message_routing import (
     build_outgoing_meta,
     construct_header,
     resolve_outgoing_routing,
 )
 from custom_agents.model_failover_runtime import ProviderFailoverRequeued
 from custom_agents.runtime_budget_policy import runtime_pause_identity
-from access_control.authority_verifier import IdentityRejected
+from ua_kernel.ports.identity import IdentityRejected
 from access_control.ownership import (
     OwnershipDecision,
     scheduler_request_access,
@@ -86,22 +82,17 @@ from custom_messages.wire.authority_bindings import (
     SCHEDULER_ISSUER_ROLE,
 )
 from custom_agents.task_context_runtime import sign_system_escalation
-from custom_agents.provider_error_runtime import (
-    PROVIDER_TIMEOUT_USER_MESSAGE,
-)
-from custom_agents.task_manager import TaskInfo
+from ua_kernel.provider_errors import PROVIDER_TIMEOUT_USER_MESSAGE
+from storage.task_records import TaskInfo
 from custom_agents.task_admission_runtime import report_failed_admission
-from custom_agents.task_queue_notifications import check_queue_pressure
+from custom_agents._ports import TASK_QUEUE_RUNTIME_PORT
 from custom_messages.contracts.runtime_snapshot_v3 import RecoverablePauseRecord
 from custom_agents.task_steering_runtime import (
     consume_pending_proactive_guidance_message,
 )
-from custom_agents.task_runtime_coordinator import (
-    task_query_response_root_task_id,
-    task_response_root_task_id,
-)
-from custom_agents.task_resume_runtime import resume_task_with_directive
-from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
+from custom_messages.wire_helpers import task_query_response_root_task_id, task_response_root_task_id
+from custom_agents._ports import TASK_RESUME_RUNTIME_PORT
+from ua_kernel.turn_errors import TurnActionRecoveryScheduled
 from custom_agents.turn_failure_runtime import (
     fail_task_after_turn_error,
     release_orphaned_execution_slot,
@@ -935,7 +926,7 @@ async def handle_secure_credential_collection_result(
             failure_summary = (
                 credential_result.error or credential_result.message or terminal_answer
             )
-            outcome = await run_fail_task(
+            outcome = await TASK_TERMINALIZATION_PORT.require().run_fail_task(
                 self,
                 parent_task_id,
                 failure_summary,
@@ -947,7 +938,7 @@ async def handle_secure_credential_collection_result(
             )
             if outcome.terminalized and not outcome.custody_lost:
                 # Response was already sent above; record notification if task stays unarchived.
-                await mark_requester_notified_best_effort(
+                await TASK_FAILURE_REPLY_PORT.require().mark_requester_notified_best_effort(
                     self,
                     self.task_manager,
                     parent_task_id,
@@ -972,7 +963,7 @@ async def handle_secure_credential_collection_result(
                 task_status=ProgressState.FAILED.value,
             )
             if outcome.terminalized and not outcome.custody_lost:
-                await mark_turn_finalized_best_effort(
+                await TASK_FAILURE_REPLY_PORT.require().mark_turn_finalized_best_effort(
                     self,
                     self.task_manager,
                     parent_task_id,
@@ -1012,7 +1003,7 @@ async def handle_secure_credential_collection_result(
                 f"{credential_result.status}. {credential_result.message}"
             ).strip(),
         )
-    await resume_task_with_directive(
+    await TASK_RESUME_RUNTIME_PORT.require().resume_task_with_directive(
         self,
         parent_task_info,
         _credential_result_resume_directive(credential_result),
@@ -1036,7 +1027,7 @@ async def _handle_task_query_message(
 ) -> None:
     """Handle a TaskQuery as the handling of its parent task (``runtime_context.task_work``)."""
 
-    with task_work(task_query_msg.parent_task_id):
+    with TURN_CONTEXT_PORT.require().task_work(task_query_msg.parent_task_id):
         await _handle_task_query_for_parent(
             self,
             task_query_msg,
@@ -1544,7 +1535,7 @@ async def _accept_answer_files(
         valid_at=message_stored_at,
         reached_at=message_stored_at,
     )
-    kept = await keep_sent_files(
+    kept = await SENT_FILES_PORT.require().keep_sent_files(
         self,
         task_info,
         task_query.attachments,
@@ -1711,10 +1702,8 @@ async def _verify_task_request_context(
         from access_control.authority_verifier import REFUSAL_REVOCATIONS_NOT_CURRENT
 
         if exc.code == REFUSAL_REVOCATIONS_NOT_CURRENT:
-            from protocol1_durable.durable_receiver import (
-                DEFAULT_REVOCATIONS_PAUSE_SECONDS,
-                DeferDelivery,
-            )
+            from protocol1_durable.durable_receiver import DEFAULT_REVOCATIONS_PAUSE_SECONDS
+            from storage.protocol1_durable_types import DeferDelivery
 
             self.logger.warning(
                 "Deferred task request admission because revocations are not current. "
@@ -1928,7 +1917,7 @@ async def handle_task_request(
             isinstance(source_queue_name, str) and source_queue_name.startswith("protocol1:")
         )
         if from_protocol1_receiver:
-            from protocol1_durable.durable_receiver import DeliveryRefused
+            from storage.protocol1_durable_types import DeliveryRefused
 
             raise DeliveryRefused(
                 "edge_not_allowed",
@@ -2003,10 +1992,10 @@ async def handle_task_request(
 
     async def admit() -> bool:
         if replay_admission is not None:
-            from custom_agents.task_manager import admit_task_with_replay
+            from custom_agents._ports import TASK_MANAGER_CUSTODY_PORT
 
             added, status = await self.task_manager.operations_runtime.run(
-                partial(admit_task_with_replay, self.task_manager),
+                partial(TASK_MANAGER_CUSTODY_PORT.require().admit_task_with_replay, self.task_manager),
                 task_request,
                 msg_header,
                 normalized_meta,
@@ -2100,9 +2089,9 @@ async def handle_task_request(
             followup_to_task_id=getattr(normalized_meta, "followup_to_task_id", None),
         )
 
-    await check_queue_pressure(self)
+    await TASK_QUEUE_RUNTIME_PORT.require().check_queue_pressure(self)
     if not (protocol1_custody and awaiting_custody):
-        schedule_pending_work(self)
+        PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(self)
     return replay_status_box[-1] if replay_status_box else None
 
 
@@ -2249,7 +2238,7 @@ async def check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
     """Start the next queued task of ``lane`` and run its turn; the caller holds that lane.
 
     The main lane takes ordinary work while its slot is free; a parallel
-    request's lane takes only that request's tasks (custom_agents.execution_lanes).
+    request's lane takes only that request's tasks (runtime_hosting.execution_lanes).
     """
     if lane == MAIN_LANE and not self.paused:
         # The caller holds the main lane, so no main turn runs now: a task still
@@ -2282,7 +2271,7 @@ async def check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
         return False
 
     # The task's handling: its turn and the saving of its result (runtime_context.task_work).
-    with task_work(next_task_id):
+    with TURN_CONTEXT_PORT.require().task_work(next_task_id):
         self.logger.info(f"Starting processing for task {next_task_id}")
         now_ts = datetime.now(timezone.utc).isoformat()
         if not await self.task_manager.operations_runtime.run(
@@ -2667,7 +2656,7 @@ async def _handle_task_response(
         return
     # The result of an escalation may bring the files the person sent the
     # team lead for it; they become the waiting task's own before it resumes.
-    await keep_escalation_result_files(self, subtask_info, sub_task_response)
+    await SENT_FILES_PORT.require().keep_escalation_result_files(self, subtask_info, sub_task_response)
 
     if sub_task_response.task_state:
         next_state = sub_task_response.task_state[-1][0]
@@ -2699,7 +2688,7 @@ async def _handle_task_response(
     )
     if subtask_info is None:
         return
-    from custom_agents.shared_work_context import (
+    from ua_kernel.shared_work_text import (
         SUBTASK_COORDINATION_SUMMARY_EVENT,
         extract_coordination_events_from_task,
         render_coordination_events_line,
@@ -2923,17 +2912,3 @@ async def _handle_task_response(
         ):
             return
     await self.resume_parent_task_if_ready(parent_task_id)
-
-
-def register_pool_root_finalizer_hook() -> None:
-    """Register the confirmed pool root-task finalizer (one-way import into ``protocol1_work``)."""
-
-    from custom_agents.protocol1_work import register_pool_root_finalizer
-
-    register_pool_root_finalizer(finalize_confirmed_pool_root_task)
-
-
-import sys as _sys  # noqa: E402
-
-if "custom_agents.protocol1_work" in _sys.modules:
-    register_pool_root_finalizer_hook()

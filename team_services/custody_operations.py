@@ -64,7 +64,7 @@ from team_services.custody import (
     live_authority_token,
     refresh_trust_revocations,
 )
-from team_services.service import OperationFamily
+from storage.protocol1_durable_types import OperationFamily
 from team_services.sessions import AGENT_SESSION, PLACEMENT, placement_key
 
 _LOGGER = logging.getLogger(__name__)

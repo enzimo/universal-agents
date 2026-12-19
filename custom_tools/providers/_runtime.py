@@ -2,7 +2,7 @@
 
 from custom_tools.runtime_context import bound_task_id
 import logging
-from typing import TYPE_CHECKING, Any, Literal, Optional
+from typing import Any, Literal, Optional
 
 from access_control.entities import PersonPrincipal
 from access_control.identity import IdentityRejected
@@ -17,8 +17,6 @@ from id_generation import (
 )
 from storage.objective_repository import ObjectiveView
 
-if TYPE_CHECKING:
-    from custom_agents.strands_agent import UniversalAgent
 
 
 logger = logging.getLogger(__name__)
@@ -42,13 +40,13 @@ def control_reply_seconds() -> float:
 _CHECK_AGAIN = "Check its state with query_agent_state(live=true) before asking again."
 
 
-def _is_self(agent: "UniversalAgent", target_agent: str, target_id: str) -> bool:
+def _is_self(agent: Any, target_agent: str, target_id: str) -> bool:
     own = {str(agent.id), str(getattr(agent, "name", "") or "")} - {""}
     return target_id == str(agent.id) or target_agent in own
 
 
 async def _send_control_instruction_payload(
-    agent: "UniversalAgent", target_agent: str, instruction: str
+    agent: Any, target_agent: str, instruction: str
 ) -> str:
     """Pause, resume or stop another agent (``agent.pause``, ``.resume``, ``.exit`` to its address).
 
@@ -61,7 +59,8 @@ async def _send_control_instruction_payload(
     restart needs).
     """
 
-    from custom_agents.agent_requests import AgentUnreachable, ask_agent
+    from custom_agents.agent_requests import ask_agent
+    from ua_kernel.agent_request_errors import AgentUnreachable
     from custom_messages.wire.refusals import HANDLER_FAILED
     from custom_transport.protocol1.live import NO_RESPONDERS, RequestRefused, ServiceUnavailable
     from id_generation import new_id
@@ -109,7 +108,7 @@ async def _send_control_instruction_payload(
     return f"{target_agent}: {str(reply.get('state', 'done')).replace('_', ' ')}."
 
 
-def _require_manager_tool(agent: "UniversalAgent", tool_name: str) -> Optional[str]:
+def _require_manager_tool(agent: Any, tool_name: str) -> Optional[str]:
     if getattr(agent, "named_agent_type", None) == TEAM_ARCHITECT_AGENT_TYPE:
         return None
     return f"{tool_name} is manager-only; specialists should use task-local task history and digest tools."
@@ -119,7 +118,7 @@ class _UnverifiedTask(Exception):
     """The active task has no valid identity, so it reaches no Objective."""
 
 
-def _task_person(agent: "UniversalAgent") -> Optional[PersonPrincipal]:
+def _task_person(agent: Any) -> Optional[PersonPrincipal]:
     """Whom the active task works for, with roles, from its verified identity only.
 
     None is work for no person. A task without a valid signed context or
@@ -144,7 +143,7 @@ def _task_person(agent: "UniversalAgent") -> Optional[PersonPrincipal]:
     return person
 
 
-def _objective_view(agent: "UniversalAgent") -> Optional[ObjectiveView]:
+def _objective_view(agent: Any) -> Optional[ObjectiveView]:
     """The Objectives the active task may list, or None when it may list none."""
 
     try:
@@ -154,7 +153,7 @@ def _objective_view(agent: "UniversalAgent") -> Optional[ObjectiveView]:
     return ObjectiveView(person_id=person.person_id if person is not None else None)
 
 
-def _objective_in_view(agent: "UniversalAgent", objective_id: str, *, action: str) -> bool:
+def _objective_in_view(agent: Any, objective_id: str, *, action: str) -> bool:
     """Whether the active task may read or change (``action``) one Objective.
 
     Missing and inaccessible Objectives both fail here, so callers cannot
@@ -180,7 +179,7 @@ def _objective_in_view(agent: "UniversalAgent", objective_id: str, *, action: st
 
 
 def _resolve_objective_id_for_tool(
-    agent: "UniversalAgent",
+    agent: Any,
     objective_id: str = "",
     task_id: str = "",
     plan_id: str = "",
@@ -217,7 +216,7 @@ def _resolve_objective_id_for_tool(
 
 
 def _objective_to_link(
-    agent: "UniversalAgent", objective_id: str, task_id: str
+    agent: Any, objective_id: str, task_id: str
 ) -> tuple[Optional[str], Optional[str]]:
     """The Objective a new schedule or heartbeat item links to, or why it cannot.
 
@@ -237,7 +236,7 @@ def _objective_to_link(
 
 
 def _named_task_refusal(
-    agent: "UniversalAgent", task_id: str, *, action: str = PRIVATE_UPDATE
+    agent: Any, task_id: str, *, action: str = PRIVATE_UPDATE
 ) -> Optional[str]:
     """Why the active task may not name ``task_id``, or None.
 
@@ -266,7 +265,7 @@ def _named_task_refusal(
     return f"Task {task_id} was not found among this person's tasks."
 
 
-def _task_owner(agent: "UniversalAgent", task_id: str) -> tuple[bool, Optional[str]]:
+def _task_owner(agent: Any, task_id: str) -> tuple[bool, Optional[str]]:
     """Whether the task exists (live here, or archived by any agent of the team), and its person."""
 
     manager = agent.task_manager
@@ -284,7 +283,7 @@ def _task_owner(agent: "UniversalAgent", task_id: str) -> tuple[bool, Optional[s
 
 
 def _link_to_objective(
-    agent: "UniversalAgent",
+    agent: Any,
     kind: Literal["schedule", "heartbeat"],
     objective_id: Optional[str],
     item_id: str,
@@ -334,7 +333,7 @@ def _link_to_objective(
 
 
 def _resolve_heartbeat_source_id(
-    agent: "UniversalAgent", explicit_source_id: str = ""
+    agent: Any, explicit_source_id: str = ""
 ) -> str:
     if explicit_source_id.strip():
         return explicit_source_id.strip()
@@ -360,7 +359,7 @@ def _new_conversation_id() -> str:
     return new_id("conversation_id")
 
 
-def _get_current_task_info(agent: "UniversalAgent"):
+def _get_current_task_info(agent: Any):
     current_task_id = bound_task_id()
     if not current_task_id:
         raise ValueError("No task currently in progress.")
@@ -372,7 +371,7 @@ def _get_current_task_info(agent: "UniversalAgent"):
     return task_info
 
 
-def _schedule_store(agent: "UniversalAgent") -> ScheduleStore:
+def _schedule_store(agent: Any) -> ScheduleStore:
     store = agent.stores.schedule_store
     if store is None:
         raise ValueError("ScheduleStore not initialized on this agent.")

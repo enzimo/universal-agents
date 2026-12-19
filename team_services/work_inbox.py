@@ -52,12 +52,8 @@ from protocol1_durable.durable_outbox import (
     Protocol1DurableOutbox,
     jetstream_for_host,
 )
-from protocol1_durable.durable_receiver import (
-    DeliveryRefused,
-    DurableConsumerSpec,
-    DurableDelivery,
-    Protocol1DurableReceiver,
-)
+from protocol1_durable.durable_receiver import DurableConsumerSpec, Protocol1DurableReceiver
+from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from custom_transport.protocol1.live import LiveHost, utc_now
 from storage.blob_index_repository import AllowedRequestHolderRole
@@ -68,7 +64,7 @@ from team_services.access_requests import TeamAccessRequestService
 from team_services.blobs import BlobService
 from team_services.custody import TeamCustodyService
 from team_services.person_steering import PersonSteeringService
-from team_services.service import OperationFamily
+from storage.protocol1_durable_types import OperationFamily
 
 _LOGGER = logging.getLogger(__name__)
 

@@ -607,7 +607,7 @@ def test_agent_process_path_propagates_transport_tls_from_yaml_and_env(
         named_agent_type_queue_map={},
         **{k: v for k, v in kw.items() if k.startswith("nats_")},
     )
-    adapter = comms._ensure_nats_adapter("team_tls")
+    adapter = comms.ensure_nats_adapter("team_tls")
     assert adapter.config.servers == ["tls://nats.example.test:4222"]
     assert adapter.config.tls_ca_cert_path == ca_path
     assert adapter.config.tls_check_hostname is False
@@ -626,7 +626,7 @@ def test_agent_process_path_propagates_transport_tls_from_yaml_and_env(
         named_agent_type_queue_map={},
         **{k: v for k, v in kw2.items() if k.startswith("nats_")},
     )
-    adapter2 = comms2._ensure_nats_adapter("team_tls")
+    adapter2 = comms2.ensure_nats_adapter("team_tls")
     assert adapter2.config.servers == ["tls://env-nats.example.test:4222"]
     assert adapter2.config.tls_ca_cert_path == ca_path
     assert adapter2.config.tls_check_hostname is True

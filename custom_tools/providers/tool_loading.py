@@ -29,26 +29,25 @@ from strands import tool
 from access_catalog.catalog import mcp_tool_id
 from access_catalog.tool_functions import functions_of_tools, mcp_function_names, mcp_tool_ids
 from custom_messages.contracts.access_v2 import AccessLevel, TargetKind, TargetRefV1
+from ua_kernel.ports.tool_catalog import MCP_LOADS_ON_ITS_OWN
 from ua_kernel.provider_contract import ToolProvider, tool_name
 from custom_tools.runtime_context import get_agent_ref
 from custom_tools.tool_search import document, rank
-from custom_agents.tool_presentation import CALL_TOOL_NAME, on_request_groups, withheld_functions
+from custom_agents.tool_presentation import on_request_groups, withheld_functions
+from ua_kernel.tool_presentation_names import CALL_TOOL_NAME
 
 logger = logging.getLogger(__name__)
 
 MAX_FIND_RESULTS = 25
 STATUS_LOADED = "loaded"
 STATUS_REFUSED = "refused"
+
 # A tool that never waits to be loaded and whose functions the agent has now.
 STATUS_ALREADY_SHOWN = "already_in_your_tool_list"
 # A skill's declared group in the index setups: listed in the tool index and reached with call_tool.
 STATUS_IN_INDEX = "in_your_tool_index"
 # An MCP server the agent may use: its tools load on their own before model calls (custom_agents.mcp_server_tools).
 STATUS_LOADS_ON_ITS_OWN = "loads_on_its_own"
-MCP_LOADS_ON_ITS_OWN = (
-    "MCP server tools load on their own before your next model call while you have access to the server; "
-    "nothing to load. find_tools shows a server's load status when its tools are missing."
-)
 # Marks a refusal for missing access: a skill's note says "not available to you" instead of the request_access call.
 NO_ACCESS_KEY = "no_access"
 # Every installed MCP server's catalog id starts with this (access_catalog.catalog.mcp_tool_id).
@@ -589,7 +588,7 @@ def load_skill_tool_groups(agent: Any, skill_name: str, metadata: Any) -> str:
     """
 
     from custom_agents.access_runtime import runtime_access
-    from custom_agents.tool_loading import declared_skill_tool_ids
+    from ua_kernel.skill_metadata import declared_skill_tool_ids
 
     declared = declared_skill_tool_ids(metadata, skill_name=skill_name)
     if not declared:

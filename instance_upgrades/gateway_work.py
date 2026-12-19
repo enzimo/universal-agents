@@ -2005,7 +2005,7 @@ def _resolve_legacy_global_jetstream_dir(
     """Return ``<bundled_nats_store_dir>/jetstream/$G`` if a pre-0.10 bundled global-account store exists (F2)."""
 
     from runtime_settings.instance_secrets import uses_local_nats_endpoint
-    from docker.nats_service import BUNDLED_NATS_STORE_DIR_ENV, resolve_nats_service_root
+    from ua_kernel.nats_service_config import BUNDLED_NATS_STORE_DIR_ENV, resolve_nats_service_root
 
     store_dir = bundled_nats_store_dir
     if store_dir is None:
@@ -2046,15 +2046,20 @@ async def _wait_for_temporary_legacy_nats_ready(
 ) -> None:
     """Wait until the temporary pre-0.10 NATS drain server logs listening and ready for its own PID (C05, F4)."""
 
-    from docker.nats_service import _LISTENING, _PORT_TAKEN, _READY, _startup_output
+    from ua_kernel.nats_service_config import (
+        NATS_LISTENING_MARKER,
+        NATS_PORT_TAKEN_RE,
+        NATS_READY_MARKER,
+        read_nats_startup_output,
+    )
 
     loop = asyncio.get_running_loop()
     pid = int(getattr(proc, "pid", 0) or 0)
     while True:
         code = proc.poll()
-        output = await asyncio.to_thread(_startup_output, log_path, 0, pid) if log_path.exists() else ""
+        output = await asyncio.to_thread(read_nats_startup_output, log_path, 0, pid) if log_path.exists() else ""
         if code is not None:
-            taken = _PORT_TAKEN.search(output)
+            taken = NATS_PORT_TAKEN_RE.search(output)
             if taken is not None:
                 raise RuntimeError(
                     f"Temporary pre-0.10 NATS drain server exited early (code={code}): "
@@ -2062,7 +2067,7 @@ async def _wait_for_temporary_legacy_nats_ready(
                 )
             detail = await _read_log_tail(log_path)
             raise RuntimeError(f"Temporary pre-0.10 NATS drain server exited early (code={code}): {detail}")
-        if _LISTENING in output and _READY in output and proc.poll() is None:
+        if NATS_LISTENING_MARKER in output and NATS_READY_MARKER in output and proc.poll() is None:
             return
         remaining = deadline - loop.time()
         if remaining <= 0:
@@ -2147,6 +2152,42 @@ async def _connect_temporary_legacy_nats(
             await asyncio.sleep(min(poll_interval_seconds, remaining))
 
 
+def _stop_temporary_nats(
+    process: Any,
+    *,
+    logger: logging.Logger,
+    terminate_seconds: float = 10.0,
+    kill_seconds: float = 5.0,
+) -> None:
+    """Stop and reap the temporary pre-0.10 drain ``nats-server`` started by this module."""
+    import subprocess
+
+    if process.poll() is not None:
+        return
+    logger.info("Stopping temporary pre-0.10 NATS drain server. event=local_nats_stop pid=%s", process.pid)
+    process.terminate()
+    try:
+        process.wait(timeout=terminate_seconds)
+        return
+    except subprocess.TimeoutExpired:
+        logger.warning(
+            "Temporary pre-0.10 NATS drain server did not stop within %g seconds of SIGTERM; killing it. "
+            "event=local_nats_stop_killed pid=%s",
+            terminate_seconds,
+            process.pid,
+        )
+    process.kill()
+    try:
+        process.wait(timeout=kill_seconds)
+    except subprocess.TimeoutExpired:
+        logger.error(
+            "Temporary pre-0.10 NATS drain server did not exit within %g seconds of SIGKILL. "
+            "event=local_nats_stop_unreaped pid=%s",
+            kill_seconds,
+            process.pid,
+        )
+
+
 async def _drain_bundled_legacy_global_account(
     *,
     legacy_g_dir: Path,
@@ -2166,7 +2207,6 @@ async def _drain_bundled_legacy_global_account(
     import tempfile
 
     from custom_transport.protocol1.private_files import write_private_file
-    from docker.nats_service import stop_local_nats
     from env_secrets import PROCESS_NATS, environment_for
 
     streams_dir = legacy_g_dir / "streams"
@@ -2249,7 +2289,7 @@ async def _drain_bundled_legacy_global_account(
                 with contextlib.suppress(Exception):
                     await legacy_nc.close()
             if proc is not None:
-                stop_local_nats(proc, logger=LOGGER)
+                _stop_temporary_nats(proc, logger=LOGGER)
 
     # Remove the retired $G directory only after every legacy message was durably set aside and persisted.
     shutil.rmtree(legacy_g_dir)

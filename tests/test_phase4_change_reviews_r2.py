@@ -64,7 +64,7 @@ from custom_agents.agent_runtime_state import (
 from custom_messages.contracts.task_v1 import TaskSteering
 from custom_messages.enums import ChangeRecordKind, TaskSteeringType
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox
-from protocol1_durable.durable_receiver import DurableDelivery
+from storage.protocol1_durable_types import DurableDelivery
 from storage.access_repository import AccessRepository
 from storage.change_cases import ChangeCaseRecord, ChangeCaseStore
 from storage.change_ledger import (

@@ -51,7 +51,6 @@ from custom_agents.work_ledger import (
     STANDIN_STATE_RESOLVED,
     STANDIN_STATE_SUPERSEDED,
     STANDIN_STATE_UNREACHABLE,
-    LedgerVisibilityScope,
     WorkLedger,
     WorkLedgerChanges,
     WorkLedgerLabelAllocation,
@@ -60,6 +59,7 @@ from custom_agents.work_ledger import (
     derive_standin_state,
     resolve_delegation_deadline,
 )
+from storage.work_ledger_types import LedgerVisibilityScope
 from custom_agents.work_ledger_digest import build_work_ledger_digest
 from custom_agents.work_ledger_effects import (
     FUTURE_STEP_EFFECT_OWNERS,
@@ -90,7 +90,7 @@ from runtime_settings.agents import (
 from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.runtime_state_repository import create_runtime_state_repository
-from team_services.team_view import UNREACHABLE_ROSTER_AVAILABILITIES
+from custom_messages.team_view_keys import UNREACHABLE_ROSTER_AVAILABILITIES
 from team_transfer.sections import upgrade_records
 from team_transfer.settings import SettingsSection
 from tests.task_work_support import TurnHost, bind_task
@@ -1569,20 +1569,16 @@ def test_r2_1_universal_agent_and_strands_team_wire_cutoff_waiting_settings(
 
     from custom_agents import strands_agent as strands_agent_mod
     from custom_agents import strands_team
-    from custom_agents.pending_report_runtime import (
+    from custom_agents.strands_agent import UniversalAgent
+    from runtime_settings.cutoff_waiting_rules import (
         resolve_checkpoint_interval_seconds,
         resolve_cutoff_deadline_action,
         resolve_cutoff_waiting_settings,
-    )
-    from custom_agents.strands_agent import UniversalAgent
-    from custom_agents.subtask_watchdog_runtime import (
-        resolve_cutoff_waiting_settings as watchdog_resolve_settings,
     )
 
     assert "unreachable_overdue_seconds" in UniversalAgent.model_fields
     assert "checkpoint_interval_seconds" in UniversalAgent.model_fields
     assert "cutoff_deadline_action" in UniversalAgent.model_fields
-    assert watchdog_resolve_settings is resolve_cutoff_waiting_settings
 
     cfg = GatewayInstanceConfig.create(
         instance_name="cutoff-r21",

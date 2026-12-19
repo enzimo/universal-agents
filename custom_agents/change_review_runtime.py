@@ -33,19 +33,17 @@ import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from custom_agents.pending_work_runtime import schedule_pending_work
-from custom_agents.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
-from custom_agents.task_human_interaction_blockers import (
+from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
+from runtime_settings.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
+from custom_agents._ports import TASK_HUMAN_BLOCKERS_PORT
+from runtime_settings.task_blocker_rules import (
     CHANGE_REVIEW_DECISION_RESPONSE_KIND,
     blocker_change_review_request_id,
-    clear_human_interaction_blocker,
-    clear_stale_change_review_blocker,
-    get_human_interaction_blocker,
     is_change_review_blocker,
 )
-from custom_agents.task_state_transitions import resume_change_review_wait_from_directive
+from custom_agents._ports import TASK_STATE_TRANSITIONS_PORT
 from custom_messages.contracts.task_v1 import (
     CHANGE_REVIEW_CASE_ID_KEY,
     CHANGE_REVIEW_REQUEST_ID_KEY,
@@ -61,9 +59,6 @@ from custom_messages.enums import (
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.change_cases import ChangeCaseRecord, ChangeCaseStore
 from storage.change_ledger import CaseState
-
-if TYPE_CHECKING:
-    from custom_agents.protocol1_control_work import DecodedAccessDecision
 
 logger = logging.getLogger(__name__)
 
@@ -154,7 +149,7 @@ def decision_response_from_case(case: ChangeCaseRecord) -> dict[str, Any]:
     return response
 
 
-def decision_response_from_wire(decision: DecodedAccessDecision, *, case_id: str) -> dict[str, Any]:
+def decision_response_from_wire(decision: Any, *, case_id: str) -> dict[str, Any]:
     """Build the exact same deterministic interrupt answer from a verified ``access.decision`` frame."""
 
     base: dict[str, Any] = {
@@ -275,7 +270,7 @@ def _already_resumed_change_review(task_info: Any, request_id: str) -> bool:
     return False
 
 
-def is_change_review_decision(agent: Any, decision: DecodedAccessDecision) -> bool:
+def is_change_review_decision(agent: Any, decision: Any) -> bool:
     """Whether ``decision`` belongs to a change review rather than an access request."""
 
     if decision.state in _CHANGE_DECISION_STATES:
@@ -292,7 +287,7 @@ def is_change_review_decision(agent: Any, decision: DecodedAccessDecision) -> bo
         return True
     manager = getattr(agent, "task_manager", None)
     if manager is not None:
-        blocker = get_human_interaction_blocker(manager, decision.task_id)
+        blocker = TASK_HUMAN_BLOCKERS_PORT.require().get_human_interaction_blocker(manager, decision.task_id)
         if is_change_review_blocker(blocker, decision.request_id):
             return True
     store = change_case_store_for_agent(agent)
@@ -310,7 +305,7 @@ def is_change_review_decision(agent: Any, decision: DecodedAccessDecision) -> bo
     return False
 
 
-def _load_case_for_decision(agent: Any, decision: DecodedAccessDecision) -> tuple[ChangeCaseRecord | None, str | None]:
+def _load_case_for_decision(agent: Any, decision: Any) -> tuple[ChangeCaseRecord | None, str | None]:
     """Load and validate a stored ``ChangeCaseRecord`` when the local DB has it.
 
     Returns ``(case, problem)``. When the local store has no row for
@@ -340,7 +335,7 @@ def _load_case_for_decision(agent: Any, decision: DecodedAccessDecision) -> tupl
 
 async def _clear_stale_blocker(agent: Any, task_id: str) -> None:
     manager = agent.task_manager
-    await manager.operations_runtime.run(partial(clear_stale_change_review_blocker, manager), task_id)
+    await manager.operations_runtime.run(partial(TASK_HUMAN_BLOCKERS_PORT.require().clear_stale_change_review_blocker, manager), task_id)
 
 
 async def _resume_live_change_review_interrupt(
@@ -412,7 +407,7 @@ async def _resume_live_change_review_interrupt(
     current_session.pending_recovery_directive = recovery_directive
     agent.turn_execution.pending_interrupt_responses[task_id] = steering
     seen.add(dedupe_key)
-    schedule_pending_work(agent)
+    PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
     logger.info(
         "Staged protocol 1 change-review access.decision for live interrupt resume. "
         "event=change_review_decision_live_resumed request_id=%s case_id=%s task_id=%s status=%s choice=%s agent_id=%s",
@@ -439,7 +434,7 @@ async def _resume_change_review_without_live_turn(
     manager = agent.task_manager
     run = manager.operations_runtime.run
     request_id = str(response.get(CHANGE_REVIEW_REQUEST_ID_KEY) or "")
-    blocker = await run(partial(get_human_interaction_blocker, manager), task_id)
+    blocker = await run(partial(TASK_HUMAN_BLOCKERS_PORT.require().get_human_interaction_blocker, manager), task_id)
     if not is_change_review_blocker(blocker, request_id):
         current_info = task_info if task_info is not None else await run(manager.get_task_info, task_id)
         if (
@@ -447,7 +442,7 @@ async def _resume_change_review_without_live_turn(
             and await run(manager.is_executing_state, current_info.state)
             and not _already_resumed_change_review(current_info, request_id)
         ):
-            from protocol1_durable.durable_receiver import DeferDelivery
+            from storage.protocol1_durable_types import DeferDelivery
 
             logger.info(
                 "Deferring early change-review access.decision while the executing task stages its wait. "
@@ -468,13 +463,13 @@ async def _resume_change_review_without_live_turn(
 
     task_info = await run(manager.get_task_info, task_id)
     if task_info is None or await run(manager.is_terminal_state, task_info.state):
-        await run(partial(clear_human_interaction_blocker, manager), task_id)
+        await run(partial(TASK_HUMAN_BLOCKERS_PORT.require().clear_human_interaction_blocker, manager), task_id)
         return "task_terminal"
 
     directive = None if directive_already_appended else build_change_review_resume_directive(response)
     outcome = await run(
         partial(
-            resume_change_review_wait_from_directive,
+            TASK_STATE_TRANSITIONS_PORT.require().resume_change_review_wait_from_directive,
             manager,
             task_id,
             request_id=request_id,
@@ -492,7 +487,7 @@ async def _resume_change_review_without_live_turn(
         )
     )
     if outcome == "resumed_from_directive":
-        schedule_pending_work(agent)
+        PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
     elif outcome == "no_waiting_task":
         logger.info(
             "No task waits on this change-review decision. "
@@ -506,14 +501,12 @@ async def _resume_change_review_without_live_turn(
 async def handle_change_review_decision(
     agent: Any,
     *,
-    decision: DecodedAccessDecision,
+    decision: Any,
     pending_takeover_from_holder: str | None = None,
 ) -> str:
     """Resume the task waiting on a verified protocol 1 change-review ``access.decision``."""
 
-    from custom_agents.protocol1_control_work import (
-        pending_takeover_from_holder as resolve_pending_takeover_from_holder,
-    )
+    from custom_agents._ports import PROTOCOL1_CONTROL_WORK_PORT
 
     manager = agent.task_manager
     run = manager.operations_runtime.run
@@ -534,10 +527,10 @@ async def handle_change_review_decision(
     pending_holder = (
         pending_takeover_from_holder
         if pending_takeover_from_holder is not None
-        else resolve_pending_takeover_from_holder(agent, task_id, include_adopted=True, task_info=task_info)
+        else PROTOCOL1_CONTROL_WORK_PORT.require().pending_takeover_from_holder(agent, task_id, include_adopted=True, task_info=task_info)
     )
     if task_info is None and pending_holder is not None:
-        from protocol1_durable.durable_receiver import DeferDelivery
+        from storage.protocol1_durable_types import DeferDelivery
 
         logger.info(
             "Deferring change-review access.decision while custody takeover adoption is in flight. "
@@ -550,7 +543,7 @@ async def handle_change_review_decision(
         raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
 
     session, interrupt = _matching_interrupt_session(agent, task_id, decision.request_id)
-    blocker = await run(partial(get_human_interaction_blocker, manager), task_id) if task_info is not None else None
+    blocker = await run(partial(TASK_HUMAN_BLOCKERS_PORT.require().get_human_interaction_blocker, manager), task_id) if task_info is not None else None
     blocker_matches = is_change_review_blocker(blocker, decision.request_id)
 
     if case is not None:
@@ -568,7 +561,7 @@ async def handle_change_review_decision(
                 and await run(manager.is_executing_state, task_info.state)
                 and not _already_resumed_change_review(task_info, decision.request_id)
             ):
-                from protocol1_durable.durable_receiver import DeferDelivery
+                from storage.protocol1_durable_types import DeferDelivery
 
                 raise DeferDelivery(delay_seconds=0.5, reason="change_review_wait_not_staged")
             logger.warning(
@@ -639,9 +632,9 @@ async def resume_live_change_review_interrupt_if_decided(agent: Any, task_id: st
     team_id = str(getattr(agent, "team_id", "") or "")
     if store is None or not team_id:
         return False
-    from custom_agents.access_request_runtime import _task_lock_for
+    from custom_agents._ports import VERIFIED_SENDER_ACCESS_PORT
 
-    async with _task_lock_for(agent, task_id):
+    async with VERIFIED_SENDER_ACCESS_PORT.require().task_lock_for(agent, task_id):
         session = agent.turn_execution.interrupted_turn_sessions.get(task_id)
         if session is None:
             return False
@@ -679,7 +672,7 @@ def _change_review_waits(agent: Any) -> list[tuple[str, str, str]]:
     for info in manager.list_task_infos():
         if manager.is_terminal_state(info.state):
             continue
-        blocker = get_human_interaction_blocker(manager, info.task.task_id)
+        blocker = TASK_HUMAN_BLOCKERS_PORT.require().get_human_interaction_blocker(manager, info.task.task_id)
         if is_change_review_blocker(blocker):
             assert isinstance(blocker, dict)
             rid = blocker_change_review_request_id(blocker)
@@ -692,12 +685,12 @@ def _change_review_waits(agent: Any) -> list[tuple[str, str, str]]:
 def rebind_change_reviews_for_task(agent: Any, task_id: str) -> list[str]:
     """Point open ``asked`` change reviews of ``task_id`` at ``agent.id`` while it holds custody."""
 
-    from custom_agents.task_custody import holds_task_custody
+    from custom_agents._ports import TASK_CUSTODY_PORT
 
     store = change_case_store_for_agent(agent)
     team_id = str(getattr(agent, "team_id", "") or "")
     agent_id = str(getattr(agent, "id", "") or "")
-    if store is None or not team_id or not agent_id or not holds_task_custody(agent, task_id):
+    if store is None or not team_id or not agent_id or not TASK_CUSTODY_PORT.require().holds_task_custody(agent, task_id):
         return []
     moved = store.rebind_reviews_for_task(team_id, task_id, agent_id, now=datetime.now(timezone.utc))
     if moved:
@@ -813,9 +806,9 @@ async def _resume_change_review_if_decided(
     # Bind the waiting blocker's review_request_id unconditionally so a case_id fallback
     # match recovers any stale blocker (F5).
     response[CHANGE_REVIEW_REQUEST_ID_KEY] = review_request_id
-    from custom_agents.access_request_runtime import _task_lock_for
+    from custom_agents._ports import VERIFIED_SENDER_ACCESS_PORT
 
-    async with _task_lock_for(agent, task_id):
+    async with VERIFIED_SENDER_ACCESS_PORT.require().task_lock_for(agent, task_id):
         session, interrupt = _matching_interrupt_session(agent, task_id, review_request_id)
         if session is not None and interrupt is not None:
             logger.warning(
@@ -850,7 +843,6 @@ async def _resume_change_review_if_decided(
 
 
 __all__ = [
-    "CHANGE_REVIEW_DECISION_RESPONSE_KIND",
     "DECIDED_CHANGE_REVIEW_CHECK_SECONDS",
     "build_change_review_resume_directive",
     "change_case_store_for_agent",

@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -36,7 +36,10 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import verify_authority_token
 from custom_messages.wire.kinds import AUTHORITY_TOKEN_MAX_SECONDS
 from custom_messages.wire.models import AuthorityToken
-from docker.launch_headless import build_process_env, prepare_authority_tokens_for_launch
+from docker import launch_headless
+from docker.launch_headless import build_process_env
+from instance_upgrades.registry import default_upgrade_registry
+from ua_kernel.ports.upgrades import UpgradeStepContext
 from instance_upgrades.authority_tokens import (
     MissingLegacyVerifyKeysError,
     SigningIdentities,
@@ -156,6 +159,35 @@ def _make_config(tmp_path: Path, *, team_id: str = TEAM) -> GatewayInstanceConfi
     config.layout.control_dir.mkdir(parents=True, exist_ok=True)
     config.save(root / "instance_config.yaml")
     return config
+
+
+def _run_authority_tokens_step(
+    config: GatewayInstanceConfig,
+    config_path: Path,
+    inherited_env: dict[str, str],
+    *,
+    env_path: Path | None = None,
+    allow_unverifiable: bool = False,
+) -> Callable[[], None] | None:
+    return (
+        default_upgrade_registry()
+        .step_by_id("authority_tokens")
+        .run(
+            UpgradeStepContext(
+                config=config,
+                config_path=config_path,
+                env_path=env_path,
+                inherited_env=inherited_env,
+                cli_entrypoint=launch_headless.resolve_python_entrypoint(
+                    launch_headless.REPO_ROOT / "assistant_cli.py"
+                ),
+                allow_unverifiable=allow_unverifiable,
+                run_child=launch_headless._run_upgrade_child,
+                logger=launch_headless.LOGGER,
+            )
+        )
+        .hook
+    )
 
 
 def _init_09_sqlite(db_path: Path) -> None:
@@ -1636,11 +1668,11 @@ def test_crash_after_commit_or_notice_failure_preserves_pending_report_for_next_
     assert has_pending_authority_token_report(config) is True
     assert config.layout.authority_tokens_pending_report_path.is_file()
 
-    # 2. Next start through prepare_authority_tokens_for_launch (even with old keys still in env)
+    # 2. Next start through the authority_tokens registry step (even with old keys still in env)
     #    delivers the pending report, clears the pending file, writes the marker, and strips old keys.
     monkeypatch.undo()
     retry_env = {"SECURE_TOOL_BROKER_TOKEN": "stb_1", **old_env}
-    hook = prepare_authority_tokens_for_launch(config, config.config_path, retry_env)
+    hook = _run_authority_tokens_step(config, config.config_path, retry_env)
     assert hook is None
     assert "ACCESS_CONTEXT_VERIFY_KEYS" not in retry_env
     assert authority_tokens_upgrade_done(config) is True
@@ -1701,7 +1733,7 @@ def test_launcher_converter_hook_command_env_error_and_offline_allow_unverifiabl
         "SECURE_TOOL_BROKER_TOKEN": "stb_1",
         "ACCESS_GATEWAY_SIGNING_KEY": gw_signer.env_private_value,
     }
-    hook = prepare_authority_tokens_for_launch(config, config.config_path, inherited, allow_unverifiable=True)
+    hook = _run_authority_tokens_step(config, config.config_path, inherited, allow_unverifiable=True)
     assert hook is not None
     assert "ACCESS_GATEWAY_SIGNING_KEY" not in inherited
     with monkeypatch.context() as mp:
@@ -1720,7 +1752,7 @@ def test_launcher_converter_hook_command_env_error_and_offline_allow_unverifiabl
     # 2. Run the REAL subprocess hook with NO keys and allow_unverifiable=True (no NATS running).
     env_no_keys = {k: v for k, v in os.environ.items() if k not in REMOVED_SIGNING_KEY_ENV_VARS}
     env_no_keys["SECURE_TOOL_BROKER_TOKEN"] = "stb_1"
-    real_hook = prepare_authority_tokens_for_launch(
+    real_hook = _run_authority_tokens_step(
         config, config.config_path, env_no_keys, allow_unverifiable=True
     )
     assert real_hook is not None
@@ -1771,7 +1803,7 @@ def test_runtime_process_and_broker_refuse_removed_signing_keys_directly(
     import asyncio
 
     from assistant_cli import _upgrade_authority_tokens
-    from runtime_settings.runtime_config import build_runtime_config_from_instance_config
+    from config_loader import build_runtime_config_from_instance_config
     from runtime_settings.environment import _apply_env_overrides
     from secure_tool_broker.service import run_secure_tool_broker
     from tests.broker_access_support import BROKER_ROOT, open_gate
@@ -1837,7 +1869,7 @@ def test_launcher_first_start_accepts_removed_keys_once_and_refuses_after_marker
         "ACCESS_GATEWAY_SIGNING_KEY": "old-key",
     }
     with caplog.at_level(logging.WARNING, logger="instance_upgrades.authority_tokens"):
-        hook = prepare_authority_tokens_for_launch(empty_09_config, empty_09_config.config_path, empty_env)
+        hook = _run_authority_tokens_step(empty_09_config, empty_09_config.config_path, empty_env)
     assert hook is None
     assert "ACCESS_GATEWAY_SIGNING_KEY" not in empty_env
     assert authority_tokens_upgrade_done(empty_09_config) is True
@@ -1846,7 +1878,7 @@ def test_launcher_first_start_accepts_removed_keys_once_and_refuses_after_marker
 
     # From the next start on (marker present), removed keys are refused immediately.
     with pytest.raises(ValueError, match="ACCESS_GATEWAY_SIGNING_KEY"):
-        prepare_authority_tokens_for_launch(
+        _run_authority_tokens_step(
             empty_09_config,
             empty_09_config.config_path,
             {"ACCESS_GATEWAY_SIGNING_KEY": "old-key"},
@@ -1858,7 +1890,7 @@ def test_launcher_first_start_accepts_removed_keys_once_and_refuses_after_marker
     clean_env: dict[str, str] = {"SECURE_TOOL_BROKER_TOKEN": "stb_1"}
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="instance_upgrades.authority_tokens"):
-        hook = prepare_authority_tokens_for_launch(fresh_config, fresh_cfg_path, clean_env)
+        hook = _run_authority_tokens_step(fresh_config, fresh_cfg_path, clean_env)
     assert hook is None
     assert authority_tokens_upgrade_done(fresh_config) is True
     assert caplog.text == ""
@@ -1899,7 +1931,7 @@ def test_launcher_first_start_accepts_removed_keys_once_and_refuses_after_marker
         "ACCESS_GATEWAY_SIGNING_KEY": gw_signer.env_private_value,
         "ACCESS_CONTEXT_VERIFY_KEYS": json.dumps([gw_signer.verify_entry]),
     }
-    hook = prepare_authority_tokens_for_launch(up_config, up_config.config_path, inherited_env)
+    hook = _run_authority_tokens_step(up_config, up_config.config_path, inherited_env)
     assert hook is not None
     assert "ACCESS_GATEWAY_SIGNING_KEY" not in inherited_env
     assert "ACCESS_CONTEXT_VERIFY_KEYS" not in inherited_env
@@ -3035,7 +3067,7 @@ def test_live_bundle_first_start_converter_hook_and_real_host_certificates(
         monkeypatch.setattr(_sys, "argv", ["launch_headless.py", "--config", str(config.config_path), "--env", str(env_file)])
         monkeypatch.setattr(launch_headless_module, "run_supervised", _verify_and_stop_in_supervised)
 
-        # Real launch_headless.main() runs: prepare_authority_tokens_for_launch ->
+        # Real launch_headless.main() runs: POST_AUTHORITY registry phase (authority_tokens) ->
         # MessageServices(after_authority_ready=hook).start() -> real authority -> real converter ->
         # auto-cleans team.env -> real team-services.
         assert launch_headless_module.main() == 0
@@ -3378,7 +3410,7 @@ def test_cleanup_removed_signing_key_env_file_and_strip_ambient_helpers(
 def test_prepare_authority_tokens_cleans_team_env_only_after_upgrade_completes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A2: prepare_authority_tokens_for_launch cleans team.env immediately on the no-legacy-rows
+    """A2: the authority_tokens registry step cleans team.env immediately on the no-legacy-rows
     path and after the converter hook writes the completion marker on the deferred legacy-rows path,
     but never modifies team.env if conversion fails, exits without writing the marker, or leaves a
     pending report."""
@@ -3401,7 +3433,7 @@ def test_prepare_authority_tokens_cleans_team_env_only_after_upgrade_completes(
         "ACCESS_GATEWAY_SIGNING_KEY_FILE": str(imm_key_file),
     }
     with caplog.at_level(logging.INFO, logger="docker.launch_headless"):
-        hook = prepare_authority_tokens_for_launch(
+        hook = _run_authority_tokens_step(
             imm_config, imm_config.config_path, imm_inherited, env_path=imm_env_file
         )
     assert hook is None
@@ -3446,7 +3478,7 @@ def test_prepare_authority_tokens_cleans_team_env_only_after_upgrade_completes(
         "ACCESS_GATEWAY_SIGNING_KEY": gw_signer.env_private_value,
         "ACCESS_SCHEDULER_SIGNING_KEY_FILE": str(def_key_file),
     }
-    def_hook = prepare_authority_tokens_for_launch(
+    def_hook = _run_authority_tokens_step(
         def_config, def_config.config_path, def_inherited, env_path=def_env_file
     )
     assert def_hook is not None

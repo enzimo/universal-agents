@@ -7,7 +7,7 @@ import subprocess
 import pytest
 
 import custom_agents.skill_repository as skill_repository
-from custom_agents.skill_repository import (
+from access_catalog.skill_manifest import (
     SkillRepositoryError,
     SkillScanRejected,
     SkillSelectionRequired,
@@ -15,10 +15,10 @@ from custom_agents.skill_repository import (
     build_skill_tree_manifest_from_files,
     discover_skill_candidates,
     is_valid_skill_name,
-    scan_skill_with_skillspector,
     select_skill_candidate,
-    validate_github_repository_url,
 )
+from custom_agents.skill_repository import scan_skill_with_skillspector
+from ua_kernel.skill_urls import validate_github_repository_url
 
 
 def _write_skill(root: Path, relative: str, name: str = "example-skill") -> Path:

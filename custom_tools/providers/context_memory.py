@@ -7,18 +7,14 @@ from typing import Any, Dict, Optional
 from strands import tool
 
 from access_control.ownership import PRIVATE_UPDATE
-from custom_agents.after_action_report_knowledge import (
-    KnowledgeLesson,
-    LessonRefused,
-    lesson_problem,
-    save_review_lesson,
-)
+from custom_agents.after_action_report_knowledge import LessonRefused, save_review_lesson
+from access_control.call_arg_rules.knowledge_aar import KnowledgeLesson, lesson_problem
 from custom_agents.conversation_attachments import INVENTORY_LIMIT
 from custom_agents.conversation_compaction.synopsis import build_manual_epoch_summary_json
-from custom_agents.output_retention import SavedOutputRetention, with_deleted_outputs_marked
+from custom_agents.saved_output_retention import SavedOutputRetention, with_deleted_outputs_marked
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.enums import AfterActionReportReviewStatus
-from custom_tools.call_arg_rules import (
+from access_control.call_arg_rules.knowledge_aar import (
     lookup_pending_aar_review_for_lesson,
     parse_after_action_report_review_status,
 )

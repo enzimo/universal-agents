@@ -45,7 +45,7 @@ from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapsho
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from protocol1_durable.durable_receiver import DurableDelivery
+from storage.protocol1_durable_types import DurableDelivery
 from storage.config import (
     PostgresStorageSettings,
     SqliteStorageSettings,

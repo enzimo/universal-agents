@@ -92,8 +92,6 @@ from custom_agents.agent_runtime_state import (
     AgentWorkerPoolState,
 )
 from custom_agents.conversation_store import ConversationStore
-from custom_agents.delegated_work_runtime import register_expired_delegation_hook
-from custom_agents.pool_intake import register_pool_ready_hook
 from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
 from custom_agents.protocol1_delegation import (
     DecodedAgentTaskQuestion,
@@ -109,11 +107,7 @@ from custom_agents.protocol1_work import (
     create_agent_protocol1_work_bridge,
 )
 from custom_agents.task_manager import TaskManager, admit_task_with_replay
-from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
 from custom_agents.task_operation_runtime import TaskOperationRuntime
-from custom_agents.worker_handback_runtime import (
-    register_confirmation_timeout_handback_hook,
-)
 from custom_agents.worker_pool_controller import WorkerPoolController
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_messages.contracts.delivery_v1 import UserNotification
@@ -169,7 +163,8 @@ from storage.protocol1_replay_ledger import (
 from storage.team_custody_repository import TeamCustodyRepository
 from team_services.custody import TeamCustodyService
 from team_services.sessions import SESSION_LIFETIME, session_key
-from team_services.team_view import TeamViewTaskWriter, team_view_task_key
+from team_services.team_view import TeamViewTaskWriter
+from custom_messages.team_view_keys import team_view_task_key
 from team_services.work_inbox import TeamWorkInbox
 from tests.gateway_test_support import SimpleIdGen
 from tests.test_live_message_contract import (
@@ -1840,10 +1835,6 @@ async def test_live_operator_confirmation_timeout_not_started_handback(
     emits task.handback(disposition='not_started', no custody_token), team_services moves custody to handed_back
     and clears UA1_TEAM_VIEW holder, and the lead redispatches a fresh task.request to UA1_POOL_WORK."""
 
-    register_expired_delegation_hook()
-    register_pool_root_finalizer_hook()
-    register_confirmation_timeout_handback_hook()
-    register_pool_ready_hook()
 
     now = utc_now()
     trust_env = _issue_live_trust(tmp_path, now)

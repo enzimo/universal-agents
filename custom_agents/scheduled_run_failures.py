@@ -43,12 +43,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from access_control.authority_verifier import IdentityRejected
+from ua_kernel.ports.identity import IdentityRejected
 from access_control.task_identity import ReportedScheduleRun, reported_schedule_run
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.schedule_store import is_finishing
 from custom_agents.stuck_tasks import request_chat_route
-from custom_agents.stuck_work import ChatRoute, Recovery, StuckFinding, StuckMessage, report_stuck_work
+from custom_agents.stuck_work import report_stuck_work
+from storage.stuck_work_types import ChatRoute, Recovery, StuckFinding, StuckMessage
 from custom_agents.task_context_runtime import context_verifier
 from storage.scheduled_run_problems import ScheduledRunProblems, ScheduledRunProblemV1, ScheduledRunRecordV1
 from storage.stuck_work_repository import (

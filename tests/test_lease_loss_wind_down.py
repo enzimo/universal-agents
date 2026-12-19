@@ -12,7 +12,7 @@ import pytest
 
 import custom_agents.lease_loss_wind_down as wind_down
 from custom_agents import paused_wait_resume
-from custom_agents import timed_waits as timed_waits_rules
+from runtime_settings import timed_wait_rules as timed_waits_rules
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
     AgentProtocol1Collaborators,
@@ -25,14 +25,13 @@ from custom_agents.control_runtime import (
 )
 from custom_agents.protocol1_delegation import DecodedTaskHandback
 from custom_agents.task_human_interaction_blockers import (
-    answer_held,
     get_human_interaction_blocker,
-    is_timed_wait_blocker,
     mark_answer_held,
     record_human_interaction_blocker,
 )
+from runtime_settings.task_blocker_rules import answer_held, is_timed_wait_blocker
 from custom_agents.task_manager import TaskManager
-from custom_agents.timed_waits import WAIT_TOOL_NAME, timed_wait_record
+from runtime_settings.timed_wait_rules import WAIT_TOOL_NAME, timed_wait_record
 from custom_agents.worker_handback_runtime import handle_protocol1_task_handback
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import (
@@ -48,7 +47,7 @@ from custom_messages.contracts.worker_handback_v1 import (
     parse_handback_wire_reason,
 )
 from custom_messages.enums import MessageMetaType, ProgressState
-from protocol1_durable.durable_receiver import DeliveryRefused
+from storage.protocol1_durable_types import DeliveryRefused
 from storage.config import resolve_storage_settings
 from storage.worker_handback_repository import WorkerHandbackRepository
 from tests.task_work_support import TurnHost, register_turn, set_agent_ref
@@ -414,12 +413,14 @@ def test_winding_down_tells_the_agents_record_at_once() -> None:
         runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     agent.report_record_state = lambda: reported.append(agent_record_state(agent))
-    original = wind_down.start_owned_task
-    wind_down.start_owned_task = lambda *args, **kwargs: None
+    from custom_agents import pending_work_runtime
+
+    original = pending_work_runtime.start_owned_task
+    pending_work_runtime.start_owned_task = lambda *args, **kwargs: None
     try:
         wind_down.start_lease_loss_wind_down(agent, reason="stale_launch_lease")
     finally:
-        wind_down.start_owned_task = original
+        pending_work_runtime.start_owned_task = original
     assert reported == [("busy", False)]
 
 

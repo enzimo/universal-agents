@@ -139,13 +139,8 @@ from custom_transport.protocol1.host_runtime import HOST_COMPONENTS_MAX, Message
 from custom_messages.wire.ids import AGENT_TYPE
 from custom_transport.protocol1.joining import AGENT_TYPE_PATTERN, HostProfile
 from custom_transport.protocol1.live import RequestRefused, ServiceUnavailable, Unsupported
-from custom_agents.agent_requests import (
-    AgentUnreachable,
-    AskBlocked,
-    SessionlessAgent,
-    draw_launch_agent_id as draw_launch_agent_id,
-    process_host,
-)
+from custom_agents.agent_requests import draw_launch_agent_id as draw_launch_agent_id, process_host
+from ua_kernel.agent_request_errors import AgentUnreachable, AskBlocked, SessionlessAgent
 from custom_transport.protocol1.team_agents import TeamAgents
 from release_version import release_version
 from ua_kernel.agent_roles import Protocol1Collaborators
@@ -595,12 +590,9 @@ class AgentProcessHost:
         """Return this host's single shared ``Protocol1DurableOutbox`` (thread-safe, F7 / F14)."""
 
         from custom_agents.agent_requests import host_loop_runner
-        from custom_agents.tool_setup_run_runtime import register_outbox_expiry_hook
         from protocol1_durable.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
         from custom_transport.protocol1.identity import HostIdentity
         from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-
-        register_outbox_expiry_hook()
 
         with self._work_outbox_lock:
             if on_expired is not None and self._work_outbox_on_expired is None:
@@ -1177,9 +1169,11 @@ class AgentProcessHost:
             tracker.on_change(self._wake_partitions)
             self._spawn(lambda: tracker.run(stop), "partition_watch")
             self._spawn(lambda: self._partition_coordinator(stop), "partition_coordinator")
-            from custom_agents.team_view_reader import TeamViewReader
+            from custom_agents._ports import TEAM_VIEW_READER_FACTORY_PORT
 
-            reader = self.team_view_reader = TeamViewReader(self.team, logger=self.logger)
+            reader = self.team_view_reader = TEAM_VIEW_READER_FACTORY_PORT.require().create_team_view_reader(
+                self.team, logger=self.logger
+            )
             self._spawn(lambda: reader.run(self.host, stop), "team_view_reader")
         self._spawn(lambda: team_agents.run(stop), "team_view")
         self._spawn(self._serve_events, "team_events")
@@ -3695,7 +3689,7 @@ async def _first_of(*events: asyncio.Event) -> None:
 def agent_definition_sha256(agent: _HostDefinitionAgent) -> str:
     """The agent's definition digest for its placement: the launch digest of its type's definition."""
 
-    from custom_agents.schedule_definition_identity import launch_definition_digest
+    from runtime_settings.schedule_definition_rules import launch_definition_digest
 
     runtime = agent.protocol1.local_team_runtime
     definition = runtime.resolve_definition(agent.named_agent_type) if runtime is not None else None
@@ -3974,38 +3968,14 @@ def attach_agent(agent: Any, adapter: Any) -> None:
     try:
         work_bridge = agent.protocol1.work_bridge
         if work_bridge is None and getattr(agent, "task_manager", None) is not None and getattr(agent, "deferred_inbox", None) is not None:
-            from custom_agents.access_request_runtime import register_protocol1_access_decision_hook
             from custom_agents.contract_drain_state import is_contract_draining
-            from custom_agents.delegated_work_runtime import register_expired_delegation_hook
-            from custom_agents.control_runtime import register_protocol1_stop_executor_hook
-            from custom_agents.pending_work_runtime import schedule_pending_work
-            from custom_agents.pool_intake import mailbox_has_room, register_pool_ready_hook
+            from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
+            from custom_agents.pool_intake import mailbox_has_room
             from custom_agents.protocol1_work import (
                 build_agent_protocol1_work_bridge,
                 default_reply_edge_for_team,
                 dispatch_protocol1_outbound,
             )
-            from custom_agents.runtime_recovery import (
-                register_post_adoption_hooks,
-                register_protocol1_recovery_hooks,
-            )
-            from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
-            from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
-            from custom_agents.tool_setup_run_runtime import register_outbox_expiry_hook
-            from custom_agents.worker_handback_runtime import (
-                register_confirmation_timeout_handback_hook,
-            )
-
-            register_protocol1_access_decision_hook()
-            register_protocol1_stop_executor_hook()
-            register_protocol1_steering_hooks()
-            register_protocol1_recovery_hooks()
-            register_post_adoption_hooks(report_restored_work=report_restored_work)
-            register_outbox_expiry_hook()
-            register_expired_delegation_hook()
-            register_pool_root_finalizer_hook()
-            register_confirmation_timeout_handback_hook()
-            register_pool_ready_hook()
 
             from custom_agents.lease_loss_wind_down import is_winding_down
 
@@ -4019,7 +3989,7 @@ def attach_agent(agent: Any, adapter: Any) -> None:
                         and not is_winding_down(agent)
                         and mailbox_has_room(agent)
                     ),
-                    on_admitted=lambda: schedule_pending_work(agent),
+                    on_admitted=lambda: PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent),
                     gone_agent_ids=gone_ids if getattr(agent, "is_team_lead", False) else (),
                     on_stopped=getattr(adapter, "record_stopped_receiver", None),
                     on_started=getattr(adapter, "clear_stopped_receiver", None),

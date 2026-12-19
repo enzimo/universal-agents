@@ -58,12 +58,10 @@ from custom_agents.agent_runtime_state import (
     AgentTurnExecutionState,
     AgentWorkerPoolState,
 )
-from custom_agents.protocol1_control_work import (
+from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
+from runtime_settings.requester_waits import (
     STEERING_HOLD_APPLIED_EVENT,
     STEERING_RELEASE_APPLIED_EVENT,
-    DecodedTaskSteer,
-    apply_protocol1_task_steer,
-    register_task_steering_hooks,
 )
 from custom_agents.protocol1_work import AgentProtocol1WorkBridge
 from custom_agents.runtime_recovery import _transition_recovered_tasks
@@ -84,22 +82,19 @@ from custom_agents.task_steering_runtime import (
     RuntimeSteeringPlugin,
     _discard_task_steering_memory,
     consume_pending_proactive_guidance_message,
-    register_protocol1_steering_hooks,
 )
-from custom_agents.thread_records import (
-    DEFAULT_THREAD_TOPOLOGY,
-    TaskThreadRecordRow,
-    ThreadRecordChanges,
-)
+from storage.thread_record_sql import TaskThreadRecordRow
+from storage.thread_records import DEFAULT_THREAD_TOPOLOGY
+from storage.thread_record_sql import ThreadRecordChanges
 from custom_agents.worker_steering_hold import (
-    HOLD_ENDED_WITHOUT_WORD_NOTE,
-    STEERING_HOLD_TIMED_OUT_LOCALLY_EVENT,
     WorkerHoldRegistry,
     WorkerSteeringHoldPlugin,
     attach_hold_registry_to_task_manager,
     get_worker_hold_registry,
     wait_for_steering_hold_before_commit,
 )
+from runtime_settings.requester_waits import STEERING_HOLD_TIMED_OUT_LOCALLY_EVENT
+from ua_kernel.agent_constants import HOLD_ENDED_WITHOUT_WORD_NOTE
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     GrantLifetime,
@@ -499,7 +494,6 @@ async def test_a3_hold_during_active_model_call_emits_only_immediate_then_pauses
         effects=TurnRuntimeEffects(**_bind_async(TurnRuntimeEffects, effects)),
     )
 
-    register_protocol1_steering_hooks()
     turn_task = asyncio.create_task(
         executor.process_llm_interaction(sub_info.task, sub_info.header, sub_info.meta)
     )
@@ -698,7 +692,6 @@ async def test_a3_in_flight_tool_finishes_and_outward_tool_held_before_access_ho
         registry.mark_turn_active("sub_cedar")
 
         dummy_strands: Any = SimpleNamespace()
-        register_protocol1_steering_hooks()
         with task_work("sub_cedar"):
             # 1. Start an in-flight local read tool (file_read).
             read_ev = BeforeToolCallEvent(
@@ -807,7 +800,6 @@ async def test_a3_cg1_refresh_and_c27_stale_refresh_hold_rejected_in_memory_and_
     sub_info = _make_subtask_info("sub_c27")
     worker, bridge, _tm = _make_worker_agent({"sub_c27": sub_info}, clock=clock)
     registry = attach_hold_registry_to_task_manager(worker)
-    register_protocol1_steering_hooks()
 
     # Direct registry probe from C27: apply_hold(P) -> clear_hold(P) -> apply_hold(P, new steer_id).
     probe_reg = WorkerHoldRegistry(clock=clock)
@@ -982,7 +974,6 @@ async def test_a3_local_timeout_wakes_queued_task_records_note_and_holds_outward
     worker, _bridge, tm = _make_worker_agent({"sub_to": sub_info})
     worker.steering_hold_margin_seconds = 1
     attach_hold_registry_to_task_manager(worker)
-    register_protocol1_steering_hooks()
 
     now = datetime.now(timezone.utc)
     # Apply a very short real-time hold (0.05s + 0.05s = ~0.1s via explicit deadline after hold)
@@ -1115,7 +1106,6 @@ async def test_a3_worker_restart_recovery_rebuilds_holds_and_c28_terminalization
         ),
     ]
     worker, _bridge, tm = _make_worker_agent({"sub_rec": sub_info})
-    register_protocol1_steering_hooks()
 
     await _transition_recovered_tasks(worker, task_ids=["sub_rec"])
 
@@ -1193,19 +1183,21 @@ async def test_a3_c02_mid_turn_off_and_waiting_question_not_answered_by_person_s
         person_hook_called.append(decoded.steer_id)
         return "answer_taken"
 
+    from custom_agents._ports import PROTOCOL1_TASK_STEERING_PORT
     from custom_agents.task_steering_runtime import (
-        _record_guidance_history,
-        _saved_proactive_guidance,
         mid_turn_steering_enabled,
+        record_guidance_history,
+        saved_proactive_guidance,
     )
 
-    register_task_steering_hooks(
-        record_guidance_history=_record_guidance_history,
-        saved_proactive_guidance=_saved_proactive_guidance,
-        mid_turn_steering_enabled=mid_turn_steering_enabled,
-        person_guidance=_spy_person_guidance,
-    )
-    try:
+    with PROTOCOL1_TASK_STEERING_PORT.override(
+        SimpleNamespace(
+            record_guidance_history=record_guidance_history,
+            saved_proactive_guidance=saved_proactive_guidance,
+            mid_turn_steering_enabled=mid_turn_steering_enabled,
+            apply_person_task_steer=_spy_person_guidance,
+        )  # type: ignore[arg-type]
+    ):
         now = datetime.now(timezone.utc)
         await apply_protocol1_task_steer(
             worker,
@@ -1267,8 +1259,6 @@ async def test_a3_c02_mid_turn_off_and_waiting_question_not_answered_by_person_s
             await hooks.invoke_callbacks_async(ev)
             assert ev.cancel_tool
             assert "Actually drop EMEA from this table." in str(ev.cancel_tool)
-    finally:
-        register_protocol1_steering_hooks()
 
 
 @pytest.mark.asyncio
@@ -1469,7 +1459,7 @@ async def test_a3_steering_seen_progress_receipt_updates_team_services_and_emits
     )
 
     # Team services ingests the verified task.progress copy through TeamCustodyService -> emits ledger.fact(steering_seen)!
-    from protocol1_durable.durable_receiver import DurableDelivery
+    from storage.protocol1_durable_types import DurableDelivery
 
     stack["js"].published.clear()
     await stack["custody"].handle_task_progress_copy(
@@ -1530,7 +1520,6 @@ async def test_a3_c29_stop_during_commit_hold_cancels_without_committing_and_c30
     from custom_agents.worker_steering_hold import mark_turn_ended_and_flush_safe_point
 
     monkeypatch.setattr("custom_agents.pending_work_runtime.schedule_pending_work", lambda _a: None)
-    register_protocol1_steering_hooks()
 
     def _build_executor(
         worker: Any,
@@ -2080,7 +2069,7 @@ async def test_c38_slow_unwinding_turn_past_stop_grace_keeps_stop_reason_and_nev
         Protocol1ControlCoordinator,
     )
     from custom_agents.task_manager import TaskManager
-    from custom_agents.turn_registry import TaskWork
+    from ua_kernel.ports.turn_context import TaskWork
     from custom_tools.tool_stop import ToolStop
     from custom_transport.protocol1.host_runtime import TEAM_SERVICES_ROLE
 

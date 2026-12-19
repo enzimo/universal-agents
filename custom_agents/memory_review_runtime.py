@@ -29,7 +29,7 @@ from typing import Any, Optional
 
 from access_control.ownership import PRIVATE_READ, RESOURCE_CONVERSATION, private_access
 from custom_agents.memory_plugins.base import ReviewJobRef
-from custom_agents.memory_plugins.config import (
+from runtime_settings.memory_config import (
     bank_agent_write_tools_enabled,
     bank_automatic_creation_enabled,
     fact_summary_min_chars,

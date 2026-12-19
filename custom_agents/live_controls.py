@@ -178,10 +178,10 @@ async def agent_status(agent: Any, verified: VerifiedFrame) -> dict[str, Any]:
     full = body.level == "full"
     if full and not _from_lead(verified):
         return {"outcome": "not_allowed", "message": "Only the team lead reads an agent's full status."}
-    from custom_agents.skill_catalog_runtime import repair_agent_skill_catalog
+    from custom_agents._ports import SKILL_CATALOG_RUNTIME_PORT
 
     # As the status request did: a skill change this agent missed is picked up before it answers.
-    await repair_agent_skill_catalog(agent, reason="agent_status_request")
+    await SKILL_CATALOG_RUNTIME_PORT.require().repair_agent_skill_catalog(agent, reason="agent_status_request")
     return await status_reply_async(agent, full=full)
 
 
@@ -275,7 +275,7 @@ def _may_probe_task(agent: Any, verified: VerifiedFrame, task_id: str, task_info
     """
 
     from custom_agents.protocol1_routing import check_task_probe_topology
-    from custom_agents.thread_records import DEFAULT_THREAD_TOPOLOGY
+    from storage.thread_records import DEFAULT_THREAD_TOPOLOGY
 
     if verified.session is None:
         return verified.certificate is not None and _TEAM_SERVICES_ROLE in verified.certificate.roles
@@ -325,7 +325,7 @@ async def skills_changed(agent: Any, verified: VerifiedFrame) -> dict[str, Any]:
     Only the team lead's own session sends it; other agents of the lead's process may not.
     """
 
-    from custom_agents.skill_catalog_runtime import apply_managed_skill_catalog_change
+    from custom_agents._ports import SKILL_CATALOG_RUNTIME_PORT
     from custom_messages.skill_catalog import ManagedSkillCatalogChangedV1
 
     body = verified.require_body((SkillsChangedBodyInstall, SkillsChangedBodyUninstall))
@@ -338,7 +338,7 @@ async def skills_changed(agent: Any, verified: VerifiedFrame) -> dict[str, Any]:
         operation=body.operation, change_id=body.change_id, skill_name=body.skill_name,
         installed_tree_sha256=body.installed_tree_sha256,
     )
-    await apply_managed_skill_catalog_change(agent, notification)
+    await SKILL_CATALOG_RUNTIME_PORT.require().apply_managed_skill_catalog_change(agent, notification)
     return {}
 
 

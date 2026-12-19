@@ -2118,14 +2118,15 @@ def test_c40_outbound_routes_real_gateway_queue_preserves_reply_edge_and_routes_
     from unittest.mock import AsyncMock
 
     from custom_agents.delegation_wake import _progress_envelope
-    from custom_agents.message_routing import requester_bound_primary_route
+    from runtime_settings.message_routing import requester_bound_primary_route
     from custom_agents.protocol1_work import (
         _is_gateway_outbound_route,
         dispatch_gateway_protocol1_outbound,
         send_agent_outbound,
     )
     from custom_agents.scheduled_runtime import _notify_user_of_coalesced_scheduled_fire
-    from custom_agents.stuck_work import ChatRoute, StuckMessage, send_chat_notice
+    from custom_agents.stuck_work import send_chat_notice
+    from storage.stuck_work_types import ChatRoute, StuckMessage
     from custom_agents.task_queue_notifications import _send_warning
     from custom_messages.contracts.credentials_v1 import (
         SecureCredentialCollectionRequest,
@@ -2345,7 +2346,7 @@ async def test_c41_parallel_thread_starts_while_main_lane_busy_full_queue_and_an
 
     from unittest.mock import AsyncMock
 
-    from custom_agents.execution_lanes import MAIN_LANE, lane_for_task
+    from runtime_hosting.execution_lanes import MAIN_LANE, lane_for_task
     from custom_agents.pending_work_runtime import (
         close_pending_work,
         schedule_pending_work,
@@ -2360,7 +2361,7 @@ async def test_c41_parallel_thread_starts_while_main_lane_busy_full_queue_and_an
     )
     from custom_messages.wire.models import AuthorityToken, Frame
     from protocol1_durable.durable_outbox import sign_durable_frame
-    from protocol1_durable.durable_receiver import DurableDelivery
+    from storage.protocol1_durable_types import DurableDelivery
     from tests.broker_access_support import broker_gateway_identity, signed_task_token
     from tests.change_approval_support import use_signed_contexts
     from tests.test_task_admission_feedback import _protocol1_task_request_delivery
@@ -2891,7 +2892,7 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
     from custom_messages.wire.authority_bindings import AuthorityTokenRecord
     from custom_messages.wire.frame import Receiver, verify_frame
     from custom_transport.protocol1.authority_tokens import root_task_token
-    from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
+    from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
     from storage.access_repository import AccessRepository
     from storage.config import SqliteStorageSettings, StorageSettings
     from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
@@ -4008,7 +4009,7 @@ async def test_agent_protocol1_bridge_dispatches_access_decision_and_threads_tak
     on the agent loop, threads taken_over_from_agent_id (C01), and records replay."""
 
     from custom_agents.protocol1_control_work import DecodedAccessDecision
-    from protocol1_durable.durable_receiver import DurableDelivery
+    from storage.protocol1_durable_types import DurableDelivery
     from tests import message_contract_support as contract_fixtures
     from tests.test_protocol1_trust_kernel import example_identity
 

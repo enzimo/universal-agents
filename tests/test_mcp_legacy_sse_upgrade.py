@@ -17,14 +17,13 @@ from instance_upgrades.mcp_legacy_sse_cleanup import (
     retire_legacy_sse_mcp_records_for_launch,
 )
 from mcp_control.registry import (
-    MCPConnectionLifecycle,
     MCPConnectionStore,
-    MCPConnectionTransport,
     reconcile_instance_mcp_connections,
     resolve_mcp_connection_paths,
 )
 from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.access_repository import AccessRepository
+from ua_kernel.mcp_contracts import MCPConnectionLifecycle, MCPConnectionTransport
 
 
 TEAM = "team_mcp_upgrade"

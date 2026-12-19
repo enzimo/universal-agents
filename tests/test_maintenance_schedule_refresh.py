@@ -425,7 +425,7 @@ def test_a_refresh_keeps_pause_disable_cadence_and_next_fire_time(world, how) ->
 
 def test_maintenance_schedules_retry_after_transient_team_services_outage(world) -> None:
     """C30: maintenance installs skipped while svc.team is down are queued and retried on the background loop."""
-    from assistant_gateway.application.team_commands import TeamServicesUnavailable
+    from ua_kernel.team_services_errors import TeamServicesUnavailable
 
     gateway = _gateway(
         world.identity,

@@ -63,7 +63,7 @@ def _protocol1_task_request_delivery(
     )
     from custom_messages.wire.models import AuthorityToken, Frame
     from protocol1_durable.durable_outbox import sign_durable_frame
-    from protocol1_durable.durable_receiver import DurableDelivery
+    from storage.protocol1_durable_types import DurableDelivery
     from storage.protocol1_replay_ledger import ReplayAdmission
     from tests.broker_access_support import broker_gateway_identity
 
@@ -312,7 +312,7 @@ async def test_decision_52_admission_refuses_token_already_expired_at_stored_at(
     stored_at = now - timedelta(minutes=1)
 
     from access_control.ownership import request_context_id
-    from protocol1_durable.durable_receiver import DeliveryRefused
+    from storage.protocol1_durable_types import DeliveryRefused
 
     task_id = "task_d52_expired_at_store"
     token_dict = root_task_token(

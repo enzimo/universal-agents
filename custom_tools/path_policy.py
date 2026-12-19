@@ -32,22 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from access_control.folders import DataFolder
-from custom_tools.path_rules import (
-    DATA_FOLDER_READ_ONLY,
-    PERSON_WORKSPACE_DENIED,
-    PROTECTED_RUNTIME_CONTROL_DENIED,
-    SENSITIVE_PATH_DENIED,
-    TEAM_SKILL_READ_ONLY,
-    WORKSPACE_PATH_DENIED,
-    DataFoldersProvider,
-    PathPolicyError,
-    contains_protected_runtime_control_reference_in_scope,
-    data_folder_of_in_folders,
-    ensure_allowed_path_in_scope,
-    in_other_persons_folder,
-    lazy_data_folders,
-    protected_runtime_control_kind_in_scope,
-)
+from custom_tools.path_rules import DATA_FOLDER_READ_ONLY, PERSON_WORKSPACE_DENIED, PROTECTED_RUNTIME_CONTROL_DENIED, SENSITIVE_PATH_DENIED, TEAM_SKILL_READ_ONLY, WORKSPACE_PATH_DENIED, DataFoldersProvider, contains_protected_runtime_control_reference_in_scope, data_folder_of_in_folders, ensure_allowed_path_in_scope, in_other_persons_folder, lazy_data_folders, protected_runtime_control_kind_in_scope
 from custom_tools.workspace_scope import (
     configured_data_folders,
     current_instance_layout,
@@ -142,7 +127,6 @@ __all__ = [
     "DATA_FOLDER_READ_ONLY",
     "PERSON_WORKSPACE_DENIED",
     "PROTECTED_RUNTIME_CONTROL_DENIED",
-    "PathPolicyError",
     "SENSITIVE_PATH_DENIED",
     "TEAM_SKILL_READ_ONLY",
     "WORKSPACE_PATH_DENIED",

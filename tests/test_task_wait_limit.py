@@ -1,4 +1,4 @@
-"""A task that keeps waiting is stopped at MAX_WAITS_PER_TASK (custom_agents.task_wait_limit).
+"""A task that keeps waiting is stopped at MAX_WAITS_PER_TASK (ua_kernel.task_wait_limit).
 
 Real TaskManager notes; the turn executor's check and the failed-turn path are
 exercised directly, with the transport captured.
@@ -29,7 +29,7 @@ from custom_agents.structured_llm_messages import (
 )
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_operation_runtime import TaskOperationRuntime
-from custom_agents.task_wait_limit import (
+from ua_kernel.task_wait_limit import (
     TaskWaitLimitReached,
 )
 from custom_agents.turn_work_notes import ENDED_BY_OPEN, ENDED_BY_WAIT, note_details

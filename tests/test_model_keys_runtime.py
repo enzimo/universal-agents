@@ -20,14 +20,13 @@ import pytest
 from custom_agents.model_keys import (
     BROKER_WAIT_SECONDS,
     RECHECK_SECONDS,
-    BrokerUnreachable,
     CallKeyedClientArgs,
-    ModelKeyRejectedError,
     ModelKeys,
     ModelKeyUnavailableError,
     bind_model_keys,
 )
-from custom_agents.provider_error_runtime import is_provider_failover_eligible_error, is_provider_key_rejected_error
+from custom_messages.contracts.model_key_errors import BrokerUnreachable, ModelKeyRejectedError
+from ua_kernel.provider_errors import classify_provider_error
 from custom_agents.turn_failure_runtime import task_runtime_error_message
 from custom_messages.contracts.model_keys_v1 import (
     ConnectionPurposeV1,
@@ -220,10 +219,10 @@ def test_a_client_argument_read_outside_a_bound_call_fails_loudly() -> None:
 
 
 def test_a_key_rejection_is_classified_and_never_fails_over() -> None:
-    assert is_provider_key_rejected_error(AuthenticationError("x"))
-    assert is_provider_key_rejected_error(RuntimeError("Error: API key not valid. Please pass a valid API key."))
-    assert not is_provider_key_rejected_error(RuntimeError("HTTP 403: this model is not allowed"))
-    assert not is_provider_failover_eligible_error(AuthenticationError("Incorrect API key provided"))
+    assert classify_provider_error(AuthenticationError("x")).key_rejected
+    assert classify_provider_error(RuntimeError("Error: API key not valid. Please pass a valid API key.")).key_rejected
+    assert not classify_provider_error(RuntimeError("HTTP 403: this model is not allowed")).key_rejected
+    assert not classify_provider_error(AuthenticationError("Incorrect API key provided")).failover_eligible
 
 
 ALICE = {"canonical_user_id": "alice", "task_context": {"signed": "by the gateway"}}

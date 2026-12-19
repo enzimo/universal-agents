@@ -271,10 +271,10 @@ def record_manager_usage(agent: Any, *, now: datetime | None = None) -> int | No
     """Measure every active person's and the team's manager-side data, and reconcile knowledge milestones."""
 
     from custom_agents.task_context_runtime import people_directory
-    from custom_tools.workspace_scope import current_instance_layout
+    from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
     stamp = now or datetime.now(timezone.utc)
-    layout = current_instance_layout(agent)
+    layout = WORKSPACE_SCOPE_PORT.require().current_instance_layout(agent)
     conversations: ConversationRecords | None = agent.stores.conversation_store
     task_manager = getattr(agent, "task_manager", None)
     tasks: TaskRecords | None = getattr(task_manager, "task_archive_repository", None)

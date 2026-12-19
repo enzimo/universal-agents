@@ -48,7 +48,7 @@ from assistant_gateway.inbound_attachments import (
     resolve_inbound_attachment_cache_dir,
 )
 from assistant_gateway.store import GatewayStateStore
-from mcp_control.hosting import HostedMCPStartError
+from custom_messages.contracts.mcp_hosting_v1 import HostedMCPStartError
 from assistant_gateway.runtime_ports import (
     OwnershipPrivateResourceAuthorizer,
     SystemGatewayIdentitySecrets,

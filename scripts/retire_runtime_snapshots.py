@@ -17,7 +17,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from dotenv import load_dotenv
 
-from runtime_settings.runtime_config import load_runtime_config_file
+from config_loader import load_runtime_config_file
 from config_loader import resolve_agent_type_settings
 from default_values import AGENT_DEFAULTS
 from env_secrets import materialize_secret_file_envs
@@ -34,7 +34,14 @@ from storage.runtime_snapshot_maintenance import (
 LOGGER = logging.getLogger("retire_runtime_snapshots")
 
 
+def _prepare_operator_script_process() -> None:
+    from runtime_wiring import wire_operator_script_ports
+
+    wire_operator_script_ports()
+
+
 def main() -> int:
+    _prepare_operator_script_process()
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument(

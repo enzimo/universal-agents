@@ -162,8 +162,8 @@ from runtime_settings.security import (
     reject_removed_tool_credential_env_vars,
 )
 from runtime_settings.transport import reject_removed_nats_auth_env_vars
-from mcp_control.hosting import HOSTED_MCP_START_FAILED_STATUS, HostedMCPStartError
-from secure_tool_broker.mcp_config import BrokerMCPConfig
+from custom_messages.contracts.mcp_hosting_v1 import HOSTED_MCP_START_FAILED_STATUS, HostedMCPStartError
+from mcp_control.broker_config import BrokerMCPConfig
 from secure_tool_broker.janitor import run_broker_janitor
 from secure_tool_broker.tool_setup_status import TOOL_SETUP_PROVIDER, tool_setup_status
 from secure_tool_broker.tool_setup_tracking import note_broker_result

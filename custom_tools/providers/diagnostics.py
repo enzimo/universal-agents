@@ -6,7 +6,7 @@ import logging
 import os
 import re
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, TypedDict
+from typing import Any, Dict, List, Optional, TypedDict
 
 from strands import tool
 
@@ -35,8 +35,6 @@ from custom_tools.runtime_context import (
 )
 from storage.turn_attachments import summarize_file_records
 
-if TYPE_CHECKING:
-    from custom_agents.strands_agent import UniversalAgent
 
 
 _RECOVERY_CONTEXT_DETAIL_LEVELS = {
@@ -61,7 +59,7 @@ def _compact_recovery_text(value: Any, *, max_chars: int = 2400) -> str:
     return text
 
 
-def _recovery_redaction_values(agent: "UniversalAgent", link: Any) -> Dict[str, str]:
+def _recovery_redaction_values(agent: Any, link: Any) -> Dict[str, str]:
     values: Dict[str, str] = {
         getattr(link, "original_task_id", ""): "[original-task]",
         getattr(link, "recovery_task_id", ""): "[recovery-task]",
@@ -177,7 +175,7 @@ def _recovery_history_entry_payload(
 
 
 def _recovery_plan_state_payload(
-    agent: "UniversalAgent", original_task_id: str, redactions: Dict[str, str]
+    agent: Any, original_task_id: str, redactions: Dict[str, str]
 ) -> Dict[str, Any]:
     digest = agent.task_manager.operations_runtime.run_sync(
         agent.task_manager.get_execution_digest, original_task_id
@@ -226,7 +224,7 @@ def _recovery_plan_state_payload(
 
 
 def _recovery_summary_payload(
-    agent: "UniversalAgent",
+    agent: Any,
     link: Any,
     redactions: Dict[str, str],
     *,
@@ -296,7 +294,7 @@ def _recovery_summary_payload(
 
 
 def _recovery_recent_history_payload(
-    agent: "UniversalAgent",
+    agent: Any,
     original_task_id: str,
     redactions: Dict[str, str],
     *,
@@ -315,7 +313,7 @@ def _recovery_recent_history_payload(
 
 
 def _recovery_failure_window_payload(
-    agent: "UniversalAgent",
+    agent: Any,
     original_task_id: str,
     redactions: Dict[str, str],
     *,
@@ -361,7 +359,7 @@ def _recovery_failure_window_payload(
     }
 
 
-def _build_initial_recovery_context(agent: "UniversalAgent", link: Any) -> str:
+def _build_initial_recovery_context(agent: Any, link: Any) -> str:
     """
     Build the bounded context included in the first isolated recovery prompt.
 
@@ -624,7 +622,7 @@ def _task_age_seconds(task_info: Any) -> Optional[int]:
     return max(0, int((datetime.now(timezone.utc) - min(timestamps)).total_seconds()))
 
 
-def _token_counter_for_agent(agent: "UniversalAgent"):
+def _token_counter_for_agent(agent: Any):
     return agent.strands_runtime.strands_model or getattr(
         turn_strands_agent(agent), "model", None
     )
@@ -661,7 +659,7 @@ class RuntimePressureSourceLength(TypedDict):
 
 
 def _build_runtime_pressure_material(
-    agent: "UniversalAgent",
+    agent: Any,
     task_info: Any,
     model: Any,
     *,
@@ -731,7 +729,7 @@ def _build_runtime_pressure_material(
     return "\n\n".join(value for _, value in parts), source_lengths
 
 
-def _resolve_context_window_tokens(agent: "UniversalAgent") -> int:
+def _resolve_context_window_tokens(agent: Any) -> int:
     resolver = getattr(agent, "resolved_context_window_tokens", None)
     if callable(resolver):
         try:
@@ -775,7 +773,7 @@ def _pressure_level(fill_ratio: Optional[float]) -> str:
     return "low"
 
 
-def _resolved_tool_call_limit(agent: "UniversalAgent") -> Optional[int]:
+def _resolved_tool_call_limit(agent: Any) -> Optional[int]:
     resolver = getattr(agent, "resolved_max_tool_calls_per_task", None)
     if callable(resolver):
         try:
@@ -893,7 +891,7 @@ def _collect_runtime_pressure_task_state(
 
 
 def _assemble_runtime_pressure_snapshot(
-    agent: "UniversalAgent",
+    agent: Any,
     current_task_id: str,
     task_state: Dict[str, Any],
 ) -> Dict[str, Any]:
@@ -959,7 +957,7 @@ def _assemble_runtime_pressure_snapshot(
     }
 
 
-def build_runtime_pressure_snapshot(agent: "UniversalAgent", task_id: Optional[str] = None) -> Dict[str, Any]:
+def build_runtime_pressure_snapshot(agent: Any, task_id: Optional[str] = None) -> Dict[str, Any]:
     """Context pressure of ``task_id``, by default the task the current call works for."""
 
     current_task_id = task_id or bound_task_id()
@@ -973,7 +971,7 @@ def build_runtime_pressure_snapshot(agent: "UniversalAgent", task_id: Optional[s
 
 
 async def build_runtime_pressure_snapshot_async(
-    agent: "UniversalAgent",
+    agent: Any,
     task_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Async variant of ``build_runtime_pressure_snapshot`` safe to call on the owning event loop."""

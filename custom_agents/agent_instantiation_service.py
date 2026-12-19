@@ -6,21 +6,15 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any, Literal, cast
 
-from custom_agents.agent_requests import draw_launch_agent_id
-from custom_agents.schedule_repair_guidance import (
+from custom_agents._ports import AGENT_REQUESTS_PORT, WORKER_POOL_LIMITS_PORT
+from runtime_settings.schedule_repair_guidance import (
     AGENT_DEFINITION_CHANGED,
     AGENT_DEFINITION_UNAVAILABLE,
     AGENT_TYPE_DISALLOWED,
     AGENT_TYPE_INELIGIBLE,
     SCHEDULE_LAUNCH_INTENT_CHANGED,
 )
-from custom_agents.schedule_definition_identity import (
-    DEFINITION_DECLARATION_MISSING,
-    DEFINITION_SOURCE_UNKNOWN,
-    definition_is_current,
-    definition_source_of,
-    launch_definition_digest,
-)
+from runtime_settings.schedule_definition_rules import DEFINITION_DECLARATION_MISSING, DEFINITION_SOURCE_UNKNOWN, definition_is_current, definition_source_of, launch_definition_digest
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.contracts.schedule_worker_v1 import (
     AUTOMATIC_WORKER_CAPACITY_LIMIT,
@@ -340,15 +334,15 @@ class AgentInstantiationService:
     def capacity(self, agent_type: str, limits: ScheduleWorkersConfig) -> LaunchCapacity:
         """The limits a start is checked against, read now (custom_agents.worker_pool_limits)."""
 
-        from custom_agents.worker_pool_limits import team_limit, type_limit
         from custom_agents.worker_pool_settings import current_worker_pool_settings
 
+        limits_port = WORKER_POOL_LIMITS_PORT.require()
         pools = current_worker_pool_settings(self.agent)
         return LaunchCapacity(
             lease_seconds=limits.lease_seconds,
-            max_total_workers_per_team=team_limit(self.agent, pools).effective,
+            max_total_workers_per_team=limits_port.team_limit(self.agent, pools).effective,
             max_launches_per_type_per_hour=pools.max_launches_per_type_per_hour,
-            max_workers_of_type=type_limit(self.agent, agent_type, pools).effective,
+            max_workers_of_type=limits_port.type_limit(self.agent, agent_type, pools).effective,
         )
 
     def launch(
@@ -400,7 +394,7 @@ class AgentInstantiationService:
             now = utc_now()
             launch = AgentLaunchV1(
                 launch_id=launch_id,
-                agent_id=draw_launch_agent_id(self.agent.team_id),
+                agent_id=AGENT_REQUESTS_PORT.require().draw_launch_agent_id(self.agent.team_id),
                 team_id=self.agent.team_id,
                 owner_canonical_user_id=owner_id,
                 named_agent_type=agent_type,
@@ -538,7 +532,7 @@ class AgentInstantiationService:
     def validate_schedule_start(
         self, binding: ScheduleWorkerBindingV1 | None, occurrence_id: str | None
     ) -> None:
-        from custom_agents.schedule_execution_identity import execution_digest
+        from access_control.schedule_execution_identity import execution_digest
         from custom_messages.contracts.schedule_worker_v1 import occurrence_identity
 
         if binding is None or occurrence_id is None:
@@ -589,7 +583,7 @@ class AgentInstantiationService:
 
     def default_idle_ttl(self, agent_type: str) -> float | None:
         """Use the same ephemeral-worker policy for chat and runtime launches."""
-        from custom_agents.runtime_paths import agent_team_composition_path
+        from runtime_settings.runtime_paths import agent_team_composition_path
         from custom_agents.team_composition import (
             ephemeral_idle_ttl_for_agent_type,
             load_team_composition,

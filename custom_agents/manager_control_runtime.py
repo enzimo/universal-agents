@@ -16,8 +16,9 @@ from typing import Any, Optional
 
 from access_control.ownership import RESOURCE_TASK, private_access
 from custom_agents.control_runtime import stop_task_execution
-from custom_agents.execution_lanes import runs_in_parallel_lane
-from custom_agents.task_human_interaction_blockers import (
+from runtime_hosting.execution_lanes import runs_in_parallel_lane
+from custom_agents._ports import TASK_HUMAN_BLOCKERS_PORT
+from runtime_settings.task_blocker_rules import (
     ACCESS_REQUESTS_BLOCKER,
     CHANGE_REVIEW_BLOCKER_TEXT,
     PAUSE_BLOCKER_FALLBACK,
@@ -25,12 +26,11 @@ from custom_agents.task_human_interaction_blockers import (
     WAITING_BLOCKER,
     answer_held,
     blocker_request_ids,
-    get_human_interaction_blocker,
     is_change_review_blocker,
     is_timed_wait_blocker,
 )
 from custom_messages.contracts.task_v1 import CHANGE_REVIEW_CASE_ID_KEY
-from custom_agents.timed_waits import wait_status_summary
+from runtime_settings.timed_wait_rules import wait_status_summary
 from custom_messages.contracts.control_v1 import (
     RuntimeWorkCancellationReceipt,
     RuntimeWorkChildSummary,
@@ -85,7 +85,7 @@ async def _runtime_work_root_summary(agent: Any, root: Any) -> RuntimeWorkSummar
         task_manager.get_latest_pending_task_query, root_task_id
     )
     human_blocker = await task_manager.operations_runtime.run(
-        partial(get_human_interaction_blocker, task_manager), root_task_id
+        partial(TASK_HUMAN_BLOCKERS_PORT.require().get_human_interaction_blocker, task_manager), root_task_id
     )
     blocker = None
     if pending_pause is not None:

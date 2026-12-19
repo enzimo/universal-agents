@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Final
 from pydantic import BaseModel, Field, field_validator, model_validator
-from mcp_control.registry import normalize_mcp_private_hosts
+from ua_kernel.mcp_contracts import normalize_mcp_private_hosts
 
 RETIRED_LEGACY_SSE_SETTING: Final = ("mcp", "legacy_sse")
 RETIRED_LEGACY_SSE_SETTINGS: Final = (

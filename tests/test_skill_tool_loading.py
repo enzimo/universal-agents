@@ -21,7 +21,8 @@ from strands import Agent, Skill
 
 from access_catalog.tool_functions import functions_of_tools
 from custom_agents.sdk.strands.skills import PromptBoundedAgentSkills
-from custom_agents.tool_loading import SKILL_TOOLS_METADATA_KEY, declared_skill_tool_ids, loaded_tools
+from custom_agents.tool_loading import loaded_tools
+from ua_kernel.skill_metadata import SKILL_TOOLS_METADATA_KEY, declared_skill_tool_ids
 from custom_tools.registry import ALL_PROVIDER_TOOLS
 from custom_tools.providers import tool_loading
 from runtime_settings.tool_presentation_contract import TOOL_PRESENTATION_INDEX, TOOL_PRESENTATION_INDEX_AND_SCRIPTS

@@ -162,7 +162,7 @@ def test_a_start_that_times_out_stops_its_server_and_a_retry_on_its_ports_starts
     monkeypatch.setattr(nats_service, "INTERNAL_NATS_MONITOR_PORT", -1)
     with monkeypatch.context() as patched, record_started_processes() as started:
         # The server says it is ready, but not in the words this start waits for.
-        patched.setattr(nats_service, "_READY", "a ready line nats-server never writes")
+        patched.setattr(nats_service, "NATS_READY_MARKER", "a ready line nats-server never writes")
         patched.setattr(
             nats_service,
             "_wait_for_nats_ready",

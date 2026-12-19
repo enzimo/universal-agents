@@ -16,8 +16,18 @@ from ua_kernel.memory_defaults import (
 )
 from ua_kernel.model_request_options import LITELLM_API_MODE_CHAT_COMPLETIONS
 from ua_kernel.secrets_source import SECRETS_SOURCE_ENV_FILE
-from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import (
+    DEFAULT_SQLITE_STORAGE_PATH,
+    DEFAULT_SQLITE_VECTOR_ENABLED,
+    DEFAULT_SQLITE_VECTOR_PROVIDER,
+    DEFAULT_SQLITE_VECTOR_REQUIRE_EXTENSION,
+    STORAGE_BACKEND_SQLITE,
+)
 from ua_kernel.schedule_worker_defaults import (
+    DEFAULT_MAX_LAUNCHES_PER_TYPE_PER_HOUR,
+    DEFAULT_MAX_TOTAL_WORKERS_PER_TEAM,
+    DEFAULT_MAX_WORKERS_PER_TYPE,
+    DEFAULT_SCHEDULE_WORKER_LEASE_SECONDS,
     SCHEDULE_WORKER_RULE_ADMISSION_TIMEOUT_SECONDS,
     SCHEDULE_WORKER_RULE_CLAIM_WAIT_SECONDS,
     SCHEDULE_WORKER_RULE_IDLE_TTL_SECONDS,
@@ -519,7 +529,7 @@ class StorageDefaultValues:
         onboarding_overridable=True,
     )
     task_history_db_path: DefaultValue[str] = default_value(
-        "dbs/task_history.db",
+        DEFAULT_SQLITE_STORAGE_PATH,
         "Instance-root-relative SQLite database path for task history and shared manager stores.",
         onboarding_overridable=True,
     )
@@ -534,17 +544,17 @@ class StorageDefaultValues:
         onboarding_overridable=False,
     )
     sqlite_vector_enabled: DefaultValue[bool] = default_value(
-        True,
+        DEFAULT_SQLITE_VECTOR_ENABLED,
         "Whether SQLite memory-graph storage should load sqlite-vec and maintain a vector index.",
         onboarding_overridable=False,
     )
     sqlite_vector_provider: DefaultValue[str] = default_value(
-        "sqlite_vec",
+        DEFAULT_SQLITE_VECTOR_PROVIDER,
         "SQLite vector extension provider for memory-graph vector search.",
         onboarding_overridable=False,
     )
     sqlite_vector_require_extension: DefaultValue[bool] = default_value(
-        True,
+        DEFAULT_SQLITE_VECTOR_REQUIRE_EXTENSION,
         "Whether SQLite memory-graph storage should fail startup if sqlite-vec cannot load.",
         onboarding_overridable=False,
     )
@@ -704,7 +714,7 @@ class AgentDefaultValues:
             "max_admission_timeout_seconds": 3600.0,
             "max_launch_attempts_per_occurrence": 2,
             "max_idle_ttl_seconds": 86400.0,
-            "lease_seconds": 120.0,
+            "lease_seconds": DEFAULT_SCHEDULE_WORKER_LEASE_SECONDS,
             "lease_loss_wait_timeout_seconds": 1800.0,
             "max_consecutive_interruptions": 3,
             "review_interval_seconds": 3600.0,
@@ -727,10 +737,10 @@ class AgentDefaultValues:
     worker_pools: DefaultValue[dict[str, Any]] = default_value(
         {
             "enabled": True,
-            "default_max_workers_per_type": 4,
+            "default_max_workers_per_type": DEFAULT_MAX_WORKERS_PER_TYPE,
             "max_workers_per_type_ceiling": 16,
-            "max_total_workers_per_team": 32,
-            "max_launches_per_type_per_hour": 60,
+            "max_total_workers_per_team": DEFAULT_MAX_TOTAL_WORKERS_PER_TEAM,
+            "max_launches_per_type_per_hour": DEFAULT_MAX_LAUNCHES_PER_TYPE_PER_HOUR,
             "scale_up_wait_seconds": 20.0,
             "max_starts_per_pass": 4,
             "start_failure_backoff_seconds": 10.0,

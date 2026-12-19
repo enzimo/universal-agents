@@ -27,12 +27,11 @@ from urllib.parse import urlencode, urlparse
 from env_secrets import get_env_with_file_fallback
 from file_locking import FileLockUnavailable, exclusive_file_lock
 from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.model_request_options import XAI_OAUTH_PROVIDER
 
 logger = logging.getLogger(__name__)
 
-XAI_OAUTH_PROVIDER = "xai-oauth"
 AUTH_STORE_LOCK_PURPOSE = "xAI sign-in store"
-DEFAULT_XAI_OAUTH_MODEL = "grok-4.5"
 DEFAULT_XAI_OAUTH_BASE_URL = "https://api.x.ai/v1"
 XAI_OAUTH_ISSUER = "https://auth.x.ai"
 XAI_OAUTH_DISCOVERY_URL = f"{XAI_OAUTH_ISSUER}/.well-known/openid-configuration"
@@ -120,46 +119,6 @@ def default_xai_oauth_config() -> dict[str, Any]:
         "refresh_skew_seconds": DEFAULT_XAI_OAUTH_REFRESH_SKEW_SECONDS,
         "refresh_timeout_seconds": DEFAULT_XAI_OAUTH_REFRESH_TIMEOUT_SECONDS,
     }
-
-
-def normalize_xai_oauth_provider(value: Any) -> str:
-    normalized = str(value or "").strip().lower().replace("_", "-")
-    aliases = {
-        "xai-oauth",
-        "x-ai-oauth",
-        "xai grok oauth",
-        "xai-grok-oauth",
-        "grok-oauth",
-    }
-    return XAI_OAUTH_PROVIDER if normalized in aliases else normalized
-
-
-def is_xai_oauth_provider(value: Any) -> bool:
-    return normalize_xai_oauth_provider(value) == XAI_OAUTH_PROVIDER
-
-
-def resolve_xai_oauth_model_id(
-    provider: Any,
-    requested_model_id: Any,
-    *,
-    inherited_provider: Any = None,
-    inherited_model_id: Any = None,
-) -> str:
-    """Resolve model inheritance when selecting the xAI OAuth provider.
-
-    A model explicitly selected for xAI remains authoritative.  An inherited
-    model is preserved only when it already belongs to an xAI OAuth selection;
-    switching from another provider without a model uses the xAI default.
-    """
-    requested = str(requested_model_id or "").strip()
-    if requested:
-        return requested
-    inherited = str(inherited_model_id or "").strip()
-    if is_xai_oauth_provider(provider):
-        if is_xai_oauth_provider(inherited_provider) and inherited:
-            return inherited
-        return DEFAULT_XAI_OAUTH_MODEL
-    return inherited
 
 
 def resolve_xai_oauth_auth_store_path(

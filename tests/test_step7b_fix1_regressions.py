@@ -66,7 +66,7 @@ from instance_upgrades.gateway_work import (
     _UpgradeContext,
     _write_pending_report,
 )
-from protocol1_durable.durable_receiver import DeferDelivery
+from storage.protocol1_durable_types import DeferDelivery
 from storage.access_repository import AccessRepository
 from storage.config import (
     SqliteStorageSettings,
@@ -2222,13 +2222,11 @@ async def test_c57_con4_interleaved_task_stop_races_register_awaiting_no_claim_s
     tmp_path: Path,
 ) -> None:
     """Interleaving handle_task_stop against register_awaiting_task under shared lock prevents claim emission."""
-    from custom_agents.control_runtime import register_protocol1_stop_executor_hook
     from custom_agents.protocol1_control_work import (
         DecodedTaskStop,
         Protocol1ControlCoordinator,
     )
 
-    register_protocol1_stop_executor_hook()
 
     settings = _sqlite(tmp_path, "c57_con4.db")
     repo = TeamCustodyRepository(settings)

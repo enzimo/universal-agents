@@ -149,12 +149,8 @@ async def test_an_agents_finding_cannot_hide_a_hosted_mcp_server_that_could_not_
     """The hosted MCP source is the broker's record, so it is read before the agents' findings: a worker that
     answers with the same finding id, as a note from the broker, does not replace the problem."""
 
-    from mcp_control.hosting import (
-        HostedMCPLifecycle,
-        MCPHostedServerDefinitionV1,
-        MCPHostedServerStore,
-        resolve_mcp_hosting_paths,
-    )
+    from mcp_control.hosting import MCPHostedServerStore, resolve_mcp_hosting_paths
+    from custom_messages.contracts.mcp_hosting_v1 import HostedMCPLifecycle, MCPHostedServerDefinitionV1
 
     config = _config(tmp_path)
     store = MCPHostedServerStore(resolve_mcp_hosting_paths(config))

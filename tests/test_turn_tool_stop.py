@@ -39,7 +39,8 @@ from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
 from custom_tools.runtime_context import task_work
-from custom_tools.tool_stop import TOOL_STOP_STATE_KEY, ToolStop
+from custom_tools.tool_stop import ToolStop
+from ua_kernel.ports.tool_stop import TOOL_STOP_STATE_KEY
 from runtime_hosting.agent_execution import MAIN_LANE, AgentExecutionLanes
 from tests.task_work_support import (
     TurnHost,
@@ -280,7 +281,7 @@ async def test_a_resumed_turn_stopped_after_its_model_call_ends_background_proce
         TaskSteeringInterruptRecord,
     )
     from custom_messages.enums import TaskSteeringType
-    from custom_tools.tool_stop import TOOL_STOP_STATE_KEY
+    from ua_kernel.ports.tool_stop import TOOL_STOP_STATE_KEY
 
     manager = TaskManager(db_path=str(tmp_path / "tasks.db"))
     manager.set_owner_identity("manager", "Manager", "team", "TeamArchitect")

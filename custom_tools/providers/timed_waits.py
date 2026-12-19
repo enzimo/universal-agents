@@ -20,9 +20,9 @@ from strands import tool
 from strands.interrupt import InterruptException
 from strands.types.tools import ToolContext
 
-from custom_agents import timed_waits as timed_waits_rules
+from runtime_settings import timed_wait_rules as timed_waits_rules
 from custom_agents.timed_wait_runtime import check_schedule_next_run
-from custom_agents.timed_waits import (
+from runtime_settings.timed_wait_rules import (
     LONG_WAIT_TOOL_NAME,
     TIMED_WAIT_KIND,
     TIMED_WAIT_REFUSED_RESPONSE_KIND,

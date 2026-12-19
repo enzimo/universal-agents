@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Literal, Optional, Union
 from strands import tool
 
 from custom_tools.broker_web_requests import BrokerWebRequestError, send_web_request
-from custom_tools.call_arg_rules import (
+from access_control.call_arg_rules.web_research import (
     EXA_API_BASE_URL,
     EXA_CONTENTS_PATH,
     EXA_SEARCH_PATH,

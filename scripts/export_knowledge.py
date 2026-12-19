@@ -9,9 +9,17 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def main(argv: list[str] | None = None) -> int:
+def _prepare_operator_script_process() -> None:
+    """Wire runtime ports required by this operator script before loading instance config."""
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
+    from runtime_wiring import wire_operator_script_ports
+
+    wire_operator_script_ports()
+
+
+def main(argv: list[str] | None = None) -> int:
+    _prepare_operator_script_process()
     from assistant_gateway.knowledge_export_cli import run_export_cli
 
     return run_export_cli(argv)

@@ -57,7 +57,7 @@ def install_scheduled_worker_draft(
     source_meta: Any,
 ) -> dict[str, Any] | None:
     """Persist a schedule through ``schedules.install`` on ``svc.team``, then configure any worker draft."""
-    from custom_agents.schedule_changes import WorkerConfigurationRequestV1
+    from storage.schedule_change_types import WorkerConfigurationRequestV1
     from custom_agents.schedule_install_client import (
         extract_task_authority_token,
         extract_task_delivery_ref,
@@ -236,7 +236,7 @@ def configure_scheduled_worker(
     setting; explicit operator denies still win. For a memory-review schedule the
     runtime manages, the result is approval_required with a change_id for apply_change.
     """
-    from custom_agents.schedule_changes import WorkerConfigurationRequestV1
+    from storage.schedule_change_types import WorkerConfigurationRequestV1
     from custom_agents.system_schedule_changes import configure_worker
 
     try:

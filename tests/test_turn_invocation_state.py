@@ -42,7 +42,8 @@ from custom_agents.sdk.strands.turn_tool_stop import invoke_with_tool_stop
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
-from custom_tools.tool_stop import TOOL_STOP_STATE_KEY, ToolStop
+from custom_tools.tool_stop import ToolStop
+from ua_kernel.ports.tool_stop import TOOL_STOP_STATE_KEY
 from tests.test_runtime_owner_boundaries import build_turn_owner
 
 LOGGER = logging.getLogger("tests.turn_invocation_state")

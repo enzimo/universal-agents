@@ -54,14 +54,8 @@ from access_control.decisions import (
     HandDownRefused,
 )
 from access_control.folders import FOLDER_ROOT_USERS, parent_folder_for_read_check
-from access_control.entities import (
-    AGENT_ROLE_TEAM_LEAD,
-    AGENT_ROLE_WORKER,
-    AgentPrincipal,
-    PersonPrincipal,
-    agent_type_id,
-    schedule_subject,
-)
+from access_control.entities import AgentPrincipal, PersonPrincipal, agent_type_id, schedule_subject
+from ua_kernel.agent_constants import AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
 from ua_kernel.person_roles import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER, is_administrator
 from access_control.standard_grants import is_standard_grant
 from access_catalog.catalog import missing_operation

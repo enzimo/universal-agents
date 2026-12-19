@@ -71,7 +71,7 @@ from custom_transport.protocol1.blobs import (
 )
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
 from custom_transport.protocol1.knowledge_blobs import TeamServicesBlobStore
-from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
+from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.access_repository import AccessRepository
 from storage.blob_index_repository import BlobIndexRepository
@@ -1496,7 +1496,6 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
         GatewayThreadGuidanceSettings,
     )
     from assistant_gateway.runtime_ports import SystemGatewayClock
-    from custom_agents import task_steering_runtime
     from custom_agents.protocol1_control_work import (
         DecodedTaskSteer,
         apply_protocol1_task_steer,
@@ -1730,7 +1729,6 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
             sender_is_lead=False,
             expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
         )
-        task_steering_runtime.register_protocol1_steering_hooks()
         await apply_protocol1_task_steer(
             lead,
             task_info=lead.task_manager.get_task_info("task_root_c61"),
@@ -1752,7 +1750,7 @@ async def test_c63_transient_blob_read_errors_wrap_as_blob_error_without_crashin
     import nats.errors
     import nats.js.errors
 
-    from custom_agents.agent_requests import AgentUnreachable
+    from ua_kernel.agent_request_errors import AgentUnreachable
     from custom_agents.conversation_attachments import (
         UPLOAD_UNREADABLE,
         LocatedUpload,

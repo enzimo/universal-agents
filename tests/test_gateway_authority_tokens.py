@@ -15,12 +15,12 @@ import pytest
 
 from access_control.authority_verifier import (
     AuthorityTokenVerifier,
-    IdentityRejected,
     REFUSAL_NO_TRUST_STORE,
     REFUSAL_UNKNOWN_ISSUER,
     get_process_verifier,
     set_process_verifier,
 )
+from ua_kernel.ports.identity import IdentityRejected
 from access_control.ownership import (
     request_context_id,
     sent_files_access,
@@ -38,7 +38,7 @@ from assistant_gateway.application.request_context import (
 from assistant_gateway.application.task_progress import (
     GatewayTaskProgressRequest,
 )
-from assistant_gateway.application.team_commands import TeamServicesUnavailable
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.message_host import (

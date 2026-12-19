@@ -38,11 +38,9 @@ from custom_agents.protocol1_work import (
     build_task_result_body,
     decode_task_request_envelope,
 )
-from custom_agents.thread_records import (
-    DEFAULT_THREAD_TOPOLOGY,
-    TaskThreadRecordRow,
-    ThreadRecordChanges,
-)
+from storage.thread_record_sql import TaskThreadRecordRow
+from storage.thread_records import DEFAULT_THREAD_TOPOLOGY
+from storage.thread_record_sql import ThreadRecordChanges
 from custom_messages.contracts.redispatch_v1 import DispatchedActionNoteV1
 from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3
 from custom_messages.contracts.task_v1 import Task, TaskAnswer

@@ -79,12 +79,12 @@ def resolve_coordination_root_task_id(
        whose parent is not in the local task manager (C24): falls back to the bound ``task_id``.
     """
 
-    from custom_tools.runtime_context import active_tool_call, bound_task_id
+    from custom_agents._ports import TOOL_CALL_SCOPE_PORT, TURN_CONTEXT_PORT
 
     active_tid = str(task_id or "").strip()
     if not active_tid:
-        call = active_tool_call()
-        active_tid = str((call.task_id if call is not None and call.task_id else None) or bound_task_id() or "").strip()
+        call = TOOL_CALL_SCOPE_PORT.require().active_tool_call()
+        active_tid = str((call.task_id if call is not None and call.task_id else None) or TURN_CONTEXT_PORT.require().bound_task_id() or "").strip()
 
     task_manager = getattr(agent, "task_manager", None)
     info = (

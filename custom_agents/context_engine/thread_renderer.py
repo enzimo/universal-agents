@@ -6,7 +6,7 @@ from typing import Any, Callable, Optional
 from default_values import AGENT_DEFAULTS
 
 from ua_kernel.conversation_delivery_states import MODEL_VISIBLE_TIMER_DELIVERY_STATES
-from custom_agents.output_retention import SavedOutputRetention, with_deleted_outputs_marked
+from custom_agents.saved_output_retention import SavedOutputRetention, with_deleted_outputs_marked
 from custom_agents.prompt_context_sanitization import extract_display_request_text
 from custom_agents.verified_sender import render_fenced_message_content
 from custom_agents.token_estimation import estimate_tokens
@@ -25,7 +25,7 @@ class BudgetedThreadContextRendererConfig:
     omitted_notice_enabled: bool = _THREAD_DEFAULTS["omitted_notice_enabled"]
     include_turn_ids: bool = _THREAD_DEFAULTS["include_turn_ids"]
     retrieval_tool_hint: bool = _THREAD_DEFAULTS["retrieval_tool_hint"]
-    # Tells which offloaded outputs the retention deleted (custom_agents.output_retention).
+    # Tells which offloaded outputs the retention deleted (custom_agents.saved_output_retention).
     saved_outputs: SavedOutputRetention | None = None
 
 

@@ -53,7 +53,7 @@ def _task_research_dir(layout: InstanceLayout) -> Path:
     Work for no person keeps them in ``workspaces/agents/research``.
     """
 
-    from custom_tools.research_names import task_folder_name
+    from custom_messages.research_names import task_folder_name
 
     return layout.person_research_dir(None) / task_folder_name("task_web_test")
 
@@ -118,7 +118,7 @@ def test_a_planted_research_link_does_not_expose_control_files(layout):
 
 def test_a_planted_research_link_does_not_redirect_research_writes(layout):
     from custom_tools import web_research_artifact_tools as tools
-    from custom_tools.path_policy import PathPolicyError
+    from ua_kernel.ports.folder_sandbox import PathPolicyError
 
     set_agent_ref(_FakeAgent(layout))
     _plant_research_link(layout)
@@ -130,7 +130,7 @@ def test_a_planted_research_link_does_not_redirect_research_writes(layout):
 
 def test_research_writes_refuse_a_link_swapped_in_after_the_folder_was_made(layout):
     from custom_tools import web_research_artifact_tools as tools
-    from custom_tools.path_policy import PathPolicyError
+    from ua_kernel.ports.folder_sandbox import PathPolicyError
 
     set_agent_ref(_FakeAgent(layout))
     artifact_dir, _artifact_id, _identity = tools._create_artifact_dir("search", "query")
@@ -165,7 +165,7 @@ def _brave_answers(monkeypatch, tools, *titles: str) -> None:
 
 def test_task_id_matching_another_tasks_folder_keeps_research_separate(layout, monkeypatch):
     from custom_tools import web_research_artifact_tools as tools
-    from custom_tools.research_names import task_folder_name
+    from custom_messages.research_names import task_folder_name
 
     agent = _FakeAgent(layout)
     agent.task_manager = _FakeTaskManager()

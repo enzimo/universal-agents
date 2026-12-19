@@ -73,10 +73,7 @@ from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import sign_state
 from custom_transport.protocol1.authority_tokens import access_request_token
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from protocol1_durable.durable_receiver import (
-    DeferDelivery,
-    DurableDelivery,
-)
+from storage.protocol1_durable_types import DeferDelivery, DurableDelivery
 from custom_transport.protocol1.host_keys import HostKeys
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.live import LiveHost

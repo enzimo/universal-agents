@@ -51,12 +51,8 @@ from protocol1_durable.durable_outbox import (
     Protocol1DurableOutbox,
     sign_durable_frame,
 )
-from protocol1_durable.durable_receiver import (
-    DeliveryRefused,
-    DurableConsumerSpec,
-    DurableDelivery,
-    Protocol1DurableReceiver,
-)
+from protocol1_durable.durable_receiver import DurableConsumerSpec, Protocol1DurableReceiver
+from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import (

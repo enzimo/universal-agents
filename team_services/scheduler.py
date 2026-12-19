@@ -38,18 +38,19 @@ from uuid import uuid4
 from access_control.authority_verifier import AuthorityTokenVerifier
 from ua_kernel.person_roles import is_administrator
 from access_control.people_directory import PeopleDirectory, PersonNow
-from custom_agents.heartbeat_store import HeartbeatStore, is_heartbeat_launcher
+from custom_agents.heartbeat_store import HeartbeatStore
+from access_control.schedule_ownership import is_heartbeat_launcher
 from storage.schedule_permits import (
     effective_system_schedule_kind,
     is_system_managed_schedule,
 )
-from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
+from storage.schedule_ids import expected_scheduled_run_task_id
 from custom_agents.schedule_store import (
     ScheduleStore,
     claimed_occurrence_changed,
-    owner_canonical_user_id_for_schedule,
     schedule_stopped_reason,
 )
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_agents.task_context_runtime import inactive_owner
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.enums import SystemScheduleKind
@@ -66,7 +67,7 @@ from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
 from custom_transport.protocol1.identity import HostIdentity
 from storage.team_custody_repository import STATE_HANDED_BACK, TeamCustodyRepository
-from team_services.service import OperationFamily
+from storage.protocol1_durable_types import OperationFamily
 
 SCHEDULER_ADDRESS = "svc.scheduler"
 SCHEDULER_KINDS = ("run_context.sign",)
@@ -862,7 +863,7 @@ class FixedMessageScheduleRunner:
         """Claim, verify shared firing checks, emit ``person.notify(fixed_reminder)``, and advance."""
 
         from custom_messages.wire.frame import body_model
-        from team_services.ledger_facts import normalize_fact_id
+        from storage.ledger_facts import normalize_fact_id
 
         outbox = self._outbox_fn()
         installation = self._installation_fn()

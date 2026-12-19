@@ -7,7 +7,7 @@ from typing import Literal, Self, TypeVar
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_core import to_jsonable_python
 from runtime_settings.execution import ExecutionSSHTargetSettings
-from secure_tool_broker.mcp_config import BrokerMCPConfig
+from mcp_control.broker_config import BrokerMCPConfig
 from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from custom_messages.contracts.execution_v1 import ExecutionProfileV1
 

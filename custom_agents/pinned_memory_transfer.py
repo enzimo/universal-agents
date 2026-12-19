@@ -68,7 +68,7 @@ from typing import Any, Final, Iterable, Literal, Optional
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from custom_agents.memory_plugins.config import normalize_memory_config
+from runtime_settings.memory_config import normalize_memory_config
 from custom_agents.pinned_memory_metadata import IMPORTED_FROM_KEY
 from custom_agents.pinned_memory_source import (
     ExportSource,
@@ -181,7 +181,7 @@ def open_memory_instance(config_path: str) -> MemoryInstance:
     """
 
     from runtime_settings.instance_config import GatewayInstanceConfig
-    from runtime_settings.runtime_config import (
+    from config_loader import (
         build_runtime_config_from_instance_config,
         is_instance_config_document,
     )

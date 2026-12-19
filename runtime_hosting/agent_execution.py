@@ -3,7 +3,7 @@
 An agent runs at most one model turn at a time in each lane. The main lane
 serves all ordinary work, one turn after another, as before. A request a person
 sent in a thread set to Web Chat's Run concurrently gets a
-lane of its own (``custom_agents.execution_lanes``), so its turns run beside the
+lane of its own (``runtime_hosting.execution_lanes``), so its turns run beside the
 main lane's and other parallel lanes', while the turns of one request still run
 one at a time. A lane owns the turn's mutable state for the whole turn,
 including context preparation and result application; each turn calls its own

@@ -30,7 +30,7 @@ from secure_tool_broker.credential_catalog import (
     _redact_known_secret_values,
     resolve_secret_field,
 )
-from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_diagnostics import (
     CREDENTIAL_EXPIRED,
     CREDENTIAL_FIELD_NOT_SECRET,

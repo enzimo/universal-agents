@@ -13,8 +13,7 @@ from tests.change_approval_support import use_signed_contexts
 
 @pytest.fixture(autouse=True)
 def own_agent(tmp_path, monkeypatch):
-    from custom_tools import tool_result_artifact_tools as tools
-    from custom_tools import workspace_scope
+    from custom_tools import runtime_context, tool_result_artifact_tools as tools
 
     # The tool finds state/tool_results through the agent's instance root
     # (runtime_layout), so both lookups must return the same fake agent.
@@ -28,7 +27,7 @@ def own_agent(tmp_path, monkeypatch):
         task_manager=SimpleNamespace(current_task_id="task-1"),
     )
     monkeypatch.setattr(tools, "get_agent_ref", lambda: agent)
-    monkeypatch.setattr(workspace_scope, "get_agent_ref", lambda: agent)
+    monkeypatch.setattr(runtime_context, "get_agent_ref", lambda: agent)
     bind_task("task-1")  # the tool calls work for this task (tests.task_work_support)
     return agent
 
@@ -173,7 +172,7 @@ class _CharCountModel:
         return max(1, len(json.dumps(messages, default=str)) // 4)
 
 
-# -- a result deleted under the retention policy (custom_agents.output_retention) --------
+# -- a result deleted under the retention policy (custom_agents.saved_output_retention) --------
 
 
 def _saved_result_folder(tmp_path: Path, days_ago: float) -> Path:

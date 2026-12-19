@@ -32,11 +32,9 @@ from custom_agents.protocol1_routing import (
     enforce_outbound_topology,
 )
 from custom_agents.runtime_state_store import RuntimeStateStore
-from custom_agents.thread_records import (
-    TaskThreadRecordRow,
-    ThreadRecordChanges,
-    ThreadRecordStore,
-)
+from storage.thread_record_sql import TaskThreadRecordRow
+from storage.thread_records import ThreadRecordStore
+from storage.thread_record_sql import ThreadRecordChanges
 from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import FrameRefused, Receiver, verify_frame
@@ -46,7 +44,7 @@ from protocol1_durable.durable_outbox import (
     Protocol1DurableOutbox,
     sign_durable_frame,
 )
-from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
+from storage.protocol1_durable_types import DeliveryRefused, DurableDelivery
 from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository

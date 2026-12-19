@@ -23,7 +23,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Iterable, Mapping, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -80,7 +80,6 @@ from runtime_settings.security import (
     reject_removed_secure_cli_env_var,
     reject_removed_signing_key_env_vars,
     reject_removed_tool_credential_env_vars,
-    removed_signing_key_env_names,
 )
 from runtime_settings.services import reject_removed_web_service_env_vars
 from runtime_settings.transport import (
@@ -97,11 +96,8 @@ from default_values import (
     EMBEDDING_DEFAULTS,
     STORAGE_DEFAULTS,
 )
-from custom_agents.external_skills import (
-    ExternalSkillsSyncError,
-    ExternalSkillsSyncResult,
-    sync_external_skill_repositories,
-)
+from custom_agents.external_skills import sync_external_skill_repositories
+from ua_kernel.ports.skills import ExternalSkillsSyncError, ExternalSkillsSyncResult
 from custom_agents.team_composition import (
     RemovedRosterAttachments,
     load_team_composition,
@@ -155,7 +151,6 @@ from secure_tool_broker.sealbox_runtime import (
     resolve_sealbox_runtime_config,
     sealbox_server_env,
 )
-from storage.config import StorageSettings
 from storage.memory_graph_repository import create_memory_graph_repository
 from storage.sqlite_connection import prepare_sqlite_database
 from runtime_hosting.manifest_rendering import write_runtime_manifests
@@ -167,11 +162,13 @@ from runtime_settings.code_sandbox_contract import (
     ENV_CODE_SANDBOX_MODE,
 )
 from docker.nats_service import (
-    LOCAL_NATS_ENABLED_ENV,
     apply_local_nats_env,
     drop_supplied_bundled_store_dir,
-    local_nats_enabled_from_env,
     start_local_nats,
+)
+from ua_kernel.nats_service_config import (
+    LOCAL_NATS_ENABLED_ENV,
+    local_nats_enabled_from_env,
 )
 from docker.settings_environment import SettingsEnvironment, environment_overrides, write_environment_overrides
 from docker.python_entrypoints import resolve_python_entrypoint
@@ -282,40 +279,6 @@ def _render_instance_config_migration_notice(
     )
 
 
-def protocol1_id_check_refusal(
-    config: GatewayInstanceConfig,
-    find_store: Callable[[], StorageSettings | None],
-    *,
-    allow_bundled_nats_auth_cleanup: bool = False,
-) -> str | None:
-    """The id check before anything changes (``instance_upgrades.protocol1_ids``): its refusal, or None.
-
-    ``config`` is the saved file read without upgrading it on disk
-    (``protocol1_ids.load_saved_for_check``); ``find_store`` gives the team's store and is
-    called only when the whole check runs. A catalog or store that cannot be read, or a
-    store that cannot be found, refuses the start as well.
-    """
-
-    from instance_upgrades.protocol1_ids import CHECK_FAILED_EVENT, check_ids_before_upgrade
-    from team_transfer.id_caps import Protocol1IdCheckFailed
-    from ua_kernel.transfer.errors import TransferError
-    from team_transfer.runtime_guard import IMPORT_UNFINISHED_EVENT
-
-    try:
-        return check_ids_before_upgrade(
-            config,
-            find_store,
-            allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
-        )
-    except TransferError as exc:
-        return f"event={IMPORT_UNFINISHED_EVENT} {exc}"
-    except (Protocol1IdCheckFailed, ValueError) as exc:
-        return (
-            "The check that every id fits protocol 1 could not finish, so nothing was changed "
-            f"(event={CHECK_FAILED_EVENT}): {exc}"
-        )
-
-
 def check_protocol1_ids(
     config_path: Path,
     explicit_env_path: str | None,
@@ -330,48 +293,22 @@ def check_protocol1_ids(
     (``docker.run_bundle``), so its record exists and this returns at once.
     """
 
-    from instance_upgrades.protocol1_ids import (
-        CHECK_FAILED_EVENT,
-        check_due,
-        load_saved_for_check,
-    )
-    from team_transfer.id_caps import Protocol1IdCheckFailed
-    from ua_kernel.transfer.errors import TransferError
-    from team_transfer.runtime_guard import IMPORT_UNFINISHED_EVENT, require_finished_import
+    from instance_upgrades.registry import default_upgrade_registry
+    from ua_kernel.ports.upgrades import UpgradeStepContext
 
-    try:
-        config = load_saved_for_check(
-            config_path,
+    result = default_upgrade_registry().step_by_id("protocol1_ids").run(
+        UpgradeStepContext(
+            config_path=config_path,
+            explicit_env_path=explicit_env_path,
             allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+            env_resolver=lambda cfg, explicit: resolve_env_file_path(
+                cfg, explicit, report_ignored_env_file=False
+            ),
+            env_loader=load_env_file_values,
+            logger=LOGGER,
         )
-        # A half-imported team is read by nothing, this check included (team_transfer.runtime_guard).
-        require_finished_import(config.layout)
-        if not check_due(
-            config,
-            allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
-        ):
-            return None
-    except TransferError as exc:
-        return f"event={IMPORT_UNFINISHED_EVENT} {exc}"
-    except ValueError as exc:
-        return (
-            f"The check that every id fits protocol 1 could not read the settings in {config_path}, so nothing "
-            f"was changed (event={CHECK_FAILED_EVENT}): {exc}"
-        )
-
-    def find_store() -> StorageSettings | None:
-        try:
-            env_path = resolve_env_file_path(config, explicit_env_path, report_ignored_env_file=False)
-            return config.resolve_manager_storage_settings(env={**load_env_file_values(env_path), **os.environ})
-        except ValueError as exc:
-            raise Protocol1IdCheckFailed(f"The team's store could not be found from the settings in {config_path}: "
-                                         f"{exc}") from exc
-
-    return protocol1_id_check_refusal(
-        config,
-        find_store,
-        allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
     )
+    return result.refusal
 
 
 def ensure_instance_config_ready_for_headless_launch(
@@ -1020,166 +957,16 @@ def missing_secret_refusal(
     return None
 
 
-def _strip_removed_signing_keys(env: dict[str, str]) -> dict[str, str]:
-    """Remove legacy task-context signing keys (and _FILE variants) from ``env`` and return what was removed."""
+def _run_upgrade_child(command: Sequence[str], env: Mapping[str, str]) -> int:
+    """Spawn a one-shot ``assistant_cli upgrade`` child process from the launcher (A4)."""
 
-    extracted: dict[str, str] = {}
-    for key in removed_signing_key_env_names():
-        value = env.pop(key, None)
-        if value is not None:
-            extracted[key] = value
-    return extracted
-
-
-def prepare_authority_tokens_for_launch(
-    config: GatewayInstanceConfig,
-    config_path: Path,
-    inherited_env: dict[str, str],
-    *,
-    env_path: Path | None = None,
-    python_executable: str | None = None,
-    allow_unverifiable: bool = False,
-) -> Callable[[], None] | None:
-    """Enforce removal of old signing keys and, if 0.9 legacy rows exist, return the one-shot conversion hook.
-
-    - Marker already present for this team (and no pending conversion report): refuse any removed
-      signing-key variable still present in ``inherited_env`` immediately.
-    - Marker missing and no legacy rows exist (fresh 0.10 install, an upgraded 0.9 instance with
-      nothing to convert, or a pending conversion report whose rows are already converted): strip
-      removed signing-key variables from ``inherited_env`` so runtime services never see them,
-      finish any pending report, write the marker without touching NATS, and strip retired
-      signing-key lines from ``env_path`` (``team.env``) in place once marked complete.
-    - Marker missing and legacy rows exist (upgraded 0.9.x install): move the old signing/verify
-      variables out of ``inherited_env`` (so no runtime service ever receives them) into the
-      one-shot ``assistant_cli upgrade authority-tokens`` command that runs after
-      ``installation-authority`` is ready and before ``team-services`` starts; once conversion
-      writes the marker and leaves no pending report, strip retired signing-key lines from
-      ``env_path`` in place.
-    """
-
-    from instance_upgrades.authority_tokens import (
-        authority_tokens_upgrade_done,
-        cleanup_removed_signing_key_env_file,
-        has_legacy_authority_records,
-        has_pending_authority_token_report,
-        upgrade_authority_tokens,
+    result = subprocess.run(
+        list(command),
+        cwd=REPO_ROOT,
+        env=dict(env),
+        check=False,
     )
-
-    pending_report = has_pending_authority_token_report(config)
-    if authority_tokens_upgrade_done(config) and not pending_report:
-        reject_removed_signing_key_env_vars(inherited_env)
-        return None
-
-    if not has_legacy_authority_records(config, env=inherited_env):
-        legacy_keys = _strip_removed_signing_keys(inherited_env)
-        upgrade_authority_tokens(config, env={**inherited_env, **legacy_keys})
-        if authority_tokens_upgrade_done(config) and not has_pending_authority_token_report(config):
-            cleanup_removed_signing_key_env_file(env_path, logger=LOGGER)
-        return None
-
-    legacy_keys = _strip_removed_signing_keys(inherited_env)
-    command = [
-        python_executable or sys.executable,
-        "-u",
-        str(resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py")),
-        "upgrade",
-        "authority-tokens",
-        "--config",
-        str(config_path),
-    ]
-    if allow_unverifiable:
-        command.append("--allow-unverifiable")
-
-    def _run_authority_token_upgrade() -> None:
-        if authority_tokens_upgrade_done(config) and not has_pending_authority_token_report(config):
-            cleanup_removed_signing_key_env_file(env_path, logger=LOGGER)
-            return
-        # Pass the current inherited_env (which includes local NATS updates applied after
-        # build_process_env) plus the isolated legacy signing/verify keys only to this
-        # one-shot converter process.
-        conversion_env = {**inherited_env, **legacy_keys}
-        LOGGER.info(
-            "Running one-time authority-token conversion after installation authority is ready. "
-            "event=authority_token_upgrade_start"
-        )
-        result = subprocess.run(
-            command,
-            cwd=REPO_ROOT,
-            env=conversion_env,
-            check=False,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"Authority-token first-start conversion exited with status {result.returncode}; "
-                "see the error above."
-            )
-        if authority_tokens_upgrade_done(config) and not has_pending_authority_token_report(config):
-            cleanup_removed_signing_key_env_file(env_path, logger=LOGGER)
-
-    return _run_authority_token_upgrade
-
-
-def prepare_gateway_work_for_launch(
-    config: GatewayInstanceConfig,
-    config_path: Path,
-    inherited_env: dict[str, str],
-    *,
-    python_executable: str | None = None,
-) -> Callable[[], None] | None:
-    """Return the one-shot step 6a gateway-work upgrade hook to run after ``installation-authority`` is ready.
-
-    - Marker already present for this team (and no pending report): returns ``None`` so a second
-      start changes nothing and touches neither databases nor NATS.
-    - Otherwise: returns a hook that invokes ``assistant_cli.py upgrade gateway-work --config <path>``
-      after ``installation-authority`` (and ``authority-tokens``) is ready and before
-      ``team-services``, ``manager``, ``startup_agents``, and ``gateway`` start.
-    """
-
-    from instance_upgrades.gateway_work import (
-        gateway_work_upgrade_done,
-        has_existing_instance_state,
-        has_pending_gateway_work_report,
-        upgrade_gateway_work,
-    )
-
-    pending_report = has_pending_gateway_work_report(config)
-    if gateway_work_upgrade_done(config) and not pending_report:
-        return None
-
-    if not pending_report and not has_existing_instance_state(config, env=inherited_env):
-        upgrade_gateway_work(config, env=inherited_env, check_nats=False, mark_nats_clean=True)
-        return None
-
-    command = [
-        python_executable or sys.executable,
-        "-u",
-        str(resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py")),
-        "upgrade",
-        "gateway-work",
-        "--config",
-        str(config_path),
-    ]
-
-    def _run_gateway_work_upgrade() -> None:
-        if gateway_work_upgrade_done(config) and not has_pending_gateway_work_report(config):
-            return
-        LOGGER.info(
-            "Running one-time gateway-work upgrade after installation authority is ready. "
-            "event=gateway_work_upgrade_start"
-        )
-        result = subprocess.run(
-            command,
-            cwd=REPO_ROOT,
-            env=dict(inherited_env),
-            check=False,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"Gateway-work first-start upgrade exited with status {result.returncode}; "
-                "see the error above."
-            )
-
-    return _run_gateway_work_upgrade
+    return int(result.returncode)
 
 
 def build_service_process_environments(
@@ -2092,40 +1879,6 @@ def build_finish_import_task(
     )
 
 
-def build_adapter_host_files_task(
-    config: GatewayInstanceConfig,
-    config_path: Path,
-    env: Mapping[str, str],
-    *,
-    python_executable: str | None = None,
-) -> tuple[str, list[str], Mapping[str, str]] | None:
-    """Move files of chat apps the adapter host ran (0.9.13 and earlier) into ``state/uploads``, once.
-
-    Only while ``InstanceLayout.adapter_host_files_upgrade_path`` is missing
-    (``instance_upgrades.adapter_host_files``). It runs after the
-    credential import and before the gateway, the adapter host and the agents
-    start, so nothing else on this host writes the files or their records
-    while they move. ``env`` is the gateway's, the process that owns
-    ``state/uploads`` and the attachment records.
-    """
-
-    if config.layout.adapter_host_files_upgrade_path.is_file():
-        return None
-    return (
-        "upgrade step for adapter-host files",
-        [
-            python_executable or sys.executable,
-            "-u",
-            str(resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py")),
-            "upgrade",
-            "adapter-host-files",
-            "--config",
-            str(config_path),
-        ],
-        env,
-    )
-
-
 def build_first_start_tasks(
     config: GatewayInstanceConfig,
     config_path: Path,
@@ -2136,15 +1889,30 @@ def build_first_start_tasks(
     """The steps ``run_supervised`` finishes before the team starts, in order, leaving out those with nothing to do.
 
     The credential import first (it reaches the running broker as the
-    ``operator`` caller, so it gets the broker's environment), then the move
-    of adapter-host files (with the gateway's).
+    ``operator`` caller, so it gets the broker's environment), then every
+    ``UpgradePhase.PRE_TEAM_START`` step in registry order (``adapter_host_files``
+    with the gateway's environment).
     """
 
-    steps = (
-        build_finish_import_task(config, config_path, broker_env),
-        build_adapter_host_files_task(config, config_path, gateway_env),
+    from instance_upgrades.registry import default_upgrade_registry
+    from ua_kernel.ports.upgrades import UpgradePhase, UpgradeStepContext
+
+    tasks: list[tuple[str, list[str], Mapping[str, str]]] = []
+    finish_import = build_finish_import_task(config, config_path, broker_env)
+    if finish_import is not None:
+        tasks.append(finish_import)
+    pre_team_context = UpgradeStepContext(
+        config=config,
+        config_path=config_path,
+        gateway_env=gateway_env,
+        cli_entrypoint=resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py"),
+        logger=LOGGER,
     )
-    return tuple(step for step in steps if step is not None)
+    for upgrade_step in default_upgrade_registry().steps_for_phase(UpgradePhase.PRE_TEAM_START):
+        result = upgrade_step.run(pre_team_context)
+        if result.child_command is not None and result.child_label is not None and result.child_env is not None:
+            tasks.append((result.child_label, list(result.child_command), result.child_env))
+    return tuple(tasks)
 
 
 def build_secure_tool_broker_command(
@@ -2675,7 +2443,8 @@ def run_supervised(
     before the manager, startup agents or gateway initialize, so their model
     and embedding keys are already stored (``build_finish_import_task``) and
     files of chat apps the adapter host ran are in ``state/uploads``
-    (``build_adapter_host_files_task``). Failure stops startup; the retained
+    (``UpgradePhase.PRE_TEAM_START`` / ``adapter_host_files`` via
+    ``build_first_start_tasks``). Failure stops startup; the retained
     handover or the missing marker retries at the next start.
 
     ``message_services``, the installation authority and the team services, are already
@@ -3156,7 +2925,15 @@ def message_hosts_to_approve(
     }
 
 
+def _prepare_launcher_process() -> None:
+    """Wire all runtime ports and verify startup completeness before launching headless services."""
+    from runtime_wiring import wire_launcher_ports
+
+    wire_launcher_ports()
+
+
 def main() -> int:
+    _prepare_launcher_process()
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
@@ -3176,49 +2953,87 @@ def main() -> int:
         LOGGER.error("Headless launch refused. %s event=telemetry_binary_missing", exc)
         return 2
 
-    # Classify bundled vs external NATS before any disk mutation: external NATS refuses
-    # removed shared NATS auth vars/settings fail-closed here; bundled NATS cleans team.env
-    # and 0.9 config fields after protocol1_ids passes and strips ambient legacy vars.
-    from instance_upgrades.nats_auth_cleanup import (
-        cleanup_bundled_nats_auth_env_file,
-        inspect_early_nats_auth,
-        strip_bundled_ambient_nats_auth_env,
-    )
+    # Run EARLY_PREFLIGHT upgrade steps in exact registry order:
+    # 1. nats_auth_inspect: classify bundled vs external NATS before any disk mutation.
+    # 2. protocol1_ids: check persisted IDs before config upgrade or team.env cleanup.
+    # 3. nats_auth_env_file_cleanup: clean bundled team.env right before config upgrade.
+    # 4. nats_auth_ambient_strip: strip retired ambient NATS auth vars in memory.
+    from instance_upgrades.registry import default_upgrade_registry
+    from ua_kernel.ports.upgrades import UpgradePhase, UpgradeStepContext
 
-    try:
-        early = inspect_early_nats_auth(
-            config_path,
-            args.env,
-            env_resolver=lambda cfg, explicit: resolve_env_file_path(
-                cfg, explicit, report_ignored_env_file=False
-            ),
-            env_loader=load_env_file_values,
-        )
-    except (ValueError, FileNotFoundError) as exc:
-        LOGGER.error("Headless launch refused. %s", exc)
-        return 2
-
-    # First, before the configuration file's upgrade or anything else changes.
-    refusal = check_protocol1_ids(
-        config_path,
-        args.env,
-        allow_bundled_nats_auth_cleanup=early.bundled_local_nats,
-    )
-    if refusal:
-        LOGGER.error("Headless launch refused. %s", refusal)
-        return 2
-    try:
-        if early.bundled_local_nats:
-            cleanup_bundled_nats_auth_env_file(early.env_file_path, logger=LOGGER)
-        startup_notice = ensure_instance_config_ready_for_headless_launch(
-            config_path,
-            allow_bundled_nats_auth_cleanup=early.bundled_local_nats,
-        )
-        if early.bundled_local_nats:
-            strip_bundled_ambient_nats_auth_env(os.environ, logger=LOGGER)
-    except ValueError as exc:
-        LOGGER.error("Headless launch refused. %s", exc)
-        return 2
+    upgrade_registry = default_upgrade_registry()
+    early: Any = None
+    startup_notice: str | None = None
+    for upgrade_step in upgrade_registry.steps_for_phase(UpgradePhase.EARLY_PREFLIGHT):
+        if upgrade_step.step_id == "nats_auth_inspect":
+            try:
+                early = upgrade_step.run(
+                    UpgradeStepContext(
+                        config_path=config_path,
+                        explicit_env_path=args.env,
+                        env_resolver=lambda cfg, explicit: resolve_env_file_path(
+                            cfg, explicit, report_ignored_env_file=False
+                        ),
+                        env_loader=load_env_file_values,
+                        logger=LOGGER,
+                    )
+                ).data
+            except (ValueError, FileNotFoundError) as exc:
+                LOGGER.error("Headless launch refused. %s", exc)
+                return 2
+        elif upgrade_step.step_id == "protocol1_ids":
+            if early is None:
+                raise RuntimeError(
+                    "EARLY_PREFLIGHT step 'protocol1_ids' requires 'nats_auth_inspect' to run first."
+                )
+            # First, before the configuration file's upgrade or anything else changes.
+            refusal = check_protocol1_ids(
+                config_path,
+                args.env,
+                allow_bundled_nats_auth_cleanup=bool(early.bundled_local_nats),
+            )
+            if refusal:
+                LOGGER.error("Headless launch refused. %s", refusal)
+                return 2
+        elif upgrade_step.step_id == "nats_auth_env_file_cleanup":
+            if early is None:
+                raise RuntimeError(
+                    "EARLY_PREFLIGHT step 'nats_auth_env_file_cleanup' requires 'nats_auth_inspect' to run first."
+                )
+            bundled_cleanup = bool(early.bundled_local_nats)
+            try:
+                upgrade_step.run(
+                    UpgradeStepContext(
+                        env_path=early.env_file_path,
+                        allow_bundled_nats_auth_cleanup=bundled_cleanup,
+                        logger=LOGGER,
+                    )
+                )
+                startup_notice = ensure_instance_config_ready_for_headless_launch(
+                    config_path,
+                    allow_bundled_nats_auth_cleanup=bundled_cleanup,
+                )
+            except ValueError as exc:
+                LOGGER.error("Headless launch refused. %s", exc)
+                return 2
+        elif upgrade_step.step_id == "nats_auth_ambient_strip":
+            if early is None:
+                raise RuntimeError(
+                    "EARLY_PREFLIGHT step 'nats_auth_ambient_strip' requires 'nats_auth_inspect' to run first."
+                )
+            try:
+                upgrade_step.run(
+                    UpgradeStepContext(
+                        inherited_env=os.environ,
+                        allow_bundled_nats_auth_cleanup=bool(early.bundled_local_nats),
+                        logger=LOGGER,
+                    )
+                )
+            except ValueError as exc:
+                LOGGER.error("Headless launch refused. %s", exc)
+                return 2
+        else:
+            raise RuntimeError(f"Unhandled EARLY_PREFLIGHT upgrade step {upgrade_step.step_id!r}")
     # The saved file plus this deployment's details (for the Docker bundle, its
     # own NATS and PostgreSQL), applied in memory and never saved.
     # A half-imported team must never run (team_transfer.service). Checked
@@ -3271,60 +3086,49 @@ def main() -> int:
     if gateway_args and gateway_args[0] == "--":
         gateway_args = gateway_args[1:]
 
-    from instance_upgrades.authority_tokens import (
-        authority_tokens_upgrade_done,
-        cleanup_removed_signing_key_env_file,
-        has_pending_authority_token_report,
-        strip_ambient_removed_signing_key_env,
-    )
-
-    authority_upgrade_complete = (
-        authority_tokens_upgrade_done(config)
-        and not has_pending_authority_token_report(config)
-    )
+    post_authority_hooks: list[Callable[[], None]] = []
     try:
-        if authority_upgrade_complete:
-            # 0.9 -> 0.10 upgrade self-heal (removable once pre-0.10 upgrade steps retire):
-            # clean retired signing-key lines from team.env and strip ambient container /
-            # Docker-secret signing-key vars with a warning before build_process_env runs.
-            cleanup_removed_signing_key_env_file(env_path, logger=LOGGER)
-            strip_ambient_removed_signing_key_env(os.environ, logger=LOGGER)
+        authority_upgrade_complete = False
+        pre_env_context = UpgradeStepContext(
+            config=config,
+            config_path=config_path,
+            env_path=env_path,
+            inherited_env=os.environ,
+            logger=LOGGER,
+        )
+        for upgrade_step in upgrade_registry.steps_for_phase(UpgradePhase.PRE_ENV_PREFLIGHT):
+            if upgrade_step.step_id == "authority_signing_key_self_heal":
+                authority_upgrade_complete = bool(upgrade_step.run(pre_env_context).data)
+            else:
+                raise RuntimeError(f"Unhandled PRE_ENV_PREFLIGHT upgrade step {upgrade_step.step_id!r}")
         inherited_env = build_process_env(
             config,
             env_path=env_path,
             allow_legacy_signing_keys=not authority_upgrade_complete,
         )
-        from instance_upgrades.telemetry_credentials import (
-            ensure_agent_query_token_for_launch,
-        )
-
-        ensure_agent_query_token_for_launch(
-            config,
-            env_path,
-            inherited_env,
-            logger=LOGGER,
-        )
-        from instance_upgrades.mcp_legacy_sse_cleanup import (
-            retire_legacy_sse_mcp_records_for_launch,
-        )
-
-        retire_legacy_sse_mcp_records_for_launch(
-            config,
-            env=inherited_env,
-            logger=LOGGER,
-        )
-        authority_tokens_after_authority = prepare_authority_tokens_for_launch(
-            config,
-            config_path,
-            inherited_env,
+        post_env_context = UpgradeStepContext(
+            config=config,
+            config_path=config_path,
             env_path=env_path,
+            inherited_env=inherited_env,
+            logger=LOGGER,
+        )
+        for upgrade_step in upgrade_registry.steps_for_phase(UpgradePhase.POST_ENV_PREFLIGHT):
+            upgrade_step.run(post_env_context)
+        post_authority_context = UpgradeStepContext(
+            config=config,
+            config_path=config_path,
+            env_path=env_path,
+            inherited_env=inherited_env,
+            cli_entrypoint=resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py"),
             allow_unverifiable=bool(args.allow_unverifiable_authority_tokens),
+            run_child=_run_upgrade_child,
+            logger=LOGGER,
         )
-        gateway_work_after_authority = prepare_gateway_work_for_launch(
-            config,
-            config_path,
-            inherited_env,
-        )
+        for upgrade_step in upgrade_registry.steps_for_phase(UpgradePhase.POST_AUTHORITY):
+            step_result = upgrade_step.run(post_authority_context)
+            if step_result.hook is not None:
+                post_authority_hooks.append(step_result.hook)
     except (ValueError, RuntimeError) as exc:
         LOGGER.error("Headless launch refused. %s", exc)
         return 2
@@ -3503,16 +3307,10 @@ def main() -> int:
         config, config_path, broker_env=inherited_env, gateway_env=gateway_env
     )
     def _after_authority_ready() -> None:
-        if authority_tokens_after_authority is not None:
-            authority_tokens_after_authority()
-        if gateway_work_after_authority is not None:
-            gateway_work_after_authority()
+        for hook in post_authority_hooks:
+            hook()
 
-    after_authority_hook = (
-        _after_authority_ready
-        if (authority_tokens_after_authority is not None or gateway_work_after_authority is not None)
-        else None
-    )
+    after_authority_hook = _after_authority_ready if post_authority_hooks else None
     # The message hosts' keys, the installation authority and the team services, each ready
     # before any later host starts (docker.message_hosts); a restart of everything repeats this.
     message_services = MessageServices(

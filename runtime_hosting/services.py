@@ -8,7 +8,7 @@ import logging
 import secrets
 from typing import Protocol
 
-from runtime_hosting.authorization import (
+from access_control.execution_authorization import (
     ExecutionAccessGuard,
     ExecutionAuthorizationDenied,
 )

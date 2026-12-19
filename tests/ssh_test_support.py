@@ -40,9 +40,8 @@ from custom_messages.contracts.access_v2 import (
     TargetKind,
     TargetRefV1,
 )
-from custom_tools import agent_team_port
 from custom_tools.runtime_context import set_agent_ref
-from runtime_hosting.authorization import ExecutionAccessGuard, SSHCallerContext
+from access_control.execution_authorization import ExecutionAccessGuard, SSHCallerContext
 from custom_messages.contracts.execution_v1 import (
     ActivationRecordV2,
     EnrolledSSHTargetV1,
@@ -66,7 +65,7 @@ from runtime_hosting.ssh import (
     SSHCredentialMaterial,
     SSHSessionBroker,
 )
-from runtime_hosting.ssh_network import SSHNetworkPolicy
+from access_control.ssh_network import SSHNetworkPolicy
 from runtime_settings.execution import ExecutionSSHTargetSettings
 from secure_tool_broker import credential_catalog
 from secure_tool_broker.credential_catalog import (
@@ -75,7 +74,7 @@ from secure_tool_broker.credential_catalog import (
     CatalogSourceRef,
     CredentialCatalog,
 )
-from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from storage.execution_control_repository import SqliteExecutionControlRepository
 from tests.broker_web_support import fake_sealbox
 from tests.change_approval_support import CEDAR_BINARY, owner, use_signed_contexts
@@ -848,8 +847,7 @@ def setup_cedar_ssh_e2e_world(
 
     use_signed_contexts(monkeypatch)
     monkeypatch.setattr(
-        agent_team_port,
-        "_agent_type_source",
+        "custom_tools.agent_team_port.current_agent_type_map",
         lambda: dict(agent_types or {"TeamArchitect": {}, "CodeWritingAgent": {}, "WebResearchAgent": {}}),
     )
     _, client_priv, client_pub = generate_ed25519_keypair(tmp_path / "keys", name="client_ed25519")

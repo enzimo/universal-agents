@@ -34,7 +34,7 @@ Why it is shaped this way:
   which the change's transaction cannot read. Such a command stores a receipt instead, a
   stored reply whose only key is ``receipt`` (``is_receipt``): what it changed, by id,
   and what the person confirmed, never the text. Its reply is built from the receipt
-  after the commit, on the first try and every retry alike (``team_services.outcomes``),
+  after the commit, on the first try and every retry alike (``storage.command_outcomes``),
   so a retry gets the same outcome for the same records, shown as they are then; the
   change itself is never carried out again.
 """

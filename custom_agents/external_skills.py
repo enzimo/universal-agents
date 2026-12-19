@@ -9,94 +9,32 @@ remove upstream-deleted skills without touching unrelated local skills.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
 import json
 import logging
 import os
 from pathlib import Path, PurePosixPath
 import shutil
 import tempfile
-from typing import Any
 import uuid
 
-from custom_agents.skill_repository import (
-    clone_public_github_repository,
-    discover_skill_candidates,
-    validate_github_repository_url,
+from access_catalog.skill_manifest import discover_skill_candidates
+from custom_agents.skill_repository import clone_public_github_repository
+from ua_kernel.ports.skills import (
+    ExternalSkillRepositoryResult,
+    ExternalSkillsSyncError,
+    ExternalSkillsSyncResult,
+)
+from ua_kernel.skill_urls import (
+    normalize_external_skill_repository_urls,
 )
 
-
-MAX_EXTERNAL_SKILL_REPOSITORIES = 12
 EXTERNAL_SKILLS_MANIFEST = ".ua-external-skills.json"
 EXTERNAL_SKILLS_MANIFEST_SCHEMA_VERSION = 1
 GIT_CLONE_TIMEOUT_SECONDS = 60
 LOGGER = logging.getLogger(__name__)
 
 
-class ExternalSkillsSyncError(RuntimeError):
-    """Raised when an external skills refresh cannot be completed safely."""
-
-
-@dataclass(frozen=True)
-class ExternalSkillRepositoryResult:
-    url: str
-    skills: tuple[str, ...]
-
-    def as_dict(self, *, destination: Path) -> dict[str, Any]:
-        return {
-            "url": self.url,
-            "ok": True,
-            "copied": len(self.skills),
-            "skills": list(self.skills),
-            "message": (
-                f"Refreshed {len(self.skills)} skill"
-                f"{'s' if len(self.skills) != 1 else ''}."
-            ),
-            "skills_dir": str(destination),
-        }
-
-
-@dataclass(frozen=True)
-class ExternalSkillsSyncResult:
-    destination: Path
-    repositories: tuple[ExternalSkillRepositoryResult, ...]
-    managed_skills: tuple[str, ...]
-    removed_skills: tuple[str, ...]
-    collisions: tuple[str, ...]
-
-    @property
-    def refreshed_count(self) -> int:
-        return len(self.managed_skills)
-
-
 CloneRepository = Callable[[str, Path], None]
-
-
-def validate_external_skill_repository_url(raw_url: str) -> str:
-    return validate_github_repository_url(raw_url)
-
-
-def normalize_external_skill_repository_urls(raw_repositories: Any) -> list[str]:
-    if raw_repositories is None:
-        return []
-    if not isinstance(raw_repositories, (list, tuple)):
-        raise ValueError("External skill repositories must be a list of public GitHub URLs.")
-    repositories: list[str] = []
-    seen: set[str] = set()
-    for raw_url in raw_repositories:
-        rendered = str(raw_url or "").strip()
-        if not rendered:
-            continue
-        url = validate_external_skill_repository_url(rendered)
-        if url in seen:
-            continue
-        seen.add(url)
-        repositories.append(url)
-        if len(repositories) > MAX_EXTERNAL_SKILL_REPOSITORIES:
-            raise ValueError(
-                f"At most {MAX_EXTERNAL_SKILL_REPOSITORIES} external skill repositories are supported."
-            )
-    return repositories
 
 
 def clone_external_skill_repository(url: str, destination: Path) -> None:
@@ -312,11 +250,6 @@ def sync_external_skill_repositories(
 
 __all__ = [
     "EXTERNAL_SKILLS_MANIFEST",
-    "ExternalSkillsSyncError",
-    "ExternalSkillsSyncResult",
-    "MAX_EXTERNAL_SKILL_REPOSITORIES",
     "clone_external_skill_repository",
-    "normalize_external_skill_repository_urls",
     "sync_external_skill_repositories",
-    "validate_external_skill_repository_url",
 ]

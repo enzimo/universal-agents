@@ -964,7 +964,7 @@ def test_local_nats_enabled_from_empty_env_does_not_leak_os_environ(
 ) -> None:
     """Passing an explicit empty env dict never falls back to live os.environ."""
 
-    from docker.nats_service import local_nats_enabled_from_env
+    from ua_kernel.nats_service_config import local_nats_enabled_from_env
     from instance_upgrades.nats_auth_cleanup import detect_external_nats
 
     monkeypatch.setenv("TEAM_LOCAL_NATS_ENABLED", "false")

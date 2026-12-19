@@ -52,9 +52,11 @@ class InstalledCliProvider:
         return ValidatedAction(self.name, INSTALLED_CLI_ACTION, checked)
 
     def execute(self, action: ValidatedAction, context: ToolContext) -> ToolResult:
-        from secure_tool_broker.installed_clis import run_installed_cli
+        from secure_tools._ports import INSTALLED_CLI_RUNNER_PORT
 
-        return run_installed_cli(self.tool, self.policy, action, context)
+        return INSTALLED_CLI_RUNNER_PORT.require().run_installed_cli(
+            self.tool, self.policy, action, context
+        )
 
 
 def installed_cli_provider(catalog: Any, name: str) -> InstalledCliProvider | None:

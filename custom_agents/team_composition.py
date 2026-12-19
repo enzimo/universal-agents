@@ -10,11 +10,13 @@ from datetime import datetime, timezone
 import logging
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from custom_messages.contracts.access_v2 import ChangeApprovalRecordV1
+from custom_messages.contracts.common_v1 import ContractModel
 from custom_messages.wire.ids import AGENT_TYPE
 from ua_kernel.instance_layout import (
     AGENT_BUNDLES_DIRNAME,
@@ -36,6 +38,15 @@ _LOGGED_OVER_CAP_STORED_AGENT_TYPES: set[str] = set()
 # The removed capability-attachment section (access plan Phase 7). Tools now
 # follow grants, so a roster that still has it is refused, not rewritten.
 REMOVED_ATTACHMENTS_KEY = "approved_attachments"
+# Version 3 lists the approved default tools (tool catalog ids) instead of
+# capability registry bindings (access plan Phase 7). Older records belong to
+# specialists whose definitions no longer load; they are re-created, not read.
+GENERATED_AGENT_RECORD_SCHEMA_VERSION: Literal[3] = 3
+MAX_GENERATED_DEFAULT_TOOLS = 8
+GENERATED_AGENT_TEMPLATE_NAME: Literal["TaskSpecialistTemplate"] = (
+    "TaskSpecialistTemplate"
+)
+_SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 
 
 def _attachment_entries(section: Any) -> list[str]:
@@ -204,6 +215,72 @@ def validate_stored_agent_type_name(value: str) -> str:
             normalized,
         )
     return normalized
+
+
+class GeneratedAgentProvisioningRecordV1(ContractModel):
+    """Language-neutral activation/rollback record stored beside a generated bundle."""
+
+    schema_version: Literal[3] = GENERATED_AGENT_RECORD_SCHEMA_VERSION
+    record_type: Literal["generated_agent_provisioning"] = (
+        "generated_agent_provisioning"
+    )
+    provisioning_id: str = Field(min_length=1, max_length=240)
+    change_id: str = Field(min_length=1, max_length=240)
+    plan_digest: str = Field(min_length=64, max_length=64)
+    status: Literal["ready", "rolled_back"]
+    agent_type: str = Field(min_length=3, max_length=64)
+    template_name: Literal["TaskSpecialistTemplate"] = GENERATED_AGENT_TEMPLATE_NAME
+    team_id: str = Field(min_length=1, max_length=240)
+    owner_canonical_user_id: str = Field(min_length=1, max_length=240)
+    actor_principal_id: str = Field(min_length=1, max_length=240)
+    # The tool catalog ids or tool set ids the person approved, sorted.
+    default_tools: tuple[str, ...] = Field(
+        min_length=1,
+        max_length=MAX_GENERATED_DEFAULT_TOOLS,
+    )
+    catalog_sha256: str = Field(min_length=64, max_length=64)
+    # How the specialist was approved (access_control.changes); records in the
+    # older decision-id format are refused at startup (approve-existing).
+    approval: ChangeApprovalRecordV1
+    created_at_utc: datetime
+    applied_at_utc: datetime
+    rolled_back_at_utc: datetime | None = None
+
+    @field_validator("plan_digest", "catalog_sha256")
+    @classmethod
+    def _validate_sha256(cls, value: str) -> str:
+        normalized = str(value or "").strip().lower()
+        if not _SHA256_PATTERN.fullmatch(normalized):
+            raise ValueError("provisioning digests must be lowercase SHA-256 values")
+        return normalized
+
+    @field_validator("agent_type")
+    @classmethod
+    def _validate_agent_type(cls, value: str) -> str:
+        return validate_stored_agent_type_name(value)
+
+    @field_validator("created_at_utc", "applied_at_utc", "rolled_back_at_utc")
+    @classmethod
+    def _normalize_time(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("provisioning timestamps must include a timezone")
+        return value.astimezone(timezone.utc)
+
+    @model_validator(mode="after")
+    def _validate_provenance(self) -> GeneratedAgentProvisioningRecordV1:
+        if self.plan_digest == self.catalog_sha256:
+            raise ValueError(
+                "plan and catalog digests must describe distinct artifacts"
+            )
+        if list(self.default_tools) != sorted(set(self.default_tools)):
+            raise ValueError("generated default tools must be unique and sorted")
+        if self.status == "ready" and self.rolled_back_at_utc is not None:
+            raise ValueError("ready provisioning cannot have a rollback timestamp")
+        if self.status == "rolled_back" and self.rolled_back_at_utc is None:
+            raise ValueError("rolled-back provisioning requires a rollback timestamp")
+        return self
 
 
 def resolve_team_composition_path(

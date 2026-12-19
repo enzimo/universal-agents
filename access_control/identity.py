@@ -6,7 +6,7 @@ Shared issuer constants and ``DEFAULT_CONTEXT_LIFETIME`` live in
 
 from __future__ import annotations
 
-from access_control.authority_verifier import IdentityRejected
+from ua_kernel.ports.identity import IdentityRejected
 
 __all__ = [
     "IdentityRejected",

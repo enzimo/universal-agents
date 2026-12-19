@@ -16,7 +16,7 @@ from custom_agents.agent_runtime_state import (
 )
 from custom_agents.task_manager import TaskInfo
 from custom_agents.task_operation_runtime import TaskOperationRuntime
-from custom_agents.task_runtime_state import TaskRuntimeState
+from storage.task_runtime_state import TaskRuntimeState
 from custom_agents.task_steering_runtime import (
     StrandsInterruptedTurnSession,
     _build_interrupt_response_blocks,

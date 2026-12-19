@@ -33,7 +33,7 @@ from assistant_gateway.application.broker_session_watch import (
     WATCH_FINISHED,
     BrokerSessionOutcome,
 )
-from secure_tools.chat_commands import UPGRADE_COMMAND
+from custom_messages.contracts.chat_commands import UPGRADE_COMMAND
 from ua_kernel.size_presentation import size_words
 from ua_kernel.transfer.export_requests import (
     EXPORT_PAGE_CLOSED,

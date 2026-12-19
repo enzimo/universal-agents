@@ -22,7 +22,8 @@ import pytest
 from assistant_gateway.application.identity_service import ResolvedGatewayUser
 from assistant_gateway.application.operational_control import GatewayStopControlRequest
 from assistant_gateway.application.task_progress import GatewayTaskProgressRequest
-from assistant_gateway.application.team_commands import TeamCommandRefused, TeamServicesUnavailable
+from assistant_gateway.application.team_commands import TeamCommandRefused
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from runtime_settings.instance_config import GatewayInstanceConfig
 from ua_kernel.gateway_domain.request_state import RUN_STATE_RUNNING
 from assistant_gateway.gateway import UserGateway

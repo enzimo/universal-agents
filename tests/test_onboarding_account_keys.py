@@ -26,7 +26,7 @@ from assistant_gateway.onboarding_account_keys import (
 from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1, LinkOwnerKind, LinkPurpose
 from ua_kernel.instance_layout import InstanceLayout
 from secure_tool_broker.credential_catalog import load_catalog
-from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.model_key_page import model_key_reports, team_model_key_store
 from access_catalog.catalog import CatalogSource
 from access_control.account_sharing import TeamAccountSharing

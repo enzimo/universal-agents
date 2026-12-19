@@ -163,7 +163,7 @@ def _setup_e2e_gateway_and_agent(
         default_target_session_key,
         ensure_delivery_ref_key,
     )
-    from protocol1_durable.durable_receiver import DurableDelivery
+    from storage.protocol1_durable_types import DurableDelivery
     from storage.access_repository import AccessRepository
     from storage.protocol1_replay_ledger import ReplayAdmission
     from tests.test_gateway_phase1 import _build_test_config
@@ -2084,7 +2084,8 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
 
     from custom_agents.instance_delivery_context import configured_owner_route
     from custom_agents.protocol1_work import send_agent_outbound
-    from custom_agents.stuck_work import ChatRoute, StuckMessage, send_chat_notice
+    from custom_agents.stuck_work import send_chat_notice
+    from storage.stuck_work_types import ChatRoute, StuckMessage
     from custom_agents.task_manager import TaskManager
     from custom_messages.contracts.access_v2 import (
         PersonStanding,
@@ -2099,7 +2100,7 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
     )
     from custom_tools.providers.communication import notify_user
     from custom_tools.runtime_context import _agent_ctx
-    from protocol1_durable.durable_receiver import DeliveryRefused
+    from storage.protocol1_durable_types import DeliveryRefused
     from tests.task_work_support import set_agent_ref
     from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 
@@ -2371,7 +2372,7 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
     from custom_tools.providers.communication import notify_user
     from custom_tools.runtime_context import _agent_ctx
     from custom_transport.protocol1.authority_tokens import root_task_token
-    from protocol1_durable.durable_receiver import DeliveryRefused
+    from storage.protocol1_durable_types import DeliveryRefused
     from tests.task_work_support import set_agent_ref
     from ua_kernel.person_roles import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER
 
@@ -2675,7 +2676,7 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
     legitimate worker scheduled-target result/notify and lead/team_services admin notices succeed."""
 
     from custom_transport.protocol1.authority_tokens import root_task_token
-    from protocol1_durable.durable_receiver import DeliveryRefused
+    from storage.protocol1_durable_types import DeliveryRefused
     from storage.protocol1_replay_ledger import ReplayStatus
     from tests.test_protocol1_trust_kernel import example_identity
 
@@ -3634,10 +3635,8 @@ def test_pre_enqueue_blob_upload_disconnect_translates_to_reconnecting_while_inl
     from nats.js.errors import NoStreamResponseError, ServiceUnavailableError
 
     from assistant_gateway.application.ports import GatewayMessageServerReconnecting
-    from assistant_gateway.application.team_commands import (
-        TeamServicesNoAnswer,
-        TeamServicesUnavailable,
-    )
+    from assistant_gateway.application.team_commands import TeamServicesNoAnswer
+    from ua_kernel.team_services_errors import TeamServicesUnavailable
     from custom_messages.contracts.attachments_v1 import UserTaskAttachment
     from custom_messages.wire.refusals import FrameRefused
     from custom_messages.wire.sizes import INLINE_TEXT_MAX_CHARS

@@ -88,7 +88,7 @@ from typing import Any, Iterable, Sequence
 
 from pydantic_core import PydanticUndefined
 
-from access_control.entities import AGENT_ROLE_SYSTEM
+from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM
 from ua_kernel.person_roles import is_administrator, normalized_roles
 from custom_messages.contracts.access_v2 import MESSAGE_CONTEXT_ID_PREFIX, TaskContextV1
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment

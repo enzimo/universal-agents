@@ -1,7 +1,7 @@
 """Communication support for the trusted Strands tool surface."""
 
 import logging
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from strands import tool
 
@@ -12,7 +12,7 @@ from custom_messages.contracts.attachment_paths import extract_attachment_paths
 from custom_tools.workspace_scope import current_workspace_scope
 from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
 from custom_agents.instance_delivery_context import default_notification_gateway_context
-from custom_agents.memory_plugins.config import memory_notification_delivery_target
+from runtime_settings.memory_config import memory_notification_delivery_target
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import (
@@ -35,8 +35,6 @@ from id_generation import (
     new_id,
 )
 
-if TYPE_CHECKING:
-    from custom_agents.strands_agent import UniversalAgent
 
 
 from custom_tools.providers._configuration import (
@@ -47,7 +45,8 @@ from custom_tools.providers._runtime import (
     _schedule_store,
 )
 from custom_agents.schedule_fields import schedule_memory_now
-from custom_agents.schedule_store import OwnerGuard, owner_canonical_user_id_for_schedule
+from custom_agents.schedule_store import OwnerGuard
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_tools.providers.schedules import _owned_or_denial, _resolve_active_schedule_id
 
 _MEMORY_NOTIFICATION_REASON_MARKERS = (
@@ -528,7 +527,7 @@ def notify_user(
 
 
 def _record_schedule_notification_if_active(
-    agent: "UniversalAgent",
+    agent: Any,
     *,
     message: str,
     notification_id: str,

@@ -23,10 +23,8 @@ from assistant_gateway.application.request_context import (
     GatewayRequesterPresentation,
     GatewayRequestRoute,
 )
-from assistant_gateway.application.team_commands import (
-    TeamServicesNoAnswer,
-    TeamServicesUnavailable,
-)
+from assistant_gateway.application.team_commands import TeamServicesNoAnswer
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from ua_kernel.gateway_domain.sessions import SessionRecord
 from custom_messages.contracts.control_v1 import SystemStatusMessage
 from custom_messages.contracts.envelope_v1 import MessageEnvelope

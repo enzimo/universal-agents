@@ -78,7 +78,8 @@ from enum import StrEnum
 from functools import partial
 from typing import Any, Callable, Iterable, Optional, Sequence
 
-from custom_agents.agent_state_store import AgentStateStore
+from custom_agents._ports import AGENT_STATE_STORE_FACTORY_PORT
+from custom_agents._task_runtime_ports import AgentStateStoreLivenessHandle
 from custom_agents.liveness_observation import heartbeat_checks_deferred
 from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.contracts.schedule_worker_v1 import AgentLaunchState, AgentLaunchV1
@@ -194,8 +195,11 @@ def own_process_identity(agent: Any) -> str | None:
     return current_process_identity().text()
 
 
-def _state_store(agent: Any) -> AgentStateStore:
-    return agent.stores.agent_state_store or AgentStateStore(
+def _state_store(agent: Any) -> AgentStateStoreLivenessHandle:
+    existing: AgentStateStoreLivenessHandle | None = agent.stores.agent_state_store
+    if existing is not None:
+        return existing
+    return AGENT_STATE_STORE_FACTORY_PORT.require().create_agent_state_store(
         db_path=agent.task_manager.db_path,
         logger=agent.logger,
         storage_settings=agent.task_manager.storage_settings,

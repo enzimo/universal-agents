@@ -73,7 +73,7 @@ def _store_team_api_key(
     """Save an API key the way the broker's form does: the value goes into Sealbox."""
 
     from secure_tool_broker.credential_catalog import collect_credential
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+    from ua_kernel.credential_scopes import CredentialOwnerScope
 
     request = {
         "credential_key": credential_key,
@@ -99,7 +99,7 @@ def _use_store(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def _seed_old_store() -> None:
     from custom_messages.endpoints import EndpointKind
     from secure_tool_broker.credential_catalog import CatalogCredential, CatalogCredentialField, CatalogSourceRef, _save_catalog_credential
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+    from ua_kernel.credential_scopes import CredentialOwnerScope
     from secure_tool_broker.credential_state import credential_owner_context
     from secure_tool_broker.credential_state_store import write_credential_state
     from secure_tool_broker.model_keys import ModelKeyStore, PERSON_SCOPE, StoredModelKey, TEAM_SCOPE  # noqa: F401
@@ -178,7 +178,7 @@ async def test_credentials_round_trip_through_the_broker_without_values_leaving_
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
 ) -> None:
     from secure_tool_broker.credential_catalog import load_catalog
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+    from ua_kernel.credential_scopes import CredentialOwnerScope
     from secure_tool_broker.credential_state import credential_owner_context
     from secure_tool_broker.credential_state_store import read_credential_state
     from secure_tool_broker.credential_transfer import CredentialOwnerV1, _owner_folder
@@ -249,7 +249,7 @@ async def test_the_export_teams_records_are_stored_under_the_brokers_team_when_t
     """Owner's decision 103: a 0.9 team whose id does not fit is imported under a new one."""
 
     from secure_tool_broker.credential_catalog import ResolvedCredentialField, resolve_secret_field
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+    from ua_kernel.credential_scopes import CredentialOwnerScope
     from secure_tool_broker.credential_state import credential_owner_context
     from secure_tool_broker.credential_state_store import read_credential_state
     from secure_tool_broker.credential_templates import resolve_template_overrides_path
@@ -333,7 +333,7 @@ async def test_the_export_teams_records_are_stored_under_the_brokers_team_when_t
 @pytest.mark.asyncio
 async def test_api_keys_kept_in_sealbox_move_with_the_transfer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog) -> None:
     from secure_tool_broker.credential_catalog import ResolvedCredentialField, resolve_secret_field
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+    from ua_kernel.credential_scopes import CredentialOwnerScope
 
     operator = {"Authorization": f"Bearer {caller_token(CALLER_OPERATOR)}"}
     monkeypatch.setenv("TEAM_INSTANCE_NAME", "transfer-test")
@@ -377,7 +377,7 @@ def test_temporary_credential_transfer_carries_expiry_reapplies_ttl_and_upgrades
     from datetime import timedelta
     from secure_tool_broker import credential_transfer_api as api
     from secure_tool_broker.credential_catalog import collect_credential, load_catalog, resolve_secret_field
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+    from ua_kernel.credential_scopes import CredentialOwnerScope
     from secure_tool_broker.credential_transfer import export_credentials, import_credentials
     from ua_kernel.transfer.crypto import canonical_json, encrypt_with_key
     from ua_kernel.transfer.format import SectionDocumentV1
@@ -535,7 +535,8 @@ def _setup_expired_transfer_destination(
 
 
 def _assert_link_revoked_and_notified_once(access_store: Any, link_id: str, tool_id: str) -> None:
-    from access_control.entities import AGENT_ROLE_SYSTEM, role_id
+    from access_control.entities import role_id
+    from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM
     from custom_messages.contracts.access_v2 import AccessNoticeKind, AccountLinkStatus, SubjectKind, SubjectRefV1
 
     expected_actor = SubjectRefV1(kind=SubjectKind.ROLE, id=role_id(TEST_TEAM, AGENT_ROLE_SYSTEM))
@@ -590,7 +591,7 @@ def test_transfer_import_expired_in_transit_revokes_link_and_handles_retry(
     from datetime import timedelta
     from custom_messages.contracts.access_v2 import AccountLinkStatus
     from secure_tool_broker.credential_catalog import collect_credential, load_catalog
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+    from ua_kernel.credential_scopes import CredentialOwnerScope
     from secure_tool_broker.credential_transfer import (
         EXPIRED_BEFORE_IMPORT_LINK_RETRY_REASON,
         EXPIRED_BEFORE_IMPORT_REASON,
@@ -676,9 +677,9 @@ def test_f5_expired_before_export_carries_key_only_and_revokes_destination_link(
     from secure_tool_broker.credential_catalog import CatalogCredential, CatalogCredentialField, CatalogSourceRef
     from secure_tool_broker.credential_catalog_store import (
         CredentialCatalogStore,
-        CredentialOwnerScope,
         resolve_catalog_db_path,
     )
+    from ua_kernel.credential_scopes import CredentialOwnerScope
     from secure_tool_broker.credential_transfer import (
         EXPIRED_BEFORE_IMPORT_REASON,
         credential_index,
@@ -751,7 +752,7 @@ def test_f7_f10_transfer_export_and_import_hold_credential_key_lock(
     import threading
     from datetime import timedelta
     from secure_tool_broker.credential_catalog import collect_credential, credential_key_lock, load_catalog
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+    from ua_kernel.credential_scopes import CredentialOwnerScope
     from secure_tool_broker.credential_transfer import export_credentials, import_credentials
 
     now = datetime.now(timezone.utc).replace(microsecond=0)
@@ -837,9 +838,9 @@ def test_f11_import_overwrites_expired_destination_row_and_deletes_dropped_sealb
     )
     from secure_tool_broker.credential_catalog_store import (
         CredentialCatalogStore,
-        CredentialOwnerScope,
         resolve_catalog_db_path,
     )
+    from ua_kernel.credential_scopes import CredentialOwnerScope
     from secure_tool_broker.credential_transfer import export_credentials, import_credentials
 
     now = datetime.now(timezone.utc).replace(microsecond=0)
@@ -917,7 +918,7 @@ def test_f14_import_checks_current_time_per_record_when_expiring_mid_batch(
     import time as time_mod
     from datetime import timedelta
     from secure_tool_broker.credential_catalog import collect_credential, load_catalog
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+    from ua_kernel.credential_scopes import CredentialOwnerScope
     from secure_tool_broker.credential_transfer import (
         EXPIRED_BEFORE_IMPORT_REASON,
         export_credentials,
@@ -1004,9 +1005,9 @@ def test_c29_import_failed_dropped_sealbox_delete_is_retryable_and_cleans_up_on_
     )
     from secure_tool_broker.credential_catalog_store import (
         CredentialCatalogStore,
-        CredentialOwnerScope,
         resolve_catalog_db_path,
     )
+    from ua_kernel.credential_scopes import CredentialOwnerScope
     from secure_tool_broker.credential_transfer import (
         DROPPED_CLEANUP_RETRY_REASON,
         export_credentials,
@@ -1106,9 +1107,9 @@ def test_c35_import_pending_dropped_refusal_inline_retry_and_form_queued_already
     from secure_tool_broker.credential_catalog_store import (
         DROPPED_DELETE_QUEUED_BY_FORM,
         CredentialCatalogStore,
-        CredentialOwnerScope,
         resolve_catalog_db_path,
     )
+    from ua_kernel.credential_scopes import CredentialOwnerScope
     from secure_tool_broker.credential_transfer import (
         _collection_request,
         export_credentials,
@@ -1220,7 +1221,7 @@ def test_import_warns_for_legacy_env_catalog_entries_and_imports_unchanged(
         ResolvedCredentialField,
         resolve_secret_field,
     )
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+    from ua_kernel.credential_scopes import CredentialOwnerScope
     from secure_tool_broker.credential_transfer import (
         CatalogEntryV1,
         CredentialOwnerV1,

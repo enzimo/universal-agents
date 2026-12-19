@@ -1378,7 +1378,7 @@ class CoordinationRepository:
             raise ValueError("CoordinationRepository requires sqlite_path for SQLite backend.")
         return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row, logger=logger)
 
-    # -- OutcomeStore interface for team_services.outcomes.CommandOnce (C05) -----------
+    # -- OutcomeStore interface for storage.command_outcomes.CommandOnce (C05) -----------
 
     def stored_command_outcome(self, command_outcome: CommandOutcome) -> Optional[StoredOutcome]:
         with self.connect() as conn:

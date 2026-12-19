@@ -66,8 +66,8 @@ from assistant_gateway.application.team_commands import (
     GatewayTeamCommandService,
     PersonCopyNotCurrent,
     TeamCommandRefused,
-    TeamServicesUnavailable,
 )
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from runtime_settings.instance_config import GatewayInstanceConfig
 from ua_kernel.gateway_domain.identity import PendingDepartureRefsRecord
 from assistant_gateway.personal_setup import GatewayPersonalSetup

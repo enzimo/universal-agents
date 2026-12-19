@@ -18,7 +18,7 @@ service never decides authority itself: ``apply`` verifies that
 
 from __future__ import annotations
 
-from custom_tools.runtime_context import bound_task_id
+from custom_agents._ports import TURN_CONTEXT_PORT
 import json
 import logging
 import re
@@ -403,9 +403,9 @@ class RuntimeSettingsService:
                 # Stages the form of the address that answered a test (with or without /v1).
                 value = check_endpoint_change(self.agent, config, value)
             if path == SCHEDULE_WORKER_ELIGIBILITY_PATH:
-                from custom_agents.schedule_worker_settings import validate_worker_eligibility_change
+                from custom_agents._ports import SCHEDULE_CHANGES_RUNTIME_PORT
 
-                validate_worker_eligibility_change(self.agent, config.agent.schedule_workers, value)
+                SCHEDULE_CHANGES_RUNTIME_PORT.require().validate_worker_eligibility_change(self.agent, config.agent.schedule_workers, value)
             target_key = (path, resolved_agent_type, actual_path)
             if target_key in seen_targets:
                 raise ValueError(
@@ -1512,9 +1512,9 @@ class RuntimeSettingsService:
         # Validate against the current runtime before mutating any candidate state.
         for change in changes:
             if change.path == SCHEDULE_WORKER_ELIGIBILITY_PATH:
-                from custom_agents.schedule_worker_settings import validate_worker_eligibility_change
+                from custom_agents._ports import SCHEDULE_CHANGES_RUNTIME_PORT
 
-                validate_worker_eligibility_change(self.agent, config.agent.schedule_workers, change.value)
+                SCHEDULE_CHANGES_RUNTIME_PORT.require().validate_worker_eligibility_change(self.agent, config.agent.schedule_workers, change.value)
 
         for change in changes:
             path = change.actual_path
@@ -1615,7 +1615,7 @@ class RuntimeSettingsService:
             source_path, yaml.safe_dump(payload, sort_keys=False).encode("utf-8")
         )
 
-        from custom_tools.agent_catalog_port import lookup_agent_type
+        from custom_agents.agent_catalog import lookup_agent_type_summary
         from custom_agents.team_composition import (
             generated_agent_bundle_root,
             load_team_composition,
@@ -1627,7 +1627,7 @@ class RuntimeSettingsService:
             config=composition,
         )
         if (
-            lookup_agent_type(
+            lookup_agent_type_summary(
                 [generated_root],
                 agent_type=target_agent_type,
                 include_configured=True,
@@ -1753,7 +1753,7 @@ class RuntimeSettingsService:
         receipt: Mapping[str, Any],
     ) -> None:
         task_manager = getattr(self.agent, "task_manager", None)
-        task_id = bound_task_id()
+        task_id = TURN_CONTEXT_PORT.require().bound_task_id()
         if not task_id or not hasattr(task_manager, "append_history_entry"):
             return
         try:

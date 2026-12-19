@@ -221,7 +221,7 @@ def test_direct_index_call_runs_when_cap_is_full_without_loading_group(storage, 
     from custom_agents.access_runtime import AccessDecisionHook
     from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor
     from custom_agents.tool_calling import CallToolHook
-    from custom_agents.default_tools import builtin_tool_catalog
+    from access_catalog.default_tools import builtin_tool_catalog
     from runtime_settings.tool_presentation_contract import TOOL_PRESENTATION_INDEX_AND_SCRIPTS
     from tests.test_call_tool import ScriptedStepsModel, _result_text, _tool_results_by_step
 
@@ -434,11 +434,11 @@ def test_c09_direct_index_call_wait_pauses_resumes_once_and_records_wait_in_ledg
 ) -> None:
     from datetime import datetime, timedelta, timezone
     from strands import Agent
-    from custom_agents import timed_waits as timed_waits_rules
+    from runtime_settings import timed_wait_rules as timed_waits_rules
     from custom_agents.access_runtime import AccessDecisionHook
     from custom_agents.task_manager import TaskManager
     from custom_agents.timed_wait_runtime import stage_timed_wait
-    from custom_agents.timed_waits import (
+    from runtime_settings.timed_wait_rules import (
         TIMED_WAIT_KIND,
         TIMED_WAIT_RESPONSE_KIND,
         WAIT_TOOL_NAME,

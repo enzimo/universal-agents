@@ -115,10 +115,13 @@ def credential_rotation_tick_seconds(credential_lifetime_seconds: int) -> float:
 def catalog_agent_types(config: GatewayInstanceConfig) -> frozenset[str]:
     """The instance's agent types a certificate can name, read again at each join (``expected_hosts``)."""
 
-    from custom_agents.agent_catalog import instance_agent_catalog
+    from installation_authority._ports import INSTANCE_AGENT_CATALOG_PORT
 
-    catalog = instance_agent_catalog(str(config.instance_root_path), config.agent.agent_definition_paths)
-    return certificate_agent_types(catalog.agent_types, _LOGGER)
+    agent_types = INSTANCE_AGENT_CATALOG_PORT.require().agent_types(
+        str(config.instance_root_path),
+        config.agent.agent_definition_paths,
+    )
+    return certificate_agent_types(agent_types, _LOGGER)
 
 
 def queue_limits(config: GatewayInstanceConfig) -> QueueLimits:

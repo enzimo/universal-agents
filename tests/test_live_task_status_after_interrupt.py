@@ -30,11 +30,10 @@ from custom_agents.protocol1_control_work import (
     Protocol1ControlCoordinator,
 )
 from custom_agents.protocol1_work import create_agent_protocol1_work_bridge
-from custom_agents.requester_waits import (
+from runtime_settings.requester_waits import (
     INTERRUPT_REQUEST_EVENT,
     INTERRUPT_WAITS_ON_REQUESTER_KEY,
 )
-from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskSteeringInterruptRecord
@@ -113,7 +112,6 @@ async def test_status_reply_while_approval_resumes_a_long_turn(
         named_agent_type="TeamArchitect",
         heartbeat_enabled=False,
     )
-    register_protocol1_steering_hooks()
     now_utc = datetime.now(timezone.utc)
     access_repo = AccessRepository(config.manager_storage_settings)
     access_repo.record_person(

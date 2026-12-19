@@ -227,20 +227,18 @@ def _internal_requirements(config: GatewayInstanceConfig, env: Mapping[str, str]
 
 
 def _channel_requirements(config: GatewayInstanceConfig) -> list[SecretRequirement]:
-    from assistant_gateway.interactive_apps.builtin_registry import build_interactive_app_registry
-    from assistant_gateway.interactive_apps.catalog import build_interactive_app_catalog
+    from runtime_settings._ports import INTERACTIVE_APPS_CATALOG_PORT
 
     photon = config.interactive_apps.photon
     configured_elsewhere = {photon.project_id_env_var} if str(photon.project_id or "").strip() else set()
-    catalog = build_interactive_app_catalog(config.interactive_apps, build_interactive_app_registry(config))
+    entries = INTERACTIVE_APPS_CATALOG_PORT.require().enabled_channel_secret_entries(config)
     return [
         SecretRequirement(
             name=name,
             purpose=f"Needed by the enabled {entry.display_name} channel.",
             how_to_create=f"Get it from the {entry.display_name} setup (see the channel's page in the docs).",
         )
-        for entry in catalog
-        if entry.configured_enabled
+        for entry in entries
         for name in entry.secret_reference_names
         if name not in _OPTIONAL_CHANNEL_SECRETS and name not in configured_elsewhere
     ]

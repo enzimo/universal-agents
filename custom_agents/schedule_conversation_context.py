@@ -15,7 +15,7 @@ from id_generation import (
     new_id,
     operational_id,
 )
-from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
+from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 from custom_messages.system_schedules import (
     internal_delivery_modes,
     internal_schedule_name_prefixes,

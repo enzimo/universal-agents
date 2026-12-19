@@ -70,10 +70,8 @@ from custom_messages.endpoints import (
     checked_endpoint_url,
     endpoint_address,
 )
-from model_providers.endpoints import (
-    WELL_KNOWN_PROVIDERS,
-    display_host,
-)
+from model_providers.endpoints import WELL_KNOWN_PROVIDERS
+from custom_messages.endpoints import display_host
 from ua_kernel.model_request_options import (
     LITELLM_API_MODE_CHAT_COMPLETIONS,
     LITELLM_API_MODE_RESPONSES,
@@ -94,7 +92,7 @@ from secure_tool_broker.model_keys import (
     model_keys_status,
 )
 from secure_tool_broker.sign_in_pages import session_status_payload
-from secure_tools.chat_commands import MODEL_KEY_COMMAND
+from custom_messages.contracts.chat_commands import MODEL_KEY_COMMAND
 
 LOGGER = logging.getLogger(__name__)
 
@@ -1080,7 +1078,6 @@ _PRESET_SCRIPT = """
 
 __all__ = [
     "ADMIN_REQUIRED_MESSAGE",
-    "MODEL_KEY_COMMAND",
     "MODEL_KEY_PAGE_SECONDS",
     "NOT_ACTIVE_MESSAGE",
     "ModelKeyFlow",

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from custom_agents.task_manager_ports import SolutionVariationCoordinatorOperations
-from custom_agents.task_runtime_state import RuntimeOwnerIdentity
-from custom_agents.task_runtime_state import PlanRuntimeState
+from storage.task_manager_ports import SolutionVariationCoordinatorOperations
+from storage.task_runtime_state import RuntimeOwnerIdentity
+from storage.task_runtime_state import PlanRuntimeState
 import logging
 from storage.solution_variation_repository import SolutionVariationRepository
 

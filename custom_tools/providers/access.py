@@ -34,7 +34,8 @@ from strands.interrupt import InterruptException
 from strands.types.tools import ToolContext
 
 from access_control.decisions import HandDownRefused
-from access_control.entities import AGENT_ROLE_TEAM_LEAD, AgentPrincipal, PersonPrincipal
+from access_control.entities import AgentPrincipal, PersonPrincipal
+from ua_kernel.agent_constants import AGENT_ROLE_TEAM_LEAD
 from access_control.folders import FolderIdError, grantable_folder_id
 from access_control.identity import IdentityRejected
 from access_control.requests import LEVEL_WORDS, AccessRequests, refused_when_applied_text

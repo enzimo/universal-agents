@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import docker.run_bundle as run_bundle_module
 from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.postgres_connection import BUNDLED_POSTGRES_ADDRESS_ENV
-from docker.nats_service import (
+from ua_kernel.nats_service_config import (
     BUNDLED_NATS_STORE_DIR_ENV,
     INTERNAL_NATS_HOST,
     INTERNAL_NATS_PORT,
@@ -920,11 +920,11 @@ def test_bundle_closes_postgres_pools_after_id_check_and_before_stopping_postgre
 
     events: list[str] = []
     monkeypatch.setattr(pg_conn, "close_postgres_pools", lambda *_a, **_kw: events.append("close_pools"))
-    monkeypatch.setattr(run_bundle_module, "check_due", lambda *_a, **_kw: True)
+    monkeypatch.setattr("instance_upgrades.protocol1_ids.check_due", lambda *_a, **_kw: True)
     monkeypatch.setattr(run_bundle_module, "ensure_instance_config_ready_for_headless_launch", lambda *_a, **_kw: None)
 
     # 1. check_ids_then_upgrade_config closes pools on normal completion when due.
-    monkeypatch.setattr(run_bundle_module, "protocol1_id_check_refusal", lambda *_a, **_kw: None)
+    monkeypatch.setattr("instance_upgrades.protocol1_ids.check_ids_before_upgrade", lambda *_a, **_kw: None)
     assert run_bundle_module.check_ids_then_upgrade_config(config, {}) is None
     assert events == ["close_pools"]
 
@@ -934,7 +934,7 @@ def test_bundle_closes_postgres_pools_after_id_check_and_before_stopping_postgre
     def _boom(*_a: object, **_kw: object) -> str | None:
         raise RuntimeError("id check failed")
 
-    monkeypatch.setattr(run_bundle_module, "protocol1_id_check_refusal", _boom)
+    monkeypatch.setattr("instance_upgrades.protocol1_ids.check_ids_before_upgrade", _boom)
     with pytest.raises(RuntimeError, match="id check failed"):
         run_bundle_module.check_ids_then_upgrade_config(config, {})
     assert events == ["close_pools"]

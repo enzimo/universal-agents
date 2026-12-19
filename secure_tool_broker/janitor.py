@@ -43,7 +43,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final, Mapping
 
-from access_control.entities import AGENT_ROLE_SYSTEM, role_id
+from access_control.entities import role_id
+from ua_kernel.agent_constants import AGENT_ROLE_SYSTEM
 from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from access_control.tool_setup_states import (
     HOW_TEAM_LINK,
@@ -69,10 +70,10 @@ from secure_tool_broker.credential_catalog import (
 )
 from secure_tool_broker.credential_catalog_store import (
     CredentialCatalogStore,
-    CredentialOwnerScope,
     SealboxTenantMapping,
     resolve_catalog_db_path,
 )
+from ua_kernel.credential_scopes import CredentialOwnerScope
 from secure_tool_broker.credential_expiry import is_expired, parse_utc_timestamp
 from secure_tool_broker.credential_links import (
     active_links_for_credential,
@@ -88,7 +89,7 @@ from secure_tool_broker.sealbox_cli import (
 from secure_tool_broker.sealbox_tenants import tenant_environment_for_mapping
 from secure_tool_broker.tool_setup_recheck import RecheckReport, recheck_due
 from secure_tool_broker.tool_setup_tracking import note_link_missing
-from secure_tools.chat_commands import link_command
+from custom_messages.contracts.chat_commands import link_command
 from secure_tools.providers import ToolResult
 
 LOGGER = logging.getLogger(__name__)

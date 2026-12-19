@@ -49,10 +49,10 @@ from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
+from ua_kernel.execution_constants import PROCESS_RUN_ID_ENV
+
 logger = logging.getLogger(__name__)
 
-# Passed by the supervisor to every agent process it starts.
-PROCESS_RUN_ID_ENV = "UA_PROCESS_RUN_ID"
 # "1" when the supervisor holds the run lock, so other runs are provably gone.
 PROCESS_RUN_PROVEN_ENV = "UA_PROCESS_RUN_PROVEN"
 # The inherited descriptor of the locked file; the agent process keeps it open

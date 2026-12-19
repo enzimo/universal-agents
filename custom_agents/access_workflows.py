@@ -138,11 +138,8 @@ logger = logging.getLogger(__name__)
 MCP_INSTALL_CHANGE_KINDS = frozenset({ACCESS_PROPOSAL_CHANGE, "hosted_mcp_server"})
 SAVE_ATTEMPTS = 3
 # The batch tool asks people to approve changes, so it exists only while
-# authorization is on (hidden otherwise by custom_agents.team_config_helpers).
-WORKFLOW_BATCH_TOOL_NAME = "request_access_workflow_approvals"
-AUTHORIZATION_ONLY_WORKFLOW_TOOL_NAMES = frozenset({WORKFLOW_BATCH_TOOL_NAME})
-NOT_FOUND = "Workflow not found. Workflows saved before this release can no longer be shown; ask the agent to plan again."
 # How the page and the agent read a request's status (from the access store).
+NOT_FOUND = "Workflow not found. Workflows saved before this release can no longer be shown; ask the agent to plan again."
 OUTCOME_PENDING = "pending"
 OUTCOME_APPROVED = "approved"  # granted; for a change, not applied yet
 OUTCOME_APPLIED = "applied"  # an approved change that trusted code applied
@@ -1652,14 +1649,12 @@ def workflow_service_for(agent: Any) -> AccessWorkflowService:
 
 
 __all__ = [
-    "AUTHORIZATION_ONLY_WORKFLOW_TOOL_NAMES",
     "AccessWorkflowService",
     "MCP_INSTALL_CHANGE_KINDS",
     "OUTCOME_SETUP_ABORTED",
     "OUTCOME_SETUP_SUPERSEDED",
     "OUTCOME_TASK_MOVED",
     "WorkflowRequestWatcher",
-    "WORKFLOW_BATCH_TOOL_NAME",
     "WorkflowRequester",
     "check_expectations",
     "review_label",

@@ -54,8 +54,8 @@ from assistant_gateway.application.team_commands import (
     GatewayTeamCommandService,
     TeamCommandRefused,
     TeamServicesNoAnswer,
-    TeamServicesUnavailable,
 )
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from ua_kernel.gateway_domain.request_state import REQUEST_STATUS_NOT_SENT
 from ua_kernel.gateway_domain.sessions import SessionRecord
 from custom_messages.contracts.control_v1 import SystemStatusMessage

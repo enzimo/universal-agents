@@ -15,11 +15,11 @@ from pathlib import Path
 
 import pytest
 
-from docker.nats_service import (
+from docker.nats_service import drop_supplied_bundled_store_dir
+from ua_kernel.nats_service_config import (
     BUNDLED_NATS_STORE_DIR_ENV,
     LOCAL_NATS_ENABLED_ENV,
     bundled_nats_store_dir,
-    drop_supplied_bundled_store_dir,
     local_nats_url,
 )
 

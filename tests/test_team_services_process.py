@@ -22,7 +22,8 @@ from team_services import process
 from team_services import profile as ts_profile
 from team_services.lock import LockConnectionClosed, LockLost
 from team_services.memory import SIDE_BY_SIDE_KINDS, MemoryOperations
-from team_services.service import OperationFamily, TeamServices
+from team_services.service import TeamServices
+from storage.protocol1_durable_types import OperationFamily
 
 NOW = datetime(2026, 11, 4, 9, 0, tzinfo=timezone.utc)
 

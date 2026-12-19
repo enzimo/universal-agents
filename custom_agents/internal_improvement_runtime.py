@@ -10,7 +10,7 @@ that a maintenance worker is available, so a worker that cannot start never
 skips them, and once per occurrence: the scheduler retries an occurrence
 whose worker did not start every 30 seconds, and the clean-ups are not
 repeated for it. The saved output cleanup also writes a record of each run
-(``custom_agents.output_retention.write_run_record``), from which the Status
+(``custom_agents.saved_output_retention.write_run_record``), from which the Status
 page warns when no run succeeded for two days.
 
 The clean-ups run only with this schedule. With
@@ -45,22 +45,18 @@ import hashlib
 import logging
 from typing import Any, Mapping, Optional
 
-from custom_agents.context_debug_dump import (
-    merge_context_debug_dump_config,
-    prune_context_dumps,
-)
 from custom_agents.conversation_runtime import start_new_conversation
-from custom_agents.output_retention import (
+from custom_agents.saved_output_retention import (
     OutputRetentionResult,
     ensure_run_record,
     grace_notice,
     remove_old_outputs_and_record,
 )
-from custom_agents.scratch_retention import prune_scratch_folders
+from custom_agents._ports import CONTEXT_DUMP_MAINTENANCE_PORT, TEAM_IMPORT_REVIEW_CLEANUP_PORT
+from storage.scratch_retention import prune_scratch_folders
 from custom_agents.skill_installation import prune_expired_skill_staging
 from python_env_lifecycle import prune_request_environments
-from team_transfer.review_cleanup import prune_finished_team_import_reviews
-from custom_agents.scheduled_run_contexts import sign_system_run_async
+from custom_agents._ports import SCHEDULED_RUN_CONTEXTS_PORT
 from default_values import AGENT_DEFAULTS, RETENTION_DEFAULTS, TOOL_POLICY_DEFAULTS
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.execution_retention import build_execution_retention_handlers
@@ -518,7 +514,7 @@ async def enqueue_internal_improvement_job(
 
     python_sentence = await prune_python_envs_for_maintenance(agent, schedule_id)
     schedules_sentence = await check_schedules_for_maintenance(agent, schedule_id)
-    from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
+    from storage.schedule_ids import expected_scheduled_run_task_id
 
     task = scheduled_message.payload.model_copy(deep=True)
     occurrence_id = expected_scheduled_run_task_id(scheduled_message)
@@ -569,7 +565,7 @@ async def enqueue_internal_improvement_job(
     # System work for no person, naming this schedule: cross-process protocol 1 dispatches
     # require a real per-run root_task token bound to task.task_id (C04). Never dispatch unsigned.
     require_wire_token = agent.protocol1.work_bridge is not None
-    if not await sign_system_run_async(
+    if not await SCHEDULED_RUN_CONTEXTS_PORT.require().sign_system_run_async(
         agent,
         meta,
         schedule_id=schedule_id,
@@ -591,9 +587,9 @@ async def enqueue_internal_improvement_job(
         ),
     )
     try:
-        from custom_agents.protocol1_work import send_agent_outbound
+        from custom_agents._ports import PROTOCOL1_WORK_PORT
 
-        await send_agent_outbound(agent, message=envelope, routing_key=routing_key)
+        await PROTOCOL1_WORK_PORT.require().send_agent_outbound(agent, message=envelope, routing_key=routing_key)
     except Exception:
         agent.logger.exception(
             "[%s] Failed to dispatch internal improvement occurrence %s for schedule %s. "
@@ -682,10 +678,10 @@ def _manager_storage_settings(agent: Any, layout: Any) -> StorageSettings:
 def note_trusted_cleanups_at_start(agent: Any) -> None:
     """At manager start: start retention run records, and log when the clean-ups can never run."""
 
-    from custom_tools.workspace_scope import current_instance_layout
+    from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
     group_days = _manager_row_retention_group_days(agent)
-    layout = current_instance_layout(agent)
+    layout = WORKSPACE_SCOPE_PORT.require().current_instance_layout(agent)
     if layout is not None:
         try:
             ensure_run_record(
@@ -729,15 +725,15 @@ async def prune_scratch_for_maintenance(agent: Any, schedule_id: str) -> str:
 
     Trusted manager code does this before InternalImprovementAgent's review
     because the review is system work for no person and cannot open people's
-    folders (decision D6). See ``custom_agents.scratch_retention`` for the rules.
+    folders (decision D6). See ``storage.scratch_retention`` for the rules.
     """
 
-    from custom_tools.workspace_scope import current_instance_layout
+    from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
     retention_days = int(
         getattr(agent, "scratch_retention_days", TOOL_POLICY_DEFAULTS.scratch_retention_days.value)
     )
-    layout = current_instance_layout(agent)
+    layout = WORKSPACE_SCOPE_PORT.require().current_instance_layout(agent)
     if layout is None:
         agent.logger.warning(
             "[%s] Scratch cleanup did not run because this runtime has no instance folder layout. "
@@ -767,9 +763,9 @@ async def prune_scratch_for_maintenance(agent: Any, schedule_id: str) -> str:
 async def prune_python_envs_for_maintenance(agent: Any, schedule_id: str) -> str:
     """Keep private workspace cleanup in trusted code; send only counts to the review."""
 
-    from custom_tools.workspace_scope import current_instance_layout
+    from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
-    layout = current_instance_layout(agent)
+    layout = WORKSPACE_SCOPE_PORT.require().current_instance_layout(agent)
     if layout is None:
         agent.logger.warning(
             "Python environment cleanup needs an instance layout. event=python_env_prune_failed schedule_id=%s",
@@ -789,15 +785,15 @@ async def remove_old_outputs_for_maintenance(agent: Any, schedule_id: str) -> st
 
     Trusted manager code, for the same reason as scratch cleanup: the outputs
     are in ``state/``, ``dbs/`` and people's folders, which the review cannot
-    open. See ``custom_agents.output_retention`` for the rules.
+    open. See ``custom_agents.saved_output_retention`` for the rules.
     """
 
-    from custom_tools.workspace_scope import current_instance_layout
+    from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
     retention_days = int(
         getattr(agent, "output_retention_days", TOOL_POLICY_DEFAULTS.output_retention_days.value)
     )
-    layout = current_instance_layout(agent)
+    layout = WORKSPACE_SCOPE_PORT.require().current_instance_layout(agent)
     if layout is None:
         agent.logger.warning(
             "[%s] Saved tool output cleanup did not run because this runtime has no instance folder layout. "
@@ -830,16 +826,17 @@ async def remove_old_outputs_for_maintenance(agent: Any, schedule_id: str) -> st
 async def prune_context_dumps_for_maintenance(agent: Any, schedule_id: str) -> str:
     """Clean old ``state/diagnostics/context_dumps`` even when debug dumping is disabled."""
 
-    from custom_tools.workspace_scope import current_instance_layout
+    from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
-    dump_config = merge_context_debug_dump_config(
+    context_dump = CONTEXT_DUMP_MAINTENANCE_PORT.require()
+    dump_config = context_dump.merge_context_debug_dump_config(
         (getattr(agent, "debug", None) or {}).get("context_dump")
     )
     try:
         retention_days = int(dump_config.get("retention_days") or 0)
     except (TypeError, ValueError):
         retention_days = 0
-    layout = current_instance_layout(agent)
+    layout = WORKSPACE_SCOPE_PORT.require().current_instance_layout(agent)
     if layout is None:
         agent.logger.warning(
             "[%s] Context debug dump cleanup did not run because this runtime has no instance folder layout. "
@@ -850,7 +847,7 @@ async def prune_context_dumps_for_maintenance(agent: Any, schedule_id: str) -> s
         return "Context debug dump cleanup did not run because this runtime has no instance folder layout; report it."
     try:
         result = await asyncio.to_thread(
-            prune_context_dumps,
+            context_dump.prune_context_dumps,
             layout.diagnostics_dir / "context_dumps",
             retention_days=retention_days,
             logger=agent.logger,
@@ -871,9 +868,9 @@ async def prune_context_dumps_for_maintenance(agent: Any, schedule_id: str) -> s
 async def prune_expired_skill_staging_for_maintenance(agent: Any, schedule_id: str) -> str:
     """Remove expired, never-applied ``runtime/skill-installation`` staging artifacts older than 7 days."""
 
-    from custom_tools.workspace_scope import current_instance_layout
+    from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
-    layout = current_instance_layout(agent)
+    layout = WORKSPACE_SCOPE_PORT.require().current_instance_layout(agent)
     if layout is None:
         agent.logger.warning(
             "[%s] Skill-installation staging cleanup did not run because this runtime has no instance folder layout. "
@@ -906,9 +903,9 @@ async def prune_expired_skill_staging_for_maintenance(agent: Any, schedule_id: s
 async def prune_team_import_reviews_for_maintenance(agent: Any, schedule_id: str) -> str:
     """Remove finished ``runtime/team-import/review`` folders older than 30 days after the import receipt."""
 
-    from custom_tools.workspace_scope import current_instance_layout
+    from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
-    layout = current_instance_layout(agent)
+    layout = WORKSPACE_SCOPE_PORT.require().current_instance_layout(agent)
     if layout is None:
         agent.logger.warning(
             "[%s] Team-import review cleanup did not run because this runtime has no instance folder layout. "
@@ -921,7 +918,10 @@ async def prune_team_import_reviews_for_maintenance(agent: Any, schedule_id: str
             "report it."
         )
     try:
-        result = await asyncio.to_thread(prune_finished_team_import_reviews, layout)
+        result = await asyncio.to_thread(
+            TEAM_IMPORT_REVIEW_CLEANUP_PORT.require().prune_finished_team_import_reviews,
+            layout,
+        )
     except Exception:
         agent.logger.exception(
             "[%s] Team-import review cleanup failed. event=team_import_review_prune_failed schedule_id=%s",
@@ -938,9 +938,9 @@ async def prune_team_import_reviews_for_maintenance(agent: Any, schedule_id: str
 async def prune_database_rows_for_maintenance(agent: Any, schedule_id: str) -> str:
     """Run batched manager database row retention and execution artifact mark-and-sweep."""
 
-    from custom_tools.workspace_scope import current_instance_layout
+    from custom_agents._ports import WORKSPACE_SCOPE_PORT
 
-    layout = current_instance_layout(agent)
+    layout = WORKSPACE_SCOPE_PORT.require().current_instance_layout(agent)
     if layout is None:
         agent.logger.warning(
             "[%s] Manager database row retention did not run because this runtime has no instance folder layout. "
@@ -1038,10 +1038,10 @@ async def check_schedules_for_maintenance(agent: Any, schedule_id: str) -> str:
     (``custom_agents.stale_schedules.check_schedules``).
     """
 
-    from custom_agents.stale_schedules import check_schedules
+    from custom_agents._ports import STALE_SCHEDULES_PORT
 
     try:
-        return await check_schedules(agent)
+        return await STALE_SCHEDULES_PORT.require().check_schedules(agent)
     except Exception:
         agent.logger.exception(
             "[%s] The stale-schedule check failed. event=stale_schedule_check_failed schedule_id=%s",
@@ -1063,11 +1063,11 @@ async def ensure_maintenance_worker(agent: Any, schedule: ScheduledMessage, occu
     which holds it until the new worker takes it (ADR-019). Nothing waits for the worker's
     record here; before step 7b a status probe right after the launch usually missed it.
     """
+    from custom_agents._ports import DELEGATION_PROBE_PORT
     from custom_agents.agent_instantiation_service import AgentInstantiationService
-    from custom_agents import delegation_runtime
-    from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
+    from access_control.schedule_ownership import owner_canonical_user_id_for_schedule
 
-    if await delegation_runtime._probe_live_named_agent_type(agent, INTERNAL_IMPROVEMENT_AGENT_TYPE) is not None:
+    if await DELEGATION_PROBE_PORT.require().probe_live_named_agent_type(agent, INTERNAL_IMPROVEMENT_AGENT_TYPE) is not None:
         return True
     if (
         not agent.is_team_lead

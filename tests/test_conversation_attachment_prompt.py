@@ -42,10 +42,8 @@ import pytest
 import pytest_asyncio
 
 from custom_agents.context_engine import ContextAssemblyRequest
-from custom_agents.conversation_attachments import (
-    CONVERSATION_ATTACHMENTS_HEADING,
-    CONVERSATION_ATTACHMENTS_SECTION,
-)
+from custom_agents.conversation_attachments import CONVERSATION_ATTACHMENTS_HEADING
+from ua_kernel.ports.conversation import CONVERSATION_ATTACHMENTS_SECTION
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.envelope_v1 import CommsMessage
 from custom_messages.contracts.task_v1 import TaskSteering

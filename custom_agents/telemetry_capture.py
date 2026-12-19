@@ -20,16 +20,18 @@ Privacy and correctness invariants:
 
 from __future__ import annotations
 
+from ua_kernel.telemetry_context import TelemetryContext
+
 import hashlib
 import json
 import logging
 import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Mapping, Optional
 from uuid import uuid4
 
-from custom_agents.otel_runtime import current_trace_context
+from custom_agents._ports import RUNTIME_TRACING_PORT
 from custom_messages.contracts.routing_v1 import PERSON_GATEWAY_FIELDS
 from custom_messages.enums import RequesterType
 from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
@@ -71,24 +73,6 @@ class PreparedPreview:
     debug_preview: Optional[str]
     redaction_applied: bool
     raw_bytes: int
-
-
-@dataclass(frozen=True)
-class TelemetryContext:
-    """Resolved verified visibility, ownership, and task lineage for one turn or tool call."""
-
-    visibility_scope: str = "private_unowned"
-    owner_canonical_user_id: Optional[str] = None
-    team_id: Optional[str] = None
-    conversation_id: Optional[str] = None
-    top_level_task_id: Optional[str] = None
-    task_id: Optional[str] = None
-    parent_task_id: Optional[str] = None
-    objective_id: Optional[str] = None
-    schedule_id: Optional[str] = None
-    agent_id: Optional[str] = None
-    agent_name: Optional[str] = None
-    named_agent_type: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -613,9 +597,9 @@ def _lookup_active_task_and_info_with_status(
     lookup_failed = False
     if agent is not None:
         try:
-            from custom_tools.runtime_context import active_task_context
+            from custom_agents._ports import TURN_CONTEXT_PORT
 
-            active_tid, active_meta = active_task_context(agent)
+            active_tid, active_meta = TURN_CONTEXT_PORT.require().active_task_context(agent)
         except Exception as exc:  # noqa: BLE001 - F2: track failure so callers fail closed
             LOGGER.warning(
                 "Active task context lookup failed during telemetry visibility resolution; failing closed. "
@@ -658,17 +642,6 @@ def _lookup_active_task_and_info(
     return resolved_task_id, resolved_info, active_meta
 
 
-_VERIFIED_PERSON_RESOLVER: Optional[Callable[[Any], Optional[str]]] = None
-
-
-def register_verified_person_resolver(
-    resolver: Callable[[Any], Optional[str]],
-) -> None:
-    """Register the verified-person lookup callback from ``custom_agents.access_runtime``."""
-    global _VERIFIED_PERSON_RESOLVER
-    _VERIFIED_PERSON_RESOLVER = resolver
-
-
 def resolve_telemetry_visibility(
     agent: Any,
     *,
@@ -703,16 +676,10 @@ def resolve_telemetry_visibility(
     if resolved_info is not None:
         verified_owner = _clean_optional_str(getattr(resolved_info, "owner_person_id", None))
     elif agent is not None:
-        resolver = _VERIFIED_PERSON_RESOLVER
-        if resolver is None:
-            LOGGER.warning(
-                "Verified person resolver is not registered during telemetry visibility resolution; failing closed. "
-                "event=telemetry_visibility_lookup_failed stage=verified_person_id"
-            )
-            return "private_unowned", None
+        from custom_agents.access_runtime import verified_person_id
 
         try:
-            verified_owner = _clean_optional_str(resolver(agent))
+            verified_owner = _clean_optional_str(verified_person_id(agent))
         except Exception as exc:  # noqa: BLE001 - F2: fail closed immediately on verification errors
             LOGGER.warning(
                 "Verified person identity lookup failed during telemetry visibility resolution; failing closed. "
@@ -1057,7 +1024,7 @@ def build_turn_record(
         output_tokens=out_tok,
         total_tokens=tot_tok,
     )
-    active_trace_id, active_span_id = current_trace_context()
+    active_trace_id, active_span_id = RUNTIME_TRACING_PORT.require().current_trace_context()
     clean_failover_reason: Optional[str] = None
     if failover_reason:
         clean_failover_reason, _, _ = redact_and_cap_preview(
@@ -1170,7 +1137,7 @@ def build_action_record(
 
     has_input = precomputed_input is not None or tool_input is not None
     has_output = precomputed_output is not None or tool_output is not None
-    active_trace_id, active_span_id = current_trace_context()
+    active_trace_id, active_span_id = RUNTIME_TRACING_PORT.require().current_trace_context()
 
     return {
         "action_id": str(action_id),
@@ -1394,7 +1361,6 @@ __all__ = [
     "PreparedPreview",
     "StrandsMetricsSnapshot",
     "TelemetryCaptureSettings",
-    "TelemetryContext",
     "build_action_record",
     "build_telemetry_redaction_rules",
     "build_turn_record",

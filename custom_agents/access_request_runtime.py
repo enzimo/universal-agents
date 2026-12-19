@@ -48,21 +48,15 @@ import logging
 from datetime import datetime, timezone
 from functools import partial
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from access_control.requests import refused_when_applied_text
-from custom_agents.pending_work_runtime import schedule_pending_work
-from custom_agents.protocol1_control_work import (
-    pending_takeover_from_holder as resolve_pending_takeover_from_holder,
-)
-from custom_agents.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
-from custom_agents.task_human_interaction_blockers import (
-    ACCESS_REQUEST_BLOCKER,
-    clear_human_interaction_blocker,
-    clear_stale_access_blocker,
-    get_human_interaction_blocker,
-)
-from custom_agents.task_state_transitions import resume_access_wait_from_directive
+from custom_agents._ports import PENDING_WORK_RUNTIME_PORT
+from custom_agents._ports import PROTOCOL1_CONTROL_WORK_PORT
+from runtime_settings.requester_waits import INTERRUPT_RESPONSE_RECOVERY_EVENT
+from custom_agents._ports import TASK_HUMAN_BLOCKERS_PORT
+from runtime_settings.task_blocker_rules import ACCESS_REQUEST_BLOCKER
+from custom_agents._ports import TASK_STATE_TRANSITIONS_PORT
 from custom_messages.contracts.access_v2 import AccessRequestStatus, AccessRequestV1
 from custom_messages.contracts.task_v1 import TaskSteering, access_interrupt_request_ids
 from custom_messages.enums import (
@@ -71,9 +65,6 @@ from custom_messages.enums import (
     TaskSteeringStatus,
     TaskSteeringType,
 )
-
-if TYPE_CHECKING:
-    from custom_agents.protocol1_control_work import DecodedAccessDecision
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +145,9 @@ async def _task_lock_for(agent: Any, task_id: str) -> Any:
         locks[task_id] = lock
     async with lock:
         yield
+
+
+task_lock_for = _task_lock_for
 
 
 def _already_resumed_request(task_info: Any, request_id: str) -> bool:
@@ -287,7 +281,7 @@ async def _build_access_resume_directive(
     )
 
 
-def _decided_request_for_decision(agent: Any, decision: DecodedAccessDecision) -> AccessRequestV1 | None:
+def _decided_request_for_decision(agent: Any, decision: Any) -> AccessRequestV1 | None:
     """Load and verify the stored ``AccessRequestV1`` named by ``decision`` (trusting only the store)."""
 
     from custom_agents.access_runtime import AuthorizationOff, runtime_requests
@@ -336,7 +330,7 @@ def _decided_request_for_decision(agent: Any, decision: DecodedAccessDecision) -
 
 async def _clear_stale_access_blocker(agent: Any, task_id: str) -> None:
     manager = agent.task_manager
-    await manager.operations_runtime.run(partial(clear_stale_access_blocker, manager), task_id)
+    await manager.operations_runtime.run(partial(TASK_HUMAN_BLOCKERS_PORT.require().clear_stale_access_blocker, manager), task_id)
 
 
 async def _resume_live_interrupt(
@@ -408,7 +402,7 @@ async def _resume_live_interrupt(
     current_session.pending_recovery_directive = recovery_directive
     agent.turn_execution.pending_interrupt_responses[task_id] = steering
     seen.add(dedupe_key)
-    schedule_pending_work(agent)
+    PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
     logger.info(
         "Staged protocol 1 access.decision for live interrupt resume. "
         "event=access_decision_live_resumed request_id=%s task_id=%s status=%s agent_id=%s",
@@ -423,7 +417,7 @@ async def _resume_live_interrupt(
 async def handle_access_decision(
     agent: Any,
     *,
-    decision: DecodedAccessDecision,
+    decision: Any,
     pending_takeover_from_holder: str | None = None,
 ) -> str:
     """Resume the task waiting on a verified protocol 1 ``access.decision`` (A3, C02, C04, Phase 4 Step 7 R2)."""
@@ -475,12 +469,12 @@ async def handle_access_decision(
     pending_holder = (
         pending_takeover_from_holder_arg
         if pending_takeover_from_holder_arg is not None
-        else resolve_pending_takeover_from_holder(agent, task_id, include_adopted=True, task_info=task_info)
+        else PROTOCOL1_CONTROL_WORK_PORT.require().pending_takeover_from_holder(agent, task_id, include_adopted=True, task_info=task_info)
     )
     # C02: Check task_info and in-flight custody takeover BEFORE calling on_access_decided so a
     # set_up_tools run is deferred while adoption restores task_info instead of being stopped.
     if task_info is None and pending_holder is not None:
-        from protocol1_durable.durable_receiver import DeferDelivery
+        from storage.protocol1_durable_types import DeferDelivery
 
         logger.info(
             "Deferring access.decision while custody takeover adoption is in flight. "
@@ -492,10 +486,10 @@ async def handle_access_decision(
         )
         raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
 
-    from custom_agents.tool_setup_run_runtime import on_access_decided
+    from custom_agents._ports import TOOL_SETUP_RUN_PORT
 
     # A set_up_tools run waits for this request together with its setup pages.
-    if await on_access_decided(agent, request):
+    if await TOOL_SETUP_RUN_PORT.require().on_access_decided(agent, request):
         return "tool_setup_run_handled"
 
     if task_info is None:
@@ -560,7 +554,7 @@ async def _resume_without_live_turn(
     manager = agent.task_manager
     run = manager.operations_runtime.run
     task_id = str(request.task_id)
-    blocker = await run(partial(get_human_interaction_blocker, manager), task_id)
+    blocker = await run(partial(TASK_HUMAN_BLOCKERS_PORT.require().get_human_interaction_blocker, manager), task_id)
     waited = access_interrupt_request_ids(blocker) if blocker else []
     if not blocker or blocker.get("kind") != ACCESS_REQUEST_BLOCKER or request.request_id not in waited:
         current_info = task_info if task_info is not None else await run(manager.get_task_info, task_id)
@@ -569,7 +563,7 @@ async def _resume_without_live_turn(
             and await run(manager.is_executing_state, current_info.state)
             and not _already_resumed_request(current_info, request.request_id)
         ):
-            from protocol1_durable.durable_receiver import DeferDelivery
+            from storage.protocol1_durable_types import DeferDelivery
 
             logger.info(
                 "Deferring early access.decision while the executing task stages its access wait. "
@@ -588,7 +582,7 @@ async def _resume_without_live_turn(
         return "no_waiting_task"
     task_info = await run(manager.get_task_info, task_id)
     if task_info is None or await run(manager.is_terminal_state, task_info.state):
-        await run(partial(clear_human_interaction_blocker, manager), task_id)
+        await run(partial(TASK_HUMAN_BLOCKERS_PORT.require().clear_human_interaction_blocker, manager), task_id)
         return "task_terminal"
     if await _batch_still_waiting(agent, request, waited):
         return "batch_waiting"
@@ -599,7 +593,7 @@ async def _resume_without_live_turn(
     )
     outcome = await run(
         partial(
-            resume_access_wait_from_directive,
+            TASK_STATE_TRANSITIONS_PORT.require().resume_access_wait_from_directive,
             manager,
             task_id,
             request_id=request.request_id,
@@ -615,7 +609,7 @@ async def _resume_without_live_turn(
         )
     )
     if outcome == "resumed_from_directive":
-        schedule_pending_work(agent)
+        PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
     elif outcome == "no_waiting_task":
         logger.info(
             "No task waits on this access decision. event=access_decision_no_waiting_task request_id=%s task_id=%s",
@@ -637,7 +631,7 @@ def _access_waits(agent: Any) -> list[tuple[str, list[str]]]:
     for info in manager.list_task_infos():
         if manager.is_terminal_state(info.state):
             continue
-        blocker = get_human_interaction_blocker(manager, info.task.task_id)
+        blocker = TASK_HUMAN_BLOCKERS_PORT.require().get_human_interaction_blocker(manager, info.task.task_id)
         if blocker and blocker.get("kind") == ACCESS_REQUEST_BLOCKER:
             waits.append((info.task.task_id, access_interrupt_request_ids(blocker)))
     return waits
@@ -690,7 +684,7 @@ async def _resume_missing_access_wait(
     note = _missing_request_resume_note(missing_ids, decided)
     outcome = await run(
         partial(
-            resume_access_wait_from_directive,
+            TASK_STATE_TRANSITIONS_PORT.require().resume_access_wait_from_directive,
             manager,
             task_id,
             request_id=missing_ids[0],
@@ -710,7 +704,7 @@ async def _resume_missing_access_wait(
         if session is not None and getattr(session, "strands", None) is not None:
             session.strands.replace_before_next_turn = True
         agent.turn_execution.pending_interrupt_responses.pop(task_id, None)
-        schedule_pending_work(agent)
+        PENDING_WORK_RUNTIME_PORT.require().schedule_pending_work(agent)
         _log_missing_access_requests(agent, task_id=task_id, missing_ids=missing_ids, request_ids=request_ids)
         return True
     return False
@@ -846,7 +840,7 @@ async def resume_live_access_interrupt_if_decided(agent: Any, task_id: str) -> b
 
     from custom_agents.access_runtime import AuthorizationOff
 
-    async with _task_lock_for(agent, task_id):
+    async with task_lock_for(agent, task_id):
         session = agent.turn_execution.interrupted_turn_sessions.get(task_id)
         if session is None:
             return False
@@ -896,7 +890,7 @@ async def _resume_if_decided(agent: Any, task_id: str, request_ids: list[str]) -
         request.status is AccessRequestStatus.WAITING for request in requests
     ):
         return 0
-    async with _task_lock_for(agent, task_id):
+    async with task_lock_for(agent, task_id):
         if missing_ids:
             resumed = await _resume_missing_access_wait(
                 agent,
@@ -943,19 +937,10 @@ async def _resume_if_decided(agent: Any, task_id: str, request_ids: list[str]) -
         return 1 if outcome == "resumed_from_directive" else 0
 
 
-def register_protocol1_access_decision_hook() -> None:
-    """Register ``handle_access_decision`` for protocol 1 ``access.decision`` without a module cycle."""
-
-    from custom_agents.protocol1_control_work import register_access_decision_handler
-
-    register_access_decision_handler(handle_access_decision)
-
-
 __all__ = [
     "ACCESS_DECISION_RESPONSE_KIND",
     "decision_response",
     "handle_access_decision",
-    "register_protocol1_access_decision_hook",
     "resume_decided_access_waits",
     "resume_live_access_interrupt_if_decided",
 ]

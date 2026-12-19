@@ -21,7 +21,7 @@ Docker). The root is split by who may touch each area:
     storage warning levels were entered (``storage_levels.json``), and the
     problems the Status page's previous check found (``status_problems.json``).
     Trusted maintenance deletes old offloaded tool results here, and old
-    conversation artifacts in ``dbs/`` (``custom_agents.output_retention``).
+    conversation artifacts in ``dbs/`` (``custom_agents.saved_output_retention``).
 ``workspaces/``
     The only area agents work in:
 
@@ -182,13 +182,17 @@ INSTANCE_TOOLS_DIRNAME = "tools"
 AUTH_DIRNAME = "auth"
 OPENAI_CODEX_AUTH_FILENAME = "openai_codex_auth.json"
 XAI_OAUTH_AUTH_FILENAME = "xai_oauth_auth.json"
+# Held while a Rust build uses its content-addressed build folder. The saved
+# output cleanup (custom_agents.saved_output_retention) takes it too before it deletes
+# an old build folder, lock file included.
+BUILD_LOCK_FILENAME = ".build.lock"
 
 # A removed person's folder is moved here, outside workspaces/, so no agent
 # can reach it while it waits to be restored or purged.
 HELD_PEOPLE_DIRNAME = "held_people"
 # Keys typed during onboarding until the gateway hands them to the broker.
 ONBOARDING_ACCOUNT_KEYS_FILENAME = "onboarding_account_keys.json"
-# What the latest saved tool output cleanup did (custom_agents.output_retention).
+# What the latest saved tool output cleanup did (custom_agents.saved_output_retention).
 OUTPUT_RETENTION_RECORD_FILENAME = "output_retention.json"
 # Per-process database row retention run records (storage.retention_runner).
 ROW_RETENTION_RECORD_PREFIX = "retention_run_"
@@ -741,7 +745,7 @@ class InstanceLayout:
     def output_retention_record_path(self) -> Path:
         """When the saved tool output cleanup last ran and what it deleted per kind.
 
-        Written by the manager after each run (``custom_agents.output_retention``)
+        Written by the manager after each run (``custom_agents.saved_output_retention``)
         and read for the Status page, which warns when no run succeeded for two days.
         """
 

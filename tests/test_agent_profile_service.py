@@ -15,11 +15,8 @@ import pytest
 
 from custom_agents.agent_profile_service import AgentProfileService
 from custom_tools.non_interactive_shell import _execute_single_command
-from custom_tools.path_policy import (
-    PROTECTED_RUNTIME_CONTROL_DENIED,
-    PathPolicyError,
-    ensure_allowed_path,
-)
+from custom_tools.path_policy import PROTECTED_RUNTIME_CONTROL_DENIED, ensure_allowed_path
+from ua_kernel.ports.folder_sandbox import PathPolicyError
 from tests.task_work_support import set_agent_ref
 from ua_kernel.instance_layout import InstanceLayout
 

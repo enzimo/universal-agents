@@ -29,21 +29,20 @@ from custom_agents import (
     runtime_recovery,
     scheduled_runtime,
 )
-from custom_agents import timed_waits as timed_waits_rules
+from runtime_settings import timed_wait_rules as timed_waits_rules
 from custom_agents.task_human_interaction_blockers import (
-    TIMED_WAIT_BLOCKER,
-    answer_held,
     get_human_interaction_blocker,
     mark_answer_held,
     record_human_interaction_blocker,
 )
+from runtime_settings.task_blocker_rules import TIMED_WAIT_BLOCKER, answer_held
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import resume_interrupted_task_turn
 from custom_agents.timed_wait_runtime import (
     resume_due_timed_waits,
     seconds_until_next_resume,
 )
-from custom_agents.timed_waits import (
+from runtime_settings.timed_wait_rules import (
     TIMED_WAIT_STARTED_EVENT,
     WAIT_TOOL_NAME,
     WaitLedger,
@@ -295,7 +294,7 @@ async def _run_scheduler_pass_with_claiming(
     monkeypatch.setattr(scheduled_runtime, "observe_liveness", lambda _a: None)
     monkeypatch.setattr(scheduled_runtime, "check_queue_pressure", AsyncMock())
     monkeypatch.setattr(scheduled_runtime, "resume_decided_access_waits", AsyncMock(return_value=0))
-    monkeypatch.setattr(scheduled_runtime, "resume_ended_setup_runs", AsyncMock(return_value=0))
+    monkeypatch.setattr("custom_agents.tool_setup_run_runtime.resume_ended_setup_runs", AsyncMock(return_value=0))
     monkeypatch.setattr(scheduled_runtime, "process_pending_handbacks", AsyncMock())
     monkeypatch.setattr(scheduled_runtime, "take_over_orphaned_work", AsyncMock())
     monkeypatch.setattr(scheduled_runtime, "prune_departed_agent_rows_when_due", AsyncMock())

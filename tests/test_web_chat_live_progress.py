@@ -17,7 +17,7 @@ from assistant_gateway.application.task_progress import (
     GatewayTaskProgressSettings,
     TaskProgressQueryResult,
 )
-from assistant_gateway.application.team_commands import TeamServicesUnavailable
+from ua_kernel.team_services_errors import TeamServicesUnavailable
 from assistant_gateway.application.web_chat_live_progress import (
     WebChatLiveProgressService,
 )

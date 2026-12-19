@@ -19,10 +19,7 @@ from starlette.requests import Request
 from starlette.responses import PlainTextResponse
 
 from mcp_control import sdk_compat
-from mcp_control.hosting import (
-    HostedMCPBehavior,
-    MCPHostedServerDefinitionV1,
-)
+from custom_messages.contracts.mcp_hosting_v1 import HostedMCPBehavior, MCPHostedServerDefinitionV1
 
 
 LOGGER = logging.getLogger(__name__)

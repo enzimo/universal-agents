@@ -60,7 +60,7 @@ from custom_messages.contracts.access_v2 import (
 )
 from id_generation import new_id
 from ua_kernel.auth_methods import tool_sign_in
-from secure_tools.chat_commands import OWN_MODEL_COMMAND, SETUP_COMMAND, link_command
+from custom_messages.contracts.chat_commands import OWN_MODEL_COMMAND, SETUP_COMMAND, link_command
 from storage.access_repository import AccessRepository
 
 logger = logging.getLogger(__name__)

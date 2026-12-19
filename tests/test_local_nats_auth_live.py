@@ -22,6 +22,7 @@ import pytest
 
 import docker.nats_service as nats_service
 from assistant_gateway.storage_capacity import StoreDisk, store_disk
+from custom_transport.bundled_nats_monitor import bundled_running_room
 from custom_transport.jetstream_account import BUNDLED_STORAGE_SHARE
 from custom_transport.nats_adapter import NatsJwtCredentialSource
 from custom_transport.protocol1.mapping_check import check_partition_mapping
@@ -31,6 +32,7 @@ from custom_transport.protocol1.nats_operator import (
     sign_authority_user_jwt,
 )
 from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.nats_service_config import BUNDLED_NATS_STORE_DIR_ENV
 from tests.owned_processes import stopped_at_exit
 
 
@@ -98,7 +100,7 @@ def test_managed_nats_rejects_unauthenticated_clients(tmp_path: Path, monkeypatc
     store = tmp_path / "nats" / "data"
     with stopped_at_exit(process, name="nats-server of the managed start"):
         # The runtime's processes learn where the bundled server keeps its store (the Status page's room check).
-        assert env[nats_service.BUNDLED_NATS_STORE_DIR_ENV] == str(store)
+        assert env[BUNDLED_NATS_STORE_DIR_ENV] == str(store)
         # Operator mode writes no shared login env vars or auth/credentials.json.
         assert "NATS_USER" not in env
         assert "NATS_PASSWORD" not in env
@@ -156,7 +158,7 @@ def test_managed_nats_rejects_unauthenticated_clients(tmp_path: Path, monkeypatc
             # server's start and this measurement.
             disk = store_disk(store)
             assert isinstance(disk, StoreDisk)
-            running = nats_service.bundled_running_room(monitor_port)
+            running = bundled_running_room(monitor_port)
             assert running.room == varz["jetstream"]["config"]["max_storage"]
             assert running.stored == varz["jetstream"]["stats"]["storage"]
             assert running.room == pytest.approx(BUNDLED_STORAGE_SHARE * (disk.free + running.stored), rel=0.01)

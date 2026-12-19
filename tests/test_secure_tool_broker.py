@@ -441,7 +441,7 @@ def test_register_existing_source_registers_bitwarden_item_and_refuses_rebind(
         register_existing_source,
         resolve_secret_field,
     )
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
+    from ua_kernel.credential_scopes import CredentialOwnerScope
     from secure_tool_broker.credential_expiry import CREDENTIAL_REPLACEMENT_FORM_ONLY
     from secure_tools.basic_providers import CredentialCatalogProvider
 

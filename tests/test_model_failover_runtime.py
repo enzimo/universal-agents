@@ -124,9 +124,6 @@ class FakeAgent:
         self.supports_audio_input = supports_audio_input
         self.supports_file_input = supports_file_input
 
-    def _is_provider_overload_error(self, error: BaseException) -> bool:
-        return "rate limit" in str(error).lower() or "busy" in str(error).lower()
-
     def emit_activity_event(self, **kwargs: Any) -> None:
         self.activity_events.append(kwargs)
 
