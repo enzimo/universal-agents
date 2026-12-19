@@ -59,7 +59,10 @@ def test_default_upgrade_registry_preserves_exact_golden_phase_order() -> None:
             "nats_auth_ambient_strip",
         ),
         UpgradePhase.PRE_ENV_PREFLIGHT: ("authority_signing_key_self_heal",),
-        UpgradePhase.POST_ENV_PREFLIGHT: ("telemetry_credentials",),
+        UpgradePhase.POST_ENV_PREFLIGHT: (
+            "telemetry_credentials",
+            "mcp_legacy_sse_cleanup",
+        ),
         UpgradePhase.POST_AUTHORITY: ("authority_tokens", "gateway_work"),
         UpgradePhase.PRE_TEAM_START: ("adapter_host_files",),
     }

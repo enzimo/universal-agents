@@ -1499,8 +1499,59 @@ class AccessNoticeKind(StrEnum):
     STORAGE_USAGE = "storage_usage"  # the data the team stores for you passed another step (assistant_gateway.storage_usage)
     AUTHORITY_TOKEN_UPGRADE = "authority_token_upgrade"  # stored contexts or permits that could not be converted at the 0.10 first start (instance_upgrades.authority_tokens)
     GATEWAY_WORK_UPGRADE = "gateway_work_upgrade"  # stored chat fields, legacy attachments, or old queued gateway work handled at the step 6a first start (instance_upgrades.gateway_work)
+    MCP_LEGACY_SSE_RETIRED = "mcp_legacy_sse_retired"  # saved MCP connection records using the retired legacy SSE transport were archived at startup (instance_upgrades.mcp_legacy_sse_cleanup)
     CREDENTIAL_EXPIRED = "credential_expired"  # a temporary credential expired and its account or gate link was revoked (secure_tool_broker.janitor)
     CREDENTIAL_CAPTURED = "credential_captured"  # an agent captured a temporary credential from a task file (secure_tool_broker.credential_capture)
+
+
+# Security and authority-critical notices that cannot be muted from the Inbox.
+NON_MUTABLE_INBOX_NOTICE_KINDS: frozenset[AccessNoticeKind] = frozenset(
+    {
+        AccessNoticeKind.HAND_DOWN,
+        AccessNoticeKind.CREDENTIAL_CAPTURED,
+        AccessNoticeKind.CREDENTIAL_EXPIRED,
+        AccessNoticeKind.ACCOUNT_LINK_NEEDED,
+    }
+)
+
+MUTABLE_INBOX_NOTICE_KINDS: tuple[str, ...] = tuple(
+    sorted(
+        kind.value
+        for kind in AccessNoticeKind
+        if kind not in NON_MUTABLE_INBOX_NOTICE_KINDS
+    )
+)
+
+
+def normalize_muted_inbox_notice_kinds(value: Any) -> list[str]:
+    """Validate and canonically normalize ``gateway.inbox_muted_notice_kinds`` entries."""
+
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw_items = [part.strip() for part in value.split(",") if part.strip()]
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        raw_items = [str(item or "").strip() for item in value if str(item or "").strip()]
+    else:
+        raise ValueError(
+            "gateway.inbox_muted_notice_kinds must be a list of notice kind names."
+        )
+    valid_kinds = {kind.value for kind in AccessNoticeKind}
+    non_mutable = {kind.value for kind in NON_MUTABLE_INBOX_NOTICE_KINDS}
+    normalized: set[str] = set()
+    for item in raw_items:
+        kind = item.lower()
+        if kind not in valid_kinds:
+            raise ValueError(
+                f"Unknown Inbox notice kind {item!r}. Allowed muteable kinds: "
+                f"{', '.join(MUTABLE_INBOX_NOTICE_KINDS)}."
+            )
+        if kind in non_mutable:
+            raise ValueError(
+                f"Inbox notice kind {kind!r} is security-critical and cannot be muted."
+            )
+        normalized.add(kind)
+    return sorted(normalized)
 
 
 class AccessNoticeV1(AccessContractModel):
