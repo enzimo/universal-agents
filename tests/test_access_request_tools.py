@@ -239,7 +239,9 @@ def test_a_workers_task_gets_what_the_team_lead_may_hand_on_and_restrictions_win
     assert decide(worker, "update_scheduled_job", {}).allowed
     assert call(tools.revoke_access, grant_id=restricted["grant_id"])["status"] == "revoked"
     assert decide(worker, "create_scheduled_job", {}).allowed
-    assert "give_access" not in tools.ACCESS_TOOL_NAMES
+    from ua_kernel.access_tool_names import ACCESS_TOOL_NAMES
+
+    assert "give_access" not in ACCESS_TOOL_NAMES
 
 
 @pytest.mark.asyncio
