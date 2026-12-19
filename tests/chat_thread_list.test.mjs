@@ -16,12 +16,14 @@ import {
   computeSectionWindowRange,
   createSectionCollapse,
   defaultThread,
+  errorTextFromPayload,
   formatLiveClaims,
   formatThreadAge,
   formatThreadAgeWords,
   formatWaitingForAnotherRequest,
   groupThreadSections,
   isOrdinaryMessage,
+  isSavedAskThread,
   isSettledSection,
   messageSnippet,
   plainSnippet,
@@ -29,6 +31,7 @@ import {
   renderThreadMonogram,
   renderThreadSections,
   resetThreadSectionWindows,
+  safeSavedKnowledgeUrl,
   slideSectionWindow,
   snoozeChoices,
   threadDetail,
@@ -47,8 +50,9 @@ function memoryStorage(initial = {}) {
   return { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), values };
 }
 
-test("sections come in the order Needs you, Pinned, Recent, Snoozed, Dismissed, newest first", () => {
+test("sections come in the order Needs you, Pinned, Recent, Snoozed, Dismissed, Archived, newest first", () => {
   const threads = [
+    thread("archived_ask", { savedKnowledgePage: "personal/ask-20261218-0100-topic", pinned: true, needsYou: "question" }),
     thread("dismissed", { listState: LIST_STATE.DISMISSED }),
     thread("recent_old", { lastActivityAt: 10 }),
     thread("snoozed", { listState: LIST_STATE.SNOOZED }),
@@ -66,7 +70,14 @@ test("sections come in the order Needs you, Pinned, Recent, Snoozed, Dismissed, 
     ["recent_new", "woke", "recent_old"],
     ["snoozed", "pinned_snoozed"],
     ["dismissed"],
+    ["archived_ask"],
   ]);
+  assert.equal(isSavedAskThread(threads[0]), true);
+  assert.equal(isSavedAskThread(threads[1]), false);
+  assert.equal(safeSavedKnowledgeUrl("/knowledge?space=personal&page=ask-1"), "/knowledge?space=personal&page=ask-1");
+  assert.equal(safeSavedKnowledgeUrl("/knowledge-other"), "");
+  assert.equal(safeSavedKnowledgeUrl("javascript:alert(1)"), "");
+  assert.equal(safeSavedKnowledgeUrl("https://evil.example/knowledge"), "");
 });
 
 test("only Recent shows when every other section is empty", () => {
@@ -333,8 +344,9 @@ test("renderThreadSections partitions primary and settled sections and preserves
 
   assert.equal(isSettledSection(THREAD_SECTION.SNOOZED), true);
   assert.equal(isSettledSection(THREAD_SECTION.DISMISSED), true);
+  assert.equal(isSettledSection(THREAD_SECTION.ARCHIVED), true);
   assert.equal(isSettledSection(THREAD_SECTION.RECENT), false);
-  assert.equal(SETTLED_SECTIONS.size, 2);
+  assert.equal(SETTLED_SECTIONS.size, 3);
 });
 
 test("threadMonogram derives deterministic two-letter initials from title and stable colour from thread key (C04)", () => {
@@ -995,4 +1007,25 @@ test("F2 & F5: collapse/re-expand, wrapper rebuild, sign-out reset, and Home foc
   });
   const rebuiltRows = byClass(container, "thread-section-rows")[0];
   assert.equal(rebuiltRows.dataset.windowStart, "0", "F2: newly created wrapper clears stale non-zero window");
+});
+
+test("errorTextFromPayload extracts string message, nested error.message, and string error cleanly (C36)", () => {
+  assert.equal(
+    errorTextFromPayload({ message: "  Top-level message.  ", error: { message: "Nested" } }),
+    "Top-level message.",
+  );
+  assert.equal(
+    errorTextFromPayload({
+      status: "refused",
+      code: "thread_saved",
+      error: { code: "thread_saved", message: "  Saved conversation is read-only.  " },
+    }),
+    "Saved conversation is read-only.",
+  );
+  assert.equal(errorTextFromPayload({ error: "  Plain error text.  " }), "Plain error text.");
+  assert.equal(errorTextFromPayload({ message: "   ", error: { code: "thread_saved" } }), "");
+  assert.equal(errorTextFromPayload({ error: { code: "x", message: "   " } }), "");
+  assert.equal(errorTextFromPayload({}), "");
+  assert.equal(errorTextFromPayload(null), "");
+  assert.equal(errorTextFromPayload("not an object"), "");
 });

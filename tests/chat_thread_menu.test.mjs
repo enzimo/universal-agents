@@ -102,6 +102,20 @@ test("the menu offers Pin, Snooze, Dismiss, Rename and Delete, or Unpin and Rest
   assert.deepEqual(snooze.submenu.map(item => item.label),
     ["For 1 hour", "Until this evening", "Until tomorrow", "Until next week", "Pick a time…"]);
   assert.equal(snooze.note, "Comes back early if the team posts.");
+
+  // Locked saved Ask threads only offer opening their saved knowledge page.
+  const savedAsk = {
+    ...THREAD,
+    savedKnowledgePage: "personal/ask-20261218-0100-topic",
+    savedKnowledgeUrl: "/knowledge?space=personal&page=ask-20261218-0100-topic",
+  };
+  assert.deepEqual(threadMenuItems(savedAsk, NOW, () => ""), [
+    { id: THREAD_MENU_ACTION.OPEN_SAVED_PAGE, label: "Open saved page" },
+  ]);
+  assert.deepEqual(
+    threadMenuItems({ ...savedAsk, savedKnowledgeUrl: "javascript:alert(1)" }, NOW, () => ""),
+    [],
+  );
 });
 
 test("a right-click opens the menu with the first item focused, and Escape closes it back to the row", () => {
@@ -535,4 +549,38 @@ test("parent-menu keyboard navigation closes a hover-opened Snooze submenu when 
   key(opened, "ArrowUp");
   assert.equal(document.activeElement, del);
   assert.equal(openMenus(document).length, 1);
+});
+
+test("F13/F14/F17: saved Ask thread rows, 409 lock handling, and read-only composer button styles meet ui/DESIGN.md", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const assetsDir = path.resolve("assistant_gateway/onboarding_web/assets");
+  const html = fs.readFileSync(path.join(assetsDir, "chat.html"), "utf8");
+  const chatJs = fs.readFileSync(path.join(assetsDir, "chat.js"), "utf8");
+  const css = fs.readFileSync(path.join(assetsDir, "styles.css"), "utf8");
+
+  // F13: dedicated saved-Ask sr-only hints exist and chat.js branches on isSavedAskThread + safeSavedKnowledgeUrl.
+  assert.match(html, /id="thread-row-saved-ask-hint"[^>]*>Read-only saved Ask conversation\./);
+  assert.match(html, /id="thread-row-saved-ask-readonly-hint"[^>]*>Read-only saved Ask conversation\.<\/p>/);
+  assert.match(chatJs, /THREAD_ROW_SAVED_ASK_HINT_ID/);
+  assert.match(chatJs, /THREAD_ROW_SAVED_ASK_READONLY_HINT_ID/);
+
+  // F14: focusMessageBox skips disabled #message-input and falls back to #thread-saved-banner-link / #new-thread-button;
+  // 409 thread_saved sets nonRetryable so no Retry button renders and role="alert" is used.
+  assert.match(chatJs, /if \(input && !input\.disabled\)/);
+  assert.match(chatJs, /getElementById\("thread-saved-banner-link"\)/);
+  assert.match(chatJs, /lockedErr\.nonRetryable = true/);
+  assert.match(chatJs, /failure\.setAttribute\("role", delivery\.nonRetryable \? "alert" : "status"\)/);
+
+  // F17: Light and Dark read-only composer buttons keep opacity: 1 and hover/send-modifier guards :not(:disabled).
+  assert.match(
+    css,
+    /:root\[data-color-mode="dark"\] \.message-form\.is-read-only \.composer-icon-button:disabled,\s*:root\[data-color-mode="dark"\] \.message-form\.is-read-only \.send-icon-button:disabled \{[^}]*opacity:\s*1;/,
+  );
+  assert.match(
+    css,
+    /\.message-form\.is-read-only \.composer-icon-button:disabled,\s*\.message-form\.is-read-only \.send-icon-button:disabled \{[^}]*opacity:\s*1;/,
+  );
+  assert.match(css, /\.button\.send-icon-button:not\(:disabled\):hover/);
+  assert.match(css, /\.message-form\.is-send-modifier-held \.button\.send-icon-button:not\(:disabled\)/);
 });

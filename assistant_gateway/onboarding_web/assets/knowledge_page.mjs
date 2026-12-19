@@ -38,7 +38,7 @@ import {
   setStatusLine, showCountBadge, text,
 } from "./settings_support.mjs";
 import {
-  CHANGE_WORDS, PROPOSAL_WORDS, SPACE_WORDS, diffBlock, fieldChanges, flagList, linkify, pageEditor, pageTypeWord,
+  CHANGE_WORDS, PROPOSAL_WORDS, SPACE_WORDS, diffBlock, fieldChanges, flagList, isSavedAskPage, linkify, pageEditor, pageTypeWord,
 } from "./knowledge_render.mjs";
 import { HOME_PAGE, knowledgeAddress, readKnowledgeAddress } from "./knowledge_navigation.mjs";
 
@@ -69,6 +69,8 @@ export const TEXT = Object.freeze({
   SELECT_PAGE: "Select a page to read it.",
   SELECT_PROPOSAL: "Select a proposal to see what it would change.",
   ARCHIVED: "This page is archived. Find it by selecting Archived pages in the list, or select Restore to make it current again.",
+  SAVED_ASK_READ_ONLY: "Saved Ask conversation — read-only record. You can read, link to, or archive it, but it cannot be edited.",
+  SAVED_ASK_ARCHIVED: "This saved Ask conversation is archived and read-only. Find it by selecting Archived pages in the list, or select Restore to make it current again.",
   LOAD_FAILED: "The Knowledge page could not be loaded. Refresh to try again.",
   COUNT_FAILED: "The number of waiting proposals could not be read.",
   HOME_MISSING: "This space has no Home page yet. Create one with links to topic pages, or select All pages to browse and search.",
@@ -732,7 +734,9 @@ export function createKnowledgePage({
 
   function pageNotices(page) {
     const notices = [];
-    if (page.status === "archived") notices.push(noticeLine(TEXT.ARCHIVED));
+    const savedAsk = isSavedAskPage(page);
+    if (savedAsk) notices.push(noticeLine(TEXT.SAVED_ASK_READ_ONLY));
+    if (page.status === "archived") notices.push(noticeLine(savedAsk ? TEXT.SAVED_ASK_ARCHIVED : TEXT.ARCHIVED));
     if (text(page.frozen_until_utc)) {
       notices.push(noticeLine("Agents cannot edit this page until " + formatTime(page.frozen_until_utc)
         + " because several agents changed it many times in a short time; they add notes instead. You can still edit it."));
@@ -796,9 +800,11 @@ export function createKnowledgePage({
   }
 
   function notesSection(page, isCurrent) {
+    const savedAsk = isSavedAskPage(page);
+    const notes = page.open_notes || [];
+    if (savedAsk && !notes.length) return null;
     const section = element(document, "section", "knowledge-section");
     section.append(element(document, "h3", "", "Open notes"));
-    const notes = page.open_notes || [];
     if (notes.length) {
       const list = element(document, "ul", "knowledge-notes");
       notes.forEach(note => list.append(noteItem(note)));
@@ -806,7 +812,7 @@ export function createKnowledgePage({
     } else {
       section.append(element(document, "p", "memory-meta", "No open notes. A note records something to fold into the page later."));
     }
-    section.append(noteForm(page, isCurrent));
+    if (!savedAsk) section.append(noteForm(page, isCurrent));
     return section;
   }
 
@@ -856,23 +862,31 @@ export function createKnowledgePage({
   }
 
   function pageTools(page, isCurrent) {
+    const savedAsk = isSavedAskPage(page);
     if (Number(page.shown_revision) > 0) {
-      return [
-        button("Back to the current version", "ghost", () => openPage(page.space, page.page)),
-        confirmButton("Revert to this revision", "Confirm revert", "secondary", () => revert(page, page.shown_revision, isCurrent)),
-      ];
+      const tools = [button("Back to the current version", "ghost", () => openPage(page.space, page.page))];
+      if (!savedAsk) {
+        tools.push(confirmButton("Revert to this revision", "Confirm revert", "secondary", () => revert(page, page.shown_revision, isCurrent)));
+      }
+      return tools;
     }
-    const tools = [
-      button(page.status === "archived" ? "Restore" : "Edit", "primary", () => openEditor(page)),
-      button("History", "ghost", () => openHistory(page.space, page.page)),
-    ];
+    const tools = [];
+    if (savedAsk) {
+      if (page.status === "archived") {
+        const restoreButton = button("Restore", "primary", () => restoreSavedAsk(page, isCurrent, restoreButton));
+        tools.push(restoreButton);
+      }
+    } else {
+      tools.push(button(page.status === "archived" ? "Restore" : "Edit", "primary", () => openEditor(page)));
+    }
+    tools.push(button("History", "ghost", () => openHistory(page.space, page.page)));
     if (page.status !== "archived") {
       tools.push(confirmButton("Archive", "Confirm archive", "danger is-danger", () => archive(page, isCurrent)));
     }
     return tools;
   }
 
-  function showPage(page, successMessage = "") {
+  function showPage(page, successMessage = "", { focusStatus = false } = {}) {
     state.selectedPage = { space: text(page.space), page: text(page.page), revision: Number(page.shown_revision || 0) };
     state.selected = state.selectedPage.space + "/" + state.selectedPage.page;
     renderList();
@@ -885,10 +899,26 @@ export function createKnowledgePage({
     if (tags) content.push(tags);
     content.push(bodyNode(displayText(page), page.links));
     const current = () => isCurrent();
-    if (!Number(page.shown_revision)) content.push(backlinksSection(page), notesSection(page, current));
+    if (!Number(page.shown_revision)) {
+      content.push(backlinksSection(page));
+      const notes = notesSection(page, current);
+      if (notes) content.push(notes);
+    }
     isCurrent = replaceViewer(text(page.title), pageMeta(page), pageTools(page, current), content);
     if (successMessage) showMessage(message, successMessage);
     state.message = message;
+    if (focusStatus) {
+      if (successMessage && !message.hidden) {
+        message.tabIndex = -1;
+        message.focus();
+      } else if (nodes.viewerTitle) {
+        nodes.viewerTitle.tabIndex = -1;
+        nodes.viewerTitle.focus();
+      } else {
+        const firstTool = nodes.viewerTools && nodes.viewerTools.querySelector("button");
+        if (firstTool) firstTool.focus();
+      }
+    }
   }
 
   function openPage(space, page, { revision = 0, home = false, history = "push" } = {}) {
@@ -921,10 +951,36 @@ export function createKnowledgePage({
     return post(pagePath(page.space, page.page, "/archive"), { base_revision: page.revision }, "The page was not archived.")
       .then(payload => {
         if (!isCurrent()) return;
-        showPage(payload.page, "Archived. Every revision is kept; select Restore to bring it back.");
+        const archivedMessage = isSavedAskPage(payload.page)
+          ? "Archived. Every revision is kept; select Restore to bring this saved conversation back."
+          : "Archived. Every revision is kept; select Restore to bring it back.";
+        showPage(payload.page, archivedMessage, { focusStatus: true });
         loadList();
       })
       .catch(error => { if (isCurrent()) changeFailed(error, "The page was not archived. Refresh and try again."); });
+  }
+
+  function restoreSavedAsk(page, isCurrent, triggerButton) {
+    const done = triggerButton ? client.beginAction(triggerButton, "Restoring…", nodes.viewerTools) : () => {};
+    return post(
+      pagePath(page.space, page.page, "/save"),
+      {
+        title: text(page.title),
+        summary: text(page.summary),
+        tags: Array.isArray(page.tags) ? page.tags.map(tag => text(tag)) : [],
+        body: typeof page.body === "string" ? page.body : "",
+        base_revision: Number(page.revision),
+        confirm_review: false,
+      },
+      "The page was not restored.",
+    )
+      .then(payload => {
+        if (!isCurrent()) return;
+        showPage(payload.page, "Restored. This saved conversation is current again and stays read-only.", { focusStatus: true });
+        loadList();
+      })
+      .catch(error => { if (isCurrent()) changeFailed(error, "The page was not restored. Refresh and try again."); })
+      .finally(done);
   }
 
   function revert(page, revision, isCurrent) {
@@ -954,8 +1010,12 @@ export function createKnowledgePage({
     if (Number(revision.revision) !== Number(page.revision)) {
       actions.append(
         button("View", "ghost memory-action-button", () => openPage(page.space, page.page, { revision: revision.revision })),
-        confirmButton("Revert", "Confirm revert", "secondary memory-action-button", () => revert(page, revision.revision, isCurrent)),
       );
+      if (!isSavedAskPage(page)) {
+        actions.append(
+          confirmButton("Revert", "Confirm revert", "secondary memory-action-button", () => revert(page, revision.revision, isCurrent)),
+        );
+      }
     } else {
       actions.append(element(document, "span", "memory-admin-note", "Current"));
     }

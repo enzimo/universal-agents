@@ -93,8 +93,17 @@ from custom_tools.openshell_sandboxes import (
 )
 from env_secrets import PROCESS_OPENSHELL_CLI, environment_for
 from id_generation import new_id
+from knowledge_base.service import (
+    KnowledgeService,
+    SAVED_ASK_DELETE_REASON_PERSON_REMOVAL,
+)
+from runtime_settings.knowledge import KnowledgeSettings
 from ua_kernel.instance_layout import InstanceLayout
 from storage.config import StorageSettings
+from storage.knowledge_repository import (
+    create_knowledge_repository,
+    knowledge_pages_table_exists,
+)
 from storage.objective_repository import ObjectiveRepository
 from storage.person_departure_repository import (
     DepartureSweepRecord,
@@ -145,6 +154,7 @@ class DepartureDependencies:
     delete_person_team_data: Callable[[str, Optional[str]], Awaitable[list[str]]]
     send_notice_once: Callable[..., Any]
     objective_repository: Optional[ObjectiveRepository] = None
+    knowledge_service: Optional[KnowledgeService] = None
     env: Optional[Mapping[str, str]] = None
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
 
@@ -265,7 +275,7 @@ async def _settle_person_leased(
         "Brought a departed person's work in line with their standing. event=person_departure_settled "
         "person_id=%s standing=%s tasks_stopped=%d objectives_stopped=%d schedules_deleted=%d "
         "team_schedules_moved=%d task_records_deleted=%d objectives_deleted=%d memory_review_jobs_deleted=%d "
-        "held_records=%d problems=%d",
+        "saved_ask_pages_deleted=%d held_records=%d problems=%d",
         person_id,
         person.standing.value,
         outcome.tasks_stopped,
@@ -275,6 +285,7 @@ async def _settle_person_leased(
         outcome.task_records_deleted,
         outcome.objectives_deleted,
         outcome.memory_review_jobs_deleted,
+        outcome.saved_ask_pages_deleted,
         outcome.held_record_count,
         len(outcome.problems),
     )
@@ -542,7 +553,58 @@ def _forget_records_with_deps(
             f"Could not hold {person_id}'s personal data because the departure lock expired; retry shortly."
         )
         return
+    if not _delete_saved_ask_pages_with_deps(deps, person_id, outcome):
+        return
     _hold_records_with_deps(deps, person_id, outcome, person=person)
+
+
+def _resolve_knowledge_service(deps: DepartureDependencies) -> KnowledgeService | None:
+    if deps.knowledge_service is not None:
+        return deps.knowledge_service
+    storage = deps.departures.settings
+    if not knowledge_pages_table_exists(storage):
+        return None
+    return KnowledgeService(
+        create_knowledge_repository(storage),
+        settings=KnowledgeSettings(enabled=True),
+        clock=deps.clock,
+    )
+
+
+def _delete_saved_ask_pages_with_deps(
+    deps: DepartureDependencies,
+    person_id: str,
+    outcome: PersonWorkOutcomeV1,
+) -> bool:
+    """Permanently delete a removed person's saved Ask conversation pages before holding remaining personal data.
+
+    Returns False on failure so ``_hold_records_with_deps`` does not move saved Ask pages into
+    ``person_held_rows`` before a retry permanently deletes them.
+    """
+
+    try:
+        service = _resolve_knowledge_service(deps)
+        if service is None:
+            return True
+        deleted = service.permanently_delete_saved_ask_pages(
+            team_id=deps.team_id,
+            owner_person_id=person_id,
+            reason=SAVED_ASK_DELETE_REASON_PERSON_REMOVAL,
+        )
+    except Exception as exc:  # noqa: BLE001 - reported; upkeep sweep retries before holding
+        logger.exception(
+            "Could not permanently delete a removed person's saved Ask conversation pages. "
+            "event=person_departure_saved_ask_delete_failed team=%s person_id=%s error=%s",
+            deps.team_id,
+            person_id,
+            exc,
+        )
+        outcome.problems.append(
+            f"Could not permanently delete {person_id}'s saved Ask conversation pages; retry shortly."
+        )
+        return False
+    outcome.saved_ask_pages_deleted += deleted.pages_deleted
+    return True
 
 
 def _utc_aware(moment: datetime) -> datetime:

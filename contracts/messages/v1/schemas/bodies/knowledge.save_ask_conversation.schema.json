@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/knowledge.save_ask_conversation.schema.json",
+  "title": "knowledge.save_ask_conversation request",
+  "description": "Save a signed-in person's Ask conversation as a read-only personal knowledge page.",
+  "type": "object",
+  "properties": {
+    "request_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "page": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 0,
+      "maxLength": 4000
+    },
+    "tags": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 80
+      },
+      "minItems": 1,
+      "maxItems": 100
+    },
+    "content": {
+      "$ref": "../common.schema.json#/$defs/text_content"
+    }
+  },
+  "required": [
+    "request_id",
+    "page",
+    "title",
+    "tags",
+    "content"
+  ],
+  "additionalProperties": false
+}

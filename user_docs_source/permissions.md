@@ -423,7 +423,8 @@ much is older than 30, 90, 180 and 365 days.
 
 - **What is deleted.** For chats: the conversation in every chat app (Web
   Chat, Telegram, Discord and the others), with its summaries, saved tool
-  outputs and uploaded files. A clean-up by date also deletes your older
+  outputs, uploaded files, and any matching saved Ask conversation pages
+  (every revision and note) in your personal knowledge space. A clean-up by date also deletes your older
   messages outside conversations, including the **Updates** and **Memory
   review** threads. For finished tasks: the tasks and the tasks delegated from
   them. Remembered facts are kept; you manage them under **Memories**.

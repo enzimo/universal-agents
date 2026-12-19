@@ -2,7 +2,7 @@
   "contract": "universal-agents-gateway-transcript",
   "fixtures": {
     "filename": "fixtures/conformance_cases.json",
-    "sha256": "c7ecbea3244f390b17f8e7554369f2580903b69bf914cd3479c2333e59ccc2ea"
+    "sha256": "7722f7d450718760e26da070f74e20005486665fceccd8c23e663ee73931f07d"
   },
   "json_schema_draft": "2020-12",
   "schema_version": 1,
@@ -15,22 +15,22 @@
     {
       "filename": "WebTranscriptMessageV1.schema.json",
       "model": "WebTranscriptMessageV1",
-      "sha256": "a16f3a3983d225bfe1ceda7b3537e7bbfe0770a1751dc24650f63c87369267f5"
+      "sha256": "6add9b70d6404907c2a7cbc0631045da3b6a40614c04893afda69e7eb0e0729e"
     },
     {
       "filename": "WebTranscriptHistoryPageV1.schema.json",
       "model": "WebTranscriptHistoryPageV1",
-      "sha256": "694ecc2b45bc9bbee4c44bb8cd0cccd19cccb40eb9d61d18892eccc562e3c007"
+      "sha256": "5edc6c4a09fea91ec776008694043f75ac1169c75bead2a7e48ff31b44f3130d"
     },
     {
       "filename": "WebTranscriptEventPageV1.schema.json",
       "model": "WebTranscriptEventPageV1",
-      "sha256": "762b18d6e0d434f85f57deca18688947baa68c4dc4b73fbaa15b0da17121a8ac"
+      "sha256": "117545e78638ff338a737e118bc1a29cdf52d2aac08860b99d409c464959d4f4"
     },
     {
       "filename": "WebChatThreadStatesV1.schema.json",
       "model": "WebChatThreadStatesV1",
-      "sha256": "24b2f9b03c36a77731f217bf3fe413211903c7e812b9b77858db9a7d1977ad73"
+      "sha256": "d7538519767bc2ca558715f72dab3f1f10bbef64b2809deaf0569cc365f28450"
     }
   ]
 }

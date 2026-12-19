@@ -1,5 +1,5 @@
 {
-  "protocol": "1.4",
+  "protocol": "1.5",
   "kind": "host_joins.decide",
   "message_id": "01928f3a-7b2c-7724-8000-000000000724",
   "idempotency_key": "host_joins.decide:8zvXdSi2FCK9jkddQkhnoLNA8KFjYIi78Fa8e8_hpsc",
@@ -47,5 +47,5 @@
     "note": "Verified review code out of band"
   },
   "body_digest": "-jyutdJpwkbobIFa5r5rmiVza9s32YryI0KOVGDV1dw",
-  "signature": "jPyWEDGsIC-jQ-YbGtHXFefoQk3eS3JgeKeR3XSQa-PzOR_YzfzmpvEHb8r7Df7IggEMn2VtDsbjx0DIL5iNCA"
+  "signature": "qApxHkLOVl0weIJYFTQr54YEoeqoqQPgRK-4jrjQu11_YfnkOsH0yzHpZMxZvePlAv3bDQPdof7smbXtLZpWBQ"
 }

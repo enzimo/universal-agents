@@ -56,17 +56,20 @@ import {
   THREAD_PLACEMENT_ACTION,
   createSectionCollapse,
   defaultThread,
+  errorTextFromPayload,
   formatLiveClaims,
   formatThreadAge,
   formatThreadAgeWords,
   formatWaitingForAnotherRequest,
   groupThreadSections,
+  isSavedAskThread,
   isSettledSection,
   messageSnippet,
   plainSnippet,
   renderThreadMonogram,
   renderThreadSections,
   resetThreadSectionWindows,
+  safeSavedKnowledgeUrl,
   threadDetail,
   threadSection,
 } from "./chat_thread_list.mjs";
@@ -84,8 +87,23 @@ const requestClient = createRequestClient(window, lifecycle);
 // chat's re-renders never rebuild (broker_card.mjs).
 function focusMessageBox() {
   var input = document.getElementById("message-input");
-  if (input) {
+  if (input && !input.disabled) {
     input.focus({ preventScroll: true });
+    return;
+  }
+  var bannerLink = document.getElementById("thread-saved-banner-link");
+  if (bannerLink && !bannerLink.hidden) {
+    bannerLink.focus({ preventScroll: true });
+    return;
+  }
+  var newThreadBtn = document.getElementById("new-thread-button");
+  if (newThreadBtn && !newThreadBtn.disabled) {
+    newThreadBtn.focus({ preventScroll: true });
+    return;
+  }
+  var activeRow = document.querySelector(".thread-row.is-active .thread-button");
+  if (activeRow) {
+    activeRow.focus({ preventScroll: true });
   }
 }
 const brokerCards = createBrokerCards({ browser: window, document, lifecycle, onFocusLost: focusMessageBox });
@@ -106,8 +124,10 @@ const shellState = {};
 // What the page calls a thread that nothing has named yet (the server sends
 // no title until the thread's first ordinary message, web_chat_threads.py).
 const NEW_CHAT_TITLE = "New Chat";
-// The hidden sentence (chat.html) each thread row points to: the row has a menu.
+// The hidden sentences (chat.html) each thread row points to: ordinary rows vs saved Ask rows (F13).
 const THREAD_ROW_MENU_HINT_ID = "thread-row-menu-hint";
+const THREAD_ROW_SAVED_ASK_HINT_ID = "thread-row-saved-ask-hint";
+const THREAD_ROW_SAVED_ASK_READONLY_HINT_ID = "thread-row-saved-ask-readonly-hint";
 const attention = createChatAttention({
   browser: window, document, lifecycle,
   isChatView: !new URLSearchParams(window.location.search).has("view"),
@@ -973,6 +993,8 @@ function saveThreads() {
         needsYouAgentName: thread.needsYouAgentName,
         snoozedUntil: thread.snoozedUntil,
         lastActivityAt: thread.lastActivityAt,
+        savedKnowledgePage: thread.savedKnowledgePage || "",
+        savedKnowledgeUrl: thread.savedKnowledgeUrl || "",
       };
     });
     window.localStorage.setItem(sharedState.storageKey, JSON.stringify(uiThreads));
@@ -1032,6 +1054,8 @@ function threadFromSeed(seed) {
       needsYouAgentLead: Boolean(seed.needsYouAgentLead !== undefined ? seed.needsYouAgentLead : seed.needs_you_agent_lead),
       needsYouAgentName: String(seed.needsYouAgentName || seed.needs_you_agent_name || ""),
       snoozedUntil: String(seed.snoozedUntil || ""),
+      savedKnowledgePage: String(seed.savedKnowledgePage || seed.saved_knowledge_page || ""),
+      savedKnowledgeUrl: String(seed.savedKnowledgeUrl || seed.saved_knowledge_url || ""),
       lastMessage: seed.lastMessage || null,
       lastActivityAt: Number(seed.lastActivityAt || 0),
       lastSequence: Number(seed.lastSequence || 0),
@@ -1180,6 +1204,82 @@ function renderActiveThreadCoordinationStatus() {
     banner.hidden = !parts.length;
   }
 
+function applySavedAskState(thread, pageRef, pageUrl) {
+    if (!thread) {
+      return false;
+    }
+    var nextPage = String(pageRef || "").trim();
+    var nextUrl = safeSavedKnowledgeUrl(pageUrl);
+    var changed = false;
+    if (nextPage && thread.savedKnowledgePage !== nextPage) {
+      thread.savedKnowledgePage = nextPage;
+      changed = true;
+    }
+    if (nextUrl && thread.savedKnowledgeUrl !== nextUrl) {
+      thread.savedKnowledgeUrl = nextUrl;
+      changed = true;
+    }
+    return changed;
+  }
+
+function renderSavedThreadState() {
+    var banner = document.getElementById("thread-saved-banner");
+    var bannerText = document.getElementById("thread-saved-banner-text");
+    var bannerLink = document.getElementById("thread-saved-banner-link");
+    var thread = activeThread();
+    var saved = isSavedAskThread(thread);
+    var url = saved ? safeSavedKnowledgeUrl(thread.savedKnowledgeUrl) : "";
+    if (banner) {
+      banner.hidden = !saved;
+    }
+    if (bannerText) {
+      bannerText.textContent = saved
+        ? "This Ask conversation was saved to your personal Knowledge Base and is read-only."
+        : "";
+    }
+    if (bannerLink) {
+      if (saved && url) {
+        bannerLink.setAttribute("href", url);
+        bannerLink.hidden = false;
+      } else if (saved) {
+        bannerLink.setAttribute("href", "/knowledge");
+        bannerLink.hidden = false;
+      } else {
+        if (typeof bannerLink.removeAttribute === "function") {
+          bannerLink.removeAttribute("href");
+        }
+        bannerLink.hidden = true;
+      }
+    }
+    var form = sharedState.messageForm;
+    if (!form) {
+      return;
+    }
+    var preparingChat = Boolean(shellState.chatSubmission && shellState.chatSubmission.isPreparing());
+    var locked = saved || preparingChat;
+    var formHeldFocus = Boolean(
+      saved && document.activeElement && typeof form.contains === "function" && form.contains(document.activeElement)
+    );
+    form.classList.toggle("is-read-only", saved);
+    form.querySelectorAll("input, textarea, button").forEach(function (control) {
+      if (control === shellState.separateRequest) {
+        return;
+      }
+      control.disabled = locked;
+    });
+    if (sharedState.messageInput) {
+      sharedState.messageInput.placeholder = saved
+        ? "This saved Ask conversation is read-only."
+        : "Type your message here...";
+    }
+    if (saved && shellState.pendingAttachments && shellState.pendingAttachments.length) {
+      clearPendingAttachments();
+    }
+    if (formHeldFocus) {
+      focusMessageBox();
+    }
+  }
+
 // Live thread-list state rides on every event page because renames, archives,
 // threads started elsewhere and running tasks write no transcript row.
 function applyThreadStates(payload) {
@@ -1194,9 +1294,17 @@ function applyThreadStates(payload) {
     var coordinationSessions = new Map((Array.isArray(payload.coordination) ? payload.coordination : []).map(function (item) {
       return [item.session_key, item];
     }));
+    var savedAskSessions = new Map((Array.isArray(payload.saved_ask_sessions) ? payload.saved_ask_sessions : []).map(function (item) {
+      return [item.session_key, item];
+    }));
     var busyChanged = false;
     var openChanged = false;
+    var savedChanged = false;
     sharedState.threads.forEach(function (thread) {
+      var savedRef = savedAskSessions.get(thread.sessionKey);
+      if (savedRef && applySavedAskState(thread, savedRef.saved_knowledge_page, savedRef.saved_knowledge_url)) {
+        savedChanged = true;
+      }
       // Who works now changes the row's pulsing triangles without a reload.
       var working = workingSessions.get(thread.sessionKey) || [];
       if (workingKey(thread.working) !== workingKey(working)) {
@@ -1224,7 +1332,8 @@ function applyThreadStates(payload) {
         openChanged = true;
       }
     });
-    if (busyChanged || openChanged) {
+    if (busyChanged || openChanged || savedChanged) {
+      renderSavedThreadState();
       renderParallelSwitch();
       renderActiveThreadCoordinationStatus();
       if (typeof shellState !== "undefined" && shellState.liveProgress) {
@@ -1238,7 +1347,7 @@ function applyThreadStates(payload) {
     }
     if (payload.threads_revision !== sharedState.threadsRevision) {
       fetchSessions();
-    } else if (busyChanged) {
+    } else if (busyChanged || savedChanged) {
       renderThreads();
     }
   }
@@ -1262,12 +1371,13 @@ function renderParallelSwitch() {
       return;
     }
     var thread = activeThread();
-    var locked = threadRequestOpen(thread);
+    var saved = isSavedAskThread(thread);
+    var locked = saved || threadRequestOpen(thread);
     var preparingChat = Boolean(shellState.chatSubmission && shellState.chatSubmission.isPreparing());
     toggle.checked = thread ? Boolean(thread.parallelThread) : Boolean(shellState.newThreadParallel);
     toggle.disabled = preparingChat || locked || Boolean(thread && thread.parallelSaving);
     var error = thread ? thread.parallelError : "";
-    message.textContent = error || (locked ? "Available after this chat replies." : "");
+    message.textContent = error || (saved ? "Saved Ask conversations are read-only." : (locked ? "Available after this chat replies." : ""));
     message.classList.toggle("is-error", Boolean(error));
     if (error) {
       message.setAttribute("role", "alert");
@@ -1307,7 +1417,7 @@ function saveParallelSetting(thread, value) {
         } catch (error) {
           payload = {};
         }
-        throw new Error(payload.message || payload.error || body || response.statusText || "Try again.");
+        throw new Error(errorTextFromPayload(payload) || body || response.statusText || "Try again.");
       });
     }).catch(function (error) {
       if (current()) {
@@ -1734,7 +1844,7 @@ function parseApiResponse(response, fallbackMessage, requireCurrentRequest) {
       if (requireCurrentRequest) requireCurrentRequest();
       if (!response.ok) {
         authentication.handleUnauthorizedResponse(response);
-        throw new Error(payload.message || payload.error || response.statusText || fallbackMessage);
+        throw new Error(errorTextFromPayload(payload) || response.statusText || fallbackMessage);
       }
       return payload;
     });
@@ -1797,11 +1907,16 @@ function fetchSessions(options) {
       sharedState.threads.forEach(function (thread) {
         previousBySession[thread.sessionKey] = thread;
       });
-      sharedState.threads = payload.sessions.map(function (session) {
+      var seenSessionKeys = new Set();
+      var combinedSessions = payload.sessions.concat(
+        Array.isArray(payload.archived_sessions) ? payload.archived_sessions : []
+      );
+      sharedState.threads = combinedSessions.map(function (session) {
         var sessionKey = String(session.session_key || "");
-        if (!sessionKey) {
+        if (!sessionKey || seenSessionKeys.has(sessionKey)) {
           return null;
         }
+        seenSessionKeys.add(sessionKey);
         var existing = previousBySession[sessionKey];
         var alias = String(session.session_alias || "");
         // The server's name for the thread is fixed once given: a rename,
@@ -2003,6 +2118,7 @@ function rehydrateThreadTail(thread) {
       thread.historyRevision = (thread.historyRevision || 0) + 1;
       thread.historyRequest = null;
       var pageMessages = Array.isArray(payload.messages) ? payload.messages : [];
+      applySavedAskState(thread, payload.saved_knowledge_page, payload.saved_knowledge_url);
       var maxPageSeq = pageMessages.reduce(function (best, msg) {
         return Math.max(best, messageSessionSequence(msg));
       }, 0);
@@ -2131,6 +2247,7 @@ function hydrateThread(thread, beforeCursor) {
         return;
       }
       var pageMessages = payload.messages || [];
+      applySavedAskState(thread, payload.saved_knowledge_page, payload.saved_knowledge_url);
       mergeTranscriptMessages(thread, pageMessages);
       if (initialPage || beforeCursor) {
         recordHistoryPageBoundary(thread, pageMessages, payload.before_cursor, payload.has_more);
@@ -2229,6 +2346,7 @@ function renderThreads() {
     }
     // The preview stays beside the same thread's row, or closes when it is gone.
     shellState.threadPreview.refresh();
+    renderSavedThreadState();
     renderActiveThreadCoordinationStatus();
     if (unreadStateChanged) {
       saveThreads();
@@ -2270,9 +2388,19 @@ function threadRow(thread, options) {
     button.className = "thread-button";
     if (thread.id === sharedState.activeThreadId) button.setAttribute("aria-current", "true");
     // The menu is the only way to rename or delete; Enter opens the chat, so
-    // no aria-haspopup (review F9).
-    button.setAttribute("aria-keyshortcuts", "Shift+F10 ContextMenu");
-    button.setAttribute("aria-describedby", THREAD_ROW_MENU_HINT_ID);
+    // no aria-haspopup (review F9). Saved Ask threads are read-only and advertise
+    // only 'Open saved page' when a saved page URL is available (F13).
+    if (isSavedAskThread(thread)) {
+      if (safeSavedKnowledgeUrl(thread.savedKnowledgeUrl)) {
+        button.setAttribute("aria-keyshortcuts", "Shift+F10 ContextMenu");
+        button.setAttribute("aria-describedby", THREAD_ROW_SAVED_ASK_HINT_ID);
+      } else {
+        button.setAttribute("aria-describedby", THREAD_ROW_SAVED_ASK_READONLY_HINT_ID);
+      }
+    } else {
+      button.setAttribute("aria-keyshortcuts", "Shift+F10 ContextMenu");
+      button.setAttribute("aria-describedby", THREAD_ROW_MENU_HINT_ID);
+    }
     var titleLine = uiElement("span", "thread-line thread-title-line");
     var titleText = fullThreadTitle(thread);
     titleLine.appendChild(renderThreadMonogram(document, titleText, thread.sessionKey || thread.id));
@@ -2379,6 +2507,8 @@ function openThreadMenu(thread, point) {
       title: fullThreadTitle(thread),
       pinned: thread.pinned,
       listState: thread.listState,
+      savedKnowledgePage: thread.savedKnowledgePage,
+      savedKnowledgeUrl: thread.savedKnowledgeUrl,
     }, point);
   }
 
@@ -2387,6 +2517,16 @@ function openThreadMenu(thread, point) {
 function threadMenuAction(sessionKey, action, detail) {
     var thread = threadForSession(sessionKey);
     if (!thread) {
+      return;
+    }
+    if (action === THREAD_MENU_ACTION.OPEN_SAVED_PAGE) {
+      var savedUrl = safeSavedKnowledgeUrl(thread.savedKnowledgeUrl);
+      if (savedUrl) {
+        window.location.assign(savedUrl);
+      }
+      return;
+    }
+    if (isSavedAskThread(thread)) {
       return;
     }
     if (action === THREAD_MENU_ACTION.RENAME) {
@@ -2691,6 +2831,8 @@ function applyServerThreadRow(thread, session) {
     thread.needsYouAgentLead = Boolean(session.needs_you_agent_lead);
     thread.needsYouAgentName = String(session.needs_you_agent_name || "");
     thread.snoozedUntil = String(session.snoozed_until || "");
+    thread.savedKnowledgePage = String(session.saved_knowledge_page || "");
+    thread.savedKnowledgeUrl = safeSavedKnowledgeUrl(session.saved_knowledge_url);
     thread.trail = session.trail || null;
     thread.working = Array.isArray(session.working) ? session.working : [];
     thread.waitingFor = session.waiting_for || null;
@@ -2868,7 +3010,7 @@ function refusalReason(text) {
     if (reason.charAt(0) === "{") {
       try {
         var payload = JSON.parse(reason);
-        reason = String(payload.message || payload.error || "");
+        reason = errorTextFromPayload(payload);
       } catch (error) {
         reason = "";
       }
@@ -2929,7 +3071,7 @@ function persistThreadAlias(thread) {
           payload = {};
         }
         if (!response.ok) {
-          throw new Error(payload.message || payload.error || body || response.statusText || "Rename failed.");
+          throw new Error(errorTextFromPayload(payload) || body || response.statusText || "Rename failed.");
         }
         return payload;
       });
@@ -3221,12 +3363,18 @@ function createMessageBubble(message, thread) {
     renderAttachmentList(bubble, message.attachments);
     var delivery = thread.pendingDeliveries.get(message.clientRequestId);
     if (delivery && delivery.error) {
-      var failure = uiElement("div", "message-delivery-status is-error", delivery.error + " ");
-      failure.setAttribute("role", "status");
-      var retry = uiElement("button", "button secondary small", "Retry");
-      retry.type = "button";
-      lifecycle.listen(retry, "click", delivery.retry);
-      failure.appendChild(retry);
+      var failure = uiElement(
+        "div",
+        "message-delivery-status is-error",
+        delivery.error + (delivery.nonRetryable ? "" : " ")
+      );
+      failure.setAttribute("role", delivery.nonRetryable ? "alert" : "status");
+      if (!delivery.nonRetryable) {
+        var retry = uiElement("button", "button secondary small", "Retry");
+        retry.type = "button";
+        lifecycle.listen(retry, "click", delivery.retry);
+        failure.appendChild(retry);
+      }
       bubble.appendChild(failure);
     } else if (message.localDeliveryState === "not_delivered") {
       var deliveryStatus = uiElement("p", "message-delivery-status is-error");
@@ -3725,7 +3873,8 @@ function renderMessages(options) {
     ) {
       enforceThreadMemoryBudget(thread);
     }
-    // The switch shows the selected thread's setting.
+    // The switch and saved-Ask read-only banner match the selected thread.
+    renderSavedThreadState();
     renderParallelSwitch();
     // Built first, then placed: a live broker card stays in the page while the
     // rest is replaced around it, because a frame that leaves the page reloads
@@ -4005,7 +4154,18 @@ function sendMessage(content, options) {
         if (!current()) return null;
         if (!response.ok) {
           authentication.handleUnauthorizedResponse(response);
-          throw new Error(payload.message || payload.error || response.statusText || "Message failed.");
+          var sendErrorText = errorTextFromPayload(payload);
+          if (response.status === 409 && payload.code === "thread_saved") {
+            applySavedAskState(thread, payload.saved_knowledge_page, payload.saved_knowledge_url);
+            fetchSessions({ fresh: true });
+            var lockedErr = new Error(
+              sendErrorText
+                || "This conversation was saved to your Knowledge Base. Start a new conversation to keep going."
+            );
+            lockedErr.nonRetryable = true;
+            throw lockedErr;
+          }
+          throw new Error(sendErrorText || response.statusText || "Message failed.");
         }
         return payload;
       });
@@ -4077,6 +4237,7 @@ function sendMessage(content, options) {
       // still-unaccepted request can fail, never another message in the chat.
       if (thread.pendingDeliveries.get(clientRequestId) === delivery) {
         delivery.error = error.message || "Message failed.";
+        delivery.nonRetryable = Boolean(error && error.nonRetryable);
       }
       thread.updatedAt = Date.now();
       saveThreads();
@@ -4339,7 +4500,8 @@ shellState.chatSubmission = createChatSubmission({
     const status = document.getElementById("composer-status");
     status.hidden = !pending;
     status.textContent = pending ? "Preparing your chat…" : "";
-    // Re-enabling the form must not unlock a switch that is locked.
+    // Re-enabling the form must not unlock a saved Ask thread or locked switch.
+    renderSavedThreadState();
     renderParallelSwitch();
   },
   failed: (error, retry, stage) => {
@@ -4355,6 +4517,9 @@ authentication.resumeWebChatSession();
 
 lifecycle.listen(sharedState.messageForm, "submit", function (event) {
     event.preventDefault();
+    if (isSavedAskThread(activeThread())) {
+      return;
+    }
     shellState.chatSubmission.submit();
   });
 
@@ -4415,6 +4580,9 @@ if (sharedState.attachButton && sharedState.attachmentInput) {
   }
 
 lifecycle.listen(sharedState.messageInput, "paste", function (event) {
+    if (isSavedAskThread(activeThread())) {
+      return;
+    }
     var items = event.clipboardData && event.clipboardData.items;
     if (!items) {
       return;
@@ -4434,6 +4602,9 @@ lifecycle.listen(sharedState.messageInput, "paste", function (event) {
   });
 
 lifecycle.listen(sharedState.messageForm, "dragover", function (event) {
+    if (isSavedAskThread(activeThread())) {
+      return;
+    }
     if (event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files.length) {
       event.preventDefault();
       sharedState.messageForm.classList.add("is-drag-over");
@@ -4445,6 +4616,11 @@ lifecycle.listen(sharedState.messageForm, "dragleave", function () {
   });
 
 lifecycle.listen(sharedState.messageForm, "drop", function (event) {
+    if (isSavedAskThread(activeThread())) {
+      event.preventDefault();
+      sharedState.messageForm.classList.remove("is-drag-over");
+      return;
+    }
     if (!event.dataTransfer || !event.dataTransfer.files || !event.dataTransfer.files.length) {
       return;
     }

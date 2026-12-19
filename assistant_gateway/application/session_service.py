@@ -15,6 +15,7 @@ from assistant_gateway.application.private_resources import (
 )
 from ua_kernel.gateway_domain.sessions import SessionRecord
 from ua_kernel.gateway_domain.repositories import SessionRepository
+from ua_kernel.knowledge.vocabulary import KNOWLEDGE_ASK_THREAD_PREFIX
 
 
 @dataclass(frozen=True)
@@ -75,15 +76,19 @@ class GatewaySessionService:
         default_owner_canonical_user_id: str | None,
         route: GatewaySessionRoute = GatewaySessionRoute(),
         enforce_owner_scope: bool = True,
+        redirect_locked_saved_ask: bool = False,
     ) -> SessionRecord:
         if requested_session_key:
-            return self._resolve_requested_session(
+            resolved = self._resolve_requested_session(
                 requested_session_key=requested_session_key,
                 manager_agent_id=manager_agent_id,
                 owner_canonical_user_id=owner_canonical_user_id,
                 route=route,
                 enforce_owner_scope=enforce_owner_scope,
+                redirect_locked_saved_ask=redirect_locked_saved_ask,
             )
+            if resolved is not None:
+                return resolved
 
         if route.channel_name and route.user_id and route.chat_id:
             existing = self._repository.get_active_session_for_channel(
@@ -173,7 +178,8 @@ class GatewaySessionService:
         owner_canonical_user_id: str | None,
         route: GatewaySessionRoute,
         enforce_owner_scope: bool,
-    ) -> SessionRecord:
+        redirect_locked_saved_ask: bool = False,
+    ) -> SessionRecord | None:
         existing = self._repository.resolve_session_reference(requested_session_key)
         if existing is None:
             return self._repository.create_session(
@@ -191,6 +197,11 @@ class GatewaySessionService:
             owner_canonical_user_id,
         ):
             raise PermissionError("Session not found.")
+        if getattr(existing, "saved_knowledge_page", None) is not None and redirect_locked_saved_ask:
+            return self._redirect_locked_saved_ask(
+                existing,
+                owner_canonical_user_id=owner_canonical_user_id,
+            )
         if (
             route.channel_name is not None
             or route.user_id is not None
@@ -210,6 +221,47 @@ class GatewaySessionService:
             )
             existing = self._repository.get_session(existing.session_key) or existing
         return existing
+
+    def _redirect_locked_saved_ask(
+        self,
+        locked: SessionRecord,
+        *,
+        owner_canonical_user_id: str | None,
+    ) -> SessionRecord | None:
+        """Redirect autonomous/scheduled runs off a locked saved Ask thread onto an unlocked Ask thread."""
+
+        owner = locked.owner_canonical_user_id or owner_canonical_user_id
+        replacement: SessionRecord | None = None
+        if owner and locked.channel_name and locked.chat_id:
+            replacement = self._repository.find_web_chat_session_by_alias_prefix(
+                owner_canonical_user_id=owner,
+                channel_name=locked.channel_name,
+                chat_id=locked.chat_id,
+                alias_prefix=KNOWLEDGE_ASK_THREAD_PREFIX,
+                include_archived=False,
+                exclude_saved_ask=True,
+            )
+            if replacement is None:
+                replacement = self._repository.find_web_chat_session_by_alias_prefix(
+                    owner_canonical_user_id=owner,
+                    channel_name=locked.channel_name,
+                    chat_id=locked.chat_id,
+                    alias_prefix=KNOWLEDGE_ASK_THREAD_PREFIX,
+                    include_archived=True,
+                    exclude_saved_ask=True,
+                )
+                if replacement is not None and replacement.status != "active":
+                    self._repository.set_session_status(replacement.session_key, "active")
+                    replacement = self._repository.get_session(replacement.session_key) or replacement
+        self._logger.warning(
+            "Automated session resolution redirected away from a locked saved Ask thread. "
+            "event=gateway_automated_task_redirected_from_locked_ask_session "
+            "old_session_key=%s new_session_key=%s owner=%s",
+            locked.session_key,
+            replacement.session_key if replacement is not None else "-",
+            owner or "-",
+        )
+        return replacement
 
     def _owner_allows_access(
         self,

@@ -634,6 +634,12 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
                     ("GET", "/api/web-chat/knowledge/access", self.knowledge.access),
                     ("GET", "/api/web-chat/knowledge/ask-thread", self.knowledge.get_ask_thread),
                     ("POST", "/api/web-chat/knowledge/ask-thread", self.knowledge.ensure_ask_thread),
+                    (
+                        "POST",
+                        "/api/web-chat/knowledge/ask-thread/new",
+                        self.knowledge.new_ask_conversation,
+                    ),
+                    ("GET", "/api/web-chat/knowledge/ask-history", self.knowledge.list_ask_history),
                     ("GET", "/api/web-chat/knowledge/pages", self.knowledge.list_pages),
                     ("GET", "/api/web-chat/knowledge/pages/{space}/{page}", self.knowledge.read_page),
                     ("GET", "/api/web-chat/knowledge/pages/{space}/{page}/history", self.knowledge.history),

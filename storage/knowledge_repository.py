@@ -48,12 +48,14 @@ import sqlite3
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Iterator, Optional, Protocol
+from pathlib import Path
+from typing import Any, Iterator, Optional, Protocol, Sequence
 
 from id_generation import new_id
 from custom_messages.records.knowledge import (
     ActivityReport,
     AgentActivity,
+    DeletedSavedAskPages,
     HighRevisionPage,
     KnowledgeBaseStats,
     PageProblems,
@@ -61,6 +63,7 @@ from custom_messages.records.knowledge import (
     CODE_EXISTS,
     CODE_FROZEN,
     CODE_LIMIT,
+    CODE_NOT_ALLOWED,
     CODE_NOT_FOUND,
     CODE_NOT_PENDING,
     CODE_REPEAT,
@@ -128,6 +131,7 @@ from storage.operation_outcomes import (
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from visual_language.ask_conversation import is_saved_ask_conversation_page
 from .config import StorageSettings
 from .postgres_connection import (
     KNOWLEDGE_WRITE_LOCK_KEY,
@@ -210,6 +214,7 @@ class KnowledgeRepository(Protocol):
         terms: list[str],
         page_type: str = "",
         tag: str = "",
+        exclude_tags: tuple[str, ...] = (),
         limit: int,
         offset: int = 0,
         status: PageStatus = PageStatus.ACTIVE,
@@ -218,7 +223,35 @@ class KnowledgeRepository(Protocol):
     def count_pages(
         self, *, team_id: str, reader_person_id: str, spaces: tuple[KnowledgeSpace, ...], terms: list[str],
         status: PageStatus = PageStatus.ACTIVE, page_type: str = "", tag: str = "",
+        exclude_tags: tuple[str, ...] = (),
     ) -> int: ...
+
+    def list_personal_pages_by_slug_prefix(
+        self,
+        *,
+        team_id: str,
+        owner_person_id: str,
+        slug_prefix: str,
+        status: PageStatus = PageStatus.ACTIVE,
+        limit: int = 200,
+    ) -> list[KnowledgePage]: ...
+
+    def list_personal_saved_ask_pages(
+        self,
+        *,
+        team_id: str,
+        owner_person_id: str,
+    ) -> list[KnowledgePage]: ...
+
+    def permanently_delete_saved_ask_pages(
+        self,
+        *,
+        team_id: str,
+        owner_person_id: str,
+        page_ids: Optional[Sequence[str]] = None,
+        now: datetime,
+        reason: str = "",
+    ) -> DeletedSavedAskPages: ...
 
     def backlinks(self, page: KnowledgePage, *, reader_person_id: str, limit: int) -> list[KnowledgePage]: ...
 
@@ -254,6 +287,17 @@ class KnowledgeRepository(Protocol):
         self, change: PageChange, *, limits: Optional[KnowledgeWriteLimits], now: datetime,
         write_key: Optional[KnowledgeWriteKey] = None, command_outcome: Optional[CommandOutcome] = None,
     ) -> KnowledgePage: ...
+
+    def apply_saved_ask_conversation_change(
+        self,
+        *,
+        actor: KnowledgeActor,
+        primary_change: Optional[PageChange],
+        unchanged_page: Optional[KnowledgePage],
+        archive_changes: Sequence[PageChange],
+        now: datetime,
+        command_outcome: Optional[CommandOutcome] = None,
+    ) -> tuple[KnowledgePage, list[KnowledgePage]]: ...
 
     def merge_pages(
         self, merge: PageMerge, *, now: datetime, command_outcome: Optional[CommandOutcome] = None
@@ -695,13 +739,16 @@ class _RelationalKnowledgeRepository:
         terms: list[str],
         page_type: str = "",
         tag: str = "",
+        exclude_tags: tuple[str, ...] = (),
         limit: int,
         offset: int = 0,
         status: PageStatus = PageStatus.ACTIVE,
     ) -> list[SearchHit]:
         """Pages matching all ``terms`` (any term when that finds too few); recent pages without terms."""
 
-        where, params = self._visible_pages_filter(team_id, reader_person_id, spaces, page_type, tag, status)
+        where, params = self._visible_pages_filter(
+            team_id, reader_person_id, spaces, page_type, tag, status, exclude_tags=exclude_tags
+        )
         with self._connect() as conn:
             if not terms:
                 p = self._dialect.bind
@@ -728,6 +775,7 @@ class _RelationalKnowledgeRepository:
     def count_pages(
         self, *, team_id: str, reader_person_id: str, spaces: tuple[KnowledgeSpace, ...], terms: list[str],
         status: PageStatus = PageStatus.ACTIVE, page_type: str = "", tag: str = "",
+        exclude_tags: tuple[str, ...] = (),
     ) -> int:
         """How many pages ``search`` finds for these terms and filters, for paged lists (the Web Chat Knowledge page).
 
@@ -736,7 +784,9 @@ class _RelationalKnowledgeRepository:
         include every all-word match, so their count is the widened total).
         """
 
-        where, params = self._visible_pages_filter(team_id, reader_person_id, spaces, page_type, tag, status)
+        where, params = self._visible_pages_filter(
+            team_id, reader_person_id, spaces, page_type, tag, status, exclude_tags=exclude_tags
+        )
         with self._connect() as conn:
             if not terms:
                 row = conn.execute(f"SELECT COUNT(*) AS total FROM knowledge_pages p WHERE {where}", params).fetchone()
@@ -759,6 +809,8 @@ class _RelationalKnowledgeRepository:
         page_type: str,
         tag: str,
         status: PageStatus = PageStatus.ACTIVE,
+        *,
+        exclude_tags: tuple[str, ...] = (),
     ) -> tuple[str, tuple[Any, ...]]:
         """Pages of the requested status and spaces; personal pages only for their own person."""
 
@@ -790,7 +842,342 @@ class _RelationalKnowledgeRepository:
             # Tags are slugs (letters, digits, hyphens), so no LIKE wildcard can appear.
             clauses.append(f"p.tags_json LIKE {p}")
             params.append(f'%"{tag}"%')
+        for excluded_tag in exclude_tags:
+            if excluded_tag:
+                clauses.append(f"p.tags_json NOT LIKE {p}")
+                params.append(f'%"{excluded_tag}"%')
         return " AND ".join(clauses), tuple(params)
+
+    def list_personal_pages_by_slug_prefix(
+        self,
+        *,
+        team_id: str,
+        owner_person_id: str,
+        slug_prefix: str,
+        status: PageStatus = PageStatus.ACTIVE,
+        limit: int = 200,
+    ) -> list[KnowledgePage]:
+        """List one person's personal pages whose slug starts with ``slug_prefix``.
+
+        ``slug_prefix`` must be a normalized slug prefix (lowercase ASCII letters,
+        digits, and hyphens only) so it contains no SQL LIKE wildcards.
+        """
+        if not owner_person_id or not slug_prefix:
+            return []
+        p = self._dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM knowledge_pages
+                WHERE team_id = {p} AND space = {p} AND owner_person_id = {p}
+                  AND status = {p} AND slug LIKE {p}
+                ORDER BY slug ASC
+                LIMIT {p}
+                """,
+                (
+                    team_id,
+                    KnowledgeSpace.PERSONAL.value,
+                    owner_person_id,
+                    status.value,
+                    f"{slug_prefix}%",
+                    int(limit),
+                ),
+            ).fetchall()
+        return [self._page(row) for row in rows]
+
+    def list_personal_pages_for_overlap(
+        self,
+        *,
+        team_id: str,
+        owner_person_id: str,
+        limit: int,
+    ) -> list[KnowledgePage]:
+        """List up to ``limit`` newest active ordinary personal pages for overlap checking (F20).
+
+        Excludes genuine saved Ask conversation pages using the single canonical
+        predicate (personal space + strictly valid block + reserved tag), while
+        keeping pre-upgrade pages that carry only a tag or only a raw key.
+        """
+
+        cleaned_team = str(team_id or "").strip()
+        cleaned_owner = str(owner_person_id or "").strip()
+        target_limit = max(0, int(limit))
+        if not cleaned_team or not cleaned_owner or target_limit == 0:
+            return []
+        p = self._dialect.bind
+        batch_size = max(target_limit, 100)
+        offset = 0
+        collected: list[KnowledgePage] = []
+        with self._connect() as conn:
+            while len(collected) < target_limit:
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM knowledge_pages
+                    WHERE team_id = {p} AND space = {p} AND owner_person_id = {p} AND status = {p}
+                    ORDER BY updated_at_utc DESC, page_id ASC
+                    LIMIT {p} OFFSET {p}
+                    """,
+                    (
+                        cleaned_team,
+                        KnowledgeSpace.PERSONAL.value,
+                        cleaned_owner,
+                        PageStatus.ACTIVE.value,
+                        batch_size,
+                        offset,
+                    ),
+                ).fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    page = self._page(row)
+                    if not is_saved_ask_conversation_page(
+                        space=page.space.value,
+                        body=page.body,
+                        tags=page.tags,
+                    ):
+                        collected.append(page)
+                        if len(collected) >= target_limit:
+                            break
+                if len(rows) < batch_size:
+                    break
+                offset += len(rows)
+        return collected
+
+    def list_personal_saved_ask_pages(
+        self,
+        *,
+        team_id: str,
+        owner_person_id: str,
+    ) -> list[KnowledgePage]:
+        """List all saved Ask conversation pages (active and archived) in one person's personal space."""
+
+        cleaned_team = str(team_id or "").strip()
+        cleaned_owner = str(owner_person_id or "").strip()
+        if not cleaned_team or not cleaned_owner:
+            return []
+        p = self._dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM knowledge_pages
+                WHERE team_id = {p} AND space = {p} AND owner_person_id = {p}
+                ORDER BY updated_at_utc DESC, page_id ASC
+                """,
+                (cleaned_team, KnowledgeSpace.PERSONAL.value, cleaned_owner),
+            ).fetchall()
+        pages = [self._page(row) for row in rows]
+        return [
+            page
+            for page in pages
+            if is_saved_ask_conversation_page(
+                space=page.space.value,
+                body=page.body,
+                tags=page.tags,
+            )
+        ]
+
+    def permanently_delete_saved_ask_pages(
+        self,
+        *,
+        team_id: str,
+        owner_person_id: str,
+        page_ids: Optional[Sequence[str]] = None,
+        now: datetime,
+        reason: str = "",
+    ) -> DeletedSavedAskPages:
+        """Permanently delete saved Ask conversation pages (revisions, notes, links, redirects, events).
+
+        Narrow deletion primitive for person history clean-up and person removal only.
+        Never touches team pages, other people's pages, or personal pages without an
+        ``ask_conversation:`` front-matter block. When ``page_ids`` is given explicitly,
+        any existing page among them that does not belong to ``owner_person_id``'s
+        personal space or lacks the ``ask_conversation:`` block aborts the transaction
+        with ``CODE_NOT_ALLOWED``; missing ``page_ids`` are ignored so retries are idempotent.
+        """
+
+        cleaned_team = str(team_id or "").strip()
+        cleaned_owner = str(owner_person_id or "").strip()
+        if not cleaned_team or not cleaned_owner:
+            raise KnowledgeError(
+                CODE_NOT_ALLOWED,
+                "Saved Ask conversation page deletion requires a team and owner person.",
+            )
+        requested_ids: Optional[list[str]] = None
+        if page_ids is not None:
+            requested_ids = sorted({str(pid or "").strip() for pid in page_ids if str(pid or "").strip()})
+            if not requested_ids:
+                return DeletedSavedAskPages()
+
+        p = self._dialect.bind
+        batch_size = 400
+        with self._write() as conn:
+            targets: list[KnowledgePage] = []
+            if requested_ids is not None:
+                for start in range(0, len(requested_ids), batch_size):
+                    batch = requested_ids[start : start + batch_size]
+                    marks = ", ".join(p for _ in batch)
+                    rows = conn.execute(
+                        f"SELECT * FROM knowledge_pages WHERE page_id IN ({marks})",
+                        tuple(batch),
+                    ).fetchall()
+                    for row in rows:
+                        page = self._page(row)
+                        if (
+                            page.team_id != cleaned_team
+                            or page.space is not KnowledgeSpace.PERSONAL
+                            or page.owner_person_id != cleaned_owner
+                            or not is_saved_ask_conversation_page(
+                                space=page.space.value,
+                                body=page.body,
+                                tags=page.tags,
+                            )
+                        ):
+                            raise KnowledgeError(
+                                CODE_NOT_ALLOWED,
+                                "Permanent deletion only applies to this person's saved Ask conversation pages.",
+                                {"page_id": page.page_id},
+                            )
+                        targets.append(page)
+            else:
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM knowledge_pages
+                    WHERE team_id = {p} AND space = {p} AND owner_person_id = {p}
+                    """,
+                    (cleaned_team, KnowledgeSpace.PERSONAL.value, cleaned_owner),
+                ).fetchall()
+                for row in rows:
+                    page = self._page(row)
+                    if is_saved_ask_conversation_page(
+                        space=page.space.value,
+                        body=page.body,
+                        tags=page.tags,
+                    ):
+                        targets.append(page)
+
+            if not targets:
+                return DeletedSavedAskPages()
+
+            target_ids = sorted({page.page_id for page in targets})
+            target_slugs = tuple(sorted({page.slug for page in targets}))
+            links_deleted = 0
+            redirects_deleted = 0
+            notes_deleted = 0
+            revisions_deleted = 0
+            events_deleted = 0
+            pages_deleted = 0
+
+            for start in range(0, len(target_ids), batch_size):
+                batch = target_ids[start : start + batch_size]
+                marks = ", ".join(p for _ in batch)
+                links_deleted += max(
+                    int(
+                        conn.execute(
+                            f"DELETE FROM knowledge_links WHERE team_id = {p} AND owner_person_id = {p} "
+                            f"AND page_id IN ({marks})",
+                            (cleaned_team, cleaned_owner, *batch),
+                        ).rowcount
+                        or 0
+                    ),
+                    0,
+                )
+                redirects_deleted += max(
+                    int(
+                        conn.execute(
+                            f"DELETE FROM knowledge_redirects WHERE team_id = {p} AND space = {p} "
+                            f"AND owner_person_id = {p} "
+                            f"AND (from_page_id IN ({marks}) OR to_page_id IN ({marks}))",
+                            (cleaned_team, KnowledgeSpace.PERSONAL.value, cleaned_owner, *batch, *batch),
+                        ).rowcount
+                        or 0
+                    ),
+                    0,
+                )
+                notes_deleted += max(
+                    int(
+                        conn.execute(
+                            f"DELETE FROM knowledge_notes WHERE team_id = {p} AND space = {p} "
+                            f"AND owner_person_id = {p} AND page_id IN ({marks})",
+                            (cleaned_team, KnowledgeSpace.PERSONAL.value, cleaned_owner, *batch),
+                        ).rowcount
+                        or 0
+                    ),
+                    0,
+                )
+                revisions_deleted += max(
+                    int(
+                        conn.execute(
+                            f"DELETE FROM knowledge_revisions WHERE team_id = {p} AND space = {p} "
+                            f"AND owner_person_id = {p} AND page_id IN ({marks})",
+                            (cleaned_team, KnowledgeSpace.PERSONAL.value, cleaned_owner, *batch),
+                        ).rowcount
+                        or 0
+                    ),
+                    0,
+                )
+                events_deleted += max(
+                    int(
+                        conn.execute(
+                            f"DELETE FROM knowledge_write_events WHERE team_id = {p} AND page_id IN ({marks})",
+                            (cleaned_team, *batch),
+                        ).rowcount
+                        or 0
+                    ),
+                    0,
+                )
+                conn.execute(
+                    f"DELETE FROM {KNOWLEDGE_REVISION_MILESTONE_NOTICES_TABLE} "
+                    f"WHERE team_id = {p} AND page_id IN ({marks})",
+                    (cleaned_team, *batch),
+                )
+                pages_deleted += max(
+                    int(
+                        conn.execute(
+                            f"DELETE FROM knowledge_pages WHERE team_id = {p} AND space = {p} "
+                            f"AND owner_person_id = {p} AND page_id IN ({marks})",
+                            (cleaned_team, KnowledgeSpace.PERSONAL.value, cleaned_owner, *batch),
+                        ).rowcount
+                        or 0
+                    ),
+                    0,
+                )
+
+            for page in targets:
+                res_key, scope = _page_coordination_key(page.key)
+                on_record_removed(
+                    conn,
+                    self._dialect,
+                    team_id=cleaned_team,
+                    resource_key=res_key,
+                    person_scope=scope,
+                    now=now,
+                )
+
+        self._logger.info(
+            "Permanently deleted saved Ask conversation pages. "
+            "event=knowledge_saved_ask_pages_permanently_deleted team_id=%s owner_person_id=%s "
+            "reason=%s pages_deleted=%d revisions_deleted=%d notes_deleted=%d links_deleted=%d "
+            "redirects_deleted=%d events_deleted=%d",
+            cleaned_team,
+            cleaned_owner,
+            reason or "unspecified",
+            pages_deleted,
+            revisions_deleted,
+            notes_deleted,
+            links_deleted,
+            redirects_deleted,
+            events_deleted,
+        )
+        return DeletedSavedAskPages(
+            pages_deleted=pages_deleted,
+            revisions_deleted=revisions_deleted,
+            notes_deleted=notes_deleted,
+            links_deleted=links_deleted,
+            redirects_deleted=redirects_deleted,
+            events_deleted=events_deleted,
+            page_ids=tuple(target_ids),
+            slugs=target_slugs,
+        )
 
     def backlinks(self, page: KnowledgePage, *, reader_person_id: str, limit: int) -> list[KnowledgePage]:
         """Active pages the reader may see that link to ``page``."""
@@ -1671,6 +2058,78 @@ class _RelationalKnowledgeRepository:
             if command_outcome is not None:
                 command_outcome.save(conn, self._dialect, decided)
         return decided
+
+    def apply_saved_ask_conversation_change(
+        self,
+        *,
+        actor: KnowledgeActor,
+        primary_change: Optional[PageChange],
+        unchanged_page: Optional[KnowledgePage],
+        archive_changes: Sequence[PageChange],
+        now: datetime,
+        command_outcome: Optional[CommandOutcome] = None,
+    ) -> tuple[KnowledgePage, list[KnowledgePage]]:
+        """Atomically check command replay, apply Part 1 (or verify unchanged), archive stale parts, and save receipt.
+
+        Checking ``command_outcome.raise_if_stored`` first under the write lock prevents a
+        replayed older Part 1 command from archiving trailing parts written by a newer save (C44),
+        while keeping Part 1, stale-part archives, and the command receipt in one transaction
+        closes the crash window between them (F27).
+        """
+
+        action = _action_for(primary_change.change_kind) if primary_change is not None else WriteAction.ARCHIVE
+        try:
+            with self._write() as conn:
+                if command_outcome is not None:
+                    command_outcome.raise_if_stored(conn, self._dialect)
+                if primary_change is not None:
+                    page = self._apply_page_change(
+                        conn, primary_change, action=action, limits=None, now=now
+                    )
+                else:
+                    if unchanged_page is None:
+                        raise ValueError("unchanged_page is required when primary_change is None")
+                    current_in_tx = self._page_for_update(conn, unchanged_page.key)
+                    if current_in_tx is None:
+                        raise KnowledgeError(
+                            CODE_NOT_FOUND,
+                            f"There is no page named {unchanged_page.key.reference()}.",
+                        )
+                    if current_in_tx.revision != unchanged_page.revision:
+                        raise KnowledgeError(
+                            CODE_CONFLICT,
+                            f"{unchanged_page.key.reference()} changed since you read it: it is at revision "
+                            f"{current_in_tx.revision}, not {unchanged_page.revision}.",
+                            {
+                                "page_id": current_in_tx.page_id,
+                                "current_revision": current_in_tx.revision,
+                            },
+                        )
+                    page = current_in_tx
+                archived_pages: list[KnowledgePage] = []
+                for archive_change in archive_changes:
+                    archived_pages.append(
+                        self._apply_page_change(
+                            conn,
+                            archive_change,
+                            action=WriteAction.ARCHIVE,
+                            limits=None,
+                            now=now,
+                        )
+                    )
+                if command_outcome is not None:
+                    command_outcome.save(conn, self._dialect, page)
+                return page, archived_pages
+        except KnowledgeError as error:
+            self._save_ledger_review(error)
+            self.record_refusal(
+                actor,
+                action=action,
+                page_id=str(error.details.get("page_id") or ""),
+                reason=error.code,
+                now=now,
+            )
+            raise
 
     def record_refusal(self, actor: KnowledgeActor, *, action: WriteAction, page_id: str, reason: str, now: datetime) -> None:
         """Log a refused write (outside the refused transaction, which rolled back)."""
@@ -2920,6 +3379,29 @@ class PostgresKnowledgeRepository(_RelationalKnowledgeRepository):
             (query, *params),
         ).fetchone()
         return int(row["total"])
+
+
+def knowledge_pages_table_exists(storage_settings: StorageSettings) -> bool:
+    """Return whether ``knowledge_pages`` already exists in ``storage_settings`` without creating tables."""
+
+    if storage_settings.backend == STORAGE_BACKEND_SQLITE and storage_settings.sqlite_path:
+        path = Path(storage_settings.sqlite_path)
+        if not path.exists():
+            return False
+        with connect_sqlite(str(path), row_factory=sqlite3.Row) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                ("knowledge_pages",),
+            ).fetchone()
+            return row is not None
+    if storage_settings.backend == STORAGE_BACKEND_POSTGRES and storage_settings.postgres_dsn:
+        with connect_postgres(storage_settings.postgres_dsn) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM pg_catalog.pg_class WHERE oid = to_regclass(%s) AND relkind IN ('r', 'p')",
+                ("knowledge_pages",),
+            ).fetchone()
+            return row is not None
+    return False
 
 
 def create_knowledge_repository(

@@ -2979,6 +2979,7 @@ async def test_web_chat_ask_knowledge_view_routes_and_cross_language_fixtures(
         cmd_json = await cmd_resp.json()
         assert cmd_json["knowledge_view_sent"] is False
         assert "knowledge_view" not in cmd_json
+        assert cmd_json["messages"][0]["knowledge_view_summary"] is None
         assert len(knowledge_calls) == 1
 
         # Route 3: Progress query "?" ignores knowledge_view and does NO knowledge read (C06).
@@ -3007,6 +3008,25 @@ async def test_web_chat_ask_knowledge_view_routes_and_cross_language_fixtures(
         assert ans_json["knowledge_view"]["title"] == "Canonical Release Process"
         assert len(knowledge_calls) == 2
         assert gateway.replies_to_pending[-1]["knowledge_view"] == dispatched_view
+        ans_summary = ans_json["messages"][0]["knowledge_view_summary"]
+        assert ans_summary is not None
+        assert ans_summary["page"] == "team/release-process"
+        assert ans_summary["revision"] == 4
+        assert ans_summary["title"] == "Canonical Release Process"
+        assert ans_summary["selection_char_count"] == len(
+            "Run the rollback playbook before reopening writes."
+        )
+        assert "Run the rollback playbook" not in json.dumps(ans_summary)
+        # Reloading the session transcript returns the stored display-only view summary (#360).
+        reloaded_resp = await client.get(
+            f"/api/web-chat/sessions/{session_key}/messages", headers=headers
+        )
+        assert reloaded_resp.status == 200
+        reloaded_json = await reloaded_resp.json()
+        reloaded_ans = next(
+            m for m in reloaded_json["messages"] if m.get("client_request_id") == "ask-ans-1"
+        )
+        assert reloaded_ans["knowledge_view_summary"] == ans_summary
 
         # Route 5: Multipart upload + knowledge_view JSON string succeeds and forwards view with files.
         async def _no_waiting(_sk: str) -> str | None:
@@ -3629,7 +3649,10 @@ async def test_knowledge_ask_thread_concurrent_creates_adopt_one_thread_real_sto
     monkeypatch.setattr(store.session_repository, "create_session", _synchronized_create_session)
 
     async with TestClient(TestServer(app.build_app())) as client:
-        # Subcase A: same person (two tabs) racing on first Ask create -> adopt ONE thread, zero orphans.
+        # Subcase A1: same person (two tabs) racing on first Ask create via HTTP ->
+        # per-owner lock serializes both requests cleanly to ONE thread, zero orphans (C01).
+        with barrier_lock:
+            barrier_holder["barrier"] = None
         _, tab1_headers = await _sign_in_browser_with_csrf(client, "tok_alice")
         _, tab2_headers = await _sign_in_browser_with_csrf(client, "tok_alice")
 
@@ -3638,7 +3661,6 @@ async def test_knowledge_ask_thread_concurrent_creates_adopt_one_thread_real_sto
             client.post("/api/web-chat/knowledge/ask-thread", headers=tab2_headers, json={}),
         )
         assert sorted([r1.status, r2.status]) == [200, 201]
-        assert alias_conflicts["count"] == 1
         b1, b2 = await r1.json(), await r2.json()
         assert b1["session"]["session_key"] == b2["session"]["session_key"]
         assert b1["session"]["session_alias"] == "Ask · Knowledge · Alice"
@@ -3647,6 +3669,30 @@ async def test_knowledge_ask_thread_concurrent_creates_adopt_one_thread_real_sto
         alice_rows = store.list_sessions(owner_canonical_user_id="user_alice")
         assert len(alice_rows) == 1
         assert alice_rows[0].session_key == b1["session"]["session_key"]
+
+        # Subcase A2: service-level race (e.g. two processes bypassing the per-owner asyncio lock)
+        # still converges via SQLite UNIQUE(session_alias) with zero orphan rows (C49).
+        with barrier_lock:
+            barrier_holder["barrier"] = threading.Barrier(2, timeout=5)
+            barrier_hits["count"] = 0
+            alias_conflicts["count"] = 0
+
+        s1, s2 = await asyncio.gather(
+            asyncio.to_thread(
+                app.application.sessions.find_or_create_knowledge_ask_session,
+                owner_canonical_user_id="user_alice_race",
+                display_name="Alice Race",
+            ),
+            asyncio.to_thread(
+                app.application.sessions.find_or_create_knowledge_ask_session,
+                owner_canonical_user_id="user_alice_race",
+                display_name="Alice Race",
+            ),
+        )
+        assert alias_conflicts["count"] == 1
+        assert s1.session.session_key == s2.session.session_key
+        assert sorted([s1.created, s2.created]) == [False, True]
+        assert len(store.list_sessions(owner_canonical_user_id="user_alice_race")) == 1
 
         # Subcase B: two different people both named 'Clara' racing simultaneously -> one gets base name,
         # the other hits SQLite UNIQUE conflict, re-reads own sessions (None), and creates coded suffix.

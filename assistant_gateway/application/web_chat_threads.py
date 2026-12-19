@@ -47,6 +47,7 @@ from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from typing import Mapping, Protocol
 
+from assistant_gateway.application.ask_conversation_pages import saved_knowledge_page_url
 from assistant_gateway.application.person_maintenance import is_person_maintenance_session_key
 from assistant_gateway.application.request_agents_service import WorkingAgent, agent_name
 from ua_kernel.gateway_domain.agent_trail import EMPTY_TRAIL, AgentTrailUnreadable, ThreadTrail, decode_thread_trail
@@ -197,6 +198,7 @@ class WebChatThread:
     working: tuple[WorkingAgent, ...] = ()
     agent_names: Mapping[str, str] = field(default_factory=dict)
     coordination: ThreadCoordination | None = None
+    saved_knowledge_page: str | None = None
 
 
 def thread_kind(session_key: str, *, proactive_session_key: str) -> WebChatThreadKind:
@@ -417,6 +419,7 @@ def web_chat_thread(
         pinned=record.pinned,
         list_state=list_state,
         snoozed_until=record.hidden_until if list_state is ThreadListState.SNOOZED else None,
+        saved_knowledge_page=record.saved_knowledge_page,
     )
 
 
@@ -557,6 +560,24 @@ def thread_list_payload(thread: WebChatThread) -> dict[str, object]:
         "claims_total": thread.coordination.claims_total if thread.coordination else 0,
     }
 
+
+def saved_ask_thread_payload(thread: WebChatThread) -> dict[str, object]:
+    """One row of the sessions route's ``archived_sessions`` list for saved Ask conversations."""
+
+    return {
+        "session_key": thread.session_key,
+        "session_alias": thread.session_alias,
+        "conversation_id": thread.conversation_id,
+        "title": thread.title,
+        "updated_at": thread.updated_at,
+        "last_activity_at": thread.last_activity_at,
+        "last_sequence": thread.last_sequence,
+        "saved_knowledge_page": thread.saved_knowledge_page,
+        "saved_knowledge_url": saved_knowledge_page_url(thread.saved_knowledge_page),
+        "read_only": True,
+    }
+
+
 __all__ = [
     "ATTACHMENT_TITLE",
     "DELIVERY_THREAD_NAMES",
@@ -577,6 +598,7 @@ __all__ = [
     "first_message_title",
     "last_message",
     "needs_you_reason",
+    "saved_ask_thread_payload",
     "snooze_wake_time",
     "thread_kind",
     "thread_list_payload",

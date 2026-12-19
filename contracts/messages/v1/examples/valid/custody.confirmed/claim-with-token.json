@@ -1,5 +1,5 @@
 {
-  "protocol": "1.4",
+  "protocol": "1.5",
   "kind": "custody.confirmed",
   "message_id": "01928f3a-7b2c-732b-8000-00000000032b",
   "idempotency_key": "custody.confirmed:rEfthwxgcL2lEA_0tbhSzMV-wJGW1F3ma0tsynrrvgU",
@@ -32,7 +32,7 @@
     }
   },
   "body_digest": "glJaIn-NaI0efb1Msh-EmBA_TFkt_3fu1_6twZNttrI",
-  "signature": "zFV5IK-p3MLQ0z4GSfkqTp06GQIRih3hnosgPoeo09vJqJUOux7FCk9_sMvor0rf7d-EU29OqxOvV9meK-5DBQ",
+  "signature": "zJbrqbZT7nH46ziQ_LfxvYkYZeX28hUhpXxDOG7iXM-isSD5K6e9B0b4ljjMrWbKh1ct_gTdfOR3-XWV073kBg",
   "authority": {
     "token_id": "01928f3a-7b2c-7211-8000-000000000211",
     "issuer": {

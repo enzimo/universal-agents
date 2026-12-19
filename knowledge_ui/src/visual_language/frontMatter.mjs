@@ -15,9 +15,6 @@ import {
 
 const DELIM_RE = /^---[ \t]*$/;
 const TOP_DESIGN_KEY_RE = /^(?:design|"design"|'design')[ \t]*:(.*)$/;
-const TOP_OR_EXPLICIT_DESIGN_RE =
-  /^(?:(?:design|"design"|'design')[ \t]*:|\?[ \t]+(?:design|"design"|'design')(?:[ \t]*(?:#.*)?$))/;
-const FLOW_DESIGN_KEY_RE = /(?:^|[{,])[ \t]*(?:design|"design"|'design')[ \t]*:/;
 
 export const UNSAFE_REWRITE_MESSAGE =
   "This page's front matter is written in a form the Design panel cannot change safely. " +
@@ -98,7 +95,7 @@ function findClosingDelimiterIndex(lines, { maxLines, maxBytes }) {
   return null;
 }
 
-function splitLeadingFrontMatterRaw(text) {
+export function splitLeadingFrontMatterRaw(text) {
   if (typeof text !== "string" || !text) return null;
   const bom = text.startsWith("\ufeff") ? "\ufeff" : "";
   const withoutBom = bom ? text.slice(1) : text;
@@ -140,7 +137,16 @@ function leadingIndent(line) {
   return count;
 }
 
-function rawBlockMentionsDesignKey(rawBlock) {
+function escapeRegexLiteral(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function rawBlockMentionsTopLevelKey(rawBlock, key) {
+  const escaped = escapeRegexLiteral(key);
+  const topOrExplicitRe = new RegExp(
+    `^(?:(?:${escaped}|"${escaped}"|'${escaped}')[ \\t]*:|\\?[ \\t]+(?:${escaped}|"${escaped}"|'${escaped}')(?:[ \\t]*(?:#.*)?$))`,
+  );
+  const flowKeyRe = new RegExp(`(?:^|[{,])[ \\t]*(?:${escaped}|"${escaped}"|'${escaped}')[ \\t]*:`);
   const meaningful = [];
   for (const rawLine of splitLinesKeepends(rawBlock)) {
     const plain = stripLineEnding(rawLine);
@@ -151,17 +157,21 @@ function rawBlockMentionsDesignKey(rawBlock) {
   if (meaningful.length === 0) return false;
   const firstTrimmed = stripAsciiWhitespace(meaningful[0]);
   if (firstTrimmed.startsWith("{")) {
-    return FLOW_DESIGN_KEY_RE.test(meaningful.join(" "));
+    return flowKeyRe.test(meaningful.join(" "));
   }
   const minIndent = Math.min(...meaningful.map(leadingIndent));
   for (const line of meaningful) {
     if (leadingIndent(line) !== minIndent) continue;
     const candidate = line.slice(minIndent).replace(/^\ufeff+/, "");
-    if (TOP_OR_EXPLICIT_DESIGN_RE.test(candidate)) {
+    if (topOrExplicitRe.test(candidate)) {
       return true;
     }
   }
   return false;
+}
+
+function rawBlockMentionsDesignKey(rawBlock) {
+  return rawBlockMentionsTopLevelKey(rawBlock, "design");
 }
 
 export function formatDesignYamlLines(design) {

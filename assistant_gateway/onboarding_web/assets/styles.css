@@ -2316,6 +2316,29 @@ h1 {
   backdrop-filter: blur(8px) saturate(115%);
 }
 
+:root[data-color-mode="dark"] .thread-saved-banner {
+  border-color: var(--dark-border);
+  background: rgba(16, 35, 45, 0.88);
+  color: var(--ink);
+}
+
+:root[data-color-mode="dark"] .chat-main .message-form.is-read-only {
+  border-color: var(--dark-border-subtle);
+  background: rgba(11, 21, 27, 0.78);
+}
+
+:root[data-color-mode="dark"] .message-form.is-read-only .message-input {
+  color: var(--muted);
+}
+
+:root[data-color-mode="dark"] .message-form.is-read-only .composer-icon-button:disabled,
+:root[data-color-mode="dark"] .message-form.is-read-only .send-icon-button:disabled {
+  background: #10232d;
+  border-color: #264d5d;
+  color: #8aa3ad;
+  opacity: 1;
+}
+
 :root[data-color-mode="dark"] .message-transient-notice {
   border-color: rgba(208, 168, 95, 0.36);
   background: linear-gradient(135deg, rgba(86, 64, 27, 0.42), rgba(24, 20, 13, 0.78));
@@ -8913,6 +8936,34 @@ body.is-theme-customizing {
   line-height: 1.22;
 }
 
+.thread-saved-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  border: 1px solid rgba(7, 89, 133, 0.28);
+  border-radius: 10px;
+  background: rgba(247, 255, 252, 0.72);
+  padding: 10px 12px;
+  color: var(--ink);
+  font-size: 0.88rem;
+  line-height: 1.4;
+}
+
+.thread-saved-banner[hidden] {
+  display: none;
+}
+
+.thread-saved-banner-text {
+  flex: 1 1 220px;
+}
+
+.thread-saved-banner-link {
+  flex: 0 0 auto;
+  text-decoration: none;
+}
+
 .message-form {
   display: grid;
   gap: 12px;
@@ -8920,6 +8971,25 @@ body.is-theme-customizing {
   border-radius: 12px;
   background: rgba(255, 255, 255, 0.28);
   padding: 12px;
+}
+
+.message-form.is-read-only {
+  border-color: rgba(28, 69, 60, 0.2);
+  background: rgba(235, 243, 240, 0.62);
+}
+
+.message-form.is-read-only .message-input {
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+.message-form.is-read-only .composer-icon-button:disabled,
+.message-form.is-read-only .send-icon-button:disabled {
+  background: rgba(215, 228, 224, 0.9);
+  border-color: rgba(28, 69, 60, 0.2);
+  color: var(--muted);
+  cursor: not-allowed;
+  opacity: 1;
 }
 
 .message-form.is-drag-over {
@@ -9012,15 +9082,15 @@ body.is-theme-customizing {
   opacity: 0.48;
 }
 
-/* Send readiness overrides the primary button fill in either theme. */
-:root .message-form .button.send-icon-button:hover,
-:root .message-form.is-send-modifier-held .button.send-icon-button {
+/* Send readiness overrides the primary button fill in either theme (never when disabled/read-only, F17). */
+:root .message-form .button.send-icon-button:not(:disabled):hover,
+:root .message-form.is-send-modifier-held .button.send-icon-button:not(:disabled) {
   background: var(--green);
   border-color: var(--green);
   color: #10201c;
 }
 
-.composer-icon-button:hover,
+.composer-icon-button:not(:disabled):hover,
 .composer-icon-button:focus-visible {
   border-color: rgba(7, 89, 133, 0.58);
   outline: none;

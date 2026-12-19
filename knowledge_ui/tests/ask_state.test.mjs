@@ -237,3 +237,54 @@ test("F1/F3 reply and refusal helpers ignore guidance acks and prior history rep
     true,
   );
 });
+
+test("formatSentStamp and mergeAskTimeline preserve stored knowledge_view_summary after reload (A5, #360)", () => {
+  const storedSummary = {
+    page: "team/release-guide",
+    revision: 4,
+    title: "Release guide",
+    section_heading: "Rollback",
+    section_slug: "rollback",
+    section_pinned: true,
+    block_count: 3,
+    selection_char_count: 58,
+  };
+  assert.equal(
+    formatSentStamp(storedSummary),
+    "Sent with team/release-guide r4 · Rollback (pinned) · 3 blocks · selection (58 chars)",
+  );
+  assert.equal(
+    formatSentStamp({ page: "team/home", revision: 1, block_count: 1, selection_char_count: 0 }),
+    "Sent with team/home r1 · 1 block",
+  );
+
+  // Fresh timeline after reload has empty in-memory maps; summary comes from transcript row.
+  const reloaded = mergeAskTimeline([], [
+    {
+      message_id: "m-reloaded-1",
+      role: "user",
+      content: "Explain this rollback step",
+      session_sequence: 1,
+      knowledge_view_summary: storedSummary,
+    },
+    {
+      message_id: "m-reloaded-2",
+      role: "assistant",
+      content: "Follow the freeze gate first.",
+      session_sequence: 2,
+      knowledge_view_summary: null,
+    },
+  ]);
+  assert.equal(reloaded.length, 2);
+  assert.equal(
+    formatSentStamp(reloaded[0].sentKnowledgeView),
+    "Sent with team/release-guide r4 · Rollback (pinned) · 3 blocks · selection (58 chars)",
+  );
+  assert.equal(reloaded[1].sentKnowledgeView, null);
+
+  // Partial FTS snippets from saved Ask front matter are stripped too.
+  assert.equal(
+    cleanSearchSnippet("---\nask_conversation:\n  thread_id: abc123\n  message_count: 4\nHow do we deploy?"),
+    "How do we deploy?",
+  );
+});

@@ -1268,3 +1268,140 @@ test("classic Knowledge view honors an empty display_body instead of falling bac
   assert.doesNotMatch(f.nodes["knowledge-viewer"].textContent, /style:\s*blueprint/);
   f.page.clear();
 });
+
+test("classic Knowledge view renders saved Ask conversations read-only while allowing History and Archive", async () => {
+  const f = fixture();
+  const askBody = [
+    "---",
+    "ask_conversation:",
+    "  started_at: '2026-12-18T01:00:00Z'",
+    "  ended_at: '2026-12-18T01:05:00Z'",
+    "  message_count: 2",
+    "  thread_name: 'Ask · Knowledge · Alice'",
+    "---",
+    "",
+    "## You · 2026-12-18 01:00 UTC",
+    "",
+    "How do deploys work?",
+  ].join("\n");
+  const savedAskPage = detail({
+    space: "personal",
+    page: "ask-20261218-0100-how-do-deploys-work-123456",
+    title: "How do deploys work?",
+    tags: ["ask-conversation"],
+    body: askBody,
+    display_body: "## You · 2026-12-18 01:00 UTC\n\nHow do deploys work?",
+    open_notes: [],
+  });
+
+  f.page.openPage("personal", savedAskPage.page);
+  await answer(
+    f.requests,
+    `${KNOWLEDGE_API}/pages/personal/${savedAskPage.page}?`,
+    jsonResponse({ status: "ok", page: savedAskPage }),
+  );
+
+  // Read-only notice is visible; Edit/Restore and Add note form are hidden; History and Archive remain.
+  const viewerText = f.nodes["knowledge-viewer"].textContent;
+  assert.match(viewerText, /Saved Ask conversation — read-only record/);
+  assert.deepEqual(buttonLabels(f.nodes["knowledge-viewer-tools"]), ["History", "Archive"]);
+  assert.equal(byClass(f.nodes["knowledge-viewer"], "knowledge-note-form").length, 0);
+
+  // History hides Revert on older revisions while keeping View.
+  click(buttonNamed(f.nodes["knowledge-viewer-tools"], "History"));
+  await answer(
+    f.requests,
+    `${KNOWLEDGE_API}/pages/personal/${savedAskPage.page}/history?`,
+    jsonResponse({
+      status: "ok",
+      pages: [{
+        ...summary(savedAskPage.page, savedAskPage.title, { space: "personal", revision: 2 }),
+        ask_conversation: {
+          started_at: "2026-12-18T01:00:00Z",
+          ended_at: "2026-12-18T01:05:00Z",
+          message_count: 2,
+        },
+      }],
+      revisions: [
+        { revision: 2, change_kind: "edit", created_at_utc: "2026-12-18T01:06:00Z", editor: { kind: "person", label: "You" } },
+        { revision: 1, change_kind: "create", created_at_utc: "2026-12-18T01:05:00Z", editor: { kind: "person", label: "You" } },
+      ],
+    }),
+  );
+  assert.deepEqual(buttonLabels(f.nodes["knowledge-viewer"]), ["View"]);
+
+  // Viewing a historical revision hides Revert to this revision.
+  click(buttonNamed(f.nodes["knowledge-viewer"], "View"));
+  await answer(
+    f.requests,
+    `${KNOWLEDGE_API}/pages/personal/${savedAskPage.page}?session_key=sess_1&revision=1`,
+    jsonResponse({ status: "ok", page: { ...savedAskPage, shown_revision: 1 } }),
+  );
+  assert.deepEqual(buttonLabels(f.nodes["knowledge-viewer-tools"]), ["Back to the current version"]);
+
+  // Archive keeps Restore available on the archived saved Ask page (C05, C34).
+  f.page.openPage("personal", savedAskPage.page);
+  await answer(
+    f.requests,
+    `${KNOWLEDGE_API}/pages/personal/${savedAskPage.page}?`,
+    jsonResponse({ status: "ok", page: savedAskPage }),
+  );
+  const archiveBtn = buttonNamed(f.nodes["knowledge-viewer-tools"], "Archive");
+  click(archiveBtn);
+  click(archiveBtn);
+  const archivedPage = { ...savedAskPage, status: "archived", revision: 2 };
+  await answer(
+    f.requests,
+    `${KNOWLEDGE_API}/pages/personal/${savedAskPage.page}/archive`,
+    jsonResponse({ status: "ok", page: archivedPage }),
+  );
+  await answer(f.requests, `${KNOWLEDGE_API}/pages?`, jsonResponse({ status: "ok", pages: [], total: 0 }));
+  assert.deepEqual(buttonLabels(f.nodes["knowledge-viewer-tools"]), ["Restore", "History"]);
+  assert.match(f.nodes["knowledge-viewer"].textContent, /select Restore to bring this saved conversation back/);
+  assert.match(f.nodes["knowledge-viewer"].textContent, /select Restore to make it current again/);
+  // F15: Archive moves focus to the status message (never drops to document.body).
+  const archiveStatusMsg = byClass(f.nodes["knowledge-viewer"], "knowledge-message")[0];
+  assert.equal(f.document.activeElement, archiveStatusMsg, "F15: Archive should move focus to the status message");
+  assert.equal(archiveStatusMsg.tabIndex, -1);
+
+  // Clicking Restore on an archived saved Ask page does not open the editor;
+  // it performs a status-only save with unchanged fields and keeps the page read-only.
+  click(buttonNamed(f.nodes["knowledge-viewer-tools"], "Restore"));
+  assert.equal(byClass(f.nodes["knowledge-viewer"], "knowledge-editor").length, 0);
+  const restoredPage = { ...savedAskPage, status: "active", revision: 3 };
+  const restoreRequest = await answer(
+    f.requests,
+    `${KNOWLEDGE_API}/pages/personal/${savedAskPage.page}/save`,
+    jsonResponse({ status: "ok", page: restoredPage }),
+  );
+  await answer(f.requests, `${KNOWLEDGE_API}/pages?`, jsonResponse({ status: "ok", pages: [], total: 0 }));
+  assert.equal(restoreRequest.body.title, savedAskPage.title);
+  assert.equal(restoreRequest.body.summary, savedAskPage.summary);
+  assert.deepEqual(restoreRequest.body.tags, savedAskPage.tags);
+  assert.equal(restoreRequest.body.body, savedAskPage.body);
+  assert.equal(restoreRequest.body.base_revision, 2);
+  assert.deepEqual(buttonLabels(f.nodes["knowledge-viewer-tools"]), ["History", "Archive"]);
+  assert.equal(byClass(f.nodes["knowledge-viewer"], "knowledge-note-form").length, 0);
+  assert.match(f.nodes["knowledge-viewer"].textContent, /Restored\. This saved conversation is current again and stays read-only/);
+  // F15: Restore moves focus to the status message (never drops to document.body).
+  const restoreStatusMsg = byClass(f.nodes["knowledge-viewer"], "knowledge-message")[0];
+  assert.equal(f.document.activeElement, restoreStatusMsg, "F15: Restore should move focus to the status message");
+  assert.equal(restoreStatusMsg.tabIndex, -1);
+
+  // F3/F20: pre-upgrade team page with raw ask_conversation: key stays editable in classic Knowledge view.
+  await openDeploys(f, {
+    space: "team",
+    tags: [],
+    body: "---\nask_conversation: interview questions\n---\n\nTeam notes",
+    display_body: "Team notes",
+  });
+  assert.ok(buttonNamed(f.nodes["knowledge-viewer-tools"], "Edit"), "Pre-upgrade team page stays editable");
+
+  // A normal page starting with a horizontal rule `---` (unclosed) is NOT treated as a saved Ask page.
+  await openDeploys(f, {
+    body: "---\n\nask_conversation: mentioned in prose without closing front matter",
+    display_body: "---\n\nask_conversation: mentioned in prose without closing front matter",
+  });
+  assert.ok(buttonNamed(f.nodes["knowledge-viewer-tools"], "Edit"), "Ordinary page keeps Edit");
+  f.page.clear();
+});

@@ -1,0 +1,32 @@
+{
+  "protocol": "1.5",
+  "kind": "knowledge.save_ask_conversation.reply",
+  "message_id": "01928f3a-7b2c-7f10-8000-000000000012",
+  "idempotency_key": "knowledge.save_ask_conversation.reply:4NvM31c36CH8pa3ZImu3hT3T7NoPCVyzPx7sWYzq_v8",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "team-services-1",
+    "membership_epoch": 2,
+    "revocation_epoch": 1,
+    "key_id": "test-services-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "host",
+    "id": "gateway-1",
+    "runtime": "gateway-1"
+  },
+  "subject": "_INBOX.gateway-1.01928f3a-7b2c-7f10-8000-000000000001",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "outcome": "not_allowed",
+    "message": "Only a signed-in person's Ask conversation save can write a saved conversation page."
+  },
+  "causation_id": "01928f3a-7b2c-7f10-8000-000000000001",
+  "body_digest": "qcg5944p_xZZkhcoceOcdjGq4r1M8PzCkSkSRqFCIUs",
+  "signature": "15mPE-BKJ392gIFbKjMtp0CQsV29ztBjY9BtE45ez6QygEnrM4YJkKMgGb5_4g_jdST2LcCNsL8Ixpo_kO2BDQ"
+}

@@ -1,5 +1,52 @@
 {
   "$defs": {
+    "WebChatThreadCoordinationV1": {
+      "additionalProperties": false,
+      "description": "Live coordination status (waiting for another request, live claims) for one listed thread (§7.8).",
+      "properties": {
+        "claims": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/WebTaskClaimV1"
+          },
+          "title": "Claims",
+          "type": "array"
+        },
+        "claims_total": {
+          "default": 0,
+          "title": "Claims Total",
+          "type": "integer"
+        },
+        "schema_version": {
+          "const": 1,
+          "default": 1,
+          "title": "Schema Version",
+          "type": "integer"
+        },
+        "session_key": {
+          "maxLength": 240,
+          "minLength": 1,
+          "title": "Session Key",
+          "type": "string"
+        },
+        "waiting_for": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WebTaskWaitingForV1"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "session_key"
+      ],
+      "title": "WebChatThreadCoordinationV1",
+      "type": "object"
+    },
     "WebChatThreadWorkingV1": {
       "additionalProperties": false,
       "description": "Who works on one listed thread's running request now, the team lead first.",
@@ -67,6 +114,116 @@
       ],
       "title": "WebChatWorkingAgentV1",
       "type": "object"
+    },
+    "WebTaskClaimV1": {
+      "additionalProperties": false,
+      "description": "One live coordination claim held by an active request (§7.8).",
+      "properties": {
+        "claim_id": {
+          "title": "Claim Id",
+          "type": "string"
+        },
+        "ends_at": {
+          "title": "Ends At",
+          "type": "string"
+        },
+        "extensions_left": {
+          "default": 0,
+          "title": "Extensions Left",
+          "type": "integer"
+        },
+        "reason": {
+          "default": "",
+          "title": "Reason",
+          "type": "string"
+        },
+        "resources": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Resources",
+          "type": "array"
+        },
+        "schema_version": {
+          "const": 1,
+          "default": 1,
+          "title": "Schema Version",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "claim_id",
+        "ends_at"
+      ],
+      "title": "WebTaskClaimV1",
+      "type": "object"
+    },
+    "WebTaskWaitingForV1": {
+      "additionalProperties": false,
+      "description": "What an active request is waiting for and when the wait ends (§7.8).",
+      "properties": {
+        "ends_by": {
+          "title": "Ends By",
+          "type": "string"
+        },
+        "resource": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Resource"
+        },
+        "root_task_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Root Task Id"
+        },
+        "schema_version": {
+          "const": 1,
+          "default": 1,
+          "title": "Schema Version",
+          "type": "integer"
+        },
+        "title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Title"
+        },
+        "type": {
+          "enum": [
+            "request",
+            "resource"
+          ],
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "ends_by"
+      ],
+      "title": "WebTaskWaitingForV1",
+      "type": "object"
     }
   },
   "$id": "https://universal-agents.local/schemas/gateway/transcript/v1/WebChatThreadStatesV1.schema.json",
@@ -80,6 +237,14 @@
         "type": "string"
       },
       "title": "Busy Session Keys",
+      "type": "array"
+    },
+    "coordination": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/WebChatThreadCoordinationV1"
+      },
+      "title": "Coordination",
       "type": "array"
     },
     "open_request_session_keys": {

@@ -948,10 +948,15 @@ def _work_lines(outcome: PersonWorkOutcomeV1 | None, *, removed: bool, withdrawn
         )
         if removed:
             sandbox = " and their OpenShell sandbox" if outcome.sandbox_deleted else ""
+            saved_ask = (
+                f", {outcome.saved_ask_pages_deleted} saved Ask conversation page(s)"
+                if outcome.saved_ask_pages_deleted
+                else ""
+            )
             lines.append(
                 f"Deleted by team services: {outcome.task_records_deleted} task record(s), "
                 f"{outcome.objectives_deleted} objective(s), {outcome.memory_review_jobs_deleted} memory-review "
-                f"job(s){sandbox}; {outcome.held_record_count} record(s) of memory, own knowledge pages and conversations are held."
+                f"job(s){saved_ask}{sandbox}; {outcome.held_record_count} record(s) of memory, own knowledge pages and conversations are held."
             )
         if outcome.team_schedules_moved:
             names = ", ".join(item.schedule_name or item.schedule_id for item in outcome.team_schedules_moved)

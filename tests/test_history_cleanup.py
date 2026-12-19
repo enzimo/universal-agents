@@ -579,3 +579,521 @@ def test_a_scheduled_run_cleans_up_only_from_a_schedule_the_person_made(
     else:
         with pytest.raises(HistoryCleanupRefused, match="only from a schedule the person made themselves"):
             _stage(agent, what="both", older_than=_days(30)[:10])
+
+
+# -- saved Ask conversation pages (C13) ---------------------------------------------------
+
+
+def _seed_saved_ask_page(
+    agent: SimpleNamespace,
+    *,
+    owner_id: str,
+    slug: str,
+    thread_id: str,
+    conversation_id: str,
+    title: str,
+    ended_at: str,
+    started_at: str | None = None,
+    part: int | None = None,
+    part_count: int | None = None,
+    previous_part: str = "",
+    next_part: str = "",
+    archive: bool = False,
+) -> Any:
+    from custom_messages.records.knowledge import KnowledgeActor
+    from knowledge_base.service import DraftInput, KnowledgeService
+    from runtime_settings.knowledge import KnowledgeSettings
+    from storage.knowledge_repository import create_knowledge_repository
+    from ua_kernel.knowledge.vocabulary import ActorKind
+    from visual_language.ask_conversation import (
+        ASK_CONVERSATION_PART_TAG,
+        ASK_CONVERSATION_TAG,
+        AskConversationMeta,
+        render_ask_conversation_front_matter,
+    )
+
+    repo = create_knowledge_repository(agent.storage)
+    agent.stores.knowledge_repository = repo
+    service = KnowledgeService(repo, settings=KnowledgeSettings(enabled=True))
+    actor = KnowledgeActor(
+        team_id=agent.team_id,
+        kind=ActorKind.PERSON,
+        actor_id=owner_id,
+        display_name=owner_id,
+        work_person_id=owner_id,
+    )
+    meta = AskConversationMeta(
+        thread_id=thread_id,
+        conversation_id=conversation_id,
+        started_at=started_at or ended_at,
+        ended_at=ended_at,
+        message_count=2,
+        thread_name="Ask · Knowledge",
+        part=part,
+        part_count=part_count,
+        previous_part=previous_part,
+        next_part=next_part,
+    )
+    body = render_ask_conversation_front_matter(meta) + f"## You · {ended_at}\n\n{title}\n"
+    tag = ASK_CONVERSATION_PART_TAG if (part is not None and part > 1) else ASK_CONVERSATION_TAG
+    saved = service.save_ask_conversation(
+        actor,
+        slug,
+        DraftInput(title=title, tags=[tag], body=body),
+    ).page
+    assert saved is not None
+    if archive:
+        service.archive(actor, saved.reference(), base_revision=saved.revision, reason="test archive")
+    return saved
+
+
+def test_history_cleanup_lists_and_permanently_deletes_planned_saved_ask_pages(tmp_path: Path) -> None:
+    """C13: plan preview lists saved Ask pages; apply deletes pages, revisions, notes; retry is idempotent."""
+
+    from custom_messages.records.knowledge import KnowledgeActor
+    from custom_agents.history_cleanup import HistoryCleanupService, carry_out_manager_part
+    from knowledge_base.service import DraftInput, KnowledgeService
+    from runtime_settings.knowledge import KnowledgeSettings
+    from storage.knowledge_repository import create_knowledge_repository
+    from ua_kernel.knowledge.vocabulary import ActorKind
+
+    agent = _agent(tmp_path, authorization_enabled=False)
+    person = _person(agent)
+    _seed(agent, person, "conv_ask_old", "Old Ask chat", [120])
+    _seed(agent, person, "conv_ask_new", "New Ask chat", [2])
+
+    old_iso = (NOW - timedelta(days=120)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    new_iso = (NOW - timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # Two parts of an old saved Ask conversation + one archived old saved Ask conversation.
+    old_p1 = _seed_saved_ask_page(
+        agent,
+        owner_id=person,
+        slug="ask-20260820-0100-old-chat-aa11bb",
+        thread_id="aa11bb22cc33",
+        conversation_id="conv_ask_old",
+        title="Old Ask chat (Part 1 of 2)",
+        ended_at=old_iso,
+        part=1,
+        part_count=2,
+        next_part="[[personal/ask-20260820-0100-old-chat-aa11bb-part-2]]",
+    )
+    old_p2 = _seed_saved_ask_page(
+        agent,
+        owner_id=person,
+        slug="ask-20260820-0100-old-chat-aa11bb-part-2",
+        thread_id="aa11bb22cc33",
+        conversation_id="conv_ask_old",
+        title="Old Ask chat (Part 2 of 2)",
+        ended_at=old_iso,
+        part=2,
+        part_count=2,
+        previous_part="[[personal/ask-20260820-0100-old-chat-aa11bb]]",
+    )
+    old_archived = _seed_saved_ask_page(
+        agent,
+        owner_id=person,
+        slug="ask-20260819-0100-archived-bb22cc",
+        thread_id="bb22cc33dd44",
+        conversation_id="conv_ask_old",
+        title="Archived old Ask chat",
+        ended_at=old_iso,
+        archive=True,
+    )
+    # Out-of-plan newer saved Ask page, ordinary personal page, and another person's saved Ask page.
+    new_saved = _seed_saved_ask_page(
+        agent,
+        owner_id=person,
+        slug="ask-20261216-0100-recent-cc33dd",
+        thread_id="cc33dd44ee55",
+        conversation_id="conv_ask_new",
+        title="Recent Ask chat",
+        ended_at=new_iso,
+    )
+    other_saved = _seed_saved_ask_page(
+        agent,
+        owner_id=OTHER,
+        slug="ask-20260820-0100-other-dd44ee",
+        thread_id="dd44ee55ff66",
+        conversation_id="conv_other_old",
+        title="Other person old Ask chat",
+        ended_at=old_iso,
+    )
+    repo = create_knowledge_repository(agent.storage)
+    svc = KnowledgeService(repo, settings=KnowledgeSettings(enabled=True))
+    ordinary = svc.write(
+        KnowledgeActor(team_id=agent.team_id, kind=ActorKind.PERSON, actor_id=person, display_name=person, work_person_id=person),
+        "personal/keep-me",
+        DraftInput(title="Keep me", body="Ordinary personal page must stay."),
+    ).page
+    assert ordinary is not None
+
+    # Seed a note row on old_p1 so note deletion is proven too.
+    with sqlite3.connect(agent.storage.sqlite_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO knowledge_notes (
+                note_id, page_id, team_id, space, owner_person_id, body, status,
+                actor_kind, actor_id, actor_agent_type, actor_display_name,
+                work_person_id, task_id, work_id, contribution_id, created_at_utc
+            ) VALUES (?, ?, ?, 'personal', ?, 'saved note', 'open',
+                      'person', ?, '', ?, ?, '', '', '', '2026-08-20T01:00:00Z')
+            """,
+            ("note_old_p1", old_p1.page_id, agent.team_id, person, person, person, person),
+        )
+        conn.commit()
+
+    # what="tasks" never selects or deletes saved Ask pages.
+    tasks_only = _stage(agent, what="tasks", older_than=_days(30)[:10])
+    assert tasks_only["status"] == "staged"
+    assert not any("saved Ask conversation page" in line for line in tasks_only["effect"])
+
+    # Age-based conversation clean-up previews all 3 matching saved Ask pages by title.
+    staged = _stage(agent, what="conversations", older_than=_days(30)[:10])
+    assert staged["status"] == "staged"
+    effect_text = "\n".join(staged["effect"])
+    assert "Permanently deletes 3 saved Ask conversation pages" in effect_text
+    assert "Old Ask chat (Part 1 of 2)" in effect_text
+    assert "Old Ask chat (Part 2 of 2)" in effect_text
+    assert "Archived old Ask chat" in effect_text
+    assert "Recent Ask chat" not in effect_text
+
+    # Describe checks both preview (with titles) and effect_after_decision (opaque IDs only, no private titles).
+    proposal = HistoryCleanupService(agent).describe(staged["change_id"])
+    assert any("Old Ask chat" in line for line in proposal.effect)
+    assert not any("Old Ask chat" in line for line in proposal.effect_after_decision)
+    assert any(old_p1.page_id in line for line in proposal.effect_after_decision)
+
+    # Apply with the person's agreement.
+    applied = run_apply_change(agent, staged["change_id"], _NoPause(), confirmed=True)
+    assert applied["status"] == "applied"
+    deleted = (applied.get("result") or applied).get("deleted") or {}
+    assert deleted["saved_ask_pages"] == 3
+    assert deleted["saved_ask_revisions"] >= 4
+    assert deleted["saved_ask_notes"] == 1
+
+    # Planned saved Ask pages, their revisions, and their notes are completely gone.
+    for deleted_page in (old_p1, old_p2, old_archived):
+        assert repo.get_page_by_id(deleted_page.page_id) is None
+        assert _sql(agent, "SELECT 1 FROM knowledge_revisions WHERE page_id = ?", (deleted_page.page_id,)) == []
+        assert _sql(agent, "SELECT 1 FROM knowledge_notes WHERE page_id = ?", (deleted_page.page_id,)) == []
+
+    # Out-of-plan newer saved Ask page, ordinary personal page, and other person's saved Ask page are untouched.
+    assert repo.get_page_by_id(new_saved.page_id) is not None
+    assert repo.get_page_by_id(ordinary.page_id) is not None
+    assert repo.get_page_by_id(other_saved.page_id) is not None
+
+    # Idempotent retry of carry_out_manager_part preserves journaled counts and does not touch remaining pages.
+    order = HistoryCleanupRepository(agent.storage).get(staged["change_id"])
+    assert order is not None
+    retry_result = carry_out_manager_part(agent, order)
+    assert retry_result["saved_ask_pages"] == 3
+    assert repo.get_page_by_id(new_saved.page_id) is not None
+    assert repo.get_page_by_id(ordinary.page_id) is not None
+    assert repo.get_page_by_id(other_saved.page_id) is not None
+
+
+def test_history_cleanup_refuses_stale_plan_when_matching_saved_ask_page_changes(tmp_path: Path) -> None:
+    """C13: if a matching saved Ask page is added after staging, apply_change refuses the stale plan."""
+
+    agent = _agent(tmp_path, authorization_enabled=False)
+    person = _person(agent)
+    _seed(agent, person, "conv_stale_ask", "Stale Ask", [120])
+    old_iso = (NOW - timedelta(days=120)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _seed_saved_ask_page(
+        agent,
+        owner_id=person,
+        slug="ask-20260820-0100-first-aa11bb",
+        thread_id="aa11bb22cc33",
+        conversation_id="conv_stale_ask",
+        title="First old Ask",
+        ended_at=old_iso,
+    )
+    staged = _stage(agent, what="conversations", older_than=_days(30)[:10])
+    assert staged["status"] == "staged"
+
+    # A second matching saved Ask page appears before apply_change runs.
+    _seed_saved_ask_page(
+        agent,
+        owner_id=person,
+        slug="ask-20260819-0100-second-bb22cc",
+        thread_id="bb22cc33dd44",
+        conversation_id="conv_stale_ask",
+        title="Second old Ask",
+        ended_at=old_iso,
+    )
+    refused = run_apply_change(agent, staged["change_id"], _NoPause(), confirmed=True)
+    assert refused.get("status") == "refused"
+    assert "changed after it was staged" in str(refused.get("reason") or refused.get("error") or "")
+
+
+def test_history_cleanup_named_conversation_deletes_only_that_conversations_saved_ask_pages(tmp_path: Path) -> None:
+    """C13: naming one conversation deletes only that conversation's saved Ask pages and leaves others untouched."""
+
+    from storage.knowledge_repository import create_knowledge_repository
+
+    agent = _agent(tmp_path, authorization_enabled=False)
+    person = _person(agent)
+    _seed(agent, person, "conv_named_delete", "Named delete", [5])
+    _seed(agent, person, "conv_named_keep", "Named keep", [5])
+    iso = (NOW - timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    to_delete = _seed_saved_ask_page(
+        agent,
+        owner_id=person,
+        slug="ask-20261213-0100-named-del-aa11bb",
+        thread_id="aa11bb22cc33",
+        conversation_id="conv_named_delete",
+        title="Named delete Ask",
+        ended_at=iso,
+    )
+    to_keep = _seed_saved_ask_page(
+        agent,
+        owner_id=person,
+        slug="ask-20261213-0105-named-keep-bb22cc",
+        thread_id="bb22cc33dd44",
+        conversation_id="conv_named_keep",
+        title="Named keep Ask",
+        ended_at=iso,
+    )
+
+    staged = _stage(agent, what="conversations", conversation_ids=["conv_named_delete"])
+    assert staged["status"] == "staged"
+    effect_text = "\n".join(staged["effect"])
+    assert "Named delete Ask" in effect_text
+    assert "Named keep Ask" not in effect_text
+
+    applied = run_apply_change(agent, staged["change_id"], _NoPause(), confirmed=True)
+    assert applied["status"] == "applied"
+    repo = create_knowledge_repository(agent.storage)
+    assert repo.get_page_by_id(to_delete.page_id) is None
+    assert repo.get_page_by_id(to_keep.page_id) is not None
+
+
+def test_history_cleanup_accepts_pre_upgrade_0100_plan_json_without_saved_ask_pages(tmp_path: Path) -> None:
+    """C38: a clean-up staged on 0.10.0 (no saved_ask_pages key) keeps its digest and applies after upgrade."""
+
+    from custom_agents.governance.authorized_operations import canonical_json_sha256
+    from custom_agents.history_cleanup import HistoryCleanupService
+
+    agent = _agent(tmp_path, authorization_enabled=False)
+    person = _person(agent)
+    _seed(agent, person, "conv_legacy_plan", "Legacy staged chat", [60])
+
+    # Stage once so we have an exact current selection, then construct a 0.10.0 plan JSON
+    # omitting saved_ask_pages and computing its digest the 0.10.0 way.
+    staged = _stage(agent, what="conversations", older_than=_days(30)[:10])
+    assert staged["status"] == "staged"
+    store = HistoryCleanupRepository(agent.storage)
+    order = store.get(staged["change_id"])
+    assert order is not None
+
+    legacy_order_id = "history_cleanup_0100abcd1234"
+    legacy_payload = order.plan.model_dump(mode="json")
+    legacy_payload.pop("saved_ask_pages", None)
+    legacy_payload["order_id"] = legacy_order_id
+    legacy_payload["plan_digest"] = ""
+    legacy_digest = canonical_json_sha256(legacy_payload)
+    legacy_payload["plan_digest"] = legacy_digest
+
+    with sqlite3.connect(agent.storage.sqlite_path) as conn:
+        conn.execute(
+            "INSERT INTO history_cleanup_orders "
+            "(order_id, team_id, person_id, status, plan_digest, plan_json, created_at, updated_at) "
+            "VALUES (?, ?, ?, 'planned', ?, ?, ?, ?)",
+            (
+                legacy_order_id,
+                agent.team_id,
+                person,
+                legacy_digest,
+                json.dumps(legacy_payload, sort_keys=True),
+                NOW.isoformat(),
+                NOW.isoformat(),
+            ),
+        )
+        conn.commit()
+
+    # describe() and apply_change() both accept the 0.10.0 staged plan without digest mismatch.
+    proposal = HistoryCleanupService(agent).describe(legacy_order_id)
+    assert proposal.plan_digest == legacy_digest
+    applied = run_apply_change(agent, legacy_order_id, _NoPause(), confirmed=True)
+    assert applied["status"] == "applied"
+
+    # Plans that DO include saved_ask_pages still digest them, so stripping the field fails closed.
+    _seed(agent, person, "conv_tamper_ask", "Tamper Ask chat", [60])
+    old_iso = (NOW - timedelta(days=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _seed_saved_ask_page(
+        agent,
+        owner_id=person,
+        slug="ask-20261019-0100-tamper-aa11bb",
+        thread_id="aa11bb22cc33",
+        conversation_id="conv_tamper_ask",
+        title="Tamper Ask chat",
+        ended_at=old_iso,
+    )
+    staged_with_pages = _stage(agent, what="conversations", older_than=_days(30)[:10])
+    assert staged_with_pages["status"] == "staged"
+    with sqlite3.connect(agent.storage.sqlite_path) as conn:
+        raw = conn.execute(
+            "SELECT plan_json FROM history_cleanup_orders WHERE order_id = ?",
+            (staged_with_pages["change_id"],),
+        ).fetchone()[0]
+        tampered = json.loads(raw)
+        assert tampered.get("saved_ask_pages")
+        tampered.pop("saved_ask_pages")
+        conn.execute(
+            "UPDATE history_cleanup_orders SET plan_json = ? WHERE order_id = ?",
+            (json.dumps(tampered, sort_keys=True), staged_with_pages["change_id"]),
+        )
+        conn.commit()
+    with pytest.raises(PermissionError, match="does not match its digest"):
+        HistoryCleanupService(agent).describe(staged_with_pages["change_id"])
+
+
+def test_history_cleanup_crash_between_saved_ask_delete_and_journal_reports_plan_count(tmp_path: Path) -> None:
+    """C39: after a crash between deleting saved Ask pages and journaling counts, retry reports the plan's count."""
+
+    from assistant_gateway.history_cleanup import notice_text
+    from custom_agents.history_cleanup import carry_out_manager_part
+    from knowledge_base.service import KnowledgeService, SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP
+    from runtime_settings.knowledge import KnowledgeSettings
+    from storage.knowledge_repository import create_knowledge_repository
+    from ua_kernel.gateway_domain.history import GatewayHistoryDeleted
+
+    agent = _agent(tmp_path, authorization_enabled=False)
+    person = _person(agent)
+    _seed(agent, person, "conv_crash_ask", "Crash recovery Ask", [120])
+    old_iso = (NOW - timedelta(days=120)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    p1 = _seed_saved_ask_page(
+        agent,
+        owner_id=person,
+        slug="ask-20260820-0100-crash-aa11bb",
+        thread_id="aa11bb22cc33",
+        conversation_id="conv_crash_ask",
+        title="Crash Ask (Part 1 of 2)",
+        ended_at=old_iso,
+        part=1,
+        part_count=2,
+        next_part="[[personal/ask-20260820-0100-crash-aa11bb-part-2]]",
+    )
+    p2 = _seed_saved_ask_page(
+        agent,
+        owner_id=person,
+        slug="ask-20260820-0100-crash-aa11bb-part-2",
+        thread_id="aa11bb22cc33",
+        conversation_id="conv_crash_ask",
+        title="Crash Ask (Part 2 of 2)",
+        ended_at=old_iso,
+        part=2,
+        part_count=2,
+        previous_part="[[personal/ask-20260820-0100-crash-aa11bb]]",
+    )
+
+    staged = _stage(agent, what="conversations", older_than=_days(30)[:10])
+    assert staged["status"] == "staged"
+    store = HistoryCleanupRepository(agent.storage)
+    assert store.start_deleting(
+        staged["change_id"],
+        approval={"mode": "agreement"},
+        artifact_paths=[],
+        at=NOW,
+    )
+    order = store.get(staged["change_id"])
+    assert order is not None
+
+    # Simulate manager records deleted, then saved Ask pages deleted in knowledge store,
+    # then a crash before store.record_saved_ask_deleted runs.
+    store.delete_manager_records(order.plan, task_ids=[], turn_task_ids=[], task_chars=0)
+    repo = create_knowledge_repository(agent.storage)
+    svc = KnowledgeService(repo, settings=KnowledgeSettings(enabled=True))
+    deleted = svc.permanently_delete_saved_ask_pages(
+        team_id=agent.team_id,
+        owner_person_id=person,
+        reason=SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP,
+        page_ids=[p1.page_id, p2.page_id],
+    )
+    assert deleted.pages_deleted == 2
+
+    # Retry carry_out_manager_part after the crash: counts and Inbox notice still report 2 pages.
+    reloaded = store.get(staged["change_id"])
+    assert reloaded is not None
+    assert "saved_ask_deleted" not in reloaded.manager_result
+    result = carry_out_manager_part(agent, reloaded)
+    assert result["saved_ask_pages"] == 2
+
+    finished = store.get(staged["change_id"])
+    assert finished is not None
+    _title, summary = notice_text(finished, GatewayHistoryDeleted())
+    assert "2 saved Ask conversation pages" in summary
+    assert "nothing (it had already been deleted)" not in summary
+
+
+def test_f19_age_based_cleanup_deletes_saved_ask_pages_spanning_cutoff_and_keeps_newer(
+    tmp_path: Path,
+) -> None:
+    """F19: age-based clean-up deletes any saved Ask page whose conversation started before the cut-off."""
+
+    from custom_agents.history_cleanup import carry_out_manager_part
+    from knowledge_base.service import KnowledgeService
+    from runtime_settings.knowledge import KnowledgeSettings
+    from storage.knowledge_repository import create_knowledge_repository
+
+    agent = _agent(tmp_path, authorization_enabled=False)
+    person = _person(agent)
+
+    # Conversation 1: started 60 days ago, ended 10 days ago (SPANS the 30-day cut-off).
+    _seed(agent, person, "conv_spanning", "Spanning Ask conversation", [60, 10])
+    spanning_started = (NOW - timedelta(days=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    spanning_ended = (NOW - timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    p_spanning = _seed_saved_ask_page(
+        agent,
+        owner_id=person,
+        slug="ask-20261019-1000-spanning-aa1111",
+        thread_id="aa1111222233",
+        conversation_id="conv_spanning",
+        title="Spanning Ask conversation",
+        started_at=spanning_started,
+        ended_at=spanning_ended,
+    )
+
+    # Conversation 2: started 15 days ago, ended 5 days ago (AFTER the 30-day cut-off -> KEPT).
+    _seed(agent, person, "conv_newer", "Newer Ask conversation", [15, 5])
+    newer_started = (NOW - timedelta(days=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    newer_ended = (NOW - timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    p_newer = _seed_saved_ask_page(
+        agent,
+        owner_id=person,
+        slug="ask-20261203-1000-newer-bb2222",
+        thread_id="bb2222333344",
+        conversation_id="conv_newer",
+        title="Newer Ask conversation",
+        started_at=newer_started,
+        ended_at=newer_ended,
+    )
+
+    cutoff_day = _days(30)[:10]
+    staged = _stage(agent, what="conversations", older_than=cutoff_day)
+    assert staged["status"] == "staged"
+    effect_text = "\n".join(staged["effect"])
+    assert f"started before {cutoff_day}" in effect_text
+    assert "Spanning Ask conversation" in effect_text
+    assert "Newer Ask conversation" not in effect_text
+
+    store = HistoryCleanupRepository(agent.storage)
+    assert store.start_deleting(
+        staged["change_id"],
+        approval={"mode": "agreement"},
+        artifact_paths=[],
+        at=NOW,
+    )
+    order = store.get(staged["change_id"])
+    assert order is not None
+    assert [item.page_id for item in order.plan.saved_ask_pages] == [p_spanning.page_id]
+
+    result = carry_out_manager_part(agent, order)
+    assert result["saved_ask_pages"] == 1
+
+    repo = create_knowledge_repository(agent.storage)
+    svc = KnowledgeService(repo, settings=KnowledgeSettings(enabled=True))
+    remaining = svc.list_person_saved_ask_pages(team_id=agent.team_id, owner_person_id=person)
+    assert [page.page_id for page in remaining] == [p_newer.page_id]

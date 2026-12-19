@@ -7,6 +7,7 @@ import re
 from typing import Any
 from aiohttp import web
 from assistant_gateway.interactive_apps.website_support import require_website_runtime
+from assistant_gateway.application.ask_conversation_pages import saved_knowledge_page_url
 from assistant_gateway.application.knowledge_pages import (
     KNOWLEDGE_OFF_TEXT,
     GatewayKnowledgeRefused,
@@ -40,8 +41,16 @@ from assistant_gateway.application.gateway_application import (
     GatewayApplicationResponse,
     GatewaySession,
 )
-from assistant_gateway.application.transcript_service import TranscriptCursorError
-from assistant_gateway.application.web_chat_threads import InvalidThreadPlacement, thread_list_payload
+from assistant_gateway.application.transcript_service import (
+    TranscriptCursorError,
+    record_sent_knowledge_view_summary,
+)
+from assistant_gateway.application.web_chat_threads import (
+    InvalidThreadPlacement,
+    saved_ask_thread_payload,
+    thread_list_payload,
+)
+from ua_kernel.gateway_domain.sessions import SavedAskSessionLockedError
 from assistant_gateway.application.website_application import (
     WEB_CHAT_CHAT_ID,
     WEB_CHAT_THREAD_ACTION_REFUSAL,
@@ -183,8 +192,29 @@ class WebsiteConversationHandlers:
         self.runtime = runtime
         self.settings = config
 
+    def _saved_ask_locked_response(
+        self,
+        *,
+        session_key: str,
+        saved_knowledge_page: str | None,
+        message: str,
+    ) -> web.Response:
+        page_ref = saved_knowledge_page
+        if page_ref is None:
+            details = self.application.sessions.get_session_details(session_key)
+            if details is not None:
+                page_ref = details.saved_knowledge_page
+        payload: dict[str, Any] = {
+            "status": "refused",
+            "code": "thread_saved",
+            "error": {"code": "thread_saved", "message": message},
+            "saved_knowledge_page": page_ref,
+            "saved_knowledge_url": saved_knowledge_page_url(page_ref),
+        }
+        return web.json_response(payload, status=409, headers={"Cache-Control": "no-store"})
+
     async def _handle_web_chat_sessions(self, request: web.Request) -> web.Response:
-        owner, event_cursor, listed = await asyncio.to_thread(
+        owner, event_cursor, listed, archived_listed = await asyncio.to_thread(
             self._read_web_chat_sessions_sync, request
         )
         has_active = any(thread.running_task_id or thread.has_open_request for thread in listed)
@@ -192,19 +222,28 @@ class WebsiteConversationHandlers:
         if has_active and callable(schedule_refresh):
             schedule_refresh(owner_canonical_user_id=owner, has_active=True)
         sessions = [thread_list_payload(thread) for thread in listed]
+        archived_sessions = [saved_ask_thread_payload(thread) for thread in archived_listed]
+        saved_ask_refs = [
+            (thread.session_key, thread.saved_knowledge_page)
+            for thread in archived_listed
+            if thread.saved_knowledge_page
+        ]
         return web.json_response(
             {
                 "status": "ok",
                 "sessions": sessions,
+                "archived_sessions": archived_sessions,
                 "event_cursor": event_cursor,
                 # Event pages carry the same revision; a mismatch means reload.
-                "threads_revision": web_chat_threads_revision(listed),
+                "threads_revision": web_chat_threads_revision(
+                    listed, saved_ask_refs=saved_ask_refs
+                ),
             }
         )
 
     def _read_web_chat_sessions_sync(
         self, request: web.Request
-    ) -> tuple[str, str, list[Any]]:
+    ) -> tuple[str, str, list[Any], list[Any]]:
         web_session = self.operations._require_web_chat_session(request)
         owner = self.operations._required_web_chat_owner(web_session)
         event_cursor = self.application.transcripts.snapshot_cursor()
@@ -215,7 +254,16 @@ class WebsiteConversationHandlers:
             limit=WEB_CHAT_THREAD_LIST_LIMIT,
             include_last_message=True,
         )
-        return owner, event_cursor, listed
+        list_archived = getattr(self.application.sessions, "list_archived_saved_ask_threads", None)
+        archived_listed = (
+            list_archived(
+                owner_canonical_user_id=owner,
+                limit=WEB_CHAT_THREAD_LIST_LIMIT,
+            )
+            if callable(list_archived)
+            else []
+        )
+        return owner, event_cursor, listed, archived_listed
 
     async def _handle_web_chat_new_session(
         self,
@@ -276,6 +324,12 @@ class WebsiteConversationHandlers:
             extra["turn_count"] = self.application.transcripts.count_turns(
                 owner_canonical_user_id=owner, session_key=session_key
             )
+        session_details = self.application.sessions.get_session_details(session_key)
+        if session_details is not None and session_details.saved_knowledge_page is not None:
+            extra["saved_knowledge_page"] = session_details.saved_knowledge_page
+            extra["saved_knowledge_url"] = saved_knowledge_page_url(
+                session_details.saved_knowledge_page
+            )
         return web.json_response(
             {
                 "status": "ok",
@@ -326,14 +380,18 @@ class WebsiteConversationHandlers:
         )
         if isinstance(sync_result, web.Response):
             return sync_result
-        owner, web_session, page, actions, listed = sync_result
+        owner, web_session, page, actions, listed, saved_ask_refs = sync_result
         has_active = any(thread.running_task_id or thread.has_open_request for thread in listed)
         schedule_refresh = getattr(self.application.sessions, "schedule_thread_coordination_refresh", None)
         if has_active and callable(schedule_refresh):
             schedule_refresh(owner_canonical_user_id=owner, has_active=True)
         build_states = getattr(self.application.sessions, "build_thread_states", None)
         if callable(build_states):
-            thread_states = build_states(owner_canonical_user_id=owner, threads=listed)
+            thread_states = build_states(
+                owner_canonical_user_id=owner,
+                threads=listed,
+                saved_ask_refs=saved_ask_refs,
+            )
         else:
             thread_states = await asyncio.to_thread(
                 self.application.sessions.web_chat_thread_states,
@@ -365,7 +423,7 @@ class WebsiteConversationHandlers:
 
     def _read_web_chat_events_sync(
         self, request: web.Request, after_cursor: str | None
-    ) -> web.Response | tuple[str, Any, Any, Any, list[Any]]:
+    ) -> web.Response | tuple[str, Any, Any, Any, list[Any], list[tuple[str, str]]]:
         web_session = self.operations._require_web_chat_session(request)
         owner = self.operations._required_web_chat_owner(web_session)
         try:
@@ -400,7 +458,16 @@ class WebsiteConversationHandlers:
         listed = self.application.sessions.list_web_chat_threads(
             owner_canonical_user_id=owner,
         )
-        return owner, web_session, page, actions, listed
+        list_saved_refs = getattr(self.application.sessions, "list_saved_ask_session_refs", None)
+        saved_ask_refs = (
+            list_saved_refs(
+                owner_canonical_user_id=owner,
+                limit=WEB_CHAT_THREAD_LIST_LIMIT,
+            )
+            if callable(list_saved_refs)
+            else []
+        )
+        return owner, web_session, page, actions, listed, saved_ask_refs
 
     def _team_activity(self, web_session: Any) -> dict[str, Any] | None:
         """The team's live status for every live page (registered people only, as on /api/web-chat/team).
@@ -469,12 +536,20 @@ class WebsiteConversationHandlers:
     ) -> web.Response:
         web_session = self.operations._require_web_chat_session(request)
         session_key = str(request.match_info.get("session_key") or "").strip()
-        if not self.application.sessions.archive_web_chat_session(
-            session_key=session_key,
-            owner_canonical_user_id=self.operations._web_session_owner_scope(
-                web_session
-            ),
-        ):
+        try:
+            archived = self.application.sessions.archive_web_chat_session(
+                session_key=session_key,
+                owner_canonical_user_id=self.operations._web_session_owner_scope(
+                    web_session
+                ),
+            )
+        except SavedAskSessionLockedError as exc:
+            return self._saved_ask_locked_response(
+                session_key=session_key,
+                saved_knowledge_page=exc.saved_knowledge_page,
+                message=str(exc),
+            )
+        if not archived:
             raise web.HTTPNotFound(text="Thread not found.")
         return web.json_response({"status": "ok"})
 
@@ -523,6 +598,12 @@ class WebsiteConversationHandlers:
             )
         except InvalidThreadPlacement as refused:
             raise web.HTTPBadRequest(text=str(refused)) from refused
+        except SavedAskSessionLockedError as exc:
+            return self._saved_ask_locked_response(
+                session_key=session_key,
+                saved_knowledge_page=exc.saved_knowledge_page,
+                message=str(exc),
+            )
         if outcome is WebChatThreadPlacementResult.NOT_FOUND:
             raise web.HTTPNotFound(text="Thread not found.")
         return web.json_response({"status": "ok", "session_key": session_key, "thread_action": action.value})
@@ -538,12 +619,19 @@ class WebsiteConversationHandlers:
         conversation_id = str(payload.get("conversation_id") or "").strip()
         if not conversation_id:
             raise web.HTTPBadRequest(text="conversation_id is required.")
-        outcome = self.application.sessions.set_web_chat_session_parallel(
-            session_key=session_key,
-            conversation_id=conversation_id,
-            parallel_thread=parallel_thread,
-            owner_canonical_user_id=self.operations._web_session_owner_scope(web_session),
-        )
+        try:
+            outcome = self.application.sessions.set_web_chat_session_parallel(
+                session_key=session_key,
+                conversation_id=conversation_id,
+                parallel_thread=parallel_thread,
+                owner_canonical_user_id=self.operations._web_session_owner_scope(web_session),
+            )
+        except SavedAskSessionLockedError as exc:
+            return self._saved_ask_locked_response(
+                session_key=session_key,
+                saved_knowledge_page=exc.saved_knowledge_page,
+                message=str(exc),
+            )
         if outcome is WebChatParallelSettingResult.NOT_FOUND:
             raise web.HTTPNotFound(text="Thread not found.")
         if outcome is WebChatParallelSettingResult.REQUEST_OPEN:
@@ -585,6 +673,12 @@ class WebsiteConversationHandlers:
             )
         except GatewaySessionAliasConflict:
             raise web.HTTPConflict(text=f"Thread name already exists: {session_alias}")
+        except SavedAskSessionLockedError as exc:
+            return self._saved_ask_locked_response(
+                session_key=session_key,
+                saved_knowledge_page=exc.saved_knowledge_page,
+                message=str(exc),
+            )
         if session is None:
             raise web.HTTPNotFound(text="Thread not found.")
         return web.json_response(
@@ -609,17 +703,34 @@ class WebsiteConversationHandlers:
         session_key, existing_session = self._senders_web_chat_session(
             payload, owner=owner
         )
+        # Refuse locked saved Ask threads before slash commands, knowledge_view reads,
+        # or storing any uploads (A4, C04, C12).
+        if existing_session.saved_knowledge_page is not None:
+            return self._saved_ask_locked_response(
+                session_key=existing_session.session_key,
+                saved_knowledge_page=existing_session.saved_knowledge_page,
+                message=(
+                    "This Ask conversation was saved to a knowledge page and can no longer receive messages."
+                ),
+            )
         conversation_id = existing_session.conversation_id
         task_text = text or "User sent attachment(s)."
 
-        early_response = await self._web_chat_early_response(
-            owner=owner,
-            session_key=session_key,
-            conversation_id=conversation_id,
-            client_request_id=client_request_id,
-            text=text,
-            has_attachments=bool(uploads),
-        )
+        try:
+            early_response = await self._web_chat_early_response(
+                owner=owner,
+                session_key=session_key,
+                conversation_id=conversation_id,
+                client_request_id=client_request_id,
+                text=text,
+                has_attachments=bool(uploads),
+            )
+        except SavedAskSessionLockedError as exc:
+            return self._saved_ask_locked_response(
+                session_key=existing_session.session_key,
+                saved_knowledge_page=exc.saved_knowledge_page,
+                message=str(exc),
+            )
         if early_response is not None:
             return early_response
 
@@ -678,6 +789,12 @@ class WebsiteConversationHandlers:
                 attachments=attachments,
                 waiting_question_id=waiting_question_id,
                 knowledge_view=validated_knowledge_view,
+            )
+        except SavedAskSessionLockedError as exc:
+            return self._saved_ask_locked_response(
+                session_key=existing_session.session_key,
+                saved_knowledge_page=exc.saved_knowledge_page,
+                message=str(exc),
             )
         except TimeoutError as exc:
             raise web.HTTPGatewayTimeout(text=str(exc)) from exc
@@ -937,7 +1054,8 @@ class WebsiteConversationHandlers:
             return response, tuple(
                 message for message in exchange if message is not None
             )
-        # An answer keeps its files on the person's message, as a request does.
+        # An answer keeps its files on the person's message; knowledge_view_summary is
+        # recorded only after reply_to_pending_query confirms the view was sent.
         acceptance = self.application.transcripts.record_local_user_message(
             owner_canonical_user_id=owner,
             session_key=session_key,
@@ -975,6 +1093,22 @@ class WebsiteConversationHandlers:
         if knowledge_view is not None:
             reply_kwargs["knowledge_view"] = knowledge_view
         response = await self.application.reply_to_pending_query(**reply_kwargs)
+        if getattr(response, "knowledge_view_sent", False) and knowledge_view is not None:
+            sent_view = knowledge_view
+            updated = record_sent_knowledge_view_summary(
+                lambda: self.application.transcripts.record_knowledge_view_summary(
+                    owner_canonical_user_id=owner,
+                    session_key=session_key,
+                    message_id=accepted.message_id,
+                    knowledge_view=sent_view,
+                ),
+                message_id=accepted.message_id,
+                session_key=session_key,
+                correlation_id=getattr(response, "correlation_id", None) or waiting_question_id,
+                logger=self._logger,
+            )
+            if updated is not None:
+                accepted = updated
         # Record the reply before this code next pauses (no await in between):
         # messages still queued when the answer's reply wait closed are passed
         # on only after that pause (reply_leftovers), so the history keeps the
@@ -1118,8 +1252,8 @@ class WebsiteConversationHandlers:
         if reply is None:
             raise RuntimeError("Web Chat command response was not persisted.")
         return self._recorded_exchange_response(
-            session_key=(command_result.session_key or session_key),
-            conversation_id=conversation_id,
+            session_key=(command_result.session_key or reply.session_key or session_key),
+            conversation_id=(reply.conversation_id or conversation_id),
             exchange=(accepted, reply),
             response_text=command_text,
             response_message_type=response_message_type,

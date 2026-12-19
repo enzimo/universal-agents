@@ -1,0 +1,1506 @@
+"""End-to-end HTTP route tests for Ask conversation saving, Ask history, and locked threads (A1, A4, C01-C12, C32)."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from uuid import uuid4
+
+from aiohttp import FormData
+from aiohttp.test_utils import TestClient, TestServer
+import pytest
+
+from assistant_gateway.application.knowledge_pages import (
+    GatewayKnowledgePages,
+    GatewayKnowledgeRefused,
+)
+from assistant_gateway.application.team_commands import TeamServicesNoAnswer
+from assistant_gateway.store import GatewayStateStore
+from custom_messages.contracts.control_v1 import KnowledgeReviewFlagPayload
+from custom_messages.records.knowledge import KnowledgeActor
+from runtime_settings.knowledge import knowledge_settings
+from storage.gateway_state_repository import RUN_STATE_RUNNING
+from tests.test_gateway_website_app import (
+    InternalWebsiteInteractiveApp,
+    _UserTokenStatefulFakeGateway,
+    _config,
+)
+from tests.test_team_knowledge import TEAM, Team
+from ua_kernel.gateway_domain.transcript import (
+    TRANSCRIPT_ROLE_ASSISTANT,
+    TRANSCRIPT_ROLE_USER,
+    TranscriptAppendRequest,
+    TranscriptKnowledgeViewSummary,
+)
+from ua_kernel.knowledge.limits import KnowledgeWriteLimits
+from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
+from ua_kernel.knowledge.vocabulary import ActorKind
+from visual_language.ask_conversation import (
+    ASK_CONVERSATION_TAG,
+    validate_ask_conversation_front_matter,
+)
+
+
+class _TwoPersonAskGateway(_UserTokenStatefulFakeGateway):
+    """Test gateway supporting two signed-in people (alice and bob) and staged upload tracking."""
+
+    def __init__(self, store: GatewayStateStore, *, knowledge: Any) -> None:
+        super().__init__(store)
+        self.knowledge = knowledge
+        self.access_inbox = SimpleNamespace(person=lambda _person_id: None)
+        self.sent_messages: list[dict[str, Any]] = []
+
+    def resolve_web_user_token(self, raw_token: str) -> Any:
+        users = {
+            "token_alice": ("alice", "Alice"),
+            "token_bob": ("bob", "Bob"),
+        }
+        if raw_token not in users:
+            return None
+        uid, name = users[raw_token]
+        return SimpleNamespace(user=SimpleNamespace(canonical_user_id=uid, display_name=name))
+
+
+def _build_ask_stack(
+    tmp_path: Path,
+    *,
+    knowledge_config: dict[str, Any] | None = None,
+    pass_blocked_patterns_to_gateway: bool = True,
+    max_body_chars: int | None = None,
+    enabled: bool = True,
+) -> SimpleNamespace:
+    raw_cfg: dict[str, Any] = dict(knowledge_config or {})
+    if max_body_chars is not None:
+        raw_cfg["limits"] = {**dict(raw_cfg.get("limits") or {}), "max_body_chars": max_body_chars}
+    team = Team(tmp_path / "team_kb", knowledge=raw_cfg, enabled=enabled)
+    settings = knowledge_settings({**raw_cfg, "enabled": enabled})
+    gw_rules = (
+        SensitiveContentRules.from_patterns(
+            (p.name, p.pattern) for p in settings.sensitive_content.blocked_patterns
+        )
+        if pass_blocked_patterns_to_gateway
+        else SensitiveContentRules()
+    )
+    gw_limits = KnowledgeWriteLimits(
+        max_body_chars=settings.limits.max_body_chars,
+        max_title_chars=settings.limits.max_title_chars,
+        max_summary_chars=settings.limits.max_summary_chars,
+        max_note_chars=settings.limits.max_note_chars,
+    )
+    # Build GatewayKnowledgePages with the configured limits and rules (matching gateway.py wiring).
+    pages = GatewayKnowledgePages(
+        team_commands=team.pages._team_commands,
+        references=team.pages._references,
+        display_name=team.pages._display_name,
+        enabled=enabled,
+        blobs=team.client_blobs,
+        write_limits=gw_limits,
+        sensitive_rules=gw_rules,
+        team_id=TEAM,
+    )
+    gw_dir = tmp_path / "gw"
+    gw_dir.mkdir(parents=True, exist_ok=True)
+    config = _config(gw_dir)
+    config.interactive_apps.internal_website.web_chat_enabled = True
+    store = GatewayStateStore(str(gw_dir / "gateway.db"))
+    gateway = _TwoPersonAskGateway(store, knowledge=pages)
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
+    return SimpleNamespace(
+        app=app,
+        store=store,
+        gateway=gateway,
+        team=team,
+        pages=pages,
+        config=config,
+    )
+
+
+async def _sign_in(client: TestClient, token: str) -> dict[str, str]:
+    resp = await client.post("/api/web-chat/auth", json={"token": token})
+    assert resp.status == 200
+    csrf = (await resp.json())["permission_csrf_token"]
+    return {
+        "Origin": str(client.make_url("/")).rstrip("/"),
+        "Sec-Fetch-Site": "same-origin",
+        "X-UA-Permission-CSRF": csrf,
+    }
+
+
+def _append_msg(
+    store: GatewayStateStore,
+    *,
+    owner: str,
+    session_key: str,
+    conversation_id: str,
+    role: str,
+    content: str,
+    created_at_utc: str,
+    message_type: str = "chat",
+    knowledge_view_summary: TranscriptKnowledgeViewSummary | None = None,
+    correlation_id: str | None = None,
+    reply_to_message_id: str | None = None,
+) -> Any:
+    msg_id = f"msg_{uuid4().hex[:10]}"
+    src_id = f"src_{uuid4().hex[:10]}"
+    return store._repository.append_transcript_message(
+        TranscriptAppendRequest(
+            message_id=msg_id,
+            session_key=session_key,
+            conversation_id=conversation_id,
+            channel_name="website",
+            chat_id="web-chat",
+            owner_canonical_user_id=owner,
+            role=role,
+            content=content,
+            message_type=message_type,
+            message_level="normal",
+            source_kind="client_request" if role == TRANSCRIPT_ROLE_USER else "gateway_response",
+            source_id=src_id,
+            idempotency_key=f"{owner}:{session_key}:{src_id}",
+            correlation_id=correlation_id,
+            reply_to_message_id=reply_to_message_id,
+            knowledge_view_summary=knowledge_view_summary,
+            created_at_utc=created_at_utc,
+        )
+    )
+
+
+def _browse_saved(stack: Any) -> tuple[list[Any], int]:
+    return stack.team.service.browse(
+        _alice_actor(), query="", space="personal", tag=ASK_CONVERSATION_TAG, limit=50
+    )
+
+
+def _read_saved(stack: Any, page_ref: str) -> Any:
+    return stack.team.service.read(_alice_actor(), page_ref).page
+
+
+def _alice_actor() -> KnowledgeActor:
+    return KnowledgeActor(team_id=TEAM, kind=ActorKind.PERSON, actor_id="alice", work_person_id="alice")
+
+
+@pytest.mark.asyncio
+async def test_new_ask_conversation_owner_only_csrf_non_ask_and_empty_thread(tmp_path: Path) -> None:
+    stack = _build_ask_stack(tmp_path)
+    # Create an ordinary non-Ask Web Chat thread for Alice.
+    ordinary = stack.store.create_session(
+        session_key="website:web-chat:alice-normal",
+        conversation_id="conv_alice_normal",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="alice",
+        chat_id="web-chat",
+        owner_canonical_user_id="alice",
+        session_alias="General chat",
+    )
+
+    async with TestClient(TestServer(stack.app.build_app())) as alice_client, TestClient(
+        TestServer(stack.app.build_app())
+    ) as bob_client:
+        # Unauthenticated refused.
+        unauth = await alice_client.post("/api/web-chat/knowledge/ask-thread/new", json={})
+        assert unauth.status == 401
+
+        alice_hdrs = await _sign_in(alice_client, "token_alice")
+        bob_hdrs = await _sign_in(bob_client, "token_bob")
+
+        # Missing CSRF header refused.
+        no_csrf = await alice_client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={},
+            headers={"Origin": alice_hdrs["Origin"], "Sec-Fetch-Site": "same-origin"},
+        )
+        assert no_csrf.status == 403
+
+        # Wrong Origin refused.
+        bad_origin = await alice_client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={},
+            headers={**alice_hdrs, "Origin": "https://evil.example"},
+        )
+        assert bad_origin.status == 403
+
+        # Pressing New conversation with no Ask thread yet ensures a fresh one without saving.
+        first = await alice_client.post(
+            "/api/web-chat/knowledge/ask-thread/new", headers=alice_hdrs
+        )
+        assert first.status == 200
+        first_body = await first.json()
+        assert first_body["saved"] is False
+        assert first_body["saved_page"] is None
+        alice_ask_key = first_body["session"]["session_key"]
+        alice_ask_conv = first_body["session"]["conversation_id"]
+
+        # Bob cannot save Alice's Ask thread (404 owner isolation).
+        bob_attack = await bob_client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": alice_ask_key},
+            headers=bob_hdrs,
+        )
+        assert bob_attack.status == 404
+
+        # Ordinary non-Ask Web Chat thread cannot be saved via this route (400).
+        non_ask = await alice_client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": ordinary.session_key},
+            headers=alice_hdrs,
+        )
+        assert non_ask.status == 400
+
+        # Empty Ask thread is not saved and stays unlocked.
+        empty_press = await alice_client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": alice_ask_key},
+            headers=alice_hdrs,
+        )
+        assert empty_press.status == 200
+        empty_body = await empty_press.json()
+        assert empty_body["saved"] is False
+        assert empty_body["session"]["session_key"] == alice_ask_key
+
+        # Slash-command-only Ask thread has no ordinary messages -> still not saved.
+        _append_msg(
+            stack.store,
+            owner="alice",
+            session_key=alice_ask_key,
+            conversation_id=alice_ask_conv,
+            role=TRANSCRIPT_ROLE_USER,
+            content="/help",
+            created_at_utc="2026-12-18T08:00:00Z",
+        )
+        slash_press = await alice_client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": alice_ask_key},
+            headers=alice_hdrs,
+        )
+        assert slash_press.status == 200
+        assert (await slash_press.json())["saved"] is False
+        assert stack.store.get_session(alice_ask_key).saved_knowledge_page is None
+        hits, total = _browse_saved(stack)
+        assert total == 0 and hits == []
+
+
+@pytest.mark.asyncio
+async def test_new_ask_conversation_saves_locks_starts_fresh_moves_schedules_and_enforces_locked_guards(
+    tmp_path: Path,
+) -> None:
+    stack = _build_ask_stack(tmp_path)
+    ordinary = stack.store.create_session(
+        session_key="website:web-chat:alice-ordinary",
+        conversation_id="conv_alice_ordinary",
+        manager_agent_id="manager_1",
+        channel_name="website",
+        user_id="alice",
+        chat_id="web-chat",
+        owner_canonical_user_id="alice",
+        session_alias="Ordinary thread",
+    )
+
+    async with TestClient(TestServer(stack.app.build_app())) as client:
+        hdrs = await _sign_in(client, "token_alice")
+        ensure_resp = await client.post("/api/web-chat/knowledge/ask-thread", headers=hdrs)
+        assert ensure_resp.status == 201
+        ask_session = (await ensure_resp.json())["session"]
+        ask_key = ask_session["session_key"]
+        ask_conv = ask_session["conversation_id"]
+
+        # Add an ordinary exchange with a stored knowledge_view_summary and a scheduled target on this thread.
+        u1 = _append_msg(
+            stack.store,
+            owner="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            role=TRANSCRIPT_ROLE_USER,
+            content="How do we roll back a canary?",
+            created_at_utc="2026-12-18T09:00:00Z",
+            knowledge_view_summary=TranscriptKnowledgeViewSummary(
+                page="team/release-guide",
+                revision=4,
+                title="Release Guide",
+                section_heading="Rollback",
+                section_slug="rollback",
+            ),
+            correlation_id="corr_1",
+        )
+        _append_msg(
+            stack.store,
+            owner="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            role=TRANSCRIPT_ROLE_ASSISTANT,
+            content="Follow [Rollback](#rollback) in the guide.",
+            created_at_utc="2026-12-18T09:01:00Z",
+            correlation_id="corr_1",
+            reply_to_message_id=u1.message_id,
+        )
+        stack.store.upsert_scheduled_target(
+            scheduled_job_id="sched_ask_1",
+            session_key=ask_key,
+            conversation_id="conv_sched_ask_1",
+            owner_canonical_user_id="alice",
+        )
+
+        # Save, lock, and start fresh.
+        new_resp = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": ask_key},
+            headers=hdrs,
+        )
+        assert new_resp.status == 200
+        body = await new_resp.json()
+        assert body["saved"] is True
+        assert body["already_saved"] is False
+        assert body["previous_session_key"] == ask_key
+        assert body["message_count"] == 2
+        assert body["part_count"] == 1
+        saved_page = body["saved_page"]
+        saved_slug = body["saved_page_slug"]
+        saved_url = body["saved_page_url"]
+        assert saved_page == f"personal/{saved_slug}"
+        assert saved_url == f"/knowledge?space=personal&page={saved_slug}"
+        fresh_key = body["session"]["session_key"]
+        assert fresh_key != ask_key
+
+        # Verify saved page content and metadata in KnowledgeService.
+        stored_page = _read_saved(stack, saved_page)
+        meta = validate_ask_conversation_front_matter(stored_page.body)
+        assert meta.message_count == 2
+        assert meta.last_page is not None
+        assert meta.last_page.link == "[[team/release-guide]]"
+        assert meta.last_page.revision == 4
+        assert "/knowledge?space=team&page=release-guide#rollback" in stored_page.body
+
+        # Verify locked session + migrated scheduled target.
+        locked_rec = stack.store.get_session(ask_key)
+        assert locked_rec is not None
+        assert locked_rec.status == "archived"
+        assert locked_rec.saved_knowledge_page == saved_page
+        sched = stack.store.get_scheduled_target("sched_ask_1")
+        assert sched is not None and sched.session_key == fresh_key
+
+        # A4 + C12: sending plain text, slash command, or attachment upload to locked thread -> 409 thread_saved.
+        send_resp = await client.post(
+            "/api/web-chat/chat",
+            json={
+                "session_key": ask_key,
+                "message": "Can I keep talking?",
+                "client_request_id": "req_locked_1",
+            },
+        )
+        assert send_resp.status == 409
+        send_body = await send_resp.json()
+        assert send_body["code"] == "thread_saved"
+        assert send_body["saved_knowledge_page"] == saved_page
+        assert send_body["saved_knowledge_url"] == saved_url
+
+        slash_resp = await client.post(
+            "/api/web-chat/chat",
+            json={
+                "session_key": ask_key,
+                "message": "/help",
+                "client_request_id": "req_locked_slash",
+            },
+        )
+        assert slash_resp.status == 409
+        assert (await slash_resp.json())["code"] == "thread_saved"
+
+        # Upload on a locked thread is refused BEFORE storing any attachment bytes (C04).
+        form = FormData()
+        form.add_field("session_key", ask_key)
+        form.add_field("client_request_id", "req_locked_upload")
+        form.add_field("message", "File on locked thread")
+        form.add_field(
+            "attachments",
+            b"secret upload bytes",
+            filename="notes.txt",
+            content_type="text/plain",
+        )
+        upload_resp = await client.post("/api/web-chat/chat", data=form)
+        assert upload_resp.status == 409
+        assert (await upload_resp.json())["code"] == "thread_saved"
+        assert not list((tmp_path / "gw").rglob("*notes.txt*"))
+
+        # Locked thread refuses rename, placement (pin/restore), parallel toggle, and archive (all 409).
+        rename_resp = await client.patch(
+            f"/api/web-chat/sessions/{ask_key}",
+            json={"session_alias": "Renamed locked"},
+        )
+        assert rename_resp.status == 409
+        assert (await rename_resp.json())["code"] == "thread_saved"
+
+        pin_resp = await client.patch(
+            f"/api/web-chat/sessions/{ask_key}",
+            json={"thread_action": "pin"},
+        )
+        assert pin_resp.status == 409
+        assert (await pin_resp.json())["code"] == "thread_saved"
+
+        parallel_resp = await client.patch(
+            f"/api/web-chat/sessions/{ask_key}",
+            json={"parallel_thread": False, "conversation_id": ask_conv},
+        )
+        assert parallel_resp.status == 409
+        assert (await parallel_resp.json())["code"] == "thread_saved"
+
+        archive_resp = await client.post(f"/api/web-chat/sessions/{ask_key}/archive")
+        assert archive_resp.status == 409
+        assert (await archive_resp.json())["code"] == "thread_saved"
+
+        # GET /api/web-chat/sessions shows locked thread in archived_sessions with link, NOT in active sessions.
+        sessions_resp = await client.get("/api/web-chat/sessions")
+        assert sessions_resp.status == 200
+        sessions_body = await sessions_resp.json()
+        active_keys = {item["session_key"] for item in sessions_body["sessions"]}
+        assert fresh_key in active_keys
+        assert ordinary.session_key in active_keys
+        assert ask_key not in active_keys
+        archived = sessions_body["archived_sessions"]
+        assert len(archived) == 1
+        assert archived[0]["session_key"] == ask_key
+        assert archived[0]["saved_knowledge_page"] == saved_page
+        assert archived[0]["saved_knowledge_url"] == saved_url
+        assert archived[0]["read_only"] is True
+
+        # GET /api/web-chat/events reports saved_ask_sessions and matching threads_revision (C12).
+        events_resp = await client.get("/api/web-chat/events")
+        assert events_resp.status == 200
+        events_body = await events_resp.json()
+        assert events_body["threads_revision"] == sessions_body["threads_revision"]
+        assert events_body["saved_ask_sessions"] == [
+            {
+                "schema_version": 1,
+                "session_key": ask_key,
+                "saved_knowledge_page": saved_page,
+                "saved_knowledge_url": saved_url,
+            }
+        ]
+
+        # Owner can still read messages of the locked thread and sees saved_knowledge_page + url.
+        msgs_resp = await client.get(f"/api/web-chat/sessions/{ask_key}/messages")
+        assert msgs_resp.status == 200
+        msgs_body = await msgs_resp.json()
+        assert msgs_body["saved_knowledge_page"] == saved_page
+        assert msgs_body["saved_knowledge_url"] == saved_url
+        assert len(msgs_body["messages"]) == 2
+
+        # Ordinary Web Chat thread is completely unaffected.
+        ord_rename = await client.patch(
+            f"/api/web-chat/sessions/{ordinary.session_key}",
+            json={"session_alias": "Still editable"},
+        )
+        assert ord_rename.status == 200
+        ord_pin = await client.patch(
+            f"/api/web-chat/sessions/{ordinary.session_key}",
+            json={"thread_action": "pin"},
+        )
+        assert ord_pin.status == 200
+        ord_archive = await client.post(f"/api/web-chat/sessions/{ordinary.session_key}/archive")
+        assert ord_archive.status == 200
+
+
+@pytest.mark.asyncio
+async def test_new_ask_conversation_refuses_busy_thread_and_handles_save_failure_and_retry_without_duplicates(
+    tmp_path: Path,
+) -> None:
+    stack = _build_ask_stack(tmp_path)
+
+    async with TestClient(TestServer(stack.app.build_app())) as client:
+        hdrs = await _sign_in(client, "token_alice")
+        ask_session = (await (await client.post("/api/web-chat/knowledge/ask-thread", headers=hdrs)).json())[
+            "session"
+        ]
+        ask_key = ask_session["session_key"]
+        ask_conv = ask_session["conversation_id"]
+        _append_msg(
+            stack.store,
+            owner="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            role=TRANSCRIPT_ROLE_USER,
+            content="First question about backups.",
+            created_at_utc="2026-12-18T10:00:00Z",
+        )
+
+        # 1. Running request -> 409 request_open, nothing saved, thread unlocked.
+        stack.store._repository.record_request(
+            correlation_id="corr_busy",
+            session_key=ask_key,
+            request_kind="interactive",
+            request_text="Running question",
+            conversation_id=ask_conv,
+            followup_to_task_id=None,
+            active_task_id="task_busy",
+            run_state=RUN_STATE_RUNNING,
+        )
+        busy_resp = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": ask_key},
+            headers=hdrs,
+        )
+        assert busy_resp.status == 409
+        assert (await busy_resp.json())["error"]["code"] == "request_open"
+        assert stack.store.get_session(ask_key).saved_knowledge_page is None
+        assert _browse_saved(stack)[1] == 0
+        stack.store._repository.finish_request("corr_busy")
+
+        # 2. Pending delivery -> 409 delivery_pending, nothing saved, thread unlocked.
+        delivery_id = stack.store._repository.add_deferred_delivery(
+            session_key=ask_key,
+            origin_kind="scheduled",
+            payload={"message": "In-flight reply"},
+            rendered_text="In-flight reply",
+            available_after="2026-12-18T10:05:00+00:00",
+            correlation_id="corr_busy",
+            owner_canonical_user_id="alice",
+        )
+        deliv_resp = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": ask_key},
+            headers=hdrs,
+        )
+        assert deliv_resp.status == 409
+        assert (await deliv_resp.json())["error"]["code"] == "delivery_pending"
+        assert stack.store.get_session(ask_key).saved_knowledge_page is None
+        stack.store._repository.mark_delivery_delivered(delivery_id)
+
+        # 3. Save failure (team services timeout) leaves thread unlocked and usable.
+        original_run = stack.pages.run
+
+        async def _fail_once(context: Any, payload: Any) -> Any:
+            raise TeamServicesNoAnswer("The team services did not answer in time.")
+
+        stack.pages.run = _fail_once  # type: ignore[method-assign]
+        fail_resp = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": ask_key},
+            headers=hdrs,
+        )
+        assert fail_resp.status == 503
+        assert stack.store.get_session(ask_key).saved_knowledge_page is None
+        stack.pages.run = original_run  # type: ignore[method-assign]
+
+        # 4. Partial-failure retry (C02): simulate save succeeding then a request starting before lock;
+        # person adds one more message to the still-unlocked thread, then retries -> replaces at revision 2 with 0 duplicates.
+        injected_race = False
+
+        async def _inject_running_request_after_save(context: Any, payload: Any) -> Any:
+            nonlocal injected_race
+            result = await original_run(context, payload)
+            if not injected_race:
+                injected_race = True
+                stack.store._repository.record_request(
+                    correlation_id="corr_race_lock",
+                    session_key=ask_key,
+                    request_kind="interactive",
+                    request_text="Race question",
+                    conversation_id=ask_conv,
+                    followup_to_task_id=None,
+                    active_task_id="task_race_lock",
+                    run_state=RUN_STATE_RUNNING,
+                )
+            return result
+
+        stack.pages.run = _inject_running_request_after_save  # type: ignore[method-assign]
+        race_resp = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": ask_key},
+            headers=hdrs,
+        )
+        stack.pages.run = original_run  # type: ignore[method-assign]
+        assert race_resp.status == 409
+        race_body = await race_resp.json()
+        assert race_body["error"]["code"] == "request_open"
+        # F7: refusal tells the person that a saved copy was kept and will be updated on retry.
+        assert "saved copy" in race_body["error"]["message"].lower()
+        assert stack.store.get_session(ask_key).saved_knowledge_page is None
+        hits_after_first, total_after_first = _browse_saved(stack)
+        assert total_after_first == 1
+        first_slug = hits_after_first[0].page.slug
+        assert hits_after_first[0].page.revision == 1
+
+        # Finish the racing request and add a new message before retrying.
+        stack.store._repository.finish_request("corr_race_lock")
+        _append_msg(
+            stack.store,
+            owner="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            role=TRANSCRIPT_ROLE_ASSISTANT,
+            content="Second message added before retry.",
+            created_at_utc="2026-12-18T10:02:00Z",
+        )
+        retry_resp = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": ask_key},
+            headers=hdrs,
+        )
+        assert retry_resp.status == 200
+        retry_body = await retry_resp.json()
+        assert retry_body["saved_page_slug"] == first_slug
+        hits_final, total_final = _browse_saved(stack)
+        assert total_final == 1
+        assert hits_final[0].page.slug == first_slug
+        assert hits_final[0].page.revision == 2
+        assert "Second message added before retry." in hits_final[0].page.body
+
+
+@pytest.mark.asyncio
+async def test_new_ask_conversation_concurrency_ask_thread_race_crash_window_and_twelve_consecutive_presses(
+    tmp_path: Path,
+) -> None:
+    stack = _build_ask_stack(tmp_path)
+
+    async with TestClient(TestServer(stack.app.build_app())) as client:
+        hdrs = await _sign_in(client, "token_alice")
+        ask_session = (await (await client.post("/api/web-chat/knowledge/ask-thread", headers=hdrs)).json())[
+            "session"
+        ]
+        ask_key = ask_session["session_key"]
+        ask_conv = ask_session["conversation_id"]
+        _append_msg(
+            stack.store,
+            owner="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            role=TRANSCRIPT_ROLE_USER,
+            content="Concurrent press test question.",
+            created_at_utc="2026-12-18T11:00:00Z",
+        )
+
+        # Gate inside knowledge.run so two concurrent /new presses AND a concurrent POST /ask-thread overlap.
+        save_entered = asyncio.Event()
+        release_save = asyncio.Event()
+        original_run = stack.pages.run
+        save_calls = 0
+
+        async def _gated_run(context: Any, payload: Any) -> Any:
+            nonlocal save_calls
+            save_calls += 1
+            save_entered.set()
+            await release_save.wait()
+            return await original_run(context, payload)
+
+        stack.pages.run = _gated_run  # type: ignore[method-assign]
+        t1 = asyncio.create_task(
+            client.post(
+                "/api/web-chat/knowledge/ask-thread/new",
+                json={"session_key": ask_key},
+                headers=hdrs,
+            )
+        )
+        await save_entered.wait()
+        t2 = asyncio.create_task(
+            client.post(
+                "/api/web-chat/knowledge/ask-thread/new",
+                json={"session_key": ask_key},
+                headers=hdrs,
+            )
+        )
+        t3 = asyncio.create_task(client.post("/api/web-chat/knowledge/ask-thread", headers=hdrs))
+        await asyncio.sleep(0.05)
+        release_save.set()
+        r1, r2, r3 = await asyncio.gather(t1, t2, t3)
+        stack.pages.run = original_run  # type: ignore[method-assign]
+
+        assert (r1.status, r2.status) == (200, 200)
+        assert r3.status in (200, 201)
+        b1, b2, b3 = await r1.json(), await r2.json(), await r3.json()
+        assert save_calls == 1
+        assert b1["saved"] is True and b1["already_saved"] is False
+        assert b2["saved"] is True and b2["already_saved"] is True
+        assert b1["saved_page"] == b2["saved_page"]
+        assert b1["session"]["session_key"] == b2["session"]["session_key"] == b3["session"]["session_key"]
+        assert _browse_saved(stack)[1] == 1
+
+        # Crash window (C01): lock the active Ask thread directly in the store without creating a fresh one,
+        # then call POST /api/web-chat/knowledge/ask-thread -> allocates a new unlocked Ask thread.
+        current_key = b1["session"]["session_key"]
+        lock_only = stack.store.lock_saved_ask_session(
+            current_key,
+            saved_knowledge_page=b1["saved_page"],
+            expected_last_session_sequence=0,
+        )
+        assert lock_only.outcome.value == "locked"
+        recover_resp = await client.post("/api/web-chat/knowledge/ask-thread", headers=hdrs)
+        assert recover_resp.status == 201
+        recovered_key = (await recover_resp.json())["session"]["session_key"]
+        assert recovered_key != current_key
+        assert stack.store.get_session(current_key).saved_knowledge_page == b1["saved_page"]
+        assert stack.store.get_session(recovered_key).saved_knowledge_page is None
+
+        # 12 consecutive New conversation presses in a row (past the 10 fixed alias candidates, C01).
+        active_key = recovered_key
+        active_conv = stack.store.get_session(active_key).conversation_id
+        saved_slugs: set[str] = {b1["saved_page_slug"]}
+        base_dt = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+        for idx in range(12):
+            _append_msg(
+                stack.store,
+                owner="alice",
+                session_key=active_key,
+                conversation_id=active_conv,
+                role=TRANSCRIPT_ROLE_USER,
+                content=f"Consecutive conversation {idx + 1}",
+                created_at_utc=(base_dt + timedelta(minutes=idx)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            )
+            resp = await client.post(
+                "/api/web-chat/knowledge/ask-thread/new",
+                json={"session_key": active_key},
+                headers=hdrs,
+            )
+            assert resp.status == 200
+            data = await resp.json()
+            assert data["saved"] is True
+            saved_slugs.add(data["saved_page_slug"])
+            next_key = data["session"]["session_key"]
+            assert next_key != active_key
+            active_key = next_key
+            active_conv = data["session"]["conversation_id"]
+        assert len(saved_slugs) == 13
+
+
+@pytest.mark.asyncio
+async def test_new_ask_conversation_sequence_advanced_during_save_rebuilds_and_locks(
+    tmp_path: Path,
+) -> None:
+    stack = _build_ask_stack(tmp_path)
+
+    async with TestClient(TestServer(stack.app.build_app())) as client:
+        hdrs = await _sign_in(client, "token_alice")
+        ask_session = (await (await client.post("/api/web-chat/knowledge/ask-thread", headers=hdrs)).json())[
+            "session"
+        ]
+        ask_key = ask_session["session_key"]
+        ask_conv = ask_session["conversation_id"]
+        _append_msg(
+            stack.store,
+            owner="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            role=TRANSCRIPT_ROLE_USER,
+            content="Initial question.",
+            created_at_utc="2026-12-18T13:00:00Z",
+        )
+
+        # Inject a new message into the transcript right after the first save completes (before lock).
+        original_run = stack.pages.run
+        injected = False
+
+        async def _append_during_first_save(context: Any, payload: Any) -> Any:
+            nonlocal injected
+            result = await original_run(context, payload)
+            if not injected:
+                injected = True
+                _append_msg(
+                    stack.store,
+                    owner="alice",
+                    session_key=ask_key,
+                    conversation_id=ask_conv,
+                    role=TRANSCRIPT_ROLE_ASSISTANT,
+                    content="Late message committed during save!",
+                    created_at_utc="2026-12-18T13:01:00Z",
+                )
+            return result
+
+        stack.pages.run = _append_during_first_save  # type: ignore[method-assign]
+        resp = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": ask_key},
+            headers=hdrs,
+        )
+        stack.pages.run = original_run  # type: ignore[method-assign]
+        assert resp.status == 200
+        body = await resp.json()
+        assert body["saved"] is True
+        assert body["message_count"] == 2
+        saved = _read_saved(stack, body["saved_page"])
+        assert saved.revision == 2
+        assert "Late message committed during save!" in saved.body
+        assert stack.store.get_session(ask_key).saved_knowledge_page == body["saved_page"]
+
+
+@pytest.mark.asyncio
+async def test_new_ask_conversation_sensitive_content_blocked_patterns_multi_retry_and_metadata_fallback(
+    tmp_path: Path,
+) -> None:
+    # --- Case (c): configured blocked_patterns passed to builder redacts up front in one shot ---
+    stack_configured = _build_ask_stack(
+        tmp_path / "configured",
+        knowledge_config={
+            "sensitive_content": {
+                "blocked_patterns": [{"name": "codename", "pattern": r"FALCON-\d+"}]
+            }
+        },
+        pass_blocked_patterns_to_gateway=True,
+    )
+    async with TestClient(TestServer(stack_configured.app.build_app())) as client:
+        hdrs = await _sign_in(client, "token_alice")
+        ask_session = (await (await client.post("/api/web-chat/knowledge/ask-thread", headers=hdrs)).json())[
+            "session"
+        ]
+        ask_key = ask_session["session_key"]
+        ask_conv = ask_session["conversation_id"]
+        for i in range(7):
+            _append_msg(
+                stack_configured.store,
+                owner="alice",
+                session_key=ask_key,
+                conversation_id=ask_conv,
+                role=TRANSCRIPT_ROLE_USER if i % 2 == 0 else TRANSCRIPT_ROLE_ASSISTANT,
+                content=f"Note {i + 1} mentions FALCON-{100 + i}.",
+                created_at_utc=f"2026-12-18T14:0{i}:00Z",
+            )
+        save_calls = 0
+        orig_run = stack_configured.pages.run
+
+        async def _count_run(ctx: Any, payload: Any) -> Any:
+            nonlocal save_calls
+            save_calls += 1
+            return await orig_run(ctx, payload)
+
+        stack_configured.pages.run = _count_run  # type: ignore[method-assign]
+        resp = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": ask_key},
+            headers=hdrs,
+        )
+        assert resp.status == 200
+        body = await resp.json()
+        assert save_calls == 1
+        assert body["redacted_count"] == 7
+        page = _read_saved(stack_configured, body["saved_page"])
+        assert "FALCON-" not in page.body and "FALCON-" not in page.title
+
+    # --- Case (a): C32 probe — 7 messages matching a server-only pattern with 5-finding cap ---
+    stack_a = _build_ask_stack(
+        tmp_path / "probe_a",
+        knowledge_config={
+            "sensitive_content": {
+                "blocked_patterns": [{"name": "codename", "pattern": r"FALCON-\d+"}]
+            }
+        },
+        pass_blocked_patterns_to_gateway=False,
+    )
+    async with TestClient(TestServer(stack_a.app.build_app())) as client:
+        hdrs = await _sign_in(client, "token_alice")
+        ask_session = (await (await client.post("/api/web-chat/knowledge/ask-thread", headers=hdrs)).json())[
+            "session"
+        ]
+        ask_key = ask_session["session_key"]
+        ask_conv = ask_session["conversation_id"]
+        for i in range(7):
+            _append_msg(
+                stack_a.store,
+                owner="alice",
+                session_key=ask_key,
+                conversation_id=ask_conv,
+                role=TRANSCRIPT_ROLE_USER if i % 2 == 0 else TRANSCRIPT_ROLE_ASSISTANT,
+                content=f"Message {i + 1} contains FALCON-{200 + i} for review.",
+                created_at_utc=f"2026-12-18T15:0{i}:00Z",
+            )
+        # Simulate a 5-finding cap (title takes 1 slot, leaving 4 body messages on attempt 1, then 3 on attempt 2).
+        orig_run_a = stack_a.pages.run
+        attempts_a = 0
+
+        async def _capped_run(ctx: Any, payload: Any) -> Any:
+            nonlocal attempts_a
+            attempts_a += 1
+            try:
+                return await orig_run_a(ctx, payload)
+            except GatewayKnowledgeRefused as refused:
+                if refused.code == "sensitive_content":
+                    raise GatewayKnowledgeRefused(
+                        refused.code,
+                        refused.message,
+                        review_flags=refused.review_flags[:5],
+                    ) from refused
+                raise
+
+        stack_a.pages.run = _capped_run  # type: ignore[method-assign]
+        resp_a = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": ask_key},
+            headers=hdrs,
+        )
+        assert resp_a.status == 200
+        body_a = await resp_a.json()
+        assert attempts_a == 3
+        assert body_a["redacted_count"] == 7
+        page_a = _read_saved(stack_a, body_a["saved_page"])
+        assert "FALCON-" not in page_a.body and "FALCON-" not in page_a.title
+        assert stack_a.store.get_session(ask_key).saved_knowledge_page == body_a["saved_page"]
+
+    # --- Case (b): C32 probe — match ONLY in metadata (viewed page title) triggers fixed-metadata rebuild ---
+    stack_b = _build_ask_stack(
+        tmp_path / "probe_b",
+        knowledge_config={
+            "sensitive_content": {
+                "blocked_patterns": [{"name": "codename", "pattern": r"FALCON-\d+"}]
+            }
+        },
+        pass_blocked_patterns_to_gateway=False,
+    )
+    async with TestClient(TestServer(stack_b.app.build_app())) as client:
+        hdrs = await _sign_in(client, "token_alice")
+        ask_session = (await (await client.post("/api/web-chat/knowledge/ask-thread", headers=hdrs)).json())[
+            "session"
+        ]
+        ask_key = ask_session["session_key"]
+        ask_conv = ask_session["conversation_id"]
+        _append_msg(
+            stack_b.store,
+            owner="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            role=TRANSCRIPT_ROLE_USER,
+            content="Please summarize the rollout checklist.",
+            created_at_utc="2026-12-18T16:00:00Z",
+            knowledge_view_summary=TranscriptKnowledgeViewSummary(
+                page="team/rollout-checklist",
+                revision=3,
+                title="Project FALCON-999 Rollout",
+            ),
+        )
+        _append_msg(
+            stack_b.store,
+            owner="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            role=TRANSCRIPT_ROLE_ASSISTANT,
+            content="Created proposal [FALCON-999 update](kb_contrib_abc1234) on [[team/rollout-checklist]].",
+            created_at_utc="2026-12-18T16:01:00Z",
+        )
+        resp_b = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": ask_key},
+            headers=hdrs,
+        )
+        assert resp_b.status == 200
+        body_b = await resp_b.json()
+        page_b = _read_saved(stack_b, body_b["saved_page"])
+        meta_b = validate_ask_conversation_front_matter(page_b.body)
+        assert "FALCON-999" not in page_b.body
+        assert "FALCON-999" not in page_b.summary
+        assert meta_b.last_page is not None
+        assert meta_b.last_page.link == "[[team/rollout-checklist]]"
+        assert meta_b.last_page.title == "Knowledge page"
+        assert meta_b.thread_name == "Ask conversation"
+        assert "[[team/rollout-checklist]]" in meta_b.pages
+
+    # --- Unrecoverable refusal stops with reason_code, plain message, and leaves thread unlocked ---
+    stack_unrec = _build_ask_stack(tmp_path / "unrecoverable")
+    async with TestClient(TestServer(stack_unrec.app.build_app())) as client:
+        hdrs = await _sign_in(client, "token_alice")
+        ask_session = (await (await client.post("/api/web-chat/knowledge/ask-thread", headers=hdrs)).json())[
+            "session"
+        ]
+        ask_key = ask_session["session_key"]
+        ask_conv = ask_session["conversation_id"]
+        _append_msg(
+            stack_unrec.store,
+            owner="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            role=TRANSCRIPT_ROLE_USER,
+            content="Ordinary text.",
+            created_at_utc="2026-12-18T17:00:00Z",
+        )
+
+        async def _always_sensitive(ctx: Any, payload: Any) -> Any:
+            raise GatewayKnowledgeRefused(
+                "sensitive_content",
+                "Blocked pattern matched slug.",
+                review_flags=(
+                    KnowledgeReviewFlagPayload(kind="custom:slug", label="blocked", field="", line=1, column=1),
+                ),
+            )
+
+        stack_unrec.pages.run = _always_sensitive  # type: ignore[method-assign]
+        resp_u = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": ask_key},
+            headers=hdrs,
+        )
+        assert resp_u.status == 422
+        body_u = await resp_u.json()
+        assert body_u["error"]["code"] == "sensitive_content"
+        assert body_u["reason_code"] == "sensitive_content_unrecoverable"
+        assert "Nothing was locked" in body_u["error"]["message"]
+        assert stack_unrec.store.get_session(ask_key).saved_knowledge_page is None
+
+
+@pytest.mark.asyncio
+async def test_ask_history_returns_newest_25_conversations_not_parts(tmp_path: Path) -> None:
+    # Low max_body_chars forces a 3-part conversation while a short conversation stays 1-part (C09).
+    stack = _build_ask_stack(tmp_path, max_body_chars=1_000)
+
+    async with TestClient(TestServer(stack.app.build_app())) as client:
+        hdrs = await _sign_in(client, "token_alice")
+        ask_session = (await (await client.post("/api/web-chat/knowledge/ask-thread", headers=hdrs)).json())[
+            "session"
+        ]
+        active_key = ask_session["session_key"]
+        active_conv = ask_session["conversation_id"]
+
+        # 1. Multi-part conversation (3+ parts).
+        for i in range(6):
+            _append_msg(
+                stack.store,
+                owner="alice",
+                session_key=active_key,
+                conversation_id=active_conv,
+                role=TRANSCRIPT_ROLE_USER if i % 2 == 0 else TRANSCRIPT_ROLE_ASSISTANT,
+                content=f"Multipart turn {i + 1}: " + ("alpha beta gamma delta " * 14),
+                created_at_utc=f"2026-12-18T01:0{i}:00Z",
+            )
+        r_multi = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": active_key},
+            headers=hdrs,
+        )
+        assert r_multi.status == 200
+        multi_body = await r_multi.json()
+        assert multi_body["part_count"] >= 3
+        active_key = multi_body["session"]["session_key"]
+        active_conv = multi_body["session"]["conversation_id"]
+
+        # 2. Single-part conversation.
+        _append_msg(
+            stack.store,
+            owner="alice",
+            session_key=active_key,
+            conversation_id=active_conv,
+            role=TRANSCRIPT_ROLE_USER,
+            content="Short single-part question",
+            created_at_utc="2026-12-18T02:00:00Z",
+        )
+        r_single = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": active_key},
+            headers=hdrs,
+        )
+        assert r_single.status == 200
+        single_body = await r_single.json()
+        assert single_body["part_count"] == 1
+        active_key = single_body["session"]["session_key"]
+        active_conv = single_body["session"]["conversation_id"]
+
+        # History lists 2 conversations (not 4+ parts!).
+        hist_2 = await client.get("/api/web-chat/knowledge/ask-history")
+        assert hist_2.status == 200
+        hist_2_body = await hist_2.json()
+        assert hist_2_body["total"] == 2
+        assert len(hist_2_body["items"]) == 2
+        by_slug = {item["page"]: item for item in hist_2_body["items"]}
+        assert multi_body["saved_page_slug"] in by_slug
+        assert single_body["saved_page_slug"] in by_slug
+        assert by_slug[multi_body["saved_page_slug"]]["part"] == 1
+        assert by_slug[multi_body["saved_page_slug"]]["part_count"] == multi_body["part_count"]
+        assert by_slug[multi_body["saved_page_slug"]]["message_count"] == 6
+        assert by_slug[single_body["saved_page_slug"]]["message_count"] == 1
+        # F9: stored message timestamps flow through into started_at/ended_at and newest-first order.
+        assert by_slug[multi_body["saved_page_slug"]]["started_at"].startswith("2026-12-18T01:00:00")
+        assert by_slug[multi_body["saved_page_slug"]]["ended_at"].startswith("2026-12-18T01:05:00")
+        assert by_slug[single_body["saved_page_slug"]]["started_at"].startswith("2026-12-18T02:00:00")
+        assert by_slug[single_body["saved_page_slug"]]["ended_at"].startswith("2026-12-18T02:00:00")
+        assert [item["page"] for item in hist_2_body["items"]] == [
+            single_body["saved_page_slug"],
+            multi_body["saved_page_slug"],
+        ]
+
+        # 3. Add 25 more conversations (27 total) -> History returns at most 25, newest first by ended_at.
+        base_dt = datetime(2026, 12, 18, 3, 0, tzinfo=timezone.utc)
+        saved_slugs: list[str] = []
+        for idx in range(25):
+            _append_msg(
+                stack.store,
+                owner="alice",
+                session_key=active_key,
+                conversation_id=active_conv,
+                role=TRANSCRIPT_ROLE_USER,
+                content=f"Conversation number {idx + 3}",
+                created_at_utc=(base_dt + timedelta(minutes=idx)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            )
+            r_next = await client.post(
+                "/api/web-chat/knowledge/ask-thread/new",
+                json={"session_key": active_key},
+                headers=hdrs,
+            )
+            assert r_next.status == 200
+            next_body = await r_next.json()
+            saved_slugs.append(next_body["saved_page_slug"])
+            active_key = next_body["session"]["session_key"]
+            active_conv = next_body["session"]["conversation_id"]
+
+        hist_25 = await client.get("/api/web-chat/knowledge/ask-history")
+        assert hist_25.status == 200
+        hist_25_body = await hist_25.json()
+        assert hist_25_body["total"] == 27
+        assert len(hist_25_body["items"]) == 25
+        assert [item["page"] for item in hist_25_body["items"]] == list(reversed(saved_slugs))
+        assert hist_25_body["items"][0]["ended_at"].startswith("2026-12-18T03:24:00")
+        assert hist_25_body["items"][-1]["ended_at"].startswith("2026-12-18T03:00:00")
+
+
+@pytest.mark.asyncio
+async def test_deferred_delivery_refusal_explains_quiet_hours_and_earliest_release_time(
+    tmp_path: Path,
+) -> None:
+    """C33: pending quiet-hours deliveries explain what is waiting and when quiet hours end."""
+
+    stack = _build_ask_stack(tmp_path)
+    async with TestClient(TestServer(stack.app.build_app())) as client:
+        hdrs = await _sign_in(client, "token_alice")
+        r_ask = await client.post("/api/web-chat/knowledge/ask-thread", headers=hdrs)
+        assert r_ask.status == 201
+        ask_session = (await r_ask.json())["session"]
+        ask_key = ask_session["session_key"]
+        ask_conv = ask_session["conversation_id"]
+
+        _append_msg(
+            stack.store,
+            owner="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            role=TRANSCRIPT_ROLE_USER,
+            content="Remind me about tomorrow's release checklist.",
+            created_at_utc="2026-12-17T23:30:00Z",
+        )
+        _append_msg(
+            stack.store,
+            owner="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            role=TRANSCRIPT_ROLE_ASSISTANT,
+            content="Scheduled your release checklist reminder.",
+            created_at_utc="2026-12-17T23:30:05Z",
+        )
+
+        # Two deferred deliveries held for quiet hours: refusal reports the earliest available_after.
+        later_id = stack.store.add_deferred_delivery(
+            session_key=ask_key,
+            origin_kind="scheduled",
+            payload={"message": "Later reminder"},
+            rendered_text="Later reminder",
+            available_after="2026-12-18T08:30:00+00:00",
+            correlation_id="corr_deferred_later",
+            owner_canonical_user_id="alice",
+        )
+        earlier_id = stack.store.add_deferred_delivery(
+            session_key=ask_key,
+            origin_kind="scheduled",
+            payload={"message": "Morning checklist"},
+            rendered_text="Morning checklist",
+            available_after="2026-12-18T07:00:00+00:00",
+            correlation_id="corr_deferred_earlier",
+            owner_canonical_user_id="alice",
+        )
+
+        refused = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": ask_key},
+            headers=hdrs,
+        )
+        assert refused.status == 409
+        body = await refused.json()
+        assert body["status"] == "refused"
+        assert body["error"]["code"] == "delivery_pending"
+        assert body["reason_code"] == "delivery_pending"
+        assert body["available_after"] == "2026-12-18T07:00:00+00:00"
+        assert "quiet hours" in body["error"]["message"].lower()
+        assert "2026-12-18 07:00 UTC" in body["error"]["message"]
+        # Thread remains unlocked and usable.
+        stored_session = stack.store.get_session(ask_key)
+        assert stored_session is not None
+        assert stored_session.saved_knowledge_page is None
+
+        # Once the held deliveries arrive, starting a new conversation succeeds cleanly.
+        stack.store.mark_delivery_delivered(earlier_id)
+        stack.store.mark_delivery_delivered(later_id)
+        ok = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": ask_key},
+            headers=hdrs,
+        )
+        assert ok.status == 200
+        ok_body = await ok.json()
+        assert ok_body["saved"] is True
+        assert ok_body["previous_session_key"] == ask_key
+
+
+@pytest.mark.asyncio
+async def test_archive_and_restore_saved_ask_page_through_real_gateway_route(
+    tmp_path: Path,
+) -> None:
+    """Archiving and restoring a saved Ask page through the real gateway /archive and /save routes keeps body verbatim and read-only (C05, C34)."""
+
+    stack = _build_ask_stack(tmp_path)
+    async with TestClient(TestServer(stack.app.build_app())) as client:
+        hdrs = await _sign_in(client, "token_alice")
+        ask_resp = await client.post("/api/web-chat/knowledge/ask-thread", headers=hdrs)
+        assert ask_resp.status == 201
+        ask_session = (await ask_resp.json())["session"]
+        ask_key = ask_session["session_key"]
+        ask_conv = ask_session["conversation_id"]
+
+        _append_msg(
+            stack.store,
+            owner="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            role=TRANSCRIPT_ROLE_USER,
+            content="How do we archive and restore saved conversations?",
+            created_at_utc="2026-12-18T02:00:00Z",
+        )
+        _append_msg(
+            stack.store,
+            owner="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            role=TRANSCRIPT_ROLE_ASSISTANT,
+            content="Archive hides it; Restore returns it unchanged and read-only.",
+            created_at_utc="2026-12-18T02:00:05Z",
+        )
+
+        saved_resp = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={"session_key": ask_key},
+            headers=hdrs,
+        )
+        assert saved_resp.status == 200
+        saved_body = await saved_resp.json()
+        slug = saved_body["saved_page_slug"]
+        fresh_key = saved_body["session"]["session_key"]
+
+        read_resp = await client.get(
+            f"/api/web-chat/knowledge/pages/personal/{slug}",
+            params={"session_key": fresh_key},
+        )
+        assert read_resp.status == 200
+        original = (await read_resp.json())["page"]
+        assert original["status"] == "active"
+
+        archive_resp = await client.post(
+            f"/api/web-chat/knowledge/pages/personal/{slug}/archive",
+            json={"session_key": fresh_key, "base_revision": original["revision"]},
+            headers=hdrs,
+        )
+        assert archive_resp.status == 200
+        archived = (await archive_resp.json())["page"]
+        assert archived["status"] == "archived"
+
+        restore_resp = await client.post(
+            f"/api/web-chat/knowledge/pages/personal/{slug}/save",
+            json={
+                "session_key": fresh_key,
+                "title": archived["title"],
+                "summary": archived["summary"],
+                "tags": archived["tags"],
+                "body": archived["body"],
+                "base_revision": archived["revision"],
+            },
+            headers=hdrs,
+        )
+        assert restore_resp.status == 200
+        restored = (await restore_resp.json())["page"]
+        assert restored["status"] == "active"
+        assert restored["body"] == original["body"]
+        assert restored["tags"] == original["tags"]
+        assert restored["title"] == original["title"]
+
+        # Editing the restored saved Ask page through /save is still refused.
+        edit_resp = await client.post(
+            f"/api/web-chat/knowledge/pages/personal/{slug}/save",
+            json={
+                "session_key": fresh_key,
+                "title": restored["title"],
+                "summary": restored["summary"],
+                "tags": restored["tags"],
+                "body": restored["body"] + "\n\nAttempted edit.",
+                "base_revision": restored["revision"],
+            },
+            headers=hdrs,
+        )
+        assert edit_resp.status == 403
+        edit_err = await edit_resp.json()
+        assert edit_err["error"]["code"] == "authorization_denied"
+        assert "read-only" in edit_err["error"]["message"].lower()
+
+
+@pytest.mark.asyncio
+async def test_f6_new_conversation_without_session_key_saves_archived_unsaved_ask_thread_and_never_reopens(
+    tmp_path: Path,
+) -> None:
+    """F6: POST /ask-thread/new with {} saves an archived unlocked Ask thread instead of reopening it."""
+
+    stack = _build_ask_stack(tmp_path)
+    async with TestClient(TestServer(stack.app.build_app())) as client:
+        hdrs = await _sign_in(client, "token_alice")
+        r_ask = await client.post("/api/web-chat/knowledge/ask-thread", headers=hdrs)
+        assert r_ask.status == 201
+        ask_session = (await r_ask.json())["session"]
+        ask_key = ask_session["session_key"]
+        ask_conv = ask_session["conversation_id"]
+
+        _append_msg(
+            stack.store,
+            owner="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            role=TRANSCRIPT_ROLE_USER,
+            content="Archived Ask question before pressing New conversation",
+            created_at_utc="2026-12-18T08:00:00Z",
+        )
+        _append_msg(
+            stack.store,
+            owner="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            role=TRANSCRIPT_ROLE_ASSISTANT,
+            content="Answer in the archived Ask thread.",
+            created_at_utc="2026-12-18T08:00:10Z",
+        )
+
+        # Archive the unlocked Ask thread in Web Chat (still allowed).
+        arch = await client.post(
+            f"/api/web-chat/sessions/{ask_key}/archive",
+            headers=hdrs,
+        )
+        assert arch.status == 200
+        # GET ask-thread sees no active Ask thread.
+        get_ask = await client.get("/api/web-chat/knowledge/ask-thread")
+        assert get_ask.status == 200
+        assert (await get_ask.json())["session"] is None
+
+        # POST /ask-thread/new with an empty body {} MUST save & lock the archived thread and allocate a fresh one.
+        new_resp = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={},
+            headers=hdrs,
+        )
+        assert new_resp.status == 200
+        new_body = await new_resp.json()
+        assert new_body["saved"] is True
+        assert new_body["already_saved"] is False
+        assert new_body["previous_session_key"] == ask_key
+        assert new_body["session"]["session_key"] != ask_key
+        old_stored = stack.store.get_session(ask_key)
+        assert old_stored.status == "archived"
+        assert old_stored.saved_knowledge_page == new_body["saved_page"]
+
+        # Also test an archived EMPTY unlocked Ask thread + POST {} -> allocates a brand-new active thread, never reopens.
+        empty_fresh_key = new_body["session"]["session_key"]
+        arch_empty = await client.post(
+            f"/api/web-chat/sessions/{empty_fresh_key}/archive",
+            headers=hdrs,
+        )
+        assert arch_empty.status == 200
+        new_empty_resp = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={},
+            headers=hdrs,
+        )
+        assert new_empty_resp.status == 200
+        new_empty_body = await new_empty_resp.json()
+        assert new_empty_body["saved"] is False
+        assert new_empty_body["session"]["session_key"] != empty_fresh_key
+        assert stack.store.get_session(empty_fresh_key).status == "archived"
+
+
+@pytest.mark.asyncio
+async def test_f10_f20_ask_history_orders_by_conversation_end_time_and_excludes_tag_only_pages(
+    tmp_path: Path,
+) -> None:
+    """F10/F20: restoring an old saved page keeps History sorted by ended_at, and tag-only pages never appear."""
+
+    from knowledge_base.service import DraftInput
+
+    stack = _build_ask_stack(tmp_path)
+    async with TestClient(TestServer(stack.app.build_app())) as client:
+        hdrs = await _sign_in(client, "token_alice")
+        ask_session = (await (await client.post("/api/web-chat/knowledge/ask-thread", headers=hdrs)).json())[
+            "session"
+        ]
+        active_key = ask_session["session_key"]
+        active_conv = ask_session["conversation_id"]
+
+        slugs_by_age: list[str] = []
+        for idx, stamp in enumerate(
+            ("2026-12-01T10:00:00Z", "2026-12-05T10:00:00Z", "2026-12-10T10:00:00Z")
+        ):
+            _append_msg(
+                stack.store,
+                owner="alice",
+                session_key=active_key,
+                conversation_id=active_conv,
+                role=TRANSCRIPT_ROLE_USER,
+                content=f"Dated question {idx + 1}",
+                created_at_utc=stamp,
+            )
+            r_save = await client.post(
+                "/api/web-chat/knowledge/ask-thread/new",
+                json={"session_key": active_key},
+                headers=hdrs,
+            )
+            assert r_save.status == 200
+            body = await r_save.json()
+            slugs_by_age.append(body["saved_page_slug"])
+            active_key = body["session"]["session_key"]
+            active_conv = body["session"]["conversation_id"]
+
+        oldest_slug, middle_slug, newest_slug = slugs_by_age
+
+        # Inject a pre-upgrade tag-only personal page (ask-conversation tag, no ask_conversation: block).
+        tag_only = stack.team.service.write(
+            _alice_actor(),
+            "personal/legacy-tagged-note",
+            DraftInput(title="Legacy tagged note", body="Not a saved Ask conversation."),
+        ).page
+        assert tag_only is not None
+        with stack.team.service._repository._write() as conn:
+            p = stack.team.service._repository._dialect.bind
+            conn.execute(
+                f"UPDATE knowledge_pages SET tags_json = {p} WHERE page_id = {p}",
+                ('["ask-conversation"]', tag_only.page_id),
+            )
+
+        # Archive and restore the OLDEST saved conversation (bumping its updated_at_utc to now).
+        read_old = await client.get(
+            f"/api/web-chat/knowledge/pages/personal/{oldest_slug}",
+            params={"session_key": active_key},
+        )
+        old_page = (await read_old.json())["page"]
+        arch = await client.post(
+            f"/api/web-chat/knowledge/pages/personal/{oldest_slug}/archive",
+            json={"session_key": active_key, "base_revision": old_page["revision"]},
+            headers=hdrs,
+        )
+        assert arch.status == 200
+        arch_page = (await arch.json())["page"]
+        rest = await client.post(
+            f"/api/web-chat/knowledge/pages/personal/{oldest_slug}/save",
+            json={
+                "session_key": active_key,
+                "title": arch_page["title"],
+                "summary": arch_page["summary"],
+                "tags": arch_page["tags"],
+                "body": arch_page["body"],
+                "base_revision": arch_page["revision"],
+            },
+            headers=hdrs,
+        )
+        assert rest.status == 200
+
+        # History MUST stay sorted by ended_at descending (newest, middle, oldest) and omit tag-only page!
+        hist = await client.get("/api/web-chat/knowledge/ask-history")
+        assert hist.status == 200
+        hist_body = await hist.json()
+        assert hist_body["total"] == 3
+        assert [item["page"] for item in hist_body["items"]] == [
+            newest_slug,
+            middle_slug,
+            oldest_slug,
+        ]

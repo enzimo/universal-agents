@@ -216,7 +216,11 @@ def test_gateway_projection_resolves_delivery_ref_and_refuses_unknown_ref(
             else [],
             list_unowned_sessions=lambda limit: [],
         ),
-        delivery=SimpleNamespace(get_scheduled_target=lambda _sid: None),
+        delivery=SimpleNamespace(
+            get_scheduled_target=lambda _sid: None,
+            get_scheduled_target_by_conversation_id=lambda _conv_id: None,
+            list_scheduled_targets=lambda *, limit=50: [],
+        ),
         presentation=SimpleNamespace(message_type=lambda _c: "response", message_level=lambda _c: None),
         attachments=SimpleNamespace(resolve=lambda _c, person_id=None: ()),
         delivery_refs=refs,

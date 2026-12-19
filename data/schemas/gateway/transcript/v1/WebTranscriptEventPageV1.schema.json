@@ -77,6 +77,87 @@
       "title": "WebTranscriptAttachmentV1",
       "type": "object"
     },
+    "WebTranscriptKnowledgeViewSummaryV1": {
+      "additionalProperties": false,
+      "description": "Display-only Knowledge page view summary stored with a user transcript message.",
+      "properties": {
+        "block_count": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Block Count",
+          "type": "integer"
+        },
+        "page": {
+          "maxLength": 240,
+          "minLength": 1,
+          "title": "Page",
+          "type": "string"
+        },
+        "revision": {
+          "minimum": 1,
+          "title": "Revision",
+          "type": "integer"
+        },
+        "schema_version": {
+          "const": 1,
+          "default": 1,
+          "title": "Schema Version",
+          "type": "integer"
+        },
+        "section_heading": {
+          "anyOf": [
+            {
+              "maxLength": 240,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Section Heading"
+        },
+        "section_pinned": {
+          "default": false,
+          "title": "Section Pinned",
+          "type": "boolean"
+        },
+        "section_slug": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Section Slug"
+        },
+        "selection_char_count": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Selection Char Count",
+          "type": "integer"
+        },
+        "title": {
+          "maxLength": 240,
+          "minLength": 1,
+          "title": "Title",
+          "type": "string"
+        }
+      },
+      "required": [
+        "page",
+        "revision",
+        "title"
+      ],
+      "title": "WebTranscriptKnowledgeViewSummaryV1",
+      "type": "object"
+    },
     "WebTranscriptMessageV1": {
       "additionalProperties": false,
       "description": "Server-authoritative Web Chat presentation message.",
@@ -163,6 +244,17 @@
           "minimum": 1,
           "title": "Event Sequence",
           "type": "integer"
+        },
+        "knowledge_view_summary": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WebTranscriptKnowledgeViewSummaryV1"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "message_id": {
           "maxLength": 240,

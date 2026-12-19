@@ -41,7 +41,13 @@ What travels, and why:
   (``SessionRecord.parallel_thread``): a carried session starts with the
   concurrent default (on), like any new session. A schedule made in
   a thread set to Run concurrently keeps its own copy in its payload and still
-  runs in parallel. Whether a session is its chat's
+  runs in parallel. Locked saved Ask conversation threads
+  (``gateway_sessions.saved_knowledge_page IS NOT NULL``) are never exported:
+  locking moves any ``gateway_scheduled_targets`` rows off the locked thread
+  onto the person's fresh Ask thread in the same transaction, and export skips
+  locked Ask threads (redirecting any remaining schedule target or
+  ``delivery_ref`` onto the person's unlocked Ask thread) so a saved Ask thread
+  is never reopened on import. Whether a session is its chat's
   current one travels too
   (``channel_current``), because that is where the person's next message
   goes. Sessions are written in key order and an older session a schedule
@@ -207,6 +213,54 @@ def _without_runtime_data(schedule: "ScheduledMessage") -> "ScheduledMessage":
     return copy
 
 
+def _unlocked_schedule_session(repository: Any, session: Any, *, schedule_id: str) -> Any:
+    """Return ``session`` if unlocked, or redirect a locked saved Ask thread to the owner's unlocked Ask thread."""
+
+    if session is None or getattr(session, "saved_knowledge_page", None) is None:
+        return session
+    from ua_kernel.knowledge.vocabulary import KNOWLEDGE_ASK_THREAD_PREFIX
+
+    owner = getattr(session, "owner_canonical_user_id", None)
+    channel_name = getattr(session, "channel_name", None)
+    chat_id = getattr(session, "chat_id", None)
+    replacement = None
+    if owner and channel_name and chat_id:
+        replacement = repository.find_web_chat_session_by_alias_prefix(
+            owner_canonical_user_id=owner,
+            channel_name=channel_name,
+            chat_id=chat_id,
+            alias_prefix=KNOWLEDGE_ASK_THREAD_PREFIX,
+            include_archived=False,
+            exclude_saved_ask=True,
+        )
+        if replacement is None:
+            replacement = repository.find_web_chat_session_by_alias_prefix(
+                owner_canonical_user_id=owner,
+                channel_name=channel_name,
+                chat_id=chat_id,
+                alias_prefix=KNOWLEDGE_ASK_THREAD_PREFIX,
+                include_archived=True,
+                exclude_saved_ask=True,
+            )
+    if replacement is not None:
+        logger.warning(
+            "Redirected carried schedule away from a locked saved Ask thread. "
+            "event=team_transfer_schedule_redirected_from_locked_ask_session "
+            "schedule_id=%s old_session_key=%s new_session_key=%s",
+            schedule_id,
+            session.session_key,
+            replacement.session_key,
+        )
+        return replacement
+    logger.warning(
+        "Skipped schedule target pointing at a locked saved Ask thread with no unlocked replacement. "
+        "event=team_transfer_locked_ask_session_skipped schedule_id=%s session_key=%s",
+        schedule_id,
+        session.session_key,
+    )
+    return None
+
+
 def _resolve_session_for_delivery_ref(
     repository: Any,
     delivery_refs: Any,
@@ -292,9 +346,21 @@ class _Export:
         for schedule_id in schedule_ids:
             target = repository.get_scheduled_target(schedule_id)
             if target is not None:
+                target_session = repository.get_session(target.session_key)
+                if target_session is not None and getattr(
+                    target_session, "saved_knowledge_page", None
+                ) is not None:
+                    replacement = _unlocked_schedule_session(
+                        repository, target_session, schedule_id=schedule_id
+                    )
+                    if replacement is None:
+                        continue
+                    target_session_key = replacement.session_key
+                else:
+                    target_session_key = target.session_key
                 carried = ScheduledTargetV1(
                     schedule_id=schedule_id,
-                    session_key=target.session_key,
+                    session_key=target_session_key,
                     conversation_id=target.conversation_id,
                     owner_person_id=target.owner_canonical_user_id,
                 )
@@ -303,7 +369,7 @@ class _Export:
                         ScheduleRecordKind.SCHEDULED_TARGET, schedule_id, target=carried
                     )
                 )
-                self._uses_session(target.session_key)
+                self._uses_session(target_session_key)
                 continue
             ref_info = self.schedule_delivery_refs.get(schedule_id)
             if ref_info is None:
@@ -334,6 +400,11 @@ class _Export:
                     owner or "-",
                 )
                 continue
+            session = _unlocked_schedule_session(
+                repository, session, schedule_id=schedule_id
+            )
+            if session is None:
+                continue
             carried = ScheduledTargetV1(
                 schedule_id=schedule_id,
                 session_key=session.session_key,
@@ -359,6 +430,13 @@ class _Export:
                 logger.warning(
                     "A schedule names a chat session that does not exist; it is not carried. "
                     "event=team_transfer_session_missing session_key=%s",
+                    session_key,
+                )
+                continue
+            if getattr(session, "saved_knowledge_page", None) is not None:
+                logger.warning(
+                    "Skipping locked saved Ask thread during team transfer export. "
+                    "event=team_transfer_locked_ask_session_skipped session_key=%s",
                     session_key,
                 )
                 continue
@@ -523,7 +601,8 @@ def _current_sessions(repository: Any, people: Iterable[str]) -> set[str]:
         current.update(
             session.session_key
             for session in sessions
-            if _chat_current(repository, session)
+            if getattr(session, "saved_knowledge_page", None) is None
+            and _chat_current(repository, session)
         )
     return current
 
