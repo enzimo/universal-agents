@@ -1657,3 +1657,75 @@ async def test_f23_interactive_submission_refuses_locked_saved_ask_session(
             )
         )
     assert exc_info.value.saved_knowledge_page == "personal/ask-20261218-1200-locked-cccccc"
+
+
+def test_c45_redirect_fallback_uses_id_generator_and_display_name_alias(
+    settings: StorageSettings,
+) -> None:
+    """C45: redirect fallback allocates session keys via ids.new_session_key() and display-name aliases, not raw person ids."""
+
+    from assistant_gateway.application.saved_ask_redirect import (
+        knowledge_ask_thread_code,
+        resolve_unlocked_saved_ask_redirect,
+    )
+
+    repo = create_gateway_state_repository(settings, logger=logging.getLogger("test.c45"))
+    id_gen = _SeqIdGenerator()
+    locked = repo.create_session(
+        session_key="sess_locked_alice",
+        conversation_id="conv_locked_alice",
+        manager_agent_id="lead_1",
+        session_alias="Ask · Knowledge · Alice",
+        channel_name=DELIVERY_CHANNEL_WEBSITE,
+        user_id="usr_alice_canonical_999",
+        chat_id=WEB_CHAT_CHAT_ID,
+        status="active",
+        owner_canonical_user_id="usr_alice_canonical_999",
+    )
+    lock_outcome = repo.lock_saved_ask_session(
+        locked.session_key,
+        saved_knowledge_page="personal/ask-20261218-1310-c45-123456",
+        expected_last_session_sequence=0,
+    )
+    assert lock_outcome.outcome is LockSavedAskSessionOutcome.LOCKED
+    locked_refreshed = repo.get_session(locked.session_key)
+    assert locked_refreshed is not None
+
+    # No other unlocked session exists -> redirect allocates a fresh unlocked Ask thread.
+    created = resolve_unlocked_saved_ask_redirect(
+        repo,
+        locked_refreshed,
+        ids=id_gen,  # type: ignore[arg-type]
+        resolve_display_name=lambda pid: "Alice" if pid == "usr_alice_canonical_999" else None,
+        create_if_missing=True,
+    )
+    assert created is not None
+    assert created.session_key == "sess_1"
+    assert created.conversation_id == "conv_2"
+    assert created.session_alias == (
+        f"Ask · Knowledge · Alice · {knowledge_ask_thread_code('usr_alice_canonical_999', attempt=1)}"
+    )
+    assert "usr_alice_canonical_999" not in (created.session_alias or "")
+
+    # Even without resolve_display_name, fallback derives "Alice" from locked.session_alias rather than raw owner id.
+    lock2 = repo.lock_saved_ask_session(
+        created.session_key,
+        saved_knowledge_page="personal/ask-20261218-1311-c45-654321",
+        expected_last_session_sequence=0,
+    )
+    assert lock2.outcome is LockSavedAskSessionOutcome.LOCKED
+    created_refreshed = repo.get_session(created.session_key)
+    assert created_refreshed is not None
+    created2 = resolve_unlocked_saved_ask_redirect(
+        repo,
+        created_refreshed,
+        ids=id_gen,  # type: ignore[arg-type]
+        create_if_missing=True,
+    )
+    assert created2 is not None
+    assert created2.session_key == "sess_3"
+    assert created2.conversation_id == "conv_4"
+    assert created2.session_alias == (
+        f"Ask · Knowledge · Alice · {knowledge_ask_thread_code('usr_alice_canonical_999', attempt=2)}"
+    )
+    assert "usr_alice_canonical_999" not in (created2.session_alias or "")

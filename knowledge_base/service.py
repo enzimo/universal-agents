@@ -610,8 +610,9 @@ class KnowledgeService:
         validates the ``ask_conversation:`` front-matter block and reserved tag,
         replaces an existing saved page at the same slug when ``thread_id``
         matches (returning unchanged pages without bumping revision), and
-        archives stale trailing parts before committing Part 1's idempotency
-        receipt so a crash between them replays cleanly (C02, C09, F27).
+        commits Part 1, any stale trailing-part archives, and the idempotency
+        receipt inside a single repository write transaction that checks for a
+        stored command outcome first (C02, C09, F27, C44).
         """
         self._require_enabled()
         key = self._saved_ask_key(actor, slug, draft)
@@ -636,20 +637,21 @@ class KnowledgeService:
                     f"A different page already exists at {key.reference()}.",
                     {"page_id": current.page_id, "current_revision": current.revision},
                 )
-        archived_trailing = 0
+        archive_changes: tuple[PageChange, ...] = ()
         if meta.part is None or meta.part == 1:
-            archived_trailing = self._archive_stale_ask_conversation_parts(
+            archive_changes = self._stale_ask_conversation_archive_changes(
                 actor,
                 base_slug=base_slug,
                 thread_id=meta.thread_id,
                 keep_part_count=meta.part_count if meta.part_count is not None else 1,
             )
-        page, replaced = self._upsert_saved_ask_page(
+        page, replaced, archived_trailing = self._upsert_saved_ask_page(
             actor,
             key,
             page_draft,
             meta,
             current=current,
+            archive_changes=archive_changes,
             command_outcome=command_outcome,
         )
         self._logger.info(
@@ -759,54 +761,58 @@ class KnowledgeService:
         meta: AskConversationMeta,
         *,
         current: Optional[KnowledgePage] = None,
+        archive_changes: Sequence[PageChange] = (),
         command_outcome: Optional[CommandOutcome],
-    ) -> tuple[KnowledgePage, bool]:
+    ) -> tuple[KnowledgePage, bool, int]:
         if current is None:
             current = self._repository.get_page(key)
+        primary_change: Optional[PageChange] = None
+        unchanged_page: Optional[KnowledgePage] = None
+        replaced = False
         if current is None:
-            page = self._repository.apply_page_change(
-                self._change(
-                    key, 0, page_draft, PageStatus.ACTIVE, ChangeKind.CREATE,
-                    "Saved Ask conversation", actor,
-                ),
-                limits=None,
-                now=self._clock(),
-                command_outcome=command_outcome,
+            primary_change = self._change(
+                key, 0, page_draft, PageStatus.ACTIVE, ChangeKind.CREATE,
+                "Saved Ask conversation", actor,
             )
-            self._maybe_notify_revision_milestone(page)
-            return page, False
-        current_meta = resolve_ask_conversation_lenient(current.body)
-        if (
-            not _is_saved_ask_page(current)
-            or current_meta is None
-            or current_meta.thread_id != meta.thread_id
-        ):
-            raise KnowledgeError(
-                CODE_EXISTS,
-                f"A different page already exists at {key.reference()}.",
-                {"page_id": current.page_id, "current_revision": current.revision},
-            )
-        if _page_matches_active_draft(current, page_draft):
-            if command_outcome is not None:
-                self._repository.record_command_outcome_without_change(
-                    command_outcome=command_outcome,
-                    result=current,
+        else:
+            current_meta = resolve_ask_conversation_lenient(current.body)
+            if (
+                not _is_saved_ask_page(current)
+                or current_meta is None
+                or current_meta.thread_id != meta.thread_id
+            ):
+                raise KnowledgeError(
+                    CODE_EXISTS,
+                    f"A different page already exists at {key.reference()}.",
+                    {"page_id": current.page_id, "current_revision": current.revision},
                 )
-            return current, False
-        change_kind = (
-            ChangeKind.RESTORE if current.status is PageStatus.ARCHIVED else ChangeKind.EDIT
-        )
-        page = self._repository.apply_page_change(
-            self._change(
-                key, current.revision, page_draft, PageStatus.ACTIVE, change_kind,
-                "Updated saved Ask conversation", actor,
-            ),
-            limits=None,
+            if _page_matches_active_draft(current, page_draft):
+                unchanged_page = current
+            else:
+                change_kind = (
+                    ChangeKind.RESTORE if current.status is PageStatus.ARCHIVED else ChangeKind.EDIT
+                )
+                primary_change = self._change(
+                    key, current.revision, page_draft, PageStatus.ACTIVE, change_kind,
+                    "Updated saved Ask conversation", actor,
+                )
+                replaced = True
+        if primary_change is None and not archive_changes and command_outcome is None:
+            assert unchanged_page is not None
+            return unchanged_page, False, 0
+        page, archived_pages = self._repository.apply_saved_ask_conversation_change(
+            actor=actor,
+            primary_change=primary_change,
+            unchanged_page=unchanged_page,
+            archive_changes=archive_changes,
             now=self._clock(),
             command_outcome=command_outcome,
         )
-        self._maybe_notify_revision_milestone(page)
-        return page, True
+        if primary_change is not None:
+            self._maybe_notify_revision_milestone(page)
+        for archived in archived_pages:
+            self._maybe_notify_revision_milestone(archived)
+        return page, replaced, len(archived_pages)
 
     def _saved_ask_draft(self, draft: DraftInput) -> tuple[PageDraft, AskConversationMeta]:
         limits = self._limits
@@ -830,14 +836,15 @@ class KnowledgeService:
         page_type = _page_type(draft.page_type) if draft.page_type else DEFAULT_PAGE_TYPE.value
         return PageDraft(title=title, page_type=page_type, summary=summary, tags=tags, body=body), meta
 
-    def _archive_stale_ask_conversation_parts(
+    def _stale_ask_conversation_archive_changes(
         self,
         actor: KnowledgeActor,
         *,
         base_slug: str,
         thread_id: str,
         keep_part_count: int,
-    ) -> int:
+    ) -> tuple[PageChange, ...]:
+        """Build archive ``PageChange`` records for stale trailing parts without mutating storage."""
         prefix = f"{base_slug}-part-"
         candidates = self._repository.list_personal_pages_by_slug_prefix(
             team_id=actor.team_id,
@@ -845,7 +852,7 @@ class KnowledgeService:
             slug_prefix=prefix,
             status=PageStatus.ACTIVE,
         )
-        archived_count = 0
+        changes: list[PageChange] = []
         for candidate in candidates:
             suffix = candidate.slug[len(prefix) :]
             if not suffix.isdigit():
@@ -863,7 +870,7 @@ class KnowledgeService:
                 candidate.tags,
                 candidate.body,
             )
-            archived = self._repository.apply_page_change(
+            changes.append(
                 self._change(
                     candidate.key,
                     candidate.revision,
@@ -872,13 +879,9 @@ class KnowledgeService:
                     ChangeKind.ARCHIVE,
                     "Superseded by updated saved Ask conversation",
                     actor,
-                ),
-                limits=None,
-                now=self._clock(),
+                )
             )
-            self._maybe_notify_revision_milestone(archived)
-            archived_count += 1
-        return archived_count
+        return tuple(changes)
 
     def add_note(
         self, actor: KnowledgeActor, reference: str, note: str, *, confirm_review: bool = False,

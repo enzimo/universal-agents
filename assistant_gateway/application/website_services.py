@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import hmac
 import logging
-import re
-import secrets
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Sequence, Set as AbstractSet
@@ -52,6 +49,12 @@ from assistant_gateway.application.runtime_application import (
     gateway_response_view,
     gateway_session_view,
 )
+from assistant_gateway.application.saved_ask_redirect import (
+    is_reserved_knowledge_ask_alias as _is_reserved_knowledge_ask_alias,
+    knowledge_ask_alias_candidates as _knowledge_ask_alias_candidates,  # noqa: F401
+    knowledge_ask_all_alias_candidates,
+    knowledge_ask_thread_code as knowledge_ask_thread_code,
+)
 from assistant_gateway.application.session_service import (
     GatewaySessionRoute,
     GatewaySessionService,
@@ -72,8 +75,6 @@ from ua_kernel.gateway_domain.sessions import (
 )
 from assistant_gateway.application.website_application import (
     KNOWLEDGE_ASK_THREAD_PREFIX,
-    KNOWLEDGE_ASK_THREAD_SEPARATOR,
-    WEB_CHAT_SESSION_ALIAS_MAX_CHARS,
     WEB_CHAT_THREAD_LIST_LIMIT,
     AskSessionSaveTarget,
     AskSessionSnapshotV1,
@@ -415,68 +416,6 @@ class WebsiteIdentityApplication:
 
 # The largest value both stores keep in an INTEGER column (64-bit signed).
 _STORE_INTEGER_MAX = 2**63 - 1
-_KNOWLEDGE_ASK_NAME_WS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\s]+")
-_KNOWLEDGE_ASK_CODE_CHARS = 6
-_KNOWLEDGE_ASK_MAX_COLLISION_RETRIES = 10
-_KNOWLEDGE_ASK_RANDOM_FALLBACK_RETRIES = 16
-_KNOWLEDGE_ASK_RANDOM_CODE_BYTES = 4
-
-
-def _is_reserved_knowledge_ask_alias(alias: str) -> bool:
-    """Return True when ``alias`` falls inside the reserved Knowledge Ask prefix."""
-
-    lowered = str(alias or "").strip().lower()
-    prefix_lower = KNOWLEDGE_ASK_THREAD_PREFIX.lower()
-    return lowered == prefix_lower or lowered.startswith(
-        f"{prefix_lower}{KNOWLEDGE_ASK_THREAD_SEPARATOR}"
-    )
-
-
-def knowledge_ask_thread_code(owner_canonical_user_id: str, *, attempt: int = 1) -> str:
-    """Return a short stable disambiguation code derived from a person's canonical ID."""
-
-    seed = owner_canonical_user_id if attempt <= 1 else f"{owner_canonical_user_id}:{attempt}"
-    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:_KNOWLEDGE_ASK_CODE_CHARS]
-
-
-def _clean_knowledge_ask_name(
-    owner_canonical_user_id: str,
-    display_name: str | None,
-) -> str:
-    clean_name = _KNOWLEDGE_ASK_NAME_WS_RE.sub(" ", str(display_name or "")).strip()
-    if not clean_name:
-        clean_name = (
-            _KNOWLEDGE_ASK_NAME_WS_RE.sub(" ", str(owner_canonical_user_id or "")).strip()
-            or "user"
-        )
-    return clean_name
-
-
-def _format_knowledge_ask_alias(clean_name: str, code: str | None = None) -> str:
-    prefix_with_sep = f"{KNOWLEDGE_ASK_THREAD_PREFIX}{KNOWLEDGE_ASK_THREAD_SEPARATOR}"
-    if code is None:
-        max_base_name = WEB_CHAT_SESSION_ALIAS_MAX_CHARS - len(prefix_with_sep)
-        base_name = clean_name[:max_base_name].rstrip() or "user"
-        return f"{prefix_with_sep}{base_name}"
-    suffix = f"{KNOWLEDGE_ASK_THREAD_SEPARATOR}{code}"
-    max_coded_name = WEB_CHAT_SESSION_ALIAS_MAX_CHARS - len(prefix_with_sep) - len(suffix)
-    coded_name = clean_name[:max_coded_name].rstrip() or "user"
-    return f"{prefix_with_sep}{coded_name}{suffix}"
-
-
-def _knowledge_ask_alias_candidates(
-    owner_canonical_user_id: str,
-    display_name: str | None,
-) -> tuple[str, ...]:
-    """Build ordered deterministic candidate aliases for a new Knowledge Ask thread (<= 80 chars)."""
-
-    clean_name = _clean_knowledge_ask_name(owner_canonical_user_id, display_name)
-    candidates: list[str] = [_format_knowledge_ask_alias(clean_name)]
-
-    for attempt in range(1, _KNOWLEDGE_ASK_MAX_COLLISION_RETRIES + 1):
-        code = knowledge_ask_thread_code(owner_canonical_user_id, attempt=attempt)
-        candidates.append(_format_knowledge_ask_alias(clean_name, code))
-    return tuple(dict.fromkeys(candidates))
 
 
 def _valid_seen_sequence(value: object) -> TypeIs[int]:
@@ -1286,14 +1225,9 @@ class WebsiteSessionApplication:
             chat_id=WEB_CHAT_CHAT_ID,
             thread_id=None,
         )
-        clean_name = _clean_knowledge_ask_name(owner_canonical_user_id, display_name)
-        candidate_aliases = list(_knowledge_ask_alias_candidates(owner_canonical_user_id, display_name))
-        for _ in range(_KNOWLEDGE_ASK_RANDOM_FALLBACK_RETRIES):
-            candidate_aliases.append(
-                _format_knowledge_ask_alias(
-                    clean_name, secrets.token_hex(_KNOWLEDGE_ASK_RANDOM_CODE_BYTES)
-                )
-            )
+        candidate_aliases = knowledge_ask_all_alias_candidates(
+            owner_canonical_user_id, display_name
+        )
         for candidate in candidate_aliases:
             taken = self._session_repository.get_session_by_alias(candidate)
             if taken is not None:

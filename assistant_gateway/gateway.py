@@ -383,12 +383,30 @@ def _knowledge_curation_schedules(config: GatewayInstanceConfig) -> GatewaySpeci
     )
 
 
+def _owner_display_name_resolver(
+    identity_repository: IdentityRepository,
+    config: GatewayInstanceConfig,
+) -> Callable[[str], str | None]:
+    """Build a display-name lookup for Ask redirect thread aliases."""
+
+    def _resolve(person_id: str) -> str | None:
+        user = identity_repository.get_gateway_user(person_id)
+        if user is not None and user.display_name:
+            return user.display_name
+        if person_id == config.user.canonical_user_id and config.user.display_name:
+            return config.user.display_name
+        return None
+
+    return _resolve
+
+
 def _compose_transcript_runtime(
     *,
     state_store: GatewayStateStore,
     session_repository: SessionRepository,
     id_generator: GatewayIdGenerator,
     event_output: GatewayEventOutput,
+    resolve_display_name: Callable[[str], str | None] | None = None,
 ) -> tuple[TranscriptRepository, GatewayTranscriptService, GatewayEventOutput]:
     """Build the transcript repository, the transcript service and the event output.
 
@@ -404,6 +422,7 @@ def _compose_transcript_runtime(
         unit_of_work_factory=state_store,
         session_repository=session_repository,
         id_generator=id_generator,
+        resolve_display_name=resolve_display_name,
         logger=logger,
     )
     return (
@@ -807,6 +826,8 @@ def _build_delivery_projection(
     delivery_refs: Any,
     users_enabled: bool,
     manager_id_provider: Callable[[], str | None],
+    id_generator: GatewayIdGenerator | None = None,
+    resolve_display_name: Callable[[str], str | None] | None = None,
 ) -> GatewayDeliveryProjection:
     """Compose ``GatewayDeliveryProjection`` and publish the owner's opaque default delivery_ref."""
 
@@ -864,6 +885,8 @@ def _build_delivery_projection(
         attachments=attachments,
         delivery_refs=delivery_refs,
         resolve_default_target_session=_resolve_default_target_session,
+        id_generator=id_generator,
+        resolve_display_name=resolve_display_name,
         logger=logger,
     )
 
@@ -1208,6 +1231,7 @@ class UserGateway:
             session_repository=self.session_repository,
             id_generator=self._id_generator,
             event_output=self._event_output,
+            resolve_display_name=_owner_display_name_resolver(self.identity_repository, config),
         )
         ownership_bootstrap = ConfigGatewayOwnershipBootstrap(
             config=config,
@@ -1363,6 +1387,8 @@ class UserGateway:
             delivery_refs=schedule_delivery_refs,
             users_enabled=identity_users.enabled,
             manager_id_provider=_manager_id_provider(self, config.manager.manager_agent_id),
+            id_generator=self._id_generator,
+            resolve_display_name=_owner_display_name_resolver(self.identity_repository, config),
         )
         self._manager_client = GatewayManagerClient(
             settings=GatewayManagerClientSettings(

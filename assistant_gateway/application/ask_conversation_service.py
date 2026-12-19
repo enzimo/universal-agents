@@ -308,17 +308,11 @@ class GatewayAskConversationService:
     def _create_fresh_ask_thread_sync(
         self, owner: str, display_name: str | None
     ) -> tuple[KnowledgeAskSessionResult, str]:
-        try:
-            result = self._application.sessions.find_or_create_knowledge_ask_session(
-                owner_canonical_user_id=owner,
-                display_name=display_name,
-                allow_reopen_archived=False,
-            )
-        except TypeError:
-            result = self._application.sessions.find_or_create_knowledge_ask_session(
-                owner_canonical_user_id=owner,
-                display_name=display_name,
-            )
+        result = self._application.sessions.find_or_create_knowledge_ask_session(
+            owner_canonical_user_id=owner,
+            display_name=display_name,
+            allow_reopen_archived=False,
+        )
         event_cursor = self._application.transcripts.snapshot_cursor()
         return result, event_cursor
 

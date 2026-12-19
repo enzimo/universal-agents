@@ -288,9 +288,16 @@ class KnowledgeRepository(Protocol):
         write_key: Optional[KnowledgeWriteKey] = None, command_outcome: Optional[CommandOutcome] = None,
     ) -> KnowledgePage: ...
 
-    def record_command_outcome_without_change(
-        self, *, command_outcome: CommandOutcome, result: Any
-    ) -> None: ...
+    def apply_saved_ask_conversation_change(
+        self,
+        *,
+        actor: KnowledgeActor,
+        primary_change: Optional[PageChange],
+        unchanged_page: Optional[KnowledgePage],
+        archive_changes: Sequence[PageChange],
+        now: datetime,
+        command_outcome: Optional[CommandOutcome] = None,
+    ) -> tuple[KnowledgePage, list[KnowledgePage]]: ...
 
     def merge_pages(
         self, merge: PageMerge, *, now: datetime, command_outcome: Optional[CommandOutcome] = None
@@ -2052,14 +2059,77 @@ class _RelationalKnowledgeRepository:
                 command_outcome.save(conn, self._dialect, decided)
         return decided
 
-    def record_command_outcome_without_change(
-        self, *, command_outcome: CommandOutcome, result: Any
-    ) -> None:
-        """Record a command receipt in a write transaction when an idempotent command changes no page (C16)."""
+    def apply_saved_ask_conversation_change(
+        self,
+        *,
+        actor: KnowledgeActor,
+        primary_change: Optional[PageChange],
+        unchanged_page: Optional[KnowledgePage],
+        archive_changes: Sequence[PageChange],
+        now: datetime,
+        command_outcome: Optional[CommandOutcome] = None,
+    ) -> tuple[KnowledgePage, list[KnowledgePage]]:
+        """Atomically check command replay, apply Part 1 (or verify unchanged), archive stale parts, and save receipt.
 
-        with self._write() as conn:
-            command_outcome.raise_if_stored(conn, self._dialect)
-            command_outcome.save(conn, self._dialect, result)
+        Checking ``command_outcome.raise_if_stored`` first under the write lock prevents a
+        replayed older Part 1 command from archiving trailing parts written by a newer save (C44),
+        while keeping Part 1, stale-part archives, and the command receipt in one transaction
+        closes the crash window between them (F27).
+        """
+
+        action = _action_for(primary_change.change_kind) if primary_change is not None else WriteAction.ARCHIVE
+        try:
+            with self._write() as conn:
+                if command_outcome is not None:
+                    command_outcome.raise_if_stored(conn, self._dialect)
+                if primary_change is not None:
+                    page = self._apply_page_change(
+                        conn, primary_change, action=action, limits=None, now=now
+                    )
+                else:
+                    if unchanged_page is None:
+                        raise ValueError("unchanged_page is required when primary_change is None")
+                    current_in_tx = self._page_for_update(conn, unchanged_page.key)
+                    if current_in_tx is None:
+                        raise KnowledgeError(
+                            CODE_NOT_FOUND,
+                            f"There is no page named {unchanged_page.key.reference()}.",
+                        )
+                    if current_in_tx.revision != unchanged_page.revision:
+                        raise KnowledgeError(
+                            CODE_CONFLICT,
+                            f"{unchanged_page.key.reference()} changed since you read it: it is at revision "
+                            f"{current_in_tx.revision}, not {unchanged_page.revision}.",
+                            {
+                                "page_id": current_in_tx.page_id,
+                                "current_revision": current_in_tx.revision,
+                            },
+                        )
+                    page = current_in_tx
+                archived_pages: list[KnowledgePage] = []
+                for archive_change in archive_changes:
+                    archived_pages.append(
+                        self._apply_page_change(
+                            conn,
+                            archive_change,
+                            action=WriteAction.ARCHIVE,
+                            limits=None,
+                            now=now,
+                        )
+                    )
+                if command_outcome is not None:
+                    command_outcome.save(conn, self._dialect, page)
+                return page, archived_pages
+        except KnowledgeError as error:
+            self._save_ledger_review(error)
+            self.record_refusal(
+                actor,
+                action=action,
+                page_id=str(error.details.get("page_id") or ""),
+                reason=error.code,
+                now=now,
+            )
+            raise
 
     def record_refusal(self, actor: KnowledgeActor, *, action: WriteAction, page_id: str, reason: str, now: datetime) -> None:
         """Log a refused write (outside the refused transaction, which rolled back)."""

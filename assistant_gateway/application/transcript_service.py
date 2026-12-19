@@ -277,12 +277,14 @@ class GatewayTranscriptService:
         unit_of_work_factory: TranscriptUnitOfWorkFactory,
         session_repository: SessionRepository,
         id_generator: GatewayIdGenerator,
+        resolve_display_name: Callable[[str], str | None] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._repository = repository
         self._unit_of_work_factory = unit_of_work_factory
         self._sessions = session_repository
         self._ids = id_generator
+        self._resolve_display_name = resolve_display_name
         self._logger = logger or logging.getLogger(__name__)
 
     @staticmethod
@@ -467,6 +469,7 @@ class GatewayTranscriptService:
             self._sessions,
             fresh,
             ids=self._ids,
+            resolve_display_name=self._resolve_display_name,
             logger=self._logger,
             create_if_missing=True,
         )

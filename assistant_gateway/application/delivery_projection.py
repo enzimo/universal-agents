@@ -14,6 +14,7 @@ from assistant_gateway.application.delivery_presentation import (
 )
 from assistant_gateway.application.delivery_service import GatewayDeliveryService
 from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
+from assistant_gateway.application.ports import GatewayIdGenerator
 from assistant_gateway.application.saved_ask_redirect import (
     resolve_unlocked_saved_ask_redirect,
 )
@@ -116,6 +117,8 @@ class GatewayDeliveryProjection:
         attachments: GatewayDeliveryAttachmentResolver,
         delivery_refs: GatewayDeliveryRefResolver | None = None,
         resolve_default_target_session: Callable[[], SessionRecord | None] | None = None,
+        id_generator: GatewayIdGenerator | None = None,
+        resolve_display_name: Callable[[str], str | None] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
@@ -125,6 +128,8 @@ class GatewayDeliveryProjection:
         self._attachments = attachments
         self._delivery_refs = delivery_refs
         self._resolve_default_target_session = resolve_default_target_session
+        self._ids = id_generator
+        self._resolve_display_name = resolve_display_name
         self._logger = logger or logging.getLogger(__name__)
 
     def project(
@@ -306,6 +311,8 @@ class GatewayDeliveryProjection:
         replacement = resolve_unlocked_saved_ask_redirect(
             self._sessions,
             locked,
+            ids=self._ids,
+            resolve_display_name=self._resolve_display_name,
             logger=self._logger,
             create_if_missing=True,
         )
@@ -398,6 +405,14 @@ class GatewayDeliveryProjection:
             if metadata.gateway_context is not None
             else None
         )
+        matched_target = self._match_scheduled_target_session_ref(
+            delivery_ref=metadata.delivery_ref,
+            scheduled_job_id=metadata.scheduled_job_id,
+            conversation_id=metadata.conversation_id,
+            expected_owner=person_id,
+        )
+        if matched_target is not None:
+            return matched_target
         candidates = self._sessions.list_sessions(
             limit=_DELIVERY_REF_SCAN_LIMIT,
             owner_canonical_user_id=person_id,
@@ -438,12 +453,7 @@ class GatewayDeliveryProjection:
                     metadata.scheduled_job_id,
                     metadata.correlation_id,
                 )
-        return self._match_scheduled_target_session_ref(
-            delivery_ref=metadata.delivery_ref,
-            scheduled_job_id=metadata.scheduled_job_id,
-            conversation_id=metadata.conversation_id,
-            expected_owner=person_id,
-        )
+        return None
 
     def _refuse_other_persons_session(self, metadata: _DeliveryMetadata, session: SessionRecord | None) -> None:
         """The default session belongs to its owner: never deliver another person's message there."""

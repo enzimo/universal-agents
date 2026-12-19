@@ -965,14 +965,15 @@ def test_f3_f20_pre_upgrade_key_only_and_tag_only_pages_stay_ordinary_in_overlap
     assert svc.read(alice, t_key.reference()).page.page_id == t_key.page_id
 
 
-def test_f27_trailing_part_archival_runs_before_part1_idempotency_receipt(
+def test_f27_trailing_part_archival_and_part1_receipt_commit_atomically(
     svc: KnowledgeService,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """F27: a crash during trailing-part archival leaves Part 1's command_outcome uncommitted so wire retry completes archival."""
+    """F27: a crash during trailing-part archival rolls back Part 1 and receipt so retry completes atomically."""
 
     from datetime import datetime, timezone
     from storage.operation_outcomes import CommandOutcome
+    from ua_kernel.knowledge.vocabulary import ChangeKind
 
     alice = person("alice")
     base_slug = "ask-20261218-1300-shrink-112233"
@@ -1015,17 +1016,17 @@ def test_f27_trailing_part_archival_runs_before_part1_idempotency_receipt(
         now=datetime(2026, 12, 18, 13, 0, tzinfo=timezone.utc),
         reply_for=lambda page: {"outcome": "ok", "page_id": page.page_id, "revision": page.revision},
     )
-    real_archive_trailing = svc._archive_stale_ask_conversation_parts
+    real_apply = svc._repository._apply_page_change
     fail_once = True
 
-    def _flaky_archive(*args: object, **kwargs: object) -> int:
+    def _flaky_apply(conn: object, change: object, **kwargs: object) -> object:
         nonlocal fail_once
-        if fail_once:
+        if fail_once and getattr(change, "change_kind", None) is ChangeKind.ARCHIVE:
             fail_once = False
             raise RuntimeError("transient db error during trailing archival")
-        return real_archive_trailing(*args, **kwargs)  # type: ignore[arg-type]
+        return real_apply(conn, change, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(svc, "_archive_stale_ask_conversation_parts", _flaky_archive)
+    monkeypatch.setattr(svc._repository, "_apply_page_change", _flaky_apply)
 
     single_draft = _saved_draft(
         thread_id="112233445566",
@@ -1035,11 +1036,122 @@ def test_f27_trailing_part_archival_runs_before_part1_idempotency_receipt(
     with pytest.raises(RuntimeError, match="transient db error"):
         svc.save_ask_conversation(alice, base_slug, single_draft, command_outcome=outcome)
 
-    # Receipt MUST NOT be recorded yet, so wire-level replay re-runs save_ask_conversation.
+    # Entire transaction rolled back: Part 1 stays at rev 1, Part 2 stays ACTIVE, receipt is absent.
+    assert svc.read(alice, f"personal/{base_slug}").page.revision == 1
+    assert svc.read(alice, f"personal/{part2_slug}").page.status is PageStatus.ACTIVE
     assert svc._repository.stored_command_outcome(outcome) is None
 
-    # Replay with the same command_outcome archives Part 2 AND commits Part 1 + receipt.
+    # Replay with the same command_outcome archives Part 2 AND commits Part 1 + receipt atomically.
     replayed = svc.save_ask_conversation(alice, base_slug, single_draft, command_outcome=outcome)
     assert replayed.page is not None
+    assert replayed.page.revision == 2
     assert svc.read(alice, f"personal/{part2_slug}").page.status is PageStatus.ARCHIVED
     assert svc._repository.stored_command_outcome(outcome) is not None
+
+
+def test_c44_replayed_older_part1_command_does_not_archive_newer_save_parts(
+    svc: KnowledgeService,
+) -> None:
+    """C44: replaying an older Part 1 command after a newer save wrote more parts must never archive them."""
+
+    from datetime import datetime, timezone
+    from storage.operation_outcomes import CommandOutcome, OutcomeAlreadyStored
+
+    alice = person("alice")
+    base_slug = "ask-20261218-1305-replay-445566"
+    part2_slug = f"{base_slug}-part-2"
+    part3_slug = f"{base_slug}-part-3"
+
+    # Initial 2-part save with old_outcome.
+    svc.save_ask_conversation(
+        alice,
+        part2_slug,
+        _saved_draft(
+            thread_id="445566778899",
+            title="Replay test (Part 2 of 2)",
+            part=2,
+            part_count=2,
+            previous_part=f"[[personal/{base_slug}]]",
+            tags=[ASK_CONVERSATION_PART_TAG],
+        ),
+    )
+    old_part1_draft = _saved_draft(
+        thread_id="445566778899",
+        title="Replay test (Part 1 of 2)",
+        part=1,
+        part_count=2,
+        next_part=f"[[personal/{part2_slug}]]",
+        tags=[ASK_CONVERSATION_TAG],
+    )
+    old_outcome = CommandOutcome(
+        team_id=alice.team_id,
+        retry_key="idem-c44-old-2parts",
+        person_id="alice",
+        kind="knowledge.save_ask_conversation",
+        body_digest="sha256:c44-old",
+        now=datetime(2026, 12, 18, 13, 5, tzinfo=timezone.utc),
+        reply_for=lambda page: {"outcome": "ok", "page_id": page.page_id, "revision": page.revision},
+    )
+    first = svc.save_ask_conversation(alice, base_slug, old_part1_draft, command_outcome=old_outcome)
+    assert first.page is not None
+    assert first.page.revision == 1
+
+    # Newer save expands the conversation to 3 parts.
+    svc.save_ask_conversation(
+        alice,
+        part3_slug,
+        _saved_draft(
+            thread_id="445566778899",
+            title="Replay test (Part 3 of 3)",
+            part=3,
+            part_count=3,
+            previous_part=f"[[personal/{part2_slug}]]",
+            tags=[ASK_CONVERSATION_PART_TAG],
+        ),
+    )
+    svc.save_ask_conversation(
+        alice,
+        part2_slug,
+        _saved_draft(
+            thread_id="445566778899",
+            title="Replay test (Part 2 of 3)",
+            part=2,
+            part_count=3,
+            previous_part=f"[[personal/{base_slug}]]",
+            next_part=f"[[personal/{part3_slug}]]",
+            tags=[ASK_CONVERSATION_PART_TAG],
+        ),
+    )
+    new_outcome = CommandOutcome(
+        team_id=alice.team_id,
+        retry_key="idem-c44-new-3parts",
+        person_id="alice",
+        kind="knowledge.save_ask_conversation",
+        body_digest="sha256:c44-new",
+        now=datetime(2026, 12, 18, 13, 6, tzinfo=timezone.utc),
+        reply_for=lambda page: {"outcome": "ok", "page_id": page.page_id, "revision": page.revision},
+    )
+    second = svc.save_ask_conversation(
+        alice,
+        base_slug,
+        _saved_draft(
+            thread_id="445566778899",
+            title="Replay test (Part 1 of 3)",
+            part=1,
+            part_count=3,
+            next_part=f"[[personal/{part2_slug}]]",
+            tags=[ASK_CONVERSATION_TAG],
+        ),
+        command_outcome=new_outcome,
+    )
+    assert second.page is not None
+    assert second.page.revision == 2
+    assert svc.read(alice, f"personal/{part3_slug}").page.status is PageStatus.ACTIVE
+
+    # Replay the older 2-part command directly: it MUST raise OutcomeAlreadyStored BEFORE any archival,
+    # leaving Part 3 active and Part 1 at revision 2.
+    with pytest.raises(OutcomeAlreadyStored) as exc_info:
+        svc.save_ask_conversation(alice, base_slug, old_part1_draft, command_outcome=old_outcome)
+    assert exc_info.value.reply["revision"] == 1
+    assert svc.read(alice, f"personal/{part3_slug}").page.status is PageStatus.ACTIVE
+    assert svc.read(alice, f"personal/{base_slug}").page.revision == 2
