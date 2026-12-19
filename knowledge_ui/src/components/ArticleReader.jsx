@@ -86,14 +86,14 @@ export function ArticleReader({
     setSelectionBar(null);
   }, [page?.space, page?.page, page?.revision, page?.shown_revision]);
 
+  const isSavedAsk = Boolean(page && isSavedAskPage(page));
   const parsedAsk = useMemo(
     () =>
-      page
+      isSavedAsk && page
         ? parseAskConversationFrontMatter(page.body || "")
         : { isSavedAsk: false, meta: null, error: null },
-    [page],
+    [isSavedAsk, page],
   );
-  const isSavedAsk = Boolean(page && (parsedAsk.isSavedAsk || isSavedAskPage(page)));
 
   const rendered = useMemo(() => {
     if (!page) {
@@ -489,7 +489,7 @@ export function ArticleReader({
 
       <header className="kb-article-header">
         <div className="kb-article-title-row">
-          <h1 className="kb-article-title" data-testid="article-title">
+          <h1 className="kb-article-title" tabIndex={-1} data-testid="article-title">
             {page.title || page.page}
           </h1>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>

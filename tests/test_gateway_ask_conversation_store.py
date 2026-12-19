@@ -291,6 +291,29 @@ def test_previous_release_upgrade_adds_saved_knowledge_page_and_view_summary_col
             ) VALUES ('legacy_ask', 1, '2026-10-01T10:01:00Z')
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE gateway_scheduled_targets (
+                scheduled_job_id TEXT PRIMARY KEY,
+                session_key TEXT NOT NULL,
+                conversation_id TEXT,
+                owner_canonical_user_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO gateway_scheduled_targets (
+                scheduled_job_id, session_key, conversation_id, owner_canonical_user_id,
+                created_at, updated_at
+            ) VALUES (
+                'sched_legacy', 'legacy_ask', 'conv_legacy', 'alice',
+                '2026-10-01T10:02:00Z', '2026-10-01T10:02:00Z'
+            )
+            """
+        )
         conn.commit()
 
     repo = create_gateway_state_repository(
@@ -301,8 +324,14 @@ def test_previous_release_upgrade_adds_saved_knowledge_page_and_view_summary_col
     with sqlite3.connect(db_path) as conn:
         session_cols = {row[1] for row in conn.execute("PRAGMA table_info(gateway_sessions)")}
         msg_cols = {row[1] for row in conn.execute("PRAGMA table_info(gateway_transcript_messages)")}
+        target_cols = {row[1] for row in conn.execute("PRAGMA table_info(gateway_scheduled_targets)")}
     assert "saved_knowledge_page" in session_cols
     assert "knowledge_view_summary_json" in msg_cols
+    assert "origin_session_key" in target_cols
+    legacy_target = repo.get_scheduled_target("sched_legacy")
+    assert legacy_target is not None
+    assert legacy_target.session_key == "legacy_ask"
+    assert legacy_target.origin_session_key is None
 
     # Existing rows remain readable with None for both upgraded columns.
     legacy = repo.get_session("legacy_ask")
@@ -1134,3 +1163,497 @@ def test_record_knowledge_view_summary_cannot_modify_other_thread_or_assistant_m
     bob_reply_stored = repo.get_transcript_message(bob_reply.message_id)
     assert bob_reply_stored is not None
     assert bob_reply_stored.knowledge_view_summary is None
+
+
+def test_f1_scheduled_delivery_ref_survives_lock_reassignment_chaining_and_history_cleanup(
+    settings: StorageSettings,
+) -> None:
+    """F1: schedules created in an Ask thread keep resolving via Protocol 1 after lock, chaining, and clean-up."""
+
+    from assistant_gateway.application.delivery_presentation import GatewayDeliveryPresentation
+    from assistant_gateway.application.delivery_projection import (
+        GatewayDeliveryProjection,
+        GatewayDeliveryProjectionSettings,
+    )
+    from assistant_gateway.application.delivery_service import GatewayDeliveryService
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs
+
+    repo = create_gateway_state_repository(settings, logger=logging.getLogger("test.f1"))
+    web_sessions, _web_transcripts, _transcript_service = _build_services(repo)
+
+    s1 = web_sessions.find_or_create_knowledge_ask_session(
+        owner_canonical_user_id="alice",
+        display_name="Alice",
+    ).session
+    assert s1.conversation_id is not None
+
+    repo.upsert_scheduled_target(
+        scheduled_job_id="sched-ask-1",
+        session_key=s1.session_key,
+        conversation_id=s1.conversation_id,
+        owner_canonical_user_id="alice",
+    )
+
+    delivery_refs = DeliveryRefs(team="team_alpha", key=b"1" * 32)
+    ref_s1 = delivery_refs.ref(s1.session_key)
+
+    class _NoOpAttachments:
+        def resolve(self, *_args: Any, **_kwargs: Any) -> tuple[Any, ...]:
+            return ()
+
+    projection = GatewayDeliveryProjection(
+        settings=GatewayDeliveryProjectionSettings(
+            default_session_key="web_chat:default",
+            default_owner_canonical_user_id="alice",
+        ),
+        sessions=repo,
+        delivery=GatewayDeliveryService(repository=repo, unit_of_work_factory=repo),
+        presentation=GatewayDeliveryPresentation(),
+        attachments=_NoOpAttachments(),  # type: ignore[arg-type]
+        delivery_refs=delivery_refs,
+    )
+
+    # Before lock: registered and resolves to S1 with scheduled_job_id.
+    assert projection.is_registered_scheduled_target(delivery_ref=ref_s1) is True
+    before = projection.resolve_protocol1_delivery(
+        delivery_ref=ref_s1,
+        task_id="task-before",
+        conversation_id=s1.conversation_id,
+        scheduled_job_id="sched-ask-1",
+        person_id="alice",
+        scheduled_targets_only=True,
+    )
+    assert before.session_key == s1.session_key
+    assert before.scheduled_job_id == "sched-ask-1"
+
+    # Lock S1 -> moves target to fresh S2 while preserving origin_session_key=S1.
+    lock1 = web_sessions.lock_saved_ask_session(
+        session_key=s1.session_key,
+        saved_knowledge_page="personal/ask-20261218-1000-sched-111111",
+        expected_last_session_sequence=0,
+        owner_canonical_user_id="alice",
+        display_name="Alice",
+    )
+    assert lock1.outcome is WebSavedAskSessionLockOutcome.LOCKED
+    assert lock1.fresh_session is not None
+    s2_key = lock1.fresh_session.session_key
+    moved = repo.get_scheduled_target("sched-ask-1")
+    assert moved is not None
+    assert moved.session_key == s2_key
+    assert moved.origin_session_key == s1.session_key
+
+    # (1) Worker path (scheduled_targets_only=True) resolves old ref_s1 to fresh S2 with job binding.
+    assert projection.is_registered_scheduled_target(delivery_ref=ref_s1) is True
+    worker_resolved = projection.resolve_protocol1_delivery(
+        delivery_ref=ref_s1,
+        task_id="task-worker-1",
+        conversation_id=s1.conversation_id,
+        scheduled_job_id="sched-ask-1",
+        person_id="alice",
+        scheduled_targets_only=True,
+    )
+    assert worker_resolved.session_key == s2_key
+    assert worker_resolved.scheduled_job_id == "sched-ask-1"
+
+    # Re-recording the scheduled target on delivery must NOT lose origin_session_key=S1.
+    after_record = repo.get_scheduled_target("sched-ask-1")
+    assert after_record is not None
+    assert after_record.origin_session_key == s1.session_key
+
+    # (2) TeamLead / fixed_reminder path (scheduled_targets_only=False) resolves to S2 with job binding.
+    lead_resolved = projection.resolve_protocol1_delivery(
+        delivery_ref=ref_s1,
+        task_id="task-lead-1",
+        conversation_id=s1.conversation_id,
+        scheduled_job_id="sched-ask-1",
+        person_id="alice",
+        scheduled_targets_only=False,
+    )
+    assert lead_resolved.session_key == s2_key
+    assert lead_resolved.scheduled_job_id == "sched-ask-1"
+
+    # (2b) Fixed reminder without explicit scheduled_job_id resolves via conversation/target scan to S2.
+    reminder_resolved = projection.resolve_protocol1_delivery(
+        delivery_ref=ref_s1,
+        task_id="task-reminder-1",
+        conversation_id=s1.conversation_id,
+        scheduled_job_id=None,
+        person_id="alice",
+        scheduled_targets_only=False,
+    )
+    assert reminder_resolved.session_key == s2_key
+    assert reminder_resolved.scheduled_job_id == "sched-ask-1"
+
+    # (3) Chained lock S2 -> S3 preserves original origin_session_key=S1.
+    lock2 = web_sessions.lock_saved_ask_session(
+        session_key=s2_key,
+        saved_knowledge_page="personal/ask-20261218-1005-sched-222222",
+        expected_last_session_sequence=0,
+        owner_canonical_user_id="alice",
+        display_name="Alice",
+    )
+    assert lock2.outcome is WebSavedAskSessionLockOutcome.LOCKED
+    assert lock2.fresh_session is not None
+    s3_key = lock2.fresh_session.session_key
+    chained = repo.get_scheduled_target("sched-ask-1")
+    assert chained is not None
+    assert chained.session_key == s3_key
+    assert chained.origin_session_key == s1.session_key
+
+    # (4) After history clean-up removes emptied locked S1 from gateway_sessions, worker + lead + reminder still resolve to S3!
+    from ua_kernel.gateway_domain.history import ConversationCut, GatewayHistoryScope
+
+    cleanup_res = repo.delete_history_records(
+        GatewayHistoryScope(
+            person_id="alice",
+            selected_at="2099-01-01T00:00:00Z",
+            conversations=(
+                ConversationCut(
+                    conversation_id=s1.conversation_id,
+                    until="2099-01-01T00:00:00Z",
+                    whole=True,
+                ),
+            ),
+            older_than="2099-01-01T00:00:00Z",
+        ),
+        removable_thread=lambda _sess: True,
+    )
+    assert cleanup_res.sessions_removed >= 1
+    assert repo.get_session(s1.session_key) is None
+
+    assert projection.is_registered_scheduled_target(delivery_ref=ref_s1) is True
+    worker_after_cleanup = projection.resolve_protocol1_delivery(
+        delivery_ref=ref_s1,
+        task_id="task-worker-after-cleanup",
+        conversation_id=s1.conversation_id,
+        scheduled_job_id="sched-ask-1",
+        person_id="alice",
+        scheduled_targets_only=True,
+    )
+    assert worker_after_cleanup.session_key == s3_key
+    assert worker_after_cleanup.scheduled_job_id == "sched-ask-1"
+
+    lead_after_cleanup = projection.resolve_protocol1_delivery(
+        delivery_ref=ref_s1,
+        task_id="task-lead-after-cleanup",
+        conversation_id=s1.conversation_id,
+        scheduled_job_id="sched-ask-1",
+        person_id="alice",
+        scheduled_targets_only=False,
+    )
+    assert lead_after_cleanup.session_key == s3_key
+    assert lead_after_cleanup.scheduled_job_id == "sched-ask-1"
+
+    peeked = projection.peek_session_for_delivery_ref(delivery_ref=ref_s1)
+    assert peeked is not None
+    assert peeked.session_key == s3_key
+
+
+def test_f2_locked_thread_blocks_all_roles_and_redirects_replies_and_deliveries(
+    settings: StorageSettings,
+) -> None:
+    """F2: locked Ask thread rejects every transcript role at storage and redirects late replies/deliveries to fresh thread."""
+
+    from assistant_gateway.application.gateway_application import (
+        GatewayApplicationResponse,
+        GatewayDeliveryEvent,
+    )
+    from assistant_gateway.application.request_context import GatewayRequestRoute
+    from ua_kernel.gateway_domain.transcript import (
+        TRANSCRIPT_ROLE_ASSISTANT,
+        TRANSCRIPT_ROLE_SYSTEM,
+        TRANSCRIPT_SOURCE_DELIVERY_EVENT,
+        TRANSCRIPT_SOURCE_GATEWAY_COMMAND,
+    )
+
+    repo = create_gateway_state_repository(settings, logger=logging.getLogger("test.f2"))
+    web_sessions, web_transcripts, transcript_service = _build_services(repo)
+
+    s1_view = web_sessions.find_or_create_knowledge_ask_session(
+        owner_canonical_user_id="alice",
+        display_name="Alice",
+    ).session
+    s1 = repo.get_session(s1_view.session_key)
+    assert s1 is not None
+
+    # Append a user message (simulating interactive turn or awaiting slash command before reply).
+    accepted_tuple = web_transcripts.record_local_user_message(
+        owner_canonical_user_id="alice",
+        session_key=s1.session_key,
+        conversation_id=s1.conversation_id,
+        client_request_id="cid-race-1",
+        user_text="Question before concurrent lock",
+        attachments=(),
+    )
+    assert accepted_tuple is not None
+    accepted_msg, _ = accepted_tuple
+
+    # Lock S1 concurrently (creates fresh S2).
+    locked = web_sessions.lock_saved_ask_session(
+        session_key=s1.session_key,
+        saved_knowledge_page="personal/ask-20261218-1100-race-aaaaaa",
+        expected_last_session_sequence=accepted_msg.session_sequence,
+        owner_canonical_user_id="alice",
+        display_name="Alice",
+    )
+    assert locked.outcome is WebSavedAskSessionLockOutcome.LOCKED
+    assert locked.fresh_session is not None
+    s2_key = locked.fresh_session.session_key
+
+    # (1) Direct repository append is refused for ALL roles (user, assistant, system).
+    for idx, role in enumerate((TRANSCRIPT_ROLE_USER, TRANSCRIPT_ROLE_ASSISTANT, TRANSCRIPT_ROLE_SYSTEM)):
+        with pytest.raises(SavedAskSessionLockedError):
+            repo.append_transcript_message(
+                TranscriptAppendRequest(
+                    message_id=f"msg-direct-{idx}",
+                    session_key=s1.session_key,
+                    conversation_id=s1.conversation_id,
+                    owner_canonical_user_id="alice",
+                    channel_name=TRANSCRIPT_CHANNEL_WEBSITE,
+                    chat_id=TRANSCRIPT_CHAT_WEB,
+                    role=role,
+                    content=f"Late {role} message",
+                    message_type="assistant_message" if role == TRANSCRIPT_ROLE_ASSISTANT else "system_notification",
+                    message_level="normal",
+                    correlation_id=None,
+                    source_kind=TRANSCRIPT_SOURCE_DELIVERY_EVENT,
+                    source_id=f"direct-{idx}",
+                    idempotency_key=f"alice:{s1.session_key}:direct:{idx}",
+                )
+            )
+
+    # (2) Reply-before-append race (DATA-1): append_gateway_response redirects reply to fresh S2; S1 untouched.
+    route = GatewayRequestRoute(
+        channel_name=DELIVERY_CHANNEL_WEBSITE,
+        user_id="alice",
+        chat_id=WEB_CHAT_CHAT_ID,
+        canonical_user_id="alice",
+    )
+    redirected_reply = transcript_service.append_gateway_response(
+        session=s1,
+        route=route,
+        response=GatewayApplicationResponse(
+            text="Final answer arrived right after lock",
+            conversation_id=s1.conversation_id,
+            correlation_id="corr-race-1",
+            message_type="task",
+        ),
+        reply_to=accepted_msg,
+    )
+    assert redirected_reply is not None
+    assert redirected_reply.session_key == s2_key
+    assert redirected_reply.content == "Final answer arrived right after lock"
+
+    # (3) Slash-command reply race (FO-2): record_local_response redirects command reply to fresh S3; S2 untouched.
+    cmd_user_tuple = web_transcripts.record_local_user_message(
+        owner_canonical_user_id="alice",
+        session_key=s2_key,
+        conversation_id=locked.fresh_session.conversation_id,
+        client_request_id="cid-cmd-1",
+        user_text="/status",
+        attachments=(),
+    )
+    assert cmd_user_tuple is not None
+    cmd_user_msg, _ = cmd_user_tuple
+    # Lock S2 too (creating S3), then deliver the awaiting slash command reply originally targeting S2.
+    lock2 = web_sessions.lock_saved_ask_session(
+        session_key=s2_key,
+        saved_knowledge_page="personal/ask-20261218-1101-cmd-bbbbbb",
+        expected_last_session_sequence=cmd_user_msg.session_sequence,
+        owner_canonical_user_id="alice",
+        display_name="Alice",
+    )
+    assert lock2.outcome is WebSavedAskSessionLockOutcome.LOCKED
+    assert lock2.fresh_session is not None
+    s3_key = lock2.fresh_session.session_key
+
+    cmd_reply = web_transcripts.record_local_response(
+        owner_canonical_user_id="alice",
+        session_key=s2_key,
+        client_request_id="cid-cmd-1",
+        response=GatewayApplicationResponse(
+            text="All systems operational",
+            conversation_id=locked.fresh_session.conversation_id,
+            correlation_id="cid-cmd-1",
+            message_type="system_notification",
+        ),
+    )
+    assert cmd_reply is not None
+    assert cmd_reply.session_key == s3_key
+    assert cmd_reply.content == "All systems operational"
+
+    # (4) Concurrent proactive / fixed_reminder delivery event (FN-4) targeting locked S1 redirects to S3.
+    event = GatewayDeliveryEvent(
+        text="Proactive reminder arrived during lock",
+        session_key=s1.session_key,
+        channel_name=TRANSCRIPT_CHANNEL_WEBSITE,
+        user_id="alice",
+        chat_id=WEB_CHAT_CHAT_ID,
+        thread_id=None,
+        conversation_id=s1.conversation_id,
+        scheduled_job_id=None,
+        correlation_id="corr-notify-1",
+        original_message_id=None,
+        message_type="assistant_message",
+        event_id="evt-notify-1",
+    )
+    delivered = transcript_service.append_delivery_event(event)
+    assert delivered is not None
+    assert delivered.session_key == s3_key
+    assert event.session_key == s3_key
+
+    # (5) System message targeting locked S1 redirects to S3.
+    sys_msg = transcript_service.append_system_message(
+        session=s1,
+        owner_canonical_user_id="alice",
+        conversation_id=s1.conversation_id,
+        source_kind=TRANSCRIPT_SOURCE_GATEWAY_COMMAND,
+        source_id="sys-late-1",
+        content="Tool setup complete",
+        message_type="system_notification",
+    )
+    assert sys_msg.session_key == s3_key
+
+    # Verify locked S1 still has ONLY its original 1 message (never mutated!).
+    s1_messages = repo.list_transcript_messages(
+        owner_canonical_user_id="alice",
+        session_key=s1.session_key,
+        before_session_sequence=None,
+        limit=20,
+    )
+    assert [m.message_id for m in s1_messages] == [accepted_msg.message_id]
+
+
+def test_f22_awaiting_reply_session_keys_marks_ask_session_busy(
+    settings: StorageSettings,
+) -> None:
+    """F22: in-memory awaiting_reply_session_keys marks an Ask session busy (request_open)."""
+
+    from typing import cast
+    from assistant_gateway.application.ports import GatewayPrivateResourceAuthorizer
+    from assistant_gateway.application.website_services import WebsiteSessionApplication
+
+    repo = create_gateway_state_repository(settings, logger=logging.getLogger("test.f22"))
+    web_sessions_base, _, _ = _build_services(repo)
+    ask = web_sessions_base.find_or_create_knowledge_ask_session(
+        owner_canonical_user_id="alice",
+        display_name="Alice",
+    ).session
+
+    awaiting: set[str] = {ask.session_key}
+    id_gen = _SeqIdGenerator()
+    session_service = GatewaySessionService(
+        repository=repo,
+        id_generator=id_gen,  # type: ignore[arg-type]
+        authorizer=_OwnerOnlyAuthorizer(),  # type: ignore[arg-type]
+        team_id="team_alpha",
+    )
+    web_sessions = WebsiteSessionApplication(
+        sessions=session_service,
+        session_repository=repo,
+        delivery_repository=repo,
+        request_context=object(),  # type: ignore[arg-type]
+        private_authorizer=cast(GatewayPrivateResourceAuthorizer, _OwnerOnlyAuthorizer()),
+        manager_agent_id="lead_1",
+        team_id="team_alpha",
+        awaiting_reply_session_keys=lambda: frozenset(awaiting),
+        proactive_session_key=None,
+        clock=_FixedClock(),
+    )
+
+    busy_target = web_sessions.get_ask_session_for_save(
+        owner_canonical_user_id="alice",
+        session_key=ask.session_key,
+    )
+    assert busy_target.status == "ok"
+    assert busy_target.busy_reason == "request_open"
+
+    awaiting.clear()
+    idle_target = web_sessions.get_ask_session_for_save(
+        owner_canonical_user_id="alice",
+        session_key=ask.session_key,
+    )
+    assert idle_target.status == "ok"
+    assert idle_target.busy_reason is None
+
+
+@pytest.mark.asyncio
+async def test_f23_interactive_submission_refuses_locked_saved_ask_session(
+    settings: StorageSettings,
+) -> None:
+    """F23: GatewayInteractiveSubmission directly refuses submissions targeting a locked saved Ask session."""
+
+    from assistant_gateway.application.interactive_submission import (
+        GatewayInteractiveSubmissionRequest,
+        GatewayInteractiveSubmissionService,
+        GatewayInteractiveSubmissionSettings,
+    )
+    from assistant_gateway.application.request_context import GatewayRequestRoute
+
+    repo = create_gateway_state_repository(settings, logger=logging.getLogger("test.f23"))
+    web_sessions, _, transcript_service = _build_services(repo)
+    ask = web_sessions.find_or_create_knowledge_ask_session(
+        owner_canonical_user_id="alice",
+        display_name="Alice",
+    ).session
+    lock = web_sessions.lock_saved_ask_session(
+        session_key=ask.session_key,
+        saved_knowledge_page="personal/ask-20261218-1200-locked-cccccc",
+        expected_last_session_sequence=0,
+        owner_canonical_user_id="alice",
+        display_name="Alice",
+    )
+    assert lock.outcome is WebSavedAskSessionLockOutcome.LOCKED
+
+    id_gen = _SeqIdGenerator()
+    session_service = GatewaySessionService(
+        repository=repo,
+        id_generator=id_gen,  # type: ignore[arg-type]
+        authorizer=_OwnerOnlyAuthorizer(),  # type: ignore[arg-type]
+        team_id="team_alpha",
+    )
+
+    class _FakeReqContext:
+        users_enabled = True
+
+        def admit_interactive_route(self, *_args: Any, **_kwargs: Any) -> Any:
+            return type("_Adm", (), {"allowed": True, "message": ""})()
+
+        def canonical_user_id(self, route: GatewayRequestRoute) -> str | None:
+            return route.canonical_user_id
+
+    submission = GatewayInteractiveSubmissionService(
+        settings=GatewayInteractiveSubmissionSettings(
+            response_route="gw",
+            default_session_key="web_chat:default",
+            default_owner_canonical_user_id="alice",
+        ),
+        sessions=session_service,
+        session_repository=repo,
+        request_context=_FakeReqContext(),  # type: ignore[arg-type]
+        requests=object(),  # type: ignore[arg-type]
+        manager=type("_Mgr", (), {"manager_id": "lead_1"})(),  # type: ignore[arg-type]
+        responses=object(),  # type: ignore[arg-type]
+        guidance=object(),  # type: ignore[arg-type]
+        progress=object(),  # type: ignore[arg-type]
+        local_responses=object(),  # type: ignore[arg-type]
+        id_generator=id_gen,  # type: ignore[arg-type]
+        refresh_delivery_preferences=lambda: None,
+        transcript=transcript_service,
+        personal_setup=object(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(SavedAskSessionLockedError) as exc_info:
+        await submission.submit(
+            GatewayInteractiveSubmissionRequest(
+                text="Should be refused",
+                session_key=ask.session_key,
+                route=GatewayRequestRoute(
+                    channel_name=DELIVERY_CHANNEL_WEBSITE,
+                    user_id="alice",
+                    chat_id=WEB_CHAT_CHAT_ID,
+                    canonical_user_id="alice",
+                ),
+            )
+        )
+    assert exc_info.value.saved_knowledge_page == "personal/ask-20261218-1200-locked-cccccc"

@@ -944,6 +944,8 @@ export function createKnowledgeApiClient({
                 savedKnowledgePage: String(savedMatch.saved_knowledge_page || "").trim(),
                 savedKnowledgeUrl: String(savedMatch.saved_knowledge_url || "").trim(),
               });
+              // Do not pass messages from the old stream page into the fresh Ask timeline (F4).
+              return;
             }
           }
           onPage?.(payload);

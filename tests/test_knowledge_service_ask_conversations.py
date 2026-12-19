@@ -533,22 +533,33 @@ def test_pre_upgrade_page_with_reserved_tag_and_no_block_remains_editable(svc: K
     note_res = svc.add_note(alice, personal_page.reference(), "Still editable")
     assert note_res.note is not None
 
-    # Saving while keeping the reserved tag is refused with a plain reserved-tag message.
-    with pytest.raises(KnowledgeError, match="reserved") as keep_err:
+    # Editing while keeping an already-present pre-upgrade reserved tag succeeds (F20).
+    edited_keeping_tag = svc.write(
+        alice,
+        personal_page.reference(),
+        DraftInput(title="Legacy", body="Updated notes keeping tag."),
+        base_revision=personal_page.revision,
+    ).page
+    assert edited_keeping_tag is not None and edited_keeping_tag.tags == (ASK_CONVERSATION_TAG,)
+
+    # Adding a reserved tag to an ordinary page that did not already have it is still refused.
+    ordinary_fresh = svc.write(alice, "personal/ordinary-fresh", DraftInput(title="Fresh", body="Normal.")).page
+    assert ordinary_fresh is not None
+    with pytest.raises(KnowledgeError, match="reserved") as add_err:
         svc.write(
             alice,
-            personal_page.reference(),
-            DraftInput(title="Legacy", body="Updated notes.", tags=[ASK_CONVERSATION_TAG]),
-            base_revision=personal_page.revision,
+            ordinary_fresh.reference(),
+            DraftInput(title="Fresh", body="Normal.", tags=[ASK_CONVERSATION_TAG]),
+            base_revision=ordinary_fresh.revision,
         )
-    assert keep_err.value.code == CODE_NOT_ALLOWED
+    assert add_err.value.code == CODE_NOT_ALLOWED
 
-    # Removing the reserved tag allows editing both the personal and team pages normally.
+    # Removing the reserved tag also works on both personal and team pages.
     edited_personal = svc.write(
         alice,
         personal_page.reference(),
         DraftInput(title="Legacy", body="Updated notes.", tags=["notes"]),
-        base_revision=personal_page.revision,
+        base_revision=edited_keeping_tag.revision,
     ).page
     assert edited_personal is not None and edited_personal.tags == ("notes",)
 
@@ -813,3 +824,222 @@ def test_permanent_delete_saved_ask_pages_not_exposed_in_agent_tools_or_wire_kin
     assert not any("delete" in kind or "purge" in kind for kind in KNOWLEDGE_KINDS)
     tool_names = {getattr(fn, "__name__", "") for fn in knowledge_tools.PROVIDER.tools}
     assert not any("delete" in name or "purge" in name for name in tool_names)
+
+
+def test_f3_f20_pre_upgrade_key_only_and_tag_only_pages_stay_ordinary_in_overlap_and_never_deleted(
+    svc: KnowledgeService,
+) -> None:
+    """F3/F20: pre-upgrade pages with only ask_conversation: key or only reserved tag stay ordinary, editable, overlap-checked, and never deleted."""
+
+    from custom_messages.records.knowledge import KnowledgeActor
+    from knowledge_base.service import (
+        PERSONAL_OVERLAP_KIND,
+        SAVED_ASK_DELETE_REASON_PERSON_REMOVAL,
+    )
+    from ua_kernel.knowledge.vocabulary import ActorKind
+
+    alice = person("alice")
+    lead = KnowledgeActor(
+        team_id=alice.team_id,
+        kind=ActorKind.AGENT,
+        actor_id="lead_1",
+        agent_type="TeamLead",
+        work_person_id="alice",
+    )
+
+    # Simulate base-schema (0.10.0) pages written before this feature:
+    # (1) Personal page with raw top-level ask_conversation: key (no reserved tag, non-matching block).
+    # (2) Team page with raw top-level ask_conversation: key.
+    # (3) Personal page with ONLY the ask-conversation tag (no ask_conversation: block).
+    p_key = svc.write(
+        alice,
+        "personal/my-ask-notes",
+        DraftInput(title="My ask notes", body="Temporary placeholder."),
+    ).page
+    t_key = svc.write(
+        alice,
+        "team/interview-prep",
+        DraftInput(title="Interview prep", body="Temporary team placeholder."),
+    ).page
+    p_tag = svc.write(
+        alice,
+        "personal/cardiology-notes",
+        DraftInput(
+            title="Cardiology notes",
+            body="Private cardiology appointment scheduled every Thursday afternoon with Dr Patel.",
+        ),
+    ).page
+    assert p_key and t_key and p_tag
+
+    key_only_personal_body = (
+        "---\nask_conversation: my personal interview checklist\n---\n\n"
+        "Private orthodontic appointment scheduled every Tuesday morning in downtown clinic."
+    )
+    key_only_team_body = "---\nask_conversation: interview questions\n---\n\nAsk about architecture."
+    with svc._repository._write() as conn:
+        p = svc._repository._dialect.bind
+        conn.execute(
+            f"UPDATE knowledge_pages SET body = {p} WHERE page_id = {p}",
+            (key_only_personal_body, p_key.page_id),
+        )
+        conn.execute(
+            f"UPDATE knowledge_pages SET body = {p} WHERE page_id = {p}",
+            (key_only_team_body, t_key.page_id),
+        )
+        conn.execute(
+            f"UPDATE knowledge_pages SET tags_json = {p} WHERE page_id = {p}",
+            ('["ask-conversation"]', p_tag.page_id),
+        )
+
+    # All three remain editable (body edit preserving existing pre-upgrade front matter, and notes).
+    p_key_edited = svc.write(
+        alice,
+        p_key.reference(),
+        DraftInput(
+            title="My ask notes updated",
+            body=(
+                "---\nask_conversation: my personal interview checklist\n---\n\n"
+                "Private orthodontic appointment scheduled every Tuesday morning in downtown clinic.\nUpdated."
+            ),
+        ),
+        base_revision=p_key.revision,
+    ).page
+    assert p_key_edited is not None and p_key_edited.revision == 2
+
+    t_key_edited = svc.write(
+        alice,
+        t_key.reference(),
+        DraftInput(
+            title="Interview prep updated",
+            body="---\nask_conversation: interview questions\n---\n\nAsk about reliability.",
+        ),
+        base_revision=t_key.revision,
+    ).page
+    assert t_key_edited is not None and t_key_edited.revision == 2
+    assert svc.add_note(alice, t_key.reference(), "Good team page note").note is not None
+
+    p_tag_edited = svc.write(
+        alice,
+        p_tag.reference(),
+        DraftInput(
+            title="Cardiology notes",
+            body="Private cardiology appointment scheduled every Thursday afternoon with Dr Patel. Follow up.",
+        ),
+        base_revision=p_tag.revision,
+    ).page
+    assert p_tag_edited is not None and p_tag_edited.tags == (ASK_CONVERSATION_TAG,)
+
+    # Both pre-upgrade personal pages stay IN the personal-text overlap check!
+    overlap_tag = svc.write(
+        lead,
+        "team/schedule-summary-tag",
+        DraftInput(
+            title="Schedule summary",
+            body="Private cardiology appointment scheduled every Thursday afternoon with Dr Patel.",
+        ),
+    )
+    assert overlap_tag.contribution is not None
+    assert PERSONAL_OVERLAP_KIND in overlap_tag.review_kinds
+
+    overlap_key = svc.write(
+        lead,
+        "team/schedule-summary-key",
+        DraftInput(
+            title="Schedule summary 2",
+            body="Private orthodontic appointment scheduled every Tuesday morning in downtown clinic.",
+        ),
+    )
+    assert overlap_key.contribution is not None
+    assert PERSONAL_OVERLAP_KIND in overlap_key.review_kinds
+
+    # None of the three count as saved Ask pages for listing or permanent deletion on person removal.
+    assert svc.list_person_saved_ask_pages(team_id=alice.team_id, owner_person_id="alice") == []
+    deleted = svc.permanently_delete_saved_ask_pages(
+        team_id=alice.team_id,
+        owner_person_id="alice",
+        reason=SAVED_ASK_DELETE_REASON_PERSON_REMOVAL,
+    )
+    assert deleted.pages_deleted == 0
+    assert svc.read(alice, p_key.reference()).page.page_id == p_key.page_id
+    assert svc.read(alice, p_tag.reference()).page.page_id == p_tag.page_id
+    assert svc.read(alice, t_key.reference()).page.page_id == t_key.page_id
+
+
+def test_f27_trailing_part_archival_runs_before_part1_idempotency_receipt(
+    svc: KnowledgeService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F27: a crash during trailing-part archival leaves Part 1's command_outcome uncommitted so wire retry completes archival."""
+
+    from datetime import datetime, timezone
+    from storage.operation_outcomes import CommandOutcome
+
+    alice = person("alice")
+    base_slug = "ask-20261218-1300-shrink-112233"
+    part2_slug = f"{base_slug}-part-2"
+
+    # First save a 2-part conversation.
+    svc.save_ask_conversation(
+        alice,
+        part2_slug,
+        _saved_draft(
+            thread_id="112233445566",
+            title="Shrink test (Part 2 of 2)",
+            part=2,
+            part_count=2,
+            previous_part=f"[[personal/{base_slug}]]",
+            tags=[ASK_CONVERSATION_PART_TAG],
+        ),
+    )
+    svc.save_ask_conversation(
+        alice,
+        base_slug,
+        _saved_draft(
+            thread_id="112233445566",
+            title="Shrink test (Part 1 of 2)",
+            part=1,
+            part_count=2,
+            next_part=f"[[personal/{part2_slug}]]",
+            tags=[ASK_CONVERSATION_TAG],
+        ),
+    )
+    assert svc.read(alice, f"personal/{part2_slug}").page.status is PageStatus.ACTIVE
+
+    # Shrink to 1 part with a command_outcome, injecting a transient DB failure during trailing-part archival.
+    outcome = CommandOutcome(
+        team_id=alice.team_id,
+        retry_key="idem-f27-shrink-1",
+        person_id="alice",
+        kind="knowledge.save_ask_conversation",
+        body_digest="sha256:f27",
+        now=datetime(2026, 12, 18, 13, 0, tzinfo=timezone.utc),
+        reply_for=lambda page: {"outcome": "ok", "page_id": page.page_id, "revision": page.revision},
+    )
+    real_archive_trailing = svc._archive_stale_ask_conversation_parts
+    fail_once = True
+
+    def _flaky_archive(*args: object, **kwargs: object) -> int:
+        nonlocal fail_once
+        if fail_once:
+            fail_once = False
+            raise RuntimeError("transient db error during trailing archival")
+        return real_archive_trailing(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(svc, "_archive_stale_ask_conversation_parts", _flaky_archive)
+
+    single_draft = _saved_draft(
+        thread_id="112233445566",
+        title="Shrink test",
+        tags=[ASK_CONVERSATION_TAG],
+    )
+    with pytest.raises(RuntimeError, match="transient db error"):
+        svc.save_ask_conversation(alice, base_slug, single_draft, command_outcome=outcome)
+
+    # Receipt MUST NOT be recorded yet, so wire-level replay re-runs save_ask_conversation.
+    assert svc._repository.stored_command_outcome(outcome) is None
+
+    # Replay with the same command_outcome archives Part 2 AND commits Part 1 + receipt.
+    replayed = svc.save_ask_conversation(alice, base_slug, single_draft, command_outcome=outcome)
+    assert replayed.page is not None
+    assert svc.read(alice, f"personal/{part2_slug}").page.status is PageStatus.ARCHIVED
+    assert svc._repository.stored_command_outcome(outcome) is not None

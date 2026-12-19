@@ -87,8 +87,23 @@ const requestClient = createRequestClient(window, lifecycle);
 // chat's re-renders never rebuild (broker_card.mjs).
 function focusMessageBox() {
   var input = document.getElementById("message-input");
-  if (input) {
+  if (input && !input.disabled) {
     input.focus({ preventScroll: true });
+    return;
+  }
+  var bannerLink = document.getElementById("thread-saved-banner-link");
+  if (bannerLink && !bannerLink.hidden) {
+    bannerLink.focus({ preventScroll: true });
+    return;
+  }
+  var newThreadBtn = document.getElementById("new-thread-button");
+  if (newThreadBtn && !newThreadBtn.disabled) {
+    newThreadBtn.focus({ preventScroll: true });
+    return;
+  }
+  var activeRow = document.querySelector(".thread-row.is-active .thread-button");
+  if (activeRow) {
+    activeRow.focus({ preventScroll: true });
   }
 }
 const brokerCards = createBrokerCards({ browser: window, document, lifecycle, onFocusLost: focusMessageBox });
@@ -109,8 +124,10 @@ const shellState = {};
 // What the page calls a thread that nothing has named yet (the server sends
 // no title until the thread's first ordinary message, web_chat_threads.py).
 const NEW_CHAT_TITLE = "New Chat";
-// The hidden sentence (chat.html) each thread row points to: the row has a menu.
+// The hidden sentences (chat.html) each thread row points to: ordinary rows vs saved Ask rows (F13).
 const THREAD_ROW_MENU_HINT_ID = "thread-row-menu-hint";
+const THREAD_ROW_SAVED_ASK_HINT_ID = "thread-row-saved-ask-hint";
+const THREAD_ROW_SAVED_ASK_READONLY_HINT_ID = "thread-row-saved-ask-readonly-hint";
 const attention = createChatAttention({
   browser: window, document, lifecycle,
   isChatView: !new URLSearchParams(window.location.search).has("view"),
@@ -1240,6 +1257,9 @@ function renderSavedThreadState() {
     }
     var preparingChat = Boolean(shellState.chatSubmission && shellState.chatSubmission.isPreparing());
     var locked = saved || preparingChat;
+    var formHeldFocus = Boolean(
+      saved && document.activeElement && typeof form.contains === "function" && form.contains(document.activeElement)
+    );
     form.classList.toggle("is-read-only", saved);
     form.querySelectorAll("input, textarea, button").forEach(function (control) {
       if (control === shellState.separateRequest) {
@@ -1254,6 +1274,9 @@ function renderSavedThreadState() {
     }
     if (saved && shellState.pendingAttachments && shellState.pendingAttachments.length) {
       clearPendingAttachments();
+    }
+    if (formHeldFocus) {
+      focusMessageBox();
     }
   }
 
@@ -2365,9 +2388,19 @@ function threadRow(thread, options) {
     button.className = "thread-button";
     if (thread.id === sharedState.activeThreadId) button.setAttribute("aria-current", "true");
     // The menu is the only way to rename or delete; Enter opens the chat, so
-    // no aria-haspopup (review F9).
-    button.setAttribute("aria-keyshortcuts", "Shift+F10 ContextMenu");
-    button.setAttribute("aria-describedby", THREAD_ROW_MENU_HINT_ID);
+    // no aria-haspopup (review F9). Saved Ask threads are read-only and advertise
+    // only 'Open saved page' when a saved page URL is available (F13).
+    if (isSavedAskThread(thread)) {
+      if (safeSavedKnowledgeUrl(thread.savedKnowledgeUrl)) {
+        button.setAttribute("aria-keyshortcuts", "Shift+F10 ContextMenu");
+        button.setAttribute("aria-describedby", THREAD_ROW_SAVED_ASK_HINT_ID);
+      } else {
+        button.setAttribute("aria-describedby", THREAD_ROW_SAVED_ASK_READONLY_HINT_ID);
+      }
+    } else {
+      button.setAttribute("aria-keyshortcuts", "Shift+F10 ContextMenu");
+      button.setAttribute("aria-describedby", THREAD_ROW_MENU_HINT_ID);
+    }
     var titleLine = uiElement("span", "thread-line thread-title-line");
     var titleText = fullThreadTitle(thread);
     titleLine.appendChild(renderThreadMonogram(document, titleText, thread.sessionKey || thread.id));
@@ -3330,12 +3363,18 @@ function createMessageBubble(message, thread) {
     renderAttachmentList(bubble, message.attachments);
     var delivery = thread.pendingDeliveries.get(message.clientRequestId);
     if (delivery && delivery.error) {
-      var failure = uiElement("div", "message-delivery-status is-error", delivery.error + " ");
-      failure.setAttribute("role", "status");
-      var retry = uiElement("button", "button secondary small", "Retry");
-      retry.type = "button";
-      lifecycle.listen(retry, "click", delivery.retry);
-      failure.appendChild(retry);
+      var failure = uiElement(
+        "div",
+        "message-delivery-status is-error",
+        delivery.error + (delivery.nonRetryable ? "" : " ")
+      );
+      failure.setAttribute("role", delivery.nonRetryable ? "alert" : "status");
+      if (!delivery.nonRetryable) {
+        var retry = uiElement("button", "button secondary small", "Retry");
+        retry.type = "button";
+        lifecycle.listen(retry, "click", delivery.retry);
+        failure.appendChild(retry);
+      }
       bubble.appendChild(failure);
     } else if (message.localDeliveryState === "not_delivered") {
       var deliveryStatus = uiElement("p", "message-delivery-status is-error");
@@ -4119,10 +4158,12 @@ function sendMessage(content, options) {
           if (response.status === 409 && payload.code === "thread_saved") {
             applySavedAskState(thread, payload.saved_knowledge_page, payload.saved_knowledge_url);
             fetchSessions({ fresh: true });
-            throw new Error(
+            var lockedErr = new Error(
               sendErrorText
                 || "This conversation was saved to your Knowledge Base. Start a new conversation to keep going."
             );
+            lockedErr.nonRetryable = true;
+            throw lockedErr;
           }
           throw new Error(sendErrorText || response.statusText || "Message failed.");
         }
@@ -4196,6 +4237,7 @@ function sendMessage(content, options) {
       // still-unaccepted request can fail, never another message in the chat.
       if (thread.pendingDeliveries.get(clientRequestId) === delivery) {
         delivery.error = error.message || "Message failed.";
+        delivery.nonRetryable = Boolean(error && error.nonRetryable);
       }
       thread.updatedAt = Date.now();
       saveThreads();

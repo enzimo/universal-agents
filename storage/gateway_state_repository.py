@@ -1808,6 +1808,7 @@ class _RelationalGatewayStateRepository:
                     session_key TEXT NOT NULL,
                     conversation_id TEXT,
                     owner_canonical_user_id TEXT,
+                    origin_session_key TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
@@ -1815,6 +1816,10 @@ class _RelationalGatewayStateRepository:
             )
             ensure_column(
                 conn, "gateway_scheduled_targets", "owner_canonical_user_id", "TEXT",
+                logger=self._logger,
+            )
+            ensure_column(
+                conn, "gateway_scheduled_targets", "origin_session_key", "TEXT",
                 logger=self._logger,
             )
             conn.execute(
@@ -3402,7 +3407,9 @@ class _RelationalGatewayStateRepository:
                 cursor = conn.execute(
                     f"""
                     UPDATE gateway_scheduled_targets
-                    SET session_key = {bind}, updated_at = {bind}
+                    SET session_key = {bind},
+                        origin_session_key = COALESCE(origin_session_key, session_key),
+                        updated_at = {bind}
                     WHERE session_key = {bind}
                     """,
                     (to_session_key, now, from_session_key),
@@ -4909,7 +4916,7 @@ class _RelationalGatewayStateRepository:
         with self._connect() as conn:
             row = conn.execute(
                 f"""
-                SELECT scheduled_job_id, session_key, conversation_id, created_at, updated_at, owner_canonical_user_id
+                SELECT scheduled_job_id, session_key, conversation_id, created_at, updated_at, owner_canonical_user_id, origin_session_key
                 FROM gateway_scheduled_targets
                 WHERE scheduled_job_id = {self._dialect.bind}
                 """,
@@ -4925,7 +4932,7 @@ class _RelationalGatewayStateRepository:
         with self._connect() as conn:
             row = conn.execute(
                 f"""
-                SELECT scheduled_job_id, session_key, conversation_id, created_at, updated_at, owner_canonical_user_id
+                SELECT scheduled_job_id, session_key, conversation_id, created_at, updated_at, owner_canonical_user_id, origin_session_key
                 FROM gateway_scheduled_targets
                 WHERE conversation_id = {self._dialect.bind}
                 ORDER BY updated_at DESC
@@ -4943,7 +4950,7 @@ class _RelationalGatewayStateRepository:
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT scheduled_job_id, session_key, conversation_id, created_at, updated_at, owner_canonical_user_id
+                SELECT scheduled_job_id, session_key, conversation_id, created_at, updated_at, owner_canonical_user_id, origin_session_key
                 FROM gateway_scheduled_targets
                 ORDER BY updated_at DESC
                 LIMIT {self._dialect.bind}
@@ -4980,7 +4987,7 @@ class _RelationalGatewayStateRepository:
             )
             return existing
 
-        created_at = utc_now_iso()
+        created_at = request.created_at_utc or utc_now_iso()
         with _RepositoryTransaction(self) as transaction:
             existing = self.get_transcript_message_by_idempotency_key(
                 request.idempotency_key
@@ -4997,9 +5004,9 @@ class _RelationalGatewayStateRepository:
                 return existing
             with self._connect() as conn:
                 bind = self._dialect.bind
-                if self._dialect is POSTGRES and request.role == TRANSCRIPT_ROLE_USER:
+                if self._dialect is POSTGRES:
                     # Lock the session row FIRST (matching lock_saved_ask_session's lock order)
-                    # so concurrent locking and message acceptance serialize without deadlock.
+                    # so concurrent locking and any transcript append serialize without deadlock.
                     locked_row = conn.execute(
                         f"SELECT saved_knowledge_page FROM gateway_sessions WHERE session_key = {bind} FOR UPDATE",
                         (request.session_key,),
@@ -5021,7 +5028,7 @@ class _RelationalGatewayStateRepository:
                 ).fetchone()
                 if stream_row is None:
                     raise RuntimeError("Gateway transcript stream metadata is missing.")
-                if self._dialect is not POSTGRES and request.role == TRANSCRIPT_ROLE_USER:
+                if self._dialect is not POSTGRES:
                     # SQLite now holds the write lock; check saved_knowledge_page against committed state.
                     # Raising here rolls back the entire transaction (including the stream bump).
                     locked_row = conn.execute(

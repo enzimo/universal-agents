@@ -7099,23 +7099,32 @@ owner-only, CSRF-protected, serialized per owner).
   the validated leading `ask_conversation:` YAML block (`started_at`,
   `ended_at`, `message_count`, `thread_id`, `conversation_id`, `thread_name`,
   optional `last_page`, `pages`, `proposals`, `part`/`part_count`/`previous_part`/`next_part`)
-  and `is_saved_ask_conversation_body` (which catches malformed leading
-  `ask_conversation:` blocks as well as valid ones). Links inside
+  and one canonical saved-page definition used everywhere (`is_saved_ask_conversation_page`:
+  `personal` space + strictly valid `ask_conversation:` block + matching reserved tag
+  `ask-conversation` on single-part/Part 1 or `ask-conversation-part` on parts 2+).
+  Pre-upgrade pages that carry only a raw `ask_conversation:` key or only the reserved
+  tag stay ordinary, editable (keeping their existing tag or unchanged front matter),
+  included in the personal-text overlap check, excluded from Ask History and Wiki Health
+  exclusions, and never deleted by person removal or history clean-up. The broad detector
+  `is_saved_ask_conversation_body` is used only to refuse new ordinary writes that try to
+  add or alter `ask_conversation:` front matter. To keep front matter bounded, saved
+  metadata keeps up to the first 20 asked-from pages and first 10 proposals and trims
+  further if needed to stay within the 2,048-byte block limit, recording omitted counts
+  (`pages_omitted`, `proposals_omitted`, shown as `+N more` in the reader). Links inside
   `ask_conversation:` remain counted by `knowledge_base.text.written_links` and
   `link_targets`. `KnowledgeService.save_ask_conversation` is the only write
   path that accepts an `ask_conversation:` block—requiring an `ActorKind.PERSON`
-  actor in their own `personal` space, validating the block, `ask-conversation`
-  (or `ask-conversation-part` on parts 2+) tag, size limits, and
-  `SensitiveContentRules`, and making retries idempotent on the deterministic
-  slug (`ask-<yyyymmdd-hhmm>-<10-hex session hash>`, with
-  `-part-<N>` suffixes for Parts 2+). `KnowledgeService` refuses `write`, `add_note`,
+  actor in their own `personal` space, validating the block, reserved tag, size limits,
+  and `SensitiveContentRules`, archiving any superseded trailing continuation parts
+  before committing Part 1's idempotency receipt (`command_outcome`), and making retries
+  idempotent on the deterministic slug (`ask-<yyyymmdd-hhmm>-<10-hex session hash>`,
+  with `-part-<N>` suffixes for Parts 2+). `KnowledgeService` refuses `write`, `add_note`,
   `revert`, `merge` (source or target), `publish_contribution`, `freeze`, and
   `unfreeze` on saved Ask pages for both people and agents with
   `CODE_NOT_ALLOWED` (`not_allowed`) and plain messages, while allowing
   `archive` and status-only `restore` (without opening the editor) and keeping
   the pages searchable and readable by the person and agents working for them.
-  Wiki Health excludes saved Ask conversation pages (`ask-conversation` /
-  `ask-conversation-part` or `ask_conversation:` front matter) from broken-link,
+  Wiki Health excludes genuine saved Ask conversation pages from broken-link,
   orphan, stale, open-note, and frozen-page findings.
 - **Trusted save pipeline and locked threads:** `assistant_gateway/application/ask_conversation_pages.py`
   builds saved pages strictly from the stored gateway transcript (never
@@ -7125,43 +7134,63 @@ owner-only, CSRF-protected, serialized per owner).
   every part via Protocol 1.5 `knowledge.save_ask_conversation` before locking
   the session (`lock_saved_ask_session`, refusing while a request is running, a
   delivery is pending, or a newer transcript message arrived after the saved
-  sequence). A save
-  failure leaves the thread unlocked and usable; a retry reuses the same
+  sequence; if the lock is refused after pages were already persisted, the
+  refusal tells the person a saved copy was kept and will be updated on retry).
+  A save failure leaves the thread unlocked and usable; a retry reuses the same
   deterministic slugs without duplicating pages; an empty conversation skips
-  saving and starts fresh. `GET /api/web-chat/knowledge/ask-history` returns the
-  person's newest 25 active saved Ask conversation pages in one `knowledge.list`
-  request using its optional `ask_conversation` summary.
+  saving and starts fresh (and a missing `session_key` still finds and saves an
+  archived unlocked Ask thread instead of reopening it).
+  `GET /api/web-chat/knowledge/ask-history` returns the person's newest 25
+  active saved Ask conversation pages sorted by conversation end time
+  (`ended_at`, not page `updated_at_utc`, so restoring an archived saved page
+  keeps its chronological place) using `knowledge.list`'s validated
+  `ask_conversation` summary.
 - **Gateway persistence upgrades and team transfer:** `storage/gateway_state_repository.py`
   adds nullable `knowledge_view_summary_json` on `gateway_transcript_messages`
   (display-only summary of each sent `knowledge_view`—never `selection.text`—so
-  Ask's **Sent with** notes survive page reload) and nullable
-  `saved_knowledge_page` on `gateway_sessions` in `CREATE TABLE` and via
-  forward-only `storage.table_columns.ensure_column` on both SQLite and
-  PostgreSQL. Locked threads refuse new messages (Web Chat and Ask),
+  Ask's **Sent with** notes survive page reload), nullable `saved_knowledge_page`
+  on `gateway_sessions`, and nullable `origin_session_key` on
+  `gateway_scheduled_targets` in `CREATE TABLE` and via forward-only
+  `storage.table_columns.ensure_column` on both SQLite and PostgreSQL.
+  `append_transcript_message` enforces the `saved_knowledge_page IS NOT NULL`
+  lock check for every transcript role (`user`, `assistant`, and `system`), and
+  `GatewayTranscriptService` redirects any late or concurrent non-user reply or
+  delivery (interactive replies, slash-command replies, or async notifications)
+  away from a locked thread onto the owner's fresh unlocked Ask thread rather
+  than dropping it or mutating the locked thread. Locking moves
+  `gateway_scheduled_targets` onto the person's fresh unlocked Ask thread in the
+  same transaction while recording `origin_session_key` (preserved across
+  chained locks), so Protocol 1 worker (`scheduled_targets_only=True`),
+  TeamLead, and fixed-reminder deliveries carrying the original `delivery_ref`
+  keep resolving to the fresh thread even after history clean-up deletes the
+  emptied locked session. Locked threads refuse new messages (Web Chat and Ask),
   unarchiving, renaming, pinning, snoozing, and dismissing, and appear in Web
   Chat's collapsible **Archived** section with a link to their saved page.
   Gateway transcripts do not travel in team transfer; the `schedules` section
   (`team_transfer/schedules.py`) carries the sessions that schedules and current
-  chats use and never exports a locked saved Ask thread (locking moves
-  `gateway_scheduled_targets` onto the person's fresh unlocked Ask thread in the
-  same transaction, and export skips locked Ask threads while redirecting any
-  remaining schedule target or `delivery_ref` to the unlocked Ask thread); saved
-  Ask knowledge pages travel normally in the `knowledge` section
-  (`team_transfer/knowledge.py`) because their `ask_conversation:` block lives
-  in `body`.
+  chats use and never exports a locked saved Ask thread (export skips locked Ask
+  threads while redirecting any remaining schedule target or `delivery_ref` to
+  the unlocked Ask thread); saved Ask knowledge pages travel normally in the
+  `knowledge` section (`team_transfer/knowledge.py`) because their
+  `ask_conversation:` block lives in `body`.
 - **Narrow permanent deletion (history clean-up and person removal):**
   `KnowledgeService.permanently_delete_saved_ask_pages` (never exposed as an
   agent tool or wire command) runs inside one knowledge write transaction,
   verifying every requested `page_id` belongs to the team, `personal` space,
-  and owner and carries `ask_conversation:`, and deleting rows across pages,
+  and owner and satisfies `is_saved_ask_conversation_page`, and deleting rows across pages,
   revisions, notes, links, redirects, write events, milestone notices, and the
   search index triggers. TeamLead's history clean-up (`custom_agents/history_cleanup.py`,
   `storage/history_cleanup_repository.py`) stages matching saved Ask pages by
   opaque `SavedAskPageSelectionV1` ids (omitting empty `saved_ask_pages` from
   `HistoryCleanupPlanV1` serialization so clean-ups staged on 0.10.0 keep their
-  digest across upgrade), shows titles only before the person decides,
-  re-verifies the selection before applying, and journals deletion counts (falling
-  back to the plan's page count on crash recovery between deletion and journaling).
+  digest across upgrade): for age-based clean-ups (`older_than`), every saved
+  Ask page whose conversation **started** before the cut-off (any overlap with
+  deleted messages) is selected and permanently deleted so no read-only copy of
+  deleted messages survives, while conversations that started on or after the
+  cut-off are kept. The review card lists those pages by title before the person
+  decides, re-verifies the selection before applying, and journals deletion
+  counts (falling back to the plan's page count on crash recovery between
+  deletion and journaling).
   Person removal (`/user remove`, `custom_agents/person_departure_runtime.py`)
   permanently deletes all of the removed person's saved Ask pages before holding
   their remaining personal pages, skips holding on failure so upkeep retries,

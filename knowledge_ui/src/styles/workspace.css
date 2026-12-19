@@ -3155,6 +3155,18 @@ a {
    Ask History Panel & Saved Ask Conversation Reader Banner / Metadata Panel
    ============================================================================ */
 
+.kb-ask-banners {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px 0;
+}
+
+.kb-ask-banners .kb-banner {
+  margin: 0;
+}
+
 .kb-ask-history {
   flex: 1;
   min-height: 0;
@@ -3172,9 +3184,13 @@ a {
   gap: 8px;
 }
 
-.kb-ask-history-head strong {
+.kb-ask-history-head strong,
+.kb-ask-history-heading {
   display: block;
+  margin: 0;
   font-size: 0.85rem;
+  font-weight: 700;
+  line-height: 1.3;
 }
 
 .kb-ask-history-head small {

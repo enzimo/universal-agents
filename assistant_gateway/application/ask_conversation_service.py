@@ -57,9 +57,14 @@ from visual_language.ask_conversation import ASK_CONVERSATION_TAG
 LOGGER = logging.getLogger(__name__)
 
 ASK_HISTORY_LIMIT = 25
+_ASK_HISTORY_PAGE_SIZE = 50
+_ASK_HISTORY_MAX_SCAN_PAGES = 20
 _MAX_SEQUENCE_ADVANCE_ATTEMPTS = 3
 
 REQUEST_OPEN_TEXT = "Wait for the current reply to finish before starting a new conversation."
+SAVED_COPY_KEPT_SUFFIX = (
+    " A saved copy of the conversation so far was kept and will be updated when you try again."
+)
 DELIVERY_PENDING_TEXT = (
     "A scheduled message for this conversation is waiting for quiet hours to end. "
     "You can start a new conversation after it arrives."
@@ -67,7 +72,8 @@ DELIVERY_PENDING_TEXT = (
 NOT_ASK_THREAD_TEXT = "Only Knowledge Ask conversations can be saved here."
 THREAD_NOT_FOUND_TEXT = "Thread not found."
 CONVERSATION_CHANGED_TEXT = (
-    "New messages arrived while saving this conversation. Wait until it is quiet and try again."
+    "New messages arrived while saving this conversation."
+    + SAVED_COPY_KEPT_SUFFIX
 )
 SENSITIVE_UNRECOVERABLE_TEXT = (
     "This conversation could not be saved because the knowledge base refused part of it as "
@@ -299,22 +305,74 @@ class GatewayAskConversationService:
         event_cursor = self._application.transcripts.snapshot_cursor()
         return result, event_cursor
 
-    async def list_ask_history(self, context: GatewayRouteContextV1) -> AskHistoryResult:
-        """List the person's newest 25 saved Ask conversations (Part 1 / single-part pages only)."""
+    def _create_fresh_ask_thread_sync(
+        self, owner: str, display_name: str | None
+    ) -> tuple[KnowledgeAskSessionResult, str]:
+        try:
+            result = self._application.sessions.find_or_create_knowledge_ask_session(
+                owner_canonical_user_id=owner,
+                display_name=display_name,
+                allow_reopen_archived=False,
+            )
+        except TypeError:
+            result = self._application.sessions.find_or_create_knowledge_ask_session(
+                owner_canonical_user_id=owner,
+                display_name=display_name,
+            )
+        event_cursor = self._application.transcripts.snapshot_cursor()
+        return result, event_cursor
 
-        result = await self._application.knowledge.run(
-            context,
-            KnowledgeCommandPayload(
-                action=KnowledgeCommandAction.LIST,
-                space="personal",
-                status="active",
-                tag=ASK_CONVERSATION_TAG,
-                offset=0,
-                limit=ASK_HISTORY_LIMIT,
-            ),
+    @staticmethod
+    def _history_sort_key(item: AskHistoryItem) -> tuple[float, float, str]:
+        def _ts(raw: str | None) -> float:
+            text = str(raw or "").strip()
+            if not text:
+                return 0.0
+            try:
+                normalized = text[:-1] + "+00:00" if text.endswith("Z") else text
+                parsed = datetime.fromisoformat(normalized)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                return parsed.timestamp()
+            except ValueError:
+                return 0.0
+
+        return (_ts(item.ended_at or item.updated_at_utc), _ts(item.updated_at_utc), item.page)
+
+    async def list_ask_history(self, context: GatewayRouteContextV1) -> AskHistoryResult:
+        """List the person's newest 25 saved Ask conversations sorted by conversation end time (F10, F20)."""
+
+        collected: list[AskHistoryItem] = []
+        seen_slugs: set[str] = set()
+        offset = 0
+        for _ in range(_ASK_HISTORY_MAX_SCAN_PAGES):
+            result = await self._application.knowledge.run(
+                context,
+                KnowledgeCommandPayload(
+                    action=KnowledgeCommandAction.LIST,
+                    space="personal",
+                    status="active",
+                    tag=ASK_CONVERSATION_TAG,
+                    offset=offset,
+                    limit=_ASK_HISTORY_PAGE_SIZE,
+                ),
+            )
+            if not result.pages:
+                break
+            for page in result.pages:
+                # Only genuine saved Ask pages carry a validated ask_conversation summary (F20).
+                if page.ask_conversation is None or page.page in seen_slugs:
+                    continue
+                seen_slugs.add(page.page)
+                collected.append(_history_item_from_summary(page))
+            offset += len(result.pages)
+            if offset >= int(result.total) or len(result.pages) < _ASK_HISTORY_PAGE_SIZE:
+                break
+        collected.sort(key=self._history_sort_key, reverse=True)
+        return AskHistoryResult(
+            items=tuple(collected[:ASK_HISTORY_LIMIT]),
+            total=len(collected),
         )
-        items = tuple(_history_item_from_summary(page) for page in result.pages[:ASK_HISTORY_LIMIT])
-        return AskHistoryResult(items=items, total=int(result.total))
 
     async def start_new_ask_conversation(
         self,
@@ -364,7 +422,7 @@ class GatewayAskConversationService:
                     status=404,
                 )
             fresh, cursor = await asyncio.to_thread(
-                self._ensure_ask_thread_sync, owner, display_name
+                self._create_fresh_ask_thread_sync, owner, display_name
             )
             return AskConversationSaveResult(
                 saved=False,
@@ -449,18 +507,20 @@ class GatewayAskConversationService:
         reason: str,
         *,
         available_after: str | None = None,
+        saved_copy_kept: bool = False,
     ) -> AskConversationSaveRefused:
+        suffix = SAVED_COPY_KEPT_SUFFIX if saved_copy_kept else ""
         if reason == "delivery_pending":
             return AskConversationSaveRefused(
                 code="delivery_pending",
-                message=cls._format_delivery_pending_message(available_after),
+                message=cls._format_delivery_pending_message(available_after) + suffix,
                 status=409,
                 reason_code="delivery_pending",
                 available_after=available_after,
             )
         return AskConversationSaveRefused(
             code="request_open",
-            message=REQUEST_OPEN_TEXT,
+            message=REQUEST_OPEN_TEXT + suffix,
             status=409,
             reason_code="request_open",
         )
@@ -481,7 +541,7 @@ class GatewayAskConversationService:
         fresh_session = lock_result.fresh_session
         if fresh_session is None:
             fresh, cursor = await asyncio.to_thread(
-                self._ensure_ask_thread_sync, owner, display_name
+                self._create_fresh_ask_thread_sync, owner, display_name
             )
             fresh_session = fresh.session
         already_locked = lock_result.outcome is WebSavedAskSessionLockOutcome.ALREADY_LOCKED
@@ -533,11 +593,16 @@ class GatewayAskConversationService:
         outcome: WebSavedAskSessionLockOutcome,
         *,
         available_after: str | None = None,
+        saved_copy_kept: bool = False,
     ) -> AskConversationSaveRefused:
         if outcome is WebSavedAskSessionLockOutcome.REQUEST_OPEN:
-            return self._busy_refusal("request_open")
+            return self._busy_refusal("request_open", saved_copy_kept=saved_copy_kept)
         if outcome is WebSavedAskSessionLockOutcome.DELIVERY_PENDING:
-            return self._busy_refusal("delivery_pending", available_after=available_after)
+            return self._busy_refusal(
+                "delivery_pending",
+                available_after=available_after,
+                saved_copy_kept=saved_copy_kept,
+            )
         return AskConversationSaveRefused(
             code="not_found",
             message=THREAD_NOT_FOUND_TEXT,
@@ -584,6 +649,23 @@ class GatewayAskConversationService:
             if isinstance(built_or_refused, AskConversationSaveRefused):
                 return built_or_refused
             if built_or_refused is None:
+                if session.status != "active":
+                    fresh, cursor = await asyncio.to_thread(
+                        self._create_fresh_ask_thread_sync, owner, display_name
+                    )
+                    return AskConversationSaveResult(
+                        saved=False,
+                        already_saved=False,
+                        saved_page=None,
+                        saved_page_slug=None,
+                        saved_page_url=None,
+                        previous_session_key=None,
+                        part_count=0,
+                        message_count=0,
+                        redacted_count=0,
+                        session=fresh.session,
+                        event_cursor=cursor,
+                    )
                 return await self._empty_conversation_result(session)
             built = built_or_refused
             lock_result = await asyncio.to_thread(
@@ -620,6 +702,7 @@ class GatewayAskConversationService:
             return self._lock_refusal(
                 lock_result.outcome,
                 available_after=lock_result.delivery_available_after,
+                saved_copy_kept=True,
             )
 
         LOGGER.warning(

@@ -525,3 +525,272 @@ test("AskWindow New conversation, History list, busy disable, refusal preservati
     await vite.close();
   }
 });
+
+test("F4/F5/F11/F12/F16: AskWindow SSE save isolation, network-drop thread_saved recovery, banner placement, focus & History ARIA", async () => {
+  const { createKnowledgeApiClient } = await import("../src/api/session.mjs");
+  const { createRoot } = await import("react-dom/client");
+  const { vite, AskWindow } = await loadUiComponents();
+  const env = installJsdomGlobals();
+  const doc = env.dom.window.document;
+  const host = doc.createElement("div");
+  doc.body.appendChild(host);
+  const root = createRoot(host);
+
+  try {
+    // 1. F4: session.mjs subscribeAskEvents returns early on onThreadSaved without calling onPage with old messages.
+    let eventSourceInstance = null;
+    class FakeEventSource {
+      constructor(url) {
+        this.url = url;
+        eventSourceInstance = this;
+      }
+      addEventListener() {}
+      close() {
+        this.closed = true;
+      }
+    }
+    const fetchStub = async url => {
+      const u = String(url);
+      if (u.includes("/api/web-chat/knowledge/ask-thread")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([["content-type", "application/json"]]),
+          text: async () => JSON.stringify({ session: { session_key: "ask-1" }, event_cursor: "cur-1" }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([["content-type", "application/json"]]),
+        text: async () => JSON.stringify({}),
+      };
+    };
+    const sseClient = createKnowledgeApiClient({
+      fetchImpl: fetchStub,
+      eventSourceFactory: url => new FakeEventSource(url),
+    });
+    await sseClient.findAskSessionKey();
+    assert.equal(sseClient.getAskSessionKey(), "ask-1");
+
+    const sseSavedEvents = [];
+    const ssePagePayloads = [];
+    sseClient.subscribeAskEvents({
+      afterCursor: "cur-1",
+      onThreadSaved: info => sseSavedEvents.push(info),
+      onPage: payload => ssePagePayloads.push(payload),
+    });
+    eventSourceInstance.onmessage({
+      data: JSON.stringify({
+        status: "ok",
+        saved_ask_sessions: [
+          { session_key: "ask-1", saved_knowledge_page: "personal/ask-saved-1" },
+        ],
+        messages: [
+          { message_id: "m-old", session_key: "ask-1", role: "assistant", content: "LEAKED_OLD_ASK_REPLY" },
+          { message_id: "m-other", session_key: "webchat-99", role: "assistant", content: "LEAKED_UNRELATED_WEBCHAT" },
+        ],
+      }),
+    });
+    assert.equal(sseSavedEvents.length, 1);
+    assert.equal(sseSavedEvents[0].sessionKey, "ask-1");
+    assert.equal(ssePagePayloads.length, 0, "F4: onPage must NOT run on the stream page that triggered onThreadSaved");
+
+    // 2. F5, F11, F12, F16 on AskWindow.
+    let activeKey = "ask-1";
+    let failNewConv = true;
+    let resolveHistory = null;
+    const apiClient = {
+      getAskSessionKey: () => activeKey,
+      findAskSessionKey: async () => ({ sessionKey: activeKey, eventCursor: "cur-1" }),
+      ensureAskSessionKey: async () => ({ sessionKey: activeKey, eventCursor: "cur-1" }),
+      getAskMessages: async () => {
+        // Simulate Tab A having saved ask-1 -> ask-2 during a dropped POST /chat.
+        activeKey = "ask-2";
+        return {
+          status: "ok",
+          thread_saved: true,
+          saved_knowledge_page: "personal/ask-20261218-1000-tab-a",
+          event_cursor: "cur-2",
+          messages: [
+            {
+              message_id: "m-fresh-a",
+              session_key: "ask-2",
+              session_sequence: 1,
+              role: "user",
+              content: "Fresh message from Tab A",
+            },
+          ],
+        };
+      },
+      getAskLiveProgress: async () => ({ active: false, steps: [] }),
+      subscribeAskEvents: () => ({ close() {} }),
+      listContributions: async () => ({ contributions: [] }),
+      sendAskMessage: async () => {
+        const err = new Error("504 Gateway Timeout");
+        err.status = 504;
+        throw err;
+      },
+      startNewAskConversation: async () => {
+        if (failNewConv) {
+          failNewConv = false;
+          const err = new Error("Save refused");
+          err.status = 409;
+          throw err;
+        }
+        activeKey = "ask-3";
+        return {
+          saved: true,
+          alreadySaved: false,
+          savedPage: "personal/ask-20261218-1100-saved-3",
+          savedPageSlug: "ask-20261218-1100-saved-3",
+          sessionKey: "ask-3",
+          partCount: 1,
+          messageCount: 2,
+          redactedCount: 0,
+          eventCursor: "cur-3",
+        };
+      },
+      listAskHistory: () =>
+        new Promise(resolve => {
+          resolveHistory = resolve;
+        }),
+    };
+
+    const page = { space: "team", page: "guide", title: "Guide", revision: 1 };
+    const opened = [];
+
+    await act(async () => {
+      root.render(
+        React.createElement(AskWindow, {
+          apiClient,
+          mode: "open",
+          docked: false,
+          page,
+          activeArticleRead: true,
+          onOpenPage: (space, slug) => opened.push(`${space}/${slug}`),
+        }),
+      );
+    });
+
+    // F12: New conversation failure renders in .kb-ask-banners ABOVE .kb-ask-log, not inside .kb-ask-log.
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-new-conversation-btn"]').click();
+    });
+    const errorEl = doc.querySelector('[data-testid="ask-error"]');
+    assert.ok(errorEl, "F12: error banner should be rendered");
+    assert.ok(
+      errorEl.closest('[data-testid="ask-banners"]'),
+      "F12: error banner must render in the non-scrolling banner slot above .kb-ask-log",
+    );
+    assert.equal(
+      errorEl.closest(".kb-ask-log"),
+      null,
+      "F12: error banner must NOT render inside scrolling .kb-ask-log",
+    );
+    // F11: refusal returns focus to New conversation button (not document.body).
+    assert.equal(
+      doc.activeElement,
+      doc.querySelector('[data-testid="ask-new-conversation-btn"]'),
+      "F11: focus must return to New conversation button on refusal",
+    );
+
+    // F11: success focuses composer input.
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-new-conversation-btn"]').click();
+    });
+    assert.equal(
+      doc.activeElement,
+      doc.querySelector('[data-testid="ask-input"]'),
+      "F11: focus must move to ask-input after New conversation succeeds",
+    );
+
+    // F5: 504 network drop recovers when history.thread_saved is true, resets to ask-2, keeps draft, shows notice.
+    await act(async () => {
+      setReactTextareaValue(doc.querySelector('[data-testid="ask-input"]'), "Dropped question text");
+    });
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-send-btn"]').click();
+    });
+    assert.equal(
+      doc.querySelector('[data-testid="ask-input"]').value,
+      "Dropped question text",
+      "F5: unsent question must be restored into draft when thread was saved in another tab",
+    );
+    assert.match(
+      doc.querySelector('[data-testid="ask-saved-notice"]').textContent,
+      /previous Ask conversation was saved/i,
+    );
+    assert.equal(doc.querySelector('[data-testid="ask-error"]'), null);
+    assert.match(doc.querySelector(".kb-ask-log").textContent, /Fresh message from Tab A/);
+
+    // F16: History button uses aria-expanded + aria-controls (NO aria-pressed), heading h2, labelled ul, status loading.
+    const historyBtn = doc.querySelector('[data-testid="ask-history-btn"]');
+    assert.equal(historyBtn.getAttribute("aria-pressed"), null, "F16: ask-history-btn must not have aria-pressed");
+    assert.equal(historyBtn.getAttribute("aria-controls"), "kb-ask-history-panel");
+    assert.equal(historyBtn.getAttribute("aria-expanded"), "false");
+
+    await act(async () => {
+      historyBtn.click();
+    });
+    assert.equal(historyBtn.getAttribute("aria-expanded"), "true");
+    const panel = doc.querySelector("#kb-ask-history-panel");
+    assert.ok(panel);
+    const heading = panel.querySelector("h2#kb-ask-history-heading");
+    assert.ok(heading, "F16: History panel must use an <h2> heading");
+    const loadingEl = panel.querySelector('[role="status"][aria-live="polite"]');
+    assert.ok(loadingEl, "F16: Loading indicator must have role='status' aria-live='polite'");
+
+    await act(async () => {
+      resolveHistory({
+        total: 1,
+        items: [
+          {
+            space: "personal",
+            page: "ask-20261218-1000-tab-a",
+            title: "Saved history entry",
+            ended_at: "2026-12-18T10:00:00Z",
+            message_count: 2,
+          },
+        ],
+      });
+    });
+    const listEl = doc.querySelector('[data-testid="ask-history-list"]');
+    assert.equal(listEl.getAttribute("aria-labelledby"), "kb-ask-history-heading");
+
+    // F11: Back button returns focus to History button.
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-history-close-btn"]').click();
+    });
+    assert.equal(doc.querySelector('[data-testid="ask-history-panel"]'), null);
+    assert.equal(
+      doc.activeElement,
+      doc.querySelector('[data-testid="ask-history-btn"]'),
+      "F11: closing History via Back must return focus to ask-history-btn",
+    );
+
+    // F11: Escape while History is open closes History and returns focus to History button.
+    apiClient.listAskHistory = async () => ({ total: 0, items: [] });
+    await act(async () => {
+      doc.querySelector('[data-testid="ask-history-btn"]').click();
+    });
+    assert.ok(doc.querySelector('[data-testid="ask-history-panel"]'));
+    await act(async () => {
+      doc
+        .querySelector('[data-testid="ask-window"]')
+        .dispatchEvent(new env.dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    assert.equal(doc.querySelector('[data-testid="ask-history-panel"]'), null);
+    assert.equal(
+      doc.activeElement,
+      doc.querySelector('[data-testid="ask-history-btn"]'),
+      "F11: Escape in History must close History first and return focus to ask-history-btn",
+    );
+  } finally {
+    await act(async () => {
+      root.unmount();
+    });
+    env.cleanup();
+    await vite.close();
+  }
+});

@@ -233,6 +233,10 @@ export function AskWindow({
   const logRef = useRef(null);
   const inputRef = useRef(null);
   const dragStateRef = useRef(null);
+  const newConvBtnRef = useRef(null);
+  const historyBtnRef = useRef(null);
+  const historyCloseBtnRef = useRef(null);
+  const pendingFocusRef = useRef(null);
   const historyAbortRef = useRef(null);
   const mountedRef = useRef(true);
   const cursorRef = useRef("");
@@ -373,12 +377,14 @@ export function AskWindow({
         messages: [],
         notice,
       });
+      pendingFocusRef.current = "input";
       onSavedConversation?.(res);
       if (historyOpen) {
         loadAskHistory();
       }
     } catch (err) {
       if (!mountedRef.current) return;
+      pendingFocusRef.current = "new-conv";
       setAskError(formatFailureMessage(err, "Could not start a new Ask conversation."));
     } finally {
       if (mountedRef.current) {
@@ -475,6 +481,11 @@ export function AskWindow({
       historyAbortRef.current?.abort();
       return undefined;
     }
+    if (mode === "minimized") {
+      setHistoryOpen(false);
+      historyAbortRef.current?.abort();
+      return undefined;
+    }
     if (!isOpen) return undefined;
     if (historyLoadedRef.current) return undefined;
     let cancelled = false;
@@ -547,16 +558,41 @@ export function AskWindow({
     onSavedConversation,
   ]);
 
-  // Focus composer when opening Ask, and focus the minimized pill when minimizing (F10).
+  // Focus composer when opening Ask, and focus the minimized pill when minimizing (F10, F11).
   useEffect(() => {
     const prev = prevModeRef.current;
     prevModeRef.current = mode;
     if (mode === "open") {
-      inputRef.current?.focus?.();
+      (inputRef.current || historyCloseBtnRef.current)?.focus?.();
     } else if (mode === "minimized" && prev === "open") {
       pillRef.current?.focus?.();
     }
   }, [mode]);
+
+  // Restore focus deterministically after async button actions or History panel transitions (F11).
+  useEffect(() => {
+    if (!isOpen || startingNewConversation) return;
+    const target = pendingFocusRef.current;
+    if (!target) return;
+    pendingFocusRef.current = null;
+    if (target === "input") {
+      inputRef.current?.focus?.();
+    } else if (target === "new-conv") {
+      newConvBtnRef.current?.focus?.();
+    } else if (target === "history-btn") {
+      historyBtnRef.current?.focus?.();
+    } else if (target === "article-title") {
+      const heading =
+        typeof document !== "undefined"
+          ? document.querySelector('[data-testid="article-title"]')
+          : null;
+      if (heading && typeof heading.focus === "function") {
+        heading.focus();
+      } else {
+        historyBtnRef.current?.focus?.();
+      }
+    }
+  }, [isOpen, startingNewConversation, historyOpen]);
 
   // Insert a 'Now looking at <Page>' divider when navigating to another page
   // while the Ask conversation already has messages.
@@ -595,7 +631,7 @@ export function AskWindow({
       const activeKey = askSessionKeyRef.current || apiClient.getAskSessionKey();
       const matching = activeKey
         ? incoming.filter(msg => !msg.session_key || msg.session_key === activeKey)
-        : incoming;
+        : incoming.filter(msg => !msg.session_key);
       if (matching.length === 0) return false;
 
       // F3: compute hasReply strictly from NEW terminal replies (excluding prior
@@ -958,6 +994,35 @@ export function AskWindow({
           if (history?.event_cursor) {
             cursorRef.current = String(history.event_cursor);
           }
+          if (history?.thread_saved) {
+            const savedSlug = extractPersonalPageSlug(history.saved_knowledge_page);
+            const freshMessages = Array.isArray(history.messages) ? history.messages : [];
+            const alreadyAcceptedInFresh = freshMessages.some(
+              msg => String(msg?.client_request_id || "") === clientRequestId,
+            );
+            resetToFreshConversation({
+              nextSessionKey: apiClient.getAskSessionKey() || "",
+              messages: freshMessages,
+              notice: {
+                message: alreadyAcceptedInFresh
+                  ? "Your previous Ask conversation was saved. Your question is continuing in this fresh conversation."
+                  : "Your previous Ask conversation was saved. Your unsent question is back in the input box for this fresh conversation.",
+                savedPageSlug: savedSlug,
+              },
+            });
+            if (!alreadyAcceptedInFresh) {
+              setDraft(prev => (prev ? prev : text));
+            } else if (progressSnap?.active) {
+              setLiveProgress(progressSnap);
+              setExpectingReply(true);
+              setStreamReconnectNonce(n => n + 1);
+            }
+            onSavedConversation?.();
+            if (historyOpen) {
+              loadAskHistory();
+            }
+            return;
+          }
           const historyMessages = Array.isArray(history?.messages) ? history.messages : [];
           const gotReply =
             historyMessages.length > 0 ? applyIncomingMessages(historyMessages) : false;
@@ -1088,6 +1153,15 @@ export function AskWindow({
       data-ask-window=""
       data-ask-docked={docked ? "true" : "false"}
       data-testid="ask-window"
+      onKeyDown={e => {
+        if (e.key === "Escape" && historyOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+          historyAbortRef.current?.abort();
+          pendingFocusRef.current = "history-btn";
+          setHistoryOpen(false);
+        }
+      }}
     >
       <header
         className="kb-ask-header"
@@ -1147,6 +1221,7 @@ export function AskWindow({
         </div>
         <div className="kb-ask-header-bar">
           <button
+            ref={newConvBtnRef}
             type="button"
             className="kb-ask-header-btn"
             disabled={preparingSend || expectingReply || startingNewConversation}
@@ -1157,10 +1232,11 @@ export function AskWindow({
             {startingNewConversation ? "Saving…" : "New conversation"}
           </button>
           <button
+            ref={historyBtnRef}
             type="button"
             className={`kb-ask-header-btn${historyOpen ? " is-active" : ""}`}
-            aria-pressed={historyOpen}
             aria-expanded={historyOpen}
+            aria-controls="kb-ask-history-panel"
             data-testid="ask-history-btn"
             onClick={handleToggleHistory}
           >
@@ -1169,11 +1245,38 @@ export function AskWindow({
         </div>
       </header>
 
+      {askNotice || askError ? (
+        <div className="kb-ask-banners" data-testid="ask-banners">
+          {askNotice ? (
+            <div className="kb-banner kb-banner-ok" role="status" data-testid="ask-saved-notice">
+              <span>{askNotice.message}</span>
+              {askNotice.savedPageSlug ? (
+                <button
+                  type="button"
+                  className="kb-btn kb-btn-sm"
+                  data-testid="ask-open-saved-page-btn"
+                  onClick={() => onOpenPage?.("personal", askNotice.savedPageSlug, null)}
+                >
+                  Open saved page
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+          {askError ? (
+            <div className="kb-banner kb-banner-error" role="alert" data-testid="ask-error">
+              <span>{askError}</span>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       {historyOpen ? (
-        <div className="kb-ask-history" data-testid="ask-history-panel">
+        <div id="kb-ask-history-panel" className="kb-ask-history" data-testid="ask-history-panel">
           <div className="kb-ask-history-head">
             <div>
-              <strong>Saved conversations</strong>
+              <h2 id="kb-ask-history-heading" className="kb-ask-history-heading">
+                Saved conversations
+              </h2>
               <small>
                 {historyTotal > 25
                   ? `Showing newest 25 of ${historyTotal}`
@@ -1181,10 +1284,12 @@ export function AskWindow({
               </small>
             </div>
             <button
+              ref={historyCloseBtnRef}
               type="button"
               className="kb-ask-icon-btn"
               onClick={() => {
                 historyAbortRef.current?.abort();
+                pendingFocusRef.current = "history-btn";
                 setHistoryOpen(false);
               }}
               data-testid="ask-history-close-btn"
@@ -1205,13 +1310,19 @@ export function AskWindow({
             </div>
           ) : null}
           {historyLoading ? (
-            <div className="kb-ask-empty">Loading saved conversations…</div>
+            <div className="kb-ask-empty" role="status" aria-live="polite">
+              Loading saved conversations…
+            </div>
           ) : historyItems.length === 0 ? (
             <div className="kb-ask-empty" data-testid="ask-history-empty">
               No saved Ask conversations yet. Press <strong>New conversation</strong> after a chat to save it as a read-only personal page.
             </div>
           ) : (
-            <ul className="kb-ask-history-list" data-testid="ask-history-list">
+            <ul
+              className="kb-ask-history-list"
+              aria-labelledby="kb-ask-history-heading"
+              data-testid="ask-history-list"
+            >
               {historyItems.map(item => {
                 const whenIso = item.ended_at || item.updated_at_utc || item.started_at || "";
                 const whenLabel = whenIso ? formatLocalTime(whenIso) : "";
@@ -1228,6 +1339,7 @@ export function AskWindow({
                       data-testid="ask-history-item"
                       data-page-slug={item.page}
                       onClick={() => {
+                        pendingFocusRef.current = "article-title";
                         setHistoryOpen(false);
                         onOpenPage?.(item.space || "personal", item.page, null);
                       }}
@@ -1496,28 +1608,6 @@ export function AskWindow({
             )
           ) : null}
         </div>
-
-        {askNotice ? (
-          <div className="kb-banner kb-banner-ok" role="status" data-testid="ask-saved-notice">
-            <span>{askNotice.message}</span>
-            {askNotice.savedPageSlug ? (
-              <button
-                type="button"
-                className="kb-btn kb-btn-sm"
-                data-testid="ask-open-saved-page-btn"
-                onClick={() => onOpenPage?.("personal", askNotice.savedPageSlug, null)}
-              >
-                Open saved page
-              </button>
-            ) : null}
-          </div>
-        ) : null}
-
-        {askError ? (
-          <div className="kb-banner kb-banner-error" role="alert" data-testid="ask-error">
-            <span>{askError}</span>
-          </div>
-        ) : null}
       </div>
 
       <div className="kb-ask-quick" data-testid="ask-quick-actions">

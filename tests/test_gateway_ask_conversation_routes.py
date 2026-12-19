@@ -163,6 +163,7 @@ def _append_msg(
             correlation_id=correlation_id,
             reply_to_message_id=reply_to_message_id,
             knowledge_view_summary=knowledge_view_summary,
+            created_at_utc=created_at_utc,
         )
     )
 
@@ -610,7 +611,10 @@ async def test_new_ask_conversation_refuses_busy_thread_and_handles_save_failure
         )
         stack.pages.run = original_run  # type: ignore[method-assign]
         assert race_resp.status == 409
-        assert (await race_resp.json())["error"]["code"] == "request_open"
+        race_body = await race_resp.json()
+        assert race_body["error"]["code"] == "request_open"
+        # F7: refusal tells the person that a saved copy was kept and will be updated on retry.
+        assert "saved copy" in race_body["error"]["message"].lower()
         assert stack.store.get_session(ask_key).saved_knowledge_page is None
         hits_after_first, total_after_first = _browse_saved(stack)
         assert total_after_first == 1
@@ -1097,10 +1101,19 @@ async def test_ask_history_returns_newest_25_conversations_not_parts(tmp_path: P
         assert by_slug[multi_body["saved_page_slug"]]["part_count"] == multi_body["part_count"]
         assert by_slug[multi_body["saved_page_slug"]]["message_count"] == 6
         assert by_slug[single_body["saved_page_slug"]]["message_count"] == 1
+        # F9: stored message timestamps flow through into started_at/ended_at and newest-first order.
+        assert by_slug[multi_body["saved_page_slug"]]["started_at"].startswith("2026-12-18T01:00:00")
+        assert by_slug[multi_body["saved_page_slug"]]["ended_at"].startswith("2026-12-18T01:05:00")
+        assert by_slug[single_body["saved_page_slug"]]["started_at"].startswith("2026-12-18T02:00:00")
+        assert by_slug[single_body["saved_page_slug"]]["ended_at"].startswith("2026-12-18T02:00:00")
+        assert [item["page"] for item in hist_2_body["items"]] == [
+            single_body["saved_page_slug"],
+            multi_body["saved_page_slug"],
+        ]
 
-        # 3. Add 25 more conversations (27 total) -> History returns at most 25, newest first.
+        # 3. Add 25 more conversations (27 total) -> History returns at most 25, newest first by ended_at.
         base_dt = datetime(2026, 12, 18, 3, 0, tzinfo=timezone.utc)
-        newest_slug = ""
+        saved_slugs: list[str] = []
         for idx in range(25):
             _append_msg(
                 stack.store,
@@ -1118,7 +1131,7 @@ async def test_ask_history_returns_newest_25_conversations_not_parts(tmp_path: P
             )
             assert r_next.status == 200
             next_body = await r_next.json()
-            newest_slug = next_body["saved_page_slug"]
+            saved_slugs.append(next_body["saved_page_slug"])
             active_key = next_body["session"]["session_key"]
             active_conv = next_body["session"]["conversation_id"]
 
@@ -1127,7 +1140,9 @@ async def test_ask_history_returns_newest_25_conversations_not_parts(tmp_path: P
         hist_25_body = await hist_25.json()
         assert hist_25_body["total"] == 27
         assert len(hist_25_body["items"]) == 25
-        assert hist_25_body["items"][0]["page"] == newest_slug
+        assert [item["page"] for item in hist_25_body["items"]] == list(reversed(saved_slugs))
+        assert hist_25_body["items"][0]["ended_at"].startswith("2026-12-18T03:24:00")
+        assert hist_25_body["items"][-1]["ended_at"].startswith("2026-12-18T03:00:00")
 
 
 @pytest.mark.asyncio
@@ -1313,3 +1328,179 @@ async def test_archive_and_restore_saved_ask_page_through_real_gateway_route(
         edit_err = await edit_resp.json()
         assert edit_err["error"]["code"] == "authorization_denied"
         assert "read-only" in edit_err["error"]["message"].lower()
+
+
+@pytest.mark.asyncio
+async def test_f6_new_conversation_without_session_key_saves_archived_unsaved_ask_thread_and_never_reopens(
+    tmp_path: Path,
+) -> None:
+    """F6: POST /ask-thread/new with {} saves an archived unlocked Ask thread instead of reopening it."""
+
+    stack = _build_ask_stack(tmp_path)
+    async with TestClient(TestServer(stack.app.build_app())) as client:
+        hdrs = await _sign_in(client, "token_alice")
+        r_ask = await client.post("/api/web-chat/knowledge/ask-thread", headers=hdrs)
+        assert r_ask.status == 201
+        ask_session = (await r_ask.json())["session"]
+        ask_key = ask_session["session_key"]
+        ask_conv = ask_session["conversation_id"]
+
+        _append_msg(
+            stack.store,
+            owner="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            role=TRANSCRIPT_ROLE_USER,
+            content="Archived Ask question before pressing New conversation",
+            created_at_utc="2026-12-18T08:00:00Z",
+        )
+        _append_msg(
+            stack.store,
+            owner="alice",
+            session_key=ask_key,
+            conversation_id=ask_conv,
+            role=TRANSCRIPT_ROLE_ASSISTANT,
+            content="Answer in the archived Ask thread.",
+            created_at_utc="2026-12-18T08:00:10Z",
+        )
+
+        # Archive the unlocked Ask thread in Web Chat (still allowed).
+        arch = await client.post(
+            f"/api/web-chat/sessions/{ask_key}/archive",
+            headers=hdrs,
+        )
+        assert arch.status == 200
+        # GET ask-thread sees no active Ask thread.
+        get_ask = await client.get("/api/web-chat/knowledge/ask-thread")
+        assert get_ask.status == 200
+        assert (await get_ask.json())["session"] is None
+
+        # POST /ask-thread/new with an empty body {} MUST save & lock the archived thread and allocate a fresh one.
+        new_resp = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={},
+            headers=hdrs,
+        )
+        assert new_resp.status == 200
+        new_body = await new_resp.json()
+        assert new_body["saved"] is True
+        assert new_body["already_saved"] is False
+        assert new_body["previous_session_key"] == ask_key
+        assert new_body["session"]["session_key"] != ask_key
+        old_stored = stack.store.get_session(ask_key)
+        assert old_stored.status == "archived"
+        assert old_stored.saved_knowledge_page == new_body["saved_page"]
+
+        # Also test an archived EMPTY unlocked Ask thread + POST {} -> allocates a brand-new active thread, never reopens.
+        empty_fresh_key = new_body["session"]["session_key"]
+        arch_empty = await client.post(
+            f"/api/web-chat/sessions/{empty_fresh_key}/archive",
+            headers=hdrs,
+        )
+        assert arch_empty.status == 200
+        new_empty_resp = await client.post(
+            "/api/web-chat/knowledge/ask-thread/new",
+            json={},
+            headers=hdrs,
+        )
+        assert new_empty_resp.status == 200
+        new_empty_body = await new_empty_resp.json()
+        assert new_empty_body["saved"] is False
+        assert new_empty_body["session"]["session_key"] != empty_fresh_key
+        assert stack.store.get_session(empty_fresh_key).status == "archived"
+
+
+@pytest.mark.asyncio
+async def test_f10_f20_ask_history_orders_by_conversation_end_time_and_excludes_tag_only_pages(
+    tmp_path: Path,
+) -> None:
+    """F10/F20: restoring an old saved page keeps History sorted by ended_at, and tag-only pages never appear."""
+
+    from knowledge_base.service import DraftInput
+
+    stack = _build_ask_stack(tmp_path)
+    async with TestClient(TestServer(stack.app.build_app())) as client:
+        hdrs = await _sign_in(client, "token_alice")
+        ask_session = (await (await client.post("/api/web-chat/knowledge/ask-thread", headers=hdrs)).json())[
+            "session"
+        ]
+        active_key = ask_session["session_key"]
+        active_conv = ask_session["conversation_id"]
+
+        slugs_by_age: list[str] = []
+        for idx, stamp in enumerate(
+            ("2026-12-01T10:00:00Z", "2026-12-05T10:00:00Z", "2026-12-10T10:00:00Z")
+        ):
+            _append_msg(
+                stack.store,
+                owner="alice",
+                session_key=active_key,
+                conversation_id=active_conv,
+                role=TRANSCRIPT_ROLE_USER,
+                content=f"Dated question {idx + 1}",
+                created_at_utc=stamp,
+            )
+            r_save = await client.post(
+                "/api/web-chat/knowledge/ask-thread/new",
+                json={"session_key": active_key},
+                headers=hdrs,
+            )
+            assert r_save.status == 200
+            body = await r_save.json()
+            slugs_by_age.append(body["saved_page_slug"])
+            active_key = body["session"]["session_key"]
+            active_conv = body["session"]["conversation_id"]
+
+        oldest_slug, middle_slug, newest_slug = slugs_by_age
+
+        # Inject a pre-upgrade tag-only personal page (ask-conversation tag, no ask_conversation: block).
+        tag_only = stack.team.service.write(
+            _alice_actor(),
+            "personal/legacy-tagged-note",
+            DraftInput(title="Legacy tagged note", body="Not a saved Ask conversation."),
+        ).page
+        assert tag_only is not None
+        with stack.team.service._repository._write() as conn:
+            p = stack.team.service._repository._dialect.bind
+            conn.execute(
+                f"UPDATE knowledge_pages SET tags_json = {p} WHERE page_id = {p}",
+                ('["ask-conversation"]', tag_only.page_id),
+            )
+
+        # Archive and restore the OLDEST saved conversation (bumping its updated_at_utc to now).
+        read_old = await client.get(
+            f"/api/web-chat/knowledge/pages/personal/{oldest_slug}",
+            params={"session_key": active_key},
+        )
+        old_page = (await read_old.json())["page"]
+        arch = await client.post(
+            f"/api/web-chat/knowledge/pages/personal/{oldest_slug}/archive",
+            json={"session_key": active_key, "base_revision": old_page["revision"]},
+            headers=hdrs,
+        )
+        assert arch.status == 200
+        arch_page = (await arch.json())["page"]
+        rest = await client.post(
+            f"/api/web-chat/knowledge/pages/personal/{oldest_slug}/save",
+            json={
+                "session_key": active_key,
+                "title": arch_page["title"],
+                "summary": arch_page["summary"],
+                "tags": arch_page["tags"],
+                "body": arch_page["body"],
+                "base_revision": arch_page["revision"],
+            },
+            headers=hdrs,
+        )
+        assert rest.status == 200
+
+        # History MUST stay sorted by ended_at descending (newest, middle, oldest) and omit tag-only page!
+        hist = await client.get("/api/web-chat/knowledge/ask-history")
+        assert hist.status == 200
+        hist_body = await hist.json()
+        assert hist_body["total"] == 3
+        assert [item["page"] for item in hist_body["items"]] == [
+            newest_slug,
+            middle_slug,
+            oldest_slug,
+        ]

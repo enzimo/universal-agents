@@ -63,10 +63,7 @@ from ua_kernel.knowledge.vocabulary import (
     KnowledgeSpace,
     PageStatus,
 )
-from visual_language.ask_conversation import (
-    SAVED_ASK_CONVERSATION_TAGS,
-    is_saved_ask_conversation_body,
-)
+from visual_language.ask_conversation import is_saved_ask_conversation_page
 
 LOGGER = logging.getLogger(__name__)
 
@@ -245,23 +242,20 @@ def _to_export_page(page: KnowledgePageDetailPayload, *, include_notes: bool) ->
     )
 
 
-_SAVED_ASK_TAG_SET = frozenset(SAVED_ASK_CONVERSATION_TAGS)
-
-
 def _is_saved_ask_summary(summary: KnowledgePageSummaryPayload) -> bool:
-    """Return True when a personal page summary represents a read-only saved Ask conversation (C11)."""
+    """Return True when a personal page summary represents a read-only saved Ask conversation (C11, F20)."""
 
-    if summary.space != "personal":
-        return False
-    return summary.ask_conversation is not None or bool(_SAVED_ASK_TAG_SET.intersection(summary.tags))
+    return summary.space == "personal" and summary.ask_conversation is not None
 
 
 def _is_saved_ask_page(page: KnowledgePageDetailPayload) -> bool:
-    """Return True when a personal page detail represents a read-only saved Ask conversation (C11)."""
+    """Return True when a personal page detail represents a read-only saved Ask conversation (C11, F3, F20)."""
 
-    if page.space != "personal":
-        return False
-    return bool(_SAVED_ASK_TAG_SET.intersection(page.tags)) or is_saved_ask_conversation_body(page.body)
+    return is_saved_ask_conversation_page(
+        space=page.space,
+        body=page.body,
+        tags=page.tags,
+    )
 
 
 def _non_code_wikilink_targets(page: KnowledgePageDetailPayload) -> set[tuple[str, str]]:
@@ -867,11 +861,17 @@ class GatewayKnowledgeHealthAndExport:
             readable_summaries,
             allow_partial=True,
         )
+        deduped_details = _deduplicate_details(details)
         active_details = [
             page
-            for page in _deduplicate_details(details)
+            for page in deduped_details
             if page.status == "active" and not _is_saved_ask_page(page)
         ]
+        skipped_saved_ask_details = sum(
+            1
+            for page in deduped_details
+            if page.status == "active" and _is_saved_ask_page(page)
+        )
         person_id = str(context.canonical_user_id or "").strip()
         stop_event = threading.Event()
         return await _run_off_loop(
@@ -879,7 +879,10 @@ class GatewayKnowledgeHealthAndExport:
                 active_details,
                 space=space,
                 now=self._now(),
-                total_pages=max(len(active_details), listed.total_available - skipped_saved_ask),
+                total_pages=max(
+                    len(active_details),
+                    listed.total_available - skipped_saved_ask - skipped_saved_ask_details,
+                ),
                 page_limit=self._health_max_pages,
                 truncated=listed.truncated,
                 failed_reads=failed_reads,

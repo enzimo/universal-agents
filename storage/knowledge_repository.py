@@ -131,7 +131,7 @@ from storage.operation_outcomes import (
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
-from visual_language.ask_conversation import is_saved_ask_conversation_body
+from visual_language.ask_conversation import is_saved_ask_conversation_page
 from .config import StorageSettings
 from .postgres_connection import (
     KNOWLEDGE_WRITE_LOCK_KEY,
@@ -878,6 +878,64 @@ class _RelationalKnowledgeRepository:
             ).fetchall()
         return [self._page(row) for row in rows]
 
+    def list_personal_pages_for_overlap(
+        self,
+        *,
+        team_id: str,
+        owner_person_id: str,
+        limit: int,
+    ) -> list[KnowledgePage]:
+        """List up to ``limit`` newest active ordinary personal pages for overlap checking (F20).
+
+        Excludes genuine saved Ask conversation pages using the single canonical
+        predicate (personal space + strictly valid block + reserved tag), while
+        keeping pre-upgrade pages that carry only a tag or only a raw key.
+        """
+
+        cleaned_team = str(team_id or "").strip()
+        cleaned_owner = str(owner_person_id or "").strip()
+        target_limit = max(0, int(limit))
+        if not cleaned_team or not cleaned_owner or target_limit == 0:
+            return []
+        p = self._dialect.bind
+        batch_size = max(target_limit, 100)
+        offset = 0
+        collected: list[KnowledgePage] = []
+        with self._connect() as conn:
+            while len(collected) < target_limit:
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM knowledge_pages
+                    WHERE team_id = {p} AND space = {p} AND owner_person_id = {p} AND status = {p}
+                    ORDER BY updated_at_utc DESC, page_id ASC
+                    LIMIT {p} OFFSET {p}
+                    """,
+                    (
+                        cleaned_team,
+                        KnowledgeSpace.PERSONAL.value,
+                        cleaned_owner,
+                        PageStatus.ACTIVE.value,
+                        batch_size,
+                        offset,
+                    ),
+                ).fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    page = self._page(row)
+                    if not is_saved_ask_conversation_page(
+                        space=page.space.value,
+                        body=page.body,
+                        tags=page.tags,
+                    ):
+                        collected.append(page)
+                        if len(collected) >= target_limit:
+                            break
+                if len(rows) < batch_size:
+                    break
+                offset += len(rows)
+        return collected
+
     def list_personal_saved_ask_pages(
         self,
         *,
@@ -901,7 +959,15 @@ class _RelationalKnowledgeRepository:
                 (cleaned_team, KnowledgeSpace.PERSONAL.value, cleaned_owner),
             ).fetchall()
         pages = [self._page(row) for row in rows]
-        return [page for page in pages if is_saved_ask_conversation_body(page.body)]
+        return [
+            page
+            for page in pages
+            if is_saved_ask_conversation_page(
+                space=page.space.value,
+                body=page.body,
+                tags=page.tags,
+            )
+        ]
 
     def permanently_delete_saved_ask_pages(
         self,
@@ -953,7 +1019,11 @@ class _RelationalKnowledgeRepository:
                             page.team_id != cleaned_team
                             or page.space is not KnowledgeSpace.PERSONAL
                             or page.owner_person_id != cleaned_owner
-                            or not is_saved_ask_conversation_body(page.body)
+                            or not is_saved_ask_conversation_page(
+                                space=page.space.value,
+                                body=page.body,
+                                tags=page.tags,
+                            )
                         ):
                             raise KnowledgeError(
                                 CODE_NOT_ALLOWED,
@@ -971,7 +1041,11 @@ class _RelationalKnowledgeRepository:
                 ).fetchall()
                 for row in rows:
                     page = self._page(row)
-                    if is_saved_ask_conversation_body(page.body):
+                    if is_saved_ask_conversation_page(
+                        space=page.space.value,
+                        body=page.body,
+                        tags=page.tags,
+                    ):
                         targets.append(page)
 
             if not targets:

@@ -95,22 +95,30 @@ export function isSavedAskConversationBody(body) {
 
 /**
  * Returns true when a Knowledge page detail or summary object represents a
- * saved Ask conversation (by body front matter, summary metadata, or reserved tag).
+ * genuine saved Ask conversation (F3, F20): personal space + either a
+ * server-validated `ask_conversation` summary OR a strictly valid
+ * `ask_conversation:` front-matter block with its matching reserved tag.
  */
 export function isSavedAskPage(page) {
   if (!page || typeof page !== "object") return false;
-  if (typeof page.body === "string" && isSavedAskConversationBody(page.body)) {
-    return true;
-  }
+  const space = String(page.space || "").trim().toLowerCase();
+  if (space && space !== "personal") return false;
   if (page.ask_conversation && typeof page.ask_conversation === "object") {
     return true;
   }
-  if (Array.isArray(page.tags)) {
-    return page.tags.some(
-      tag => tag === ASK_CONVERSATION_TAG || tag === ASK_CONVERSATION_PART_TAG,
-    );
+  if (typeof page.body !== "string") return false;
+  const parsed = parseAskConversationFrontMatter(page.body);
+  if (!parsed.isSavedAsk || !parsed.meta || parsed.error) {
+    return false;
   }
-  return false;
+  if (!Array.isArray(page.tags)) return false;
+  const tagSet = new Set(
+    page.tags.map(tag => String(tag || "").trim().toLowerCase()).filter(Boolean),
+  );
+  const isContinuation = Number(parsed.meta.part || 0) > 1;
+  const expectedTag = isContinuation ? ASK_CONVERSATION_PART_TAG : ASK_CONVERSATION_TAG;
+  const forbiddenTag = isContinuation ? ASK_CONVERSATION_TAG : ASK_CONVERSATION_PART_TAG;
+  return tagSet.has(expectedTag) && !tagSet.has(forbiddenTag);
 }
 
 function parseLastPage(raw) {

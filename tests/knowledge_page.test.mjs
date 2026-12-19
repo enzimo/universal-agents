@@ -1359,6 +1359,10 @@ test("classic Knowledge view renders saved Ask conversations read-only while all
   assert.deepEqual(buttonLabels(f.nodes["knowledge-viewer-tools"]), ["Restore", "History"]);
   assert.match(f.nodes["knowledge-viewer"].textContent, /select Restore to bring this saved conversation back/);
   assert.match(f.nodes["knowledge-viewer"].textContent, /select Restore to make it current again/);
+  // F15: Archive moves focus to the status message (never drops to document.body).
+  const archiveStatusMsg = byClass(f.nodes["knowledge-viewer"], "knowledge-message")[0];
+  assert.equal(f.document.activeElement, archiveStatusMsg, "F15: Archive should move focus to the status message");
+  assert.equal(archiveStatusMsg.tabIndex, -1);
 
   // Clicking Restore on an archived saved Ask page does not open the editor;
   // it performs a status-only save with unchanged fields and keeps the page read-only.
@@ -1379,6 +1383,19 @@ test("classic Knowledge view renders saved Ask conversations read-only while all
   assert.deepEqual(buttonLabels(f.nodes["knowledge-viewer-tools"]), ["History", "Archive"]);
   assert.equal(byClass(f.nodes["knowledge-viewer"], "knowledge-note-form").length, 0);
   assert.match(f.nodes["knowledge-viewer"].textContent, /Restored\. This saved conversation is current again and stays read-only/);
+  // F15: Restore moves focus to the status message (never drops to document.body).
+  const restoreStatusMsg = byClass(f.nodes["knowledge-viewer"], "knowledge-message")[0];
+  assert.equal(f.document.activeElement, restoreStatusMsg, "F15: Restore should move focus to the status message");
+  assert.equal(restoreStatusMsg.tabIndex, -1);
+
+  // F3/F20: pre-upgrade team page with raw ask_conversation: key stays editable in classic Knowledge view.
+  await openDeploys(f, {
+    space: "team",
+    tags: [],
+    body: "---\nask_conversation: interview questions\n---\n\nTeam notes",
+    display_body: "Team notes",
+  });
+  assert.ok(buttonNamed(f.nodes["knowledge-viewer-tools"], "Edit"), "Pre-upgrade team page stays editable");
 
   // A normal page starting with a horizontal rule `---` (unclosed) is NOT treated as a saved Ask page.
   await openDeploys(f, {

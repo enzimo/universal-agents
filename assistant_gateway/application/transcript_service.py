@@ -19,6 +19,9 @@ from assistant_gateway.application.gateway_application import (
 from assistant_gateway.application.ports import GatewayEventOutput, GatewayIdGenerator
 from assistant_gateway.application.request_context import GatewayRequestRoute
 from assistant_gateway.application.response_models import GatewayResponse
+from assistant_gateway.application.saved_ask_redirect import (
+    resolve_unlocked_saved_ask_redirect,
+)
 from assistant_gateway.application.transient_presentation import (
     SECURE_CREDENTIAL_COLLECTION_READY_TEXT,
     TOOL_SETUP_READY_TEXT,
@@ -43,7 +46,7 @@ from ua_kernel.gateway_domain.message_types import (
     TOOL_SETUP_UNAVAILABLE_MESSAGE_TYPE,
 )
 from ua_kernel.gateway_domain.request_state import HeldGuidanceRecord
-from ua_kernel.gateway_domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.sessions import SavedAskSessionLockedError, SessionRecord
 from custom_messages.contracts.knowledge_view_v1 import KnowledgeView
 from ua_kernel.gateway_domain.transcript import (
     TRANSCRIPT_CHANNEL_WEBSITE,
@@ -452,6 +455,32 @@ class GatewayTranscriptService:
             session_key=session_key,
         )
 
+    def _redirect_locked_session(
+        self,
+        locked: SessionRecord,
+        *,
+        source_kind: str,
+        correlation_id: str | None = None,
+    ) -> SessionRecord | None:
+        fresh = self._sessions.get_session(locked.session_key) or locked
+        replacement = resolve_unlocked_saved_ask_redirect(
+            self._sessions,
+            fresh,
+            ids=self._ids,
+            logger=self._logger,
+            create_if_missing=True,
+        )
+        self._logger.warning(
+            "Redirected non-user transcript append away from a locked saved Ask thread. "
+            "event=gateway_transcript_redirected_from_locked_ask_session "
+            "old_session_key=%s new_session_key=%s source_kind=%s correlation_id=%s",
+            locked.session_key,
+            replacement.session_key if replacement is not None else "-",
+            source_kind,
+            correlation_id or "-",
+        )
+        return replacement
+
     def append_gateway_response(
         self,
         *,
@@ -478,51 +507,70 @@ class GatewayTranscriptService:
             message_type=message_type,
         )
         role = self._role_for_message_type(message_type)
-        with self._unit_of_work_factory.transcript_unit_of_work() as unit_of_work:
-            prepared_attachments = self._prepare_notification_attachments(
-                session=session,
-                correlation_id=response.correlation_id,
-                attachments=tuple(response.attachments),
-            )
-            message_id = self._ids.new_transcript_message_id()
-            message = unit_of_work.transcript.append_transcript_message(
-                TranscriptAppendRequest(
-                    message_id=message_id,
-                    session_key=session.session_key,
-                    conversation_id=response.conversation_id,
-                    owner_canonical_user_id=owner,
-                    channel_name=TRANSCRIPT_CHANNEL_WEBSITE,
-                    chat_id=TRANSCRIPT_CHAT_WEB,
-                    role=role,
-                    content=safe_content,
-                    message_type=message_type,
-                    message_level=str(response.message_level or "normal"),
-                    correlation_id=response.correlation_id,
+        target_session = session
+        target_conversation_id = response.conversation_id
+        target_reply_to_id: str | None = reply_to.message_id
+        for attempt in range(2):
+            try:
+                with self._unit_of_work_factory.transcript_unit_of_work() as unit_of_work:
+                    prepared_attachments = self._prepare_notification_attachments(
+                        session=target_session,
+                        correlation_id=response.correlation_id,
+                        attachments=tuple(response.attachments),
+                    )
+                    message_id = self._ids.new_transcript_message_id()
+                    message = unit_of_work.transcript.append_transcript_message(
+                        TranscriptAppendRequest(
+                            message_id=message_id,
+                            session_key=target_session.session_key,
+                            conversation_id=target_conversation_id,
+                            owner_canonical_user_id=owner,
+                            channel_name=TRANSCRIPT_CHANNEL_WEBSITE,
+                            chat_id=TRANSCRIPT_CHAT_WEB,
+                            role=role,
+                            content=safe_content,
+                            message_type=message_type,
+                            message_level=str(response.message_level or "normal"),
+                            correlation_id=response.correlation_id,
+                            source_kind=source_kind,
+                            source_id=(response.correlation_id or reply_to.message_id),
+                            idempotency_key=self._idempotency_key(
+                                owner,
+                                target_session.session_key,
+                                "reply",
+                                reply_to.message_id,
+                            ),
+                            attachment_references=tuple(
+                                item.reference for item in prepared_attachments
+                            ),
+                            reply_to_message_id=target_reply_to_id,
+                        )
+                    )
+                    if message.message_id == message_id:
+                        self._persist_prepared_attachments(
+                            repository=unit_of_work.delivery,
+                            session=target_session,
+                            owner=owner,
+                            conversation_id=target_conversation_id,
+                            correlation_id=response.correlation_id,
+                            attachments=prepared_attachments,
+                        )
+                    unit_of_work.commit()
+                return message
+            except SavedAskSessionLockedError:
+                if attempt > 0:
+                    raise
+                replacement = self._redirect_locked_session(
+                    target_session,
                     source_kind=source_kind,
-                    source_id=(response.correlation_id or reply_to.message_id),
-                    idempotency_key=self._idempotency_key(
-                        owner,
-                        session.session_key,
-                        "reply",
-                        reply_to.message_id,
-                    ),
-                    attachment_references=tuple(
-                        item.reference for item in prepared_attachments
-                    ),
-                    reply_to_message_id=reply_to.message_id,
-                )
-            )
-            if message.message_id == message_id:
-                self._persist_prepared_attachments(
-                    repository=unit_of_work.delivery,
-                    session=session,
-                    owner=owner,
-                    conversation_id=response.conversation_id,
                     correlation_id=response.correlation_id,
-                    attachments=prepared_attachments,
                 )
-            unit_of_work.commit()
-        return message
+                if replacement is None or replacement.session_key == target_session.session_key:
+                    raise
+                target_session = replacement
+                target_conversation_id = replacement.conversation_id
+                target_reply_to_id = None
+        raise RuntimeError("Gateway response append failed unexpectedly.")
 
     def append_local_exchange(
         self,
@@ -595,33 +643,49 @@ class GatewayTranscriptService:
         for Portainer (your account).", instead of the fixed text for its type.
         """
 
-        return self._repository.append_transcript_message(
-            TranscriptAppendRequest(
-                message_id=self._ids.new_transcript_message_id(),
-                session_key=session.session_key,
-                conversation_id=conversation_id or session.conversation_id,
-                owner_canonical_user_id=owner_canonical_user_id,
-                channel_name=TRANSCRIPT_CHANNEL_WEBSITE,
-                chat_id=TRANSCRIPT_CHAT_WEB,
-                role=TRANSCRIPT_ROLE_SYSTEM,
-                content=self.history_text(
-                    content=content,
-                    transcript_text=transcript_text,
-                    message_type=message_type,
-                ),
-                message_type=message_type,
-                message_level="normal",
-                correlation_id=None,
-                source_kind=source_kind,
-                source_id=source_id,
-                idempotency_key=self._idempotency_key(
-                    owner_canonical_user_id,
-                    session.session_key,
-                    source_kind,
-                    source_id,
-                ),
-            )
-        )
+        target_session = session
+        target_conversation_id = conversation_id or session.conversation_id
+        for attempt in range(2):
+            try:
+                return self._repository.append_transcript_message(
+                    TranscriptAppendRequest(
+                        message_id=self._ids.new_transcript_message_id(),
+                        session_key=target_session.session_key,
+                        conversation_id=target_conversation_id,
+                        owner_canonical_user_id=owner_canonical_user_id,
+                        channel_name=TRANSCRIPT_CHANNEL_WEBSITE,
+                        chat_id=TRANSCRIPT_CHAT_WEB,
+                        role=TRANSCRIPT_ROLE_SYSTEM,
+                        content=self.history_text(
+                            content=content,
+                            transcript_text=transcript_text,
+                            message_type=message_type,
+                        ),
+                        message_type=message_type,
+                        message_level="normal",
+                        correlation_id=None,
+                        source_kind=source_kind,
+                        source_id=source_id,
+                        idempotency_key=self._idempotency_key(
+                            owner_canonical_user_id,
+                            target_session.session_key,
+                            source_kind,
+                            source_id,
+                        ),
+                    )
+                )
+            except SavedAskSessionLockedError:
+                if attempt > 0:
+                    raise
+                replacement = self._redirect_locked_session(
+                    target_session,
+                    source_kind=source_kind,
+                )
+                if replacement is None or replacement.session_key == target_session.session_key:
+                    raise
+                target_session = replacement
+                target_conversation_id = replacement.conversation_id
+        raise RuntimeError("System message append failed unexpectedly.")
 
     def append_delivery_event(
         self,
@@ -645,52 +709,73 @@ class GatewayTranscriptService:
         owner = session.owner_canonical_user_id
         source_kind, source_id = self._delivery_source(event)
         message_type = str(event.message_type or "assistant_message")
-        with self._unit_of_work_factory.transcript_unit_of_work() as unit_of_work:
-            prepared_attachments = self._prepare_notification_attachments(
-                session=session,
-                correlation_id=event.correlation_id,
-                attachments=event.attachments,
-            )
-            message_id = self._ids.new_transcript_message_id()
-            message = unit_of_work.transcript.append_transcript_message(
-                TranscriptAppendRequest(
-                    message_id=message_id,
-                    session_key=session.session_key,
-                    conversation_id=event.conversation_id,
-                    owner_canonical_user_id=owner,
-                    channel_name=TRANSCRIPT_CHANNEL_WEBSITE,
-                    chat_id=TRANSCRIPT_CHAT_WEB,
-                    role=self._role_for_message_type(message_type),
-                    content=self.safe_presentation_text(
-                        content=event.text,
-                        message_type=message_type,
-                    ),
-                    message_type=message_type,
-                    message_level=str(event.message_level or "normal"),
-                    correlation_id=event.correlation_id,
+        target_session = session
+        target_conversation_id = event.conversation_id
+        message: GatewayTranscriptMessage | None = None
+        for attempt in range(2):
+            try:
+                with self._unit_of_work_factory.transcript_unit_of_work() as unit_of_work:
+                    prepared_attachments = self._prepare_notification_attachments(
+                        session=target_session,
+                        correlation_id=event.correlation_id,
+                        attachments=event.attachments,
+                    )
+                    message_id = self._ids.new_transcript_message_id()
+                    message = unit_of_work.transcript.append_transcript_message(
+                        TranscriptAppendRequest(
+                            message_id=message_id,
+                            session_key=target_session.session_key,
+                            conversation_id=target_conversation_id,
+                            owner_canonical_user_id=owner,
+                            channel_name=TRANSCRIPT_CHANNEL_WEBSITE,
+                            chat_id=TRANSCRIPT_CHAT_WEB,
+                            role=self._role_for_message_type(message_type),
+                            content=self.safe_presentation_text(
+                                content=event.text,
+                                message_type=message_type,
+                            ),
+                            message_type=message_type,
+                            message_level=str(event.message_level or "normal"),
+                            correlation_id=event.correlation_id,
+                            source_kind=source_kind,
+                            source_id=source_id,
+                            idempotency_key=self._idempotency_key(
+                                owner,
+                                target_session.session_key,
+                                source_kind,
+                                source_id,
+                            ),
+                            attachment_references=tuple(
+                                item.reference for item in prepared_attachments
+                            ),
+                        )
+                    )
+                    if message.message_id == message_id:
+                        self._persist_prepared_attachments(
+                            repository=unit_of_work.delivery,
+                            session=target_session,
+                            owner=owner,
+                            conversation_id=target_conversation_id,
+                            correlation_id=event.correlation_id,
+                            attachments=prepared_attachments,
+                        )
+                    unit_of_work.commit()
+                break
+            except SavedAskSessionLockedError:
+                if attempt > 0:
+                    raise
+                replacement = self._redirect_locked_session(
+                    target_session,
                     source_kind=source_kind,
-                    source_id=source_id,
-                    idempotency_key=self._idempotency_key(
-                        owner,
-                        session.session_key,
-                        source_kind,
-                        source_id,
-                    ),
-                    attachment_references=tuple(
-                        item.reference for item in prepared_attachments
-                    ),
-                )
-            )
-            if message.message_id == message_id:
-                self._persist_prepared_attachments(
-                    repository=unit_of_work.delivery,
-                    session=session,
-                    owner=owner,
-                    conversation_id=event.conversation_id,
                     correlation_id=event.correlation_id,
-                    attachments=prepared_attachments,
                 )
-            unit_of_work.commit()
+                if replacement is None or replacement.session_key == target_session.session_key:
+                    raise
+                target_session = replacement
+                target_conversation_id = event.conversation_id or replacement.conversation_id
+        assert message is not None
+        event.session_key = message.session_key
+        event.conversation_id = message.conversation_id
         event.message_id = message.message_id
         event.session_sequence = message.session_sequence
         event.event_sequence = message.event_sequence

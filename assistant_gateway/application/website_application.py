@@ -724,6 +724,7 @@ class AskSessionSnapshotV1(WebsiteContractV1):
     updated_at: str = Field(min_length=1, max_length=80)
     parallel_thread: bool = True
     saved_knowledge_page: str | None = Field(default=None, max_length=240)
+    status: str = Field(default="active", max_length=40)
 
 
 class AskTranscriptAttachmentSnapshotV1(WebsiteContractV1):
@@ -1263,8 +1264,9 @@ class WebSessionApplication(Protocol):
         *,
         owner_canonical_user_id: str,
         display_name: str | None = None,
+        allow_reopen_archived: bool = True,
     ) -> KnowledgeAskSessionResult:
-        """Find, reopen if archived, or create the signed-in person's dedicated Knowledge Ask thread."""
+        """Find, optionally reopen if archived, or create the signed-in person's dedicated Knowledge Ask thread."""
 
     def lock_saved_ask_session(
         self,

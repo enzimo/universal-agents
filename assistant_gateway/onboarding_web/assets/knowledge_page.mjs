@@ -886,7 +886,7 @@ export function createKnowledgePage({
     return tools;
   }
 
-  function showPage(page, successMessage = "") {
+  function showPage(page, successMessage = "", { focusStatus = false } = {}) {
     state.selectedPage = { space: text(page.space), page: text(page.page), revision: Number(page.shown_revision || 0) };
     state.selected = state.selectedPage.space + "/" + state.selectedPage.page;
     renderList();
@@ -907,6 +907,18 @@ export function createKnowledgePage({
     isCurrent = replaceViewer(text(page.title), pageMeta(page), pageTools(page, current), content);
     if (successMessage) showMessage(message, successMessage);
     state.message = message;
+    if (focusStatus) {
+      if (successMessage && !message.hidden) {
+        message.tabIndex = -1;
+        message.focus();
+      } else if (nodes.viewerTitle) {
+        nodes.viewerTitle.tabIndex = -1;
+        nodes.viewerTitle.focus();
+      } else {
+        const firstTool = nodes.viewerTools && nodes.viewerTools.querySelector("button");
+        if (firstTool) firstTool.focus();
+      }
+    }
   }
 
   function openPage(space, page, { revision = 0, home = false, history = "push" } = {}) {
@@ -942,7 +954,7 @@ export function createKnowledgePage({
         const archivedMessage = isSavedAskPage(payload.page)
           ? "Archived. Every revision is kept; select Restore to bring this saved conversation back."
           : "Archived. Every revision is kept; select Restore to bring it back.";
-        showPage(payload.page, archivedMessage);
+        showPage(payload.page, archivedMessage, { focusStatus: true });
         loadList();
       })
       .catch(error => { if (isCurrent()) changeFailed(error, "The page was not archived. Refresh and try again."); });
@@ -964,7 +976,7 @@ export function createKnowledgePage({
     )
       .then(payload => {
         if (!isCurrent()) return;
-        showPage(payload.page, "Restored. This saved conversation is current again and stays read-only.");
+        showPage(payload.page, "Restored. This saved conversation is current again and stays read-only.", { focusStatus: true });
         loadList();
       })
       .catch(error => { if (isCurrent()) changeFailed(error, "The page was not restored. Refresh and try again."); })

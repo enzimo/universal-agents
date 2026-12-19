@@ -261,6 +261,47 @@ def validate_ask_conversation_slug(slug: str, meta: AskConversationMeta) -> str:
     return base_slug
 
 
+def extract_leading_front_matter_raw(body: str) -> str | None:
+    """Return the raw leading ``--- ... ---`` front-matter text, or None if absent."""
+
+    source = str(body or "")
+    parsed = parse_front_matter(source)
+    if parsed.has_front_matter:
+        return parsed.raw_front_matter
+    raw = _split_leading_front_matter_raw(source)
+    if raw is None:
+        return None
+    return raw.raw_block
+
+
+def is_saved_ask_conversation_page(
+    *,
+    space: str,
+    body: str,
+    tags: Iterable[str],
+) -> bool:
+    """Return True iff a stored page is a genuine saved Ask conversation page (F3, F20).
+
+    Uses one definition everywhere: personal space, a strictly valid
+    ``ask_conversation:`` front-matter block, and the matching reserved tag
+    (``ask-conversation`` for single-part / Part 1, ``ask-conversation-part``
+    for continuation parts 2..N). Pre-upgrade pages that carry only the key or
+    only a tag remain ordinary editable pages.
+    """
+
+    if str(space or "").strip().lower() != "personal":
+        return False
+    try:
+        meta = validate_ask_conversation_front_matter(body)
+    except AskConversationValidationError:
+        return False
+    normalized_tags = {str(tag or "").strip().lower() for tag in tags if str(tag or "").strip()}
+    is_continuation = meta.part is not None and meta.part > 1
+    expected = ASK_CONVERSATION_PART_TAG if is_continuation else ASK_CONVERSATION_TAG
+    forbidden = ASK_CONVERSATION_TAG if is_continuation else ASK_CONVERSATION_PART_TAG
+    return expected in normalized_tags and forbidden not in normalized_tags
+
+
 def is_saved_ask_conversation_body(body: str) -> bool:
     """Return True when ``body`` carries a valid, invalid, or unreadable ``ask_conversation:`` block.
 
@@ -865,8 +906,10 @@ __all__ = [
     "AskConversationValidationError",
     "SAVED_ASK_CONVERSATION_TAGS",
     "ask_conversation_part_slug",
+    "extract_leading_front_matter_raw",
     "fit_ask_conversation_meta",
     "is_saved_ask_conversation_body",
+    "is_saved_ask_conversation_page",
     "render_ask_conversation_front_matter",
     "resolve_ask_conversation_lenient",
     "validate_ask_conversation_front_matter",

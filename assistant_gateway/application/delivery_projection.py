@@ -14,10 +14,12 @@ from assistant_gateway.application.delivery_presentation import (
 )
 from assistant_gateway.application.delivery_service import GatewayDeliveryService
 from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
+from assistant_gateway.application.saved_ask_redirect import (
+    resolve_unlocked_saved_ask_redirect,
+)
 from ua_kernel.gateway_domain.request_state import RequestRecord
 from ua_kernel.gateway_domain.sessions import SessionRecord
 from ua_kernel.gateway_domain.repositories import SessionRepository
-from ua_kernel.knowledge.vocabulary import KNOWLEDGE_ASK_THREAD_PREFIX
 from custom_messages.contracts.delivery_v1 import UserNotificationAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import GatewayContext
@@ -286,45 +288,35 @@ class GatewayDeliveryProjection:
     ) -> SessionRecord | None:
         """Redirect a delivery targeting a locked saved Ask thread to the owner's unlocked Ask thread."""
 
-        owner = locked.owner_canonical_user_id
-        replacement: SessionRecord | None = None
-        if owner and locked.channel_name and locked.chat_id:
-            replacement = self._sessions.find_web_chat_session_by_alias_prefix(
-                owner_canonical_user_id=owner,
-                channel_name=locked.channel_name,
-                chat_id=locked.chat_id,
-                alias_prefix=KNOWLEDGE_ASK_THREAD_PREFIX,
-                include_archived=False,
-                exclude_saved_ask=True,
-            )
-            if replacement is None:
-                replacement = self._sessions.find_web_chat_session_by_alias_prefix(
-                    owner_canonical_user_id=owner,
-                    channel_name=locked.channel_name,
-                    chat_id=locked.chat_id,
-                    alias_prefix=KNOWLEDGE_ASK_THREAD_PREFIX,
-                    include_archived=True,
-                    exclude_saved_ask=True,
-                )
-        if replacement is None and locked.channel_name and locked.user_id and locked.chat_id:
-            active = self._sessions.get_active_session_for_channel(
-                channel_name=locked.channel_name,
-                user_id=locked.user_id,
-                chat_id=locked.chat_id,
-                thread_id=locked.thread_id,
-            )
-            if active is not None and active.saved_knowledge_page is None and (
-                not owner or active.owner_canonical_user_id == owner
-            ):
-                replacement = active
+        return self._redirect_locked_saved_ask_session(
+            locked,
+            scheduled_job_id=metadata.scheduled_job_id,
+            correlation_id=metadata.correlation_id,
+        )
+
+    def _redirect_locked_saved_ask_session(
+        self,
+        locked: SessionRecord,
+        *,
+        scheduled_job_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> SessionRecord | None:
+        """Resolve or allocate an unlocked replacement session for a locked saved Ask thread."""
+
+        replacement = resolve_unlocked_saved_ask_redirect(
+            self._sessions,
+            locked,
+            logger=self._logger,
+            create_if_missing=True,
+        )
         self._logger.warning(
             "Gateway delivery redirected away from a locked saved Ask thread. "
             "event=gateway_delivery_redirected_from_locked_ask_session "
             "old_session_key=%s new_session_key=%s scheduled_job_id=%s correlation_id=%s",
             locked.session_key,
             replacement.session_key if replacement is not None else "-",
-            metadata.scheduled_job_id or "-",
-            metadata.correlation_id or "-",
+            scheduled_job_id or "-",
+            correlation_id or "-",
         )
         return replacement
 
@@ -446,7 +438,12 @@ class GatewayDeliveryProjection:
                     metadata.scheduled_job_id,
                     metadata.correlation_id,
                 )
-        return None
+        return self._match_scheduled_target_session_ref(
+            delivery_ref=metadata.delivery_ref,
+            scheduled_job_id=metadata.scheduled_job_id,
+            conversation_id=metadata.conversation_id,
+            expected_owner=person_id,
+        )
 
     def _refuse_other_persons_session(self, metadata: _DeliveryMetadata, session: SessionRecord | None) -> None:
         """The default session belongs to its owner: never deliver another person's message there."""
@@ -636,6 +633,14 @@ class GatewayDeliveryProjection:
             message_id=message_id,
             require_request_session_match=require_request_session_match,
         )
+        if getattr(session, "saved_knowledge_page", None) is not None:
+            redirected = self._redirect_locked_saved_ask_session(
+                session,
+                scheduled_job_id=scheduled_job_id,
+                correlation_id=request_record.correlation_id if request_record is not None else None,
+            )
+            if redirected is not None:
+                session = redirected
         resolved_job_id = self._resolve_protocol1_scheduled_job_id(
             scheduled_job_id=scheduled_job_id,
             conversation_id=conversation_id,
@@ -732,6 +737,32 @@ class GatewayDeliveryProjection:
         default_owner = (self._settings.default_owner_canonical_user_id or "").strip()
         return bool(default_owner and expected_owner == default_owner)
 
+    def _session_if_target_matches_ref(
+        self,
+        target: object | None,
+        delivery_ref: str,
+        *,
+        expected_owner: str | None = None,
+    ) -> SessionRecord | None:
+        if target is None:
+            return None
+        target_owner = getattr(target, "owner_canonical_user_id", None)
+        if expected_owner and target_owner and target_owner != expected_owner:
+            return None
+        target_session_key = getattr(target, "session_key", None)
+        matched = self._session_if_ref_matches(target_session_key, delivery_ref)
+        if matched is not None:
+            return matched
+        origin_session_key = getattr(target, "origin_session_key", None)
+        if (
+            origin_session_key
+            and target_session_key
+            and self._delivery_refs is not None
+            and hmac.compare_digest(self._delivery_refs.ref(origin_session_key), delivery_ref)
+        ):
+            return self._sessions.get_session(target_session_key)
+        return None
+
     def _match_scheduled_target_session_ref(
         self,
         *,
@@ -742,24 +773,28 @@ class GatewayDeliveryProjection:
     ) -> SessionRecord | None:
         """Resolve ``delivery_ref`` strictly from registered ``gateway_scheduled_targets`` rows (F1, F12)."""
 
-        def _check_target(target: object | None) -> SessionRecord | None:
-            if target is None:
-                return None
-            target_owner = getattr(target, "owner_canonical_user_id", None)
-            if expected_owner and target_owner and target_owner != expected_owner:
-                return None
-            return self._session_if_ref_matches(getattr(target, "session_key", None), delivery_ref)
-
         if scheduled_job_id:
-            matched = _check_target(self._delivery.get_scheduled_target(scheduled_job_id))
+            matched = self._session_if_target_matches_ref(
+                self._delivery.get_scheduled_target(scheduled_job_id),
+                delivery_ref,
+                expected_owner=expected_owner,
+            )
             if matched is not None:
                 return matched
         if conversation_id:
-            matched = _check_target(self._delivery.get_scheduled_target_by_conversation_id(conversation_id))
+            matched = self._session_if_target_matches_ref(
+                self._delivery.get_scheduled_target_by_conversation_id(conversation_id),
+                delivery_ref,
+                expected_owner=expected_owner,
+            )
             if matched is not None:
                 return matched
         for target in self._delivery.list_scheduled_targets(limit=_DELIVERY_REF_SCAN_LIMIT):
-            matched = _check_target(target)
+            matched = self._session_if_target_matches_ref(
+                target,
+                delivery_ref,
+                expected_owner=expected_owner,
+            )
             if matched is not None:
                 return matched
         return None
@@ -802,6 +837,13 @@ class GatewayDeliveryProjection:
                 expected_owner=None,
                 scheduled_job_id=None,
                 task_id=None,
+            )
+        if session is None:
+            session = self._match_scheduled_target_session_ref(
+                delivery_ref=delivery_ref,
+                scheduled_job_id=None,
+                conversation_id=None,
+                expected_owner=None,
             )
         return session
 
@@ -849,6 +891,14 @@ class GatewayDeliveryProjection:
                     delivery_ref=delivery_ref,
                     request_record=request_record,
                     scheduled_job_id=scheduled_job_id,
+                    expected_owner=expected_owner,
+                )
+            if session is None and request_record is None:
+                session = self._match_scheduled_target_session_ref(
+                    delivery_ref=delivery_ref,
+                    scheduled_job_id=scheduled_job_id,
+                    conversation_id=conversation_id,
+                    expected_owner=expected_owner,
                 )
             if session is None:
                 session = self._scan_sessions_for_delivery_ref(
@@ -906,6 +956,7 @@ class GatewayDeliveryProjection:
         delivery_ref: str,
         request_record: RequestRecord | None,
         scheduled_job_id: str | None,
+        expected_owner: str | None = None,
     ) -> SessionRecord | None:
         if request_record is not None:
             matched = self._session_if_ref_matches(request_record.session_key, delivery_ref)
@@ -914,7 +965,11 @@ class GatewayDeliveryProjection:
         if scheduled_job_id:
             target = self._delivery.get_scheduled_target(scheduled_job_id)
             if target is not None:
-                return self._session_if_ref_matches(target.session_key, delivery_ref)
+                return self._session_if_target_matches_ref(
+                    target,
+                    delivery_ref,
+                    expected_owner=expected_owner,
+                )
         return None
 
     def _scan_sessions_for_delivery_ref(

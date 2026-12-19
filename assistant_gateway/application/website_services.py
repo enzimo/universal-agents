@@ -653,6 +653,11 @@ class WebsiteSessionApplication:
                 include_archived=False,
             )
             if record is None:
+                record = self._find_owner_knowledge_ask_session(
+                    owner_canonical_user_id=owner_canonical_user_id,
+                    include_archived=True,
+                )
+            if record is None:
                 return AskSessionSaveTarget(status="not_found")
         busy_reason: Literal["request_open", "delivery_pending"] | None = None
         delivery_available_after: str | None = None
@@ -679,6 +684,7 @@ class WebsiteSessionApplication:
                 updated_at=record.updated_at,
                 parallel_thread=record.parallel_thread,
                 saved_knowledge_page=record.saved_knowledge_page,
+                status=record.status,
             ),
             busy_reason=busy_reason,
             delivery_available_after=delivery_available_after,
@@ -1272,6 +1278,7 @@ class WebsiteSessionApplication:
         *,
         owner_canonical_user_id: str,
         display_name: str | None,
+        allow_reopen_archived: bool = True,
     ) -> KnowledgeAskSessionResult:
         route = GatewaySessionRoute(
             channel_name=DELIVERY_CHANNEL_WEBSITE,
@@ -1295,6 +1302,7 @@ class WebsiteSessionApplication:
                     and taken.owner_canonical_user_id == owner_canonical_user_id
                     and taken.channel_name == DELIVERY_CHANNEL_WEBSITE
                     and taken.chat_id == WEB_CHAT_CHAT_ID
+                    and (allow_reopen_archived or taken.status == "active")
                     and self._owner_allows(taken, owner_canonical_user_id)
                 ):
                     return self._adopt_existing_knowledge_ask_session(taken, owner_canonical_user_id)
@@ -1309,7 +1317,7 @@ class WebsiteSessionApplication:
             except SessionAliasAlreadyExistsError:
                 winner = self._find_owner_knowledge_ask_session(
                     owner_canonical_user_id=owner_canonical_user_id,
-                    include_archived=True,
+                    include_archived=allow_reopen_archived,
                 )
                 if winner is not None:
                     return self._adopt_existing_knowledge_ask_session(
@@ -1334,18 +1342,20 @@ class WebsiteSessionApplication:
         *,
         owner_canonical_user_id: str,
         display_name: str | None = None,
+        allow_reopen_archived: bool = True,
     ) -> KnowledgeAskSessionResult:
-        """Find, reopen if archived (unless locked as a saved page), or create the person's Knowledge Ask thread."""
+        """Find, optionally reopen if archived (unless locked as a saved page), or create the person's Knowledge Ask thread."""
 
         existing = self._find_owner_knowledge_ask_session(
             owner_canonical_user_id=owner_canonical_user_id,
-            include_archived=True,
+            include_archived=allow_reopen_archived,
         )
         if existing is not None:
             return self._adopt_existing_knowledge_ask_session(existing, owner_canonical_user_id)
         return self._allocate_knowledge_ask_session(
             owner_canonical_user_id=owner_canonical_user_id,
             display_name=display_name,
+            allow_reopen_archived=allow_reopen_archived,
         )
 
     def lock_saved_ask_session(

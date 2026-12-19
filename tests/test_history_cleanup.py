@@ -593,6 +593,7 @@ def _seed_saved_ask_page(
     conversation_id: str,
     title: str,
     ended_at: str,
+    started_at: str | None = None,
     part: int | None = None,
     part_count: int | None = None,
     previous_part: str = "",
@@ -624,7 +625,7 @@ def _seed_saved_ask_page(
     meta = AskConversationMeta(
         thread_id=thread_id,
         conversation_id=conversation_id,
-        started_at=ended_at,
+        started_at=started_at or ended_at,
         ended_at=ended_at,
         message_count=2,
         thread_name="Ask · Knowledge",
@@ -1025,3 +1026,74 @@ def test_history_cleanup_crash_between_saved_ask_delete_and_journal_reports_plan
     _title, summary = notice_text(finished, GatewayHistoryDeleted())
     assert "2 saved Ask conversation pages" in summary
     assert "nothing (it had already been deleted)" not in summary
+
+
+def test_f19_age_based_cleanup_deletes_saved_ask_pages_spanning_cutoff_and_keeps_newer(
+    tmp_path: Path,
+) -> None:
+    """F19: age-based clean-up deletes any saved Ask page whose conversation started before the cut-off."""
+
+    from custom_agents.history_cleanup import carry_out_manager_part
+    from knowledge_base.service import KnowledgeService
+    from runtime_settings.knowledge import KnowledgeSettings
+    from storage.knowledge_repository import create_knowledge_repository
+
+    agent = _agent(tmp_path, authorization_enabled=False)
+    person = _person(agent)
+
+    # Conversation 1: started 60 days ago, ended 10 days ago (SPANS the 30-day cut-off).
+    _seed(agent, person, "conv_spanning", "Spanning Ask conversation", [60, 10])
+    spanning_started = (NOW - timedelta(days=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    spanning_ended = (NOW - timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    p_spanning = _seed_saved_ask_page(
+        agent,
+        owner_id=person,
+        slug="ask-20261019-1000-spanning-aa1111",
+        thread_id="aa1111222233",
+        conversation_id="conv_spanning",
+        title="Spanning Ask conversation",
+        started_at=spanning_started,
+        ended_at=spanning_ended,
+    )
+
+    # Conversation 2: started 15 days ago, ended 5 days ago (AFTER the 30-day cut-off -> KEPT).
+    _seed(agent, person, "conv_newer", "Newer Ask conversation", [15, 5])
+    newer_started = (NOW - timedelta(days=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    newer_ended = (NOW - timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    p_newer = _seed_saved_ask_page(
+        agent,
+        owner_id=person,
+        slug="ask-20261203-1000-newer-bb2222",
+        thread_id="bb2222333344",
+        conversation_id="conv_newer",
+        title="Newer Ask conversation",
+        started_at=newer_started,
+        ended_at=newer_ended,
+    )
+
+    cutoff_day = _days(30)[:10]
+    staged = _stage(agent, what="conversations", older_than=cutoff_day)
+    assert staged["status"] == "staged"
+    effect_text = "\n".join(staged["effect"])
+    assert f"started before {cutoff_day}" in effect_text
+    assert "Spanning Ask conversation" in effect_text
+    assert "Newer Ask conversation" not in effect_text
+
+    store = HistoryCleanupRepository(agent.storage)
+    assert store.start_deleting(
+        staged["change_id"],
+        approval={"mode": "agreement"},
+        artifact_paths=[],
+        at=NOW,
+    )
+    order = store.get(staged["change_id"])
+    assert order is not None
+    assert [item.page_id for item in order.plan.saved_ask_pages] == [p_spanning.page_id]
+
+    result = carry_out_manager_part(agent, order)
+    assert result["saved_ask_pages"] == 1
+
+    repo = create_knowledge_repository(agent.storage)
+    svc = KnowledgeService(repo, settings=KnowledgeSettings(enabled=True))
+    remaining = svc.list_person_saved_ask_pages(team_id=agent.team_id, owner_person_id=person)
+    assert [page.page_id for page in remaining] == [p_newer.page_id]

@@ -1252,8 +1252,8 @@ class WebsiteConversationHandlers:
         if reply is None:
             raise RuntimeError("Web Chat command response was not persisted.")
         return self._recorded_exchange_response(
-            session_key=(command_result.session_key or session_key),
-            conversation_id=conversation_id,
+            session_key=(command_result.session_key or reply.session_key or session_key),
+            conversation_id=(reply.conversation_id or conversation_id),
             exchange=(accepted, reply),
             response_text=command_text,
             response_message_type=response_message_type,

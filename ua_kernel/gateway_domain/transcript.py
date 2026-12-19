@@ -88,6 +88,7 @@ class TranscriptAppendRequest:
     delivery_status: str = "presented"
     reply_to_message_id: str | None = None
     knowledge_view_summary: TranscriptKnowledgeViewSummary | None = None
+    created_at_utc: str | None = None
 
 
 @dataclass(frozen=True)

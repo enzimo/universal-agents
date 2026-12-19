@@ -432,9 +432,9 @@ def _saved_ask_selection(
     if not pages:
         return [], {}
 
+    selected_conversation_ids = {item.conversation_id for item in selections}
     whole_conversation_ids = {item.conversation_id for item in selections if item.whole}
     excluded_ids = set(plan.excluded_conversation_ids)
-    kept_ids = set(plan.gateway_kept_conversation_ids)
     limit_dt = _parse_utc(plan.limit_at)
 
     chosen: list[SavedAskPageSelectionV1] = []
@@ -443,16 +443,20 @@ def _saved_ask_selection(
         meta = resolve_ask_conversation_lenient(page.body)
         conv_id = meta.conversation_id if meta is not None else ""
         ended_at = (meta.ended_at if meta is not None else "") or page.updated_at_utc
+        started_at = (meta.started_at if meta is not None else "") or ended_at
         if conv_id and conv_id in excluded_ids:
             continue
         if plan.named_conversation_ids:
             matched = bool(conv_id and conv_id in whole_conversation_ids)
         else:
-            if conv_id and conv_id in kept_ids:
-                continue
+            # Age-based clean-up permanently deletes every saved Ask page whose
+            # conversation started before the cut-off (any overlap), so no
+            # read-only copy of deleted messages survives (F19).
+            started_dt = _parse_utc(started_at)
             ended_dt = _parse_utc(ended_at)
             matched = bool(
-                (conv_id and conv_id in whole_conversation_ids)
+                (conv_id and conv_id in selected_conversation_ids)
+                or (started_dt is not None and limit_dt is not None and started_dt < limit_dt)
                 or (ended_dt is not None and limit_dt is not None and ended_dt < limit_dt)
             )
         if not matched:
@@ -651,10 +655,17 @@ def _saved_ask_lines(
 ) -> list[str]:
     """One line per saved Ask conversation page (up to ``LISTED_CONVERSATIONS``), by title or id."""
 
-    lines = [
-        f"Permanently deletes {_plural(len(plan.saved_ask_pages), 'saved Ask conversation page')} "
-        "(every revision and note):"
-    ]
+    if plan.older_than and not plan.named_conversation_ids:
+        header = (
+            f"Permanently deletes {_plural(len(plan.saved_ask_pages), 'saved Ask conversation page')} "
+            f"that started before {plan.older_than.isoformat()} (every revision and note):"
+        )
+    else:
+        header = (
+            f"Permanently deletes {_plural(len(plan.saved_ask_pages), 'saved Ask conversation page')} "
+            "(every revision and note):"
+        )
+    lines = [header]
     for item in plan.saved_ask_pages[:LISTED_CONVERSATIONS]:
         name = (
             f"“{_title(saved_ask_titles.get(item.page_id, ''))}”"

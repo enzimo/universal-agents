@@ -103,7 +103,9 @@ from team_services.outcomes import AnswerUnknown, CommandOnce
 from team_services.people import CommandPerson, PersonCheck, command_person
 from team_services.service import OperationFamily
 from visual_language.ask_conversation import (
+    SAVED_ASK_CONVERSATION_TAGS,
     is_saved_ask_conversation_body,
+    is_saved_ask_conversation_page,
     validate_ask_conversation_front_matter,
 )
 
@@ -253,6 +255,12 @@ class KnowledgeOperations:
         )
         self._long_agent_types: set[str] = set()
         self._unrecorded_people: set[str] = set()
+
+    @property
+    def service(self) -> Optional[KnowledgeService]:
+        """The underlying knowledge service, or None when knowledge is disabled."""
+
+        return self._service
 
     def family(self) -> OperationFamily:
         """Its handlers at the team's address and its upkeep; they run in order (module docstring)."""
@@ -1080,16 +1088,16 @@ def _reply_from_receipt(request: _Request, receipt: dict[str, Any]) -> dict[str,
 def _ask_conversation_summary(
     page: KnowledgePage, logger: Optional[logging.Logger] = None
 ) -> Optional[dict[str, Any]]:
-    """Build the compact ``ask_conversation`` list summary, never failing the list on a bad page (C23)."""
+    """Build the compact ``ask_conversation`` list summary, never failing the list on a bad page (C23, F3, F20)."""
 
+    if page.space is not KnowledgeSpace.PERSONAL:
+        return None
+    if not any(tag in SAVED_ASK_CONVERSATION_TAGS for tag in page.tags):
+        return None
     if not is_saved_ask_conversation_body(page.body):
         return None
     try:
         meta = validate_ask_conversation_front_matter(page.body)
-        ask_summary = meta.to_summary_dict()
-        ask_summary["started_at"] = _timestamp(ask_summary["started_at"])
-        ask_summary["ended_at"] = _timestamp(ask_summary["ended_at"])
-        return ask_summary
     except Exception as exc:  # noqa: BLE001 - one bad saved page must not break knowledge.list
         (logger or logging.getLogger(__name__)).warning(
             "Skipping invalid ask_conversation summary while listing page. "
@@ -1099,6 +1107,16 @@ def _ask_conversation_summary(
             exc,
         )
         return None
+    if not is_saved_ask_conversation_page(
+        space=page.space.value,
+        body=page.body,
+        tags=page.tags,
+    ):
+        return None
+    ask_summary = meta.to_summary_dict()
+    ask_summary["started_at"] = _timestamp(ask_summary["started_at"])
+    ask_summary["ended_at"] = _timestamp(ask_summary["ended_at"])
+    return ask_summary
 
 
 def _summary(

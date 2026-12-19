@@ -46,10 +46,15 @@ export function hasSavedAskFrontMatter(body) {
   return false;
 }
 
-/** Whether a Knowledge page record is a read-only saved Ask conversation. */
+/** Whether a Knowledge page record is a read-only saved Ask conversation (F3, F20). */
 export function isSavedAskPage(page) {
   if (!page || typeof page !== "object") return false;
-  return Boolean(page.ask_conversation) || hasSavedAskFrontMatter(page.body);
+  const space = text(page.space).toLowerCase();
+  if (space && space !== "personal") return false;
+  if (page.ask_conversation && typeof page.ask_conversation === "object") return true;
+  if (!hasSavedAskFrontMatter(page.body)) return false;
+  const tags = Array.isArray(page.tags) ? page.tags.map(t => text(t).toLowerCase()) : [];
+  return tags.includes("ask-conversation") || tags.includes("ask-conversation-part");
 }
 
 /** "How-to", "Reference": a page type as a word. */

@@ -113,10 +113,13 @@ test("ordinary pages and unclosed horizontal rules are not treated as saved Ask 
 
   const designOnly = "---\ndesign:\n  style: atlas\n---\n\nOrdinary page";
   assert.equal(isSavedAskConversationBody(designOnly), false);
-  assert.equal(isSavedAskPage({ body: designOnly, tags: ["ops"] }), false);
-  assert.equal(isSavedAskPage({ tags: [ASK_CONVERSATION_TAG] }), true);
-  assert.equal(isSavedAskPage({ tags: [ASK_CONVERSATION_PART_TAG] }), true);
-  assert.equal(isSavedAskPage({ ask_conversation: { message_count: 2 } }), true);
+  assert.equal(isSavedAskPage({ space: "personal", body: designOnly, tags: ["ops"] }), false);
+  // F3/F20: tag-only or key-only or team-space pages are NOT treated as saved Ask pages.
+  assert.equal(isSavedAskPage({ space: "personal", body: "Ordinary note", tags: [ASK_CONVERSATION_TAG] }), false);
+  assert.equal(isSavedAskPage({ space: "personal", body: "Ordinary note", tags: [ASK_CONVERSATION_PART_TAG] }), false);
+  assert.equal(isSavedAskPage({ space: "personal", body: "---\nask_conversation: nope\n---\n\nBody", tags: [] }), false);
+  assert.equal(isSavedAskPage({ space: "team", ask_conversation: { message_count: 2 } }), false);
+  assert.equal(isSavedAskPage({ space: "personal", ask_conversation: { message_count: 2 } }), true);
 });
 
 test("parseAskWikiLink validates spaces, slugs, and personalOnly", () => {
