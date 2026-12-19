@@ -3089,7 +3089,13 @@ class AccessRepository:
         return deleted
 
     def _visible_notices(
-        self, conn: Any, team_id: str, *, person_id: str, roles: tuple[str, ...]
+        self,
+        conn: Any,
+        team_id: str,
+        *,
+        person_id: str,
+        roles: tuple[str, ...],
+        muted_kinds: Iterable[str] = (),
     ) -> list[tuple[AccessNoticeV1, bool]]:
         """Every notice for the person (theirs or one of their roles'), newest first, with whether they read it.
 
@@ -3106,20 +3112,30 @@ class AccessRepository:
             (person_id, team_id),
         ).fetchall()
         wanted = set(roles)
+        muted = {str(kind).strip().lower() for kind in muted_kinds if str(kind).strip()}
         result: list[tuple[AccessNoticeV1, bool]] = []
         for row in rows:
             notice = AccessNoticeV1.model_validate_json(row[0])
+            if muted and notice.kind.value in muted:
+                continue
             if notice.recipient_person_id == person_id or wanted.intersection(notice.recipient_roles):
                 result.append((notice, row[1] is not None))
         return result
 
     def notices_for(
-        self, team_id: str, *, person_id: str, roles: tuple[str, ...]
+        self,
+        team_id: str,
+        *,
+        person_id: str,
+        roles: tuple[str, ...],
+        muted_kinds: Iterable[str] = (),
     ) -> list[tuple[AccessNoticeV1, bool]]:
         """The person's notices, newest first, each with whether they read it."""
 
         with self._connect() as conn:
-            return self._visible_notices(conn, team_id, person_id=person_id, roles=roles)
+            return self._visible_notices(
+                conn, team_id, person_id=person_id, roles=roles, muted_kinds=muted_kinds
+            )
 
     def notice_page(
         self,
@@ -3130,10 +3146,13 @@ class AccessRepository:
         unread_only: bool,
         offset: int,
         limit: int,
+        muted_kinds: Iterable[str] = (),
     ) -> AccessNoticePage:
         """One page of the person's notices (all, or unread only), with the totals the Inbox shows."""
 
-        notices = self.notices_for(team_id, person_id=person_id, roles=roles)
+        notices = self.notices_for(
+            team_id, person_id=person_id, roles=roles, muted_kinds=muted_kinds
+        )
         unread = sum(1 for _notice, read in notices if not read)
         shown = [entry for entry in notices if not entry[1]] if unread_only else notices
         return AccessNoticePage(
@@ -3148,6 +3167,7 @@ class AccessRepository:
         roles: tuple[str, ...],
         notice_ids: Iterable[str] | None,
         at: datetime,
+        muted_kinds: Iterable[str] = (),
     ) -> int:
         """Mark the person's unread notices read: those in ``notice_ids``, or all when it is None.
 
@@ -3161,7 +3181,9 @@ class AccessRepository:
             conn.begin_write()
             unread = [
                 notice.notice_id
-                for notice, read in self._visible_notices(conn, team_id, person_id=person_id, roles=roles)
+                for notice, read in self._visible_notices(
+                    conn, team_id, person_id=person_id, roles=roles, muted_kinds=muted_kinds
+                )
                 if not read and (wanted is None or notice.notice_id in wanted)
             ]
             for notice_id in unread:

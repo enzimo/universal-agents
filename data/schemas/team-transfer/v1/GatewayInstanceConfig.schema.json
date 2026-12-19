@@ -3083,6 +3083,13 @@
     },
     "ManagerTargetSettings": {
       "properties": {
+        "inbox_muted_notice_kinds": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Inbox Muted Notice Kinds",
+          "type": "array"
+        },
         "manager_agent_id": {
           "anyOf": [
             {

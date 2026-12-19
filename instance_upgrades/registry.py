@@ -33,6 +33,8 @@ Exact phase order and execution boundaries:
      produce, such as the authority-tokens marker.
 3. ``POST_ENV_PREFLIGHT`` (after ``build_process_env``, before services start):
    - ``telemetry_credentials`` (``instance_upgrades.telemetry_credentials``).
+   - ``mcp_legacy_sse_cleanup`` (``instance_upgrades.mcp_legacy_sse_cleanup``):
+     archives saved legacy-SSE MCP connection records before startup and notifies admins.
 4. ``POST_AUTHORITY`` (prepared after ``build_process_env``; hooks run after
    ``installation-authority`` is ready and before ``team-services``/agents/gateway start;
    returns only ``hook`` and leaves ``child_command``/``child_env`` as ``None`` so retired
@@ -492,6 +494,36 @@ class TelemetryCredentialsUpgradeStep:
         )
 
 
+class McpLegacySseCleanupUpgradeStep:
+    """POST_ENV_PREFLIGHT step retiring saved legacy-SSE MCP connection records before startup."""
+
+    step_id: Final[str] = "mcp_legacy_sse_cleanup"
+    phase: Final[UpgradePhase] = UpgradePhase.POST_ENV_PREFLIGHT
+    source_module: Final[str] = "mcp_legacy_sse_cleanup"
+
+    def is_pending(self, context: UpgradeStepContext) -> bool:
+        return context.config is not None
+
+    def run(self, context: UpgradeStepContext) -> UpgradeStepResult:
+        if context.config is None:
+            return UpgradeStepResult(step_id=self.step_id, phase=self.phase, status="skipped")
+        from instance_upgrades.mcp_legacy_sse_cleanup import (
+            retire_legacy_sse_mcp_records_for_launch,
+        )
+
+        archived = retire_legacy_sse_mcp_records_for_launch(
+            context.config,
+            env=context.inherited_env,
+            logger=context.logger or LOGGER,
+        )
+        return UpgradeStepResult(
+            step_id=self.step_id,
+            phase=self.phase,
+            status="applied" if archived else "done",
+            data=archived,
+        )
+
+
 class AuthorityTokensUpgradeStep:
     """POST_AUTHORITY step enforcing signing-key removal and converting legacy 0.9.x authority tokens."""
 
@@ -710,6 +742,7 @@ _ORDERED_STEPS: tuple[UpgradeStep, ...] = (
     NatsAuthAmbientStripUpgradeStep(),
     AuthoritySigningKeySelfHealUpgradeStep(),
     TelemetryCredentialsUpgradeStep(),
+    McpLegacySseCleanupUpgradeStep(),
     AuthorityTokensUpgradeStep(),
     GatewayWorkUpgradeStep(),
     AdapterHostFilesUpgradeStep(),
@@ -753,6 +786,7 @@ __all__ = [
     "AuthorityTokensUpgradeStep",
     "GatewayWorkUpgradeStep",
     "InstanceUpgradeRegistry",
+    "McpLegacySseCleanupUpgradeStep",
     "NatsAuthAmbientStripUpgradeStep",
     "NatsAuthEnvFileCleanupUpgradeStep",
     "NatsAuthInspectUpgradeStep",

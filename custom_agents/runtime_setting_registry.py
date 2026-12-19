@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Iterable, Protocol
 
+from custom_messages.contracts.access_v2 import MUTABLE_INBOX_NOTICE_KINDS
 from custom_messages.contracts.runtime_v1 import (
     RESTART_SCOPE_ALL,
     RESTART_SCOPE_GATEWAY,
@@ -661,6 +662,21 @@ _DEFINITIONS = [
         TEAM_ONLY,
         restart_scope=RESTART_SCOPE_GATEWAY,
         summary="Keywords that mark proactive delivery as urgent.",
+    ),
+    _setting(
+        "gateway.inbox_muted_notice_kinds",
+        "list_str",
+        SettingPersistenceTarget.INSTANCE_CONFIG,
+        SettingTargetScope.TEAM,
+        TEAM_ONLY,
+        decision_class=SettingDecisionClass.LEAD_MANAGED,
+        restart_scope=RESTART_SCOPE_NONE,
+        choices=MUTABLE_INBOX_NOTICE_KINDS,
+        summary=(
+            "Operational Inbox notice kinds to mute from the Inbox and unread badge "
+            "(for example queued_message_expiring, storage_usage, work_stuck, or "
+            "status_problems); logs and the Status page remain active. Takes effect immediately."
+        ),
     ),
     _setting(
         "agent.memory.notifications.delivery_target",
