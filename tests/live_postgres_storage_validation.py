@@ -31,6 +31,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from runtime_wiring import wire_all_runtime_ports
+
+# Register runtime ports for this standalone validation script (pytest does this in conftest.py).
+wire_all_runtime_ports()
+
 from assistant_gateway.store import GatewayStateStore
 from ua_kernel.gateway_domain.transcript import TranscriptAppendRequest
 from ua_kernel.adapter_host.domain import (

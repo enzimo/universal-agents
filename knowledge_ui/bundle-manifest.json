@@ -78,7 +78,7 @@
     "knowledge_ui/src/styles/workspace.css": "c585d8b8837c2164bc89a251a3a085658919c2f135fcbe01d9aafad58901be64",
     "knowledge_ui/src/visual_language/askConversation.mjs": "ee5c8e191891416f0e5d24eab756832cef7bc7f6372ae4dfe30f2417e851c42f",
     "knowledge_ui/src/visual_language/components.mjs": "5dda4ebd32932b586683d71b34c5cb48304e8b7714749f16cef3f5f6b976a3a0",
-    "knowledge_ui/src/visual_language/covers.mjs": "30687dd3916502cacc6f3c6c93a1f8cddd73dc8a644a2f7c0c957b472f4fcf7e",
+    "knowledge_ui/src/visual_language/covers.mjs": "7e460559b46630dbb1bc46fba6bc01980cf7d2a756c1bb6a25a2b55fead27c6b",
     "knowledge_ui/src/visual_language/frontMatter.mjs": "06e3a027fc929ec6771040206e09a92ba8da7c3df19fc8cf8603ea50022d991f",
     "knowledge_ui/src/visual_language/index.mjs": "eb82877bb58a8bf6e491d236c6955ba47b0914dd9732b1172d686eed2d5e4a3c",
     "knowledge_ui/src/visual_language/registry.mjs": "8fb8368034d65228dd480d4e65af14868f7718921983d11a6731370295e6da97",

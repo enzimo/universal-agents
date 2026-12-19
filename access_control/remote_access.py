@@ -39,6 +39,7 @@ from custom_messages.wire.trust import VerifiedRecord, fresh as record_is_fresh
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.state_records import StateRecords
 from custom_transport.protocol1.trust_state import PersistentTrustStore
+from storage.schema_setup import begin_schema_setup
 from storage.sqlite_connection import connect_sqlite
 
 _LOGGER = logging.getLogger(__name__)
@@ -247,6 +248,7 @@ class OneTimeApprovalLedger:
         self._lock = threading.Lock()
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
+            begin_schema_setup(conn, __name__)
             conn.execute(
                 """CREATE TABLE IF NOT EXISTS remote_one_time_approval_uses (
                     team_id TEXT NOT NULL,
