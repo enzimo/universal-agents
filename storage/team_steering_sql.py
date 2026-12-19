@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from custom_messages.contracts.routing_v1 import (
@@ -33,6 +33,12 @@ from storage.protocol1_durable_repository import (
     insert_outbox_entry_in_tx,
 )
 from storage.schema_setup import begin_schema_setup
+from storage.row_codecs import (
+    iso_utc_fixed as _iso_utc,
+    json_dumps_compact_unicode,
+    opt_iso_utc_fixed as _opt_iso,
+    parse_utc as _parse_utc,
+)
 from storage.sql_dialect import POSTGRES, SqlDialect
 from storage.table_columns import ensure_column
 
@@ -85,23 +91,6 @@ _INTENT_COLUMNS = (
 )
 
 
-def _iso_utc(moment: datetime) -> str:
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    else:
-        moment = moment.astimezone(timezone.utc)
-    return moment.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
-def _opt_iso(moment: Optional[datetime]) -> Optional[str]:
-    return None if moment is None else _iso_utc(moment)
-
-
-def _parse_utc(raw: str) -> datetime:
-    dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
-
-
 def _opt_parse_utc(raw: Any) -> Optional[datetime]:
     if not raw or not isinstance(raw, str):
         return None
@@ -111,7 +100,7 @@ def _opt_parse_utc(raw: Any) -> Optional[datetime]:
 def _json_dumps(value: Any) -> Optional[str]:
     if value is None:
         return None
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return json_dumps_compact_unicode(value)
 
 
 def _json_loads(raw: Optional[str]) -> Any:

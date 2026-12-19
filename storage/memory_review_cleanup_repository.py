@@ -14,6 +14,10 @@ from typing import Any, Iterator
 from custom_messages.contracts.common_v1 import contract_sha256
 from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
 from storage.config import StorageSettings
+from storage.memory_review_repository import (
+    delete_memory_review_job_in_tx,
+    update_memory_review_job_status_in_tx,
+)
 from storage.runtime_snapshot_layout import assemble_snapshot
 from storage.runtime_snapshot_maintenance import _connection, _has_table
 from storage.schema_setup import begin_schema_setup
@@ -279,9 +283,11 @@ class MemoryReviewCleanupRepository:
                 target = REVIEW_ARCHIVED if operation == "archive" else REVIEW_PURGED
                 self._transition(conn, row, target, actor_id, reason, now)
                 if operation == "purge":
-                    conn.execute(
-                        f"DELETE FROM memory_review_jobs WHERE owner_team_id={conn.dialect.bind} AND review_job_id={conn.dialect.bind}",
-                        (team_id, row["review_job_id"]),
+                    delete_memory_review_job_in_tx(
+                        conn,
+                        conn.dialect,
+                        team_id=team_id,
+                        review_job_id=row["review_job_id"],
                     )
         LOGGER.info(
             "Review cleanup committed. event=memory_review_cleanup team_id=%s operation=%s actor_id=%s job_ids=%s",
@@ -323,15 +329,14 @@ class MemoryReviewCleanupRepository:
         from uuid import uuid4
 
         bind = conn.dialect.bind
-        conn.execute(
-            f"UPDATE memory_review_jobs SET status={bind}, error_text={bind}, updated_at={bind} WHERE review_job_id={bind} AND owner_team_id={bind}",
-            (
-                target,
-                reason,
-                now.isoformat(),
-                row["review_job_id"],
-                row["owner_team_id"],
-            ),
+        update_memory_review_job_status_in_tx(
+            conn,
+            conn.dialect,
+            team_id=row["owner_team_id"],
+            review_job_id=row["review_job_id"],
+            status=target,
+            error_text=reason,
+            updated_at=now.isoformat(),
         )
         conn.execute(
             f"INSERT INTO {EVENT_TABLE} VALUES ({', '.join([bind] * 8)})",

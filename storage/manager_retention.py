@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Sequence
-from datetime import datetime, timezone
 from typing import Any
 
 from ua_kernel.conversation_delivery_states import (
@@ -35,6 +34,7 @@ from custom_messages.enums import (
 from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
 from ua_kernel.knowledge.vocabulary import ContributionStatus, NoteStatus
 from storage.config import StorageSettings
+from storage.conversation_repository import delete_conversation_turn_batch_in_tx
 from storage.coordination_repository import (
     PENDING_WAIT_ENDS_TABLE,
     RESOURCE_NOTES_TABLE,
@@ -48,6 +48,7 @@ from storage.delegated_task_repository import (
     DELEGATED_RUNNING,
     DelegatedTaskRepository,
 )
+from storage.task_archive_repository import delete_completed_tasks_by_ids_in_tx
 from storage.retention_runner import (
     RetentionRuleContext,
     RetentionRuleHandler,
@@ -58,7 +59,8 @@ from storage.retention_runner import (
     storage_dialect,
     table_exists,
 )
-from storage.sql_dialect import POSTGRES, SqlDialect
+from storage.row_codecs import chunks, parse_utc_str_optional as _parse_iso_utc
+from storage.sql_dialect import SqlDialect
 from storage.worker_handback_repository import (
     HANDBACK_STATUS_CLOSED_CANCELLED,
     HANDBACK_STATUS_CLOSED_FINISHED,
@@ -149,22 +151,7 @@ def _bind(
 
 
 def _placeholders(dialect: SqlDialect, count: int) -> str:
-    return ", ".join([dialect.bind] * count)
-
-
-def _parse_iso_utc(raw: Any) -> datetime | None:
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    text = raw.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+    return dialect.placeholders(count)
 
 
 def _safe_json_dict(raw: Any) -> dict[str, Any] | None:
@@ -198,9 +185,7 @@ def _delete_by_single_key(
         return 0
     unique_keys = list(dict.fromkeys(keys))
     deleted = 0
-    chunk_size = 200
-    for i in range(0, len(unique_keys), chunk_size):
-        chunk = unique_keys[i : i + chunk_size]
+    for chunk in chunks(unique_keys, 200):
         cur = conn.execute(
             f"DELETE FROM {table} WHERE {column} IN ({_placeholders(dialect, len(chunk))})",
             tuple(chunk),
@@ -222,7 +207,16 @@ def _min_timestamp(conn: Any, table: str, expr: str) -> str | None:
 def _prune_quiet_scheduled_runs(
     settings: StorageSettings, ctx: RetentionRuleContext
 ) -> RetentionRuleOutcome:
-    """Prune finished quiet timer_req turns and their paired rows/empty timer threads (C05)."""
+    """Prune finished quiet timer turns and their paired rows and empty timer threads.
+
+    Each write batch acquires ``CONVERSATION_TAG_WRITE_LOCK_KEY`` (PostgreSQL) or
+    ``BEGIN IMMEDIATE`` (SQLite) and locks tables in order:
+    ``conversation_task_links`` -> ``conversation_turn_tags`` ->
+    ``conversation_threads`` (``FOR UPDATE``) -> ``conversation_thread_tags`` ->
+    ``conversation_context_epochs`` -> ``completed_tasks`` ->
+    ``task_turn_deltas`` -> ``task_state_snapshots`` (matching history cleanup's
+    conversation-before-``completed_tasks`` order).
+    """
 
     dialect = storage_dialect(settings)
     p = dialect.bind
@@ -286,102 +280,33 @@ def _prune_quiet_scheduled_runs(
         if not candidate_rows:
             break
 
-        # Extract values via explicit integer indexing for PostgreSQL DatabaseRow safety (F2).
-        batch_items = [(row[0], row[1], row[2]) for row in candidate_rows]
+        # Extract values via explicit integer indexing for PostgreSQL DatabaseRow safety.
+        batch_items = [(str(row[0]), str(row[1]), int(row[2])) for row in candidate_rows]
         task_ids = [item[1] for item in batch_items]
-        conv_ids = list(dict.fromkeys(item[0] for item in batch_items))
 
         with connect_for_retention(settings, write_lock_key=ctx.rule.postgres_write_lock_key) as conn:
             conn.begin_write()
-            links_deleted = 0
-            for conv_id, task_id, _turn_index in batch_items:
-                cur = conn.execute(
-                    f"DELETE FROM conversation_task_links WHERE conversation_id = {p} AND task_id = {p}",
-                    (conv_id, task_id),
-                )
-                links_deleted += int(cur.rowcount or 0)
+            links_deleted, conv_related = delete_conversation_turn_batch_in_tx(
+                conn,
+                dialect,
+                items=batch_items,
+                has_turn_tags=table_exists(conn, dialect, "conversation_turn_tags"),
+                has_threads=table_exists(conn, dialect, "conversation_threads"),
+                has_artifacts=table_exists(conn, dialect, "conversation_artifacts"),
+                has_thread_tags=table_exists(conn, dialect, "conversation_thread_tags"),
+                has_epochs=table_exists(conn, dialect, "conversation_context_epochs"),
+            )
+            for rel_table, rel_count in conv_related.items():
+                _add_related(related, rel_table, rel_count)
 
-            _add_related(related, "completed_tasks", _delete_by_single_key(conn, dialect, "completed_tasks", "task_id", task_ids))
+            if table_exists(conn, dialect, "completed_tasks"):
+                _add_related(related, "completed_tasks", delete_completed_tasks_by_ids_in_tx(conn, dialect, task_ids))
             _add_related(related, "task_turn_deltas", _delete_by_single_key(conn, dialect, "task_turn_deltas", "task_id", task_ids))
             _add_related(
                 related,
                 "task_state_snapshots",
                 _delete_by_single_key(conn, dialect, "task_state_snapshots", "task_id", task_ids),
             )
-            if table_exists(conn, dialect, "conversation_turn_tags"):
-                turn_tags_deleted = 0
-                for conv_id, _task_id, turn_index in batch_items:
-                    cur = conn.execute(
-                        f"DELETE FROM conversation_turn_tags WHERE conversation_id = {p} AND turn_index = {p}",
-                        (conv_id, turn_index),
-                    )
-                    turn_tags_deleted += int(cur.rowcount or 0)
-                _add_related(related, "conversation_turn_tags", turn_tags_deleted)
-
-            # Remove timer-only conversation_threads once every turn in the thread is gone
-            # and no conversation_artifacts remain for that conversation (C05, F4).
-            has_artifacts_table = table_exists(conn, dialect, "conversation_artifacts")
-            has_threads_table = table_exists(conn, dialect, "conversation_threads")
-            if has_threads_table:
-                deleted_thread_ids: list[Any] = []
-                threads_deleted = 0
-                artifact_guard = (
-                    "AND NOT EXISTS (SELECT 1 FROM conversation_artifacts a "
-                    "WHERE a.conversation_id = conversation_threads.conversation_id) "
-                    if has_artifacts_table
-                    else ""
-                )
-                for conv_id in conv_ids:
-                    if dialect == POSTGRES:
-                        # Lock candidate thread row before checking emptiness under READ COMMITTED (F4).
-                        locked = conn.execute(
-                            f"SELECT conversation_id FROM conversation_threads "
-                            f"WHERE conversation_id = {p} FOR UPDATE",
-                            (conv_id,),
-                        ).fetchone()
-                        if locked is None:
-                            continue
-                    remaining_turn = conn.execute(
-                        f"SELECT 1 FROM conversation_task_links WHERE conversation_id = {p} LIMIT 1",
-                        (conv_id,),
-                    ).fetchone()
-                    if remaining_turn is not None:
-                        continue
-                    if has_artifacts_table:
-                        remaining_artifact = conn.execute(
-                            f"SELECT 1 FROM conversation_artifacts WHERE conversation_id = {p} LIMIT 1",
-                            (conv_id,),
-                        ).fetchone()
-                        if remaining_artifact is not None:
-                            continue
-                    cur = conn.execute(
-                        f"DELETE FROM conversation_threads "
-                        f"WHERE conversation_id = {p} "
-                        f"AND NOT EXISTS (SELECT 1 FROM conversation_task_links l "
-                        f"WHERE l.conversation_id = conversation_threads.conversation_id) "
-                        f"{artifact_guard}",
-                        (conv_id,),
-                    )
-                    removed_here = int(cur.rowcount or 0)
-                    if removed_here > 0:
-                        threads_deleted += removed_here
-                        deleted_thread_ids.append(conv_id)
-                if deleted_thread_ids:
-                    _add_related(related, "conversation_threads", threads_deleted)
-                    _add_related(
-                        related,
-                        "conversation_thread_tags",
-                        _delete_by_single_key(
-                            conn, dialect, "conversation_thread_tags", "conversation_id", deleted_thread_ids
-                        ),
-                    )
-                    _add_related(
-                        related,
-                        "conversation_context_epochs",
-                        _delete_by_single_key(
-                            conn, dialect, "conversation_context_epochs", "conversation_id", deleted_thread_ids
-                        ),
-                    )
 
             conn.commit()
         total_deleted += links_deleted

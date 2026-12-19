@@ -19,7 +19,6 @@ read, and a request for one reads as "not found or saved by an older release".
 from __future__ import annotations
 
 import logging
-import sqlite3
 from typing import Any
 
 from custom_messages.contracts.access_workflow_v2 import (
@@ -30,10 +29,9 @@ from custom_messages.contracts.access_workflow_v2 import (
     WorkflowStepProposalV2,
 )
 from storage.config import StorageSettings
-from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
+from storage.repository_base import DualBackendStore
 from storage.schema_setup import begin_schema_setup
-from storage.sql_dialect import POSTGRES, SQLITE
-from storage.sqlite_connection import connect_sqlite
+from storage.sql_dialect import POSTGRES
 
 logger = logging.getLogger(__name__)
 
@@ -81,13 +79,12 @@ class WorkflowConflict(RuntimeError):
     """The workflow changed since it was read, or the change is not allowed."""
 
 
-class AccessWorkflowRepository:
+class AccessWorkflowRepository(DualBackendStore):
     def __init__(self, settings: StorageSettings) -> None:
-        self.settings = settings
-        self.dialect = POSTGRES if settings.postgres_dsn else SQLITE
-        if not settings.postgres_dsn and not settings.sqlite_path:
-            raise ValueError("Workflow persistence requires SQLite or PostgreSQL.")
-        ensure_storage_parent_dir(settings.sqlite_path)
+        self._init_storage(
+            settings,
+            missing_storage_message="Workflow persistence requires SQLite or PostgreSQL.",
+        )
         with self._connect() as conn:
             begin_schema_setup(conn, __name__)
             conn.execute(_WORKFLOW_TABLE_DDL)
@@ -174,13 +171,8 @@ class AccessWorkflowRepository:
                 return True
         return False
 
-    def _connect(self) -> Any:
-        if self.settings.postgres_dsn:
-            return connect_postgres(self.settings.postgres_dsn)
-        return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row)
-
     def _get(self, conn: Any, workflow_id: str, *, lock: bool = False) -> AccessWorkflowV2 | None:
-        suffix = " FOR UPDATE" if lock and self.dialect == POSTGRES else ""
+        suffix = self.dialect.for_update if lock else ""
         row = conn.execute(
             f"SELECT payload_json FROM {WORKFLOW_TABLE} WHERE workflow_id={self.dialect.bind}{suffix}",
             (workflow_id,),

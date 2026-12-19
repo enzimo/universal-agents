@@ -54,7 +54,7 @@ from __future__ import annotations
 
 from storage.read_only import repositories_are_read_only
 
-from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
+from storage.sql_dialect import SqlDialect
 
 import hashlib
 import hmac
@@ -63,14 +63,13 @@ import logging
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Collection, Iterator, Mapping, Optional, Protocol
 
 from id_generation import new_id
 from custom_messages.contracts.control_v1 import PINNED_MEMORY_SORT_NEWEST
 from custom_messages.enums import ChangeRefusal
 
-from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .change_ledger import ChangeRefused, PlannedChange, check_change, ensure_ledger_tables, record_change, save_review
 from .config import StorageSettings
 from .operation_outcomes import (
@@ -93,14 +92,15 @@ from .pinned_memory_changes import (
 from .postgres_connection import (
     PINNED_MEMORY_WRITE_LOCK_KEY,
     DatabaseRow,
-    PostgresConnection,
-    connect_postgres,
     ensure_storage_parent_dir,
-    validate_postgres_connection,
 )
-from .runtime import describe_storage_capabilities, require_repository_backend
+from .repository_base import (
+    PostgresRepositoryMixin,
+    SqliteRepositoryMixin,
+    create_backend_repository,
+)
+from .row_codecs import json_dumps_sorted, utc_now_iso
 from .schema_setup import begin_schema_setup
-from .sqlite_connection import connect_sqlite
 from .table_columns import ensure_column
 
 COREMEM_BANK = "coremem"
@@ -182,12 +182,8 @@ def fact_text_sha256(fact_text: str) -> str:
     return hashlib.sha256(str(fact_text).encode("utf-8")).hexdigest()
 
 
-def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
 def _json_dumps(value: Any, *, default: Any) -> str:
-    return json.dumps(value if value is not None else default, sort_keys=True)
+    return json_dumps_sorted(value if value is not None else default)
 
 
 @dataclass(frozen=True)
@@ -1855,34 +1851,17 @@ _UNDO_HANDLERS = {
 }
 
 
-class SqlitePinnedMemoryRepository(_RelationalPinnedMemoryRepository):
+class SqlitePinnedMemoryRepository(SqliteRepositoryMixin, _RelationalPinnedMemoryRepository):
     """SQLite lifecycle and database-specific operations."""
 
-    _dialect = SQLITE
-
-    def __init__(self, db_path: str, logger: Optional[logging.Logger] = None):
-        self._db_path = db_path
-        self._logger = logger or logging.getLogger(__name__)
-        self._init_schema()
+    _sqlite_row_factory = sqlite3.Row
 
 
-    def _connect(self) -> sqlite3.Connection:
-        return connect_sqlite(self._db_path, logger=self._logger, row_factory=sqlite3.Row)
+class PostgresPinnedMemoryRepository(PostgresRepositoryMixin, _RelationalPinnedMemoryRepository):
+    """Postgres implementation for pinned memory facts."""
 
-
-class PostgresPinnedMemoryRepository(_RelationalPinnedMemoryRepository):
-    _dialect = POSTGRES
-
-    def __init__(self, dsn: str, logger: Optional[logging.Logger] = None):
-        self._dsn = dsn
-        self._db_path = ""
-        self._logger = logger or logging.getLogger(__name__)
-        validate_postgres_connection(self._dsn)
-        self._init_schema()
-
-    def _connect(self) -> PostgresConnection:
-        # ``begin_write`` takes this store's advisory lock; reads take none.
-        return connect_postgres(self._dsn, write_lock_key=PINNED_MEMORY_WRITE_LOCK_KEY)
+    # ``begin_write`` takes this store's advisory lock; reads take none.
+    _postgres_write_lock_key = PINNED_MEMORY_WRITE_LOCK_KEY
 
 
 def create_pinned_memory_repository(
@@ -1890,14 +1869,10 @@ def create_pinned_memory_repository(
     *,
     logger: Optional[logging.Logger] = None,
 ) -> PinnedMemoryRepository:
-    capabilities = describe_storage_capabilities(storage_settings)
-    require_repository_backend(
+    return create_backend_repository(
         storage_settings,
         repository_name="PinnedMemoryRepository",
-        capability_supported=capabilities.supports_runtime_repositories,
+        sqlite_cls=SqlitePinnedMemoryRepository,
+        postgres_cls=PostgresPinnedMemoryRepository,
+        logger=logger,
     )
-    if storage_settings.backend == STORAGE_BACKEND_SQLITE and storage_settings.sqlite_path:
-        return SqlitePinnedMemoryRepository(storage_settings.sqlite_path, logger=logger)
-    if storage_settings.backend == STORAGE_BACKEND_POSTGRES and storage_settings.postgres_dsn:
-        return PostgresPinnedMemoryRepository(storage_settings.postgres_dsn, logger=logger)
-    raise NotImplementedError(f"PinnedMemoryRepository has no implementation for backend {storage_settings.backend!r}.")

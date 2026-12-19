@@ -508,6 +508,7 @@ def test_postgres_store_initializers_import_and_open_cleanly_with_recording_driv
     opened_modules = {".".join(name.split(".")[:2]) for name in opened}
     transitive_or_doc_modules = {
         "storage.db_locks",  # docstring example only
+        "storage.deferred_messages_sql",  # called by runtime_state_repository
         "storage.runtime_snapshot_maintenance",  # offline repair helper (capture-only)
         "storage.schedule_occurrences",  # called by schedule_repository
         "storage.sqlite_connection",  # docstring/SQLite helper

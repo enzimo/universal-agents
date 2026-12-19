@@ -80,6 +80,8 @@ _SKIP_STORAGE_MODULES = frozenset(
         "migrations",
         "postgres_connection",
         "read_only",
+        "repository_base",
+        "row_codecs",
         "schema_setup",
         "sql_dialect",
         "sqlite_connection",
@@ -821,7 +823,16 @@ def capture_tags(
     return merged
 
 
+def _prepare_operator_script_process() -> None:
+    if str(_REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(_REPO_ROOT))
+    from runtime_wiring import wire_operator_script_ports
+
+    wire_operator_script_ports()
+
+
 def main(argv: list[str] | None = None) -> int:
+    _prepare_operator_script_process()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     cap = sub.add_parser("capture", help="capture PostgreSQL DDL from git tags oldest-first")

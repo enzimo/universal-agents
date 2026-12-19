@@ -27,7 +27,6 @@ no lock.
 
 from __future__ import annotations
 
-import sqlite3
 from collections.abc import Collection
 from datetime import datetime, timezone
 from typing import Any, Literal, Optional
@@ -35,14 +34,9 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 from storage.config import StorageSettings
-from storage.postgres_connection import (
-    DELEGATED_TASKS_WRITE_LOCK_KEY,
-    connect_postgres,
-    ensure_storage_parent_dir,
-)
+from storage.postgres_connection import DELEGATED_TASKS_WRITE_LOCK_KEY
+from storage.repository_base import DualBackendStore
 from storage.schema_setup import begin_schema_setup
-from storage.sql_dialect import POSTGRES, SQLITE
-from storage.sqlite_connection import connect_sqlite
 
 DelegatedTaskStatus = Literal["queued", "running", "finished", "failed", "cancelled"]
 DELEGATED_QUEUED: DelegatedTaskStatus = "queued"
@@ -115,13 +109,15 @@ class DelegationWaitV1(BaseModel):
     updated_at_utc: datetime
 
 
-class DelegatedTaskRepository:
+class DelegatedTaskRepository(DualBackendStore):
+    # ``begin_write`` takes this store's advisory lock; reads take none.
+    _postgres_write_lock_key = DELEGATED_TASKS_WRITE_LOCK_KEY
+
     def __init__(self, settings: StorageSettings) -> None:
-        self.settings = settings
-        self.dialect = POSTGRES if settings.postgres_dsn else SQLITE
-        if not settings.postgres_dsn and not settings.sqlite_path:
-            raise ValueError("Delegated task records require configured storage.")
-        ensure_storage_parent_dir(settings.sqlite_path)
+        self._init_storage(
+            settings,
+            missing_storage_message="Delegated task records require configured storage.",
+        )
         with self._connect() as conn:
             begin_schema_setup(conn, __name__)
             conn.execute("""CREATE TABLE IF NOT EXISTS delegated_tasks (
@@ -150,12 +146,6 @@ class DelegatedTaskRepository:
                 PRIMARY KEY (team_id, parent_task_id)
             )""")
             conn.commit()
-
-    def _connect(self) -> Any:
-        if self.settings.postgres_dsn:
-            # ``begin_write`` takes this store's advisory lock; reads take none.
-            return connect_postgres(self.settings.postgres_dsn, write_lock_key=DELEGATED_TASKS_WRITE_LOCK_KEY)
-        return connect_sqlite(str(self.settings.sqlite_path), row_factory=sqlite3.Row)
 
     # -- delegated tasks ---------------------------------------------------------
 
