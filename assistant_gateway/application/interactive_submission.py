@@ -50,13 +50,15 @@ from assistant_gateway.application.transcript_service import (
     GatewayTranscriptService,
     TranscriptRequestRecord,
     gateway_response_from_transcript,
+    record_sent_knowledge_view_summary,
+    summarize_knowledge_view,
 )
 from ua_kernel.gateway_domain.transcript import (
     TRANSCRIPT_SOURCE_GATEWAY_RESPONSE,
     TRANSCRIPT_SOURCE_GUIDANCE_ANSWER,
     GatewayTranscriptMessage,
 )
-from ua_kernel.gateway_domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.sessions import SavedAskSessionLockedError, SessionRecord
 from ua_kernel.gateway_domain.request_state import (
     GUIDANCE_STATUS_HELD,
     REQUEST_KIND_INTERACTIVE,
@@ -190,6 +192,12 @@ class GatewayInteractiveSubmissionService:
                 request.route.chat_id,
             )
             return self._local_responses.create(text="Thread not found.")
+
+        if session.saved_knowledge_page is not None:
+            raise SavedAskSessionLockedError(
+                "This Ask conversation was saved to a knowledge page and can no longer receive messages.",
+                saved_knowledge_page=session.saved_knowledge_page,
+            )
 
         presentation = self._request_context.requester_presentation_for_session(
             session,
@@ -331,6 +339,19 @@ class GatewayInteractiveSubmissionService:
                 held=held,
             )
         response = await self._guidance.deliver(correlation_id)
+        if accepted is not None and response.knowledge_view_sent and request.knowledge_view is not None:
+            view = request.knowledge_view
+            record_sent_knowledge_view_summary(
+                lambda: self._transcript.set_knowledge_view_summary(
+                    session_key=thread.session.session_key,
+                    message_id=accepted.message_id,
+                    knowledge_view_summary=summarize_knowledge_view(view),
+                ),
+                message_id=accepted.message_id,
+                session_key=thread.session.session_key,
+                correlation_id=correlation_id,
+                logger=self._logger,
+            )
         return self._append_response(
             session=thread.session,
             route=thread.route,
@@ -404,7 +425,11 @@ class GatewayInteractiveSubmissionService:
             )
         parallel_thread = (stored or thread.session).parallel_thread
         response = await self._submit_new_task(
-            thread, task=task, correlation_id=correlation_id, parallel_thread=parallel_thread
+            thread,
+            task=task,
+            correlation_id=correlation_id,
+            parallel_thread=parallel_thread,
+            accepted_message_id=accepted.message_id if accepted is not None else None,
         )
         # Record the reply before this code next pauses (no await in between).
         # Messages still queued when the reply's wait closed are passed on in a
@@ -428,6 +453,8 @@ class GatewayInteractiveSubmissionService:
         conversation_id: str | None,
         request_record: TranscriptRequestRecord | None = None,
     ) -> GatewayTranscriptMessage | None:
+        # Leave knowledge_view_summary empty at acceptance; it is recorded only once
+        # the view is actually sent to the lead (publish succeeds or guidance is accepted/held).
         return self._transcript.accept_user_message(
             session=session,
             route=route,
@@ -533,6 +560,7 @@ class GatewayInteractiveSubmissionService:
         task: Task,
         correlation_id: str,
         parallel_thread: bool,
+        accepted_message_id: str | None = None,
     ) -> GatewayResponse:
         request = thread.request
         session = thread.session
@@ -641,6 +669,19 @@ class GatewayInteractiveSubmissionService:
                     response_task_id=task.task_id,
                 )
             # The team lead has the request and works on it first; the agent trail shows that at once.
+            if accepted_message_id is not None and task.knowledge_view is not None:
+                task_view = task.knowledge_view
+                record_sent_knowledge_view_summary(
+                    lambda: self._transcript.set_knowledge_view_summary(
+                        session_key=session.session_key,
+                        message_id=accepted_message_id,
+                        knowledge_view_summary=summarize_knowledge_view(task_view),
+                    ),
+                    message_id=accepted_message_id,
+                    session_key=session.session_key,
+                    correlation_id=correlation_id,
+                    logger=self._logger,
+                )
             self._request_sent(task.task_id)
             self._logger.info(
                 "Gateway published interactive user request. "

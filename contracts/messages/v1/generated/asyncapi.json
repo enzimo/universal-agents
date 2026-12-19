@@ -323,6 +323,9 @@
         "knowledge_revert_reply": {
           "$ref": "#/components/messages/knowledge_revert_reply"
         },
+        "knowledge_save_ask_conversation_reply": {
+          "$ref": "#/components/messages/knowledge_save_ask_conversation_reply"
+        },
         "knowledge_unfreeze_reply": {
           "$ref": "#/components/messages/knowledge_unfreeze_reply"
         },
@@ -654,6 +657,9 @@
         },
         "knowledge_revert": {
           "$ref": "#/components/messages/knowledge_revert"
+        },
+        "knowledge_save_ask_conversation": {
+          "$ref": "#/components/messages/knowledge_save_ask_conversation"
         },
         "knowledge_unfreeze": {
           "$ref": "#/components/messages/knowledge_unfreeze"
@@ -3524,6 +3530,49 @@
                 },
                 "kind": {
                   "const": "knowledge.revert.reply"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "knowledge_save_ask_conversation": {
+        "name": "knowledge.save_ask_conversation",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/knowledge.save_ask_conversation.schema.json"
+                },
+                "kind": {
+                  "const": "knowledge.save_ask_conversation"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "summary": "Save a signed-in person's Ask conversation as a read-only personal knowledge page."
+      },
+      "knowledge_save_ask_conversation_reply": {
+        "name": "knowledge.save_ask_conversation.reply",
+        "payload": {
+          "allOf": [
+            {
+              "$ref": "../schemas/frame.schema.json"
+            },
+            {
+              "properties": {
+                "body": {
+                  "$ref": "../schemas/bodies/knowledge.save_ask_conversation.reply.schema.json"
+                },
+                "kind": {
+                  "const": "knowledge.save_ask_conversation.reply"
                 }
               },
               "type": "object"
@@ -7200,7 +7249,7 @@
   "defaultContentType": "application/json",
   "info": {
     "title": "Universal Agents messages",
-    "version": "1.4"
+    "version": "1.5"
   },
   "operations": {
     "receive_access_decision_agent": {
@@ -8456,6 +8505,27 @@
         "messages": [
           {
             "$ref": "#/channels/reply_inbox/messages/knowledge_revert_reply"
+          }
+        ]
+      }
+    },
+    "receive_knowledge_save_ask_conversation_team_services": {
+      "action": "receive",
+      "channel": {
+        "$ref": "#/channels/svc_team"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/svc_team/messages/knowledge_save_ask_conversation"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/knowledge_save_ask_conversation_reply"
           }
         ]
       }
@@ -11770,6 +11840,27 @@
         "messages": [
           {
             "$ref": "#/channels/reply_inbox/messages/knowledge_revert_reply"
+          }
+        ]
+      }
+    },
+    "send_knowledge_save_ask_conversation_team_services": {
+      "action": "send",
+      "channel": {
+        "$ref": "#/channels/svc_team"
+      },
+      "messages": [
+        {
+          "$ref": "#/channels/svc_team/messages/knowledge_save_ask_conversation"
+        }
+      ],
+      "reply": {
+        "channel": {
+          "$ref": "#/channels/reply_inbox"
+        },
+        "messages": [
+          {
+            "$ref": "#/channels/reply_inbox/messages/knowledge_save_ask_conversation_reply"
           }
         ]
       }

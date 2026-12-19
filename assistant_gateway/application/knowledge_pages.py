@@ -40,6 +40,8 @@ from assistant_gateway.application.team_commands import (
 )
 from ua_kernel.team_services_errors import TeamServicesUnavailable
 from visual_language.design import DesignValidationError, validate_page_design
+from ua_kernel.knowledge.limits import KnowledgeWriteLimits
+from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
 from custom_messages.contracts.control_v1 import (
     KNOWLEDGE_READ_ACTIONS,
     KnowledgeCommandAction,
@@ -137,6 +139,8 @@ class GatewayKnowledgePages:
         blobs: BlobStore | None = None,
         max_body_chars: int = 500_000,
         max_note_chars: int = 50_000,
+        write_limits: KnowledgeWriteLimits | None = None,
+        sensitive_rules: SensitiveContentRules | None = None,
         team_id: str = "team",
     ) -> None:
         self._team_commands = team_commands
@@ -144,9 +148,31 @@ class GatewayKnowledgePages:
         self._display_name = display_name
         self._enabled = bool(enabled)
         self._blobs = blobs
-        self._max_body_chars = int(max_body_chars)
-        self._max_note_chars = int(max_note_chars)
+        if write_limits is not None:
+            self._write_limits = write_limits
+            self._max_body_chars = int(write_limits.max_body_chars)
+            self._max_note_chars = int(write_limits.max_note_chars)
+        else:
+            self._max_body_chars = int(max_body_chars)
+            self._max_note_chars = int(max_note_chars)
+            self._write_limits = KnowledgeWriteLimits(
+                max_body_chars=max(1_000, min(self._max_body_chars, 1_000_000)),
+                max_note_chars=max(200, min(self._max_note_chars, 50_000)),
+            )
+        self._sensitive_rules = sensitive_rules or SensitiveContentRules()
         self._team_id = str(team_id or "team")
+
+    @property
+    def write_limits(self) -> KnowledgeWriteLimits:
+        """Configured knowledge write limits (``agent.knowledge.limits``)."""
+
+        return self._write_limits
+
+    @property
+    def sensitive_rules(self) -> SensitiveContentRules:
+        """Configured sensitive-content rules including team ``blocked_patterns``."""
+
+        return self._sensitive_rules
 
     @property
     def team_id(self) -> str:
@@ -195,6 +221,8 @@ class GatewayKnowledgePages:
                 raise GatewayKnowledgeRefused("invalid_request", MISSING_TITLE_TEXT)
             self._check_text_limit(payload.body, self._max_body_chars, "Page text")
             self._check_page_design(payload.body)
+        elif payload.action is KnowledgeCommandAction.SAVE_ASK_CONVERSATION:
+            self._check_text_limit(payload.body, self._max_body_chars, "Saved conversation text")
         elif payload.action is KnowledgeCommandAction.ADD_NOTE:
             self._check_text_limit(payload.note, self._max_note_chars, "Note text")
         elif payload.action is KnowledgeCommandAction.PUBLISH_CONTRIBUTION and payload.edited:

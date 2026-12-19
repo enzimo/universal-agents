@@ -26,6 +26,7 @@ Web Chat fixture, which records them on ``server.unhandled_requests``.
 from __future__ import annotations
 
 import copy
+from dataclasses import asdict
 from datetime import datetime, timezone
 from functools import partial
 from http import HTTPStatus
@@ -36,11 +37,13 @@ import threading
 from typing import Any
 from urllib import parse as urllib_parse
 
+from assistant_gateway.application.ask_conversation_pages import build_ask_conversation_pages
 from assistant_gateway.application.knowledge_health import (
     EXPORT_MAX_PAGES,
     HEALTH_MAX_PAGES,
     summarize_knowledge_health,
 )
+from assistant_gateway.application.transcript_service import summarize_knowledge_view
 from assistant_gateway.interactive_apps.website_handlers.workspace_download import (
     build_content_disposition,
     download_security_headers,
@@ -82,11 +85,23 @@ from tests.web_chat_browser_fixture import (
     WebChatFixtureServer,
 )
 from ua_kernel import safe_open
+from ua_kernel.gateway_domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.transcript import (
+    GatewayTranscriptMessage,
+    TranscriptKnowledgeViewSummary,
+)
 from ua_kernel.knowledge.vocabulary import KnowledgeSpace, OPEN_NOTES_READ_LIMIT, PageStatus
+from visual_language.ask_conversation import (
+    ASK_CONVERSATION_TAG,
+    is_saved_ask_conversation_body,
+    resolve_ask_conversation_lenient,
+)
 from visual_language.design import DesignValidationError, strip_front_matter, validate_page_design
 
 KNOWLEDGE_PREFIX = "/api/web-chat/knowledge"
 ASK_THREAD_ROUTE = f"{KNOWLEDGE_PREFIX}/ask-thread"
+ASK_THREAD_NEW_ROUTE = f"{ASK_THREAD_ROUTE}/new"
+ASK_HISTORY_ROUTE = f"{KNOWLEDGE_PREFIX}/ask-history"
 ASK_THREAD_ALIAS = "Ask · Knowledge · Preview User"
 
 _HOME_BODY = """\
@@ -792,6 +807,35 @@ class KnowledgeFixtureState:
             }
         if action == "save":
             new_body = str(body.get("body") if body.get("body") is not None else existing["body"])
+            is_saved_ask = is_saved_ask_conversation_body(str(existing.get("body") or ""))
+            if is_saved_ask:
+                same_content = (
+                    existing.get("status") == "archived"
+                    and str(body.get("title") or existing["title"]) == existing["title"]
+                    and str(body.get("summary") if body.get("summary") is not None else existing.get("summary", ""))
+                    == str(existing.get("summary", ""))
+                    and (
+                        not isinstance(body.get("tags"), list)
+                        or [str(t) for t in body["tags"]] == list(existing.get("tags") or [])
+                    )
+                    and new_body == str(existing.get("body") or "")
+                )
+                if not same_content:
+                    return HTTPStatus.FORBIDDEN, {
+                        "status": "refused",
+                        "error": {
+                            "code": "not_allowed",
+                            "message": "Saved Ask conversations are read-only and cannot be edited.",
+                        },
+                    }
+            elif is_saved_ask_conversation_body(new_body):
+                return HTTPStatus.FORBIDDEN, {
+                    "status": "refused",
+                    "error": {
+                        "code": "not_allowed",
+                        "message": "Saved Ask conversation metadata can only be created by New conversation.",
+                    },
+                }
             try:
                 validate_page_design(new_body)
             except DesignValidationError as exc:
@@ -815,6 +859,14 @@ class KnowledgeFixtureState:
             existing["status"] = "archived" if action == "archive" else "active"
             existing["updated_at_utc"] = _utc_now_iso()
         elif action == "revert":
+            if is_saved_ask_conversation_body(str(existing.get("body") or "")):
+                return HTTPStatus.FORBIDDEN, {
+                    "status": "refused",
+                    "error": {
+                        "code": "not_allowed",
+                        "message": "Saved Ask conversations are read-only and cannot be reverted.",
+                    },
+                }
             target_rev = int(body.get("revision") or 1)
             rev_body = self.revisions.get((space, slug), {}).get(target_rev, existing["body"])
             next_rev = int(existing["revision"]) + 1
@@ -824,6 +876,14 @@ class KnowledgeFixtureState:
             existing["updated_at_utc"] = _utc_now_iso()
             self.revisions.setdefault((space, slug), {})[next_rev] = rev_body
         elif action == "notes":
+            if is_saved_ask_conversation_body(str(existing.get("body") or "")):
+                return HTTPStatus.FORBIDDEN, {
+                    "status": "refused",
+                    "error": {
+                        "code": "not_allowed",
+                        "message": "Saved Ask conversations are read-only and cannot have notes added.",
+                    },
+                }
             note_body = str(body.get("note") or body.get("body") or "").strip()
             if note_body:
                 note_list = self.notes.setdefault((space, slug), [])
@@ -893,6 +953,65 @@ class KnowledgeFixtureState:
             }
             self.proposals.insert(0, proposal)
             return copy.deepcopy(proposal)
+
+    def save_ask_pages(self, built_pages: list[Any]) -> None:
+        """Persist built saved Ask conversation pages into the preview personal space."""
+        now_iso = _utc_now_iso()
+        with self._lock:
+            for part in built_pages:
+                slug = str(part.slug)
+                if slug in self.personal:
+                    continue
+                self.personal[slug] = {
+                    "title": str(part.title),
+                    "page_type": "reference",
+                    "summary": str(part.summary or ""),
+                    "tags": list(part.tags),
+                    "revision": 1,
+                    "status": "active",
+                    "body": str(part.body),
+                    "created_at_utc": now_iso,
+                    "updated_at_utc": now_iso,
+                    "last_editor": {"kind": "person", "label": "You"},
+                }
+                self.revisions[("personal", slug)] = {1: str(part.body)}
+
+    def list_ask_history(self) -> dict[str, Any]:
+        """Return newest 25 active saved Ask conversation pages in personal space."""
+        with self._lock:
+            items: list[dict[str, Any]] = []
+            for slug, page in self.personal.items():
+                if page.get("status", "active") != "active":
+                    continue
+                tags = list(page.get("tags") or [])
+                if ASK_CONVERSATION_TAG not in tags:
+                    continue
+                meta = resolve_ask_conversation_lenient(str(page.get("body") or ""))
+                items.append(
+                    {
+                        "space": "personal",
+                        "page": slug,
+                        "page_ref": f"personal/{slug}",
+                        "url": f"/knowledge?space=personal&page={urllib_parse.quote(slug, safe='')}",
+                        "title": str(page.get("title") or slug),
+                        "started_at": meta.started_at if meta else None,
+                        "ended_at": meta.ended_at if meta else None,
+                        "updated_at_utc": str(page.get("updated_at_utc") or ""),
+                        "message_count": meta.message_count if meta else None,
+                        "part": meta.part if meta else None,
+                        "part_count": meta.part_count if meta else None,
+                        "last_page_title": meta.last_page.title if (meta and meta.last_page) else None,
+                    }
+                )
+            items.sort(
+                key=lambda row: str(row.get("ended_at") or row.get("updated_at_utc") or ""),
+                reverse=True,
+            )
+            return {
+                "status": "ok",
+                "items": items[:25],
+                "total": len(items),
+            }
 
     def answer_post(
         self, route: str, body: dict[str, Any]
@@ -1042,6 +1161,7 @@ class KnowledgeFixtureServer(WebChatFixtureServer):
         self.knowledge_state = KnowledgeFixtureState()
         self.ask_lock = threading.Lock()
         self.ask_session: dict[str, Any] | None = None
+        self.saved_ask_sessions: dict[str, dict[str, str]] = {}
         self.ask_live_progress: dict[str, dict[str, Any]] = {}
         self.ask_active_turns: dict[str, threading.Event] = {}
         self.recorded_ask_requests: list[dict[str, Any]] = []
@@ -1086,30 +1206,37 @@ class KnowledgeFixtureHandler(WebChatFixtureHandler):
         if route == ASK_THREAD_ROUTE:
             self._handle_get_ask_thread()
             return
+        if route == ASK_HISTORY_ROUTE:
+            self._handle_ask_history()
+            return
         if route.startswith("/api/web-chat/sessions/") and route.endswith("/messages"):
             key = urllib_parse.unquote(
                 route.removeprefix("/api/web-chat/sessions/").removesuffix("/messages")
             )
             with self.server.ask_lock:
                 ask_key = self.server.ask_session["session_key"] if self.server.ask_session else ""
-                ask_msgs = (
-                    [m for m in self.server.web_chat_preview_messages if m.get("session_key") == ask_key]
-                    if ask_key and key == ask_key
-                    else None
-                )
+                saved_info = self.server.saved_ask_sessions.get(key)
+                if (ask_key and key == ask_key) or saved_info is not None:
+                    ask_msgs = [
+                        m for m in self.server.web_chat_preview_messages if m.get("session_key") == key
+                    ]
+                else:
+                    ask_msgs = None
             if ask_msgs is not None:
                 if self._require_session():
                     limit_raw = self._query_value("limit", "50")
                     limit = int(limit_raw) if limit_raw.isdigit() else 50
-                    self._write_json(
-                        {
-                            "status": "ok",
-                            "messages": ask_msgs[-max(1, limit) :],
-                            "before_cursor": None,
-                            "has_more": len(ask_msgs) > limit,
-                            "event_cursor": self._event_cursor(),
-                        }
-                    )
+                    payload: dict[str, Any] = {
+                        "status": "ok",
+                        "messages": ask_msgs[-max(1, limit) :],
+                        "before_cursor": None,
+                        "has_more": len(ask_msgs) > limit,
+                        "event_cursor": self._event_cursor(),
+                    }
+                    if saved_info is not None:
+                        payload["saved_knowledge_page"] = saved_info["saved_knowledge_page"]
+                        payload["saved_knowledge_url"] = saved_info["saved_knowledge_url"]
+                    self._write_json(payload)
                 return
         if route == KNOWLEDGE_PREFIX + "/export":
             self._write_knowledge_export()
@@ -1123,6 +1250,9 @@ class KnowledgeFixtureHandler(WebChatFixtureHandler):
         route = urllib_parse.urlparse(self.path).path
         if route == ASK_THREAD_ROUTE:
             self._handle_ensure_ask_thread()
+            return
+        if route == ASK_THREAD_NEW_ROUTE:
+            self._handle_new_ask_conversation()
             return
         if route == "/api/web-chat/chat":
             self._handle_knowledge_chat()
@@ -1227,6 +1357,200 @@ class KnowledgeFixtureHandler(WebChatFixtureHandler):
             status=HTTPStatus.CREATED if created else HTTPStatus.OK,
         )
 
+    def _handle_ask_history(self) -> None:
+        if not self._require_session():
+            return
+        self._write_json(self.server.knowledge_state.list_ask_history())
+
+    def _handle_new_ask_conversation(self) -> None:
+        if not self._require_session():
+            return
+        if self.headers.get("X-UA-Permission-CSRF") != WEB_CHAT_PREVIEW_CSRF_TOKEN:
+            self._write_error(HTTPStatus.FORBIDDEN, "Missing or invalid permission CSRF token.")
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        requested_key = str(body.get("session_key") or "").strip()
+        with self.server.ask_lock:
+            current = copy.deepcopy(self.server.ask_session)
+            target_key = requested_key or (current["session_key"] if current else "")
+            if target_key and target_key in self.server.saved_ask_sessions:
+                saved_info = self.server.saved_ask_sessions[target_key]
+                fresh = self._ensure_fresh_ask_session_locked()
+                self._write_json(
+                    {
+                        "status": "ok",
+                        "canonical_user_id": OWNER,
+                        "saved": True,
+                        "already_saved": True,
+                        "saved_page": saved_info["saved_knowledge_page"],
+                        "saved_page_slug": saved_info["saved_page_slug"],
+                        "saved_page_url": saved_info["saved_knowledge_url"],
+                        "previous_session_key": target_key,
+                        "part_count": int(saved_info.get("part_count") or 1),
+                        "message_count": int(saved_info.get("message_count") or 0),
+                        "redacted_count": 0,
+                        "session": copy.deepcopy(fresh),
+                        "event_cursor": self._event_cursor(),
+                    }
+                )
+                return
+            active_turn = self.server.ask_active_turns.get(target_key) if target_key else None
+            if active_turn is not None and not active_turn.is_set():
+                self._write_json(
+                    {
+                        "status": "refused",
+                        "error": {
+                            "code": "request_open",
+                            "message": "Wait for the current answer to finish before starting a new conversation.",
+                        },
+                    },
+                    status=HTTPStatus.CONFLICT,
+                )
+                return
+            raw_msgs = [
+                copy.deepcopy(m)
+                for m in self.server.web_chat_preview_messages
+                if target_key and m.get("session_key") == target_key
+            ]
+            now = datetime.now(timezone.utc)
+            created_iso = str(
+                (current or {}).get("updated_at")
+                or (raw_msgs[0].get("created_at_utc") if raw_msgs else now.isoformat())
+            )
+            session_record = SessionRecord(
+                session_key=target_key or "website:web-chat:ask-empty",
+                session_alias=str((current or {}).get("session_alias") or ASK_THREAD_ALIAS),
+                conversation_id=str((current or {}).get("conversation_id") or "conv_ask_preview"),
+                last_task_id=None,
+                manager_agent_id="team_lead",
+                channel_name="website",
+                user_id=OWNER,
+                chat_id="web-chat",
+                thread_id=None,
+                status="active",
+                created_at=created_iso,
+                updated_at=now.isoformat(),
+                owner_canonical_user_id=OWNER,
+            )
+            transcript_msgs: list[GatewayTranscriptMessage] = []
+            for m in raw_msgs:
+                raw_sum = m.get("knowledge_view_summary")
+                kv_summary = (
+                    TranscriptKnowledgeViewSummary(
+                        page=str(raw_sum.get("page") or ""),
+                        revision=int(raw_sum.get("revision") or 0),
+                        title=str(raw_sum.get("title") or ""),
+                        section_heading=raw_sum.get("section_heading"),
+                        section_slug=raw_sum.get("section_slug"),
+                        section_pinned=bool(raw_sum.get("section_pinned")),
+                        block_count=int(raw_sum.get("block_count") or 0),
+                        selection_char_count=int(raw_sum.get("selection_char_count") or 0),
+                    )
+                    if isinstance(raw_sum, dict) and raw_sum.get("page")
+                    else None
+                )
+                msg_id = str(m.get("message_id") or "")
+                transcript_msgs.append(
+                    GatewayTranscriptMessage(
+                        schema_version=1,
+                        message_id=msg_id,
+                        session_key=str(m.get("session_key") or ""),
+                        conversation_id=str(m.get("conversation_id") or ""),
+                        owner_canonical_user_id=OWNER,
+                        channel_name="website",
+                        chat_id="web-chat",
+                        session_sequence=int(m.get("session_sequence") or 0),
+                        event_sequence=int(m.get("event_sequence") or 0),
+                        role=str(m.get("role") or ""),
+                        content=str(m.get("content") or ""),
+                        message_type=str(m.get("message_type") or ""),
+                        message_level=str(m.get("message_level") or "normal"),
+                        correlation_id=str(m.get("correlation_id") or "") or None,
+                        source_kind="preview",
+                        source_id=msg_id,
+                        idempotency_key=msg_id,
+                        attachment_references=(),
+                        delivery_status=str(m.get("delivery_status") or "delivered"),
+                        reply_to_message_id=None,
+                        created_at_utc=str(m.get("created_at_utc") or now.isoformat()),
+                        knowledge_view_summary=kv_summary,
+                    )
+                )
+            built = build_ask_conversation_pages(session=session_record, messages=transcript_msgs)
+            if built is not None:
+                self.server.knowledge_state.save_ask_pages(list(built.parts_in_save_order()))
+                primary = built.parts[0]
+                saved_ref = f"personal/{primary.slug}"
+                saved_url = f"/knowledge?space=personal&page={urllib_parse.quote(primary.slug, safe='')}"
+                if target_key:
+                    self.server.saved_ask_sessions[target_key] = {
+                        "saved_knowledge_page": saved_ref,
+                        "saved_page_slug": primary.slug,
+                        "saved_knowledge_url": saved_url,
+                        "part_count": str(len(built.parts)),
+                        "message_count": str(built.ordinary_message_count),
+                    }
+                fresh = self._ensure_fresh_ask_session_locked(force_new=True)
+                result_payload = {
+                    "status": "ok",
+                    "canonical_user_id": OWNER,
+                    "saved": True,
+                    "already_saved": False,
+                    "saved_page": saved_ref,
+                    "saved_page_slug": primary.slug,
+                    "saved_page_url": saved_url,
+                    "previous_session_key": target_key,
+                    "part_count": len(built.parts),
+                    "message_count": built.ordinary_message_count,
+                    "redacted_count": len(built.redacted_message_ids),
+                    "session": copy.deepcopy(fresh),
+                    "event_cursor": self._event_cursor(),
+                }
+            else:
+                fresh = self._ensure_fresh_ask_session_locked(force_new=False)
+                result_payload = {
+                    "status": "ok",
+                    "canonical_user_id": OWNER,
+                    "saved": False,
+                    "already_saved": False,
+                    "saved_page": None,
+                    "saved_page_slug": None,
+                    "saved_page_url": None,
+                    "previous_session_key": target_key or None,
+                    "part_count": 0,
+                    "message_count": 0,
+                    "redacted_count": 0,
+                    "session": copy.deepcopy(fresh),
+                    "event_cursor": self._event_cursor(),
+                }
+        self.server.notify_stream_event()
+        self._write_json(result_payload)
+
+    def _ensure_fresh_ask_session_locked(self, *, force_new: bool = False) -> dict[str, Any]:
+        existing = self.server.ask_session
+        if (
+            not force_new
+            and existing is not None
+            and existing["session_key"] not in self.server.saved_ask_sessions
+            and self._threads().owns(existing["session_key"])
+        ):
+            return existing
+        now = datetime.now(timezone.utc)
+        created_row = self._threads().new_thread(now)
+        ask_key = str(created_row["session_key"])
+        self._threads().rename(ask_key, ASK_THREAD_ALIAS)
+        fresh = {
+            "session_key": ask_key,
+            "session_alias": ASK_THREAD_ALIAS,
+            "conversation_id": created_row["conversation_id"],
+            "updated_at": created_row["updated_at"],
+            "parallel_thread": created_row["parallel_thread"],
+        }
+        self.server.ask_session = fresh
+        return fresh
+
     def _handle_knowledge_chat(self) -> None:
         if not self._require_session():
             return
@@ -1267,6 +1591,25 @@ class KnowledgeFixtureHandler(WebChatFixtureHandler):
         turn_delay = 1.4 if simulate_slow else (0.45 if simulate_timeout else 0.35)
 
         requested_key = str(payload.get("session_key") or "").strip()
+        with self.server.ask_lock:
+            saved_locked = (
+                self.server.saved_ask_sessions.get(requested_key) if requested_key else None
+            )
+        if saved_locked is not None:
+            self._write_json(
+                {
+                    "status": "refused",
+                    "code": "thread_saved",
+                    "error": {
+                        "code": "thread_saved",
+                        "message": "This Ask conversation was saved to a knowledge page and can no longer receive messages.",
+                    },
+                    "saved_knowledge_page": saved_locked["saved_knowledge_page"],
+                    "saved_knowledge_url": saved_locked["saved_knowledge_url"],
+                },
+                status=HTTPStatus.CONFLICT,
+            )
+            return
         is_guidance = False
         turn_done: threading.Event | None = None
         with self.server.ask_lock:
@@ -1283,6 +1626,11 @@ class KnowledgeFixtureHandler(WebChatFixtureHandler):
             cid = str(payload.get("client_request_id") or f"preview-ask-{len(self.server.web_chat_preview_messages) + 1}")
             now_iso = datetime.now(timezone.utc).isoformat()
             seq = len(self.server.web_chat_preview_messages) + 1
+            view_summary = (
+                summarize_knowledge_view(validated_view)
+                if validated_view is not None
+                else None
+            )
             user_msg = {
                 "schema_version": 1,
                 "message_id": f"{cid}:user",
@@ -1299,6 +1647,9 @@ class KnowledgeFixtureHandler(WebChatFixtureHandler):
                 "attachments": [],
                 "delivery_status": "delivered",
                 "created_at_utc": now_iso,
+                "knowledge_view_summary": (
+                    asdict(view_summary) if view_summary is not None else None
+                ),
             }
             self.server.web_chat_preview_messages.append(user_msg)
             sample = self._threads()._samples.get(session_key)

@@ -121,15 +121,16 @@ For multi-user onboarding questions, explain the relevant workflow directly:
     keeping their folder, memory, conversations, access, and linked accounts;
     `/user enable <canonical_user_id>` lets them in again.
   - `/user remove <canonical_user_id>` is for someone who left: their work,
-    task records, objectives, sessions, grants, personal account links, and
-    credentials are deleted at once, and their folder, personal memory, own
-    knowledge pages, and conversations are held for
+    task records, objectives, sessions, saved Ask conversation pages (every
+    revision and note), grants, personal account links, and
+    credentials are deleted at once, and their folder, personal memory, other
+    personal knowledge pages, and conversations are held for
     `gateway.users.removed_data_retention_days` (7 by default) and then deleted.
   - `/user restore <canonical_user_id>` brings a removed person back with the
     held data while it is held; adding them again the usual way
     (`/user <external_user_id> "Name"` or `/user invite <usr_...>`) also does
-    while it is held and starts fresh afterwards. Tasks, schedules, and
-    objectives never come back.
+    while it is held and starts fresh afterwards. Tasks, schedules, objectives,
+    and saved Ask conversation pages never come back.
 - **Model keys, shared folders, `/accounts`, and `/setup`**:
   - When adding someone, admins may add `--team-keys` or `--own-keys` (whether
     the person's work may use the team's model keys; without either, the team's

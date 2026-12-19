@@ -84,6 +84,7 @@ from custom_agents.person_departure_runtime import (
     DepartureDependencies,
     purge_expired_holds_with_deps,
     settle_departed_people_with_deps,
+    settle_person_with_deps,
 )
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.task_manager import TaskManager
@@ -125,7 +126,7 @@ from storage.team_custody_repository import TeamCustodyRepository
 from team_services.objectives import ObjectiveOperations
 from team_services.person_standing import PersonStandingOperations
 from team_services.tasks import TeamTaskStopper
-from custom_messages.records.knowledge import KnowledgeActor
+from custom_messages.records.knowledge import CODE_NOT_FOUND, KnowledgeActor, KnowledgeError
 from knowledge_base.service import DraftInput, KnowledgeService
 from ua_kernel.knowledge.vocabulary import ActorKind
 from runtime_settings.knowledge import KnowledgeSettings
@@ -663,7 +664,12 @@ def _give_knowledge(world: World, person_id: str) -> None:
         base_revision=tea.revision, source_revision=more.revision,
     )
     knowledge.write(actor, f"team/idea-{person_id}", DraftInput(title="Idea", body="A team idea."))
-    knowledge.write(_knowledge_actor(), "team/handbook", DraftInput(title="Handbook", body="How the team works."))
+    try:
+        knowledge.read(_knowledge_actor(), "team/handbook")
+    except KnowledgeError as exc:
+        if exc.code != CODE_NOT_FOUND:
+            raise
+        knowledge.write(_knowledge_actor(), "team/handbook", DraftInput(title="Handbook", body="How the team works."))
 
 
 def _rows(world: World, table: str, where: str, *params: str) -> int:
@@ -1945,3 +1951,218 @@ def test_item7_person_lifecycle_replies_name_team_services_not_manager(world: Wo
     err_reply = _Reply(problems=["Something failed."]).text()
     assert "see the gateway and team services logs" in err_reply
     assert "manager logs" not in err_reply
+
+
+def _seed_saved_ask_page_for_departure(
+    world: World,
+    *,
+    person_id: str,
+    slug: str,
+    thread_id: str,
+    title: str,
+    body_text: str,
+    archive: bool = False,
+) -> Any:
+    from visual_language.ask_conversation import (
+        ASK_CONVERSATION_TAG,
+        AskConversationMeta,
+        render_ask_conversation_front_matter,
+    )
+
+    knowledge = _knowledge(world)
+    actor = KnowledgeActor(
+        kind=ActorKind.PERSON,
+        actor_id=person_id,
+        team_id=TEAM,
+        display_name=person_id.title(),
+        work_person_id=person_id,
+    )
+    meta = AskConversationMeta(
+        thread_id=thread_id,
+        conversation_id=f"conv_{thread_id}",
+        started_at="2026-12-17T21:00:00Z",
+        ended_at="2026-12-17T21:05:00Z",
+        message_count=2,
+        thread_name="Ask · Knowledge",
+    )
+    body = render_ask_conversation_front_matter(meta) + f"## You · 2026-12-17 21:00 UTC\n\n{body_text}\n"
+    saved = knowledge.save_ask_conversation(
+        actor,
+        slug,
+        DraftInput(title=title, tags=[ASK_CONVERSATION_TAG], body=body),
+    ).page
+    assert saved is not None
+    if archive:
+        knowledge.archive(actor, saved.reference(), base_revision=saved.revision, reason="test archive")
+    return saved
+
+
+def test_person_removal_permanently_deletes_saved_ask_pages_keeps_other_personal_pages_and_restore_does_not_bring_them_back(
+    world: World,
+) -> None:
+    """Lead intervention 0017: removal permanently deletes saved Ask pages, keeps other personal pages, retry is a no-op, and restore does not bring saved Ask pages back."""
+
+    _give_knowledge(world, MIA)
+    _give_knowledge(world, OTTO)
+
+    mia_saved_active = _seed_saved_ask_page_for_departure(
+        world,
+        person_id=MIA,
+        slug="ask-20261217-2100-mia-active-a1b2c3",
+        thread_id="a1b2c3d4e5f6",
+        title="Mia active Ask chat",
+        body_text="Mia private miaaskactive.",
+    )
+    mia_saved_archived = _seed_saved_ask_page_for_departure(
+        world,
+        person_id=MIA,
+        slug="ask-20261217-2105-mia-archived-b2c3d4",
+        thread_id="b2c3d4e5f607",
+        title="Mia archived Ask chat",
+        body_text="Mia private miaaskarchived.",
+        archive=True,
+    )
+    otto_saved = _seed_saved_ask_page_for_departure(
+        world,
+        person_id=OTTO,
+        slug="ask-20261217-2110-otto-c3d4e5",
+        thread_id="c3d4e5f60708",
+        title="Otto Ask chat",
+        body_text="Otto private ottoasktoken.",
+    )
+
+    # Seed a note on mia_saved_active to verify notes are permanently deleted as well.
+    with sqlite3.connect(world.tasks.storage_settings.sqlite_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO knowledge_notes (
+                note_id, page_id, team_id, space, owner_person_id, body, status,
+                actor_kind, actor_id, actor_agent_type, actor_display_name,
+                work_person_id, task_id, work_id, contribution_id, created_at_utc
+            ) VALUES (?, ?, ?, 'personal', ?, 'mia saved ask note', 'open',
+                      'person', ?, '', 'Mia', ?, '', '', '', '2026-12-17T21:05:00Z')
+            """,
+            ("note_mia_saved_1", mia_saved_active.page_id, TEAM, MIA, MIA, MIA),
+        )
+        conn.commit()
+
+    reply = world.remove(ADAM, MIA)
+    assert "2 saved Ask conversation page(s)" in reply
+
+    knowledge = _knowledge(world)
+    # Saved Ask pages, their revisions, and notes are permanently gone (not in live tables AND not in person_held_rows).
+    for page in (mia_saved_active, mia_saved_archived):
+        assert _rows(world, "knowledge_pages", "page_id = ?", page.page_id) == 0
+        assert _rows(world, "knowledge_revisions", "page_id = ?", page.page_id) == 0
+        assert _rows(world, "knowledge_notes", "page_id = ?", page.page_id) == 0
+    assert _rows(
+        world,
+        "person_held_rows",
+        "team_id = ? AND person_id = ? AND row_json LIKE ?",
+        TEAM,
+        MIA,
+        "%miaask%",
+    ) == 0
+
+    # Otto's saved Ask page and team handbook are untouched.
+    assert [hit.page.reference() for hit in knowledge.search(_knowledge_actor(OTTO), query="ottoasktoken")] == [
+        otto_saved.reference()
+    ]
+    assert [hit.page.reference() for hit in knowledge.search(_knowledge_actor(), query="handbook")] == ["team/handbook"]
+
+    # Retry / second removal sweep is a clean no-op.
+    second_outcome = asyncio.run(settle_person_with_deps(world.departure_deps, MIA))
+    assert second_outcome.saved_ask_pages_deleted == 0
+    assert second_outcome.problems == []
+
+    # Restore brings back Mia's ordinary personal pages ('personal/tea'), NEVER her saved Ask pages.
+    restore_reply = world.restore(ADAM, MIA)
+    assert restore_reply.startswith("Added Mia (mia) back to the team as a member.")
+    assert "record(s) of their personal memory, own knowledge pages and conversations." in restore_reply
+    assert "Not done" not in restore_reply
+    assert [hit.page.reference() for hit in knowledge.search(_knowledge_actor(MIA), query="green tea")] == ["personal/tea"]
+    assert knowledge.search(_knowledge_actor(MIA), query="miaaskactive") == []
+    assert knowledge.search(_knowledge_actor(MIA), query="miaaskarchived") == []
+    assert knowledge.list_person_saved_ask_pages(team_id=TEAM, owner_person_id=MIA) == []
+
+
+def test_person_disable_keeps_saved_ask_pages(world: World) -> None:
+    """Lead intervention 0017: disabling a person keeps their saved Ask pages (matching chat transcripts)."""
+
+    _give_knowledge(world, MIA)
+    saved = _seed_saved_ask_page_for_departure(
+        world,
+        person_id=MIA,
+        slug="ask-20261217-2120-mia-disabled-d4e5f6",
+        thread_id="d4e5f6070809",
+        title="Mia disabled Ask chat",
+        body_text="Mia kept on disable miadisabledtoken.",
+    )
+
+    world.disable(ADAM, MIA)
+    knowledge = _knowledge(world)
+    assert [hit.page.reference() for hit in knowledge.search(_knowledge_actor(MIA), query="miadisabledtoken")] == [
+        saved.reference()
+    ]
+
+
+def test_person_removal_saved_ask_delete_failure_prevents_holding_saved_ask_pages(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If permanent deletion of saved Ask pages fails transiently, they are not swept into person_held_rows; retry deletes them cleanly."""
+
+    _give_knowledge(world, MIA)
+    saved = _seed_saved_ask_page_for_departure(
+        world,
+        person_id=MIA,
+        slug="ask-20261217-2130-mia-retry-e5f607",
+        thread_id="e5f60708090a",
+        title="Mia retry Ask chat",
+        body_text="Mia retry miaretrytoken.",
+    )
+
+    orig_delete = KnowledgeService.permanently_delete_saved_ask_pages
+    fail_once = {"fail": True}
+
+    def _flaky_delete(self: KnowledgeService, **kwargs: Any) -> Any:
+        if fail_once["fail"]:
+            fail_once["fail"] = False
+            raise RuntimeError("transient knowledge db error")
+        return orig_delete(self, **kwargs)
+
+    monkeypatch.setattr(KnowledgeService, "permanently_delete_saved_ask_pages", _flaky_delete)
+
+    first_reply = world.remove(ADAM, MIA)
+    assert "saved Ask conversation pages" in first_reply
+    # Failed deletion stops the hold step: saved Ask page stays unheld for retry and nothing enters person_held_rows.
+    assert world.departures.held_row_count(TEAM, MIA) == 0
+    assert _rows(world, "knowledge_pages", "page_id = ?", saved.page_id) == 1
+    assert _rows(
+        world,
+        "person_held_rows",
+        "team_id = ? AND person_id = ? AND row_json LIKE ?",
+        TEAM,
+        MIA,
+        "%miaretrytoken%",
+    ) == 0
+
+    # Retry sweep succeeds, permanently deletes the saved Ask page, and holds the ordinary personal page.
+    retry_outcome = asyncio.run(settle_person_with_deps(world.departure_deps, MIA))
+    assert retry_outcome.problems == []
+    assert retry_outcome.saved_ask_pages_deleted == 1
+    assert retry_outcome.held_record_count > 0
+    assert _rows(world, "knowledge_pages", "page_id = ?", saved.page_id) == 0
+    assert _rows(
+        world,
+        "person_held_rows",
+        "team_id = ? AND person_id = ? AND row_json LIKE ?",
+        TEAM,
+        MIA,
+        "%miaretrytoken%",
+    ) == 0
+
+    # Restore brings back ordinary personal page, never the saved Ask page.
+    world.restore(ADAM, MIA)
+    knowledge = _knowledge(world)
+    assert [hit.page.reference() for hit in knowledge.search(_knowledge_actor(MIA), query="green tea")] == ["personal/tea"]
+    assert knowledge.list_person_saved_ask_pages(team_id=TEAM, owner_person_id=MIA) == []

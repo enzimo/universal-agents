@@ -695,6 +695,7 @@ def test_cp6a_agent_service_ports_fail_closed_then_round_trip(
         CONVERSATION_ATTACHMENTS_PORT,
         CONVERSATION_FINALIZE_PORT,
         RUNTIME_TRACING_PORT,
+        SAVED_ASK_PAGE_DELETER_FACTORY_PORT,
         TEAM_VIEW_READER_FACTORY_PORT,
         TURN_CALLBACK_FACTORY_PORT,
     )
@@ -710,6 +711,7 @@ def test_cp6a_agent_service_ports_fail_closed_then_round_trip(
         TEAM_VIEW_READER_FACTORY_PORT,
         CONVERSATION_ATTACHMENTS_PORT,
         CONVERSATION_FINALIZE_PORT,
+        SAVED_ASK_PAGE_DELETER_FACTORY_PORT,
         HISTORY_CLEANUP_PORT,
         RUNTIME_RESTART_SERVICE_PORT,
         RUNTIME_SETTINGS_SERVICE_PORT,
@@ -763,6 +765,8 @@ def test_cp6a_agent_service_ports_fail_closed_then_round_trip(
     fin = CONVERSATION_FINALIZE_PORT.require()
     assert callable(fin.maybe_notify_conversation_summary_trimmed)
     assert callable(fin.finalize_conversation_turn)
+
+    assert callable(SAVED_ASK_PAGE_DELETER_FACTORY_PORT.require().create_saved_ask_page_deleter)
 
     assert callable(HISTORY_CLEANUP_PORT.require().create_history_cleanup_service)
     assert callable(RUNTIME_RESTART_SERVICE_PORT.require().create_runtime_restart_service)

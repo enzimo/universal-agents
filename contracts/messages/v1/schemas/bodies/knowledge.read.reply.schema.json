@@ -98,6 +98,9 @@
         },
         "snippet": {
           "$ref": "../common.schema.json#/$defs/text_content"
+        },
+        "ask_conversation": {
+          "$ref": "knowledge.read.reply.schema.json#/$defs/ask_conversation_summary"
         }
       },
       "required": [
@@ -732,6 +735,44 @@
         "content",
         "created_at",
         "created_by"
+      ],
+      "additionalProperties": false
+    },
+    "ask_conversation_summary": {
+      "description": "Compact metadata parsed from a saved Ask conversation page's ask_conversation front-matter block.",
+      "type": "object",
+      "properties": {
+        "started_at": {
+          "$ref": "../common.schema.json#/$defs/timestamp"
+        },
+        "ended_at": {
+          "$ref": "../common.schema.json#/$defs/timestamp"
+        },
+        "message_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "part": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "part_count": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 9007199254740991
+        },
+        "last_page_title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        }
+      },
+      "required": [
+        "started_at",
+        "ended_at",
+        "message_count"
       ],
       "additionalProperties": false
     }

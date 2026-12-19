@@ -51,6 +51,8 @@
         <section class="chat-thread-history" aria-label="Chats">
           <div id="thread-list-status" class="thread-list-status" role="status" aria-live="polite"></div>
           <p id="thread-row-menu-hint" class="sr-only">Shift+F10 or the menu key opens this chat's menu: pin, snooze, dismiss, rename or delete.</p>
+          <p id="thread-row-saved-ask-hint" class="sr-only">Read-only saved Ask conversation. Shift+F10 or the menu key opens the saved page.</p>
+          <p id="thread-row-saved-ask-readonly-hint" class="sr-only">Read-only saved Ask conversation.</p>
           <div id="thread-list" class="thread-list"></div>
         </section>
         <div id="debug-context-controls" class="chat-debug-controls" hidden>
@@ -92,6 +94,10 @@
           </button>
         </div>
         <p id="thread-coordination-status" class="composer-help thread-coordination-status" role="status" aria-live="polite" hidden></p>
+        <div id="thread-saved-banner" class="thread-saved-banner" role="status" hidden>
+          <span id="thread-saved-banner-text" class="thread-saved-banner-text"></span>
+          <a id="thread-saved-banner-link" class="button secondary small thread-saved-banner-link" hidden>Open saved page</a>
+        </div>
         <form id="message-form" class="message-form">
           <label class="sr-only" for="message-input">Message</label>
           <input id="message-attachment-input" type="file" multiple hidden>

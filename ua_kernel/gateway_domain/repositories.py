@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from typing import Any, Protocol, Sequence, runtime_checkable
 
 from ua_kernel.gateway_domain.delivery import (
@@ -30,7 +31,9 @@ from ua_kernel.gateway_domain.request_state import (
     ToolSetupRecord,
 )
 from ua_kernel.gateway_domain.sessions import (
+    LockSavedAskSessionResult,
     ParallelSettingOutcome,
+    SessionBusyStatus,
     SessionConversationListRecord,
     SessionConversationRecord,
     SessionListRecord,
@@ -43,6 +46,7 @@ from ua_kernel.gateway_domain.sessions import (
 from ua_kernel.gateway_domain.transcript import (
     GatewayTranscriptMessage,
     TranscriptAppendRequest,
+    TranscriptKnowledgeViewSummary,
     TranscriptStreamState,
 )
 
@@ -119,6 +123,26 @@ class SessionRepository(Protocol):
         include_last_message: bool = False,
     ) -> list[WebChatThreadRecord]: ...
 
+    def list_archived_saved_ask_threads(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        channel_name: str,
+        chat_id: str,
+        limit: int,
+    ) -> list[WebChatThreadRecord]: ...
+
+    def list_saved_ask_session_refs(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        channel_name: str,
+        chat_id: str,
+        limit: int = 50,
+    ) -> list[tuple[str, str]]: ...
+
+    def get_session_busy_status(self, session_key: str) -> SessionBusyStatus | None: ...
+
     def find_announced_access_review_sessions(
         self,
         *,
@@ -145,6 +169,7 @@ class SessionRepository(Protocol):
         chat_id: str,
         alias_prefix: str,
         include_archived: bool = True,
+        exclude_saved_ask: bool = False,
     ) -> SessionRecord | None: ...
 
     def resolve_session_reference(
@@ -213,6 +238,34 @@ class SessionRepository(Protocol):
     ) -> None: ...
 
     def set_session_status(self, session_key: str, status: str) -> bool: ...
+
+    def lock_saved_ask_session(
+        self,
+        session_key: str,
+        *,
+        saved_knowledge_page: str,
+        expected_last_session_sequence: int,
+    ) -> LockSavedAskSessionResult:
+        """Archive and permanently lock a Knowledge Ask thread linked to its saved page.
+
+        Requires no newer transcript message beyond ``expected_last_session_sequence``,
+        no running request, and no pending delivery. Callers that move scheduled
+        targets off the locked thread do so via ``reassign_scheduled_targets`` inside
+        ``session_transaction()``.
+        """
+        ...
+
+    def reassign_scheduled_targets(
+        self,
+        from_session_key: str,
+        to_session_key: str,
+    ) -> int:
+        """Move any ``gateway_scheduled_targets`` rows from one session to an unlocked target."""
+        ...
+
+    def session_transaction(self) -> AbstractContextManager[None]:
+        """Run a multi-step session operation inside one repository transaction."""
+        ...
 
     def set_session_parallel(
         self, session_key: str, *, conversation_id: str, parallel_thread: bool
@@ -546,6 +599,25 @@ class TranscriptRepository(Protocol):
         self,
         request: TranscriptAppendRequest,
     ) -> GatewayTranscriptMessage: ...
+
+    def set_transcript_message_knowledge_view_summary(
+        self,
+        message_id: str,
+        knowledge_view_summary: TranscriptKnowledgeViewSummary | None,
+        *,
+        session_key: str,
+    ) -> GatewayTranscriptMessage | None:
+        """Set or clear the display-only knowledge view summary on an existing user message in ``session_key``."""
+        ...
+
+    def clear_transcript_message_knowledge_view_summary_by_correlation(
+        self,
+        *,
+        session_key: str,
+        correlation_id: str,
+    ) -> int:
+        """Clear any stored knowledge view summary on user messages matching a correlation id."""
+        ...
 
     def get_transcript_message(
         self,

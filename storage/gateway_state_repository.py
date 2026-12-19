@@ -9,9 +9,10 @@ from storage.sql_dialect import POSTGRES, SqlDialect, is_integrity_error
 import json
 import logging
 import sqlite3
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import asdict
-from typing import Any, Callable, Optional, Protocol, Sequence, cast
+from typing import Any, Callable, Iterator, Optional, Protocol, Sequence, cast
 
 from ua_kernel.gateway_domain.delivery import (
     AttachmentRecord,
@@ -60,8 +61,12 @@ from ua_kernel.gateway_domain.request_state import (
     ToolSetupRecord,
 )
 from ua_kernel.gateway_domain.sessions import (
+    LockSavedAskSessionOutcome,
+    LockSavedAskSessionResult,
     ParallelSettingOutcome,
+    SavedAskSessionLockedError,
     SessionAliasAlreadyExistsError,
+    SessionBusyStatus,
     SessionConversationListRecord,
     SessionConversationRecord,
     SessionListRecord,
@@ -74,11 +79,13 @@ from ua_kernel.gateway_domain.sessions import (
     ThreadPlacementRecord,
 )
 from ua_kernel.gateway_domain.transcript import (
+    TRANSCRIPT_ROLE_USER,
     TRANSCRIPT_SCHEMA_VERSION,
     TRANSCRIPT_SOURCE_ACCESS_REVIEW,
     GatewayTranscriptMessage,
     TranscriptAppendRequest,
     TranscriptAttachmentReference,
+    TranscriptKnowledgeViewSummary,
     TranscriptStreamState,
 )
 from ua_kernel.gateway_domain.repositories import (
@@ -313,7 +320,7 @@ def assign_unowned_gateway_rows_in_tx(
 _SESSION_COLUMNS = (
     "session_key, session_alias, conversation_id, last_task_id, manager_agent_id, "
     "channel_name, user_id, chat_id, thread_id, status, created_at, updated_at, "
-    "owner_canonical_user_id, parallel_thread"
+    "owner_canonical_user_id, parallel_thread, saved_knowledge_page"
 )
 
 def _ordinary_message_sql(alias: str, bind: str) -> str:
@@ -409,14 +416,80 @@ def _transcript_attachment_json(
     return json_dumps_compact([asdict(reference) for reference in references])
 
 
+def _transcript_knowledge_view_summary_json(
+    summary: Optional[TranscriptKnowledgeViewSummary],
+) -> Optional[str]:
+    if summary is None:
+        return None
+    payload: dict[str, Any] = {
+        "page": str(summary.page),
+        "revision": int(summary.revision),
+        "title": str(summary.title),
+        "section_pinned": bool(summary.section_pinned),
+        "block_count": max(0, int(summary.block_count)),
+        "selection_char_count": max(0, int(summary.selection_char_count)),
+    }
+    if summary.section_heading:
+        payload["section_heading"] = str(summary.section_heading)
+    if summary.section_slug:
+        payload["section_slug"] = str(summary.section_slug)
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True)
+
+
+def _optional_nonempty_str(value: Any) -> Optional[str]:
+    return value if isinstance(value, str) and value else None
+
+
+def _non_negative_int(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return max(0, value)
+
+
+def _parse_transcript_knowledge_view_summary(
+    raw: Any,
+    *,
+    message_id: str = "",
+) -> Optional[TranscriptKnowledgeViewSummary]:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(str(raw))
+    except (TypeError, ValueError):
+        logging.getLogger(__name__).warning(
+            "Ignoring unreadable knowledge_view_summary_json on transcript message. "
+            "event=gateway_transcript_invalid_view_summary message_id=%s",
+            message_id or "-",
+        )
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    page = str(parsed.get("page") or "").strip()
+    title = str(parsed.get("title") or "").strip()
+    revision = parsed.get("revision")
+    if not page or not title or isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+        return None
+    return TranscriptKnowledgeViewSummary(
+        page=page,
+        revision=revision,
+        title=title,
+        section_heading=_optional_nonempty_str(parsed.get("section_heading")),
+        section_slug=_optional_nonempty_str(parsed.get("section_slug")),
+        section_pinned=bool(parsed.get("section_pinned", False)),
+        block_count=_non_negative_int(parsed.get("block_count", 0)),
+        selection_char_count=_non_negative_int(parsed.get("selection_char_count", 0)),
+    )
+
+
 def _transcript_message_from_row(row: Any) -> GatewayTranscriptMessage:
     raw_references = json.loads(str(row["attachment_references_json"] or "[]"))
     references = tuple(
         TranscriptAttachmentReference(**dict(reference)) for reference in raw_references
     )
+    message_id = str(row["message_id"])
     return GatewayTranscriptMessage(
         schema_version=int(row["schema_version"]),
-        message_id=str(row["message_id"]),
+        message_id=message_id,
         session_key=str(row["session_key"]),
         conversation_id=row["conversation_id"],
         owner_canonical_user_id=str(row["owner_canonical_user_id"]),
@@ -436,6 +509,10 @@ def _transcript_message_from_row(row: Any) -> GatewayTranscriptMessage:
         delivery_status=str(row["delivery_status"]),
         reply_to_message_id=row["reply_to_message_id"],
         created_at_utc=str(row["created_at_utc"]),
+        knowledge_view_summary=_parse_transcript_knowledge_view_summary(
+            row["knowledge_view_summary_json"],
+            message_id=message_id,
+        ),
     )
 
 
@@ -445,7 +522,7 @@ _TRANSCRIPT_MESSAGE_COLUMNS = """
     event_sequence, role, content, message_type, message_level,
     correlation_id, source_kind, source_id, idempotency_key,
     attachment_references_json, delivery_status, reply_to_message_id,
-    created_at_utc
+    created_at_utc, knowledge_view_summary_json
 """
 
 # Every gateway_tool_setups column; each is a ToolSetupRecord field of the same name.
@@ -547,6 +624,26 @@ class GatewayStateRepository(
         include_last_message: bool = False,
     ) -> list[WebChatThreadRecord]: ...
 
+    def list_archived_saved_ask_threads(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        channel_name: str,
+        chat_id: str,
+        limit: int,
+    ) -> list[WebChatThreadRecord]: ...
+
+    def list_saved_ask_session_refs(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        channel_name: str,
+        chat_id: str,
+        limit: int = 50,
+    ) -> list[tuple[str, str]]: ...
+
+    def get_session_busy_status(self, session_key: str) -> SessionBusyStatus | None: ...
+
     def find_announced_access_review_sessions(
         self,
         *,
@@ -573,6 +670,7 @@ class GatewayStateRepository(
         chat_id: str,
         alias_prefix: str,
         include_archived: bool = True,
+        exclude_saved_ask: bool = False,
     ) -> Optional[SessionRecord]: ...
 
     def resolve_session_reference(
@@ -634,6 +732,22 @@ class GatewayStateRepository(
     ) -> None: ...
 
     def set_session_status(self, session_key: str, status: str) -> bool: ...
+
+    def lock_saved_ask_session(
+        self,
+        session_key: str,
+        *,
+        saved_knowledge_page: str,
+        expected_last_session_sequence: int,
+    ) -> LockSavedAskSessionResult: ...
+
+    def reassign_scheduled_targets(
+        self,
+        from_session_key: str,
+        to_session_key: str,
+    ) -> int: ...
+
+    def session_transaction(self) -> AbstractContextManager[None]: ...
 
     def set_session_parallel(
         self, session_key: str, *, conversation_id: str, parallel_thread: bool
@@ -1404,6 +1518,14 @@ class _RelationalGatewayStateRepository:
     def transcript_unit_of_work(self) -> TranscriptUnitOfWork:
         return _TranscriptRepositoryUnitOfWork(self)
 
+    @contextmanager
+    def session_transaction(self) -> Iterator[None]:
+        """Run a multi-step session operation atomically inside one repository transaction."""
+
+        with _RepositoryTransaction(self) as transaction:
+            yield
+            transaction.commit()
+
 
     def _init_schema(self) -> None:
         if repositories_are_read_only():
@@ -1432,7 +1554,8 @@ class _RelationalGatewayStateRepository:
                     hidden_as TEXT,
                     hidden_until TEXT,
                     hidden_at_sequence INTEGER,
-                    agent_trail_json TEXT
+                    agent_trail_json TEXT,
+                    saved_knowledge_page TEXT
                 )
                 """
             )
@@ -1463,6 +1586,15 @@ class _RelationalGatewayStateRepository:
             ensure_column(conn, "gateway_sessions", "agent_trail_json", "TEXT", logger=self._logger)
             ensure_column(
                 conn, "gateway_sessions", "hidden_at_sequence", "INTEGER", logger=self._logger
+            )
+            # Saved Ask conversation thread lock: set to ``personal/<slug>`` once the
+            # thread is saved as a read-only personal knowledge page and permanently archived.
+            # ``team_transfer.schedules`` carries routing sessions for carried schedules and
+            # current chats, and never exports locked saved Ask threads: locking moves any
+            # ``gateway_scheduled_targets`` rows off the locked thread onto the person's fresh
+            # Ask thread in the same transaction, and export skips/redirects locked threads.
+            ensure_column(
+                conn, "gateway_sessions", "saved_knowledge_page", "TEXT", logger=self._logger
             )
             conn.execute(
                 """
@@ -1805,9 +1937,19 @@ class _RelationalGatewayStateRepository:
                     delivery_status TEXT NOT NULL,
                     reply_to_message_id TEXT,
                     created_at_utc TEXT NOT NULL,
+                    knowledge_view_summary_json TEXT,
                     UNIQUE(session_key, session_sequence)
                 )
                 """
+            )
+            # Display-only summary of the knowledge page view sent with a Web Chat message
+            # (never selection text). Not carried by team transfer (transcripts do not travel).
+            ensure_column(
+                conn,
+                "gateway_transcript_messages",
+                "knowledge_view_summary_json",
+                "TEXT",
+                logger=self._logger,
             )
             conn.execute(
                 """
@@ -1863,6 +2005,7 @@ class _RelationalGatewayStateRepository:
                     session_key TEXT NOT NULL,
                     conversation_id TEXT,
                     owner_canonical_user_id TEXT,
+                    origin_session_key TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
@@ -1870,6 +2013,10 @@ class _RelationalGatewayStateRepository:
             )
             ensure_column(
                 conn, "gateway_scheduled_targets", "owner_canonical_user_id", "TEXT",
+                logger=self._logger,
+            )
+            ensure_column(
+                conn, "gateway_scheduled_targets", "origin_session_key", "TEXT",
                 logger=self._logger,
             )
             conn.execute(
@@ -2482,6 +2629,7 @@ class _RelationalGatewayStateRepository:
                 s.hidden_as,
                 s.hidden_until,
                 s.hidden_at_sequence,
+                s.saved_knowledge_page,
                 CASE WHEN s.hidden_as = {bind} THEN {_team_posted_after_hiding_sql(bind)}
                 ELSE FALSE END AS team_posted_after_hiding
             FROM gateway_sessions s
@@ -2535,6 +2683,109 @@ class _RelationalGatewayStateRepository:
             values["has_open_request"] = values["running_request_status"] is not None
             records.append(WebChatThreadRecord(**values))
         return records
+
+    def list_archived_saved_ask_threads(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        channel_name: str,
+        chat_id: str,
+        limit: int,
+    ) -> list[WebChatThreadRecord]:
+        """List a person's archived saved Ask conversation threads, newest first."""
+
+        bind = self._dialect.bind
+        first_ordinary = f"""
+            FROM gateway_transcript_messages t
+            WHERE t.session_key = s.session_key
+              AND t.role = 'user'
+              AND {_ordinary_message_sql("t", bind)}
+            ORDER BY t.session_sequence
+            LIMIT 1
+        """
+        query = f"""
+            SELECT
+                s.session_key,
+                s.session_alias,
+                s.conversation_id,
+                s.owner_canonical_user_id,
+                s.updated_at,
+                (SELECT t.content {first_ordinary}) AS first_message_text,
+                (SELECT t.attachment_references_json {first_ordinary}) AS first_message_attachments_json,
+                EXISTS (
+                    SELECT 1 FROM gateway_transcript_messages m WHERE m.session_key = s.session_key
+                ) AS has_messages,
+                s.parallel_thread,
+                q.updated_at_utc AS last_activity_at,
+                COALESCE(q.last_session_sequence, 0) AS last_sequence,
+                s.saved_knowledge_page
+            FROM gateway_sessions s
+            LEFT JOIN gateway_transcript_session_sequences q ON q.session_key = s.session_key
+            WHERE s.status = 'archived'
+              AND s.saved_knowledge_page IS NOT NULL
+              AND s.channel_name = {bind}
+              AND s.chat_id = {bind}
+              AND s.owner_canonical_user_id = {bind}
+            ORDER BY s.updated_at DESC, s.session_key ASC
+            LIMIT {bind}
+        """
+        ordinary = _ORDINARY_MESSAGE_PARAMS
+        params: list[Any] = [*ordinary, *ordinary, channel_name, chat_id, owner_canonical_user_id, limit]
+        with self._connect() as conn:
+            rows = conn.execute(query, tuple(params)).fetchall()
+        records: list[WebChatThreadRecord] = []
+        for row in rows:
+            values = dict(row)
+            records.append(
+                WebChatThreadRecord(
+                    session_key=str(values["session_key"]),
+                    session_alias=values["session_alias"],
+                    conversation_id=values["conversation_id"],
+                    owner_canonical_user_id=values["owner_canonical_user_id"],
+                    updated_at=str(values["updated_at"]),
+                    first_message_text=values["first_message_text"],
+                    first_message_attachments_json=values["first_message_attachments_json"],
+                    has_messages=bool(values["has_messages"]),
+                    parallel_thread=bool(values["parallel_thread"]),
+                    last_activity_at=values["last_activity_at"],
+                    last_sequence=int(values["last_sequence"] or 0),
+                    saved_knowledge_page=values["saved_knowledge_page"],
+                )
+            )
+        return records
+
+    def list_saved_ask_session_refs(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        channel_name: str,
+        chat_id: str,
+        limit: int = 50,
+    ) -> list[tuple[str, str]]:
+        """Lightweight single-table query of archived saved Ask session keys and page refs for live event polling."""
+
+        bind = self._dialect.bind
+        query = f"""
+            SELECT session_key, saved_knowledge_page
+            FROM gateway_sessions
+            WHERE status = 'archived'
+              AND saved_knowledge_page IS NOT NULL
+              AND channel_name = {bind}
+              AND chat_id = {bind}
+              AND owner_canonical_user_id = {bind}
+            ORDER BY updated_at DESC, session_key ASC
+            LIMIT {bind}
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                query,
+                (channel_name, chat_id, owner_canonical_user_id, max(1, int(limit))),
+            ).fetchall()
+        return [
+            (str(row["session_key"]), str(row["saved_knowledge_page"]))
+            for row in rows
+            if row["saved_knowledge_page"]
+        ]
 
     def find_announced_access_review_sessions(
         self,
@@ -2665,16 +2916,19 @@ class _RelationalGatewayStateRepository:
         chat_id: str,
         alias_prefix: str,
         include_archived: bool = True,
+        exclude_saved_ask: bool = False,
     ) -> Optional[SessionRecord]:
         """Find one owner's Web Chat session whose alias equals or starts with ``alias_prefix``.
 
         Searches all of that person's sessions on the given channel/chat without
-        the 100-thread list cap, optionally including archived sessions. Active
-        sessions take precedence over archived ones, then most recently updated.
+        the 100-thread list cap, optionally including archived sessions and
+        optionally excluding locked saved Ask threads. Active sessions take
+        precedence over archived ones, then most recently updated.
         """
 
         bind = self._dialect.bind
         status_filter = "" if include_archived else "AND status = 'active'"
+        saved_ask_filter = "AND saved_knowledge_page IS NULL" if exclude_saved_ask else ""
         escaped = (
             alias_prefix.replace("\\", "\\\\")
             .replace("%", "\\%")
@@ -2694,6 +2948,7 @@ class _RelationalGatewayStateRepository:
                       OR lower(session_alias) LIKE lower({bind}) ESCAPE '\\'
                   )
                   {status_filter}
+                  {saved_ask_filter}
                 ORDER BY
                     CASE WHEN status = 'active' THEN 0 ELSE 1 END ASC,
                     updated_at DESC,
@@ -2742,6 +2997,19 @@ class _RelationalGatewayStateRepository:
         status: str = "active",
         owner_canonical_user_id: Optional[str] = None,
     ) -> SessionRecord:
+        if self._active_transaction.get() is not None:
+            return self._create_session(
+                session_key=session_key,
+                session_alias=session_alias,
+                conversation_id=conversation_id,
+                manager_agent_id=manager_agent_id,
+                channel_name=channel_name,
+                user_id=user_id,
+                chat_id=chat_id,
+                thread_id=thread_id,
+                status=status,
+                owner_canonical_user_id=owner_canonical_user_id,
+            )
         with _RepositoryTransaction(self) as transaction:
             session = self._create_session(
                 session_key=session_key,
@@ -2772,11 +3040,22 @@ class _RelationalGatewayStateRepository:
         status: str,
         owner_canonical_user_id: Optional[str],
     ) -> SessionRecord:
+        existing = self.get_session(session_key)
+        if existing is not None and existing.saved_knowledge_page is not None:
+            raise SavedAskSessionLockedError(
+                "This Ask conversation was saved to a knowledge page and can no longer be changed.",
+                saved_knowledge_page=existing.saved_knowledge_page,
+            )
         # A new or re-created session starts with Run concurrently on; the
         # person can turn it off in Web Chat with ``set_session_parallel``.
         now = utc_now_iso()
-        try:
-            with self._connect() as conn:
+        use_savepoint = (
+            self._dialect is POSTGRES and self._active_transaction.get() is not None
+        )
+        with self._connect() as conn:
+            if use_savepoint:
+                conn.execute("SAVEPOINT create_session_insert")
+            try:
                 conn.execute(
                     f"""
                     INSERT INTO gateway_sessions
@@ -2816,11 +3095,16 @@ class _RelationalGatewayStateRepository:
                         now,
                     ),
                 )
+                if use_savepoint:
+                    conn.execute("RELEASE SAVEPOINT create_session_insert")
                 conn.commit()
-        except Exception as exc:
-            if session_alias is not None and self._is_integrity_error(exc):
-                raise SessionAliasAlreadyExistsError(session_alias) from exc
-            raise
+            except Exception as exc:
+                if use_savepoint:
+                    conn.execute("ROLLBACK TO SAVEPOINT create_session_insert")
+                    conn.execute("RELEASE SAVEPOINT create_session_insert")
+                if session_alias is not None and self._is_integrity_error(exc):
+                    raise SessionAliasAlreadyExistsError(session_alias) from exc
+                raise
         if channel_name and user_id and chat_id:
             self.set_active_session_for_channel(
                 channel_name=channel_name,
@@ -2937,6 +3221,15 @@ class _RelationalGatewayStateRepository:
         switch_chat: bool,
     ) -> None:
         existing = self.get_session(session_key)
+        if existing is not None and existing.saved_knowledge_page is not None:
+            if switch_chat:
+                raise SavedAskSessionLockedError(
+                    "This Ask conversation was saved to a knowledge page and can no longer receive messages.",
+                    saved_knowledge_page=existing.saved_knowledge_page,
+                )
+            # Non-chat updates (late reply lineage or transfer) must never unarchive or rename a locked Ask thread.
+            status = existing.status
+            session_alias = existing.session_alias
         updated_at = utc_now_iso()
         created_at = existing.created_at if existing else updated_at
         resolved_owner = (
@@ -3045,34 +3338,282 @@ class _RelationalGatewayStateRepository:
             )
 
     def set_session_alias(self, session_key: str, session_alias: Optional[str]) -> None:
+        bind = self._dialect.bind
         try:
             with self._connect() as conn:
-                conn.execute(
+                cursor = conn.execute(
                     f"""
                     UPDATE gateway_sessions
-                    SET session_alias = {self._dialect.bind}, updated_at = {self._dialect.bind}
-                    WHERE session_key = {self._dialect.bind}
+                    SET session_alias = {bind}, updated_at = {bind}
+                    WHERE session_key = {bind}
+                      AND saved_knowledge_page IS NULL
                     """,
                     (session_alias, utc_now_iso(), session_key),
                 )
                 conn.commit()
+                if cursor.rowcount == 0:
+                    locked = conn.execute(
+                        f"SELECT saved_knowledge_page FROM gateway_sessions WHERE session_key = {bind}",
+                        (session_key,),
+                    ).fetchone()
+                    if locked is not None and locked["saved_knowledge_page"] is not None:
+                        raise SavedAskSessionLockedError(
+                            "This Ask conversation was saved to a knowledge page and can no longer be renamed.",
+                            saved_knowledge_page=str(locked["saved_knowledge_page"]),
+                        )
         except Exception as exc:
             if session_alias is not None and self._is_integrity_error(exc):
                 raise SessionAliasAlreadyExistsError(session_alias) from exc
             raise
 
     def set_session_status(self, session_key: str, status: str) -> bool:
+        bind = self._dialect.bind
         with self._connect() as conn:
             cursor = conn.execute(
                 f"""
                 UPDATE gateway_sessions
-                SET status = {self._dialect.bind}, updated_at = {self._dialect.bind}
-                WHERE session_key = {self._dialect.bind}
+                SET status = {bind}, updated_at = {bind}
+                WHERE session_key = {bind}
+                  AND saved_knowledge_page IS NULL
                 """,
                 (status, utc_now_iso(), session_key),
             )
             conn.commit()
-            return cursor.rowcount > 0
+            if cursor.rowcount > 0:
+                return True
+            locked = conn.execute(
+                f"SELECT saved_knowledge_page FROM gateway_sessions WHERE session_key = {bind}",
+                (session_key,),
+            ).fetchone()
+            if locked is not None and locked["saved_knowledge_page"] is not None:
+                raise SavedAskSessionLockedError(
+                    "This Ask conversation was saved to a knowledge page and stays archived.",
+                    saved_knowledge_page=str(locked["saved_knowledge_page"]),
+                )
+            return False
+
+    def lock_saved_ask_session(
+        self,
+        session_key: str,
+        *,
+        saved_knowledge_page: str,
+        expected_last_session_sequence: int,
+    ) -> LockSavedAskSessionResult:
+        """Archive and permanently lock a saved Ask thread when its saved transcript is still current.
+
+        Requires no newer transcript message beyond ``expected_last_session_sequence``,
+        no running request, and no pending delivery. On PostgreSQL, locks the
+        ``gateway_sessions`` row ``FOR UPDATE`` first (the same lock order used by
+        transcript acceptance) so lock and acceptance serialize cleanly. Idempotent:
+        if the thread is already locked, preserves the existing ``saved_knowledge_page``
+        link and returns ``ALREADY_LOCKED``. Clears placement flags and any active
+        channel-session pointer. Callers moving ``gateway_scheduled_targets`` onto a
+        fresh unlocked Ask thread call ``reassign_scheduled_targets`` inside
+        ``session_transaction()``.
+        """
+
+        page_ref = str(saved_knowledge_page or "").strip()
+        if not page_ref or not page_ref.startswith("personal/"):
+            raise ValueError(
+                "saved_knowledge_page must be a personal knowledge page reference (personal/<slug>)."
+            )
+        if expected_last_session_sequence < 0:
+            raise ValueError("expected_last_session_sequence must be non-negative.")
+        bind = self._dialect.bind
+        now = utc_now_iso()
+        with _RepositoryTransaction(self) as transaction:
+            with self._connect() as conn:
+                if self._dialect is POSTGRES:
+                    # Acquire the session row lock before reading child tables so
+                    # acceptance (which also locks gateway_sessions first) serializes cleanly.
+                    conn.execute(
+                        f"SELECT saved_knowledge_page FROM gateway_sessions WHERE session_key = {bind} FOR UPDATE",
+                        (session_key,),
+                    ).fetchone()
+                cursor = conn.execute(
+                    f"""
+                    UPDATE gateway_sessions
+                    SET status = 'archived',
+                        saved_knowledge_page = {bind},
+                        pinned = 0,
+                        hidden_as = NULL,
+                        hidden_until = NULL,
+                        hidden_at_sequence = NULL,
+                        updated_at = {bind}
+                    WHERE session_key = {bind}
+                      AND saved_knowledge_page IS NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM gateway_requests r
+                          WHERE r.session_key = gateway_sessions.session_key
+                            AND r.run_state = {bind}
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM gateway_deliveries d
+                          WHERE d.session_key = gateway_sessions.session_key
+                            AND d.status = 'pending'
+                      )
+                      AND COALESCE(
+                          (SELECT MAX(m.session_sequence)
+                           FROM gateway_transcript_messages m
+                           WHERE m.session_key = gateway_sessions.session_key),
+                          0
+                      ) <= {bind}
+                    """,
+                    (
+                        page_ref,
+                        now,
+                        session_key,
+                        RUN_STATE_RUNNING,
+                        int(expected_last_session_sequence),
+                    ),
+                )
+                if cursor.rowcount > 0:
+                    conn.execute(
+                        f"DELETE FROM gateway_channel_sessions WHERE session_key = {bind}",
+                        (session_key,),
+                    )
+                    transaction.commit()
+                    return LockSavedAskSessionResult(
+                        outcome=LockSavedAskSessionOutcome.LOCKED,
+                        saved_knowledge_page=page_ref,
+                        latest_session_sequence=int(expected_last_session_sequence),
+                    )
+                outcome = self._diagnose_lock_saved_ask_refusal(
+                    conn,
+                    session_key=session_key,
+                    expected_last_session_sequence=int(expected_last_session_sequence),
+                )
+            transaction.commit()
+        return outcome
+
+    def _session_busy_status_in_conn(
+        self, conn: Any, session_key: str
+    ) -> SessionBusyStatus | None:
+        bind = self._dialect.bind
+        running_row = conn.execute(
+            f"""
+            SELECT 1 FROM gateway_requests
+            WHERE session_key = {bind} AND run_state = {bind}
+            LIMIT 1
+            """,
+            (session_key, RUN_STATE_RUNNING),
+        ).fetchone()
+        if running_row is not None:
+            return SessionBusyStatus(reason=LockSavedAskSessionOutcome.REQUEST_OPEN.value)
+        pending_delivery = conn.execute(
+            f"""
+            SELECT COUNT(1) AS pending_count, MIN(available_after) AS next_available_after
+            FROM gateway_deliveries
+            WHERE session_key = {bind} AND status = 'pending'
+            """,
+            (session_key,),
+        ).fetchone()
+        if pending_delivery is not None and int(pending_delivery["pending_count"] or 0) > 0:
+            raw_after = pending_delivery["next_available_after"]
+            available_after = str(raw_after).strip() if raw_after else None
+            return SessionBusyStatus(
+                reason=LockSavedAskSessionOutcome.DELIVERY_PENDING.value,
+                delivery_available_after=available_after or None,
+            )
+        return None
+
+    def get_session_busy_status(self, session_key: str) -> SessionBusyStatus | None:
+        """Return why a session has in-flight work, including earliest pending delivery time."""
+
+        with self._connect() as conn:
+            return self._session_busy_status_in_conn(conn, session_key)
+
+    def _diagnose_lock_saved_ask_refusal(
+        self,
+        conn: Any,
+        *,
+        session_key: str,
+        expected_last_session_sequence: int,
+    ) -> LockSavedAskSessionResult:
+        bind = self._dialect.bind
+        row = conn.execute(
+            f"SELECT saved_knowledge_page FROM gateway_sessions WHERE session_key = {bind}",
+            (session_key,),
+        ).fetchone()
+        if row is None:
+            return LockSavedAskSessionResult(outcome=LockSavedAskSessionOutcome.NOT_FOUND)
+        existing_page = row["saved_knowledge_page"]
+        if existing_page is not None:
+            return LockSavedAskSessionResult(
+                outcome=LockSavedAskSessionOutcome.ALREADY_LOCKED,
+                saved_knowledge_page=str(existing_page),
+            )
+        busy_status = self._session_busy_status_in_conn(conn, session_key)
+        if busy_status is not None:
+            return LockSavedAskSessionResult(
+                outcome=LockSavedAskSessionOutcome(busy_status.reason),
+                delivery_available_after=busy_status.delivery_available_after,
+            )
+        seq_row = conn.execute(
+            f"""
+            SELECT COALESCE(MAX(session_sequence), 0) AS max_seq
+            FROM gateway_transcript_messages
+            WHERE session_key = {bind}
+            """,
+            (session_key,),
+        ).fetchone()
+        max_seq = int(seq_row["max_seq"]) if seq_row is not None else 0
+        if max_seq > expected_last_session_sequence:
+            return LockSavedAskSessionResult(
+                outcome=LockSavedAskSessionOutcome.SEQUENCE_ADVANCED,
+                latest_session_sequence=max_seq,
+            )
+        self._logger.warning(
+            "Conditional lock_saved_ask_session update matched no row and no refusal cause "
+            "remained; treating as SEQUENCE_ADVANCED so the caller can rebuild and retry. "
+            "event=gateway_lock_saved_ask_refusal_inconclusive session_key=%s "
+            "expected_last_session_sequence=%s max_seq=%s",
+            session_key,
+            expected_last_session_sequence,
+            max_seq,
+        )
+        return LockSavedAskSessionResult(
+            outcome=LockSavedAskSessionOutcome.SEQUENCE_ADVANCED,
+            latest_session_sequence=max_seq,
+        )
+
+    def reassign_scheduled_targets(
+        self,
+        from_session_key: str,
+        to_session_key: str,
+    ) -> int:
+        """Move any ``gateway_scheduled_targets`` rows off one session onto an unlocked session."""
+
+        if from_session_key == to_session_key:
+            return 0
+        bind = self._dialect.bind
+        now = utc_now_iso()
+        with _RepositoryTransaction(self) as transaction:
+            with self._connect() as conn:
+                target = conn.execute(
+                    f"SELECT saved_knowledge_page FROM gateway_sessions WHERE session_key = {bind}",
+                    (to_session_key,),
+                ).fetchone()
+                if target is None:
+                    raise ValueError(f"Replacement session {to_session_key!r} does not exist.")
+                if target["saved_knowledge_page"] is not None:
+                    raise SavedAskSessionLockedError(
+                        "Scheduled targets cannot be moved onto a locked saved Ask thread.",
+                        saved_knowledge_page=str(target["saved_knowledge_page"]),
+                    )
+                cursor = conn.execute(
+                    f"""
+                    UPDATE gateway_scheduled_targets
+                    SET session_key = {bind},
+                        origin_session_key = COALESCE(origin_session_key, session_key),
+                        updated_at = {bind}
+                    WHERE session_key = {bind}
+                    """,
+                    (to_session_key, now, from_session_key),
+                )
+                moved = int(cursor.rowcount or 0)
+            transaction.commit()
+        return moved
 
     def set_session_parallel(
         self, session_key: str, *, conversation_id: str, parallel_thread: bool
@@ -3097,6 +3638,7 @@ class _RelationalGatewayStateRepository:
                 WHERE session_key = {bind}
                   AND conversation_id = {bind}
                   AND status = 'active'
+                  AND saved_knowledge_page IS NULL
                   AND NOT EXISTS (
                       SELECT 1 FROM gateway_requests r
                       WHERE r.session_key = gateway_sessions.session_key
@@ -3136,7 +3678,7 @@ class _RelationalGatewayStateRepository:
             cursor = conn.execute(
                 f"""
                 UPDATE gateway_sessions SET pinned = {bind}{clear_hidden}
-                WHERE session_key = {bind} AND status = 'active'
+                WHERE session_key = {bind} AND status = 'active' AND saved_knowledge_page IS NULL
                 """,
                 (1 if pinned else 0, session_key),
             )
@@ -3179,7 +3721,7 @@ class _RelationalGatewayStateRepository:
                 SET hidden_as = {bind},
                     hidden_until = {bind},
                     hidden_at_sequence = CASE WHEN {bind} < {current} THEN {bind} ELSE {current} END
-                WHERE session_key = {bind} AND status = 'active'
+                WHERE session_key = {bind} AND status = 'active' AND saved_knowledge_page IS NULL
                 """,
                 (hidden_as.value, hidden_until, seen, seen, session_key),
             )
@@ -3248,7 +3790,7 @@ class _RelationalGatewayStateRepository:
                 f"""
                 UPDATE gateway_sessions
                 SET hidden_as = NULL, hidden_until = NULL, hidden_at_sequence = NULL
-                WHERE session_key = {bind} AND status = 'active'{conditions}
+                WHERE session_key = {bind} AND status = 'active' AND saved_knowledge_page IS NULL{conditions}
                 """,
                 tuple(params),
             )
@@ -4571,7 +5113,7 @@ class _RelationalGatewayStateRepository:
         with self._connect() as conn:
             row = conn.execute(
                 f"""
-                SELECT scheduled_job_id, session_key, conversation_id, created_at, updated_at, owner_canonical_user_id
+                SELECT scheduled_job_id, session_key, conversation_id, created_at, updated_at, owner_canonical_user_id, origin_session_key
                 FROM gateway_scheduled_targets
                 WHERE scheduled_job_id = {self._dialect.bind}
                 """,
@@ -4587,7 +5129,7 @@ class _RelationalGatewayStateRepository:
         with self._connect() as conn:
             row = conn.execute(
                 f"""
-                SELECT scheduled_job_id, session_key, conversation_id, created_at, updated_at, owner_canonical_user_id
+                SELECT scheduled_job_id, session_key, conversation_id, created_at, updated_at, owner_canonical_user_id, origin_session_key
                 FROM gateway_scheduled_targets
                 WHERE conversation_id = {self._dialect.bind}
                 ORDER BY updated_at DESC
@@ -4605,7 +5147,7 @@ class _RelationalGatewayStateRepository:
         with self._connect() as conn:
             rows = conn.execute(
                 f"""
-                SELECT scheduled_job_id, session_key, conversation_id, created_at, updated_at, owner_canonical_user_id
+                SELECT scheduled_job_id, session_key, conversation_id, created_at, updated_at, owner_canonical_user_id, origin_session_key
                 FROM gateway_scheduled_targets
                 ORDER BY updated_at DESC
                 LIMIT {self._dialect.bind}
@@ -4642,7 +5184,7 @@ class _RelationalGatewayStateRepository:
             )
             return existing
 
-        created_at = utc_now_iso()
+        created_at = request.created_at_utc or utc_now_iso()
         with _RepositoryTransaction(self) as transaction:
             existing = self.get_transcript_message_by_idempotency_key(
                 request.idempotency_key
@@ -4658,11 +5200,24 @@ class _RelationalGatewayStateRepository:
                 transaction.commit()
                 return existing
             with self._connect() as conn:
+                bind = self._dialect.bind
+                if self._dialect is POSTGRES:
+                    # Lock the session row FIRST (matching lock_saved_ask_session's lock order)
+                    # so concurrent locking and any transcript append serialize without deadlock.
+                    locked_row = conn.execute(
+                        f"SELECT saved_knowledge_page FROM gateway_sessions WHERE session_key = {bind} FOR UPDATE",
+                        (request.session_key,),
+                    ).fetchone()
+                    if locked_row is not None and locked_row["saved_knowledge_page"] is not None:
+                        raise SavedAskSessionLockedError(
+                            "This Ask conversation was saved to a knowledge page and can no longer receive messages.",
+                            saved_knowledge_page=str(locked_row["saved_knowledge_page"]),
+                        )
                 stream_row = conn.execute(
                     f"""
                     UPDATE gateway_transcript_streams
                     SET last_event_sequence = last_event_sequence + 1,
-                        updated_at_utc = {self._dialect.bind}
+                        updated_at_utc = {bind}
                     WHERE stream_key = 'gateway'
                     RETURNING stream_id, last_event_sequence
                     """,
@@ -4670,6 +5225,18 @@ class _RelationalGatewayStateRepository:
                 ).fetchone()
                 if stream_row is None:
                     raise RuntimeError("Gateway transcript stream metadata is missing.")
+                if self._dialect is not POSTGRES:
+                    # SQLite now holds the write lock; check saved_knowledge_page against committed state.
+                    # Raising here rolls back the entire transaction (including the stream bump).
+                    locked_row = conn.execute(
+                        f"SELECT saved_knowledge_page FROM gateway_sessions WHERE session_key = {bind}",
+                        (request.session_key,),
+                    ).fetchone()
+                    if locked_row is not None and locked_row["saved_knowledge_page"] is not None:
+                        raise SavedAskSessionLockedError(
+                            "This Ask conversation was saved to a knowledge page and can no longer receive messages.",
+                            saved_knowledge_page=str(locked_row["saved_knowledge_page"]),
+                        )
                 sequence_row = conn.execute(
                     f"""
                     INSERT INTO gateway_transcript_session_sequences (
@@ -4695,9 +5262,10 @@ class _RelationalGatewayStateRepository:
                         session_sequence, event_sequence, role, content,
                         message_type, message_level, correlation_id, source_kind,
                         source_id, idempotency_key, attachment_references_json,
-                        delivery_status, reply_to_message_id, created_at_utc
+                        delivery_status, reply_to_message_id, created_at_utc,
+                        knowledge_view_summary_json
                     ) VALUES (
-                        {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}
+                        {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}
                     )
                     ON CONFLICT(idempotency_key) DO NOTHING
                     RETURNING {_TRANSCRIPT_MESSAGE_COLUMNS}
@@ -4724,6 +5292,9 @@ class _RelationalGatewayStateRepository:
                         request.delivery_status,
                         request.reply_to_message_id,
                         created_at,
+                        _transcript_knowledge_view_summary_json(
+                            request.knowledge_view_summary
+                        ),
                     ),
                 ).fetchone()
             if inserted is None:
@@ -4760,6 +5331,58 @@ class _RelationalGatewayStateRepository:
             message.event_sequence,
         )
         return message
+
+    def set_transcript_message_knowledge_view_summary(
+        self,
+        message_id: str,
+        knowledge_view_summary: Optional[TranscriptKnowledgeViewSummary],
+        *,
+        session_key: str,
+    ) -> Optional[GatewayTranscriptMessage]:
+        """Set or clear the display-only knowledge view summary on an existing user message in ``session_key``."""
+
+        bind = self._dialect.bind
+        encoded = _transcript_knowledge_view_summary_json(knowledge_view_summary)
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                UPDATE gateway_transcript_messages
+                SET knowledge_view_summary_json = {bind}
+                WHERE message_id = {bind}
+                  AND session_key = {bind}
+                  AND role = 'user'
+                RETURNING {_TRANSCRIPT_MESSAGE_COLUMNS}
+                """,
+                (encoded, message_id, session_key),
+            ).fetchone()
+            conn.commit()
+        if row is None:
+            return None
+        return _transcript_message_from_row(row)
+
+    def clear_transcript_message_knowledge_view_summary_by_correlation(
+        self,
+        *,
+        session_key: str,
+        correlation_id: str,
+    ) -> int:
+        """Clear any stored knowledge view summary on user messages matching a correlation id."""
+
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            cursor = conn.execute(
+                f"""
+                UPDATE gateway_transcript_messages
+                SET knowledge_view_summary_json = NULL
+                WHERE session_key = {bind}
+                  AND correlation_id = {bind}
+                  AND role = {bind}
+                  AND knowledge_view_summary_json IS NOT NULL
+                """,
+                (session_key, correlation_id, TRANSCRIPT_ROLE_USER),
+            )
+            conn.commit()
+            return int(cursor.rowcount or 0)
 
     def get_transcript_message(
         self,

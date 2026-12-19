@@ -22,6 +22,7 @@ from __future__ import annotations
 from typing import Any, Callable, Iterable
 
 from custom_messages.contracts.control_v1 import (
+    KnowledgeAskConversationSummaryPayload,
     KnowledgeCommandAction,
     KnowledgeCommandPayload,
     KnowledgeCommandResultPayload,
@@ -80,6 +81,10 @@ def _list_body(payload: KnowledgeCommandPayload) -> dict[str, Any]:
                             "limit": payload.limit}
     if payload.query:
         body["query"] = payload.query
+    if payload.tag:
+        cleaned_tag = slugify(payload.tag)
+        if cleaned_tag:
+            body["tag"] = cleaned_tag
     return body
 
 
@@ -97,6 +102,28 @@ def _write_body(payload: KnowledgeCommandPayload) -> dict[str, Any]:
         body["page"] = payload.page
     if payload.base_revision:
         body["seen_version"] = str(payload.base_revision)
+    return body
+
+
+def _save_ask_conversation_body(payload: KnowledgeCommandPayload) -> dict[str, Any]:
+    page = (payload.page or "").strip()
+    if not page:
+        raise KnowledgeRequestNotSent("A saved Ask conversation page needs a page name.")
+    if not (payload.title or "").strip():
+        raise KnowledgeRequestNotSent("A saved Ask conversation page needs a title.")
+    if not (payload.body or "").strip():
+        raise KnowledgeRequestNotSent("A saved Ask conversation page needs text in its body.")
+    tags = normalized_tags(payload.tags or ())
+    if not tags:
+        raise KnowledgeRequestNotSent("A saved Ask conversation page needs its conversation tag.")
+    body: dict[str, Any] = {
+        "page": page,
+        "title": payload.title,
+        "tags": tags,
+        "content": _inline(payload.body),
+    }
+    if payload.summary is not None:
+        body["summary"] = payload.summary
     return body
 
 
@@ -136,6 +163,7 @@ _BODIES: dict[KnowledgeCommandAction, Callable[[KnowledgeCommandPayload], dict[s
     KnowledgeCommandAction.READ: _read_body,
     KnowledgeCommandAction.HISTORY: _history_body,
     KnowledgeCommandAction.WRITE: _write_body,
+    KnowledgeCommandAction.SAVE_ASK_CONVERSATION: _save_ask_conversation_body,
     KnowledgeCommandAction.ADD_NOTE: _add_note_body,
     KnowledgeCommandAction.ARCHIVE: _archive_body,
     KnowledgeCommandAction.REVERT: _revert_body,
@@ -217,10 +245,17 @@ class _Views:
 
     def summary(self, page: dict[str, Any]) -> KnowledgePageSummaryPayload:
         snippet = page.get("snippet") or {}
+        raw_ask = page.get("ask_conversation")
+        ask_summary = (
+            KnowledgeAskConversationSummaryPayload(**raw_ask)
+            if isinstance(raw_ask, dict)
+            else None
+        )
         return KnowledgePageSummaryPayload(
             space=page["space"], page=page["page"], title=page["title"], page_type=page["page_type"],
             summary=page.get("summary", ""), tags=list(page.get("tags") or ()), revision=int(page["seen_version"]),
             status=page["status"], updated_at_utc=page["updated_at"], snippet=str(snippet.get("text", "")),
+            ask_conversation=ask_summary,
         )
 
     def page(self, page: dict[str, Any]) -> KnowledgePageDetailPayload:

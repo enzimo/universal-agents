@@ -166,3 +166,152 @@ def test_agents_read_and_write_whole_pages_longer_than_inline_text_limit(tmp_pat
     assert reviewed["text"] == proposal and reviewed["current_page"]["body"] == second
     assert published["revision"] == 3
     assert _call(alice, knowledge_read, page="team/big")["body"] == proposal
+
+
+def test_agent_tools_search_read_and_refuse_changes_on_saved_ask_pages(tmp_path):
+    """A7: agents search/read saved Ask pages for their person, cannot modify them, and may archive."""
+
+    from pathlib import Path
+
+    from custom_messages.records.knowledge import KnowledgeActor
+    from custom_tools.providers.knowledge_curation import (
+        freeze_knowledge_page,
+        merge_knowledge_pages,
+        revert_knowledge_page,
+    )
+    from knowledge_base.service import DraftInput, KnowledgeService
+    from runtime_settings.knowledge import KnowledgeSettings
+    from ua_kernel.knowledge.vocabulary import ActorKind
+    from visual_language.ask_conversation import (
+        ASK_CONVERSATION_TAG,
+        AskConversationMeta,
+        render_ask_conversation_front_matter,
+    )
+
+    from storage.config import resolve_storage_settings
+
+    db = tmp_path / "kb.db"
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db)}})
+    meta = AskConversationMeta(
+        started_at="2026-12-17T09:00:00Z",
+        ended_at="2026-12-17T09:05:00Z",
+        message_count=2,
+        thread_id="deadbeef1234",
+        conversation_id="conv_ask_a7",
+        thread_name="Ask · Knowledge · Alice",
+    )
+    saved_body = (
+        render_ask_conversation_front_matter(meta)
+        + "## You · 2026-12-17 09:00 UTC\n\nHow does rollback work?\n\n"
+        + "## Team lead · 2026-12-17 09:05 UTC\n\nFollow the release checklist.\n"
+    )
+    person_actor = KnowledgeActor(
+        kind=ActorKind.PERSON,
+        actor_id="alice",
+        team_id=TEAM,
+        display_name="Alice",
+        work_person_id="alice",
+    )
+    svc = KnowledgeService(create_knowledge_repository(settings), settings=KnowledgeSettings(enabled=True))
+    saved = svc.save_ask_conversation(
+        person_actor,
+        "ask-20261217-0900-rollback-deadbe",
+        DraftInput(
+            title="How does rollback work?",
+            tags=[ASK_CONVERSATION_TAG],
+            body=saved_body,
+        ),
+    ).page
+    assert saved is not None
+    page_ref = saved.reference()
+
+    # Open agents' tasks after the page was saved (realistic order; avoids concurrent-edit conflict).
+    alice = _Agent(db, signed_for="alice")
+    bob = _Agent(db, signed_for="bob")
+    system = _Agent(db, signed_for=None)
+
+    # Create an ordinary personal page for alice so merge tests can target/source it.
+    other = _call(alice, knowledge_write, page="personal/release-notes", title="Release notes", body="Ordinary note.")
+    assert other["ok"] is True
+
+    # Alice's agent finds and reads the saved Ask conversation page across space='all', 'personal', and tag.
+    found_all = _call(alice, knowledge_search, query="rollback", space="all")
+    assert any(hit["page"] == page_ref for hit in found_all["results"])
+    found_tag = _call(alice, knowledge_search, space="personal", tag=ASK_CONVERSATION_TAG)
+    assert [hit["page"] for hit in found_tag["results"]] == [page_ref]
+    read = _call(alice, knowledge_read, page=page_ref)
+    assert read["ok"] is True
+    assert "How does rollback work?" in read["body"]
+
+    # Another person's agent and system work cannot see Alice's saved Ask page.
+    assert _call(bob, knowledge_search, query="rollback", space="all")["results"] == []
+    assert _call(bob, knowledge_read, page=page_ref)["ok"] is False
+    assert _call(system, knowledge_search, query="rollback", space="all")["results"] == []
+
+    # Every change tool refuses the saved Ask page with not_allowed and a plain message.
+    edit_refused = _call(alice, knowledge_write, page=page_ref, body="Edited.", base_revision=saved.revision)
+    assert edit_refused["ok"] is False and edit_refused["error_code"] == "not_allowed"
+    assert "read-only" in edit_refused["message"].lower()
+
+    forge_refused = _call(
+        alice,
+        knowledge_write,
+        page="personal/forged-ask",
+        title="Forged",
+        body=saved_body,
+    )
+    assert forge_refused["ok"] is False and forge_refused["error_code"] == "not_allowed"
+
+    note_refused = _call(alice, knowledge_add_note, page=page_ref, note="Extra note.")
+    assert note_refused["ok"] is False and note_refused["error_code"] == "not_allowed"
+
+    revert_refused = _call(
+        alice, revert_knowledge_page, page=page_ref, to_revision=1, base_revision=saved.revision, reason="revert"
+    )
+    assert revert_refused["ok"] is False and revert_refused["error_code"] == "not_allowed"
+
+    merge_from_refused = _call(
+        alice,
+        merge_knowledge_pages,
+        source=page_ref,
+        target="personal/release-notes",
+        body="Merged.",
+        base_revision=other["revision"],
+        source_revision=saved.revision,
+    )
+    assert merge_from_refused["ok"] is False and merge_from_refused["error_code"] == "not_allowed"
+
+    merge_into_refused = _call(
+        alice,
+        merge_knowledge_pages,
+        source="personal/release-notes",
+        target=page_ref,
+        body="Merged.",
+        base_revision=saved.revision,
+        source_revision=other["revision"],
+    )
+    assert merge_into_refused["ok"] is False and merge_into_refused["error_code"] == "not_allowed"
+
+    freeze_refused = _call(alice, freeze_knowledge_page, page=page_ref, minutes=60)
+    assert freeze_refused["ok"] is False and freeze_refused["error_code"] == "not_allowed"
+
+    # Archiving remains allowed and removes the page from active search results.
+    archived = _call(alice, knowledge_archive, page=page_ref, base_revision=saved.revision, reason="No longer needed")
+    assert archived["ok"] is True and archived["page_status"] == "archived"
+    assert _call(alice, knowledge_search, query="rollback", space="all")["results"] == []
+
+    # Prompt instructions and tool docs tell TeamLead and KnowledgeCurator that saved Ask conversations
+    # are read-only and must not be archived unless the person asks (C05/C40).
+    root = Path(__file__).resolve().parents[1]
+    lead_prompt = (root / "ua_definitions" / "agent_definitions" / "prompts" / "team_architect.md").read_text("utf-8")
+    curator_prompt = (root / "ua_definitions" / "agent_definitions" / "prompts" / "knowledge_curator.md").read_text("utf-8")
+    assert "ask-conversation" in lead_prompt and "read-only" in lead_prompt and "cite" in lead_prompt
+    assert "only archiving is allowed" not in lead_prompt
+    assert "do not archive one unless the person asks you to" in lead_prompt
+    assert "ask-conversation" in curator_prompt and "ask-conversation-part" in curator_prompt
+    assert "read-only" in curator_prompt
+    assert "archive" in curator_prompt and "leave them to" in curator_prompt
+    assert "unless the person asks you to" in curator_prompt
+    archive_doc = knowledge_archive.__doc__ or ""
+    assert "ask-conversation" in archive_doc and "ask-conversation-part" in archive_doc
+    assert "unless the person asks you to" in archive_doc

@@ -90,11 +90,18 @@ from custom_messages.contracts.control_v1 import (
     PersonWorkOutcomeV1,
 )
 from custom_messages.system_schedules import is_person_system_schedule
-from custom_agents._ports import SANDBOX_WORKSPACE_IO_PORT
+from custom_agents._ports import (
+    SANDBOX_WORKSPACE_IO_PORT,
+    SAVED_ASK_PAGE_DELETER_FACTORY_PORT,
+)
 from runtime_settings.openshell_naming import ENV_SANDBOX_NAME, OpenShellSandboxError
 from env_secrets import PROCESS_OPENSHELL_CLI, environment_for
 from id_generation import new_id
 from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.ports.knowledge import (
+    SAVED_ASK_DELETE_REASON_PERSON_REMOVAL,
+    SavedAskPageDeleterHandle,
+)
 from storage.config import StorageSettings
 from storage.objective_repository import ObjectiveRepository
 from storage.person_departure_repository import (
@@ -146,6 +153,7 @@ class DepartureDependencies:
     delete_person_team_data: Callable[[str, Optional[str]], Awaitable[list[str]]]
     send_notice_once: Callable[..., Any]
     objective_repository: Optional[ObjectiveRepository] = None
+    saved_ask_page_deleter: Optional[SavedAskPageDeleterHandle] = None
     env: Optional[Mapping[str, str]] = None
     clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
 
@@ -266,7 +274,7 @@ async def _settle_person_leased(
         "Brought a departed person's work in line with their standing. event=person_departure_settled "
         "person_id=%s standing=%s tasks_stopped=%d objectives_stopped=%d schedules_deleted=%d "
         "team_schedules_moved=%d task_records_deleted=%d objectives_deleted=%d memory_review_jobs_deleted=%d "
-        "held_records=%d problems=%d",
+        "saved_ask_pages_deleted=%d held_records=%d problems=%d",
         person_id,
         person.standing.value,
         outcome.tasks_stopped,
@@ -276,6 +284,7 @@ async def _settle_person_leased(
         outcome.task_records_deleted,
         outcome.objectives_deleted,
         outcome.memory_review_jobs_deleted,
+        outcome.saved_ask_pages_deleted,
         outcome.held_record_count,
         len(outcome.problems),
     )
@@ -543,7 +552,54 @@ def _forget_records_with_deps(
             f"Could not hold {person_id}'s personal data because the departure lock expired; retry shortly."
         )
         return
+    if not _delete_saved_ask_pages_with_deps(deps, person_id, outcome):
+        return
     _hold_records_with_deps(deps, person_id, outcome, person=person)
+
+
+def _resolve_saved_ask_page_deleter(deps: DepartureDependencies) -> SavedAskPageDeleterHandle | None:
+    if deps.saved_ask_page_deleter is not None:
+        return deps.saved_ask_page_deleter
+    return SAVED_ASK_PAGE_DELETER_FACTORY_PORT.require().create_saved_ask_page_deleter(
+        deps.departures.settings,
+        clock=deps.clock,
+    )
+
+
+def _delete_saved_ask_pages_with_deps(
+    deps: DepartureDependencies,
+    person_id: str,
+    outcome: PersonWorkOutcomeV1,
+) -> bool:
+    """Permanently delete a removed person's saved Ask conversation pages before holding remaining personal data.
+
+    Returns False on failure so ``_hold_records_with_deps`` does not move saved Ask pages into
+    ``person_held_rows`` before a retry permanently deletes them.
+    """
+
+    try:
+        deleter = _resolve_saved_ask_page_deleter(deps)
+        if deleter is None:
+            return True
+        deleted = deleter.permanently_delete_saved_ask_pages(
+            team_id=deps.team_id,
+            owner_person_id=person_id,
+            reason=SAVED_ASK_DELETE_REASON_PERSON_REMOVAL,
+        )
+    except Exception as exc:  # noqa: BLE001 - reported; upkeep sweep retries before holding
+        logger.exception(
+            "Could not permanently delete a removed person's saved Ask conversation pages. "
+            "event=person_departure_saved_ask_delete_failed team=%s person_id=%s error=%s",
+            deps.team_id,
+            person_id,
+            exc,
+        )
+        outcome.problems.append(
+            f"Could not permanently delete {person_id}'s saved Ask conversation pages; retry shortly."
+        )
+        return False
+    outcome.saved_ask_pages_deleted += deleted.pages_deleted
+    return True
 
 
 def _utc_aware(moment: datetime) -> datetime:

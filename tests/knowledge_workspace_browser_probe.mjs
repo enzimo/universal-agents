@@ -1260,6 +1260,11 @@ async function main() {
       const prog = document.querySelector('[data-testid="ask-live-progress"]');
       return prog && !prog.classList.contains("is-idle") && prog.textContent.includes("Reading team/release-process");
     });
+    assert.equal(
+      await page.locator('[data-testid="ask-new-conversation-btn"]').isDisabled(),
+      true,
+      "A6: New conversation button must be disabled while Ask waits for an answer",
+    );
     await page.reload({ waitUntil: "load" });
     await page.waitForSelector('[data-testid="article-reader"]');
     await page.click('[data-testid="ask-topbar-btn"]');
@@ -1269,10 +1274,82 @@ async function main() {
         document.querySelectorAll('[data-testid="ask-msg-assistant"]').length > expectedCount,
       beforeReloadReplies,
     );
+    // A5 (#360): 'Sent with' stamp survives page reload from stored knowledge_view_summary.
+    const reloadedStamps = await page.locator('[data-testid="ask-sent-stamp"]').allInnerTexts();
+    assert.ok(
+      reloadedStamps.some(text => text.includes("Sent with team/home") || text.includes("Sent with team/release-process")),
+      `A5 (#360): Expected 'Sent with' stamp after reload, got: ${JSON.stringify(reloadedStamps)}`,
+    );
+
+    // --- 6c. Phase 3: New conversation saves read-only page, History opens it, Archive/Restore & Ask work on it (A5, A6, C05) ---
+    assert.equal(
+      await page.locator('[data-testid="ask-new-conversation-btn"]').isDisabled(),
+      false,
+      "A6: New conversation button re-enables once waiting finishes",
+    );
+    await page.click('[data-testid="ask-new-conversation-btn"]');
+    await page.waitForSelector('[data-testid="ask-saved-notice"]');
+    assert.equal(
+      await page.locator('[data-testid="ask-msg-user"]').count(),
+      0,
+      "New conversation should clear the Ask timeline for the fresh thread",
+    );
+    await page.click('[data-testid="ask-history-btn"]');
+    await page.waitForSelector('[data-testid="ask-history-list"]');
+    const historyItem = page.locator('[data-testid="ask-history-item"]').first();
+    await historyItem.waitFor();
+    const historyItemText = await historyItem.innerText();
+    assert.ok(
+      historyItemText.includes("Explain this latency target") && historyItemText.includes("messages"),
+      `Expected saved conversation title and message count in History, got: ${historyItemText}`,
+    );
+    await historyItem.click();
+    await page.waitForSelector('[data-testid="saved-ask-banner"]');
+    await page.waitForSelector('[data-testid="saved-ask-meta-panel"]');
+    const savedBannerText = await page.locator('[data-testid="saved-ask-banner"]').innerText();
+    const savedMetaText = await page.locator('[data-testid="saved-ask-meta-panel"]').innerText();
+    assert.ok(
+      savedBannerText.includes("Saved Ask conversation") && savedBannerText.includes("Read-only"),
+      `Unexpected saved Ask banner: ${savedBannerText}`,
+    );
+    assert.ok(
+      savedMetaText.includes("Release process") &&
+        savedMetaText.includes("r4") &&
+        savedMetaText.includes("Ask · Knowledge · Preview User"),
+      `Unexpected saved Ask metadata panel: ${savedMetaText}`,
+    );
+    assert.equal(await page.locator('[data-testid="edit-page-btn"]').count(), 0, "Saved Ask page must hide Edit");
+    assert.equal(await page.locator('[data-testid="design-panel-btn"]').count(), 0, "Saved Ask page must hide Design");
+    assert.equal(await page.locator("#kb-add-note-input").count(), 0, "Saved Ask page must hide Add note form");
+    await saveShot(page, "08-saved-ask-conversation-page.png");
+
+    // Archive and status-only Restore on a saved Ask page keep it read-only.
+    await page.click('[data-testid="archive-page-btn"]');
+    await page.click('[data-testid="archive-page-btn"]');
+    await page.waitForSelector('[data-testid="restore-page-btn"]');
+    await page.click('[data-testid="restore-page-btn"]');
+    await page.waitForSelector('[data-testid="archive-page-btn"]');
+    assert.equal(await page.locator('[data-testid="saved-ask-banner"]').count(), 1);
+    assert.equal(await page.locator('[data-testid="edit-page-btn"]').count(), 0);
+    assert.equal(await page.locator('[data-testid="design-panel-btn"]').count(), 0);
+
+    // Ask works normally on a saved Ask conversation page, using it as view context.
+    const chipOnSaved = await page.locator('[data-testid="ask-chip-page"]').innerText();
+    assert.ok(
+      chipOnSaved.includes("Explain this latency target"),
+      `Expected Ask view chip to show the opened saved Ask page, got: ${chipOnSaved}`,
+    );
+    await page.fill('[data-testid="ask-input"]', "Summarize what we decided in this saved conversation");
+    await page.click('[data-testid="ask-send-btn"]');
+    await page.waitForSelector('[data-testid="ask-msg-assistant"]');
     await page.click('[data-testid="ask-close-btn"]');
     await page.waitForSelector('[data-testid="ask-window"]', { state: "detached" });
 
-    checks.push("A6.2/F1/F10/F12/F13/F16: Ask blocking-POST live progress, mid-turn guidance, 504 catch-up, reload resume, selection chip, What's sent JSON, drag/dock/minimize focus, citation scroll/flash, proposal card, and page divider");
+    checks.push("A5/A6/C05/F1: Ask reload 'Sent with' stamp, New conversation (disabled while waiting), History list, read-only saved conversation banner + metadata panel, hidden Edit/Design/notes, Archive/Restore, and Ask on saved page");
+
+    // Return to Team space before checking Team Wiki Health below.
+    await page.click('[data-testid="nav-team"]');
+    await page.locator('[data-testid="article-title"]', { hasText: "Home" }).waitFor();
 
     // --- 7. Wiki Health view after creating rollback-plan (C99.3) ---
     await page.click('[data-testid="nav-health"]');

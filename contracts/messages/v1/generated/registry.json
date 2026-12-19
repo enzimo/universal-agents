@@ -2869,6 +2869,55 @@
       "topology_edge": "none",
       "wakes_model": "never"
     },
+    "knowledge.save_ask_conversation": {
+      "address": "svc.team",
+      "admission": {
+        "accepted_while_paused": true,
+        "execution_slot": false,
+        "priority": "normal"
+      },
+      "authority": "required",
+      "authority_binding": [
+        {
+          "at": "/body/request_id",
+          "senders": [
+            "gateway"
+          ],
+          "type": "command"
+        }
+      ],
+      "body": "bodies/knowledge.save_ask_conversation.schema.json",
+      "class": "request_reply",
+      "description": "Save a signed-in person's Ask conversation as a read-only personal knowledge page.",
+      "expiry_seconds": 30,
+      "idempotency": [
+        "/body/request_id"
+      ],
+      "ledger": "none",
+      "receivers": [
+        "team_services"
+      ],
+      "rendering": "none",
+      "reply": {
+        "body": "bodies/knowledge.save_ask_conversation.reply.schema.json",
+        "errors": [
+          "not_allowed",
+          "feature_off",
+          "page_exists",
+          "merged",
+          "sensitive_content",
+          "personal_space_unavailable",
+          "invalid_request",
+          "runtime_error"
+        ]
+      },
+      "routing": "team",
+      "senders": [
+        "gateway"
+      ],
+      "topology_edge": "none",
+      "wakes_model": "never"
+    },
     "knowledge.unfreeze": {
       "address": "svc.team",
       "admission": {
@@ -7271,7 +7320,7 @@
   },
   "max_frame_bytes": 262144,
   "max_nesting_depth": 64,
-  "protocol": "1.4",
+  "protocol": "1.5",
   "renew_key_proof_domain": "universal-agents/host-renew-key-proof/v1",
   "retry_outcomes": [
     "not_started",

@@ -43,7 +43,11 @@ def test_a_message_for_one_person_is_never_delivered_to_another_persons_default_
             get_session=lambda key: owners_session if key == "session_first" else None,
             get_session_by_conversation_id=lambda _conversation: None,
         ),
-        delivery=SimpleNamespace(get_scheduled_target=lambda _id: None),
+        delivery=SimpleNamespace(
+            get_scheduled_target=lambda _id: None,
+            get_scheduled_target_by_conversation_id=lambda _conv_id: None,
+            list_scheduled_targets=lambda *, limit=50: [],
+        ),
         presentation=SimpleNamespace(),
         attachments=SimpleNamespace(),
         logger=logging.getLogger("test.projection"),
@@ -61,7 +65,7 @@ def test_a_message_for_one_person_is_never_delivered_to_another_persons_default_
 def test_delivery_ref_scan_logs_when_limit_reached_and_queries_only_unowned_sessions(
     monkeypatch, caplog
 ) -> None:
-    """C31: hitting the delivery_ref scan limit logs a warning and checks only ownerless sessions, not all people."""
+    """C31/C42: scheduled-target lookup runs first (by HMAC + owner), then bounded scan checks only ownerless sessions."""
 
     import logging
     from types import SimpleNamespace
@@ -83,6 +87,8 @@ def test_delivery_ref_scan_logs_when_limit_reached_and_queries_only_unowned_sess
     owners_session = SimpleNamespace(session_key="session_first", owner_canonical_user_id="usr_first")
     list_calls: list[tuple[int, str | None]] = []
     unowned_calls: list[int] = []
+    scheduled_target_scan_calls: list[int] = []
+    scheduled_targets: list[object] = []
 
     def _list_sessions(*, limit: int = 50, status=None, owner_canonical_user_id=None):
         list_calls.append((limit, owner_canonical_user_id))
@@ -98,20 +104,43 @@ def test_delivery_ref_scan_logs_when_limit_reached_and_queries_only_unowned_sess
             SimpleNamespace(session_key="legacy_2", owner_canonical_user_id=None),
         ]
 
+    def _list_scheduled_targets(*, limit: int = 50):
+        scheduled_target_scan_calls.append(limit)
+        return list(scheduled_targets)
+
+    reassigned_session = SimpleNamespace(
+        session_key="session_ben_fresh",
+        channel_name="website",
+        user_id="usr_ben",
+        chat_id="web-chat",
+        thread_id=None,
+        conversation_id="conv_ben_fresh",
+        owner_canonical_user_id="usr_ben",
+        saved_knowledge_page=None,
+    )
+
     projection = GatewayDeliveryProjection(
         settings=GatewayDeliveryProjectionSettings(
             default_session_key="session_first",
             default_owner_canonical_user_id="usr_ben",
         ),
         sessions=SimpleNamespace(
-            get_session=lambda key: owners_session if key == "session_first" else None,
+            get_session=lambda key: (
+                owners_session
+                if key == "session_first"
+                else (reassigned_session if key == "session_ben_fresh" else None)
+            ),
             get_session_by_conversation_id=lambda _conversation: None,
             list_sessions=_list_sessions,
             list_unowned_sessions=_list_unowned,
         ),
-        delivery=SimpleNamespace(get_scheduled_target=lambda _id: None),
-        presentation=SimpleNamespace(),
-        attachments=SimpleNamespace(),
+        delivery=SimpleNamespace(
+            get_scheduled_target=lambda _id: None,
+            get_scheduled_target_by_conversation_id=lambda _conv_id: None,
+            list_scheduled_targets=_list_scheduled_targets,
+        ),
+        presentation=SimpleNamespace(message_type=lambda _c: "response", message_level=lambda _c: "info"),
+        attachments=SimpleNamespace(resolve=lambda _content, *, person_id=None: ()),
         delivery_refs=SimpleNamespace(ref=lambda key: f"dr_{key}"),
         logger=logging.getLogger("test.projection.c31"),
     )
@@ -131,6 +160,7 @@ def test_delivery_ref_scan_logs_when_limit_reached_and_queries_only_unowned_sess
         with pytest.raises(UnknownDeliveryRefError):
             projection.project(envelope=envelope, rendered_text="Ben's reminder.", request_record=None)
 
+    assert scheduled_target_scan_calls == [2]
     assert list_calls == [(2, "usr_ben")]
     assert unowned_calls == [2]
     assert "event=gateway_delivery_ref_scan_limit_reached scope=person" in caplog.text
@@ -138,6 +168,7 @@ def test_delivery_ref_scan_logs_when_limit_reached_and_queries_only_unowned_sess
     assert "event=gateway_unknown_delivery_ref" in caplog.text
 
     # F13/C72: a non-owner user must not query list_unowned_sessions at all.
+    scheduled_target_scan_calls.clear()
     list_calls.clear()
     unowned_calls.clear()
     caplog.clear()
@@ -156,11 +187,45 @@ def test_delivery_ref_scan_logs_when_limit_reached_and_queries_only_unowned_sess
         with pytest.raises(UnknownDeliveryRefError):
             projection.project(envelope=other_envelope, rendered_text="Ada's reminder.", request_record=None)
 
+    assert scheduled_target_scan_calls == [2]
     assert list_calls == [(2, "usr_ada")]
     assert unowned_calls == []
     assert "event=gateway_delivery_ref_scan_limit_reached scope=person" in caplog.text
     assert "event=gateway_delivery_ref_scan_limit_reached scope=unowned" not in caplog.text
     assert "event=gateway_unknown_delivery_ref" in caplog.text
+
+    # C42/F1: an origin_session_key match on a scheduled target resolves BEFORE the session scan.
+    scheduled_target_scan_calls.clear()
+    list_calls.clear()
+    unowned_calls.clear()
+    scheduled_targets.append(
+        SimpleNamespace(
+            scheduled_job_id="sched_ben_reassigned",
+            session_key="session_ben_fresh",
+            origin_session_key="session_ben_old_locked",
+            conversation_id="conv_ben_fresh",
+            owner_canonical_user_id="usr_ben",
+        )
+    )
+    origin_envelope = MessageEnvelope(
+        msg_content=Task(task_type=MessageMetaType.RESPONSE, problem_statement="Ben's origin-ref reminder."),
+        msg_header=MessageHeader(from_agent_id="agent"),
+        msg_meta=MessageMeta(
+            gateway_context=GatewayContext(
+                canonical_user_id="usr_ben",
+                delivery_ref="dr_session_ben_old_locked",
+            )
+        ),
+    )
+    event = projection.project(
+        envelope=origin_envelope,
+        rendered_text="Ben's origin-ref reminder.",
+        request_record=None,
+    )
+    assert event.session_key == "session_ben_fresh"
+    assert scheduled_target_scan_calls == [2]
+    assert list_calls == []
+    assert unowned_calls == []
 
 
 def test_delivery_ref_does_not_overwrite_another_persons_scheduled_target(caplog) -> None:
@@ -207,6 +272,8 @@ def test_delivery_ref_does_not_overwrite_another_persons_scheduled_target(caplog
         ),
         delivery=SimpleNamespace(
             get_scheduled_target=lambda job_id: ada_target if job_id == "sched_ada" else None,
+            get_scheduled_target_by_conversation_id=lambda _conv_id: None,
+            list_scheduled_targets=lambda *, limit=50: [],
             upsert_scheduled_target=lambda **kwargs: upserts.append(kwargs),
         ),
         presentation=SimpleNamespace(message_type=lambda _c: "response", message_level=lambda _c: "info"),
@@ -277,6 +344,8 @@ def test_failed_scheduled_target_write_is_logged_and_delivery_continues(caplog) 
         ),
         delivery=SimpleNamespace(
             get_scheduled_target=lambda _job_id: None,
+            get_scheduled_target_by_conversation_id=lambda _conv_id: None,
+            list_scheduled_targets=lambda *, limit=50: [],
             upsert_scheduled_target=_boom,
         ),
         presentation=SimpleNamespace(message_type=lambda _c: "response", message_level=lambda _c: "info"),

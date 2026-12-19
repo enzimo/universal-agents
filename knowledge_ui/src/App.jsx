@@ -10,6 +10,7 @@ import { extractToc } from "./markdown/index.mjs";
 import {
   DesignValidationError,
   VISUAL_LANGUAGE_REGISTRY,
+  isSavedAskPage,
   resolvePageDesignLenient,
   rewriteDesignFrontMatter,
 } from "./visual_language/index.mjs";
@@ -281,6 +282,14 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     () => (page?.body ? resolvePageDesignLenient(page.body) : null),
     [page?.body],
   );
+  const pageIsSavedAsk = useMemo(() => Boolean(page && isSavedAskPage(page)), [page]);
+
+  useEffect(() => {
+    if (pageIsSavedAsk) {
+      setDesignOpen(false);
+      setPreviewDesignsOff(false);
+    }
+  }, [pageIsSavedAsk]);
 
   useEffect(() => {
     setDesignDraft(savedPageDesign || defaultDesignForStyle(VISUAL_LANGUAGE_REGISTRY.default_style));
@@ -1050,7 +1059,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     Boolean(page) &&
     page.space === space &&
     page.page === selectedSlug;
-  const designPanelOpen = activeArticleRead && designOpen;
+  const designPanelOpen = activeArticleRead && designOpen && !pageIsSavedAsk;
   const askIsOpen = askMode === "open";
   const askIsDocked = askIsOpen && askDocked;
   const knowledgeView = useMemo(() => {
@@ -1121,7 +1130,8 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
 
   const pageIsReadOnly =
     Boolean(page) &&
-    (page.status === "archived" ||
+    (pageIsSavedAsk ||
+      page.status === "archived" ||
       (Number(page.shown_revision || 0) > 0 && Number(page.shown_revision) !== Number(page.revision)));
   const effectiveDesign =
     activeArticleRead && prefs.designs && !previewDesignsOff
@@ -1374,11 +1384,13 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
               onOpenPage={(s, slug, rev = null) => openPage(s, slug, rev)}
               onCreateMissingPage={openCreateMissingPage}
               onEdit={() => {
+                if (pageIsSavedAsk) return;
                 setDesignOpen(false);
                 subModeRef.current = "edit";
                 setSubMode("edit");
               }}
               onToggleDesign={() => {
+                if (pageIsSavedAsk) return;
                 setAskDocked(false);
                 handleToggleDesign();
               }}
@@ -1527,6 +1539,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
           openPage(s, slug, rev);
         }}
         onOpenProposals={() => handleSelectView("proposals")}
+        onSavedConversation={() => setListTick(t => t + 1)}
         onProposalsCountChanged={() => {
           apiClient
             .counts()

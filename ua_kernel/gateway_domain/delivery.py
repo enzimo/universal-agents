@@ -52,3 +52,4 @@ class ScheduledTargetRecord:
     created_at: str
     updated_at: str
     owner_canonical_user_id: str | None = None
+    origin_session_key: str | None = None

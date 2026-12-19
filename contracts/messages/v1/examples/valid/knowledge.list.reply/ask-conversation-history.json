@@ -1,0 +1,55 @@
+{
+  "protocol": "1.5",
+  "kind": "knowledge.list.reply",
+  "message_id": "01928f3a-7b2c-7f10-8000-000000000020",
+  "idempotency_key": "knowledge.list.reply:9tj0Js8om-wHeqwOEUnbgUuLp_wXqjS2vvppLx42gYU",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "team-services-1",
+    "membership_epoch": 2,
+    "revocation_epoch": 1,
+    "key_id": "test-services-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "host",
+    "id": "gateway-1",
+    "runtime": "gateway-1"
+  },
+  "subject": "_INBOX.gateway-1.01928f3a-7b2c-7464-8000-000000000464",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "outcome": "ok",
+    "pages": [
+      {
+        "space": "personal",
+        "page": "ask-20261022-0420-rollback-a1b2c3",
+        "title": "How do we roll back a release?",
+        "page_type": "reference",
+        "summary": "",
+        "tags": [
+          "ask-conversation"
+        ],
+        "status": "active",
+        "seen_version": "1",
+        "updated_at": "2026-10-22T04:30:00.000Z",
+        "ask_conversation": {
+          "started_at": "2026-10-22T04:20:00.000Z",
+          "ended_at": "2026-10-22T04:28:00.000Z",
+          "message_count": 2,
+          "part": 1,
+          "part_count": 2,
+          "last_page_title": "Deployment guide"
+        }
+      }
+    ],
+    "total": 1
+  },
+  "causation_id": "01928f3a-7b2c-7464-8000-000000000464",
+  "body_digest": "j3pGrlQur81xQOfaeGsP8rYuCHQg8cNGwtusocLQTEY",
+  "signature": "eHYmhfwBUzZ0YWCqIKFWoCzXYboPWtiDdyASs08CqGq_K7COwGDixi_LNW0jIL498ZUFB2j4L5NTm62ojGzPBw"
+}

@@ -42,6 +42,8 @@ class GatewaySession:
     updated_at: str | None = None
     # The thread's Run concurrently setting (SessionRecord.parallel_thread).
     parallel_thread: bool = True
+    # Personal knowledge page reference when this thread is a locked saved Ask conversation.
+    saved_knowledge_page: str | None = None
 
 
 @dataclass(frozen=True)

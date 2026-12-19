@@ -8,7 +8,7 @@
 // gives focus back. "Pick a time…" closes the menu and opens a small dialog,
 // because a date field inside a menu would fight the menu's keys.
 
-import { LIST_STATE, snoozeChoices } from "./chat_thread_list.mjs";
+import { LIST_STATE, isSavedAskThread, safeSavedKnowledgeUrl, snoozeChoices } from "./chat_thread_list.mjs";
 
 export const THREAD_MENU_ACTION = Object.freeze({
   PIN: "pin",
@@ -18,6 +18,7 @@ export const THREAD_MENU_ACTION = Object.freeze({
   RESTORE: "restore",
   RENAME: "rename",
   DELETE: "delete",
+  OPEN_SAVED_PAGE: "open_saved_page",
 });
 
 // How long a finger rests on a row before the menu opens, and how far it may move.
@@ -110,9 +111,15 @@ function dropReleaseClick(window, lifecycle) {
   lifecycle.timeout(() => window.removeEventListener("click", swallow, { capture: true }), RELEASE_CLICK_MS);
 }
 
-// The items for one thread, in menu order. Snoozed and dismissed threads get
-// Restore; every other thread gets Dismiss.
+// The items for one thread, in menu order. Locked saved Ask threads are
+// archived and read-only, so they only offer opening their saved knowledge
+// page. Snoozed and dismissed threads get Restore; every other thread gets Dismiss.
 export function threadMenuItems(thread, now, formatHint) {
+  if (isSavedAskThread(thread)) {
+    return safeSavedKnowledgeUrl(thread.savedKnowledgeUrl)
+      ? [{ id: THREAD_MENU_ACTION.OPEN_SAVED_PAGE, label: "Open saved page" }]
+      : [];
+  }
   const hidden = thread.listState === LIST_STATE.SNOOZED || thread.listState === LIST_STATE.DISMISSED;
   return [
     thread.pinned
@@ -366,9 +373,11 @@ export function createThreadMenu({ document, window, lifecycle, onAction, focusR
   // Open the menu for one thread at `point`. Opening it again moves it.
   function open(thread, point) {
     close({ restoreFocus: false });
+    const menuItems = threadMenuItems(thread, now(), snoozeHint);
+    if (!menuItems.length) return;
     const menu = menuElement("Chat actions for " + thread.title);
     state = { sessionKey: thread.sessionKey, menu, submenu: null, dialog: null, scrolls: snapshotScrolls() };
-    threadMenuItems(thread, now(), snoozeHint).forEach(item => itemButton(thread.sessionKey, item, menu));
+    menuItems.forEach(item => itemButton(thread.sessionKey, item, menu));
     handleKeys(menu, false);
     place(menu, point);
     moveFocus(menu, "first");

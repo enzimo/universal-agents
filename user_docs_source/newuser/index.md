@@ -329,6 +329,7 @@ timezone abbreviation.
   they can no longer use it from any chat app or Web Chat.
 - Deleted at once: their task records (running, stopped, paused and
   finished) and objectives, their chat sessions and Web Chat history, their
+  saved Ask conversation pages (every revision and note), their
   sign-ins, the access grants for their work and the access grants they gave
   (including what they shared from their folder), their personal account
   links and the credentials stored under them, their own GitHub, Google and X
@@ -337,7 +338,7 @@ timezone abbreviation.
   jobs and their personal OpenShell sandbox. The reply names the sign-ins
   that were deleted. The team's credentials and sign-ins are not touched.
 - Held, then deleted: their private folder (including their Python
-  environments), their personal memory, their own knowledge pages and their conversations move out of
+  environments), their personal memory, their other personal knowledge pages and their conversations move out of
   every agent's reach for `gateway.users.removed_data_retention_days` (7 days
   by default). The reply to `/user remove` says until when. After that time,
   `team_services`'s periodic upkeep sweep deletes them.
@@ -361,8 +362,8 @@ timezone abbreviation.
 **Restore** brings a removed person back with their held data:
 `/user restore usr_...` (owners and administrators) adds them back as a
 member, moves their folder, memory and conversations back, and installs their
-memory-review schedules. Their tasks, schedules and objectives do not come
-back, and neither do their stored credentials and sign-ins, which were
+memory-review schedules. Their tasks, schedules, objectives, and saved Ask
+conversation pages do not come back, and neither do their stored credentials and sign-ins, which were
 deleted at once: they sign in again with `/link`. After the hold ends,
 `/user restore` explains that the data is gone.
 

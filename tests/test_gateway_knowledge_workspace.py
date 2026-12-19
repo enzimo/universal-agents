@@ -128,7 +128,12 @@ def _wire_page(
 
 
 def _wire_summary(page: dict[str, Any]) -> dict[str, Any]:
-    return {
+    from visual_language.ask_conversation import (
+        is_saved_ask_conversation_page,
+        validate_ask_conversation_front_matter,
+    )
+
+    summary: dict[str, Any] = {
         "space": page["space"],
         "page": page["page"],
         "title": page["title"],
@@ -139,6 +144,16 @@ def _wire_summary(page: dict[str, Any]) -> dict[str, Any]:
         "status": page["status"],
         "updated_at": page["updated_at"],
     }
+    body_text = str(page.get("content", {}).get("text", "") or "")
+    if is_saved_ask_conversation_page(
+        space=str(page["space"]),
+        body=body_text,
+        tags=page["tags"],
+    ):
+        summary["ask_conversation"] = validate_ask_conversation_front_matter(
+            body_text
+        ).to_summary_dict()
+    return summary
 
 
 class _CountingKnowledgeTeamServices:
@@ -2483,3 +2498,178 @@ async def test_real_handlers_create_slug_health_cache_invalidation_and_two_perso
         assert a_pers_after["cached"] is False
         assert a_pers_after["broken_links"] == []
         assert b_pers_still_cached["cached"] is True
+
+
+@pytest.mark.asyncio
+async def test_wiki_health_excludes_saved_ask_conversation_pages(tmp_path: Path) -> None:
+    """C11: Saved Ask conversation pages are skipped from Health reads and excluded from orphan, stale, and broken-link findings."""
+
+    from assistant_gateway.application.knowledge_health import summarize_knowledge_health
+    from custom_messages.contracts.control_v1 import KnowledgeLinkPayload, KnowledgePageDetailPayload
+
+    saved_ask_body = (
+        "---\n"
+        "ask_conversation:\n"
+        "  thread_id: ask_deadbeef12345678\n"
+        "  started_at: '2025-01-01T10:00:00Z'\n"
+        "  ended_at: '2025-01-01T10:05:00Z'\n"
+        "  message_count: 2\n"
+        "  thread_name: Ask · Knowledge · Alpha\n"
+        "  pages: ['[[team/archived-guide]]']\n"
+        "  part: 1\n"
+        "  part_count: 2\n"
+        "  next_part: '[[personal/ask-20250101-1000-deadbeef12-part-2]]'\n"
+        "---\n\n"
+        "## You · 2025-01-01 10:00 UTC\n\nOld question\n"
+    )
+    saved_ask_part2_body = (
+        "---\n"
+        "ask_conversation:\n"
+        "  thread_id: ask_deadbeef12345678\n"
+        "  started_at: '2025-01-01T10:00:00Z'\n"
+        "  ended_at: '2025-01-01T10:05:00Z'\n"
+        "  message_count: 2\n"
+        "  thread_name: Ask · Knowledge · Alpha\n"
+        "  pages: ['[[team/archived-guide]]']\n"
+        "  part: 2\n"
+        "  part_count: 2\n"
+        "  previous_part: '[[personal/ask-20250101-1000-deadbeef12]]'\n"
+        "---\n\n"
+        "## Team lead · 2025-01-01 10:05 UTC\n\nContinuation answer\n"
+    )
+    pages = [
+        _wire_page(
+            "ask-20250101-1000-deadbeef12",
+            space="personal",
+            title="Old question",
+            tags=["ask-conversation"],
+            updated_at="2025-01-01T10:05:00Z",
+            body=saved_ask_body,
+            backlinks=[],
+            links=[
+                {
+                    "written": "[[team/archived-guide]]",
+                    "space": "team",
+                    "page": "archived-guide",
+                    "exists": False,
+                }
+            ],
+        ),
+        _wire_page(
+            "ask-20250101-1000-deadbeef12-part-2",
+            space="personal",
+            title="Old question (Part 2 of 2)",
+            tags=["ask-conversation-part"],
+            updated_at="2025-01-01T10:05:00Z",
+            body=saved_ask_part2_body,
+            backlinks=[],
+        ),
+        _wire_page(
+            "ordinary-orphan",
+            space="personal",
+            title="Ordinary Personal Orphan",
+            tags=["notes"],
+            updated_at="2026-10-09T12:00:00Z",
+            body="Standalone note.",
+            backlinks=[],
+        ),
+        # F20: pre-upgrade tag-only personal page (no ask_conversation: block) is NOT skipped by Health.
+        _wire_page(
+            "legacy-tagged-orphan",
+            space="personal",
+            title="Legacy Tagged Note",
+            tags=["ask-conversation"],
+            updated_at="2026-10-09T12:00:00Z",
+            body="Standalone legacy note without ask_conversation block.",
+            backlinks=[],
+        ),
+    ]
+    site = _build_site(tmp_path, pages=pages)
+    async with TestClient(TestServer(site.app.build_app())) as client:
+        await _signed_in(client)
+        resp = await client.get(
+            f"/api/web-chat/knowledge/health?session_key={SESSION_KEY}&space=personal"
+        )
+        assert resp.status == 200
+        report = await resp.json()
+
+    assert sorted(item["page"] for item in report["orphans"]) == [
+        "legacy-tagged-orphan",
+        "ordinary-orphan",
+    ]
+    assert report["stale_pages"] == []
+    assert report["broken_links"] == []
+    assert report["scanned_pages"] == 2
+    assert report["total_pages"] == 2
+    # Genuine saved Ask pages were filtered before knowledge.read so hundreds of saved chats never slow Health,
+    # while the tag-only pre-upgrade page was read and included normally (F20).
+    read_slugs = sorted(
+        body.get("page") for kind, body, _ in site.team.calls if kind == "knowledge.read"
+    )
+    assert read_slugs == ["legacy-tagged-orphan", "ordinary-orphan"]
+
+    # Direct summarize_knowledge_health enforces the same unified rule (F3/F20):
+    # personal + valid block + reserved tag is excluded; key-only (tags=[]) stays ordinary.
+    genuine_saved = KnowledgePageDetailPayload(
+        space="personal",
+        page="ask-genuine",
+        title="Genuine Saved Ask",
+        page_type="reference",
+        summary="",
+        tags=["ask-conversation"],
+        status="active",
+        revision=1,
+        created_at_utc="2025-01-01T10:00:00Z",
+        updated_at_utc="2025-01-01T10:05:00Z",
+        body=saved_ask_body,
+        links=[
+            KnowledgeLinkPayload(
+                written="[[team/archived-guide]]",
+                space="team",
+                page="archived-guide",
+                exists=False,
+            )
+        ],
+    )
+    key_only_pre_upgrade = KnowledgePageDetailPayload(
+        space="personal",
+        page="ask-key-only",
+        title="Pre-upgrade Key Only",
+        page_type="reference",
+        summary="",
+        tags=[],
+        status="active",
+        revision=1,
+        created_at_utc="2026-10-01T10:00:00Z",
+        updated_at_utc="2026-10-09T12:00:00Z",
+        body="---\nask_conversation: personal notes\n---\n\nPre-upgrade note.",
+    )
+    ordinary = KnowledgePageDetailPayload(
+        space="personal",
+        page="ordinary-orphan",
+        title="Ordinary Personal Orphan",
+        page_type="reference",
+        summary="",
+        tags=["notes"],
+        status="active",
+        revision=1,
+        created_at_utc="2026-10-01T10:00:00Z",
+        updated_at_utc="2026-10-09T12:00:00Z",
+        body="Standalone note.",
+    )
+    direct = summarize_knowledge_health(
+        [genuine_saved, key_only_pre_upgrade, ordinary],
+        space=ExportSpace.PERSONAL,
+        now=NOW_UTC,
+        total_pages=2,
+        page_limit=500,
+        truncated=False,
+        failed_reads=0,
+    )
+    assert sorted(item["page"] for item in direct["orphans"]) == [
+        "ask-key-only",
+        "ordinary-orphan",
+    ]
+    assert direct["stale_pages"] == []
+    assert direct["broken_links"] == []
+    assert direct["scanned_pages"] == 2

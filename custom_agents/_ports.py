@@ -78,6 +78,7 @@ from ua_kernel.ports.credentials import BrokerCredentialMetadataPort
 from ua_kernel.ports.errors import ProcessKind
 from ua_kernel.ports.folder_sandbox import FolderPolicyPort, SandboxWorkspaceIOPort
 from ua_kernel.ports.gateway_attachments import GatewayAttachmentReaderPort
+from ua_kernel.ports.knowledge import SavedAskPageDeleterFactoryPort
 from ua_kernel.ports.model_runtime import ModelRuntimeRefreshPort
 from ua_kernel.ports.observation import (
     ContextDumpMaintenancePort,
@@ -218,6 +219,25 @@ FOLDER_POLICY_PORT: PortSlot[FolderPolicyPort] = PortSlot(
 
 SANDBOX_WORKSPACE_IO_PORT: PortSlot[SandboxWorkspaceIOPort] = PortSlot(
     "custom_agents.sandbox_workspace_io",
+    required_for=frozenset(
+        {
+            ProcessKind.ADAPTER_HOST,
+            ProcessKind.AGENT,
+            ProcessKind.CLI,
+            ProcessKind.EXECUTION_CONTROLLER,
+            ProcessKind.GATEWAY,
+            ProcessKind.LAUNCHER,
+            ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
+            ProcessKind.TEAM_SERVICES,
+            ProcessKind.TEAM_TRANSFER,
+            ProcessKind.UPGRADE_CHILD,
+        }
+    ),
+)
+
+SAVED_ASK_PAGE_DELETER_FACTORY_PORT: PortSlot[SavedAskPageDeleterFactoryPort] = PortSlot(
+    "custom_agents.saved_ask_page_deleter_factory",
     required_for=frozenset(
         {
             ProcessKind.ADAPTER_HOST,
@@ -1704,6 +1724,7 @@ __all__ = [
     "RUNTIME_RECOVERY_PORT",
     "RUNTIME_TRACING_PORT",
     "SANDBOX_WORKSPACE_IO_PORT",
+    "SAVED_ASK_PAGE_DELETER_FACTORY_PORT",
     "SCHEDULED_RUN_CONTEXTS_PORT",
     "SCHEDULE_CHANGES_RUNTIME_PORT",
     "SCHEDULE_PERMITS_RUNTIME_PORT",

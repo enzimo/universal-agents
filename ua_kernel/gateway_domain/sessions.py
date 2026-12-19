@@ -29,6 +29,43 @@ class ParallelSettingOutcome(StrEnum):
     NOT_FOUND = "not_found"
 
 
+class LockSavedAskSessionOutcome(StrEnum):
+    """Result of locking and archiving a Knowledge Ask thread after saving its page."""
+
+    LOCKED = "locked"
+    ALREADY_LOCKED = "already_locked"
+    REQUEST_OPEN = "request_open"
+    DELIVERY_PENDING = "delivery_pending"
+    SEQUENCE_ADVANCED = "sequence_advanced"
+    NOT_FOUND = "not_found"
+
+
+@dataclass(frozen=True)
+class SessionBusyStatus:
+    """Why a session currently refuses locking (``request_open`` or ``delivery_pending``)."""
+
+    reason: str
+    delivery_available_after: str | None = None
+
+
+@dataclass(frozen=True)
+class LockSavedAskSessionResult:
+    """Outcome of ``lock_saved_ask_session``, naming the saved knowledge page when locked."""
+
+    outcome: LockSavedAskSessionOutcome
+    saved_knowledge_page: str | None = None
+    latest_session_sequence: int | None = None
+    delivery_available_after: str | None = None
+
+
+class SavedAskSessionLockedError(ValueError):
+    """Raised when an operation attempts to modify or reopen a locked saved Ask thread."""
+
+    def __init__(self, message: str, *, saved_knowledge_page: str | None = None) -> None:
+        super().__init__(message)
+        self.saved_knowledge_page = saved_knowledge_page
+
+
 class ThreadHiddenAs(StrEnum):
     """How a person set a Web Chat thread aside (``gateway_sessions.hidden_as``).
 
@@ -101,6 +138,10 @@ class SessionRecord:
     # (runtime_hosting.execution_lanes). Changed only through
     # ``set_session_parallel``; stored as an integer column.
     parallel_thread: bool = True
+    # Set when a Knowledge Ask thread has been saved to a read-only personal
+    # knowledge page (e.g. ``personal/ask-20261217-2100-topic-a1b2c3``). Once
+    # set, the thread is permanently archived and read-only.
+    saved_knowledge_page: str | None = None
 
     def __post_init__(self) -> None:
         self.parallel_thread = bool(self.parallel_thread)
@@ -211,6 +252,8 @@ class WebChatThreadRecord:
     # the request running in its current conversation, which agents name in their records.
     agent_trail_json: str | None = None
     running_task_id: str | None = None
+    # Saved personal knowledge page reference when this thread is a locked saved Ask conversation.
+    saved_knowledge_page: str | None = None
 
 
 @dataclass

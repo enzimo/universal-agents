@@ -28,6 +28,7 @@ again sends a new command.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Coroutine
 from typing import Any, Mapping, TypeVar
@@ -35,6 +36,10 @@ from typing import Any, Mapping, TypeVar
 from aiohttp import web
 from pydantic import ValidationError
 
+from assistant_gateway.application.ask_conversation_service import (
+    AskConversationSaveRefused,
+    GatewayAskConversationService,
+)
 from assistant_gateway.application.team_commands import (
     TeamCommandRefused,
     TeamServicesNoAnswer,
@@ -51,9 +56,11 @@ from assistant_gateway.application.knowledge_pages import (
 )
 from assistant_gateway.application.route_context import GatewayRouteContextV1
 from assistant_gateway.application.website_application import (
+    WEB_CHAT_CHAT_ID,
     GatewaySessionAliasConflict,
     WebsiteGatewayApplication,
 )
+from custom_messages.contracts.runtime_v1 import DELIVERY_CHANNEL_WEBSITE
 from assistant_gateway.interactive_apps.website_handlers.operations import WebsiteKnowledgeHandlersOperations
 from assistant_gateway.interactive_apps.website_handlers.workspace_download import (
     build_content_disposition,
@@ -80,10 +87,14 @@ LOGGER = logging.getLogger(__name__)
 REFUSAL_STATUS = {
     "authorization_denied": 403,
     "conflict": 409,
+    "request_open": 409,
+    "delivery_pending": 409,
+    "conversation_changed": 409,
     "page_exists": 409,
     "merged": 409,
     "review_required": 409,
     "sensitive_content": 422,
+    "ask_save_failed": 422,
     "not_found": 404,
     "invalid_request": 400,
     "export_too_large": 413,
@@ -244,6 +255,13 @@ class WebsiteKnowledgeHandlers:
         self.workspace_service = workspace_service or GatewayKnowledgeHealthAndExport(
             knowledge_provider=lambda: self.application.knowledge
         )
+        self.ask_service = GatewayAskConversationService(
+            application=application,
+            on_saved_personal_page=lambda person_id: self.workspace_service.invalidate_health_cache(
+                person_id=person_id,
+                space="personal",
+            ),
+        )
 
     async def access(self, request: web.Request) -> web.Response:
         """Whether the knowledge base is on, so the Settings rail shows the Knowledge link only then."""
@@ -269,15 +287,17 @@ class WebsiteKnowledgeHandlers:
         event_cursor = self.application.transcripts.snapshot_cursor()
         return session, event_cursor
 
-    def _ensure_ask_thread_sync(
-        self, owner: str, display_name: str | None
-    ) -> tuple[Any, str]:
-        result = self.application.sessions.find_or_create_knowledge_ask_session(
-            owner_canonical_user_id=owner,
-            display_name=display_name,
-        )
-        event_cursor = self.application.transcripts.snapshot_cursor()
-        return result, event_cursor
+    async def _optional_json_object(self, request: web.Request) -> dict[str, Any]:
+        raw = await request.read()
+        if not raw or not raw.strip():
+            return {}
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            raise web.HTTPBadRequest(text="Request body must be JSON.") from exc
+        if not isinstance(parsed, dict):
+            raise web.HTTPBadRequest(text="Request body must be a JSON object.")
+        return parsed
 
     async def get_ask_thread(self, request: web.Request) -> web.Response:
         """Find the signed-in person's active Knowledge Ask thread without creating or reopening one."""
@@ -309,10 +329,9 @@ class WebsiteKnowledgeHandlers:
         if not self.application.knowledge.enabled:
             return self._refused("knowledge_off", KNOWLEDGE_OFF_TEXT)
         try:
-            result, event_cursor = await asyncio.to_thread(
-                self._ensure_ask_thread_sync,
-                owner,
-                web_session.display_name,
+            result, event_cursor = await self.ask_service.ensure_ask_thread(
+                owner=owner,
+                display_name=web_session.display_name,
             )
         except GatewaySessionAliasConflict as exc:
             raise web.HTTPConflict(
@@ -328,6 +347,118 @@ class WebsiteKnowledgeHandlers:
                 "event_cursor": event_cursor,
             },
             status=201 if result.created else 200,
+        )
+
+    async def new_ask_conversation(self, request: web.Request) -> web.Response:
+        """Save the signed-in person's Ask thread as a read-only personal knowledge page, lock it, and start fresh."""
+
+        web_session = self.operations._require_permission_write_authority(request)
+        owner = self._registered_owner(web_session)
+        if not self.application.knowledge.enabled:
+            return self._refused("knowledge_off", KNOWLEDGE_OFF_TEXT)
+        body = await self._optional_json_object(request)
+        raw_session_key = body.get("session_key")
+        if raw_session_key is not None and not isinstance(raw_session_key, str):
+            return self._refused("invalid_request", NOT_VALID_TEXT)
+        requested_session_key = raw_session_key.strip() if isinstance(raw_session_key, str) else None
+        try:
+            outcome = await self.ask_service.start_new_ask_conversation(
+                owner=owner,
+                display_name=web_session.display_name,
+                requested_session_key=requested_session_key or None,
+            )
+        except GatewayKnowledgeRefused as refused:
+            context = GatewayRouteContextV1(
+                session_key=requested_session_key or f"web-ask-new:{owner}",
+                channel_name=DELIVERY_CHANNEL_WEBSITE,
+                user_id=owner,
+                chat_id=WEB_CHAT_CHAT_ID,
+                canonical_user_id=owner,
+            )
+            return self._refused_gateway(
+                refused, context=context, action=KnowledgeCommandAction.SAVE_ASK_CONVERSATION.value
+            )
+        except PermissionError:
+            return self._refused("authorization_denied", NOT_ALLOWED_TEXT)
+        except (TeamCommandRefused, TeamServicesUnavailable) as exc:
+            return self._not_decided(
+                owner,
+                KnowledgeCommandPayload(action=KnowledgeCommandAction.SAVE_ASK_CONVERSATION),
+                exc,
+            )
+        except GatewaySessionAliasConflict as exc:
+            raise web.HTTPConflict(
+                text="Could not start a new Ask thread right now. Try again."
+            ) from exc
+
+        if isinstance(outcome, AskConversationSaveRefused):
+            details: dict[str, Any] = {}
+            if outcome.reason_code:
+                details["reason_code"] = outcome.reason_code
+            if outcome.available_after:
+                details["available_after"] = outcome.available_after
+            return self.operations._permission_json_response(
+                {
+                    "status": "refused",
+                    "error": {"code": outcome.code, "message": outcome.message},
+                    **details,
+                },
+                status=outcome.status,
+            )
+        return self.operations._permission_json_response(
+            {
+                "status": "ok",
+                "canonical_user_id": owner,
+                "saved": outcome.saved,
+                "already_saved": outcome.already_saved,
+                "saved_page": outcome.saved_page,
+                "saved_page_slug": outcome.saved_page_slug,
+                "saved_page_url": outcome.saved_page_url,
+                "previous_session_key": outcome.previous_session_key,
+                "part_count": outcome.part_count,
+                "message_count": outcome.message_count,
+                "redacted_count": outcome.redacted_count,
+                "session": _ask_thread_session_payload(outcome.session),
+                "event_cursor": outcome.event_cursor,
+            }
+        )
+
+    async def list_ask_history(self, request: web.Request) -> web.Response:
+        """List the signed-in person's newest 25 saved Ask conversations from their personal knowledge space."""
+
+        web_session = self._signed_in(request)
+        owner = self._registered_owner(web_session)
+        if not self.application.knowledge.enabled:
+            return self._refused("knowledge_off", KNOWLEDGE_OFF_TEXT)
+        session_key = str(request.query.get("session_key") or "").strip()
+        if session_key:
+            context = await self._require_session_context(request, web_session, session_key)
+        else:
+            context = GatewayRouteContextV1(
+                session_key=f"web-ask-history:{owner}",
+                channel_name=DELIVERY_CHANNEL_WEBSITE,
+                user_id=owner,
+                chat_id=WEB_CHAT_CHAT_ID,
+                canonical_user_id=owner,
+            )
+        try:
+            history = await self.ask_service.list_ask_history(context)
+        except GatewayKnowledgeRefused as refused:
+            return self._refused_gateway(refused, context=context, action="ask_history")
+        except PermissionError:
+            return self._refused("authorization_denied", NOT_ALLOWED_TEXT)
+        except (TeamCommandRefused, TeamServicesUnavailable) as exc:
+            return self._not_decided(
+                owner,
+                KnowledgeCommandPayload(action=KnowledgeCommandAction.LIST),
+                exc,
+            )
+        return self.operations._permission_json_response(
+            {
+                "status": "ok",
+                "items": [item.to_payload() for item in history.items],
+                "total": history.total,
+            }
         )
 
     async def list_pages(self, request: web.Request) -> web.Response:

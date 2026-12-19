@@ -65,7 +65,9 @@ if TYPE_CHECKING:
     from custom_agents.work_ledger import WorkLedger
     from custom_agents.worker_pool_limits import PoolLimit
     from custom_agents.worker_steering_hold import WorkerHoldRegistry
+    from custom_messages.records.knowledge import DeletedSavedAskPages
     from custom_tools.file_access import FileLocation
+    from knowledge_base.service import KnowledgeService
     from protocol1_durable.durable_outbox import Protocol1DurableOutbox
     from runtime_hosting.profiles import ExecutionProfileRegistry
     from storage.protocol1_durable_types import DurableOutboxHandle
@@ -109,6 +111,10 @@ if TYPE_CHECKING:
         UploadFolderProtocol,
     )
     from ua_kernel.ports.folder_sandbox import FileWriteResultProtocol
+    from ua_kernel.ports.knowledge import (
+        DeletedSavedAskPagesProtocol,
+        SavedAskPageDeleterHandle,
+    )
     from ua_kernel.ports.observation import (
         ContextDebugDumpPluginProtocol,
         ContextDumpPruneResultProtocol,
@@ -199,6 +205,8 @@ if TYPE_CHECKING:
         pending_report_runtime: PendingReportRuntime,
         task_operation_runtime: TaskOperationRuntime,
         objective_work_coordinator: ObjectiveWorkSessionCoordinator,
+        deleted_saved_ask_pages: DeletedSavedAskPages,
+        knowledge_service: KnowledgeService,
     ) -> None:
         _outbox_h: DurableOutboxHandle = outbox
         _blobs_h: BlobServiceHandle = blobs
@@ -262,6 +270,8 @@ if TYPE_CHECKING:
         _prr_h: PendingReportRuntimeHandle = pending_report_runtime
         _tor_h: TaskOperationRuntimeHandle = task_operation_runtime
         _owc_h: ObjectiveWorkSessionCoordinatorHandle = objective_work_coordinator
+        _dsap_h: DeletedSavedAskPagesProtocol = deleted_saved_ask_pages
+        _sapd_h: SavedAskPageDeleterHandle = knowledge_service
         _ = (
             _outbox_h,
             _blobs_h,
@@ -325,4 +335,6 @@ if TYPE_CHECKING:
             _prr_h,
             _tor_h,
             _owc_h,
+            _dsap_h,
+            _sapd_h,
         )

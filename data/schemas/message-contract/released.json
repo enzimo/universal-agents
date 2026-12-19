@@ -13,5 +13,8 @@
   },
   "1.4": {
     "wire_sha256": "683ffb32c38835566c3c4ea28e0049daf36baec4dd32badf92ecad3b3f681c16"
+  },
+  "1.5": {
+    "wire_sha256": "010856fd9a2e8ed061dc8180bd6a689bb259dbb1c02382c261ffce14f32f8311"
   }
 }

@@ -151,9 +151,13 @@ the group with `use_tools(tool_ids=['fn:conversations'])`.
 - `plan_history_cleanup(what=..., older_than=..., conversation_ids=...)` stages
   the clean-up for the person you work for (never anyone else) and deletes
   nothing; show them its `effect`, then call `apply_change(change_id, reason)`.
+  Cleaning up conversations also permanently deletes matching saved Ask
+  conversation pages (every revision and note) from their personal knowledge
+  space.
 - It applies at once if they turned on "Let TeamLead clean up my history without
   asking" in Settings > Access; otherwise they approve it in the Inbox.
-- Do not name conversation titles in the `reason`. The conversation you are
+- Do not name conversation or saved Ask page titles in the `reason`. The
+  conversation you are
   answering in and conversations with work still running are kept, and
   remembered facts are not part of it; say so. You cannot ask for this
   permission with `request_access`; only the person turns it on.

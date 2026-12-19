@@ -54,8 +54,9 @@ test("a change that worked is announced in hidden text and replaces a failure", 
   assert.equal(element.textContent, "");
 });
 
-test("every menu change but Rename has its own confirmation", () => {
-  const announced = Object.values(THREAD_MENU_ACTION).filter(action => action !== THREAD_MENU_ACTION.RENAME);
+test("every server-mutating menu change (except Rename and Open saved page) has its own confirmation", () => {
+  const localOnly = new Set([THREAD_MENU_ACTION.RENAME, THREAD_MENU_ACTION.OPEN_SAVED_PAGE]);
+  const announced = Object.values(THREAD_MENU_ACTION).filter(action => !localOnly.has(action));
   assert.deepEqual(Object.keys(THREAD_CHANGE_DONE).sort(), announced.sort());
   assert.equal(TRY_AGAIN, "Try again.");
 });

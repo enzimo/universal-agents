@@ -43,12 +43,6 @@ from visual_language.yaml_subset import (
 _REGISTRY_PATH = Path(__file__).resolve().parent / "registry.json"
 _DELIM_RE = re.compile(r"^---[ \t]*$")
 _TOP_DESIGN_KEY_RE = re.compile(r"""^(?:design|"design"|'design')[ \t]*:(.*)$""")
-_TOP_OR_EXPLICIT_DESIGN_RE = re.compile(
-    r"""^(?:(?:design|"design"|'design')[ \t]*:|\?[ \t]+(?:design|"design"|'design')(?:[ \t]*(?:#.*)?$))"""
-)
-_FLOW_DESIGN_KEY_RE = re.compile(
-    r"""(?:^|[{,])[ \t]*(?:design|"design"|'design')[ \t]*:"""
-)
 _UNSAFE_REWRITE_MESSAGE = (
     "This page's front matter is written in a form the Design panel cannot change safely. "
     "Edit the design: lines in the Markdown source."
@@ -235,8 +229,19 @@ def _leading_indent(line: str) -> int:
     return count
 
 
-def _raw_block_mentions_design_key(raw_block: str) -> bool:
-    """Return True when an unreadable front-matter block defines a top-level ``design`` key."""
+@lru_cache(maxsize=16)
+def _top_level_key_patterns(key: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
+    escaped = re.escape(key)
+    key_token = f"""(?:{escaped}|"{escaped}"|'{escaped}')"""
+    top_or_explicit = re.compile(
+        rf"""^(?:{key_token}[ \t]*:|\?[ \t]+{key_token}(?:[ \t]*(?:#.*)?$))"""
+    )
+    flow = re.compile(rf"""(?:^|[{{,])[ \t]*{key_token}[ \t]*:""")
+    return top_or_explicit, flow
+
+
+def raw_block_mentions_top_level_key(raw_block: str, key: str) -> bool:
+    """Return True when a raw front-matter block defines ``key`` at the top level."""
     meaningful: list[str] = []
     for raw_line in _split_lines_keepends(raw_block):
         plain = _strip_line_ending(raw_line)
@@ -246,17 +251,23 @@ def _raw_block_mentions_design_key(raw_block: str) -> bool:
         meaningful.append(plain)
     if not meaningful:
         return False
+    top_or_explicit_re, flow_re = _top_level_key_patterns(key)
     first_trimmed = strip_ascii_whitespace(meaningful[0])
     if first_trimmed.startswith("{"):
-        return bool(_FLOW_DESIGN_KEY_RE.search(" ".join(meaningful)))
+        return bool(flow_re.search(" ".join(meaningful)))
     min_indent = min(_leading_indent(line) for line in meaningful)
     for line in meaningful:
         if _leading_indent(line) != min_indent:
             continue
         candidate = line[min_indent:].lstrip("\ufeff")
-        if _TOP_OR_EXPLICIT_DESIGN_RE.match(candidate):
+        if top_or_explicit_re.match(candidate):
             return True
     return False
+
+
+def _raw_block_mentions_design_key(raw_block: str) -> bool:
+    """Return True when an unreadable front-matter block defines a top-level ``design`` key."""
+    return raw_block_mentions_top_level_key(raw_block, "design")
 
 
 def parse_front_matter(text: str) -> FrontMatterResult:

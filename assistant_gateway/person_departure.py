@@ -779,6 +779,7 @@ class GatewayTeamPersonWork:
                 task_records_deleted=int(reply.get("task_records_deleted") or 0),
                 objectives_deleted=int(reply.get("objectives_deleted") or 0),
                 memory_review_jobs_deleted=int(reply.get("memory_review_jobs_deleted") or 0),
+                saved_ask_pages_deleted=int(reply.get("saved_ask_pages_deleted") or 0),
                 held_record_count=int(reply.get("held_record_count") or 0),
                 restored_record_count=int(reply.get("restored_record_count") or 0),
                 sandbox_deleted=bool(reply.get("sandbox_deleted", False)),

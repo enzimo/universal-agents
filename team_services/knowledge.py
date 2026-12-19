@@ -64,6 +64,7 @@ from custom_messages.wire.models import (
     KnowledgeReadBody,
     KnowledgeReadContributionBody,
     KnowledgeRevertBody,
+    KnowledgeSaveAskConversationBody,
     KnowledgeWithdrawContributionBody,
     KnowledgeWriteBody,
     TextContentInline,
@@ -102,15 +103,21 @@ from storage.operation_outcomes import RECEIPT_KEY, CommandOutcome
 from storage.command_outcomes import AnswerUnknown, CommandOnce
 from team_services.people import CommandPerson, PersonCheck, command_person
 from storage.protocol1_durable_types import OperationFamily
+from visual_language.ask_conversation import (
+    SAVED_ASK_CONVERSATION_TAGS,
+    is_saved_ask_conversation_body,
+    is_saved_ask_conversation_page,
+    validate_ask_conversation_front_matter,
+)
 
 KNOWLEDGE_ACTIONS = (
-    "list", "read", "history", "write", "add_note", "archive", "revert", "merge",
+    "list", "read", "history", "write", "save_ask_conversation", "add_note", "archive", "revert", "merge",
     "list_contributions", "count_contributions", "read_contribution",
     "publish_contribution", "withdraw_contribution",
 )
 KNOWLEDGE_KINDS = tuple(f"knowledge.{action}" for action in KNOWLEDGE_ACTIONS)
 _CHANGES = frozenset({
-    "write", "add_note", "archive", "revert", "merge",
+    "write", "save_ask_conversation", "add_note", "archive", "revert", "merge",
     "publish_contribution", "withdraw_contribution",
 })
 _MERGE_ROLES = frozenset({"lead_host", "worker_host"})
@@ -161,6 +168,7 @@ class _Request:
     body: WireModel
     editor: Callable[[str, str, str], dict[str, Any]]
     decoded_texts: dict[str, str] = field(default_factory=dict)
+    logger: Optional[logging.Logger] = None
 
     @property
     def reference(self) -> str:
@@ -248,6 +256,12 @@ class KnowledgeOperations:
         )
         self._long_agent_types: set[str] = set()
         self._unrecorded_people: set[str] = set()
+
+    @property
+    def service(self) -> Optional[KnowledgeService]:
+        """The underlying knowledge service, or None when knowledge is disabled."""
+
+        return self._service
 
     def family(self) -> OperationFamily:
         """Its handlers at the team's address and its upkeep; they run in order (module docstring)."""
@@ -625,6 +639,7 @@ class KnowledgeOperations:
             body,
             self._editor,
             decoded_texts=dict(decoded_texts) if decoded_texts else {},
+            logger=self._logger,
         )
         if action not in _CHANGES:
             try:
@@ -685,7 +700,7 @@ class KnowledgeOperations:
             return _message_reply("not_allowed", check.reason)
         if not resolved.check_gateway_access:
             return None
-        for space in _access_spaces(body):
+        for space in _access_spaces(action, body):
             decision = knowledge_command_access(
                 access_payload(action, body, space=space),
                 person_id=person.person_id, team_id=person.team_id, roles=person.roles,
@@ -813,7 +828,8 @@ def access_payload(
 ) -> KnowledgeCommandPayload:
     """The request as the ownership rule reads it (``access_control.knowledge_access``), for one space."""
 
-    resolved_space = space if space is not None else (wire_optional(getattr(body, "space", None)) or "team")
+    default_space = KnowledgeSpace.PERSONAL.value if action == "save_ask_conversation" else "team"
+    resolved_space = space if space is not None else (wire_optional(getattr(body, "space", None)) or default_space)
     page = wire_optional(getattr(body, "page", None)) or ""
     contribution_id = wire_optional(getattr(body, "contribution_id", None)) or ""
     return KnowledgeCommandPayload(
@@ -824,7 +840,9 @@ def access_payload(
     )
 
 
-def _access_spaces(body: WireModel) -> tuple[str, ...]:
+def _access_spaces(action: str, body: WireModel) -> tuple[str, ...]:
+    if action == "save_ask_conversation":
+        return (KnowledgeSpace.PERSONAL.value,)
     space = wire_optional(getattr(body, "space", None)) or "team"
     return (KnowledgeSpace.TEAM.value, KnowledgeSpace.PERSONAL.value) if space == "all" else (space,)
 
@@ -888,8 +906,18 @@ def _list(request: _Request) -> dict[str, Any]:
         page_type=wire_optional(body.page_type, ""),
         tag=wire_optional(body.tag, ""),
     )
-    return _paged({"outcome": "ok", "pages": [_summary(hit.page, hit.snippet) for hit in hits]}, "pages",
-                  body.offset, total)
+    return _paged(
+        {
+            "outcome": "ok",
+            "pages": [
+                _summary(hit.page, hit.snippet, include_ask_summary=True, logger=request.logger)
+                for hit in hits
+            ],
+        },
+        "pages",
+        body.offset,
+        total,
+    )
 
 
 def _read(request: _Request) -> dict[str, Any]:
@@ -944,6 +972,17 @@ def _write(change: _Change, outcome: CommandOutcome) -> None:
     request.service.write(
         request.actor, reference, _draft(request), base_revision=base_revision,
         confirm_review=bool(body.confirm_review), command_outcome=outcome,
+    )
+
+
+def _save_ask_conversation(change: _Change, outcome: CommandOutcome) -> None:
+    request = change.request
+    body = cast(KnowledgeSaveAskConversationBody, request.body)
+    request.service.save_ask_conversation(
+        request.actor,
+        body.page,
+        _draft(request),
+        command_outcome=outcome,
     )
 
 
@@ -1014,6 +1053,7 @@ def _withdraw_contribution(change: _Change, outcome: CommandOutcome) -> None:
 
 _CHANGERS: dict[str, Callable[[_Change, CommandOutcome], None]] = {
     "write": _write,
+    "save_ask_conversation": _save_ask_conversation,
     "add_note": _add_note,
     "archive": _archive,
     "revert": _revert,
@@ -1046,7 +1086,47 @@ def _reply_from_receipt(request: _Request, receipt: dict[str, Any]) -> dict[str,
 # -- what the page shows ------------------------------------------------------------
 
 
-def _summary(page: KnowledgePage, snippet: str = "") -> dict[str, Any]:
+def _ask_conversation_summary(
+    page: KnowledgePage, logger: Optional[logging.Logger] = None
+) -> Optional[dict[str, Any]]:
+    """Build the compact ``ask_conversation`` list summary, never failing the list on a bad page (C23, F3, F20)."""
+
+    if page.space is not KnowledgeSpace.PERSONAL:
+        return None
+    if not any(tag in SAVED_ASK_CONVERSATION_TAGS for tag in page.tags):
+        return None
+    if not is_saved_ask_conversation_body(page.body):
+        return None
+    try:
+        meta = validate_ask_conversation_front_matter(page.body)
+    except Exception as exc:  # noqa: BLE001 - one bad saved page must not break knowledge.list
+        (logger or logging.getLogger(__name__)).warning(
+            "Skipping invalid ask_conversation summary while listing page. "
+            "event=knowledge_list_invalid_ask_summary page_id=%s page=%s error=%s",
+            page.page_id,
+            page.slug,
+            exc,
+        )
+        return None
+    if not is_saved_ask_conversation_page(
+        space=page.space.value,
+        body=page.body,
+        tags=page.tags,
+    ):
+        return None
+    ask_summary = meta.to_summary_dict()
+    ask_summary["started_at"] = _timestamp(ask_summary["started_at"])
+    ask_summary["ended_at"] = _timestamp(ask_summary["ended_at"])
+    return ask_summary
+
+
+def _summary(
+    page: KnowledgePage,
+    snippet: str = "",
+    *,
+    include_ask_summary: bool = False,
+    logger: Optional[logging.Logger] = None,
+) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "space": page.space.value, "page": page.slug, "title": page.title, "page_type": page.page_type,
         "summary": page.summary, "tags": list(page.tags), "status": page.status.value,
@@ -1054,6 +1134,10 @@ def _summary(page: KnowledgePage, snippet: str = "") -> dict[str, Any]:
     }
     if snippet:
         summary["snippet"] = {"type": "inline", "text": snippet}
+    if include_ask_summary:
+        ask_summary = _ask_conversation_summary(page, logger=logger)
+        if ask_summary is not None:
+            summary["ask_conversation"] = ask_summary
     return summary
 
 

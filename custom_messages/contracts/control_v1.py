@@ -536,6 +536,7 @@ class KnowledgeCommandAction(StrEnum):
     READ = "read"
     HISTORY = "history"
     WRITE = "write"
+    SAVE_ASK_CONVERSATION = "save_ask_conversation"
     ADD_NOTE = "add_note"
     ARCHIVE = "archive"
     REVERT = "revert"
@@ -569,6 +570,8 @@ KNOWLEDGE_CONTRIBUTION_ACTIONS = frozenset(
     }
 )
 KNOWLEDGE_PAGE_SIZE = 20
+# Maximum list page size allowed by knowledge.list (History reads up to 25; contract allows up to 50).
+KNOWLEDGE_LIST_LIMIT_MAX = 50
 # The message contract's bounds the browser's values must keep (knowledge.list ``offset``; JSON's safe integers).
 KNOWLEDGE_OFFSET_MAX = 100_000
 KNOWLEDGE_REVISION_MAX = 2**53 - 1
@@ -589,8 +592,9 @@ class KnowledgeCommandPayload(BaseModel):
     # The page's name within the space (``github-release-process``); empty for lists and new pages.
     page: str = Field(default="", max_length=240)
     query: str = Field(default="", max_length=400)
+    tag: str = Field(default="", max_length=80)
     offset: int = Field(default=0, ge=0, le=KNOWLEDGE_OFFSET_MAX)
-    limit: int = Field(default=KNOWLEDGE_PAGE_SIZE, ge=1, le=KNOWLEDGE_PAGE_SIZE)
+    limit: int = Field(default=KNOWLEDGE_PAGE_SIZE, ge=1, le=KNOWLEDGE_LIST_LIMIT_MAX)
     # read: an earlier revision to show; revert: the revision to restore.
     revision: int = Field(default=0, ge=0, le=KNOWLEDGE_REVISION_MAX)
     # The revision the person's change is based on (0 creates a page).
@@ -619,6 +623,17 @@ class KnowledgeEditorPayload(BaseModel):
     label: str = ""
 
 
+class KnowledgeAskConversationSummaryPayload(BaseModel):
+    """Compact saved-Ask-conversation metadata shown in the Ask History list."""
+
+    started_at: str
+    ended_at: str
+    message_count: int = Field(ge=1)
+    part: Optional[int] = Field(default=None, ge=1)
+    part_count: Optional[int] = Field(default=None, ge=2)
+    last_page_title: str = ""
+
+
 class KnowledgePageSummaryPayload(BaseModel):
     space: KnowledgeSpaceName
     page: str
@@ -631,6 +646,7 @@ class KnowledgePageSummaryPayload(BaseModel):
     updated_at_utc: str
     # Search matches with the matched words in [brackets]; empty in plain lists.
     snippet: str = ""
+    ask_conversation: Optional[KnowledgeAskConversationSummaryPayload] = None
 
 
 class KnowledgeNotePayload(BaseModel):
@@ -748,6 +764,7 @@ class PersonWorkOutcomeV1(BaseModel):
     schedules_deleted: int = Field(default=0, ge=0)
     team_schedules_moved: List[MovedTeamScheduleV1] = Field(default_factory=list)
     memory_review_jobs_deleted: int = Field(default=0, ge=0)
+    saved_ask_pages_deleted: int = Field(default=0, ge=0)
     held_record_count: int = Field(default=0, ge=0)
     restored_record_count: int = Field(default=0, ge=0)
     sandbox_deleted: bool = False

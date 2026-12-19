@@ -1,0 +1,64 @@
+{
+  "protocol": "1.5",
+  "kind": "knowledge.save_ask_conversation",
+  "message_id": "01928f3a-7b2c-7f10-8000-000000000002",
+  "idempotency_key": "knowledge.save_ask_conversation:-a65xy7M8K80bR8ETmXUac6FwHIeNKjUN7Fc2zq41To",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "gateway-1",
+    "membership_epoch": 1,
+    "revocation_epoch": 1,
+    "key_id": "test-gateway-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "team_services",
+    "id": "team_example"
+  },
+  "subject": "ua.v1.team_example.gateway-1.svc.team",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-22T04:30:30.000Z",
+  "authority": {
+    "token_id": "01928f3a-7b2c-7f10-8000-000000000004",
+    "issuer": {
+      "installation": "install_example",
+      "runtime": "gateway-1",
+      "membership_epoch": 1,
+      "key_id": "test-gateway-key-1"
+    },
+    "audience": {
+      "installation": "install_example",
+      "team": "team_example"
+    },
+    "person": "person_7c1",
+    "bound_to": {
+      "type": "command",
+      "id": "kb_ask_save_00000002"
+    },
+    "issued_at": "2026-10-22T04:29:00.000Z",
+    "expires_at": "2026-10-22T04:34:00.000Z",
+    "algorithm": "ed25519",
+    "signature": "2hgWf6uwVtfZAIYHBbRfpZat-bZoPfMaD1Gd_I7J_ebmFJD0slagaFcmLw4s86Pal-iQll9vdWZ4A0TScrk3BA"
+  },
+  "algorithm": "ed25519",
+  "body": {
+    "request_id": "kb_ask_save_00000002",
+    "page": "ask-20261022-0420-rollback-a1b2c3",
+    "title": "How do we roll back a release?",
+    "tags": [
+      "ask-conversation"
+    ],
+    "content": {
+      "type": "blob",
+      "ref": {
+        "sha256": "MxyxSXdOhwdXCOqhAPTHkPhDNcowarb5sdIkSWMXc8I",
+        "size": 360,
+        "media_type": "text/plain"
+      }
+    }
+  },
+  "body_digest": "FsEeTOstC0SjoA3mNewhuGFeIlvLqyGXKNPkxNbQRxI",
+  "signature": "yqf_gCmeYrFHwobsFDujWiPh1UdtGIAsVJdrQTIbh4Pu-6WQhClNG455cWEtSOcEUgUvlzRQ92ts40t6I6yLBQ"
+}

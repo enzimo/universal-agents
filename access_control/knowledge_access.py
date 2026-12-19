@@ -58,6 +58,9 @@ def knowledge_target(command: KnowledgeCommandPayload, *, person_id: str) -> Kno
             PRIVATE_READ if command.action in KNOWLEDGE_READ_ACTIONS else PRIVATE_UPDATE,
             person_id,
         )
+    if command.action is KnowledgeCommandAction.SAVE_ASK_CONVERSATION:
+        resource_id = f"{PERSONAL_SPACE}/{command.page or 'collection'}"
+        return KnowledgeTarget(RESOURCE_KNOWLEDGE_PERSONAL_PAGE, resource_id, PRIVATE_CREATE, person_id)
     if command.action in KNOWLEDGE_READ_ACTIONS:
         action = PRIVATE_READ
     elif command.action is KnowledgeCommandAction.WRITE and not command.base_revision:
