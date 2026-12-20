@@ -120,7 +120,7 @@ def _flush_streams() -> None:
         try:
             if stream is not None and not getattr(stream, "closed", False):
                 stream.flush()
-        except Exception:  # noqa: BLE001 - a script may close or replace stdout/stderr
+        except (OSError, ValueError, AttributeError):
             pass
 
 

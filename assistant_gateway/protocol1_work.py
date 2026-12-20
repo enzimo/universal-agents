@@ -1685,8 +1685,8 @@ class GatewayProtocol1WorkBridge:
             try:
                 if tuple(self._admin_targets_resolver()):
                     self._admin_notify_no_target_events.clear()
-            except Exception:  # noqa: BLE001 - keep existing events visible if admin lookup fails
-                pass
+            except Exception as exc:  # noqa: BLE001 - keep existing events visible if admin lookup fails
+                _LOGGER.debug("Admin targets lookup failed while refreshing notices: %s", exc)
         return tuple(self._admin_notify_no_target_events)
 
     @property
@@ -1700,7 +1700,8 @@ class GatewayProtocol1WorkBridge:
         if callable(raw_js):
             try:
                 js = raw_js()
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("Outbox JetStream accessor raised; treating connection as disconnected: %s", exc)
                 return True
             if js is None:
                 return True

@@ -16,7 +16,7 @@ def _first_existing_instance_config_path(candidates: List[Any]) -> Optional[str]
             continue
         try:
             resolved = Path(rendered).expanduser().resolve()
-        except Exception:
+        except (OSError, RuntimeError, ValueError):
             continue
         resolved_key = str(resolved)
         if resolved_key in seen:

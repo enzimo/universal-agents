@@ -191,7 +191,7 @@ def _read_model_cache(path: Path, *, ttl_seconds: int | None) -> list[str]:
         return []
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError, UnicodeDecodeError):
         return []
     if ttl_seconds is not None and ttl_seconds > 0:
         fetched_at = payload.get("fetched_at_epoch_seconds")
@@ -229,7 +229,7 @@ def _read_codex_cli_model_cache(path: Path) -> list[str]:
         return []
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError, UnicodeDecodeError):
         return []
     if isinstance(payload, Mapping):
         if isinstance(payload.get("models"), list):
@@ -246,7 +246,7 @@ def _read_codex_cli_default_model(path: Path) -> Optional[str]:
         return None
     try:
         payload = tomllib.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, ValueError, UnicodeDecodeError):
         return None
     model = payload.get("model") if isinstance(payload, Mapping) else None
     if isinstance(model, str) and model.strip():

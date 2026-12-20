@@ -397,8 +397,8 @@ class InteractiveCliConsole:
             if _lazy("readline") is not None:
                 try:
                     _lazy("readline").redisplay()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Ignoring readline redisplay error: %s", exc)
             return
         self.stream.write(f"{text}\n")
         self.stream.flush()
@@ -409,7 +409,8 @@ class InteractiveCliConsole:
             return ""
         try:
             return _lazy("readline").get_line_buffer()
-        except Exception:
+        except Exception as exc:
+            logger.debug("Ignoring readline buffer lookup error: %s", exc)
             return ""
 
 

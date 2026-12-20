@@ -472,7 +472,8 @@ def interrupt_access_request_id(
         return None
     try:
         interrupt_id = interrupt_id_fn(name)
-    except Exception:  # noqa: BLE001 - defensive fallback for non-standard tool contexts
+    except Exception as exc:  # noqa: BLE001 - defensive fallback for non-standard tool contexts
+        logger.debug("Could not resolve interrupt id for %s: %s", name, exc)
         return None
     interrupt_obj = interrupts.get(interrupt_id)
     reason = getattr(interrupt_obj, "reason", None) if interrupt_obj is not None else None

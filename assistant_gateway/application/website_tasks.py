@@ -318,8 +318,8 @@ class ThreadCoordinationCache:
             return
         try:
             await asyncio.shield(task)
-        except Exception:
-            pass
+        except Exception as exc:
+            LOGGER.debug("Background website tasks refresh failed for person=%s: %s", person_id, exc)
 
     async def _refresh(self, person_id: str) -> None:
         try:

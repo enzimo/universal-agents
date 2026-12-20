@@ -591,8 +591,8 @@ class MessageHost:
                         taken = True
                 except FrameRefused:
                     pass
-        except Exception:  # noqa: BLE001 - best-effort local fallback only
-            pass
+        except Exception as exc:  # noqa: BLE001 - best-effort local fallback only
+            _LOGGER.debug("Best-effort local trust bundle load failed: %s", exc)
         return taken
 
     async def fetch_trust(self, data: bytes) -> bool:

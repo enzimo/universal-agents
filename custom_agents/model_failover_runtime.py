@@ -843,8 +843,8 @@ async def _emit_switch_notice(
                 user_visible=True,
                 details=details,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Failed to emit model failover notice for task=%s: %s", task_id, exc)
 
 
 def _turn_model_outdated(agent: Any) -> bool:
