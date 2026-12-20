@@ -454,11 +454,6 @@ class AgentRuntimeDefaultsSettings(BaseModel):
             with_approval=self.max_wait_minutes_with_approval,
         )
 
-    @field_validator("conversation_compactor", mode="before")
-    @classmethod
-    def _validate_override_conversation_compactor(cls, value: Any) -> Any:
-        return validate_conversation_compactor_config(value)
-
     @field_validator("external_mcp_servers", mode="before")
     @classmethod
     def _normalize_external_mcp_servers(cls, value: Any) -> Any:

@@ -1726,3 +1726,87 @@ def test_thread_window_retirement_and_watermark_compaction_upgrades_and_transfer
                     },
                 }
             )
+
+    # 7. Earlier-release compactor settings (short type names, trigger_turn_count=0,
+    # trigger_message_count=0, trigger_ratio > 1, string integers) still load cleanly
+    # from both v17 config.yaml and v19 instance_config.yaml and via env vars.
+    for short_type, expected_canonical in [
+        ("none", "noop"),
+        ("heuristic", "heuristic_sliding_window"),
+        ("llm", "llm_summarizing"),
+        ("llm_backed", "llm_summarizing"),
+    ]:
+        v17_yaml = tmp_path / f"legacy_{short_type}.yaml"
+        v17_yaml.write_text(
+            f"""schema_version: 17
+agent:
+  conversation_compactor:
+    type: {short_type}
+    options:
+      trigger_ratio: 1.5
+      max_recent_turns: "12"
+      trigger_turn_count: 0
+      trigger_message_count: 0
+""",
+            encoding="utf-8",
+        )
+        for env_key in (
+            "CONVERSATION_COMPACTOR_TYPE",
+            "CONTEXT_COMPACTION_TIMEOUT_SECONDS",
+            "CONTEXT_COMPACTION_MAX_ACTIVE_HISTORY_TOKENS",
+            "CONTEXT_COMPACTION_WORKLOAD_PROFILE",
+            "CONTEXT_COMPACTION_WARM_COMPACTION_ENABLED",
+            "CONTEXT_COMPACTION_MAX_RECENT_TURNS",
+            "CONTEXT_COMPACTION_TRIGGER_TURN_COUNT",
+        ):
+            monkeypatch.delenv(env_key, raising=False)
+        loaded_v17 = load_config(str(v17_yaml), search_default_paths=False)
+        res_v17 = resolve_agent_type_settings(loaded_v17, "TeamArchitect")
+        assert res_v17["conversation_compactor_type"] == expected_canonical
+        assert res_v17["context_compaction_trigger_ratio"] == 1.0
+        assert res_v17["context_compaction_max_recent_turns"] == 12
+        assert res_v17["context_compaction_trigger_turn_count"] is None
+        assert res_v17["context_compaction_trigger_message_count"] is None
+
+        inst_legacy = GatewayInstanceConfig.create(
+            instance_name=f"leg-{short_type}",
+            instance_root=str(tmp_path / f"leg-{short_type}"),
+            team_id="team_leg",
+            timezone="UTC",
+        ).model_dump(mode="json")
+        inst_legacy["schema_version"] = 19
+        inst_legacy["agent"]["conversation_compactor"] = {
+            "type": short_type,
+            "options": {
+                "trigger_ratio": 1.5,
+                "max_recent_turns": "12",
+                "trigger_turn_count": 0,
+                "trigger_message_count": 0,
+            },
+        }
+        inst_legacy["agent_types"] = {
+            "WorkerLeg": {
+                "agent": {
+                    "conversation_compactor": {
+                        "type": short_type,
+                        "options": {"trigger_turn_count": 0},
+                    }
+                }
+            }
+        }
+        migrated_leg, _ = _migrate_instance_config_dict(
+            inst_legacy, source_path=tmp_path / f"inst_{short_type}.yaml"
+        )
+        validated_leg = GatewayInstanceConfig.model_validate(migrated_leg)
+        assert validated_leg.agent.conversation_compactor["type"] == expected_canonical
+        assert validated_leg.agent.conversation_compactor["options"]["trigger_ratio"] == 1.0
+        assert validated_leg.agent.conversation_compactor["options"]["max_recent_turns"] == 12
+        assert validated_leg.agent.conversation_compactor["options"]["trigger_turn_count"] is None
+        assert validated_leg.agent_types["WorkerLeg"].agent.conversation_compactor["type"] == expected_canonical
+
+    monkeypatch.setenv("CONVERSATION_COMPACTOR_TYPE", "none")
+    monkeypatch.setenv("CONTEXT_COMPACTION_TRIGGER_TURN_COUNT", "0")
+    env_none_cfg = load_config(str(example_path), search_default_paths=False)
+    res_env_none = resolve_agent_type_settings(env_none_cfg, "TeamArchitect")
+    assert res_env_none["conversation_compactor_type"] == "noop"
+    assert res_env_none["context_compaction_trigger_turn_count"] is None

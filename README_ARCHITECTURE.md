@@ -11044,7 +11044,7 @@ direct database connections or widening trust boundaries:
   3. **Native conversation history** (`AssembledContext.history_messages`,
      `custom_agents/context_engine/native_history.py`): append-only alternating
      `(user, assistant)` Strands messages rebuilt deterministically from SQL
-     (`conversation_turns` and `conversation_context_epochs`), starting with an
+     (`conversation_task_links` and `conversation_context_epochs`), starting with an
      optional leading frozen Epoch Checkpoint followed by immutable uncompacted
      turn pairs (fenced user/unfinished previews and plain assistant answers).
      Because turns never rewrite from full to summary as new turns arrive, the
@@ -11147,9 +11147,10 @@ direct database connections or widening trust boundaries:
   Layer-2 stable context (workspace/routing/role context and domain-grouped
   `coremem`/`usermem`) is canonically frozen per conversation epoch
   (`base_snapshot_sha256`, `base_snapshot_json`, `delta_rev`, and `deltas_json`
-  on `conversation_context_epochs` in SQLite and PostgreSQL, with
-  `conversation_threads.layer2_snapshot_json` carrying the active pre-epoch
-  snapshot until the first compaction). Routine mid-epoch additions or edits
+  on `conversation_context_epochs` in SQLite and PostgreSQL). On the first turn
+  of a conversation, the runtime creates an initial `conversation_context_epochs`
+  row (`trigger="snapshot_init"`) that holds the frozen Layer-2 snapshot until
+  the first compaction. Routine mid-epoch additions or edits
   append bounded Last-Write-Wins `<context_delta rev="k">` entries without
   breaking the cached Layer-2 prefix; Layer-1 system instructions tell the model
   that newer `<context_delta>` revisions override earlier frozen facts. Explicit

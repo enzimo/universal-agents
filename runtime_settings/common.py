@@ -21,6 +21,15 @@ _LEGACY_DEFAULT_MAX_RECENT_TURNS: Final[int] = 8
 VALID_COMPACTOR_TYPES: Final[frozenset[str]] = frozenset(
     {"llm_summarizing", "heuristic_sliding_window", "noop"}
 )
+_COMPACTOR_TYPE_ALIASES: Final[dict[str, str]] = {
+    "llm": "llm_summarizing",
+    "llm_backed": "llm_summarizing",
+    "llm_summarizing": "llm_summarizing",
+    "heuristic": "heuristic_sliding_window",
+    "heuristic_sliding_window": "heuristic_sliding_window",
+    "none": "noop",
+    "noop": "noop",
+}
 VALID_COMPACTION_WORKLOAD_PROFILES: Final[frozenset[str]] = frozenset(
     {"chat", "objective", "coding"}
 )
@@ -278,10 +287,25 @@ def upgrade_retired_thread_window_and_compaction_settings(
     return tuple(removed), tuple(updated)
 
 
-def _require_non_bool_int(value: Any, *, setting: str, minimum: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+def _require_non_bool_int(
+    value: Any,
+    *,
+    setting: str,
+    minimum: int,
+    allow_numeric_string: bool = False,
+) -> int:
+    if isinstance(value, bool):
         raise ValueError(f"{setting} must be an integer >= {minimum} (got {value!r}).")
-    return value
+    parsed: Any = value
+    if allow_numeric_string and isinstance(value, str):
+        stripped = value.strip()
+        try:
+            parsed = int(stripped)
+        except ValueError as exc:
+            raise ValueError(f"{setting} must be an integer >= {minimum} (got {value!r}).") from exc
+    if not isinstance(parsed, int) or parsed < minimum:
+        raise ValueError(f"{setting} must be an integer >= {minimum} (got {value!r}).")
+    return parsed
 
 
 def _require_non_bool_float(
@@ -290,10 +314,29 @@ def _require_non_bool_float(
     setting: str,
     gt: float = 0.0,
     le: Optional[float] = None,
+    allow_numeric_string: bool = False,
+    clamp_max: Optional[float] = None,
 ) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool):
         raise ValueError(f"{setting} must be a number (got {value!r}).")
-    fval = float(value)
+    parsed: Any = value
+    if allow_numeric_string and isinstance(value, str):
+        try:
+            parsed = float(value.strip())
+        except ValueError as exc:
+            raise ValueError(f"{setting} must be a number (got {value!r}).") from exc
+    if not isinstance(parsed, (int, float)):
+        raise ValueError(f"{setting} must be a number (got {value!r}).")
+    fval = float(parsed)
+    if clamp_max is not None and fval > clamp_max:
+        _LOGGER.warning(
+            "Clamping legacy compaction ratio above %.2f to %.2f. event=compactor_ratio_clamped setting=%s original=%s",
+            clamp_max,
+            clamp_max,
+            setting,
+            value,
+        )
+        return clamp_max
     if fval <= gt or (le is not None and fval > le):
         bound = f"in ({gt}, {le}]" if le is not None else f"> {gt}"
         raise ValueError(f"{setting} must be {bound} (got {value!r}).")
@@ -305,7 +348,7 @@ def validate_conversation_compactor_config(
     *,
     prefix: str = "agent.conversation_compactor",
 ) -> Any:
-    """Validate conversation_compactor type and options, failing closed with setting names."""
+    """Validate conversation_compactor type and options, preserving earlier-release compatibility."""
 
     if value is None:
         return None
@@ -314,11 +357,16 @@ def validate_conversation_compactor_config(
     cleaned = dict(value)
     if "type" in cleaned and cleaned["type"] is not None:
         raw_type = cleaned["type"]
-        if not isinstance(raw_type, str) or raw_type.strip().lower() not in VALID_COMPACTOR_TYPES:
+        if not isinstance(raw_type, str):
             raise ValueError(
                 f"{prefix}.type must be one of {sorted(VALID_COMPACTOR_TYPES)} (got {raw_type!r})."
             )
-        cleaned["type"] = raw_type.strip().lower()
+        canonical_type = _COMPACTOR_TYPE_ALIASES.get(raw_type.strip().lower())
+        if canonical_type is None:
+            raise ValueError(
+                f"{prefix}.type must be one of {sorted(VALID_COMPACTOR_TYPES)} (got {raw_type!r})."
+            )
+        cleaned["type"] = canonical_type
     raw_options = cleaned.get("options")
     if raw_options is None:
         return cleaned
@@ -336,26 +384,51 @@ def validate_conversation_compactor_config(
                 f"{sorted(VALID_COMPACTION_WORKLOAD_PROFILES)} (got {raw_profile!r})."
             )
         opts["workload_profile"] = raw_profile.strip().lower()
+    # Earlier-release options: accept whole-number strings, clamp ratios > 1.0 with a warning,
+    # and treat 0 as disabled (None) for trigger_turn_count / trigger_message_count.
     for ratio_key in ("trigger_ratio", "target_ratio"):
         if opts.get(ratio_key) is not None:
             opts[ratio_key] = _require_non_bool_float(
-                opts[ratio_key], setting=f"{prefix}.options.{ratio_key}", gt=0.0, le=1.0
+                opts[ratio_key],
+                setting=f"{prefix}.options.{ratio_key}",
+                gt=0.0,
+                allow_numeric_string=True,
+                clamp_max=1.0,
             )
-    for non_neg_int_key in ("min_recent_turns", "max_recent_turns", "target_recent_turns"):
-        if opts.get(non_neg_int_key) is not None:
-            opts[non_neg_int_key] = _require_non_bool_int(
-                opts[non_neg_int_key], setting=f"{prefix}.options.{non_neg_int_key}", minimum=0
+    for legacy_non_neg_key in ("min_recent_turns", "max_recent_turns"):
+        if opts.get(legacy_non_neg_key) is not None:
+            opts[legacy_non_neg_key] = _require_non_bool_int(
+                opts[legacy_non_neg_key],
+                setting=f"{prefix}.options.{legacy_non_neg_key}",
+                minimum=0,
+                allow_numeric_string=True,
             )
-    for pos_int_key in (
+    for legacy_trigger_key in ("trigger_turn_count", "trigger_message_count"):
+        if opts.get(legacy_trigger_key) is not None:
+            parsed_trigger = _require_non_bool_int(
+                opts[legacy_trigger_key],
+                setting=f"{prefix}.options.{legacy_trigger_key}",
+                minimum=0,
+                allow_numeric_string=True,
+            )
+            opts[legacy_trigger_key] = None if parsed_trigger == 0 else parsed_trigger
+    # New watermark batch compaction options: strictly validated.
+    if opts.get("target_recent_turns") is not None:
+        opts["target_recent_turns"] = _require_non_bool_int(
+            opts["target_recent_turns"],
+            setting=f"{prefix}.options.target_recent_turns",
+            minimum=0,
+        )
+    for new_pos_int_key in (
         "max_active_history_tokens",
         "target_active_history_tokens",
         "min_batch_turns",
-        "trigger_turn_count",
-        "trigger_message_count",
     ):
-        if opts.get(pos_int_key) is not None:
-            opts[pos_int_key] = _require_non_bool_int(
-                opts[pos_int_key], setting=f"{prefix}.options.{pos_int_key}", minimum=1
+        if opts.get(new_pos_int_key) is not None:
+            opts[new_pos_int_key] = _require_non_bool_int(
+                opts[new_pos_int_key],
+                setting=f"{prefix}.options.{new_pos_int_key}",
+                minimum=1,
             )
     if opts.get("warm_compaction_enabled") is not None:
         if not isinstance(opts["warm_compaction_enabled"], bool):
