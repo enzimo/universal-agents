@@ -212,16 +212,11 @@ pages, `/knowledge`, and generated sites:
   in existing stylesheets are being moved over incrementally.
 - **Scrollbars and native controls:** root styles set `color-scheme` (`light`
   or `dark`, resolving system mode from `prefers-color-scheme`) so browser
-  scrollbars and native form controls match the active theme. Interior
-  scrollable panels use thin, theme-colored scrollbars (`scrollbar-width: thin`
-  and `scrollbar-color` from theme tokens, plus `::-webkit-scrollbar` rules for
-  engines without `scrollbar-color`).
+  scrollbars and native form controls match the active theme.
 - **Message composer send shortcut:** `Cmd+Enter` on Mac and `Ctrl+Enter`
   elsewhere send in every message composer, while plain `Enter` and
   `Shift+Enter` add a new line; ignore `Enter` during IME composition
-  (`isComposing`) and key repeats (`repeat`). Show the platform shortcut
-  (`⌘↵` or `Ctrl+↵`) on the Send control and include it in accessible labels and
-  screen-reader hints.
+  (`isComposing`) and key repeats (`repeat`).
 - **Busy states:** server-confirmed mutations enter a visible busy state on the
   first click (`aria-busy="true"`, disabled button and mutually exclusive
   siblings, compact progress ring beside a specific label like **Saving…** or
@@ -512,24 +507,31 @@ to the classic view.
     replies + live progress over Web Chat's existing SSE and live-progress
     routes.
   - Shows a **The agent sees** strip (page + revision chip, lockable section
-    chip labeled **Section: \<title\> · Follows scrolling** when following or
-    **Section: \<title\> · Locked** with a lock icon when locked, with one-line
-    tooltips explaining what clicking does and ellipsis truncation so long
-    headings never widen the window, visible block chips, and a removable
-    selection chip kept highlighted via the CSS Custom Highlight API), a
-    **Share my view** switch, a **What's sent** JSON preview, quick actions
-    (**Explain this**, **Summarize**, **Find sources**, **Suggest an edit**),
-    and a persisted **Sent with** stamp on each sent message that survives page
-    reload.
+    chip labeled **Section: \<title\> · Follows scrolling** when following,
+    **Section: \<title\> · From your selection** while a text selection holds
+    the section, or **Section: \<title\> · Locked** with a lock icon when
+    locked, with one-line tooltips explaining what clicking or clearing the
+    selection does, ellipsis truncation so long headings never widen the
+    window, and inner padding on the chip row so keyboard focus outlines are
+    never clipped; visible block chips; and a removable selection chip kept
+    highlighted via the CSS Custom Highlight API), a **Share my view** switch,
+    a **What's sent** JSON preview, quick actions (**Explain this**,
+    **Summarize**, **Find sources**, **Suggest an edit**), and a persisted
+    **Sent with** stamp on each sent message that survives page reload.
   - Composer sends on `Cmd+Enter` (Mac) or `Ctrl+Enter` (elsewhere) while plain
     `Enter` and `Shift+Enter` add a new line (auto-growing the input up to its
-    cap and ignoring IME composition and key repeats). The **Send** button
-    shows the platform shortcut (`⌘↵` / `Ctrl+↵`) with matching `title`,
-    `aria-label`, `aria-keyshortcuts`, and a screen-reader composer hint, using
-    a solid high-contrast accent fill when enabled and an outlined, full-opacity
-    readable state when disabled. Ask scroll areas use thin theme-colored
-    scrollbars; long URLs and links wrap without horizontal scrolling on the
-    log while code blocks, tables (including inline-code cells), and
+    cap, re-measuring when docking or resizing changes width, ignoring IME
+    composition and key repeats, and returning focus to the input after sending
+    from the Send button). The **Send** button shows the platform shortcut
+    (`⌘↵` / `Ctrl+↵`, hidden at narrow widths so the single-line placeholder
+    never wraps) with matching `title`, `aria-label`, `aria-keyshortcuts`, and
+    a screen-reader composer hint, using a solid high-contrast accent fill when
+    enabled and an outlined, full-opacity readable state when disabled. Ask
+    scroll areas use thin, theme-colored scrollbars (`scrollbar-width: thin`
+    and `scrollbar-color` from `--kb-*` tokens, plus `::-webkit-scrollbar`
+    rules for engines without `scrollbar-color`); long URLs and links wrap
+    without horizontal scrolling on the log while code blocks, tables
+    (including inline-code cells), wide block and inline KaTeX math, and
     visual-language components scroll inside their own boxes, separated from
     the quick-action row by spacing and a thin top divider.
   - Header adds **History** and **New conversation** buttons (disabled while

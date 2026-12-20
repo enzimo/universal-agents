@@ -21,6 +21,7 @@ import {
   collectVisibleBlocksInSection,
   computeActiveSection,
   extractArticleSelection,
+  isScrolledToBottom,
   parseMessageCitations,
   resolveCitationTarget,
   resolveVisibleContainerRect,
@@ -301,6 +302,102 @@ test("resolveVisibleContainerRect clamps document-flow canvas to viewport so scr
       blockLabels,
     }),
     [],
+  );
+});
+
+test("isScrolledToBottom and computeActiveSection reach closing sections at scroll bottom while keeping precedence (F2)", () => {
+  // Non-scrollable pages and top-of-page never report atScrollBottom.
+  assert.equal(isScrolledToBottom({ scrollTop: 0, clientHeight: 900, scrollHeight: 700 }), false);
+  assert.equal(isScrolledToBottom({ scrollTop: 0, clientHeight: 900, scrollHeight: 900 }), false);
+  assert.equal(isScrolledToBottom({ scrollTop: 0, clientHeight: 900, scrollHeight: 1600 }), false);
+  assert.equal(isScrolledToBottom({ scrollTop: 500, clientHeight: 900, scrollHeight: 1600 }), false);
+  // Exact bottom and within default 4px epsilon report true.
+  assert.equal(isScrolledToBottom({ scrollTop: 700, clientHeight: 900, scrollHeight: 1600 }), true);
+  assert.equal(isScrolledToBottom({ scrollTop: 697, clientHeight: 900, scrollHeight: 1600 }), true);
+  assert.equal(isScrolledToBottom({ scrollTop: 695, clientHeight: 900, scrollHeight: 1600 }), false);
+
+  const sections = [
+    { slug: "reliability-targets", title: "Reliability targets" },
+    { slug: "operations", title: "Operations" },
+    { slug: "closing-notes", title: "Closing notes" },
+  ];
+  const makeEl = (slug, top) => ({
+    getAttribute: name => (name === "data-kb-section" ? slug : null),
+    getBoundingClientRect: () => ({ top, bottom: top + 160, height: 160, width: 700 }),
+  });
+  // Closing section sits in view at top=262px (below the 140px line).
+  const elements = [
+    makeEl("reliability-targets", -148),
+    makeEl("operations", 108),
+    makeEl("closing-notes", 262),
+  ];
+  const containerRect = { top: 0, bottom: 920 };
+
+  // Away from bottom, the 140px line selects operations.
+  assert.equal(
+    computeActiveSection({
+      sections,
+      sectionElements: elements,
+      containerRect,
+      atScrollBottom: false,
+    }),
+    "operations",
+  );
+  // At scroll bottom, the last section whose top is inside the viewport wins.
+  assert.equal(
+    computeActiveSection({
+      sections,
+      sectionElements: elements,
+      containerRect,
+      atScrollBottom: true,
+    }),
+    "closing-notes",
+  );
+  // A section starting strictly at or below containerRect.bottom is not inside the viewport.
+  const withOffscreen = [...elements, makeEl("below-fold", 920)];
+  assert.equal(
+    computeActiveSection({
+      sections: [...sections, { slug: "below-fold", title: "Below fold" }],
+      sectionElements: withOffscreen,
+      containerRect,
+      atScrollBottom: true,
+    }),
+    "closing-notes",
+  );
+  // When the closing section is tall so its top scrolled above containerRect.top, fallback picks it.
+  assert.equal(
+    computeActiveSection({
+      sections: [
+        { slug: "overview", title: "Overview" },
+        { slug: "tall-closing", title: "Tall closing" },
+      ],
+      sectionElements: [makeEl("overview", -2000), makeEl("tall-closing", -300)],
+      containerRect,
+      atScrollBottom: true,
+    }),
+    "tall-closing",
+  );
+  // Pinned and selection precedence still beat bottom-of-page scroll.
+  assert.equal(
+    computeActiveSection({
+      sections,
+      sectionElements: elements,
+      containerRect,
+      selectionSectionSlug: "reliability-targets",
+      atScrollBottom: true,
+    }),
+    "reliability-targets",
+  );
+  assert.equal(
+    computeActiveSection({
+      sections,
+      sectionElements: elements,
+      containerRect,
+      pinnedSlug: "operations",
+      selectionSectionSlug: "reliability-targets",
+      atScrollBottom: true,
+    }),
+    "operations",
   );
 });
 

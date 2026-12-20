@@ -1447,31 +1447,70 @@ async function main() {
       `C02: Multiline composer must grow above single-line height (${singleLineHeight}) and stay <= 110, got ${multiLineState.clientHeight}`,
     );
 
-    // IME composition and key repeat must never send.
-    await page.evaluate(() => {
-      const input = document.querySelector('[data-testid="ask-input"]');
-      const mod = /Mac|iPhone|iPad|iPod/.test(navigator.platform || "") ? "metaKey" : "ctrlKey";
-      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", [mod]: true, isComposing: true, bubbles: true, cancelable: true }));
-      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", [mod]: true, repeat: true, bubbles: true, cancelable: true }));
-    });
-    await page.waitForTimeout(120);
-    assert.equal(
-      await page.locator('[data-testid="ask-msg-assistant"]').count(),
-      countBeforeShortcut,
-      "A5: IME composition and key repeat must never send",
-    );
+    // F13: IME composition and key repeat must never send (assert synchronously on defaultPrevented,
+    // unchanged draft, zero outgoing POST /api/web-chat/chat requests, and unchanged user-message count).
+    let askChatPostCount = 0;
+    const onAskChatRequest = req => {
+      if (req.method() === "POST" && req.url().includes("/api/web-chat/chat")) {
+        askChatPostCount += 1;
+      }
+    };
+    page.on("request", onAskChatRequest);
+    try {
+      const userCountBeforeGuard = await page.locator('[data-testid="ask-msg-user"]').count();
+      const guardResult = await page.evaluate(() => {
+        const input = document.querySelector('[data-testid="ask-input"]');
+        const mod = /Mac|iPhone|iPad|iPod/.test(navigator.platform || "") ? "metaKey" : "ctrlKey";
+        const composingEv = new KeyboardEvent("keydown", {
+          key: "Enter",
+          [mod]: true,
+          isComposing: true,
+          bubbles: true,
+          cancelable: true,
+        });
+        input.dispatchEvent(composingEv);
+        const repeatEv = new KeyboardEvent("keydown", {
+          key: "Enter",
+          [mod]: true,
+          repeat: true,
+          bubbles: true,
+          cancelable: true,
+        });
+        input.dispatchEvent(repeatEv);
+        return {
+          composingPrevented: composingEv.defaultPrevented,
+          repeatPrevented: repeatEv.defaultPrevented,
+          draftAfter: input?.value || "",
+          userCountAfter: document.querySelectorAll('[data-testid="ask-msg-user"]').length,
+        };
+      });
+      assert.equal(guardResult.composingPrevented, false, "F13: IME composing Enter must not call preventDefault");
+      assert.equal(guardResult.repeatPrevented, false, "F13: key-repeat Enter must not call preventDefault");
+      assert.equal(guardResult.draftAfter, multiLineState.value, "F13: IME/repeat must leave draft intact");
+      assert.equal(guardResult.userCountAfter, userCountBeforeGuard, "F13: IME/repeat must not append a user bubble");
+      await page.waitForTimeout(200);
+      assert.equal(askChatPostCount, 0, "F13: IME composition and key repeat must trigger zero send requests");
+      assert.equal(
+        await page.locator('[data-testid="ask-msg-user"]').count(),
+        userCountBeforeGuard,
+        "F13: IME composition and key repeat must not enqueue a user message",
+      );
 
-    // Send with platform Cmd/Ctrl+Enter.
-    await page.keyboard.press(multiLineState.isApple ? "Meta+Enter" : "Control+Enter");
-    await page.waitForFunction(
-      expectedCount => {
-        const msgs = document.querySelectorAll('[data-testid="ask-msg-assistant"]');
-        if (msgs.length <= expectedCount) return false;
-        const last = msgs[msgs.length - 1];
-        return last.textContent.includes("agent.allowed_topologies_setting_name");
-      },
-      countBeforeShortcut,
-    );
+      // Send with platform Cmd/Ctrl+Enter and verify exactly one send request fires.
+      await page.keyboard.press(multiLineState.isApple ? "Meta+Enter" : "Control+Enter");
+      await page.waitForFunction(
+        expectedCount => {
+          const msgs = document.querySelectorAll('[data-testid="ask-msg-assistant"]');
+          if (msgs.length <= expectedCount) return false;
+          const last = msgs[msgs.length - 1];
+          return last.textContent.includes("agent.allowed_topologies_setting_name");
+        },
+        countBeforeShortcut,
+      );
+      assert.equal(askChatPostCount, 1, "F13: real Cmd/Ctrl+Enter must fire exactly one send request");
+    } finally {
+      page.off("request", onAskChatRequest);
+    }
     const resetHeightAfterSend = await page.evaluate(() => {
       const input = document.querySelector('[data-testid="ask-input"]');
       return { value: input?.value || "", clientHeight: input ? input.clientHeight : 0 };
@@ -1502,6 +1541,10 @@ async function main() {
       const codeTable = Array.from(lastReply.querySelectorAll("table")).find(tbl => tbl.querySelector("td code"));
       const codeCell = codeTable?.querySelector("td code")?.closest("td");
       const codeCellFontSize = codeCell ? parseFloat(getComputedStyle(codeCell).fontSize || "12") : 12;
+      const blockMath = lastReply.querySelector('div[data-math-mode="block"]');
+      if (blockMath) blockMath.scrollLeft = 40;
+      const inlineMath = lastReply.querySelector('span[data-math-mode="inline"]');
+      if (inlineMath) inlineMath.scrollLeft = 40;
       const vlComp = lastReply.querySelector('[data-vl-component="comparison"]');
 
       return {
@@ -1524,6 +1567,18 @@ async function main() {
         tableRight: codeTable ? codeTable.getBoundingClientRect().right : 0,
         codeCellWidth: codeCell ? codeCell.getBoundingClientRect().width : 0,
         codeCellMinExpected: 4 * codeCellFontSize,
+        hasBlockMath: Boolean(blockMath),
+        blockMathOverflowX: blockMath ? getComputedStyle(blockMath).overflowX : "",
+        blockMathScrollWidth: blockMath ? blockMath.scrollWidth : 0,
+        blockMathClientWidth: blockMath ? blockMath.clientWidth : 0,
+        blockMathScrollLeft: blockMath ? blockMath.scrollLeft : 0,
+        blockMathRight: blockMath ? blockMath.getBoundingClientRect().right : 0,
+        hasInlineMath: Boolean(inlineMath),
+        inlineMathOverflowX: inlineMath ? getComputedStyle(inlineMath).overflowX : "",
+        inlineMathScrollWidth: inlineMath ? inlineMath.scrollWidth : 0,
+        inlineMathClientWidth: inlineMath ? inlineMath.clientWidth : 0,
+        inlineMathScrollLeft: inlineMath ? inlineMath.scrollLeft : 0,
+        inlineMathRight: inlineMath ? inlineMath.getBoundingClientRect().right : 0,
         hasVlComp: Boolean(vlComp),
         vlCompRight: vlComp ? vlComp.getBoundingClientRect().right : 0,
         quickTop: quickRect.top,
@@ -1562,6 +1617,22 @@ async function main() {
       overflowAudit.codeCellWidth >= overflowAudit.codeCellMinExpected,
       `C01/C08: Inline-code table cell must keep readable width (>= ${overflowAudit.codeCellMinExpected.toFixed(1)}px), got ${overflowAudit.codeCellWidth.toFixed(1)}px`,
     );
+    assert.equal(overflowAudit.hasBlockMath, true, "F1: Expected wide block KaTeX formula in Ask reply");
+    assert.equal(overflowAudit.blockMathOverflowX, "auto", "F1: Block math must have overflow-x: auto");
+    assert.ok(
+      overflowAudit.blockMathScrollWidth > overflowAudit.blockMathClientWidth &&
+        overflowAudit.blockMathScrollLeft > 0 &&
+        overflowAudit.blockMathRight <= overflowAudit.logRight + 1,
+      `F1: Wide block math must scroll inside its own box (scrollWidth=${overflowAudit.blockMathScrollWidth}, clientWidth=${overflowAudit.blockMathClientWidth}, scrollLeft=${overflowAudit.blockMathScrollLeft})`,
+    );
+    assert.equal(overflowAudit.hasInlineMath, true, "F1: Expected wide inline KaTeX formula in Ask reply");
+    assert.equal(overflowAudit.inlineMathOverflowX, "auto", "F1: Inline math must have overflow-x: auto");
+    assert.ok(
+      overflowAudit.inlineMathScrollWidth > overflowAudit.inlineMathClientWidth &&
+        overflowAudit.inlineMathScrollLeft > 0 &&
+        overflowAudit.inlineMathRight <= overflowAudit.logRight + 1,
+      `F1: Wide inline math must scroll inside its own box (scrollWidth=${overflowAudit.inlineMathScrollWidth}, clientWidth=${overflowAudit.inlineMathClientWidth}, scrollLeft=${overflowAudit.inlineMathScrollLeft})`,
+    );
     assert.equal(overflowAudit.hasVlComp, true, "C01: Expected ua-comparison visual-language component to render in Ask reply");
     assert.ok(
       overflowAudit.vlCompRight <= overflowAudit.logRight + 1,
@@ -1576,13 +1647,169 @@ async function main() {
       overflowAudit.quickTop >= overflowAudit.logBottom - 1,
       `A2: Suggestion row must sit cleanly below Ask log`,
     );
-    checks.push("A2/A3/A5/C01/C02/C08/C09: Ask composer shortcut/auto-resize/placeholders, zero horizontal log overflow, per-box pre/table-code/VL-component scroll, and quick-action divider verified in Chromium");
 
-    // A6: Section chip labels, lock icon, one-line tooltips, scroll-tracking and scroll-lock behavior,
-    // sharing-off tooltip, and long-title ellipsis truncation.
-    // Clear the earlier text selection so section tracking follows scroll, starting from the top of the page.
+    // F11: Submitting with Tab + Enter on the Send button returns focus to ask-input (never document.body).
+    const countBeforeBtnSend = await page.locator('[data-testid="ask-msg-assistant"]').count();
+    await askInput.click();
+    await askInput.fill("Keyboard send focus check");
+    await page.keyboard.press("Tab");
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute("data-testid") || ""),
+      "ask-send-btn",
+      "F11: Tab from ask-input should land on ask-send-btn",
+    );
+    await page.keyboard.press("Enter");
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute("data-testid") || ""),
+      "ask-input",
+      "F11: Enter on Send button must return focus to ask-input instead of dropping to body",
+    );
+    await page.waitForFunction(
+      expectedCount => document.querySelectorAll('[data-testid="ask-msg-assistant"]').length > expectedCount,
+      countBeforeBtnSend,
+    );
+
+    // F4: Composer height recomputes when resizing or docking/undocking the Ask window.
+    await askInput.fill(
+      "This single paragraph wraps across multiple lines inside a narrow Ask window and flattens when widened cleanly.",
+    );
+    await page.waitForTimeout(50);
+    const heightAtDefault = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="ask-input"]');
+      return { clientHeight: el.clientHeight, scrollHeight: el.scrollHeight };
+    });
+    assert.ok(
+      heightAtDefault.clientHeight >= heightAtDefault.scrollHeight - 1 && heightAtDefault.clientHeight > singleLineHeight,
+      `F4: Wrapping draft at default width must grow cleanly (client=${heightAtDefault.clientHeight}, scroll=${heightAtDefault.scrollHeight})`,
+    );
+    await page.evaluate(() => {
+      const win = document.querySelector('[data-testid="ask-window"]');
+      win.style.width = "650px";
+    });
+    await page.waitForFunction(
+      prevH => {
+        const el = document.querySelector('[data-testid="ask-input"]');
+        return el && el.clientHeight < prevH && el.clientHeight >= el.scrollHeight - 1;
+      },
+      heightAtDefault.clientHeight,
+    );
+    const heightAtWide = await page.evaluate(() => document.querySelector('[data-testid="ask-input"]').clientHeight);
+    await page.click('[data-testid="ask-dock-btn"]');
+    await page.waitForFunction(
+      wideH => {
+        const el = document.querySelector('[data-testid="ask-input"]');
+        return el && el.clientHeight > wideH && el.clientHeight >= Math.min(el.scrollHeight, 110) - 1;
+      },
+      heightAtWide,
+    );
+    await page.click('[data-testid="ask-dock-btn"]');
+    await page.evaluate(() => {
+      const win = document.querySelector('[data-testid="ask-window"]');
+      win.style.width = "";
+    });
+    await askInput.fill("");
+
+    // F10: At narrow widths (340px floating and 375px viewport), the shortcut badge hides so the
+    // empty single-line placeholder never wraps or clips; at normal 420px width the badge is visible.
+    const normalComposerFit = await page.evaluate(() => {
+      const input = document.querySelector('[data-testid="ask-input"]');
+      const badge = document.querySelector('[data-testid="ask-send-btn"] .kb-ask-send-shortcut');
+      return {
+        badgeDisplay: badge ? getComputedStyle(badge).display : "",
+        clientHeight: input ? input.clientHeight : 0,
+        scrollHeight: input ? input.scrollHeight : 0,
+      };
+    });
+    assert.notEqual(normalComposerFit.badgeDisplay, "none", "F10: shortcut badge must show at normal Ask width");
+    assert.ok(
+      normalComposerFit.scrollHeight <= normalComposerFit.clientHeight + 1,
+      `F10: empty placeholder must stay single-line at normal width (client=${normalComposerFit.clientHeight}, scroll=${normalComposerFit.scrollHeight})`,
+    );
+    await page.evaluate(() => {
+      document.querySelector('[data-testid="ask-window"]').style.width = "340px";
+    });
+    const narrow340Fit = await page.evaluate(() => {
+      const input = document.querySelector('[data-testid="ask-input"]');
+      const badge = document.querySelector('[data-testid="ask-send-btn"] .kb-ask-send-shortcut');
+      return {
+        badgeDisplay: badge ? getComputedStyle(badge).display : "",
+        clientHeight: input ? input.clientHeight : 0,
+        scrollHeight: input ? input.scrollHeight : 0,
+      };
+    });
+    assert.equal(narrow340Fit.badgeDisplay, "none", "F10: shortcut badge must hide at 340px Ask width");
+    assert.ok(
+      narrow340Fit.scrollHeight <= narrow340Fit.clientHeight + 1,
+      `F10: empty placeholder must stay single-line at 340px width (client=${narrow340Fit.clientHeight}, scroll=${narrow340Fit.scrollHeight})`,
+    );
+    await page.evaluate(() => {
+      document.querySelector('[data-testid="ask-window"]').style.width = "";
+    });
+    await page.setViewportSize({ width: 375, height: 800 });
+    const narrow375Fit = await page.evaluate(() => {
+      const input = document.querySelector('[data-testid="ask-input"]');
+      const badge = document.querySelector('[data-testid="ask-send-btn"] .kb-ask-send-shortcut');
+      return {
+        badgeDisplay: badge ? getComputedStyle(badge).display : "",
+        clientHeight: input ? input.clientHeight : 0,
+        scrollHeight: input ? input.scrollHeight : 0,
+      };
+    });
+    assert.equal(narrow375Fit.badgeDisplay, "none", "F10: shortcut badge must hide at 375px viewport");
+    assert.ok(
+      narrow375Fit.scrollHeight <= narrow375Fit.clientHeight + 1,
+      `F10: empty placeholder must stay single-line at 375px viewport (client=${narrow375Fit.clientHeight}, scroll=${narrow375Fit.scrollHeight})`,
+    );
+    await page.setViewportSize({ width: 1400, height: 920 });
+    checks.push("A2/A3/A5/F1/F4/F10/F11/F13/C01/C02/C08/C09: Ask composer shortcut/IME/repeat/auto-resize/focus-return/narrow-fit, zero horizontal log overflow including block & inline math, per-box pre/table-code/VL-component scroll, and quick-action divider verified in Chromium");
+
+    // A6 + F2 + F3 + F5: Section chip states ('From your selection', 'Follows scrolling', 'Locked'),
+    // scroll-bottom detection on closing sections, focus-ring room on .kb-ask-chips, sharing-off
+    // tooltip, and long-title ellipsis truncation.
     const clearSelBtn = page.locator('[data-testid="ask-clear-selection-btn"]');
-    if ((await clearSelBtn.count()) > 0) {
+    assert.ok((await clearSelBtn.count()) > 0, "F3: Expected active text selection before clearing");
+    {
+      // F3: While the earlier text selection holds the section, scrolling away keeps 'From your selection'.
+      await page.evaluate(() => {
+        const sec = document.querySelector('[data-testid="article-body"] section[data-kb-section="reliability-targets"]');
+        if (sec) sec.scrollIntoView({ block: "start" });
+        window.dispatchEvent(new Event("scroll"));
+      });
+      await page.waitForTimeout(150);
+      const chipSelection = await page.evaluate(() => {
+        const chip = document.querySelector('[data-testid="ask-chip-section"]');
+        return {
+          text: chip?.textContent || "",
+          title: chip?.getAttribute("title") || "",
+          pressed: chip?.getAttribute("aria-pressed"),
+          hasLock: Boolean(document.querySelector('[data-testid="ask-chip-section-lock-icon"]')),
+        };
+      });
+      assert.ok(
+        chipSelection.text.endsWith(" · From your selection"),
+        `F3: Active text selection must label chip 'From your selection', got '${chipSelection.text}'`,
+      );
+      assert.equal(
+        chipSelection.title,
+        "The agent gets the section of the text you selected. Clear the selection to follow your scrolling again.",
+      );
+      assert.equal(chipSelection.pressed, "false");
+      assert.equal(chipSelection.hasLock, false);
+      // Clicking while in 'From your selection' still locks the section; clicking again returns to selection state.
+      await page.click('[data-testid="ask-chip-section"]');
+      assert.ok(
+        (await page.locator('[data-testid="ask-chip-section"]').textContent()).endsWith(" · Locked"),
+        "F3: Clicking chip in 'From your selection' state must lock it",
+      );
+      assert.equal(
+        await page.locator('[data-testid="ask-chip-section"]').getAttribute("aria-pressed"),
+        "true",
+      );
+      await page.click('[data-testid="ask-chip-section"]');
+      assert.ok(
+        (await page.locator('[data-testid="ask-chip-section"]').textContent()).endsWith(" · From your selection"),
+        "F3: Unlocking while selection remains must return to 'From your selection'",
+      );
       await clearSelBtn.click();
     }
     await page.evaluate(() => {
@@ -1607,11 +1834,19 @@ async function main() {
     );
     const chipFollowing = await page.evaluate(() => {
       const chip = document.querySelector('[data-testid="ask-chip-section"]');
+      const chips = document.querySelector(".kb-ask-chips");
+      chip?.focus?.();
+      const chipRect = chip?.getBoundingClientRect();
+      const chipsRect = chips?.getBoundingClientRect();
       return {
         text: chip?.textContent || "",
         title: chip?.getAttribute("title") || "",
         pressed: chip?.getAttribute("aria-pressed"),
         hasLock: Boolean(document.querySelector('[data-testid="ask-chip-section-lock-icon"]')),
+        topRoom: chipRect && chipsRect ? chipRect.top - chipsRect.top : 0,
+        bottomRoom: chipRect && chipsRect ? chipsRect.bottom - chipRect.bottom : 0,
+        leftRoom: chipRect && chipsRect ? chipRect.left - chipsRect.left : 0,
+        rightRoom: chipRect && chipsRect ? chipsRect.right - chipRect.right : 0,
       };
     });
     assert.equal(chipFollowing.text, "Section: Reliability targets · Follows scrolling");
@@ -1621,6 +1856,56 @@ async function main() {
     );
     assert.equal(chipFollowing.pressed, "false");
     assert.equal(chipFollowing.hasLock, false);
+    assert.ok(
+      chipFollowing.topRoom >= 3.5 &&
+        chipFollowing.bottomRoom >= 3.5 &&
+        chipFollowing.leftRoom >= 3.5 &&
+        chipFollowing.rightRoom >= 3.5,
+      `F5: .kb-ask-chips must leave >=4px focus-ring room around row-1 section chip (top=${chipFollowing.topRoom}, bottom=${chipFollowing.bottomRoom}, left=${chipFollowing.leftRoom}, right=${chipFollowing.rightRoom})`,
+    );
+
+    // F2: Scrolling to the bottom of the page selects the closing section even on a tall viewport
+    // where the closing section's top stays below the 140px threshold.
+    await page.evaluate(() => {
+      window.scrollTo(0, document.documentElement.scrollHeight);
+      window.dispatchEvent(new Event("scroll"));
+    });
+    await page.waitForFunction(() =>
+      (document.querySelector('[data-testid="ask-chip-section"]')?.textContent || "").includes(
+        "Comprehensive cross-team incident coordination",
+      ),
+    );
+    assert.ok(
+      (await page.locator('[data-testid="ask-chip-section"]').textContent()).endsWith(" · Follows scrolling"),
+      "F2: Reaching bottom at 1400x920 must select closing section while following",
+    );
+    await page.setViewportSize({ width: 1400, height: 1300 });
+    await page.evaluate(() => {
+      window.scrollTo(0, document.documentElement.scrollHeight);
+      window.dispatchEvent(new Event("scroll"));
+    });
+    await page.waitForFunction(() =>
+      (document.querySelector('[data-testid="ask-chip-section"]')?.textContent || "").includes(
+        "Comprehensive cross-team incident coordination",
+      ),
+    );
+    assert.ok(
+      (await page.locator('[data-testid="ask-chip-section"]').textContent()).endsWith(" · Follows scrolling"),
+      "F2: Reaching bottom at tall 1400x1300 viewport must still select closing section",
+    );
+    await page.setViewportSize({ width: 1400, height: 920 });
+
+    // Scroll back to Reliability targets before testing Lock persistence.
+    await page.evaluate(() => {
+      const sec = document.querySelector('[data-testid="article-body"] section[data-kb-section="reliability-targets"]');
+      if (sec) sec.scrollIntoView({ block: "start" });
+      window.dispatchEvent(new Event("scroll"));
+    });
+    await page.waitForFunction(() =>
+      (document.querySelector('[data-testid="ask-chip-section"]')?.textContent || "").includes(
+        "Section: Reliability targets · Follows scrolling",
+      ),
+    );
 
     // Click to lock; scrolling back to the top keeps the chip locked to Reliability targets.
     await page.click('[data-testid="ask-chip-section"]');
@@ -1688,16 +1973,24 @@ async function main() {
     );
     const longChipMetrics = await page.evaluate(() => {
       const win = document.querySelector('[data-testid="ask-window"]');
+      const chips = document.querySelector(".kb-ask-chips");
       const chip = document.querySelector('[data-testid="ask-chip-section"]');
+      chip?.focus?.();
+      const chipsRect = chips?.getBoundingClientRect();
+      const chipRect = chip?.getBoundingClientRect();
       const textSpan = chip?.querySelector(".kb-ask-chip-text");
       const textStyle = textSpan ? getComputedStyle(textSpan) : null;
       return {
         winWidth: win ? win.getBoundingClientRect().width : 0,
-        chipRight: chip ? chip.getBoundingClientRect().right : 0,
+        chipRight: chipRect ? chipRect.right : 0,
         winRight: win ? win.getBoundingClientRect().right : 0,
         textScrollWidth: textSpan ? textSpan.scrollWidth : 0,
         textClientWidth: textSpan ? textSpan.clientWidth : 0,
         textOverflow: textStyle?.textOverflow || "",
+        topRoom: chipRect && chipsRect ? chipRect.top - chipsRect.top : 0,
+        bottomRoom: chipRect && chipsRect ? chipsRect.bottom - chipRect.bottom : 0,
+        leftRoom: chipRect && chipsRect ? chipRect.left - chipsRect.left : 0,
+        rightRoom: chipRect && chipsRect ? chipsRect.right - chipRect.right : 0,
       };
     });
     assert.ok(
@@ -1707,6 +2000,13 @@ async function main() {
     assert.ok(
       longChipMetrics.chipRight <= longChipMetrics.winRight + 1,
       "A6: Section chip must stay inside Ask window width",
+    );
+    assert.ok(
+      longChipMetrics.topRoom >= 3.5 &&
+        longChipMetrics.bottomRoom >= 3.5 &&
+        longChipMetrics.leftRoom >= 3.5 &&
+        longChipMetrics.rightRoom >= 3.5,
+      `F5: .kb-ask-chips must leave >=4px focus-ring room around wrapped full-width section chip (top=${longChipMetrics.topRoom}, bottom=${longChipMetrics.bottomRoom}, left=${longChipMetrics.leftRoom}, right=${longChipMetrics.rightRoom})`,
     );
     assert.equal(longChipMetrics.textOverflow, "ellipsis");
     assert.ok(

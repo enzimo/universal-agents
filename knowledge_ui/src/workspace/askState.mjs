@@ -33,6 +33,8 @@ export const SECTION_CHIP_TOOLTIP_FOLLOWING =
   "The agent gets the section you're reading. Click to lock it to this section.";
 export const SECTION_CHIP_TOOLTIP_LOCKED =
   "Locked to this section while you scroll. Click to follow your scrolling again.";
+export const SECTION_CHIP_TOOLTIP_SELECTION =
+  "The agent gets the section of the text you selected. Clear the selection to follow your scrolling again.";
 export const SECTION_CHIP_TOOLTIP_SHARING_OFF = "View sharing is off";
 
 /**
@@ -73,18 +75,26 @@ export function shouldSendAskOnKeyDown(event, platform) {
 export function getSectionChipPresentation({
   title = "",
   pinned = false,
+  fromSelection = false,
   shareView = true,
 } = {}) {
   const cleanTitle = String(title || "").trim();
   const isLocked = Boolean(pinned);
+  const isFromSelection = !isLocked && Boolean(fromSelection);
   const isSharing = Boolean(shareView);
   const titleText = cleanTitle ? `Section: ${cleanTitle}` : "Section";
-  const statusLabel = isLocked ? "Locked" : "Follows scrolling";
+  const statusLabel = isLocked
+    ? "Locked"
+    : isFromSelection
+      ? "From your selection"
+      : "Follows scrolling";
   const tooltip = !isSharing
     ? SECTION_CHIP_TOOLTIP_SHARING_OFF
     : isLocked
       ? SECTION_CHIP_TOOLTIP_LOCKED
-      : SECTION_CHIP_TOOLTIP_FOLLOWING;
+      : isFromSelection
+        ? SECTION_CHIP_TOOLTIP_SELECTION
+        : SECTION_CHIP_TOOLTIP_FOLLOWING;
   return {
     titleText,
     statusLabel,

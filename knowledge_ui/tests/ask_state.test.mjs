@@ -6,6 +6,7 @@ import {
   ASK_QUICK_ACTIONS,
   SECTION_CHIP_TOOLTIP_FOLLOWING,
   SECTION_CHIP_TOOLTIP_LOCKED,
+  SECTION_CHIP_TOOLTIP_SELECTION,
   SECTION_CHIP_TOOLTIP_SHARING_OFF,
   clampFloatingWindowPosition,
   cleanSearchSnippet,
@@ -121,12 +122,64 @@ test("getSectionChipPresentation returns clear labels, lock-icon state, and exac
   );
 
   assert.deepEqual(
+    getSectionChipPresentation({
+      title: "Overview",
+      pinned: false,
+      fromSelection: true,
+      shareView: true,
+    }),
+    {
+      titleText: "Section: Overview",
+      statusLabel: "From your selection",
+      fullLabel: "Section: Overview · From your selection",
+      showLockIcon: false,
+      tooltip: SECTION_CHIP_TOOLTIP_SELECTION,
+    },
+  );
+  assert.equal(
+    SECTION_CHIP_TOOLTIP_SELECTION,
+    "The agent gets the section of the text you selected. Clear the selection to follow your scrolling again.",
+  );
+
+  // Locked takes precedence over selection when both are set.
+  assert.deepEqual(
+    getSectionChipPresentation({
+      title: "Rollback",
+      pinned: true,
+      fromSelection: true,
+      shareView: true,
+    }),
+    {
+      titleText: "Section: Rollback",
+      statusLabel: "Locked",
+      fullLabel: "Section: Rollback · Locked",
+      showLockIcon: true,
+      tooltip: SECTION_CHIP_TOOLTIP_LOCKED,
+    },
+  );
+
+  assert.deepEqual(
     getSectionChipPresentation({ title: "Rollback", pinned: true, shareView: false }),
     {
       titleText: "Section: Rollback",
       statusLabel: "Locked",
       fullLabel: "Section: Rollback · Locked",
       showLockIcon: true,
+      tooltip: SECTION_CHIP_TOOLTIP_SHARING_OFF,
+    },
+  );
+  assert.deepEqual(
+    getSectionChipPresentation({
+      title: "Overview",
+      pinned: false,
+      fromSelection: true,
+      shareView: false,
+    }),
+    {
+      titleText: "Section: Overview",
+      statusLabel: "From your selection",
+      fullLabel: "Section: Overview · From your selection",
+      showLockIcon: false,
       tooltip: SECTION_CHIP_TOOLTIP_SHARING_OFF,
     },
   );

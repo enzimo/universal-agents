@@ -428,22 +428,29 @@ export function AskWindow({
     return activeSectionSlug;
   }, [activeSectionSlug, sectionTitles]);
 
+  const sectionFromSelection = Boolean(
+    !sectionPinned &&
+      selection?.sectionSlug &&
+      selection.sectionSlug === activeSectionSlug,
+  );
+
   const sectionChip = useMemo(
     () =>
       getSectionChipPresentation({
         title: activeSectionTitle,
         pinned: sectionPinned,
+        fromSelection: sectionFromSelection,
         shareView,
       }),
-    [activeSectionTitle, sectionPinned, shareView],
+    [activeSectionTitle, sectionPinned, sectionFromSelection, shareView],
   );
 
   // Grow the single-row composer with multiline drafts up to max-height (110px)
   // so Enter-inserted newlines stay visible while overflow-y scrolls above the cap.
-  useIsomorphicLayoutEffect(() => {
+  const syncComposerHeight = useCallback(() => {
     const el = inputRef.current;
     if (!el) return;
-    if (!draft) {
+    if (!el.value) {
       el.style.height = "";
       return;
     }
@@ -453,7 +460,33 @@ export function AskWindow({
     } else {
       el.style.height = "";
     }
-  }, [draft, isOpen, historyOpen]);
+  }, []);
+
+  useIsomorphicLayoutEffect(() => {
+    syncComposerHeight();
+  }, [draft, isOpen, historyOpen, docked, syncComposerHeight]);
+
+  // Recompute composer height whenever docking, drag-resizing, or viewport changes
+  // alter the textarea's inline width, ignoring height-only notifications.
+  useEffect(() => {
+    if (!isOpen || historyOpen) return undefined;
+    const el = inputRef.current;
+    if (!el || typeof ResizeObserver !== "function") return undefined;
+    let lastWidth = null;
+    const observer = new ResizeObserver(entries => {
+      const entry = entries[entries.length - 1];
+      const nextWidth = entry?.contentRect?.width ?? el.clientWidth;
+      if (lastWidth === null) {
+        lastWidth = nextWidth;
+        return;
+      }
+      if (Math.abs(nextWidth - lastWidth) <= 0.5) return;
+      lastWidth = nextWidth;
+      syncComposerHeight();
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [isOpen, historyOpen, syncComposerHeight]);
 
   const currentPageKey =
     activeArticleRead && page ? `${page.space}/${page.page}` : "";
@@ -832,10 +865,17 @@ export function AskWindow({
 
   async function handleSend(
     rawText,
-    { reuseClientRequestId = "", reuseKnowledgeView = undefined } = {},
+    {
+      reuseClientRequestId = "",
+      reuseKnowledgeView = undefined,
+      returnFocusToInput = false,
+    } = {},
   ) {
     const text = String(rawText ?? "").trim();
     if (!text || preparingSend || startingNewConversation) return;
+    if (returnFocusToInput && inputRef.current && typeof inputRef.current.focus === "function") {
+      inputRef.current.focus();
+    }
     setAskError("");
     setAskNotice(null);
     setPreparingSend(true);
@@ -1684,7 +1724,7 @@ export function AskWindow({
         className="kb-ask-form"
         onSubmit={e => {
           e.preventDefault();
-          handleSend(draft);
+          handleSend(draft, { returnFocusToInput: true });
         }}
       >
         <textarea

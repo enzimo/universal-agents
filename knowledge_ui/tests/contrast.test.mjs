@@ -107,7 +107,7 @@ function parseRuleBlocks(cssText) {
         j += 1;
       }
       const closeBrace = j - 1;
-      if (prelude.startsWith("@media")) {
+      if (prelude.startsWith("@media") || prelude.startsWith("@container")) {
         i = openBrace + 1;
         parseChunk(closeBrace, prelude);
         i = j;
@@ -332,6 +332,8 @@ test("workspace.css sets root color-scheme, Ask theme scrollbars, log wrapping, 
     ".kb-ask-input",
     ".kb-ask-msg-html pre",
     ".kb-ask-msg-html table",
+    '.kb-ask-msg-html div[data-math-mode="block"]',
+    '.kb-ask-msg-html span[data-math-mode="inline"]',
     ".kb-ask-msg-html [data-vl-component]",
     '.kb-ask-msg-html [data-vl-component-error="true"]',
   ];
@@ -406,6 +408,32 @@ test("workspace.css sets root color-scheme, Ask theme scrollbars, log wrapping, 
     "normal",
   );
 
+  const blockMathDecls = extractDeclarations(
+    findBlock(
+      blocks,
+      b => b.selector === '.kb-ask-msg-html div[data-math-mode="block"]',
+      "Ask block math scroll box",
+    ).body,
+  );
+  assert.equal(blockMathDecls["overflow-x"], "auto");
+  assert.equal(blockMathDecls["max-width"], "100%");
+
+  const inlineMathDecls = extractDeclarations(
+    findBlock(
+      blocks,
+      b => b.selector === '.kb-ask-msg-html span[data-math-mode="inline"]',
+      "Ask inline math scroll box",
+    ).body,
+  );
+  assert.equal(inlineMathDecls["overflow-x"], "auto");
+  assert.equal(inlineMathDecls["max-width"], "100%");
+
+  const chipsDecls = extractDeclarations(
+    findBlock(blocks, b => b.selector === ".kb-ask-chips", ".kb-ask-chips").body,
+  );
+  assert.equal(chipsDecls.padding, "4px", "F5: .kb-ask-chips must leave room for focus outlines");
+  assert.equal(chipsDecls.margin, "-4px", "F5: .kb-ask-chips must offset focus padding cleanly");
+
   const vlCompDecls = extractDeclarations(
     findBlock(
       blocks,
@@ -438,10 +466,25 @@ test("workspace.css sets root color-scheme, Ask theme scrollbars, log wrapping, 
   assert.equal(sendDisabled["border-color"], "var(--kb-border-strong)");
 
   const sendShortcut = extractDeclarations(
-    findBlock(blocks, b => b.selector === ".kb-ask-send-shortcut", ".kb-ask-send-shortcut").body,
+    findBlock(blocks, b => b.media === null && b.selector === ".kb-ask-send-shortcut", ".kb-ask-send-shortcut").body,
   );
   assert.equal(sendShortcut.color, "inherit");
   assert.equal(sendShortcut.opacity, undefined);
+
+  // F10: Composer form uses an inline-size container query to hide the shortcut badge at narrow widths.
+  const askFormDecls = extractDeclarations(
+    findBlock(blocks, b => b.media === null && b.selector === ".kb-ask-form", ".kb-ask-form").body,
+  );
+  assert.equal(askFormDecls["container-type"], "inline-size");
+  const narrowShortcutBlock = findBlock(
+    blocks,
+    b =>
+      b.media &&
+      b.media.startsWith("@container") &&
+      b.selector === ".kb-ask-send-shortcut",
+    "F10 narrow composer shortcut badge hide rule",
+  );
+  assert.equal(extractDeclarations(narrowShortcutBlock.body).display, "none");
 
   const sendModes = [
     { name: "light", selector: ':root, :root[data-color-mode="light"]', minRatio: WCAG_AA_TEXT },

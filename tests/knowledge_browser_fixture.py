@@ -1105,6 +1105,8 @@ def _build_ask_reply_text(
             "```bash\n"
             "python3 scripts/verify_release_bundle.py --workspace /srv/universal-agents/production/knowledge --check-manifest --check-contrast --verbose-output --timeout-seconds 300\n"
             "```\n\n"
+            "$$\\text{TotalLatency}_{p99} = \\sum_{i=0}^{24} (\\text{queue}_i + \\text{parse}_i + \\text{render}_i + \\text{verify}_i + \\text{publish}_i)$$\n\n"
+            "Inline formula check: $\\text{slo\\_budget\\_alpha\\_beta\\_gamma\\_delta\\_epsilon\\_zeta\\_eta\\_theta\\_iota\\_kappa\\_lambda\\_mu} = \\frac{1}{99.99}$ in prose.\n\n"
             "| Setting key | Default behavior | Scope | Documentation link |\n"
             "| --- | --- | --- | --- |\n"
             "| `agent.allowed_topologies_setting_name` | Hub and spoke default | Team services | [Topology guide](https://example.internal/docs/topologies/reference) |\n"

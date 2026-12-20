@@ -884,6 +884,15 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
 
   try {
     // 1. Non-Mac platform: Ctrl+Enter sends; Enter, Shift+Enter, Meta+Enter, IME, repeat do not.
+    let resizeObserverCallback = null;
+    const origResizeObserver = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class MockResizeObserver {
+      constructor(cb) {
+        resizeObserverCallback = cb;
+      }
+      observe() {}
+      disconnect() {}
+    };
     const linux = await mountWithPlatform("Linux x86_64");
     try {
       const { doc, env, sentMessages } = linux;
@@ -915,7 +924,8 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
       assert.ok(hint.classList.contains("kb-sr-only"));
       assert.equal(hint.textContent, "Ctrl+Enter to send. Enter adds a new line.");
 
-      // C02: textarea auto-sizes to content height up to 110px and resets when cleared.
+      // C02 + F4: textarea auto-sizes to content height up to 110px, recomputes on dock and width changes,
+      // and resets when cleared.
       let mockScrollHeight = 68;
       Object.defineProperty(textarea, "scrollHeight", {
         get: () => mockScrollHeight,
@@ -927,11 +937,33 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
       assert.equal(sendBtn.disabled, false);
       assert.equal(textarea.style.height, "68px");
 
+      // F4: Docking recomputes textarea height immediately.
+      mockScrollHeight = 92;
+      await linux.renderWith({ docked: true });
+      assert.equal(textarea.style.height, "92px", "F4: docking must recompute composer height");
+
+      // F4: ResizeObserver fires on width changes (initial observation records baseline width,
+      // height-only notification is ignored, width change recomputes height).
+      assert.equal(typeof resizeObserverCallback, "function", "F4: AskWindow must observe textarea width");
+      await act(async () => {
+        resizeObserverCallback([{ contentRect: { width: 245, height: 92 } }]);
+      });
+      mockScrollHeight = 44;
+      await act(async () => {
+        resizeObserverCallback([{ contentRect: { width: 245, height: 92 } }]);
+      });
+      assert.equal(textarea.style.height, "92px", "F4: height-only resize must not trigger recompute loop");
+      await act(async () => {
+        resizeObserverCallback([{ contentRect: { width: 420, height: 92 } }]);
+      });
+      assert.equal(textarea.style.height, "44px", "F4: width change must recompute composer height");
+
       mockScrollHeight = 180;
       await act(async () => {
         setReactTextareaValue(textarea, "Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6");
       });
       assert.equal(textarea.style.height, "110px");
+      await linux.renderWith({ docked: false });
 
       // A5: plain Enter, Shift+Enter, Meta+Enter, IME composition, and repeat never send.
       const KeyEvent = env.dom.window.KeyboardEvent;
@@ -960,7 +992,23 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
       assert.equal(textarea.value, "");
       assert.equal(textarea.style.height, "");
 
-      // A6: Section chip states (following, locked with icon, sharing off) + pin toggle.
+      // F11: Sending from the Send button returns focus to ask-input instead of dropping to body.
+      await act(async () => {
+        setReactTextareaValue(textarea, "Send via button");
+      });
+      sendBtn.focus();
+      assert.equal(doc.activeElement, sendBtn);
+      await act(async () => {
+        sendBtn.click();
+      });
+      assert.equal(sentMessages.at(-1), "Send via button");
+      assert.equal(
+        doc.activeElement,
+        textarea,
+        "F11: activating Send button must return focus to ask-input",
+      );
+
+      // A6 + F3: Section chip states (following, from selection, locked with icon, sharing off) + pin toggle.
       const chip = doc.querySelector('[data-testid="ask-chip-section"]');
       assert.equal(chip.textContent, "Section: Overview · Follows scrolling");
       assert.equal(
@@ -971,12 +1019,39 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
       assert.equal(chip.disabled, false);
       assert.equal(doc.querySelector('[data-testid="ask-chip-section-lock-icon"]'), null);
 
+      // F3: Active text selection shows 'From your selection' with aria-pressed=false; clicking still locks.
+      await linux.renderWith({
+        sectionPinned: false,
+        selection: {
+          text: "Selected quote",
+          sectionSlug: "overview",
+          blockId: "b-1",
+          charCount: 14,
+        },
+      });
+      const selChip = doc.querySelector('[data-testid="ask-chip-section"]');
+      assert.equal(selChip.textContent, "Section: Overview · From your selection");
+      assert.equal(
+        selChip.getAttribute("title"),
+        "The agent gets the section of the text you selected. Clear the selection to follow your scrolling again.",
+      );
+      assert.equal(selChip.getAttribute("aria-pressed"), "false");
+      assert.equal(doc.querySelector('[data-testid="ask-chip-section-lock-icon"]'), null);
+
       await act(async () => {
-        chip.click();
+        selChip.click();
       });
       assert.equal(linux.getPinToggleCount(), 1);
 
-      await linux.renderWith({ sectionPinned: true });
+      await linux.renderWith({
+        sectionPinned: true,
+        selection: {
+          text: "Selected quote",
+          sectionSlug: "overview",
+          blockId: "b-1",
+          charCount: 14,
+        },
+      });
       const lockedChip = doc.querySelector('[data-testid="ask-chip-section"]');
       assert.equal(lockedChip.textContent, "Section: Overview · Locked");
       assert.equal(
@@ -996,6 +1071,7 @@ test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section 
       assert.equal(offChip.getAttribute("aria-pressed"), "true");
     } finally {
       await linux.unmount();
+      globalThis.ResizeObserver = origResizeObserver;
     }
 
     // 2. Mac platform: Cmd+Enter (⌘↵) sends; Ctrl+Enter does not.

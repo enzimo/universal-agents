@@ -16,8 +16,34 @@ import {
 
 export const ASK_HIGHLIGHT_NAME = "askctx";
 const ACTIVE_SECTION_OFFSET_PX = 140;
+const SCROLL_BOTTOM_EPSILON_PX = 4;
 const MIN_QUOTE_FALLBACK_CHARS = 12;
 const DEFAULT_VIEWPORT_HEIGHT_PX = 800;
+
+/**
+ * Returns true when a scrollable container (window or inner scroll box) has
+ * actually scrolled (`scrollTop > 0` and `scrollHeight > clientHeight`) and
+ * sits at or within `epsilonPx` of its bottom edge. Non-scrollable pages stay
+ * false so the top section remains active on initial load.
+ */
+export function isScrolledToBottom({
+  scrollTop = 0,
+  clientHeight = 0,
+  scrollHeight = 0,
+  epsilonPx = SCROLL_BOTTOM_EPSILON_PX,
+} = {}) {
+  const top = Number(scrollTop);
+  const height = Number(clientHeight);
+  const total = Number(scrollHeight);
+  const eps = Math.max(0, Number(epsilonPx) || 0);
+  if (!Number.isFinite(top) || !Number.isFinite(height) || !Number.isFinite(total)) {
+    return false;
+  }
+  if (height <= 0 || total <= height || top <= 0) {
+    return false;
+  }
+  return top + height >= total - eps;
+}
 
 /**
  * Intersects a container element's viewport-relative bounding rect with the
@@ -66,6 +92,7 @@ export function computeActiveSection({
   pinnedSlug = "",
   selectionSectionSlug = "",
   offsetPx = ACTIVE_SECTION_OFFSET_PX,
+  atScrollBottom = false,
 } = {}) {
   const knownSlugs = new Set();
   for (const sec of sections) {
@@ -84,8 +111,11 @@ export function computeActiveSection({
   }
 
   if (sectionElements.length > 0 && containerRect) {
-    const threshold = Number(containerRect.top || 0) + offsetPx;
+    const topBound = Number(containerRect.top || 0);
+    const bottomBound = Number(containerRect.bottom || 0);
+    const threshold = topBound + offsetPx;
     let active = sectionElements[0]?.getAttribute?.("data-kb-section") || "";
+    let lastInViewport = "";
     for (const el of sectionElements) {
       const slug = el?.getAttribute?.("data-kb-section") || "";
       if (!slug || typeof el.getBoundingClientRect !== "function") continue;
@@ -93,7 +123,11 @@ export function computeActiveSection({
       if (rect.top <= threshold) {
         active = slug;
       }
+      if (atScrollBottom && rect.top >= topBound && rect.top < bottomBound) {
+        lastInViewport = slug;
+      }
     }
+    if (atScrollBottom && lastInViewport) return lastInViewport;
     if (active) return active;
   }
 
