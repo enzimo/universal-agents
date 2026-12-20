@@ -76,6 +76,7 @@ from storage.worker_handback_repository import (
     HANDBACK_STATUS_REDISPATCHED,
     WorkerHandbackRepository,
 )
+from tests.cedar_test_support import require_cedar_binary
 
 TEAM_ID = "team_retention"
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
@@ -263,7 +264,7 @@ def test_access_service_skips_db_write_for_allowed_decisions_while_keeping_logs_
     instance_root = tmp_path / "instance"
     (instance_root / "control" / "access" / "tools").mkdir(parents=True)
     catalog = load_catalog(instance_root)
-    binary = Path(__file__).resolve().parents[1] / "target" / "debug" / "ua-cedar-authorizer"
+    binary = require_cedar_binary()
     cedar = CedarAccessClient(binary=str(binary))
     try:
         # Seed active grants so the agent+person call is ALLOWED for read, DENIED for write.

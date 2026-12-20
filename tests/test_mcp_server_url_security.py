@@ -34,6 +34,7 @@ from mcp_control.broker_config import BrokerMCPConfig
 from secure_tool_broker.mcp_runtime import BrokerMCPRuntime, _materialize_operator_environment
 from tests.broker_access_support import open_gate
 from tests.change_approval_support import change_agent, use_signed_contexts
+from tests.cedar_test_support import require_cedar_binary
 
 
 TEAM = "team_mcp_url_security"
@@ -666,8 +667,7 @@ def test_mcp_approval_paths_refuse_legacy_pending_record_with_dollar_endpoint(
 
     # 3. ProposalCompiler.compile refuses with ProposalRefused (not bare ValueError),
     #    and ProposalApplier.apply / _install_servers refuse with HandDownRefused.
-    if not CEDAR_BINARY.is_file():
-        pytest.skip("build ua-cedar-authorizer first (cargo build)")
+    require_cedar_binary()
     catalogs = CatalogSource(config.instance_root_path)
     repo = AccessRepository(config.manager_storage_settings)
     cedar = CedarAccessClient(binary=str(CEDAR_BINARY))

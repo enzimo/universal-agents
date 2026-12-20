@@ -78,9 +78,10 @@ from tests.broker_access_support import (
 from tests.scheduled_run_support import bind_test_scheduler
 from tests.test_internal_improvement_runtime import _Manager
 from custom_agents.agent_runtime_state import AgentStoreRegistry
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
+BINARY = CEDAR_BINARY
 TEAM = _Manager.team_id
 FIRST_USER = "user_123"  # the maintenance schedule's owner (_Manager's bootstrap user)
 MAINTENANCE_ID = internal_improvement_schedule_id(TEAM)
@@ -94,7 +95,7 @@ def decide_for(agent, function, arguments):
         return decide_call(agent, function, arguments)
 
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 
 class _Identity:

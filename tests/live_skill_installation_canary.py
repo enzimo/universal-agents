@@ -60,8 +60,9 @@ from custom_messages.contracts.access_v2 import (
 )
 from tests.broker_access_support import use_broker_authority_verifier
 from tests.change_approval_support import ToolCall, change_agent, decide, owner, run_apply_change, stored_request
+from tests.cedar_test_support import CEDAR_BINARY
 
-DEFAULT_BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
+DEFAULT_BINARY = CEDAR_BINARY
 DEFAULT_SCANNER = Path("skillspector")
 DEFAULT_REPOSITORY = "https://github.com/openai/skills"
 DEFAULT_SKILL_PATH = "skills/.curated/define-goal"

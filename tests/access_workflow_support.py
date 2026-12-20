@@ -50,15 +50,15 @@ from tests.broker_access_support import (
 )
 from tests.task_work_support import bind_task, set_agent_ref
 from tests.tool_result_support import tool_json
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
+BINARY = CEDAR_BINARY
 TEAM = "team-1"
 OWNER = PersonPrincipal("user-1", TEAM, ("owner",))
 LEAD_TYPE = "TeamArchitect"
 WORKER_TYPE = "WebResearchAgent"
 
-needs_cedar = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
 
 
 def storage_settings(tmp_path: Path) -> Any:

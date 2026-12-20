@@ -60,9 +60,9 @@ from storage.execution_control_repository import (
     ExecutionControlRepository,
     create_execution_control_repository,
 )
+from tests.cedar_test_support import CEDAR_BINARY
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CEDAR_BINARY = REPO_ROOT / "target" / "debug" / "ua-cedar-authorizer"
 
 
 def _sample_ed25519_key(seed: str = "gateway-test-host") -> tuple[str, str, str]:

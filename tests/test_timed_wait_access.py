@@ -68,18 +68,15 @@ from tests.broker_access_support import (
     use_scheduler_key,
 )
 from tests.task_work_support import bind_task
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
+BINARY = CEDAR_BINARY
 TEAM = "team-timed-wait"
 OWNER = PersonPrincipal("usr_owner", TEAM, ("owner", "admin"))
 MEMBER = PersonPrincipal("usr_member", TEAM, ("member",))
 BASE_TIME = datetime(2026, 11, 26, 12, 0, 0, tzinfo=timezone.utc)
 
-needs_cedar = pytest.mark.skipif(
-    not BINARY.is_file(),
-    reason="build ua-cedar-authorizer first (cargo build)",
-)
 
 
 @pytest.fixture

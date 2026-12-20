@@ -42,9 +42,10 @@ from custom_messages.contracts.access_v2 import (
 )
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
+BINARY = CEDAR_BINARY
 TEAM = "team-1"
 LEAD = "TeamArchitect"
 OWNER = PersonPrincipal("owner-1", TEAM, ("owner",))
@@ -56,7 +57,7 @@ PUBLISHING = TargetRefV1(kind=TargetKind.TOOL, id="fn:publishing")
 # A tool members do not hold by default (not in the standard set).
 X_POSTS = TargetRefV1(kind=TargetKind.TOOL, id="cli:x")
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 
 @dataclass

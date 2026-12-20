@@ -29,10 +29,11 @@ from runtime_settings.tool_presentation_contract import TOOL_PRESENTATION_INDEX,
 from tests.task_work_support import set_agent_ref
 from tests.test_access_request_tools import TEAM, make_agent, owner_service
 from tests.test_call_tool import ScriptedStepsModel
-from tests.test_tool_loading import BINARY, CATALOG, OBJECTIVES, cap, lead_agent, model_view, next_model_call, use
+from tests.test_tool_loading import CATALOG, OBJECTIVES, cap, lead_agent, model_view, next_model_call, use
 from tests.test_tool_loading import storage as loading_storage
+from tests.cedar_test_support import needs_cedar
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 storage = loading_storage
 HEARTBEAT = "fn:heartbeat"

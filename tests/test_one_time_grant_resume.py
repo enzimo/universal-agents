@@ -67,9 +67,10 @@ from tests.broker_access_support import (
     signed_task_token,
     use_broker_authority_verifier,
 )
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
+BINARY = CEDAR_BINARY
 TEAM = "team-1"
 OWNER = PersonPrincipal("user-1", TEAM, ("owner",))
 MEMBER = PersonPrincipal("user-2", TEAM, ("member",))
@@ -83,7 +84,7 @@ TOOL_IDS = {
     "open_execution_ssh_session": "fn:execution_control",
 }
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 # What each scripted tool did, in order: "<function>:<toolUseId>:<step>".
 RAN: list[str] = []

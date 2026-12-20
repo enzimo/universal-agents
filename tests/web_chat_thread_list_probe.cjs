@@ -115,7 +115,10 @@ function inView(page) {
 (async () => {
   const [baseUrl, shots = "."] = process.argv.slice(2);
   const checked = [];
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({
+    headless: true,
+    ignoreDefaultArgs: ["--hide-scrollbars"],
+  });
   try {
     // A1: the app fills the window with ~6 px gaps; at least 8 two-line rows
     // and the Snoozed and Dismissed headers in view without scrolling.

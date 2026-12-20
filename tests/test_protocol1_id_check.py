@@ -306,7 +306,10 @@ def test_a_postgresql_store_that_cannot_be_reached_is_refused_without_its_passwo
     """SEC-1 of pull request 152's review: libpq repeats the unreadable part of a connection string."""
 
     with pytest.raises(Protocol1IdCheckFailed) as refused:
-        stored_agent_ids_over_cap(_postgres(f"postgresql://ua:{password}@127.0.0.1:1/team"), TEAM)
+        stored_agent_ids_over_cap(
+            _postgres(f"postgresql://ua:{password}@127.0.0.1:1/team?connect_timeout=2"),
+            TEAM,
+        )
 
     assert password not in str(refused.value) and (password in str(refused.value.__cause__)) == repeated
     assert str(refused.value).endswith(

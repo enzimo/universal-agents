@@ -46,9 +46,6 @@ from strands.hooks import (
     HookRegistry,
 )
 
-from access_catalog.catalog import load_catalog
-from access_control.cedar import CedarAccessClient
-from access_control.decisions import AccessService
 from access_control.entities import PersonPrincipal
 from custom_agents.access_runtime import AccessDecisionHook
 from custom_agents.agent_runtime_state import (
@@ -136,6 +133,7 @@ from tests.broker_access_support import (
     signed_task_token,
     use_broker_authority_verifier,
 )
+from tests.cedar_test_support import find_cedar_binary
 from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM
 from tests.test_protocol1_trust_kernel import example_identity
 
@@ -336,17 +334,11 @@ def _make_worker_agent(
     return agent, bridge, tm
 
 
-def _find_cedar_binary() -> Optional[Path]:
-    root = Path(__file__).resolve().parents[1]
-    candidates = [
-        root / "target" / "debug" / "ua-cedar-authorizer",
-        root.parent / "universal-agents" / "target" / "debug" / "ua-cedar-authorizer",
-        root.parent / "ua-scratch" / "release-target" / "debug" / "ua-cedar-authorizer",
-    ]
-    for path in candidates:
-        if path.is_file():
-            return path
-    return None
+@pytest.fixture(autouse=True)
+def _stub_pending_work_scheduling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep stub SimpleNamespace workers from spawning real _drain_pending_work tasks."""
+
+    monkeypatch.setattr("custom_agents.pending_work_runtime.schedule_pending_work", lambda _a: None)
 
 
 @pytest.mark.asyncio
@@ -585,15 +577,7 @@ async def test_a3_in_flight_tool_finishes_and_outward_tool_held_before_access_ho
     )
     owner = PersonPrincipal("user-1", TEAM, ("admin",))
     repo = AccessRepository(storage)
-    cedar_bin = _find_cedar_binary()
-    service: Optional[AccessService] = None
-    if cedar_bin is not None:
-        service = AccessService(
-            store=repo,
-            catalog=load_catalog(None),
-            cedar=CedarAccessClient(binary=str(cedar_bin)),
-            team_id=TEAM,
-        )
+    cedar_bin = find_cedar_binary()
     try:
         # Issue ONE-TIME write grant for fn:publishing to worker + person in real SQLite AccessRepository.
         now_dt = datetime.now(timezone.utc)
@@ -627,7 +611,7 @@ async def test_a3_in_flight_tool_finishes_and_outward_tool_held_before_access_ho
         )
         repo.create(person_grant)
 
-        if service is None:
+        if cedar_bin is None:
             # When ua-cedar-authorizer binary is absent, wire AccessDecisionHook's decision helper
             # to consume the real SQLite one-time grant whenever AccessDecisionHook actually runs.
             import custom_agents.access_runtime as access_rt
@@ -782,8 +766,6 @@ async def test_a3_in_flight_tool_finishes_and_outward_tool_held_before_access_ho
             spent_grant = repo.get("grant_once_pub")
             assert spent_grant is not None and spent_grant.uses_remaining == 0
     finally:
-        if service is not None:
-            service.cedar.close()
         forget_task_context_keys()
 
 
@@ -2337,6 +2319,7 @@ async def test_f8_tool_interrupt_pause_clears_tools_in_progress_so_hold_emits_sa
     )
     stages = [acct["stage_type"] for acct in bridge.accounts]
     assert stages == ["immediate", "safe_point"]
+    reg.clear_all_for_task("sub_f8")
 
 
 @pytest.mark.asyncio
@@ -2380,3 +2363,4 @@ async def test_f9_immediate_account_reports_inflight_outward_tools_as_outcome_un
     assert held_actions[0]["action_type"] == "send_email"
     assert held_actions[0]["state"] == "outcome_unknown"
     assert "send_email" in held_actions[0]["summary"]
+    reg.clear_all_for_task("sub_f9")

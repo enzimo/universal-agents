@@ -25,6 +25,7 @@ from tests.broker_access_support import (
     use_broker_authority_verifier,
 )
 from tests.task_work_support import set_agent_ref
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 TEAM = "team-download-links"
 
@@ -267,13 +268,9 @@ def test_refuses_host_data_folders_skill_folders_and_other_persons_folder(
     assert other_result["reason_code"] == PERSON_WORKSPACE_DENIED
 
 
-CEDAR_BINARY = Path(__file__).resolve().parents[1] / "target" / "debug" / "ua-cedar-authorizer"
 
 
-@pytest.mark.skipif(
-    not CEDAR_BINARY.is_file(),
-    reason="build ua-cedar-authorizer first (cargo build)",
-)
+@needs_cedar
 def test_workspace_file_link_enforces_real_cedar_folder_authorization(
     layout: InstanceLayout,
 ) -> None:

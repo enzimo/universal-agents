@@ -80,13 +80,13 @@ from tests.broker_access_support import (
     use_broker_authority_verifier,
 )
 from tests.task_work_support import bind_task, set_agent_ref
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
+BINARY = CEDAR_BINARY
 CATALOG = load_catalog(None)
 TEAM = "team-1"
 OWNER = PersonPrincipal("user-1", TEAM, ("owner",))
-needs_cedar = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
 
 
 class ScriptedStepsModel(Model):
@@ -1212,7 +1212,7 @@ def _calculator_through_call_tool(ua: Any, *, drop_call_tool: bool = False, regi
     return step["cid"], seen
 
 
-@pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+@needs_cedar
 def test_f1_an_operation_block_on_call_tool_refuses_it_before_the_target_runs(storage: Any) -> None:
     _block(storage, TargetRefV1(kind=TargetKind.OPERATION, id="fn:tool_loading#call_tool"))
     ua = _make_ua_agent(storage, agent_type="TeamArchitect", lead=True, mode=TOOL_PRESENTATION_INDEX)
@@ -1224,7 +1224,7 @@ def test_f1_an_operation_block_on_call_tool_refuses_it_before_the_target_runs(st
     assert seen == [f"{CALL_TOOL_NAME}:True"], "never rewritten to calculator"
 
 
-@pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+@needs_cedar
 @pytest.mark.parametrize("drop_call_tool", [False, True])
 def test_f1_a_block_on_all_of_tool_loading_stops_call_tool(storage: Any, drop_call_tool: bool) -> None:
     _block(storage, TargetRefV1(kind=TargetKind.TOOL, id="fn:tool_loading"))

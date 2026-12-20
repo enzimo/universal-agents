@@ -643,7 +643,10 @@ async function runTranscriptAndBrokerChecks(browser, baseUrl, shots) {
 async function main() {
   const [baseUrl, shots = ""] = process.argv.slice(2);
   assert.ok(baseUrl, "usage: node web_chat_transcript_window_probe.cjs <base url> [shots dir]");
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({
+    headless: true,
+    ignoreDefaultArgs: ["--hide-scrollbars"],
+  });
   try {
     const report = await runTranscriptAndBrokerChecks(browser, baseUrl, shots);
     console.log(JSON.stringify(report));

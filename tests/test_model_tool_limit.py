@@ -28,6 +28,7 @@ from custom_tools.runtime_context import current_task_work
 from tests.task_work_support import set_agent_ref
 from tests.test_runtime_settings_tools import _apply_settings_change, _fake_agent, _overrides_path, _write_config
 from tests.test_runtime_settings_tools import _signed_task_contexts  # noqa: F401 - the gateway's signing keys
+from tests.cedar_test_support import require_cedar_binary
 
 PATH = "model.max_tools_per_request"
 
@@ -137,10 +138,9 @@ def test_with_authorization_on_only_an_administrator_approves_the_raise(lead) ->
     from custom_messages.contracts.access_v2 import AccessReviewChoice
     from custom_tools.providers.changes import apply_change
     from custom_tools.runtime_context import _agent_ctx
-    from tests.test_runtime_settings_tools import CEDAR_BINARY, _authorization_on, _PausingToolCall
+    from tests.test_runtime_settings_tools import _authorization_on, _PausingToolCall
 
-    if not CEDAR_BINARY.is_file():
-        pytest.skip("build ua-cedar-authorizer first (cargo build)")
+    require_cedar_binary()
     agent, _config_path = lead
     _authorization_on(agent)
     call = _PausingToolCall()

@@ -79,6 +79,7 @@ from tests.shared_work_support import (
     seed_custody_task,
     sqlite_settings as _settings,
 )
+from tests.cedar_test_support import require_cedar_binary
 
 TEAM = "team_sw_cp4"
 ALICE = "person_alice"
@@ -770,7 +771,7 @@ def test_cp4_check_access_first_and_real_cedar_folder_and_private_record_denials
     instance_root = tmp_path / "instance"
     (instance_root / "control" / "access" / "tools").mkdir(parents=True)
     catalog = load_catalog(instance_root)
-    binary = Path(__file__).resolve().parents[1] / "target" / "debug" / "ua-cedar-authorizer"
+    binary = require_cedar_binary()
     cedar = CedarAccessClient(binary=str(binary))
     try:
         access_service = AccessService(store=access_repo, catalog=catalog, cedar=cedar, team_id=TEAM, clock=lambda: NOW)
@@ -1308,7 +1309,7 @@ def test_cp5_extend_checks_live_access_and_release_handles_expired_claim(tmp_pat
     instance_root = tmp_path / "inst_ext"
     (instance_root / "control" / "access" / "tools").mkdir(parents=True)
     catalog = load_catalog(instance_root)
-    binary = Path(__file__).resolve().parents[1] / "target" / "debug" / "ua-cedar-authorizer"
+    binary = require_cedar_binary()
     cedar = CedarAccessClient(binary=str(binary))
     try:
         access_svc = AccessService(store=access_repo, catalog=catalog, cedar=cedar, team_id=TEAM, clock=lambda: NOW)
@@ -3996,9 +3997,7 @@ async def test_c75_f8_startup_custody_sweeps_and_real_cedar_f12_hand_on(tmp_path
 
     # 5. Real-Cedar F12 test: TeamLead holds an automatic delegable data/finance grant for Alice;
     #    delegated worker's shared_work.check passes without persisting grants, while job-run worker is refused!
-    cedar_bin = Path(__file__).resolve().parents[1] / "target" / "debug" / "ua-cedar-authorizer"
-    if not cedar_bin.is_file():
-        pytest.skip("build ua-cedar-authorizer first (cargo build)")
+    cedar_bin = require_cedar_binary()
     access_repo = AccessRepository(st)
     access_repo.record_person(
         TeamPersonV1(

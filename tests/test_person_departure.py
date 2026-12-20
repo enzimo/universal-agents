@@ -138,9 +138,10 @@ from tests.broker_access_support import (
     use_broker_authority_verifier,
 )
 from custom_messages.wire.kinds import PROTOCOL
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
+BINARY = CEDAR_BINARY
 TEAM = "team_departure"
 LEAD = "TeamArchitect"
 OLIVE, OTTO, ADAM, MIA = "olive", "otto", "adam", "mia"
@@ -151,7 +152,7 @@ ROLES = {OLIVE: "owner", OTTO: "owner", ADAM: "admin", MIA: "member"}
 # hold look expired once its seven days had passed on the calendar.
 START = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 
 class _Clock:
