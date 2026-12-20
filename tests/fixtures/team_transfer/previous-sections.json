@@ -51,6 +51,7 @@
           "link_id": "link_exa_team",
           "owner_id": "team_a",
           "owner_kind": "team",
+          "purpose": "account",
           "revoked_at_utc": null,
           "revoked_by": null,
           "schema_version": 1,
@@ -100,7 +101,7 @@
         "record_id": "model_keys"
       }
     ],
-    "schema_version": 3,
+    "schema_version": 6,
     "section": "access"
   },
   "broker_credentials": {
@@ -133,7 +134,7 @@
         "value": "fixture-github-token"
       }
     ],
-    "schema_version": 2,
+    "schema_version": 3,
     "section": "broker_credentials"
   },
   "control": {
@@ -588,15 +589,32 @@
         "kind": "schedule",
         "record_id": "sched_previous",
         "schedule": {
-          "markdown": "# Schedule review\n\nEdit the YAML block below. It controls the imported schedule. IDs, owner,\ndelivery route, and system-management provenance must stay unchanged.\nRecurring schedules compute their next run at import and skip missed runs.\n\nThe remaining run count is preserved unless you change repeat_count;\na changed repeat_count becomes the new number of remaining runs.\n\n```yaml\nschedule_id: sched_previous\nmessage_class: ScheduledMessage\nschedule_name: sched_previous\nmanagement_class: user\nsystem_schedule_kind: null\nobjective_id: null\nclaim_team_id: team_a\nclaim_named_agent_type: TeamArchitect\nclaim_agent_id: null\ninstall_mode: replace\npayload:\n  message_class: Task\n  task_id: task_id_193448e5aa7f\n  parent_task_id: null\n  task_state: []\n  task_type: request\n  problem_statement: Run sched_previous\n  errors: null\n  task_plan: null\n  execution_digest: null\n  execution_history: []\n  attachments: []\n  thoughts_info: null\n  answer: null\n  failure: null\npayload_header: null\npayload_meta:\n  message_class: MessageMeta\n  from_agent_name: null\n  to_agent_name: null\n  to_named_agent_type: null\n  requester_type: null\n  is_response_requested: false\n  msg_correlation_id: null\n  conversation_id: null\n  followup_to_task_id: null\n  objective_id: null\n  objective_work_session_id: null\n  request_timezone: null\n  gateway_context:\n    message_class: GatewayContext\n    gateway_instance_name: alpha\n    session_key: sess_ana\n    channel_name: telegram\n    user_id: tg-42\n    canonical_user_id: usr_ana\n    chat_id: '42'\n    thread_id: null\n    delivery_mode: proactive\n    scheduled_job_id: null\n    schedule_owner_agent_id: null\n    heartbeat_source_id: null\n    original_message_id: null\n    task_context: null\n    schedule_run: null\n  manager_escalation: null\n  redispatch_notice: null\ninterval_ms: 3600000\ncron_expression: null\ncron_timezone: null\nrepeat_count: null\nnext_fire_at: '2020-01-01T00:00:00+00:00'\npaused_until: null\nexpires_at_utc: null\nschedule_memory: null\ncreated_at: '2026-10-12T15:55:19.599672+00:00'\nenabled: true\n```\n",
+          "markdown": "# Schedule review\n\nEdit the YAML block below. It controls the imported schedule. IDs, owner,\ndelivery route, and system-management provenance must stay unchanged.\nRecurring schedules compute their next run at import and skip missed runs.\n\nThe remaining run count is preserved unless you change repeat_count;\na changed repeat_count becomes the new number of remaining runs.\n\n```yaml\nschedule_id: sched_previous\nmessage_class: ScheduledMessage\nschedule_name: sched_previous\nmanagement_class: user\nsystem_schedule_kind: null\nobjective_id: null\nclaim_team_id: team_a\nclaim_named_agent_type: TeamArchitect\nclaim_agent_id: null\ninstall_mode: replace\npayload:\n  message_class: Task\n  task_id: task_id_193448e5aa7f\n  parent_task_id: null\n  task_state: []\n  task_type: request\n  problem_statement: Run sched_previous\n  errors: null\n  task_plan: null\n  execution_digest: null\n  execution_history: []\n  attachments: []\n  thoughts_info: null\n  answer: null\n  failure: null\npayload_header: null\npayload_meta:\n  message_class: MessageMeta\n  from_agent_name: null\n  to_agent_name: null\n  to_named_agent_type: null\n  requester_type: null\n  is_response_requested: false\n  msg_correlation_id: null\n  conversation_id: null\n  followup_to_task_id: null\n  objective_id: null\n  objective_work_session_id: null\n  request_timezone: null\n  gateway_context:\n    message_class: GatewayContext\n    gateway_instance_name: alpha\n    canonical_user_id: usr_ana\n    delivery_mode: proactive\n    scheduled_job_id: null\n    schedule_owner_agent_id: null\n    heartbeat_source_id: null\n    original_message_id: null\n    task_context: null\n    schedule_run: null\n  manager_escalation: null\n  redispatch_notice: null\ninterval_ms: 3600000\ncron_expression: null\ncron_timezone: null\nrepeat_count: null\nnext_fire_at: '2020-01-01T00:00:00+00:00'\npaused_until: null\nexpires_at_utc: null\nschedule_memory: null\ncreated_at: '2026-10-12T15:55:19.599672+00:00'\nenabled: true\n```",
           "owner_vouched": false,
           "remaining_count": null
         },
         "session": null,
         "target": null
+      },
+      {
+        "document": null,
+        "execution": null,
+        "heartbeat_item": null,
+        "heartbeat_source": null,
+        "kind": "scheduled_target",
+        "kind_default": null,
+        "record_id": "sched_previous",
+        "schedule": null,
+        "session": null,
+        "target": {
+          "conversation_id": null,
+          "owner_person_id": "usr_ana",
+          "schedule_id": "sched_previous",
+          "session_key": "sess_ana"
+        }
       }
     ],
-    "schema_version": 3,
+    "schema_version": 11,
     "section": "schedules"
   },
   "settings": {
@@ -609,7 +627,7 @@
         "value": false
       }
     ],
-    "schema_version": 5,
+    "schema_version": 30,
     "section": "settings"
   }
 }
