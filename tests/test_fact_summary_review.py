@@ -19,7 +19,6 @@ from custom_agents.agent_runtime_state import (
     AgentWorkerPoolState,
 )
 from custom_agents.context_engine.native_history import (
-    NativeHistoryConfig,
     NativeHistoryProjector,
 )
 from custom_agents.conversation_compaction.base import ConversationCompactionConfig
@@ -1291,11 +1290,12 @@ def test_memory_review_turns_are_excluded_from_compaction_epochs_and_history_too
         "user_turn_5",
     ]
 
-    # 2. NativeHistoryProjector keeps all 4 recent real turns (none displaced by review turns).
-    projected = NativeHistoryProjector(
-        config=NativeHistoryConfig(max_turns_to_load=4)
-    ).project(store=store, conversation_id=conv_id, available_tokens=20_000)
+    # 2. NativeHistoryProjector keeps all 5 real turns (none displaced by review turns).
+    projected = NativeHistoryProjector().project(
+        store=store, conversation_id=conv_id, available_tokens=20_000
+    )
     assert projected.metadata["selected_task_ids"] == [
+        "user_turn_1",
         "user_turn_2",
         "user_turn_3",
         "user_turn_4",

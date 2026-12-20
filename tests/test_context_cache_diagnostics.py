@@ -1935,3 +1935,412 @@ async def test_native_history_and_layer2_system_delivery_achieve_zero_prefix_div
     assert captured_calls[0]["messages"][0]["content"][0] == captured_calls[1]["messages"][0]["content"][0]
     assert captured_calls[1]["messages"][:2] == captured_calls[2]["messages"][:2]
     assert captured_calls[1]["messages"][2]["content"][0] == captured_calls[2]["messages"][2]["content"][0]
+
+
+@pytest.mark.asyncio
+async def test_real_engine_and_executor_tool_call_guidance_and_resume_keep_layer2_and_zero_divergence(
+    tmp_path: Path,
+) -> None:
+    """Real DefaultContextEngine + LLMTurnExecutor across a tool-calling turn, Turn 2, late guidance, and paused resume keep [Layer 1, Layer 2] on every call and diverged_at='none'."""
+    from datetime import datetime, timezone
+    from strands import Agent, tool
+    from custom_agents.agent_runtime_state import (
+        AgentPendingWorkState,
+        AgentProtocol1Collaborators,
+        AgentRuntimeHousekeepingState,
+        AgentStrandsRuntimeState,
+        AgentTurnExecutionState,
+        AgentWorkerPoolState,
+    )
+    from custom_agents.context_cache_diagnostics import (
+        PrefixSnapshot,
+        is_prompt_cache_middleware_registered,
+        register_prompt_cache_middleware,
+        summarize_prompt_cache_checks,
+        tracker_for_agent,
+    )
+    from custom_agents.conversation_store import ConversationStore
+    from custom_agents.prompt_caching import PROMPT_CACHE_DYNAMIC_TRAILING_BLOCKS_KEY
+    from custom_agents.sdk.strands.turn import LLMTurnExecutor
+    from custom_agents.sdk.strands.turn_tool_stop import invoke_with_tool_stop
+    from custom_tools.runtime_context import task_work
+    from tests.task_work_support import strands_parts
+    from custom_agents.task_steering_runtime import (
+        StrandsInterruptedTurnSession,
+        _call_until_guidance_read,
+    )
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
+    from custom_agents.task_manager import TaskManager
+    from custom_tools.tool_stop import ToolStop
+
+    @tool
+    def lookup_metric(name: str) -> str:
+        """Return a deterministic metric string for testing."""
+        return f"metric:{name}=42"
+
+    @tool(context=True)
+    def pause_for_approval(tool_context: Any) -> str:
+        """Pause turn once for approval before completing."""
+        tool_context.interrupt("approval", reason="approve")
+        return "approved"
+
+    captured_calls: list[dict[str, Any]] = []
+    scripted_phase = {"mode": "turn1_call1"}
+
+    class _ScriptedToolModel:
+        stateful = False
+
+        def __init__(self) -> None:
+            self.config = {"model_id": "claude-sonnet-4-6"}
+
+        def get_config(self) -> dict[str, Any]:
+            return dict(self.config)
+
+        async def stream(
+            self,
+            messages,
+            tool_specs=None,
+            system_prompt=None,
+            *,
+            system_prompt_content=None,
+            **kwargs,
+        ):
+            captured_calls.append(
+                {
+                    "mode": scripted_phase["mode"],
+                    "system_prompt_content": system_prompt_content,
+                    "messages": [dict(m) for m in messages],
+                    "dynamic_trailing_blocks": kwargs.get("dynamic_trailing_blocks"),
+                }
+            )
+            mode = scripted_phase["mode"]
+            if mode == "turn1_call1":
+                scripted_phase["mode"] = "turn1_call2"
+                yield {"messageStart": {"role": "assistant"}}
+                yield {
+                    "contentBlockStart": {
+                        "start": {"toolUse": {"name": "lookup_metric", "toolUseId": "tu_1"}}
+                    }
+                }
+                yield {"contentBlockDelta": {"delta": {"toolUse": {"input": '{"name": "latency"}'}}}}
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "tool_use"}}
+                return
+            if mode == "pause_trigger":
+                scripted_phase["mode"] = "paused_resume"
+                yield {"messageStart": {"role": "assistant"}}
+                yield {
+                    "contentBlockStart": {
+                        "start": {"toolUse": {"name": "pause_for_approval", "toolUseId": "tu_pause_1"}}
+                    }
+                }
+                yield {"contentBlockDelta": {"delta": {"toolUse": {"input": "{}"}}}}
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "tool_use"}}
+                return
+            yield {"messageStart": {"role": "assistant"}}
+            yield {"contentBlockDelta": {"delta": {"text": f"Final reply for {mode}."}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "end_turn"}}
+
+    sdk_agent = Agent(
+        model=_ScriptedToolModel(),
+        system_prompt="Layer 1 Static Identity",
+        tools=[lookup_metric, pause_for_approval],
+        callback_handler=None,
+    )
+    ua_agent = SimpleNamespace(
+        id="lead_1",
+        team_id="team_1",
+        named_agent_type="TeamArchitect",
+        is_team_lead=True,
+        model_provider="anthropic",
+        model_id="claude-sonnet-4-6",
+        litellm_api_mode="chat_completions",
+        reasoning_effort=None,
+        prompt_caching={"enabled": True},
+        strands_runtime=SimpleNamespace(strands_agent=sdk_agent),
+    )
+    tracker = tracker_for_agent(ua_agent)
+    assert register_prompt_cache_middleware(
+        sdk_agent,
+        agent=ua_agent,
+        tracker=tracker,
+        scope_secret=b"test-scope-secret-32-bytes-c47!!",
+        required=True,
+    ) is True
+    assert is_prompt_cache_middleware_registered(sdk_agent) is True
+
+    store = ConversationStore(db_path=str(tmp_path / "conv_c47.db"), artifacts_dir=tmp_path / "artifacts")
+    conv_id = "conv_c47"
+    store.ensure_thread(
+        conversation_id=conv_id,
+        team_id="team_1",
+        owner_canonical_user_id="usr_alice",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        owner_named_agent_type="TeamArchitect",
+        requester_name="Alice",
+        requester_id="usr_alice",
+        root_task_id="t1",
+    )
+
+    time_label = {"value": "Request Time Context:\n- 2026-12-19T10:00:00Z"}
+    engine = DefaultContextEngine(
+        agent_id="lead_1",
+        named_agent_type="TeamArchitect",
+        team_id="team_1",
+        system_prompt="Layer 1 Static Identity",
+        logger=logging.getLogger("test.c47.engine"),
+        model=_ApproxCountingModel(),
+        task_manager=_DummyTaskManager(),
+        conversation_store=store,
+        conversation_compactor=None,
+        context_window_tokens=16_000,
+        reserved_output_tokens=1_000,
+        adapters=ContextEngineAdapters(
+            build_team_routing_prompt_context=lambda: "Route coding tasks to engineer.",
+            build_person_role_context=lambda _meta: "Role: administrator.",
+            build_request_time_context=lambda _meta: time_label["value"],
+            build_request_conversation_context=lambda _meta, _text: "",
+            verified_person_of=lambda _meta: "usr_alice",
+        ),
+    )
+
+    executor = LLMTurnExecutor.__new__(LLMTurnExecutor)
+    executor.read_settings = lambda: SimpleNamespace(
+        id="lead_1",
+        supports_image_input=False,
+        model_provider="anthropic",
+        model_id="claude-sonnet-4-6",
+    )
+    executor.logger = logging.getLogger("test.c47.exec")
+    executor.context = lambda: engine
+
+    def _run_turn_input(assembly, task):
+        prompt_input = executor._build_strands_prompt_input(
+            assembly.prompt,
+            task,
+            direct_images=([], []),
+            assembly=assembly,
+            layer2_in_system=True,
+        )
+        trailing = executor._dynamic_trailing_blocks_for_prompt_input(
+            prompt_input,
+            assembly,
+            layer2_in_system=True,
+        )
+        inv_state = {
+            PROMPT_CACHE_DYNAMIC_TRAILING_BLOCKS_KEY: trailing,
+            PROMPT_CACHE_TURN_CONTEXT_KEY: {
+                "team_id": "team_1",
+                "named_agent_type": "TeamArchitect",
+                "is_team_lead": True,
+                "verified_person_id": "usr_alice",
+                "conversation_id": conv_id,
+                "task_id": task.task_id,
+                "provider": "anthropic",
+                "model_id": "claude-sonnet-4-6",
+                "litellm_api_mode": "chat_completions",
+                "stable_prompt": assembly.stable_prompt,
+                "stable_first_block": assembly.current_user_block,
+                "layer2_system_block": assembly.stable_prompt,
+            },
+        }
+        return prompt_input, inv_state
+
+    meta = MessageMeta(
+        from_agent_name="Alice",
+        conversation_id=conv_id,
+        msg_correlation_id="corr_1",
+        requester_type=RequesterType.USER_REQUESTER,
+    )
+    # 1. Turn 1: executes tool call (Call 1) -> toolResult follow-up (Call 2) -> final answer.
+    task1 = Task(task_id="t1", task_type=MessageMetaType.REQUEST, problem_statement="Check latency metric.")
+    assembly1 = engine.assemble(
+        ContextAssemblyRequest(
+            incoming_content=task1,
+            incoming_header=MessageHeader(from_agent_id="gateway"),
+            incoming_meta=meta,
+            identity_meta=meta,
+            execution_task_id="t1",
+            incoming_message_json="{}",
+        )
+    )
+    prompt1, inv1 = _run_turn_input(assembly1, task1)
+    sdk_agent.messages.clear()
+    res1 = await sdk_agent.invoke_async(prompt1, invocation_state=inv1)
+    sum1 = summarize_prompt_cache_checks({"request_state": res1.state})
+    assert sum1["model_calls"] == 2
+    assert sum1["diverged_at"] == ["none", "none"]
+    assert sdk_agent.system_prompt == "Layer 1 Static Identity"
+
+    # Persist Turn 1 completion to SQL so Turn 2 projects native history from SQL.
+    store.append_turn(
+        conversation_id=conv_id,
+        task_id="t1",
+        followup_to_task_id=None,
+        owner_agent_id="lead_1",
+        requester_name="Alice",
+        requester_id="usr_alice",
+        correlation_id="corr_1",
+        problem_text="Check latency metric.",
+        task_status="completed",
+    )
+    store.update_turn_completion(
+        task_id="t1",
+        task_status="completed",
+        final_answer_text="Latency is 42.",
+        turn_summary_text="Checked latency.",
+    )
+
+    # 2. Turn 2 (after Turn 1 used a tool!): must still report diverged_at=['none'].
+    scripted_phase["mode"] = "turn2"
+    time_label["value"] = "Request Time Context:\n- 2026-12-19T10:05:00Z"
+    task2 = Task(task_id="t2", task_type=MessageMetaType.REQUEST, problem_statement="Now compare with baseline.")
+    assembly2 = engine.assemble(
+        ContextAssemblyRequest(
+            incoming_content=task2,
+            incoming_header=MessageHeader(from_agent_id="gateway"),
+            incoming_meta=meta,
+            identity_meta=meta,
+            execution_task_id="t2",
+            incoming_message_json="{}",
+        )
+    )
+    prompt2, inv2 = _run_turn_input(assembly2, task2)
+    sdk_agent.messages.clear()
+    res2 = await sdk_agent.invoke_async(prompt2, invocation_state=inv2)
+    sum2 = summarize_prompt_cache_checks({"request_state": res2.state})
+    assert sum2["diverged_at"] == ["none"], f"Turn 2 after tool call reported false divergence: {sum2}"
+
+    # 3. Late-guidance rerun on Turn 2: fresh prompt with suffix still reports diverged_at=['none'] and keeps Layer 2.
+    scripted_phase["mode"] = "turn2_guidance"
+    assembly2_guided = executor._append_provider_prompt_suffix(
+        assembly2,
+        text="Runtime mid-turn requester steering:\nInclude p99.",
+        name="late_requester_guidance",
+        source="test",
+    )
+    prompt2_g, inv2_g = _run_turn_input(assembly2_guided, task2)
+    sdk_agent.messages.clear()
+    res2_g = await sdk_agent.invoke_async(prompt2_g, invocation_state=inv2_g)
+    sum2_g = summarize_prompt_cache_checks({"request_state": res2_g.state})
+    assert sum2_g["diverged_at"] == ["none"], f"Late guidance diverged: {sum2_g}"
+
+    # 4. Real paused turn + resume via StrandsInterruptedTurnSession / _call_until_guidance_read keeps Layer 2 on pause & resume.
+    scripted_phase["mode"] = "pause_trigger"
+    tm = TaskManager(db_path=str(tmp_path / "tm_c47.db"))
+    now = datetime.now(timezone.utc).isoformat()
+    task3 = Task(task_id="t3", task_type=MessageMetaType.REQUEST, problem_statement="Request approval.")
+    tm.add_task(task3, MessageHeader(from_agent_id="gateway"), meta, owner_person_id="usr_alice")
+    tm.update_main_task_state("t3", ProgressState.IN_PROGRESS, now)
+    info3 = tm.get_task_info("t3")
+    assembly3 = engine.assemble(
+        ContextAssemblyRequest(
+            incoming_content=task3,
+            incoming_header=MessageHeader(from_agent_id="gateway"),
+            incoming_meta=meta,
+            identity_meta=meta,
+            execution_task_id="t3",
+            incoming_message_json="{}",
+        )
+    )
+    prompt3, inv3 = _run_turn_input(assembly3, task3)
+    runtime_agent = SimpleNamespace(
+        id="lead_1",
+        name="Lead",
+        team_id="team_1",
+        paused=True,
+        task_manager=tm,
+        mid_turn_steering={"enabled": True},
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(
+            pending_proactive_task_steering={},
+            processed_task_steering_ids=set(),
+        ),
+        strands_runtime=AgentStrandsRuntimeState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),
+        named_agent_type_queue_map={},
+        logger=logging.getLogger("test.c47.resume"),
+    )
+    sdk_agent.messages.clear()
+    with task_work("t3"):
+        paused_res = await invoke_with_tool_stop(
+            sdk_agent,
+            prompt3,
+            tool_stop=ToolStop(agent_id="lead_1", task_id="t3"),
+            invoke_kwargs={"invocation_state": dict(inv3)},
+            callback_handler=lambda **_: None,
+            logger=runtime_agent.logger,
+        )
+    assert paused_res.stop_reason == "interrupt"
+    session = StrandsInterruptedTurnSession(
+        task_id="t3",
+        strands=strands_parts(sdk_agent),
+        invoke_kwargs={"invocation_state": dict(inv3)},
+        callback_handler=lambda **_: None,
+        full_prompt=assembly3.prompt,
+        msg_content=info3.task,
+        msg_header=info3.header,
+        msg_meta=info3.meta,
+        created_at=now,
+        interrupts=[],
+    )
+    answers = [{"interruptResponse": {"interruptId": it.id, "response": "approved"}} for it in paused_res.interrupts]
+    with task_work("t3"):
+        res_resume = await _call_until_guidance_read(
+            runtime_agent,
+            session,
+            answers,
+            ToolStop(agent_id="lead_1", task_id="t3"),
+        )
+    sum_resume = summarize_prompt_cache_checks({"request_state": res_resume.state})
+    assert sum_resume["diverged_at"] == ["none"], f"Resumed turn diverged: {sum_resume}"
+
+    # Every single model call across Turn 1 (2 calls), Turn 2, Late Guidance, Pause, and Paused Resume
+    # delivered BOTH Layer 1 and Layer 2 in system_prompt_content without mutating sdk_agent.system_prompt.
+    assert len(captured_calls) == 6
+    expected_sys = [
+        {"text": "Layer 1 Static Identity"},
+        {"text": assembly1.stable_prompt},
+    ]
+    for call in captured_calls:
+        assert call["system_prompt_content"] == expected_sys, f"Missing Layer 2 on {call['mode']}"
+    assert sdk_agent.system_prompt == "Layer 1 Static Identity"
+
+    # 5. Strict within-turn check: mutating a cached message on a tool continuation STILL reports diverged_at='messages'.
+    strict_tracker = PrefixDivergenceTracker()
+    s1 = PrefixSnapshot(
+        model_digest="m",
+        tools_digest="t",
+        system_digest="s",
+        message_digests=("msg0_orig",),
+        message_block_digests=(("b0", "b1_orig"),),
+        tool_count=1,
+        message_count=1,
+        cached_last_message_prefix_blocks=1,
+        turn_id="t_strict",
+        is_tool_continuation=False,
+    )
+    s2_mutated = PrefixSnapshot(
+        model_digest="m",
+        tools_digest="t",
+        system_digest="s",
+        message_digests=("msg0_mutated", "a_tool", "u_tool_res"),
+        message_block_digests=(("b0", "b1_mutated"), ("at",), ("ut",)),
+        tool_count=1,
+        message_count=3,
+        cached_last_message_prefix_blocks=None,
+        turn_id="t_strict",
+        is_tool_continuation=True,
+    )
+    assert strict_tracker.record_and_compare("k", s1).diverged_at == "none"
+    strict_div = strict_tracker.record_and_compare("k", s2_mutated)
+    assert strict_div.diverged_at == "messages"
+    assert strict_div.diverged_message_index == 0
+    assert strict_div.diverged_block_index == 1

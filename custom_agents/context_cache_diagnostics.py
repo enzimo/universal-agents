@@ -406,6 +406,8 @@ class PrefixSnapshot:
     tool_count: int
     message_count: int
     cached_last_message_prefix_blocks: Optional[int] = None
+    turn_id: Optional[str] = None
+    is_tool_continuation: bool = False
 
 
 @dataclass(frozen=True)
@@ -444,7 +446,11 @@ class PrefixDivergenceTracker:
     def __init__(self, *, max_scopes: int = _DEFAULT_MAX_TRACKED_SCOPES) -> None:
         self._max_scopes = max(1, int(max_scopes))
         self._lock = threading.Lock()
-        self._snapshots: OrderedDict[str | tuple[str, str], PrefixSnapshot] = OrderedDict()
+        # Maps scope_key -> (last_call_snapshot, turn_base_snapshot).
+        # Within a turn, calls compare strictly against last_call_snapshot; across turns,
+        # the next turn compares against the previous turn's initial turn_base_snapshot
+        # so ephemeral inner-loop tool messages do not trigger false-positive breaks.
+        self._snapshots: OrderedDict[str | tuple[str, str], tuple[PrefixSnapshot, PrefixSnapshot]] = OrderedDict()
 
     def record_and_compare(
         self,
@@ -452,8 +458,38 @@ class PrefixDivergenceTracker:
         snapshot: PrefixSnapshot,
     ) -> PrefixDivergenceResult:
         with self._lock:
-            prior = self._snapshots.get(scope_key)
-            self._snapshots[scope_key] = snapshot
+            prior_pair = self._snapshots.get(scope_key)
+            if prior_pair is None:
+                prior: Optional[PrefixSnapshot] = None
+                allow_cached_prefix_on_last = False
+                self._snapshots[scope_key] = (snapshot, snapshot)
+            else:
+                prior_last, prior_turn_base = prior_pair
+                if snapshot.turn_id is not None and prior_last.turn_id is not None:
+                    if snapshot.turn_id != prior_last.turn_id:
+                        prior = prior_turn_base
+                        allow_cached_prefix_on_last = True
+                        self._snapshots[scope_key] = (snapshot, snapshot)
+                    elif snapshot.is_tool_continuation or len(snapshot.message_digests) > len(prior_last.message_digests):
+                        prior = prior_last
+                        allow_cached_prefix_on_last = False
+                        self._snapshots[scope_key] = (snapshot, prior_turn_base)
+                    else:
+                        prior = prior_turn_base
+                        allow_cached_prefix_on_last = True
+                        self._snapshots[scope_key] = (snapshot, snapshot)
+                elif snapshot.is_tool_continuation:
+                    prior = prior_last
+                    allow_cached_prefix_on_last = False
+                    self._snapshots[scope_key] = (snapshot, prior_turn_base)
+                elif prior_last.is_tool_continuation:
+                    prior = prior_turn_base
+                    allow_cached_prefix_on_last = True
+                    self._snapshots[scope_key] = (snapshot, snapshot)
+                else:
+                    prior = prior_last
+                    allow_cached_prefix_on_last = True
+                    self._snapshots[scope_key] = (snapshot, snapshot)
             self._snapshots.move_to_end(scope_key)
             while len(self._snapshots) > self._max_scopes:
                 self._snapshots.popitem(last=False)
@@ -485,10 +521,11 @@ class PrefixDivergenceTracker:
             if prior.message_digests[msg_idx] != snapshot.message_digests[msg_idx]:
                 prior_blocks = prior.message_block_digests[msg_idx]
                 curr_blocks = snapshot.message_block_digests[msg_idx]
-                # When the prior call explicitly excluded trailing dynamic blocks on its final
-                # message from caching, only the cached prefix blocks must match on the next call.
+                # Across turns (or on fresh turn resets), only the cached prefix blocks of
+                # the prior turn's prompt message must match; within a turn, comparison stays strict.
                 if (
-                    msg_idx == prior_last_idx
+                    allow_cached_prefix_on_last
+                    and msg_idx == prior_last_idx
                     and prior.cached_last_message_prefix_blocks is not None
                     and prior.cached_last_message_prefix_blocks > 0
                 ):
@@ -588,6 +625,19 @@ def _system_prompt_text_for_key(system_prompt: Any) -> str:
     )
 
 
+def _latest_user_is_tool_result(messages: Sequence[Any]) -> bool:
+    for message in reversed(messages):
+        if isinstance(message, Mapping) and message.get("role") == "user":
+            content = message.get("content")
+            if isinstance(content, Sequence):
+                return any(
+                    isinstance(block, Mapping) and "toolResult" in block
+                    for block in content
+                )
+            return False
+    return False
+
+
 def _build_prefix_snapshot(
     *,
     provider: str,
@@ -599,6 +649,7 @@ def _build_prefix_snapshot(
     messages: Sequence[Any],
     invocation_state: dict[str, Any],
     effective_trailing_blocks: int = 0,
+    turn_id: Optional[str] = None,
 ) -> PrefixSnapshot:
     model_digest = short_digest(
         sha256_canonical_json(
@@ -633,6 +684,8 @@ def _build_prefix_snapshot(
         tool_count=len(tool_list),
         message_count=len(messages),
         cached_last_message_prefix_blocks=cached_last_prefix,
+        turn_id=turn_id,
+        is_tool_continuation=_latest_user_is_tool_result(messages),
     )
 
 
@@ -810,6 +863,12 @@ def _resolve_call_runtime_fields(
         fallback_lane_id=fallback_lane_id,
     )
 
+    task_id = str(
+        turn_map.get("task_id")
+        or getattr(work, "task_id", None)
+        or ""
+    ).strip() or None
+
     return {
         "provider": normalize_model_provider(provider),
         "model_id": model_id,
@@ -822,6 +881,7 @@ def _resolve_call_runtime_fields(
         "is_one_shot": is_one_shot,
         "reasoning_effort": reasoning_effort,
         "team_id": team_id,
+        "task_id": task_id,
         "stable_prompt": stable_prompt,
         "stable_first_block": stable_first_block,
         "layer2_system_block": layer2_system_block,
@@ -977,6 +1037,7 @@ def register_prompt_cache_middleware(
             messages=context.messages,
             invocation_state=invocation_state,
             effective_trailing_blocks=effective_trailing_blocks,
+            turn_id=fields["task_id"],
         )
         divergence = active_tracker.record_and_compare(
             (scope_hash, fields["lane_key"]),

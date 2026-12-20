@@ -2,20 +2,27 @@
 
 Projects completed model-visible conversation turns and compacted context-epoch
 boundaries directly into alternating Strands ``Message`` pairs so the Layer-3
-history prefix stays strictly append-only and byte-identical across turns,
+history prefix stays append-only and byte-identical across consecutive turns,
 restarts, and worker handovers.
 
 Design invariants:
-- No sliding ``[full] -> [summary]`` boundary shifts: every post-epoch completed
-  turn stays in its canonical full representation until batch compaction moves the
-  epoch boundary forward.
-- Unfinished earlier turns never enter Layer 3; they are returned separately for a
-  concise uncached Layer-5 notice so parallel in-flight turns cannot rewrite the
-  cached prefix when they finish later.
-- Emergency budget trimming drops oldest turns in quantized steps and emits any
+- No sliding ``[full] -> [summary]`` boundary shifts and no silent tail cutoff:
+  every post-epoch completed turn stays in its canonical full representation
+  until batch compaction moves the epoch boundary forward.
+- Unfinished earlier turns stay out of Layer 3 while in flight and are returned
+  separately for a fenced, uncached Layer-5 notice so partial output never enters
+  the cached prefix. When a delayed parallel turn finishes later, it is placed at
+  its chronological ``turn_index`` position (preserving turn order at the cost of
+  at most one cache prefix miss for that late completion).
+- Budget and safety-cap trimming drop oldest turns in quantized steps against a
+  fixed history limit derived from the hard context limit (dropping additional
+  steps only if a turn would otherwise exceed the hard limit), and emit any
   omission notice in Layer 5 (uncached) rather than prepending before Layer 3.
 - The current turn's Block 0 and Layer-3 past user turns share
   ``format_canonical_user_turn_text`` so the prefix stays byte-identical across turns.
+- Completed assistant answers are emitted as plain assistant text (with any
+  ``<context_delta>`` tags neutralized) so native assistant turns neither teach
+  quote-fence formatting nor mark the model's own prior replies as untrusted.
 """
 
 from __future__ import annotations
@@ -26,6 +33,7 @@ import logging
 from typing import Any, Optional
 
 from default_values import AGENT_DEFAULTS
+from custom_agents.context_engine.layer2_snapshot import neutralize_context_delta_tags
 from custom_agents.prompt_context_sanitization import extract_display_request_text
 from custom_agents.saved_output_retention import SavedOutputRetention, with_deleted_outputs_marked
 from custom_agents.token_estimation import estimate_tokens
@@ -39,11 +47,14 @@ _UNSET: Any = object()
 
 TERMINAL_HISTORY_TURN_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
 DEFAULT_HISTORY_TRIM_STEP_TURNS = 4
+DEFAULT_MAX_UNCOMPACTED_TURNS = 2000
+_FALLBACK_PAGE_SIZE = 256
 
 
 @dataclass
 class NativeHistoryConfig:
-    max_turns_to_load: int = max(32, int(_THREAD_DEFAULTS.get("max_turns_to_load", 64) or 64))
+    max_turns_to_load: Optional[int] = None
+    max_uncompacted_turns: int = DEFAULT_MAX_UNCOMPACTED_TURNS
     trim_step_turns: int = DEFAULT_HISTORY_TRIM_STEP_TURNS
     omitted_notice_enabled: bool = bool(_THREAD_DEFAULTS.get("omitted_notice_enabled", True))
     include_turn_ids: bool = bool(_THREAD_DEFAULTS.get("include_turn_ids", True))
@@ -57,6 +68,7 @@ class ProjectedNativeHistory:
     visible_turn_count: int = 0
     omitted_turn_count: int = 0
     unfinished_turns: list[dict[str, Any]] = field(default_factory=list)
+    post_epoch_terminal_turns: list[dict[str, Any]] = field(default_factory=list)
     omitted_notice: str = ""
     unfinished_notice: str = ""
     available_tokens: Optional[int] = None
@@ -64,7 +76,7 @@ class ProjectedNativeHistory:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def render_transcript_preview(self) -> str:
-        """Flatten native messages for debug dumps and legacy text-only token inspection."""
+        """Flatten native messages for debug dumps and text-only token inspection."""
         parts: list[str] = []
         for msg in self.messages:
             role = str(msg.get("role") or "user").capitalize()
@@ -123,17 +135,11 @@ def format_canonical_assistant_turn_text(
     saved_outputs: SavedOutputRetention | None = None,
     estimate_tokens_fn: Callable[[str], int] = estimate_tokens,
 ) -> str:
-    """Format a completed assistant turn canonically for native Layer-3 history."""
+    """Format a completed assistant turn canonically as plain assistant text for native Layer-3 history."""
 
-    clean_answer = str(final_answer_text or "").strip()
-    parts = [
-        render_fenced_message_content(
-            clean_answer,
-            label="ASSISTANT MESSAGE",
-            empty_placeholder="(no assistant answer stored)",
-        )
-    ]
-    artifact_lines: list[str] = []
+    clean_answer = neutralize_context_delta_tags(str(final_answer_text or "").strip())
+    body = clean_answer or "(no assistant answer stored)"
+    artifact_items: list[str] = []
     artifact_list = list(artifacts or ())
     for artifact in with_deleted_outputs_marked(artifact_list[:5], saved_outputs):
         if not isinstance(artifact, Mapping):
@@ -141,15 +147,18 @@ def format_canonical_assistant_turn_text(
         artifact_type = artifact.get("artifact_type") or artifact.get("type") or "artifact"
         storage_path = artifact.get("storage_path") or artifact.get("path") or "(path unavailable)"
         summary = artifact.get("summary_text") or artifact.get("summary") or ""
-        line = f"- {artifact_type}: {storage_path}"
+        item = f"{artifact_type}: {storage_path}"
         if summary:
-            line = f"{line} ({_truncate_artifact_summary(str(summary), max_tokens=60, estimate_tokens_fn=estimate_tokens_fn)})"
-        artifact_lines.append(line)
+            item = (
+                f"{item} "
+                f"({_truncate_artifact_summary(str(summary), max_tokens=60, estimate_tokens_fn=estimate_tokens_fn)})"
+            )
+        artifact_items.append(item)
     if len(artifact_list) > 5:
-        artifact_lines.append(f"- {len(artifact_list) - 5} additional artifact(s) omitted from this prompt.")
-    if artifact_lines:
-        parts.append("Artifacts:\n" + "\n".join(artifact_lines))
-    return "\n".join(parts)
+        artifact_items.append(f"+{len(artifact_list) - 5} more omitted")
+    if artifact_items:
+        return f"{body}\n\n[Saved turn outputs: {'; '.join(artifact_items)}]"
+    return body
 
 
 class NativeHistoryProjector:
@@ -172,6 +181,7 @@ class NativeHistoryProjector:
         latest_epoch: Any = _UNSET,
         exclude_task_id: str | None = None,
         available_tokens: int | None = None,
+        stable_budget_tokens: int | None = None,
     ) -> ProjectedNativeHistory:
         if store is None or not conversation_id:
             return ProjectedNativeHistory(available_tokens=available_tokens)
@@ -222,16 +232,41 @@ class NativeHistoryProjector:
             turn_pairs.append((turn, pair, pair_tokens))
 
         epoch_tokens = self._pair_tokens(epoch_pair) if epoch_pair else 0
-        budget = None if available_tokens is None else max(0, int(available_tokens))
+        step = max(1, int(self.config.trim_step_turns or DEFAULT_HISTORY_TRIM_STEP_TURNS))
 
         omitted_turns: list[dict[str, Any]] = []
         epoch_omitted = False
         kept_turn_pairs = list(turn_pairs)
         total_tokens = epoch_tokens + sum(item[2] for item in kept_turn_pairs)
 
-        if budget is not None and total_tokens > budget:
-            step = max(1, int(self.config.trim_step_turns or DEFAULT_HISTORY_TRIM_STEP_TURNS))
-            while kept_turn_pairs and total_tokens > budget:
+        # Quantized safety cap on uncompacted turn count: drops oldest turns in fixed steps
+        # and accounts for every dropped turn in omitted_turns and omitted_notice.
+        turn_cap = self._effective_turn_cap()
+        if turn_cap is not None and len(kept_turn_pairs) > turn_cap:
+            excess = len(kept_turn_pairs) - turn_cap
+            steps_needed = (excess + step - 1) // step
+            drop_count = min(steps_needed * step, max(0, len(kept_turn_pairs) - 1))
+            if drop_count > 0:
+                dropped = kept_turn_pairs[:drop_count]
+                kept_turn_pairs = kept_turn_pairs[drop_count:]
+                omitted_turns.extend(item[0] for item in dropped)
+                total_tokens -= sum(item[2] for item in dropped)
+
+        # Apply token budget trimming: trim against the fixed stable history budget first
+        # (so variable Layer-5 sections never oscillate the prefix boundary), then drop
+        # additional quantized steps only if the turn would otherwise overflow available_tokens.
+        budget_targets: list[int] = []
+        if stable_budget_tokens is not None:
+            budget_targets.append(max(0, int(stable_budget_tokens)))
+        if available_tokens is not None:
+            hard_avail = max(0, int(available_tokens))
+            if not budget_targets or hard_avail < budget_targets[-1]:
+                budget_targets.append(hard_avail)
+
+        for target_budget in budget_targets:
+            if total_tokens <= target_budget:
+                continue
+            while kept_turn_pairs and total_tokens > target_budget:
                 drop_count = min(step, len(kept_turn_pairs))
                 # Preserve the newest turn on the first trim if dropping a smaller chunk fits.
                 if drop_count == len(kept_turn_pairs) and len(kept_turn_pairs) > 1:
@@ -240,16 +275,15 @@ class NativeHistoryProjector:
                 kept_turn_pairs = kept_turn_pairs[drop_count:]
                 omitted_turns.extend(item[0] for item in dropped)
                 total_tokens -= sum(item[2] for item in dropped)
-                if len(kept_turn_pairs) == 1 and total_tokens > budget:
-                    # Drop the remaining turn if even a single turn plus epoch exceeds the budget.
-                    if epoch_pair and not epoch_omitted and (total_tokens - epoch_tokens) <= budget:
+                if len(kept_turn_pairs) == 1 and total_tokens > target_budget:
+                    if epoch_pair and not epoch_omitted and (total_tokens - epoch_tokens) <= target_budget:
                         epoch_omitted = True
                         total_tokens -= epoch_tokens
                         break
                     last_dropped = kept_turn_pairs.pop(0)
                     omitted_turns.append(last_dropped[0])
                     total_tokens -= last_dropped[2]
-            if epoch_pair and not epoch_omitted and total_tokens > budget:
+            if epoch_pair and not epoch_omitted and total_tokens > target_budget:
                 epoch_omitted = True
                 total_tokens -= epoch_tokens
 
@@ -281,6 +315,7 @@ class NativeHistoryProjector:
             visible_turn_count=len(kept_turn_pairs),
             omitted_turn_count=len(omitted_turns),
             unfinished_turns=unfinished_turns,
+            post_epoch_terminal_turns=terminal_turns,
             omitted_notice=omitted_notice,
             unfinished_notice=unfinished_notice,
             available_tokens=available_tokens,
@@ -298,8 +333,17 @@ class NativeHistoryProjector:
                 "epoch_through_turn_index": epoch_through_turn,
                 "epoch_included": bool(epoch_pair and not epoch_omitted),
                 "epoch_omitted": epoch_omitted,
+                "stable_budget_tokens": stable_budget_tokens,
             },
         )
+
+    def _effective_turn_cap(self) -> Optional[int]:
+        caps: list[int] = []
+        if self.config.max_uncompacted_turns and self.config.max_uncompacted_turns > 0:
+            caps.append(int(self.config.max_uncompacted_turns))
+        if self.config.max_turns_to_load is not None and int(self.config.max_turns_to_load) > 0:
+            caps.append(int(self.config.max_turns_to_load))
+        return min(caps) if caps else None
 
     def _load_latest_epoch(self, store: Any, *, conversation_id: str) -> dict[str, Any] | None:
         if hasattr(store, "get_latest_context_epoch"):
@@ -314,22 +358,55 @@ class NativeHistoryProjector:
         after_turn_index: int = 0,
     ) -> list[dict[str, Any]]:
         if hasattr(store, "get_recent_turns"):
+            # Load all uncompacted turns after the epoch (no silent sliding tail cutoff).
             kwargs: dict[str, Any] = {
-                "limit": self.config.max_turns_to_load,
+                "limit": None,
                 "include_pending_delivery": False,
             }
             if after_turn_index > 0:
                 kwargs["after_turn_index"] = after_turn_index
             return list(store.get_recent_turns(conversation_id, **kwargs) or [])
         if hasattr(store, "get_conversation_turns"):
-            return list(
-                store.get_conversation_turns(
-                    conversation_id=conversation_id,
-                    start_turn=after_turn_index + 1 if after_turn_index > 0 else 1,
-                    limit=self.config.max_turns_to_load,
-                )
-                or []
+            explicit_limit = (
+                int(self.config.max_turns_to_load)
+                if self.config.max_turns_to_load is not None and int(self.config.max_turns_to_load) > 0
+                else None
             )
+            start = after_turn_index + 1 if after_turn_index > 0 else 1
+            if explicit_limit is not None:
+                return list(
+                    store.get_conversation_turns(
+                        conversation_id=conversation_id,
+                        start_turn=start,
+                        limit=explicit_limit,
+                    )
+                    or []
+                )
+            collected: list[dict[str, Any]] = []
+            cursor = start
+            max_total = max(
+                _FALLBACK_PAGE_SIZE,
+                int(self.config.max_uncompacted_turns or DEFAULT_MAX_UNCOMPACTED_TURNS) * 2,
+            )
+            while len(collected) < max_total:
+                batch = list(
+                    store.get_conversation_turns(
+                        conversation_id=conversation_id,
+                        start_turn=cursor,
+                        limit=_FALLBACK_PAGE_SIZE,
+                    )
+                    or []
+                )
+                if not batch:
+                    break
+                collected.extend(batch)
+                if len(batch) < _FALLBACK_PAGE_SIZE:
+                    break
+                max_seen = max((int(item.get("turn_index") or 0) for item in batch), default=0)
+                if max_seen < cursor:
+                    break
+                cursor = max_seen + 1
+            return collected
         return []
 
     @staticmethod
@@ -475,10 +552,14 @@ class NativeHistoryProjector:
             t_idx = int(turn.get("turn_index") or 0)
             task_id = str(turn.get("task_id") or "unknown")
             status = str(turn.get("task_status") or "in_progress")
-            preview = " ".join(
-                extract_display_request_text(str(turn.get("problem_text") or "")).split()
-            )[:120]
-            lines.append(f"- Turn {t_idx} (task_id={task_id}, status={status}): {preview or '(empty)'}")
+            raw_preview = extract_display_request_text(str(turn.get("problem_text") or "")).strip()
+            preview = neutralize_context_delta_tags(raw_preview)[:120]
+            fenced_preview = render_fenced_message_content(
+                preview,
+                label="UNFINISHED TURN PREVIEW",
+                empty_placeholder="(empty)",
+            )
+            lines.append(f"- Turn {t_idx} (task_id={task_id}, status={status}):\n{fenced_preview}")
         if len(unfinished_turns) > 6:
             lines.append(f"- {len(unfinished_turns) - 6} additional in-progress turn(s) omitted.")
         return "\n".join(lines)
@@ -486,6 +567,7 @@ class NativeHistoryProjector:
 
 __all__ = [
     "DEFAULT_HISTORY_TRIM_STEP_TURNS",
+    "DEFAULT_MAX_UNCOMPACTED_TURNS",
     "NativeHistoryConfig",
     "NativeHistoryProjector",
     "ProjectedNativeHistory",

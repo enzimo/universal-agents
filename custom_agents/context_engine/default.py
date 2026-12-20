@@ -38,6 +38,10 @@ from custom_agents.context_engine.native_history import (
     NativeHistoryProjector,
     format_canonical_user_turn_text,
 )
+from custom_agents.context_engine.working_brief import (
+    DEFAULT_WORKING_BRIEF_MAX_TOKENS,
+    WorkingBriefManager,
+)
 from runtime_settings.memory_config import fact_summary_min_chars
 from storage.pinned_memory_repository import COREMEM_BANK, USERMEM_BANK
 from custom_agents._ports import CONVERSATION_ATTACHMENTS_PORT
@@ -205,6 +209,11 @@ class DefaultContextEngine:
             estimate_tokens_fn=self.estimate_tokens,
         )
         self.layer2_snapshot_manager = layer2_snapshot_manager or Layer2SnapshotManager(logger_=self.logger)
+        self.working_brief_manager = WorkingBriefManager(
+            max_tokens=DEFAULT_WORKING_BRIEF_MAX_TOKENS,
+            estimate_tokens_fn=self.estimate_tokens,
+            logger=self.logger,
+        )
         # C21: Cache the assembled team-view digest per turn so provider-overflow retries
         # (recovery_attempt > 0) reuse the same digest instead of losing it after commit.
         self._team_view_retry_lock = threading.Lock()
@@ -290,6 +299,8 @@ class DefaultContextEngine:
         layer2_snapshot_sha256: Optional[str] = None
         layer2_delta_rev = 0
         layer2_deltas_text = ""
+        reconciled_deltas: list[dict[str, Any]] = []
+        working_brief_text = ""
 
         pinned_repo = (
             getattr(self.memory_plugin_manager, "pinned_memory_repository", None)
@@ -324,7 +335,8 @@ class DefaultContextEngine:
             )
             layer2_snapshot_sha256 = reconciled.snapshot_sha256
             layer2_delta_rev = reconciled.delta_rev
-            layer2_deltas_text = render_context_deltas(reconciled.deltas)
+            reconciled_deltas = list(reconciled.deltas)
+            layer2_deltas_text = render_context_deltas(reconciled_deltas)
             if reconciled.snapshot_text:
                 stable_parts.append(reconciled.snapshot_text)
                 sections.append(
@@ -395,9 +407,6 @@ class DefaultContextEngine:
             for memory_section in stable_memory_sections:
                 sections.append(memory_section)
                 stable_parts.append(memory_section.text)
-            if isinstance(effective_epoch, Mapping) and effective_epoch.get("deltas"):
-                layer2_delta_rev = int(effective_epoch.get("delta_rev") or 0)
-                layer2_deltas_text = render_context_deltas(effective_epoch.get("deltas") or ())
 
         # Precompute Block 0 (canonical user turn for top-level conversations) and Layer 4/5 dynamic texts
         # before history budgeting so the Layer-3 budget reserves the exact token cost of every trailing section.
@@ -521,7 +530,9 @@ class DefaultContextEngine:
             )
             self._append_earlier_turn_work(sections, dynamic_parts, earlier_turn_work)
         elif incoming_task is not None:
+            post_epoch_terminal_turns: list[dict[str, Any]] = []
             if is_top_level_conversation and conversation_id:
+                stable_history_budget = self._stable_history_budget(sections=sections)
                 available_thread_tokens = self._available_thread_tokens(
                     sections=sections,
                     incoming_message_summary=incoming_message_context,
@@ -551,9 +562,11 @@ class DefaultContextEngine:
                     latest_epoch=effective_epoch,
                     exclude_task_id=incoming_task.task_id,
                     available_tokens=available_thread_tokens,
+                    stable_budget_tokens=stable_history_budget,
                 )
                 omitted_count += max(0, int(projected.omitted_turn_count or 0))
                 history_messages = list(projected.messages or [])
+                post_epoch_terminal_turns = list(getattr(projected, "post_epoch_terminal_turns", None) or [])
                 history_preview = projected.render_transcript_preview()
                 history_tokens = max(0, int(projected.estimated_tokens or 0))
                 if history_messages:
@@ -590,6 +603,32 @@ class DefaultContextEngine:
                         source="NativeHistoryProjector.project",
                     )
 
+                lineage_key = str(request.execution_task_id or incoming_task.task_id or conversation_id)
+                brief_result = self.working_brief_manager.build_and_persist(
+                    store=self.conversation_store,
+                    lineage_key=lineage_key,
+                    owner_agent_id=self.agent_id,
+                    task_id=str(incoming_task.task_id or lineage_key),
+                    root_task_id=lineage_key,
+                    conversation_id=conversation_id,
+                    team_id=self.team_id,
+                    owner_canonical_user_id=verified_person,
+                    latest_epoch=effective_epoch,
+                    post_epoch_turns=post_epoch_terminal_turns,
+                    current_request_text=str(incoming_task.problem_statement or ""),
+                    reconciled_deltas=reconciled_deltas,
+                    context_epoch_id=(
+                        str(effective_epoch.get("context_epoch_id") or "") or None
+                        if isinstance(effective_epoch, Mapping)
+                        else None
+                    ),
+                    base_snapshot_sha256=layer2_snapshot_sha256,
+                    delta_rev=layer2_delta_rev,
+                    saved_outputs=getattr(getattr(self.history_projector, "config", None), "saved_outputs", None),
+                )
+                if brief_result.emitted and brief_result.markdown:
+                    working_brief_text = brief_result.markdown
+
             self._append_prompt_section(
                 sections,
                 dynamic_parts,
@@ -610,7 +649,7 @@ class DefaultContextEngine:
             )
             self._append_earlier_turn_work(sections, dynamic_parts, earlier_turn_work)
 
-        # Layer 4: bounded <context_delta> overrides emitted after frozen Layer 2 & native history.
+        # Layer 4: bounded <context_delta> overrides and compact topic-scoped Active Working Brief.
         self._append_prompt_section(
             sections,
             dynamic_parts,
@@ -619,6 +658,15 @@ class DefaultContextEngine:
             priority=75,
             pinned=True,
             source="Layer2SnapshotManager.render_context_deltas",
+        )
+        self._append_prompt_section(
+            sections,
+            dynamic_parts,
+            name="active_working_brief",
+            text=working_brief_text,
+            priority=76,
+            pinned=True,
+            source="WorkingBriefManager.build_and_persist",
         )
 
         # Layer 5: trailing per-turn dynamic context, live digests, and the current request.
@@ -916,6 +964,7 @@ class DefaultContextEngine:
             layer2_snapshot_sha256=layer2_snapshot_sha256,
             layer2_delta_rev=layer2_delta_rev,
             layer2_deltas_text=layer2_deltas_text,
+            working_brief_text=working_brief_text,
             manifest=manifest,
         )
         for plugin in self.plugins:
@@ -1063,6 +1112,15 @@ class DefaultContextEngine:
             model=self.model,
         )
 
+    def _stable_history_budget(self, *, sections: list[ContextSection]) -> int | None:
+        """Fixed Layer-3 history budget derived from hard_limit so variable Layer-5 sections never oscillate history."""
+        hard_limit = self._hard_limit_tokens()
+        if not hard_limit:
+            return None
+        fixed_prefix_tokens = sum(section.estimated_tokens for section in sections)
+        fixed_dynamic_reserve = min(4096, max(256, int(hard_limit * 0.25)))
+        return max(0, hard_limit - fixed_prefix_tokens - fixed_dynamic_reserve)
+
     def _available_thread_tokens(
         self,
         *,
@@ -1076,11 +1134,10 @@ class DefaultContextEngine:
         hard_limit = self._hard_limit_tokens()
         if not hard_limit:
             return None
-        soft_limit = int(hard_limit * self.soft_context_ratio)
         reserved = self.estimate_tokens(incoming_message_summary)
         reserved += sum(section.estimated_tokens for section in sections)
         reserved += sum(self.estimate_tokens(text) for text in pending_pinned_texts if text)
-        return max(0, soft_limit - reserved)
+        return max(0, hard_limit - reserved)
 
     def _conversation_attachments_context(self, request: ContextAssemblyRequest, degraded_sections: set[str]) -> str:
         """The list of earlier files the request's task may use (``conversation_attachments.inventory_text``).
@@ -1588,15 +1645,14 @@ class DefaultContextEngine:
     ) -> NativeHistoryConfig:
         cfg = dict(config or {})
         defaults = NativeHistoryConfig()
+        raw_max_turns = cfg.get("max_turns_to_load")
+        max_turns = (
+            int(raw_max_turns)
+            if raw_max_turns is not None and int(raw_max_turns) > 0
+            else None
+        )
         return NativeHistoryConfig(
-            max_turns_to_load=int(
-                cfg.get("max_turns_to_load", defaults.max_turns_to_load)
-                or defaults.max_turns_to_load
-            ),
-            trim_step_turns=int(
-                cfg.get("trim_step_turns", defaults.trim_step_turns)
-                or defaults.trim_step_turns
-            ),
+            max_turns_to_load=max_turns,
             omitted_notice_enabled=bool(
                 cfg.get("omitted_notice_enabled", defaults.omitted_notice_enabled)
             ),

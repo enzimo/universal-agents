@@ -1047,7 +1047,7 @@ class AgentDefaultValues:
             "thread_window": {
                 "recent_full_turns": 4,
                 "per_turn_summary_max_tokens": 400,
-                "max_turns_to_load": 100,
+                "max_turns_to_load": None,
                 "omitted_notice_enabled": True,
                 "include_turn_ids": True,
                 "retrieval_tool_hint": True,

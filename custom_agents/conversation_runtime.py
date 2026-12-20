@@ -745,6 +745,23 @@ def _finalize_conversation_turn(
         clarification_summary_text=None,
         tool_artifact_manifest=artifact_manifest,
     )
+    if task_status in {
+        ProgressState.COMPLETED.value,
+        ProgressState.FAILED.value,
+        ProgressState.CANCELLED.value,
+    }:
+        delete_briefs = getattr(conversation_store, "delete_working_briefs_for_task", None)
+        if callable(delete_briefs):
+            try:
+                delete_briefs(task_info.task.task_id)
+            except Exception as exc:
+                logger.warning(
+                    "[%s] Failed to clean up working brief for terminal task %s. "
+                    "event=working_brief_cleanup_failed error=%s",
+                    agent_id,
+                    task_info.task.task_id,
+                    exc,
+                )
     review_turn = is_memory_review_turn(
         owner_named_agent_type=named_agent_type,
         delivery_mode=getattr(getattr(task_info.meta, "gateway_context", None), "delivery_mode", None),
