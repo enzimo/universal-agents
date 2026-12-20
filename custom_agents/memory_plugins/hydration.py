@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from custom_agents.memory_plugins.base import MemoryHydrationSection, MemoryPluginContext
+from custom_agents.memory_plugins.base import ContextVolatility, MemoryHydrationSection, MemoryPluginContext
 from runtime_settings.memory_config import fact_summary_min_chars, plugin_settings
 from storage.pinned_memory_repository import COREMEM_BANK, USERMEM_BANK
 from time_presentation import format_user_date, resolve_user_timezone
@@ -46,6 +47,39 @@ def _format_compact_fact_line(
     return f"[{row.memory_id}] {rendered_text} ({date_span})"
 
 
+def _normalize_group_label(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.strip().lower().split())
+
+
+def _domain_group_key(row: Any) -> tuple[int, str]:
+    """Derive a deterministic grouping key without exposing tags or metadata in rendered lines."""
+
+    metadata = getattr(row, "metadata", None)
+    if isinstance(metadata, Mapping):
+        for field_name in ("domain", "category"):
+            label = _normalize_group_label(metadata.get(field_name))
+            if label:
+                return (0, label)
+    raw_tags = getattr(row, "tags", None)
+    if isinstance(raw_tags, (list, tuple, set, frozenset)):
+        normalized_tags = sorted(
+            label for tag in raw_tags if (label := _normalize_group_label(tag))
+        )
+        if normalized_tags:
+            return (0, normalized_tags[0])
+    return (1, "")
+
+
+def _memory_row_sort_key(row: Any) -> tuple[tuple[int, str], int, str]:
+    try:
+        memory_id = int(getattr(row, "memory_id", 0))
+    except (TypeError, ValueError):
+        memory_id = 0
+    return (_domain_group_key(row), memory_id, str(getattr(row, "fact_uuid", "") or ""))
+
+
 def _render_compact_memory_section(
     *,
     heading: str,
@@ -59,7 +93,7 @@ def _render_compact_memory_section(
         heading,
         f'Use read_memory_facts(bank="{bank}", memory_ids=[...]) for full text of {FACT_SUMMARY_MARKER} facts, tags, or metadata.',
     ]
-    for row in rows:
+    for row in sorted(rows, key=_memory_row_sort_key):
         lines.append(
             _format_compact_fact_line(
                 row,
@@ -76,6 +110,7 @@ class BaseHydrationPlugin:
     default_pinned = False
     default_degradable = False
     scope_kind = "global"
+    volatility: ContextVolatility = "turn"
 
     def enabled(self, config: dict[str, Any], context: MemoryPluginContext) -> bool:
         settings = plugin_settings(config, self.plugin_id)
@@ -92,6 +127,7 @@ class BaseHydrationPlugin:
             plugin_id=self.plugin_id,
             scope_kind=self.scope_kind,
             degradable=bool(settings.get("degradable", self.default_degradable)),
+            volatility=self.volatility,
         )
 
 
@@ -100,6 +136,7 @@ class CorememHydrationPlugin(BaseHydrationPlugin):
     default_priority = 34
     default_pinned = True
     scope_kind = "team_id"
+    volatility: ContextVolatility = "stable"
 
     def enabled(self, config: dict[str, Any], context: MemoryPluginContext) -> bool:
         return (
@@ -134,6 +171,7 @@ class UsermemHydrationPlugin(BaseHydrationPlugin):
     default_priority = 35
     default_pinned = True
     scope_kind = "canonical_user_id"
+    volatility: ContextVolatility = "stable"
 
     def enabled(self, config: dict[str, Any], context: MemoryPluginContext) -> bool:
         return (
@@ -174,6 +212,7 @@ class DomainTopicRecallPlugin(BaseHydrationPlugin):
     default_pinned = False
     default_degradable = True
     scope_kind = "team_and_user"
+    volatility: ContextVolatility = "turn"
 
     def enabled(self, config: dict[str, Any], context: MemoryPluginContext) -> bool:
         return (
@@ -262,6 +301,7 @@ class KnowledgeRecallPlugin(BaseHydrationPlugin):
     default_pinned = False
     default_degradable = True
     scope_kind = "team_and_user"
+    volatility: ContextVolatility = "turn"
     default_max_pages = 5
 
     def enabled(self, config: dict[str, Any], context: MemoryPluginContext) -> bool:

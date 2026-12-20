@@ -61,6 +61,7 @@ from custom_agents.litellm_compatibility import (
     api_base_hostname,
     uses_litellm_compatible_schema,
 )
+from custom_agents.prompt_caching import PROMPT_CACHE_DYNAMIC_TRAILING_BLOCKS_KEY
 from ua_kernel.ports.conversation import UploadFolderProtocol
 from ua_kernel.ports.observation import (
     CONTEXT_DEBUG_DUMP_INVOCATION_KEY,
@@ -933,6 +934,14 @@ class LLMTurnExecutor:
             return assembly
 
         prompt = f"{assembly.prompt}\n\n{suffix}" if assembly.prompt else suffix
+        stable_prompt = str(getattr(assembly, "stable_prompt", "") or "")
+        existing_dynamic = str(getattr(assembly, "dynamic_prompt", "") or "")
+        if stable_prompt:
+            dynamic_prompt = f"{existing_dynamic}\n\n{suffix}" if existing_dynamic else suffix
+        elif existing_dynamic:
+            dynamic_prompt = f"{existing_dynamic}\n\n{suffix}"
+        else:
+            dynamic_prompt = prompt
         estimator = getattr(self.context(), "estimate_tokens", None)
         if callable(estimator):
             previous_prompt_tokens = int(estimator(assembly.prompt))
@@ -997,6 +1006,8 @@ class LLMTurnExecutor:
             source_lengths=[*assembly.source_lengths, source_length],
             warnings=warnings,
             context_fill_ratio=fill_ratio,
+            stable_prompt=stable_prompt,
+            dynamic_prompt=dynamic_prompt,
         )
         _remember_context_assembly(updated)
         return updated
@@ -1132,8 +1143,15 @@ class LLMTurnExecutor:
         msg_content: ContentType,
         *,
         direct_images: tuple[list[ContentBlock], list[dict[str, Any]]],
+        assembly: AssembledContext | None = None,
     ) -> str | list[ContentBlock]:
-        """The model input for one attempt: the prompt, then the turn's image blocks.
+        """The model input for one attempt: stable block, dynamic block, then image blocks.
+
+        When the assembled context separates a non-empty stable tier (team/person
+        context and stable memory) from a non-empty dynamic tier (thread history,
+        live digests, and current request), emit them as two text blocks so
+        cache-point providers can cache the stable prefix across turns while
+        leaving dynamic trailing blocks uncached.
 
         ``direct_images`` are this attempt's (``_direct_images_for_attempt``):
         none when the current model takes no images, so building the input
@@ -1175,16 +1193,45 @@ class LLMTurnExecutor:
                 len(skipped),
                 _compact_debug_preview(diagnostics, max_chars=1200),
             )
+        stable_prompt = str(getattr(assembly, "stable_prompt", "") or "")
+        dynamic_prompt = str(getattr(assembly, "dynamic_prompt", "") or "")
+        split_prompt = bool(
+            stable_prompt
+            and dynamic_prompt
+            and f"{stable_prompt}\n\n{dynamic_prompt}" == full_prompt
+        )
         if not image_blocks:
+            if split_prompt:
+                return [{"text": stable_prompt}, {"text": dynamic_prompt}]
             return full_prompt
-        prompt_text = (
-            full_prompt
-            + "\n\nRuntime multimodal input: "
+        multimodal_note = (
+            "\n\nRuntime multimodal input: "
             + f"{included_count} image attachment(s) are included as native image content blocks after this text. "
             + "Use those image blocks directly when answering questions about the attached image(s). "
             + "Use inspect_user_attachment only when you need attachment metadata, text extraction, or fallback inspection."
         )
-        return [{"text": prompt_text}, *image_blocks]
+        if split_prompt:
+            return [
+                {"text": stable_prompt},
+                {"text": dynamic_prompt + multimodal_note},
+                *image_blocks,
+            ]
+        return [{"text": full_prompt + multimodal_note}, *image_blocks]
+
+    @staticmethod
+    def _dynamic_trailing_blocks_for_prompt_input(
+        strands_prompt_input: str | list[ContentBlock],
+        assembly: AssembledContext | None,
+    ) -> int:
+        stable_prompt = str(getattr(assembly, "stable_prompt", "") or "")
+        if (
+            stable_prompt
+            and isinstance(strands_prompt_input, list)
+            and len(strands_prompt_input) >= 2
+            and strands_prompt_input[0] == {"text": stable_prompt}
+        ):
+            return len(strands_prompt_input) - 1
+        return 0
 
     def _write_strands_prompt_input_debug_dump(
         self,
@@ -2882,7 +2929,15 @@ class LLMTurnExecutor:
                         turn.full_prompt,
                         turn.prompt_content,
                         direct_images=await self._direct_images_for_attempt(turn),
+                        assembly=turn.assembly,
                     )
+                    invocation_state = turn.invoke_kwargs.get("invocation_state")
+                    if isinstance(invocation_state, dict):
+                        invocation_state[PROMPT_CACHE_DYNAMIC_TRAILING_BLOCKS_KEY] = (
+                            self._dynamic_trailing_blocks_for_prompt_input(
+                                strands_prompt_input, turn.assembly
+                            )
+                        )
                     prompt_input_summary = _strands_prompt_input_summary(
                         strands_prompt_input
                     )

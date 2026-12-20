@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Optional, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Optional, Protocol
 
 if TYPE_CHECKING:
     from strands.agent.conversation_manager.conversation_manager import ConversationManager
@@ -53,6 +53,7 @@ class ContextSection:
     scope_kind: Optional[str] = None
     degradable: bool = False
     warning: Optional[str] = None
+    volatility: Literal["stable", "turn"] = "turn"
 
 
 @dataclass
@@ -72,6 +73,8 @@ class AssembledContext:
     recovery_attempt: int = 0
     degraded_sections: list[str] = field(default_factory=list)
     assembly_token: str = ""
+    stable_prompt: str = ""
+    dynamic_prompt: str = ""
 
 
 @dataclass

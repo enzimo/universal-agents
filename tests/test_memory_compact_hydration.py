@@ -172,12 +172,13 @@ def test_compact_hydration_exact_format_and_omits_tags_metadata_and_raw_timestam
 
     rendered = _hydrate(bank, _StaticRepo(rows), timezone_name="America/New_York")
     heading = "## Core Memory" if bank == COREMEM_BANK else "## User Memory"
+    # Domain-grouped deterministic ordering puts tag "audit_window" ([2]) before "release_ops" ([1]).
     expected = "\n".join(
         [
             heading,
             f'Use read_memory_facts(bank="{bank}", memory_ids=[...]) for full text of {FACT_SUMMARY_MARKER} facts, tags, or metadata.',
-            "[1] Prefer explicit smoke tests before every release. (since Nov 3, 2026)",
             "[2] Freeze deploys during quarterly audit. Coordinate exceptions with duty lead. (since Nov 3, 2026, until Dec 15, 2026)",
+            "[1] Prefer explicit smoke tests before every release. (since Nov 3, 2026)",
         ]
     )
 
@@ -194,6 +195,30 @@ def test_compact_hydration_exact_format_and_omits_tags_metadata_and_raw_timestam
         "## Pinned Memory Context",
     ):
         assert forbidden not in rendered
+
+
+@pytest.mark.parametrize("bank", BANKS)
+def test_compact_hydration_sorts_deterministically_by_domain_group_then_memory_id(bank: str) -> None:
+    rows = [
+        _row(bank=bank, memory_id=5, fact_text="Note five.", tags=[], metadata={}),
+        _row(bank=bank, memory_id=2, fact_text="Note two.", tags=["zeta", "ops"], metadata={}),
+        _row(bank=bank, memory_id=4, fact_text="Note four.", tags=["zzz"], metadata={"domain": "  Billing "}),
+        _row(bank=bank, memory_id=1, fact_text="Note one.", tags=[], metadata={}),
+        _row(bank=bank, memory_id=3, fact_text="Note three.", tags=[], metadata={"category": "billing"}),
+        _row(bank=bank, memory_id=6, fact_text="Note six.", tags=["ops"], metadata={"category": "Alpha"}),
+    ]
+
+    forward = _hydrate(bank, _StaticRepo(rows), timezone_name="UTC")
+    reversed_render = _hydrate(bank, _StaticRepo(list(reversed(rows))), timezone_name="UTC")
+
+    assert forward == reversed_render
+    fact_lines = forward.splitlines()[2:]
+    rendered_ids = [int(line.split("]", 1)[0].lstrip("[")) for line in fact_lines]
+    # alpha ([6]), billing ([3], [4] by memory_id), ops ([2]), then untagged ([1], [5] by memory_id).
+    assert rendered_ids == [6, 3, 4, 2, 1, 5]
+    # Group labels stay hidden from the prompt text (zero extra token cost, no metadata leakage).
+    for hidden in ("Alpha", "Billing", "ops", "zeta", "zzz"):
+        assert hidden not in forward
 
 
 @pytest.mark.parametrize("bank", BANKS)

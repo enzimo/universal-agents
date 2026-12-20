@@ -219,9 +219,10 @@ def described(name: str, tool: Any, catalog: Any, *, scripts: bool) -> dict[str,
 class ToolIndexHook(HookProvider):
     """Apply the held-tool index on the first model call of each invocation without mutating mid-turn.
 
-    Replaces only its own previously injected block in the current system prompt
-    so blocks added by other hooks or plugins (such as AgentSkills'
-    ``<available_skills>`` menu) stay intact across invocations and index updates.
+    Replaces only its own previously injected block and keeps it as the final
+    system-prompt block so plugins that re-append their own block on
+    ``BeforeInvocationEvent`` (such as AgentSkills' ``<available_skills>`` menu)
+    stay in a deterministic order across turns (base -> skills -> tool index).
     During an active invocation, once the first model call has frozen the index,
     mid-turn holding changes are deferred to the next invocation so the cached
     system-prompt prefix remains byte-identical within the turn.
@@ -268,13 +269,15 @@ class ToolIndexHook(HookProvider):
                 self._applied_in_invocation = True
             if self._is_current(event.agent, text):
                 return
+            changed = text != self._text
             self._apply(event.agent, text)
             self._text = text
-            logger.info(
-                "The agent's tool index changed. event=tool_index_applied agent_id=%s lines=%d",
-                getattr(self.agent, "id", None),
-                text.count("\n- "),
-            )
+            if changed:
+                logger.info(
+                    "The agent's tool index changed. event=tool_index_applied agent_id=%s lines=%d",
+                    getattr(self.agent, "id", None),
+                    text.count("\n- "),
+                )
         except Exception:  # noqa: BLE001 - the prompt keeps its last index; access still decides every call
             logger.exception(
                 "Could not update the agent's tool index. event=tool_index_failed agent_id=%s",
@@ -288,9 +291,9 @@ class ToolIndexHook(HookProvider):
             return True
         content = getattr(strands_agent, "system_prompt_content", None)
         if isinstance(content, list):
-            return {"text": self._injected} in content
+            return bool(content) and content[-1] == {"text": self._injected}
         current = str(getattr(strands_agent, "system_prompt", None) or "")
-        return bool(self._injected and self._injected in current)
+        return bool(self._injected and current.endswith(self._injected))
 
     def _apply(self, strands_agent: Any, text: str) -> None:
         content = getattr(strands_agent, "system_prompt_content", None)

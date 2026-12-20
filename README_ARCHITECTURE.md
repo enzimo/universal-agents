@@ -6234,11 +6234,15 @@ left out until the agent loads them for its task with `use_tools`
 (`custom_agents/tool_loading.py`): TeamLead's standard tools alone were 140
 functions, OpenAI models refuse more than 128 tools in one request, and the
 definitions cost about 30,000 tokens per call, while a one-line-per-group list
-in the prompt costs under 1,000. A loaded group leaves after 8 unused model
-calls (counted, not timed, because tasks wait days for approvals) and when the
-task changes; objective work sessions keep the objectives tools for their
-checkpoint pass; a call to a function not loaded loads its group and is still
-decided by the access hook. Each model's `max_tools_per_request` (the
+in the prompt costs under 1,000. A loaded group stays for the active task (so
+the cached tool list stays stable across a multi-step turn) and leaves when the
+task changes or when least-recently-used eviction keeps the request under
+`max_tools_per_request`; objective work sessions keep the objectives tools for
+their checkpoint pass; a call to a function not loaded loads its group and is
+still decided by the access hook. Agent tools are deterministically sorted
+(`sort_tools=True` on the Strands `Agent`) for the same reason so tool
+definitions stay byte-identical across model calls. Each model's
+`max_tools_per_request` (the
 `model_capabilities` maps, 128 by default) caps what a request carries: loads
 unload the least recently used groups first, and an agent whose always-shown
 tools alone are over the cap is reported to administrators. Capacity checks,
@@ -6265,7 +6269,13 @@ held tools outside the catalog's `always_shown` groups and per-function
 because live runs showed models skipping or mis-calling `memory` when it lived
 only in the index, while `fn:agent_management`'s rarer control functions stay
 indexed) wait in a compact one-line prompt index (`custom_agents/tool_index.py`,
-`custom_agents/tool_signatures.py`). Each index line shows required inputs plus
+`custom_agents/tool_signatures.py`). `ToolIndexHook` applies the index as the
+final system-prompt block on the first model call of a turn (re-anchoring it
+after `AgentSkills`'s `<available_skills>` menu so block order never flips
+between turns) and freezes it for the rest of that turn so mid-turn holding
+changes do not invalidate the cached system prompt; deferred updates are logged
+as `event=tool_index_mid_turn_update_deferred` and applied on the next turn.
+Each index line shows required inputs plus
 catalog-declared optional `key_inputs` (suffix `?`, validated against each
 tool's real JSON schema in `tests/test_access_catalog.py`) so models do not have
 to guess common optional fields like `query` (`knowledge_search`, `searxng`) or
@@ -10979,3 +10989,57 @@ direct database connections or widening trust boundaries:
   `tests/test_history_cleanup.py`, `tests/test_history_cleanup_gateway.py`,
   `tests/test_step8_people_set_standing.py`, `knowledge_ui/tests/*.test.mjs`,
   and `tests/test_knowledge_workspace_browser.py` (`RUN_CHROMIUM_TESTS=1`).
+
+### Volatility-Tiered Context Assembly and Cache-Stable Memory Hydration
+
+- **Volatility-ordered prompt assembly (`custom_agents/context_engine/default.py`, `custom_agents/sdk/strands/turn.py`):**
+  `DefaultContextEngine.assemble()` orders context sections strictly from least
+  volatile to most volatile so prompt prefixes stay stable across turns and
+  inner-loop model calls without changing any security or verified-person
+  boundary:
+  1. **Agent-static system prompt** (`system_prompt`, passed separately to Strands).
+  2. **Stable team/person context and stable memory** (`AssembledContext.stable_prompt`,
+     `volatility="stable"`): `workspace_user_context`, `instance_delivery_context`,
+     `team_routing_context`, `person_role_context`, and hydrated memory plugins
+     declaring `volatility = "stable"` (`coremem`, `usermem`).
+  3. **Conversation and task history** (start of `AssembledContext.dynamic_prompt`,
+     `volatility="turn"`): `conversation_thread_context`, `execution_digest`,
+     `task_history`, `task_clarifications` (focused turns), and `earlier_turn_work`.
+  4. **Per-turn dynamic tail and current request** (rest of `dynamic_prompt`,
+     `volatility="turn"`): turn-dependent memory recall plugins (`domain_topic_recall`,
+     `knowledge_recall`), `request_time_context`, `request_conversation_context`,
+     `tool_setup_context`, `changed_records_context`, `shared_work_context`,
+     `work_ledger_digest`, `team_view_context`, `conversation_attachments`,
+     `task_runtime_timing`, optional `context_preflight_warning`, `incoming_message`,
+     `current_request`, and `provider_prompt_suffix`.
+  All pending history and dynamic-tail texts are precomputed before thread
+  budgeting so `BudgetedThreadContextRenderer` reserves their exact token cost.
+- **Tier decisions for runtime digests:**
+  - `tool_setup_context` lives in the dynamic tail rather than the stable tier
+    because `access_control.tool_setup_states.describe_states` orders tools by
+    `changed_at_utc` and formats relative day labels (`worked today`,
+    `worked N days ago`), both of which change when an account tool runs or a
+    setup page finishes.
+  - `changed_records_context`, `shared_work_context`, `work_ledger_digest`, and
+    `team_view_context` are per-turn live state and stay in the dynamic tail
+    with their retry-safe post-invocation cursor commits preserved.
+- **Two-block user message cache boundary:** When both `stable_prompt` and
+  `dynamic_prompt` are non-empty, `LLMTurnExecutor._build_strands_prompt_input`
+  emits the first user message as separate content blocks
+  (`[{"text": stable_prompt}, {"text": dynamic_prompt}, *image_blocks]`,
+  appending any multimodal note to `dynamic_prompt` so `stable_prompt` stays
+  byte-identical) and records the trailing block count in
+  `invocation_state["prompt_cache_dynamic_trailing_blocks"]` so cache-point
+  providers (Anthropic, Bedrock, LiteLLM Claude routes) can place a managed
+  cache point immediately after the stable block on the first model call of
+  each turn within the 4-cache-point budget.
+- **Plugin-declared volatility and deterministic domain-grouped memory (`custom_agents/memory_plugins/`):**
+  `BaseHydrationPlugin` declares `volatility: Literal["stable", "turn"] = "turn"`,
+  propagated through `MemoryHydrationSection` and `ContextSection`. Unknown or
+  custom plugins default to `"turn"` so query-dependent output can never
+  invalidate the stable prefix regardless of configured `priority`. `coremem`
+  and `usermem` declare `"stable"` and render facts in deterministic
+  `(domain_group_key, memory_id, fact_uuid)` order (preferring normalized
+  `metadata["domain"]`, then `metadata["category"]`, then the first sorted
+  normalized tag, with untagged facts following by `memory_id`) without
+  printing raw tags or metadata values into the prompt.

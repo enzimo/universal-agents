@@ -5,7 +5,7 @@ import threading
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 
 if TYPE_CHECKING:
     from strands.agent.conversation_manager.conversation_manager import ConversationManager
@@ -192,11 +192,12 @@ class DefaultContextEngine:
     def assemble(self, request: ContextAssemblyRequest) -> AssembledContext:
         self._notify_plugins("ingest", request)
         sections: list[ContextSection] = []
-        prompt_parts: list[str] = []
+        stable_parts: list[str] = []
+        dynamic_parts: list[str] = []
         current_request_context = ""
         degraded_sections = set(request.degraded_sections or ())
 
-        # Account for the provider/system prompt even though it is passed to Strands separately.
+        # Layer 1: account for the agent-static system prompt even though it is passed separately.
         if self.system_prompt:
             sections.append(
                 self._section(
@@ -205,35 +206,21 @@ class DefaultContextEngine:
                     priority=0,
                     pinned=True,
                     source="strands_agent.system_prompt",
+                    volatility="stable",
                 )
             )
 
-        request_time_context = self.adapters.build_request_time_context(request.incoming_meta)
-        self._append_prompt_section(
-            sections,
-            prompt_parts,
-            name="request_time_context",
-            text=request_time_context,
-            priority=10,
-            pinned=True,
-            source="request_prompt_context.build_request_time_context",
+        incoming_task = (
+            request.incoming_content
+            if isinstance(request.incoming_content, Task)
+            and request.incoming_content.task_type == MessageMetaType.REQUEST
+            else None
         )
+        is_focused = bool(request.isolated_recovery_task or request.plan_step_task)
+        if incoming_task is not None and is_focused and request.execution_task_id is None:
+            raise ValueError("Focused task context requires its original execution task id.")
 
-        if not request.isolated_recovery_task and not request.plan_step_task:
-            request_conversation_context = self.adapters.build_request_conversation_context(
-                request.incoming_meta,
-                getattr(request.incoming_content, "problem_statement", None),
-            )
-            self._append_prompt_section(
-                sections,
-                prompt_parts,
-                name="request_conversation_context",
-                text=request_conversation_context,
-                priority=20,
-                pinned=True,
-                source="request_prompt_context.build_request_conversation_context",
-            )
-
+        # Layer 2: cache-stable team/person context and stable memory sections (ahead of history).
         workspace_context = (
             ""
             if "workspace_user_context" in degraded_sections
@@ -248,12 +235,13 @@ class DefaultContextEngine:
         )
         self._append_prompt_section(
             sections,
-            prompt_parts,
+            stable_parts,
             name="workspace_user_context",
             text=workspace_context,
-            priority=24,
+            priority=20,
             pinned=True,
             source="workspace_prompt_context.build_workspace_turn_context",
+            volatility="stable",
         )
 
         delivery_context = (
@@ -266,87 +254,52 @@ class DefaultContextEngine:
         )
         self._append_prompt_section(
             sections,
-            prompt_parts,
-            name="tool_setup_context",
-            text=self._tool_setup_context(request, degraded_sections),
-            priority=25,
-            pinned=True,
-            source="tool_setup_runtime.tool_setup_context",
-        )
-        self._append_prompt_section(
-            sections,
-            prompt_parts,
-            name="person_role_context",
-            text=self.adapters.build_person_role_context(request.incoming_meta),
-            priority=25,
-            pinned=True,
-            source="person_role_context.person_role_context",
-        )
-        self._append_prompt_section(
-            sections,
-            prompt_parts,
+            stable_parts,
             name="instance_delivery_context",
             text=delivery_context,
-            priority=24,
+            priority=22,
             pinned=True,
             source="instance_delivery_context.build_instance_delivery_context",
+            volatility="stable",
         )
 
-        changed_records_commit: Optional[Callable[[], None]] = None
-        if "changed_records_context" not in degraded_sections:
-            raw_changed_records = self.adapters.build_changed_records_context(request.identity_meta)
-            changed_records_text = ""
-            if isinstance(raw_changed_records, str):
-                changed_records_text = raw_changed_records
-            elif raw_changed_records is not None:
-                changed_records_text = str(getattr(raw_changed_records, "text", "") or "")
-                maybe_cr_commit = getattr(raw_changed_records, "commit", None)
-                if callable(maybe_cr_commit):
-                    changed_records_commit = maybe_cr_commit
-            if changed_records_text:
-                self._append_prompt_section(
-                    sections,
-                    prompt_parts,
-                    name="changed_records_context",
-                    text=changed_records_text,
-                    priority=26,
-                    pinned=True,
-                    source="changed_records_context.build_changed_records_context_for_agent",
-                )
-
-        shared_work_commit: Optional[Callable[[], None]] = None
-        if "shared_work_context" not in degraded_sections:
-            raw_shared_work = self.adapters.build_shared_work_context(
-                request.identity_meta,
-                request.execution_task_id,
-            )
-            shared_work_text = ""
-            if isinstance(raw_shared_work, str):
-                shared_work_text = raw_shared_work
-            elif raw_shared_work is not None:
-                shared_work_text = str(getattr(raw_shared_work, "text", "") or "")
-                maybe_sw_commit = getattr(raw_shared_work, "commit", None)
-                if callable(maybe_sw_commit):
-                    shared_work_commit = maybe_sw_commit
-            if shared_work_text:
-                self._append_prompt_section(
-                    sections,
-                    prompt_parts,
-                    name="shared_work_context",
-                    text=shared_work_text,
-                    priority=26,
-                    pinned=True,
-                    source="shared_work_context.build_shared_work_context_for_agent",
-                )
-
-        incoming_task = (
-            request.incoming_content
-            if isinstance(request.incoming_content, Task)
-            and request.incoming_content.task_type == MessageMetaType.REQUEST
-            else None
+        team_routing_context = self.adapters.build_team_routing_prompt_context()
+        if team_routing_context:
+            team_routing_context = f"Team Routing Context:\n{team_routing_context}"
+        self._append_prompt_section(
+            sections,
+            stable_parts,
+            name="team_routing_context",
+            text=team_routing_context,
+            priority=24,
+            pinned=True,
+            source="UniversalAgent.build_team_routing_prompt_context",
+            volatility="stable",
         )
-        # What earlier turns of this task did before it waited
-        # (custom_agents.turn_work_notes); empty on the task's first turn.
+
+        self._append_prompt_section(
+            sections,
+            stable_parts,
+            name="person_role_context",
+            text=self.adapters.build_person_role_context(request.incoming_meta),
+            priority=26,
+            pinned=True,
+            source="person_role_context.person_role_context",
+            volatility="stable",
+        )
+
+        stable_memory_sections, turn_memory_sections = self._hydrate_memory_tiers(
+            request=request,
+            incoming_task=incoming_task,
+            is_focused=is_focused,
+            degraded_sections=degraded_sections,
+        )
+        for memory_section in stable_memory_sections:
+            sections.append(memory_section)
+            stable_parts.append(memory_section.text)
+
+        # Precompute Layer 3 and Layer 5 dynamic texts before thread budgeting so the
+        # conversation thread budget reserves the exact token cost of every trailing section.
         earlier_turn_work = (
             self.task_manager.render_earlier_turn_work_markdown(request.execution_task_id)
             if incoming_task is not None
@@ -364,232 +317,258 @@ class DefaultContextEngine:
                 continuing=bool(earlier_turn_work),
                 verified_sender_line=verified_sender_line,
             )
-            if current_request_context:
-                sections.append(
-                    self._section(
-                        name="current_request",
-                        text=current_request_context,
-                        priority=110,
-                        pinned=True,
-                        source="prompt_context_sanitization.render_current_request_context",
-                    )
+
+        request_time_context = self.adapters.build_request_time_context(request.incoming_meta)
+        request_conversation_context = (
+            ""
+            if is_focused
+            else self.adapters.build_request_conversation_context(
+                request.incoming_meta,
+                getattr(request.incoming_content, "problem_statement", None),
+            )
+        )
+        tool_setup_text = self._tool_setup_context(request, degraded_sections)
+        changed_records_text, changed_records_commit = (
+            self._extract_text_and_commit(self.adapters.build_changed_records_context(request.identity_meta))
+            if "changed_records_context" not in degraded_sections
+            else ("", None)
+        )
+        shared_work_text, shared_work_commit = (
+            self._extract_text_and_commit(
+                self.adapters.build_shared_work_context(request.identity_meta, request.execution_task_id)
+            )
+            if "shared_work_context" not in degraded_sections
+            else ("", None)
+        )
+        work_digest_text, work_ledger_commit = (
+            self._extract_text_and_commit(self.adapters.build_work_ledger_digest(request))
+            if "work_ledger_digest" not in degraded_sections
+            else ("", None)
+        )
+        team_view_text, team_view_commit, team_view_turn_key, team_view_has_turn_key = (
+            self._collect_team_view_context(request, degraded_sections)
+        )
+        attachment_inventory = (
+            self._conversation_attachments_context(request, degraded_sections)
+            if incoming_task is not None
+            else ""
+        )
+        provider_prompt_suffix = str(request.provider_prompt_suffix or "")
+
+        execution_digest = ""
+        markdown_summary = ""
+        task_clarifications_text = ""
+        task_runtime_timing_context = ""
+        if incoming_task is not None:
+            if is_focused:
+                task_clarifications_text = self.task_manager.render_task_query_history_markdown(
+                    request.execution_task_id, latest_only=True
                 )
-
-        team_routing_context = self.adapters.build_team_routing_prompt_context()
-        if team_routing_context:
-            team_routing_context = f"Team Routing Context:\n{team_routing_context}"
-        self._append_prompt_section(
-            sections,
-            prompt_parts,
-            name="team_routing_context",
-            text=team_routing_context,
-            priority=30,
-            pinned=True,
-            source="UniversalAgent.build_team_routing_prompt_context",
-        )
-
-        team_view_commit: Optional[Callable[[], None]] = None
-        team_view_text = ""
-        team_view_turn_key = (
-            request.execution_task_id,
-            getattr(request.incoming_header, "message_id", None),
-            getattr(request.incoming_meta, "correlation_id", None),
-        )
-        team_view_has_turn_key = any(part is not None for part in team_view_turn_key)
-        if "team_view_context" not in degraded_sections:
-            cached_retry_digest: Optional[str] = None
-            if int(request.recovery_attempt or 0) > 0 and team_view_has_turn_key:
-                with self._team_view_retry_lock:
-                    cached_retry_digest = self._team_view_retry_cache.get(team_view_turn_key)
-            if cached_retry_digest is not None:
-                team_view_text = cached_retry_digest
             else:
-                raw_team_view = self.adapters.build_team_view_context(request.identity_meta)
-                if isinstance(raw_team_view, str):
-                    team_view_text = raw_team_view
-                elif raw_team_view is not None:
-                    team_view_text = str(getattr(raw_team_view, "text", "") or "")
-                    maybe_commit = getattr(raw_team_view, "commit", None)
-                    if callable(maybe_commit):
-                        team_view_commit = maybe_commit
-            if team_view_text:
-                self._append_prompt_section(
-                    sections,
-                    prompt_parts,
-                    name="team_view_context",
-                    text=team_view_text,
-                    priority=32,
-                    pinned=False,
-                    source="team_view_reader.team_view_digest_for_agent",
-                )
-
-        work_ledger_commit: Optional[Callable[[], None]] = None
-        if "work_ledger_digest" not in degraded_sections:
-            raw_work_digest = self.adapters.build_work_ledger_digest(request)
-            work_digest_text = ""
-            if isinstance(raw_work_digest, str):
-                work_digest_text = raw_work_digest
-            elif raw_work_digest is not None:
-                work_digest_text = str(getattr(raw_work_digest, "text", "") or "")
-                maybe_ledger_commit = getattr(raw_work_digest, "commit", None)
-                if callable(maybe_ledger_commit):
-                    work_ledger_commit = maybe_ledger_commit
-            if work_digest_text:
-                self._append_prompt_section(
-                    sections,
-                    prompt_parts,
-                    name="work_ledger_digest",
-                    text=work_digest_text,
-                    priority=31,
-                    pinned=True,
-                    source="work_ledger_digest.build_work_ledger_digest_for_agent",
-                )
-
-        if isinstance(request.incoming_content, Task) and request.incoming_content.task_type == MessageMetaType.REQUEST:
-            if request.isolated_recovery_task or request.plan_step_task:
-                # Focused turns omit general history, but retain answers to
-                # this task's questions. Read them by the original task id.
-                if request.execution_task_id is None:
-                    raise ValueError("Focused task context requires its original execution task id.")
-                self._append_prompt_section(
-                    sections,
-                    prompt_parts,
-                    name="task_clarifications",
-                    text=self.task_manager.render_task_query_history_markdown(request.execution_task_id, latest_only=True),
-                    priority=70,
-                    pinned=True,
-                    source="TaskManager.render_task_query_history_markdown",
-                )
-                # A focused turn works on its request's files too: the same
-                # bounded list, read through the request it runs for.
-                self._append_prompt_section(
-                    sections,
-                    prompt_parts,
-                    name=CONVERSATION_ATTACHMENTS_SECTION,
-                    text=self._conversation_attachments_context(request, degraded_sections),
-                    priority=55,
-                    pinned=True,
-                    source="conversation_attachments.inventory_text",
-                )
-                self._append_earlier_turn_work(sections, prompt_parts, earlier_turn_work)
-            if not request.isolated_recovery_task and not request.plan_step_task:
-                if self.memory_plugin_manager is not None:
-                    for memory_section in self.memory_plugin_manager.hydrate(request):
-                        if memory_section.degradable and (
-                            memory_section.name in degraded_sections
-                            or (memory_section.plugin_id and memory_section.plugin_id in degraded_sections)
-                        ):
-                            continue
-                        sections.append(memory_section)
-                        prompt_parts.append(memory_section.text)
-
                 execution_digest = (
                     ""
                     if "execution_digest" in degraded_sections
                     else self.task_manager.render_execution_digest_markdown(
-                        task_id=request.incoming_content.task_id,
+                        task_id=incoming_task.task_id,
                     )
                 )
-
                 markdown_summary = (
                     ""
                     if "task_history" in degraded_sections
                     else self.task_manager.summarize_task_history_markdown(
-                        task_id=request.incoming_content.task_id,
+                        task_id=incoming_task.task_id,
                         include_execution_digest=False,
                     )
                 )
                 if markdown_summary:
                     markdown_summary = f"Task History:\n{markdown_summary}"
-
-                # Built before the thread so the thread's budget reserves it; placed after the thread.
-                attachment_inventory = self._conversation_attachments_context(request, degraded_sections)
-
-                if request.incoming_content.parent_task_id is None and getattr(request.incoming_meta, "conversation_id", None):
-                    available_thread_tokens = self._available_thread_tokens(
-                        sections=sections,
-                        incoming_message_summary=incoming_message_context,
-                        pending_pinned_texts=[execution_digest, markdown_summary, attachment_inventory],
-                    )
-                    rendered_thread = self.thread_renderer.render(
-                        store=self.conversation_store,
-                        conversation_id=request.incoming_meta.conversation_id,
-                        latest_request_text=request.incoming_content.problem_statement or "",
-                        exclude_task_id=request.incoming_content.task_id,
-                        available_tokens=available_thread_tokens,
-                    )
-                    conversation_context = rendered_thread.text
-                    if conversation_context:
-                        conversation_context = f"Conversation Thread Context:\n{conversation_context}"
-                    self._append_prompt_section(
-                        sections,
-                        prompt_parts,
-                        name="conversation_thread_context",
-                        text=conversation_context,
-                        priority=50,
-                        pinned=False,
-                        source="BudgetedThreadContextRenderer.render",
-                    )
-
-                # Pinned and not in the default overflow degrade list: it is
-                # bounded and exists so earlier files outlast trimmed history.
-                self._append_prompt_section(
-                    sections,
-                    prompt_parts,
-                    name=CONVERSATION_ATTACHMENTS_SECTION,
-                    text=attachment_inventory,
-                    priority=55,
-                    pinned=True,
-                    source="conversation_attachments.inventory_text",
-                )
-
-                self._append_prompt_section(
-                    sections,
-                    prompt_parts,
-                    name="execution_digest",
-                    text=execution_digest,
-                    priority=60,
-                    pinned=True,
-                    source="TaskManager.render_execution_digest_markdown",
-                )
-
-                self._append_prompt_section(
-                    sections,
-                    prompt_parts,
-                    name="task_history",
-                    text=markdown_summary,
-                    priority=70,
-                    pinned=True,
-                    source="TaskManager.summarize_task_history_markdown",
-                )
-                self._append_earlier_turn_work(sections, prompt_parts, earlier_turn_work)
-
                 task_runtime_timing_context = (
                     ""
                     if "task_runtime_timing" in degraded_sections
                     else self._render_task_runtime_timing_context(request)
                 )
+
+        # Layer 3: conversation thread history and task history.
+        if incoming_task is not None and is_focused:
+            self._append_prompt_section(
+                sections,
+                dynamic_parts,
+                name="task_clarifications",
+                text=task_clarifications_text,
+                priority=64,
+                pinned=True,
+                source="TaskManager.render_task_query_history_markdown",
+            )
+            self._append_earlier_turn_work(sections, dynamic_parts, earlier_turn_work)
+        elif incoming_task is not None:
+            if incoming_task.parent_task_id is None and getattr(request.incoming_meta, "conversation_id", None):
+                available_thread_tokens = self._available_thread_tokens(
+                    sections=sections,
+                    incoming_message_summary=incoming_message_context,
+                    pending_pinned_texts=[
+                        execution_digest,
+                        markdown_summary,
+                        earlier_turn_work,
+                        *(section.text for section in turn_memory_sections),
+                        request_time_context,
+                        request_conversation_context,
+                        tool_setup_text,
+                        changed_records_text,
+                        shared_work_text,
+                        work_digest_text,
+                        team_view_text,
+                        attachment_inventory,
+                        task_runtime_timing_context,
+                        current_request_context,
+                        provider_prompt_suffix,
+                    ],
+                )
+                rendered_thread = self.thread_renderer.render(
+                    store=self.conversation_store,
+                    conversation_id=request.incoming_meta.conversation_id,
+                    latest_request_text=incoming_task.problem_statement or "",
+                    exclude_task_id=incoming_task.task_id,
+                    available_tokens=available_thread_tokens,
+                )
+                conversation_context = rendered_thread.text
+                if conversation_context:
+                    conversation_context = f"Conversation Thread Context:\n{conversation_context}"
                 self._append_prompt_section(
                     sections,
-                    prompt_parts,
-                    name="task_runtime_timing",
-                    text=task_runtime_timing_context,
-                    priority=80,
-                    pinned=True,
-                    source="TaskManager.render_task_runtime_timing_markdown",
+                    dynamic_parts,
+                    name="conversation_thread_context",
+                    text=conversation_context,
+                    priority=50,
+                    pinned=False,
+                    source="BudgetedThreadContextRenderer.render",
                 )
+
+            self._append_prompt_section(
+                sections,
+                dynamic_parts,
+                name="execution_digest",
+                text=execution_digest,
+                priority=60,
+                pinned=True,
+                source="TaskManager.render_execution_digest_markdown",
+            )
+            self._append_prompt_section(
+                sections,
+                dynamic_parts,
+                name="task_history",
+                text=markdown_summary,
+                priority=62,
+                pinned=True,
+                source="TaskManager.summarize_task_history_markdown",
+            )
+            self._append_earlier_turn_work(sections, dynamic_parts, earlier_turn_work)
+
+        # Layer 5: trailing per-turn dynamic context, live digests, and the current request.
+        for memory_section in turn_memory_sections:
+            sections.append(memory_section)
+            dynamic_parts.append(memory_section.text)
 
         self._append_prompt_section(
             sections,
-            prompt_parts,
+            dynamic_parts,
+            name="request_time_context",
+            text=request_time_context,
+            priority=80,
+            pinned=True,
+            source="request_prompt_context.build_request_time_context",
+        )
+        self._append_prompt_section(
+            sections,
+            dynamic_parts,
+            name="request_conversation_context",
+            text=request_conversation_context,
+            priority=81,
+            pinned=True,
+            source="request_prompt_context.build_request_conversation_context",
+        )
+        self._append_prompt_section(
+            sections,
+            dynamic_parts,
+            name="tool_setup_context",
+            text=tool_setup_text,
+            priority=82,
+            pinned=True,
+            source="tool_setup_runtime.tool_setup_context",
+        )
+        self._append_prompt_section(
+            sections,
+            dynamic_parts,
+            name="changed_records_context",
+            text=changed_records_text,
+            priority=83,
+            pinned=True,
+            source="changed_records_context.build_changed_records_context_for_agent",
+        )
+        self._append_prompt_section(
+            sections,
+            dynamic_parts,
+            name="shared_work_context",
+            text=shared_work_text,
+            priority=84,
+            pinned=True,
+            source="shared_work_context.build_shared_work_context_for_agent",
+        )
+        self._append_prompt_section(
+            sections,
+            dynamic_parts,
+            name="work_ledger_digest",
+            text=work_digest_text,
+            priority=85,
+            pinned=True,
+            source="work_ledger_digest.build_work_ledger_digest_for_agent",
+        )
+        self._append_prompt_section(
+            sections,
+            dynamic_parts,
+            name="team_view_context",
+            text=team_view_text,
+            priority=86,
+            pinned=False,
+            source="team_view_reader.team_view_digest_for_agent",
+        )
+        # Pinned and not in the default overflow degrade list: bounded so earlier files outlast trimmed history.
+        self._append_prompt_section(
+            sections,
+            dynamic_parts,
+            name=CONVERSATION_ATTACHMENTS_SECTION,
+            text=attachment_inventory,
+            priority=87,
+            pinned=True,
+            source="conversation_attachments.inventory_text",
+        )
+        self._append_prompt_section(
+            sections,
+            dynamic_parts,
+            name="task_runtime_timing",
+            text=task_runtime_timing_context,
+            priority=88,
+            pinned=True,
+            source="TaskManager.render_task_runtime_timing_markdown",
+        )
+        self._append_prompt_section(
+            sections,
+            dynamic_parts,
             name="incoming_message",
             text=incoming_message_context,
             priority=100,
             pinned=True,
             source="prompt_context_sanitization.render_incoming_message_summary",
         )
-
-        provider_prompt_suffix = str(request.provider_prompt_suffix or "")
+        if current_request_context:
+            sections.append(
+                self._section(
+                    name="current_request",
+                    text=current_request_context,
+                    priority=110,
+                    pinned=True,
+                    source="prompt_context_sanitization.render_current_request_context",
+                )
+            )
         if provider_prompt_suffix:
             sections.append(
                 self._section(
@@ -601,11 +580,13 @@ class DefaultContextEngine:
                 )
             )
 
-        prompt = self._build_prompt(
-            prompt_parts,
+        stable_prompt = self._build_prompt(stable_parts)
+        dynamic_prompt = self._build_prompt(
+            dynamic_parts,
             final_text=current_request_context,
             suffix_text=provider_prompt_suffix,
         )
+        prompt = self._join_prompt_tiers(stable_prompt, dynamic_prompt)
         source_lengths = self._source_lengths(sections)
         estimated_tokens = self._estimate_prompt_tokens(prompt)
         max_tokens = self._window()
@@ -636,27 +617,25 @@ class DefaultContextEngine:
                 warning=warning,
                 source_lengths=source_lengths,
             )
-            warning_prompt = self._build_prompt(
-                prompt_parts + [warning_text],
+            warning_dynamic_prompt = self._build_prompt(
+                dynamic_parts + [warning_text],
                 final_text=current_request_context,
                 suffix_text=provider_prompt_suffix,
             )
+            warning_prompt = self._join_prompt_tiers(stable_prompt, warning_dynamic_prompt)
             warning_estimated_tokens = self._estimate_prompt_tokens(warning_prompt)
             if hard_limit is None or warning_estimated_tokens <= hard_limit:
                 self._append_prompt_section(
                     sections,
-                    prompt_parts,
+                    dynamic_parts,
                     name="context_preflight_warning",
                     text=warning_text,
                     priority=90,
                     pinned=True,
                     source="DefaultContextEngine.preflight_enforcement",
                 )
-                prompt = self._build_prompt(
-                    prompt_parts,
-                    final_text=current_request_context,
-                    suffix_text=provider_prompt_suffix,
-                )
+                dynamic_prompt = warning_dynamic_prompt
+                prompt = warning_prompt
                 source_lengths = self._source_lengths(sections)
                 estimated_tokens = warning_estimated_tokens
                 fill_ratio = round(estimated_tokens / hard_limit, 4) if hard_limit else None
@@ -713,6 +692,8 @@ class DefaultContextEngine:
             recovery_attempt=int(request.recovery_attempt or 0),
             degraded_sections=sorted(degraded_sections),
             assembly_token=assembly_token,
+            stable_prompt=stable_prompt,
+            dynamic_prompt=dynamic_prompt,
         )
         for plugin in self.plugins:
             hook = getattr(plugin, "assemble", None)
@@ -893,6 +874,63 @@ class DefaultContextEngine:
             exclude_ids=[attachment.attachment_id for attachment in listed_now[:CURRENT_REQUEST_ATTACHMENT_LIMIT]],
         )
 
+    def _hydrate_memory_tiers(
+        self,
+        *,
+        request: ContextAssemblyRequest,
+        incoming_task: Optional[Task],
+        is_focused: bool,
+        degraded_sections: set[str],
+    ) -> tuple[list[ContextSection], list[ContextSection]]:
+        """Split hydrated memory sections by each plugin's declared volatility tier."""
+
+        if incoming_task is None or is_focused or self.memory_plugin_manager is None:
+            return [], []
+        stable_sections: list[ContextSection] = []
+        turn_sections: list[ContextSection] = []
+        for memory_section in self.memory_plugin_manager.hydrate(request):
+            if memory_section.degradable and (
+                memory_section.name in degraded_sections
+                or (memory_section.plugin_id and memory_section.plugin_id in degraded_sections)
+            ):
+                continue
+            if getattr(memory_section, "volatility", "turn") == "stable":
+                stable_sections.append(memory_section)
+            else:
+                turn_sections.append(memory_section)
+        return stable_sections, turn_sections
+
+    @staticmethod
+    def _extract_text_and_commit(raw: Any) -> tuple[str, Optional[Callable[[], None]]]:
+        if isinstance(raw, str):
+            return raw, None
+        if raw is None:
+            return "", None
+        text = str(getattr(raw, "text", "") or "")
+        maybe_commit = getattr(raw, "commit", None)
+        return text, (maybe_commit if callable(maybe_commit) else None)
+
+    def _collect_team_view_context(
+        self,
+        request: ContextAssemblyRequest,
+        degraded_sections: set[str],
+    ) -> tuple[str, Optional[Callable[[], None]], tuple[Optional[str], Optional[str], Optional[str]], bool]:
+        turn_key = (
+            request.execution_task_id,
+            getattr(request.incoming_header, "message_id", None),
+            getattr(request.incoming_meta, "correlation_id", None),
+        )
+        has_turn_key = any(part is not None for part in turn_key)
+        if "team_view_context" in degraded_sections:
+            return "", None, turn_key, has_turn_key
+        if int(request.recovery_attempt or 0) > 0 and has_turn_key:
+            with self._team_view_retry_lock:
+                cached_retry_digest = self._team_view_retry_cache.get(turn_key)
+            if cached_retry_digest is not None:
+                return cached_retry_digest, None, turn_key, has_turn_key
+        text, commit = self._extract_text_and_commit(self.adapters.build_team_view_context(request.identity_meta))
+        return text, commit, turn_key, has_turn_key
+
     def _tool_setup_context(self, request: ContextAssemblyRequest, degraded_sections: set[str]) -> str:
         """TeamLead's line of the person's known tool setup states (empty when degraded or for others)."""
 
@@ -910,7 +948,7 @@ class DefaultContextEngine:
             prompt_parts,
             name="earlier_turn_work",
             text=text,
-            priority=72,
+            priority=66,
             pinned=True,
             source="TaskManager.render_earlier_turn_work_markdown",
         )
@@ -925,6 +963,7 @@ class DefaultContextEngine:
         priority: int,
         pinned: bool,
         source: str,
+        volatility: Literal["stable", "turn"] = "turn",
     ) -> None:
         if not text:
             return
@@ -935,6 +974,7 @@ class DefaultContextEngine:
                 priority=priority,
                 pinned=pinned,
                 source=source,
+                volatility=volatility,
             )
         )
         prompt_parts.append(text)
@@ -947,6 +987,7 @@ class DefaultContextEngine:
         priority: int,
         pinned: bool,
         source: str,
+        volatility: Literal["stable", "turn"] = "turn",
     ) -> ContextSection:
         return ContextSection(
             name=name,
@@ -956,6 +997,7 @@ class DefaultContextEngine:
             source=source,
             char_count=len(text or ""),
             estimated_tokens=self.estimate_tokens(text),
+            volatility=volatility,
         )
 
     def _resolve_verified_sender_line(self, request: ContextAssemblyRequest) -> str:
@@ -1081,6 +1123,10 @@ class DefaultContextEngine:
             parts.append(suffix_text)
         return "\n\n".join(parts)
 
+    @staticmethod
+    def _join_prompt_tiers(stable_prompt: str, dynamic_prompt: str) -> str:
+        return "\n\n".join(part for part in (stable_prompt, dynamic_prompt) if part)
+
     def _estimate_prompt_tokens(self, prompt: str) -> int:
         return self.estimate_tokens(prompt) + self.estimate_tokens(self.system_prompt)
 
@@ -1107,6 +1153,7 @@ class DefaultContextEngine:
                 "plugin_id": section.plugin_id,
                 "scope_kind": section.scope_kind,
                 "degradable": section.degradable,
+                "volatility": section.volatility,
             }
             for section in sections
         ]

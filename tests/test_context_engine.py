@@ -148,6 +148,7 @@ class _MemoryPluginManager:
                 plugin_id="coremem",
                 scope_kind="team_id",
                 degradable=False,
+                volatility="stable",
             )
         ]
 
@@ -200,12 +201,7 @@ def test_default_context_engine_assembles_prompt_sections_with_budgeted_thread_a
     )
 
     prompt = assembly.prompt
-    assert prompt.index("Request Time Context:") < prompt.index(
-        "Request Conversation Context:"
-    )
-    assert prompt.index("Request Conversation Context:") < prompt.index(
-        "Team Routing Context:"
-    )
+    assert prompt.index("Workspace Turn Context:") < prompt.index("Team Routing Context:")
     assert prompt.index("Team Routing Context:") < prompt.index(
         "Conversation Thread Context:"
     )
@@ -213,7 +209,20 @@ def test_default_context_engine_assembles_prompt_sections_with_budgeted_thread_a
         "## Execution Digest"
     )
     assert prompt.index("## Execution Digest") < prompt.index("Task History:")
+    assert prompt.index("Task History:") < prompt.index("Request Time Context:")
+    assert prompt.index("Request Time Context:") < prompt.index(
+        "Request Conversation Context:"
+    )
+    assert prompt.index("Request Conversation Context:") < prompt.index(
+        "Incoming Message Envelope:"
+    )
     assert prompt.index("Incoming Message Envelope:") < prompt.index("Current Request:")
+    assert assembly.stable_prompt
+    assert assembly.dynamic_prompt
+    assert assembly.prompt == f"{assembly.stable_prompt}\n\n{assembly.dynamic_prompt}"
+    assert "Team Routing Context:" in assembly.stable_prompt
+    assert "Request Time Context:" not in assembly.stable_prompt
+    assert "Request Time Context:" in assembly.dynamic_prompt
     assert prompt.count("## Execution Digest") == 1
     assert "### Turn 1 [full] task_id=prior_task_1" in prompt
     assert "Earlier ask" in prompt
@@ -699,3 +708,527 @@ def test_context_lifecycle_recorder_rotates_and_refuses_symlinks(
     )
     dir_plugin._append("ingest", {"task_id": "task_blocked_dir"})
     assert not list(outside_dir.iterdir())
+
+
+def test_default_context_engine_orders_by_volatility_and_splits_stable_dynamic_blocks(
+    tmp_path: Path,
+) -> None:
+    """Stable team/person context and memory precede history; live digests and timing trail ahead of current_request."""
+
+    from custom_agents.memory_plugins.base import MemoryHydrationSection
+    from custom_agents.memory_plugins.hydration import (
+        BaseHydrationPlugin,
+        CorememHydrationPlugin,
+        UsermemHydrationPlugin,
+    )
+    from custom_agents.memory_plugins.manager import MemoryPluginManager
+    from storage.pinned_memory_repository import PinnedMemoryFactRow
+
+    def _fact(*, bank: str, memory_id: int, text: str, tag: str) -> PinnedMemoryFactRow:
+        return PinnedMemoryFactRow(
+            bank=bank,
+            team_id="team_alpha" if bank == "coremem" else "",
+            canonical_user_id="" if bank == "coremem" else "usr_alice",
+            memory_id=memory_id,
+            fact_uuid=f"fact_{bank}_{memory_id}",
+            fact_text=text,
+            valid_from_utc="2026-06-01T00:00:00+00:00",
+            invalid_after_utc=None,
+            tags_json=json.dumps([tag]),
+            metadata_json="{}",
+            source_conversation_id=None,
+            source_task_id=None,
+            source_turn_index=None,
+            source_gateway_session_key=None,
+            source_channel_name=None,
+            source_chat_id=None,
+            source_thread_id=None,
+            created_by_kind="user",
+            created_by_id="usr_alice",
+            created_by_display_name="Alice",
+            created_at_utc="2026-06-01T00:00:00+00:00",
+            updated_at_utc="2026-06-01T00:00:00+00:00",
+        )
+
+    class _PinnedRepo:
+        def list_coremem(self, *, team_id: str, now_utc: str | None = None, sort: str = "memory_id"):
+            return [
+                _fact(bank="coremem", memory_id=1, text="Team core fact.", tag="ops"),
+            ]
+
+        def list_usermem(self, *, canonical_user_id: str, now_utc: str | None = None, sort: str = "memory_id"):
+            assert canonical_user_id == "usr_alice"
+            return [
+                _fact(bank="usermem", memory_id=1, text="Alice personal fact.", tag="prefs"),
+            ]
+
+    class _TurnRecallStub(BaseHydrationPlugin):
+        plugin_id = "domain_topic_recall"
+        default_priority = 44
+        default_pinned = False
+        default_degradable = True
+        scope_kind = "team_and_user"
+        volatility = "turn"
+
+        def enabled(self, config, context):
+            return bool(context.canonical_user_id)
+
+        def hydrate(self, context):
+            return [
+                MemoryHydrationSection(
+                    name="domain_topic_recall",
+                    text="## Related Topic Thread Hints\n- conv_prev",
+                    priority=44,
+                    pinned=False,
+                    source="stub",
+                    plugin_id=self.plugin_id,
+                    scope_kind=self.scope_kind,
+                    degradable=True,
+                    volatility=self.volatility,
+                )
+            ]
+
+    class _KnowledgeRecallStub(BaseHydrationPlugin):
+        plugin_id = "knowledge_recall"
+        default_priority = 45
+        default_pinned = False
+        default_degradable = True
+        scope_kind = "team_and_user"
+        volatility = "turn"
+
+        def enabled(self, config, context):
+            return True
+
+        def hydrate(self, context):
+            return [
+                MemoryHydrationSection(
+                    name="knowledge_recall",
+                    text="## Knowledge pages that may help\n- team/runbook",
+                    priority=45,
+                    pinned=False,
+                    source="stub",
+                    plugin_id=self.plugin_id,
+                    scope_kind=self.scope_kind,
+                    degradable=True,
+                    volatility=self.volatility,
+                )
+            ]
+
+    state = {
+        "time": "Request Time Context:\n- 2026-12-19T10:00:00Z",
+        "tool_setup": "Tool setup for the person you work for: GitHub ready (worked 2 days ago).",
+        "changed": 'Changed since your last step: schedule "daily" (Alice).',
+        "shared": "Shared work: 1 active claim.",
+        "ledger": "Your Work:\n- 1 open task",
+        "team_view": "Team View:\n- worker_1 busy",
+    }
+
+    class _RichTaskManager(_TaskManager):
+        def render_earlier_turn_work_markdown(self, task_id) -> str:
+            return "## Earlier Turn Work\n- Checked staging logs."
+
+    def _build_engine(verified_person: str | None) -> DefaultContextEngine:
+        mem_mgr = MemoryPluginManager(
+            agent_id="agent_1",
+            team_id="team_alpha",
+            named_agent_type="TeamArchitect",
+            verified_person_of=lambda _m: verified_person,
+            pinned_memory_repository=_PinnedRepo(),
+            hydration_plugins=[
+                CorememHydrationPlugin(),
+                UsermemHydrationPlugin(),
+                _TurnRecallStub(),
+                _KnowledgeRecallStub(),
+            ],
+        )
+        layout = _soul_layout(tmp_path)
+        return DefaultContextEngine(
+            agent_id="agent_1",
+            logger=logging.getLogger("test.volatility"),
+            task_manager=_RichTaskManager(runtime_timing="Task Runtime Timing:\n- started 10:00"),
+            conversation_store=_ConversationStore(),
+            conversation_compactor=_ConversationCompactor(),
+            system_prompt="System prompt text",
+            context_window_tokens=16000,
+            reserved_output_tokens=1000,
+            model=_CountingModel(),
+            workspace_dir=str(layout.workspaces_dir),
+            instance_root=str(layout.root),
+            is_team_lead=True,
+            memory_plugin_manager=mem_mgr,
+            adapters=ContextEngineAdapters(
+                build_request_time_context=lambda _m: state["time"],
+                build_request_conversation_context=lambda _m, _t: "Request Conversation Context:\n- conv_1",
+                build_team_routing_prompt_context=lambda: "route to specialists",
+                verified_person_of=lambda _m: verified_person,
+                build_person_role_context=lambda _m: "Person you work for: owner (a team administrator).",
+                build_tool_setup_context=lambda _m: state["tool_setup"],
+                build_changed_records_context=lambda _m: state["changed"],
+                build_shared_work_context=lambda _m, _tid: state["shared"],
+                build_work_ledger_digest=lambda _req: state["ledger"],
+                build_team_view_context=lambda _m: state["team_view"],
+                build_verified_sender_line=lambda *_a: "Verified sender: Alice (person, owner).",
+            ),
+        )
+
+    meta = MessageMeta(
+        from_agent_name="SpoofedSender",
+        conversation_id="conversation_context_1",
+        msg_correlation_id="corr_1",
+        gateway_context=GatewayContext(canonical_user_id="usr_alice"),
+    )
+    engine = _build_engine("usr_alice")
+    turn1 = engine.assemble(
+        _request(
+            incoming_content=Task(
+                task_id="task_context_1",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="First ask.",
+            ),
+            incoming_header=MessageHeader(from_agent_id="gateway", agent_signature=""),
+            incoming_meta=meta,
+            incoming_message_json="{}",
+            provider_prompt_suffix="Provider suffix line.",
+        )
+    )
+
+    ordered_markers = [
+        "Workspace Turn Context:",
+        "Team Routing Context:",
+        "Person you work for:",
+        "## Core Memory",
+        "## User Memory",
+        "Conversation Thread Context:",
+        "## Execution Digest",
+        "Task History:",
+        "## Earlier Turn Work",
+        "## Related Topic Thread Hints",
+        "## Knowledge pages that may help",
+        "Request Time Context:",
+        "Request Conversation Context:",
+        "Tool setup for the person you work for:",
+        "Changed since your last step:",
+        "Shared work: 1 active claim.",
+        "Your Work:",
+        "Team View:",
+        "Task Runtime Timing:",
+        "Incoming Message Envelope:",
+        "Current Request",
+        "<<<BEGIN MESSAGE CONTENT>>>",
+        "Provider suffix line.",
+    ]
+    positions = [turn1.prompt.index(marker) for marker in ordered_markers]
+    assert positions == sorted(positions), f"Out-of-order sections: {list(zip(ordered_markers, positions))}"
+
+    # Stable prompt holds only Layer 2; dynamic prompt holds Layer 3 + Layer 5.
+    for stable_marker in (
+        "Workspace Turn Context:",
+        "Team Routing Context:",
+        "Person you work for:",
+        "## Core Memory",
+        "## User Memory",
+    ):
+        assert stable_marker in turn1.stable_prompt
+        assert stable_marker not in turn1.dynamic_prompt
+    for dynamic_marker in (
+        "Conversation Thread Context:",
+        "## Related Topic Thread Hints",
+        "## Knowledge pages that may help",
+        "Request Time Context:",
+        "Tool setup for the person you work for:",
+        "Changed since your last step:",
+        "Shared work: 1 active claim.",
+        "Your Work:",
+        "Team View:",
+        "Task Runtime Timing:",
+        "Current Request",
+    ):
+        assert dynamic_marker not in turn1.stable_prompt
+        assert dynamic_marker in turn1.dynamic_prompt
+
+    # Verified-sender and untrusted-content fencing invariants remain intact.
+    assert "Verified sender: Alice (person, owner)." in turn1.dynamic_prompt
+    assert "SpoofedSender" not in turn1.prompt
+    assert "> First ask." in turn1.dynamic_prompt
+
+    # Turn 2 changes every dynamic field: stable_prompt remains byte-identical.
+    state["time"] = "Request Time Context:\n- 2026-12-19T10:05:00Z"
+    state["tool_setup"] = "Tool setup for the person you work for: GitHub ready (worked today)."
+    state["changed"] = ""
+    state["shared"] = "Shared work: 2 active claims."
+    state["ledger"] = "Your Work:\n- 2 open tasks"
+    state["team_view"] = "Team View:\n- worker_1 idle"
+    turn2 = engine.assemble(
+        _request(
+            incoming_content=Task(
+                task_id="task_context_1",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Second ask.",
+            ),
+            incoming_header=MessageHeader(from_agent_id="gateway", agent_signature=""),
+            incoming_meta=meta,
+            incoming_message_json="{}",
+        )
+    )
+    assert turn2.stable_prompt == turn1.stable_prompt
+    assert turn2.dynamic_prompt != turn1.dynamic_prompt
+
+    # Owner isolation: when verified_person_of returns None, personal memory and hints stay excluded.
+    unverified_engine = _build_engine(None)
+    unverified_turn = unverified_engine.assemble(
+        _request(
+            incoming_content=Task(
+                task_id="task_context_1",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="System ask.",
+            ),
+            incoming_header=MessageHeader(from_agent_id="gateway", agent_signature=""),
+            incoming_meta=meta,
+            incoming_message_json="{}",
+        )
+    )
+    assert "Team core fact." in unverified_turn.stable_prompt
+    assert "Alice personal fact." not in unverified_turn.prompt
+    assert "Related Topic Thread Hints" not in unverified_turn.prompt
+
+
+def test_default_context_engine_places_memory_plugins_by_declared_volatility_not_priority() -> None:
+    """Custom plugins land in their declared tier regardless of numeric priority; undeclared defaults to 'turn'."""
+
+    from custom_agents.memory_plugins.base import MemoryHydrationSection
+    from custom_agents.memory_plugins.hydration import BaseHydrationPlugin
+    from custom_agents.memory_plugins.manager import MemoryPluginManager
+
+    class _HighPriorityTurnPlugin(BaseHydrationPlugin):
+        plugin_id = "custom_turn_high_prio"
+        default_priority = 1
+        default_pinned = False
+        scope_kind = "team_id"
+        volatility = "turn"
+
+        def enabled(self, config, context):
+            return True
+
+        def hydrate(self, context):
+            return [self._section(context, name="custom_turn_high_prio", text="TURN HIGH PRIO", source="custom")]
+
+    class _UndeclaredPlugin:
+        plugin_id = "custom_undeclared"
+        default_priority = 2
+        default_pinned = False
+        scope_kind = "team_id"
+
+        def enabled(self, config, context):
+            return True
+
+        def hydrate(self, context):
+            return [
+                MemoryHydrationSection(
+                    name="custom_undeclared",
+                    text="UNDECLARED DEFAULT TURN",
+                    priority=2,
+                    pinned=False,
+                    source="custom",
+                    plugin_id=self.plugin_id,
+                    scope_kind=self.scope_kind,
+                )
+            ]
+
+    class _LowPriorityStablePlugin(BaseHydrationPlugin):
+        plugin_id = "custom_stable_low_prio"
+        default_priority = 99
+        default_pinned = True
+        scope_kind = "team_id"
+        volatility = "stable"
+
+        def enabled(self, config, context):
+            return True
+
+        def hydrate(self, context):
+            return [self._section(context, name="custom_stable_low_prio", text="STABLE LOW PRIO", source="custom")]
+
+    mem_mgr = MemoryPluginManager(
+        agent_id="agent_1",
+        team_id="team_alpha",
+        named_agent_type="TeamArchitect",
+        verified_person_of=lambda _m: None,
+        hydration_plugins=[
+            _HighPriorityTurnPlugin(),
+            _UndeclaredPlugin(),
+            _LowPriorityStablePlugin(),
+        ],
+    )
+    assembly = _engine(memory_plugin_manager=mem_mgr).assemble(
+        _request(
+            incoming_content=Task(
+                task_id="task_context_1",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Check tiers.",
+            ),
+            incoming_header=MessageHeader(from_agent_id="user", agent_signature=""),
+            incoming_meta=MessageMeta(conversation_id="conversation_context_1"),
+            incoming_message_json="{}",
+        )
+    )
+
+    assert "STABLE LOW PRIO" in assembly.stable_prompt
+    assert "TURN HIGH PRIO" not in assembly.stable_prompt
+    assert "UNDECLARED DEFAULT TURN" not in assembly.stable_prompt
+    assert assembly.prompt.index("STABLE LOW PRIO") < assembly.prompt.index("Conversation Thread Context:")
+    assert assembly.prompt.index("Conversation Thread Context:") < assembly.prompt.index("TURN HIGH PRIO")
+    assert assembly.prompt.index("Conversation Thread Context:") < assembly.prompt.index("UNDECLARED DEFAULT TURN")
+    assert assembly.prompt.index("TURN HIGH PRIO") < assembly.prompt.index("UNDECLARED DEFAULT TURN")
+    assert assembly.prompt.index("UNDECLARED DEFAULT TURN") < assembly.prompt.index("Request Time Context:")
+
+
+def test_two_block_user_message_places_cache_point_after_stable_block_across_turns() -> None:
+    """Anthropic, Bedrock, and LiteLLM Claude routes keep an identical cached stable block across turns."""
+
+    from strands.models.anthropic import AnthropicModel
+    from strands.models.bedrock import BedrockModel
+    from strands.models.litellm import LiteLLMModel
+    from strands.models.model import CacheConfig
+
+    from custom_agents.sdk.strands.turn import LLMTurnExecutor
+
+    executor = LLMTurnExecutor.__new__(LLMTurnExecutor)
+    executor.read_settings = lambda: SimpleNamespace(
+        id="agent_1",
+        supports_image_input=True,
+        model_provider="anthropic",
+        model_id="claude-sonnet-4-6",
+    )
+    executor.logger = logging.getLogger("test.two_block")
+    executor.context = lambda: SimpleNamespace(estimate_tokens=lambda text: max(1, len(text) // 4))
+
+    now_label = {"value": "Request Time Context:\n- 2026-12-19T10:00:00Z"}
+    engine = DefaultContextEngine(
+        agent_id="agent_1",
+        logger=logging.getLogger("test.two_block"),
+        task_manager=_TaskManager(),
+        conversation_store=_ConversationStore(),
+        conversation_compactor=_ConversationCompactor(),
+        system_prompt="System prompt text",
+        context_window_tokens=10000,
+        reserved_output_tokens=0,
+        model=_CountingModel(),
+        adapters=ContextEngineAdapters(
+            build_request_time_context=lambda _m: now_label["value"],
+            build_request_conversation_context=lambda _m, _t: "Request Conversation Context:\n- thread",
+            build_team_routing_prompt_context=lambda: "route to specialists",
+            verified_person_of=lambda _m: None,
+        ),
+    )
+
+    task1 = Task(task_id="task_context_1", task_type=MessageMetaType.REQUEST, problem_statement="Turn one.")
+    assembly1 = engine.assemble(
+        _request(
+            incoming_content=task1,
+            incoming_header=MessageHeader(from_agent_id="user", agent_signature=""),
+            incoming_meta=MessageMeta(conversation_id="conversation_context_1"),
+            incoming_message_json="{}",
+        )
+    )
+    # Appending a runtime suffix preserves stable_prompt byte-for-byte.
+    assembly1_suffixed = executor._append_provider_prompt_suffix(
+        assembly1,
+        text="Runtime note.",
+        name="runtime_turn_instructions",
+        source="test",
+    )
+    assert assembly1_suffixed.stable_prompt == assembly1.stable_prompt
+    assert "Runtime note." in assembly1_suffixed.dynamic_prompt
+
+    blocks1 = executor._build_strands_prompt_input(
+        assembly1_suffixed.prompt,
+        task1,
+        direct_images=([], []),
+        assembly=assembly1_suffixed,
+    )
+    trailing1 = executor._dynamic_trailing_blocks_for_prompt_input(blocks1, assembly1_suffixed)
+    assert isinstance(blocks1, list) and len(blocks1) == 2
+    assert trailing1 == 1
+
+    # Turn 2 changes timestamp and request AND carries an image attachment.
+    now_label["value"] = "Request Time Context:\n- 2026-12-19T10:05:00Z"
+    task2 = Task(task_id="task_context_1", task_type=MessageMetaType.REQUEST, problem_statement="Turn two.")
+    assembly2 = engine.assemble(
+        _request(
+            incoming_content=task2,
+            incoming_header=MessageHeader(from_agent_id="user", agent_signature=""),
+            incoming_meta=MessageMeta(conversation_id="conversation_context_1"),
+            incoming_message_json="{}",
+        )
+    )
+    img_block = {"image": {"format": "png", "source": {"bytes": b"\x89PNG"}}}
+    blocks2 = executor._build_strands_prompt_input(
+        assembly2.prompt,
+        task2,
+        direct_images=([img_block], [{"status": "included"}]),
+        assembly=assembly2,
+    )
+    trailing2 = executor._dynamic_trailing_blocks_for_prompt_input(blocks2, assembly2)
+    assert isinstance(blocks2, list) and len(blocks2) == 3
+    assert trailing2 == 2
+    assert blocks1[0] == blocks2[0] == {"text": assembly1.stable_prompt}
+
+    msg1 = [{"role": "user", "content": blocks1}]
+    msg2 = [{"role": "user", "content": blocks2}]
+    cache_cfg = CacheConfig(strategy="auto", ttl="1h")
+    tool_specs = [
+        {
+            "name": "ping",
+            "description": "Ping.",
+            "inputSchema": {"json": {"type": "object", "properties": {}}},
+        }
+    ]
+
+    # Anthropic format_request: Turn 1 and Turn 2 carry identical cached stable block and <= 4 cache points.
+    am = AnthropicModel(model_id="claude-sonnet-4-6", max_tokens=1024, cache_config=cache_cfg)
+    ar1 = am.format_request(msg1, tool_specs=tool_specs, system_prompt="SYS", dynamic_trailing_blocks=trailing1)
+    ar2 = am.format_request(msg2, tool_specs=tool_specs, system_prompt="SYS", dynamic_trailing_blocks=trailing2)
+    assert ar1["messages"][0]["content"][0] == ar2["messages"][0]["content"][0]
+    assert ar1["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert "cache_control" not in ar1["messages"][0]["content"][1]
+    assert "cache_control" not in ar2["messages"][0]["content"][1]
+    ar1_points = (
+        sum(1 for t in ar1["tools"] if "cache_control" in t)
+        + sum(1 for b in ar1["system"] if "cache_control" in b)
+        + sum(1 for m in ar1["messages"] for b in m["content"] if "cache_control" in b)
+    )
+    assert ar1_points <= 4
+
+    # Bedrock format_request: Turn 1 and Turn 2 place identical stable block + cachePoint ahead of dynamic blocks.
+    bm = BedrockModel(model_id="us.anthropic.claude-sonnet-4-6", cache_config=cache_cfg)
+    br1 = bm.format_request(
+        msg1,
+        tool_specs=tool_specs,
+        system_prompt_content=[{"text": "SYS"}],
+        dynamic_trailing_blocks=trailing1,
+    )
+    br2 = bm.format_request(
+        msg2,
+        tool_specs=tool_specs,
+        system_prompt_content=[{"text": "SYS"}],
+        dynamic_trailing_blocks=trailing2,
+    )
+    assert br1["messages"][0]["content"][0] == br2["messages"][0]["content"][0]
+    assert br1["messages"][0]["content"][1] == {"cachePoint": {"type": "default", "ttl": "1h"}}
+    assert br2["messages"][0]["content"][1] == {"cachePoint": {"type": "default", "ttl": "1h"}}
+    br1_points = (
+        sum(1 for t in br1.get("toolConfig", {}).get("tools", []) if "cachePoint" in t)
+        + sum(1 for b in br1.get("system", []) if "cachePoint" in b)
+        + sum(1 for m in br1["messages"] for b in m["content"] if "cachePoint" in b)
+    )
+    assert br1_points <= 4
+
+    # LiteLLM Claude route: Turn 1 and Turn 2 keep identical cached stable block.
+    lm = LiteLLMModel(model_id="anthropic/claude-sonnet-4-6", cache_config=cache_cfg)
+    lr1 = lm.format_request(msg1, tool_specs=tool_specs, system_prompt="SYS", dynamic_trailing_blocks=trailing1)
+    lr2 = lm.format_request(msg2, tool_specs=tool_specs, system_prompt="SYS", dynamic_trailing_blocks=trailing2)
+    user1 = next(m for m in lr1["messages"] if m["role"] == "user")
+    user2 = next(m for m in lr2["messages"] if m["role"] == "user")
+    assert user1["content"][0] == user2["content"][0]
+    assert user1["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert "cache_control" not in user1["content"][1]
+    assert "cache_control" not in user2["content"][1]

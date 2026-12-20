@@ -158,6 +158,7 @@ class MemoryPluginManager:
                             scope_kind=getattr(plugin, "scope_kind", "unknown"),
                             degradable=False,
                             warning=str(exc),
+                            volatility="turn",
                         )
                     )
                 if not fail_open and pinned:
@@ -180,6 +181,7 @@ class MemoryPluginManager:
             scope_kind=section.scope_kind,
             degradable=section.degradable,
             warning=section.warning,
+            volatility=getattr(section, "volatility", "turn"),
         )
 
     def after_turn(self, request: Any) -> list[Any]:

@@ -53,6 +53,7 @@ from ua_kernel.provider_errors import iter_exception_chain
 logger = logging.getLogger(__name__)
 
 PROMPT_CACHE_SCOPE_DOMAIN = b"universal-agents/prompt-cache-scope/v1\n"
+PROMPT_CACHE_DYNAMIC_TRAILING_BLOCKS_KEY = "prompt_cache_dynamic_trailing_blocks"
 _TTL_TOKEN_RE = re.compile(
     r"\bttl\b|cache_control\.ttl|cachepoint\.ttl|cache_point\.ttl",
     re.IGNORECASE,
@@ -630,6 +631,7 @@ async def stream_with_ttl_fallback(
 
 
 __all__ = [
+    "PROMPT_CACHE_DYNAMIC_TRAILING_BLOCKS_KEY",
     "PROMPT_CACHE_SCOPE_DOMAIN",
     "PromptCachingPolicy",
     "STRANDS_LEARNED_MODEL_ATTRIBUTES",
