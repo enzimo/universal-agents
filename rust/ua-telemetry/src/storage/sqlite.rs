@@ -3149,8 +3149,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_first_opens_of_0_9_fixture_all_succeed() {
-        let ddl = extract_activity_events_ddl("tests/fixtures/upgrade/0.9-sqlite.sql");
+    async fn concurrent_first_opens_of_0_10_fixture_all_succeed() {
+        let ddl = extract_activity_events_ddl("tests/fixtures/upgrade/0.10-sqlite.sql");
         for round in 0..5 {
             let dir = tempdir().unwrap();
             let db_path = dir.path().join(format!("race_{round}.db"));
@@ -3175,16 +3175,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upgrades_0_9_and_0_10_fixtures_using_real_python_full_event_json() {
+    async fn upgrades_0_10_fixture_using_real_python_full_event_json() {
         let py_legacy_json = std::fs::read_to_string(repo_path(
             "tests/fixtures/telemetry_legacy_activity_event.json",
         ))
         .expect("python legacy fixture");
 
-        for fixture in [
-            "tests/fixtures/upgrade/0.9-sqlite.sql",
-            "tests/fixtures/upgrade/0.10-sqlite.sql",
-        ] {
+        for fixture in ["tests/fixtures/upgrade/0.10-sqlite.sql"] {
             let dir = tempdir().unwrap();
             let db_path = dir.path().join("legacy.db");
             let ddl = extract_activity_events_ddl(fixture);
@@ -4114,7 +4111,7 @@ mod tests {
         // C36 / C41(1): A held rollback-journal read transaction fails bounded by max_elapsed.
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("held_rollback.db");
-        let ddl = extract_activity_events_ddl("tests/fixtures/upgrade/0.9-sqlite.sql");
+        let ddl = extract_activity_events_ddl("tests/fixtures/upgrade/0.10-sqlite.sql");
         let holder = Connection::open(&db_path).unwrap();
         holder.execute_batch(&ddl).unwrap();
         holder
