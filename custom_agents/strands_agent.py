@@ -3732,6 +3732,23 @@ class UniversalAgent(BaseModel):
             )
         if review_meta is None:
             return
+        # Durably bind the dispatched Protocol 1 task_id to this exact review_job_id BEFORE
+        # outbound delivery so MemReviewAgent verifies the signed task_id even though Protocol 1
+        # omits msg_correlation_id on the wire.
+        if review_job_id and getattr(task, "task_id", None):
+            stores = getattr(self, "stores", None)
+            review_store = (
+                getattr(stores, "memory_review_store", None)
+                if stores is not None
+                else getattr(self, "memory_review_store", None)
+            )
+            bind_fn = getattr(review_store, "bind_review_job_dispatch_task", None)
+            if callable(bind_fn):
+                await asyncio.to_thread(
+                    bind_fn,
+                    review_job_id,
+                    dispatch_task_id=str(task.task_id),
+                )
         envelope = MessageEnvelope(
             msg_content=task,
             msg_meta=review_meta,

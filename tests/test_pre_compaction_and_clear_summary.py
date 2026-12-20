@@ -354,6 +354,10 @@ def test_clear_summary_preserves_fact_invalidates_layer2_and_declines_resummary(
                 pinned_memory_repository=pinned_repo,
             ),
         )
+        review_store.bind_review_job_dispatch_task(
+            audit_job.job_id,
+            dispatch_task_id=str(reviewer.task_manager.current_task_id),
+        )
         set_agent_ref(reviewer)
         try:
             ok, payload = _call_memory(
@@ -531,6 +535,14 @@ def test_clear_summary_enforces_stale_digest_and_memreview_job_scoping(
             memory_review_store=review_store,
             pinned_memory_repository=pinned_repo,
         ),
+    )
+    review_store.bind_review_job_dispatch_task(
+        conv_job.job_id,
+        dispatch_task_id=str(reviewer.task_manager.current_task_id),
+    )
+    review_store.bind_review_job_dispatch_task(
+        fs_job.review_job_id,
+        dispatch_task_id=str(reviewer.task_manager.current_task_id),
     )
     set_agent_ref(reviewer)
     try:

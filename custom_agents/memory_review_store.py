@@ -115,6 +115,17 @@ class MemoryReviewStore:
     def get_review_job(self, review_job_id: str) -> Optional[MemoryReviewJobRow]:
         return self._repository.get_review_job(review_job_id)
 
+    def bind_review_job_dispatch_task(
+        self,
+        review_job_id: str,
+        *,
+        dispatch_task_id: str,
+    ) -> None:
+        self._repository.bind_review_job_dispatch_task(
+            review_job_id,
+            dispatch_task_id=dispatch_task_id,
+        )
+
     def list_review_jobs(
         self,
         *,

@@ -1508,12 +1508,17 @@ def test_canonical_lock_order_in_pinned_memory_and_manager_retention(
 
     events: list[str] = []
     orig_lock_threads = pm_mod.lock_conversation_threads_for_snapshot_clear_in_tx
+    orig_clear_epochs = pm_mod.clear_stored_layer2_snapshots_in_tx
     orig_release_refs = pm_mod.release_artifact_references_for_targets_in_tx
     orig_on_removed = pm_mod.on_record_removed
 
     def _spy_threads(*args, **kwargs):
         events.append("threads")
         return orig_lock_threads(*args, **kwargs)
+
+    def _spy_clear_epochs(*args, **kwargs):
+        events.append("clear_epochs")
+        return orig_clear_epochs(*args, **kwargs)
 
     def _spy_release(*args, **kwargs):
         events.append("artifact_lock")
@@ -1524,17 +1529,43 @@ def test_canonical_lock_order_in_pinned_memory_and_manager_retention(
         return orig_on_removed(*args, **kwargs)
 
     monkeypatch.setattr(pm_mod, "lock_conversation_threads_for_snapshot_clear_in_tx", _spy_threads)
+    monkeypatch.setattr(pm_mod, "clear_stored_layer2_snapshots_in_tx", _spy_clear_epochs)
     monkeypatch.setattr(pm_mod, "release_artifact_references_for_targets_in_tx", _spy_release)
     monkeypatch.setattr(pm_mod, "on_record_removed", _spy_coord)
 
+    def _assert_canonical_order(recorded: list[str]) -> None:
+        assert "threads" in recorded, recorded
+        assert "clear_epochs" in recorded, recorded
+        assert "artifact_lock" in recorded, recorded
+        assert "coordination_lock" in recorded, recorded
+        last_threads = max(i for i, e in enumerate(recorded) if e == "threads")
+        first_clear = min(i for i, e in enumerate(recorded) if e == "clear_epochs")
+        last_clear = max(i for i, e in enumerate(recorded) if e == "clear_epochs")
+        first_art = min(i for i, e in enumerate(recorded) if e == "artifact_lock")
+        last_art = max(i for i, e in enumerate(recorded) if e == "artifact_lock")
+        first_coord = min(i for i, e in enumerate(recorded) if e == "coordination_lock")
+        assert last_threads < first_clear, recorded
+        assert last_clear < first_art, recorded
+        assert last_art < first_coord, recorded
+
+    # 1. clear_summary_usermem with an expired fact in scope: all clear_epochs finish before artifact_lock.
     events.clear()
     mem_repo.clear_summary_usermem(
         canonical_user_id=ALICE,
         memory_id=live_fact.memory_id,
         expected_record_digest=digest,
     )
-    assert events == ["threads", "artifact_lock", "coordination_lock"]
+    _assert_canonical_order(events)
 
+    # 2. delete_usermem with an expired fact in scope: all clear_epochs finish before artifact_lock.
+    mem_repo.create_usermem(
+        writer=SYSTEM_MEMORY_WRITER,
+        canonical_user_id=ALICE,
+        fact_text=f"Expired before delete referencing {art_path}",
+        valid_from_utc="2020-01-01T00:00:00+00:00",
+        invalid_after_utc="2020-01-02T00:00:00+00:00",
+        capacity=10,
+    )
     events.clear()
     mem_repo.delete_usermem(
         writer=SYSTEM_MEMORY_WRITER,
@@ -1542,7 +1573,51 @@ def test_canonical_lock_order_in_pinned_memory_and_manager_retention(
         memory_id=live_fact.memory_id,
         expected_record_digest=digest,
     )
-    assert events == ["threads", "artifact_lock", "coordination_lock"]
+    _assert_canonical_order(events)
+
+    # 3. prune_expired with two expired facts: both clear_epochs finish before artifact_lock.
+    for idx in (1, 2):
+        mem_repo.create_usermem(
+            writer=SYSTEM_MEMORY_WRITER,
+            canonical_user_id=ALICE,
+            fact_text=f"Batch expired #{idx} referencing {art_path}",
+            valid_from_utc="2020-01-01T00:00:00+00:00",
+            invalid_after_utc="2028-01-01T00:00:00+00:00",
+            capacity=10,
+        )
+    events.clear()
+    pruned = mem_repo.prune_expired(now_utc="2030-01-01T00:00:00+00:00")
+    assert pruned >= 2
+    _assert_canonical_order(events)
+
+    # 4. undo_memory_event (replace) with an expired fact in scope: all clear_epochs finish before artifact_lock.
+    rep_base = mem_repo.create_usermem(
+        writer=SYSTEM_MEMORY_WRITER,
+        canonical_user_id=ALICE,
+        fact_text=f"Initial fact before replace referencing {art_path}",
+        capacity=10,
+    ).fact
+    rep_res = mem_repo.replace_usermem(
+        writer=SYSTEM_MEMORY_WRITER,
+        canonical_user_id=ALICE,
+        memory_id=rep_base.memory_id,
+        fact_text=f"Updated fact referencing {art_path}",
+        expected_record_digest=pinned_memory_record_digest(rep_base),
+    )
+    mem_repo.create_usermem(
+        writer=SYSTEM_MEMORY_WRITER,
+        canonical_user_id=ALICE,
+        fact_text=f"Expired before undo referencing {art_path}",
+        valid_from_utc="2020-01-01T00:00:00+00:00",
+        invalid_after_utc="2020-01-02T00:00:00+00:00",
+        capacity=10,
+    )
+    events.clear()
+    mem_repo.undo_memory_event(
+        writer=SYSTEM_MEMORY_WRITER,
+        event_id=rep_res.event_id,
+    )
+    _assert_canonical_order(events)
 
     conv_store.ensure_thread(
         conversation_id="conv_cap_order",

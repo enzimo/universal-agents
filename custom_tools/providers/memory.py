@@ -542,32 +542,55 @@ def _validity_bound_is_grounded(
     return bool(words & _TEMPORAL_GROUNDING_WORDS) or any(ch.isdigit() for ch in person_authored_text)
 
 
+_CLEAR_FIELD_WORDS: frozenset[str] = frozenset(
+    {
+        "clear",
+        "remove",
+        "delete",
+        "drop",
+        "empty",
+        "erase",
+        "reset",
+        "strip",
+        "wipe",
+        "untag",
+    }
+)
+
+
 def _check_task_review_job_binding(
     agent: Any,
     *,
+    job: Any,
     job_id: str,
     review_kind: str,
 ) -> Optional[tuple[str, str]]:
-    """Bind MemReviewAgent writes strictly to the running task's dispatched or scheduled review job(s)."""
+    """Bind MemReviewAgent writes strictly to the running task's Protocol 1 task_id or scheduled batch."""
     from custom_agents.memory_review_runtime import memory_review_schedule_kind
-    from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
     from custom_tools.runtime_context import active_task_context
 
-    _task_id, meta = active_task_context(agent)
+    active_task_id, meta = active_task_context(agent)
     msg_corr = str(getattr(meta, "msg_correlation_id", "") or "").strip()
     gw_ctx = getattr(meta, "gateway_context", None)
-    delivery_mode = str(getattr(gw_ctx, "delivery_mode", "") or "").strip().lower()
 
-    # 1. Verify signed schedule kind when running under a signed schedule or scheduled_job_id.
+    # 1. Verify signed schedule kind and collect signed root_task_id when running under a signed context.
     signed_schedule_id = str(getattr(gw_ctx, "scheduled_job_id", "") or "").strip()
+    signed_root_task_id = ""
     try:
         from custom_agents.access_runtime import runtime_access, task_access
 
         principal, _person, _tid = task_access(agent, runtime_access(agent))
         if getattr(principal, "schedule_id", None):
             signed_schedule_id = str(principal.schedule_id).strip()
+        if getattr(principal, "root_task_id", None):
+            signed_root_task_id = str(principal.root_task_id).strip()
     except (AttributeError, RuntimeError, ValueError):
         pass
+    task_ctx = getattr(gw_ctx, "task_context", None)
+    bound_to = getattr(task_ctx, "bound_to", None)
+    if not signed_root_task_id and getattr(bound_to, "root_task_id", None):
+        signed_root_task_id = str(bound_to.root_task_id).strip()
+
     if signed_schedule_id:
         sched_store = getattr(getattr(agent, "stores", None), "schedule_store", None)
         getter = getattr(sched_store, "get_schedule", None) if sched_store is not None else None
@@ -586,13 +609,25 @@ def _check_task_review_job_binding(
                     f"Running {sched_kind} review schedule cannot authorize {review_kind} job {job_id}.",
                 )
 
-    # 2. Enforce exact bound review_job_id(s) set by the trusted dispatcher or schedule preparer.
+    running_task_ids = {
+        tid
+        for tid in (str(active_task_id or "").strip(), signed_root_task_id)
+        if tid
+    }
+    job_dispatch_task_id = str(getattr(job, "dispatch_task_id", "") or "").strip()
+
+    # 2. Check explicit in-process batch or single-job correlation binding when present.
     if msg_corr.startswith("memory_review:"):
         bound_id = msg_corr[len("memory_review:") :].strip()
         if not bound_id or job_id != bound_id:
             return (
                 "review_job_not_bound_to_task",
                 f"Active memory review task is bound to review_job_id {bound_id!r}, not {job_id!r}.",
+            )
+        if job_dispatch_task_id and running_task_ids and job_dispatch_task_id not in running_task_ids:
+            return (
+                "review_job_not_bound_to_task",
+                f"Review job {job_id!r} is bound to dispatch_task_id {job_dispatch_task_id!r}, not this task.",
             )
         return None
     if msg_corr.startswith("memory_review_batch:"):
@@ -611,13 +646,20 @@ def _check_task_review_job_binding(
             )
         return None
 
-    # Dispatched post-turn memory_review tasks must always carry an explicit job binding.
-    if delivery_mode == MEMORY_REVIEW_DELIVERY_MODE:
+    # 3. Verify durable Protocol 1 dispatch_task_id binding against the running/signed task_id.
+    if job_dispatch_task_id:
+        if job_dispatch_task_id in running_task_ids:
+            return None
         return (
-            "review_job_binding_missing",
-            "Active memory review task carries no bound review_job_id.",
+            "review_job_not_bound_to_task",
+            f"Review job {job_id!r} is bound to dispatch_task_id {job_dispatch_task_id!r}, not this task.",
         )
-    return None
+
+    # 4. Fail closed: MemReviewAgent cannot authorize writes when no task or batch binding matches.
+    return (
+        "review_job_binding_missing",
+        f"Active memory review task carries no matching binding for review job {job_id!r}.",
+    )
 
 
 def _authorize_conversation_window_write(
@@ -724,6 +766,20 @@ def _authorize_conversation_window_write(
                 "person_evidence_required",
                 f"Turn {source_turn_index}'s person-authored text does not support the proposed tags or metadata.",
             )
+        if (
+            action == "replace"
+            and tainted_or_post_taint
+            and not fact_text
+            and ((tags is not None and len(tags) == 0) or (metadata is not None and len(metadata) == 0))
+        ):
+            person_words = {
+                tok.strip(".,:;!?()[]{}\"'") for tok in person_authored_text.lower().split()
+            }
+            if not (person_words & _CLEAR_FIELD_WORDS):
+                return (
+                    "person_evidence_required",
+                    f"Turn {source_turn_index}'s person-authored text does not support clearing tags or metadata on a tainted or post-taint turn.",
+                )
         for bound_name, bound_val in (
             ("valid_from_utc", valid_from_utc),
             ("invalid_after_utc", invalid_after_utc),
@@ -859,6 +915,7 @@ def _authorize_memory_review_write(
     review_kind = str(payload.get("review_kind") or "").strip()
     binding_refusal = _check_task_review_job_binding(
         agent,
+        job=job,
         job_id=job_id,
         review_kind=review_kind,
     )

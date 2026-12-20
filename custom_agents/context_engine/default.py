@@ -234,6 +234,17 @@ class DefaultContextEngine:
         self._pending_changed_records_commits: OrderedDict[str, Optional[Callable[[], None]]] = OrderedDict()
         self._pending_shared_work_commits: OrderedDict[str, Optional[Callable[[], None]]] = OrderedDict()
 
+    def _is_memory_review_task(self, incoming_meta: Any) -> bool:
+        from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
+        from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
+
+        incoming_gw = getattr(incoming_meta, "gateway_context", None)
+        incoming_delivery_mode = str(getattr(incoming_gw, "delivery_mode", "") or "").strip().lower()
+        return (
+            str(self.named_agent_type or "").strip() == MEM_REVIEW_AGENT_TYPE
+            or incoming_delivery_mode == MEMORY_REVIEW_DELIVERY_MODE
+        )
+
     def assemble(self, request: ContextAssemblyRequest) -> AssembledContext:
         self._notify_plugins("ingest", request)
         sections: list[ContextSection] = []
@@ -265,15 +276,7 @@ class DefaultContextEngine:
         if incoming_task is not None and is_focused and request.execution_task_id is None:
             raise ValueError("Focused task context requires its original execution task id.")
 
-        from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
-        from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
-
-        incoming_gw = getattr(request.incoming_meta, "gateway_context", None)
-        incoming_delivery_mode = str(getattr(incoming_gw, "delivery_mode", "") or "").strip().lower()
-        is_memory_review_task = (
-            str(self.named_agent_type or "").strip() == MEM_REVIEW_AGENT_TYPE
-            or incoming_delivery_mode == MEMORY_REVIEW_DELIVERY_MODE
-        )
+        is_memory_review_task = self._is_memory_review_task(request.incoming_meta)
         # Memory review tasks must never project raw source-conversation history or working briefs
         # through Layer 3, so tainted assistant outputs omitted from the review payload cannot leak.
         conversation_id = None if is_memory_review_task else getattr(request.incoming_meta, "conversation_id", None)
@@ -1110,6 +1113,8 @@ class DefaultContextEngine:
             if result is not None:
                 return result
         if self.conversation_store is None or self.conversation_compactor is None or request is None:
+            return None
+        if self._is_memory_review_task(request.incoming_meta):
             return None
         conversation_id = getattr(request.incoming_meta, "conversation_id", None)
         if not conversation_id:
