@@ -267,6 +267,13 @@ async def _settle_person_leased(
     data_problems = await deps.delete_person_team_data(person_id, command_id)
     outcome.problems.extend(data_problems)
 
+    # Immediately wipe frozen Layer-2 snapshots and transient working briefs for any disabled or removed person.
+    await asyncio.to_thread(
+        deps.departures.clear_departed_person_snapshots_and_briefs,
+        deps.team_id,
+        person_id,
+    )
+
     if person.standing is PersonStanding.REMOVED:
         await asyncio.to_thread(_forget_records_with_deps, deps, person_id, outcome, person=person, lease=lease)
 

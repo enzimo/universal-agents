@@ -681,6 +681,8 @@ def test_previous_minor_conversation_store_upgrades_epoch_snapshot_columns_and_w
         conversation_id="conv_old",
         trigger="snapshot_init",
         expected_epoch_id="epoch_old",
+        expected_snapshot_revision=legacy["snapshot_revision"],
+        expected_delta_rev=legacy["delta_rev"],
         in_place_snapshot_only=True,
         base_snapshot_sha256="sha_upgraded",
         base_snapshot_json={"schema_version": 1, "sections": {}},

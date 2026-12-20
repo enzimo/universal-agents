@@ -598,6 +598,57 @@ def get_conversation_context_slice(
         return json.dumps({"error": str(exc)})
 
 
+_PUBLIC_EPOCH_SUMMARY_FIELDS: tuple[str, ...] = (
+    "context_epoch_id",
+    "conversation_id",
+    "epoch_index",
+    "owner_canonical_user_id",
+    "trigger",
+    "status",
+    "through_turn_index",
+    "preserved_suffix_start_turn",
+    "latest_task_id",
+    "summary_json",
+    "summary_markdown",
+    "rehydration_manifest",
+    "pre_compact_estimated_tokens",
+    "post_compact_estimated_tokens",
+    "compactor_type",
+    "created_by_agent_id",
+    "created_at",
+    "updated_at",
+    "error_text",
+    "base_snapshot_sha256",
+    "delta_rev",
+    "snapshot_revision",
+    "topic_states",
+    "quality_degraded",
+    "verification_report",
+    "rebake_required",
+    "rebake_reason",
+)
+_PUBLIC_EPOCH_FULL_EXTRA_FIELDS: tuple[str, ...] = (
+    "source_lengths_before",
+    "source_lengths_after",
+)
+
+
+def _public_context_epoch(
+    epoch: Optional[dict[str, Any]],
+    *,
+    mode: str = "summary",
+) -> Optional[dict[str, Any]]:
+    """Return an explicit allowlisted view of an epoch, never exposing stored snapshot or delta payloads."""
+    if not isinstance(epoch, dict):
+        return None
+    allowed = (
+        (*_PUBLIC_EPOCH_SUMMARY_FIELDS, *_PUBLIC_EPOCH_FULL_EXTRA_FIELDS)
+        if mode == "full"
+        else _PUBLIC_EPOCH_SUMMARY_FIELDS
+    )
+    return {field: epoch[field] for field in allowed if field in epoch}
+
+
 @tool
 def get_context_status() -> str:
     """
@@ -619,8 +670,9 @@ def get_context_status() -> str:
     conversation_id = getattr(getattr(task_info, "meta", None), "conversation_id", None)
     latest_epoch = None
     if conversation_id and agent.stores.conversation_store:
-        latest_epoch = agent.stores.conversation_store.get_latest_context_epoch(
-            conversation_id
+        latest_epoch = _public_context_epoch(
+            agent.stores.conversation_store.get_latest_context_epoch(conversation_id),
+            mode="summary",
         )
     return json.dumps(
         {
@@ -741,7 +793,7 @@ def compact_conversation_context(
                     {
                         "conversation_id": resolved_conversation_id,
                         "compaction": result.__dict__,
-                        "manual_epoch": epoch,
+                        "manual_epoch": _public_context_epoch(epoch, mode="summary"),
                     },
                     default=str,
                 )
@@ -770,9 +822,12 @@ def list_context_epochs(conversation_id: str, limit: int = 20) -> str:
     if denial is not None:
         return json.dumps(denial)
     try:
-        epochs = agent.stores.conversation_store.list_context_epochs(
-            conversation_id, limit=limit
-        )
+        epochs = [
+            _public_context_epoch(item, mode="summary")
+            for item in agent.stores.conversation_store.list_context_epochs(
+                conversation_id, limit=limit
+            )
+        ]
         return json.dumps(
             {
                 "conversation_id": conversation_id,
@@ -807,11 +862,10 @@ def get_context_epoch(context_epoch_id: str, mode: str = "summary") -> str:
         )
         if denial is not None:
             return json.dumps({"error": f"Context epoch {context_epoch_id} not found"})
-        if normalized_mode == "summary":
-            epoch = dict(epoch)
-            epoch.pop("source_lengths_before", None)
-            epoch.pop("source_lengths_after", None)
-        return json.dumps({"mode": normalized_mode, "epoch": epoch}, default=str)
+        return json.dumps(
+            {"mode": normalized_mode, "epoch": _public_context_epoch(epoch, mode=normalized_mode)},
+            default=str,
+        )
     except Exception as exc:
         return json.dumps({"error": str(exc)})
 

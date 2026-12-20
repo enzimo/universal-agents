@@ -81,6 +81,7 @@ from .operation_outcomes import (
     stored_outcome,
 )
 from .coordination_repository import on_record_removed, parse_utc
+from .conversation_repository import clear_stored_layer2_snapshots_in_tx
 from .pinned_memory_changes import (
     MemoryWriter,
     fact_coordination_key,
@@ -915,6 +916,34 @@ class _RelationalPinnedMemoryRepository:
             person_scope=person_scope,
             now=parse_utc(changed_at),
         )
+        self._invalidate_layer2_snapshots_for_row(conn, row, reason="memory_deleted")
+
+    def _invalidate_layer2_snapshots_for_row(
+        self,
+        conn: Any,
+        row: Mapping[str, Any],
+        *,
+        reason: str,
+    ) -> None:
+        bank = str(row.get("bank") or "")
+        if bank == COREMEM_BANK:
+            scope_team = str(row.get("team_id") or "").strip()
+            if scope_team:
+                clear_stored_layer2_snapshots_in_tx(
+                    conn,
+                    self._dialect,
+                    team_id=scope_team,
+                    reason=reason,
+                )
+        elif bank == USERMEM_BANK:
+            scope_owner = str(row.get("canonical_user_id") or "").strip()
+            if scope_owner:
+                clear_stored_layer2_snapshots_in_tx(
+                    conn,
+                    self._dialect,
+                    owner_canonical_user_id=scope_owner,
+                    reason=reason,
+                )
 
     def get_event(self, event_id: str) -> Optional[PinnedMemoryEventRow]:
         with self._connect() as conn:
@@ -1039,6 +1068,8 @@ class _RelationalPinnedMemoryRepository:
         self._check_ledger(undo.conn, undo.writer, planned, now=undo.now)
         text_changed = str(current["fact_text"]) != str(restored.get("fact_text") or "")
         self._update_active(undo.conn, restored, clear_summary=text_changed)
+        if text_changed:
+            self._invalidate_layer2_snapshots_for_row(undo.conn, restored, reason="memory_retracted")
         outcome = self._record_undo(undo, operation="undo_replace", before=dict(current))
         self._record_ledger(
             undo.conn, undo.writer, planned, version=pinned_memory_record_digest_values(outcome["fact"]), now=undo.now

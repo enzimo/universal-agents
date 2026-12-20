@@ -67,7 +67,10 @@ from storage.knowledge_repository import (
     KNOWLEDGE_RECEIPTS_PERSON_COLUMN,
     KNOWLEDGE_RECEIPTS_TABLE,
 )
-from storage.conversation_repository import delete_working_briefs_for_owner_in_tx
+from storage.conversation_repository import (
+    clear_stored_layer2_snapshots_in_tx,
+    delete_working_briefs_for_owner_in_tx,
+)
 from storage.memory_review_repository import delete_memory_review_jobs_by_ids_in_tx
 from storage.change_ledger_schema import (
     CHANGE_CASES_TABLE,
@@ -511,6 +514,32 @@ class PersonDepartureRepository(DualBackendStore):
             conn.commit()
         return len(job_ids)
 
+    def clear_departed_person_snapshots_and_briefs(self, team_id: str, person_id: str) -> tuple[int, int]:
+        """Wipe stored Layer-2 snapshots for the team and person and delete the person's working briefs."""
+
+        with self._connect() as conn:
+            conn.begin_write()
+            cleared = clear_stored_layer2_snapshots_in_tx(
+                conn,
+                self.dialect,
+                owner_canonical_user_id=person_id,
+                reason="person_departure",
+            )
+            if team_id:
+                cleared += clear_stored_layer2_snapshots_in_tx(
+                    conn,
+                    self.dialect,
+                    team_id=team_id,
+                    reason="person_departure",
+                )
+            briefs_deleted = delete_working_briefs_for_owner_in_tx(
+                conn,
+                self.dialect,
+                person_id=person_id,
+            )
+            conn.commit()
+        return cleared, briefs_deleted
+
     def hold_person_records(self, team_id: str, person_id: str, *, at: datetime) -> int:
         """Move the person's personal memory, own knowledge pages and conversations into the holding table; rows moved."""
 
@@ -518,6 +547,21 @@ class PersonDepartureRepository(DualBackendStore):
         moved = 0
         with self._connect() as conn:
             conn.begin_write()
+            # Clear frozen Layer-2 snapshot payloads before holding so held rows never retain
+            # team facts that could later be deleted during the hold, and restored threads rebake cleanly.
+            clear_stored_layer2_snapshots_in_tx(
+                conn,
+                self.dialect,
+                owner_canonical_user_id=person_id,
+                reason="person_departure_hold",
+            )
+            if team_id:
+                clear_stored_layer2_snapshots_in_tx(
+                    conn,
+                    self.dialect,
+                    team_id=team_id,
+                    reason="person_departure",
+                )
             position = self._next_position(conn, team_id, person_id)
             for record_set in self._held_record_sets(conn, person_id):
                 if not self._table_exists(conn, record_set.table):

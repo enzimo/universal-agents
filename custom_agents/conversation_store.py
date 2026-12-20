@@ -603,12 +603,14 @@ class ConversationStore:
         *,
         conversation_id: str,
         context_epoch_id: str,
+        expected_snapshot_revision: int,
         expected_delta_rev: int,
         delta_entry: dict[str, Any],
     ) -> dict[str, Any]:
         return self._repository.append_context_epoch_delta(
             conversation_id=conversation_id,
             context_epoch_id=context_epoch_id,
+            expected_snapshot_revision=expected_snapshot_revision,
             expected_delta_rev=expected_delta_rev,
             delta_entry=delta_entry,
         )
@@ -681,7 +683,9 @@ class ConversationStore:
         self,
         *,
         older_than_iso: Optional[str] = None,
+        live_task_ids: Optional[Collection[str]] = None,
     ) -> int:
         return self._repository.purge_terminal_or_orphaned_working_briefs(
             older_than_iso=older_than_iso,
+            live_task_ids=live_task_ids,
         )

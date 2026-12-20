@@ -729,6 +729,7 @@ class HistoryCleanupRepository(DualBackendStore):
                     "conversation_task_links",
                     "conversation_turn_tags",
                     "conversation_context_epochs",
+                    "task_working_briefs",
                     "conversation_artifacts",
                     "conversation_thread_tags",
                     "conversation_threads",
@@ -769,7 +770,7 @@ class HistoryCleanupRepository(DualBackendStore):
         """Delete one conversation's selected turns and linked review jobs inside the caller's transaction.
 
         Table lock order: ``conversation_task_links`` -> ``conversation_turn_tags`` ->
-        ``conversation_context_epochs`` -> ``conversation_artifacts`` ->
+        ``conversation_context_epochs`` -> ``task_working_briefs`` -> ``conversation_artifacts`` ->
         ``conversation_threads`` / ``conversation_thread_tags`` -> ``memory_review_jobs``
         (with ``completed_tasks`` deleted afterward in ``delete_manager_records``).
         """

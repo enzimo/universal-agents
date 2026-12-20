@@ -609,10 +609,11 @@ def test_commit_context_epoch_cas_rebake_predecessor_wipe_and_deltas(tmp_path: P
             base_snapshot_json={"facts": ["DUP"]},
         )
 
-    # Routine mid-epoch delta appends with CAS on delta_rev.
+    # Routine mid-epoch delta appends with CAS on snapshot_revision and delta_rev.
     after_d1 = store.append_context_epoch_delta(
         conversation_id="conv_cas",
         context_epoch_id=first["context_epoch_id"],
+        expected_snapshot_revision=first["snapshot_revision"],
         expected_delta_rev=0,
         delta_entry={"op": "upsert_fact", "bank": "coremem", "memory_id": 2, "line": "[2] Cap is $180"},
     )
@@ -624,8 +625,22 @@ def test_commit_context_epoch_cas_rebake_predecessor_wipe_and_deltas(tmp_path: P
         store.append_context_epoch_delta(
             conversation_id="conv_cas",
             context_epoch_id=first["context_epoch_id"],
+            expected_snapshot_revision=first["snapshot_revision"],
             expected_delta_rev=0,
             delta_entry={"op": "upsert_fact", "bank": "coremem", "memory_id": 3, "line": "stale"},
+        )
+
+    # A stale rebake read before delta 1 arrived must fail CAS rather than dropping delta 1.
+    with pytest.raises(ContextEpochConflictError):
+        store.commit_context_epoch(
+            conversation_id="conv_cas",
+            trigger="snapshot_rebake",
+            expected_epoch_id=first["context_epoch_id"],
+            expected_snapshot_revision=first["snapshot_revision"],
+            expected_delta_rev=0,
+            in_place_snapshot_only=True,
+            base_snapshot_sha256="sha_stale_delta",
+            base_snapshot_json={"facts": ["STALE_BEFORE_DELTA"]},
         )
 
     # Atomic compaction commits thread + successor epoch and wipes predecessor snapshot payload.
@@ -633,8 +648,9 @@ def test_commit_context_epoch_cas_rebake_predecessor_wipe_and_deltas(tmp_path: P
         conversation_id="conv_cas",
         trigger="batch_compaction",
         expected_epoch_id=first["context_epoch_id"],
+        expected_snapshot_revision=after_d1["snapshot_revision"],
+        expected_delta_rev=after_d1["delta_rev"],
         through_turn_index=6,
-        preserved_suffix_start_turn=7,
         summary_markdown="### Topic: billing-worker\n- Active cap $180",
         topic_states={"active_topic": "billing-worker", "topics": {"billing-worker": {"status": "active"}}},
         quality_degraded=False,
@@ -650,6 +666,7 @@ def test_commit_context_epoch_cas_rebake_predecessor_wipe_and_deltas(tmp_path: P
         },
     )
     assert compacted["through_turn_index"] == 6
+    assert compacted["preserved_suffix_start_turn"] == 7
     assert compacted["topic_states"]["active_topic"] == "billing-worker"
     assert store.get_thread("conv_cas")["summarized_through_turn_index"] == 6
 
@@ -660,12 +677,37 @@ def test_commit_context_epoch_cas_rebake_predecessor_wipe_and_deltas(tmp_path: P
     assert old_first["base_snapshot_json"] is None
     assert old_first["deltas"] == []
 
+    # in_place_snapshot_only rejects non-snapshot fields and missing CAS revisions.
+    with pytest.raises(ValueError, match="in_place_snapshot_only"):
+        store.commit_context_epoch(
+            conversation_id="conv_cas",
+            trigger="snapshot_rebake",
+            expected_epoch_id=compacted["context_epoch_id"],
+            expected_snapshot_revision=compacted["snapshot_revision"],
+            expected_delta_rev=0,
+            through_turn_index=7,
+            in_place_snapshot_only=True,
+            base_snapshot_sha256="sha_bad",
+            base_snapshot_json={"facts": []},
+        )
+    with pytest.raises(ValueError, match="expected_snapshot_revision"):
+        store.commit_context_epoch(
+            conversation_id="conv_cas",
+            trigger="snapshot_rebake",
+            expected_epoch_id=compacted["context_epoch_id"],
+            in_place_snapshot_only=True,
+            base_snapshot_sha256="sha_bad",
+            base_snapshot_json={"facts": []},
+        )
+
     # Stale rebake or through_turn_index regression is rejected.
     with pytest.raises(ContextEpochConflictError):
         store.commit_context_epoch(
             conversation_id="conv_cas",
             trigger="snapshot_rebake",
             expected_epoch_id=first["context_epoch_id"],
+            expected_snapshot_revision=first["snapshot_revision"],
+            expected_delta_rev=0,
             in_place_snapshot_only=True,
             base_snapshot_sha256="sha_stale",
             base_snapshot_json={"facts": ["STALE"]},
@@ -678,24 +720,52 @@ def test_commit_context_epoch_cas_rebake_predecessor_wipe_and_deltas(tmp_path: P
             through_turn_index=3,
         )
 
+    # Recording a failed epoch row does not wipe the currently active epoch's snapshot.
+    failed_row = store.commit_context_epoch(
+        conversation_id="conv_cas",
+        trigger="batch_compaction",
+        expected_epoch_id=compacted["context_epoch_id"],
+        status="failed",
+        error_text="provider error",
+    )
+    assert failed_row["status"] == "failed"
+    still_active = store.get_latest_context_epoch("conv_cas")
+    assert still_active is not None
+    assert still_active["context_epoch_id"] == compacted["context_epoch_id"]
+    assert still_active["base_snapshot_json"] == {"facts": ["UPDATED_RULE_2"]}
+
     # In-place snapshot rebake updates active epoch without adding a new row or losing topic state.
     count_before = len(store.list_context_epochs("conv_cas", limit=50))
+    old_snap_rev = compacted["snapshot_revision"]
     rebaked = store.commit_context_epoch(
         conversation_id="conv_cas",
         trigger="snapshot_rebake",
         expected_epoch_id=compacted["context_epoch_id"],
+        expected_snapshot_revision=old_snap_rev,
+        expected_delta_rev=0,
         in_place_snapshot_only=True,
         base_snapshot_sha256="sha_v3",
         base_snapshot_json={"facts": ["CLEAN_RULE_3"]},
     )
     assert rebaked["context_epoch_id"] == compacted["context_epoch_id"]
-    assert rebaked["snapshot_revision"] == compacted["snapshot_revision"] + 1
+    assert rebaked["snapshot_revision"] == old_snap_rev + 1
     assert rebaked["through_turn_index"] == 6
     assert rebaked["topic_states"]["active_topic"] == "billing-worker"
     assert rebaked["base_snapshot_sha256"] == "sha_v3"
     assert len(store.list_context_epochs("conv_cas", limit=50)) == count_before
 
-    # Clearing stored snapshots wipes payload immediately and marks active epoch for rebake.
+    # A delta computed against the pre-rebake snapshot_revision is rejected even though delta_rev is 0 again.
+    with pytest.raises(ContextEpochConflictError):
+        store.append_context_epoch_delta(
+            conversation_id="conv_cas",
+            context_epoch_id=rebaked["context_epoch_id"],
+            expected_snapshot_revision=old_snap_rev,
+            expected_delta_rev=0,
+            delta_entry={"op": "upsert_fact", "bank": "coremem", "memory_id": 9, "line": "old snapshot delta"},
+        )
+
+    # Clearing stored snapshots wipes payload immediately, bumps snapshot_revision, and marks rebake_required.
+    rev_before_delete = rebaked["snapshot_revision"]
     wiped = store.clear_stored_layer2_snapshots(team_id="team_alpha", reason="memory_deleted")
     assert wiped >= 1
     marked = store.get_latest_context_epoch("conv_cas")
@@ -703,43 +773,67 @@ def test_commit_context_epoch_cas_rebake_predecessor_wipe_and_deltas(tmp_path: P
     assert marked["base_snapshot_json"] is None
     assert marked["rebake_required"] is True
     assert marked["rebake_reason"] == "memory_deleted"
+    assert marked["snapshot_revision"] == rev_before_delete + 1
+
+    # A stale rebake OR compaction snapshot read before clear_stored_layer2_snapshots cannot restore deleted text.
+    with pytest.raises(ContextEpochConflictError):
+        store.commit_context_epoch(
+            conversation_id="conv_cas",
+            trigger="snapshot_rebake",
+            expected_epoch_id=rebaked["context_epoch_id"],
+            expected_snapshot_revision=rev_before_delete,
+            expected_delta_rev=0,
+            in_place_snapshot_only=True,
+            base_snapshot_sha256="sha_restored_deleted",
+            base_snapshot_json={"facts": ["DELETED_SECRET"]},
+        )
+    with pytest.raises(ContextEpochConflictError):
+        store.commit_context_epoch(
+            conversation_id="conv_cas",
+            trigger="batch_compaction",
+            expected_epoch_id=rebaked["context_epoch_id"],
+            expected_snapshot_revision=rev_before_delete,
+            expected_delta_rev=0,
+            through_turn_index=10,
+            summary_markdown="Compacted through 10",
+            base_snapshot_sha256="sha_restored_deleted",
+            base_snapshot_json={"facts": ["DELETED_SECRET"]},
+        )
 
     # Delta append is blocked while rebake_required is set.
     with pytest.raises(ContextEpochConflictError):
         store.append_context_epoch_delta(
             conversation_id="conv_cas",
             context_epoch_id=marked["context_epoch_id"],
+            expected_snapshot_revision=marked["snapshot_revision"],
             expected_delta_rev=0,
             delta_entry={"op": "upsert_fact"},
         )
 
-    # A compaction commit without a fresh snapshot preserves rebake_required from its predecessor.
+    # A compaction commit without a fresh snapshot succeeds and preserves rebake_required from its predecessor.
     next_epoch = store.commit_context_epoch(
         conversation_id="conv_cas",
         trigger="batch_compaction",
         expected_epoch_id=marked["context_epoch_id"],
         through_turn_index=10,
-        preserved_suffix_start_turn=11,
         summary_markdown="Compacted through 10",
     )
+    assert next_epoch["preserved_suffix_start_turn"] == 11
     assert next_epoch["rebake_required"] is True
     assert next_epoch["rebake_reason"] == "memory_deleted"
 
-    # Marking the newest epoch failed clears its snapshot and forces the remaining active epoch to rebake.
+    # Marking the newest epoch failed clears its snapshot, bumps snapshot_revision, and forces rebake.
+    prev_marked_rev = marked["snapshot_revision"]
     store.mark_context_epoch_failed(next_epoch["context_epoch_id"], error_text="corrupt")
     fallback_active = store.get_latest_context_epoch("conv_cas")
     assert fallback_active is not None
     assert fallback_active["rebake_required"] is True
     assert fallback_active["base_snapshot_json"] is None
+    assert fallback_active["snapshot_revision"] == prev_marked_rev + 1
 
 
 def test_working_brief_isolation_cleanup_retention_departure_and_storage_bytes(tmp_path: Path) -> None:
-    from storage.conversation_repository import (
-        delete_conversation_turn_batch_in_tx,
-        prune_conversation_turns_for_cleanup_in_tx,
-    )
     from storage.person_departure_repository import PersonDepartureRepository
-    from storage.sql_dialect import SQLITE
     from storage.sqlite_connection import connect_sqlite
 
     db_path = tmp_path / "briefs.db"
@@ -816,7 +910,7 @@ def test_working_brief_isolation_cleanup_retention_departure_and_storage_bytes(t
     bytes_before = store.stored_text_bytes_by_owner().get("person_a", 0)
     assert bytes_before > 0
 
-    # Orphaned/terminal sweep removes briefs whose task completed, keeping open ones.
+    # Orphaned/terminal sweep keeps waiting/in-progress tasks and live workers, deleting only missing/terminal tasks.
     store.upsert_working_brief(
         lineage_key="orphan_task",
         owner_agent_id="lead_1",
@@ -832,51 +926,67 @@ def test_working_brief_isolation_cleanup_retention_departure_and_storage_bytes(t
         brief_markdown="stale orphan",
         estimated_tokens=10,
     )
+    # Without live_task_ids or active_task_runtime_records, age-based sweep deletes nothing.
+    assert store.purge_terminal_or_orphaned_working_briefs(older_than_iso="2099-01-01T00:00:00+00:00") == 0
+    # With live_task_ids, waiting/in-progress root task and live worker brief survive while orphan_task is purged.
     removed_orphans = store.purge_terminal_or_orphaned_working_briefs(
-        older_than_iso="2099-01-01T00:00:00+00:00"
+        older_than_iso="2099-01-01T00:00:00+00:00",
+        live_task_ids={"root_task_1", "subtask_1"},
     )
-    assert removed_orphans == 3  # no task_state_snapshots rows exist, all are older than 2099
+    assert removed_orphans == 1
+    assert store.get_working_brief(lineage_key="root_task_1", owner_agent_id="lead_1") is not None
+    assert store.get_working_brief(lineage_key="root_task_1", owner_agent_id="worker_1") is not None
+    assert store.get_working_brief(lineage_key="orphan_task", owner_agent_id="lead_1") is None
 
-    # Re-insert and verify in-tx history cleanup deletes task_working_briefs.
-    store.upsert_working_brief(
-        lineage_key="root_task_1",
-        owner_agent_id="lead_1",
-        task_id="root_task_1",
-        root_task_id="root_task_1",
-        conversation_id="conv_brief",
+    # End-to-end HistoryCleanupRepository.delete_manager_records removes task_working_briefs in the same tx.
+    from datetime import datetime, timezone
+    from storage.history_cleanup_repository import (
+        ConversationSelectionV1,
+        HistoryCleanupPlanV1,
+        HistoryCleanupRepository,
+    )
+
+    cleanup_repo = HistoryCleanupRepository(settings)
+    now_dt = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    plan = HistoryCleanupPlanV1(
+        order_id="ord_brief_cleanup",
         team_id="team_alpha",
-        owner_canonical_user_id="person_a",
-        context_epoch_id="epoch_1",
-        base_snapshot_sha256="sha_1",
-        active_topic="billing-worker",
-        brief_json={"k": "v"},
-        brief_markdown="cleanup target",
+        person_id="person_a",
+        actor_agent_id="lead_1",
+        actor_agent_type="TeamArchitect",
+        source_task_id="cleanup_src_1",
+        authority_mode="agreement",
+        what="both",
+        created_at="2026-12-01T00:00:00+00:00",
+        expires_at="2026-12-02T00:00:00+00:00",
+        selected_at="2099-01-01T00:00:00+00:00",
+        conversations=(
+            ConversationSelectionV1(
+                conversation_id="conv_brief",
+                through_turn_index=1,
+                whole=True,
+                keep_from=None,
+                turns=1,
+                first_at="2026-12-01T00:00:00+00:00",
+                last_at="2026-12-01T00:00:00+00:00",
+            ),
+        ),
     )
-    with connect_sqlite(str(db_path)) as conn:
-        conn.begin_write()
-        matched, counts = prune_conversation_turns_for_cleanup_in_tx(
-            conn,
-            SQLITE,
-            conversation_id="conv_brief",
-            through_turn_index=1,
-            selected_at="2099-01-01T00:00:00+00:00",
-            keep_from=None,
-            existing_tables={
-                "conversation_task_links",
-                "conversation_turn_tags",
-                "conversation_context_epochs",
-                "conversation_artifacts",
-                "conversation_threads",
-                "conversation_thread_tags",
-                "task_working_briefs",
-            },
-        )
-        conn.commit()
-    assert matched is True
-    assert counts.get("task_working_briefs") == 1
+    cleanup_repo.save_plan(plan, at=now_dt)
+    assert cleanup_repo.start_deleting("ord_brief_cleanup", approval={"mode": "agreement"}, artifact_paths=(), at=now_dt)
+    cleanup_counts = cleanup_repo.delete_manager_records(plan, task_ids=[], turn_task_ids=["root_task_1"], task_chars=0)
+    assert cleanup_counts.get("task_working_briefs") == 2
     assert store.get_working_brief(lineage_key="root_task_1", owner_agent_id="lead_1") is None
+    assert store.get_working_brief(lineage_key="root_task_1", owner_agent_id="worker_1") is None
 
-    # Verify in-tx retention delete_conversation_turn_batch_in_tx removes matching briefs.
+    # Verify manager retention quiet_scheduled_runs rule deletes task_working_briefs too.
+    import time
+    from storage.manager_retention import build_manager_retention_handlers
+    from storage.retention_rules import RETENTION_RULES
+    from storage.retention_runner import RetentionRuleContext
+
+    quiet_rule = next(rule for rule in RETENTION_RULES if rule.rule_id == "quiet_scheduled_runs")
+    assert "task_working_briefs" in quiet_rule.related_tables
     store.ensure_thread(
         conversation_id="conv_ret",
         team_id="team_alpha",
@@ -895,7 +1005,9 @@ def test_working_brief_isolation_cleanup_retention_departure_and_storage_bytes(t
         requester_name="Alice",
         requester_id="person_a",
         correlation_id="corr_ret",
-        problem_text="Old turn",
+        problem_text="Quiet scheduled check",
+        requester_type="timer_req",
+        delivery_state="not_applicable",
         owner_canonical_user_id="person_a",
         task_status="completed",
     )
@@ -913,24 +1025,44 @@ def test_working_brief_isolation_cleanup_retention_departure_and_storage_bytes(t
         brief_json={},
         brief_markdown="retention target",
     )
-    with connect_sqlite(str(db_path)) as conn:
-        conn.begin_write()
-        deleted_links, related = delete_conversation_turn_batch_in_tx(
-            conn,
-            SQLITE,
-            items=[("conv_ret", "ret_task_1", 1)],
-            has_turn_tags=True,
-            has_threads=True,
-            has_artifacts=True,
-            has_thread_tags=True,
-            has_epochs=True,
-            has_working_briefs=True,
+    handler = build_manager_retention_handlers(settings)["quiet_scheduled_runs"]
+    outcome = handler(
+        RetentionRuleContext(
+            rule=quiet_rule,
+            retention_days=1,
+            cutoff=datetime(2099, 1, 1, tzinfo=timezone.utc),
+            now=datetime(2099, 1, 2, tzinfo=timezone.utc),
+            dry_run=False,
+            batch_size=50,
+            deadline_monotonic=time.monotonic() + 30.0,
         )
-        conn.commit()
-    assert deleted_links == 1
-    assert related.get("task_working_briefs") == 1
+    )
+    assert outcome.rows == 1
+    assert outcome.related_rows.get("task_working_briefs") == 1
+    assert store.get_working_brief(lineage_key="ret_task_1", owner_agent_id="lead_1") is None
 
-    # Verify PersonDepartureRepository.delete_person_records deletes briefs for that owner only.
+    # Verify PersonDepartureRepository.hold_person_records clears snapshots before holding
+    # and delete_person_records deletes briefs for that owner only.
+    store.ensure_thread(
+        conversation_id="conv_hold",
+        team_id="team_alpha",
+        owner_canonical_user_id="person_departing",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        requester_name="Departing",
+        requester_id="person_departing",
+        root_task_id="dep_hold_task",
+    )
+    store.commit_context_epoch(
+        conversation_id="conv_hold",
+        trigger="snapshot_init",
+        expected_epoch_id=None,
+        through_turn_index=0,
+        preserved_suffix_start_turn=1,
+        owner_canonical_user_id="person_departing",
+        base_snapshot_sha256="sha_team_secret",
+        base_snapshot_json={"sections": {}, "banks": {"coremem": [{"line": "SECRET_TEAM_FACT"}]}},
+    )
     store.upsert_working_brief(
         lineage_key="dep_task_a",
         owner_agent_id="lead_1",
@@ -960,10 +1092,125 @@ def test_working_brief_isolation_cleanup_retention_departure_and_storage_bytes(t
         brief_markdown="staying brief",
     )
     departures = PersonDepartureRepository(settings)
+    held_count = departures.hold_person_records(
+        "team_alpha",
+        "person_departing",
+        at=datetime(2026, 12, 1, tzinfo=timezone.utc),
+    )
+    assert held_count >= 1
+    with connect_sqlite(str(db_path)) as conn:
+        held_rows = conn.execute(
+            "SELECT source_table, row_json FROM person_held_rows WHERE person_id = 'person_departing'"
+        ).fetchall()
+    assert held_rows
+    for _src, row_json in held_rows:
+        assert "SECRET_TEAM_FACT" not in str(row_json)
+    departures.restore_person_records("team_alpha", "person_departing")
+    restored_epoch = store.get_latest_context_epoch("conv_hold")
+    assert restored_epoch is not None
+    assert restored_epoch["base_snapshot_json"] is None
+    assert restored_epoch["rebake_required"] is True
+
     deleted_dep = departures.delete_person_records("person_departing")
     assert deleted_dep.get("task_working_briefs") == 1
     assert store.get_working_brief(lineage_key="dep_task_a", owner_agent_id="lead_1") is None
     assert store.get_working_brief(lineage_key="keep_task_b", owner_agent_id="lead_1") is not None
+
+
+@pytest.mark.live
+def test_live_postgres_two_connection_epoch_cas_and_delete_vs_rebake(tmp_path: Path) -> None:
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from storage.conversation_repository import ContextEpochConflictError
+
+    dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN", "").strip()
+    if not dsn:
+        pytest.skip("LIVE_TEST_POSTGRES_DSN is not set")
+    settings = resolve_storage_settings(
+        {"backend": "postgres", "postgres": {"dsn": dsn}},
+        base_dir=str(tmp_path),
+    )
+    repo_a = create_conversation_repository(settings, logger=logging.getLogger("pg_a"), artifacts_dir=tmp_path / "a")
+    repo_b = create_conversation_repository(settings, logger=logging.getLogger("pg_b"), artifacts_dir=tmp_path / "b")
+    conv_id = f"conv_pg_live_{tmp_path.name}"
+    repo_a.ensure_thread(
+        conversation_id=conv_id,
+        team_id="team_pg_live",
+        owner_canonical_user_id="person_pg",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="person_pg",
+        root_task_id="task_1",
+    )
+
+    # 1. Two concurrent first commits: exactly one succeeds.
+    barrier = Barrier(2)
+
+    def _init(repo, sha: str) -> str:
+        barrier.wait()
+        try:
+            repo.commit_context_epoch(
+                conversation_id=conv_id,
+                trigger="snapshot_init",
+                expected_epoch_id=None,
+                through_turn_index=0,
+                preserved_suffix_start_turn=1,
+                base_snapshot_sha256=sha,
+                base_snapshot_json={"sha": sha},
+            )
+            return "ok"
+        except ContextEpochConflictError:
+            return "conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = sorted(pool.map(lambda args: _init(*args), [(repo_a, "sha_a"), (repo_b, "sha_b")]))
+    assert results == ["conflict", "ok"]
+
+    epoch = repo_a.get_latest_context_epoch(conv_id)
+    assert epoch is not None
+
+    # 2. Two concurrent delta appends: exactly one succeeds.
+    barrier2 = Barrier(2)
+
+    def _delta(repo, idx: int) -> str:
+        barrier2.wait()
+        try:
+            repo.append_context_epoch_delta(
+                conversation_id=conv_id,
+                context_epoch_id=epoch["context_epoch_id"],
+                expected_snapshot_revision=epoch["snapshot_revision"],
+                expected_delta_rev=0,
+                delta_entry={"changes": [{"kind": "section", "section": "team_routing_context", "text": f"v{idx}"}]},
+            )
+            return "ok"
+        except ContextEpochConflictError:
+            return "conflict"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        delta_results = sorted(pool.map(lambda args: _delta(*args), [(repo_a, 1), (repo_b, 2)]))
+    assert delta_results == ["conflict", "ok"]
+
+    # 3. Delete between read and in-place rebake: stale rebake is rejected under Postgres READ COMMITTED.
+    before_delete = repo_a.get_latest_context_epoch(conv_id)
+    assert before_delete is not None
+    repo_b.clear_stored_layer2_snapshots(conversation_id=conv_id, reason="memory_deleted")
+    with pytest.raises(ContextEpochConflictError):
+        repo_a.commit_context_epoch(
+            conversation_id=conv_id,
+            trigger="snapshot_rebake",
+            expected_epoch_id=before_delete["context_epoch_id"],
+            expected_snapshot_revision=before_delete["snapshot_revision"],
+            expected_delta_rev=before_delete["delta_rev"],
+            in_place_snapshot_only=True,
+            base_snapshot_sha256="sha_stale",
+            base_snapshot_json={"stale": True},
+        )
+    after = repo_a.get_latest_context_epoch(conv_id)
+    assert after is not None
+    assert after["base_snapshot_json"] is None
+    assert after["rebake_required"] is True
 
 
 def test_postgres_conversation_repository_emits_postgres_sql_for_epoch_cas_and_working_briefs(

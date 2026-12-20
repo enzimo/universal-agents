@@ -472,13 +472,6 @@ class ConversationRepository(Protocol):
         status: str = "active",
         error_text: Optional[str] = None,
         owner_canonical_user_id: Optional[str] = None,
-        base_snapshot_sha256: Optional[str] = None,
-        base_snapshot_json: Optional[dict[str, Any]] = None,
-        delta_rev: int = 0,
-        deltas: Optional[list[dict[str, Any]]] = None,
-        topic_states: Optional[dict[str, Any]] = None,
-        quality_degraded: bool = False,
-        verification_report: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]: ...
 
     def commit_context_epoch(
@@ -487,6 +480,8 @@ class ConversationRepository(Protocol):
         conversation_id: str,
         trigger: str,
         expected_epoch_id: Any = _UNSET,
+        expected_snapshot_revision: Any = _UNSET,
+        expected_delta_rev: Any = _UNSET,
         through_turn_index: Any = _UNSET,
         preserved_suffix_start_turn: Any = _UNSET,
         latest_task_id: Any = _UNSET,
@@ -520,6 +515,7 @@ class ConversationRepository(Protocol):
         *,
         conversation_id: str,
         context_epoch_id: str,
+        expected_snapshot_revision: int,
         expected_delta_rev: int,
         delta_entry: dict[str, Any],
     ) -> dict[str, Any]: ...
@@ -586,6 +582,7 @@ class ConversationRepository(Protocol):
         self,
         *,
         older_than_iso: Optional[str] = None,
+        live_task_ids: Optional[Collection[str]] = None,
     ) -> int: ...
 
     def tag_thread(
@@ -974,39 +971,6 @@ class _RelationalConversationRepository:
                     PRIMARY KEY (lineage_key, owner_agent_id)
                 )
                 """
-            )
-            ensure_column(conn, "task_working_briefs", "conversation_id", "TEXT", logger=self._logger)
-            ensure_column(conn, "task_working_briefs", "team_id", "TEXT", logger=self._logger)
-            ensure_column(conn, "task_working_briefs", "owner_canonical_user_id", "TEXT", logger=self._logger)
-            ensure_column(conn, "task_working_briefs", "context_epoch_id", "TEXT", logger=self._logger)
-            ensure_column(conn, "task_working_briefs", "base_snapshot_sha256", "TEXT", logger=self._logger)
-            ensure_column(
-                conn,
-                "task_working_briefs",
-                "active_topic",
-                "TEXT NOT NULL DEFAULT 'general'",
-                logger=self._logger,
-            )
-            ensure_column(
-                conn,
-                "task_working_briefs",
-                "brief_markdown",
-                "TEXT NOT NULL DEFAULT ''",
-                logger=self._logger,
-            )
-            ensure_column(
-                conn,
-                "task_working_briefs",
-                "delta_rev",
-                "INTEGER NOT NULL DEFAULT 0",
-                logger=self._logger,
-            )
-            ensure_column(
-                conn,
-                "task_working_briefs",
-                "estimated_tokens",
-                "INTEGER NOT NULL DEFAULT 0",
-                logger=self._logger,
             )
             conn.execute(
                 """
@@ -2880,15 +2844,6 @@ class _RelationalConversationRepository:
 
         owned = "owner_canonical_user_id IS NOT NULL AND owner_canonical_user_id <> ''"
         with self._connect() as conn:
-            brief_union = (
-                f"""
-                    UNION ALL
-                    SELECT owner_canonical_user_id, SUM({text_bytes(_WORKING_BRIEF_TEXT_COLUMNS)})
-                    FROM task_working_briefs WHERE {owned} GROUP BY owner_canonical_user_id
-                """
-                if table_exists(conn, self._dialect, "task_working_briefs")
-                else ""
-            )
             rows = conn.execute(
                 f"""
                 SELECT owner, SUM(stored) FROM (
@@ -2900,7 +2855,9 @@ class _RelationalConversationRepository:
                     UNION ALL
                     SELECT owner_canonical_user_id, SUM({text_bytes(_CONTEXT_EPOCH_TEXT_COLUMNS)})
                     FROM conversation_context_epochs WHERE {owned} GROUP BY owner_canonical_user_id
-                    {brief_union}
+                    UNION ALL
+                    SELECT owner_canonical_user_id, SUM({text_bytes(_WORKING_BRIEF_TEXT_COLUMNS)})
+                    FROM task_working_briefs WHERE {owned} GROUP BY owner_canonical_user_id
                 ) AS conversation_text GROUP BY owner
                 """
             ).fetchall()
@@ -2936,13 +2893,6 @@ class _RelationalConversationRepository:
         status: str = "active",
         error_text: Optional[str] = None,
         owner_canonical_user_id: Optional[str] = None,
-        base_snapshot_sha256: Optional[str] = None,
-        base_snapshot_json: Optional[dict[str, Any]] = None,
-        delta_rev: int = 0,
-        deltas: Optional[list[dict[str, Any]]] = None,
-        topic_states: Optional[dict[str, Any]] = None,
-        quality_degraded: bool = False,
-        verification_report: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         return self.commit_context_epoch(
             conversation_id=conversation_id,
@@ -2962,13 +2912,6 @@ class _RelationalConversationRepository:
             status=status,
             error_text=error_text,
             owner_canonical_user_id=owner_canonical_user_id,
-            base_snapshot_sha256=base_snapshot_sha256 if base_snapshot_sha256 is not None else _UNSET,
-            base_snapshot_json=base_snapshot_json if base_snapshot_json is not None else _UNSET,
-            delta_rev=int(delta_rev) if base_snapshot_json is not None or delta_rev else _UNSET,
-            deltas=deltas if deltas is not None else _UNSET,
-            topic_states=topic_states if topic_states is not None else _UNSET,
-            quality_degraded=quality_degraded,
-            verification_report=verification_report if verification_report is not None else _UNSET,
         )
 
     def _lock_conversation_thread_in_tx(self, conn: Any, conversation_id: str) -> None:
@@ -3030,6 +2973,8 @@ class _RelationalConversationRepository:
         conversation_id: str,
         trigger: str,
         expected_epoch_id: Any = _UNSET,
+        expected_snapshot_revision: Any = _UNSET,
+        expected_delta_rev: Any = _UNSET,
         through_turn_index: Any = _UNSET,
         preserved_suffix_start_turn: Any = _UNSET,
         latest_task_id: Any = _UNSET,
@@ -3059,6 +3004,33 @@ class _RelationalConversationRepository:
     ) -> dict[str, Any]:
         """Atomically commit a successor context epoch or in-place snapshot rebake with CAS checks."""
 
+        if in_place_snapshot_only:
+            disallowed = [
+                name
+                for name, value in (
+                    ("through_turn_index", through_turn_index),
+                    ("preserved_suffix_start_turn", preserved_suffix_start_turn),
+                    ("summary_json", summary_json),
+                    ("summary_markdown", summary_markdown),
+                    ("rehydration_manifest", rehydration_manifest),
+                    ("source_lengths_before", source_lengths_before),
+                    ("source_lengths_after", source_lengths_after),
+                    ("pre_compact_estimated_tokens", pre_compact_estimated_tokens),
+                    ("post_compact_estimated_tokens", post_compact_estimated_tokens),
+                    ("compactor_type", compactor_type),
+                    ("error_text", error_text),
+                    ("topic_states", topic_states),
+                    ("quality_degraded", quality_degraded),
+                    ("verification_report", verification_report),
+                )
+                if value is not _UNSET
+            ]
+            if disallowed:
+                raise ValueError(
+                    "in_place_snapshot_only does not update compaction or summary fields: "
+                    + ", ".join(disallowed)
+                )
+
         now_ts = utc_now_iso()
         bind = self._dialect.bind
         resolved_owner_arg = (
@@ -3076,6 +3048,47 @@ class _RelationalConversationRepository:
                     f"Context epoch CAS mismatch for {conversation_id}: "
                     f"expected {expected_epoch_id!r}, found {current_id!r}."
                 )
+
+            has_fresh_snapshot = (
+                base_snapshot_json is not _UNSET and base_snapshot_json is not None
+            )
+            if has_fresh_snapshot and current is not None:
+                if expected_snapshot_revision is _UNSET or expected_delta_rev is _UNSET:
+                    raise ValueError(
+                        "Committing a Layer-2 snapshot against an existing epoch requires "
+                        "expected_snapshot_revision and expected_delta_rev."
+                    )
+                current_snap_rev = int(current.get("snapshot_revision") or 0)
+                current_delta_rev = int(current.get("delta_rev") or 0)
+                if (
+                    current_snap_rev != int(expected_snapshot_revision)
+                    or current_delta_rev != int(expected_delta_rev)
+                ):
+                    raise ContextEpochConflictError(
+                        f"Layer-2 snapshot CAS mismatch for {conversation_id}: "
+                        f"expected snapshot_revision={expected_snapshot_revision}, "
+                        f"delta_rev={expected_delta_rev}; found "
+                        f"snapshot_revision={current_snap_rev}, delta_rev={current_delta_rev}."
+                    )
+            elif current is not None:
+                if (
+                    expected_snapshot_revision is not _UNSET
+                    and int(current.get("snapshot_revision") or 0) != int(expected_snapshot_revision)
+                ):
+                    raise ContextEpochConflictError(
+                        f"Layer-2 snapshot_revision mismatch for {conversation_id}: "
+                        f"expected {expected_snapshot_revision}, "
+                        f"found {int(current.get('snapshot_revision') or 0)}."
+                    )
+                if (
+                    expected_delta_rev is not _UNSET
+                    and int(current.get("delta_rev") or 0) != int(expected_delta_rev)
+                ):
+                    raise ContextEpochConflictError(
+                        f"Layer-2 delta_rev mismatch for {conversation_id}: "
+                        f"expected {expected_delta_rev}, "
+                        f"found {int(current.get('delta_rev') or 0)}."
+                    )
 
             current_through = int((current or {}).get("through_turn_index") or 0)
             resolved_through = (
@@ -3101,9 +3114,6 @@ class _RelationalConversationRepository:
                 if thread_row is not None:
                     resolved_owner = str(thread_row[0] or "").strip() or None
 
-            has_fresh_snapshot = (
-                base_snapshot_json is not _UNSET and base_snapshot_json is not None
-            )
             resolved_snapshot_sha = (
                 base_snapshot_sha256
                 if base_snapshot_sha256 is not _UNSET
@@ -3143,8 +3153,10 @@ class _RelationalConversationRepository:
                 resolved_rebake_required = bool((current or {}).get("rebake_required", False))
                 resolved_rebake_reason = (current or {}).get("rebake_reason")
 
+            is_active_row = (status or "active") == "active"
+
             # In-place snapshot update keeps compaction epoch slots intact and wipes older snapshots.
-            if in_place_snapshot_only and current is not None and (status or "active") == "active":
+            if in_place_snapshot_only and current is not None and is_active_row:
                 target_epoch_id = str(current["context_epoch_id"])
                 next_snapshot_rev = int(current.get("snapshot_revision") or 0) + 1
                 conn.execute(
@@ -3209,14 +3221,14 @@ class _RelationalConversationRepository:
                 (conversation_id,),
             ).fetchone()
             epoch_index = int((row[0] or 0) + 1)
-            resolved_preserved_start = int(
-                _pick(
-                    preserved_suffix_start_turn,
-                    "preserved_suffix_start_turn",
-                    max(1, resolved_through + 1),
+            if preserved_suffix_start_turn is not _UNSET:
+                resolved_preserved_start = int(preserved_suffix_start_turn or 1)
+            elif through_turn_index is not _UNSET:
+                resolved_preserved_start = max(1, resolved_through + 1)
+            else:
+                resolved_preserved_start = int(
+                    (current or {}).get("preserved_suffix_start_turn") or max(1, resolved_through + 1)
                 )
-                or 1
-            )
             resolved_latest_task = _pick(latest_task_id, "latest_task_id", None)
             resolved_summary_json = _pick(summary_json, "summary_json", {}) or {}
             resolved_summary_md = str(_pick(summary_markdown, "summary_markdown", "") or "")
@@ -3276,9 +3288,9 @@ class _RelationalConversationRepository:
                     now_ts,
                     resolved_error,
                     resolved_snapshot_sha,
-                    json.dumps(resolved_snapshot_json) if resolved_snapshot_json is not None else None,
+                    json.dumps(resolved_snapshot_json) if is_active_row and resolved_snapshot_json is not None else None,
                     int(resolved_delta_rev),
-                    json.dumps(resolved_deltas) if resolved_snapshot_json is not None or resolved_deltas else None,
+                    json.dumps(resolved_deltas) if is_active_row and (resolved_snapshot_json is not None or resolved_deltas) else None,
                     resolved_snapshot_rev,
                     json.dumps(resolved_topic_states) if resolved_topic_states else None,
                     1 if resolved_quality_degraded else 0,
@@ -3287,15 +3299,16 @@ class _RelationalConversationRepository:
                     resolved_rebake_reason,
                 ),
             )
-            # Clear stored snapshots and deltas on all predecessor rows so retracted data cannot linger.
-            conn.execute(
-                f"""
-                UPDATE conversation_context_epochs
-                SET base_snapshot_json = NULL, deltas_json = NULL
-                WHERE conversation_id = {bind} AND context_epoch_id <> {bind}
-                """,
-                (conversation_id, context_epoch_id),
-            )
+            if is_active_row:
+                # Clear stored snapshots and deltas on all predecessor rows so retracted data cannot linger.
+                conn.execute(
+                    f"""
+                    UPDATE conversation_context_epochs
+                    SET base_snapshot_json = NULL, deltas_json = NULL
+                    WHERE conversation_id = {bind} AND context_epoch_id <> {bind}
+                    """,
+                    (conversation_id, context_epoch_id),
+                )
             if thread_compaction_update:
                 self._apply_thread_compaction_update_in_tx(
                     conn,
@@ -3324,10 +3337,11 @@ class _RelationalConversationRepository:
         *,
         conversation_id: str,
         context_epoch_id: str,
+        expected_snapshot_revision: int,
         expected_delta_rev: int,
         delta_entry: dict[str, Any],
     ) -> dict[str, Any]:
-        """Atomically append one bounded context delta using compare-and-swap on delta_rev."""
+        """Atomically append one bounded context delta using compare-and-swap on snapshot_revision and delta_rev."""
 
         now_ts = utc_now_iso()
         bind = self._dialect.bind
@@ -3342,6 +3356,12 @@ class _RelationalConversationRepository:
             if current.get("rebake_required"):
                 raise ContextEpochConflictError(
                     f"Epoch {context_epoch_id} requires a full snapshot rebake before accepting deltas."
+                )
+            current_snap_rev = int(current.get("snapshot_revision") or 0)
+            if current_snap_rev != int(expected_snapshot_revision):
+                raise ContextEpochConflictError(
+                    f"Snapshot revision conflict on {context_epoch_id}: "
+                    f"expected {expected_snapshot_revision}, found {current_snap_rev}."
                 )
             current_rev = int(current.get("delta_rev") or 0)
             if current_rev != int(expected_delta_rev):
@@ -3360,6 +3380,7 @@ class _RelationalConversationRepository:
                 WHERE context_epoch_id = {bind}
                   AND conversation_id = {bind}
                   AND status = 'active'
+                  AND snapshot_revision = {bind}
                   AND delta_rev = {bind}
                   AND rebake_required = 0
                 """,
@@ -3369,6 +3390,7 @@ class _RelationalConversationRepository:
                     now_ts,
                     context_epoch_id,
                     conversation_id,
+                    current_snap_rev,
                     current_rev,
                 ),
             )
@@ -3390,41 +3412,17 @@ class _RelationalConversationRepository:
         owner_canonical_user_id: Optional[str] = None,
         reason: str = "snapshot_invalidated",
     ) -> int:
-        """Wipe stored snapshot payloads immediately and require a clean rebake on next turn."""
+        """Wipe stored snapshot payloads immediately, bump snapshot_revision, and require rebake."""
 
-        if not (conversation_id or team_id or owner_canonical_user_id):
-            raise ValueError("clear_stored_layer2_snapshots requires at least one scope filter.")
-        now_ts = utc_now_iso()
-        bind = self._dialect.bind
-        where_clauses: list[str] = []
-        params: list[Any] = []
-        if conversation_id:
-            where_clauses.append(f"conversation_id = {bind}")
-            params.append(conversation_id)
-        if owner_canonical_user_id:
-            where_clauses.append(f"owner_canonical_user_id = {bind}")
-            params.append(owner_canonical_user_id)
-        if team_id:
-            where_clauses.append(
-                f"conversation_id IN (SELECT conversation_id FROM conversation_threads WHERE team_id = {bind})"
-            )
-            params.append(team_id)
-        where_sql = " AND ".join(where_clauses)
         with self._write() as conn:
-            cur = conn.execute(
-                f"""
-                UPDATE conversation_context_epochs
-                SET base_snapshot_json = NULL,
-                    deltas_json = NULL,
-                    delta_rev = 0,
-                    rebake_required = CASE WHEN status = 'active' THEN 1 ELSE rebake_required END,
-                    rebake_reason = CASE WHEN status = 'active' THEN {bind} ELSE rebake_reason END,
-                    updated_at = {bind}
-                WHERE {where_sql}
-                """,
-                (reason, now_ts, *params),
+            return clear_stored_layer2_snapshots_in_tx(
+                conn,
+                self._dialect,
+                conversation_id=conversation_id,
+                team_id=team_id,
+                owner_canonical_user_id=owner_canonical_user_id,
+                reason=reason,
             )
-            return int(getattr(cur, "rowcount", 0) or 0)
 
     def get_latest_context_epoch(self, conversation_id: str) -> Optional[dict[str, Any]]:
         with self._connect() as conn:
@@ -3485,11 +3483,12 @@ class _RelationalConversationRepository:
                 ("failed", error_text, now_ts, context_epoch_id),
             )
             if existing is not None and existing[0]:
-                # Force the remaining active epoch (if any) to rebake cleanly rather than reviving stale state.
+                # Force the remaining active epoch (if any) to rebake cleanly and bump snapshot_revision.
                 conn.execute(
                     f"""
                     UPDATE conversation_context_epochs
                     SET base_snapshot_json = NULL, deltas_json = NULL, delta_rev = 0,
+                        snapshot_revision = COALESCE(snapshot_revision, 0) + 1,
                         rebake_required = 1, rebake_reason = {bind}, updated_at = {bind}
                     WHERE conversation_id = {bind} AND status = 'active'
                     """,
@@ -3681,14 +3680,25 @@ class _RelationalConversationRepository:
         self,
         *,
         older_than_iso: Optional[str] = None,
+        live_task_ids: Optional[Collection[str]] = None,
     ) -> int:
-        """Delete working briefs belonging to terminal tasks or stale orphaned lineages."""
+        """Delete working briefs belonging to terminal tasks or stale orphaned lineages.
+
+        Active or waiting tasks keep their briefs: any brief whose conversation turn is still
+        unfinished is retained, and age-based orphan deletion runs only when task liveness can
+        be established from ``live_task_ids`` or ``active_task_runtime_records``.
+        """
 
         bind = self._dialect.bind
         deleted = 0
+        unfinished_guard = """
+            NOT EXISTS (
+                SELECT 1 FROM conversation_task_links l
+                WHERE (l.task_id = task_working_briefs.task_id OR l.task_id = task_working_briefs.root_task_id)
+                  AND COALESCE(l.task_status, '') NOT IN ('completed', 'failed', 'cancelled')
+            )
+        """
         with self._write() as conn:
-            if not table_exists(conn, self._dialect, "task_working_briefs"):
-                return 0
             cur = conn.execute(
                 """
                 DELETE FROM task_working_briefs
@@ -3702,36 +3712,70 @@ class _RelationalConversationRepository:
             deleted += int(getattr(cur, "rowcount", 0) or 0)
             if table_exists(conn, self._dialect, "completed_tasks"):
                 cur = conn.execute(
-                    """
+                    f"""
                     DELETE FROM task_working_briefs
-                    WHERE EXISTS (
-                        SELECT 1 FROM completed_tasks c
-                        WHERE c.task_id = task_working_briefs.task_id
-                           OR c.task_id = task_working_briefs.root_task_id
-                    )
+                    WHERE {unfinished_guard}
+                      AND EXISTS (
+                          SELECT 1 FROM completed_tasks c
+                          WHERE c.task_id = task_working_briefs.task_id
+                             OR c.task_id = task_working_briefs.root_task_id
+                      )
                     """
                 )
                 deleted += int(getattr(cur, "rowcount", 0) or 0)
             if older_than_iso:
-                if table_exists(conn, self._dialect, "task_state_snapshots"):
+                if live_task_ids is not None:
+                    live_list = sorted({str(item) for item in live_task_ids if str(item)})
+                    if live_list:
+                        marks = ", ".join(bind for _ in live_list)
+                        cur = conn.execute(
+                            f"""
+                            DELETE FROM task_working_briefs
+                            WHERE updated_at < {bind}
+                              AND {unfinished_guard}
+                              AND task_id NOT IN ({marks})
+                              AND root_task_id NOT IN ({marks})
+                            """,
+                            (older_than_iso, *live_list, *live_list),
+                        )
+                    else:
+                        cur = conn.execute(
+                            f"""
+                            DELETE FROM task_working_briefs
+                            WHERE updated_at < {bind}
+                              AND {unfinished_guard}
+                            """,
+                            (older_than_iso,),
+                        )
+                    deleted += int(getattr(cur, "rowcount", 0) or 0)
+                elif table_exists(conn, self._dialect, "active_task_runtime_records"):
+                    delegated_guard = (
+                        """
+                          AND NOT EXISTS (
+                              SELECT 1 FROM delegated_tasks d
+                              WHERE (d.child_task_id = task_working_briefs.task_id
+                                     OR d.parent_task_id = task_working_briefs.root_task_id)
+                                AND COALESCE(d.status, '') NOT IN ('completed', 'failed', 'cancelled')
+                          )
+                        """
+                        if table_exists(conn, self._dialect, "delegated_tasks")
+                        else ""
+                    )
                     cur = conn.execute(
                         f"""
                         DELETE FROM task_working_briefs
                         WHERE updated_at < {bind}
+                          AND {unfinished_guard}
                           AND NOT EXISTS (
-                              SELECT 1 FROM task_state_snapshots s
-                              WHERE s.task_id = task_working_briefs.task_id
-                                 OR s.task_id = task_working_briefs.root_task_id
+                              SELECT 1 FROM active_task_runtime_records r
+                              WHERE r.task_id = task_working_briefs.task_id
+                                 OR r.task_id = task_working_briefs.root_task_id
                           )
+                          {delegated_guard}
                         """,
                         (older_than_iso,),
                     )
-                else:
-                    cur = conn.execute(
-                        f"DELETE FROM task_working_briefs WHERE updated_at < {bind}",
-                        (older_than_iso,),
-                    )
-                deleted += int(getattr(cur, "rowcount", 0) or 0)
+                    deleted += int(getattr(cur, "rowcount", 0) or 0)
         return deleted
 
     def _row_to_working_brief(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -3949,6 +3993,56 @@ def prune_conversation_turns_for_cleanup_in_tx(
         ),
     )
     return True, counts
+
+
+def clear_stored_layer2_snapshots_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    conversation_id: Optional[str] = None,
+    team_id: Optional[str] = None,
+    owner_canonical_user_id: Optional[str] = None,
+    reason: str = "snapshot_invalidated",
+) -> int:
+    """Wipe stored Layer-2 snapshot payloads, bump snapshot_revision, and require rebake in the caller's tx."""
+
+    if not (conversation_id or team_id or owner_canonical_user_id):
+        raise ValueError("clear_stored_layer2_snapshots_in_tx requires at least one scope filter.")
+    if not table_exists(conn, dialect, "conversation_context_epochs"):
+        return 0
+    now_ts = utc_now_iso()
+    bind = dialect.bind
+    where_clauses: list[str] = []
+    params: list[Any] = []
+    if conversation_id:
+        where_clauses.append(f"conversation_id = {bind}")
+        params.append(conversation_id)
+    if owner_canonical_user_id:
+        where_clauses.append(f"owner_canonical_user_id = {bind}")
+        params.append(owner_canonical_user_id)
+    if team_id:
+        if not table_exists(conn, dialect, "conversation_threads"):
+            return 0
+        where_clauses.append(
+            f"conversation_id IN (SELECT conversation_id FROM conversation_threads WHERE team_id = {bind})"
+        )
+        params.append(team_id)
+    where_sql = " AND ".join(where_clauses)
+    cur = conn.execute(
+        f"""
+        UPDATE conversation_context_epochs
+        SET base_snapshot_json = NULL,
+            deltas_json = NULL,
+            delta_rev = 0,
+            snapshot_revision = COALESCE(snapshot_revision, 0) + 1,
+            rebake_required = CASE WHEN status = 'active' THEN 1 ELSE rebake_required END,
+            rebake_reason = CASE WHEN status = 'active' THEN {bind} ELSE rebake_reason END,
+            updated_at = {bind}
+        WHERE {where_sql}
+        """,
+        (reason, now_ts, *params),
+    )
+    return int(getattr(cur, "rowcount", 0) or 0)
 
 
 def delete_working_briefs_for_owner_in_tx(
