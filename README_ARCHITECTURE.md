@@ -6428,12 +6428,33 @@ Model providers sit behind factories and adapters, so task and message
 contracts do not depend on one provider. Context budgeting, compaction, and
 artifact offloading happen in the runtime instead of relying on provider chat
 history as the canonical record. Both places that move a tool result out of
-the transcript (the per-call limit, `custom_agents/tool_result_offloader.py`,
-and the inner-loop context manager,
-`custom_agents/filtered_tool_result_context.py`) save it in one format, a
-folder with `manifest.json` naming its agent, team and task, because
+the transcript (ingestion-time offloading in
+`custom_agents/tool_result_offloader.py` using the shared 12-category
+classifier in `custom_agents/tool_result_hygiene.py`, and overflow/pressure
+reduction in `custom_agents/filtered_tool_result_context.py`) save it in one
+format, a folder with `manifest.json` naming its agent, team and task, because
 `state/tool_results` is outside every agent folder and
 `inspect_tool_result_artifact` is the only way an agent reads it back.
+Ingestion-time hygiene runs once in `AfterToolCallEvent` before the model sees
+the tool result, independently of whether `max_tokens_per_call` is set:
+pure-noise categories (`html_document`, `javascript_or_bundle`,
+`css_or_style_blob`, `base64_or_binary_like`, `minified_or_low_entropy_noise`,
+`xml_or_svg`, `html_boilerplate_text`) offload eagerly at their low
+`trigger_tokens` thresholds into bounded head+tail previews, whereas semantic
+categories (`code_file`, `log_or_trace`, `csv_or_table`, `json_large`,
+`agent_transcript`) default their `ingestion_trigger_tokens` to
+`max_tokens_per_call` (or 6,250 tokens when unset) unless explicitly
+overridden so normal tracebacks and source reads reach the model whole while
+giant dumps offload once at ingestion. `file_read`,
+`inspect_tool_result_artifact`, nested `in_tool_script` calls, and structured
+output tools are exempt from eager hygiene offload (per-call limits and
+overflow reduction still protect the window). Because noisy outputs are
+cleaned once at ingestion, `FilteredToolResultConversationManager` does not
+rewrite already-seen tool results in place while below projected-pressure or
+overflow thresholds, keeping multi-tool inner-loop prefixes byte-stable for
+prompt caching while preserving projected-pressure, aggressive-budget, and
+reactive-overflow reduction (which collapses old previews to
+`artifact_only=True` reusing their existing manifest).
 Saved results, research results and offloaded conversation outputs are
 deleted after `tool_policy.output_retention_days`
 (`custom_agents/saved_output_retention.py`). Their readers never retry or make up a

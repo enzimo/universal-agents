@@ -385,7 +385,11 @@ agent:
       max_total_recovery_attempts: 3            # Separate ceilings for reductions within each call and fresh provider calls within a turn.
       min_reduction_tokens: 1                   # Minimum measured message-token reduction required before retrying.
 
-    # Built-in filters for noisy historical tool output.
+    # Built-in ingestion-time hygiene filters for noisy tool output.
+    # Pure-noise categories offload at trigger_tokens before the model sees the
+    # result; semantic categories (code_file, log_or_trace, csv_or_table,
+    # json_large, agent_transcript) default their ingestion threshold to
+    # max_tool_result_tokens_per_call unless ingestion_trigger_tokens is set.
     filters:
       html_document:                                    # Large HTML documents.
         enabled: true

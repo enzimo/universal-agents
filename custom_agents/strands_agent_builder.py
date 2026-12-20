@@ -90,8 +90,14 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
         loadable_text = loadable_tools_text(agent, runtime_access(agent).catalog)
         if loadable_text:
             full_system_prompt = f"{full_system_prompt}\n\n{loadable_text}"
+    inner_loop_context = (
+        getattr(agent.strands_runtime.context_engine, "inner_loop_context", None)
+        if agent.strands_runtime.context_engine is not None
+        else getattr(agent, "inner_loop_context", None)
+    )
     tool_result_offloader = TaskAwareToolResultOffloader(
         max_tokens_per_call=agent.max_tool_result_tokens_per_call,
+        inner_loop_context=inner_loop_context,
         model=model,
         artifact_root=agent_layout(agent).tool_results_dir,
         task_manager=agent.task_manager,

@@ -726,9 +726,10 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "agent.inner_loop_context.reactive_overflow": "Bound reactive transcript reduction and provider reinvocation after a context rejection.",
     "agent.inner_loop_context.reactive_overflow.max_total_recovery_attempts": "Shared per-request ceiling for inner reductions and outer provider reinvocations.",
     "agent.inner_loop_context.reactive_overflow.min_reduction_tokens": "Minimum measured message-token reduction required before retrying the provider.",
-    "agent.inner_loop_context.filters": "Built-in filters for noisy historical tool output.",
-    "agent.inner_loop_context.filters.enabled": "Enable this historical tool-output filter.",
-    "agent.inner_loop_context.filters.trigger_tokens": "Token threshold that activates this historical tool-output filter.",
+    "agent.inner_loop_context.filters": "Built-in ingestion-time hygiene filters for noisy tool output.",
+    "agent.inner_loop_context.filters.enabled": "Enable this tool-output hygiene filter.",
+    "agent.inner_loop_context.filters.trigger_tokens": "Token threshold that activates this tool-output hygiene filter.",
+    "agent.inner_loop_context.filters.ingestion_trigger_tokens": "Optional ingestion-time token threshold overriding the default threshold for this filter.",
     "agent.context_engine": "Outer-loop prompt assembly, durable context, and context-budget enforcement.",
     "agent.context_engine.type": 'Context engine implementation. Only "default" is currently supported.',
     "agent.context_engine.max_context_ratio": "Soft prompt-input budget ratio after reserving output tokens.",
@@ -1243,8 +1244,9 @@ def _instance_config_repeated_comment(path: str) -> Optional[str]:
     if path.startswith("agent.inner_loop_context.filters."):
         key = path.rsplit(".", 1)[-1]
         return {
-            "enabled": "Enable this historical tool-output filter.",
-            "trigger_tokens": "Token threshold that activates this historical tool-output filter.",
+            "enabled": "Enable this tool-output hygiene filter.",
+            "trigger_tokens": "Token threshold that activates this tool-output hygiene filter.",
+            "ingestion_trigger_tokens": "Optional ingestion-time token threshold overriding the default threshold for this filter.",
             "comms_json_lenient": "Use lenient handling for comms-shaped JSON.",
             "comms_json_trigger_tokens": "Higher token threshold for comms-shaped JSON.",
         }.get(key)

@@ -1,0 +1,510 @@
+"""Pure tool-result hygiene classification and replacement payload helpers.
+
+Shared between ingestion-time offloading (``custom_agents.tool_result_offloader``)
+and overflow-pressure reduction (``custom_agents.filtered_tool_result_context``).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from typing import Any, Dict, Optional
+
+from custom_agents.token_estimation import truncate_to_token_budget
+
+# Saved results live in state/tool_results, which file tools and the sandbox
+# cannot reach; inspect_tool_result_artifact is the one way an agent reads them.
+SAVED_RESULT_MESSAGE = (
+    "The full result is saved. Read the parts you need with inspect_tool_result_artifact("
+    'manifest_path=<artifact_manifest_path>, action="head", "grep" or "read_range"); '
+    "do not read all of it back into context."
+)
+
+DEFAULT_SEMANTIC_INGESTION_TRIGGER_TOKENS = 6250
+DEFAULT_PRESERVE_HEAD_TOKENS = 300
+DEFAULT_PRESERVE_TAIL_TOKENS = 200
+_CLASSIFY_SCAN_CHARS = 200_000
+_BASE64_RUN_RE = re.compile(r"[A-Za-z0-9+/=]{1200,}")
+_TIMESTAMP_LOG_RE = re.compile(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}")
+
+DEFAULT_FILTER_CONFIG: Dict[str, Dict[str, Any]] = {
+    "html_document": {"enabled": True, "trigger_tokens": 500},
+    "javascript_or_bundle": {"enabled": True, "trigger_tokens": 250},
+    "css_or_style_blob": {"enabled": True, "trigger_tokens": 250},
+    "base64_or_binary_like": {"enabled": True, "trigger_tokens": 250},
+    "minified_or_low_entropy_noise": {"enabled": True, "trigger_tokens": 750},
+    "json_large": {
+        "enabled": True,
+        "trigger_tokens": 7500,
+        "comms_json_lenient": True,
+        "comms_json_trigger_tokens": 30000,
+    },
+    "xml_or_svg": {"enabled": True, "trigger_tokens": 1000},
+    "log_or_trace": {"enabled": True, "trigger_tokens": 2000},
+    "csv_or_table": {"enabled": True, "trigger_tokens": 2000},
+    "html_boilerplate_text": {"enabled": True, "trigger_tokens": 1250},
+    "agent_transcript": {"enabled": True, "trigger_tokens": 2000},
+    "code_file": {"enabled": True, "trigger_tokens": 5000},
+}
+
+# Semantic categories carry content the model typically needs to read whole
+# when below the per-call budget (e.g. a 2K pytest traceback or 5K source file).
+# Their ingestion threshold defaults to max_tokens_per_call (or 6,250 when unset)
+# unless an explicit ingestion_trigger_tokens override is configured.
+SEMANTIC_HYGIENE_FILTERS: frozenset[str] = frozenset(
+    {
+        "code_file",
+        "log_or_trace",
+        "csv_or_table",
+        "json_large",
+        "agent_transcript",
+    }
+)
+
+# Pure-noise categories offload eagerly at their low thresholds before the
+# model sees them so large markup, bundles, CSS, XML, or binary dumps never
+# pollute the cached transcript.
+NOISE_HYGIENE_FILTERS: frozenset[str] = frozenset(DEFAULT_FILTER_CONFIG) - SEMANTIC_HYGIENE_FILTERS
+
+# Content-reading tools that must not be eagerly offloaded at ingestion:
+# file_read returns source files the agent explicitly opened, and
+# inspect_tool_result_artifact reads bounded slices of already-offloaded results.
+EAGER_HYGIENE_EXEMPT_TOOLS: frozenset[str] = frozenset(
+    {
+        "file_read",
+        "inspect_tool_result_artifact",
+    }
+)
+
+_COMMS_JSON_KEYS: frozenset[str] = frozenset(
+    {
+        "message_class",
+        "msg_header",
+        "msg_meta",
+        "msg_content",
+        "selected_message_type",
+        "task_id",
+        "task",
+        "task_query",
+    }
+)
+
+
+@dataclass(frozen=True)
+class HygieneDecision:
+    """Matched hygiene category and human-readable reason for an offloaded text block."""
+
+    filter_name: str
+    reason: str
+
+
+def positive_int(value: Any) -> Optional[int]:
+    """Return ``int(value)`` when strictly positive, else ``None``."""
+
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def parse_managed_replacement(text: str) -> Optional[Dict[str, Any]]:
+    """Decode an existing offloaded, filtered, or warning JSON payload if present."""
+
+    if not isinstance(text, str):
+        return None
+    stripped = text.lstrip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(parsed, dict) and (
+        parsed.get("filtered_tool_result")
+        or parsed.get("offloaded_tool_result")
+        or parsed.get("inner_loop_context_warning")
+    ):
+        return parsed
+    return None
+
+
+def is_managed_replacement(text: str) -> bool:
+    """Whether ``text`` is already a managed offload or filter replacement payload."""
+
+    parsed = parse_managed_replacement(text)
+    return bool(
+        isinstance(parsed, dict)
+        and (parsed.get("offloaded_tool_result") or parsed.get("filtered_tool_result"))
+    )
+
+
+def merged_filter_config(filters: Optional[Mapping[str, Any]], name: str) -> Dict[str, Any]:
+    """Merge an operator filter override over the built-in default for ``name``."""
+
+    defaults = dict(DEFAULT_FILTER_CONFIG.get(name, {}))
+    override = filters.get(name) if isinstance(filters, Mapping) else None
+    if isinstance(override, Mapping):
+        defaults.update(override)
+    return defaults
+
+
+def resolve_ingestion_trigger_tokens(
+    name: str,
+    filter_config: Mapping[str, Any],
+    *,
+    max_tokens_per_call: Optional[int],
+) -> int:
+    """Resolve the token threshold for ingestion-time offloading of ``name``.
+
+    Explicit ``ingestion_trigger_tokens`` always wins. Otherwise pure-noise
+    categories use their low ``trigger_tokens`` eagerly, while semantic
+    categories default to ``max(max_tokens_per_call or 6250, trigger_tokens)``
+    so normal tracebacks and source reads reach the model whole.
+    """
+
+    explicit = positive_int(filter_config.get("ingestion_trigger_tokens"))
+    if explicit is not None:
+        return explicit
+    base_trigger = positive_int(filter_config.get("trigger_tokens")) or 1
+    if name in SEMANTIC_HYGIENE_FILTERS:
+        semantic_floor = positive_int(max_tokens_per_call) or DEFAULT_SEMANTIC_INGESTION_TRIGGER_TOKENS
+        return max(semantic_floor, base_trigger)
+    return base_trigger
+
+
+def classify_tool_result_text(
+    text: str,
+    *,
+    filters: Optional[Mapping[str, Any]] = None,
+    estimate_tokens: Callable[[str], int],
+    text_tokens: Optional[int] = None,
+    max_tokens_per_call: Optional[int] = DEFAULT_SEMANTIC_INGESTION_TRIGGER_TOKENS,
+) -> Optional[HygieneDecision]:
+    """Classify a tool-result text block against all 12 hygiene categories."""
+
+    if not text or is_managed_replacement(text):
+        return None
+    token_count = text_tokens if text_tokens is not None else estimate_tokens(text)
+    normalized = text[:_CLASSIFY_SCAN_CHARS]
+    lower = normalized.lower()
+    for name in DEFAULT_FILTER_CONFIG:
+        filter_config = merged_filter_config(filters, name)
+        if not filter_config.get("enabled", True):
+            continue
+        threshold = resolve_ingestion_trigger_tokens(
+            name,
+            filter_config,
+            max_tokens_per_call=max_tokens_per_call,
+        )
+        if token_count < threshold:
+            continue
+        reason = _match_filter(
+            name,
+            text=text,
+            normalized=normalized,
+            lower=lower,
+            config=filter_config,
+            token_count=token_count,
+            threshold=threshold,
+        )
+        if reason:
+            return HygieneDecision(filter_name=name, reason=reason)
+    return None
+
+
+def build_hygiene_replacement_payload(
+    *,
+    filter_name: str,
+    reason: str,
+    text: str,
+    artifact_path: str,
+    estimate_tokens: Callable[[str], int],
+    preserve_head_tokens: int = DEFAULT_PRESERVE_HEAD_TOKENS,
+    preserve_tail_tokens: int = DEFAULT_PRESERVE_TAIL_TOKENS,
+    artifact_only: bool = False,
+    original_chars: Optional[int] = None,
+    original_tokens: Optional[int] = None,
+    include_offloaded_flag: bool = False,
+    tool_name: Optional[str] = None,
+    tool_use_id: Optional[str] = None,
+    artifact_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build the compact JSON replacement object pointing to a stored artifact manifest."""
+
+    resolved_original_tokens = (
+        original_tokens if original_tokens is not None else estimate_tokens(text)
+    )
+    resolved_original_chars = original_chars if original_chars is not None else len(text)
+    head_budget, tail_budget = _bounded_preview_budgets(
+        original_tokens=resolved_original_tokens,
+        preserve_head_tokens=preserve_head_tokens,
+        preserve_tail_tokens=preserve_tail_tokens,
+        artifact_only=artifact_only,
+    )
+    head = (
+        truncate_to_token_budget(text, max_tokens=head_budget, estimate=estimate_tokens)
+        if head_budget > 0
+        else ""
+    )
+    tail = (
+        truncate_to_token_budget(
+            text,
+            max_tokens=tail_budget,
+            estimate=estimate_tokens,
+            from_tail=True,
+        )
+        if tail_budget > 0 and resolved_original_tokens > head_budget
+        else ""
+    )
+    payload: Dict[str, Any] = {
+        "filtered_tool_result": True,
+        "filter": filter_name,
+        "reason": reason,
+        "message": SAVED_RESULT_MESSAGE,
+        "artifact_manifest_path": str(artifact_path),
+        "original_chars": resolved_original_chars,
+        "original_tokens": resolved_original_tokens,
+        "retained_tokens": estimate_tokens(head) + estimate_tokens(tail),
+        "artifact_only": artifact_only,
+        "head": head,
+        "tail": tail,
+    }
+    if include_offloaded_flag:
+        payload["offloaded_tool_result"] = True
+    if tool_name is not None:
+        payload["tool_name"] = tool_name
+    if tool_use_id is not None:
+        payload["tool_use_id"] = tool_use_id
+    if artifact_dir is not None:
+        payload["artifact_dir"] = str(artifact_dir)
+    return payload
+
+
+def _bounded_preview_budgets(
+    *,
+    original_tokens: int,
+    preserve_head_tokens: int,
+    preserve_tail_tokens: int,
+    artifact_only: bool,
+) -> tuple[int, int]:
+    if artifact_only:
+        return 0, 0
+    head = max(0, int(preserve_head_tokens))
+    tail = max(0, int(preserve_tail_tokens))
+    total = head + tail
+    if total == 0:
+        return 0, 0
+    # Never let the head+tail preview grow larger than a compact share of the
+    # original text when an operator's preserve_* budgets exceed small noise
+    # thresholds (for example, base64 at 500 tokens with 1,000-token defaults).
+    max_retained = max(32, original_tokens // 3)
+    if total <= max_retained:
+        return head, tail
+    scaled_head = max(1, (head * max_retained) // total) if head > 0 else 0
+    scaled_tail = max(0, max_retained - scaled_head) if tail > 0 else 0
+    return scaled_head, scaled_tail
+
+
+def _match_filter(
+    name: str,
+    *,
+    text: str,
+    normalized: str,
+    lower: str,
+    config: Mapping[str, Any],
+    token_count: int,
+    threshold: int,
+) -> Optional[str]:
+    if name == "json_large":
+        return _match_json_large(text, config, token_count=token_count, threshold=threshold)
+    matcher = _SIMPLE_MATCHERS.get(name)
+    if matcher is None:
+        return None
+    return matcher(normalized, lower)
+
+
+def _match_html_document(_normalized: str, lower: str) -> Optional[str]:
+    if any(marker in lower for marker in ("<!doctype html", "<html", "<head", "<body")):
+        return "HTML document markup detected"
+    if _count_matches(lower, ("<div", "<span", "<script", "<style", "<meta", "<link")) >= 8:
+        return "high HTML tag density detected"
+    return None
+
+
+def _match_javascript_or_bundle(normalized: str, lower: str) -> Optional[str]:
+    if any(marker in lower for marker in ("<script", "webpack", "__next_data__", "self.__", "window.__")):
+        return "JavaScript/script payload detected"
+    if ("=>" in normalized or "function(" in normalized) and _long_line_ratio(normalized) > 0.30:
+        return "JavaScript-like minified payload detected"
+    return None
+
+
+def _match_css_or_style_blob(_normalized: str, lower: str) -> Optional[str]:
+    if "<style" in lower or _count_matches(
+        lower, ("@media", "font-", "display:", "color:", "margin:", "padding:")
+    ) >= 10:
+        return "CSS/style payload detected"
+    return None
+
+
+def _match_base64_or_binary_like(normalized: str, lower: str) -> Optional[str]:
+    if "base64," in lower or "data:image/" in lower:
+        return "base64/data URI payload detected"
+    if _BASE64_RUN_RE.search(normalized):
+        return "long base64-like run detected"
+    return None
+
+
+def _match_minified_or_low_entropy_noise(normalized: str, _lower: str) -> Optional[str]:
+    if _long_line_ratio(normalized) > 0.55 and _space_ratio(normalized) < 0.08:
+        return "minified or low-whitespace payload detected"
+    return None
+
+
+def _match_xml_or_svg(_normalized: str, lower: str) -> Optional[str]:
+    if any(marker in lower for marker in ("<?xml", "<svg", "<rss", "<feed", "<urlset", "<sitemapindex")):
+        return "XML/SVG/feed/sitemap payload detected"
+    return None
+
+
+def _match_log_or_trace(normalized: str, _lower: str) -> Optional[str]:
+    if _count_matches(
+        normalized, ("Traceback", "Exception", "Caused by", " ERROR ", " WARN ", " INFO ", " DEBUG ")
+    ) >= 6:
+        return "large log or traceback detected"
+    if len(_TIMESTAMP_LOG_RE.findall(normalized)) >= 10:
+        return "timestamped log payload detected"
+    return None
+
+
+def _match_csv_or_table(normalized: str, _lower: str) -> Optional[str]:
+    if _looks_like_csv_or_table(normalized):
+        return "large tabular payload detected"
+    return None
+
+
+def _match_html_boilerplate_text(_normalized: str, lower: str) -> Optional[str]:
+    if _count_matches(
+        lower, ("cookie", "privacy", "subscribe", "sign in", "related articles", "advertisement")
+    ) >= 8:
+        return "web boilerplate text detected"
+    return None
+
+
+def _match_agent_transcript(_normalized: str, lower: str) -> Optional[str]:
+    if _count_matches(
+        lower, ("assistant:", "user:", "tool:", "thought:", "action:", "observation:")
+    ) >= 8:
+        return "agent/transcript payload detected"
+    return None
+
+
+def _match_code_file(normalized: str, _lower: str) -> Optional[str]:
+    if _count_matches(
+        normalized, ("import ", "def ", "class ", "function ", "const ", "let ", "export ")
+    ) >= 20:
+        return "large source-code payload detected"
+    return None
+
+
+_SIMPLE_MATCHERS: Dict[str, Callable[[str, str], Optional[str]]] = {
+    "html_document": _match_html_document,
+    "javascript_or_bundle": _match_javascript_or_bundle,
+    "css_or_style_blob": _match_css_or_style_blob,
+    "base64_or_binary_like": _match_base64_or_binary_like,
+    "minified_or_low_entropy_noise": _match_minified_or_low_entropy_noise,
+    "xml_or_svg": _match_xml_or_svg,
+    "log_or_trace": _match_log_or_trace,
+    "csv_or_table": _match_csv_or_table,
+    "html_boilerplate_text": _match_html_boilerplate_text,
+    "agent_transcript": _match_agent_transcript,
+    "code_file": _match_code_file,
+}
+
+
+def _match_json_large(
+    text: str,
+    config: Mapping[str, Any],
+    *,
+    token_count: int,
+    threshold: int,
+) -> Optional[str]:
+    stripped = text.strip()
+    if not stripped.startswith(("{", "[")):
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except (TypeError, ValueError):
+        return None
+    if bool(config.get("comms_json_lenient", True)) and _looks_like_comms_json(parsed):
+        comms_trigger = positive_int(config.get("comms_json_trigger_tokens")) or 30000
+        if token_count < max(threshold, comms_trigger):
+            return None
+    if _json_large_signal(parsed):
+        return "large or repetitive JSON payload detected"
+    return None
+
+
+def _json_large_signal(value: Any) -> bool:
+    if isinstance(value, list):
+        return len(value) >= 20 or any(_json_large_signal(item) for item in value[:20])
+    if isinstance(value, dict):
+        if len(value) >= 40:
+            return True
+        return any(_json_large_signal(item) for item in value.values())
+    return False
+
+
+def _looks_like_comms_json(value: Any) -> bool:
+    return isinstance(value, dict) and bool(_COMMS_JSON_KEYS.intersection(value.keys()))
+
+
+def _count_matches(text: str, needles: Iterable[str]) -> int:
+    return sum(text.count(needle) for needle in needles)
+
+
+def _long_line_ratio(text: str) -> float:
+    lines = text.splitlines() or [text]
+    if not lines:
+        return 0.0
+    return sum(1 for line in lines if len(line) > 500) / len(lines)
+
+
+def _space_ratio(text: str) -> float:
+    if not text:
+        return 1.0
+    return sum(1 for char in text if char.isspace()) / len(text)
+
+
+def _looks_like_csv_or_table(text: str) -> bool:
+    lines = [line for line in text.splitlines() if line.strip()]
+    if len(lines) < 25:
+        return False
+    comma_counts = [line.count(",") for line in lines[:50]]
+    pipe_counts = [line.count("|") for line in lines[:50]]
+    return (
+        max(comma_counts or [0]) >= 3 and len(set(comma_counts[:20])) <= 4
+    ) or max(pipe_counts or [0]) >= 3
+
+
+__all__ = [
+    "DEFAULT_FILTER_CONFIG",
+    "DEFAULT_PRESERVE_HEAD_TOKENS",
+    "DEFAULT_PRESERVE_TAIL_TOKENS",
+    "DEFAULT_SEMANTIC_INGESTION_TRIGGER_TOKENS",
+    "EAGER_HYGIENE_EXEMPT_TOOLS",
+    "HygieneDecision",
+    "NOISE_HYGIENE_FILTERS",
+    "SAVED_RESULT_MESSAGE",
+    "SEMANTIC_HYGIENE_FILTERS",
+    "build_hygiene_replacement_payload",
+    "classify_tool_result_text",
+    "is_managed_replacement",
+    "merged_filter_config",
+    "parse_managed_replacement",
+    "positive_int",
+    "resolve_ingestion_trigger_tokens",
+]

@@ -249,8 +249,9 @@ def test_real_strands_overflow_path_caps_retries_despite_repeated_progress(tmp_p
     assert model.calls == 3
 
 
-def test_filtered_context_never_filters_system_message_content(tmp_path):
+def test_filtered_context_keeps_seen_results_stable_below_overflow_and_never_touches_system(tmp_path):
     system_text = "<html><body>" + ("system contract " * 1000) + "</body></html>"
+    normal_text = "<html><body>" + ("normal tool " * 300) + "</body></html>"
     messages = [
         {
             "role": "system",
@@ -264,7 +265,7 @@ def test_filtered_context_never_filters_system_message_content(tmp_path):
                 }
             ],
         },
-        *_tool_messages("<html><body>" + ("normal tool " * 300) + "</body></html>"),
+        *_tool_messages(normal_text),
     ]
     agent = _agent(tmp_path, messages)
     manager = FilteredToolResultConversationManager(
@@ -276,14 +277,28 @@ def test_filtered_context_never_filters_system_message_content(tmp_path):
         model=_model(),
     )
 
+    # Below overflow thresholds, already-seen tool results stay byte-identical
+    # so prompt-cache prefixes are not mutated mid-turn.
     _successful_model_call(manager, agent)
     manager.apply_management(agent, invocation_state={"request_state": {}})
 
+    assert messages[0]["content"][0]["toolResult"]["content"][0]["text"] == system_text
+    assert messages[2]["content"][0]["toolResult"]["content"][0]["text"] == normal_text
+
+    # Under reactive overflow, non-system tool results collapse to artifact_only
+    # while system message content is still never touched.
+    manager.config["max_total_tokens"] = 500
+    manager.reduce_context(
+        agent,
+        e=ContextWindowOverflowException("provider rejected input"),
+        invocation_state={"request_state": {}},
+    )
     assert messages[0]["content"][0]["toolResult"]["content"][0]["text"] == system_text
     normal_replacement = json.loads(
         messages[2]["content"][0]["toolResult"]["content"][0]["text"]
     )
     assert normal_replacement["filtered_tool_result"] is True
+    assert normal_replacement["artifact_only"] is True
 
 
 def _tool_exchange(tool_use_id: str, name: str, text: str) -> list[dict]:
@@ -489,3 +504,161 @@ def test_cancelled_model_call_does_not_mark_fresh_html_read(tmp_path):
     assert model.calls == 1
     assert _result_text(agent.messages, "stage_1") == html
     assert "stage_1" not in manager._seen_tool_result_ids
+
+
+class _MultiToolPrefixModel(Model):
+    """Calls two tools in sequence and snapshots every message prefix it receives."""
+
+    def __init__(self) -> None:
+        self._config = {"model_id": "multi-tool-prefix", "context_window_limit": 200_000}
+        self.snapshots: list[list[dict]] = []
+
+    def update_config(self, **model_config):
+        self._config.update(model_config)
+
+    def get_config(self):
+        return dict(self._config)
+
+    async def count_tokens(self, messages, tool_specs=None, system_prompt=None, system_prompt_content=None):
+        del tool_specs, system_prompt, system_prompt_content
+        return max(1, len(json.dumps(messages, ensure_ascii=False, default=str)) // 4)
+
+    async def structured_output(self, output_model, prompt, system_prompt=None, **kwargs):  # pragma: no cover
+        raise NotImplementedError
+        yield {}
+
+    async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+        del tool_specs, system_prompt, kwargs
+        self.snapshots.append(json.loads(json.dumps(messages, default=str)))
+        call_num = len(self.snapshots)
+        yield {"messageStart": {"role": "assistant"}}
+        if call_num == 1:
+            yield {"contentBlockStart": {"start": {"toolUse": {"name": "fetch_bundle", "toolUseId": "t_bundle"}}}}
+            yield {"contentBlockDelta": {"delta": {"toolUse": {"input": "{}"}}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "tool_use"}}
+            return
+        if call_num == 2:
+            yield {"contentBlockStart": {"start": {"toolUse": {"name": "check_status", "toolUseId": "t_status"}}}}
+            yield {"contentBlockDelta": {"delta": {"toolUse": {"input": "{}"}}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "tool_use"}}
+            return
+        yield {"contentBlockDelta": {"delta": {"text": "Done."}}}
+        yield {"contentBlockStop": {}}
+        yield {"messageStop": {"stopReason": "end_turn"}}
+
+
+def test_real_strands_multi_tool_turn_offloads_once_at_ingestion_and_keeps_prefix_byte_stable(tmp_path):
+    from custom_agents.tool_result_offloader import TaskAwareToolResultOffloader
+    from tests.task_work_support import bind_task
+
+    raw_bundle = "self.__webpack_chunk = [" + ("function(a,b){return a+b;}," * 200) + "];"
+
+    @tool
+    def fetch_bundle() -> str:
+        """Fetch a noisy JS bundle."""
+        return raw_bundle
+
+    @tool
+    def check_status() -> str:
+        """Return a short status line."""
+        return "status=ok"
+
+    model = _MultiToolPrefixModel()
+    artifact_root = InstanceLayout.at(tmp_path).tool_results_dir
+    offloader = TaskAwareToolResultOffloader(
+        max_tokens_per_call=6250,
+        model=model,
+        artifact_root=artifact_root,
+        team_id="team-1",
+        agent_id="agent-1",
+        named_agent_type="TeamLead",
+    )
+    manager = FilteredToolResultConversationManager(
+        storage=offloader.storage,
+        model=model,
+    )
+    agent = Agent(
+        model=model,
+        tools=[fetch_bundle, check_status],
+        hooks=[offloader],
+        conversation_manager=manager,
+        callback_handler=None,
+    )
+
+    bind_task("task_multi_tool_stable")
+    agent("Inspect the bundle and then check status.")
+
+    assert len(model.snapshots) == 3
+    call2_messages = model.snapshots[1]
+    call3_messages = model.snapshots[2]
+
+    # Call 2 already sees the ingestion-offloaded bundle (never the raw JS payload)
+    bundle_seen_on_call2 = _result_text(call2_messages, "t_bundle")
+    payload = json.loads(bundle_seen_on_call2)
+    assert payload["offloaded_tool_result"] is True
+    assert payload["filtered_tool_result"] is True
+    assert payload["filter"] == "javascript_or_bundle"
+    assert payload["artifact_only"] is False
+
+    # Call 3 sees the exact byte-identical prefix from call 2 (no mid-turn rewrite)
+    assert call3_messages[: len(call2_messages)] == call2_messages
+    assert _result_text(call3_messages, "t_bundle") == bundle_seen_on_call2
+
+    # Exactly one artifact manifest was persisted for the offloaded bundle
+    manifests = list(artifact_root.rglob("manifest.json"))
+    assert len(manifests) == 1
+    assert manifests[0] == artifact_root.parent.parent / "state" / "tool_results" / manifests[0].relative_to(artifact_root)
+
+
+def test_overflow_reduction_reuses_ingestion_offloaded_manifest_without_duplicating_artifact(tmp_path):
+    from custom_agents.tool_result_offloader import TaskAwareToolResultOffloader
+    from strands.hooks import AfterToolCallEvent
+    from tests.task_work_support import bind_task
+
+    model = _model()
+    artifact_root = InstanceLayout.at(tmp_path).tool_results_dir
+    offloader = TaskAwareToolResultOffloader(
+        max_tokens_per_call=6250,
+        model=model,
+        artifact_root=artifact_root,
+        team_id="team-1",
+        agent_id="agent-1",
+        named_agent_type="TeamLead",
+    )
+    raw_html = "<!DOCTYPE html><html><body>" + ("<div>content block</div>" * 300) + "</body></html>"
+    event = AfterToolCallEvent(
+        agent=SimpleNamespace(model=model, team_id="team-1", id="agent-1", named_agent_type="TeamLead"),
+        selected_tool=SimpleNamespace(tool_name="web_fetch"),
+        tool_use={"name": "web_fetch", "toolUseId": "tool_1", "input": {}},
+        invocation_state={"request_state": {}},
+        result={"toolUseId": "tool_1", "status": "success", "content": [{"text": raw_html}]},
+    )
+    bind_task("task_reuse_manifest")
+    offloader._after_tool_call(event)
+
+    ingestion_text = event.result["content"][0]["text"]
+    ingestion_payload = json.loads(ingestion_text)
+    manifest_path = ingestion_payload["artifact_manifest_path"]
+    assert len(list(artifact_root.rglob("manifest.json"))) == 1
+
+    messages = _tool_messages(ingestion_text)
+    agent = _agent(tmp_path, messages, model=model)
+    manager = FilteredToolResultConversationManager(
+        storage=offloader.storage,
+        config={"max_total_tokens": 100},
+        model=model,
+    )
+    manager.reduce_context(
+        agent,
+        e=ContextWindowOverflowException("provider rejected input"),
+        invocation_state={"request_state": {}},
+    )
+
+    reduced = json.loads(_result_text(messages, "tool_1"))
+    assert reduced["artifact_only"] is True
+    assert reduced["artifact_manifest_path"] == manifest_path
+    assert reduced["original_chars"] == len(raw_html)
+    assert reduced["original_tokens"] == ingestion_payload["original_tokens"]
+    assert len(list(artifact_root.rglob("manifest.json"))) == 1

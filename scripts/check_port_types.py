@@ -115,7 +115,7 @@ CONSUMER_MYPY_ERROR_BASELINE: dict[str, int] = {
     "custom_agents/context_engine/default.py": 4,
     "custom_agents/control_runtime.py": 3,
     "custom_agents/delegation_runtime.py": 11,
-    "custom_agents/filtered_tool_result_context.py": 8,
+    "custom_agents/filtered_tool_result_context.py": 7,
     "custom_agents/generated_agent_provisioning.py": 2,
     "custom_agents/lead_steering_runtime.py": 2,
     "custom_agents/live_controls.py": 6,

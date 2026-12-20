@@ -6,7 +6,6 @@ import hashlib
 import json
 import logging
 import math
-import re
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, Mapping, Optional
@@ -21,33 +20,19 @@ from custom_agents.context_recovery import (
     max_total_recovery_attempts,
     min_reduction_tokens,
 )
-from custom_agents.token_estimation import count_message_tokens, count_text_tokens, truncate_to_token_budget
-from custom_agents.tool_result_offloader import SAVED_RESULT_MESSAGE
+from custom_agents.token_estimation import count_message_tokens, count_text_tokens
+from custom_agents.tool_result_hygiene import (
+    DEFAULT_FILTER_CONFIG,
+    DEFAULT_PRESERVE_HEAD_TOKENS,
+    DEFAULT_PRESERVE_TAIL_TOKENS,
+    build_hygiene_replacement_payload,
+    parse_managed_replacement,
+    positive_int,
+)
 from ua_kernel.ports.agent_tools_runtime import WorkspaceArtifactStorageHandle
 from access_catalog.tool_use_unwrap import unwrap_tool_use
 
 logger = logging.getLogger(__name__)
-
-
-DEFAULT_FILTER_CONFIG: Dict[str, Dict[str, Any]] = {
-    "html_document": {"enabled": True, "trigger_tokens": 500},
-    "javascript_or_bundle": {"enabled": True, "trigger_tokens": 250},
-    "css_or_style_blob": {"enabled": True, "trigger_tokens": 250},
-    "base64_or_binary_like": {"enabled": True, "trigger_tokens": 250},
-    "minified_or_low_entropy_noise": {"enabled": True, "trigger_tokens": 750},
-    "json_large": {
-        "enabled": True,
-        "trigger_tokens": 7500,
-        "comms_json_lenient": True,
-        "comms_json_trigger_tokens": 30000,
-    },
-    "xml_or_svg": {"enabled": True, "trigger_tokens": 1000},
-    "log_or_trace": {"enabled": True, "trigger_tokens": 2000},
-    "csv_or_table": {"enabled": True, "trigger_tokens": 2000},
-    "html_boilerplate_text": {"enabled": True, "trigger_tokens": 1250},
-    "agent_transcript": {"enabled": True, "trigger_tokens": 2000},
-    "code_file": {"enabled": True, "trigger_tokens": 5000},
-}
 
 
 DEFAULT_INNER_LOOP_CONTEXT_CONFIG: Dict[str, Any] = {
@@ -96,14 +81,14 @@ class _ToolTextBlock:
     text: str
 
 
-@dataclass
-class _FilterDecision:
-    filter_name: str
-    reason: str
-
-
 class FilteredToolResultConversationManager(ConversationManager):
-    """Filter and offload historical tool results using token budgets."""
+    """Manage inner-loop tool transcript pressure while keeping normal prefixes byte-stable.
+
+    Noisy or oversized tool results are offloaded once at ingestion in
+    ``TaskAwareToolResultOffloader`` before the model sees them. Below
+    overflow and projected-pressure thresholds this manager leaves already-seen
+    tool results untouched so prompt-cache prefixes do not diverge mid-turn.
+    """
 
     _WARNING_KEY = "filtered_tool_result_context_warning_level"
     _PROJECTED_PRESSURE_WARNING_KEY = "filtered_tool_result_projected_pressure_warning"
@@ -278,13 +263,6 @@ class FilteredToolResultConversationManager(ConversationManager):
         all_blocks = self._collect_tool_text_blocks(messages)
         current_tool_result_ids = {block.tool_use_id for block in all_blocks if block.tool_use_id}
         unseen_tool_result_ids = current_tool_result_ids - self._seen_tool_result_ids
-        changed_blocks = 0
-
-        for block in all_blocks:
-            if block.tool_use_id in unseen_tool_result_ids:
-                continue
-            if self._apply_hygiene_filter(agent, messages, block):
-                changed_blocks += 1
 
         max_total = self._positive_int(self.config.get("max_total_tokens")) or 225000
         warning_ratio = self._bounded_ratio(self.config.get("warning_ratio"), default=0.75)
@@ -301,7 +279,7 @@ class FilteredToolResultConversationManager(ConversationManager):
             force_aggressive=force_aggressive,
             projected_pressure_metadata=projected_pressure_metadata,
         )
-        changed_blocks += self._reduce_for_pressure(
+        return self._reduce_for_pressure(
             agent,
             messages,
             total_tokens=total_tokens,
@@ -314,8 +292,6 @@ class FilteredToolResultConversationManager(ConversationManager):
             unseen_tool_result_ids=unseen_tool_result_ids,
             projected_pressure_metadata=projected_pressure_metadata,
         )
-
-        return changed_blocks
 
     def _emit_pressure_notices(
         self,
@@ -455,30 +431,6 @@ class FilteredToolResultConversationManager(ConversationManager):
         if error is not None:
             raise error
         raise ContextWindowOverflowException(message)
-
-    def _apply_hygiene_filter(self, agent: Any, messages: list[dict[str, Any]], block: _ToolTextBlock) -> bool:
-        text = block.text
-        if self._is_managed_replacement(text):
-            return False
-        decision = self._classify_text(text)
-        if decision is None:
-            return False
-        artifact_path = self._write_artifact(
-            agent=agent,
-            messages=messages,
-            tool_use_id=block.tool_use_id,
-            filter_name=decision.filter_name,
-            text=text,
-        )
-        replacement = self._build_replacement_text(
-            filter_name=decision.filter_name,
-            reason=decision.reason,
-            text=text,
-            artifact_path=artifact_path,
-            artifact_only=False,
-        )
-        self._set_tool_text(messages, block, replacement)
-        return True
 
     def _aggressively_reduce_tool_results(
         self,
@@ -752,115 +704,6 @@ class FilteredToolResultConversationManager(ConversationManager):
         tool_result = messages[block.message_index]["content"][block.content_index]["toolResult"]
         tool_result["content"][block.item_index]["text"] = text
 
-    def _classify_text(self, text: str) -> Optional[_FilterDecision]:
-        filters = self.config.get("filters") if isinstance(self.config.get("filters"), dict) else {}
-        normalized = text[:200000]
-        lower = normalized.lower()
-        for name in DEFAULT_FILTER_CONFIG:
-            filter_config = self._filter_config(filters, name)
-            if not filter_config.get("enabled", True):
-                continue
-            trigger = self._positive_int(filter_config.get("trigger_tokens")) or 1
-            if self.estimate_tokens(text) < trigger:
-                continue
-            reason = self._match_filter(name, text, lower, filter_config)
-            if reason:
-                return _FilterDecision(filter_name=name, reason=reason)
-        return None
-
-    def _filter_config(self, filters: Dict[str, Any], name: str) -> Dict[str, Any]:
-        defaults = dict(DEFAULT_FILTER_CONFIG.get(name, {}))
-        override = filters.get(name) if isinstance(filters, dict) else None
-        if isinstance(override, dict):
-            defaults.update(override)
-        return defaults
-
-    def _match_filter(self, name: str, text: str, lower: str, config: Dict[str, Any]) -> Optional[str]:
-        if name == "html_document":
-            if any(marker in lower for marker in ("<!doctype html", "<html", "<head", "<body")):
-                return "HTML document markup detected"
-            if self._count_matches(lower, ("<div", "<span", "<script", "<style", "<meta", "<link")) >= 8:
-                return "high HTML tag density detected"
-        if name == "javascript_or_bundle":
-            if any(marker in lower for marker in ("<script", "webpack", "__next_data__", "self.__", "window.__")):
-                return "JavaScript/script payload detected"
-            if ("=>" in text or "function(" in text) and self._long_line_ratio(text) > 0.30:
-                return "JavaScript-like minified payload detected"
-        if name == "css_or_style_blob":
-            if "<style" in lower or self._count_matches(lower, ("@media", "font-", "display:", "color:", "margin:", "padding:")) >= 10:
-                return "CSS/style payload detected"
-        if name == "base64_or_binary_like":
-            if "base64," in lower or "data:image/" in lower:
-                return "base64/data URI payload detected"
-            if re.search(r"[A-Za-z0-9+/=]{1200,}", text):
-                return "long base64-like run detected"
-        if name == "minified_or_low_entropy_noise":
-            if self._long_line_ratio(text) > 0.55 and self._space_ratio(text) < 0.08:
-                return "minified or low-whitespace payload detected"
-        if name == "json_large":
-            return self._match_json_large(text, config)
-        if name == "xml_or_svg":
-            if any(marker in lower for marker in ("<?xml", "<svg", "<rss", "<feed", "<urlset", "<sitemapindex")):
-                return "XML/SVG/feed/sitemap payload detected"
-        if name == "log_or_trace":
-            if self._count_matches(text, ("Traceback", "Exception", "Caused by", " ERROR ", " WARN ", " INFO ", " DEBUG ")) >= 6:
-                return "large log or traceback detected"
-            if len(re.findall(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}", text)) >= 10:
-                return "timestamped log payload detected"
-        if name == "csv_or_table":
-            if self._looks_like_csv_or_table(text):
-                return "large tabular payload detected"
-        if name == "html_boilerplate_text":
-            if self._count_matches(lower, ("cookie", "privacy", "subscribe", "sign in", "related articles", "advertisement")) >= 8:
-                return "web boilerplate text detected"
-        if name == "agent_transcript":
-            if self._count_matches(lower, ("assistant:", "user:", "tool:", "thought:", "action:", "observation:")) >= 8:
-                return "agent/transcript payload detected"
-        if name == "code_file":
-            if self._count_matches(text, ("import ", "def ", "class ", "function ", "const ", "let ", "export ")) >= 20:
-                return "large source-code payload detected"
-        return None
-
-    def _match_json_large(self, text: str, config: Dict[str, Any]) -> Optional[str]:
-        stripped = text.strip()
-        if not stripped.startswith(("{", "[")):
-            return None
-        try:
-            parsed = json.loads(stripped)
-        except (TypeError, ValueError):
-            return None
-        if bool(config.get("comms_json_lenient", True)) and self._looks_like_comms_json(parsed):
-            comms_trigger = self._positive_int(config.get("comms_json_trigger_tokens")) or 30000
-            if self.estimate_tokens(text) < comms_trigger:
-                return None
-        if self._json_large_signal(parsed):
-            return "large or repetitive JSON payload detected"
-        return None
-
-    def _json_large_signal(self, value: Any) -> bool:
-        if isinstance(value, list):
-            return len(value) >= 20 or any(self._json_large_signal(item) for item in value[:20])
-        if isinstance(value, dict):
-            if len(value) >= 40:
-                return True
-            return any(self._json_large_signal(item) for item in value.values())
-        return False
-
-    def _looks_like_comms_json(self, value: Any) -> bool:
-        if not isinstance(value, dict):
-            return False
-        comms_keys = {
-            "message_class",
-            "msg_header",
-            "msg_meta",
-            "msg_content",
-            "selected_message_type",
-            "task_id",
-            "task",
-            "task_query",
-        }
-        return bool(comms_keys.intersection(value.keys()))
-
     def _write_artifact(
         self,
         *,
@@ -911,31 +754,22 @@ class FilteredToolResultConversationManager(ConversationManager):
         original_chars: Optional[int] = None,
         original_tokens: Optional[int] = None,
     ) -> str:
-        head_tokens = 0 if artifact_only else (self._positive_int(self.config.get("preserve_head_tokens")) or 300)
-        tail_tokens = 0 if artifact_only else (self._positive_int(self.config.get("preserve_tail_tokens")) or 200)
-        head = (
-            truncate_to_token_budget(text, max_tokens=head_tokens, estimate=self.estimate_tokens)
-            if head_tokens
-            else ""
+        payload = build_hygiene_replacement_payload(
+            filter_name=filter_name,
+            reason=reason,
+            text=text,
+            artifact_path=artifact_path,
+            estimate_tokens=self.estimate_tokens,
+            preserve_head_tokens=(
+                self._positive_int(self.config.get("preserve_head_tokens")) or DEFAULT_PRESERVE_HEAD_TOKENS
+            ),
+            preserve_tail_tokens=(
+                self._positive_int(self.config.get("preserve_tail_tokens")) or DEFAULT_PRESERVE_TAIL_TOKENS
+            ),
+            artifact_only=artifact_only,
+            original_chars=original_chars,
+            original_tokens=original_tokens,
         )
-        tail = (
-            truncate_to_token_budget(text, max_tokens=tail_tokens, estimate=self.estimate_tokens, from_tail=True)
-            if tail_tokens and self.estimate_tokens(text) > head_tokens
-            else ""
-        )
-        payload = {
-            "filtered_tool_result": True,
-            "filter": filter_name,
-            "reason": reason,
-            "message": SAVED_RESULT_MESSAGE,
-            "artifact_manifest_path": str(artifact_path),
-            "original_chars": original_chars if original_chars is not None else len(text),
-            "original_tokens": original_tokens if original_tokens is not None else self.estimate_tokens(text),
-            "retained_tokens": self.estimate_tokens(head) + self.estimate_tokens(tail),
-            "artifact_only": artifact_only,
-            "head": head,
-            "tail": tail,
-        }
         return json.dumps(payload, indent=2, sort_keys=True)
 
     def _artifact_path_from_replacement(self, text: str) -> Optional[str]:
@@ -946,28 +780,12 @@ class FilteredToolResultConversationManager(ConversationManager):
 
     @staticmethod
     def _replacement_metadata(text: str) -> Optional[Dict[str, Any]]:
-        try:
-            parsed = json.loads(text)
-        except (TypeError, ValueError):
-            return None
-        if isinstance(parsed, dict) and (
-            parsed.get("filtered_tool_result")
-            or parsed.get("offloaded_tool_result")
-            or parsed.get("inner_loop_context_warning")
-        ):
-            return parsed
-        return None
-
-    def _is_managed_replacement(self, text: str) -> bool:
-        return self._artifact_path_from_replacement(text) is not None
+        return parse_managed_replacement(text)
 
     def _artifact_only_reduction_worthwhile(self, text: str) -> bool:
         if self.estimate_tokens(text) > 250:
             return True
-        try:
-            parsed = json.loads(text)
-        except (TypeError, ValueError):
-            return False
+        parsed = parse_managed_replacement(text)
         return bool(
             isinstance(parsed, dict)
             and (parsed.get("filtered_tool_result") or parsed.get("offloaded_tool_result"))
@@ -985,38 +803,8 @@ class FilteredToolResultConversationManager(ConversationManager):
         return count_text_tokens(self.model, text)
 
     @staticmethod
-    def _count_matches(text: str, needles: Iterable[str]) -> int:
-        return sum(text.count(needle) for needle in needles)
-
-    @staticmethod
-    def _long_line_ratio(text: str) -> float:
-        lines = text.splitlines() or [text]
-        if not lines:
-            return 0.0
-        return sum(1 for line in lines if len(line) > 500) / len(lines)
-
-    @staticmethod
-    def _space_ratio(text: str) -> float:
-        if not text:
-            return 1.0
-        return sum(1 for char in text if char.isspace()) / len(text)
-
-    @staticmethod
-    def _looks_like_csv_or_table(text: str) -> bool:
-        lines = [line for line in text.splitlines() if line.strip()]
-        if len(lines) < 25:
-            return False
-        comma_counts = [line.count(",") for line in lines[:50]]
-        pipe_counts = [line.count("|") for line in lines[:50]]
-        return max(comma_counts or [0]) >= 3 and len(set(comma_counts[:20])) <= 4 or max(pipe_counts or [0]) >= 3
-
-    @staticmethod
     def _positive_int(value: Any) -> Optional[int]:
-        try:
-            parsed = int(value)
-        except (TypeError, ValueError):
-            return None
-        return parsed if parsed > 0 else None
+        return positive_int(value)
 
     @staticmethod
     def _bounded_ratio(value: Any, *, default: float) -> float:
