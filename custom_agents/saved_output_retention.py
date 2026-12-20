@@ -109,10 +109,11 @@ from old_file_cleanup import (
     FOLDER_FLAGS,
     SECONDS_PER_DAY,
     SKIPPED_NOT_FILE_OR_FOLDER,
-    SKIPPED_PROTECTED_ARTIFACT,
     OldFilesRemoved,
+    note_protected_kept,
     note_skipped,
     note_open_failure,
+    remove_artifact_output_path,
     remove_file_if_old,
     remove_folder_tree,
     remove_listed_file,
@@ -170,13 +171,18 @@ class OutputsRemoved(OldFilesRemoved):
     kind: OutputKind
     # Result folders, artifact records, or run and build folders.
     items_removed: int = 0
+    soft_deleted_items: int = 0
+    soft_deleted_bytes: int = 0
     failed: bool = False
 
     def phrase(self) -> str:
         label, items = _KIND_WORDS[self.kind]
         if self.failed:
             return f"{label}: the cleanup failed (manager log event=output_retention_failed kind={self.kind})"
-        return f"{label}: {self.items_removed} {items}, {self.files_removed} files, {self.bytes_removed} bytes"
+        base = f"{label}: {self.items_removed} {items}, {self.files_removed} files, {self.bytes_removed} bytes"
+        if self.soft_deleted_items > 0 and not self.dry_run:
+            base += f" ({self.soft_deleted_items} marked for deletion, recoverable)"
+        return base
 
 
 @dataclass
@@ -190,6 +196,8 @@ class OutputRetentionResult:
     active_since: float | None = None
     # During the grace period: when deletion starts.
     deletes_from: float | None = None
+    # On real runs that marked tracked outputs for soft deletion: when permanent removal may start.
+    soft_delete_recoverable_until: float | None = None
 
     @property
     def enabled(self) -> bool:
@@ -202,6 +210,14 @@ class OutputRetentionResult:
     @property
     def bytes(self) -> int:
         return sum(kind.bytes_removed for kind in self.kinds)
+
+    @property
+    def soft_deleted_items(self) -> int:
+        return sum(kind.soft_deleted_items for kind in self.kinds)
+
+    @property
+    def protected_kept(self) -> int:
+        return sum(kind.protected_kept for kind in self.kinds)
 
     def instruction_sentence(self) -> str:
         """One sentence for InternalImprovementAgent's run instructions."""
@@ -221,12 +237,24 @@ class OutputRetentionResult:
                 "are closed to you, so do not try to inspect them."
             )
         skipped = sum(kind.skipped for kind in self.kinds)
+        kept_in_use = self.protected_kept
+        soft_deleted = self.soft_deleted_items
         failed = any(kind.failed for kind in self.kinds)
         sentence = (
             f"Before this review, trusted maintenance deleted saved tool outputs written more than "
             f"{self.retention_days} days ago ({RETENTION_SETTING}): "
             + "; ".join(kind.phrase() for kind in self.kinds)
-            + f". It left {skipped} entries in place (links, build folders in use, or entries it could not "
+            + "."
+        )
+        if soft_deleted > 0:
+            sentence += (
+                f" It marked {soft_deleted} expired outputs for deletion, recoverable until "
+                f"{_date_text(self.soft_delete_recoverable_until)}."
+            )
+        if kept_in_use > 0:
+            sentence += f" It kept {kept_in_use} older entries in place because they are still in use."
+        sentence += (
+            f" It left {skipped} entries in place (links, build folders in use, or entries it could not "
             "remove; manager log event=output_retention_skipped). Include these counts in your run record; these "
             "folders are closed to you, so do not try to inspect them."
         )
@@ -257,21 +285,15 @@ def _artifact_sweep_cutoffs(retention_days: int, moment: float) -> tuple[dict[st
 
 def _build_protected_path_predicate(
     artifact_repository: Any | None,
-    conversation_records: Any | None,
     extra_protected_paths: set[str] | None = None,
 ) -> Callable[[Path], bool] | None:
-    """Return a live DB predicate that skips tracked protected artifacts and epoch-cited outputs."""
+    """Return a predicate that skips tracked protected artifacts and pre-loaded epoch-cited outputs."""
     repo_check = (
         getattr(artifact_repository, "is_storage_path_protected", None)
         if artifact_repository is not None
         else None
     )
-    epoch_check = (
-        getattr(conversation_records, "is_path_cited_by_context_epoch", None)
-        if conversation_records is not None
-        else None
-    )
-    if not callable(repo_check) and not callable(epoch_check) and not extra_protected_paths:
+    if not callable(repo_check) and not extra_protected_paths:
         return None
 
     def _is_protected(path: Path) -> bool:
@@ -279,8 +301,6 @@ def _build_protected_path_predicate(
         if extra_protected_paths and os.path.normpath(raw) in extra_protected_paths:
             return True
         if callable(repo_check) and bool(repo_check(raw)):
-            return True
-        if callable(epoch_check) and bool(epoch_check(raw)):
             return True
         return False
 
@@ -294,91 +314,42 @@ def _purge_artifact_storage_path(
     tool_counts: OutputsRemoved,
     conv_counts: OutputsRemoved,
 ) -> bool:
-    """Unlink one purged artifact file or tool-result folder safely inside trusted output roots.
-
-    Returns True only when the target is confirmed absent on disk (deleted or already gone).
-    Permission or filesystem errors leave ``file_removed_at_utc`` unset so the next sweep retries.
-    """
+    """Unlink one purged artifact file or tool-result folder safely inside trusted output roots."""
     raw = str(storage_path or "").strip()
     if not raw:
         return True
     target = Path(os.path.abspath(raw))
     tool_root = layout.tool_results_dir.expanduser().resolve()
     conv_root = layout.conversation_artifacts_dir.expanduser().resolve()
-
-    # Case 1: tool-result manifest (remove its whole result folder, manifest.json first).
+    is_tool = False
     try:
-        rel_tool = target.relative_to(tool_root).parts
+        target.relative_to(tool_root)
+        is_tool = True
     except ValueError:
-        rel_tool = ()
-    if rel_tool:
-        if target.name == TOOL_RESULT_MANIFEST_FILENAME and len(rel_tool) >= 2:
-            result_dir = target.parent
-            result_parts = rel_tool[:-1]
-            if not os.path.lexists(result_dir):
-                return True
-            failures_before = tool_counts.failures
-            try:
-                parent_fd = (
-                    safe_open.open_root(tool_root)
-                    if len(result_parts) == 1
-                    else safe_open.open_directory(tool_root, result_parts[:-1])
-                )
-            except UnsafePath as exc:
-                if exc.reason == safe_open.REASON_NOT_FOUND:
-                    return True
-                note_open_failure(tool_counts, result_dir, exc)
-                return False
-            try:
-                removed = remove_folder_tree(
-                    parent_fd,
-                    result_parts[-1],
-                    result_dir,
-                    tool_counts,
-                    first=TOOL_RESULT_MANIFEST_FILENAME,
-                )
-            finally:
-                os.close(parent_fd)
-            if not removed or tool_counts.failures > failures_before or os.path.lexists(result_dir):
-                return False
-            tool_counts.items_removed += 1
-            if len(result_parts) == 2:
-                try:
-                    root_fd = safe_open.open_root(tool_root)
-                except UnsafePath:
-                    return True
-                try:
-                    _remove_empty_folder(root_fd, result_parts[0], tool_counts)
-                finally:
-                    os.close(root_fd)
-            return True
-        if not os.path.lexists(target):
-            return True
-        failures_before = tool_counts.failures
-        remove_listed_file(tool_root, target, tool_counts)
-        return tool_counts.failures == failures_before and not os.path.lexists(target)
-
-    # Case 2: conversation artifact file.
-    try:
-        rel_conv = target.relative_to(conv_root).parts
-    except ValueError:
-        rel_conv = ()
-    if rel_conv:
-        if not os.path.lexists(target):
-            return True
-        failures_before = conv_counts.failures
-        remove_listed_file(conv_root, target, conv_counts)
-        return conv_counts.failures == failures_before and not os.path.lexists(target)
-
-    # Outside managed output roots: never unlink arbitrary filesystem paths.
-    if not os.path.lexists(target):
-        return True
-    logger.warning(
-        "Refusing to unlink purged artifact outside managed output roots. "
-        "event=artifact_purge_path_outside_roots path=%s",
+        is_tool = False
+    counts = tool_counts if is_tool else conv_counts
+    existed_before = os.path.lexists(target.parent if (is_tool and target.name == TOOL_RESULT_MANIFEST_FILENAME) else target)
+    removed, kind = remove_artifact_output_path(
         target,
+        tool_results_dir=tool_root,
+        conversation_artifacts_dir=conv_root,
+        counts=counts,
+        manifest_filename=TOOL_RESULT_MANIFEST_FILENAME,
     )
-    return False
+    if removed and existed_before and kind == "tool_result" and target.name == TOOL_RESULT_MANIFEST_FILENAME:
+        tool_counts.items_removed += 1
+    return removed
+
+
+def _counts_for_artifact_kind(
+    artifact_kind: str,
+    *,
+    tool_counts: OutputsRemoved,
+    conv_counts: OutputsRemoved,
+) -> OutputsRemoved:
+    if str(artifact_kind or "").strip().lower() == "conversation_artifact":
+        return conv_counts
+    return tool_counts
 
 
 def _sweep_artifact_repository(
@@ -401,13 +372,18 @@ def _sweep_artifact_repository(
     cutoffs, grace_cutoff = _artifact_sweep_cutoffs(retention_days, moment)
     now_iso = _iso(moment)
     if dry_run:
-        artifact_repository.sweep_expired_artifacts(
+        sweep = artifact_repository.sweep_expired_artifacts(
             cutoffs_by_class=cutoffs,
             soft_delete_grace_cutoff_utc=grace_cutoff,
             dry_run=True,
             limit=RECORD_BATCH,
             now_utc=now_iso,
         )
+        for _aid, akind, size_bytes in (*sweep.soft_deleted_details, *sweep.purged_details):
+            target = _counts_for_artifact_kind(akind, tool_counts=tool_counts, conv_counts=conv_counts)
+            target.items_removed += 1
+            target.files_removed += 1
+            target.bytes_removed += max(0, int(size_bytes or 0))
         return failed_paths
 
     reconcile = getattr(artifact_repository, "reconcile_durable_stale_references", None)
@@ -422,6 +398,10 @@ def _sweep_artifact_repository(
             limit=RECORD_BATCH,
             now_utc=now_iso,
         )
+        for _aid, akind, size_bytes in sweep.soft_deleted_details:
+            target = _counts_for_artifact_kind(akind, tool_counts=tool_counts, conv_counts=conv_counts)
+            target.soft_deleted_items += 1
+            target.soft_deleted_bytes += max(0, int(size_bytes or 0))
         confirmed_ids: list[str] = []
         for artifact_id, storage_path in sweep.pending_file_removals:
             if _purge_artifact_storage_path(
@@ -502,8 +482,33 @@ def remove_old_outputs(
                 "age walks on this run to protect referenced outputs. "
                 "event=output_retention_failed kind=artifact_repository"
             )
+
+    epoch_cited_paths: set[str] = set()
+    list_epoch_paths = (
+        getattr(conversation_records, "list_context_epoch_cited_paths", None)
+        if conversation_records is not None
+        else None
+    )
+    if callable(list_epoch_paths) and not artifact_repo_failed:
+        try:
+            epoch_cited_paths = set(list_epoch_paths(batch_size=RECORD_BATCH))
+        except Exception:
+            artifact_repo_failed = True
+            counts_by_kind[OutputKind.TOOL_RESULTS].failed = True
+            counts_by_kind[OutputKind.CONVERSATION_ARTIFACTS].failed = True
+            logger.exception(
+                "Reading context-epoch protected paths failed; skipping tool-result and conversation-artifact "
+                "age walks on this run to protect cited outputs. "
+                "event=output_retention_failed kind=context_epoch_paths"
+            )
+
+    # Non-ASCII or escaped pre-upgrade epoch paths need explicit SQL exclusion to match json.loads parity.
+    sql_exclude_paths = tuple(
+        sorted(p for p in epoch_cited_paths if not p.isascii() or "\\" in p or '"' in p)
+    )
+    extra_protected = failed_purge_paths | epoch_cited_paths
     protected_path = _build_protected_path_predicate(
-        artifact_repository, conversation_records, extra_protected_paths=failed_purge_paths
+        artifact_repository, extra_protected_paths=extra_protected
     )
 
     steps: list[tuple[OutputKind, Callable[[OutputsRemoved], None]]] = [
@@ -521,6 +526,7 @@ def remove_old_outputs(
                 cutoff,
                 counts,
                 skip_path=protected_path,
+                sql_exclude_paths=sql_exclude_paths,
             ),
         ),
         (OutputKind.RESEARCH_RESULTS, lambda counts: _remove_old_research_results(layout.workspaces_dir, cutoff, moment, counts)),
@@ -550,18 +556,24 @@ def remove_old_outputs(
             )
         logger.info(
             "Old saved tool outputs were %s. event=%s kind=%s retention_days=%s "
-            "items_removed=%s files_removed=%s bytes_removed=%s folders_removed=%s skipped=%s failed=%s",
+            "items_removed=%s soft_deleted=%s files_removed=%s bytes_removed=%s folders_removed=%s "
+            "kept_in_use=%s skipped=%s failed=%s",
             "counted, not deleted (grace period)" if dry_run else "deleted",
             "output_retention_counted" if dry_run else "output_retention_pruned",
             kind,
             retention_days,
             counts.items_removed,
+            counts.soft_deleted_items,
             counts.files_removed,
             counts.bytes_removed,
             counts.folders_removed,
+            counts.protected_kept,
             counts.skipped,
             counts.failed,
         )
+    if not dry_run and result.soft_deleted_items > 0:
+        grace_days = min(DEFAULT_SOFT_DELETE_GRACE_DAYS, retention_days)
+        result.soft_delete_recoverable_until = moment + grace_days * SECONDS_PER_DAY
     return result
 
 
@@ -662,9 +674,11 @@ def write_run_record(path: Path, result: OutputRetentionResult, *, now: datetime
         "kinds": {
             str(kind.kind): {
                 "items": kind.items_removed,
+                "soft_deleted": kind.soft_deleted_items,
                 "files": kind.files_removed,
                 "bytes": kind.bytes_removed,
                 "folders": kind.folders_removed,
+                "kept_in_use": kind.protected_kept,
                 "skipped": kind.skipped,
                 "failed": kind.failed,
             }
@@ -900,7 +914,7 @@ def _remove_old_results_in_task_folder(
                 continue
             result_shown = shown / name
             if skip_path is not None and skip_path(result_shown):
-                note_skipped(counts, result_shown, SKIPPED_PROTECTED_ARTIFACT)
+                note_protected_kept(counts, result_shown)
                 continue
             if remove_folder_tree(task, name, result_shown, counts, first=first):
                 counts.items_removed += 1
@@ -991,6 +1005,7 @@ def _remove_old_conversation_artifacts(
     counts: OutputsRemoved,
     *,
     skip_path: Callable[[Path], bool] | None = None,
+    sql_exclude_paths: tuple[str, ...] = (),
 ) -> None:
     root_dir = artifacts_dir.expanduser().resolve()
     if records is None:
@@ -1001,10 +1016,29 @@ def _remove_old_conversation_artifacts(
         )
     elif counts.dry_run:
         cutoff_text = datetime.fromtimestamp(cutoff, timezone.utc).isoformat()
-        counts.items_removed += records.count_artifacts_created_before(cutoff_text)
-        _count_recent_artifact_files(records, root_dir, cutoff, cutoff_text, counts, skip_path=skip_path)
+        counts.items_removed += (
+            records.count_artifacts_created_before(cutoff_text, exclude_paths=sql_exclude_paths)
+            if sql_exclude_paths
+            else records.count_artifacts_created_before(cutoff_text)
+        )
+        _count_recent_artifact_files(
+            records,
+            root_dir,
+            cutoff,
+            cutoff_text,
+            counts,
+            skip_path=skip_path,
+            sql_exclude_paths=sql_exclude_paths,
+        )
     else:
-        _remove_old_artifact_records(records, root_dir, cutoff, counts, skip_path=skip_path)
+        _remove_old_artifact_records(
+            records,
+            root_dir,
+            cutoff,
+            counts,
+            skip_path=skip_path,
+            sql_exclude_paths=sql_exclude_paths,
+        )
     # Then every older file, which also removes files no record names any more.
     try:
         root = safe_open.open_root(root_dir)
@@ -1025,11 +1059,18 @@ def _count_recent_artifact_files(
     counts: OutputsRemoved,
     *,
     skip_path: Callable[[Path], bool] | None = None,
+    sql_exclude_paths: tuple[str, ...] = (),
 ) -> None:
     """Count expired records' files even when their mtimes changed; the age walk counts older files."""
 
     after_path = ""
-    while paths := records.list_artifact_paths_created_before(cutoff_text, after_path=after_path, limit=RECORD_BATCH):
+    while paths := (
+        records.list_artifact_paths_created_before(
+            cutoff_text, after_path=after_path, limit=RECORD_BATCH, exclude_paths=sql_exclude_paths
+        )
+        if sql_exclude_paths
+        else records.list_artifact_paths_created_before(cutoff_text, after_path=after_path, limit=RECORD_BATCH)
+    ):
         for raw in paths:
             path = Path(raw)
             try:
@@ -1050,12 +1091,17 @@ def _remove_old_artifact_records(
     counts: OutputsRemoved,
     *,
     skip_path: Callable[[Path], bool] | None = None,
+    sql_exclude_paths: tuple[str, ...] = (),
 ) -> None:
     """Records first, oldest first and in batches, then the files they named."""
 
     cutoff_text = datetime.fromtimestamp(cutoff, timezone.utc).isoformat()
     while True:
-        paths = records.delete_artifacts_created_before(cutoff_text, limit=RECORD_BATCH)
+        paths = (
+            records.delete_artifacts_created_before(cutoff_text, limit=RECORD_BATCH, exclude_paths=sql_exclude_paths)
+            if sql_exclude_paths
+            else records.delete_artifacts_created_before(cutoff_text, limit=RECORD_BATCH)
+        )
         counts.items_removed += len(paths)
         for path in filter(None, paths):
             remove_listed_file(root_dir, Path(path), counts, skip_path=skip_path)

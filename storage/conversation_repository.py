@@ -33,6 +33,7 @@ from storage.protocol1_replay_ledger import (
 )
 
 from .artifact_repository import (
+    PROTECTED_ARTIFACT_STATES,
     REF_KIND_CONTEXT_EPOCH,
     REF_KIND_TASK,
     RETENTION_TASK,
@@ -526,13 +527,19 @@ class ConversationRepository(Protocol):
         extension: str = "txt",
     ) -> dict[str, Any]: ...
 
-    def delete_artifacts_created_before(self, cutoff: str, *, limit: int) -> tuple[str, ...]: ...
+    def delete_artifacts_created_before(
+        self, cutoff: str, *, limit: int, exclude_paths: Sequence[str] = ()
+    ) -> tuple[str, ...]: ...
 
-    def count_artifacts_created_before(self, cutoff: str) -> int: ...
+    def count_artifacts_created_before(
+        self, cutoff: str, *, exclude_paths: Sequence[str] = ()
+    ) -> int: ...
 
-    def list_artifact_paths_created_before(self, cutoff: str, *, after_path: str, limit: int) -> tuple[str, ...]: ...
+    def list_artifact_paths_created_before(
+        self, cutoff: str, *, after_path: str, limit: int, exclude_paths: Sequence[str] = ()
+    ) -> tuple[str, ...]: ...
 
-    def is_path_cited_by_context_epoch(self, storage_path: str) -> bool: ...
+    def list_context_epoch_cited_paths(self, *, batch_size: int = 500) -> set[str]: ...
 
     def commit_context_epoch(
         self,
@@ -3108,44 +3115,54 @@ class _RelationalConversationRepository:
             "created_at": now_ts,
         }
 
-    def _unprotected_artifact_filter_sql(self, conn: Any) -> str:
-        """SQL predicate excluding rows protected by tracked artifacts or active context epochs."""
+    def _unprotected_artifact_filter_sql(
+        self, conn: Any, *, exclude_paths: Sequence[str] = ()
+    ) -> tuple[str, tuple[Any, ...]]:
+        """Indexed SQL predicate and bound params excluding tracked artifacts and conversation context epochs."""
+        b = self._dialect.bind
         clauses: list[str] = []
+        params: list[Any] = []
         if table_exists(conn, self._dialect, "artifacts"):
+            states = tuple(sorted(PROTECTED_ARTIFACT_STATES))
+            marks = ", ".join(b for _ in states)
             clauses.append(
                 "NOT EXISTS ("
                 "SELECT 1 FROM artifacts a "
                 "WHERE a.storage_path = conversation_artifacts.storage_path "
-                "AND a.state IN ('active', 'soft_deleted', 'held')"
+                f"AND a.state IN ({marks})"
                 ")"
             )
+            params.extend(states)
         if table_exists(conn, self._dialect, "conversation_context_epochs"):
             match_fn = "strpos" if self._dialect is POSTGRES else "instr"
+            # Scope to the same conversation so the query uses the (conversation_id, epoch_index) index.
             clauses.append(
                 "NOT EXISTS ("
                 "SELECT 1 FROM conversation_context_epochs e "
-                "WHERE COALESCE(conversation_artifacts.storage_path, '') != '' "
+                "WHERE e.conversation_id = conversation_artifacts.conversation_id "
+                "AND COALESCE(conversation_artifacts.storage_path, '') != '' "
                 f"AND {match_fn}(COALESCE(e.rehydration_manifest_json, ''), "
                 "'\"' || conversation_artifacts.storage_path || '\"') > 0"
                 ")"
             )
+        clean_excludes = sorted({str(p) for p in exclude_paths if str(p or "").strip()})
+        for start in range(0, len(clean_excludes), 200):
+            chunk = clean_excludes[start : start + 200]
+            marks = ", ".join(b for _ in chunk)
+            clauses.append(f"conversation_artifacts.storage_path NOT IN ({marks})")
+            params.extend(chunk)
         if not clauses:
-            return ""
-        return " AND " + " AND ".join(clauses)
+            return "", ()
+        return " AND " + " AND ".join(clauses), tuple(params)
 
-    def delete_artifacts_created_before(self, cutoff: str, *, limit: int) -> tuple[str, ...]:
-        """Delete up to ``limit`` unprotected artifact records created before ``cutoff``, oldest first.
-
-        ``cutoff`` is an ISO 8601 UTC time in the same form as ``created_at``
-        (``utc_now_iso``), so the text comparison orders them by time. Rows
-        protected by an active, soft-deleted, or held ``artifacts`` record or
-        cited by an active ``conversation_context_epochs`` manifest are excluded
-        directly in SQL so the bounded batch query advances cleanly past them.
-        """
+    def delete_artifacts_created_before(
+        self, cutoff: str, *, limit: int, exclude_paths: Sequence[str] = ()
+    ) -> tuple[str, ...]:
+        """Delete up to ``limit`` unprotected artifact records created before ``cutoff``, oldest first."""
 
         bind = self._dialect.bind
         with self._connect() as conn:
-            filter_sql = self._unprotected_artifact_filter_sql(conn)
+            filter_sql, filter_params = self._unprotected_artifact_filter_sql(conn, exclude_paths=exclude_paths)
             rows = conn.execute(
                 f"""
                 DELETE FROM conversation_artifacts
@@ -3157,61 +3174,97 @@ class _RelationalConversationRepository:
                 )
                 RETURNING storage_path
                 """,
-                (cutoff, int(limit)),
+                (cutoff, *filter_params, int(limit)),
             ).fetchall()
             conn.commit()
         return tuple(str(row[0] or "") for row in rows)
 
-    def count_artifacts_created_before(self, cutoff: str) -> int:
+    def count_artifacts_created_before(
+        self, cutoff: str, *, exclude_paths: Sequence[str] = ()
+    ) -> int:
         """How many unprotected artifact records ``delete_artifacts_created_before`` would delete (a dry run)."""
 
         with self._connect() as conn:
-            filter_sql = self._unprotected_artifact_filter_sql(conn)
+            filter_sql, filter_params = self._unprotected_artifact_filter_sql(conn, exclude_paths=exclude_paths)
             row = conn.execute(
                 f"SELECT COUNT(*) FROM conversation_artifacts WHERE created_at < {self._dialect.bind}{filter_sql}",
-                (cutoff,),
+                (cutoff, *filter_params),
             ).fetchone()
         return int(row[0]) if row else 0
 
-    def list_artifact_paths_created_before(self, cutoff: str, *, after_path: str, limit: int) -> tuple[str, ...]:
+    def list_artifact_paths_created_before(
+        self, cutoff: str, *, after_path: str, limit: int, exclude_paths: Sequence[str] = ()
+    ) -> tuple[str, ...]:
         """One bounded page of distinct files named by expired unprotected records, for the retention dry run."""
 
         bind = self._dialect.bind
         with self._connect() as conn:
-            filter_sql = self._unprotected_artifact_filter_sql(conn)
+            filter_sql, filter_params = self._unprotected_artifact_filter_sql(conn, exclude_paths=exclude_paths)
             rows = conn.execute(
                 f"""
                 SELECT DISTINCT storage_path FROM conversation_artifacts
                 WHERE created_at < {bind} AND storage_path > {bind}{filter_sql}
                 ORDER BY storage_path LIMIT {bind}
                 """,
-                (cutoff, after_path, int(limit)),
+                (cutoff, after_path, *filter_params, int(limit)),
             ).fetchall()
         return tuple(str(row[0]) for row in rows)
 
-    def is_path_cited_by_context_epoch(self, storage_path: str) -> bool:
-        """Return True if any active ``conversation_context_epochs`` manifest cites ``storage_path``."""
-        try:
-            candidates = resolve_candidate_storage_paths(storage_path)
-        except ArtifactInputError:
-            return False
-        if not candidates:
-            return False
+    def list_context_epoch_cited_paths(self, *, batch_size: int = 500) -> set[str]:
+        """Collect all normalized paths (and manifest directories) cited by active context epochs in one paged pass."""
+        safe_batch = max(1, min(int(batch_size or 500), 2000))
         bind = self._dialect.bind
-        match_fn = "strpos" if self._dialect is POSTGRES else "instr"
+        cited: set[str] = set()
+        cursor = ""
         with self._connect() as conn:
             if not table_exists(conn, self._dialect, "conversation_context_epochs"):
-                return False
-            or_clauses = " OR ".join(
-                f"{match_fn}(COALESCE(rehydration_manifest_json, ''), {bind}) > 0"
-                for _ in candidates
-            )
-            params = tuple(json.dumps(c) for c in candidates)
-            row = conn.execute(
-                f"SELECT 1 FROM conversation_context_epochs WHERE {or_clauses} LIMIT 1",
-                params,
-            ).fetchone()
-        return row is not None
+                return cited
+            while True:
+                if cursor:
+                    rows = conn.execute(
+                        f"""
+                        SELECT context_epoch_id, rehydration_manifest_json
+                        FROM conversation_context_epochs
+                        WHERE context_epoch_id > {bind}
+                        ORDER BY context_epoch_id ASC
+                        LIMIT {bind}
+                        """,
+                        (cursor, safe_batch),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"""
+                        SELECT context_epoch_id, rehydration_manifest_json
+                        FROM conversation_context_epochs
+                        ORDER BY context_epoch_id ASC
+                        LIMIT {bind}
+                        """,
+                        (safe_batch,),
+                    ).fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    raw_manifest = row["rehydration_manifest_json"]
+                    if not raw_manifest:
+                        continue
+                    try:
+                        parsed = json.loads(str(raw_manifest))
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        continue
+                    for raw_path in extract_artifact_paths_from_payload(parsed):
+                        try:
+                            norm = normalize_storage_path(raw_path)
+                        except ArtifactInputError:
+                            continue
+                        cited.add(norm)
+                        for cand in resolve_candidate_storage_paths(norm):
+                            cited.add(cand)
+                        if Path(norm).name == "manifest.json":
+                            cited.add(str(Path(norm).parent))
+                cursor = str(rows[-1]["context_epoch_id"] or "")
+                if len(rows) < safe_batch or not cursor:
+                    break
+        return cited
 
     def stored_text_bytes_by_owner(self) -> dict[str, int]:
         """Bytes of the text each person's conversations keep here, by owner.
@@ -3681,7 +3734,7 @@ class _RelationalConversationRepository:
                     resolved_latest_task,
                     json.dumps(resolved_summary_json),
                     resolved_summary_md,
-                    json.dumps(resolved_manifest),
+                    json.dumps(resolved_manifest, ensure_ascii=False),
                     json.dumps(resolved_before),
                     json.dumps(resolved_after),
                     int(resolved_pre_tokens) if resolved_pre_tokens is not None else None,

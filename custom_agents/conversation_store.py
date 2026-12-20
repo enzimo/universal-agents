@@ -602,25 +602,33 @@ class ConversationStore:
             extension=extension,
         )
 
-    def delete_artifacts_created_before(self, cutoff: str, *, limit: int) -> tuple[str, ...]:
-        """Delete the oldest artifact records created before ``cutoff``; their files' paths (``custom_agents.saved_output_retention``)."""
+    def delete_artifacts_created_before(
+        self, cutoff: str, *, limit: int, exclude_paths: tuple[str, ...] | list[str] = ()
+    ) -> tuple[str, ...]:
+        """Delete the oldest unprotected artifact records created before ``cutoff``; their files' paths."""
 
-        return self._repository.delete_artifacts_created_before(cutoff, limit=limit)
+        return self._repository.delete_artifacts_created_before(cutoff, limit=limit, exclude_paths=exclude_paths)
 
-    def count_artifacts_created_before(self, cutoff: str) -> int:
-        """How many artifact records ``delete_artifacts_created_before`` would delete (a dry run)."""
+    def count_artifacts_created_before(
+        self, cutoff: str, *, exclude_paths: tuple[str, ...] | list[str] = ()
+    ) -> int:
+        """How many unprotected artifact records ``delete_artifacts_created_before`` would delete (a dry run)."""
 
-        return self._repository.count_artifacts_created_before(cutoff)
+        return self._repository.count_artifacts_created_before(cutoff, exclude_paths=exclude_paths)
 
-    def list_artifact_paths_created_before(self, cutoff: str, *, after_path: str, limit: int) -> tuple[str, ...]:
-        """One bounded page of files that expired artifact records name, for the retention dry run."""
+    def list_artifact_paths_created_before(
+        self, cutoff: str, *, after_path: str, limit: int, exclude_paths: tuple[str, ...] | list[str] = ()
+    ) -> tuple[str, ...]:
+        """One bounded page of files that expired unprotected artifact records name, for the retention dry run."""
 
-        return self._repository.list_artifact_paths_created_before(cutoff, after_path=after_path, limit=limit)
+        return self._repository.list_artifact_paths_created_before(
+            cutoff, after_path=after_path, limit=limit, exclude_paths=exclude_paths
+        )
 
-    def is_path_cited_by_context_epoch(self, storage_path: str) -> bool:
-        """Return True if any active context epoch manifest cites ``storage_path``."""
+    def list_context_epoch_cited_paths(self, *, batch_size: int = 500) -> set[str]:
+        """Collect all normalized paths cited by active context epochs in one paged read."""
 
-        return self._repository.is_path_cited_by_context_epoch(storage_path)
+        return self._repository.list_context_epoch_cited_paths(batch_size=batch_size)
 
     def stored_text_bytes_by_owner(self) -> dict[str, int]:
         """Bytes of each person's conversation text here (``custom_agents.storage_usage_runtime``)."""

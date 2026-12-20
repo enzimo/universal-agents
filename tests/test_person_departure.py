@@ -2166,3 +2166,124 @@ def test_person_removal_saved_ask_delete_failure_prevents_holding_saved_ask_page
     knowledge = _knowledge(world)
     assert [hit.page.reference() for hit in knowledge.search(_knowledge_actor(MIA), query="green tea")] == ["personal/tea"]
     assert knowledge.list_person_saved_ask_pages(team_id=TEAM, owner_person_id=MIA) == []
+
+
+def test_person_departure_holds_restores_and_purges_tracked_artifacts_without_affecting_disable(
+    tmp_path: Path,
+) -> None:
+    """Holding marks artifacts held without unlinking; restore restores intact; expiry purge deletes rows, refs, files, and PII audit logs."""
+    from access_control.held_person_folders import purge_held_artifact_files
+    from custom_messages.enums import ObjectiveHorizon
+    from custom_messages.records.objectives import ObjectiveRecord, ObjectiveSuccessCriterion
+    from storage.artifact_repository import (
+        REF_KIND_OBJECTIVE,
+        REF_KIND_TASK,
+        STATE_ACTIVE,
+        STATE_HELD,
+        STATE_PURGED,
+        create_artifact_repository,
+    )
+    from storage.objective_repository import create_objective_repository
+
+    layout = InstanceLayout.at(tmp_path / "inst_dep_art")
+    layout.ensure_directories()
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(layout.task_database_path)}})
+    departures = PersonDepartureRepository(storage)
+    art_repo = create_artifact_repository(storage)
+    obj_repo = create_objective_repository(storage)
+
+    # Create a tool-result folder and a conversation artifact file for MIA, plus one for OLIVE.
+    mia_tool_dir = layout.tool_results_dir / "task_mia" / "20261201T000000Z_tu1_shell_abcdef123456"
+    mia_tool_dir.mkdir(parents=True, exist_ok=True)
+    mia_manifest = mia_tool_dir / "manifest.json"
+    mia_manifest.write_text('{"manifest_version": 1}', encoding="utf-8")
+    (mia_tool_dir / "block_0.txt").write_text("mia secret output", encoding="utf-8")
+
+    mia_conv_file = layout.conversation_artifacts_dir / "conv_mia" / "art_mia.txt"
+    mia_conv_file.parent.mkdir(parents=True, exist_ok=True)
+    mia_conv_file.write_text("mia long text", encoding="utf-8")
+
+    olive_conv_file = layout.conversation_artifacts_dir / "conv_olive" / "art_olive.txt"
+    olive_conv_file.parent.mkdir(parents=True, exist_ok=True)
+    olive_conv_file.write_text("olive long text", encoding="utf-8")
+
+    a_mia_tool = art_repo.register_artifact(
+        team_id=TEAM,
+        storage_path=str(mia_manifest),
+        owner_canonical_user_id=MIA,
+        source_task_id="task_mia",
+        initial_refs=[(REF_KIND_TASK, "task_mia")],
+    )
+    a_mia_conv = art_repo.register_artifact(
+        team_id=TEAM,
+        storage_path=str(mia_conv_file),
+        owner_canonical_user_id=MIA,
+        source_conversation_id="conv_mia",
+        artifact_kind="conversation_artifact",
+        initial_refs=[(REF_KIND_TASK, "task_mia")],
+    )
+    a_olive = art_repo.register_artifact(
+        team_id=TEAM,
+        storage_path=str(olive_conv_file),
+        owner_canonical_user_id=OLIVE,
+        source_conversation_id="conv_olive",
+        artifact_kind="conversation_artifact",
+    )
+    # Seed a personal Objective owned by MIA referencing a_mia_tool.
+    obj_repo.insert_objective(
+        ObjectiveRecord(
+            objective_id="obj_mia_dep",
+            title="Mia objective",
+            desired_outcome=f"Uses {mia_manifest}",
+            why="Personal",
+            horizon=ObjectiveHorizon.FINITE,
+            owner_agent_id="lead_1",
+            owner_canonical_user_id=MIA,
+            team_id=TEAM,
+            success_criteria=[ObjectiveSuccessCriterion(criterion_id="c1", description="Done")],
+        )
+    )
+    assert any(r.ref_kind == REF_KIND_OBJECTIVE for r in art_repo.list_references(a_mia_tool.artifact_id))
+
+    # 1. Holding MIA's records marks her artifacts HELD (hidden from normal queries), leaves files on disk, and leaves OLIVE untouched.
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    departures.record_hold(TEAM, MIA, at=now, hold_until=now + timedelta(days=30))
+    assert departures.hold_person_records(TEAM, MIA, at=now) >= 2
+    assert art_repo.get_artifact(a_mia_tool.artifact_id, team_id=TEAM, verified_person_id=MIA) is None
+    held_tool = art_repo.get_artifact(a_mia_tool.artifact_id, include_held=True, system_override=True)
+    held_conv = art_repo.get_artifact(a_mia_conv.artifact_id, include_held=True, system_override=True)
+    assert held_tool is not None and held_tool.state == STATE_HELD
+    assert held_conv is not None and held_conv.state == STATE_HELD
+    assert mia_manifest.is_file() and mia_conv_file.is_file()
+    assert art_repo.get_artifact(a_olive.artifact_id, team_id=TEAM, verified_person_id=OLIVE).state == STATE_ACTIVE  # type: ignore[union-attr]
+
+    # 2. Restoring MIA within hold window brings artifacts back to ACTIVE with files and references intact!
+    assert departures.restore_person_records(TEAM, MIA) >= 2
+    restored_tool = art_repo.get_artifact(a_mia_tool.artifact_id, team_id=TEAM, verified_person_id=MIA)
+    assert restored_tool is not None and restored_tool.state == STATE_ACTIVE
+    assert any(r.ref_kind == REF_KIND_TASK and r.ref_id == "task_mia" for r in art_repo.list_references(a_mia_tool.artifact_id))
+    assert mia_manifest.is_file() and mia_conv_file.is_file()
+
+    # 3. Deleting personal records on removal drops Objective refs; holding + expiry purge removes files, rows, refs, and PII audit logs!
+    departures.delete_person_records(MIA, include_objectives=True)
+    assert not any(r.ref_kind == REF_KIND_OBJECTIVE for r in art_repo.list_references(a_mia_tool.artifact_id))
+    departures.record_hold(TEAM, MIA, at=now, hold_until=now + timedelta(days=30))
+    departures.hold_person_records(TEAM, MIA, at=now)
+    held_paths = departures.held_artifact_paths(TEAM, MIA)
+    assert str(mia_manifest) in held_paths and str(mia_conv_file) in held_paths
+    purge_held_artifact_files(layout, MIA, held_paths)
+    departures.delete_held_rows(TEAM, MIA)
+    departures.mark_purged(TEAM, MIA, at=now + timedelta(days=35))
+
+    assert not mia_tool_dir.exists()
+    assert not mia_conv_file.exists()
+    for aid in (a_mia_tool.artifact_id, a_mia_conv.artifact_id):
+        purged = art_repo.get_artifact(aid, include_purged=True, system_override=True)
+        assert purged is not None and purged.state == STATE_PURGED
+        assert purged.file_removed_at_utc is not None
+        assert art_repo.list_references(aid) == []
+        assert art_repo.list_audit_events(artifact_id=aid) == []
+    assert [e for e in art_repo.list_audit_events(team_id=TEAM) if e.actor_person_id == MIA] == []
+    # OLIVE's artifact and file remain completely untouched.
+    assert olive_conv_file.is_file()
+    assert art_repo.get_artifact(a_olive.artifact_id, team_id=TEAM, verified_person_id=OLIVE).state == STATE_ACTIVE  # type: ignore[union-attr]

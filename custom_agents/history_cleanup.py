@@ -67,6 +67,7 @@ from custom_messages.contracts.access_v2 import (
 from custom_messages.enums import ScheduleManagementClass
 from id_generation import new_id
 from knowledge_base.service import KnowledgeService
+from old_file_cleanup import OldFilesRemoved, remove_artifact_output_path
 from runtime_settings.knowledge import KnowledgeSettings
 from ua_kernel.ports.knowledge import SAVED_ASK_DELETE_REASON_HISTORY_CLEANUP
 from storage.access_repository import AccessRepository
@@ -850,6 +851,50 @@ def _artifacts_dir(agent: Any) -> Path | None:
     return Path(folder) if folder else None
 
 
+def _tool_results_dir(agent: Any) -> Path | None:
+    from runtime_settings.runtime_paths import agent_layout
+
+    try:
+        layout = agent_layout(agent)
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return None
+    return layout.tool_results_dir if layout is not None else None
+
+
+def _unlink_purged_tracked_artifacts(
+    agent: Any,
+    purged_pairs: Any,
+) -> tuple[int, int, int]:
+    """Unlink tracked artifacts purged by history cleanup and confirm ``file_removed_at_utc``."""
+    if not isinstance(purged_pairs, list) or not purged_pairs:
+        return 0, 0, 0
+    artifact_repo = getattr(getattr(agent, "stores", None), "artifact_repository", None)
+    tool_dir = _tool_results_dir(agent)
+    conv_dir = _artifacts_dir(agent)
+    counts = OldFilesRemoved()
+    confirmed_ids: list[str] = []
+    failed = 0
+    for entry in purged_pairs:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+            continue
+        aid, spath = str(entry[0] or "").strip(), str(entry[1] or "").strip()
+        if not aid:
+            continue
+        removed, _kind = remove_artifact_output_path(
+            spath,
+            tool_results_dir=tool_dir,
+            conversation_artifacts_dir=conv_dir,
+            counts=counts,
+        )
+        if removed:
+            confirmed_ids.append(aid)
+        else:
+            failed += 1
+    if confirmed_ids and artifact_repo is not None:
+        artifact_repo.mark_artifact_files_removed(confirmed_ids)
+    return counts.files_removed, counts.bytes_removed, failed
+
+
 def carry_out_manager_part(agent: Any, order: HistoryCleanupOrder) -> dict[str, Any]:
     """Delete the manager's records an approved order covers, and hand the order to the gateway.
 
@@ -875,7 +920,20 @@ def carry_out_manager_part(agent: Any, order: HistoryCleanupOrder) -> dict[str, 
         saved = store.get(plan.order_id)
         assert saved is not None
     counts = saved.manager_result["rows"]
-    files, size, failed = remove_recorded_files(_artifacts_dir(agent), order.artifact_paths)
+    artifact_repo = getattr(getattr(agent, "stores", None), "artifact_repository", None)
+    unprotected_legacy_paths = [
+        path
+        for path in order.artifact_paths
+        if artifact_repo is None or not artifact_repo.is_storage_path_protected(path)
+    ]
+    files, size, failed = remove_recorded_files(_artifacts_dir(agent), unprotected_legacy_paths)
+    tracked_files, tracked_size, tracked_failed = _unlink_purged_tracked_artifacts(
+        agent,
+        saved.manager_result.get("purged_artifact_files", []),
+    )
+    files += tracked_files
+    size += tracked_size
+    failed += tracked_failed
     if failed:
         raise OSError(f"{failed} conversation artifact files could not be removed; the clean-up will retry.")
     saved_ask_counts = _delete_saved_ask_pages(agent, store, plan, saved)

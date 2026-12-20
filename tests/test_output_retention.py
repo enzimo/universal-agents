@@ -745,3 +745,203 @@ def test_artifact_repository_retention_grace_zero_days_live_objective_and_failed
     # Live Objective's folder is STILL intact!
     assert (kept_folder / "manifest.json").is_file()
     assert art_repo.get_artifact(a_kept.artifact_id, system_override=True).state == STATE_ACTIVE  # type: ignore[union-attr]
+
+
+def test_epoch_protection_uses_single_paged_read_indexed_sql_and_matches_non_ascii_paths(
+    layout: InstanceLayout, store: ConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Epoch protection reads manifests once per run, uses the per-conversation index in SQL, and matches non-ASCII paths."""
+    non_ascii_file = _file(
+        layout.conversation_artifacts_dir / "conv_utf8" / "café_résumé.txt",
+        "données",
+        mtime=EXPIRED,
+    )
+    now_iso = _iso(EXPIRED)
+    store.ensure_thread(
+        conversation_id="conv_utf8",
+        team_id="team_ret",
+        owner_canonical_user_id="usr_alice",
+        owner_agent_id="lead_1",
+        owner_agent_name="TeamLead",
+        requester_name="Alice",
+        requester_id="usr_alice",
+        root_task_id="t_utf8",
+    )
+    # Seed the conversation_artifacts row + a pre-upgrade ensure_ascii=True (\u00e9) epoch row + 40 other epochs.
+    with sqlite3.connect(layout.task_database_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO conversation_artifacts
+                (artifact_id, conversation_id, task_id, artifact_type, storage_path, summary_text, created_at)
+            VALUES ('ca_utf8', 'conv_utf8', 't_utf8', 'tool_output', ?, 'non-ascii', ?)
+            """,
+            (str(non_ascii_file), now_iso),
+        )
+        # Pre-upgrade epoch serialized with ensure_ascii=True (contains \u00e9 escapes!).
+        escaped_manifest = json.dumps([{"storage_path": str(non_ascii_file)}], ensure_ascii=True)
+        assert "\\u00e9" in escaped_manifest
+        conn.execute(
+            """
+            INSERT INTO conversation_context_epochs (
+                context_epoch_id, conversation_id, epoch_index, owner_canonical_user_id,
+                trigger, status, through_turn_index, preserved_suffix_start_turn,
+                summary_json, summary_markdown, rehydration_manifest_json, created_at, updated_at
+            ) VALUES (
+                'ep_utf8', 'conv_utf8', 1, 'usr_alice',
+                'post_turn', 'active', 1, 2,
+                '{}', 'summary', ?, ?, ?
+            )
+            """,
+            (escaped_manifest, now_iso, now_iso),
+        )
+        for idx in range(40):
+            cid = f"conv_other_{idx}"
+            conn.execute(
+                """
+                INSERT INTO conversation_context_epochs (
+                    context_epoch_id, conversation_id, epoch_index, owner_canonical_user_id,
+                    trigger, status, through_turn_index, preserved_suffix_start_turn,
+                    summary_json, summary_markdown, rehydration_manifest_json, created_at, updated_at
+                ) VALUES (
+                    ?, ?, 1, 'usr_alice',
+                    'post_turn', 'active', 1, 2,
+                    '{}', 'summary', '[]', ?, ?
+                )
+                """,
+                (f"ep_other_{idx}", cid, now_iso, now_iso),
+            )
+        conn.commit()
+
+        # Verify SQLite EXPLAIN QUERY PLAN uses the per-conversation index rather than scanning all epochs.
+        plan_rows = conn.execute(
+            """
+            EXPLAIN QUERY PLAN
+            SELECT artifact_id FROM conversation_artifacts
+            WHERE created_at < ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM conversation_context_epochs e
+                  WHERE e.conversation_id = conversation_artifacts.conversation_id
+                    AND COALESCE(conversation_artifacts.storage_path, '') != ''
+                    AND instr(COALESCE(e.rehydration_manifest_json, ''), '"' || conversation_artifacts.storage_path || '"') > 0
+              )
+            ORDER BY created_at LIMIT 500
+            """,
+            (_iso(NOW),),
+        ).fetchall()
+        plan_text = " ".join(str(r) for r in plan_rows)
+        assert "SEARCH e USING INDEX" in plan_text
+        assert "(conversation_id=?)" in plan_text
+        assert "SCAN e" not in plan_text
+
+    # Spy on list_context_epoch_cited_paths: must be called ONCE per run (never per path!).
+    call_count = 0
+    real_list = store.list_context_epoch_cited_paths
+
+    def _spy_list(*, batch_size: int = 500) -> set[str]:
+        nonlocal call_count
+        call_count += 1
+        return real_list(batch_size=batch_size)
+
+    monkeypatch.setattr(store, "list_context_epoch_cited_paths", _spy_list)
+
+    # Also seed 10 extra old files in conversation_artifacts_dir to ensure per-path walk never calls DB again.
+    extra_old = [
+        _file(layout.conversation_artifacts_dir / "conv_extra" / f"f_{i}.txt", "old", mtime=EXPIRED)
+        for i in range(10)
+    ]
+
+    res = remove_old_outputs(layout, retention_days=DAYS, conversation_records=store, now=NOW)
+    assert call_count == 1
+    assert not _kind(res, OutputKind.CONVERSATION_ARTIFACTS).failed
+    assert non_ascii_file.is_file(), "non-ASCII pre-upgrade epoch-cited file must survive"
+    assert "ca_utf8" in _artifact_ids(layout), "non-ASCII pre-upgrade epoch-cited SQL row must survive"
+    assert all(not f.exists() for f in extra_old)
+
+
+def test_grace_dry_run_and_real_run_report_tracked_artifact_counts_and_keep_in_use_separately(
+    layout: InstanceLayout, store: ConversationStore
+) -> None:
+    """Grace dry-run notices count tracked artifacts to be deleted, real runs report soft-deletes, and protected entries stay out of skipped."""
+    from custom_agents.saved_output_retention import grace_notice, remove_old_outputs_and_record
+    from storage.artifact_repository import (
+        REF_KIND_OBJECTIVE,
+        RETENTION_TASK,
+        STATE_ACTIVE,
+        STATE_SOFT_DELETED,
+        create_artifact_repository,
+    )
+
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(layout.task_database_path)}})
+    art_repo = create_artifact_repository(settings)
+
+    # 3 expired unreferenced tracked tool results + 1 expired live-referenced tool result.
+    exp_ids: list[str] = []
+    for i in range(3):
+        folder = _tool_result(layout, f"task_exp_{i}", EXPIRED)
+        row = art_repo.register_artifact(
+            team_id="team_ret",
+            storage_path=str(folder / "manifest.json"),
+            owner_canonical_user_id="usr_alice",
+            source_task_id=f"task_exp_{i}",
+            artifact_kind="tool_result",
+            size_bytes=512,
+            retention_class=RETENTION_TASK,
+            created_at_utc=_iso(EXPIRED),
+        )
+        exp_ids.append(row.artifact_id)
+
+    live_folder = _tool_result(layout, "task_live_ref", EXPIRED)
+    live_row = art_repo.register_artifact(
+        team_id="team_ret",
+        storage_path=str(live_folder / "manifest.json"),
+        owner_canonical_user_id="usr_alice",
+        source_task_id="task_live_ref",
+        artifact_kind="tool_result",
+        size_bytes=1024,
+        retention_class=RETENTION_TASK,
+        initial_refs=[(REF_KIND_OBJECTIVE, "lead_1::obj_live")],
+        created_at_utc=_iso(EXPIRED),
+    )
+
+    notices: list[tuple[str, str]] = []
+    dry = remove_old_outputs_and_record(
+        layout,
+        retention_days=DAYS,
+        conversation_records=store,
+        artifact_repository=art_repo,
+        team_id="team_ret",
+        notify_grace=lambda res: notices.append(grace_notice(res)),
+        now=NOW,
+    )
+    assert dry.dry_run is True
+    assert dry.items == 3
+    assert dry.bytes == 3 * 512
+    assert len(notices) == 1
+    assert "3 items" in notices[0][1]
+    assert _kind(dry, OutputKind.TOOL_RESULTS).skipped == 0
+    assert _kind(dry, OutputKind.TOOL_RESULTS).protected_kept == 4
+    # Nothing mutated during dry run.
+    for aid in exp_ids:
+        assert art_repo.get_artifact(aid, system_override=True).state == STATE_ACTIVE  # type: ignore[union-attr]
+
+    # After 7-day grace: real run marks the 3 expired outputs for recoverable deletion and reports it clearly.
+    after = remove_old_outputs_and_record(
+        layout,
+        retention_days=DAYS,
+        conversation_records=store,
+        artifact_repository=art_repo,
+        team_id="team_ret",
+        notify_grace=lambda _res: None,
+        now=NOW + GRACE_DAYS * SECONDS_PER_DAY + MINUTE,
+    )
+    assert after.dry_run is False
+    assert after.soft_deleted_items == 3
+    assert after.soft_delete_recoverable_until is not None
+    sentence = after.instruction_sentence()
+    assert "marked 3 expired outputs for deletion, recoverable until" in sentence
+    assert "because they are still in use" in sentence
+    assert "left 0 entries in place" in sentence
+    for aid in exp_ids:
+        row = art_repo.get_artifact(aid, include_soft_deleted=True, system_override=True)
+        assert row is not None and row.state == STATE_SOFT_DELETED
+    assert art_repo.get_artifact(live_row.artifact_id, system_override=True).state == STATE_ACTIVE  # type: ignore[union-attr]

@@ -38,6 +38,7 @@ import base64
 import contextlib
 import json
 import logging
+import os
 import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -66,6 +67,16 @@ from storage.knowledge_repository import (
     KNOWLEDGE_PERSONAL_TABLES,
     KNOWLEDGE_RECEIPTS_PERSON_COLUMN,
     KNOWLEDGE_RECEIPTS_TABLE,
+)
+from storage.artifact_repository import (
+    REF_KIND_OBJECTIVE,
+    REF_KIND_PLAN,
+    hold_person_artifacts_in_tx,
+    list_person_held_or_unremoved_artifact_paths_in_tx,
+    mark_artifact_files_removed_in_tx,
+    purge_held_person_artifacts_in_tx,
+    release_artifact_references_for_targets_in_tx,
+    restore_held_person_artifacts_in_tx,
 )
 from storage.conversation_repository import (
     clear_stored_layer2_snapshots_in_tx,
@@ -470,6 +481,24 @@ class PersonDepartureRepository(DualBackendStore):
             if not self._table_exists(conn, objective_set.table):
                 conn.commit()
                 return {}
+            where_obj, params_obj = objective_set.where(self.dialect.bind)
+            obj_rec_ids = [
+                str(r[0])
+                for r in conn.execute(
+                    f"SELECT objective_record_id FROM objectives WHERE {where_obj}", params_obj
+                ).fetchall()
+                if r[0]
+            ]
+            plan_rec_ids: list[str] = []
+            if obj_rec_ids and self._table_exists(conn, "plans"):
+                plan_rec_ids = [
+                    str(r[0])
+                    for r in conn.execute(
+                        f"SELECT plan_record_id FROM plans WHERE objective_id = {self.dialect.bind}",
+                        (objective_id,),
+                    ).fetchall()
+                    if r[0]
+                ]
             obj_deleted = self._delete(conn, objective_set)
             if obj_deleted <= 0:
                 conn.commit()
@@ -478,6 +507,14 @@ class PersonDepartureRepository(DualBackendStore):
             for record_set in dependent_sets:
                 if self._table_exists(conn, record_set.table):
                     deleted[record_set.table] = deleted.get(record_set.table, 0) + self._delete(conn, record_set)
+            if obj_rec_ids:
+                release_artifact_references_for_targets_in_tx(
+                    conn, self.dialect, ref_kind=REF_KIND_OBJECTIVE, ref_ids=obj_rec_ids
+                )
+            if plan_rec_ids:
+                release_artifact_references_for_targets_in_tx(
+                    conn, self.dialect, ref_kind=REF_KIND_PLAN, ref_ids=plan_rec_ids
+                )
             conn.commit()
         return deleted
 
@@ -518,9 +555,34 @@ class PersonDepartureRepository(DualBackendStore):
                     tid = str(payload.get("task_id") or "").strip() if isinstance(payload, dict) else ""
                     if tid:
                         departed_task_ids.add(tid)
+            obj_rec_ids: list[str] = []
+            plan_rec_ids: list[str] = []
+            if include_objectives and self._table_exists(conn, "objectives"):
+                obj_rec_ids = list(
+                    self._ids(conn, "objectives", "objective_record_id", "owner_canonical_user_id", person_id)
+                )
+                obj_ids_for_plans = self._ids(conn, "objectives", "objective_id", "owner_canonical_user_id", person_id)
+                if obj_ids_for_plans and self._table_exists(conn, "plans"):
+                    marks = ", ".join(p for _ in obj_ids_for_plans)
+                    plan_rec_ids = [
+                        str(r[0])
+                        for r in conn.execute(
+                            f"SELECT plan_record_id FROM plans WHERE objective_id IN ({marks})",
+                            obj_ids_for_plans,
+                        ).fetchall()
+                        if r[0]
+                    ]
             for record_set in self._deleted_record_sets(conn, person_id, include_objectives=include_objectives):
                 if self._table_exists(conn, record_set.table):
                     deleted[record_set.table] = deleted.get(record_set.table, 0) + self._delete(conn, record_set)
+            if obj_rec_ids:
+                release_artifact_references_for_targets_in_tx(
+                    conn, self.dialect, ref_kind=REF_KIND_OBJECTIVE, ref_ids=obj_rec_ids
+                )
+            if plan_rec_ids:
+                release_artifact_references_for_targets_in_tx(
+                    conn, self.dialect, ref_kind=REF_KIND_PLAN, ref_ids=plan_rec_ids
+                )
             briefs_deleted = delete_working_briefs_for_owner_in_tx(
                 conn,
                 self.dialect,
@@ -744,6 +806,13 @@ class PersonDepartureRepository(DualBackendStore):
                     )
                     position += 1
                 moved += len(taken)
+            moved += hold_person_artifacts_in_tx(
+                conn,
+                self.dialect,
+                team_id=team_id,
+                person_id=person_id,
+                held_at=_utc(at),
+            )
             conn.commit()
         return moved
 
@@ -809,6 +878,12 @@ class PersonDepartureRepository(DualBackendStore):
                 f"DELETE FROM person_departure_snapshot_marks WHERE team_id = {p} AND person_id = {p}",
                 (team_id, person_id),
             )
+            restored += restore_held_person_artifacts_in_tx(
+                conn,
+                self.dialect,
+                team_id=team_id,
+                person_id=person_id,
+            )
             conn.commit()
         return restored
 
@@ -858,7 +933,7 @@ class PersonDepartureRepository(DualBackendStore):
         return 1
 
     def delete_held_rows(self, team_id: str, person_id: str) -> int:
-        """Delete the person's held rows for good; rows deleted."""
+        """Delete the person's held rows and purge their held artifacts for good; rows deleted."""
 
         p = self.dialect.bind
         with self._connect() as conn:
@@ -866,19 +941,50 @@ class PersonDepartureRepository(DualBackendStore):
             deleted = conn.execute(
                 f"DELETE FROM person_held_rows WHERE team_id={p} AND person_id={p}", (team_id, person_id)
             ).rowcount
+            purged_artifacts = purge_held_person_artifacts_in_tx(
+                conn,
+                self.dialect,
+                team_id=team_id,
+                person_id=person_id,
+            )
+            removed_ids = [
+                aid
+                for aid, spath in purged_artifacts
+                if not spath or not os.path.lexists(spath)
+            ]
+            if removed_ids:
+                mark_artifact_files_removed_in_tx(conn, self.dialect, removed_ids)
             conn.commit()
-        return int(deleted or 0)
+        return int(deleted or 0) + len(purged_artifacts)
 
     def held_artifact_paths(self, team_id: str, person_id: str) -> list[str]:
-        """Files of the person's held conversation artifacts, deleted with the held rows."""
+        """Files of the person's held conversation artifacts and tracked artifacts, deleted with the held rows."""
 
         p = self.dialect.bind
+        paths: list[str] = []
+        seen: set[str] = set()
         with self._connect() as conn:
             rows = conn.execute(
                 f"SELECT row_json FROM person_held_rows WHERE team_id={p} AND person_id={p} AND source_table={p}",
                 (team_id, person_id, "conversation_artifacts"),
             ).fetchall()
-        return [str(path) for row in rows if (path := json.loads(row[0]).get("storage_path"))]
+            for row in rows:
+                path = json.loads(row[0]).get("storage_path")
+                if path:
+                    text = str(path)
+                    if text not in seen:
+                        seen.add(text)
+                        paths.append(text)
+            for path in list_person_held_or_unremoved_artifact_paths_in_tx(
+                conn,
+                self.dialect,
+                team_id=team_id,
+                person_id=person_id,
+            ):
+                if path not in seen:
+                    seen.add(path)
+                    paths.append(path)
+        return paths
 
     def list_objective_ids_for_person(self, person_id: str) -> list[str]:
         """Sorted Objective IDs currently owned by ``person_id`` (for locking before removal deletion)."""

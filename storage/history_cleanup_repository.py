@@ -46,6 +46,7 @@ from pydantic import BaseModel, ConfigDict, model_serializer
 from ua_kernel import safe_open
 from ua_kernel.safe_open import UnsafePath
 
+from storage.artifact_repository import purge_person_artifacts_for_history_cleanup_in_tx
 from storage.config import StorageSettings
 from storage.conversation_repository import (
     delete_task_provenance_taint_for_tasks_in_tx,
@@ -775,6 +776,31 @@ class HistoryCleanupRepository(DualBackendStore):
                 )
                 if deleted_taint > 0:
                     counts["task_provenance_taint"] = counts.get("task_provenance_taint", 0) + deleted_taint
+            purged_artifacts: dict[str, str] = {}
+            if plan.deletes_conversations:
+                for item in ordered_conversations:
+                    until = item.keep_from or plan.selected_at
+                    for aid, spath in purge_person_artifacts_for_history_cleanup_in_tx(
+                        conn,
+                        self.dialect,
+                        team_id=plan.team_id,
+                        person_id=plan.person_id,
+                        conversation_ids=[item.conversation_id],
+                        cutoff_utc=until,
+                    ):
+                        purged_artifacts[aid] = spath
+            all_deleted_tasks = sorted(set(deleted_tasks) | (set(turn_tasks) if plan.deletes_conversations else set()))
+            if all_deleted_tasks:
+                for aid, spath in purge_person_artifacts_for_history_cleanup_in_tx(
+                    conn,
+                    self.dialect,
+                    team_id=plan.team_id,
+                    person_id=plan.person_id,
+                    task_ids=all_deleted_tasks,
+                ):
+                    purged_artifacts[aid] = spath
+            if purged_artifacts:
+                counts["artifacts"] = counts.get("artifacts", 0) + len(purged_artifacts)
             conn.execute(
                 f"UPDATE {ORDERS_TABLE} SET manager_result_json={p} WHERE order_id={p}",
                 (json.dumps({
@@ -782,6 +808,7 @@ class HistoryCleanupRepository(DualBackendStore):
                     "finished_task_chars": task_chars,
                     "case_memory_ids": case_ids,
                     "task_grant_ids": sorted(set(deleted_tasks) | set(turn_tasks)),
+                    "purged_artifact_files": [[aid, spath] for aid, spath in sorted(purged_artifacts.items())],
                 }, sort_keys=True), plan.order_id),
             )
             conn.commit()

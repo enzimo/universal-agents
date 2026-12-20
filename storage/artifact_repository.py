@@ -232,6 +232,8 @@ class ArtifactAuditEventRow:
 class ArtifactSweepResult:
     soft_deleted_ids: tuple[str, ...] = ()
     purged_ids: tuple[str, ...] = ()
+    soft_deleted_details: tuple[tuple[str, str, int], ...] = ()
+    purged_details: tuple[tuple[str, str, int], ...] = ()
     pending_file_removals: tuple[tuple[str, str], ...] = ()
     skipped_durable_count: int = 0
     skipped_referenced_count: int = 0
@@ -1361,6 +1363,35 @@ def restore_held_person_artifacts_in_tx(
             created_at_utc=now,
         )
     return len(rows)
+
+
+def list_person_held_or_unremoved_artifact_paths_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    person_id: str,
+) -> list[str]:
+    """Return storage paths for a departed person's held or purged-but-unremoved artifacts."""
+    clean_team = str(team_id or "").strip()
+    clean_person = str(person_id or "").strip()
+    if not clean_team or not clean_person or not table_exists(conn, dialect, _ARTIFACTS_TABLE):
+        return []
+    b = dialect.bind
+    rows = conn.execute(
+        f"""
+        SELECT DISTINCT storage_path
+        FROM {_ARTIFACTS_TABLE}
+        WHERE team_id = {b}
+          AND owner_canonical_user_id = {b}
+          AND (
+              state = {b}
+              OR (state = {b} AND file_removed_at_utc IS NULL)
+          )
+        """,
+        (clean_team, clean_person, STATE_HELD, STATE_PURGED),
+    ).fetchall()
+    return [str(_row_val(row, "storage_path", 0)) for row in rows if _row_val(row, "storage_path", 0)]
 
 
 def purge_held_person_artifacts_in_tx(
@@ -2809,6 +2840,8 @@ class _RelationalArtifactRepository:
         with self._write() as conn:
             soft_deleted_ids: list[str] = []
             purged_ids: list[str] = []
+            soft_deleted_details: list[tuple[str, str, int]] = []
+            purged_details: list[tuple[str, str, int]] = []
             skipped_referenced = 0
             skipped_durable = 0
 
@@ -2839,7 +2872,7 @@ class _RelationalArtifactRepository:
                     continue
                 candidates = conn.execute(
                     f"""
-                    SELECT a.artifact_id, a.team_id
+                    SELECT a.artifact_id, a.team_id, a.artifact_kind, a.size_bytes
                     FROM {_ARTIFACTS_TABLE} a
                     WHERE a.state = {b}
                       AND a.retention_class = {b}
@@ -2853,6 +2886,13 @@ class _RelationalArtifactRepository:
                 for row in candidates:
                     aid = str(row["artifact_id"])
                     soft_deleted_ids.append(aid)
+                    soft_deleted_details.append(
+                        (
+                            aid,
+                            str(_row_val(row, "artifact_kind", 2) or "tool_result"),
+                            max(0, int(_row_val(row, "size_bytes", 3) or 0)),
+                        )
+                    )
                     remaining -= 1
                     if not dry_run:
                         conn.execute(
@@ -2878,7 +2918,7 @@ class _RelationalArtifactRepository:
             # Phase 2: transition expired soft_deleted rows past grace cutoff to purged.
             purge_candidates = conn.execute(
                 f"""
-                SELECT a.artifact_id, a.team_id
+                SELECT a.artifact_id, a.team_id, a.artifact_kind, a.size_bytes
                 FROM {_ARTIFACTS_TABLE} a
                 WHERE a.state = {b}
                   AND a.soft_deleted_at_utc IS NOT NULL
@@ -2892,6 +2932,13 @@ class _RelationalArtifactRepository:
             for row in purge_candidates:
                 aid = str(row["artifact_id"])
                 purged_ids.append(aid)
+                purged_details.append(
+                    (
+                        aid,
+                        str(_row_val(row, "artifact_kind", 2) or "tool_result"),
+                        max(0, int(_row_val(row, "size_bytes", 3) or 0)),
+                    )
+                )
                 if not dry_run:
                     conn.execute(
                         f"""
@@ -2949,6 +2996,8 @@ class _RelationalArtifactRepository:
         return ArtifactSweepResult(
             soft_deleted_ids=tuple(soft_deleted_ids),
             purged_ids=tuple(purged_ids),
+            soft_deleted_details=tuple(soft_deleted_details),
+            purged_details=tuple(purged_details),
             pending_file_removals=pending_removals,
             skipped_durable_count=skipped_durable,
             skipped_referenced_count=skipped_referenced,
@@ -3364,6 +3413,7 @@ __all__ = [
     "create_artifact_repository",
     "extract_artifact_paths_from_payload",
     "hold_person_artifacts_in_tx",
+    "list_person_held_or_unremoved_artifact_paths_in_tx",
     "list_unremoved_purged_artifacts_in_tx",
     "mark_artifact_files_removed_in_tx",
     "normalize_ref_kind",

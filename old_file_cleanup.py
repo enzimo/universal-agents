@@ -69,6 +69,7 @@ class OldFilesRemoved:
     bytes_removed: int = 0
     folders_removed: int = 0
     skipped: int = 0
+    protected_kept: int = 0
     dry_run: bool = False
     # Expected skips (links, busy builds) differ from an incomplete filesystem walk.
     failures: int = 0
@@ -219,7 +220,7 @@ def remove_listed_file(
         note_skipped(counts, path, SKIPPED_OUTSIDE_FOLDER)
         return
     if skip_path is not None and skip_path(root.joinpath(*parts)):
-        note_skipped(counts, root.joinpath(*parts), SKIPPED_PROTECTED_ARTIFACT)
+        note_protected_kept(counts, root.joinpath(*parts))
         return
     try:
         info = safe_open.entry_status(root, parts)
@@ -267,6 +268,105 @@ def note_skipped(counts: OldFilesRemoved, path: Path, reason: str, *, failed: bo
     )
 
 
+def note_protected_kept(counts: OldFilesRemoved, path: Path) -> None:
+    """Record an entry intentionally kept because an active reference or hold still protects it."""
+    counts.protected_kept += 1
+    logger.info(
+        "A cleanup kept a referenced or held artifact in place. event=%s reason=%s path=%s",
+        counts.SKIPPED_EVENT,
+        SKIPPED_PROTECTED_ARTIFACT,
+        path,
+    )
+
+
+def remove_artifact_output_path(
+    storage_path: str | Path,
+    *,
+    tool_results_dir: Path | None,
+    conversation_artifacts_dir: Path | None,
+    counts: OldFilesRemoved,
+    manifest_filename: str = "manifest.json",
+) -> tuple[bool, str]:
+    """Safely remove one tracked artifact file or tool-result folder inside trusted output roots.
+
+    Never follows symlinks and never unlinks paths outside ``tool_results_dir``
+    or ``conversation_artifacts_dir``. Returns ``(confirmed_absent, kind)``
+    where ``kind`` is ``"tool_result"``, ``"conversation_artifact"``, or
+    ``"outside"``.
+    """
+    raw = str(storage_path or "").strip()
+    if not raw:
+        return True, "outside"
+    target = Path(os.path.abspath(raw))
+
+    if tool_results_dir is not None:
+        tool_root = tool_results_dir.expanduser().resolve()
+        try:
+            rel_tool = target.relative_to(tool_root).parts
+        except ValueError:
+            rel_tool = ()
+        if rel_tool:
+            if target.name == manifest_filename and len(rel_tool) >= 2:
+                result_dir = target.parent
+                result_parts = rel_tool[:-1]
+                if not os.path.lexists(result_dir):
+                    return True, "tool_result"
+                failures_before = counts.failures
+                try:
+                    parent_fd = (
+                        safe_open.open_root(tool_root)
+                        if len(result_parts) == 1
+                        else safe_open.open_directory(tool_root, result_parts[:-1])
+                    )
+                except UnsafePath as exc:
+                    if exc.reason == safe_open.REASON_NOT_FOUND:
+                        return True, "tool_result"
+                    note_open_failure(counts, result_dir, exc)
+                    return False, "tool_result"
+                try:
+                    removed = remove_folder_tree(
+                        parent_fd,
+                        result_parts[-1],
+                        result_dir,
+                        counts,
+                        first=manifest_filename,
+                    )
+                finally:
+                    os.close(parent_fd)
+                if not removed or counts.failures > failures_before or os.path.lexists(result_dir):
+                    return False, "tool_result"
+                if len(result_parts) == 2 and not counts.dry_run:
+                    _remove_emptied_folder(tool_root, (result_parts[0],), counts)
+                return True, "tool_result"
+            if not os.path.lexists(target):
+                return True, "tool_result"
+            failures_before = counts.failures
+            remove_listed_file(tool_root, target, counts)
+            return (counts.failures == failures_before and not os.path.lexists(target)), "tool_result"
+
+    if conversation_artifacts_dir is not None:
+        conv_root = conversation_artifacts_dir.expanduser().resolve()
+        try:
+            rel_conv = target.relative_to(conv_root).parts
+        except ValueError:
+            rel_conv = ()
+        if rel_conv:
+            if not os.path.lexists(target):
+                return True, "conversation_artifact"
+            failures_before = counts.failures
+            remove_listed_file(conv_root, target, counts)
+            return (counts.failures == failures_before and not os.path.lexists(target)), "conversation_artifact"
+
+    if not os.path.lexists(target):
+        return True, "outside"
+    logger.warning(
+        "Refusing to unlink purged artifact outside managed output roots. "
+        "event=artifact_purge_path_outside_roots path=%s",
+        target,
+    )
+    return False, "outside"
+
+
 def note_open_failure(counts: OldFilesRemoved, path: Path, exc: OSError) -> None:
     """Record expected missing/link races separately from errors that prevent a complete walk."""
 
@@ -296,7 +396,7 @@ def remove_file_if_old(
     if info.st_mtime >= cutoff:
         return
     if skip_path is not None and skip_path(shown / name):
-        note_skipped(counts, shown / name, SKIPPED_PROTECTED_ARTIFACT)
+        note_protected_kept(counts, shown / name)
         return
     try:
         # unlink never follows a link: if the file was swapped for one, the
@@ -342,7 +442,7 @@ def _remove_subfolder(
     if counts.dry_run or not empty or not (emptied_now or info.st_mtime < cutoff):
         return
     if skip_path is not None and skip_path(path):
-        note_skipped(counts, path, SKIPPED_PROTECTED_ARTIFACT)
+        note_protected_kept(counts, path)
         return
     try:
         os.rmdir(name, dir_fd=folder)
@@ -360,8 +460,10 @@ __all__ = [
     "SKIPPED_OUTSIDE_FOLDER",
     "SKIPPED_PROTECTED_ARTIFACT",
     "OldFilesRemoved",
+    "note_protected_kept",
     "note_skipped",
     "note_open_failure",
+    "remove_artifact_output_path",
     "remove_file_if_old",
     "remove_folder_tree",
     "remove_listed_file",
