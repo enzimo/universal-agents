@@ -128,6 +128,7 @@ def record_warm_compaction_prefix(
     tool_specs: Any = None,
     messages: Any = None,
     reasoning_effort: Optional[str] = None,
+    included_task_ids: Any = None,
 ) -> None:
     """Record an immutable live request prefix snapshot for prefix-matched warm compaction."""
 
@@ -142,6 +143,9 @@ def record_warm_compaction_prefix(
         sys_blocks = copy.deepcopy(system_prompt)
     else:
         return
+    cleaned_included = frozenset(
+        str(tid).strip() for tid in (included_task_ids or ()) if str(tid).strip()
+    )
     entry = {
         "provider": str(provider or "").strip().lower(),
         "model_id": str(model_id or "").strip().lower(),
@@ -150,6 +154,7 @@ def record_warm_compaction_prefix(
         "system_prompt_content": sys_blocks,
         "tool_specs": copy.deepcopy(list(tool_specs)) if isinstance(tool_specs, Sequence) else None,
         "messages": _strip_message_tracking_ids(messages),
+        "included_task_ids": cleaned_included,
         "cache_enabled": cache_config is not None,
         "cache_config": copy.copy(cache_config) if cache_config is not None else None,
     }

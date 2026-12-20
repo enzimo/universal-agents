@@ -114,6 +114,15 @@ def collect_authoritative_turn_references(
     }
 
 
+def _split_trailing_ref_punct(raw: str) -> tuple[str, str]:
+    """Separate trailing sentence punctuation ('.', ':', '-') from a captured reference ID."""
+    cleaned = raw.strip()
+    idx = len(cleaned)
+    while idx > 0 and cleaned[idx - 1] in ".:-":
+        idx -= 1
+    return cleaned[:idx], cleaned[idx:]
+
+
 def _sanitize_inline_references(
     text: str,
     *,
@@ -138,13 +147,13 @@ def _sanitize_inline_references(
             stripped.append(f"{scope_prefix}_turn:{num}")
             had_fabricated = True
     for match in _TASK_REF_RE.finditer(cleaned):
-        tid = match.group(1).strip()
-        if tid not in valid_tasks:
+        tid, _punct = _split_trailing_ref_punct(match.group(1))
+        if tid and tid not in valid_tasks:
             stripped.append(f"{scope_prefix}_task:{tid}")
             had_fabricated = True
     for match in _ATTACH_REF_RE.finditer(cleaned):
-        aid = match.group(1).strip()
-        if aid not in valid_attachments:
+        aid, _punct = _split_trailing_ref_punct(match.group(1))
+        if aid and aid not in valid_attachments:
             stripped.append(f"{scope_prefix}_attachment:{aid}")
             had_fabricated = True
     for match in _MEMORY_REF_RE.finditer(cleaned):
@@ -156,18 +165,24 @@ def _sanitize_inline_references(
     if not had_fabricated:
         return cleaned
 
+    def _sub_task(m: re.Match[str]) -> str:
+        tid, punct = _split_trailing_ref_punct(m.group(1))
+        if not tid or tid in valid_tasks:
+            return m.group(0)
+        return f"[task ref removed]{punct}"
+
+    def _sub_attach(m: re.Match[str]) -> str:
+        aid, punct = _split_trailing_ref_punct(m.group(1))
+        if not aid or aid in valid_attachments:
+            return m.group(0)
+        return f"[attachment ref removed]{punct}"
+
     cleaned = _TURN_REF_RE.sub(
         lambda m: m.group(0) if int(m.group(1)) in valid_turns else "[turn ref removed]",
         cleaned,
     )
-    cleaned = _TASK_REF_RE.sub(
-        lambda m: m.group(0) if m.group(1).strip() in valid_tasks else "[task ref removed]",
-        cleaned,
-    )
-    cleaned = _ATTACH_REF_RE.sub(
-        lambda m: m.group(0) if m.group(1).strip() in valid_attachments else "[attachment ref removed]",
-        cleaned,
-    )
+    cleaned = _TASK_REF_RE.sub(_sub_task, cleaned)
+    cleaned = _ATTACH_REF_RE.sub(_sub_attach, cleaned)
     cleaned = _MEMORY_REF_RE.sub(
         lambda m: m.group(0)
         if f"{m.group(1).lower()}:{m.group(2)}" in valid_memories

@@ -883,6 +883,7 @@ def _resolve_call_runtime_fields(
         "reasoning_effort": reasoning_effort,
         "team_id": team_id,
         "task_id": task_id,
+        "included_task_ids": list(turn_map.get("included_task_ids") or ()),
         "stable_prompt": stable_prompt,
         "stable_first_block": stable_first_block,
         "layer2_system_block": layer2_system_block,
@@ -1120,6 +1121,7 @@ def register_prompt_cache_middleware(
                 tool_specs=context.tool_specs,
                 messages=context.messages,
                 reasoning_effort=fields["reasoning_effort"],
+                included_task_ids=fields["included_task_ids"],
             )
 
         async def _call_stream(

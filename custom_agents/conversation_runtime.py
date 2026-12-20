@@ -718,9 +718,9 @@ async def finalize_conversation_turn(
             with _IN_FLIGHT_COMPACTIONS_LOCK:
                 _IN_FLIGHT_COMPACTIONS.discard(conversation_id)
 
-    # Allow a brief grace buffer when the compactor enforces timeout_seconds internally
-    # (so it can finish its deterministic heuristic fallback cleanly before outer cancellation).
-    outer_timeout = timeout_seconds + 0.5 if accepts_timeout else timeout_seconds
+    # Allow a generous outer safety buffer when the compactor enforces a shared deadline
+    # internally so async cancellation + heuristic fallback always finish cleanly.
+    outer_timeout = timeout_seconds + 5.0 if accepts_timeout else timeout_seconds
     compaction_result = None
     try:
         compaction_result = await asyncio.wait_for(

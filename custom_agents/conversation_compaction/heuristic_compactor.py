@@ -12,6 +12,7 @@ from custom_agents.context_engine.topic_state import (
     merge_topic_states_heuristic,
     project_legacy_synopsis,
     render_topic_checkpoint_markdown,
+    seed_checkpoint_from_flat_synopsis,
 )
 from custom_agents.conversation_compaction.base import (
     ConversationCompactionConfig,
@@ -593,8 +594,18 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
             )
 
         previous_synopsis = thread.get("synopsis_json") or {}
-        prior_checkpoint = coerce_topic_checkpoint(
+        raw_prior_checkpoint = coerce_topic_checkpoint(
             (latest_epoch or {}).get("topic_states") if isinstance(latest_epoch, Mapping) else None
+        )
+        fallback_prior_md = str(
+            thread.get("synopsis_markdown")
+            or (latest_epoch or {}).get("summary_markdown")
+            or ""
+        ).strip()
+        prior_checkpoint = seed_checkpoint_from_flat_synopsis(
+            raw_prior_checkpoint,
+            previous_synopsis,
+            fallback_summary_markdown=fallback_prior_md,
         )
         resolved_memory_ids = valid_memory_ids
         if resolved_memory_ids is None and callable(self.config.load_valid_memory_ids):

@@ -1,10 +1,12 @@
 import asyncio
 from collections.abc import Collection, Mapping
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
+from concurrent.futures import ThreadPoolExecutor
+import contextvars
 from copy import deepcopy
 import json
 import logging
 import re
+import time
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
@@ -110,12 +112,14 @@ def _parse_json_synopsis(raw_text: str) -> StructuredConversationSynopsis:
 
 
 def _run_coroutine_sync(coro: Any) -> Any:
+    """Run ``coro`` synchronously while preserving all ContextVars (person identity, agent ref)."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
         return asyncio.run(coro)
+    ctx = contextvars.copy_context()
     with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
+        return pool.submit(ctx.run, asyncio.run, coro).result()
 
 
 async def _collect_warm_stream_json(
@@ -282,7 +286,12 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
     def _build_markdown_from_output(self, synopsis: Dict[str, Any]) -> str:
         return render_synopsis_markdown(synopsis)
 
-    def _is_warm_prefix_eligible(self, warm_prefix: Optional[Mapping[str, Any]]) -> bool:
+    def _is_warm_prefix_eligible(
+        self,
+        warm_prefix: Optional[Mapping[str, Any]],
+        *,
+        turns: List[Dict[str, Any]],
+    ) -> bool:
         if not self.config.warm_compaction_enabled:
             return False
         if not isinstance(warm_prefix, Mapping) or not warm_prefix.get("cache_enabled"):
@@ -290,6 +299,15 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
         has_system = bool(warm_prefix.get("system_prompt") or warm_prefix.get("system_prompt_content"))
         raw_messages = warm_prefix.get("messages")
         if not has_system or not isinstance(raw_messages, list) or not raw_messages:
+            return False
+        # Every turn in the batch being compacted must have been present in the live request messages;
+        # otherwise fall back to cold compaction so no unseen turn is ever marked summarized.
+        raw_included = warm_prefix.get("included_task_ids")
+        if not raw_included:
+            return False
+        included_ids = {str(tid).strip() for tid in raw_included if str(tid).strip()}
+        required_ids = {str(t.get("task_id") or "").strip() for t in turns if str(t.get("task_id") or "").strip()}
+        if not required_ids or not required_ids.issubset(included_ids):
             return False
         warm_provider = normalize_model_provider(warm_prefix.get("provider"))
         warm_model_id = str(warm_prefix.get("model_id") or "").strip().lower()
@@ -547,9 +565,15 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
             }
             for turn in turns
         ]
+        turn_indexes = [int(t.get("turn_index") or 0) for t in turns if t.get("turn_index") is not None]
+        min_turn = min(turn_indexes) if turn_indexes else 1
+        max_turn = max(turn_indexes) if turn_indexes else 1
         warm_prompt = (
             "COMPACTION REQUEST — DO NOT CALL ANY TOOL.\n"
             f"{LLM_COMPACTION_SYSTEM_PROMPT}\n"
+            f"SCOPE: Summarize ONLY the listed batch turns (turns {min_turn} through {max_turn}). "
+            f"Do NOT summarize, cite, or include facts from any newer turns after turn {max_turn} "
+            "that appear in the conversation above; those newer turns remain raw in active history.\n"
             "Return ONLY a single raw JSON object (no tool calls, no prose outside JSON) "
             "matching keys: goals, decisions, rationales, constraints, active_assumptions, "
             "important_facts, tool_results, artifacts, rejected_approaches, open_risks, "
@@ -597,21 +621,21 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
             self._summarization_model, system_prompt=LLM_COMPACTION_SYSTEM_PROMPT
         )
         if timeout_seconds is not None and timeout_seconds > 0:
-            pool = ThreadPoolExecutor(max_workers=1)
-            future = pool.submit(
-                summarizer,
-                prompt,
-                structured_output_model=StructuredConversationSynopsis,
-            )
+            async def _invoke_with_timeout() -> Any:
+                return await asyncio.wait_for(
+                    summarizer.invoke_async(
+                        prompt,
+                        structured_output_model=StructuredConversationSynopsis,
+                    ),
+                    timeout=timeout_seconds,
+                )
+
             try:
-                result = future.result(timeout=timeout_seconds)
-            except FutureTimeoutError as exc:
-                pool.shutdown(wait=False, cancel_futures=True)
+                result = _run_coroutine_sync(_invoke_with_timeout())
+            except (TimeoutError, asyncio.TimeoutError) as exc:
                 raise TimeoutError(
                     f"Cold LLM compaction timed out after {timeout_seconds:.2f}s."
                 ) from exc
-            else:
-                pool.shutdown(wait=False)
         else:
             result = summarizer(prompt, structured_output_model=StructuredConversationSynopsis)
         structured_output = result.structured_output
@@ -638,48 +662,65 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
                 bounded_existing
             )
 
+        # Share one monotonic deadline across warm and cold attempts so retries cannot double the wait.
+        deadline = (
+            time.monotonic() + float(timeout_seconds)
+            if timeout_seconds is not None and float(timeout_seconds) > 0
+            else None
+        )
+
+        def _remaining_timeout() -> Optional[float]:
+            if deadline is None:
+                return None
+            return deadline - time.monotonic()
+
         warm_attempted = False
-        if self._is_warm_prefix_eligible(warm_prefix):
-            warm_attempted = True
-            try:
-                assert warm_prefix is not None
-                structured_output, cache_read_tokens = self._run_warm_compaction(
-                    bounded_existing=bounded_existing,
-                    prior_checkpoint=prior_checkpoint,
-                    turns=turns,
-                    warm_prefix=warm_prefix,
-                    timeout_seconds=timeout_seconds,
-                )
-                return self._finalize_llm_structured_output(
-                    structured_output=structured_output,
-                    bounded_existing=bounded_existing,
-                    existing_trimmed=existing_trimmed,
-                    prior_checkpoint=prior_checkpoint,
-                    turns=turns,
-                    valid_memory_ids=valid_memory_ids,
-                    warm_attempted=True,
-                    warm_used=bool(cache_read_tokens > 0),
-                    cache_read_tokens=cache_read_tokens,
-                )
-            except _WarmCompactionToolAttemptError as exc:
-                self.logger.warning(
-                    "Warm compaction model attempted a tool call; falling back to cold LLM compaction. "
-                    "event=warm_compaction_attempted_tool_call_fallback_cold error=%s",
-                    exc,
-                )
-            except Exception as exc:
-                self.logger.warning(
-                    "Prefix-matched warm compaction failed; falling back to cold LLM compaction. "
-                    "event=warm_compaction_failed_fallback_cold error=%s",
-                    exc,
-                )
+        if self._is_warm_prefix_eligible(warm_prefix, turns=turns):
+            rem = _remaining_timeout()
+            if rem is None or rem > 0:
+                warm_attempted = True
+                try:
+                    assert warm_prefix is not None
+                    structured_output, cache_read_tokens = self._run_warm_compaction(
+                        bounded_existing=bounded_existing,
+                        prior_checkpoint=prior_checkpoint,
+                        turns=turns,
+                        warm_prefix=warm_prefix,
+                        timeout_seconds=rem,
+                    )
+                    return self._finalize_llm_structured_output(
+                        structured_output=structured_output,
+                        bounded_existing=bounded_existing,
+                        existing_trimmed=existing_trimmed,
+                        prior_checkpoint=prior_checkpoint,
+                        turns=turns,
+                        valid_memory_ids=valid_memory_ids,
+                        warm_attempted=True,
+                        warm_used=bool(cache_read_tokens > 0),
+                        cache_read_tokens=cache_read_tokens,
+                    )
+                except _WarmCompactionToolAttemptError as exc:
+                    self.logger.warning(
+                        "Warm compaction model attempted a tool call; falling back to cold LLM compaction. "
+                        "event=warm_compaction_attempted_tool_call_fallback_cold error=%s",
+                        exc,
+                    )
+                except Exception as exc:
+                    self.logger.warning(
+                        "Prefix-matched warm compaction failed; falling back to cold LLM compaction. "
+                        "event=warm_compaction_failed_fallback_cold error=%s",
+                        exc,
+                    )
 
         try:
+            rem_cold = _remaining_timeout()
+            if rem_cold is not None and rem_cold <= 0:
+                raise TimeoutError("Compaction deadline expired before cold LLM attempt.")
             structured_output = self._run_cold_compaction(
                 bounded_existing=bounded_existing,
                 prior_checkpoint=prior_checkpoint,
                 turns=turns,
-                timeout_seconds=timeout_seconds,
+                timeout_seconds=rem_cold,
             )
             return self._finalize_llm_structured_output(
                 structured_output=structured_output,

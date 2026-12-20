@@ -3208,6 +3208,14 @@ class LLMTurnExecutor:
                             ),
                             "task_id": getattr(telemetry_ctx, "task_id", None)
                             or getattr(turn, "task_id", None),
+                            "included_task_ids": [
+                                *list(getattr(turn.assembly, "visible_history_task_ids", ()) or ()),
+                                *(
+                                    [str(getattr(telemetry_ctx, "task_id", None) or getattr(turn, "task_id", None))]
+                                    if (getattr(telemetry_ctx, "task_id", None) or getattr(turn, "task_id", None))
+                                    else []
+                                ),
+                            ],
                             "is_scheduled": bool(
                                 getattr(telemetry_ctx, "schedule_id", None)
                                 or getattr(turn.msg_meta, "schedule_id", None)

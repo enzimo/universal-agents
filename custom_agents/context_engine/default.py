@@ -513,6 +513,7 @@ class DefaultContextEngine:
         # Layer 3: native alternating (user, assistant) conversation history and task history.
         omitted_count = 0
         history_messages: list[dict[str, Any]] = []
+        visible_history_task_ids: tuple[str, ...] = ()
         history_preview = ""
         history_tokens = 0
         layer2_deltas_section_text = (
@@ -573,6 +574,15 @@ class DefaultContextEngine:
                 )
                 omitted_count += max(0, int(projected.omitted_turn_count or 0))
                 history_messages = list(projected.messages or [])
+                projected_meta = getattr(projected, "metadata", None)
+                visible_history_task_ids = tuple(
+                    str(tid).strip()
+                    for tid in (
+                        (projected_meta.get("selected_task_ids") if isinstance(projected_meta, Mapping) else None)
+                        or ()
+                    )
+                    if str(tid).strip()
+                )
                 post_epoch_terminal_turns = list(getattr(projected, "post_epoch_terminal_turns", None) or [])
                 history_preview = projected.render_transcript_preview()
                 history_tokens = max(0, int(projected.estimated_tokens or 0))
@@ -1009,6 +1019,7 @@ class DefaultContextEngine:
             stable_prompt=stable_prompt,
             dynamic_prompt=dynamic_prompt,
             history_messages=history_messages,
+            visible_history_task_ids=visible_history_task_ids,
             current_user_block=current_user_block,
             layer2_snapshot_sha256=layer2_snapshot_sha256,
             layer2_delta_rev=layer2_delta_rev,

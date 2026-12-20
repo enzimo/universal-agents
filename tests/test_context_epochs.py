@@ -1805,6 +1805,37 @@ def test_gate1_verifier_strips_fabricated_citations_marks_degraded_and_verifies_
     assert "<context_delta" not in cp.summary_markdown
     assert "turn 1" in cp.summary_markdown
 
+    # Valid task_id / attachment_id followed by sentence-ending punctuation is kept without degrading quality.
+    punct_cp = {
+        "active_topic": "billing",
+        "topics": {},
+        "citations": {"turn_indexes": [1], "task_ids": ["task_real_1"], "attachment_ids": ["att_real_1"]},
+        "summary_markdown": "Done under task_id: task_real_1. See attachment_id=att_real_1.",
+    }
+    punct_res = verify_checkpoint_gate1(
+        punct_cp,
+        turns=authoritative_turns,
+        valid_memory_ids={"coremem:1"},
+        from_llm=True,
+    )
+    assert punct_res.quality_degraded is False
+    assert punct_res.checkpoint.summary_markdown == "Done under task_id: task_real_1. See attachment_id=att_real_1."
+
+    # Fabricated task_id at end of sentence strips only the id and keeps the trailing period.
+    bad_punct_res = verify_checkpoint_gate1(
+        {
+            "active_topic": "billing",
+            "topics": {},
+            "citations": {},
+            "summary_markdown": "Done under task_id: fake_99.",
+        },
+        turns=authoritative_turns,
+        valid_memory_ids={"coremem:1"},
+        from_llm=True,
+    )
+    assert bad_punct_res.quality_degraded is True
+    assert bad_punct_res.checkpoint.summary_markdown == "Done under [task ref removed]."
+
 
 def test_prefix_matched_tool_free_warm_compaction_and_fallbacks_without_mutating_live_state(
     tmp_path: Path,
@@ -1970,6 +2001,10 @@ def test_prefix_matched_tool_free_warm_compaction_and_fallbacks_without_mutating
         {"role": "user", "content": [{"text": "Request 1"}]},
         {"role": "assistant", "content": [{"text": "Answer 1"}]},
         {"role": "user", "content": [{"text": "Request 2"}]},
+        {"role": "assistant", "content": [{"text": "Answer 2"}]},
+        {"role": "user", "content": [{"text": "Request 3"}]},
+        {"role": "assistant", "content": [{"text": "Answer 3"}]},
+        {"role": "user", "content": [{"text": "Request 4"}]},
     ]
     live_cache_cfg = CacheConfig(strategy="anthropic", ttl="5m")
     warm_prefix = {
@@ -1982,7 +2017,8 @@ def test_prefix_matched_tool_free_warm_compaction_and_fallbacks_without_mutating
         "system_prompt": None,
         "system_prompt_content": live_system_blocks,
         "messages": live_messages,
-        "assistant_reply_text": "Answer 2",
+        "included_task_ids": ["task_1", "task_2", "task_3", "task_4"],
+        "assistant_reply_text": "Answer 4",
     }
     prefix_snapshot_before = deepcopy(warm_prefix)
 
@@ -1993,6 +2029,7 @@ def test_prefix_matched_tool_free_warm_compaction_and_fallbacks_without_mutating
     )
     assert res_warm.compacted is True
     assert res_warm.warm_compaction_attempted is True
+    assert "Summarize ONLY the listed batch turns (turns 1 through 3)" in warm_model.calls[0]["messages"][-1]["content"][0]["text"]
     assert res_warm.warm_compaction_used is True
     assert res_warm.warm_compaction_cache_read_tokens == 900
     assert res_warm.quality_degraded is False
@@ -3083,7 +3120,6 @@ def test_single_flight_compaction_skips_overlapping_calls_and_llm_timeout_falls_
     import asyncio
     import logging
     import threading
-    import time
     from types import SimpleNamespace
     from strands.models import Model
     from custom_agents.conversation_compaction.llm_compactor import (
@@ -3106,7 +3142,8 @@ def test_single_flight_compaction_skips_overlapping_calls_and_llm_timeout_falls_
     class _BlockingCompactor:
         config = ConversationCompactionConfig(compaction_timeout_seconds=0.06)
 
-        def compact_if_needed(self, **_kwargs):
+        def compact_if_needed(self, *, store, conversation_id, latest_request_text=""):
+            del store, conversation_id, latest_request_text
             call_count["n"] += 1
             started.set()
             release.wait(timeout=2.0)
@@ -3168,7 +3205,7 @@ def test_single_flight_compaction_skips_overlapping_calls_and_llm_timeout_falls_
             yield
 
         async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
-            time.sleep(0.5)
+            await asyncio.sleep(0.5)
             yield {"messageStart": {"role": "assistant"}}
 
     store_to = _store(tmp_path / "llm_timeout_fb")
@@ -3195,3 +3232,582 @@ def test_single_flight_compaction_skips_overlapping_calls_and_llm_timeout_falls_
     assert ep_to is not None
     assert ep_to["quality_degraded"] is True
     assert ep_to["verification_report"].get("llm_fallback_timed_out") is True
+
+
+def test_upgrade_from_flat_synopsis_without_topic_states_preserves_all_rules_across_two_compactions(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+    conv_id = "conv_upgraded_flat"
+    store.ensure_thread(
+        conversation_id=conv_id,
+        team_id="team_1",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="user_1",
+        root_task_id="up_1",
+    )
+    prior_flat = store.default_synopsis()
+    prior_flat["goals"] = ["Ship billing migration safely"]
+    prior_flat["decisions"] = ["Use idempotent webhook retries"]
+    prior_flat["constraints"] = ["Never deploy on Fridays"]
+    prior_flat["active_assumptions"] = ["Staging mirrors production"]
+    prior_flat["next_step_intent"] = "Run dry-run reconciliation script"
+    prior_md = (
+        "### Goals\n- Ship billing migration safely\n\n"
+        "### Decisions\n- Use idempotent webhook retries\n\n"
+        "### Constraints\n- Never deploy on Fridays\n\n"
+        "### Active Assumptions\n- Staging mirrors production\n\n"
+        "### Next Step Intent\n- Run dry-run reconciliation script"
+    )
+    # Seed an upgraded epoch without topic_states_json (as written by an earlier release).
+    store.commit_context_epoch(
+        conversation_id=conv_id,
+        trigger="post_turn",
+        through_turn_index=2,
+        preserved_suffix_start_turn=3,
+        summary_json={"delta_version": 1},
+        summary_markdown=prior_md,
+        thread_compaction_update={
+            "synopsis_json": prior_flat,
+            "synopsis_markdown": prior_md,
+            "summarized_through_turn_index": 2,
+        },
+    )
+
+    def _add_turn(idx: int, text: str) -> None:
+        tid = f"up_{idx}"
+        store.append_turn(
+            conversation_id=conv_id,
+            task_id=tid,
+            followup_to_task_id=f"up_{idx - 1}" if idx > 3 else None,
+            owner_agent_id="lead",
+            requester_name="User",
+            requester_id="user_1",
+            correlation_id=f"c_{idx}",
+            problem_text=text,
+            task_status="completed",
+        )
+        store.update_turn_completion(
+            task_id=tid,
+            task_status="completed",
+            final_answer_text=f"Completed {text}",
+            turn_summary_text=f"Done {text}",
+        )
+
+    for idx in range(3, 7):
+        _add_turn(idx, f"Follow-up check {idx}")
+
+    compactor = HeuristicSlidingWindowCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=200,
+            trigger_ratio=0.01,
+            target_ratio=0.01,
+            min_recent_turns=1,
+            max_recent_turns=1,
+        )
+    )
+    r1 = compactor.compact_if_needed(store=store, conversation_id=conv_id)
+    assert r1.compacted is True
+    proj1 = NativeHistoryProjector().project(store=store, conversation_id=conv_id)
+    epoch_msg1 = proj1.messages[0]["content"][0]["text"]
+    for expected in (
+        "Ship billing migration safely",
+        "Use idempotent webhook retries",
+        "Never deploy on Fridays",
+        "Staging mirrors production",
+        "Run dry-run reconciliation script",
+    ):
+        assert expected in epoch_msg1, f"Lost '{expected}' after first post-upgrade compaction"
+
+    # Second compaction must STILL keep every carried-over rule!
+    for idx in range(7, 10):
+        _add_turn(idx, f"Later check {idx}")
+    r2 = compactor.compact_if_needed(store=store, conversation_id=conv_id)
+    assert r2.compacted is True
+    proj2 = NativeHistoryProjector().project(store=store, conversation_id=conv_id)
+    epoch_msg2 = proj2.messages[0]["content"][0]["text"]
+    for expected in (
+        "Ship billing migration safely",
+        "Use idempotent webhook retries",
+        "Never deploy on Fridays",
+        "Staging mirrors production",
+        "Run dry-run reconciliation script",
+    ):
+        assert expected in epoch_msg2, f"Lost '{expected}' after second post-upgrade compaction"
+
+
+def test_warm_compaction_skips_when_batch_turns_missing_from_live_messages(tmp_path: Path) -> None:
+    from strands.models import Model
+    from strands.models.model import CacheConfig
+    from custom_agents.conversation_compaction.llm_compactor import (
+        LLMSummarizingConversationCompactor,
+    )
+
+    class _RecordingColdOrWarmModel(Model):
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def update_config(self, **config):
+            pass
+
+        def get_config(self):
+            return {"model_id": "claude-sonnet-4-5"}
+
+        async def structured_output(self, *args, **kwargs):
+            raise AssertionError("Use stream")
+            yield
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            self.calls.append({"messages": messages, "tool_names": [s["name"] for s in (tool_specs or [])]})
+            output = {
+                "goals": ["Summarize all batch turns"],
+                "summary_markdown": "Summarized turns via cold path.",
+            }
+            yield {"messageStart": {"role": "assistant"}}
+            yield {
+                "contentBlockStart": {
+                    "start": {"toolUse": {"name": "StructuredConversationSynopsis", "toolUseId": "c1"}}
+                }
+            }
+            yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(output)}}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "tool_use"}}
+
+    # 1. Long-running turn 3 finishes after turns 4..24 completed; its live messages only saw turns 1..3.
+    #    Batch compaction covers turns 1..16 -> warm path MUST be skipped and cold LLM must receive turns 4..16!
+    store = _store(tmp_path / "long_turn")
+    conv_id = "conv_long_turn"
+    store.ensure_thread(
+        conversation_id=conv_id,
+        team_id="team_1",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="user_1",
+        root_task_id="lt_1",
+    )
+    for i in range(1, 25):
+        store.append_turn(
+            conversation_id=conv_id,
+            task_id=f"lt_{i}",
+            followup_to_task_id=f"lt_{i - 1}" if i > 1 else None,
+            owner_agent_id="lead",
+            requester_name="User",
+            requester_id="user_1",
+            correlation_id=f"c_{i}",
+            problem_text=f"Long-turn request {i}",
+            task_status="completed",
+        )
+        store.update_turn_completion(
+            task_id=f"lt_{i}",
+            task_status="completed",
+            final_answer_text=f"UNIQUE_ANSWER_{i:02d}",
+            turn_summary_text=f"Summary {i}",
+        )
+
+    model = _RecordingColdOrWarmModel()
+    compactor = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=128_000,
+            default_model_provider="anthropic",
+            default_model_id="claude-sonnet-4-5",
+            reasoning_effort="low",
+            warm_compaction_enabled=True,
+        ),
+        summarization_model=model,
+    )
+    stale_warm_prefix = {
+        "provider": "anthropic",
+        "model_id": "claude-sonnet-4-5",
+        "reasoning_effort": "low",
+        "cache_enabled": True,
+        "cache_config": CacheConfig(strategy="anthropic"),
+        "system_prompt": "System",
+        "messages": [
+            {"role": "user", "content": [{"text": "Long-turn request 1"}]},
+            {"role": "assistant", "content": [{"text": "UNIQUE_ANSWER_01"}]},
+            {"role": "user", "content": [{"text": "Long-turn request 2"}]},
+            {"role": "assistant", "content": [{"text": "UNIQUE_ANSWER_02"}]},
+            {"role": "user", "content": [{"text": "Long-turn request 3"}]},
+        ],
+        "included_task_ids": ["lt_1", "lt_2", "lt_3"],
+        "assistant_reply_text": "UNIQUE_ANSWER_03",
+    }
+    res = compactor.compact_if_needed(
+        store=store,
+        conversation_id=conv_id,
+        warm_prefix=stale_warm_prefix,
+    )
+    assert res.compacted is True
+    assert res.warm_compaction_attempted is False
+    assert res.warm_compaction_used is False
+    assert len(model.calls) == 1
+    cold_prompt = model.calls[0]["messages"][0]["content"][0]["text"]
+    for idx in range(4, 17):
+        assert f"UNIQUE_ANSWER_{idx:02d}" in cold_prompt
+
+    # 2. Trimmed live history (only turns 10..24 included while batch needs turns 1..16) also skips warm path.
+    store2 = _store(tmp_path / "trimmed_hist")
+    conv2 = "conv_trimmed_hist"
+    store2.ensure_thread(
+        conversation_id=conv2,
+        team_id="team_1",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="user_1",
+        root_task_id="th_1",
+    )
+    for i in range(1, 25):
+        store2.append_turn(
+            conversation_id=conv2,
+            task_id=f"th_{i}",
+            followup_to_task_id=f"th_{i - 1}" if i > 1 else None,
+            owner_agent_id="lead",
+            requester_name="User",
+            requester_id="user_1",
+            correlation_id=f"ct_{i}",
+            problem_text=f"Trimmed request {i}",
+            task_status="completed",
+        )
+        store2.update_turn_completion(
+            task_id=f"th_{i}",
+            task_status="completed",
+            final_answer_text=f"TRIM_ANS_{i:02d}",
+            turn_summary_text=f"Sum {i}",
+        )
+    model2 = _RecordingColdOrWarmModel()
+    comp2 = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=128_000,
+            default_model_provider="anthropic",
+            default_model_id="claude-sonnet-4-5",
+            reasoning_effort="low",
+            warm_compaction_enabled=True,
+        ),
+        summarization_model=model2,
+    )
+    trimmed_prefix = {
+        **stale_warm_prefix,
+        "included_task_ids": [f"th_{i}" for i in range(10, 25)],
+    }
+    res2 = comp2.compact_if_needed(store=store2, conversation_id=conv2, warm_prefix=trimmed_prefix)
+    assert res2.compacted is True
+    assert res2.warm_compaction_attempted is False
+    cold_prompt2 = model2.calls[0]["messages"][0]["content"][0]["text"]
+    assert "TRIM_ANS_01" in cold_prompt2
+
+
+def test_cold_compaction_with_timeout_preserves_person_identity_and_task_key_context(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+    from strands.models import Model
+    from custom_agents.conversation_compaction.llm_compactor import (
+        LLMSummarizingConversationCompactor,
+    )
+    from custom_agents.model_keys import task_key_context
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+    from custom_tools.runtime_context import get_agent_ref, set_agent_ref, task_work
+    from tests.broker_access_support import signed_task_token
+    from tests.change_approval_support import use_signed_contexts
+
+    use_signed_contexts(monkeypatch)
+    store = _store(tmp_path)
+    _seed_thread(store, conversation_id="conv_ctx_preserve")
+
+    observed: list[dict] = []
+
+    class _IdentityProbeModel(Model):
+        def update_config(self, **config):
+            pass
+
+        def get_config(self):
+            return {"model_id": "probe-model"}
+
+        async def structured_output(self, *args, **kwargs):
+            raise AssertionError("Use stream")
+            yield
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            observed.append(
+                {
+                    "key_ctx": task_key_context(),
+                    "agent_ref": get_agent_ref(),
+                }
+            )
+            output = {"goals": ["Keep identity"], "summary_markdown": "Identity preserved."}
+            yield {"messageStart": {"role": "assistant"}}
+            yield {
+                "contentBlockStart": {
+                    "start": {"toolUse": {"name": "StructuredConversationSynopsis", "toolUseId": "id-1"}}
+                }
+            }
+            yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(output)}}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "tool_use"}}
+
+    signed_token = signed_task_token("person_1", team_id="team_1", roles=("member",))
+    meta = MessageMeta(
+        conversation_id="conv_ctx_preserve",
+        gateway_context=GatewayContext(
+            canonical_user_id="person_1",
+            task_context=signed_token,
+        ),
+    )
+    task_info = SimpleNamespace(meta=meta, owner_person_id="person_1")
+    fake_agent = SimpleNamespace(
+        id="lead",
+        team_id="team_1",
+        task_manager=SimpleNamespace(get_task_info=lambda tid: task_info if tid == "task_4" else None),
+    )
+    compactor = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=200,
+            trigger_ratio=0.01,
+            target_ratio=0.01,
+            min_recent_turns=1,
+            max_recent_turns=1,
+        ),
+        summarization_model=_IdentityProbeModel(),
+    )
+
+    set_agent_ref(fake_agent)
+    try:
+        with task_work("task_4"):
+            res = compactor.compact_if_needed(
+                store=store,
+                conversation_id="conv_ctx_preserve",
+                timeout_seconds=5.0,
+            )
+    finally:
+        set_agent_ref(None)
+
+    assert res.compacted is True
+    assert len(observed) == 1
+    assert observed[0]["agent_ref"] is fake_agent
+    assert observed[0]["key_ctx"] is not None
+    assert observed[0]["key_ctx"]["canonical_user_id"] == "person_1"
+    assert observed[0]["key_ctx"]["task_context"] == signed_token.model_dump(mode="json")
+
+
+def test_real_llm_compactor_cancels_slow_async_calls_shares_deadline_and_never_piles_up(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import logging
+    import time
+    from types import SimpleNamespace
+    from strands.models import Model
+    from strands.models.model import CacheConfig
+    from custom_agents.conversation_compaction.llm_compactor import (
+        LLMSummarizingConversationCompactor,
+    )
+    from custom_agents.conversation_runtime import finalize_conversation_turn
+    from custom_agents.task_operation_runtime import TaskOperationRuntime
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+
+    class _SlowAsyncModel(Model):
+        def __init__(self, delay_s: float = 2.0) -> None:
+            self.delay_s = delay_s
+            self.in_flight = 0
+            self.max_concurrent = 0
+            self.total_calls = 0
+            self.cancelled_calls = 0
+
+        def update_config(self, **config):
+            pass
+
+        def get_config(self):
+            return {"model_id": "claude-sonnet-4-5"}
+
+        async def structured_output(self, *args, **kwargs):
+            raise AssertionError("Use stream")
+            yield
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            self.total_calls += 1
+            self.in_flight += 1
+            self.max_concurrent = max(self.max_concurrent, self.in_flight)
+            try:
+                await asyncio.sleep(self.delay_s)
+                yield {"messageStart": {"role": "assistant"}}
+            except asyncio.CancelledError:
+                self.cancelled_calls += 1
+                raise
+            finally:
+                self.in_flight -= 1
+
+    # 1. Three consecutive finalize_conversation_turn calls with real LLMSummarizingConversationCompactor:
+    #    slow calls are cancelled promptly (no zombie pile-up) and heuristic fallback persists degraded epoch.
+    store = _store(tmp_path / "real_cancel")
+    conv_id = "conv_real_cancel"
+    _seed_thread(store, conversation_id=conv_id)
+    slow_model = _SlowAsyncModel(delay_s=2.0)
+    compactor = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=200,
+            trigger_ratio=0.01,
+            target_ratio=0.01,
+            min_recent_turns=1,
+            max_recent_turns=1,
+            compaction_timeout_seconds=0.12,
+        ),
+        summarization_model=slow_model,
+    )
+    tm = SimpleNamespace(
+        operations_runtime=TaskOperationRuntime(),
+        summarize_task_history_markdown=lambda **_kw: "",
+    )
+
+    t0 = time.monotonic()
+
+    async def _run_three() -> None:
+        for idx in range(5, 8):
+            tid = f"rc_{idx}"
+            store.append_turn(
+                conversation_id=conv_id,
+                task_id=tid,
+                followup_to_task_id=f"rc_{idx - 1}" if idx > 5 else "task_4",
+                owner_agent_id="agent_1",
+                requester_name="user",
+                requester_id="user_1",
+                correlation_id=f"c_{idx}",
+                problem_text=f"Turn {idx}",
+                task_status="in_progress",
+            )
+            ti = SimpleNamespace(
+                task=Task(task_id=tid, task_type=MessageMetaType.REQUEST, problem_statement=f"Turn {idx}", answer="Ok"),
+                meta=MessageMeta(conversation_id=conv_id, msg_correlation_id=f"c_{idx}"),
+                header=MessageHeader(from_agent_id="gateway", agent_signature=""),
+            )
+            await finalize_conversation_turn(
+                conversation_store=store,
+                conversation_compactor=compactor,
+                conversation_artifact_offloader=None,
+                strands_messages=[],
+                task_manager=tm,
+                task_info=ti,
+                task_status="completed",
+                logger=logging.getLogger("test.real_cancel"),
+                agent_id="agent_1",
+                team_id="team_1",
+                named_agent_type="TeamArchitect",
+            )
+
+    asyncio.run(_run_three())
+    elapsed = time.monotonic() - t0
+    assert slow_model.max_concurrent == 1
+    assert slow_model.in_flight == 0
+    assert slow_model.cancelled_calls >= 1
+    assert elapsed < 1.5, f"Expected prompt cancellation, took {elapsed:.2f}s"
+    ep = store.get_latest_context_epoch(conv_id)
+    assert ep is not None and ep["quality_degraded"] is True
+    assert ep["verification_report"].get("llm_fallback_timed_out") is True
+
+    # 2. Warm + cold share ONE deadline: if warm consumes the full deadline, cold does NOT run a second timeout.
+    store2 = _store(tmp_path / "shared_deadline")
+    _seed_thread(store2, conversation_id="conv_shared_dl")
+    slow_model2 = _SlowAsyncModel(delay_s=2.0)
+    comp2 = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=200,
+            trigger_ratio=0.01,
+            target_ratio=0.01,
+            min_recent_turns=1,
+            max_recent_turns=1,
+            default_model_provider="anthropic",
+            default_model_id="claude-sonnet-4-5",
+            reasoning_effort="low",
+            warm_compaction_enabled=True,
+            compaction_timeout_seconds=0.12,
+        ),
+        summarization_model=slow_model2,
+    )
+    warm_prefix = {
+        "provider": "anthropic",
+        "model_id": "claude-sonnet-4-5",
+        "reasoning_effort": "low",
+        "cache_enabled": True,
+        "cache_config": CacheConfig(strategy="anthropic"),
+        "system_prompt": "System",
+        "messages": [
+            {"role": "user", "content": [{"text": "Request 1"}]},
+            {"role": "assistant", "content": [{"text": "Answer 1"}]},
+        ],
+        "included_task_ids": ["task_1", "task_2", "task_3", "task_4"],
+    }
+    t1 = time.monotonic()
+    res_dl = comp2.compact_if_needed(
+        store=store2,
+        conversation_id="conv_shared_dl",
+        warm_prefix=warm_prefix,
+        timeout_seconds=0.12,
+    )
+    dl_elapsed = time.monotonic() - t1
+    assert res_dl.compacted is True
+    assert res_dl.quality_degraded is True
+    assert slow_model2.total_calls == 1, "Cold call should not start after warm exhausted shared deadline"
+    assert dl_elapsed < 0.8
+
+
+def test_conservative_assumption_resolution_keeps_valid_assumptions_across_ordinary_prose() -> None:
+    from custom_agents.context_engine.topic_state import merge_topic_states_heuristic
+
+    base_turn = {
+        "turn_index": 1,
+        "task_id": "a1",
+        "problem_text": "Topic: db-ops\nReview database setup.",
+        "final_answer_text": "Reviewed database setup.",
+        "context_summary_text": "Active assumptions:\n- Database is MySQL 5",
+        "tool_artifact_manifest": [],
+    }
+
+    # All four ordinary-prose or confirmation turns MUST keep "Database is MySQL 5" active.
+    keep_cases = [
+        ("Actually, please also write docs for the database backup schedule", "Done."),
+        ("Use the blue logo instead on the database page", "Updated logo."),
+        ("Check disk space.", "The database disk is no longer full."),
+        ("Yes, confirmed: the database is MySQL 5", "Confirmed."),
+    ]
+    for req_text, ans_text in keep_cases:
+        cp, _ = merge_topic_states_heuristic(
+            None,
+            [
+                base_turn,
+                {
+                    "turn_index": 2,
+                    "task_id": "a2",
+                    "problem_text": req_text,
+                    "final_answer_text": ans_text,
+                    "context_summary_text": "",
+                    "tool_artifact_manifest": [],
+                },
+            ],
+        )
+        topic = cp.topics["db-ops"]
+        assert "Database is MySQL 5" in topic.active_assumptions, f"Wrongly cleared by: {req_text!r} / {ans_text!r}"
+        assert topic.resolved_assumptions == [], f"Wrongly resolved by: {req_text!r} / {ans_text!r}"
+
+    # An explicit different value for the same subject ("database is Postgres 16") DOES supersede it.
+    cp_replaced, _ = merge_topic_states_heuristic(
+        None,
+        [
+            base_turn,
+            {
+                "turn_index": 2,
+                "task_id": "a2",
+                "problem_text": "Correction: database is Postgres 16.",
+                "final_answer_text": "Updated to Postgres 16.",
+                "context_summary_text": "",
+                "tool_artifact_manifest": [],
+            },
+        ],
+    )
+    assert "Database is MySQL 5" not in cp_replaced.topics["db-ops"].active_assumptions
+    assert any("Database is MySQL 5" in item for item in cp_replaced.topics["db-ops"].resolved_assumptions)

@@ -77,6 +77,7 @@ class AssembledContext:
     stable_prompt: str = ""
     dynamic_prompt: str = ""
     history_messages: list[dict[str, Any]] = field(default_factory=list)
+    visible_history_task_ids: tuple[str, ...] = ()
     current_user_block: str = ""
     layer2_snapshot_sha256: Optional[str] = None
     layer2_delta_rev: int = 0
