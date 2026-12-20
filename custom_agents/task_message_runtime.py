@@ -2681,6 +2681,99 @@ async def _handle_task_response(
     # so a late timeout cannot overwrite a completed worker response.
     raw_answer = sub_task_response.answer
     normalized_answer = raw_answer.answer if isinstance(raw_answer, TaskAnswer) else raw_answer
+    if isinstance(normalized_answer, str) and normalized_answer.strip():
+        from custom_agents.worker_response_offloader import (
+            bounded_worker_response_fallback,
+            offload_worker_response,
+            resolve_worker_response_max_inline_tokens,
+            should_offload_worker_response,
+        )
+        from runtime_settings.runtime_paths import agent_layout
+
+        max_inline_tokens = resolve_worker_response_max_inline_tokens(self)
+        active_model = getattr(getattr(self, "strands_runtime", None), "strands_model", None)
+        if should_offload_worker_response(
+            normalized_answer,
+            max_inline_tokens=max_inline_tokens,
+            model=active_model,
+        ):
+            parent_info = await self.task_manager.operations_runtime.run(
+                self.task_manager.get_task_info, parent_task_id
+            )
+            parent_meta = getattr(parent_info, "meta", None) if parent_info is not None else None
+            root_tid = getattr(parent_info, "protocol1_root_task_id", None) if parent_info is not None else None
+            if not root_tid:
+                root_tid = self.task_manager.runtime_operations_coordinator.resolve_root_task_id(parent_task_id)
+            stores = getattr(self, "stores", None)
+            offloaded = await asyncio.to_thread(
+                offload_worker_response,
+                normalized_answer,
+                artifact_root=agent_layout(self).tool_results_dir,
+                parent_task_id=parent_task_id,
+                subtask_id=subtask_id,
+                team_id=str(getattr(self, "team_id", "") or ""),
+                agent_id=str(getattr(self, "id", "") or ""),
+                named_agent_type=getattr(self, "named_agent_type", None),
+                conversation_id=getattr(parent_meta, "conversation_id", None),
+                owner_person_id=getattr(parent_info, "owner_person_id", None) if parent_info is not None else None,
+                worker_agent_id=getattr(msg_header, "from_agent_id", None),
+                worker_agent_type=(
+                    getattr(msg_meta, "from_named_agent_type", None)
+                    or getattr(getattr(subtask_info, "meta", None), "to_named_agent_type", None)
+                ),
+                root_task_id=root_tid,
+                artifact_repository=getattr(stores, "artifact_repository", None) if stores is not None else None,
+                conversation_store=getattr(stores, "conversation_store", None) if stores is not None else None,
+                max_inline_tokens=max_inline_tokens,
+                model=active_model,
+                logger_=self.logger,
+            )
+            if offloaded is not None:
+                normalized_answer = offloaded.replacement_answer_text
+                # Attach the artifact handle onto the WorkLedger subtask label metadata without
+                # modifying result_answer, so forward_subtask keeps its verbatim wire payload
+                # while inspect_work_ledger can point TeamLead at the offloaded artifact.
+                from custom_agents.label_intent import work_ledger_for_agent
+                from custom_agents.work_ledger import (
+                    LABEL_KIND_SUBTASK,
+                    WorkLedgerChanges,
+                    WorkLedgerLabelStateUpdate,
+                )
+
+                ledger = work_ledger_for_agent(self)
+                if ledger is not None:
+                    try:
+                        await asyncio.to_thread(
+                            ledger.apply_changes,
+                            WorkLedgerChanges(
+                                label_updates=(
+                                    WorkLedgerLabelStateUpdate(
+                                        task_id=parent_task_id,
+                                        label_kind=LABEL_KIND_SUBTASK,
+                                        record_id=subtask_id,
+                                        state=None,
+                                        metadata_patch={"offloaded_answer_handle": offloaded.handle_dict()},
+                                        now=now_ts,
+                                    ),
+                                ),
+                            ),
+                            durable=False,
+                        )
+                    except Exception as exc:
+                        self.logger.warning(
+                            "Failed to attach offloaded worker-response handle to WorkLedger label. "
+                            "event=worker_response_ledger_handle_attach_failed parent_task_id=%s "
+                            "subtask_id=%s error=%s",
+                            parent_task_id,
+                            subtask_id,
+                            exc,
+                        )
+            else:
+                normalized_answer = bounded_worker_response_fallback(
+                    normalized_answer,
+                    subtask_id=subtask_id,
+                    model=active_model,
+                )
     subtask_info = await self.task_manager.operations_runtime.run(
         self.task_manager.update_task_result,
         subtask_info.task.task_id,

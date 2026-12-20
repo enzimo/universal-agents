@@ -575,7 +575,36 @@ def classify_tool_call(
     if name == _INSPECT_ARTIFACT_TOOL_NAME:
         if _depth >= 2:
             return True, ["inspect_tool_result_artifact:unknown"]
+        payload = _extract_result_mapping(tool_result)
         origin_tool = _extract_artifact_origin_tool(tool_result)
+        artifact_kind = (
+            str(payload.get("artifact_kind") or "").strip().lower()
+            if isinstance(payload, Mapping)
+            else ""
+        )
+        if artifact_kind == "worker_response" or origin_tool == "worker_response":
+            if isinstance(payload, Mapping):
+                if (
+                    payload.get("external_content_tainted") is False
+                    and payload.get("provenance_recorded_clean") is True
+                ):
+                    return False, []
+                raw_sources = payload.get("taint_sources")
+                if isinstance(raw_sources, list):
+                    cleaned = [f"artifact:{str(src).strip()}" for src in raw_sources if str(src or "").strip()]
+                    if cleaned:
+                        return True, sorted(set(cleaned))
+            if _is_offloaded_tool_result(tool_result):
+                return True, [_OFFLOADED_INSPECT_MARKER]
+            return True, ["artifact:worker_response"]
+        if isinstance(payload, Mapping) and payload.get("external_content_tainted") is True:
+            raw_sources = payload.get("taint_sources")
+            cleaned = (
+                [f"artifact:{str(src).strip()}" for src in raw_sources if str(src or "").strip()]
+                if isinstance(raw_sources, list)
+                else []
+            )
+            return True, sorted(set(cleaned)) or [f"artifact:{origin_tool or 'unknown'}"]
         if not origin_tool or origin_tool == _INSPECT_ARTIFACT_TOOL_NAME:
             if _is_offloaded_tool_result(tool_result):
                 return True, [_OFFLOADED_INSPECT_MARKER]

@@ -9,11 +9,13 @@ kind in that run's instructions (``custom_agents.internal_improvement_runtime``)
 One period covers all four (owner's decision 2026-10-27): they are all copies
 of what a tool returned, and a tool can be run again.
 
-1. **Tool results** (``state/tool_results/<task>/<stamp>_<tool use>_<tool>_<hash>/``):
-   oversized results saved by ``custom_agents.tool_result_offloader`` and the
-   inner-loop context manager. Written at the UTC time the folder name starts
-   with; when a name has none, the manifest's ``created_at``, then the
-   folder's last change. The whole folder goes, ``manifest.json`` first, so
+1. **Tool results** (``state/tool_results/<task>/<stamp>_<tool use>_<tool>_<hash>/``
+   and ``state/tool_results/<task>/worker_response_<subtask>_<hash>/``):
+   oversized results saved by ``custom_agents.tool_result_offloader``,
+   ``custom_agents.worker_response_offloader``, and the inner-loop context
+   manager. Written at the UTC time the folder name starts with; when a name
+   has none, the manifest's ``created_at``, then the folder's last change. The
+   whole folder goes, ``manifest.json`` first, so
    ``inspect_tool_result_artifact`` never finds a manifest without its blocks.
 2. **Conversation artifacts**: long tool output offloaded from conversation
    turns, a ``conversation_artifacts`` record and its file in

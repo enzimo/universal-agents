@@ -48,8 +48,8 @@ HARD_MAX_LINES = 200
 HARD_CONTEXT_LINES = 10
 
 
-def _owns_artifact(manifest: Dict[str, Any]) -> bool:
-    """Check runtime identity and task ownership, including archived own tasks."""
+def _owns_artifact(manifest: Dict[str, Any], manifest_path: Optional[Path] = None) -> bool:
+    """Check runtime identity and task ownership, including archived own tasks and active owned artifacts."""
     from custom_tools.runtime_context import active_task_context
 
     agent = get_agent_ref()
@@ -76,6 +76,17 @@ def _owns_artifact(manifest: Dict[str, Any]) -> bool:
             owner_canonical_user_id=owner,
         )
         target_owner = archived.owner_canonical_user_id if archived else None
+        if target_owner is None and manifest_path is not None:
+            stores = getattr(agent, "stores", None)
+            repo = getattr(stores, "artifact_repository", None) if stores is not None else None
+            if repo is not None:
+                row = repo.get_artifact_by_path(
+                    str(manifest_path),
+                    team_id=str(getattr(agent, "team_id", "") or "") or None,
+                    verified_person_id=owner,
+                )
+                if row is not None and row.state == STATE_ACTIVE and row.owner_agent_id == agent.id:
+                    target_owner = row.owner_canonical_user_id
     return private_access(
         person_id=owner, owner_id=target_owner,
         resource_type=RESOURCE_TASK, resource_id=task_id, action=PRIVATE_READ,
@@ -234,6 +245,20 @@ def _load_manifest(path: Path) -> Dict[str, Any]:
     return data
 
 
+def _provenance_fields(manifest: Dict[str, Any]) -> Dict[str, Any]:
+    """Return recorded provenance metadata fields from a manifest when present."""
+    fields: Dict[str, Any] = {}
+    if manifest.get("artifact_kind"):
+        fields["artifact_kind"] = str(manifest["artifact_kind"])
+    if "external_content_tainted" in manifest:
+        fields["external_content_tainted"] = bool(manifest["external_content_tainted"])
+    if "provenance_recorded_clean" in manifest:
+        fields["provenance_recorded_clean"] = bool(manifest["provenance_recorded_clean"])
+    if isinstance(manifest.get("taint_sources"), list):
+        fields["taint_sources"] = [str(item) for item in manifest["taint_sources"] if str(item or "").strip()]
+    return fields
+
+
 def _manifest_summary(manifest: Dict[str, Any]) -> Dict[str, Any]:
     blocks = [
         {
@@ -259,6 +284,7 @@ def _manifest_summary(manifest: Dict[str, Any]) -> Dict[str, Any]:
         "max_tool_result_tokens_per_call": manifest.get("max_tool_result_tokens_per_call"),
         "blocks": blocks,
         "truncated_blocks": len(manifest.get("blocks") or []) > 80,
+        **_provenance_fields(manifest),
     }
 
 
@@ -403,7 +429,7 @@ def inspect_tool_result_artifact(
     except Exception as exc:
         return _json_result("error", {"status": "failed", "failure_stage": "manifest_read", "failure_reason": "invalid_manifest", "message": str(exc), "retryable": False})
 
-    if not _owns_artifact(data):
+    if not _owns_artifact(data, manifest):
         return _json_result("error", {"status": "failed", "failure_reason": "artifact_owner_required", "message": "Only this agent's tool results for the current task owner are available.", "retryable": False})
 
     repo_status_error = _artifact_repo_status_error(manifest, already_authorized=True)
@@ -433,6 +459,7 @@ def inspect_tool_result_artifact(
         "path": str(block_path),
         "file_bytes": block_path.stat().st_size,
         "is_binary": _is_binary_block(block),
+        **_provenance_fields(data),
     }
     if _is_binary_block(block):
         return _json_result("success", {"status": "success", "action": action, **stat, "message": "Binary block content is not returned inline."})
