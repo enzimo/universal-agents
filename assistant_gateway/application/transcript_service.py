@@ -11,6 +11,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol, TypeVar
 
+from assistant_gateway.application.archived_thread_redirect import (
+    append_archived_chat_footer,
+    is_archived_web_chat_session,
+    resolve_archived_web_chat_updates_session,
+)
 from assistant_gateway.application.ask_conversation_pages import load_full_ask_transcript
 from assistant_gateway.application.gateway_application import (
     GatewayApplicationResponse,
@@ -278,6 +283,8 @@ class GatewayTranscriptService:
         session_repository: SessionRepository,
         id_generator: GatewayIdGenerator,
         resolve_display_name: Callable[[str], str | None] | None = None,
+        proactive_base_session_key: str = "",
+        default_owner_canonical_user_id: str | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._repository = repository
@@ -285,6 +292,10 @@ class GatewayTranscriptService:
         self._sessions = session_repository
         self._ids = id_generator
         self._resolve_display_name = resolve_display_name
+        self._proactive_base_session_key = str(proactive_base_session_key or "").strip()
+        self._default_owner_canonical_user_id = (
+            str(default_owner_canonical_user_id or "").strip() or None
+        )
         self._logger = logger or logging.getLogger(__name__)
 
     @staticmethod
@@ -714,6 +725,28 @@ class GatewayTranscriptService:
         message_type = str(event.message_type or "assistant_message")
         target_session = session
         target_conversation_id = event.conversation_id
+        delivery_text = self.safe_presentation_text(
+            content=event.text,
+            message_type=message_type,
+        )
+        if self._proactive_base_session_key and is_archived_web_chat_session(target_session):
+            redirected = resolve_archived_web_chat_updates_session(
+                self._sessions,
+                target_session,
+                proactive_base_session_key=self._proactive_base_session_key,
+                default_owner_canonical_user_id=self._default_owner_canonical_user_id,
+                ids=self._ids,
+                logger=self._logger,
+            )
+            if redirected is not None:
+                target_session = redirected.target_session
+                target_conversation_id = target_session.conversation_id
+                if redirected.origin_session_key:
+                    delivery_text = append_archived_chat_footer(
+                        delivery_text,
+                        archived_session_key=redirected.origin_session_key,
+                        archived_title=redirected.origin_title,
+                    )
         message: GatewayTranscriptMessage | None = None
         for attempt in range(2):
             try:
@@ -733,10 +766,7 @@ class GatewayTranscriptService:
                             channel_name=TRANSCRIPT_CHANNEL_WEBSITE,
                             chat_id=TRANSCRIPT_CHAT_WEB,
                             role=self._role_for_message_type(message_type),
-                            content=self.safe_presentation_text(
-                                content=event.text,
-                                message_type=message_type,
-                            ),
+                            content=delivery_text,
                             message_type=message_type,
                             message_level=str(event.message_level or "normal"),
                             correlation_id=event.correlation_id,

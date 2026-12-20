@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   readChatPageLink,
+  readChatSessionLink,
   readWorkspaceFileLink,
+  stripChatSessionParam,
   stripWorkspaceDownloadParam,
 } from "../assistant_gateway/onboarding_web/assets/chat_links.mjs";
 
@@ -60,4 +62,18 @@ test("workspace file deep-links read path and download flag and strip download c
     "/webchat?view=files&path=team%2Freport.pdf&extra=ok#top",
   );
   assert.equal(stripWorkspaceDownloadParam(at("?view=files&path=team%2Freport.pdf")), "");
+});
+
+test("chat session deep-links read session only on main chat view and strip cleanly", () => {
+  assert.equal(readChatSessionLink(at("?session=session_abc123")), "session_abc123");
+  assert.equal(readChatSessionLink(at("?session=session%3Awith%3Acolons")), "session:with:colons");
+  assert.equal(readChatSessionLink(at("?view=files&session=session_abc123")), "");
+  assert.equal(readChatSessionLink(at("")), "");
+
+  assert.equal(stripChatSessionParam(at("?session=session_abc123")), "/webchat");
+  assert.equal(
+    stripChatSessionParam(at("?session=session_abc123&lang=en", "#top")),
+    "/webchat?lang=en#top",
+  );
+  assert.equal(stripChatSessionParam(at("?lang=en")), "");
 });

@@ -517,7 +517,9 @@ when no conversation is selected, to start one. A thread is named after the
 first message you type in it (slash commands do not count) and keeps that name
 unless you rename it. Updates the team sends you and notes from memory reviews
 appear as their own threads, **Updates** and **Memory review**, once there is
-something in them.
+something in them. If a scheduled run or late reply arrives for a Web Chat
+thread you deleted, the gateway delivers it to **Updates** with a link to
+review the archived chat read-only.
 
 **Run concurrently**, the switch below Send, is a setting of the selected
 thread. **New Chat** and `/new` start with it on. With it on, each request you

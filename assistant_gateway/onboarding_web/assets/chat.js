@@ -14,7 +14,13 @@ import { createRuntimeViews } from "./chat_runtime_views.mjs";
 import { createLiveEvents } from "./chat_live_events.mjs";
 import { createLiveProgressController } from "./chat_live_progress.mjs";
 import { createChatAttention } from "./chat_attention.mjs";
-import { KNOWLEDGE_VIEW, readChatPageLink, readWorkspaceFileLink } from "./chat_links.mjs";
+import {
+  KNOWLEDGE_VIEW,
+  readChatPageLink,
+  readChatSessionLink,
+  readWorkspaceFileLink,
+  stripChatSessionParam,
+} from "./chat_links.mjs";
 import { isAccessReviewMessage } from "./chat_access_review.mjs";
 import { FOLLOW_UP_AFTER_REVIEW } from "./access_inbox.mjs";
 import { createSettingsControls } from "./settings_controls.mjs";
@@ -115,6 +121,7 @@ if (pageLink.cleanUrl) {
   window.history.replaceState(null, document.title, pageLink.cleanUrl);
 }
 const workspaceFileLink = readWorkspaceFileLink(window.location);
+const requestedSessionLink = readChatSessionLink(window.location);
 const appearanceState = {};
 const authenticationState = {};
 const diagnosticsState = {};
@@ -191,7 +198,11 @@ const liveEvents = createLiveEvents({
   isAuthenticated: () => sharedState.authSessionActive,
   getCursor: () => sharedState.asyncEventCursor,
   applyPage: payload => {
-    payload.messages.forEach(applyTranscriptEvent);
+    const threadsRevisionChanged = typeof payload.threads_revision === "string"
+      && payload.threads_revision !== sharedState.threadsRevision;
+    payload.messages.forEach(event => applyTranscriptEvent(event, {
+      allowCreateThread: threadsRevisionChanged,
+    }));
     // Access requests and stuck-work reports arrive with a chat message.
     if (payload.messages.some(message => message.role && message.role !== "user")) {
       sharedState.settingsControls.noteAgentMessage();
@@ -507,6 +518,10 @@ authenticationState.pendingAccessAgentType = pageLink.accessAgentType;
 authenticationState.pendingWorkspacePath = workspaceFileLink.path;
 
 authenticationState.pendingWorkspaceDownload = workspaceFileLink.download;
+
+sharedState.pendingSessionKey = requestedSessionLink;
+
+sharedState.archivedPreviewThread = null;
 
 // The command guide comes only from the server (/api/web-chat/settings,
 // assistant_gateway.application.command_help.WEB_CHAT_COMMAND_GUIDE), so the
@@ -1056,6 +1071,7 @@ function threadFromSeed(seed) {
       snoozedUntil: String(seed.snoozedUntil || ""),
       savedKnowledgePage: String(seed.savedKnowledgePage || seed.saved_knowledge_page || ""),
       savedKnowledgeUrl: String(seed.savedKnowledgeUrl || seed.saved_knowledge_url || ""),
+      archivedReadOnly: Boolean(seed.archivedReadOnly || seed.archived_read_only),
       lastMessage: seed.lastMessage || null,
       lastActivityAt: Number(seed.lastActivityAt || 0),
       lastSequence: Number(seed.lastSequence || 0),
@@ -1136,9 +1152,95 @@ function removeArchivedThread(threadId) {
   }
 
 function activeThread() {
+    if (sharedState.archivedPreviewThread) {
+      return sharedState.archivedPreviewThread;
+    }
     return sharedState.threads.find(function (thread) {
       return thread.id === sharedState.activeThreadId;
     }) || sharedState.threads[0];
+  }
+
+function isArchivedReadOnlyThread(thread) {
+    return Boolean(thread && thread.archivedReadOnly && !isSavedAskThread(thread));
+  }
+
+function isReadOnlyThread(thread) {
+    return Boolean(isSavedAskThread(thread) || isArchivedReadOnlyThread(thread));
+  }
+
+function clearSessionLinkFromLocation() {
+    if (typeof stripChatSessionParam !== "function" || typeof window === "undefined" || !window.location || !window.history || typeof window.history.replaceState !== "function") {
+      return;
+    }
+    var cleaned = stripChatSessionParam(window.location);
+    if (cleaned) {
+      window.history.replaceState(null, document.title, cleaned);
+    }
+  }
+
+function exitArchivedPreviewThread() {
+    if (!sharedState.archivedPreviewThread) {
+      return;
+    }
+    sharedState.archivedPreviewThread = null;
+    clearSessionLinkFromLocation();
+    renderThreads();
+    renderMessages();
+    ensureActiveThreadHistory();
+    if (typeof shellState !== "undefined" && shellState.liveProgress) {
+      shellState.liveProgress.sync();
+    }
+  }
+
+function openRequestedSessionLink(sessionKey) {
+    var key = String(sessionKey || "").trim();
+    if (!key || !sharedState.authSessionActive) {
+      return Promise.resolve(false);
+    }
+    var existing = threadForSession(key);
+    if (existing) {
+      sharedState.archivedPreviewThread = null;
+      switchActiveThread(existing);
+      saveThreads();
+      renderThreads();
+      renderMessages();
+      return Promise.resolve(ensureActiveThreadHistory()).then(function () { return true; });
+    }
+    var authGeneration = sharedState.authSessionGeneration;
+    var preview = threadFromSeed({
+      id: "archived_" + key.replace(/[^A-Za-z0-9_-]+/g, "_"),
+      sessionKey: key,
+      conversationId: "",
+      title: NEW_CHAT_TITLE,
+      titleFull: NEW_CHAT_TITLE,
+      persisted: true,
+      historyLoaded: false,
+      archivedReadOnly: true,
+    });
+    sharedState.archivedPreviewThread = preview;
+    renderThreads();
+    renderMessages();
+    return hydrateThread(preview, "").then(function () {
+      if (!sharedState.authSessionActive || sharedState.authSessionGeneration !== authGeneration) {
+        return false;
+      }
+      if (sharedState.archivedPreviewThread !== preview) {
+        return false;
+      }
+      if (!preview.historyLoaded) {
+        sharedState.archivedPreviewThread = null;
+        clearSessionLinkFromLocation();
+        if (shellState.threadListStatus && typeof shellState.threadListStatus.announce === "function") {
+          shellState.threadListStatus.announce("That archived chat could not be found.");
+        }
+        renderThreads();
+        renderMessages();
+        ensureActiveThreadHistory();
+        return false;
+      }
+      renderMessages();
+      return true;
+    });
   }
 
 function threadForSession(sessionKey) {
@@ -1228,25 +1330,44 @@ function renderSavedThreadState() {
     var bannerLink = document.getElementById("thread-saved-banner-link");
     var thread = activeThread();
     var saved = isSavedAskThread(thread);
+    var archivedOnly = Boolean(thread && thread.archivedReadOnly && !saved);
+    var readOnly = saved || archivedOnly;
     var url = saved ? safeSavedKnowledgeUrl(thread.savedKnowledgeUrl) : "";
     if (banner) {
-      banner.hidden = !saved;
+      banner.hidden = !readOnly;
     }
     if (bannerText) {
-      bannerText.textContent = saved
-        ? "This Ask conversation was saved to your personal Knowledge Base and is read-only."
-        : "";
+      if (saved) {
+        bannerText.textContent = "This Ask conversation was saved to your personal Knowledge Base and is read-only.";
+      } else if (archivedOnly) {
+        var title = normalizeThreadTitle(thread.titleFull || thread.title);
+        bannerText.textContent = title && title !== NEW_CHAT_TITLE
+          ? 'Viewing archived chat "' + title + '" (read-only).'
+          : "Viewing an archived chat (read-only).";
+      } else {
+        bannerText.textContent = "";
+      }
     }
     if (bannerLink) {
       if (saved && url) {
+        bannerLink.textContent = "Open saved page";
         bannerLink.setAttribute("href", url);
+        bannerLink.setAttribute("data-action", "saved-page");
         bannerLink.hidden = false;
       } else if (saved) {
+        bannerLink.textContent = "Open saved page";
         bannerLink.setAttribute("href", "/knowledge");
+        bannerLink.setAttribute("data-action", "saved-page");
+        bannerLink.hidden = false;
+      } else if (archivedOnly) {
+        bannerLink.textContent = "Back to active chats";
+        bannerLink.setAttribute("href", "/webchat");
+        bannerLink.setAttribute("data-action", "exit-archived");
         bannerLink.hidden = false;
       } else {
         if (typeof bannerLink.removeAttribute === "function") {
           bannerLink.removeAttribute("href");
+          bannerLink.removeAttribute("data-action");
         }
         bannerLink.hidden = true;
       }
@@ -1256,11 +1377,11 @@ function renderSavedThreadState() {
       return;
     }
     var preparingChat = Boolean(shellState.chatSubmission && shellState.chatSubmission.isPreparing());
-    var locked = saved || preparingChat;
+    var locked = readOnly || preparingChat;
     var formHeldFocus = Boolean(
-      saved && document.activeElement && typeof form.contains === "function" && form.contains(document.activeElement)
+      readOnly && document.activeElement && typeof form.contains === "function" && form.contains(document.activeElement)
     );
-    form.classList.toggle("is-read-only", saved);
+    form.classList.toggle("is-read-only", readOnly);
     form.querySelectorAll("input, textarea, button").forEach(function (control) {
       if (control === shellState.separateRequest) {
         return;
@@ -1270,9 +1391,9 @@ function renderSavedThreadState() {
     if (sharedState.messageInput) {
       sharedState.messageInput.placeholder = saved
         ? "This saved Ask conversation is read-only."
-        : "Type your message here...";
+        : (archivedOnly ? "This archived chat is read-only." : "Type your message here...");
     }
-    if (saved && shellState.pendingAttachments && shellState.pendingAttachments.length) {
+    if (readOnly && shellState.pendingAttachments && shellState.pendingAttachments.length) {
       clearPendingAttachments();
     }
     if (formHeldFocus) {
@@ -1372,12 +1493,18 @@ function renderParallelSwitch() {
     }
     var thread = activeThread();
     var saved = isSavedAskThread(thread);
-    var locked = saved || threadRequestOpen(thread);
+    var archivedOnly = Boolean(thread && thread.archivedReadOnly && !saved);
+    var readOnly = saved || archivedOnly;
+    var locked = readOnly || threadRequestOpen(thread);
     var preparingChat = Boolean(shellState.chatSubmission && shellState.chatSubmission.isPreparing());
     toggle.checked = thread ? Boolean(thread.parallelThread) : Boolean(shellState.newThreadParallel);
     toggle.disabled = preparingChat || locked || Boolean(thread && thread.parallelSaving);
     var error = thread ? thread.parallelError : "";
-    message.textContent = error || (saved ? "Saved Ask conversations are read-only." : (locked ? "Available after this chat replies." : ""));
+    message.textContent = error || (
+      saved
+        ? "Saved Ask conversations are read-only."
+        : (archivedOnly ? "Archived chats are read-only." : (locked ? "Available after this chat replies." : ""))
+    );
     message.classList.toggle("is-error", Boolean(error));
     if (error) {
       message.setAttribute("role", "alert");
@@ -1605,13 +1732,17 @@ function applyCredentialActions(actions) {
     }
   }
 
-function applyTranscriptEvent(event) {
+function applyTranscriptEvent(event, options) {
     var sessionKey = String(event.session_key || "");
     if (!sessionKey || !event.message_id) {
       return;
     }
     var thread = threadForSession(sessionKey);
     if (!thread) {
+      var allowCreate = !options || options.allowCreateThread !== false;
+      if (!allowCreate) {
+        return;
+      }
       thread = createThread({
         id: sessionKey.replace(/[^A-Za-z0-9_-]+/g, "_"),
         sessionKey: sessionKey,
@@ -1974,6 +2105,11 @@ function fetchSessions(options) {
       if (typeof shellState !== "undefined" && shellState.liveProgress) {
         shellState.liveProgress.sync();
       }
+      if (sharedState.pendingSessionKey && typeof openRequestedSessionLink === "function") {
+        var requestedSession = sharedState.pendingSessionKey;
+        sharedState.pendingSessionKey = "";
+        return openRequestedSessionLink(requestedSession);
+      }
       return ensureActiveThreadHistory();
     }).then(function () {
       if (!sharedState.authSessionActive || authGeneration !== sharedState.authSessionGeneration) {
@@ -2203,6 +2339,10 @@ function switchActiveThread(nextThread) {
       return;
     }
     var previous = activeThread();
+    if (sharedState.archivedPreviewThread && nextThread !== sharedState.archivedPreviewThread) {
+      sharedState.archivedPreviewThread = null;
+      clearSessionLinkFromLocation();
+    }
     sharedState.activeThreadId = nextThread.id;
     // Trim outgoing thread before it enters the 3-thread LRU so scrolled-up
     // histories stay bounded in RAM too (C02).
@@ -2248,6 +2388,19 @@ function hydrateThread(thread, beforeCursor) {
       }
       var pageMessages = payload.messages || [];
       applySavedAskState(thread, payload.saved_knowledge_page, payload.saved_knowledge_url);
+      if (payload.conversation_id && !thread.conversationId) {
+        thread.conversationId = String(payload.conversation_id);
+      }
+      if (payload.session_title) {
+        var hydratedTitle = normalizeThreadTitle(payload.session_title);
+        if (hydratedTitle && (!thread.title || thread.title === NEW_CHAT_TITLE)) {
+          thread.title = hydratedTitle;
+          thread.titleFull = hydratedTitle;
+        }
+      }
+      if (payload.session_status === "archived" && !isSavedAskThread(thread)) {
+        thread.archivedReadOnly = true;
+      }
       mergeTranscriptMessages(thread, pageMessages);
       if (initialPage || beforeCursor) {
         recordHistoryPageBoundary(thread, pageMessages, payload.before_cursor, payload.has_more);
@@ -2257,7 +2410,9 @@ function hydrateThread(thread, beforeCursor) {
       thread.historyLoaded = true;
       touchAndEvictHydratedThreads(thread);
       clearSystemError(thread, shellState.SYSTEM_ERROR_SOURCE.HYDRATE_THREAD);
-      saveThreads();
+      if (thread !== sharedState.archivedPreviewThread) {
+        saveThreads();
+      }
     }).catch(function (error) {
       if (historyRequestIsCurrent(thread, authGeneration, revision)) {
         appendSystemError(thread, shellState.SYSTEM_ERROR_SOURCE.HYDRATE_THREAD,
@@ -2279,7 +2434,7 @@ function historyRequestIsCurrent(thread, authGeneration, revision) {
     return sharedState.authSessionActive
       && sharedState.authSessionGeneration === authGeneration
       && (thread.historyRevision || 0) === revision
-      && sharedState.threads.indexOf(thread) !== -1;
+      && (sharedState.threads.indexOf(thread) !== -1 || sharedState.archivedPreviewThread === thread);
   }
 
 function ensureActiveThreadHistory() {
@@ -2370,10 +2525,11 @@ function threadRow(thread, options) {
         ? options.compact
         : isSettledSection(threadSection(thread))
     );
+    var isSelected = !sharedState.archivedPreviewThread && thread.id === sharedState.activeThreadId;
     var row = document.createElement("div");
     row.className = "thread-row"
       + (compact ? " is-compact" : "")
-      + (thread.id === sharedState.activeThreadId ? " is-active" : "")
+      + (isSelected ? " is-active" : "")
       + (renaming ? " is-renaming" : "")
       + (thread.hasUnreadReply ? " has-unread" : "")
       + (thread.hasUnreadReply && thread.unreadReplyLevel === "attention" ? " has-attention" : "")
@@ -2386,7 +2542,7 @@ function threadRow(thread, options) {
     var button = document.createElement("button");
     button.type = "button";
     button.className = "thread-button";
-    if (thread.id === sharedState.activeThreadId) button.setAttribute("aria-current", "true");
+    if (isSelected) button.setAttribute("aria-current", "true");
     // The menu is the only way to rename or delete; Enter opens the chat, so
     // no aria-haspopup (review F9). Saved Ask threads are read-only and advertise
     // only 'Open saved page' when a saved page URL is available (F13).
@@ -2640,6 +2796,7 @@ function appendRenameControls(row, thread) {
 // page body, outside the list lockChat empties) and forget the preview's
 // message text and a half-typed name (plan review C29).
 function clearThreadListOverlays() {
+    sharedState.archivedPreviewThread = null;
     shellState.threadMenu.close({ restoreFocus: false });
     shellState.threadPreview.clear();
     sharedState.renameDraft = null;
@@ -4165,6 +4322,14 @@ function sendMessage(content, options) {
             lockedErr.nonRetryable = true;
             throw lockedErr;
           }
+          if (response.status === 409 && payload.code === "thread_archived") {
+            fetchSessions({ fresh: true });
+            var archivedErr = new Error(
+              sendErrorText || "This chat is archived and can no longer receive messages."
+            );
+            archivedErr.nonRetryable = true;
+            throw archivedErr;
+          }
           throw new Error(sendErrorText || response.statusText || "Message failed.");
         }
         return payload;
@@ -4580,7 +4745,7 @@ if (sharedState.attachButton && sharedState.attachmentInput) {
   }
 
 lifecycle.listen(sharedState.messageInput, "paste", function (event) {
-    if (isSavedAskThread(activeThread())) {
+    if (isReadOnlyThread(activeThread())) {
       return;
     }
     var items = event.clipboardData && event.clipboardData.items;
@@ -4602,7 +4767,7 @@ lifecycle.listen(sharedState.messageInput, "paste", function (event) {
   });
 
 lifecycle.listen(sharedState.messageForm, "dragover", function (event) {
-    if (isSavedAskThread(activeThread())) {
+    if (isReadOnlyThread(activeThread())) {
       return;
     }
     if (event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files.length) {
@@ -4616,7 +4781,7 @@ lifecycle.listen(sharedState.messageForm, "dragleave", function () {
   });
 
 lifecycle.listen(sharedState.messageForm, "drop", function (event) {
-    if (isSavedAskThread(activeThread())) {
+    if (isReadOnlyThread(activeThread())) {
       event.preventDefault();
       sharedState.messageForm.classList.remove("is-drag-over");
       return;
@@ -4628,6 +4793,17 @@ lifecycle.listen(sharedState.messageForm, "drop", function (event) {
     sharedState.messageForm.classList.remove("is-drag-over");
     addPendingFiles(event.dataTransfer.files);
   });
+
+var threadSavedBannerLink = document.getElementById("thread-saved-banner-link");
+if (threadSavedBannerLink) {
+    lifecycle.listen(threadSavedBannerLink, "click", function (event) {
+      if (typeof threadSavedBannerLink.getAttribute === "function"
+          && threadSavedBannerLink.getAttribute("data-action") === "exit-archived") {
+        event.preventDefault();
+        exitArchivedPreviewThread();
+      }
+    });
+  }
 
 lifecycle.listen(document, "ua:appearance-change", function (event) {
     var next = event.detail && event.detail.appearance;

@@ -60,6 +60,9 @@ from assistant_gateway.application.session_service import (
     GatewaySessionService,
 )
 from assistant_gateway.application.transient_presentation import PendingCredentialAction
+from assistant_gateway.application.archived_thread_redirect import (
+    resolve_web_chat_session_title,
+)
 from assistant_gateway.application.ask_conversation_pages import saved_knowledge_page_url
 from assistant_gateway.application.transcript_service import (
     GatewayTranscriptService,
@@ -1481,6 +1484,16 @@ class WebsiteSessionApplication:
     def get_session_details(self, session_reference: str) -> GatewaySession | None:
         session = self._session_repository.resolve_session_reference(session_reference)
         return gateway_session_view(session) if session is not None else None
+
+    def get_web_chat_session_title(self, session_reference: str) -> str | None:
+        session = self._session_repository.resolve_session_reference(session_reference)
+        if session is None:
+            return None
+        return resolve_web_chat_session_title(
+            self._session_repository,
+            session,
+            proactive_base_session_key=self._proactive_session_key,
+        )
 
     def ensure_web_chat_session(
         self,
