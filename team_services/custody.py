@@ -156,7 +156,12 @@ async def holder_host_retired(
             return True
     if records is not None:
         prefix = f"host.{installation}.{runtime}."
+        held_record = getattr(trust.store, "held_record", None)
         for key in await records.keys("certificate", prefix):
+            if callable(held_record):
+                with trust.lock:
+                    if held_record("certificate", key) is not None:
+                        continue
             with contextlib.suppress(FrameRefused):
                 await records.take_trust_record("certificate", key, now=now)
     with trust.lock:
