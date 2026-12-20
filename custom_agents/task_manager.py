@@ -406,8 +406,9 @@ class TaskManager(
         if info is None or self.is_execution_cancelled(task_id):
             return None
         previous = info.task
+        copied_update = update.model_copy(deep=True)
         info.task = previous.model_copy(
-            update={name: getattr(update, name) for name in update.model_fields_set},
+            update={name: getattr(copied_update, name) for name in update.model_fields_set},
             deep=True,
         )
         try:
