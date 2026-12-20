@@ -137,7 +137,7 @@ def format_canonical_assistant_turn_text(
 ) -> str:
     """Format a completed assistant turn canonically as plain assistant text for native Layer-3 history."""
 
-    clean_answer = neutralize_context_delta_tags(str(final_answer_text or "").strip())
+    clean_answer = str(final_answer_text or "").strip()
     body = clean_answer or "(no assistant answer stored)"
     artifact_items: list[str] = []
     artifact_list = list(artifacts or ())
@@ -156,9 +156,8 @@ def format_canonical_assistant_turn_text(
         artifact_items.append(item)
     if len(artifact_list) > 5:
         artifact_items.append(f"+{len(artifact_list) - 5} more omitted")
-    if artifact_items:
-        return f"{body}\n\n[Saved turn outputs: {'; '.join(artifact_items)}]"
-    return body
+    rendered = f"{body}\n\n[Saved turn outputs: {'; '.join(artifact_items)}]" if artifact_items else body
+    return neutralize_context_delta_tags(rendered)
 
 
 class NativeHistoryProjector:

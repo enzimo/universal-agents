@@ -61,6 +61,14 @@ class TopicOperations:
         purged = await asyncio.to_thread(self._conversations.purge_command_outcomes, self._clock())
         if purged:
             self._logger.info("Deleted old stored topic replies. event=team_topic_outcomes_purged count=%s", purged)
+        purge_briefs = getattr(self._conversations, "purge_terminal_or_orphaned_working_briefs", None)
+        if callable(purge_briefs):
+            purged_briefs = await asyncio.to_thread(purge_briefs)
+            if purged_briefs:
+                self._logger.info(
+                    "Deleted orphaned or terminal task working briefs. event=team_working_briefs_purged count=%s",
+                    purged_briefs,
+                )
 
     async def handle(self, verified: VerifiedFrame) -> dict[str, Any]:
         return await asyncio.to_thread(self.answer, verified)

@@ -364,7 +364,10 @@ _COMPLETION_MARKERS = (
     "already done",
     "closed out",
 )
-_CONSTRAINT_MARKERS = ("must", "should", "need to", "required", "never", "do not", "don't", "limit", "cap")
+_CONSTRAINT_MARKER_RE = re.compile(
+    r"(?<![a-z0-9_-])(?:must|should|need\s+to|required|never|do\s+not|don't|limit|cap)(?![a-z0-9_-])",
+    re.IGNORECASE,
+)
 _TURN_INDEX_CITE_RE = re.compile(r"\bturn(?:_index)?\s*[:=#]?\s*(\d+)\b", re.IGNORECASE)
 _TASK_ID_CITE_RE = re.compile(r"\btask_id\s*[:=]\s*([A-Za-z0-9_.:-]+)", re.IGNORECASE)
 _ATTACHMENT_ID_CITE_RE = re.compile(r"\battachment_id\s*[:=]\s*([A-Za-z0-9_.:-]+)", re.IGNORECASE)
@@ -1313,7 +1316,7 @@ def merge_topic_states_heuristic(
 
         if request_text:
             topic.goals.append(_truncate(request_text, 240))
-            if any(marker in request_text.lower() for marker in _CONSTRAINT_MARKERS):
+            if _CONSTRAINT_MARKER_RE.search(request_text):
                 topic.constraints.append(_truncate(request_text, 240))
             if "?" in request_text and not answer_text:
                 topic.open_questions.append(_truncate(request_text, 240))

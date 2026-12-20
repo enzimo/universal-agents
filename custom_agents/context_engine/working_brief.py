@@ -3,19 +3,25 @@
 Maintains a compact (~300-600 token) topic-scoped working state brief per
 ``(lineage_key, owner_agent_id)`` combining:
 - Topic-keyed state from the latest context epoch and uncompacted post-epoch turns
-  (preserving the strict separation between store/LLM-verified evidence and
-  unconfirmed heuristic statements rendered as ``stated in turn N``).
+  (rendered strictly inside a content fence, preserving the separation between
+  store/LLM-verified evidence and unconfirmed heuristic statements rendered as
+  ``stated in turn N``).
 - Last-Write-Wins consolidated active ``<context_delta>`` overrides from ONLY the
-  current epoch when the turn holds a verified frozen Layer-2 snapshot.
+  current epoch's live reconciled deltas (never stored in ``task_working_briefs``
+  so deleted memories can never linger or reappear in later prompts).
 
 Design invariants:
 - Emitted only in trailing uncached Layer 4 (never mutating cached Layers 1-3).
-- Omitted on simple single-turn threads with no persisted brief, no prior turns,
-  single topic, and no active Layer-2 deltas.
+- Omitted on simple single-turn threads with no persisted topic state, no prior
+  turns, single topic, and no active Layer-2 deltas.
+- Runtime override lines are kept strictly separate from conversation-derived
+  working notes, and all conversation-derived text is fenced with
+  ``render_fenced_message_content``.
 - Owner- and conversation-bound: persisted briefs are never reused across people,
-  teams, or conversations, and stale pre-rebake overrides are never carried forward.
+  teams, or conversations, and memory/override text is never stored in SQL rows.
 - Ephemeral task state only: survives waits, pauses, and restarts, is cleaned up
-  when tasks complete or expire, and never auto-promotes into ``coremem`` or ``usermem``.
+  on finalization, archival, and orphan sweeps, and never auto-promotes into
+  ``coremem`` or ``usermem``.
 """
 
 from __future__ import annotations
@@ -33,18 +39,24 @@ from custom_agents.context_engine.layer2_snapshot import (
 from custom_agents.context_engine.topic_state import (
     DEFAULT_TOPIC_KEY,
     StructuredTopicCheckpoint,
+    TopicState,
     coerce_topic_checkpoint,
     extract_evidence_claims,
     merge_topic_states_heuristic,
 )
 from custom_agents.saved_output_retention import SavedOutputRetention
 from custom_agents.token_estimation import estimate_tokens
+from custom_agents.verified_sender import render_fenced_message_content
 
 _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_WORKING_BRIEF_MAX_TOKENS = 600
 _MAX_BULLETS_PER_GROUP = 5
 _MAX_LINE_CHARS = 180
+_KEY_ASSIGN_VALUE_RE = re.compile(
+    r"\b([a-z][a-z0-9_.-]{1,48})\s*(?:=|:|\bto\b)\s*([A-Za-z0-9$./:@_-]+)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -113,6 +125,129 @@ def _format_consolidated_delta_line(item: Mapping[str, Any]) -> str:
     return ""
 
 
+def _latest_decision_values_by_key(topic: TopicState) -> dict[str, str]:
+    latest: dict[str, str] = {}
+    for dec in topic.decisions:
+        key = str(dec.key or "").strip().lower()
+        if not key:
+            continue
+        raw_val = str(dec.value or "").strip()
+        if "=" in raw_val:
+            raw_val = raw_val.split("=", 1)[1].strip()
+        if raw_val:
+            latest[key] = raw_val.lower()
+    return latest
+
+
+def _assigns_superseded_decision(text: str, latest_by_key: Mapping[str, str]) -> bool:
+    if not text or not latest_by_key:
+        return False
+    for match in _KEY_ASSIGN_VALUE_RE.finditer(text):
+        key = match.group(1).strip().lower()
+        assigned_val = match.group(2).strip().rstrip(".,;!?)").lower()
+        current_val = latest_by_key.get(key)
+        if current_val is not None and assigned_val and assigned_val != current_val:
+            return True
+    return False
+
+
+def _build_fenced_topic_notes(
+    *,
+    checkpoint: StructuredTopicCheckpoint,
+    active_topic: str,
+    prefix_lines: Sequence[str],
+    budget: int,
+    estimate_tokens_fn: Callable[[str], int],
+) -> list[str]:
+    """Render conversation-derived topic notes strictly inside a content fence within ``budget``."""
+
+    topic = checkpoint.topics.get(active_topic)
+    if topic is None:
+        return []
+
+    note_lines: list[str] = []
+    seen_notes: set[str] = set()
+    latest_by_key = _latest_decision_values_by_key(topic)
+
+    def _assemble_with(candidate_notes: Sequence[str]) -> str:
+        body = "\n".join(candidate_notes)
+        fenced = render_fenced_message_content(
+            body,
+            label="WORKING NOTES FROM EARLIER TURNS",
+            empty_placeholder="",
+        )
+        return "\n".join([*prefix_lines, fenced])
+
+    def _try_add_lines(candidate_lines: Sequence[str]) -> bool:
+        if not candidate_lines:
+            return False
+        trial_notes = [*note_lines, *candidate_lines]
+        if estimate_tokens_fn(_assemble_with(trial_notes)) <= budget:
+            note_lines.extend(candidate_lines)
+            return True
+        return False
+
+    def _append_group(
+        heading: str,
+        items: Sequence[str],
+        *,
+        limit: int = _MAX_BULLETS_PER_GROUP,
+        filter_superseded: bool = False,
+    ) -> None:
+        cleaned_items: list[str] = []
+        for item in items:
+            truncated = _truncate_line(item)
+            if not truncated:
+                continue
+            if filter_superseded and _assigns_superseded_decision(truncated, latest_by_key):
+                continue
+            dedup_key = truncated.lower()
+            if dedup_key in seen_notes:
+                continue
+            cleaned_items.append(truncated)
+            if len(cleaned_items) >= limit:
+                break
+        if not cleaned_items:
+            return
+        first_bullet = f"- {cleaned_items[0]}"
+        if not _try_add_lines([heading, first_bullet]):
+            return
+        seen_notes.add(cleaned_items[0].lower())
+        for text_item in cleaned_items[1:]:
+            if not _try_add_lines([f"- {text_item}"]):
+                break
+            seen_notes.add(text_item.lower())
+
+    verified, unverified = extract_evidence_claims(checkpoint, topic_key=active_topic)
+    _append_group("Verified decisions & outputs:", verified)
+    _append_group("Cancelled / superseded:", topic.cancelled_items)
+    _append_group("Active assumptions:", topic.active_assumptions)
+    if topic.next_step_intent:
+        next_step = _truncate_line(topic.next_step_intent)
+        if next_step and next_step.lower() not in seen_notes:
+            if _try_add_lines([f"Next step: {next_step}"]):
+                seen_notes.add(next_step.lower())
+    if topic.current_state:
+        curr_state = _truncate_line(topic.current_state)
+        if curr_state and curr_state.lower() not in seen_notes:
+            if _try_add_lines([f"Current state: {curr_state}"]):
+                seen_notes.add(curr_state.lower())
+    _append_group("Stated in earlier turns (unconfirmed):", unverified)
+    _append_group("Constraints:", topic.constraints, limit=3, filter_superseded=True)
+    _append_group("Goals:", topic.goals, limit=3, filter_superseded=True)
+    _append_group("Pending asks:", topic.pending_user_asks, limit=3, filter_superseded=True)
+    _append_group("Open questions:", topic.open_questions, limit=3)
+
+    if not note_lines:
+        return []
+    fenced = render_fenced_message_content(
+        "\n".join(note_lines),
+        label="WORKING NOTES FROM EARLIER TURNS",
+        empty_placeholder="",
+    )
+    return [fenced]
+
+
 def render_working_brief_markdown(
     *,
     checkpoint: StructuredTopicCheckpoint,
@@ -122,10 +257,13 @@ def render_working_brief_markdown(
     max_tokens: int = DEFAULT_WORKING_BRIEF_MAX_TOKENS,
     estimate_tokens_fn: Callable[[str], int] = estimate_tokens,
 ) -> tuple[str, int]:
-    """Render a compact, token-bounded Layer-4 working brief for ``active_topic``."""
+    """Render a compact, token-bounded Layer-4 working brief for ``active_topic``.
+
+    Runtime-generated active context overrides appear in their own top section;
+    all conversation-derived working notes are enclosed in a content fence.
+    """
 
     budget = max(80, int(max_tokens or DEFAULT_WORKING_BRIEF_MAX_TOKENS))
-    topic = checkpoint.topics.get(active_topic)
     sibling_topics = [
         key for key in checkpoint.topics.keys() if key != active_topic and key != DEFAULT_TOPIC_KEY
     ]
@@ -143,21 +281,7 @@ def render_working_brief_markdown(
             return True
         return False
 
-    def _append_group(heading: str, items: Sequence[str], *, limit: int = _MAX_BULLETS_PER_GROUP) -> None:
-        cleaned_items = [
-            f"- {_truncate_line(item)}"
-            for item in items[:limit]
-            if str(item or "").strip()
-        ]
-        if not cleaned_items:
-            return
-        if not _try_append([heading, cleaned_items[0]]):
-            return
-        for bullet in cleaned_items[1:]:
-            if not _try_append([bullet]):
-                break
-
-    # 1. Consolidated active <context_delta> overrides from the current epoch only.
+    # 1. Runtime-generated consolidated active <context_delta> overrides from the current epoch only.
     if consolidated_deltas:
         delta_lines = [
             formatted
@@ -171,26 +295,15 @@ def render_working_brief_markdown(
                     if not _try_append([bullet]):
                         break
 
-    if topic is not None:
-        verified, unverified = extract_evidence_claims(checkpoint, topic_key=active_topic)
-        # 2. Store/LLM-verified decisions and artifacts.
-        _append_group("Verified decisions & outputs:", verified)
-        # 3. Cancelled items so dropped work is not resurrected.
-        _append_group("Cancelled / superseded:", topic.cancelled_items)
-        # 4. Active assumptions (already pruned of resolved assumptions).
-        _append_group("Active assumptions:", topic.active_assumptions)
-        # 5. Next-step intent and current state.
-        if topic.next_step_intent:
-            _try_append([f"Next step: {_truncate_line(topic.next_step_intent)}"])
-        if topic.current_state:
-            _try_append([f"Current state: {_truncate_line(topic.current_state)}"])
-        # 6. Heuristic prose statements explicitly marked unconfirmed.
-        _append_group("Stated in earlier turns (unconfirmed):", unverified)
-        # 7. Constraints, goals, pending asks, open questions.
-        _append_group("Constraints:", topic.constraints, limit=3)
-        _append_group("Goals:", topic.goals, limit=3)
-        _append_group("Pending asks:", topic.pending_user_asks, limit=3)
-        _append_group("Open questions:", topic.open_questions, limit=3)
+    # 2. Conversation-derived working notes strictly fenced as untrusted earlier-turn notes.
+    fenced_notes = _build_fenced_topic_notes(
+        checkpoint=checkpoint,
+        active_topic=active_topic,
+        prefix_lines=lines,
+        budget=budget,
+        estimate_tokens_fn=estimate_tokens_fn,
+    )
+    lines.extend(fenced_notes)
 
     if len(lines) == 1:
         return "", 0
@@ -252,6 +365,27 @@ class WorkingBriefManager:
             return None
         return dict(row)
 
+    def _delete_stale_persisted_brief(
+        self,
+        *,
+        store: Any,
+        lineage_key: str,
+        owner_agent_id: str,
+    ) -> None:
+        deleter = getattr(store, "delete_working_brief", None)
+        if not callable(deleter) or not lineage_key or not owner_agent_id:
+            return
+        try:
+            deleter(lineage_key=lineage_key, owner_agent_id=owner_agent_id)
+        except Exception as exc:
+            self.logger.warning(
+                "Failed to delete empty persisted working brief. event=working_brief_delete_failed "
+                "lineage_key=%s owner_agent_id=%s error=%s",
+                lineage_key,
+                owner_agent_id,
+                exc,
+            )
+
     def build_and_persist(
         self,
         *,
@@ -271,9 +405,11 @@ class WorkingBriefManager:
         base_snapshot_sha256: Optional[str] = None,
         delta_rev: int = 0,
         saved_outputs: Optional[SavedOutputRetention] = None,
+        max_tokens: Optional[int] = None,
     ) -> WorkingBriefResult:
-        """Build a bounded Layer-4 brief when gated on, and persist it for wait/restart survival."""
+        """Build a bounded Layer-4 brief when gated on, persisting topic state only (never memory overrides)."""
 
+        effective_max_tokens = max(80, int(max_tokens or self.max_tokens))
         persisted_row = self._load_owned_persisted_brief(
             store=store,
             lineage_key=lineage_key,
@@ -284,7 +420,7 @@ class WorkingBriefManager:
         )
 
         # Seed topic checkpoint from latest epoch's topic_states_json; fall back to same-epoch
-        # persisted brief state so in-flight working state survives waits and restarts.
+        # persisted checkpoint state so in-flight topic state survives waits and restarts.
         epoch_topic_seed = (
             latest_epoch.get("topic_states_json")
             if isinstance(latest_epoch, Mapping) and isinstance(latest_epoch.get("topic_states_json"), Mapping)
@@ -321,45 +457,58 @@ class WorkingBriefManager:
         )
 
         should_emit = bool(
-            persisted_row is not None
+            persisted_seed is not None
             or len(post_epoch_turns) >= 1
             or epoch_has_compacted_context
             or len(checkpoint.topics) >= 2
             or bool(consolidated_deltas)
         )
         if not should_emit:
+            if persisted_row is not None:
+                self._delete_stale_persisted_brief(
+                    store=store,
+                    lineage_key=lineage_key,
+                    owner_agent_id=owner_agent_id,
+                )
             return WorkingBriefResult(emitted=False)
 
         active_topic = _select_active_topic(checkpoint, current_request_text=current_request_text)
+        # Render the live prompt markdown (with current-epoch live deltas) AND the persisted topic-only
+        # markdown (strictly without memory/override text so deleted memories can never persist in SQL).
         markdown, est_tokens = render_working_brief_markdown(
             checkpoint=checkpoint,
             active_topic=active_topic,
             consolidated_deltas=consolidated_deltas,
             delta_rev=delta_rev,
-            max_tokens=self.max_tokens,
+            max_tokens=effective_max_tokens,
             estimate_tokens_fn=self.estimate_tokens,
         )
-        if not markdown and persisted_row is not None:
-            # Preserve an existing persisted brief across waits/restarts even if no new turns arrived.
-            persisted_md = neutralize_context_delta_tags(str(persisted_row.get("brief_markdown") or "").strip())
-            if persisted_md:
-                markdown = persisted_md
-                est_tokens = self.estimate_tokens(markdown)
-                active_topic = str(persisted_row.get("active_topic") or active_topic or DEFAULT_TOPIC_KEY)
         if not markdown:
+            if persisted_row is not None:
+                self._delete_stale_persisted_brief(
+                    store=store,
+                    lineage_key=lineage_key,
+                    owner_agent_id=owner_agent_id,
+                )
             return WorkingBriefResult(emitted=False)
 
-        brief_json = {
+        topic_only_markdown, topic_only_tokens = render_working_brief_markdown(
+            checkpoint=checkpoint,
+            active_topic=active_topic,
+            consolidated_deltas=(),
+            delta_rev=0,
+            max_tokens=effective_max_tokens,
+            estimate_tokens_fn=self.estimate_tokens,
+        )
+        persisted_brief_json = {
             "schema_version": 1,
             "active_topic": active_topic,
             "checkpoint": checkpoint.model_dump(mode="json"),
-            "consolidated_deltas": consolidated_deltas,
-            "delta_rev": max(0, int(delta_rev)),
         }
 
         persisted = False
         upserter = getattr(store, "upsert_working_brief", None)
-        if callable(upserter) and lineage_key and owner_agent_id:
+        if callable(upserter) and lineage_key and owner_agent_id and topic_only_markdown:
             try:
                 upserter(
                     lineage_key=lineage_key,
@@ -372,10 +521,10 @@ class WorkingBriefManager:
                     context_epoch_id=_norm_opt_str(context_epoch_id),
                     base_snapshot_sha256=_norm_opt_str(base_snapshot_sha256),
                     active_topic=active_topic,
-                    brief_json=brief_json,
-                    brief_markdown=markdown,
+                    brief_json=persisted_brief_json,
+                    brief_markdown=topic_only_markdown,
                     delta_rev=max(0, int(delta_rev)),
-                    estimated_tokens=est_tokens,
+                    estimated_tokens=topic_only_tokens,
                 )
                 persisted = True
             except Exception as exc:
@@ -386,14 +535,20 @@ class WorkingBriefManager:
                     owner_agent_id,
                     exc,
                 )
+        elif not topic_only_markdown and persisted_row is not None:
+            self._delete_stale_persisted_brief(
+                store=store,
+                lineage_key=lineage_key,
+                owner_agent_id=owner_agent_id,
+            )
 
         return WorkingBriefResult(
             emitted=True,
             persisted=persisted,
-            reused_persisted=persisted_row is not None,
+            reused_persisted=persisted_seed is not None,
             active_topic=active_topic,
             markdown=markdown,
-            brief_json=brief_json,
+            brief_json=persisted_brief_json,
             estimated_tokens=est_tokens,
             consolidated_delta_count=len(consolidated_deltas),
         )

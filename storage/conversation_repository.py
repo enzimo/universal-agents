@@ -4153,6 +4153,17 @@ def clear_stored_layer2_snapshots_in_tx(
         """,
         (reason, now_ts, *params),
     )
+    if table_exists(conn, dialect, "task_working_briefs"):
+        conn.execute(
+            f"""
+            UPDATE task_working_briefs
+            SET base_snapshot_sha256 = NULL,
+                delta_rev = 0,
+                updated_at = {bind}
+            WHERE {where_sql}
+            """,
+            (now_ts, *params),
+        )
     return int(getattr(cur, "rowcount", 0) or 0)
 
 

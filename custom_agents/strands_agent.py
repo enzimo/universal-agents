@@ -208,6 +208,7 @@ from custom_agents.agent_host import (
 )
 from custom_agents.agent_requests import process_host
 from custom_agents.conversation_store import ConversationStore
+from storage.task_manager_ports import add_task_archive_callback
 from custom_agents.context_engine import (
     ContextEngineAdapters,
     DefaultContextEngine,
@@ -1312,6 +1313,7 @@ class UniversalAgent(BaseModel):
             logger=self.logger,
             storage_settings=shared_storage_settings,
         )
+        self._install_working_brief_cleanup_hooks()
         self.stores.memory_review_store = MemoryReviewStore(
             db_path=self.task_manager.db_path,
             logger=self.logger,
@@ -1429,6 +1431,50 @@ class UniversalAgent(BaseModel):
 
         # Create the internal Strands Agent
         self.create_strands_agent()
+
+    def _install_working_brief_cleanup_hooks(self) -> None:
+        """Delete ephemeral task working briefs on task archival and sweep orphaned briefs at lead startup."""
+
+        conversation_store = self.stores.conversation_store
+        if conversation_store is None:
+            return
+
+        def _delete_on_archive(task_id: str, _status_label: str) -> None:
+            deleter = getattr(conversation_store, "delete_working_briefs_for_task", None)
+            if not callable(deleter) or not task_id:
+                return
+            try:
+                deleter(task_id)
+            except Exception as exc:
+                self.logger.warning(
+                    "[%s] Failed to delete working brief on task archive. "
+                    "event=working_brief_archive_cleanup_failed task_id=%s error=%s",
+                    self.id,
+                    task_id,
+                    exc,
+                )
+
+        add_task_archive_callback(self.task_manager, _delete_on_archive)
+
+        if self.is_team_lead:
+            purger = getattr(conversation_store, "purge_terminal_or_orphaned_working_briefs", None)
+            if callable(purger):
+                try:
+                    purged = purger()
+                    if purged:
+                        self.logger.info(
+                            "[%s] Purged terminal or orphaned task working briefs at startup. "
+                            "event=startup_working_briefs_purged count=%s",
+                            self.id,
+                            purged,
+                        )
+                except Exception as exc:
+                    self.logger.warning(
+                        "[%s] Failed to purge orphaned working briefs at startup. "
+                        "event=startup_working_briefs_purge_failed error=%s",
+                        self.id,
+                        exc,
+                    )
 
     def _bind_task_manager_authority_verifier(self) -> None:
         """Pass the active agent host's verifier explicitly into TaskManager's runtime repository (C14)."""

@@ -2050,3 +2050,387 @@ def test_active_working_brief_gating_consolidation_survival_cleanup_and_owner_is
         named_agent_type="TeamArchitect",
     )
     assert store.get_working_brief(lineage_key="task_context_1", owner_agent_id="lead_1") is None
+
+
+@pytest.mark.parametrize("bank", ["coremem", "usermem"])
+@pytest.mark.parametrize("with_earlier_turns", [False, True])
+def test_deleted_coremem_and_usermem_never_persist_in_working_brief_or_reappear_in_prompts(
+    tmp_path: Path,
+    bank: str,
+    with_earlier_turns: bool,
+) -> None:
+    """Deleting a coremem or usermem fact never leaves memory text in task_working_briefs or later prompts."""
+    from custom_agents.conversation_store import ConversationStore
+    from storage.config import resolve_storage_settings
+    from storage.pinned_memory_changes import MemoryWriter
+    from storage.pinned_memory_repository import create_pinned_memory_repository
+
+    db_path = tmp_path / f"del_brief_{bank}_{with_earlier_turns}.db"
+    settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(db_path)}},
+        base_dir=str(tmp_path),
+    )
+    store = ConversationStore(
+        db_path=str(db_path),
+        artifacts_dir=tmp_path / "artifacts",
+        storage_settings=settings,
+    )
+    mem_repo = create_pinned_memory_repository(settings)
+    writer = MemoryWriter.system("team_1")
+    conv_id = f"conv_del_{bank}_{with_earlier_turns}"
+    store.ensure_thread(
+        conversation_id=conv_id,
+        team_id="team_1",
+        owner_canonical_user_id="usr_1",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        owner_named_agent_type="TeamArchitect",
+        requester_name="Alice",
+        requester_id="usr_1",
+        root_task_id="task_context_1",
+    )
+    if with_earlier_turns:
+        store.append_turn(
+            conversation_id=conv_id,
+            task_id="t_prev",
+            followup_to_task_id=None,
+            owner_agent_id="lead_1",
+            requester_name="Alice",
+            requester_id="usr_1",
+            correlation_id="cp1",
+            problem_text="Topic: billing\nCheck batch config.",
+            task_status="completed",
+        )
+        store.update_turn_completion(
+            task_id="t_prev",
+            task_status="completed",
+            final_answer_text="Checked billing config.",
+            turn_summary_text="Checked billing config.",
+        )
+
+    class _BankMemMgr:
+        def __init__(self) -> None:
+            self.pinned_memory_repository = mem_repo
+
+        def hydrate(self, _request):
+            return []
+
+    engine = DefaultContextEngine(
+        agent_id="lead_1",
+        named_agent_type="TeamArchitect",
+        team_id="team_1",
+        logger=logging.getLogger("test.del_brief"),
+        task_manager=_TaskManager(),
+        conversation_store=store,
+        conversation_compactor=_ConversationCompactor(),
+        memory_plugin_manager=_BankMemMgr(),
+        system_prompt="System prompt text",
+        context_window_tokens=16_000,
+        reserved_output_tokens=1_000,
+        model=_CountingModel(),
+        adapters=ContextEngineAdapters(
+            build_request_time_context=lambda _m: "Request Time Context:\n- 2026-12-19T10:00:00Z",
+            build_request_conversation_context=lambda _m, _t: "",
+            build_team_routing_prompt_context=lambda: "Team Routing Context:\n- engineer",
+            verified_person_of=lambda _m: "usr_1",
+        ),
+    )
+    meta = MessageMeta(from_agent_name="Alice", conversation_id=conv_id, msg_correlation_id="c1")
+    req = _request(
+        incoming_content=Task(
+            task_id="task_context_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Continue billing check.",
+        ),
+        incoming_header=MessageHeader(from_agent_id="gateway", agent_signature=""),
+        incoming_meta=meta,
+        incoming_message_json="{}",
+    )
+
+    # 1. Initial assemble freezes Layer 2.
+    a1 = engine.assemble(req)
+    assert a1.layer2_snapshot_sha256
+
+    # 2. Add secret fact and assemble: live prompt gets delta + override summary, but stored brief row NEVER stores the secret.
+    secret = "SECRET pin 4321."
+    if bank == "coremem":
+        created = mem_repo.create_coremem(team_id="team_1", fact_text=secret, capacity=50, writer=writer)
+    else:
+        created = mem_repo.create_usermem(canonical_user_id="usr_1", fact_text=secret, capacity=50, writer=writer)
+    a2 = engine.assemble(req)
+    assert secret in a2.layer2_deltas_text
+    assert secret in a2.working_brief_text
+    stored_before_delete = store.get_working_brief(lineage_key="task_context_1", owner_agent_id="lead_1")
+    if stored_before_delete is not None:
+        assert secret not in json.dumps(stored_before_delete)
+
+    # 3. Delete the fact: stored brief row immediately has no secret and delta_rev=0.
+    if bank == "coremem":
+        mem_repo.delete_coremem(team_id="team_1", memory_id=created.fact.memory_id, writer=writer)
+    else:
+        mem_repo.delete_usermem(canonical_user_id="usr_1", memory_id=created.fact.memory_id, writer=writer)
+    stored_after_delete = store.get_working_brief(lineage_key="task_context_1", owner_agent_id="lead_1")
+    if stored_after_delete is not None:
+        assert secret not in json.dumps(stored_after_delete)
+        assert stored_after_delete["delta_rev"] == 0
+
+    # 4. Next two prompts must NEVER contain the deleted secret or stale override summary.
+    for turn_num in (3, 4):
+        assembled = engine.assemble(req)
+        assert secret not in assembled.prompt, f"Deleted {bank} leaked on turn {turn_num}"
+        assert secret not in assembled.working_brief_text, f"Deleted {bank} leaked in brief on turn {turn_num}"
+        assert "Active context overrides" not in assembled.working_brief_text
+        assert assembled.layer2_delta_rev == 0
+
+
+def test_assembly_near_context_limit_with_large_digests_unfinished_turns_and_full_brief_succeeds(
+    tmp_path: Path,
+) -> None:
+    """Turns near the context limit with 40 earlier turns, 9k-16k digests, 0 or 6 unfinished turns, and a full brief stay within budget."""
+    from custom_agents.conversation_store import ConversationStore
+
+    for unfinished_count in (0, 6):
+        store = ConversationStore(
+            db_path=str(tmp_path / f"near_limit_{unfinished_count}.db"),
+            artifacts_dir=tmp_path / f"artifacts_{unfinished_count}",
+        )
+        conv_id = f"conv_near_{unfinished_count}"
+        store.ensure_thread(
+            conversation_id=conv_id,
+            team_id="team_1",
+            owner_agent_id="lead_1",
+            owner_agent_name="Lead",
+            owner_named_agent_type="TeamArchitect",
+            requester_name="User",
+            requester_id="user_1",
+            root_task_id="t1",
+        )
+        for idx in range(1, 41):
+            tid = f"t{idx}"
+            store.append_turn(
+                conversation_id=conv_id,
+                task_id=tid,
+                followup_to_task_id=f"t{idx - 1}" if idx > 1 else None,
+                owner_agent_id="lead_1",
+                requester_name="User",
+                requester_id="user_1",
+                correlation_id=f"c{idx}",
+                problem_text=f"Topic: svc-{idx % 3}\nSet batch_size_{idx} = {idx}. " + ("x" * 180),
+                task_status="completed",
+            )
+            store.update_turn_completion(
+                task_id=tid,
+                task_status="completed",
+                final_answer_text=f"Applied batch_size_{idx} = {idx}. " + ("y" * 180),
+                turn_summary_text=f"Turn {idx} completed.",
+                context_summary_text=f"Active assumptions:\n- Assume batch_size_{idx} holds.\nNext-step intent:\n- Verify step {idx}.",
+            )
+        for u_idx in range(1, unfinished_count + 1):
+            store.append_turn(
+                conversation_id=conv_id,
+                task_id=f"u_{u_idx}",
+                followup_to_task_id="t40",
+                owner_agent_id="lead_1",
+                requester_name="User",
+                requester_id="user_1",
+                correlation_id=f"cu_{u_idx}",
+                problem_text=f"In-flight work item {u_idx}: " + ("z" * 150),
+                task_status="in_progress",
+            )
+
+        team_view_box = {"text": ""}
+        engine = DefaultContextEngine(
+            agent_id="lead_1",
+            named_agent_type="TeamArchitect",
+            team_id="team_1",
+            logger=logging.getLogger("test.near_limit"),
+            task_manager=_TaskManager(),
+            conversation_store=store,
+            conversation_compactor=_ConversationCompactor(),
+            system_prompt="System prompt text",
+            context_window_tokens=8_000,
+            reserved_output_tokens=0,
+            model=_CountingModel(),
+            adapters=ContextEngineAdapters(
+                build_request_time_context=lambda _m: "Request Time Context:\n- 2026-12-19T10:00:00Z",
+                build_request_conversation_context=lambda _m, _t: "",
+                build_team_routing_prompt_context=lambda: "Team Routing Context:\n- engineer",
+                build_team_view_context=lambda _m: team_view_box["text"],
+                verified_person_of=lambda _m: None,
+            ),
+        )
+        for digest_chars in (9_000, 10_500, 12_000, 14_000, 16_000):
+            team_view_box["text"] = "Team View:\n" + ("w" * digest_chars)
+            assembly = engine.assemble(
+                _request(
+                    incoming_content=Task(
+                        task_id="task_context_1",
+                        task_type=MessageMetaType.REQUEST,
+                        problem_statement="Proceed with next check.",
+                    ),
+                    incoming_header=MessageHeader(from_agent_id="gateway", agent_signature=""),
+                    incoming_meta=MessageMeta(conversation_id=conv_id, msg_correlation_id="c_go"),
+                    incoming_message_json="{}",
+                )
+            )
+            assert assembly.estimated_tokens <= 8_000, (
+                f"Exceeded hard limit for unfinished={unfinished_count}, digest={digest_chars}: {assembly.estimated_tokens}"
+            )
+            assert assembly.working_brief_text
+
+
+def test_working_brief_drops_replaced_values_and_never_repeats_same_sentence_under_two_headings() -> None:
+    """Replaced parameter values do not appear in Constraints/Goals, identifier 'retry_limit' does not match 'limit', and sentences are not duplicated across headings."""
+    from custom_agents.context_engine.topic_state import merge_topic_states_heuristic
+    from custom_agents.context_engine.working_brief import render_working_brief_markdown
+
+    turns = [
+        {
+            "turn_index": 1,
+            "task_id": "t1",
+            "problem_text": "Topic: billing\nSet retry_limit = 5.",
+            "final_answer_text": "Done.",
+            "context_summary_text": "",
+            "tool_artifact_manifest": [],
+        },
+        {
+            "turn_index": 2,
+            "task_id": "t2",
+            "problem_text": "Topic: billing\nCancel nightly-export. Set retry_limit = 7. We must keep latency below 200ms.",
+            "final_answer_text": "Done.",
+            "context_summary_text": "",
+            "tool_artifact_manifest": [],
+        },
+    ]
+    cp, _ = merge_topic_states_heuristic(None, turns)
+    # 'retry_limit' must not trigger the 'limit' constraint marker.
+    assert not any("retry_limit = 5" in c for c in cp.topics["billing"].constraints)
+    brief_md, _ = render_working_brief_markdown(checkpoint=cp, active_topic="billing")
+    assert "retry_limit = 5" not in brief_md
+    assert "retry_limit = 7" in brief_md
+    # The sentence with 'must keep latency below 200ms' appears at most once (never under both Constraints and Goals).
+    assert brief_md.count("must keep latency below 200ms") == 1
+
+
+@pytest.mark.asyncio
+async def test_working_brief_cleanup_on_failed_finalization_task_archive_and_startup_or_periodic_sweep(
+    tmp_path: Path,
+) -> None:
+    """Working briefs are deleted even if finalization raises, when a task is archived, at lead startup, and on periodic sweep."""
+    from datetime import datetime, timezone
+    from custom_agents.conversation_runtime import _finalize_conversation_turn
+    from custom_agents.conversation_store import ConversationStore
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.task_manager import TaskManager
+    from storage.task_manager_ports import run_task_archive_callbacks
+    from team_services.topics import TopicOperations
+
+    db_path = str(tmp_path / "brief_cleanup.db")
+    store = ConversationStore(db_path=db_path, artifacts_dir=tmp_path / "artifacts")
+    tm = TaskManager(db_path=db_path)
+
+    def _seed_brief(tid: str, conv: str) -> None:
+        store.ensure_thread(
+            conversation_id=conv,
+            team_id="team_1",
+            owner_canonical_user_id="usr_1",
+            owner_agent_id="lead_1",
+            owner_agent_name="Lead",
+            owner_named_agent_type="TeamArchitect",
+            requester_name="Alice",
+            requester_id="usr_1",
+            root_task_id=tid,
+        )
+        store.upsert_working_brief(
+            lineage_key=tid,
+            owner_agent_id="lead_1",
+            task_id=tid,
+            root_task_id=tid,
+            conversation_id=conv,
+            team_id="team_1",
+            owner_canonical_user_id="usr_1",
+            context_epoch_id=None,
+            base_snapshot_sha256=None,
+            active_topic="general",
+            brief_json={"schema_version": 1, "active_topic": "general", "checkpoint": {}},
+            brief_markdown="Working notes.",
+        )
+
+    # 1. Finalization raises inside summary_generator -> finally still deletes the terminal task's brief.
+    _seed_brief("t_fail_fin", "conv_cf1")
+
+    class _ExplodingSummaryGen:
+        def summarize_turn(self, _req):
+            raise RuntimeError("summary generator boom")
+
+    with pytest.raises(RuntimeError, match="summary generator boom"):
+        _finalize_conversation_turn(
+            conversation_store=store,
+            conversation_compactor=None,
+            conversation_artifact_offloader=None,
+            strands_messages=[],
+            task_manager=tm,
+            task_info=TaskInfo(
+                Task(task_id="t_fail_fin", task_type=MessageMetaType.REQUEST, problem_statement="Work."),
+                MessageHeader(from_agent_id="gateway"),
+                MessageMeta(conversation_id="conv_cf1"),
+                owner_person_id="usr_1",
+            ),
+            task_status="completed",
+            logger=logging.getLogger("test.cf1"),
+            agent_id="lead_1",
+            team_id="team_1",
+            named_agent_type="TeamArchitect",
+            summary_generator=_ExplodingSummaryGen(),
+        )
+    assert store.get_working_brief(lineage_key="t_fail_fin", owner_agent_id="lead_1") is None
+
+    # 2. Task archive callback + TeamLead startup sweep clean up surviving briefs after crashes/restarts.
+    _seed_brief("t_arch", "conv_cf2")
+    _seed_brief("t_orphan_done", "conv_cf3")
+    store.append_turn(
+        conversation_id="conv_cf3",
+        task_id="t_orphan_done",
+        followup_to_task_id=None,
+        owner_agent_id="lead_1",
+        requester_name="Alice",
+        requester_id="usr_1",
+        correlation_id="c_orph",
+        problem_text="Done before crash.",
+        task_status="completed",
+    )
+    fake_lead = SimpleNamespace(
+        id="lead_1",
+        is_team_lead=True,
+        task_manager=tm,
+        stores=SimpleNamespace(conversation_store=store),
+        logger=logging.getLogger("test.cf_hooks"),
+    )
+    UniversalAgent._install_working_brief_cleanup_hooks(fake_lead)
+    # Startup sweep removes the finished task's lingering brief immediately.
+    assert store.get_working_brief(lineage_key="t_orphan_done", owner_agent_id="lead_1") is None
+    # Archive callback removes t_arch's brief when t_arch is archived.
+    run_task_archive_callbacks(tm, "t_arch", "completed")
+    assert store.get_working_brief(lineage_key="t_arch", owner_agent_id="lead_1") is None
+
+    # 3. Periodic TopicOperations.purge_outcomes sweep removes orphaned briefs as well.
+    _seed_brief("t_periodic_orphan", "conv_cf4")
+    store.append_turn(
+        conversation_id="conv_cf4",
+        task_id="t_periodic_orphan",
+        followup_to_task_id=None,
+        owner_agent_id="lead_1",
+        requester_name="Alice",
+        requester_id="usr_1",
+        correlation_id="c_per",
+        problem_text="Finished earlier.",
+        task_status="completed",
+    )
+    ops = TopicOperations(
+        conversations=store._repository,
+        people=SimpleNamespace(team_id="team_1"),
+        clock=lambda: datetime.now(timezone.utc),
+        logger=logging.getLogger("test.cf_periodic"),
+    )
+    await ops.purge_outcomes()
+    assert store.get_working_brief(lineage_key="t_periodic_orphan", owner_agent_id="lead_1") is None

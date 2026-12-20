@@ -532,7 +532,12 @@ class DefaultContextEngine:
         elif incoming_task is not None:
             post_epoch_terminal_turns: list[dict[str, Any]] = []
             if is_top_level_conversation and conversation_id:
-                stable_history_budget = self._stable_history_budget(sections=sections)
+                brief_budget, notice_reserve = self._post_history_reserves()
+                post_history_reserve = brief_budget + notice_reserve
+                stable_history_budget = self._stable_history_budget(
+                    sections=sections,
+                    post_history_reserve=post_history_reserve,
+                )
                 available_thread_tokens = self._available_thread_tokens(
                     sections=sections,
                     incoming_message_summary=incoming_message_context,
@@ -555,6 +560,7 @@ class DefaultContextEngine:
                         current_request_context,
                         provider_prompt_suffix,
                     ],
+                    extra_reserved_tokens=post_history_reserve,
                 )
                 projected = self.history_projector.project(
                     store=self.conversation_store,
@@ -625,9 +631,21 @@ class DefaultContextEngine:
                     base_snapshot_sha256=layer2_snapshot_sha256,
                     delta_rev=layer2_delta_rev,
                     saved_outputs=getattr(getattr(self.history_projector, "config", None), "saved_outputs", None),
+                    max_tokens=brief_budget,
                 )
                 if brief_result.emitted and brief_result.markdown:
-                    working_brief_text = brief_result.markdown
+                    # On severely constrained windows (no thread headroom left and near hard_limit),
+                    # omit non-delta working briefs so the preflight budget warning still fits.
+                    hard_cap = self._hard_limit_tokens()
+                    if (
+                        hard_cap is not None
+                        and available_thread_tokens == 0
+                        and brief_result.consolidated_delta_count == 0
+                        and hard_cap < 1000
+                    ):
+                        working_brief_text = ""
+                    else:
+                        working_brief_text = brief_result.markdown
 
             self._append_prompt_section(
                 sections,
@@ -1112,14 +1130,30 @@ class DefaultContextEngine:
             model=self.model,
         )
 
-    def _stable_history_budget(self, *, sections: list[ContextSection]) -> int | None:
-        """Fixed Layer-3 history budget derived from hard_limit so variable Layer-5 sections never oscillate history."""
+    def _post_history_reserves(self) -> tuple[int, int]:
+        """Return (working_brief_budget, notices_and_warning_reserve) reserved ahead of history projection."""
+        hard_limit = self._hard_limit_tokens()
+        if not hard_limit:
+            return DEFAULT_WORKING_BRIEF_MAX_TOKENS, 450
+        soft_limit = max(1, int(hard_limit * self.soft_context_ratio))
+        brief_budget = min(DEFAULT_WORKING_BRIEF_MAX_TOKENS, max(120, int(soft_limit * 0.15)))
+        notice_reserve = min(550, max(80, int(soft_limit * 0.10)))
+        return brief_budget, notice_reserve
+
+    def _stable_history_budget(
+        self,
+        *,
+        sections: list[ContextSection],
+        post_history_reserve: int = 0,
+    ) -> int | None:
+        """Fixed Layer-3 history budget derived below soft_limit so variable Layer-5 sections never oscillate history."""
         hard_limit = self._hard_limit_tokens()
         if not hard_limit:
             return None
+        soft_limit = max(1, int(hard_limit * self.soft_context_ratio))
         fixed_prefix_tokens = sum(section.estimated_tokens for section in sections)
-        fixed_dynamic_reserve = min(4096, max(256, int(hard_limit * 0.25)))
-        return max(0, hard_limit - fixed_prefix_tokens - fixed_dynamic_reserve)
+        fixed_dynamic_reserve = min(4096, max(256, int(soft_limit * 0.25)))
+        return max(0, soft_limit - fixed_prefix_tokens - max(0, int(post_history_reserve)) - fixed_dynamic_reserve)
 
     def _available_thread_tokens(
         self,
@@ -1127,6 +1161,7 @@ class DefaultContextEngine:
         sections: list[ContextSection],
         incoming_message_summary: str,
         pending_pinned_texts: list[str],
+        extra_reserved_tokens: int = 0,
     ) -> int | None:
         max_tokens = self._window()
         if not max_tokens:
@@ -1134,10 +1169,12 @@ class DefaultContextEngine:
         hard_limit = self._hard_limit_tokens()
         if not hard_limit:
             return None
+        soft_limit = max(1, int(hard_limit * self.soft_context_ratio))
         reserved = self.estimate_tokens(incoming_message_summary)
         reserved += sum(section.estimated_tokens for section in sections)
         reserved += sum(self.estimate_tokens(text) for text in pending_pinned_texts if text)
-        return max(0, hard_limit - reserved)
+        reserved += max(0, int(extra_reserved_tokens))
+        return max(0, soft_limit - reserved)
 
     def _conversation_attachments_context(self, request: ContextAssemblyRequest, degraded_sections: set[str]) -> str:
         """The list of earlier files the request's task may use (``conversation_attachments.inventory_text``).

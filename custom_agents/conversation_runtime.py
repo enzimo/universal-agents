@@ -687,81 +687,84 @@ def _finalize_conversation_turn(
     ):
         return None
 
-    final_answer_text = stringify_task_answer(task_info.task.answer)
-    if task_info.task.errors:
-        error_text = stringify_task_errors(task_info.task.errors)
-        if error_text:
-            final_answer_text = (
-                f"{final_answer_text}\n\nErrors:\n{error_text}".strip()
-                if final_answer_text
-                else f"Errors:\n{error_text}"
-            )
-    artifact_manifest = extract_conversation_tool_artifacts(
-        conversation_store=conversation_store,
-        conversation_artifact_offloader=conversation_artifact_offloader,
-        strands_messages=strands_messages,
-        task_info=task_info,
-        logger=logger,
-        agent_id=agent_id,
-    )
-    # Stop and failure cleanup must finish even when the model service is down.
-    # Use deterministic summaries here and defer optional compaction to a normal turn.
-    interrupted = task_status in {ProgressState.FAILED.value, ProgressState.CANCELLED.value}
-    generator = None if interrupted else summary_generator
-    if generator is None:
-        from custom_agents.conversation_summary import (
-            HeuristicConversationSummaryGenerator,
-        )
-
-        generator = HeuristicConversationSummaryGenerator()
-    from custom_agents.person_model_runtime import summaries_with_person_model
-
-    # LLM summaries of a person's conversation use their own model when they have one.
-    with summaries_with_person_model(task_info.meta):
-        summary_result = generator.summarize_turn(
-            TurnSummaryRequest(
-                task=task_info.task,
-                final_answer_text=final_answer_text,
-                artifact_manifest=artifact_manifest,
-            )
-        )
-    turn_summary = (
-        summary_result.legacy_turn_summary_text or summary_result.context_summary_text
-    )
-    execution_history_text = build_turn_execution_history(
-        task_manager, task_info.task.task_id
-    )
-    conversation_store.update_turn_completion(
-        task_id=task_info.task.task_id,
-        task_status=task_status,
-        final_answer_text=final_answer_text,
-        execution_history_text=execution_history_text,
-        turn_summary_text=turn_summary,
-        user_request_summary=summary_result.user_request_summary,
-        assistant_response_summary=summary_result.assistant_response_summary,
-        context_summary_text=summary_result.context_summary_text,
-        artifact_summary=summary_result.artifact_summary,
-        summary_generator=summary_result.summary_generator,
-        clarification_summary_text=None,
-        tool_artifact_manifest=artifact_manifest,
-    )
-    if task_status in {
+    is_terminal_status = task_status in {
         ProgressState.COMPLETED.value,
         ProgressState.FAILED.value,
         ProgressState.CANCELLED.value,
-    }:
-        delete_briefs = getattr(conversation_store, "delete_working_briefs_for_task", None)
-        if callable(delete_briefs):
-            try:
-                delete_briefs(task_info.task.task_id)
-            except Exception as exc:
-                logger.warning(
-                    "[%s] Failed to clean up working brief for terminal task %s. "
-                    "event=working_brief_cleanup_failed error=%s",
-                    agent_id,
-                    task_info.task.task_id,
-                    exc,
+    }
+    try:
+        final_answer_text = stringify_task_answer(task_info.task.answer)
+        if task_info.task.errors:
+            error_text = stringify_task_errors(task_info.task.errors)
+            if error_text:
+                final_answer_text = (
+                    f"{final_answer_text}\n\nErrors:\n{error_text}".strip()
+                    if final_answer_text
+                    else f"Errors:\n{error_text}"
                 )
+        artifact_manifest = extract_conversation_tool_artifacts(
+            conversation_store=conversation_store,
+            conversation_artifact_offloader=conversation_artifact_offloader,
+            strands_messages=strands_messages,
+            task_info=task_info,
+            logger=logger,
+            agent_id=agent_id,
+        )
+        # Stop and failure cleanup must finish even when the model service is down.
+        # Use deterministic summaries here and defer optional compaction to a normal turn.
+        interrupted = task_status in {ProgressState.FAILED.value, ProgressState.CANCELLED.value}
+        generator = None if interrupted else summary_generator
+        if generator is None:
+            from custom_agents.conversation_summary import (
+                HeuristicConversationSummaryGenerator,
+            )
+
+            generator = HeuristicConversationSummaryGenerator()
+        from custom_agents.person_model_runtime import summaries_with_person_model
+
+        # LLM summaries of a person's conversation use their own model when they have one.
+        with summaries_with_person_model(task_info.meta):
+            summary_result = generator.summarize_turn(
+                TurnSummaryRequest(
+                    task=task_info.task,
+                    final_answer_text=final_answer_text,
+                    artifact_manifest=artifact_manifest,
+                )
+            )
+        turn_summary = (
+            summary_result.legacy_turn_summary_text or summary_result.context_summary_text
+        )
+        execution_history_text = build_turn_execution_history(
+            task_manager, task_info.task.task_id
+        )
+        conversation_store.update_turn_completion(
+            task_id=task_info.task.task_id,
+            task_status=task_status,
+            final_answer_text=final_answer_text,
+            execution_history_text=execution_history_text,
+            turn_summary_text=turn_summary,
+            user_request_summary=summary_result.user_request_summary,
+            assistant_response_summary=summary_result.assistant_response_summary,
+            context_summary_text=summary_result.context_summary_text,
+            artifact_summary=summary_result.artifact_summary,
+            summary_generator=summary_result.summary_generator,
+            clarification_summary_text=None,
+            tool_artifact_manifest=artifact_manifest,
+        )
+    finally:
+        if is_terminal_status:
+            delete_briefs = getattr(conversation_store, "delete_working_briefs_for_task", None)
+            if callable(delete_briefs):
+                try:
+                    delete_briefs(task_info.task.task_id)
+                except Exception as exc:
+                    logger.warning(
+                        "[%s] Failed to clean up working brief for terminal task %s. "
+                        "event=working_brief_cleanup_failed error=%s",
+                        agent_id,
+                        task_info.task.task_id,
+                        exc,
+                    )
     review_turn = is_memory_review_turn(
         owner_named_agent_type=named_agent_type,
         delivery_mode=getattr(getattr(task_info.meta, "gateway_context", None), "delivery_mode", None),
