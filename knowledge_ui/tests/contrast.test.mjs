@@ -298,6 +298,166 @@ test("workspace.css accent controls and switch thumbs use semantic tokens withou
   }
 });
 
+test("workspace.css sets root color-scheme, Ask theme scrollbars, log wrapping, and AA/AAA Send button states (A1, A2, A4)", () => {
+  const cssText = fs.readFileSync(WORKSPACE_CSS_PATH, "utf8");
+  const blocks = parseRuleBlocks(cssText);
+
+  // A1 + C05: root color-scheme follows resolved data-color-mode without dead [data-color-mode="system"] CSS.
+  const lightRoot = findBlock(
+    blocks,
+    b => b.media === null && b.selector === ':root, :root[data-color-mode="light"]',
+    "workspace.css light root",
+  );
+  assert.equal(extractDeclarations(lightRoot.body)["color-scheme"], "light");
+
+  const darkRoot = findBlock(
+    blocks,
+    b => b.media === null && b.selector === ':root[data-color-mode="dark"]',
+    "workspace.css dark root",
+  );
+  assert.equal(extractDeclarations(darkRoot.body)["color-scheme"], "dark");
+  assert.equal(
+    blocks.some(b => b.selector.includes('data-color-mode="system"')),
+    false,
+    "C05: workspace.css must not include dead data-color-mode=\"system\" rules",
+  );
+
+  // A1: Ask scroll areas set standard thin theme-colored scrollbars plus WebKit fallbacks.
+  const expectedScrollAreas = [
+    ".kb-ask-log",
+    ".kb-ask-history",
+    ".kb-ask-history-list",
+    ".kb-ask-chips",
+    ".kb-ask-sent-preview",
+    ".kb-ask-input",
+    ".kb-ask-msg-html pre",
+    ".kb-ask-msg-html table",
+    ".kb-ask-msg-html [data-vl-component]",
+    '.kb-ask-msg-html [data-vl-component-error="true"]',
+  ];
+  const thinScrollBlock = findBlock(
+    blocks,
+    b => b.media === null && extractDeclarations(b.body)["scrollbar-width"] === "thin",
+    "Ask thin scrollbar rule",
+  );
+  const thinScrollDecls = extractDeclarations(thinScrollBlock.body);
+  assert.equal(thinScrollDecls["scrollbar-color"], "var(--kb-border-strong) transparent");
+  for (const area of expectedScrollAreas) {
+    assert.ok(
+      thinScrollBlock.selector.includes(area),
+      `Ask thin scrollbar rule must include ${area}`,
+    );
+  }
+  const webkitThumb = findBlock(
+    blocks,
+    b => b.media === null && b.selector.includes(".kb-ask-log::-webkit-scrollbar-thumb") && !b.selector.includes(":hover"),
+    "Ask ::-webkit-scrollbar-thumb",
+  );
+  assert.equal(extractDeclarations(webkitThumb.body).background, "var(--kb-border-strong)");
+  const webkitThumbHover = findBlock(
+    blocks,
+    b => b.media === null && b.selector.includes(".kb-ask-log::-webkit-scrollbar-thumb:hover"),
+    "Ask ::-webkit-scrollbar-thumb:hover",
+  );
+  assert.equal(extractDeclarations(webkitThumbHover.body).background, "var(--kb-ink-muted)");
+
+  // A2 + C01: Ask log wraps long words/links, tables/code/VL components scroll in their own box, and quick row has divider.
+  const logDecls = extractDeclarations(
+    findBlock(blocks, b => b.selector === ".kb-ask-log", ".kb-ask-log").body,
+  );
+  assert.equal(logDecls["overflow-y"], "auto");
+  assert.equal(logDecls["overflow-x"], "hidden");
+
+  const msgHtmlDecls = extractDeclarations(
+    findBlock(blocks, b => b.selector === ".kb-ask-msg-html", ".kb-ask-msg-html").body,
+  );
+  assert.equal(msgHtmlDecls["overflow-wrap"], "anywhere");
+
+  const preDecls = extractDeclarations(
+    findBlock(blocks, b => b.selector === ".kb-ask-msg-html pre", ".kb-ask-msg-html pre").body,
+  );
+  assert.equal(preDecls["overflow-x"], "auto");
+  assert.equal(preDecls["max-width"], "100%");
+
+  const tableDecls = extractDeclarations(
+    findBlock(blocks, b => b.selector === ".kb-ask-msg-html table", ".kb-ask-msg-html table").body,
+  );
+  assert.equal(tableDecls["overflow-x"], "auto");
+  assert.equal(tableDecls["max-width"], "100%");
+
+  const cellDecls = extractDeclarations(
+    findBlock(blocks, b => b.selector === ".kb-ask-msg-html th, .kb-ask-msg-html td", "Ask table cells").body,
+  );
+  assert.equal(cellDecls["overflow-wrap"], "normal");
+
+  const vlCompDecls = extractDeclarations(
+    findBlock(
+      blocks,
+      b => b.selector === '.kb-ask-msg-html [data-vl-component], .kb-ask-msg-html [data-vl-component-error="true"]',
+      "Ask visual-language component box",
+    ).body,
+  );
+  assert.equal(vlCompDecls["overflow-x"], "auto");
+  assert.equal(vlCompDecls["max-width"], "100%");
+
+  const quickDecls = extractDeclarations(
+    findBlock(blocks, b => b.selector === ".kb-ask-quick", ".kb-ask-quick").body,
+  );
+  assert.equal(quickDecls["border-top"], "1px solid var(--kb-border)");
+
+  // A4: Send button enabled and disabled states use full-opacity theme tokens meeting AA (and AAA in HC).
+  const sendEnabled = extractDeclarations(
+    findBlock(blocks, b => b.selector === ".kb-ask-send-btn", ".kb-ask-send-btn").body,
+  );
+  assert.equal(sendEnabled.background, "var(--kb-accent)");
+  assert.equal(sendEnabled.color, "var(--kb-on-accent)");
+  assert.equal(sendEnabled.border, "1px solid var(--kb-accent)");
+
+  const sendDisabled = extractDeclarations(
+    findBlock(blocks, b => b.selector === ".kb-ask-send-btn:disabled", ".kb-ask-send-btn:disabled").body,
+  );
+  assert.equal(sendDisabled.opacity, "1");
+  assert.equal(sendDisabled.background, "var(--kb-surface)");
+  assert.equal(sendDisabled.color, "var(--kb-ink-muted)");
+  assert.equal(sendDisabled["border-color"], "var(--kb-border-strong)");
+
+  const sendShortcut = extractDeclarations(
+    findBlock(blocks, b => b.selector === ".kb-ask-send-shortcut", ".kb-ask-send-shortcut").body,
+  );
+  assert.equal(sendShortcut.color, "inherit");
+  assert.equal(sendShortcut.opacity, undefined);
+
+  const sendModes = [
+    { name: "light", selector: ':root, :root[data-color-mode="light"]', minRatio: WCAG_AA_TEXT },
+    { name: "dark", selector: ':root[data-color-mode="dark"]', minRatio: WCAG_AA_TEXT },
+    { name: "light-high-contrast", selector: ':root[data-vl-contrast="high"]', minRatio: WCAG_AAA_HIGH_CONTRAST },
+    { name: "dark-high-contrast", selector: ':root[data-color-mode="dark"][data-vl-contrast="high"]', minRatio: WCAG_AAA_HIGH_CONTRAST },
+  ];
+  for (const mode of sendModes) {
+    const tokens = extractCustomProps(
+      findBlock(blocks, b => b.media === null && b.selector === mode.selector, mode.name).body,
+    );
+    const bg = parseCssColor(tokens["--kb-bg"]);
+    const surface = parseCssColor(tokens["--kb-surface"], bg);
+    const enabledRatio = contrastRatio(
+      parseCssColor(tokens["--kb-on-accent"]),
+      parseCssColor(tokens["--kb-accent"]),
+    );
+    const disabledRatio = contrastRatio(
+      parseCssColor(tokens["--kb-ink-muted"]),
+      surface,
+    );
+    assert.ok(
+      enabledRatio >= mode.minRatio,
+      `Send enabled [${mode.name}] contrast ${enabledRatio.toFixed(2)}:1 < ${mode.minRatio}:1`,
+    );
+    assert.ok(
+      disabledRatio >= mode.minRatio,
+      `Send disabled [${mode.name}] contrast ${disabledRatio.toFixed(2)}:1 < ${mode.minRatio}:1`,
+    );
+  }
+});
+
 test("visual_language.css passes WCAG AA (4.5:1) across all 11 styles x 13 accents x Light/Dark and AAA (7:1) in High Contrast (F11, F15, C53)", () => {
   const registry = JSON.parse(fs.readFileSync(REGISTRY_PATH, "utf8"));
   const cssText = fs.readFileSync(VL_CSS_PATH, "utf8");

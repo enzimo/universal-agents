@@ -794,3 +794,247 @@ test("F4/F5/F11/F12/F16: AskWindow SSE save isolation, network-drop thread_saved
     await vite.close();
   }
 });
+
+test("AskWindow Send shortcut, composer auto-resize, quick prompts, and section chip labels/tooltips (A3, A4, A5, A6)", async () => {
+  const { createRoot } = await import("react-dom/client");
+  const { vite, AskWindow } = await loadUiComponents();
+
+  async function mountWithPlatform(platform, extraProps = {}) {
+    const env = installJsdomGlobals();
+    Object.defineProperty(env.dom.window.navigator, "platform", {
+      value: platform,
+      configurable: true,
+    });
+    const doc = env.dom.window.document;
+    const host = doc.createElement("div");
+    doc.body.appendChild(host);
+    const root = createRoot(host);
+    const sentMessages = [];
+    let pinToggleCount = 0;
+
+    const apiClient = {
+      listContributions: async () => ({ contributions: [] }),
+      findAskSessionKey: async () => ({ sessionKey: "ask-ui-test", eventCursor: "cur-1" }),
+      ensureAskSessionKey: async () => ({ sessionKey: "ask-ui-test", eventCursor: "cur-1" }),
+      getAskSessionKey: () => "ask-ui-test",
+      getAskMessages: async () => ({ status: "ok", event_cursor: "cur-1", messages: [] }),
+      getAskLiveProgress: async () => ({ active: false, steps: [] }),
+      subscribeAskEvents: () => ({ close() {} }),
+      sendAskMessage: async ({ message }) => {
+        sentMessages.push(message);
+        return {
+          status: "ok",
+          session_key: "ask-ui-test",
+          event_cursor: "cur-2",
+          messages: [
+            { message_id: `u-${sentMessages.length}`, session_sequence: sentMessages.length * 2 - 1, role: "user", content: message },
+            { message_id: `a-${sentMessages.length}`, session_sequence: sentMessages.length * 2, role: "assistant", content: "Reply" },
+          ],
+        };
+      },
+    };
+
+    const baseProps = {
+      mode: "open",
+      page: { space: "team", page: "home", title: "Home", revision: 2 },
+      activeArticleRead: true,
+      shareView: true,
+      activeSectionSlug: "overview",
+      sectionTitles: { overview: "Overview" },
+      sectionPinned: false,
+      apiClient,
+      onOpen: () => {},
+      onMinimize: () => {},
+      onClose: () => {},
+      onToggleDock: () => {},
+      onToggleShareView: () => {},
+      onTogglePinSection: () => {
+        pinToggleCount += 1;
+      },
+      onClearSelection: () => {},
+      onNavigateCitation: () => true,
+      onOpenPage: () => {},
+      onOpenProposals: () => {},
+      dompurify,
+      ...extraProps,
+    };
+
+    const renderWith = async overrides => {
+      await act(async () => {
+        root.render(React.createElement(AskWindow, { ...baseProps, ...overrides }));
+      });
+    };
+
+    await renderWith({});
+    return {
+      env,
+      doc,
+      root,
+      sentMessages,
+      getPinToggleCount: () => pinToggleCount,
+      renderWith,
+      async unmount() {
+        await act(async () => {
+          root.unmount();
+        });
+        env.cleanup();
+      },
+    };
+  }
+
+  try {
+    // 1. Non-Mac platform: Ctrl+Enter sends; Enter, Shift+Enter, Meta+Enter, IME, repeat do not.
+    const linux = await mountWithPlatform("Linux x86_64");
+    try {
+      const { doc, env, sentMessages } = linux;
+      const textarea = doc.querySelector('[data-testid="ask-input"]');
+      const sendBtn = doc.querySelector('[data-testid="ask-send-btn"]');
+      const hint = doc.querySelector('[data-testid="ask-composer-hint"]');
+
+      // A3: checklist quick prompt is gone; four expected prompts remain.
+      assert.equal(doc.querySelector('[data-testid="ask-quick-checklist"]'), null);
+      const quickLabels = Array.from(
+        doc.querySelectorAll('[data-testid="ask-quick-actions"] button'),
+      ).map(btn => btn.textContent.trim());
+      assert.deepEqual(quickLabels, [
+        "Explain this",
+        "Summarize",
+        "Find sources",
+        "Suggest an edit",
+      ]);
+
+      // A4 + C06: Send button badge, tooltip, ARIA, placeholder, and sr-only hint.
+      assert.equal(sendBtn.disabled, true);
+      assert.equal(sendBtn.textContent, "SendCtrl+↵");
+      assert.equal(sendBtn.querySelector("kbd.kb-ask-send-shortcut").textContent, "Ctrl+↵");
+      assert.equal(sendBtn.getAttribute("title"), "Send (Ctrl+Enter)");
+      assert.equal(sendBtn.getAttribute("aria-label"), "Send question (Ctrl+Enter)");
+      assert.equal(sendBtn.getAttribute("aria-keyshortcuts"), "Control+Enter");
+      assert.match(textarea.getAttribute("placeholder"), /\(Ctrl\+↵ to send\)$/);
+      assert.equal(textarea.getAttribute("aria-describedby"), "kb-ask-composer-hint");
+      assert.ok(hint.classList.contains("kb-sr-only"));
+      assert.equal(hint.textContent, "Ctrl+Enter to send. Enter adds a new line.");
+
+      // C02: textarea auto-sizes to content height up to 110px and resets when cleared.
+      let mockScrollHeight = 68;
+      Object.defineProperty(textarea, "scrollHeight", {
+        get: () => mockScrollHeight,
+        configurable: true,
+      });
+      await act(async () => {
+        setReactTextareaValue(textarea, "Line 1\nLine 2\nLine 3");
+      });
+      assert.equal(sendBtn.disabled, false);
+      assert.equal(textarea.style.height, "68px");
+
+      mockScrollHeight = 180;
+      await act(async () => {
+        setReactTextareaValue(textarea, "Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6");
+      });
+      assert.equal(textarea.style.height, "110px");
+
+      // A5: plain Enter, Shift+Enter, Meta+Enter, IME composition, and repeat never send.
+      const KeyEvent = env.dom.window.KeyboardEvent;
+      for (const init of [
+        { key: "Enter" },
+        { key: "Enter", shiftKey: true },
+        { key: "Enter", metaKey: true },
+        { key: "Enter", ctrlKey: true, isComposing: true },
+        { key: "Enter", ctrlKey: true, repeat: true },
+      ]) {
+        const ev = new KeyEvent("keydown", { ...init, bubbles: true, cancelable: true });
+        await act(async () => {
+          textarea.dispatchEvent(ev);
+        });
+        assert.equal(ev.defaultPrevented, false, `Non-send keydown ${JSON.stringify(init)} must not preventDefault`);
+        assert.equal(sentMessages.length, 0, `Non-send keydown ${JSON.stringify(init)} must not send`);
+      }
+
+      // Ctrl+Enter sends and resets textarea height when draft clears.
+      const sendEv = new KeyEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true });
+      await act(async () => {
+        textarea.dispatchEvent(sendEv);
+      });
+      assert.equal(sendEv.defaultPrevented, true);
+      assert.deepEqual(sentMessages, ["Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6"]);
+      assert.equal(textarea.value, "");
+      assert.equal(textarea.style.height, "");
+
+      // A6: Section chip states (following, locked with icon, sharing off) + pin toggle.
+      const chip = doc.querySelector('[data-testid="ask-chip-section"]');
+      assert.equal(chip.textContent, "Section: Overview · Follows scrolling");
+      assert.equal(
+        chip.getAttribute("title"),
+        "The agent gets the section you're reading. Click to lock it to this section.",
+      );
+      assert.equal(chip.getAttribute("aria-pressed"), "false");
+      assert.equal(chip.disabled, false);
+      assert.equal(doc.querySelector('[data-testid="ask-chip-section-lock-icon"]'), null);
+
+      await act(async () => {
+        chip.click();
+      });
+      assert.equal(linux.getPinToggleCount(), 1);
+
+      await linux.renderWith({ sectionPinned: true });
+      const lockedChip = doc.querySelector('[data-testid="ask-chip-section"]');
+      assert.equal(lockedChip.textContent, "Section: Overview · Locked");
+      assert.equal(
+        lockedChip.getAttribute("title"),
+        "Locked to this section while you scroll. Click to follow your scrolling again.",
+      );
+      assert.equal(lockedChip.getAttribute("aria-pressed"), "true");
+      assert.equal(lockedChip.disabled, false);
+      const lockIcon = doc.querySelector('[data-testid="ask-chip-section-lock-icon"]');
+      assert.ok(lockIcon, "Locked section chip must render lock icon");
+      assert.equal(lockIcon.getAttribute("aria-hidden"), "true");
+
+      await linux.renderWith({ sectionPinned: true, shareView: false });
+      const offChip = doc.querySelector('[data-testid="ask-chip-section"]');
+      assert.equal(offChip.getAttribute("title"), "View sharing is off");
+      assert.equal(offChip.disabled, true);
+      assert.equal(offChip.getAttribute("aria-pressed"), "true");
+    } finally {
+      await linux.unmount();
+    }
+
+    // 2. Mac platform: Cmd+Enter (⌘↵) sends; Ctrl+Enter does not.
+    const mac = await mountWithPlatform("MacIntel");
+    try {
+      const { doc, env, sentMessages } = mac;
+      const textarea = doc.querySelector('[data-testid="ask-input"]');
+      const sendBtn = doc.querySelector('[data-testid="ask-send-btn"]');
+      const hint = doc.querySelector('[data-testid="ask-composer-hint"]');
+
+      assert.equal(sendBtn.querySelector("kbd.kb-ask-send-shortcut").textContent, "⌘↵");
+      assert.equal(sendBtn.getAttribute("title"), "Send (Cmd+Enter)");
+      assert.equal(sendBtn.getAttribute("aria-label"), "Send question (Cmd+Enter)");
+      assert.equal(sendBtn.getAttribute("aria-keyshortcuts"), "Meta+Enter");
+      assert.match(textarea.getAttribute("placeholder"), /\(⌘↵ to send\)$/);
+      assert.equal(hint.textContent, "Cmd+Enter to send. Enter adds a new line.");
+
+      await act(async () => {
+        setReactTextareaValue(textarea, "Mac shortcut test");
+      });
+
+      const KeyEvent = env.dom.window.KeyboardEvent;
+      await act(async () => {
+        textarea.dispatchEvent(
+          new KeyEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true }),
+        );
+      });
+      assert.equal(sentMessages.length, 0, "Ctrl+Enter must not send on Mac");
+
+      const macSend = new KeyEvent("keydown", { key: "Enter", metaKey: true, bubbles: true, cancelable: true });
+      await act(async () => {
+        textarea.dispatchEvent(macSend);
+      });
+      assert.equal(macSend.defaultPrevented, true);
+      assert.deepEqual(sentMessages, ["Mac shortcut test"]);
+    } finally {
+      await mac.unmount();
+    }
+  } finally {
+    await vite.close();
+  }
+});
