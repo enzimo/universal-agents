@@ -2684,19 +2684,15 @@ async def _handle_task_response(
     if isinstance(normalized_answer, str) and normalized_answer.strip():
         from custom_agents.worker_response_offloader import (
             bounded_worker_response_fallback,
-            offload_worker_response,
+            maybe_offload_worker_response,
             resolve_worker_response_max_inline_tokens,
-            should_offload_worker_response,
         )
         from runtime_settings.runtime_paths import agent_layout
 
         max_inline_tokens = resolve_worker_response_max_inline_tokens(self)
-        active_model = getattr(getattr(self, "strands_runtime", None), "strands_model", None)
-        if should_offload_worker_response(
-            normalized_answer,
-            max_inline_tokens=max_inline_tokens,
-            model=active_model,
-        ):
+        # Byte-level BPE never produces more tokens than UTF-8 bytes; short answers skip thread dispatch.
+        if len(normalized_answer.encode("utf-8")) > max_inline_tokens:
+            active_model = getattr(getattr(self, "strands_runtime", None), "strands_model", None)
             parent_info = await self.task_manager.operations_runtime.run(
                 self.task_manager.get_task_info, parent_task_id
             )
@@ -2705,8 +2701,8 @@ async def _handle_task_response(
             if not root_tid:
                 root_tid = self.task_manager.runtime_operations_coordinator.resolve_root_task_id(parent_task_id)
             stores = getattr(self, "stores", None)
-            offloaded = await asyncio.to_thread(
-                offload_worker_response,
+            exceeded_limit, offloaded = await asyncio.to_thread(
+                maybe_offload_worker_response,
                 normalized_answer,
                 artifact_root=agent_layout(self).tool_results_dir,
                 parent_task_id=parent_task_id,
@@ -2768,8 +2764,9 @@ async def _handle_task_response(
                             subtask_id,
                             exc,
                         )
-            else:
-                normalized_answer = bounded_worker_response_fallback(
+            elif exceeded_limit:
+                normalized_answer = await asyncio.to_thread(
+                    bounded_worker_response_fallback,
                     normalized_answer,
                     subtask_id=subtask_id,
                     model=active_model,

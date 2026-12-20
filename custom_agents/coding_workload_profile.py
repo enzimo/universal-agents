@@ -1,0 +1,92 @@
+"""Coding workload profile resolution and MemReview scoping for coding specialists.
+
+Determines when an agent uses the ``coding`` workload profile without relying on
+loose agent-name substring heuristics:
+- An agent definition may declare ``workload_profile: "coding"`` (as the
+  built-in ``CodeWritingAgent`` bundle does).
+- When constructed directly without a catalog definition, ``CodeWritingAgent``
+  defaults to ``coding``.
+- Any explicit override (per-agent ``agent_types.<Type>.agent.conversation_compactor
+  .options.workload_profile`` in ``instance_config.yaml``,
+  ``CONTEXT_COMPACTION_WORKLOAD_PROFILE`` environment variable, a non-default
+  team-wide setting such as ``objective``, or a direct ``UniversalAgent``
+  constructor argument) takes precedence over auto-selection.
+"""
+
+from __future__ import annotations
+
+from typing import Optional
+
+CODE_WRITING_AGENT_TYPE = "CodeWritingAgent"
+VALID_WORKLOAD_PROFILES: frozenset[str] = frozenset({"chat", "objective", "coding"})
+
+
+def _normalize_profile(raw: Optional[str]) -> Optional[str]:
+    cleaned = str(raw or "").strip().lower()
+    return cleaned if cleaned in VALID_WORKLOAD_PROFILES else None
+
+
+def is_coding_specialist(
+    named_agent_type: Optional[str],
+    *,
+    is_team_lead: bool = False,
+    agent_definition_workload_profile: Optional[str] = None,
+) -> bool:
+    """Return True when the agent is a non-lead coding specialist."""
+    if is_team_lead:
+        return False
+    declared = _normalize_profile(agent_definition_workload_profile)
+    if declared is not None:
+        return declared == "coding"
+    return str(named_agent_type or "").strip() == CODE_WRITING_AGENT_TYPE
+
+
+def resolve_effective_workload_profile(
+    configured_profile: Optional[str],
+    *,
+    named_agent_type: Optional[str] = None,
+    is_team_lead: bool = False,
+    explicit_override: bool = False,
+    agent_definition_workload_profile: Optional[str] = None,
+) -> str:
+    """Resolve the active workload profile (``chat``, ``objective``, or ``coding``)."""
+    normalized_configured = _normalize_profile(configured_profile) or "chat"
+    if explicit_override:
+        return normalized_configured
+    if normalized_configured != "chat":
+        return normalized_configured
+    if not is_team_lead:
+        declared = _normalize_profile(agent_definition_workload_profile)
+        if declared is not None:
+            return declared
+        if is_coding_specialist(named_agent_type, is_team_lead=False):
+            return "coding"
+    return "chat"
+
+
+def is_coding_worker_for_memory_review(
+    *,
+    named_agent_type: Optional[str] = None,
+    workload_profile: Optional[str] = None,
+    is_team_lead: bool = False,
+    agent_definition_workload_profile: Optional[str] = None,
+) -> bool:
+    """Return True when turns belong to a non-lead coding worker and should skip MemReviewAgent."""
+    if is_team_lead:
+        return False
+    if _normalize_profile(workload_profile) == "coding":
+        return True
+    return is_coding_specialist(
+        named_agent_type,
+        is_team_lead=False,
+        agent_definition_workload_profile=agent_definition_workload_profile,
+    )
+
+
+__all__ = [
+    "CODE_WRITING_AGENT_TYPE",
+    "VALID_WORKLOAD_PROFILES",
+    "is_coding_specialist",
+    "is_coding_worker_for_memory_review",
+    "resolve_effective_workload_profile",
+]

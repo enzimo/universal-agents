@@ -1207,7 +1207,14 @@ def resolve_agent_type_settings(
         agent_overrides = _mapping_or_empty(
             _mapping_or_empty(raw_config.get("agent_types")).get(agent_type)
         )
+        per_type_compactor_opts = _mapping_or_empty(
+            _mapping_or_empty(_mapping_or_empty(agent_overrides.get("agent")).get("conversation_compactor")).get(
+                "options"
+            )
+        )
         merged = deep_merge_dicts(merged, agent_overrides)
+        if "workload_profile" in per_type_compactor_opts and per_type_compactor_opts.get("workload_profile") is not None:
+            merged["agent"]["context_compaction_workload_profile_explicit"] = True
 
     merged = normalize_runtime_sections(merged)
     llm_cfg = _mapping_or_empty(merged.get("llm"))

@@ -7,6 +7,7 @@ agent_types:
     description: "Produces clean, maintainable code changes with focused verification and minimal supporting edits."
     prompt_ref: "prompts/code_writing.md"
     backstory: "hub_and_spoke"
+    workload_profile: "coding"
     default_tools:
       - "fn:schedules"
       - "code:python"

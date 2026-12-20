@@ -29,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from access_control.ownership import PRIVATE_READ, RESOURCE_CONVERSATION, private_access
+from custom_agents.coding_workload_profile import is_coding_worker_for_memory_review
 from custom_agents.memory_plugins.base import ReviewJobRef
 from runtime_settings.memory_config import (
     bank_agent_write_tools_enabled,
@@ -435,6 +436,8 @@ def enqueue_conversation_window_review_job(
     memory_config: dict[str, Any] | None,
     trigger: str,
     allow_partial: bool = False,
+    is_team_lead: bool = False,
+    workload_profile: str | None = None,
     logger: logging.Logger | None = None,
 ) -> ReviewJobRef | None:
     """Queue a review of the conversation's unreviewed turns, made for ``canonical_user_id``.
@@ -456,6 +459,19 @@ def enqueue_conversation_window_review_job(
     if not pinned_memory_automatic_creation_enabled(memory_config):
         return None
     if named_agent_type == MEM_REVIEW_AGENT_TYPE and trigger != "stale_conversation":
+        return None
+    if trigger != "stale_conversation" and is_coding_worker_for_memory_review(
+        named_agent_type=named_agent_type,
+        workload_profile=workload_profile,
+        is_team_lead=is_team_lead,
+    ):
+        if logger is not None:
+            logger.debug(
+                "Skipping MemReviewAgent conversation window enqueue for coding worker turn. "
+                "event=memory_review_coding_worker_skipped named_agent_type=%s workload_profile=%s",
+                named_agent_type,
+                workload_profile,
+            )
         return None
     if memory_review_store is None or conversation_store is None or not team_id:
         return None
@@ -646,6 +662,8 @@ def enqueue_pre_compaction_review_job(
     thread: Mapping[str, Any],
     turns_to_compact: Sequence[Mapping[str, Any]],
     memory_config: dict[str, Any] | None,
+    is_team_lead: bool = False,
+    workload_profile: str | None = None,
     logger: logging.Logger | None = None,
 ) -> ReviewJobRef | None:
     """Enqueue one bounded memory review job for unreviewed turns before compaction drops them.
@@ -659,6 +677,19 @@ def enqueue_pre_compaction_review_job(
     if not pinned_memory_automatic_creation_enabled(memory_config):
         return None
     if named_agent_type == MEM_REVIEW_AGENT_TYPE:
+        return None
+    if is_coding_worker_for_memory_review(
+        named_agent_type=named_agent_type,
+        workload_profile=workload_profile,
+        is_team_lead=is_team_lead,
+    ):
+        if logger is not None:
+            logger.debug(
+                "Skipping MemReviewAgent pre-compaction enqueue for coding worker turn. "
+                "event=memory_review_pre_compaction_coding_worker_skipped named_agent_type=%s workload_profile=%s",
+                named_agent_type,
+                workload_profile,
+            )
         return None
     if memory_review_store is None or conversation_store is None or not team_id:
         return None

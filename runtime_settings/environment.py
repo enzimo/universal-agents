@@ -498,6 +498,7 @@ def _apply_env_overrides(
         _set_compactor_option(
             "workload_profile", "context_compaction_workload_profile", env_value.strip().lower()
         )
+        config["agent"]["context_compaction_workload_profile_explicit"] = True
     if env_value := os.getenv("CONTEXT_COMPACTION_MAX_ACTIVE_HISTORY_TOKENS"):
         _set_compactor_option(
             "max_active_history_tokens", "context_compaction_max_active_history_tokens", int(env_value)

@@ -233,6 +233,7 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     "custom_agents.change_writers": "DP5",
     "custom_agents.changed_records_context": "DP8",
     "custom_agents.code_access": "DP5",
+    "custom_agents.coding_workload_profile": "DP2t",
     "custom_agents.commit_flushes": "DP4",
     "custom_agents.context_cache_diagnostics": "DP2t",
     "custom_agents.context_debug_dump": "DP12",

@@ -49,11 +49,11 @@ logger = logging.getLogger(__name__)
 WORKER_RESPONSE_ARTIFACT_KIND = "worker_response"
 WORKER_RESPONSE_TOOL_NAME = "worker_response"
 OFFLOADED_WORKER_RESPONSE_MARKER = '"offloaded_worker_response": true'
-DEFAULT_WORKER_RESPONSE_MAX_INLINE_TOKENS = 8000
+DEFAULT_WORKER_RESPONSE_MAX_INLINE_TOKENS = 6000
 DEFAULT_WORKER_RESPONSE_SUMMARY_TOKENS = 600
 DEFAULT_WORK_LEDGER_ANSWER_PREVIEW_CHARS = 1200
-_MIN_DERIVED_INLINE_TOKENS = 1000
-_MAX_TOOL_RESULT_RATIO = 0.4
+_MIN_DERIVED_INLINE_TOKENS = 2000
+_VALID_OFFLOAD_STATUSES = frozenset({"offloaded", "offloaded_unregistered", "truncated_fallback"})
 
 
 @dataclass(frozen=True)
@@ -124,17 +124,56 @@ def _count_tokens(model: Any, text: str) -> int:
 
 
 def resolve_worker_response_max_inline_tokens(agent: Any) -> int:
-    """Derive the inline worker-response token threshold from the agent's tool-result cap."""
+    """Derive the inline worker-response token threshold from the agent's tool-result cap.
+
+    Defaults to 6,000 tokens; when ``max_tool_result_tokens_per_call`` is a
+    positive integer, scales within ``[2000, 6000]`` as ``min(6000, max(2000, cap // 2))``.
+    """
     raw_cap = getattr(agent, "max_tool_result_tokens_per_call", None)
     if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap > 0:
-        return max(_MIN_DERIVED_INLINE_TOKENS, int(raw_cap * _MAX_TOOL_RESULT_RATIO))
+        return min(
+            DEFAULT_WORKER_RESPONSE_MAX_INLINE_TOKENS,
+            max(_MIN_DERIVED_INLINE_TOKENS, raw_cap // 2),
+        )
     return DEFAULT_WORKER_RESPONSE_MAX_INLINE_TOKENS
 
 
-def is_offloaded_worker_response_text(text: Optional[str]) -> bool:
-    """Whether ``text`` is already a compact offloaded worker-response replacement."""
-    cleaned = str(text or "")
-    return OFFLOADED_WORKER_RESPONSE_MARKER in cleaned
+def is_offloaded_worker_response_text(
+    text: Optional[str],
+    *,
+    artifact_root: Optional[Union[str, Path]] = None,
+    max_chars: int = 16_000,
+) -> bool:
+    """Structurally verify whether ``text`` is a bounded offloaded worker-response payload.
+
+    Requires the entire string to parse as a JSON object with
+    ``offloaded_worker_response: true``, a known offload status, and bounded
+    length (plus manifest containment under ``artifact_root`` when provided).
+    Never used to bypass offloading on untrusted inbound worker responses.
+    """
+    cleaned = str(text or "").strip()
+    if not cleaned or len(cleaned) > max_chars or not cleaned.startswith("{"):
+        return False
+    try:
+        parsed = json.loads(cleaned)
+    except (json.JSONDecodeError, ValueError):
+        return False
+    if not isinstance(parsed, Mapping):
+        return False
+    if parsed.get("offloaded_worker_response") is not True:
+        return False
+    status = str(parsed.get("status") or "").strip()
+    if status not in _VALID_OFFLOAD_STATUSES:
+        return False
+    if artifact_root is not None and status != "truncated_fallback":
+        raw_manifest = str(parsed.get("artifact_manifest_path") or "").strip()
+        if not raw_manifest:
+            return False
+        try:
+            Path(raw_manifest).expanduser().resolve().relative_to(Path(artifact_root).expanduser().resolve())
+        except ValueError:
+            return False
+    return True
 
 
 def should_offload_worker_response(
@@ -142,14 +181,23 @@ def should_offload_worker_response(
     *,
     max_inline_tokens: int = DEFAULT_WORKER_RESPONSE_MAX_INLINE_TOKENS,
     model: Any = None,
+    skip_if_already_offloaded: bool = False,
+    artifact_root: Optional[Union[str, Path]] = None,
 ) -> bool:
-    """Return True when ``answer_text`` exceeds the inline token ceiling for TeamLead."""
+    """Return True when ``answer_text`` exceeds the inline token ceiling for TeamLead.
+
+    By default does NOT skip text containing offloaded markers so untrusted
+    worker outputs cannot bypass offloading by quoting marker JSON.
+    """
     raw = str(answer_text or "")
     if not raw.strip():
         return False
-    if is_offloaded_worker_response_text(raw):
-        return False
     limit = max(1, int(max_inline_tokens))
+    # Byte-level BPE never produces more tokens than UTF-8 bytes; skip expensive counting for short text.
+    if len(raw.encode("utf-8")) <= limit:
+        return False
+    if skip_if_already_offloaded and is_offloaded_worker_response_text(raw, artifact_root=artifact_root):
+        return False
     return _count_tokens(model, raw) > limit
 
 
@@ -399,6 +447,65 @@ def _existing_manifest_created_at(manifest_path: Path, *, log: logging.Logger) -
         if raw:
             return raw
     return None
+
+
+def maybe_offload_worker_response(
+    answer_text: str,
+    *,
+    artifact_root: Union[str, Path],
+    parent_task_id: str,
+    subtask_id: str,
+    team_id: str,
+    agent_id: str,
+    named_agent_type: Optional[str] = None,
+    conversation_id: Optional[str] = None,
+    owner_person_id: Optional[str] = None,
+    worker_agent_id: Optional[str] = None,
+    worker_agent_type: Optional[str] = None,
+    root_task_id: Optional[str] = None,
+    artifact_repository: Optional[ArtifactRepository] = None,
+    conversation_store: Any = None,
+    provenance_override: Optional[WorkerResponseProvenance] = None,
+    max_inline_tokens: int = DEFAULT_WORKER_RESPONSE_MAX_INLINE_TOKENS,
+    summary_tokens: int = DEFAULT_WORKER_RESPONSE_SUMMARY_TOKENS,
+    model: Any = None,
+    logger_: Optional[logging.Logger] = None,
+) -> tuple[bool, Optional[OffloadedWorkerResponse]]:
+    """Check token threshold and offload in one off-loop call.
+
+    Returns ``(exceeded_limit, offloaded)`` so callers distinguish between an
+    answer that stayed within the inline limit ``(False, None)`` and one that
+    exceeded the limit but failed to offload ``(True, None)``.
+    """
+    if not should_offload_worker_response(
+        answer_text,
+        max_inline_tokens=max_inline_tokens,
+        model=model,
+        skip_if_already_offloaded=False,
+    ):
+        return False, None
+    offloaded = offload_worker_response(
+        answer_text,
+        artifact_root=artifact_root,
+        parent_task_id=parent_task_id,
+        subtask_id=subtask_id,
+        team_id=team_id,
+        agent_id=agent_id,
+        named_agent_type=named_agent_type,
+        conversation_id=conversation_id,
+        owner_person_id=owner_person_id,
+        worker_agent_id=worker_agent_id,
+        worker_agent_type=worker_agent_type,
+        root_task_id=root_task_id,
+        artifact_repository=artifact_repository,
+        conversation_store=conversation_store,
+        provenance_override=provenance_override,
+        max_inline_tokens=max_inline_tokens,
+        summary_tokens=summary_tokens,
+        model=model,
+        logger_=logger_,
+    )
+    return True, offloaded
 
 
 def offload_worker_response(
@@ -652,6 +759,7 @@ __all__ = [
     "deterministic_worker_response_dir",
     "format_bounded_work_ledger_answer",
     "is_offloaded_worker_response_text",
+    "maybe_offload_worker_response",
     "offload_worker_response",
     "resolve_subtask_provenance",
     "resolve_worker_response_max_inline_tokens",

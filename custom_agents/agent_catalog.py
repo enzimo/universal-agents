@@ -163,6 +163,7 @@ class AgentDefinition(BaseModel):
     # person; access_control.standard_grants). Only release definitions may
     # set it (checked when the catalog is hydrated).
     access_role: Literal["worker", "system"] = "worker"
+    workload_profile: Literal["chat", "objective", "coding"] | None = None
     onboarding: AgentOnboardingDefinition = Field(
         default_factory=AgentOnboardingDefinition
     )
@@ -292,6 +293,7 @@ class HydratedAgentDefinition:
     # What the definition file declares, before the running code expands its
     # role's standard tools and default tools, or prepends the shared prompt.
     declared: dict[str, Any]
+    workload_profile: str | None = None
 
     @cached_property
     def tools(self) -> tuple[Any, ...]:
@@ -313,6 +315,7 @@ class HydratedAgentDefinition:
             "provisioning_record_path": self.provisioning_record_path,
             "agent_definition_source_path": self.source_path,
             "agent_definition_source": self.definition_source,
+            "agent_definition_workload_profile": self.workload_profile,
             "declared_definition": dict(self.declared),
             "class_name": "UniversalAgent",
             "named_agent_type": self.named_agent_type,
@@ -852,6 +855,7 @@ def load_agent_catalog(
             definition_source=definition_source(source_path),
             declared=_declared_definition(definition, own_prompt),
             access_role=access_role,
+            workload_profile=definition.workload_profile,
         )
 
     for template_name, template in team_templates.items():
