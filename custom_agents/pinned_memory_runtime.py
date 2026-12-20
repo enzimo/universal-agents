@@ -60,7 +60,7 @@ PINNED_MEMORY_TEAM_BANK = COREMEM_BANK
 # the bank, and their replace and delete must name the fact version they read.
 AGENT_TOOL_COMMAND_ORIGIN = "agent_tool"
 # The changes that must name a version when an agent tool sends them.
-_VERSIONED_ACTIONS = ("replace", "delete", "summarize")
+_VERSIONED_ACTIONS = ("replace", "delete", "summarize", "clear_summary")
 SORT_ALIASES = {
     PINNED_MEMORY_SORT_NEWEST: PINNED_MEMORY_SORT_NEWEST,
     "id": "memory_id",
@@ -233,6 +233,15 @@ class PinnedMemoryService:
             review_job_id=command.summary_review_job_id,
         )
 
+    def _execute_clear_summary(self, bank: str, command: PinnedMemoryCommand, context: PinnedMemoryRequestContext, _outcome: Optional[CommandOutcome]) -> dict[str, Any]:
+        return self.clear_summary(
+            bank=bank,
+            context=context,
+            memory_id=self._require_memory_id(bank, "clear_summary", command.memory_id),
+            expected_record_digest=command.expected_record_digest,
+            review_job_id=command.summary_review_job_id,
+        )
+
     def execute(
         self,
         command: PinnedMemoryCommand,
@@ -251,6 +260,7 @@ class PinnedMemoryService:
             "delete": self._execute_delete,
             "undo": self._execute_undo,
             "summarize": self._execute_summarize,
+            "clear_summary": self._execute_clear_summary,
         }
         handler = handlers.get(command.action)
         if handler is None:
@@ -410,6 +420,59 @@ class PinnedMemoryService:
             "summary_text": row.current_summary_text,
             "record_digest": pinned_memory_record_digest(row),
             "message": f"{_bank_label(normalized_bank)} summary saved: {normalized_bank} #{row.memory_id}",
+        }
+
+    def clear_summary(
+        self,
+        *,
+        bank: str,
+        context: PinnedMemoryRequestContext,
+        memory_id: int,
+        expected_record_digest: Optional[str],
+        review_job_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Clear a bad summary and mark this fact version declined without altering fact text, updated_at_utc, or record_digest."""
+        normalized_bank = _normalize_bank(bank)
+        self._ensure_write_allowed(bank=normalized_bank, action="clear_summary")
+        scope = self._resolve_scope(normalized_bank, context)
+        expected_version = str(expected_record_digest or "").strip()
+        if not expected_version:
+            raise PinnedMemoryInputError(
+                f"{normalized_bank} clear_summary needs the record_digest of the fact as you read it; "
+                f"list {normalized_bank} or call read_memory_facts to get it."
+            )
+        audit_context = {
+            "team_id": str(context.team_id or ""),
+            "agent_id": str(context.actor.id or ""),
+            "verified_person_id": str(context.canonical_user_id or ""),
+            "task_id": str(context.source.task_id or ""),
+            "review_job_id": str(review_job_id or ""),
+        }
+        if normalized_bank == COREMEM_BANK:
+            row = self.repository.clear_summary_coremem(
+                team_id=scope["team_id"],
+                memory_id=int(memory_id),
+                expected_record_digest=expected_version,
+                audit_context=audit_context,
+            )
+        else:
+            row = self.repository.clear_summary_usermem(
+                canonical_user_id=scope["canonical_user_id"],
+                memory_id=int(memory_id),
+                expected_record_digest=expected_version,
+                audit_context=audit_context,
+            )
+        if row is None:
+            raise PinnedMemoryNotFoundError(f"{normalized_bank} #{memory_id} was not found.")
+        return {
+            "ok": True,
+            "bank": normalized_bank,
+            "action": "clear_summary",
+            "scope": scope,
+            "memory_id": row.memory_id,
+            "summary_text": row.current_summary_text,
+            "record_digest": pinned_memory_record_digest(row),
+            "message": f"{_bank_label(normalized_bank)} summary cleared: {normalized_bank} #{row.memory_id}",
         }
 
     def create(

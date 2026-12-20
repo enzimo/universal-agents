@@ -336,6 +336,24 @@ class PinnedMemoryRepository(Protocol):
         audit_context: Optional[Mapping[str, Any]] = None,
     ) -> Optional[PinnedMemoryFactRow]: ...
 
+    def clear_summary_coremem(
+        self,
+        *,
+        team_id: str,
+        memory_id: int,
+        expected_record_digest: str,
+        audit_context: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[PinnedMemoryFactRow]: ...
+
+    def clear_summary_usermem(
+        self,
+        *,
+        canonical_user_id: str,
+        memory_id: int,
+        expected_record_digest: str,
+        audit_context: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[PinnedMemoryFactRow]: ...
+
     def record_summary_attempts(
         self,
         *,
@@ -686,6 +704,40 @@ class _RelationalPinnedMemoryRepository:
             expected_record_digest=expected_record_digest,
             max_summary_chars=max_summary_chars,
             allowed_fact_text_hashes=allowed_fact_text_hashes,
+            audit_context=audit_context,
+        )
+
+    def clear_summary_coremem(
+        self,
+        *,
+        team_id: str,
+        memory_id: int,
+        expected_record_digest: str,
+        audit_context: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[PinnedMemoryFactRow]:
+        return self._clear_summary(
+            bank=COREMEM_BANK,
+            team_id=team_id,
+            canonical_user_id="",
+            memory_id=memory_id,
+            expected_record_digest=expected_record_digest,
+            audit_context=audit_context,
+        )
+
+    def clear_summary_usermem(
+        self,
+        *,
+        canonical_user_id: str,
+        memory_id: int,
+        expected_record_digest: str,
+        audit_context: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[PinnedMemoryFactRow]:
+        return self._clear_summary(
+            bank=USERMEM_BANK,
+            team_id="",
+            canonical_user_id=canonical_user_id,
+            memory_id=memory_id,
+            expected_record_digest=expected_record_digest,
             audit_context=audit_context,
         )
 
@@ -1736,6 +1788,99 @@ class _RelationalPinnedMemoryRepository:
             pinned_memory_record_digest(result_fact),
             text_hash,
             len(cleaned),
+        )
+        return result_fact
+
+    def _clear_summary(
+        self,
+        *,
+        bank: str,
+        team_id: str,
+        canonical_user_id: str,
+        memory_id: int,
+        expected_record_digest: str,
+        audit_context: Optional[Mapping[str, Any]] = None,
+    ) -> Optional[PinnedMemoryFactRow]:
+        """Remove a fact's summary and mark this fact text declined without changing fact content, updated_at_utc, digest, undo, or ledger."""
+        audit = dict(audit_context or {})
+        expected = str(expected_record_digest or "").strip()
+        if not expected:
+            raise self._refuse_summary(
+                reason="missing_record_digest",
+                message=f"{bank} clear_summary requires record_digest.",
+                bank=bank,
+                memory_id=memory_id,
+                summary_length=0,
+                audit=audit,
+                team_id=team_id,
+                canonical_user_id=canonical_user_id,
+            )
+        b = self._dialect.bind
+        with self._write() as conn:
+            now = utc_now_iso()
+            self._prune_scope(conn, bank=bank, team_id=team_id, canonical_user_id=canonical_user_id, now_utc=now)
+            row = self._get_row(conn, bank=bank, team_id=team_id, canonical_user_id=canonical_user_id, memory_id=memory_id)
+            if row is None:
+                return None
+            self._require_version(row, expected, operation="clear_summary")
+            fact_text = str(row["fact_text"])
+            text_hash = fact_text_sha256(fact_text)
+            # Lock conversation threads before mutating and clearing Layer-2 snapshots
+            # so lock order matches _delete_active and hold_person_records.
+            threads_already_locked = False
+            scope_team = str(row["team_id"] or "").strip() if bank == COREMEM_BANK else ""
+            scope_owner = str(row["canonical_user_id"] or "").strip() if bank == USERMEM_BANK else ""
+            if scope_team or scope_owner:
+                lock_conversation_threads_for_snapshot_clear_in_tx(
+                    conn,
+                    self._dialect,
+                    team_id=scope_team or None,
+                    owner_canonical_user_id=scope_owner or None,
+                    match_any_scope=False,
+                )
+                threads_already_locked = True
+            conn.execute(
+                f"""
+                UPDATE pinned_memory_facts_active
+                SET summary_text = NULL,
+                    summary_source_sha256 = NULL,
+                    summary_attempt_job_id = NULL,
+                    summary_declined_sha256 = {b}
+                WHERE bank = {b} AND team_id = {b} AND canonical_user_id = {b} AND memory_id = {b}
+                """,
+                (text_hash, bank, team_id, canonical_user_id, memory_id),
+            )
+            after_row = self._require_row_after_mutation(
+                self._get_row(conn, bank=bank, team_id=team_id, canonical_user_id=canonical_user_id, memory_id=memory_id),
+                operation="clear_summary",
+                bank=bank,
+                team_id=team_id,
+                canonical_user_id=canonical_user_id,
+                memory_id=memory_id,
+            )
+            self._invalidate_layer2_snapshots_for_row(
+                conn,
+                dict(after_row),
+                reason="memory_summary_cleared",
+                threads_already_locked=threads_already_locked,
+            )
+        result_fact = self._row_to_fact(after_row)
+        self._logger.info(
+            "Cleared fact summary. event=pinned_memory_summary_cleared team_id=%s "
+            "canonical_user_id=%s verified_person_id=%s agent_id=%s task_id=%s "
+            "review_job_id=%s bank=%s memory_id=%s fact_uuid=%s record_digest=%s "
+            "fact_text_sha256=%s",
+            team_id or audit.get("team_id", ""),
+            canonical_user_id or audit.get("verified_person_id", ""),
+            audit.get("verified_person_id", ""),
+            audit.get("agent_id", ""),
+            audit.get("task_id", ""),
+            audit.get("review_job_id", ""),
+            bank,
+            memory_id,
+            result_fact.fact_uuid,
+            pinned_memory_record_digest(result_fact),
+            text_hash,
         )
         return result_fact
 

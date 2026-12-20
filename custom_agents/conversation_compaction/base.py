@@ -1,6 +1,6 @@
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
@@ -50,6 +50,10 @@ class ConversationCompactionConfig:
     saved_outputs: Optional[SavedOutputRetention] = None
     # Returns visible memory IDs (e.g. {"coremem:1", "usermem:2"}) for (team_id, owner_canonical_user_id).
     load_valid_memory_ids: Optional[Callable[[Optional[str], Optional[str]], Collection[str]]] = None
+    # Called before batch compaction drops older turns so unreviewed turns are queued for MemReviewAgent.
+    pre_compaction_review_hook: Optional[
+        Callable[[ConversationStore, Mapping[str, Any], Sequence[Mapping[str, Any]]], Any]
+    ] = None
 
 
 class ConversationCompactor(ABC):

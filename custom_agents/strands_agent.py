@@ -39,7 +39,7 @@ import os
 import re
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from typing import Annotated, Any, AsyncIterator, Callable, Dict, List, Literal, Mapping, Optional, Tuple, Union
+from typing import Annotated, Any, AsyncIterator, Callable, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union
 
 import randomname
 from default_values import (
@@ -102,6 +102,7 @@ from custom_agents.person_model_runtime import (
 from custom_agents.status_findings import agent_status_findings
 from custom_agents.memory_review_runtime import (
     DISPATCHED_MEMORY_REVIEW_PLUGIN_IDS,
+    enqueue_pre_compaction_review_job,
     memory_review_dispatch_conversation,
     memory_review_task_problem_statement,
 )
@@ -1364,6 +1365,7 @@ class UniversalAgent(BaseModel):
                 instance_root=infer_instance_root(self),
                 saved_outputs=SavedOutputRetention.for_agent(self),
                 load_valid_memory_ids=self._load_visible_memory_ids_for_compaction,
+                pre_compaction_review_hook=self._enqueue_pre_compaction_memory_review,
             ),
             logger=self.logger,
         )
@@ -3175,6 +3177,30 @@ class UniversalAgent(BaseModel):
                     visible.add(f"usermem:{mid}")
         return visible
 
+    def _enqueue_pre_compaction_memory_review(
+        self,
+        store: Any,
+        thread: Mapping[str, Any],
+        turns_to_compact: Sequence[Mapping[str, Any]],
+    ) -> None:
+        """Enqueue a bounded MemReview job before compaction advances past unreviewed turns."""
+        review_store = getattr(self.stores, "memory_review_store", None)
+        if review_store is None or not self.team_id:
+            return
+        job_ref = enqueue_pre_compaction_review_job(
+            memory_review_store=review_store,
+            conversation_store=store,
+            team_id=self.team_id,
+            named_agent_type=self.named_agent_type,
+            agent_id=self.id,
+            thread=thread,
+            turns_to_compact=turns_to_compact,
+            memory_config=self.memory_config,
+            logger=self.logger,
+        )
+        if job_ref is not None:
+            self._dispatch_memory_review_job(job_ref)
+
     def rebuild_runtime_llm_components(self) -> None:
         """Rebuild every component whose behavior depends on the active model profile."""
 
@@ -3210,6 +3236,7 @@ class UniversalAgent(BaseModel):
                 instance_root=infer_instance_root(self),
                 saved_outputs=SavedOutputRetention.for_agent(self),
                 load_valid_memory_ids=self._load_visible_memory_ids_for_compaction,
+                pre_compaction_review_hook=self._enqueue_pre_compaction_memory_review,
             ),
             logger=self.logger,
         )

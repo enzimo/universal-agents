@@ -24,6 +24,7 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -62,7 +63,10 @@ from custom_messages.system_schedules import (
     USERMEM_AUDIT_SCHEDULE_NAME_PREFIX,
 )
 from id_generation import new_id
-from storage.conversation_repository import MEMORY_REVIEW_PROMPT_PREFIX
+from storage.conversation_repository import (
+    MEMORY_REVIEW_PROMPT_PREFIX,
+    TURN_MEMORY_REVIEW_UNREVIEWED,
+)
 from storage.memory_review_repository import (
     REVIEW_JOB_SUPERSEDED_EXPIRED_CLAIM,
     REVIEW_JOB_SUPERSEDED_STALE_QUEUED,
@@ -86,6 +90,7 @@ DISPATCHED_MEMORY_REVIEW_PLUGIN_IDS = frozenset(
 MAX_FACTS_PER_SUMMARY_JOB = 10
 MAX_FACT_SUMMARY_ATTEMPTS = 3
 MAX_MEMORY_REVIEW_JOB_PICKUPS = 3
+MAX_PENDING_PRE_COMPACTION_JOBS_PER_CONVERSATION = 2
 FACT_SUMMARY_QUEUED_STALE_SECONDS = 2 * 60 * 60
 FACT_SUMMARY_CONVERSATION_PREFIX = "fact_summary"
 
@@ -481,9 +486,64 @@ def enqueue_conversation_window_review_job(
     if window is None:
         return None
 
-    max_text_chars = review_max_turn_text_chars(settings)
+    payload = _build_conversation_window_payload(
+        window=window,
+        trigger=trigger,
+        team_id=team_id,
+        named_agent_type=named_agent_type,
+        agent_id=agent_id,
+        canonical_user_id=canonical_user_id,
+        gateway_context=_gateway_context_payload(msg_meta),
+        task_id=task.task_id,
+        conversation_id=conversation_id,
+        task_status=task_status,
+        max_text_chars=review_max_turn_text_chars(settings),
+    )
+    job = memory_review_store.enqueue_review_job(
+        owner_team_id=team_id,
+        owner_named_agent_type=MEM_REVIEW_AGENT_TYPE,
+        task_id=task.task_id,
+        conversation_id=conversation_id,
+        turn_index=int(window["last_unreviewed_turn"]),
+        source_payload=payload,
+    )
+    conversation_store.mark_turns_memory_review_queued(
+        conversation_id=conversation_id,
+        start_turn=int(window["first_unreviewed_turn"]),
+        end_turn=int(window["last_unreviewed_turn"]),
+        review_job_id=job.review_job_id,
+    )
+    if logger is not None:
+        logger.info(
+            "Enqueued conversation window memory review job %s for conversation %s turns %s-%s.",
+            job.review_job_id,
+            conversation_id,
+            window["first_unreviewed_turn"],
+            window["last_unreviewed_turn"],
+        )
+    return ReviewJobRef(
+        job_id=job.review_job_id,
+        plugin_id="pinned_memory_review",
+        payload=payload | {"review_job_id": job.review_job_id},
+    )
+
+
+def _build_conversation_window_payload(
+    *,
+    window: dict[str, Any],
+    trigger: str,
+    team_id: str,
+    named_agent_type: str | None,
+    agent_id: str | None,
+    canonical_user_id: str,
+    gateway_context: dict[str, Any] | None,
+    task_id: str,
+    conversation_id: str,
+    task_status: str,
+    max_text_chars: int,
+) -> dict[str, Any]:
     earliest_tainted_turn = _window_earliest_tainted_turn(window)
-    payload = {
+    return {
         "review_kind": CONVERSATION_WINDOW_REVIEW_KIND,
         "plugin_id": "pinned_memory_review",
         "trigger": trigger,
@@ -491,8 +551,8 @@ def enqueue_conversation_window_review_job(
         "source_agent_id": agent_id,
         "owner_team_id": team_id,
         "canonical_user_id": canonical_user_id,
-        "gateway_context": _gateway_context_payload(msg_meta),
-        "task_id": task.task_id,
+        "gateway_context": gateway_context,
+        "task_id": task_id,
         "conversation_id": conversation_id,
         "turn_status": task_status,
         "earliest_tainted_turn": earliest_tainted_turn,
@@ -526,29 +586,199 @@ def enqueue_conversation_window_review_job(
         ),
         "persisted": True,
     }
+
+
+def _pending_conversation_window_jobs(
+    *,
+    store: Any,
+    team_id: str,
+    conversation_id: str,
+    limit: int = 20,
+) -> list[Any]:
+    jobs = store.list_review_jobs(
+        limit=limit,
+        owner_team_id=team_id,
+        owner_named_agent_type=MEM_REVIEW_AGENT_TYPE,
+        conversation_id=conversation_id,
+        pending_only=True,
+    )
+    matched: list[Any] = []
+    for job in jobs or ():
+        if getattr(job, "status", None) not in {"queued", "claimed"}:
+            continue
+        payload = dict(getattr(job, "source_payload", None) or {})
+        if payload.get("review_kind") == CONVERSATION_WINDOW_REVIEW_KIND:
+            matched.append(job)
+    return matched
+
+
+def _covering_pending_window_job(
+    pending_jobs: Sequence[Any],
+    *,
+    first_turn: int,
+    last_turn: int,
+) -> Any | None:
+    for job in pending_jobs:
+        payload = dict(getattr(job, "source_payload", None) or {})
+        reviewed = payload.get("reviewed_turn_range")
+        if not isinstance(reviewed, dict):
+            continue
+        try:
+            start = int(reviewed.get("start") or 0)
+            end = int(reviewed.get("end") or 0)
+        except (TypeError, ValueError):
+            continue
+        if start > 0 and end > 0 and start <= first_turn and end >= last_turn:
+            return job
+    return None
+
+
+def enqueue_pre_compaction_review_job(
+    *,
+    memory_review_store: Any,
+    conversation_store: Any,
+    team_id: str,
+    named_agent_type: str | None,
+    agent_id: str | None,
+    thread: Mapping[str, Any],
+    turns_to_compact: Sequence[Mapping[str, Any]],
+    memory_config: dict[str, Any] | None,
+    logger: logging.Logger | None = None,
+) -> ReviewJobRef | None:
+    """Enqueue one bounded memory review job for unreviewed turns before compaction drops them.
+
+    Deduplicates against already-pending jobs covering the same turn range and caps
+    concurrent pending conversation_window jobs per conversation so repeated compactions
+    cannot flood the queue while MemReviewAgent is offline.
+    """
+    if not review_enabled(memory_config):
+        return None
+    if not pinned_memory_automatic_creation_enabled(memory_config):
+        return None
+    if named_agent_type == MEM_REVIEW_AGENT_TYPE:
+        return None
+    if memory_review_store is None or conversation_store is None or not team_id:
+        return None
+    conversation_id = str(thread.get("conversation_id") or "").strip()
+    canonical_user_id = str(thread.get("owner_canonical_user_id") or "").strip()
+    if not conversation_id or not canonical_user_id:
+        return None
+    if not private_access(
+        person_id=canonical_user_id,
+        owner_id=thread.get("owner_canonical_user_id"),
+        resource_type=RESOURCE_CONVERSATION,
+        resource_id=conversation_id,
+        action=PRIVATE_READ,
+    ).allowed:
+        return None
+
+    unreviewed_in_batch = [
+        turn
+        for turn in turns_to_compact
+        if str(turn.get("task_status") or "").strip().lower() == "completed"
+        and str(turn.get("memory_review_status") or TURN_MEMORY_REVIEW_UNREVIEWED).strip().lower()
+        == TURN_MEMORY_REVIEW_UNREVIEWED
+    ]
+    if not unreviewed_in_batch:
+        return None
+
+    settings = memory_review_settings(memory_config)
+    max_turns = min(review_interval_turns(settings), len(unreviewed_in_batch))
+    window = conversation_store.get_memory_review_window(
+        conversation_id=conversation_id,
+        max_unreviewed_turns=max_turns,
+        overlap_turns=review_overlap_turns(settings),
+        allow_partial=True,
+    )
+    if window is None:
+        return None
+
+    first_turn = int(window["first_unreviewed_turn"])
+    last_turn = int(window["last_unreviewed_turn"])
+    pending_jobs = _pending_conversation_window_jobs(
+        store=memory_review_store,
+        team_id=team_id,
+        conversation_id=conversation_id,
+    )
+    covering = _covering_pending_window_job(
+        pending_jobs,
+        first_turn=first_turn,
+        last_turn=last_turn,
+    )
+    if covering is not None:
+        # Repair turn review markers if a prior run crashed after enqueuing the job.
+        conversation_store.mark_turns_memory_review_queued(
+            conversation_id=conversation_id,
+            start_turn=first_turn,
+            end_turn=last_turn,
+            review_job_id=covering.review_job_id,
+        )
+        return None
+    if len(pending_jobs) >= MAX_PENDING_PRE_COMPACTION_JOBS_PER_CONVERSATION:
+        if logger is not None:
+            logger.warning(
+                "Skipped pre-compaction memory review enqueue because pending conversation jobs reached cap. "
+                "event=pre_compaction_memory_review_queue_bounded conversation_id=%s pending=%s cap=%s",
+                conversation_id,
+                len(pending_jobs),
+                MAX_PENDING_PRE_COMPACTION_JOBS_PER_CONVERSATION,
+            )
+        return None
+
+    latest_turn = unreviewed_in_batch[-1]
+    latest_task_id = str(latest_turn.get("task_id") or new_id("pre_compact_review"))
+    raw_gw = latest_turn.get("gateway_context")
+    gateway_context: dict[str, Any] | None = None
+    if isinstance(raw_gw, GatewayContext):
+        gateway_context = raw_gw.model_dump(mode="json")
+    elif isinstance(raw_gw, Mapping) and raw_gw:
+        try:
+            gateway_context = GatewayContext.model_validate(dict(raw_gw)).model_dump(mode="json")
+        except Exception:
+            gateway_context = None
+    if gateway_context is None or str(gateway_context.get("canonical_user_id") or "").strip() != canonical_user_id:
+        gateway_context = GatewayContext(canonical_user_id=canonical_user_id).model_dump(mode="json")
+
+    payload = _build_conversation_window_payload(
+        window=window,
+        trigger="pre_compaction",
+        team_id=team_id,
+        named_agent_type=named_agent_type,
+        agent_id=agent_id,
+        canonical_user_id=canonical_user_id,
+        gateway_context=gateway_context,
+        task_id=latest_task_id,
+        conversation_id=conversation_id,
+        task_status="completed",
+        max_text_chars=review_max_turn_text_chars(settings),
+    )
     job = memory_review_store.enqueue_review_job(
         owner_team_id=team_id,
         owner_named_agent_type=MEM_REVIEW_AGENT_TYPE,
-        task_id=task.task_id,
+        task_id=latest_task_id,
         conversation_id=conversation_id,
-        turn_index=int(window["last_unreviewed_turn"]),
+        turn_index=last_turn,
         source_payload=payload,
     )
     conversation_store.mark_turns_memory_review_queued(
         conversation_id=conversation_id,
-        start_turn=int(window["first_unreviewed_turn"]),
-        end_turn=int(window["last_unreviewed_turn"]),
+        start_turn=first_turn,
+        end_turn=last_turn,
         review_job_id=job.review_job_id,
     )
     if logger is not None:
         logger.info(
-            "Enqueued conversation window memory review job %s for conversation %s turns %s-%s.",
+            "Enqueued pre-compaction memory review job %s for conversation %s turns %s-%s.",
             job.review_job_id,
             conversation_id,
-            window["first_unreviewed_turn"],
-            window["last_unreviewed_turn"],
+            first_turn,
+            last_turn,
         )
-    return ReviewJobRef(job_id=job.review_job_id, plugin_id="pinned_memory_review", payload=payload | {"review_job_id": job.review_job_id})
+    return ReviewJobRef(
+        job_id=job.review_job_id,
+        plugin_id="pinned_memory_review",
+        payload=payload | {"review_job_id": job.review_job_id},
+    )
 
 
 def enqueue_stale_conversation_review_jobs(
@@ -733,7 +963,9 @@ def enqueue_pinned_memory_audit_job(
         "instructions": (
             f"Review active {normalized_bank} facts for validity, overlap, conflicts, and summary accuracy "
             "(facts with a current summary carry it in summary_text; if a summary misstates an otherwise "
-            "valid fact, report it via notify_user because summarize is only available during fact_summary jobs). "
+            "valid fact, clear it with memory(action='clear_summary', bank=..., memory_id=..., "
+            "record_digest=..., review_job_id=...) so the full fact is shown without altering the fact text "
+            "or record_digest). "
             "If a fact is outdated or invalid, use replace/delete tools with this job's review_job_id so the "
             "pinned-memory event archive permanently records the fact text plus valid_from_utc and invalid_after_utc dates. "
             "Pass each fact's record_digest from these facts; a change refused as changed_since_read means "

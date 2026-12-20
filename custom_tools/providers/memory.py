@@ -84,7 +84,7 @@ from storage.pinned_memory_repository import (
 
 logger = logging.getLogger(__name__)
 
-MemoryAction = Literal["list", "create", "replace", "delete", "undo", "summarize"]
+MemoryAction = Literal["list", "create", "replace", "delete", "undo", "summarize", "clear_summary"]
 MemoryBank = Literal["coremem", "usermem"]
 MemorySort = Literal["memory_id", "newest", "valid_from_utc", "invalid_after_utc"]
 TopicTagsAction = Literal["list", "tag_thread", "tag_turn", "untag", "find"]
@@ -98,6 +98,7 @@ MEMORY_ACTIONS = actions(
     delete=(("memory_id", "record_digest"), _REVIEW_PROVENANCE),
     undo=(("event_id",), _REVIEW_PROVENANCE),
     summarize=(("memory_id", "record_digest", "summary_text"), ()),
+    clear_summary=(("memory_id", "record_digest"), ("review_job_id",)),
 )
 TOPIC_TAGS_ACTIONS = actions(
     list=((), ("limit",)),
@@ -170,6 +171,12 @@ def _changed_since_read(action: str, bank: str, memory_id: Optional[int], error:
             f"{bank} #{memory_id} changed after you read it, so no summary was saved. "
             f"Read it again with read_memory_facts(bank={bank!r}, memory_ids=[{memory_id}]) and, "
             "if a summary is still needed, send it with the fact's current record_digest."
+        )
+    elif action == "clear_summary":
+        message = (
+            f"{bank} #{memory_id} changed after you read it, so its summary was not cleared. "
+            f"Read it again with read_memory_facts(bank={bank!r}, memory_ids=[{memory_id}]) and, "
+            "if clearing is still needed, send it with the fact's current record_digest."
         )
     else:
         message = (
@@ -394,7 +401,7 @@ def _event_fact_texts(event: Any) -> tuple[str, str]:
             return ""
         try:
             parsed = json.loads(raw)
-        except Exception:
+        except (json.JSONDecodeError, TypeError, ValueError):
             return ""
         if isinstance(parsed, dict):
             return str(parsed.get("fact_text") or "").strip()
@@ -421,7 +428,13 @@ def _collect_post_taint_assistant_texts(
             start_turn=start_turn,
             limit=min(50, max(1, source_turn_index - start_turn)),
         )
-    except Exception:
+    except Exception as exc:  # noqa: BLE001 - best-effort expansion of prior tainted context
+        logger.warning(
+            "Failed to read prior tainted turns while checking memory review write. "
+            "event=memory_review_prior_taint_read_failed conversation_id=%s error=%s",
+            conversation_id,
+            exc,
+        )
         return texts
     for prior in prior_turns or ():
         if not isinstance(prior, dict):
@@ -513,8 +526,13 @@ def _authorize_conversation_window_write(
         )
     try:
         earliest_tainted = conv_store.get_earliest_tainted_turn_index(conversation_id)
-    except Exception:
-        # Fail closed: if we cannot read conversation taint history, treat the turn as post-taint.
+    except Exception as exc:  # noqa: BLE001 - fail closed to post-taint on read error
+        logger.warning(
+            "Failed to read earliest tainted turn index; failing closed to post-taint. "
+            "event=memory_review_taint_history_read_failed conversation_id=%s error=%s",
+            conversation_id,
+            exc,
+        )
         earliest_tainted = 1
     tainted_or_post_taint = is_turn_tainted_or_post_taint(turn, earliest_tainted_turn=earliest_tainted)
     omitted_texts = (
@@ -611,7 +629,7 @@ def _authorize_memory_review_write(
     """Hard write/undo gate enforcing provenance and job binding for MemReviewAgent."""
     if getattr(agent, "named_agent_type", None) != MEM_REVIEW_AGENT_TYPE:
         return None
-    if action not in {"create", "replace", "delete", "undo"}:
+    if action not in {"create", "replace", "delete", "undo", "clear_summary"}:
         return None
     job_id = str(review_job_id or "").strip()
     if not job_id:
@@ -657,6 +675,11 @@ def _authorize_memory_review_write(
         )
     review_kind = str(payload.get("review_kind") or "").strip()
     if review_kind == CONVERSATION_WINDOW_REVIEW_KIND:
+        if action == "clear_summary":
+            return (
+                "review_kind_not_allowed",
+                f"Review job {job_id} ({review_kind}) cannot authorize clear_summary; use an audit or fact_summary job.",
+            )
         return _authorize_conversation_window_write(
             agent,
             action=action,
@@ -671,6 +694,20 @@ def _authorize_memory_review_write(
             tags=tags,
             metadata=metadata,
         )
+    if review_kind == FACT_SUMMARY_REVIEW_KIND and action == "clear_summary":
+        job_bank = str(payload.get("bank") or "").strip().lower()
+        if job_bank != bank:
+            return (
+                "review_job_bank_mismatch",
+                f"Review job {job_id} ({review_kind}) only authorizes {job_bank}, not {bank}.",
+            )
+        listed_ids = _audit_job_fact_ids(payload)
+        if memory_id is None or int(memory_id) not in listed_ids:
+            return (
+                "audit_fact_not_in_job",
+                f"{bank} #{memory_id} is not listed in fact_summary review job {job_id}.",
+            )
+        return None
     if review_kind in {COREMEM_AUDIT_REVIEW_KIND, USERMEM_AUDIT_REVIEW_KIND}:
         expected_bank = COREMEM_BANK if review_kind == COREMEM_AUDIT_REVIEW_KIND else USERMEM_BANK
         if bank != expected_bank:
@@ -681,10 +718,10 @@ def _authorize_memory_review_write(
         if action == "create":
             return (
                 "audit_create_not_allowed",
-                f"Audit job {job_id} ({review_kind}) may only replace, delete, or undo listed facts.",
+                f"Audit job {job_id} ({review_kind}) may only replace, delete, undo, or clear summaries for listed facts.",
             )
         listed_ids = _audit_job_fact_ids(payload)
-        if action in {"replace", "delete"}:
+        if action in {"replace", "delete", "clear_summary"}:
             if memory_id is None or int(memory_id) not in listed_ids:
                 return (
                     "audit_fact_not_in_job",
@@ -742,6 +779,7 @@ def memory(
     - `delete`: remove `memory_id`. Needs `record_digest`.
     - `undo`: reverse by `event_id` while the fact is still as that change left it.
     - `summarize`: `fact_summary` jobs only; store `summary_text` for `memory_id`; the fact itself is unchanged. Needs `record_digest`.
+    - `clear_summary`: remove bad summary for `memory_id`; fact unchanged. Needs `record_digest`.
 
     Get `record_digest` from `list`, `read_memory_facts`, `create`, or `replace` (never prompt text).
     Stale writes fail with `changed_since_read`; list or read again first.
@@ -831,6 +869,8 @@ def memory(
             if review_refusal is not None:
                 reason, message = review_refusal
                 return _refuse_memory(action, bank, memory_id, reason, message, agent=agent)
+            if action == "clear_summary":
+                summary_review_job_id = str(review_job_id or "").strip() or None
         command = PinnedMemoryCommand(
             bank=bank,
             action=action,
