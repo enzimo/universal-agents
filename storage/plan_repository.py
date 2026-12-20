@@ -14,6 +14,7 @@ from custom_messages.records.plans import PlanRecord
 from .artifact_repository import (
     REF_KIND_PLAN,
     extract_artifact_paths_from_payload,
+    rebind_artifact_references_target_in_tx,
     release_artifact_references_for_targets_in_tx,
     sync_artifact_references_for_target_in_tx,
 )
@@ -205,10 +206,12 @@ class _RelationalPlanRepository:
                 )
             else:
                 paths = extract_artifact_paths_from_payload(plan.model_dump(mode="json"))
+                task_ids = _plan_source_task_ids(plan)
                 sync_artifact_references_for_target_in_tx(
                     conn,
                     self._dialect,
                     storage_paths=paths,
+                    source_task_ids=task_ids,
                     ref_kind=REF_KIND_PLAN,
                     ref_id=record_id,
                     team_id=str(plan.team_id or ""),
@@ -346,6 +349,34 @@ def create_plan_repository(
     )
 
 
+def _plan_source_task_ids(plan: PlanRecord) -> list[str]:
+    """Collect every task ID associated with a Plan so its offloaded outputs stay protected."""
+    ids: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: Optional[str]) -> None:
+        clean = str(raw or "").strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            ids.append(clean)
+
+    _add(plan.root_task_id)
+    _add(plan.active_execution_task_id)
+    _add(getattr(plan, "source_task_id", None))
+    for tid in plan.related_task_ids or ():
+        _add(tid)
+    for tid in plan.recovery_task_ids or ():
+        _add(tid)
+    for step in getattr(plan, "plan_steps", None) or ():
+        _add(getattr(step, "task_id", None))
+        _add(getattr(step, "related_task_id", None))
+        _add(getattr(step, "recovery_task_id", None))
+        _add(getattr(step, "current_step_task_id", None))
+        for stid in getattr(step, "step_task_ids", None) or ():
+            _add(stid)
+    return ids
+
+
 def delete_plan_record_in_tx(conn: Any, dialect: SqlDialect, *, plan_record_id: str) -> int:
     """Delete one superseded ``plans`` row by primary key inside the caller's transaction.
 
@@ -391,7 +422,16 @@ def rebind_plan_owner_in_tx(
         f"WHERE plan_record_id={bind}",
         (new_record_id, owner_agent_id, plan_data_json, old_record_id),
     )
-    return int(cur.rowcount or 0)
+    updated = int(cur.rowcount or 0)
+    if updated > 0:
+        rebind_artifact_references_target_in_tx(
+            conn,
+            dialect,
+            ref_kind=REF_KIND_PLAN,
+            old_ref_id=old_record_id,
+            new_ref_id=new_record_id,
+        )
+    return updated
 
 
 def update_plan_manager_scope_in_tx(

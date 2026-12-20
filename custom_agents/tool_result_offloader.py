@@ -218,16 +218,16 @@ class TaskAwareWorkspaceStorage:
         if repo is None or not team_id:
             return None
         task_id = str(identity.get("task_id") or "").strip()
-        owner_person_id = ""
-        if task_id and self.task_manager is not None:
-            getter = getattr(self.task_manager, "get_task_info", None)
-            if callable(getter):
-                info = getter(task_id)
-                owner_person_id = str(getattr(info, "owner_person_id", "") or "").strip()
-        manifest_bytes = manifest_text.encode("utf-8")
-        total_bytes = len(manifest_bytes) + sum(int(b.get("bytes") or 0) for b in blocks)
-        manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
         try:
+            owner_person_id = ""
+            if task_id and self.task_manager is not None:
+                getter = getattr(self.task_manager, "get_task_info", None)
+                if callable(getter):
+                    info = getter(task_id)
+                    owner_person_id = str(getattr(info, "owner_person_id", "") or "").strip()
+            manifest_bytes = manifest_text.encode("utf-8")
+            total_bytes = len(manifest_bytes) + sum(int(b.get("bytes") or 0) for b in blocks)
+            manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
             row = repo.register_artifact(
                 team_id=team_id,
                 storage_path=str(manifest_path),

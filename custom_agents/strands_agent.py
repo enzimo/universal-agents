@@ -341,7 +341,7 @@ from custom_agents.turn_registry import (
     start_turn,
 )
 from custom_agents.artifact_references import (
-    reconcile_stale_artifact_references,
+    reconcile_durable_stale_artifact_references,
     release_task_artifacts,
 )
 from storage.artifact_repository import create_artifact_repository
@@ -1495,9 +1495,9 @@ class UniversalAgent(BaseModel):
                         )
             if artifact_repo is not None:
                 try:
-                    reconciled = reconcile_stale_artifact_references(
+                    reconciled = reconcile_durable_stale_artifact_references(
                         artifact_repo,
-                        is_task_live=lambda tid: self.task_manager.get_task_info(tid) is not None,
+                        team_id=self.team_id,
                     )
                     if reconciled:
                         self.logger.info(

@@ -33,6 +33,7 @@ from typing import Any, Iterator, Optional, Protocol
 from id_generation import new_id
 
 from .config import StorageSettings
+from .delegated_task_repository import OPEN_DELEGATED_STATUSES
 from .postgres_connection import (
     ARTIFACT_REPOSITORY_WRITE_LOCK_KEY,
     ensure_storage_parent_dir,
@@ -377,6 +378,13 @@ def extract_artifact_paths_from_payload(payload: Any) -> list[str]:
     return found
 
 
+def _row_val(row: Any, key: str, index: int) -> Any:
+    """Read a column by name on mapping/Row objects or by positional index on plain tuples."""
+    if isinstance(row, tuple):
+        return row[index]
+    return row[key]
+
+
 def _default_audit_cutoff_utc(now_utc: str) -> str:
     dt = datetime.fromisoformat(now_utc.replace("Z", "+00:00"))
     if dt.tzinfo is None:
@@ -458,7 +466,11 @@ def acquire_artifact_write_lock_in_tx(conn: Any, dialect: SqlDialect) -> None:
 
     On PostgreSQL this calls ``pg_advisory_xact_lock(ARTIFACT_REPOSITORY_WRITE_LOCK_KEY)``.
     On SQLite the caller must already hold a ``BEGIN IMMEDIATE`` write transaction.
-    Always call this AFTER acquiring any conversation-thread lock.
+
+    Canonical lock order invariant: ALWAYS acquire any ``conversation_threads``
+    row lock (for example in ``commit_context_epoch``, ``_delete_active``,
+    ``_undo_replace``, or departure hold) BEFORE calling
+    ``acquire_artifact_write_lock_in_tx``.
     """
     if dialect is POSTGRES:
         conn.execute("SELECT pg_advisory_xact_lock(%s)", (ARTIFACT_REPOSITORY_WRITE_LOCK_KEY,))
@@ -588,15 +600,18 @@ def sync_artifact_references_for_target_in_tx(
     conn: Any,
     dialect: SqlDialect,
     *,
-    storage_paths: Sequence[str],
+    storage_paths: Sequence[str] = (),
+    source_task_ids: Sequence[str] = (),
     ref_kind: str,
     ref_id: str,
     team_id: str = "",
 ) -> tuple[list[str], list[str]]:
     """Synchronize the exact set of active artifact references held by ``(ref_kind, ref_id)``.
 
-    Fast-paths with zero write lock when ``storage_paths`` is empty and the
-    target currently holds no artifact references.
+    Binds active artifacts matching either explicit ``storage_paths`` OR
+    ``source_task_id IN source_task_ids`` (scoped by ``team_id`` when provided).
+    Fast-paths with zero write lock when nothing matches and the target
+    currently holds no artifact references.
     """
     normalized_kind = normalize_ref_kind(ref_kind)
     clean_ref_id = str(ref_id or "").strip()
@@ -606,7 +621,8 @@ def sync_artifact_references_for_target_in_tx(
         return [], []
     b = dialect.bind
     clean_paths = [str(p).strip() for p in storage_paths if str(p or "").strip()]
-    if not clean_paths:
+    clean_tasks = sorted({str(t).strip() for t in source_task_ids if str(t or "").strip()})
+    if not clean_paths and not clean_tasks:
         existing_any = conn.execute(
             f"SELECT 1 FROM {_ARTIFACT_REFS_TABLE} WHERE ref_kind = {b} AND ref_id = {b} LIMIT 1",
             (normalized_kind, clean_ref_id),
@@ -619,6 +635,37 @@ def sync_artifact_references_for_target_in_tx(
             (normalized_kind, clean_ref_id),
         )
         return [], []
+
+    # Fast check: when only source_task_ids are supplied (no explicit paths), avoid
+    # taking the artifact write lock if neither matching active artifacts nor existing refs exist.
+    if not clean_paths and clean_tasks:
+        clean_team = str(team_id or "").strip()
+        existing_any = conn.execute(
+            f"SELECT 1 FROM {_ARTIFACT_REFS_TABLE} WHERE ref_kind = {b} AND ref_id = {b} LIMIT 1",
+            (normalized_kind, clean_ref_id),
+        ).fetchone()
+        if existing_any is None:
+            has_task_art = False
+            for start in range(0, len(clean_tasks), 200):
+                chunk = clean_tasks[start : start + 200]
+                marks = ", ".join(b for _ in chunk)
+                if clean_team:
+                    probe = conn.execute(
+                        f"SELECT 1 FROM {_ARTIFACTS_TABLE} "
+                        f"WHERE state = {b} AND team_id = {b} AND source_task_id IN ({marks}) LIMIT 1",
+                        (STATE_ACTIVE, clean_team, *chunk),
+                    ).fetchone()
+                else:
+                    probe = conn.execute(
+                        f"SELECT 1 FROM {_ARTIFACTS_TABLE} "
+                        f"WHERE state = {b} AND source_task_id IN ({marks}) LIMIT 1",
+                        (STATE_ACTIVE, *chunk),
+                    ).fetchone()
+                if probe is not None:
+                    has_task_art = True
+                    break
+            if not has_task_art:
+                return [], []
 
     acquire_artifact_write_lock_in_tx(conn, dialect)
     now = utc_now_iso()
@@ -635,15 +682,46 @@ def sync_artifact_references_for_target_in_tx(
         if active_row is None:
             missing.append(norm_path)
             continue
-        aid = str(active_row[0])
-        desired_aids[aid] = str(team_id or active_row[1] or "")
+        aid = str(_row_val(active_row, "artifact_id", 0))
+        desired_aids[aid] = str(team_id or _row_val(active_row, "team_id", 1) or "")
         bound.append(norm_path)
+
+    if clean_tasks:
+        clean_team = str(team_id or "").strip()
+        for start in range(0, len(clean_tasks), 200):
+            chunk = clean_tasks[start : start + 200]
+            marks = ", ".join(b for _ in chunk)
+            if clean_team:
+                task_rows = conn.execute(
+                    f"""
+                    SELECT artifact_id, team_id, storage_path
+                    FROM {_ARTIFACTS_TABLE}
+                    WHERE state = {b} AND team_id = {b} AND source_task_id IN ({marks})
+                    """,
+                    (STATE_ACTIVE, clean_team, *chunk),
+                ).fetchall()
+            else:
+                task_rows = conn.execute(
+                    f"""
+                    SELECT artifact_id, team_id, storage_path
+                    FROM {_ARTIFACTS_TABLE}
+                    WHERE state = {b} AND source_task_id IN ({marks})
+                    """,
+                    (STATE_ACTIVE, *chunk),
+                ).fetchall()
+            for row in task_rows:
+                aid = str(_row_val(row, "artifact_id", 0))
+                desired_aids[aid] = str(team_id or _row_val(row, "team_id", 1) or "")
+                spath = str(_row_val(row, "storage_path", 2) or "")
+                if spath and spath not in seen:
+                    seen.add(spath)
+                    bound.append(spath)
 
     existing_rows = conn.execute(
         f"SELECT artifact_id FROM {_ARTIFACT_REFS_TABLE} WHERE ref_kind = {b} AND ref_id = {b}",
         (normalized_kind, clean_ref_id),
     ).fetchall()
-    existing_aids = {str(row[0]) for row in existing_rows}
+    existing_aids = {str(_row_val(row, "artifact_id", 0)) for row in existing_rows}
 
     to_delete = sorted(existing_aids - set(desired_aids))
     for start in range(0, len(to_delete), 200):
@@ -666,6 +744,54 @@ def sync_artifact_references_for_target_in_tx(
                 created_at_utc=now,
             )
     return bound, missing
+
+
+def rebind_artifact_references_target_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    ref_kind: str,
+    old_ref_id: str,
+    new_ref_id: str,
+) -> int:
+    """Move all ``artifact_references`` from ``(ref_kind, old_ref_id)`` to ``(ref_kind, new_ref_id)`` atomically."""
+    normalized_kind = normalize_ref_kind(ref_kind)
+    clean_old = str(old_ref_id or "").strip()
+    clean_new = str(new_ref_id or "").strip()
+    if (
+        not clean_old
+        or not clean_new
+        or clean_old == clean_new
+        or not table_exists(conn, dialect, _ARTIFACT_REFS_TABLE)
+    ):
+        return 0
+    b = dialect.bind
+    existing_rows = conn.execute(
+        f"""
+        SELECT artifact_id, team_id, created_at_utc
+        FROM {_ARTIFACT_REFS_TABLE}
+        WHERE ref_kind = {b} AND ref_id = {b}
+        """,
+        (normalized_kind, clean_old),
+    ).fetchall()
+    if not existing_rows:
+        return 0
+    acquire_artifact_write_lock_in_tx(conn, dialect)
+    for row in existing_rows:
+        _insert_ref_ignore_in_tx(
+            conn,
+            dialect,
+            artifact_id=str(_row_val(row, "artifact_id", 0)),
+            ref_kind=normalized_kind,
+            ref_id=clean_new,
+            team_id=str(_row_val(row, "team_id", 1) or ""),
+            created_at_utc=str(_row_val(row, "created_at_utc", 2) or utc_now_iso()),
+        )
+    cur = conn.execute(
+        f"DELETE FROM {_ARTIFACT_REFS_TABLE} WHERE ref_kind = {b} AND ref_id = {b}",
+        (normalized_kind, clean_old),
+    )
+    return max(0, int(getattr(cur, "rowcount", 0) or 0))
 
 
 def register_artifact_in_tx(
@@ -1439,8 +1565,16 @@ class ArtifactRepository(Protocol):
         *,
         ref_kind: str,
         is_live: Callable[[str], bool],
-        limit: int = 500,
+        team_id: Optional[str] = None,
+        batch_size: int = 500,
     ) -> int: ...
+
+    def reconcile_durable_stale_references(
+        self,
+        *,
+        team_id: Optional[str] = None,
+        batch_size: int = 500,
+    ) -> dict[str, int]: ...
 
     def list_audit_events(
         self,
@@ -2141,11 +2275,11 @@ class _RelationalArtifactRepository:
             ).fetchall()
         return [
             ArtifactReferenceRow(
-                artifact_id=str(row["artifact_id"]),
-                ref_kind=str(row["ref_kind"]),
-                ref_id=str(row["ref_id"]),
-                team_id=str(row[0] or ""),
-                created_at_utc=str(row["created_at_utc"]),
+                artifact_id=str(_row_val(row, "artifact_id", 0)),
+                ref_kind=str(_row_val(row, "ref_kind", 1)),
+                ref_id=str(_row_val(row, "ref_id", 2)),
+                team_id=str(_row_val(row, "team_id", 3) or ""),
+                created_at_utc=str(_row_val(row, "created_at_utc", 4)),
             )
             for row in rows
         ]
@@ -2406,7 +2540,7 @@ class _RelationalArtifactRepository:
                             conn,
                             self._dialect,
                             artifact_id=aid,
-                            team_id=str(row[0] or ""),
+                            team_id=str(_row_val(row, "team_id", 1) or ""),
                             event_type="soft_deleted",
                             detail={"reason": "retention_sweep", "retention_class": cls},
                             created_at_utc=now,
@@ -2444,7 +2578,7 @@ class _RelationalArtifactRepository:
                         conn,
                         self._dialect,
                         artifact_id=aid,
-                        team_id=str(row[0] or ""),
+                        team_id=str(_row_val(row, "team_id", 1) or ""),
                         event_type="purged",
                         detail={"reason": "soft_delete_grace_expired"},
                         created_at_utc=now,
@@ -2573,38 +2707,221 @@ class _RelationalArtifactRepository:
             ).fetchone()
         return row is not None
 
+    def _iter_distinct_ref_ids(
+        self,
+        *,
+        ref_kind: str,
+        team_id: Optional[str] = None,
+        batch_size: int = 500,
+    ) -> Iterator[list[str]]:
+        """Page through all distinct ``ref_id``s for ``ref_kind`` using a keyset cursor."""
+        norm_kind = normalize_ref_kind(ref_kind)
+        safe_batch = max(1, min(int(batch_size or 500), 2000))
+        b = self._dialect.bind
+        clean_team = str(team_id or "").strip()
+        cursor = ""
+        while True:
+            clauses = [f"ref_kind = {b}"]
+            params: list[Any] = [norm_kind]
+            if clean_team:
+                clauses.append(f"team_id = {b}")
+                params.append(clean_team)
+            if cursor:
+                clauses.append(f"ref_id > {b}")
+                params.append(cursor)
+            params.append(safe_batch)
+            with self._connect() as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT ref_id
+                    FROM {_ARTIFACT_REFS_TABLE}
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY ref_id ASC
+                    LIMIT {b}
+                    """,
+                    tuple(params),
+                ).fetchall()
+            page = [str(_row_val(row, "ref_id", 0)) for row in rows if _row_val(row, "ref_id", 0)]
+            if not page:
+                break
+            yield page
+            if len(page) < safe_batch:
+                break
+            cursor = page[-1]
+
     def reconcile_stale_references(
         self,
         *,
         ref_kind: str,
         is_live: Callable[[str], bool],
-        limit: int = 500,
+        team_id: Optional[str] = None,
+        batch_size: int = 500,
     ) -> int:
-        """Drop references for ``ref_kind`` whose target is no longer live (crash repair)."""
+        """Drop references for ``ref_kind`` whose target is no longer live, keyset-paged and optionally team-scoped."""
         norm_kind = normalize_ref_kind(ref_kind)
-        safe_limit = max(1, min(int(limit or 500), 5000))
+        total_removed = 0
+        for page in self._iter_distinct_ref_ids(
+            ref_kind=norm_kind,
+            team_id=team_id,
+            batch_size=batch_size,
+        ):
+            stale_ids = [rid for rid in page if not is_live(rid)]
+            if not stale_ids:
+                continue
+            with self._write() as conn:
+                total_removed += release_artifact_references_for_targets_in_tx(
+                    conn,
+                    self._dialect,
+                    ref_kind=norm_kind,
+                    ref_ids=stale_ids,
+                )
+        return total_removed
+
+    def _stale_durable_ref_ids_for_page(
+        self,
+        conn: Any,
+        *,
+        ref_kind: str,
+        ref_ids: Sequence[str],
+    ) -> list[str]:
+        """Classify which ``ref_ids`` are durably proven finished/deleted without consulting process memory."""
+        if not ref_ids:
+            return []
         b = self._dialect.bind
-        with self._connect() as conn:
+        marks = ", ".join(b for _ in ref_ids)
+        params = tuple(ref_ids)
+
+        if ref_kind == REF_KIND_TASK:
+            # Never treat "absent from process memory" as dead: drop a task reference ONLY
+            # when durable tables prove it finished AND no active/delegated/unfinished record keeps it open.
+            terminal_statuses = ("completed", "failed", "cancelled", "aborted", "timed_out", "timeout")
+            term_marks = ", ".join(b for _ in terminal_statuses)
+            live_ids: set[str] = set()
+            finished_ids: set[str] = set()
+            if table_exists(conn, self._dialect, "active_task_runtime_records"):
+                rows = conn.execute(
+                    f"SELECT DISTINCT record_id FROM active_task_runtime_records "
+                    f"WHERE section = 'tasks' AND record_id IN ({marks})",
+                    params,
+                ).fetchall()
+                live_ids.update(str(_row_val(r, "record_id", 0)) for r in rows)
+            if table_exists(conn, self._dialect, "delegated_tasks"):
+                open_statuses = tuple(sorted(OPEN_DELEGATED_STATUSES))
+                open_marks = ", ".join(b for _ in open_statuses)
+                rows = conn.execute(
+                    f"SELECT DISTINCT task_id FROM delegated_tasks "
+                    f"WHERE task_id IN ({marks}) AND status IN ({open_marks})",
+                    (*params, *open_statuses),
+                ).fetchall()
+                live_ids.update(str(_row_val(r, "task_id", 0)) for r in rows)
+            if table_exists(conn, self._dialect, "conversation_task_links"):
+                unfinished_rows = conn.execute(
+                    f"SELECT DISTINCT task_id FROM conversation_task_links "
+                    f"WHERE task_id IN ({marks}) AND COALESCE(task_status, '') NOT IN ({term_marks})",
+                    (*params, *terminal_statuses),
+                ).fetchall()
+                live_ids.update(str(_row_val(r, "task_id", 0)) for r in unfinished_rows)
+                finished_rows = conn.execute(
+                    f"SELECT DISTINCT task_id FROM conversation_task_links "
+                    f"WHERE task_id IN ({marks}) AND task_status IN ({term_marks})",
+                    (*params, *terminal_statuses),
+                ).fetchall()
+                finished_ids.update(str(_row_val(r, "task_id", 0)) for r in finished_rows)
+            if table_exists(conn, self._dialect, "completed_tasks"):
+                archived_rows = conn.execute(
+                    f"SELECT DISTINCT task_id FROM completed_tasks WHERE task_id IN ({marks})",
+                    params,
+                ).fetchall()
+                finished_ids.update(str(_row_val(r, "task_id", 0)) for r in archived_rows)
+            return [rid for rid in ref_ids if rid in finished_ids and rid not in live_ids]
+
+        if ref_kind == REF_KIND_CONTEXT_EPOCH:
+            if not table_exists(conn, self._dialect, "conversation_context_epochs"):
+                return []
             rows = conn.execute(
-                f"""
-                SELECT DISTINCT ref_id
-                FROM {_ARTIFACT_REFS_TABLE}
-                WHERE ref_kind = {b}
-                ORDER BY ref_id ASC
-                LIMIT {b}
-                """,
-                (norm_kind, safe_limit),
+                f"SELECT context_epoch_id FROM conversation_context_epochs WHERE context_epoch_id IN ({marks})",
+                params,
             ).fetchall()
-        stale_ids = [str(row["ref_id"]) for row in rows if not is_live(str(row["ref_id"]))]
-        if not stale_ids:
-            return 0
-        with self._write() as conn:
-            return release_artifact_references_for_targets_in_tx(
-                conn,
-                self._dialect,
-                ref_kind=norm_kind,
-                ref_ids=stale_ids,
-            )
+            present = {str(_row_val(r, "context_epoch_id", 0)) for r in rows}
+            return [rid for rid in ref_ids if rid not in present]
+
+        if ref_kind == REF_KIND_OBJECTIVE:
+            if not table_exists(conn, self._dialect, "objectives"):
+                return []
+            terminal_obj = ("satisfied", "failed", "cancelled", "abandoned", "deleting", "deleted")
+            term_marks = ", ".join(b for _ in terminal_obj)
+            rows = conn.execute(
+                f"SELECT objective_record_id FROM objectives "
+                f"WHERE objective_record_id IN ({marks}) AND status NOT IN ({term_marks})",
+                (*params, *terminal_obj),
+            ).fetchall()
+            live = {str(_row_val(r, "objective_record_id", 0)) for r in rows}
+            return [rid for rid in ref_ids if rid not in live]
+
+        if ref_kind == REF_KIND_PLAN:
+            if not table_exists(conn, self._dialect, "plans"):
+                return []
+            terminal_plan = ("completed", "failed", "cancelled", "abandoned")
+            term_marks = ", ".join(b for _ in terminal_plan)
+            rows = conn.execute(
+                f"SELECT plan_record_id FROM plans "
+                f"WHERE plan_record_id IN ({marks}) AND status NOT IN ({term_marks})",
+                (*params, *terminal_plan),
+            ).fetchall()
+            live = {str(_row_val(r, "plan_record_id", 0)) for r in rows}
+            return [rid for rid in ref_ids if rid not in live]
+
+        if ref_kind == REF_KIND_MEMORY:
+            if not table_exists(conn, self._dialect, "pinned_memory_facts_active"):
+                return []
+            rows = conn.execute(
+                f"SELECT fact_uuid FROM pinned_memory_facts_active WHERE fact_uuid IN ({marks})",
+                params,
+            ).fetchall()
+            live = {str(_row_val(r, "fact_uuid", 0)) for r in rows}
+            return [rid for rid in ref_ids if rid not in live]
+
+        return []
+
+    def reconcile_durable_stale_references(
+        self,
+        *,
+        team_id: Optional[str] = None,
+        batch_size: int = 500,
+    ) -> dict[str, int]:
+        """Team-scoped, keyset-paged crash repair across all five reference kinds using durable DB tables only."""
+        removed: dict[str, int] = {}
+        for kind in (
+            REF_KIND_TASK,
+            REF_KIND_CONTEXT_EPOCH,
+            REF_KIND_OBJECTIVE,
+            REF_KIND_PLAN,
+            REF_KIND_MEMORY,
+        ):
+            kind_removed = 0
+            for page in self._iter_distinct_ref_ids(
+                ref_kind=kind,
+                team_id=team_id,
+                batch_size=batch_size,
+            ):
+                with self._connect() as read_conn:
+                    stale_ids = self._stale_durable_ref_ids_for_page(
+                        read_conn,
+                        ref_kind=kind,
+                        ref_ids=page,
+                    )
+                if not stale_ids:
+                    continue
+                with self._write() as conn:
+                    kind_removed += release_artifact_references_for_targets_in_tx(
+                        conn,
+                        self._dialect,
+                        ref_kind=kind,
+                        ref_ids=stale_ids,
+                    )
+            if kind_removed:
+                removed[kind] = kind_removed
+        return removed
 
     def list_audit_events(
         self,
@@ -2639,14 +2956,14 @@ class _RelationalArtifactRepository:
             ).fetchall()
         return [
             ArtifactAuditEventRow(
-                audit_id=str(row["audit_id"]),
-                artifact_id=str(row["artifact_id"]),
-                team_id=str(row[0] or ""),
-                actor_person_id=str(row["actor_person_id"] or ""),
-                actor_agent_id=str(row["actor_agent_id"] or ""),
-                event_type=str(row["event_type"]),
-                detail_json=str(row["detail_json"] or "{}"),
-                created_at_utc=str(row["created_at_utc"]),
+                audit_id=str(_row_val(row, "audit_id", 0)),
+                artifact_id=str(_row_val(row, "artifact_id", 1)),
+                team_id=str(_row_val(row, "team_id", 2) or ""),
+                actor_person_id=str(_row_val(row, "actor_person_id", 3) or ""),
+                actor_agent_id=str(_row_val(row, "actor_agent_id", 4) or ""),
+                event_type=str(_row_val(row, "event_type", 5)),
+                detail_json=str(_row_val(row, "detail_json", 6) or "{}"),
+                created_at_utc=str(_row_val(row, "created_at_utc", 7)),
             )
             for row in rows
         ]
@@ -2729,6 +3046,7 @@ __all__ = [
     "prune_artifact_audit_log_batch_in_tx",
     "purge_held_person_artifacts_in_tx",
     "purge_person_artifacts_for_history_cleanup_in_tx",
+    "rebind_artifact_references_target_in_tx",
     "register_artifact_in_tx",
     "release_artifact_references_for_targets_in_tx",
     "resolve_candidate_storage_paths",

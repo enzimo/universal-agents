@@ -93,7 +93,9 @@ def test_register_reference_counts_and_all_five_ref_kinds(tmp_path: Path) -> Non
     loaded = repo.get_artifact(art.artifact_id, team_id=TEAM, verified_person_id=ALICE)
     assert loaded is not None
     assert loaded.reference_count == 5
-    assert {(r.ref_kind, r.ref_id) for r in repo.list_references(art.artifact_id)} == {
+    refs = repo.list_references(art.artifact_id)
+    assert all(r.team_id == TEAM for r in refs)
+    assert {(r.ref_kind, r.ref_id) for r in refs} == {
         (REF_KIND_TASK, "task_1"),
         (REF_KIND_CONTEXT_EPOCH, "epoch_1"),
         (REF_KIND_OBJECTIVE, "obj_1"),
@@ -324,6 +326,10 @@ def test_sweep_protects_referenced_durable_held_retries_unremoved_and_avoids_ski
     )
     assert s2.purged_ids == (art_exp.artifact_id,)
     assert s2.pending_file_removals == ((art_exp.artifact_id, str(f_exp)),)
+    # Verify sweep audit events carry the real team_id (never artifact_id or audit_id).
+    team_events = repo.list_audit_events(artifact_id=art_exp.artifact_id, team_id=TEAM, limit=50)
+    assert all(ev.team_id == TEAM for ev in team_events)
+    assert {"soft_deleted", "purged"} <= {ev.event_type for ev in team_events}
 
     # Simulate unlink failure / crash: next sweep still surfaces art_exp in pending_file_removals.
     s3_retry = repo.sweep_expired_artifacts(

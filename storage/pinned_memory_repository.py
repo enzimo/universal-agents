@@ -1192,9 +1192,12 @@ class _RelationalPinnedMemoryRepository:
         planned = planned_update(dict(current), restored)
         self._check_ledger(undo.conn, undo.writer, planned, now=undo.now)
         text_changed = str(current["fact_text"]) != str(restored.get("fact_text") or "")
-        self._update_active(undo.conn, restored, clear_summary=text_changed)
+        # Canonical lock order: invalidate Layer-2 snapshots (locking conversation_threads)
+        # BEFORE syncing artifact references (which acquires ARTIFACT_REPOSITORY_WRITE_LOCK_KEY).
+        self._update_active(undo.conn, restored, clear_summary=text_changed, sync_artifacts=False)
         if text_changed:
             self._invalidate_layer2_snapshots_for_row(undo.conn, restored, reason="memory_retracted")
+        self._sync_memory_artifact_refs_in_tx(undo.conn, restored)
         outcome = self._record_undo(undo, operation="undo_replace", before=dict(current))
         self._record_ledger(
             undo.conn, undo.writer, planned, version=pinned_memory_record_digest_values(outcome["fact"]), now=undo.now
@@ -1905,7 +1908,7 @@ class _RelationalPinnedMemoryRepository:
         for row in self._expired_rows(conn, now_utc=now_utc, scope=(bank, team_id, canonical_user_id)):
             self._expire(conn, row, changed_at=now_utc)
 
-    def _insert_active(self, conn: sqlite3.Connection, row: dict[str, Any]) -> None:
+    def _insert_active(self, conn: sqlite3.Connection, row: dict[str, Any], *, sync_artifacts: bool = True) -> None:
         keys = [
             "bank",
             "team_id",
@@ -1936,7 +1939,8 @@ class _RelationalPinnedMemoryRepository:
             f"INSERT INTO pinned_memory_facts_active ({', '.join(keys)}) VALUES ({placeholders})",
             tuple(row.get(key) for key in keys),
         )
-        self._sync_memory_artifact_refs_in_tx(conn, row)
+        if sync_artifacts:
+            self._sync_memory_artifact_refs_in_tx(conn, row)
 
     def _sync_memory_artifact_refs_in_tx(self, conn: Any, row: Mapping[str, Any]) -> None:
         fact_uuid = str(row.get("fact_uuid") or "").strip()
@@ -1963,7 +1967,14 @@ class _RelationalPinnedMemoryRepository:
             team_id=str(row.get("team_id") or ""),
         )
 
-    def _update_active(self, conn: sqlite3.Connection, row: dict[str, Any], *, clear_summary: bool = True) -> None:
+    def _update_active(
+        self,
+        conn: sqlite3.Connection,
+        row: dict[str, Any],
+        *,
+        clear_summary: bool = True,
+        sync_artifacts: bool = True,
+    ) -> None:
         summary_reset = (
             """,
                 summary_text = NULL,
@@ -2025,7 +2036,8 @@ class _RelationalPinnedMemoryRepository:
                 row.get("memory_id"),
             ),
         )
-        self._sync_memory_artifact_refs_in_tx(conn, row)
+        if sync_artifacts:
+            self._sync_memory_artifact_refs_in_tx(conn, row)
 
     def _insert_event(
         self,

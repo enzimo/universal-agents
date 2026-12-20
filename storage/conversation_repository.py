@@ -35,7 +35,7 @@ from storage.protocol1_replay_ledger import (
 from .artifact_repository import (
     REF_KIND_CONTEXT_EPOCH,
     REF_KIND_TASK,
-    RETENTION_SESSION,
+    RETENTION_TASK,
     ArtifactInputError,
     classify_and_bind_artifact_references_by_paths_in_tx,
     extract_artifact_paths_from_payload,
@@ -3089,7 +3089,7 @@ class _RelationalConversationRepository:
                     sha256=raw_sha256,
                     media_type="text/plain",
                     size_bytes=len(raw_bytes),
-                    retention_class=RETENTION_SESSION,
+                    retention_class=RETENTION_TASK,
                     metadata={"conversation_artifact_id": artifact_id},
                     initial_refs=((REF_KIND_TASK, task_id),) if task_id else (),
                     created_at_utc=now_ts,
