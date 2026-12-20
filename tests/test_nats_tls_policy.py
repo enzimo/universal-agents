@@ -399,69 +399,6 @@ def test_refusal_redacts_url_credentials_and_names_setting_on_malformed_url(
         assert "Unreadable NATS address" in msg
 
 
-def test_precheck_resolves_relative_explicit_env_path_from_cwd_like_launcher(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """C26: Relative --env resolves against cwd in both precheck_early_nats_auth and resolve_env_file_path."""
-    from docker.launch_headless import load_env_file_values, resolve_env_file_path
-    from instance_upgrades.nats_auth_cleanup import (
-        _resolve_raw_layout_and_env_file,
-        precheck_early_nats_auth,
-    )
-
-    caller_dir = tmp_path / "caller-cwd"
-    caller_dir.mkdir()
-    instance_root = tmp_path / "other-instance"
-    instance_root.mkdir()
-
-    # Put a different team.env inside instance_root so any wrong-base resolution is caught.
-    (instance_root / "team.env").write_text(
-        "TEAM_LOCAL_NATS_ENABLED=false\nNATS_URL=nats://10.99.99.99:4222\n",
-        encoding="utf-8",
-    )
-    cwd_env = caller_dir / "team.env"
-    cwd_env.write_text(
-        "TEAM_LOCAL_NATS_ENABLED=false\nNATS_URL=tls://nats.example.test:4222\n",
-        encoding="utf-8",
-    )
-    config = GatewayInstanceConfig.create(
-        instance_name="rel-env-test",
-        instance_root=str(instance_root),
-        team_id="team_rel",
-        timezone="UTC",
-    )
-    config_path = config.save()
-    raw_saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-
-    monkeypatch.chdir(caller_dir)
-    _, precheck_env = _resolve_raw_layout_and_env_file(raw_saved, config_path, "team.env")
-    launcher_env = resolve_env_file_path(config, "team.env", report_ignored_env_file=False)
-    assert precheck_env == cwd_env.resolve()
-    assert launcher_env == cwd_env.resolve()
-
-    # Pre-check reads cwd_env (tls://, valid) and ignores the plaintext file in instance_root.
-    precheck_early_nats_auth(
-        config_path,
-        "team.env",
-        env_loader=load_env_file_values,
-        environ={},
-    )
-
-    # And when cwd_env has plaintext remote NATS, pre-check refuses using cwd_env's host.
-    cwd_env.write_text(
-        "TEAM_LOCAL_NATS_ENABLED=false\nNATS_URL=nats://10.44.55.66:4222\n",
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match=r"10\.44\.55\.66.*NATS_URL"):
-        precheck_early_nats_auth(
-            config_path,
-            "team.env",
-            env_loader=load_env_file_values,
-            environ={},
-        )
-
-
 @pytest.mark.asyncio
 async def test_plaintext_loopback_refuses_non_loopback_discovered_and_reconnected_servers(
     monkeypatch: pytest.MonkeyPatch,

@@ -153,15 +153,6 @@ TEAM_IMPORT_REVIEW_DIRNAME = "review"
 TEAM_IMPORT_CREDENTIALS_FILENAME = "team_import_credentials.json"
 # One-time upgrade steps record here that they finished (``state/upgrades``).
 UPGRADES_DIRNAME = "upgrades"
-ADAPTER_HOST_FILES_UPGRADE_FILENAME = "adapter-host-files.json"
-ADAPTER_HOST_FILES_UPGRADE_PROGRESS_FILENAME = "adapter-host-files.started"
-ADAPTER_HOST_FILES_UPGRADE_LOCK_FILENAME = "adapter-host-files.lock"
-ADAPTER_HOST_FILES_WITHOUT_RECORDS_FILENAME = "adapter-host-files.without-records.txt"
-PROTOCOL1_IDS_CHECK_FILENAME = "protocol1-ids.json"
-AUTHORITY_TOKENS_UPGRADE_FILENAME = "authority-tokens.json"
-AUTHORITY_TOKENS_PENDING_REPORT_FILENAME = "authority-tokens-pending-report.json"
-GATEWAY_WORK_UPGRADE_FILENAME = "gateway-work.json"
-GATEWAY_WORK_PENDING_REPORT_FILENAME = "gateway-work-pending-report.json"
 # /upgrade: team exports the supervisor wrote, and the requests it reads
 # (ua_kernel.transfer.export_requests).
 EXPORTS_DIRNAME = "exports"
@@ -786,117 +777,6 @@ class InstanceLayout:
         task's attachment list and may copy it into the task's own folder."""
 
         return self.state_dir / "uploads"
-
-    @property
-    def adapter_host_files_upgrade_path(self) -> Path:
-        """The record that the upgrade step for adapter-host files finished.
-
-        Up to 0.9.13 a file sent through a chat app the adapter host runs
-        stayed in the adapter host's transfer folder; from 0.10 agents open
-        files only in ``uploads_dir``. The step that moves those files
-        (``instance_upgrades.adapter_host_files``) writes this file, with its
-        finish time, its counts, the id of the list its run wrote
-        (``adapter_host_files_without_records_path``), how many listed files
-        records name in another folder (``named_elsewhere``) and, when no
-        listed file was named there, how many other files records of
-        receiving name there (``recorded_elsewhere``), once every file was handled, and the
-        launcher runs the step only while it is missing.
-        Under ``state/``, so no agent tool or sandboxed code can reach it."""
-
-        return self.state_dir / UPGRADES_DIRNAME / ADAPTER_HOST_FILES_UPGRADE_FILENAME
-
-    @property
-    def adapter_host_files_upgrade_progress_path(self) -> Path:
-        """The record that the upgrade step for adapter-host files started changing records.
-
-        Written before the step's first change, with the transfer folder's
-        device and inode, so a later run tells that folder from an empty mount
-        point or another folder without looking at files the earlier run
-        already moved. Kept after the step finished (it says nothing then)."""
-
-        return self.state_dir / UPGRADES_DIRNAME / ADAPTER_HOST_FILES_UPGRADE_PROGRESS_FILENAME
-
-    @property
-    def adapter_host_files_upgrade_lock_path(self) -> Path:
-        """The lock the upgrade step for adapter-host files holds for its whole run.
-
-        The launcher's first-start run and an operator's ``--files-gone`` run
-        (``docker exec``) can overlap; a run that finds the lock held waits
-        for the other, so two runs never move the same file. Empty; only its
-        ``flock`` matters."""
-
-        return self.state_dir / UPGRADES_DIRNAME / ADAPTER_HOST_FILES_UPGRADE_LOCK_FILENAME
-
-    @property
-    def adapter_host_files_without_records_path(self) -> Path:
-        """The names of the files the upgrade step for adapter-host files left that no record names.
-
-        One name per line, sorted: only names of the gateway's own form
-        (``adapter_upload_`` and 12 lowercase hex digits), never one a person
-        may have chosen. Written by the run that writes the step's marker, just
-        before it, so an administrator can delete exactly those files under the
-        conditions the step's warning gives. A list is valid only beside the
-        marker of the run that wrote it: every later run that does not find the
-        marker removes it, and because that removal can fail, the marker holds
-        the list's id and the warning's delete command deletes nothing unless
-        the marker holds it. Under ``state/``, so no agent tool or sandboxed
-        code can reach it."""
-
-        return self.state_dir / UPGRADES_DIRNAME / ADAPTER_HOST_FILES_WITHOUT_RECORDS_FILENAME
-
-    @property
-    def protocol1_ids_check_path(self) -> Path:
-        """The record that every id protocol 1 carries fitted its cap at the first start of 0.10.
-
-        The launchers' id check (``instance_upgrades.protocol1_ids``) writes it, with the
-        time and the version, only when the team id, the agent catalog's types and the
-        stored agent ids all fit, and runs only while it is missing. Under ``state/``, so
-        no agent tool or sandboxed code can reach it."""
-
-        return self.state_dir / UPGRADES_DIRNAME / PROTOCOL1_IDS_CHECK_FILENAME
-
-    @property
-    def authority_tokens_upgrade_path(self) -> Path:
-        """The record that the one-time conversion of stored signed task contexts and
-        schedule permits to protocol 1 authority tokens finished at the first start of 0.10.
-
-        Written by ``instance_upgrades.authority_tokens`` once every store has been
-        scanned and converted (or immediately on a fresh 0.10 install with no legacy rows).
-        Once this file exists (and no pending report remains), the launchers automatically
-        remove retired 0.9 signing-key lines from ``team.env`` and strip leftover ambient
-        container / Docker-secret signing-key variables with a warning before starting
-        services, while ``build_process_env`` and individually started runtime processes
-        refuse ``ua_kernel.removed_env_vars.REMOVED_SIGNING_KEY_ENV_VARS`` fail-closed.
-        Under ``state/``, so no agent tool or sandboxed code can reach it."""
-
-        return self.state_dir / UPGRADES_DIRNAME / AUTHORITY_TOKENS_UPGRADE_FILENAME
-
-    @property
-    def authority_tokens_pending_report_path(self) -> Path:
-        """Durable list of unverifiable or expired 0.9 records cleared during conversion,
-        written atomically before committing any database transaction so a crash or notice
-        store failure cannot lose the administrator report (removed once the Access Inbox
-        notice is stored)."""
-
-        return self.state_dir / UPGRADES_DIRNAME / AUTHORITY_TOKENS_PENDING_REPORT_FILENAME
-
-    @property
-    def gateway_work_upgrade_path(self) -> Path:
-        """The record that the one-time step 6a gateway-work upgrade finished at the first start.
-
-        Written by ``instance_upgrades.gateway_work`` once agent-side chat fields, legacy local
-        attachment rows, expected-host edges, and old queued gateway<->agent messages in
-        ``<prefix>_WORK`` have been handled (or immediately on a fresh install). Under ``state/``,
-        so no agent tool or sandboxed code can reach it."""
-
-        return self.state_dir / UPGRADES_DIRNAME / GATEWAY_WORK_UPGRADE_FILENAME
-
-    @property
-    def gateway_work_pending_report_path(self) -> Path:
-        """Durable list of step 6a upgrade items requiring an administrator Access Inbox notice,
-        written atomically before committing so a crash or notice-store error never loses the report."""
-
-        return self.state_dir / UPGRADES_DIRNAME / GATEWAY_WORK_PENDING_REPORT_FILENAME
 
     @property
     def storage_levels_path(self) -> Path:

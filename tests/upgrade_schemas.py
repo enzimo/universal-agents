@@ -3,7 +3,7 @@
 A release upgrades an instance in place from every earlier release of its own
 minor version and of the previous one (AGENTS.md, "Change Process"), so every
 store has to open the tables those releases created and add what they lack.
-With ``--upgrade-from tests/fixtures/upgrade/0.9-sqlite.sql`` each new SQLite
+With ``--upgrade-from tests/fixtures/upgrade/0.10-sqlite.sql`` each new SQLite
 database a store creates starts with the oldest form of every table a 0.9
 release created, so a store that misses an upgrade step fails the tests that
 use it. Dimension-specific vec0 tables are checked separately with a stored

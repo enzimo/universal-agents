@@ -1071,7 +1071,6 @@ NATS_CLIENT_MODULES = frozenset(
         "installation_authority/queues.py",
         "installation_authority/revocation.py",
         "installation_authority/service.py",
-        "instance_upgrades/gateway_work.py",
         "protocol1_durable/durable_outbox.py",
         "protocol1_durable/durable_receiver.py",
         "team_services/lock.py",
@@ -1393,12 +1392,7 @@ _SQL_CREATE_RE = re.compile(
     re.IGNORECASE,
 )
 _SQL_NOT_TABLES = frozenset({"SET", "OR", "INTO", "FROM", "TABLE", "WHERE", "VALUES", "ON", "EXCLUDED"})
-_ALLOWED_UPGRADE_SQL_WRITERS = frozenset(
-    {
-        "instance_upgrades.authority_tokens",
-        "instance_upgrades.gateway_work",
-    }
-)
+_ALLOWED_UPGRADE_SQL_WRITERS: frozenset[str] = frozenset()
 FROZEN_MULTI_WRITER_SQL_TABLES: dict[str, frozenset[str]] = {}
 # Pre-existing multi-writer tables written via imported table-name constants outside the 15-table scope.
 # Shrink-only: no new table or writer may be added here.
@@ -2747,7 +2741,6 @@ def test_dynamic_owner_private_attr_ratchet() -> None:
 # Ratchet 8: instance_upgrades import boundary (permanent modules have zero imports).
 ALLOWED_INSTANCE_UPGRADES_IMPORTERS = frozenset(
     {
-        "assistant_cli",
         "docker.launch_headless",
         "docker.run_bundle",
     }
@@ -2842,7 +2835,6 @@ FROZEN_OS_PROCESS_EXEC_MODULES = frozenset(
         "docker.message_hosts",
         "docker.nats_service",
         "docker.run_bundle",
-        "instance_upgrades.gateway_work",
         "runtime_hosting.builds",
         "runtime_hosting.execution_adapters",
         "runtime_hosting.kubernetes",
@@ -5903,9 +5895,6 @@ _REQUIRED_ENTRY_POINT_WIRING: tuple[tuple[str, str, str, str, str], ...] = (
     ("assistant_cli", "_run_team_services_service", "_prepare_team_services_process", "wire_team_services_ports", "TEAM_SERVICES"),
     ("assistant_cli", "_run_installation_authority_service", "_prepare_authority_process", "wire_authority_ports", "AUTHORITY"),
     ("assistant_cli", "_run_execution_controller_service", "_prepare_execution_controller_process", "wire_execution_controller_ports", "EXECUTION_CONTROLLER"),
-    ("assistant_cli", "_upgrade_authority_tokens", "_prepare_upgrade_child_process", "wire_upgrade_child_ports", "UPGRADE_CHILD"),
-    ("assistant_cli", "_upgrade_gateway_work", "_prepare_upgrade_child_process", "wire_upgrade_child_ports", "UPGRADE_CHILD"),
-    ("assistant_cli", "_upgrade_adapter_host_files", "_prepare_upgrade_child_process", "wire_upgrade_child_ports", "UPGRADE_CHILD"),
     ("assistant_cli", "main", "_prepare_cli_process", "wire_cli_ports", "CLI"),
     ("assistant_cli", "main", "_prepare_team_transfer_process", "wire_team_transfer_ports", "TEAM_TRANSFER"),
     ("docker.launch_headless", "main", "_prepare_launcher_process", "wire_launcher_ports", "LAUNCHER"),
@@ -5934,11 +5923,7 @@ _PROCESS_KIND_REACHABILITY_SEEDS: dict[str, tuple[str, ...]] = {
     "TEAM_SERVICES": ("team_services.process",),
     "AUTHORITY": ("installation_authority.process",),
     "EXECUTION_CONTROLLER": ("runtime_hosting.controller_service",),
-    "UPGRADE_CHILD": (
-        "instance_upgrades.authority_tokens",
-        "instance_upgrades.gateway_work",
-        "instance_upgrades.adapter_host_files",
-    ),
+    "UPGRADE_CHILD": ("instance_upgrades.registry",),
     "TEAM_TRANSFER": ("team_transfer.cli",),
     "MCP_SERVER": ("mcp.skills_mcp",),
     "LAUNCHER": ("docker.launch_headless", "docker.run_bundle", "docker.message_hosts"),
@@ -6204,7 +6189,6 @@ def test_ua_kernel_ports_protocols_stay_narrow_and_public() -> None:
         "docker.message_hosts": "DPc",
         "docker.nats_service": "DP9s",
         "docker.run_bundle": "DPc",
-        "instance_upgrades.gateway_work": "DP10",
         "runtime_hosting.builds": "DP7s",
         "runtime_hosting.execution_adapters": "DP7s",
         "runtime_hosting.kubernetes": "DP7s",

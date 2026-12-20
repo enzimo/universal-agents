@@ -37,7 +37,6 @@ from custom_agents.protocol1_custody_runtime import (
     PerTaskLockRegistry,
     Protocol1CustodyCoordinator,
 )
-from custom_agents.stuck_tasks import StuckTasks, StuckTaskSettings
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_messages.contracts.delivery_v1 import UserNotification
@@ -58,14 +57,6 @@ from custom_messages.contracts.worker_handback_v1 import (
     WorkerLeaseLossEvidenceV1,
 )
 from custom_messages.enums import MessageMetaType, ProgressState
-from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from instance_upgrades.gateway_work import (
-    GatewayWorkUpgradeIssue,
-    _convert_worker_task_handbacks,
-    _load_pending_report,
-    _UpgradeContext,
-    _write_pending_report,
-)
 from storage.protocol1_durable_types import DeferDelivery
 from storage.access_repository import AccessRepository
 from storage.config import (
@@ -74,7 +65,6 @@ from storage.config import (
     resolve_storage_settings,
 )
 from storage.protocol1_replay_ledger import ReplayStatus
-from storage.sql_dialect import SQLITE
 from storage.team_custody_fsm import (
     STATE_CANCELLED,
     STATE_CLAIMED,
@@ -91,8 +81,6 @@ from storage.team_custody_repository import (
     TeamCustodyRepository,
 )
 from storage.worker_handback_repository import (
-    HANDBACK_STATUS_CLOSING_MISROUTED,
-    HANDBACK_STATUS_INVALID_SETTLED,
     HANDBACK_STATUS_RECEIVED,
     HANDBACK_STATUS_REDISPATCHED,
     WorkerHandbackRepository,
@@ -617,88 +605,6 @@ def test_f5_reassign_updates_target_and_allows_recovered_claim(dual_storage: Sto
 
 # ---------------------------------------------------------------------------
 # F6 (DI-4) & F17 (FA-7 / DI-5): Invalid settled handbacks & pending report
-# ---------------------------------------------------------------------------
-
-
-def test_f6_f17_invalid_settled_handback_quarantined_unsettled_closing_raises_and_pending_report(
-    tmp_path: Path,
-) -> None:
-    settings = _sqlite(tmp_path, "f6.db")
-    repo = WorkerHandbackRepository(settings)
-    db_path = Path(str(settings.sqlite_path))
-    now_iso = NOW.isoformat()
-
-    # 1. Corrupt settled row (status='redispatched') is quarantined to invalid_settled;
-    #    WorkerHandbackRepository & StuckTasks.findings() never crash.
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.execute(
-            "INSERT INTO worker_task_handbacks(handback_id,team_id,task_id,worker_agent_id,"
-            "disposition,status,received_at,updated_at,payload_json) VALUES (?,?,?,?,?,?,?,?,?)",
-            ("hb_bad_settled", "team_f6", "t_bad", "worker_old", HANDBACK_INTERRUPTED, HANDBACK_STATUS_REDISPATCHED, now_iso, now_iso, json.dumps({"handback_id": "hb_bad_settled", "handed_back": {"task_id": "t_bad"}})),
-        )
-        conn.commit()
-    ctx = _UpgradeContext(team_id="team_f6", now=NOW, delivery_refs=DeliveryRefs(team="team_f6", key=b"k" * 32))
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
-        _convert_worker_task_handbacks(conn, SQLITE, ctx)
-        conn.commit()
-        new_status = conn.execute(
-            "SELECT status FROM worker_task_handbacks WHERE handback_id = 'hb_bad_settled'"
-        ).fetchone()[0]
-    assert new_status == HANDBACK_STATUS_INVALID_SETTLED
-    assert any(i.category == "invalid_settled_handback" for i in ctx.issues)
-    assert repo.list_redispatched("team_f6", updated_before=NOW + timedelta(hours=1)) == ()
-    assert repo.list_for_task("team_f6", "t_bad") == ()
-    assert repo.interruption_count("team_f6", "t_bad") == 0
-    stuck_tm = TaskManager(storage_settings=settings, db_path=str(settings.sqlite_path))
-    stuck_tm.set_owner_identity("lead_1", "Lead", "team_f6", "TeamArchitect")
-    stuck_agent = SimpleNamespace(
-        id="lead_1",
-        team_id="team_f6",
-        task_manager=stuck_tm,
-        logger=logging.getLogger("test.f6.stuck"),
-        stores=AgentStoreRegistry(schedule_store=SimpleNamespace(all_rows=lambda: [])),
-        protocol1=AgentProtocol1Collaborators(),
-        worker_pool_state=AgentWorkerPoolState(),
-        runtime_housekeeping=AgentRuntimeHousekeepingState(),
-    )
-    stuck = StuckTasks(stuck_agent, StuckTaskSettings())
-    assert stuck.findings(NOW) == []
-
-    # 2. Corrupt unsettled closing_* row MUST raise RuntimeError during upgrade!
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.execute(
-            "INSERT INTO worker_task_handbacks(handback_id,team_id,task_id,worker_agent_id,"
-            "disposition,status,received_at,updated_at,payload_json) VALUES (?,?,?,?,?,?,?,?,?)",
-            ("hb_bad_closing", "team_f6", "t_bad2", "worker_old", HANDBACK_INTERRUPTED, HANDBACK_STATUS_CLOSING_MISROUTED, now_iso, now_iso, "{corrupt"),
-        )
-        conn.commit()
-    ctx2 = _UpgradeContext(team_id="team_f6", now=NOW, delivery_refs=DeliveryRefs(team="team_f6", key=b"k" * 32))
-    with sqlite3.connect(str(db_path)) as conn:
-        conn.row_factory = sqlite3.Row
-        with pytest.raises(RuntimeError, match="Unsettled handback row hb_bad_closing"):
-            _convert_worker_task_handbacks(conn, SQLITE, ctx2)
-
-    # 3. F17: _load_pending_report preserves invalid_settled_handback!
-    report_path = tmp_path / "pending_report.json"
-    _write_pending_report(
-        report_path,
-        team_id="team_f6",
-        now=NOW,
-        issues=[
-            GatewayWorkUpgradeIssue(
-                category="invalid_settled_handback",
-                table="worker_task_handbacks",
-                record_id="hb_bad_settled",
-                reason="quarantined",
-                detail="validation error",
-            )
-        ],
-    )
-    loaded = _load_pending_report(report_path, "team_f6")
-    assert [i.category for i in loaded] == ["invalid_settled_handback"]
-
-
 # ---------------------------------------------------------------------------
 # F7 (FA-1 / DI-7): maintain() sweeps dead-holder stop_requested claimed rows
 # ---------------------------------------------------------------------------
@@ -2917,48 +2823,6 @@ async def test_c57_f23_runtime_handback_lock_serializes_concurrent_processing(
     await asyncio.gather(t1, t2)
     assert publish_count == 1
     assert repo.status("hb_lock_overlap", "team_f23_lock") == HANDBACK_STATUS_REDISPATCHED
-
-
-def test_c57_f6_invalid_settled_handback_quarantine_and_retention_dual_storage(
-    dual_storage: StorageSettings,
-) -> None:
-    """F6 quarantine works identically on SQLite and PostgreSQL, and invalid_settled is included in retention (C59(5))."""
-    from storage.manager_retention import TERMINAL_HANDBACK_STATUSES
-    from storage.sql_dialect import POSTGRES
-
-    assert HANDBACK_STATUS_INVALID_SETTLED in TERMINAL_HANDBACK_STATUSES
-
-    suffix = uuid4().hex[:8]
-    team_id = f"team_f6_dual_{suffix}"
-    hb_id = f"hb_bad_dual_{suffix}"
-    repo = WorkerHandbackRepository(dual_storage)
-    dialect = POSTGRES if dual_storage.backend == "postgres" else SQLITE
-    p = dialect.bind
-    now_iso = NOW.isoformat()
-    with repo._connect() as conn:
-        conn.execute(
-            f"INSERT INTO worker_task_handbacks(handback_id,team_id,task_id,worker_agent_id,"
-            f"disposition,status,received_at,updated_at,payload_json) VALUES ({','.join([p]*9)})",
-            (
-                hb_id,
-                team_id,
-                f"t_bad_{suffix}",
-                "worker_old",
-                HANDBACK_INTERRUPTED,
-                HANDBACK_STATUS_REDISPATCHED,
-                now_iso,
-                now_iso,
-                json.dumps({"handback_id": hb_id, "handed_back": {"task_id": f"t_bad_{suffix}"}}),
-            ),
-        )
-        conn.commit()
-    ctx = _UpgradeContext(team_id=team_id, now=NOW, delivery_refs=DeliveryRefs(team=team_id, key=b"k" * 32))
-    with repo._connect() as conn:
-        _convert_worker_task_handbacks(conn, dialect, ctx)
-        conn.commit()
-    assert repo.status(hb_id, team_id) == HANDBACK_STATUS_INVALID_SETTLED
-    assert any(i.category == "invalid_settled_handback" for i in ctx.issues)
-    assert repo.list_redispatched(team_id, updated_before=NOW + timedelta(hours=1)) == ()
 
 
 # ---------------------------------------------------------------------------

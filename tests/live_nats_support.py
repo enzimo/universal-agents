@@ -161,17 +161,6 @@ def shared_stream_names(config: NatsTransportConfig) -> frozenset[str]:
     names = {name for name in contract["streams"] if TEAM_PLACEHOLDER not in name}
     names |= {f"KV_{name}" for name in contract["key_value"] if TEAM_PLACEHOLDER not in name}
     names |= {f"OBJ_{name}" for name in contract["object_store"] if TEAM_PLACEHOLDER not in name}
-    if config.subject_prefix:
-        from instance_upgrades.gateway_work import (
-            legacy_dead_letter_stream_name,
-            legacy_work_stream_name,
-        )
-
-        # Legacy prefix streams may still exist on a shared test server during upgrades.
-        names |= {
-            legacy_work_stream_name("any_team", subject_prefix=config.subject_prefix),
-            legacy_dead_letter_stream_name("any_team", subject_prefix=config.subject_prefix),
-        }
     return frozenset(names)
 
 

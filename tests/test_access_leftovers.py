@@ -114,7 +114,7 @@ GITHUB = "cli:github"
 GOOGLE = "cli:google"
 SIGNED_OUT = {"sign_in": {"state": "missing"}, "team_sign_in_app": "not_needed"}
 SIGNED_IN = {"sign_in": {"state": "ready"}, "team_sign_in_app": "not_needed"}
-SQLITE_09_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "upgrade" / "0.9-sqlite.sql"
+SQLITE_010_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "upgrade" / "0.10-sqlite.sql"
 
 
 @pytest.fixture(autouse=True)
@@ -1071,7 +1071,7 @@ def test_f5_crash_replay_piece1_approved_resumes_own_workflow_without_conflict(
 def test_gap1_c05_sqlite_upgrade_matches_fresh_schema_preserves_rows_and_skips_second_rebuild(
     tmp_path: Path,
 ) -> None:
-    """C05: upgraded 0.9 SQLite schema matches fresh, keeps rows + event_sequence, and does no second rebuild."""
+    """C05: upgraded 0.10 SQLite schema matches fresh, keeps rows + event_sequence, and does no second rebuild."""
 
     fresh_db = tmp_path / "fresh.db"
     fresh_settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(fresh_db)}})
@@ -1079,7 +1079,7 @@ def test_gap1_c05_sqlite_upgrade_matches_fresh_schema_preserves_rows_and_skips_s
 
     upgraded_db = tmp_path / "upgraded.db"
     with sqlite3.connect(upgraded_db) as conn:
-        for stmt in read_schema_statements(SQLITE_09_FIXTURE):
+        for stmt in read_schema_statements(SQLITE_010_FIXTURE):
             if not is_vector_table(stmt):
                 conn.execute(stmt)
         # Seed a completed workflow with non-zero event_sequence before upgrade.
