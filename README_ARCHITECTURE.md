@@ -6436,20 +6436,27 @@ format, a folder with `manifest.json` naming its agent, team and task, because
 `state/tool_results` is outside every agent folder and
 `inspect_tool_result_artifact` is the only way an agent reads it back.
 Ingestion-time hygiene runs once in `AfterToolCallEvent` before the model sees
-the tool result, independently of whether `max_tokens_per_call` is set:
-pure-noise categories (`html_document`, `javascript_or_bundle`,
-`css_or_style_blob`, `base64_or_binary_like`, `minified_or_low_entropy_noise`,
-`xml_or_svg`, `html_boilerplate_text`) offload eagerly at their low
-`trigger_tokens` thresholds into bounded head+tail previews, whereas semantic
-categories (`code_file`, `log_or_trace`, `csv_or_table`, `json_large`,
-`agent_transcript`) default their `ingestion_trigger_tokens` to
-`max_tokens_per_call` (or 6,250 tokens when unset) unless explicitly
-overridden so normal tracebacks and source reads reach the model whole while
-giant dumps offload once at ingestion. `file_read`,
-`inspect_tool_result_artifact`, nested `in_tool_script` calls, and structured
-output tools are exempt from eager hygiene offload (per-call limits and
-overflow reduction still protect the window). Because noisy outputs are
-cleaned once at ingestion, `FilteredToolResultConversationManager` does not
+the tool result, independently of whether `max_tokens_per_call` is set.
+Semantic categories (`json_large`, `log_or_trace`, `csv_or_table`,
+`agent_transcript`, `code_file`) are checked structurally before pure-noise
+categories regardless of token count, and default their
+`ingestion_trigger_tokens` to `max_tokens_per_call` (or 6,250 tokens when
+unset) unless explicitly overridden; when a result matches a semantic category
+below its threshold, pure-noise detectors are skipped so normal tracebacks,
+diffs, and source files containing markers like `self.__dict__`, `<header>`,
+or inline `<svg>` reach the model whole. Pure-noise categories
+(`html_document`, `javascript_or_bundle`, `css_or_style_blob`,
+`base64_or_binary_like`, `minified_or_low_entropy_noise`, `xml_or_svg`,
+`html_boilerplate_text`) require structural noise signals alongside anchored
+markers (for example, angle-bracket markup density at or above 30% for HTML
+and XML/SVG, or long-line/low-whitespace ratios for JavaScript bundles) and
+offload only when the serialized replacement payload is meaningfully smaller
+than the original block (at most 60% of the original token count, checked
+before writing any artifact so small blobs near low thresholds stay inline
+instead of adding overhead). `file_read`, `inspect_tool_result_artifact`,
+nested `in_tool_script` calls, and structured output tools are exempt from
+eager hygiene offload (per-call limits and overflow reduction still protect
+the window). Because noisy outputs are cleaned once at ingestion, `FilteredToolResultConversationManager` does not
 rewrite already-seen tool results in place while below projected-pressure or
 overflow thresholds, keeping multi-tool inner-loop prefixes byte-stable for
 prompt caching while preserving projected-pressure, aggressive-budget, and
@@ -11050,10 +11057,57 @@ direct database connections or widening trust boundaries:
   (`[{"text": stable_prompt}, {"text": dynamic_prompt}, *image_blocks]`,
   appending any multimodal note to `dynamic_prompt` so `stable_prompt` stays
   byte-identical) and records the trailing block count in
-  `invocation_state["prompt_cache_dynamic_trailing_blocks"]` so cache-point
-  providers (Anthropic, Bedrock, LiteLLM Claude routes) can place a managed
-  cache point immediately after the stable block on the first model call of
-  each turn within the 4-cache-point budget.
+  `invocation_state["prompt_cache_dynamic_trailing_blocks"]`. Inside the
+  prompt-cache middleware (`custom_agents/context_cache_diagnostics.py`),
+  `effective_dynamic_trailing_blocks` forwards that trailing count only while
+  the latest user message is still the initial two-block prompt message (exact
+  first-block match with no `toolResult` blocks) and passes `0` once any
+  `toolResult` message follows, so cache-point providers (Anthropic, Bedrock,
+  LiteLLM Claude routes) place the managed conversation cache point after the
+  stable block on the first call of a turn and at the end of the latest
+  `toolResult` message on every subsequent inner-loop call within the
+  4-cache-point budget. Placing the single conversation cache point after the
+  stable block (`S` tokens) rather than at the end of the initial message
+  (`S + D` tokens) saves roughly `1.15S + 0.25D` input-token equivalents on
+  single-call turns at 5m TTL (`1.90S + 1.00D` at 1h TTL) when `S` hits cache,
+  while multi-call turns pay roughly `+0.90D - 1.15S` at 5m (`+0.90D - 1.90S`
+  at 1h) because the second call writes `D`; the runtime keeps the boundary
+  enabled and records separate `stable_boundary` telemetry (`stable_block_tokens`,
+  `dynamic_block_tokens`, `model_calls`, and estimated net delta vs
+  end-of-message placement) so real traffic can be measured before altering
+  the default.
+- **Out-of-band context manifest, prefix-divergence tracking, and cache cost telemetry (`custom_agents/context_cache_diagnostics.py`):**
+  - `DefaultContextEngine.assemble()` attaches a privacy-safe `ContextManifest`
+    to `AssembledContext` with per-layer token budgets (`layer1_agent_static`,
+    `layer2_stable_context`, `layer3_history`, `layer5_dynamic_tail`),
+    `stable_block_tokens`, `dynamic_block_tokens`, and `included_count`,
+    `omitted_count`, `degraded_count`, and `offloaded_count`. Manifest data is
+    never inserted into prompt text; `DefaultContextEngine.post_invocation()`
+    updates `offloaded_count` from `tool_result_budget_events` and logs
+    `event=context_manifest`, and `ContextLifecycleRecorderPlugin.assemble()`
+    records the summary counts.
+  - `register_prompt_cache_middleware` registers an `InvokeModelStage.Wrap`
+    middleware in `custom_agents/strands_agent_builder.py` that computes the
+    privacy-safe scope+prefix `prompt_cache_key`, runs a thread-safe bounded
+    `PrefixDivergenceTracker` (reusing shared SHA-256 helpers with
+    `custom_agents/context_debug_dump.py` and memoizing per-message digests
+    across inner-loop calls so hashing stays linear in newly appended
+    messages), logs `event=prompt_cache_prefix_check` with
+    `diverged_at` (`none|model|tools|system|messages`) plus message and block
+    divergence indices and zero private text or raw person identifiers, clones
+    `context.model` per call with the scoped `CacheConfig` (leaving shared
+    model instances untouched across concurrent lanes), and applies one-step
+    TTL fallback (`event=prompt_cache_ttl_rejected`) if a provider rejects
+    `ttl="1h"`.
+  - `compute_cache_cost_telemetry` extends turn telemetry in
+    `custom_agents/sdk/strands/turn.py` (`event=prompt_cache_turn_telemetry`
+    and `TelemetryTurnRecord.metadata["prompt_cache"]` / `["context_manifest"]`)
+    using Strands' numeric inclusive/exclusive check
+    (`input_tokens + output_tokens == total_tokens`) over LiteLLM's offline
+    bundled price table (zero network fetches; USD fields degrade to `None`
+    when pricing is unavailable) to report `effective_input_tokens`,
+    `cache_hit_ratio`, `cached_cost_usd`, `uncached_equivalent_cost_usd`,
+    `estimated_cache_savings_usd`, and the `stable_boundary` estimate.
 - **Plugin-declared volatility and deterministic domain-grouped memory (`custom_agents/memory_plugins/`):**
   `BaseHydrationPlugin` declares `volatility: Literal["stable", "turn"] = "turn"`,
   propagated through `MemoryHydrationSection` and `ContextSection`. Unknown or

@@ -74,18 +74,25 @@ class ContextLifecycleRecorderPlugin:
         )
 
     def assemble(self, request: ContextAssemblyRequest, assembly: AssembledContext) -> None:
-        self._append(
-            "assemble",
-            {
-                "task_id": getattr(request.incoming_content, "task_id", None),
-                "conversation_id": getattr(request.incoming_meta, "conversation_id", None),
-                "estimated_tokens": assembly.estimated_tokens,
-                "soft_limit_tokens": assembly.soft_limit_tokens,
-                "hard_limit_tokens": assembly.hard_limit_tokens,
-                "warning_count": len(assembly.warnings),
-                "section_names": [section.name for section in assembly.sections],
-            },
-        )
+        manifest = getattr(assembly, "manifest", None)
+        payload: dict[str, Any] = {
+            "task_id": getattr(request.incoming_content, "task_id", None),
+            "conversation_id": getattr(request.incoming_meta, "conversation_id", None),
+            "estimated_tokens": assembly.estimated_tokens,
+            "soft_limit_tokens": assembly.soft_limit_tokens,
+            "hard_limit_tokens": assembly.hard_limit_tokens,
+            "warning_count": len(assembly.warnings),
+            "section_names": [section.name for section in assembly.sections],
+        }
+        if manifest is not None:
+            payload["manifest"] = {
+                "included_count": manifest.included_count,
+                "omitted_count": manifest.omitted_count,
+                "degraded_count": manifest.degraded_count,
+                "offloaded_count": manifest.offloaded_count,
+                "layer_tokens": dict(manifest.layer_tokens),
+            }
+        self._append("assemble", payload)
 
     def compact(
         self,

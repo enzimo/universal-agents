@@ -61,7 +61,17 @@ from custom_agents.litellm_compatibility import (
     api_base_hostname,
     uses_litellm_compatible_schema,
 )
-from custom_agents.prompt_caching import PROMPT_CACHE_DYNAMIC_TRAILING_BLOCKS_KEY
+from custom_agents.context_cache_diagnostics import (
+    PROMPT_CACHE_TURN_CONTEXT_KEY,
+    compute_cache_cost_telemetry,
+    count_offloaded_tool_events,
+    summarize_prompt_cache_checks,
+    update_context_manifest_offloaded,
+)
+from custom_agents.prompt_caching import (
+    PROMPT_CACHE_DYNAMIC_TRAILING_BLOCKS_KEY,
+    is_upkeep_agent_type,
+)
 from ua_kernel.ports.conversation import UploadFolderProtocol
 from ua_kernel.ports.observation import (
     CONTEXT_DEBUG_DUMP_INVOCATION_KEY,
@@ -1396,6 +1406,7 @@ class LLMTurnExecutor:
         parsed_content: Any = None,
         after_action_report: Any = None,
         error: BaseException | None = None,
+        invocation_state: Optional[dict[str, Any]] = None,
     ) -> Optional[Path]:
         del dump_dir
         context = self.context()
@@ -1406,7 +1417,10 @@ class LLMTurnExecutor:
             # contain non-copyable handles. The adapter retains their read-only
             # custody until this awaited callback finishes (including cancellation).
             post_invocation = partial(
-                context.post_invocation, result=result, error=error
+                context.post_invocation,
+                result=result,
+                error=error,
+                invocation_state=invocation_state,
             )
             await self.tasks.runtime.run(
                 post_invocation,
@@ -2278,6 +2292,11 @@ class LLMTurnExecutor:
                 parsed_content=turn.content,
                 after_action_report=turn.after_action_report,
                 error=e,
+                invocation_state=(
+                    turn.invoke_kwargs.get("invocation_state")
+                    if isinstance(getattr(turn, "invoke_kwargs", None), dict)
+                    else None
+                ),
             )
             await self.effects.record_tool_call_limit_exceeded(
                 msg_content=turn.msg_content, limit_error=e
@@ -2335,6 +2354,11 @@ class LLMTurnExecutor:
                 parsed_content=turn.content,
                 after_action_report=turn.after_action_report,
                 error=e,
+                invocation_state=(
+                    turn.invoke_kwargs.get("invocation_state")
+                    if isinstance(getattr(turn, "invoke_kwargs", None), dict)
+                    else None
+                ),
             )
             self.logger.error(
                 f"[{self.settings.id}] Failed to parse LLM response as CommsMessage: {e}"
@@ -2349,6 +2373,11 @@ class LLMTurnExecutor:
                 parsed_content=turn.content,
                 after_action_report=turn.after_action_report,
                 error=e,
+                invocation_state=(
+                    turn.invoke_kwargs.get("invocation_state")
+                    if isinstance(getattr(turn, "invoke_kwargs", None), dict)
+                    else None
+                ),
             )
             raise
         except Exception as e:
@@ -2360,6 +2389,11 @@ class LLMTurnExecutor:
                 parsed_content=turn.content,
                 after_action_report=turn.after_action_report,
                 error=e,
+                invocation_state=(
+                    turn.invoke_kwargs.get("invocation_state")
+                    if isinstance(getattr(turn, "invoke_kwargs", None), dict)
+                    else None
+                ),
             )
             if isinstance(
                 e, (ProviderTimeoutError, UnroutableTaskInterruptError, TaskWaitLimitReached, TurnActionRefused)
@@ -2848,6 +2882,49 @@ class LLMTurnExecutor:
             effective_first_token_ms = (
                 first_token_ms if first_token_ms is not None else usage["first_token_ms"]
             )
+            resolved_provider = provider or self.settings.model_provider
+            resolved_model_id = model_id or self.settings.model_id
+            invocation_state = (
+                turn.invoke_kwargs.get("invocation_state")
+                if isinstance(getattr(turn, "invoke_kwargs", None), dict)
+                else None
+            )
+            checks_summary = summarize_prompt_cache_checks(invocation_state)
+            manifest = getattr(getattr(turn, "assembly", None), "manifest", None)
+            offloaded_count = count_offloaded_tool_events(invocation_state)
+            manifest_payload: Optional[dict[str, Any]] = None
+            if manifest is not None:
+                manifest_payload = update_context_manifest_offloaded(
+                    manifest, offloaded_count=offloaded_count
+                ).to_dict()
+            cache_cost = compute_cache_cost_telemetry(
+                provider=resolved_provider,
+                model_id=resolved_model_id,
+                input_tokens=usage["input_tokens"],
+                output_tokens=usage["output_tokens"],
+                total_tokens=usage["total_tokens"],
+                cache_read_tokens=usage["cache_read_tokens"],
+                cache_write_tokens=usage["cache_write_tokens"],
+                cache_ttl=checks_summary.get("cache_ttl"),
+                stable_block_tokens=(
+                    manifest.stable_block_tokens if manifest is not None else None
+                ),
+                dynamic_block_tokens=(
+                    manifest.dynamic_block_tokens if manifest is not None else None
+                ),
+                model_calls=checks_summary.get("model_calls") or usage["cycle_count"],
+                stable_boundary_applied=bool(
+                    checks_summary.get("stable_boundary_applied", False)
+                ),
+            )
+            telemetry_metadata: dict[str, Any] = {
+                "prompt_cache": {
+                    **cache_cost,
+                    "checks": checks_summary,
+                }
+            }
+            if manifest_payload is not None:
+                telemetry_metadata["context_manifest"] = manifest_payload
 
             record = build_turn_record(
                 turn_id=turn_id,
@@ -2863,8 +2940,8 @@ class LLMTurnExecutor:
                 agent_id=ctx.agent_id or self.settings.id,
                 agent_name=ctx.agent_name or self.settings.name,
                 named_agent_type=ctx.named_agent_type or self.settings.named_agent_type,
-                provider=provider or self.settings.model_provider,
-                model_id=model_id or self.settings.model_id,
+                provider=resolved_provider,
+                model_id=resolved_model_id,
                 input_tokens=usage["input_tokens"],
                 output_tokens=usage["output_tokens"],
                 total_tokens=usage["total_tokens"],
@@ -2885,7 +2962,34 @@ class LLMTurnExecutor:
                 failover_reason=turn.failover_reason,
                 outcome=outcome,
                 error_kind=error_kind,
+                metadata=telemetry_metadata,
                 capture_settings=self.effects.telemetry_capture_settings,
+            )
+            self.logger.info(
+                "[%s] Prompt cache turn telemetry: event=prompt_cache_turn_telemetry "
+                "turn_id=%s provider=%s model_id=%s outcome=%s model_calls=%s "
+                "input_tokens=%s output_tokens=%s cache_read_tokens=%s cache_write_tokens=%s "
+                "effective_input_tokens=%s cache_hit_ratio=%s cache_ttl=%s "
+                "cached_cost_usd=%s uncached_equivalent_cost_usd=%s estimated_cache_savings_usd=%s "
+                "stable_boundary_applied=%s offloaded_count=%s",
+                self.settings.id,
+                turn_id,
+                resolved_provider,
+                resolved_model_id,
+                outcome,
+                checks_summary.get("model_calls"),
+                cache_cost.get("input_tokens"),
+                cache_cost.get("output_tokens"),
+                cache_cost.get("cache_read_tokens"),
+                cache_cost.get("cache_write_tokens"),
+                cache_cost.get("effective_input_tokens"),
+                cache_cost.get("cache_hit_ratio"),
+                cache_cost.get("cache_ttl"),
+                cache_cost.get("cached_cost_usd"),
+                cache_cost.get("uncached_equivalent_cost_usd"),
+                cache_cost.get("estimated_cache_savings_usd"),
+                checks_summary.get("stable_boundary_applied"),
+                offloaded_count,
             )
             self.effects.emit_telemetry_turn(record)
             # F7: Clear failover state right after emitting so later reinvocations on the same
@@ -2938,6 +3042,31 @@ class LLMTurnExecutor:
                                 strands_prompt_input, turn.assembly
                             )
                         )
+                        telemetry_ctx = getattr(turn, "telemetry_context", None)
+                        invocation_state[PROMPT_CACHE_TURN_CONTEXT_KEY] = {
+                            "team_id": getattr(telemetry_ctx, "team_id", None)
+                            or self.settings.team_id,
+                            "named_agent_type": self.settings.named_agent_type,
+                            "is_team_lead": self.settings.is_team_lead,
+                            "verified_person_id": getattr(
+                                telemetry_ctx, "owner_canonical_user_id", None
+                            ),
+                            "is_scheduled": bool(
+                                getattr(telemetry_ctx, "schedule_id", None)
+                                or getattr(turn.msg_meta, "schedule_id", None)
+                                or getattr(turn.msg_meta, "requester_type", None)
+                                == RequesterType.TIMER_REQUESTER
+                            ),
+                            "is_background_upkeep": is_upkeep_agent_type(
+                                self.settings.named_agent_type
+                            ),
+                            "provider": self.settings.model_provider,
+                            "model_id": self.settings.model_id,
+                            "litellm_api_mode": self.settings.litellm_api_mode,
+                            "reasoning_effort": self.settings.reasoning_effort,
+                            "stable_prompt": getattr(turn.assembly, "stable_prompt", "")
+                            or "",
+                        }
                     prompt_input_summary = _strands_prompt_input_summary(
                         strands_prompt_input
                     )
@@ -3655,5 +3784,10 @@ class LLMTurnExecutor:
             result=turn.result,
             parsed_content=turn.content,
             after_action_report=turn.after_action_report,
+            invocation_state=(
+                turn.invoke_kwargs.get("invocation_state")
+                if isinstance(getattr(turn, "invoke_kwargs", None), dict)
+                else None
+            ),
         )
         return turn.content

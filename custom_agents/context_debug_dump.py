@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -16,8 +15,10 @@ from pathlib import Path
 from typing import Any, Callable, ClassVar, Optional
 
 from ua_kernel import safe_open
+from ua_kernel.atomic_io import sha256_bytes
 from ua_kernel.ports.observation import CONTEXT_DEBUG_DUMP_INVOCATION_KEY
 from ua_kernel.safe_open import UnsafePath
+from custom_agents.context_cache_diagnostics import sha256_text
 from custom_agents.context_engine.base import AssembledContext, ContextAssemblyRequest
 from old_file_cleanup import (
     FOLDER_FLAGS,
@@ -530,7 +531,7 @@ class ContextDebugDumpWriter:
         summary: dict[str, Any] = {
             "compact_json_chars": len(encoded),
             "text_chars": self._nested_text_chars(value),
-            "sanitized_sha256": hashlib.sha256(encoded.encode("utf-8")).hexdigest(),
+            "sanitized_sha256": sha256_text(encoded),
         }
         if isinstance(value, (list, tuple, dict)):
             summary["item_count"] = len(value)
@@ -576,7 +577,7 @@ class ContextDebugDumpWriter:
         return {
             "tool_count": len(tool_specs),
             "compact_json_chars": total_chars,
-            "sanitized_sha256": hashlib.sha256(encoded.encode("utf-8")).hexdigest(),
+            "sanitized_sha256": sha256_text(encoded),
             "tools": tools,
         }
 
@@ -588,7 +589,7 @@ class ContextDebugDumpWriter:
             return [self._jsonable_tool_specs(child) for child in value]
         if isinstance(value, (bytes, bytearray)):
             data = bytes(value)
-            return {"omitted_binary_bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            return {"omitted_binary_bytes": len(data), "sha256": sha256_bytes(data)}
         if isinstance(value, str):
             return self._redact_string(value)
         if isinstance(value, (int, float, bool)) or value is None:
@@ -735,9 +736,7 @@ class ContextDebugDumpWriter:
         payload.update(
             {
                 "system_prompt_chars": len(system_prompt),
-                "system_prompt_sanitized_sha256": hashlib.sha256(
-                    sanitized_prompt.encode("utf-8")
-                ).hexdigest(),
+                "system_prompt_sanitized_sha256": sha256_text(sanitized_prompt),
                 "system_prompt_artifact": (
                     "system_prompt.md" if self._include("include_system_prompt") else None
                 ),
@@ -793,7 +792,7 @@ class ContextDebugDumpWriter:
                         "type": "image",
                         "format": image.get("format") if isinstance(image, dict) else None,
                         "bytes": len(data) if isinstance(data, (bytes, bytearray)) else None,
-                        "sha256": hashlib.sha256(bytes(data)).hexdigest() if isinstance(data, (bytes, bytearray)) else None,
+                        "sha256": sha256_bytes(bytes(data)) if isinstance(data, (bytes, bytearray)) else None,
                     }
                 )
                 continue
@@ -819,7 +818,7 @@ class ContextDebugDumpWriter:
                     data = bytes(child)
                     redacted[key] = {
                         "omitted_binary_bytes": len(data),
-                        "sha256": hashlib.sha256(data).hexdigest(),
+                        "sha256": sha256_bytes(data),
                     }
                 else:
                     redacted[str(key)] = self._jsonable_model_input(child)
@@ -830,7 +829,7 @@ class ContextDebugDumpWriter:
             return self._redact([self._jsonable_model_input(child) for child in value])
         if isinstance(value, (bytes, bytearray)):
             data = bytes(value)
-            return self._redact({"omitted_binary_bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+            return self._redact({"omitted_binary_bytes": len(data), "sha256": sha256_bytes(data)})
         return self._jsonable(value)
 
     def _jsonable(self, value: Any) -> Any:
@@ -850,7 +849,7 @@ class ContextDebugDumpWriter:
             return self._redact(
                 {
                     "omitted_binary_bytes": len(data),
-                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "sha256": sha256_bytes(data),
                 }
             )
         if isinstance(value, (str, int, float, bool)) or value is None:

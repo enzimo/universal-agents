@@ -153,11 +153,11 @@ def _category_sample(category: str) -> str:
     if category == "html_document":
         return "<!DOCTYPE html><html><head><title>Page</title></head><body>" + ("<div>item text</div>" * 200) + "</body></html>"
     if category == "javascript_or_bundle":
-        return "self.__webpack_chunk = [" + ("function(a,b){return a+b;}," * 120) + "];"
+        return "self.__webpack_chunk = [" + ("function(a,b){return a+b;}," * 220) + "];"
     if category == "css_or_style_blob":
-        return "<style>" + ("@media (max-width:600px){.box{display:flex;color:#111;margin:4px;padding:4px;font-size:12px;}}" * 40) + "</style>"
+        return "<style>" + ("@media (max-width:600px){.box{display:flex;color:#111;margin:4px;padding:4px;font-size:12px;}}" * 80) + "</style>"
     if category == "base64_or_binary_like":
-        return "data:image/png;base64," + ("QUJDREVGR0hJSktMTU5PUA==" * 120)
+        return "data:image/png;base64," + ("QUJDREVGR0hJSktMTU5PUA==" * 220)
     if category == "minified_or_low_entropy_noise":
         return ("a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6," * 150)
     if category == "xml_or_svg":
@@ -279,7 +279,7 @@ def test_normal_traceback_and_code_read_reach_model_whole_while_bundle_offloads(
     assert file_read_event.result["content"][0]["text"] == code_text
 
     # Large minified JS bundle well under max_tokens_per_call offloads once at ingestion
-    bundle_text = "self.__webpack_chunk = [" + ("function(a,b){return a+b;}," * 150) + "];"
+    bundle_text = "self.__webpack_chunk = [" + ("function(a,b){return a+b;}," * 220) + "];"
     bundle_event = _tool_event("web_fetch", bundle_text, tool_use_id="js_1")
     offloader._after_tool_call(bundle_event)
     payload = json.loads(bundle_event.result["content"][0]["text"])
@@ -409,3 +409,159 @@ def test_ingestion_hygiene_runs_when_max_tokens_per_call_is_none_and_honors_over
     override_event = _tool_event("bash_exec", traceback_text, tool_use_id="tb_override")
     override_offloader._after_tool_call(override_event)
     assert json.loads(override_event.result["content"][0]["text"])["filter"] == "log_or_trace"
+
+
+def test_shell_tracebacks_code_jsx_and_diffs_reach_model_whole_while_real_noise_offloads(
+    tmp_path,
+):
+    from custom_agents.tool_result_offloader import TaskAwareToolResultOffloader
+
+    offloader = TaskAwareToolResultOffloader(
+        max_tokens_per_call=6250,
+        model=_ApproxTokenModel(),
+        artifact_root=_artifact_root(tmp_path),
+    )
+    bind_task("task_shell_semantics")
+
+    # 1. ~2,345-token pytest failure listing containing self.__dict__.get(...)
+    pytest_tb = "\n".join(
+        [
+            "============================= FAILURES =============================",
+            *[
+                f"custom_agents/state_{i}.py:{20 + i}: in resolve_state\n"
+                f"    state = self.__dict__.get('slot_{i}', None)\n"
+                f"E   AssertionError: Traceback Exception mismatch for item {i} " + ("detail " * 8)
+                for i in range(42)
+            ],
+        ]
+    )
+    assert 1800 <= len(pytest_tb) // 4 <= 3000
+    tb_event = _tool_event("shell", pytest_tb, tool_use_id="sh_tb")
+    offloader._after_tool_call(tb_event)
+    assert tb_event.result["content"][0]["text"] == pytest_tb
+
+    # 2. ~1,770-token Python module containing a '<header>' template string
+    py_module = "\n".join(
+        [
+            "from __future__ import annotations",
+            "HEADER_TEMPLATE = '<header class=\"banner\"><h1>{title}</h1></header>'",
+            *[
+                f"def render_section_{i}(title: str) -> str:\n"
+                f"    return HEADER_TEMPLATE.format(title=title) + ' section {i} ' + '{'x' * 55}'\n"
+                for i in range(40)
+            ],
+        ]
+    )
+    assert 1200 <= len(py_module) // 4 <= 2500
+    py_event = _tool_event("shell", py_module, tool_use_id="sh_py")
+    offloader._after_tool_call(py_event)
+    assert py_event.result["content"][0]["text"] == py_module
+
+    # 3. ~1,071-token React JSX icon file with inline <svg>
+    jsx_icon = (
+        "import React from 'react';\n"
+        "export interface IconProps { size?: number; label?: string; }\n"
+        "export function StatusIcon({ size = 24, label = 'status' }: IconProps) {\n"
+        "  return (\n"
+        "    <svg width={size} height={size} viewBox=\"0 0 24 24\" aria-label={label}>\n"
+        + "\n".join(
+            f'      <path d="M{i} 2 L{i + 4} 18 L{i + 8} 4 Z" stroke="currentColor" strokeWidth="1.5" />'
+            for i in range(45)
+        )
+        + "\n    </svg>\n  );\n}\n"
+    )
+    assert 800 <= len(jsx_icon) // 4 <= 1600
+    jsx_event = _tool_event("shell", jsx_icon, tool_use_id="sh_jsx")
+    offloader._after_tool_call(jsx_event)
+    assert jsx_event.result["content"][0]["text"] == jsx_icon
+
+    # 4. ~607-token git diff of a webpack config
+    webpack_diff = (
+        "diff --git a/webpack.config.js b/webpack.config.js\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/webpack.config.js\n"
+        "+++ b/webpack.config.js\n"
+        "@@ -1,12 +1,16 @@\n"
+        + "\n".join(
+            f"+  // webpack rule {i}: configure module resolution for package_{i} in bundle\n"
+            f"+  resolveAlias_{i}: 'src/modules/package_{i}/index.ts',"
+            for i in range(18)
+        )
+    )
+    assert 400 <= len(webpack_diff) // 4 <= 900
+    diff_event = _tool_event("shell", webpack_diff, tool_use_id="sh_diff")
+    offloader._after_tool_call(diff_event)
+    assert diff_event.result["content"][0]["text"] == webpack_diff
+
+    # 5. Real HTML page and real minified bundle still offload cleanly
+    real_html = _category_sample("html_document")
+    html_event = _tool_event("shell", real_html, tool_use_id="sh_html")
+    offloader._after_tool_call(html_event)
+    assert json.loads(html_event.result["content"][0]["text"])["filter"] == "html_document"
+
+    real_bundle = "self.__webpack_chunk = [" + ("function(a,b){return a+b;}," * 450) + "];"
+    bundle_event = _tool_event("shell", real_bundle, tool_use_id="sh_bundle")
+    offloader._after_tool_call(bundle_event)
+    assert json.loads(bundle_event.result["content"][0]["text"])["filter"] == "javascript_or_bundle"
+
+
+def test_small_noise_blobs_skip_offload_when_replacement_not_meaningfully_smaller(
+    tmp_path,
+):
+    from custom_agents.tool_result_offloader import TaskAwareToolResultOffloader
+
+    realistic_root = (
+        tmp_path
+        / "var"
+        / "lib"
+        / "universal-agents"
+        / "instances"
+        / "production-team-alpha"
+        / "state"
+        / "tool_results"
+    )
+    offloader = TaskAwareToolResultOffloader(
+        max_tokens_per_call=6250,
+        inner_loop_context={
+            "enabled": True,
+            "preserve_head_tokens": 1000,
+            "preserve_tail_tokens": 1000,
+        },
+        model=_ApproxTokenModel(),
+        artifact_root=realistic_root,
+    )
+    bind_task("task_net_savings_gate")
+
+    # ~260-token JS script blob: replacement JSON would exceed original size -> keep as-is
+    small_js = "self.__webpack_chunk = [" + ("function(a,b){return a+b;}," * 39) + "];"
+    assert 250 <= len(small_js) // 4 <= 290
+    small_js_event = _tool_event("web_fetch", small_js, tool_use_id="js_small")
+    offloader._after_tool_call(small_js_event)
+    assert small_js_event.result["content"][0]["text"] == small_js
+    assert not list(realistic_root.rglob("manifest.json")) if realistic_root.exists() else True
+    assert not small_js_event.invocation_state["request_state"].get(
+        TaskAwareToolResultOffloader._EVENTS_KEY
+    )
+
+    # ~300-token CSS blob: replacement JSON would exceed original size -> keep as-is
+    small_css = "<style>" + (
+        "@media (max-width:600px){.box{display:flex;color:#111;margin:4px;padding:4px;font-size:12px;}}"
+        * 13
+    ) + "</style>"
+    assert 275 <= len(small_css) // 4 <= 340
+    small_css_event = _tool_event("web_fetch", small_css, tool_use_id="css_small")
+    offloader._after_tool_call(small_css_event)
+    assert small_css_event.result["content"][0]["text"] == small_css
+    assert not list(realistic_root.rglob("manifest.json")) if realistic_root.exists() else True
+
+    # ~3,000-token JS script blob: replacement JSON saves >40% tokens -> offloads cleanly
+    large_js = "self.__webpack_chunk = [" + ("function(a,b){return a+b;}," * 460) + "];"
+    assert 2800 <= len(large_js) // 4 <= 3300
+    large_js_event = _tool_event("web_fetch", large_js, tool_use_id="js_large")
+    offloader._after_tool_call(large_js_event)
+    replaced_text = large_js_event.result["content"][0]["text"]
+    payload = json.loads(replaced_text)
+    assert payload["offloaded_tool_result"] is True
+    assert payload["filter"] == "javascript_or_bundle"
+    assert len(replaced_text) // 4 <= int((len(large_js) // 4) * 0.6)
+    assert len(list(realistic_root.rglob("manifest.json"))) == 1

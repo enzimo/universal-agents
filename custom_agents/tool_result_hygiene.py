@@ -25,9 +25,16 @@ SAVED_RESULT_MESSAGE = (
 DEFAULT_SEMANTIC_INGESTION_TRIGGER_TOKENS = 6250
 DEFAULT_PRESERVE_HEAD_TOKENS = 300
 DEFAULT_PRESERVE_TAIL_TOKENS = 200
+DEFAULT_MAX_HYGIENE_PAYLOAD_RATIO = 0.6
 _CLASSIFY_SCAN_CHARS = 200_000
 _BASE64_RUN_RE = re.compile(r"[A-Za-z0-9+/=]{1200,}")
+_BASE64_DATA_URI_RUN_RE = re.compile(r"[A-Za-z0-9+/=]{200,}")
 _TIMESTAMP_LOG_RE = re.compile(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}")
+_TAG_RE = re.compile(r"<[^<>]+>")
+_CODE_MODULE_LINE_RE = re.compile(
+    r"^\s*(?:import\s|export\s|from\s+\S+\s+import\s|def\s+\w+|class\s+\w+|const\s+\w+\s*=|function\s+\w+|return\s*\()",
+    re.MULTILINE,
+)
 
 DEFAULT_FILTER_CONFIG: Dict[str, Dict[str, Any]] = {
     "html_document": {"enabled": True, "trigger_tokens": 500},
@@ -53,20 +60,28 @@ DEFAULT_FILTER_CONFIG: Dict[str, Dict[str, Any]] = {
 # when below the per-call budget (e.g. a 2K pytest traceback or 5K source file).
 # Their ingestion threshold defaults to max_tokens_per_call (or 6,250 when unset)
 # unless an explicit ingestion_trigger_tokens override is configured.
-SEMANTIC_HYGIENE_FILTERS: frozenset[str] = frozenset(
-    {
-        "code_file",
-        "log_or_trace",
-        "csv_or_table",
-        "json_large",
-        "agent_transcript",
-    }
+SEMANTIC_FILTER_ORDER: tuple[str, ...] = (
+    "json_large",
+    "log_or_trace",
+    "csv_or_table",
+    "agent_transcript",
+    "code_file",
 )
+SEMANTIC_HYGIENE_FILTERS: frozenset[str] = frozenset(SEMANTIC_FILTER_ORDER)
 
 # Pure-noise categories offload eagerly at their low thresholds before the
 # model sees them so large markup, bundles, CSS, XML, or binary dumps never
 # pollute the cached transcript.
-NOISE_HYGIENE_FILTERS: frozenset[str] = frozenset(DEFAULT_FILTER_CONFIG) - SEMANTIC_HYGIENE_FILTERS
+NOISE_FILTER_ORDER: tuple[str, ...] = (
+    "html_document",
+    "javascript_or_bundle",
+    "css_or_style_blob",
+    "base64_or_binary_like",
+    "minified_or_low_entropy_noise",
+    "xml_or_svg",
+    "html_boilerplate_text",
+)
+NOISE_HYGIENE_FILTERS: frozenset[str] = frozenset(NOISE_FILTER_ORDER)
 
 # Content-reading tools that must not be eagerly offloaded at ingestion:
 # file_read returns source files the agent explicitly opened, and
@@ -183,14 +198,55 @@ def classify_tool_result_text(
     text_tokens: Optional[int] = None,
     max_tokens_per_call: Optional[int] = DEFAULT_SEMANTIC_INGESTION_TRIGGER_TOKENS,
 ) -> Optional[HygieneDecision]:
-    """Classify a tool-result text block against all 12 hygiene categories."""
+    """Classify a tool-result text block against all 12 hygiene categories.
+
+    Semantic categories (``json_large``, ``log_or_trace``, ``csv_or_table``,
+    ``agent_transcript``, ``code_file``) are evaluated structurally before
+    pure-noise categories regardless of token count. When a result matches a
+    semantic category, only that category's ingestion threshold applies and
+    pure-noise detectors are skipped so normal tracebacks, source files, and
+    diffs containing strings like ``self.__dict__`` or ``<header>`` reach the
+    model whole.
+    """
 
     if not text or is_managed_replacement(text):
         return None
     token_count = text_tokens if text_tokens is not None else estimate_tokens(text)
     normalized = text[:_CLASSIFY_SCAN_CHARS]
     lower = normalized.lower()
-    for name in DEFAULT_FILTER_CONFIG:
+
+    for name in SEMANTIC_FILTER_ORDER:
+        filter_config = merged_filter_config(filters, name)
+        structural_reason = _match_semantic_structure(
+            name,
+            text=text,
+            normalized=normalized,
+            lower=lower,
+        )
+        if structural_reason is None:
+            continue
+        if not filter_config.get("enabled", True):
+            return None
+        threshold = resolve_ingestion_trigger_tokens(
+            name,
+            filter_config,
+            max_tokens_per_call=max_tokens_per_call,
+        )
+        if name == "json_large":
+            reason = _match_json_large(
+                text,
+                filter_config,
+                token_count=token_count,
+                threshold=threshold,
+            )
+            if reason is not None and token_count >= threshold:
+                return HygieneDecision(filter_name=name, reason=reason)
+            return None
+        if token_count >= threshold:
+            return HygieneDecision(filter_name=name, reason=structural_reason)
+        return None
+
+    for name in NOISE_FILTER_ORDER:
         filter_config = merged_filter_config(filters, name)
         if not filter_config.get("enabled", True):
             continue
@@ -326,8 +382,37 @@ def _match_filter(
     return matcher(normalized, lower)
 
 
-def _match_html_document(_normalized: str, lower: str) -> Optional[str]:
-    if any(marker in lower for marker in ("<!doctype html", "<html", "<head", "<body")):
+def _match_semantic_structure(
+    name: str,
+    *,
+    text: str,
+    normalized: str,
+    lower: str,
+) -> Optional[str]:
+    if name == "json_large":
+        stripped = text.strip()
+        if not stripped.startswith(("{", "[")):
+            return None
+        try:
+            parsed = json.loads(stripped)
+        except (TypeError, ValueError):
+            return None
+        if _json_large_signal(parsed):
+            return "large or repetitive JSON payload detected"
+        return None
+    matcher = _SIMPLE_MATCHERS.get(name)
+    if matcher is None:
+        return None
+    return matcher(normalized, lower)
+
+
+def _match_html_document(normalized: str, lower: str) -> Optional[str]:
+    if _markup_char_ratio(normalized) < 0.30:
+        return None
+    if any(
+        marker in lower
+        for marker in ("<!doctype html", "<html", "<head>", "<head ", "<body>", "<body ")
+    ):
         return "HTML document markup detected"
     if _count_matches(lower, ("<div", "<span", "<script", "<style", "<meta", "<link")) >= 8:
         return "high HTML tag density detected"
@@ -335,26 +420,50 @@ def _match_html_document(_normalized: str, lower: str) -> Optional[str]:
 
 
 def _match_javascript_or_bundle(normalized: str, lower: str) -> Optional[str]:
-    if any(marker in lower for marker in ("<script", "webpack", "__next_data__", "self.__", "window.__")):
+    if not (_long_line_ratio(normalized) > 0.30 or _space_ratio(normalized) < 0.08):
+        return None
+    if any(
+        marker in lower
+        for marker in (
+            "<script>",
+            "<script ",
+            "__next_data__",
+            "self.__next_f",
+            "self.__webpack",
+            "window.__next",
+            "window.__webpack",
+            "webpackchunk",
+            "webpackjsonp",
+        )
+    ):
         return "JavaScript/script payload detected"
-    if ("=>" in normalized or "function(" in normalized) and _long_line_ratio(normalized) > 0.30:
+    if "=>" in normalized or "function(" in normalized:
         return "JavaScript-like minified payload detected"
     return None
 
 
-def _match_css_or_style_blob(_normalized: str, lower: str) -> Optional[str]:
-    if "<style" in lower or _count_matches(
+def _match_css_or_style_blob(normalized: str, lower: str) -> Optional[str]:
+    prop_count = _count_matches(
         lower, ("@media", "font-", "display:", "color:", "margin:", "padding:")
-    ) >= 10:
+    )
+    if prop_count >= 10:
+        return "CSS/style payload detected"
+    if ("<style>" in lower or "<style " in lower) and (
+        prop_count >= 4 or _long_line_ratio(normalized) > 0.30
+    ):
         return "CSS/style payload detected"
     return None
 
 
 def _match_base64_or_binary_like(normalized: str, lower: str) -> Optional[str]:
-    if "base64," in lower or "data:image/" in lower:
-        return "base64/data URI payload detected"
     if _BASE64_RUN_RE.search(normalized):
         return "long base64-like run detected"
+    if ("base64," in lower or "data:image/" in lower) and (
+        _BASE64_DATA_URI_RUN_RE.search(normalized)
+        or _long_line_ratio(normalized) > 0.25
+        or _space_ratio(normalized) < 0.08
+    ):
+        return "base64/data URI payload detected"
     return None
 
 
@@ -364,8 +473,15 @@ def _match_minified_or_low_entropy_noise(normalized: str, _lower: str) -> Option
     return None
 
 
-def _match_xml_or_svg(_normalized: str, lower: str) -> Optional[str]:
-    if any(marker in lower for marker in ("<?xml", "<svg", "<rss", "<feed", "<urlset", "<sitemapindex")):
+def _match_xml_or_svg(normalized: str, lower: str) -> Optional[str]:
+    if _markup_char_ratio(normalized) < 0.30:
+        return None
+    if any(
+        marker in lower
+        for marker in ("<?xml", "<rss>", "<rss ", "<feed>", "<feed ", "<urlset", "<sitemapindex")
+    ):
+        return "XML/SVG/feed/sitemap payload detected"
+    if ("<svg>" in lower or "<svg " in lower) and not _looks_like_code_module(normalized):
         return "XML/SVG/feed/sitemap payload detected"
     return None
 
@@ -403,6 +519,12 @@ def _match_agent_transcript(_normalized: str, lower: str) -> Optional[str]:
 
 
 def _match_code_file(normalized: str, _lower: str) -> Optional[str]:
+    if (
+        _markup_char_ratio(normalized) >= 0.30
+        or _long_line_ratio(normalized) > 0.30
+        or _space_ratio(normalized) < 0.08
+    ):
+        return None
     if _count_matches(
         normalized, ("import ", "def ", "class ", "function ", "const ", "let ", "export ")
     ) >= 20:
@@ -473,6 +595,17 @@ def _long_line_ratio(text: str) -> float:
     return sum(1 for line in lines if len(line) > 500) / len(lines)
 
 
+def _markup_char_ratio(text: str) -> float:
+    if not text:
+        return 0.0
+    markup_chars = sum(match.end() - match.start() for match in _TAG_RE.finditer(text))
+    return markup_chars / len(text)
+
+
+def _looks_like_code_module(text: str) -> bool:
+    return bool(_CODE_MODULE_LINE_RE.search(text))
+
+
 def _space_ratio(text: str) -> float:
     if not text:
         return 1.0
@@ -492,13 +625,16 @@ def _looks_like_csv_or_table(text: str) -> bool:
 
 __all__ = [
     "DEFAULT_FILTER_CONFIG",
+    "DEFAULT_MAX_HYGIENE_PAYLOAD_RATIO",
     "DEFAULT_PRESERVE_HEAD_TOKENS",
     "DEFAULT_PRESERVE_TAIL_TOKENS",
     "DEFAULT_SEMANTIC_INGESTION_TRIGGER_TOKENS",
     "EAGER_HYGIENE_EXEMPT_TOOLS",
     "HygieneDecision",
+    "NOISE_FILTER_ORDER",
     "NOISE_HYGIENE_FILTERS",
     "SAVED_RESULT_MESSAGE",
+    "SEMANTIC_FILTER_ORDER",
     "SEMANTIC_HYGIENE_FILTERS",
     "build_hygiene_replacement_payload",
     "classify_tool_result_text",

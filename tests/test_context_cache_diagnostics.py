@@ -1,0 +1,893 @@
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import logging
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from strands import Agent, tool
+from strands.models.anthropic import AnthropicModel
+from strands.models.bedrock import BedrockModel
+from strands.models.litellm import LiteLLMModel
+from strands.models.model import CacheConfig, Model
+
+from custom_agents import context_cache_diagnostics as diag
+from custom_agents.context_cache_diagnostics import (
+    PROMPT_CACHE_CHECKS_STATE_KEY,
+    PROMPT_CACHE_TURN_CONTEXT_KEY,
+    ContextManifest,
+    PrefixDivergenceTracker,
+    build_context_manifest,
+    compute_cache_cost_telemetry,
+    digest_messages_memoized,
+    effective_dynamic_trailing_blocks,
+    log_context_manifest,
+    register_prompt_cache_middleware,
+    summarize_prompt_cache_checks,
+)
+from custom_agents.context_engine.base import (
+    ContextAssemblyRequest,
+    ContextSection,
+)
+from custom_agents.context_engine.default import ContextEngineAdapters, DefaultContextEngine
+from custom_agents.context_engine.plugins import ContextLifecycleRecorderPlugin
+from custom_agents.prompt_caching import (
+    PROMPT_CACHE_DYNAMIC_TRAILING_BLOCKS_KEY,
+    clear_rejected_extended_ttl_routes,
+)
+from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+from custom_messages.contracts.task_v1 import Task
+from custom_messages.enums import MessageMetaType, RequesterType
+
+
+def _sample_request(problem_statement: str = "Explain the deployment checklist.") -> ContextAssemblyRequest:
+    task = Task(
+        task_id="task-diag-1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement=problem_statement,
+    )
+    header = MessageHeader(
+        from_routing_path="/team/alpha/user/person_secret_99",
+        to_routing_path="/team/alpha/agent/lead",
+    )
+    meta = MessageMeta(
+        msg_correlation_id="corr-1",
+        conversation_id="conv-1",
+        requester_type=RequesterType.USER_REQUESTER,
+    )
+    return ContextAssemblyRequest(
+        incoming_content=task,
+        incoming_header=header,
+        incoming_meta=meta,
+        identity_meta=meta,
+        execution_task_id="task-diag-1",
+        incoming_message_json=json.dumps({"task_id": "task-diag-1"}),
+    )
+
+
+class _DummyTaskManager:
+    def render_earlier_turn_work_markdown(self, task_id):
+        del task_id
+        return ""
+
+    def render_execution_digest_markdown(self, task_id):
+        del task_id
+        return "Execution digest summary."
+
+    def summarize_task_history_markdown(self, task_id, include_execution_digest=False):
+        del task_id, include_execution_digest
+        return "Task history summary."
+
+    def render_task_query_history_markdown(self, task_id, latest_only=False):
+        del task_id, latest_only
+        return ""
+
+    def get_task_info(self, task_id):
+        del task_id
+        return None
+
+
+class _DummyThreadRenderer:
+    def render(self, **_kwargs):
+        return SimpleNamespace(text="Previous turn summary.", omitted_turn_count=3)
+
+
+class _ApproxCountingModel:
+    async def count_tokens(
+        self, messages, tool_specs=None, system_prompt=None, system_prompt_content=None
+    ):
+        del tool_specs, system_prompt, system_prompt_content
+        return max(1, len(json.dumps(messages, ensure_ascii=False, default=str)) // 4)
+
+
+def test_context_manifest_built_out_of_band_and_logged_without_private_content(tmp_path, caplog):
+    recorder_path = tmp_path / "lifecycle.jsonl"
+    plugin = ContextLifecycleRecorderPlugin(
+        output_path=str(recorder_path),
+        diagnostics_dir=tmp_path,
+    )
+    engine = DefaultContextEngine(
+        agent_id="lead-1",
+        system_prompt="You are a concise team lead.",
+        logger=logging.getLogger("test_context_cache_diagnostics"),
+        model=_ApproxCountingModel(),
+        task_manager=_DummyTaskManager(),
+        conversation_store=SimpleNamespace(
+            get_latest_context_epoch=lambda _cid: {"context_epoch_id": "epoch-7"}
+        ),
+        conversation_compactor=None,
+        adapters=ContextEngineAdapters(
+            build_team_routing_prompt_context=lambda: "Route coding tasks to engineer.",
+            build_person_role_context=lambda _meta: "Role: administrator.",
+            build_request_time_context=lambda _meta: "Current time: 2026-12-19T17:00:00Z",
+            build_request_conversation_context=lambda _meta, _text: "",
+            verified_person_of=lambda _meta: None,
+        ),
+        plugins=[plugin],
+    )
+    engine.thread_renderer = _DummyThreadRenderer()
+
+    secret_user_text = "PRIVATE_USER_SECRET_TOKEN_XYZ_42"
+    req = _sample_request(problem_statement=f"Please review {secret_user_text}")
+    assembly = engine.assemble(req)
+
+    assert isinstance(assembly.manifest, ContextManifest)
+    manifest = assembly.manifest
+    assert manifest.assembly_token == assembly.assembly_token
+    assert manifest.context_epoch_id == "epoch-7"
+    assert manifest.omitted_count == 3
+    assert manifest.included_count == len(assembly.sections)
+    assert manifest.degraded_count == 0
+    assert manifest.offloaded_count == 0
+    assert manifest.layer_tokens["layer1_agent_static"] > 0
+    assert manifest.layer_tokens["layer2_stable_context"] > 0
+    assert manifest.layer_tokens["layer3_history"] > 0
+    assert manifest.layer_tokens["layer5_dynamic_tail"] > 0
+    assert manifest.stable_block_tokens > 0
+    assert manifest.dynamic_block_tokens > 0
+
+    # Manifest must stay strictly out-of-band (never embedded in cached prompts).
+    for prompt_text in (assembly.prompt, assembly.stable_prompt, assembly.dynamic_prompt):
+        assert "context_manifest" not in prompt_text
+        assert manifest.assembly_token not in prompt_text
+        assert "layer2_stable_context" not in prompt_text
+
+    # Lifecycle recorder plugin captures manifest summary counts cleanly.
+    recorded = [json.loads(line) for line in recorder_path.read_text(encoding="utf-8").splitlines()]
+    assemble_entry = next(item for item in recorded if item["event"] == "assemble")
+    assert assemble_entry["manifest"]["omitted_count"] == 3
+    assert assemble_entry["manifest"]["included_count"] == manifest.included_count
+
+    # post_invocation updates offloaded_count and emits event=context_manifest without private content.
+    with caplog.at_level(logging.INFO):
+        engine.post_invocation(
+            req,
+            assembly,
+            invocation_state={
+                "request_state": {
+                    "tool_result_budget_events": [
+                        {"offload_kind": "ingestion_hygiene", "filter": "html_document"},
+                        {"offload_kind": "per_call_limit", "reason": "per_call_limit_exceeded"},
+                    ]
+                }
+            },
+        )
+    assert assembly.manifest.offloaded_count == 2
+    manifest_logs = [rec.getMessage() for rec in caplog.records if "event=context_manifest" in rec.getMessage()]
+    assert len(manifest_logs) == 1
+    assert "offloaded_count=2" in manifest_logs[0]
+    assert "omitted_count=3" in manifest_logs[0]
+    assert secret_user_text not in manifest_logs[0]
+    assert "person_secret_99" not in manifest_logs[0]
+
+
+def test_prefix_divergence_tracker_classifies_all_five_states_and_block_index():
+    tracker = PrefixDivergenceTracker(max_scopes=2)
+    base_state: dict[str, Any] = {}
+
+    snap1 = diag._build_prefix_snapshot(
+        provider="anthropic",
+        model_id="claude-sonnet-4-5-20250929",
+        litellm_api_mode="chat_completions",
+        reasoning_effort="low",
+        tool_specs=[{"name": "alpha"}],
+        system_prompt="System A",
+        messages=[{"role": "user", "content": [{"text": "stable"}, {"text": "turn 1"}]}],
+        invocation_state=base_state,
+    )
+    r1 = tracker.record_and_compare("scope_a", snap1)
+    assert r1.first_call is True
+    assert r1.diverged_at == "none"
+
+    # Appending assistant + toolResult keeps prefix intact -> diverged_at=none
+    snap2 = diag._build_prefix_snapshot(
+        provider="anthropic",
+        model_id="claude-sonnet-4-5-20250929",
+        litellm_api_mode="chat_completions",
+        reasoning_effort="low",
+        tool_specs=[{"name": "alpha"}],
+        system_prompt="System A",
+        messages=[
+            {"role": "user", "content": [{"text": "stable"}, {"text": "turn 1"}]},
+            {"role": "assistant", "content": [{"text": "calling tool"}]},
+        ],
+        invocation_state=base_state,
+    )
+    r2 = tracker.record_and_compare("scope_a", snap2)
+    assert r2.first_call is False
+    assert r2.diverged_at == "none"
+    assert r2.matched_message_prefix_count == 1
+
+    # Turn 2: same stable block 0, different dynamic block 1 -> diverged_at=messages, msg=0, block=1
+    turn2_state: dict[str, Any] = {}
+    snap3 = diag._build_prefix_snapshot(
+        provider="anthropic",
+        model_id="claude-sonnet-4-5-20250929",
+        litellm_api_mode="chat_completions",
+        reasoning_effort="low",
+        tool_specs=[{"name": "alpha"}],
+        system_prompt="System A",
+        messages=[{"role": "user", "content": [{"text": "stable"}, {"text": "turn 2"}]}],
+        invocation_state=turn2_state,
+    )
+    r3 = tracker.record_and_compare("scope_a", snap3)
+    assert r3.diverged_at == "messages"
+    assert r3.diverged_message_index == 0
+    assert r3.diverged_block_index == 1
+
+    # System prompt change -> diverged_at=system
+    snap4 = diag._build_prefix_snapshot(
+        provider="anthropic",
+        model_id="claude-sonnet-4-5-20250929",
+        litellm_api_mode="chat_completions",
+        reasoning_effort="low",
+        tool_specs=[{"name": "alpha"}],
+        system_prompt="System B",
+        messages=[{"role": "user", "content": [{"text": "stable"}, {"text": "turn 2"}]}],
+        invocation_state={},
+    )
+    assert tracker.record_and_compare("scope_a", snap4).diverged_at == "system"
+
+    # Tool spec change -> diverged_at=tools
+    snap5 = diag._build_prefix_snapshot(
+        provider="anthropic",
+        model_id="claude-sonnet-4-5-20250929",
+        litellm_api_mode="chat_completions",
+        reasoning_effort="low",
+        tool_specs=[{"name": "alpha"}, {"name": "beta"}],
+        system_prompt="System B",
+        messages=[{"role": "user", "content": [{"text": "stable"}, {"text": "turn 2"}]}],
+        invocation_state={},
+    )
+    assert tracker.record_and_compare("scope_a", snap5).diverged_at == "tools"
+
+    # Model change -> diverged_at=model
+    snap6 = diag._build_prefix_snapshot(
+        provider="anthropic",
+        model_id="claude-opus-4-5",
+        litellm_api_mode="chat_completions",
+        reasoning_effort="low",
+        tool_specs=[{"name": "alpha"}, {"name": "beta"}],
+        system_prompt="System B",
+        messages=[{"role": "user", "content": [{"text": "stable"}, {"text": "turn 2"}]}],
+        invocation_state={},
+    )
+    assert tracker.record_and_compare("scope_a", snap6).diverged_at == "model"
+
+    # Bounded LRU eviction keeps max_scopes entries
+    tracker.record_and_compare("scope_b", snap6)
+    tracker.record_and_compare("scope_c", snap6)
+    assert tracker.record_and_compare("scope_a", snap6).first_call is True
+
+
+def test_digest_messages_memoized_hashes_only_new_or_mutated_messages(monkeypatch):
+    hash_calls = 0
+    real_hash = diag.sha256_canonical_json
+
+    def counting_hash(value: Any) -> str:
+        nonlocal hash_calls
+        hash_calls += 1
+        return real_hash(value)
+
+    monkeypatch.setattr(diag, "sha256_canonical_json", counting_hash)
+
+    m0 = {"role": "user", "content": [{"text": "stable prefix " * 50}, {"text": "dynamic prompt"}]}
+    m1 = {"role": "assistant", "content": [{"text": "calling tool"}]}
+    m2 = {"role": "user", "content": [{"toolResult": {"toolUseId": "t1", "status": "success", "content": [{"text": "ok"}]}}]}
+    m3 = {"role": "assistant", "content": [{"text": "step 2"}]}
+    m4 = {"role": "user", "content": [{"toolResult": {"toolUseId": "t2", "status": "success", "content": [{"text": "done"}]}}]}
+
+    # Call 1: 1 message (2 blocks + 1 message envelope = 3 hashes)
+    d1, _, memo = digest_messages_memoized(copy.deepcopy([m0]), None)
+    assert hash_calls == 3
+
+    # Call 2: deepcopy of [m0, m1, m2] reuses m0 with zero hashes, only hashes m1 and m2
+    hash_calls = 0
+    d2, _, memo = digest_messages_memoized(copy.deepcopy([m0, m1, m2]), memo)
+    assert d2[0] == d1[0]
+    assert hash_calls == 4  # 2 messages * (1 block + 1 envelope)
+
+    # Call 3: deepcopy of [m0..m4] reuses m0, m1, m2, only hashes m3 and m4
+    hash_calls = 0
+    d3, _, memo = digest_messages_memoized(copy.deepcopy([m0, m1, m2, m3, m4]), memo)
+    assert d3[:3] == d2
+    assert hash_calls == 4
+
+    # Mutation of m1 invalidates only m1 (not m0, m2, m3, m4)
+    hash_calls = 0
+    m1_changed = {"role": "assistant", "content": [{"text": "mutated assistant text"}]}
+    d4, _, _ = digest_messages_memoized(copy.deepcopy([m0, m1_changed, m2, m3, m4]), memo)
+    assert d4[0] == d3[0]
+    assert d4[1] != d3[1]
+    assert d4[2:] == d3[2:]
+    assert hash_calls == 2
+
+
+class _CapturingMultiToolModel(Model):
+    """Records cloned model configs and dynamic_trailing_blocks across a 2-call tool turn."""
+
+    def __init__(
+        self,
+        *,
+        model_id: str = "claude-sonnet-4-5-20250929",
+        reject_1h_once: bool = False,
+        emit_tool_call: bool = True,
+    ) -> None:
+        self.config: dict[str, Any] = {"model_id": model_id}
+        self._reject_state = [reject_1h_once]
+        self._emit_tool_call = emit_tool_call
+        self.rejected_ttls: list[str] = []
+        self.observed_calls: list[dict[str, Any]] = []
+
+    def update_config(self, **model_config: Any) -> None:
+        self.config.update(model_config)
+
+    def get_config(self) -> dict[str, Any]:
+        return dict(self.config)
+
+    async def structured_output(self, output_model, prompt, system_prompt=None, **kwargs):  # pragma: no cover
+        raise NotImplementedError
+        yield {}
+
+    async def stream(
+        self,
+        messages,
+        tool_specs=None,
+        system_prompt=None,
+        *,
+        tool_choice=None,
+        system_prompt_content=None,
+        invocation_state=None,
+        dynamic_trailing_blocks: int = 0,
+        **kwargs,
+    ):
+        del tool_choice, system_prompt_content, invocation_state, kwargs
+        cache_cfg = self.config.get("cache_config")
+        if self._reject_state[0] and cache_cfg is not None and cache_cfg.ttl == "1h":
+            self._reject_state[0] = False
+            self.rejected_ttls.append(cache_cfg.ttl)
+            exc = RuntimeError("ValidationException: cache_control.ttl '1h' is not supported")
+            exc.status_code = 400  # type: ignore[attr-defined]
+            raise exc
+
+        self.observed_calls.append(
+            {
+                "messages": copy.deepcopy(messages),
+                "tool_specs": copy.deepcopy(tool_specs),
+                "system_prompt": system_prompt,
+                "cache_config": cache_cfg,
+                "dynamic_trailing_blocks": dynamic_trailing_blocks,
+            }
+        )
+        call_index = len(self.observed_calls)
+        yield {"messageStart": {"role": "assistant"}}
+        if self._emit_tool_call and call_index == 1:
+            yield {"contentBlockStart": {"start": {"toolUse": {"name": "ping_tool", "toolUseId": "ping_1"}}}}
+            yield {"contentBlockDelta": {"delta": {"toolUse": {"input": "{}"}}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "tool_use"}}
+            yield {"metadata": {"usage": {"inputTokens": 200, "outputTokens": 20, "totalTokens": 220}, "metrics": {"latencyMs": 5}}}
+            return
+        yield {"contentBlockDelta": {"delta": {"text": "All done."}}}
+        yield {"contentBlockStop": {}}
+        yield {"messageStop": {"stopReason": "end_turn"}}
+        yield {"metadata": {"usage": {"inputTokens": 50, "outputTokens": 15, "totalTokens": 300, "cacheReadInputTokens": 235}, "metrics": {"latencyMs": 4}}}
+
+
+def test_middleware_applies_trailing_blocks_only_on_prompt_message_and_keeps_base_model_clean(caplog):
+    clear_rejected_extended_ttl_routes()
+
+    @tool
+    def ping_tool() -> str:
+        """Return pong."""
+        return "pong"
+
+    base_model = _CapturingMultiToolModel()
+    host = SimpleNamespace(
+        id="lead-1",
+        team_id="team-alpha",
+        named_agent_type="TeamLead",
+        is_team_lead=True,
+        model_provider="anthropic",
+        model_id="claude-sonnet-4-5-20250929",
+        litellm_api_mode="chat_completions",
+        reasoning_effort=None,
+        prompt_caching={"enabled": True, "strategy": "auto", "ttl": "auto", "upkeep_reasoning_effort": "low"},
+    )
+    tracker = PrefixDivergenceTracker()
+    strands_agent = Agent(
+        model=base_model,
+        tools=[ping_tool],
+        system_prompt="Lead system prompt.",
+        sort_tools=True,
+        callback_handler=None,
+    )
+    assert register_prompt_cache_middleware(
+        strands_agent,
+        agent=host,
+        tracker=tracker,
+        scope_secret=b"unit-test-scope-secret-32-bytes!",
+    )
+
+    stable_block = "Stable team context and pinned memory."
+    dynamic_block = "Dynamic turn tail and PRIVATE_USER_PROMPT_999."
+    invocation_state = {
+        PROMPT_CACHE_DYNAMIC_TRAILING_BLOCKS_KEY: 1,
+        PROMPT_CACHE_TURN_CONTEXT_KEY: {
+            "team_id": "team-alpha",
+            "named_agent_type": "TeamLead",
+            "is_team_lead": True,
+            "verified_person_id": "person_raw_secret_42",
+            "is_scheduled": False,
+            "is_background_upkeep": False,
+            "provider": "anthropic",
+            "model_id": "claude-sonnet-4-5-20250929",
+            "litellm_api_mode": "chat_completions",
+            "stable_prompt": stable_block,
+        },
+        "request_state": {},
+    }
+
+    with caplog.at_level(logging.INFO):
+        strands_agent(
+            [{"text": stable_block}, {"text": dynamic_block}],
+            invocation_state=invocation_state,
+        )
+
+    assert len(base_model.observed_calls) == 2
+    # Base model config was never mutated by per-call cloning.
+    assert "cache_config" not in base_model.config
+
+    # Call 1: initial two-block prompt gets dynamic_trailing_blocks=1 and 1h TTL.
+    call1 = base_model.observed_calls[0]
+    assert call1["dynamic_trailing_blocks"] == 1
+    assert call1["cache_config"] == CacheConfig(strategy="auto", ttl="1h")
+
+    # Call 2: toolResult user message gets dynamic_trailing_blocks=0 so cache point stays at end.
+    call2 = base_model.observed_calls[1]
+    assert call2["dynamic_trailing_blocks"] == 0
+    assert call2["cache_config"] == CacheConfig(strategy="auto", ttl="1h")
+
+    checks = invocation_state["request_state"][PROMPT_CACHE_CHECKS_STATE_KEY]
+    assert [c["diverged_at"] for c in checks] == ["none", "none"]
+    assert checks[0]["first_call"] is True
+    assert checks[1]["first_call"] is False
+    assert checks[0]["dynamic_trailing_blocks"] == 1
+    assert checks[1]["dynamic_trailing_blocks"] == 0
+
+    summary = summarize_prompt_cache_checks(invocation_state)
+    assert summary["model_calls"] == 2
+    assert summary["diverged_at"] == ["none", "none"]
+    assert summary["stable_boundary_applied"] is True
+    assert summary["cache_ttl"] == "1h"
+
+    prefix_logs = [rec.getMessage() for rec in caplog.records if "event=prompt_cache_prefix_check" in rec.getMessage()]
+    assert len(prefix_logs) == 2
+    for msg in prefix_logs:
+        assert "PRIVATE_USER_PROMPT_999" not in msg
+        assert "person_raw_secret_42" not in msg
+        assert "Stable team context" not in msg
+
+
+def test_two_call_cache_point_placement_across_bedrock_anthropic_and_litellm():
+    """Verify call 1 places cache point after stable block and call 2 places it after toolResult."""
+
+    stable_block = "Stable team context and domain-grouped memory."
+    dynamic_block = "Conversation history and current user request."
+    call1_messages = [{"role": "user", "content": [{"text": stable_block}, {"text": dynamic_block}]}]
+    call2_messages = [
+        *call1_messages,
+        {"role": "assistant", "content": [{"toolUse": {"toolUseId": "t1", "name": "lookup", "input": {}}}]},
+        {"role": "user", "content": [{"toolResult": {"toolUseId": "t1", "status": "success", "content": [{"text": "found"}]}}]},
+    ]
+    trail1 = effective_dynamic_trailing_blocks(
+        call1_messages, configured_trailing_blocks=1, stable_prompt=stable_block
+    )
+    trail2 = effective_dynamic_trailing_blocks(
+        call2_messages, configured_trailing_blocks=1, stable_prompt=stable_block
+    )
+    assert trail1 == 1
+    assert trail2 == 0
+
+    # Bedrock format_request
+    bedrock = BedrockModel(
+        model_id="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        region_name="us-east-1",
+        cache_config=CacheConfig(strategy="auto", ttl="5m"),
+    )
+    b1 = bedrock.format_request(call1_messages, system_prompt="sys", dynamic_trailing_blocks=trail1)
+    b1_content = b1["messages"][0]["content"]
+    assert b1_content[0] == {"text": stable_block}
+    assert "cachePoint" in b1_content[1]
+    assert b1_content[2] == {"text": dynamic_block}
+
+    b2 = bedrock.format_request(call2_messages, system_prompt="sys", dynamic_trailing_blocks=trail2)
+    b2_last = b2["messages"][-1]["content"]
+    assert "toolResult" in b2_last[0]
+    assert "cachePoint" in b2_last[-1]
+
+    # Anthropic format_request
+    anthropic = AnthropicModel(
+        model_id="claude-sonnet-4-5-20250929",
+        max_tokens=1024,
+        client_args={"api_key": "test-key"},
+        cache_config=CacheConfig(strategy="auto", ttl="5m"),
+    )
+    a1 = anthropic.format_request(call1_messages, system_prompt="sys", dynamic_trailing_blocks=trail1)
+    a1_content = a1["messages"][0]["content"]
+    assert a1_content[0]["text"] == stable_block
+    assert "cache_control" in a1_content[0]
+    assert "cache_control" not in a1_content[1]
+
+    a2 = anthropic.format_request(call2_messages, system_prompt="sys", dynamic_trailing_blocks=trail2)
+    a2_last = a2["messages"][-1]["content"]
+    assert a2_last[-1]["type"] == "tool_result"
+    assert "cache_control" in a2_last[-1]
+
+    # LiteLLM Claude route format_request
+    litellm_model = LiteLLMModel(
+        model_id="anthropic/claude-sonnet-4-5-20250929",
+        cache_config=CacheConfig(strategy="auto", ttl="5m"),
+    )
+    l1 = litellm_model.format_request(call1_messages, system_prompt="sys", dynamic_trailing_blocks=trail1)
+    l1_content = l1["messages"][-1]["content"]
+    assert l1_content[0]["text"] == stable_block
+    assert "cache_control" in l1_content[0]
+    assert "cache_control" not in l1_content[1]
+
+    l2 = litellm_model.format_request(call2_messages, system_prompt="sys", dynamic_trailing_blocks=trail2)
+    l2_last = l2["messages"][-1]
+    assert l2_last["role"] == "tool"
+    assert "cache_control" in l2_last or (
+        isinstance(l2_last.get("content"), list)
+        and any("cache_control" in block for block in l2_last["content"] if isinstance(block, dict))
+    )
+
+
+def test_middleware_ttl_fallback_and_concurrent_lane_isolation(caplog):
+    clear_rejected_extended_ttl_routes()
+
+    # 1. TTL fallback retries once with 5m and remembers route
+    model = _CapturingMultiToolModel(
+        model_id="claude-ttl-test-model",
+        reject_1h_once=True,
+        emit_tool_call=False,
+    )
+    host = SimpleNamespace(
+        id="lead-ttl",
+        team_id="team-alpha",
+        named_agent_type="TeamLead",
+        is_team_lead=True,
+        model_provider="bedrock",
+        model_id="claude-ttl-test-model",
+        litellm_api_mode="chat_completions",
+        reasoning_effort=None,
+        prompt_caching={"enabled": True, "strategy": "auto", "ttl": "auto", "upkeep_reasoning_effort": "low"},
+    )
+    strands_agent = Agent(model=model, system_prompt="sys", callback_handler=None)
+    register_prompt_cache_middleware(strands_agent, agent=host, scope_secret=b"0" * 32)
+
+    with caplog.at_level(logging.WARNING):
+        strands_agent("Hello")
+    assert model.rejected_ttls == ["1h"]
+    assert model.observed_calls[0]["cache_config"] == CacheConfig(strategy="auto", ttl="5m")
+    assert any("event=prompt_cache_ttl_rejected" in rec.getMessage() for rec in caplog.records)
+    clear_rejected_extended_ttl_routes()
+
+    # 2. Concurrent lanes sharing one base model get independent CacheConfig values
+    shared_model = _CapturingMultiToolModel(
+        model_id="claude-sonnet-4-5-20250929",
+        emit_tool_call=False,
+    )
+    lane_a = Agent(model=shared_model, system_prompt="sys", callback_handler=None)
+    lane_b = Agent(model=shared_model, system_prompt="sys", callback_handler=None)
+    register_prompt_cache_middleware(lane_a, agent=host, scope_secret=b"1" * 32)
+    register_prompt_cache_middleware(lane_b, agent=host, scope_secret=b"1" * 32)
+
+    state_a = {
+        PROMPT_CACHE_TURN_CONTEXT_KEY: {
+            "provider": "anthropic",
+            "model_id": "claude-sonnet-4-5-20250929",
+            "verified_person_id": "alice",
+            "is_team_lead": True,
+            "is_scheduled": False,
+        }
+    }
+    state_b = {
+        PROMPT_CACHE_TURN_CONTEXT_KEY: {
+            "provider": "anthropic",
+            "model_id": "claude-sonnet-4-5-20250929",
+            "verified_person_id": "bob",
+            "is_team_lead": True,
+            "is_scheduled": True,
+        }
+    }
+
+    async def _run_both():
+        await asyncio.gather(
+            lane_a.invoke_async("from alice", invocation_state=state_a),
+            lane_b.invoke_async("from bob", invocation_state=state_b),
+        )
+
+    asyncio.run(_run_both())
+    observed_ttls = sorted(call["cache_config"].ttl for call in shared_model.observed_calls)
+    assert observed_ttls == ["1h", "5m"]
+    assert "cache_config" not in shared_model.config
+
+
+def test_compute_cache_cost_telemetry_handles_exclusive_inclusive_unknown_and_stable_boundary():
+    price_table = {
+        "claude-sonnet-4-5-20250929": {
+            "input_cost_per_token": 3e-06,
+            "output_cost_per_token": 1.5e-05,
+            "cache_read_input_token_cost": 3e-07,
+            "cache_creation_input_token_cost": 3.75e-06,
+            "cache_creation_input_token_cost_above_1hr": 6e-06,
+        },
+        "gpt-4o": {
+            "input_cost_per_token": 2.5e-06,
+            "output_cost_per_token": 1e-05,
+            "cache_read_input_token_cost": 1.25e-06,
+        },
+    }
+
+    # 1. Exclusive inputTokens (Anthropic/Bedrock): input(100) + output(50) != total(1250)
+    excl = compute_cache_cost_telemetry(
+        provider="anthropic",
+        model_id="claude-sonnet-4-5-20250929",
+        input_tokens=100,
+        output_tokens=50,
+        total_tokens=1250,
+        cache_read_tokens=900,
+        cache_write_tokens=200,
+        cache_ttl="5m",
+        stable_block_tokens=1000,
+        dynamic_block_tokens=2000,
+        model_calls=2,
+        stable_boundary_applied=True,
+        model_cost_map=price_table,
+    )
+    assert excl["uncached_input_tokens"] == 100
+    assert excl["effective_input_tokens"] == 1200
+    assert excl["cache_hit_ratio"] == 0.75
+    assert excl["cached_cost_usd"] < excl["uncached_equivalent_cost_usd"]
+    assert excl["estimated_cache_savings_usd"] == pytest.approx(
+        excl["uncached_equivalent_cost_usd"] - excl["cached_cost_usd"], abs=1e-8
+    )
+    # Multi-call 5m stable boundary delta: +0.9 * 2000 - 1.15 * 1000 = +650 tokens
+    assert excl["stable_boundary"]["estimated_net_delta_vs_end_of_message_tokens"] == 650.0
+    assert excl["stable_boundary"]["estimated_net_delta_vs_end_of_message_usd"] == pytest.approx(
+        650.0 * 3e-06, abs=1e-8
+    )
+
+    # 2. Single-call 1h TTL stable boundary savings: -1.9 * 1000 - 1.0 * 500 = -2400 tokens
+    single_1h = compute_cache_cost_telemetry(
+        provider="anthropic",
+        model_id="claude-sonnet-4-5-20250929",
+        input_tokens=100,
+        output_tokens=50,
+        total_tokens=1150,
+        cache_read_tokens=1000,
+        cache_write_tokens=0,
+        cache_ttl="1h",
+        stable_block_tokens=1000,
+        dynamic_block_tokens=500,
+        model_calls=1,
+        stable_boundary_applied=True,
+        model_cost_map=price_table,
+    )
+    assert single_1h["stable_boundary"]["estimated_net_delta_vs_end_of_message_tokens"] == -2400.0
+
+    # 3. Inclusive inputTokens (OpenAI/LiteLLM): input(1000) + output(50) == total(1050)
+    incl = compute_cache_cost_telemetry(
+        provider="openai",
+        model_id="gpt-4o",
+        input_tokens=1000,
+        output_tokens=50,
+        total_tokens=1050,
+        cache_read_tokens=800,
+        cache_write_tokens=0,
+        model_cost_map=price_table,
+    )
+    assert incl["uncached_input_tokens"] == 200
+    assert incl["effective_input_tokens"] == 1000
+    assert incl["cache_hit_ratio"] == 0.8
+    assert incl["estimated_cache_savings_usd"] == pytest.approx(800 * (2.5e-06 - 1.25e-06), abs=1e-8)
+
+    # 4. Unknown model pricing degrades gracefully to None USD fields with valid ratios
+    unknown = compute_cache_cost_telemetry(
+        provider="custom",
+        model_id="my-private-model-v99",
+        input_tokens=500,
+        output_tokens=100,
+        total_tokens=600,
+        cache_read_tokens=250,
+        cache_write_tokens=0,
+        model_cost_map=price_table,
+    )
+    assert unknown["effective_input_tokens"] == 500
+    assert unknown["cache_hit_ratio"] == 0.5
+    assert unknown["cached_cost_usd"] is None
+    assert unknown["uncached_equivalent_cost_usd"] is None
+    assert unknown["estimated_cache_savings_usd"] is None
+
+
+def test_build_context_manifest_and_log_with_degraded_sections(caplog):
+    sections = [
+        ContextSection(name="system_prompt", text="sys", priority=0, estimated_tokens=100, volatility="stable"),
+        ContextSection(name="workspace_user_context", text="ws", priority=20, estimated_tokens=200, volatility="stable"),
+        ContextSection(name="conversation_thread_context", text="hist", priority=50, estimated_tokens=300, volatility="turn"),
+        ContextSection(name="current_request", text="req", priority=110, estimated_tokens=150, volatility="turn"),
+    ]
+    manifest = build_context_manifest(
+        assembly_token="tok123",
+        context_epoch_id="ep-1",
+        recovery_attempt=1,
+        sections=sections,
+        estimated_total_tokens=750,
+        max_context_tokens=128000,
+        soft_limit_tokens=90000,
+        hard_limit_tokens=120000,
+        stable_block_tokens=200,
+        dynamic_block_tokens=450,
+        omitted_count=2,
+        degraded_sections=["team_view_context"],
+        offloaded_count=1,
+    )
+    assert manifest.layer_tokens == {
+        "layer1_agent_static": 100,
+        "layer2_stable_context": 200,
+        "layer3_history": 300,
+        "layer5_dynamic_tail": 150,
+    }
+    assert manifest.degraded_count == 1
+    assert manifest.degraded_sections == ("team_view_context",)
+    with caplog.at_level(logging.INFO):
+        log_context_manifest(manifest, agent_id="agent-x")
+    assert any("event=context_manifest" in rec.getMessage() and "degraded_count=1" in rec.getMessage() for rec in caplog.records)
+
+
+def test_turn_telemetry_attaches_cache_cost_and_manifest_metadata_without_private_content(caplog):
+    from custom_agents.sdk.strands.turn import LLMTurnExecutor
+    from custom_agents.telemetry_capture import TelemetryCaptureSettings
+    from ua_kernel.telemetry_context import TelemetryContext
+
+    emitted: list[dict[str, Any]] = []
+    executor = object.__new__(LLMTurnExecutor)
+    executor.logger = logging.getLogger("test_turn_telemetry_cache")
+    settings = SimpleNamespace(
+        id="lead-1",
+        name="Lead",
+        named_agent_type="TeamLead",
+        team_id="team-alpha",
+        model_provider="anthropic",
+        model_id="claude-sonnet-4-5-20250929",
+    )
+    executor.read_settings = lambda: settings
+    executor.effects = SimpleNamespace(
+        telemetry_capture_settings=TelemetryCaptureSettings(),
+        emit_telemetry_turn=emitted.append,
+    )
+    manifest = build_context_manifest(
+        assembly_token="tok-turn-1",
+        context_epoch_id="epoch-1",
+        recovery_attempt=0,
+        sections=[
+            ContextSection(name="system_prompt", text="sys", priority=0, estimated_tokens=100, volatility="stable"),
+            ContextSection(name="workspace_user_context", text="ws", priority=20, estimated_tokens=1000, volatility="stable"),
+            ContextSection(name="current_request", text="req", priority=110, estimated_tokens=500, volatility="turn"),
+        ],
+        estimated_total_tokens=1600,
+        max_context_tokens=128000,
+        soft_limit_tokens=90000,
+        hard_limit_tokens=120000,
+        stable_block_tokens=1000,
+        dynamic_block_tokens=500,
+        omitted_count=1,
+        degraded_sections=(),
+        offloaded_count=0,
+    )
+    turn = SimpleNamespace(
+        telemetry_context=TelemetryContext(
+            visibility_scope="private_owned",
+            owner_canonical_user_id="person_raw_secret_77",
+            team_id="team-alpha",
+            conversation_id="conv-1",
+            top_level_task_id="task-1",
+            task_id="task-1",
+            parent_task_id=None,
+            objective_id=None,
+            schedule_id=None,
+            agent_id="lead-1",
+            agent_name="Lead",
+            named_agent_type="TeamLead",
+        ),
+        assembly=SimpleNamespace(manifest=manifest),
+        invoke_kwargs={
+            "invocation_state": {
+                "request_state": {
+                    PROMPT_CACHE_CHECKS_STATE_KEY: [
+                        {
+                            "diverged_at": "none",
+                            "cache_enabled": True,
+                            "cache_ttl": "1h",
+                            "dynamic_trailing_blocks": 1,
+                        }
+                    ],
+                    "tool_result_budget_events": [
+                        {"offload_kind": "ingestion_hygiene", "filter": "html_document"}
+                    ],
+                }
+            }
+        },
+        failover_occurred=False,
+        failover_from_model=None,
+        failover_to_model=None,
+        failover_reason=None,
+    )
+    metrics_source = SimpleNamespace(
+        metrics=SimpleNamespace(
+            accumulated_usage={
+                "inputTokens": 500,
+                "outputTokens": 100,
+                "totalTokens": 1600,
+                "cacheReadInputTokens": 1000,
+                "cacheWriteInputTokens": 0,
+            },
+            accumulated_metrics={"latencyMs": 120},
+            cycle_count=1,
+            tool_metrics={},
+        )
+    )
+
+    with caplog.at_level(logging.INFO):
+        executor._emit_turn_telemetry(
+            turn,
+            turn_id="turn_diag_1",
+            outcome="completed",
+            metrics_source=metrics_source,
+            elapsed_ms=120,
+        )
+
+    assert len(emitted) == 1
+    record = emitted[0]
+    prompt_cache_meta = record["metadata"]["prompt_cache"]
+    assert prompt_cache_meta["effective_input_tokens"] == 1500
+    assert prompt_cache_meta["cache_hit_ratio"] == pytest.approx(1000 / 1500, abs=1e-4)
+    assert prompt_cache_meta["cached_cost_usd"] < prompt_cache_meta["uncached_equivalent_cost_usd"]
+    assert prompt_cache_meta["estimated_cache_savings_usd"] > 0
+    assert prompt_cache_meta["checks"]["diverged_at"] == ["none"]
+    assert prompt_cache_meta["stable_boundary"]["applied"] is True
+    assert prompt_cache_meta["stable_boundary"]["estimated_net_delta_vs_end_of_message_tokens"] == -2400.0
+    assert record["metadata"]["context_manifest"]["offloaded_count"] == 1
+    assert record["metadata"]["context_manifest"]["omitted_count"] == 1
+
+    telemetry_logs = [
+        rec.getMessage() for rec in caplog.records if "event=prompt_cache_turn_telemetry" in rec.getMessage()
+    ]
+    assert len(telemetry_logs) == 1
+    assert "person_raw_secret_77" not in telemetry_logs[0]
+    assert "offloaded_count=1" in telemetry_logs[0]

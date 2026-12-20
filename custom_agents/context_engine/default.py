@@ -10,6 +10,12 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 if TYPE_CHECKING:
     from strands.agent.conversation_manager.conversation_manager import ConversationManager
 
+from custom_agents.context_cache_diagnostics import (
+    build_context_manifest,
+    count_offloaded_tool_events,
+    log_context_manifest,
+    update_context_manifest_offloaded,
+)
 from custom_agents.context_engine.base import (
     AssembledContext,
     ContextAssemblyRequest,
@@ -389,6 +395,7 @@ class DefaultContextEngine:
                 )
 
         # Layer 3: conversation thread history and task history.
+        omitted_count = 0
         if incoming_task is not None and is_focused:
             self._append_prompt_section(
                 sections,
@@ -430,6 +437,7 @@ class DefaultContextEngine:
                     exclude_task_id=incoming_task.task_id,
                     available_tokens=available_thread_tokens,
                 )
+                omitted_count += max(0, int(rendered_thread.omitted_turn_count or 0))
                 conversation_context = rendered_thread.text
                 if conversation_context:
                     conversation_context = f"Conversation Thread Context:\n{conversation_context}"
@@ -640,6 +648,7 @@ class DefaultContextEngine:
                 estimated_tokens = warning_estimated_tokens
                 fill_ratio = round(estimated_tokens / hard_limit, 4) if hard_limit else None
             else:
+                omitted_count += 1
                 warnings.append(
                     {
                         "warning": "context_soft_limit_warning_omitted",
@@ -676,6 +685,28 @@ class DefaultContextEngine:
             )
 
         assembly_token = uuid.uuid4().hex
+        context_epoch_id = self._latest_context_epoch_id(request)
+        recovery_attempt = int(request.recovery_attempt or 0)
+        sorted_degraded = sorted(degraded_sections)
+        manifest = build_context_manifest(
+            assembly_token=assembly_token,
+            context_epoch_id=context_epoch_id,
+            recovery_attempt=recovery_attempt,
+            sections=sections,
+            estimated_total_tokens=estimated_tokens,
+            max_context_tokens=max_tokens,
+            soft_limit_tokens=soft_limit,
+            hard_limit_tokens=hard_limit,
+            stable_block_tokens=(
+                count_text_tokens(self.model, stable_prompt) if stable_prompt else 0
+            ),
+            dynamic_block_tokens=(
+                count_text_tokens(self.model, dynamic_prompt) if dynamic_prompt else 0
+            ),
+            omitted_count=omitted_count,
+            degraded_sections=sorted_degraded,
+            offloaded_count=0,
+        )
         assembly = AssembledContext(
             sections=sections,
             prompt=prompt,
@@ -688,12 +719,13 @@ class DefaultContextEngine:
             hard_limit_tokens=hard_limit,
             reserved_output_tokens=self.reserved_output_tokens,
             context_fill_ratio=fill_ratio,
-            context_epoch_id=self._latest_context_epoch_id(request),
-            recovery_attempt=int(request.recovery_attempt or 0),
-            degraded_sections=sorted(degraded_sections),
+            context_epoch_id=context_epoch_id,
+            recovery_attempt=recovery_attempt,
+            degraded_sections=sorted_degraded,
             assembly_token=assembly_token,
             stable_prompt=stable_prompt,
             dynamic_prompt=dynamic_prompt,
+            manifest=manifest,
         )
         for plugin in self.plugins:
             hook = getattr(plugin, "assemble", None)
@@ -806,6 +838,24 @@ class DefaultContextEngine:
                     self.agent_id,
                     exc,
                 )
+        manifest = getattr(assembly, "manifest", None)
+        if manifest is not None:
+            explicit_offloaded = kwargs.get("offloaded_count")
+            offloaded_count = (
+                int(explicit_offloaded)
+                if explicit_offloaded is not None
+                else count_offloaded_tool_events(kwargs.get("invocation_state"))
+            )
+            updated_manifest = update_context_manifest_offloaded(
+                manifest,
+                offloaded_count=offloaded_count,
+            )
+            assembly.manifest = updated_manifest
+            log_context_manifest(
+                updated_manifest,
+                agent_id=self.agent_id,
+                logger_=self.logger,
+            )
         self._notify_plugins("post_invocation", request, assembly, **kwargs)
 
     def build_inner_loop_conversation_manager(

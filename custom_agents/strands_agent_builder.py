@@ -17,6 +17,7 @@ import inspect
 from typing import Any, Dict, Optional
 
 from runtime_settings.runtime_paths import agent_layout
+from custom_agents.context_cache_diagnostics import register_prompt_cache_middleware
 from custom_agents.context_debug_dump import register_context_debug_model_observer
 from custom_agents.person_model_runtime import PersonModelHook
 from custom_agents.protocol1_reconnect_barrier import ReconnectControlBarrierPlugin
@@ -168,6 +169,11 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
             pauses_task_of=lambda fn, args: runtime_access(agent).catalog.pauses_task(fn, args),
         ),
         **agent_kwargs,
+    )
+    register_prompt_cache_middleware(
+        parts.agent,
+        agent=agent,
+        logger_=agent.logger,
     )
     if agent.strands_runtime.context_debug_dump_plugin is not None:
         register_context_debug_model_observer(

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Literal, Optional, Protocol
 
 if TYPE_CHECKING:
     from strands.agent.conversation_manager.conversation_manager import ConversationManager
+    from custom_agents.context_cache_diagnostics import ContextManifest
 
 from ua_kernel.ports.conversation import CompactionResult
 from custom_messages.contracts.envelope_v1 import ContentType
@@ -75,6 +76,7 @@ class AssembledContext:
     assembly_token: str = ""
     stable_prompt: str = ""
     dynamic_prompt: str = ""
+    manifest: Optional[ContextManifest] = None
 
 
 @dataclass

@@ -25,6 +25,7 @@ from custom_agents.token_estimation import (
     truncate_to_token_budget,
 )
 from custom_agents.tool_result_hygiene import (
+    DEFAULT_MAX_HYGIENE_PAYLOAD_RATIO,
     DEFAULT_PRESERVE_HEAD_TOKENS,
     DEFAULT_PRESERVE_TAIL_TOKENS,
     EAGER_HYGIENE_EXEMPT_TOOLS,
@@ -57,6 +58,7 @@ class ToolResultOffloaderConfig:
     filters: Optional[Dict[str, Dict[str, Any]]] = None
     preserve_head_tokens: int = DEFAULT_PRESERVE_HEAD_TOKENS
     preserve_tail_tokens: int = DEFAULT_PRESERVE_TAIL_TOKENS
+    max_hygiene_payload_ratio: float = DEFAULT_MAX_HYGIENE_PAYLOAD_RATIO
     hygiene_exempt_tools: frozenset[str] = field(default_factory=lambda: EAGER_HYGIENE_EXEMPT_TOOLS)
 
 
@@ -111,6 +113,23 @@ class TaskAwareWorkspaceStorage:
         )
         return {**stored, "original_status": original_status}
 
+    def plan_artifact_location(
+        self,
+        *,
+        result: Any,
+        identity: Dict[str, Any],
+        tool_name: str,
+        tool_use_id: str,
+    ) -> tuple[Path, Path]:
+        """Compute the exact ``(artifact_dir, manifest_path)`` without writing to disk."""
+
+        digest = hashlib.sha256(_safe_json_dumps(result).encode("utf-8")).hexdigest()[:16]
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        task_slug = _safe_slug(str(identity.get("task_id") or "no_active_task"))
+        stem = f"{timestamp}_{_safe_slug(tool_use_id)}_{_safe_slug(tool_name)}_{digest}"
+        artifact_root = self.artifact_root / task_slug / stem
+        return artifact_root, artifact_root / "manifest.json"
+
     def write_artifact(
         self,
         *,
@@ -120,6 +139,7 @@ class TaskAwareWorkspaceStorage:
         tool_use_id: str,
         reason: str,
         details: Dict[str, Any],
+        artifact_root_override: Optional[Path] = None,
     ) -> Dict[str, Any]:
         """Save one tool result as a manifest folder that inspect_tool_result_artifact opens.
 
@@ -129,15 +149,19 @@ class TaskAwareWorkspaceStorage:
         ownership check) and one file per content block.
         """
 
-        digest = hashlib.sha256(_safe_json_dumps(result).encode("utf-8")).hexdigest()[:16]
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        task_slug = _safe_slug(str(identity.get("task_id") or "no_active_task"))
-        stem = f"{timestamp}_{_safe_slug(tool_use_id)}_{_safe_slug(tool_name)}_{digest}"
-        artifact_root = self.artifact_root / task_slug / stem
+        if artifact_root_override is not None:
+            artifact_root = artifact_root_override
+            manifest_path = artifact_root / "manifest.json"
+        else:
+            artifact_root, manifest_path = self.plan_artifact_location(
+                result=result,
+                identity=identity,
+                tool_name=tool_name,
+                tool_use_id=tool_use_id,
+            )
         artifact_root.mkdir(parents=True, exist_ok=True)
 
         blocks = self._write_blocks(artifact_root, result)
-        manifest_path = artifact_root / "manifest.json"
         manifest = {
             "manifest_version": 1,
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -433,12 +457,53 @@ class TaskAwareToolResultOffloader:
             )
             if decision is None:
                 continue
+            block_result = {"content": [{"text": text}]}
+            identity = self.storage.identity_for(getattr(event, "agent", None))
+            tool_use_id_str = str(tool_use_id or "tool")
+            planned_dir, planned_manifest = self.storage.plan_artifact_location(
+                result=block_result,
+                identity=identity,
+                tool_name=tool_name,
+                tool_use_id=tool_use_id_str,
+            )
+            payload = build_hygiene_replacement_payload(
+                filter_name=decision.filter_name,
+                reason=decision.reason,
+                text=text,
+                artifact_path=str(planned_manifest),
+                estimate_tokens=estimate,
+                preserve_head_tokens=self.config.preserve_head_tokens,
+                preserve_tail_tokens=self.config.preserve_tail_tokens,
+                artifact_only=False,
+                original_chars=len(text),
+                original_tokens=block_tokens,
+                include_offloaded_flag=True,
+                tool_name=tool_name,
+                tool_use_id=str(tool_use_id) if tool_use_id is not None else None,
+                artifact_dir=str(planned_dir),
+            )
+            serialized_payload = json.dumps(payload, indent=2, sort_keys=True)
+            payload_tokens = estimate(serialized_payload)
+            max_payload_tokens = int(block_tokens * self.config.max_hygiene_payload_ratio)
+            if payload_tokens > max_payload_tokens:
+                self.logger.debug(
+                    "Skipping ingestion hygiene offload because replacement is not meaningfully smaller: "
+                    "event=tool_result_hygiene_offload_skipped tool=%s toolUseId=%s filter=%s "
+                    "original_tokens=%s payload_tokens=%s max_payload_tokens=%s",
+                    tool_name,
+                    tool_use_id,
+                    decision.filter_name,
+                    block_tokens,
+                    payload_tokens,
+                    max_payload_tokens,
+                )
+                continue
             try:
                 stored = self.storage.write_artifact(
-                    result={"content": [{"text": text}]},
-                    identity=self.storage.identity_for(getattr(event, "agent", None)),
+                    result=block_result,
+                    identity=identity,
                     tool_name=tool_name,
-                    tool_use_id=str(tool_use_id or "tool"),
+                    tool_use_id=tool_use_id_str,
                     reason=decision.filter_name,
                     details={
                         "offload_kind": "ingestion_hygiene",
@@ -448,6 +513,7 @@ class TaskAwareToolResultOffloader:
                         "original_chars": len(text),
                         "original_tokens": block_tokens,
                     },
+                    artifact_root_override=planned_dir,
                 )
             except Exception as exc:
                 self.logger.warning(
@@ -459,23 +525,7 @@ class TaskAwareToolResultOffloader:
                 )
                 continue
 
-            payload = build_hygiene_replacement_payload(
-                filter_name=decision.filter_name,
-                reason=decision.reason,
-                text=text,
-                artifact_path=str(stored["artifact_manifest_path"]),
-                estimate_tokens=estimate,
-                preserve_head_tokens=self.config.preserve_head_tokens,
-                preserve_tail_tokens=self.config.preserve_tail_tokens,
-                artifact_only=False,
-                original_chars=len(text),
-                original_tokens=block_tokens,
-                include_offloaded_flag=True,
-                tool_name=tool_name,
-                tool_use_id=str(tool_use_id) if tool_use_id is not None else None,
-                artifact_dir=str(stored.get("artifact_dir") or "") or None,
-            )
-            new_content[index] = {"text": json.dumps(payload, indent=2, sort_keys=True)}
+            new_content[index] = {"text": serialized_payload}
             changed = True
             request_state = event.invocation_state.setdefault("request_state", {})
             request_state.setdefault(self._EVENTS_KEY, []).append(
