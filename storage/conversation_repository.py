@@ -4040,18 +4040,22 @@ def lock_conversation_threads_for_snapshot_clear_in_tx(
     conversation_id: Optional[str] = None,
     team_id: Optional[str] = None,
     owner_canonical_user_id: Optional[str] = None,
+    team_ids: Sequence[str] = (),
+    owner_canonical_user_ids: Sequence[str] = (),
     match_any_scope: bool = False,
 ) -> None:
     """Lock matching ``conversation_threads`` rows in ``conversation_id ASC`` order on PostgreSQL.
 
     Acquiring every thread row lock for a transaction in one sorted ``FOR UPDATE`` pass prevents
     both READ COMMITTED missed-insert races against open compaction commits and AB-BA lock-order
-    deadlocks when one transaction clears both a departing person's threads and a team's threads.
+    deadlocks when one transaction clears multiple scopes (such as departures or batch expiry pruning).
     """
 
     if dialect != POSTGRES:
         return
-    if not (conversation_id or team_id or owner_canonical_user_id):
+    resolved_teams = tuple(sorted({t for t in (team_id, *team_ids) if t}))
+    resolved_owners = tuple(sorted({o for o in (owner_canonical_user_id, *owner_canonical_user_ids) if o}))
+    if not (conversation_id or resolved_teams or resolved_owners):
         return
     if not table_exists(conn, dialect, "conversation_threads"):
         return
@@ -4062,20 +4066,23 @@ def lock_conversation_threads_for_snapshot_clear_in_tx(
     if conversation_id:
         thread_where.append(f"conversation_id = {bind}")
         thread_params.append(conversation_id)
-    if team_id:
-        thread_where.append(f"team_id = {bind}")
-        thread_params.append(team_id)
-    if owner_canonical_user_id:
+    if resolved_teams:
+        marks = ", ".join(bind for _ in resolved_teams)
+        thread_where.append(f"team_id IN ({marks})")
+        thread_params.extend(resolved_teams)
+    if resolved_owners:
+        marks = ", ".join(bind for _ in resolved_owners)
         if has_epochs:
             thread_where.append(
-                f"(owner_canonical_user_id = {bind} OR conversation_id IN ("
+                f"(owner_canonical_user_id IN ({marks}) OR conversation_id IN ("
                 f"SELECT DISTINCT conversation_id FROM conversation_context_epochs "
-                f"WHERE owner_canonical_user_id = {bind}))"
+                f"WHERE owner_canonical_user_id IN ({marks})))"
             )
-            thread_params.extend([owner_canonical_user_id, owner_canonical_user_id])
+            thread_params.extend(resolved_owners)
+            thread_params.extend(resolved_owners)
         else:
-            thread_where.append(f"owner_canonical_user_id = {bind}")
-            thread_params.append(owner_canonical_user_id)
+            thread_where.append(f"owner_canonical_user_id IN ({marks})")
+            thread_params.extend(resolved_owners)
     if not thread_where:
         return
     joiner = " OR " if match_any_scope else " AND "

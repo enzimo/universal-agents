@@ -406,6 +406,11 @@ def _section_lines_sha256(lines: Sequence[str]) -> str:
     return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
 
 
+def _is_ordered_subsequence(subseq: Sequence[str], seq: Sequence[str]) -> bool:
+    it = iter(seq)
+    return all(any(item == target for item in it) for target in subseq)
+
+
 def _effective_state(
     base_snapshot: Mapping[str, Any],
     deltas: Sequence[Mapping[str, Any]],
@@ -478,6 +483,7 @@ def _diff_against_effective(
     """
 
     eff_sections, eff_section_hashes, eff_banks = _effective_state(base_snapshot, deltas)
+    base_sections = base_snapshot.get("sections") if isinstance(base_snapshot.get("sections"), Mapping) else {}
     live_sections = live_snapshot.get("sections") if isinstance(live_snapshot.get("sections"), Mapping) else {}
     live_banks_raw = live_snapshot.get("banks") if isinstance(live_snapshot.get("banks"), Mapping) else {}
 
@@ -504,8 +510,10 @@ def _diff_against_effective(
                 }
             )
             continue
-        # Only allow a section delta when every earlier non-empty line is still present
-        # and new lines were added; any deletion, replacement, or baseline reorder forces a clean rebake.
+        # Only allow a section delta when every earlier non-empty line is still present,
+        # the baseline's own lines keep their original relative order, and new lines were added;
+        # any deletion, replacement, or baseline reorder forces a clean rebake.
+        base_lines = _non_empty_lines(base_sections.get(sec_key) or "")
         remaining_prev = Counter(prev_lines)
         added_lines: list[str] = []
         for line in live_lines:
@@ -513,7 +521,11 @@ def _diff_against_effective(
                 remaining_prev[line] -= 1
             else:
                 added_lines.append(line)
-        if any(count > 0 for count in remaining_prev.values()) or not added_lines:
+        if (
+            any(count > 0 for count in remaining_prev.values())
+            or not added_lines
+            or not _is_ordered_subsequence(base_lines, live_lines)
+        ):
             return f"section_retracted:{sec_key}", []
         changes.append(
             {

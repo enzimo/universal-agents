@@ -81,7 +81,10 @@ from .operation_outcomes import (
     stored_outcome,
 )
 from .coordination_repository import on_record_removed, parse_utc
-from .conversation_repository import clear_stored_layer2_snapshots_in_tx
+from .conversation_repository import (
+    clear_stored_layer2_snapshots_in_tx,
+    lock_conversation_threads_for_snapshot_clear_in_tx,
+)
 from .pinned_memory_changes import (
     MemoryWriter,
     fact_coordination_key,
@@ -851,8 +854,26 @@ class _RelationalPinnedMemoryRepository:
         with self._write() as conn:
             rows = self._expired_rows(conn, now_utc=now)
             changed_at = now_utc or utc_now_iso()
+            if rows:
+                expired_teams = sorted(
+                    {str(r["team_id"] or "").strip() for r in rows if r["bank"] == COREMEM_BANK and r["team_id"]}
+                )
+                expired_owners = sorted(
+                    {
+                        str(r["canonical_user_id"] or "").strip()
+                        for r in rows
+                        if r["bank"] == USERMEM_BANK and r["canonical_user_id"]
+                    }
+                )
+                lock_conversation_threads_for_snapshot_clear_in_tx(
+                    conn,
+                    self._dialect,
+                    team_ids=expired_teams,
+                    owner_canonical_user_ids=expired_owners,
+                    match_any_scope=True,
+                )
             for row in rows:
-                self._expire(conn, row, changed_at=changed_at)
+                self._expire(conn, row, changed_at=changed_at, threads_already_locked=True)
         return len(rows)
 
     def _expired_rows(
@@ -877,7 +898,14 @@ class _RelationalPinnedMemoryRepository:
         ).fetchall()
         return rows
 
-    def _expire(self, conn: Any, row: PinnedMemoryDatabaseRow, *, changed_at: str) -> None:
+    def _expire(
+        self,
+        conn: Any,
+        row: PinnedMemoryDatabaseRow,
+        *,
+        changed_at: str,
+        threads_already_locked: bool = False,
+    ) -> None:
         snapshot = dict(row)
         self._insert_event(
             conn,
@@ -889,7 +917,12 @@ class _RelationalPinnedMemoryRepository:
             actor=dict(_PRUNER_ACTOR),
             created_at=changed_at,
         )
-        self._delete_active(conn, snapshot, changed_at=changed_at)
+        self._delete_active(
+            conn,
+            snapshot,
+            changed_at=changed_at,
+            threads_already_locked=threads_already_locked,
+        )
 
     def _delete_active(
         self,
@@ -898,6 +931,7 @@ class _RelationalPinnedMemoryRepository:
         *,
         changed_at: str,
         team_id: str = "",
+        threads_already_locked: bool = False,
     ) -> None:
         b = self._dialect.bind
         conn.execute(
@@ -916,7 +950,12 @@ class _RelationalPinnedMemoryRepository:
             person_scope=person_scope,
             now=parse_utc(changed_at),
         )
-        self._invalidate_layer2_snapshots_for_row(conn, row, reason="memory_deleted")
+        self._invalidate_layer2_snapshots_for_row(
+            conn,
+            row,
+            reason="memory_deleted",
+            threads_already_locked=threads_already_locked,
+        )
 
     def _invalidate_layer2_snapshots_for_row(
         self,
@@ -924,6 +963,7 @@ class _RelationalPinnedMemoryRepository:
         row: Mapping[str, Any],
         *,
         reason: str,
+        threads_already_locked: bool = False,
     ) -> None:
         bank = str(row.get("bank") or "")
         if bank == COREMEM_BANK:
@@ -934,6 +974,7 @@ class _RelationalPinnedMemoryRepository:
                     self._dialect,
                     team_id=scope_team,
                     reason=reason,
+                    threads_already_locked=threads_already_locked,
                 )
         elif bank == USERMEM_BANK:
             scope_owner = str(row.get("canonical_user_id") or "").strip()
@@ -943,6 +984,7 @@ class _RelationalPinnedMemoryRepository:
                     self._dialect,
                     owner_canonical_user_id=scope_owner,
                     reason=reason,
+                    threads_already_locked=threads_already_locked,
                 )
 
     def get_event(self, event_id: str) -> Optional[PinnedMemoryEventRow]:

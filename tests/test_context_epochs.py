@@ -1661,3 +1661,252 @@ def test_layer2_section_middle_insertion_stays_stable_while_baseline_reorder_reb
     )
     assert b1.rebaked is True
     assert b1.rebake_reason == "section_retracted:team_routing_context"
+
+    # Reordering baseline lines WHILE also adding a new line must still force a clean rebake.
+    b2 = manager.reconcile(
+        store=store,
+        conversation_id="conv_reorder",
+        latest_epoch=store.get_latest_context_epoch("conv_reorder"),
+        agent_type="TeamArchitect",
+        owner_canonical_user_id="person_m",
+        request_timezone="UTC",
+        sections={"team_routing_context": "Alpha\nBeta\nGamma"},
+        load_memory_banks=empty_banks,
+    )
+    assert b2.rebaked is True
+    assert b2.rebake_reason == "section_retracted:team_routing_context"
+    assert b2.delta_rev == 0
+
+
+def test_topic_state_per_clause_service_attribution_and_non_service_compounds() -> None:
+    from custom_agents.context_engine.topic_state import (
+        extract_evidence_claims,
+        merge_topic_states_heuristic,
+    )
+
+    base_turn = {
+        "turn_index": 1,
+        "task_id": "t1",
+        "problem_text": "Configure billing-worker with max_batch_size = 40",
+        "final_answer_text": "Configured billing-worker with max_batch_size = 40.",
+        "context_summary_text": "Active assumptions:\n- Assume max_batch_size = 40 holds under peak load.",
+        "tool_artifact_manifest": [],
+    }
+
+    # (1) & (2): Two-service comparisons and alternate prepositions/verbs assign 10 to payments-reconciler
+    # and leave billing-worker untouched at confirmed 40 with its assumption intact.
+    new_service_cases = [
+        "Configure payments-reconciler like billing-worker, with max_batch_size = 10",
+        "Unlike billing-worker, payments-reconciler needs max_batch_size = 10",
+        "Set max_batch_size = 10 on payments-reconciler. Leave billing-worker alone.",
+        "Set max_batch_size = 10 on payments-reconciler",
+        "Set max_batch_size = 10 for the payments-reconciler service",
+        "Give payments-reconciler max_batch_size = 10",
+    ]
+    for prompt in new_service_cases:
+        cp, _ = merge_topic_states_heuristic(
+            None,
+            [
+                base_turn,
+                {
+                    "turn_index": 2,
+                    "task_id": "t2",
+                    "problem_text": prompt,
+                    "final_answer_text": "Done.",
+                    "context_summary_text": "",
+                    "tool_artifact_manifest": [],
+                },
+            ],
+        )
+        assert "payments-reconciler" in cp.topics, prompt
+        assert {d.key: d.value for d in cp.topics["payments-reconciler"].decisions if d.key}["max_batch_size"] == (
+            "max_batch_size = 10"
+        ), prompt
+        assert {d.key: d.value for d in cp.topics["billing-worker"].decisions if d.key}["max_batch_size"] == (
+            "max_batch_size = 40"
+        ), prompt
+        assert len(cp.topics["billing-worker"].active_assumptions) == 1, prompt
+
+    # (3): One turn setting different values on two services updates both independently.
+    cp_both, _ = merge_topic_states_heuristic(
+        None,
+        [
+            base_turn,
+            {
+                "turn_index": 2,
+                "task_id": "t2",
+                "problem_text": "Set max_batch_size = 25 for billing-worker and max_batch_size = 10 for payments-reconciler",
+                "final_answer_text": "Done.",
+                "context_summary_text": "",
+                "tool_artifact_manifest": [],
+            },
+        ],
+    )
+    assert set(cp_both.topics.keys()) == {"billing-worker", "payments-reconciler"}
+    assert {d.key: d.value for d in cp_both.topics["billing-worker"].decisions if d.key}["max_batch_size"] == (
+        "max_batch_size = 25"
+    )
+    assert {d.key: d.value for d in cp_both.topics["payments-reconciler"].decisions if d.key}["max_batch_size"] == (
+        "max_batch_size = 10"
+    )
+
+    # (4): Ordinary hyphenated English compounds never become new topics; billing-worker updates to 15.
+    ordinary_hyphen_cases = [
+        "For long-running jobs set max_batch_size to 15.",
+        "Set max_batch_size to 15 for month-end processing.",
+        "The roll-out is approved, set max_batch_size to 15.",
+        "Now re-run it with max_batch_size = 15.",
+    ]
+    for prompt in ordinary_hyphen_cases:
+        cp, _ = merge_topic_states_heuristic(
+            None,
+            [
+                base_turn,
+                {
+                    "turn_index": 2,
+                    "task_id": "t2",
+                    "problem_text": prompt,
+                    "final_answer_text": "Done.",
+                    "context_summary_text": "",
+                    "tool_artifact_manifest": [],
+                },
+            ],
+        )
+        assert list(cp.topics.keys()) == ["billing-worker"], prompt
+        assert {d.key: d.value for d in cp.topics["billing-worker"].decisions if d.key}["max_batch_size"] == (
+            "max_batch_size = 15"
+        ), prompt
+
+    # Ambiguous two-service assignment leaves confirmed values untouched and records unconfirmed request visibly.
+    cp_ambig, _ = merge_topic_states_heuristic(
+        None,
+        [
+            base_turn,
+            {
+                "turn_index": 2,
+                "task_id": "t2",
+                "problem_text": "Configure billing-worker and payments-reconciler: set max_batch_size = 10.",
+                "final_answer_text": "Done.",
+                "context_summary_text": "",
+                "tool_artifact_manifest": [],
+            },
+        ],
+    )
+    assert {d.key: d.value for d in cp_ambig.topics["billing-worker"].decisions if d.key}["max_batch_size"] == (
+        "max_batch_size = 40"
+    )
+    _v, unverified_ambig = extract_evidence_claims(cp_ambig, topic_key=cp_ambig.active_topic)
+    assert any("10" in item for item in unverified_ambig)
+
+
+def test_topic_state_per_clause_answer_judgment_and_visible_unconfirmed_requests() -> None:
+    from custom_agents.context_engine.topic_state import (
+        extract_evidence_claims,
+        merge_topic_states_heuristic,
+    )
+
+    base_turn = {
+        "turn_index": 1,
+        "task_id": "t1",
+        "problem_text": "Configure billing-worker with max_batch_size = 40",
+        "final_answer_text": "Configured billing-worker with max_batch_size = 40.",
+        "context_summary_text": "Active assumptions:\n- Assume max_batch_size = 40 holds under peak load.",
+        "tool_artifact_manifest": [],
+    }
+
+    # Successful change answers containing unrelated 'still', 'remains', 'can't', 'unchanged', or 'previously'.
+    confirmed_answers = [
+        "Done, max_batch_size is now 15. The worker is still running.",
+        "Changed max_batch_size to 15. retry_limit remains 3.",
+        "Updated max_batch_size to 15. I can't restart the worker from here, so restart it yourself.",
+        "Done, max_batch_size is now 15. The other settings are unchanged.",
+        "Changed max_batch_size to 15 (previously max_batch_size = 40).",
+    ]
+    for answer in confirmed_answers:
+        cp, _ = merge_topic_states_heuristic(
+            None,
+            [
+                base_turn,
+                {
+                    "turn_index": 2,
+                    "task_id": "t2",
+                    "problem_text": "Change max_batch_size to 15.",
+                    "final_answer_text": answer,
+                    "context_summary_text": "",
+                    "tool_artifact_manifest": [],
+                },
+            ],
+        )
+        assert {d.key: d.value for d in cp.topics["billing-worker"].decisions if d.key}["max_batch_size"] == (
+            "max_batch_size = 15"
+        ), answer
+        assert cp.topics["billing-worker"].active_assumptions == [], answer
+        verified, _unverified = extract_evidence_claims(cp, topic_key="billing-worker")
+        assert any("max_batch_size = 15" in item for item in verified), answer
+        assert not any("40" in item for item in verified), answer
+
+    # Promised, conditional, recommended, blocked, or deferred answers keep 40 verified AND record 15 unverified.
+    unconfirmed_answers = [
+        "Okay, I will change it after the release freeze.",
+        "I will set max_batch_size to 15 after you approve.",
+        "I recommend setting max_batch_size to 15, but it needs your approval.",
+        "Sure, but the deploy was blocked, so nothing has been applied.",
+        "Let me check before changing anything.",
+    ]
+    for answer in unconfirmed_answers:
+        cp, _ = merge_topic_states_heuristic(
+            None,
+            [
+                base_turn,
+                {
+                    "turn_index": 2,
+                    "task_id": "t2",
+                    "problem_text": "Change max_batch_size to 15.",
+                    "final_answer_text": answer,
+                    "context_summary_text": "",
+                    "tool_artifact_manifest": [],
+                },
+            ],
+        )
+        assert {d.key: d.value for d in cp.topics["billing-worker"].decisions if d.key}["max_batch_size"] == (
+            "max_batch_size = 40"
+        ), answer
+        assert len(cp.topics["billing-worker"].active_assumptions) == 1, answer
+        verified, unverified = extract_evidence_claims(cp, topic_key="billing-worker")
+        assert any("max_batch_size = 40" in item for item in verified), answer
+        assert not any("15" in item for item in verified), answer
+        assert any("max_batch_size = 15" in item for item in unverified), answer
+
+
+def test_topic_state_cancel_and_keep_clauses_in_both_orders() -> None:
+    from custom_agents.context_engine.topic_state import merge_topic_states_heuristic
+
+    base_turn = {
+        "turn_index": 1,
+        "task_id": "t1",
+        "problem_text": "Configure billing-worker with max_batch_size = 40",
+        "final_answer_text": "Configured billing-worker with max_batch_size = 40.",
+        "context_summary_text": "Next-step intent:\n- Enable billing_nightly_cleanup cron",
+        "tool_artifact_manifest": [],
+    }
+    for phrasing in (
+        "Cancel billing_nightly_cleanup and keep weekly_report.",
+        "Cancel billing_nightly_cleanup, keep weekly_report.",
+        "Keep weekly_report and cancel billing_nightly_cleanup.",
+    ):
+        cp, _ = merge_topic_states_heuristic(
+            None,
+            [
+                base_turn,
+                {
+                    "turn_index": 2,
+                    "task_id": "t2",
+                    "problem_text": phrasing,
+                    "final_answer_text": "Done.",
+                    "context_summary_text": "",
+                    "tool_artifact_manifest": [],
+                },
+            ],
+        )
+        assert cp.topics["billing-worker"].next_step_intent == "", phrasing
+        assert any("billing_nightly_cleanup" in item for item in cp.topics["billing-worker"].cancelled_items), phrasing

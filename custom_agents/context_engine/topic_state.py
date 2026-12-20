@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, Optional
 
 from pydantic import BaseModel, Field
@@ -24,24 +25,44 @@ _EXPLICIT_TOPIC_RE = re.compile(
     r"(?:^|\n)\s*(?:topic|workstream|service|project|component)\s*[:=]\s*([A-Za-z0-9][A-Za-z0-9_.-]{1,60})",
     re.IGNORECASE,
 )
+_EXPLICIT_SWITCH_RE = re.compile(
+    r"\b(?:switch(?:ing)?\s+to|mov(?:e|ing)\s+(?:on\s+)?to)\s+(?:the\s+)?([a-z][a-z0-9]*(?:-[a-z0-9]+)+)\b",
+    re.IGNORECASE,
+)
 _LEADING_SUBJECT_RE = re.compile(
     r"(?:^|\n)\s*([a-z][a-z0-9]*(?:-[a-z0-9]+)+)\s*:",
     re.IGNORECASE,
 )
-_INTRODUCED_SUBJECT_RE = re.compile(
-    r"\b(?:for|configure|configuring|deploy|deploying|migrate|migrating|debug|debugging|"
-    r"fix|fixing|inspect|inspecting|audit|auditing|build|building|regarding|on\s+service|"
-    r"in\s+service|switch(?:ing)?\s+to|mov(?:e|ing)\s+(?:on\s+)?to|now(?:\s+(?:on|for))?|"
-    r"next\s+up|about)\s+([a-z][a-z0-9]*(?:-[a-z0-9]+)+)\b",
+_SERVICE_NOUN_RE = re.compile(
+    r"\b([a-z][a-z0-9]*(?:-[a-z0-9]+)+)\s+"
+    r"(?:service|worker|daemon|api|app|server|agent|component|pipeline|cluster)\b",
     re.IGNORECASE,
 )
-_SENTENCE_SUBJECT_RE = re.compile(
-    r"(?:^|[.!?]\s+|\n\s*)(?:the\s+)?([a-z][a-z0-9]*(?:-[a-z0-9]+)+)\s+"
-    r"(?:needs?|requires?|uses?|should|must|has|have|is|are|will|can|runs?|handles?|owns?|fails?|keeps?)\b",
+_DIRECT_CONFIG_TARGET_RE = re.compile(
+    r"\b(?:configure|configuring|give|giving|deploy|deploying|migrate|migrating|"
+    r"debug|debugging|audit|auditing)\s+(?:the\s+)?([a-z][a-z0-9]*(?:-[a-z0-9]+)+)"
+    r"(?=\s*(?:[,.:;!?]|$|with\b|like\b|and\b|or\b|turn\b|[a-z][a-z0-9_.-]*\s*(?:=|:|\bto\b)))",
     re.IGNORECASE,
 )
-_EXPLICIT_SWITCH_RE = re.compile(
-    r"\b(?:switch(?:ing)?\s+to|mov(?:e|ing)\s+(?:on\s+)?to)\s+([a-z][a-z0-9]*(?:-[a-z0-9]+)+)\b",
+_PREP_HEAD_TARGET_RE = re.compile(
+    r"\b(?:for|on)\s+(?:the\s+)?([a-z][a-z0-9]*(?:-[a-z0-9]+)+)"
+    r"(?=\s*(?:[,.:;!?]|$|with\b|and\b|or\b|turn\b|set\b|change\b|update\b|cancel\b|"
+    r"[a-z][a-z0-9_.-]*\s*(?:=|:|\bto\b)))",
+    re.IGNORECASE,
+)
+_SUBJECT_NEEDS_RE = re.compile(
+    r"(?:^|[.!?,;]\s+|\n\s*)([a-z][a-z0-9]*(?:-[a-z0-9]+)+)\s+"
+    r"(?:needs?|requires?|uses?|should\s+(?:use|have|set))\b",
+    re.IGNORECASE,
+)
+_COORDINATED_TARGET_RE = re.compile(
+    r"\b([a-z][a-z0-9]*(?:-[a-z0-9]+)+)\s+(?:and|or)\s+(?:the\s+)?([a-z][a-z0-9]*(?:-[a-z0-9]+)+)"
+    r"(?=\s*(?:[,.:;!?]|$|with\b|set\b|change\b|update\b|needs?\b|requires?\b))",
+    re.IGNORECASE,
+)
+_COMPARISON_OR_EXCLUSION_BEFORE_RE = re.compile(
+    r"(?:\b(?:like|unlike|instead\s+of|rather\s+than|compared\s+to|versus|vs\.?|leave|not|except|same\s+as)"
+    r"(?:\s+the)?\s+)$",
     re.IGNORECASE,
 )
 _SLUG_RE = re.compile(r"\b([a-z][a-z0-9]*(?:[-_][a-z0-9]+)+)\b")
@@ -60,6 +81,39 @@ _STOP_SLUGS = frozenset(
         "well-known",
         "long-term",
         "short-term",
+        "long-running",
+        "short-running",
+        "month-end",
+        "year-end",
+        "quarter-end",
+        "week-end",
+        "roll-out",
+        "rolled-out",
+        "re-run",
+        "re-try",
+        "re-check",
+        "re-sync",
+        "one-off",
+        "one-time",
+        "ad-hoc",
+        "in-place",
+        "built-in",
+        "opt-in",
+        "opt-out",
+        "sign-off",
+        "set-up",
+        "clean-up",
+        "back-up",
+        "check-in",
+        "stand-up",
+        "hand-off",
+        "warm-up",
+        "scale-up",
+        "scale-down",
+        "fail-over",
+        "cut-over",
+        "trade-off",
+        "work-around",
         "non-empty",
         "dry-run",
         "task_id",
@@ -238,7 +292,7 @@ _INTERROGATIVE_START_RE = re.compile(
     r"what|which|why|how|when|where)\b",
     re.IGNORECASE,
 )
-# Notice: "stop" only negates gerunds it directly governs ("stop setting", "stop running"),
+# "stop" only negates gerunds it directly governs ("stop setting", "stop running"),
 # never a subsequent imperative clause like "Stop the worker and set max_batch_size to 15."
 _NEGATION_RE = re.compile(
     r"\b(?:do\s+not|don't|does\s+not|doesn't|did\s+not|didn't|never|not|avoid|refuse|"
@@ -256,18 +310,30 @@ _REFUSAL_ANSWER_RE = re.compile(
     r"can't\b|we\s+should\s+not\b|we\s+shouldn't\b|let's\s+not\b)",
     re.IGNORECASE,
 )
-_ANSWER_FAILURE_RE = re.compile(
+_HISTORICAL_CLAUSE_RE = re.compile(
+    r"\b(?:previously|prior|formerly|earlier|originally|old\s+value|used\s+to\s+be|"
+    r"before\s+(?:the\s+)?(?:change|update|edit))\b",
+    re.IGNORECASE,
+)
+_FUTURE_OR_CONDITIONAL_CLAUSE_RE = re.compile(
+    r"\b(?:will|shall|going\s+to|plan(?:ning)?\s+to|intend(?:ing)?\s+to|"
+    r"would\s+(?:set|change|update)|recommend(?:s|ed|ing)?|suggest(?:s|ed|ing)?|"
+    r"propos(?:e|es|ed|ing)|after\s+(?:the|you|we|approval|release|freeze)|"
+    r"once\s+(?:you|we|the|approved)|needs?\s+(?:your\s+)?approval|pending\s+approval|"
+    r"awaiting\s+approval|if\s+you\s+approve|when\s+you\s+approve|before\s+changing|"
+    r"let\s+me\s+check|need\s+to\s+verify|not\s+sure|would\s+you\s+like\s+me\s+to|should\s+i)\b",
+    re.IGNORECASE,
+)
+_CLAUSE_FAILURE_RE = re.compile(
     r"\b(?:unable\s+to|failed\s+to|could\s+not|couldn't|cannot|can't|"
     r"did\s+not\s+(?:change|update|set|modify|apply)|"
     r"was\s+not\s+(?:changed|updated|set|modified|applied)|"
-    r"not\s+(?:changed|updated|applied)|"
-    r"still\s+(?:at\s+)?[A-Za-z0-9$./:@_-]+|remains?\s+(?:at\s+)?[A-Za-z0-9$./:@_-]+|"
-    r"unchanged|read-only|permission\s+denied)\b",
+    r"not\s+(?:changed|updated|applied)|read-only|permission\s+denied|"
+    r"blocked|nothing\s+(?:has\s+been|was)\s+(?:applied|changed|updated))\b",
     re.IGNORECASE,
 )
-_ANSWER_DEFERRAL_RE = re.compile(
-    r"\b(?:let\s+me\s+check|i\s+will\s+check|i'll\s+check|before\s+changing|"
-    r"need\s+to\s+verify|not\s+sure|would\s+you\s+like\s+me\s+to|should\s+i)\b",
+_CLAUSE_UNCHANGED_RE = re.compile(
+    r"\b(?:still\s+(?:at\s+)?[A-Za-z0-9$./:@_-]+|remains?\s+(?:at\s+)?[A-Za-z0-9$./:@_-]+|unchanged)\b",
     re.IGNORECASE,
 )
 _CONFIRMATION_PHRASE_RE = re.compile(
@@ -276,13 +342,24 @@ _CONFIRMATION_PHRASE_RE = re.compile(
     r"understood|sure|okay|ok|yes)\b",
     re.IGNORECASE,
 )
-_CLAUSE_BOUNDARY_RE = re.compile(
+_LOCAL_NEGATION_BOUNDARY_RE = re.compile(
     r"[,;\n]|\b(?:but|however|instead|rather\s+than)\b|"
     r"\band\s+(?=(?:set|change|update|switch|revise|override|move|raise|lower|bump|adjust|configure)\b)",
     re.IGNORECASE,
 )
+_ASSIGNMENT_CLAUSE_SPLIT_RE = re.compile(
+    r"(?<=[.!?])\s+|\n+|;|\s*\(\s*|\s*\)\s*|\b(?:but|however)\b|"
+    r"\band\b(?=\s+(?:set|change|update|switch|revise|override|configure|give|[a-z][a-z0-9_.-]*\s*=))",
+    re.IGNORECASE,
+)
+_CANCEL_OR_KEEP_VERB_LOOKAHEAD = (
+    r"(?:keep|retain|preserve|leave|continue|still\s+need|"
+    r"cancel(?:led|ed|ing)?|decommission(?:ed|ing)?|disabl(?:e|ed|ing)|"
+    r"do\s+not\s+run|don't\s+run|stop\s+running|drop(?:ped|ping)?|abort(?:ed|ing)?|retir(?:e|ed|ing)|remove\s+cron)"
+)
 _CANCEL_CLAUSE_SPLIT_RE = re.compile(
-    r"(?<=[.!?])\s+|\n+|;|\b(?:but|however|except|while|whereas|though|although)\b",
+    rf"(?<=[.!?])\s+|\n+|;|\b(?:but|however|except|while|whereas|though|although)\b|"
+    rf"(?:,\s*|\band\s+)(?={_CANCEL_OR_KEEP_VERB_LOOKAHEAD}\b)",
     re.IGNORECASE,
 )
 _KEEP_CLAUSE_RE = re.compile(
@@ -364,6 +441,7 @@ class TopicState(BaseModel):
     constraints: list[str] = Field(default_factory=list)
     active_assumptions: list[str] = Field(default_factory=list)
     resolved_assumptions: list[str] = Field(default_factory=list)
+    unconfirmed_changes: list[str] = Field(default_factory=list)
     important_facts: list[str] = Field(default_factory=list)
     tool_results: list[str] = Field(default_factory=list)
     artifacts: list[TopicArtifactRef] = Field(default_factory=list)
@@ -390,6 +468,17 @@ class StructuredTopicCheckpoint(BaseModel):
     topics: dict[str, TopicState] = Field(default_factory=dict)
     citations: TopicCheckpointCitations = Field(default_factory=TopicCheckpointCitations)
     summary_markdown: str = ""
+
+
+@dataclass(frozen=True)
+class _ClauseAssignment:
+    key: str
+    old_val: Optional[str]
+    new_val: str
+    clause_text: str
+    target_services: tuple[str, ...]
+    confirmed: bool = False
+    ambiguous: bool = False
 
 
 def normalize_topic_key(raw: str) -> str:
@@ -470,16 +559,16 @@ def _strip_bullet_section(summary_text: str, header: str) -> str:
     return "\n".join(kept).strip()
 
 
-def _split_sentences(text: str) -> list[str]:
-    sentences: list[str] = []
-    for raw in re.split(r"(?<=[.!?])\s+|\n+", str(text or "")):
-        cleaned = _clean_text(raw)
+def _split_assignment_clauses(text: str) -> list[str]:
+    clauses: list[str] = []
+    for raw in _ASSIGNMENT_CLAUSE_SPLIT_RE.split(str(text or "")):
+        cleaned = _clean_text(raw).strip("()")
         if cleaned:
-            sentences.append(cleaned)
-    return sentences
+            clauses.append(cleaned)
+    return clauses
 
 
-def _split_clauses(text: str) -> list[str]:
+def _split_cancel_clauses(text: str) -> list[str]:
     clauses: list[str] = []
     for raw in _CANCEL_CLAUSE_SPLIT_RE.split(str(text or "")):
         cleaned = _clean_text(raw)
@@ -492,7 +581,6 @@ def _is_question_sentence(sentence: str) -> bool:
     stripped = str(sentence or "").strip()
     if not stripped:
         return False
-    # Polite imperative requests ("Can you change X to Y?", "Could you set ...") are requests, not questions.
     if _POLITE_REQUEST_RE.match(stripped):
         return False
     if stripped.endswith("?"):
@@ -502,31 +590,57 @@ def _is_question_sentence(sentence: str) -> bool:
 
 def _is_negated_before(sentence: str, match_start: int) -> bool:
     prefix = sentence[:match_start]
-    parts = _CLAUSE_BOUNDARY_RE.split(prefix)
+    parts = _LOCAL_NEGATION_BOUNDARY_RE.split(prefix)
     local_prefix = parts[-1] if parts else prefix
     return bool(_NEGATION_RE.search(local_prefix))
 
 
-def _answer_failed_or_refused(answer_text: str) -> bool:
-    cleaned = _clean_text(answer_text)
+def _is_clause_refusal(clause: str) -> bool:
+    cleaned = _clean_text(clause)
     if not cleaned:
         return False
-    if _ANSWER_FAILURE_RE.search(cleaned):
-        return True
     if _IDIOMATIC_CONFIRM_START_RE.match(cleaned):
         return False
     return bool(_REFUSAL_ANSWER_RE.match(cleaned))
 
 
-def _answer_confirms_request(answer_text: str) -> bool:
+def _is_clause_historical(clause: str) -> bool:
+    return bool(_HISTORICAL_CLAUSE_RE.search(clause or ""))
+
+
+def _is_clause_future_or_conditional(clause: str) -> bool:
+    return bool(_FUTURE_OR_CONDITIONAL_CLAUSE_RE.search(clause or ""))
+
+
+def _is_clause_failure(clause: str) -> bool:
+    return bool(_CLAUSE_FAILURE_RE.search(clause or ""))
+
+
+def _is_clause_unchanged(clause: str) -> bool:
+    return bool(_CLAUSE_UNCHANGED_RE.search(clause or ""))
+
+
+def _bare_answer_confirms_request(answer_text: str) -> bool:
+    """Return True only when the answer plainly confirms the request with no failure, deferral, or future condition."""
+
     cleaned = _clean_text(answer_text)
-    if not cleaned:
+    if not cleaned or cleaned.endswith("?"):
         return False
-    if _answer_failed_or_refused(cleaned):
+    clauses = _split_assignment_clauses(cleaned)
+    if not clauses:
         return False
-    if _ANSWER_DEFERRAL_RE.search(cleaned) or cleaned.endswith("?"):
-        return False
-    return bool(_CONFIRMATION_PHRASE_RE.search(cleaned))
+    has_confirmation = False
+    for clause in clauses:
+        if (
+            _is_clause_refusal(clause)
+            or _is_clause_failure(clause)
+            or _is_clause_future_or_conditional(clause)
+            or _is_clause_unchanged(clause)
+        ):
+            return False
+        if _CONFIRMATION_PHRASE_RE.search(clause):
+            has_confirmation = True
+    return has_confirmation
 
 
 def _contains_identifier(text: str, identifier: str) -> bool:
@@ -584,105 +698,6 @@ def _tokens_for_match(text: str, *, exclude: Collection[str] = ()) -> set[str]:
     }
 
 
-def _extract_parameter_updates(
-    text: str,
-    *,
-    exclude_keys: Collection[str] = (),
-) -> list[tuple[str, Optional[str], str]]:
-    """Extract affirmative (key, old_value_or_none, new_value) parameter decisions from turn text.
-
-    Questions (other than polite 'can/could/would you' requests) and negated clauses are
-    ignored, 'key to value' requires an explicit change verb or state verb, pronouns are
-    skipped, and the last assignment to a key within the text wins.
-    """
-
-    excluded = {str(k).strip().lower() for k in exclude_keys if k}
-    ordered_keys: list[str] = []
-    by_key: dict[str, tuple[Optional[str], str]] = {}
-
-    def _record(key: str, old_val: Optional[str], new_val: str) -> None:
-        if key in by_key:
-            prev_old, _prev_new = by_key[key]
-            by_key[key] = (prev_old or old_val, new_val)
-            ordered_keys.remove(key)
-        else:
-            by_key[key] = (old_val, new_val)
-        ordered_keys.append(key)
-
-    for sentence in _split_sentences(text):
-        if _is_question_sentence(sentence):
-            continue
-
-        candidates: list[tuple[int, int, str, Optional[str], str]] = []
-
-        for match in _CHANGED_FROM_TO_RE.finditer(sentence):
-            if _is_negated_before(sentence, match.start()):
-                continue
-            key = match.group(1).strip().lower()
-            old_val = match.group(2).strip().rstrip(".,;!?)") if match.group(2) else None
-            new_val = match.group(3).strip().rstrip(".,;!?)")
-            if (
-                key
-                and new_val
-                and key not in _NON_PARAM_KEYS
-                and key not in excluded
-                and new_val.lower() not in _NON_PARAM_VALUES
-            ):
-                candidates.append((match.start(), 0, key, old_val, new_val))
-
-        for match in _KEY_STATE_IS_RE.finditer(sentence):
-            if _is_negated_before(sentence, match.start()):
-                continue
-            key = match.group(1).strip().lower()
-            new_val = match.group(2).strip().rstrip(".,;!?)")
-            if (
-                key
-                and new_val
-                and key not in _NON_PARAM_KEYS
-                and key not in excluded
-                and new_val.lower() not in _NON_PARAM_VALUES
-                and ("_" in key or "-" in key or key in _KNOWN_SIMPLE_PARAM_KEYS)
-            ):
-                candidates.append((match.start(), 1, key, None, new_val))
-
-        for match in _EQUALS_ASSIGN_RE.finditer(sentence):
-            if _is_negated_before(sentence, match.start()):
-                continue
-            key = match.group(1).strip().lower()
-            new_val = match.group(2).strip().rstrip(".,;!?)")
-            if (
-                key
-                and new_val
-                and key not in _NON_PARAM_KEYS
-                and key not in excluded
-                and new_val.lower() not in _NON_PARAM_VALUES
-                and ("_" in key or "-" in key or key in _KNOWN_SIMPLE_PARAM_KEYS)
-            ):
-                candidates.append((match.start(), 2, key, None, new_val))
-
-        for match in _COLON_ASSIGN_RE.finditer(sentence):
-            if _is_negated_before(sentence, match.start()):
-                continue
-            key = match.group(1).strip().lower()
-            new_val = match.group(2).strip().rstrip(".,;!?)")
-            if (
-                key
-                and new_val
-                and key not in _NON_PARAM_KEYS
-                and key not in excluded
-                and new_val.lower() not in _NON_PARAM_VALUES
-                and ("_" in key or key in _KNOWN_SIMPLE_PARAM_KEYS)
-            ):
-                candidates.append((match.start(), 3, key, None, new_val))
-
-        # Apply in positional order so a later correction in the same sentence or turn wins.
-        candidates.sort(key=lambda item: (item[0], item[1]))
-        for _pos, _prio, key, old_val, new_val in candidates:
-            _record(key, old_val, new_val)
-
-    return [(key, by_key[key][0], by_key[key][1]) for key in ordered_keys]
-
-
 def _extract_non_topic_identifiers(text: str) -> set[str]:
     """Identify parameter keys, parameter values, and action targets that must never become topics."""
 
@@ -716,20 +731,278 @@ def _is_valid_new_subject(candidate: str, *, non_topic_ids: Collection[str]) -> 
     return True
 
 
-def _detect_clear_new_subject(
-    request_texts: Sequence[str],
+def _is_comparison_or_exclusion(text: str, match_start: int) -> bool:
+    return bool(_COMPARISON_OR_EXCLUSION_BEFORE_RE.search(text[:match_start]))
+
+
+def _extract_target_services_in_text(
+    text: str,
     *,
+    known_topics: Collection[str],
     non_topic_ids: Collection[str],
-) -> Optional[str]:
-    for text_part in request_texts:
-        if not text_part:
+) -> list[str]:
+    """Return ordered non-comparison target service names mentioned in ``text``.
+
+    Names preceded by comparison/exclusion markers ('like', 'unlike', 'leave', 'instead of')
+    are ignored so comparing a new service against an existing one never targets the old one.
+    """
+
+    if not text:
+        return []
+    hits: list[tuple[int, str]] = []
+    seen: set[str] = set()
+
+    def _add(pos: int, name: str) -> None:
+        norm = normalize_topic_key(name)
+        if norm == DEFAULT_TOPIC_KEY or norm in seen:
+            return
+        seen.add(norm)
+        hits.append((pos, norm))
+
+    # 1. Explicit labels and switch phrases always carry highest authority.
+    for pattern in (_EXPLICIT_TOPIC_RE, _EXPLICIT_SWITCH_RE):
+        for match in pattern.finditer(text):
+            cand = match.group(1).strip().lower()
+            if _is_valid_new_subject(cand, non_topic_ids=non_topic_ids) or cand in known_topics:
+                _add(match.start(1), cand)
+
+    # 2. Strong syntactic evidence of a target service/component name.
+    for pattern in (_LEADING_SUBJECT_RE, _SERVICE_NOUN_RE, _DIRECT_CONFIG_TARGET_RE, _PREP_HEAD_TARGET_RE, _SUBJECT_NEEDS_RE):
+        for match in pattern.finditer(text):
+            cand = match.group(1).strip().lower()
+            if _is_comparison_or_exclusion(text, match.start(1)):
+                continue
+            if _is_valid_new_subject(cand, non_topic_ids=non_topic_ids) or cand in known_topics:
+                _add(match.start(1), cand)
+
+    # 2b. Coordinated targets ("A and B:") so two-service clauses are recognized as ambiguous.
+    for match in _COORDINATED_TARGET_RE.finditer(text):
+        first = match.group(1).strip().lower()
+        second = match.group(2).strip().lower()
+        first_valid = (
+            not _is_comparison_or_exclusion(text, match.start(1))
+            and (_is_valid_new_subject(first, non_topic_ids=non_topic_ids) or first in known_topics)
+        )
+        second_valid = _is_valid_new_subject(second, non_topic_ids=non_topic_ids) or second in known_topics
+        if first_valid and second_valid:
+            _add(match.start(1), first)
+            _add(match.start(2), second)
+
+    # 3. Direct non-comparison mention of an already-known topic.
+    for known in sorted({t for t in known_topics if t and t != DEFAULT_TOPIC_KEY}, key=len, reverse=True):
+        for match in re.finditer(rf"(?<![a-z0-9_-]){re.escape(known)}(?![a-z0-9_-])", text.lower()):
+            if _is_comparison_or_exclusion(text, match.start()):
+                continue
+            _add(match.start(), known)
+
+    hits.sort(key=lambda item: item[0])
+    return [name for _pos, name in hits]
+
+
+def _extract_single_clause_params(
+    clause: str,
+    *,
+    exclude_keys: Collection[str] = (),
+) -> list[tuple[str, Optional[str], str]]:
+    """Extract affirmative parameter assignments from one clause in positional order (last wins)."""
+
+    if not clause or _is_question_sentence(clause):
+        return []
+    excluded = {str(k).strip().lower() for k in exclude_keys if k}
+    candidates: list[tuple[int, int, str, Optional[str], str]] = []
+
+    for match in _CHANGED_FROM_TO_RE.finditer(clause):
+        if _is_negated_before(clause, match.start()):
             continue
-        for pattern in (_EXPLICIT_SWITCH_RE, _LEADING_SUBJECT_RE, _INTRODUCED_SUBJECT_RE, _SENTENCE_SUBJECT_RE):
-            for match in pattern.finditer(text_part):
-                candidate = match.group(1).strip().lower()
-                if _is_valid_new_subject(candidate, non_topic_ids=non_topic_ids):
-                    return normalize_topic_key(candidate)
-    return None
+        key = match.group(1).strip().lower()
+        old_val = match.group(2).strip().rstrip(".,;!?)") if match.group(2) else None
+        new_val = match.group(3).strip().rstrip(".,;!?)")
+        if (
+            key
+            and new_val
+            and key not in _NON_PARAM_KEYS
+            and key not in excluded
+            and new_val.lower() not in _NON_PARAM_VALUES
+        ):
+            candidates.append((match.start(), 0, key, old_val, new_val))
+
+    for match in _KEY_STATE_IS_RE.finditer(clause):
+        if _is_negated_before(clause, match.start()):
+            continue
+        key = match.group(1).strip().lower()
+        new_val = match.group(2).strip().rstrip(".,;!?)")
+        if (
+            key
+            and new_val
+            and key not in _NON_PARAM_KEYS
+            and key not in excluded
+            and new_val.lower() not in _NON_PARAM_VALUES
+            and ("_" in key or "-" in key or key in _KNOWN_SIMPLE_PARAM_KEYS)
+        ):
+            candidates.append((match.start(), 1, key, None, new_val))
+
+    for match in _EQUALS_ASSIGN_RE.finditer(clause):
+        if _is_negated_before(clause, match.start()):
+            continue
+        key = match.group(1).strip().lower()
+        new_val = match.group(2).strip().rstrip(".,;!?)")
+        if (
+            key
+            and new_val
+            and key not in _NON_PARAM_KEYS
+            and key not in excluded
+            and new_val.lower() not in _NON_PARAM_VALUES
+            and ("_" in key or "-" in key or key in _KNOWN_SIMPLE_PARAM_KEYS)
+        ):
+            candidates.append((match.start(), 2, key, None, new_val))
+
+    for match in _COLON_ASSIGN_RE.finditer(clause):
+        if _is_negated_before(clause, match.start()):
+            continue
+        key = match.group(1).strip().lower()
+        new_val = match.group(2).strip().rstrip(".,;!?)")
+        if (
+            key
+            and new_val
+            and key not in _NON_PARAM_KEYS
+            and key not in excluded
+            and new_val.lower() not in _NON_PARAM_VALUES
+            and ("_" in key or key in _KNOWN_SIMPLE_PARAM_KEYS)
+        ):
+            candidates.append((match.start(), 3, key, None, new_val))
+
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    ordered_keys: list[str] = []
+    by_key: dict[str, tuple[Optional[str], str]] = {}
+    for _pos, _prio, key, old_val, new_val in candidates:
+        if key in by_key:
+            prev_old, _prev_new = by_key[key]
+            by_key[key] = (prev_old or old_val, new_val)
+            ordered_keys.remove(key)
+        else:
+            by_key[key] = (old_val, new_val)
+        ordered_keys.append(key)
+    return [(key, by_key[key][0], by_key[key][1]) for key in ordered_keys]
+
+
+def _extract_parameter_updates(
+    text: str,
+    *,
+    exclude_keys: Collection[str] = (),
+) -> list[tuple[str, Optional[str], str]]:
+    """Extract affirmative (key, old_value_or_none, new_value) decisions across clauses (last wins)."""
+
+    ordered_keys: list[str] = []
+    by_key: dict[str, tuple[Optional[str], str]] = {}
+    for clause in _split_assignment_clauses(text):
+        if _is_clause_historical(clause):
+            continue
+        for key, old_val, new_val in _extract_single_clause_params(clause, exclude_keys=exclude_keys):
+            if key in by_key:
+                prev_old, _prev_new = by_key[key]
+                by_key[key] = (prev_old or old_val, new_val)
+                ordered_keys.remove(key)
+            else:
+                by_key[key] = (old_val, new_val)
+            ordered_keys.append(key)
+    return [(key, by_key[key][0], by_key[key][1]) for key in ordered_keys]
+
+
+def _extract_answer_clause_judgments(
+    answer_and_summary: str,
+    *,
+    known_topics: Collection[str],
+    non_topic_ids: Collection[str],
+    exclude_keys: Collection[str],
+) -> tuple[list[_ClauseAssignment], set[str], bool]:
+    """Judge every clause of the answer/summary independently.
+
+    Returns ``(confirmed_assignments, failed_keys, whole_answer_refused_or_blocked)``.
+    """
+
+    confirmed: list[_ClauseAssignment] = []
+    failed_keys: set[str] = set()
+    whole_refused_or_blocked = False
+
+    for clause in _split_assignment_clauses(answer_and_summary):
+        if _is_clause_historical(clause):
+            continue
+        is_refusal = _is_clause_refusal(clause)
+        is_failure = _is_clause_failure(clause)
+        is_future = _is_clause_future_or_conditional(clause)
+        is_unchanged = _is_clause_unchanged(clause)
+
+        if is_refusal or is_failure or is_future:
+            # Record any parameter keys explicitly named in this failing/conditional clause.
+            mentioned_keys = {
+                tok
+                for tok in re.findall(r"\b([a-z][a-z0-9_.-]{1,48})\b", clause.lower())
+                if ("_" in tok or "-" in tok or tok in _KNOWN_SIMPLE_PARAM_KEYS)
+                and tok not in _NON_PARAM_KEYS
+                and tok not in _STOP_SLUGS
+                and tok not in known_topics
+            }
+            if mentioned_keys:
+                failed_keys |= mentioned_keys
+            elif is_refusal or is_failure:
+                whole_refused_or_blocked = True
+            continue
+
+        if is_unchanged:
+            # An unchanged clause ("retry_limit remains 3", "other settings are unchanged")
+            # never poisons an earlier clause that confirmed a different setting.
+            continue
+
+        clause_services = tuple(
+            _extract_target_services_in_text(clause, known_topics=known_topics, non_topic_ids=non_topic_ids)
+        )
+        all_excluded = set(exclude_keys) | set(clause_services)
+        for key, old_val, new_val in _extract_single_clause_params(clause, exclude_keys=all_excluded):
+            confirmed.append(
+                _ClauseAssignment(
+                    key=key,
+                    old_val=old_val,
+                    new_val=new_val,
+                    clause_text=clause,
+                    target_services=clause_services,
+                    confirmed=True,
+                    ambiguous=len(clause_services) >= 2,
+                )
+            )
+
+    return confirmed, failed_keys, whole_refused_or_blocked
+
+
+def _extract_request_clause_assignments(
+    request_text: str,
+    *,
+    known_topics: Collection[str],
+    non_topic_ids: Collection[str],
+    exclude_keys: Collection[str],
+) -> list[_ClauseAssignment]:
+    """Extract per-clause assignments from the request, preserving each clause's own target service(s)."""
+
+    assignments: list[_ClauseAssignment] = []
+    for clause in _split_assignment_clauses(request_text):
+        if _is_clause_historical(clause) or _is_question_sentence(clause):
+            continue
+        clause_services = tuple(
+            _extract_target_services_in_text(clause, known_topics=known_topics, non_topic_ids=non_topic_ids)
+        )
+        all_excluded = set(exclude_keys) | set(clause_services)
+        for key, old_val, new_val in _extract_single_clause_params(clause, exclude_keys=all_excluded):
+            assignments.append(
+                _ClauseAssignment(
+                    key=key,
+                    old_val=old_val,
+                    new_val=new_val,
+                    clause_text=clause,
+                    target_services=clause_services,
+                    confirmed=False,
+                    ambiguous=len(clause_services) >= 2,
+                )
+            )
+    return assignments
 
 
 def _match_existing_topic_by_held_state(
@@ -780,13 +1053,13 @@ def _resolve_topic_with_source(
     known_topics: Sequence[str] = (),
     existing_topics: Optional[Mapping[str, TopicState]] = None,
     active_topic: Optional[str] = None,
-) -> tuple[str, bool]:
-    """Return ``(topic_key, explicitly_named_in_request)``."""
+) -> tuple[str, bool, tuple[str, ...]]:
+    """Return ``(topic_key, explicitly_named_in_request, request_target_services)``."""
 
     for tag in turn_tags:
         normalized = normalize_topic_key(tag)
         if normalized != DEFAULT_TOPIC_KEY:
-            return normalized, True
+            return normalized, True, (normalized,)
 
     request_text = str(turn.get("problem_text") or "")
     request_summary = str(turn.get("user_request_summary") or "")
@@ -796,35 +1069,32 @@ def _resolve_topic_with_source(
     )
     explicit = _EXPLICIT_TOPIC_RE.search(combined)
     if explicit:
-        return normalize_topic_key(explicit.group(1)), True
+        norm = normalize_topic_key(explicit.group(1))
+        return norm, True, (norm,)
 
     non_topic_ids = _extract_non_topic_identifiers(combined)
+    all_known = {
+        t
+        for t in (*known_topics, *(existing_topics.keys() if existing_topics else ()))
+        if t and t != DEFAULT_TOPIC_KEY
+    }
 
-    # Explicit "switch to <subject>" / "move on to <subject>" wins even if an old topic was mentioned.
+    # Explicit "switch to <subject>" / "move on to <subject>" wins immediately.
     for text_part in (request_text, request_summary):
         if not text_part:
             continue
         sw = _EXPLICIT_SWITCH_RE.search(text_part)
-        if sw and _is_valid_new_subject(sw.group(1), non_topic_ids=non_topic_ids):
-            return normalize_topic_key(sw.group(1)), True
+        if sw and (_is_valid_new_subject(sw.group(1), non_topic_ids=non_topic_ids) or sw.group(1).lower() in all_known):
+            norm = normalize_topic_key(sw.group(1))
+            return norm, True, (norm,)
 
-    all_known = sorted(
-        {t for t in (*known_topics, *(existing_topics.keys() if existing_topics else ())) if t and t != DEFAULT_TOPIC_KEY},
-        key=len,
-        reverse=True,
-    )
-    for known in all_known:
-        if _contains_identifier(request_text, known) or _contains_identifier(request_summary, known):
-            return known, True
-
-    # Detect a clear new service/component subject in the request BEFORE matching held state,
-    # so a new service sharing a setting name never overwrites another service's decision.
-    clear_new_subject = _detect_clear_new_subject(
-        (request_text, request_summary),
+    request_targets = _extract_target_services_in_text(
+        "\n".join(part for part in (request_text, request_summary) if part),
+        known_topics=all_known,
         non_topic_ids=non_topic_ids,
     )
-    if clear_new_subject:
-        return clear_new_subject, True
+    if request_targets:
+        return request_targets[-1], True, tuple(request_targets)
 
     if existing_topics:
         held_match = _match_existing_topic_by_held_state(
@@ -833,21 +1103,24 @@ def _resolve_topic_with_source(
             active_topic=active_topic,
         )
         if held_match:
-            return held_match, False
+            return held_match, False, ()
 
     if active_topic and (active_topic != DEFAULT_TOPIC_KEY or (existing_topics and active_topic in existing_topics)):
-        return active_topic, False
+        return active_topic, False, ()
 
-    for text_part in (request_text, request_summary):
-        for match in _HYPHEN_SLUG_RE.finditer(text_part.lower()):
-            candidate = match.group(1)
-            if _is_valid_new_subject(candidate, non_topic_ids=non_topic_ids):
-                return normalize_topic_key(candidate), True
+    # Only when no existing topics exist yet, allow a clear hyphenated non-parameter slug in the request.
+    if not existing_topics:
+        for text_part in (request_text, request_summary):
+            for match in _HYPHEN_SLUG_RE.finditer(text_part.lower()):
+                candidate = match.group(1)
+                if _is_valid_new_subject(candidate, non_topic_ids=non_topic_ids):
+                    norm = normalize_topic_key(candidate)
+                    return norm, True, (norm,)
 
-    for known in all_known:
+    for known in sorted(all_known, key=len, reverse=True):
         if _contains_identifier(combined, known):
-            return known, False
-    return DEFAULT_TOPIC_KEY, False
+            return known, False, ()
+    return DEFAULT_TOPIC_KEY, False, ()
 
 
 def extract_topic_key(
@@ -858,17 +1131,9 @@ def extract_topic_key(
     existing_topics: Optional[Mapping[str, TopicState]] = None,
     active_topic: Optional[str] = None,
 ) -> str:
-    """Deterministically assign a topic/workstream key for a conversation turn.
+    """Deterministically assign a topic/workstream key for a conversation turn."""
 
-    Resolution order:
-    1. Explicit turn tags or ``topic:``/``service:``/``project:`` labels.
-    2. Explicit switch phrase or mention of an already-known topic in the request.
-    3. Clear new service/component subject in the request (never a parameter, value, or action target).
-    4. Match against decision keys, next steps, and assumptions held by existing topics.
-    5. Current ``active_topic`` when available; otherwise fallback to known-topic mention or ``general``.
-    """
-
-    topic_key, _named = _resolve_topic_with_source(
+    topic_key, _named, _targets = _resolve_topic_with_source(
         turn,
         turn_tags=turn_tags,
         known_topics=known_topics,
@@ -906,7 +1171,13 @@ def coerce_topic_checkpoint(raw: Mapping[str, Any] | StructuredTopicCheckpoint |
 def _upsert_topic_decision(
     decisions: list[TopicDecision],
     decision: TopicDecision,
-) -> list[TopicDecision]:
+) -> tuple[list[TopicDecision], bool]:
+    """Upsert ``decision`` into ``decisions``.
+
+    Returns ``(updated_decisions, replaced_or_inserted)``. An unconfirmed decision never
+    overwrites an existing confirmed decision for the same key.
+    """
+
     updated: list[TopicDecision] = []
     norm_key = _norm_item_key(decision.key)
     norm_val = _norm_item_key(decision.value)
@@ -914,15 +1185,20 @@ def _upsert_topic_decision(
         same_key = bool(norm_key and _norm_item_key(existing.key) == norm_key)
         same_val = bool(not norm_key and _norm_item_key(existing.value) == norm_val)
         if same_key or same_val:
-            # Never overwrite an evidence-confirmed decision with an unconfirmed request.
             if existing.evidence_confirmed and not decision.evidence_confirmed:
-                return decisions
+                return decisions, False
             continue
         updated.append(existing)
     updated.append(decision)
     if len(updated) > MAX_DECISIONS_PER_TOPIC:
         updated = updated[-MAX_DECISIONS_PER_TOPIC:]
-    return updated
+    return updated, True
+
+
+def _clear_unconfirmed_for_key(unconfirmed_changes: list[str], param_key: str) -> list[str]:
+    if not unconfirmed_changes or not param_key:
+        return unconfirmed_changes
+    return [item for item in unconfirmed_changes if not _contains_identifier(item, param_key)]
 
 
 def _resolve_superseded_assumptions(
@@ -971,16 +1247,21 @@ def _resolve_superseded_assumptions(
 
 
 def _active_cancel_and_completion_clauses(turn_text: str) -> tuple[list[str], list[str], set[str]]:
-    """Return ``(cancel_clauses, completion_clauses, kept_slugs)`` filtered for negation and 'keep' clauses."""
+    """Return ``(cancel_clauses, completion_clauses, kept_slugs)`` filtered per clause.
+
+    Protects only names appearing AFTER a keep verb in a keep clause, so
+    ``Cancel X and keep Y`` and ``Keep Y and cancel X`` both cancel X while keeping Y.
+    """
 
     cancel_clauses: list[str] = []
     completion_clauses: list[str] = []
     kept_slugs: set[str] = set()
 
-    for clause in _split_clauses(turn_text):
+    for clause in _split_cancel_clauses(turn_text):
         lowered = clause.lower()
-        if _KEEP_CLAUSE_RE.search(clause):
-            kept_slugs |= _slugs_in_text(clause)
+        keep_match = _KEEP_CLAUSE_RE.search(clause)
+        if keep_match is not None and not _is_negated_before(clause, keep_match.start()):
+            kept_slugs |= _slugs_in_text(clause[keep_match.end() :])
 
         matched_cancel = False
         for marker in _CANCEL_MARKERS:
@@ -1038,11 +1319,7 @@ def _apply_cancellations_to_topic(
     record_cancelled_item: bool = True,
     is_other_topic: bool = False,
 ) -> bool:
-    """Clear cancelled or completed next-step intents and pending asks on ``topic``.
-
-    Matches strictly against non-negated cancel/completion clauses, protects items
-    explicitly marked to keep, and requires an exact item slug when matching another topic.
-    """
+    """Clear cancelled or completed next-step intents and pending asks on ``topic``."""
 
     cancel_clauses, completion_clauses, kept_slugs = _active_cancel_and_completion_clauses(turn_text)
     all_closing_clauses = [*cancel_clauses, *completion_clauses]
@@ -1082,35 +1359,53 @@ def _apply_cancellations_to_topic(
     return matched_any
 
 
-def _resolve_param_target_topic(
-    param_key: str,
+def _ensure_topic(checkpoint: StructuredTopicCheckpoint, topic_key: str, *, turn_index: int) -> TopicState:
+    topic = checkpoint.topics.get(topic_key)
+    if topic is None:
+        topic = TopicState(topic_key=topic_key, title=topic_key)
+        checkpoint.topics[topic_key] = topic
+    topic.last_turn_index = max(topic.last_turn_index, turn_index)
+    return topic
+
+
+def _resolve_assignment_target(
+    assignment: _ClauseAssignment,
     *,
-    primary_topic: TopicState,
-    all_topics: Mapping[str, TopicState],
+    primary_topic_key: str,
     request_named_topic: bool,
-) -> TopicState:
-    """Route a parameter update to whichever topic holds ``param_key``, never crossing an explicit topic."""
+    request_target_services: Sequence[str],
+    all_topics: Mapping[str, TopicState],
+) -> tuple[str, bool]:
+    """Return ``(target_topic_key, is_ambiguous)`` for one clause-level assignment."""
 
+    if len(assignment.target_services) == 1:
+        return assignment.target_services[0], False
+    if len(assignment.target_services) >= 2:
+        return primary_topic_key, True
+    # Clause named no service: if the turn itself named two or more target services, do not guess.
+    if len(request_target_services) >= 2:
+        return primary_topic_key, True
     if request_named_topic:
-        return primary_topic
-    if any(_norm_item_key(dec.key) == param_key for dec in primary_topic.decisions):
-        return primary_topic
-    if any(_contains_identifier(assumption, param_key) for assumption in primary_topic.active_assumptions):
-        return primary_topic
-
+        return primary_topic_key, False
+    primary = all_topics.get(primary_topic_key)
+    if primary is not None and (
+        any(_norm_item_key(dec.key) == assignment.key for dec in primary.decisions)
+        or any(_contains_identifier(a, assignment.key) for a in primary.active_assumptions)
+    ):
+        return primary_topic_key, False
     matching = [
         topic
         for key, topic in all_topics.items()
-        if key != primary_topic.topic_key
+        if key != primary_topic_key
         and (
-            any(_norm_item_key(dec.key) == param_key for dec in topic.decisions)
-            or any(_contains_identifier(assumption, param_key) for assumption in topic.active_assumptions)
+            any(_norm_item_key(dec.key) == assignment.key for dec in topic.decisions)
+            or any(_contains_identifier(a, assignment.key) for a in topic.active_assumptions)
         )
     ]
-    if not matching:
-        return primary_topic
-    matching.sort(key=lambda item: (item.last_turn_index, item.topic_key), reverse=True)
-    return matching[0]
+    if matching:
+        matching.sort(key=lambda item: (item.last_turn_index, item.topic_key), reverse=True)
+        return matching[0].topic_key, False
+    return primary_topic_key, False
 
 
 def merge_topic_states_heuristic(
@@ -1122,9 +1417,9 @@ def merge_topic_states_heuristic(
 ) -> tuple[StructuredTopicCheckpoint, set[str]]:
     """Deterministically merge completed turns into topic-keyed checkpoint state.
 
-    Preserves independent per-topic state across interleaved topics, updates
-    parameter decisions using Last-Write-Wins semantics, clears resolved active
-    assumptions, and clears cancelled or completed next-step intents.
+    Decides service attribution and confirmation per clause so multi-service turns,
+    partial-failure answers, future/conditional promises, and historical mentions
+    never silently overwrite confirmed decisions.
     """
 
     checkpoint = coerce_topic_checkpoint(existing_checkpoint)
@@ -1144,18 +1439,14 @@ def merge_topic_states_heuristic(
             cite_tasks.add(task_id)
 
         tags = list((turn_tags_by_index or {}).get(turn_index) or ())
-        topic_key, request_named_topic = _resolve_topic_with_source(
+        topic_key, request_named_topic, request_target_services = _resolve_topic_with_source(
             turn,
             turn_tags=tags,
             known_topics=list(checkpoint.topics.keys()),
             existing_topics=checkpoint.topics,
             active_topic=checkpoint.active_topic if checkpoint.topics else None,
         )
-        topic = checkpoint.topics.get(topic_key)
-        if topic is None:
-            topic = TopicState(topic_key=topic_key, title=topic_key)
-            checkpoint.topics[topic_key] = topic
-        topic.last_turn_index = max(topic.last_turn_index, turn_index)
+        topic = _ensure_topic(checkpoint, topic_key, turn_index=turn_index)
         checkpoint.active_topic = topic_key
 
         request_text = _clean_text(turn.get("problem_text") or "")
@@ -1186,64 +1477,165 @@ def merge_topic_states_heuristic(
         risk_lines = _extract_bullets(summary_text, "Open risks:")
         next_step_lines = _extract_bullets(summary_text, "Next-step intent:")
 
-        # Extract affirmative parameter updates, keeping evidence-confirmed values from
-        # answer/summary text or plain confirmations strictly separate from unconfirmed
-        # or failed requests.
-        known_topic_keys = set(checkpoint.topics.keys())
-        answer_failed = _answer_failed_or_refused(answer_text)
-        answer_confirmed = _answer_confirms_request(answer_text)
+        non_topic_ids = _extract_non_topic_identifiers(combined_text)
+        known_topic_keys = set(checkpoint.topics.keys()) | set(request_target_services)
         answer_and_summary = "\n".join(part for part in (answer_text, summary_without_next) if part)
-        confirmed_updates = (
-            []
-            if answer_failed
-            else _extract_parameter_updates(answer_and_summary, exclude_keys=known_topic_keys)
-        )
-        request_updates = (
-            []
-            if answer_failed
-            else _extract_parameter_updates(request_text, exclude_keys=known_topic_keys)
-        )
 
-        merged_updates: list[tuple[str, Optional[str], str, bool]] = []
-        seen_update_keys: set[str] = set()
-        for key, old_val, new_val in confirmed_updates:
-            seen_update_keys.add(key)
-            merged_updates.append((key, old_val, new_val, True))
-        for key, old_val, new_val in request_updates:
-            if key in seen_update_keys:
+        confirmed_clauses, failed_keys, whole_refused_or_blocked = _extract_answer_clause_judgments(
+            answer_and_summary,
+            known_topics=known_topic_keys,
+            non_topic_ids=non_topic_ids,
+            exclude_keys=known_topic_keys,
+        )
+        request_clauses = _extract_request_clause_assignments(
+            request_text,
+            known_topics=known_topic_keys,
+            non_topic_ids=non_topic_ids,
+            exclude_keys=known_topic_keys,
+        )
+        bare_confirms = _bare_answer_confirms_request(answer_text)
+
+        # Build resolved per-(target_topic, key) updates, letting later occurrences within a turn win.
+        resolved_confirmed: dict[tuple[str, str], tuple[Optional[str], str]] = {}
+        resolved_unconfirmed: list[tuple[str, str, str, str]] = []
+
+        for item in confirmed_clauses:
+            if item.key in failed_keys:
                 continue
-            seen_update_keys.add(key)
-            merged_updates.append((key, old_val, new_val, answer_confirmed))
-
-        updates_by_topic: dict[str, list[tuple[str, Optional[str], str, bool]]] = {}
-        for item in merged_updates:
-            target = _resolve_param_target_topic(
-                item[0],
-                primary_topic=topic,
-                all_topics=checkpoint.topics,
+            target_key, is_ambiguous = _resolve_assignment_target(
+                item,
+                primary_topic_key=topic_key,
                 request_named_topic=request_named_topic,
+                request_target_services=request_target_services,
+                all_topics=checkpoint.topics,
             )
-            updates_by_topic.setdefault(target.topic_key, []).append(item)
-
-        # Only confirmed updates or explicit non-failed resolution text may resolve active assumptions.
-        touched_assumption_topics = set(updates_by_topic.keys()) | {topic.topic_key}
-        assumption_resolution_text = "" if answer_failed else combined_text
-        for target_key in touched_assumption_topics:
-            target_topic = checkpoint.topics[target_key]
-            confirmed_params = [
-                (k, old_v, new_v)
-                for k, old_v, new_v, is_conf in updates_by_topic.get(target_key, ())
-                if is_conf
-            ]
-            if not confirmed_params and not assumption_resolution_text:
+            if is_ambiguous:
+                resolved_unconfirmed.append(
+                    (
+                        target_key,
+                        item.key,
+                        item.new_val,
+                        f"{_truncate(item.clause_text, 180)} (unconfirmed, ambiguous target, turn {turn_index})",
+                    )
+                )
                 continue
+            resolved_confirmed[(target_key, item.key)] = (item.old_val, item.new_val)
+
+        # Collapse duplicate request clauses for the same (target_topic, key) so the last value wins.
+        request_by_target_key: dict[tuple[str, str], tuple[_ClauseAssignment, bool]] = {}
+        for item in request_clauses:
+            target_key, is_ambiguous = _resolve_assignment_target(
+                item,
+                primary_topic_key=topic_key,
+                request_named_topic=request_named_topic,
+                request_target_services=request_target_services,
+                all_topics=checkpoint.topics,
+            )
+            request_by_target_key[(target_key, item.key)] = (item, is_ambiguous)
+
+        for (target_key, param_key), (item, is_ambiguous) in request_by_target_key.items():
+            if (target_key, param_key) in resolved_confirmed:
+                continue
+            if is_ambiguous:
+                resolved_unconfirmed.append(
+                    (
+                        target_key,
+                        param_key,
+                        item.new_val,
+                        f"{_truncate(item.clause_text, 180)} (unconfirmed, ambiguous target, turn {turn_index})",
+                    )
+                )
+                continue
+            if param_key in failed_keys or whole_refused_or_blocked:
+                resolved_unconfirmed.append(
+                    (
+                        target_key,
+                        param_key,
+                        item.new_val,
+                        f"Requested {param_key} = {item.new_val} (not applied, turn {turn_index})",
+                    )
+                )
+                continue
+            if bare_confirms:
+                resolved_confirmed[(target_key, param_key)] = (item.old_val, item.new_val)
+            else:
+                resolved_unconfirmed.append(
+                    (
+                        target_key,
+                        param_key,
+                        item.new_val,
+                        f"Requested {param_key} = {item.new_val} (unconfirmed, turn {turn_index})",
+                    )
+                )
+
+        # Apply confirmed decisions and resolve superseded assumptions strictly on their own target topics.
+        confirmed_by_topic: dict[str, list[tuple[str, Optional[str], str]]] = {}
+        for (target_key, param_key), (old_val, new_val) in resolved_confirmed.items():
+            confirmed_by_topic.setdefault(target_key, []).append((param_key, old_val, new_val))
+
+        for target_key, params in confirmed_by_topic.items():
+            target_topic = _ensure_topic(checkpoint, target_key, turn_index=turn_index)
             target_topic.active_assumptions, target_topic.resolved_assumptions = _resolve_superseded_assumptions(
                 target_topic.active_assumptions,
                 target_topic.resolved_assumptions,
-                param_updates=confirmed_params,
-                turn_text=assumption_resolution_text if (confirmed_params or not request_updates) else "",
+                param_updates=params,
+                turn_text=combined_text,
                 turn_index=turn_index,
             )
+            for param_key, _old_val, new_val in params:
+                target_topic.decisions, _applied = _upsert_topic_decision(
+                    target_topic.decisions,
+                    TopicDecision(
+                        key=param_key,
+                        value=f"{param_key} = {new_val}",
+                        turn_index=turn_index or None,
+                        task_id=task_id or None,
+                        evidence_confirmed=True,
+                    ),
+                )
+                target_topic.unconfirmed_changes = _clear_unconfirmed_for_key(
+                    target_topic.unconfirmed_changes,
+                    param_key,
+                )
+
+        # Resolve non-parameter assumptions on the active topic only when the turn did not fail/defer.
+        if (
+            topic_key not in confirmed_by_topic
+            and not failed_keys
+            and not whole_refused_or_blocked
+            and not resolved_unconfirmed
+        ):
+            topic.active_assumptions, topic.resolved_assumptions = _resolve_superseded_assumptions(
+                topic.active_assumptions,
+                topic.resolved_assumptions,
+                param_updates=(),
+                turn_text=combined_text,
+                turn_index=turn_index,
+            )
+
+        # Record unconfirmed / not-applied / ambiguous requests visibly without overwriting confirmed values.
+        for target_key, param_key, new_val, note in resolved_unconfirmed:
+            target_topic = _ensure_topic(checkpoint, target_key, turn_index=turn_index)
+            has_confirmed = any(
+                _norm_item_key(dec.key) == param_key and dec.evidence_confirmed for dec in target_topic.decisions
+            )
+            if has_confirmed or "not applied" in note or "ambiguous target" in note:
+                target_topic.unconfirmed_changes = _clear_unconfirmed_for_key(
+                    target_topic.unconfirmed_changes,
+                    param_key,
+                )
+                target_topic.unconfirmed_changes.append(note)
+            else:
+                target_topic.decisions, _inserted = _upsert_topic_decision(
+                    target_topic.decisions,
+                    TopicDecision(
+                        key=param_key,
+                        value=f"{param_key} = {new_val}",
+                        turn_index=turn_index or None,
+                        task_id=task_id or None,
+                        evidence_confirmed=False,
+                    ),
+                )
 
         # Apply cancellations to the active topic and (by exact item slug only) any other topic.
         _apply_cancellations_to_topic(
@@ -1264,20 +1656,6 @@ def merge_topic_states_heuristic(
                 is_other_topic=True,
             )
 
-        for target_key, items in updates_by_topic.items():
-            target_topic = checkpoint.topics[target_key]
-            for param_key, _old_val, new_val, confirmed in items:
-                target_topic.decisions = _upsert_topic_decision(
-                    target_topic.decisions,
-                    TopicDecision(
-                        key=param_key,
-                        value=f"{param_key} = {new_val}",
-                        turn_index=turn_index or None,
-                        task_id=task_id or None,
-                        evidence_confirmed=confirmed,
-                    ),
-                )
-
         if request_text:
             topic.goals.append(_truncate(request_text, 240))
             if any(marker in request_text.lower() for marker in _CONSTRAINT_MARKERS):
@@ -1290,12 +1668,14 @@ def merge_topic_states_heuristic(
         if summary_text:
             topic.important_facts.append(_truncate(summary_text, 280))
             if (
-                not answer_failed
+                not whole_refused_or_blocked
+                and not failed_keys
                 and any(marker in summary_text.lower() for marker in _DECISION_MARKERS)
-                and not merged_updates
+                and not resolved_confirmed
+                and not resolved_unconfirmed
                 and not _is_question_sentence(summary_text)
             ):
-                topic.decisions = _upsert_topic_decision(
+                topic.decisions, _ = _upsert_topic_decision(
                     topic.decisions,
                     TopicDecision(
                         key="",
@@ -1361,6 +1741,7 @@ def merge_topic_states_heuristic(
             "constraints",
             "active_assumptions",
             "resolved_assumptions",
+            "unconfirmed_changes",
             "important_facts",
             "tool_results",
             "rejected_approaches",
@@ -1431,7 +1812,11 @@ def render_topic_checkpoint_markdown(checkpoint: StructuredTopicCheckpoint | Map
             lines.append("Active Decisions:")
             for dec in topic.decisions[-12:]:
                 suffix = f" [turn {dec.turn_index}]" if dec.turn_index else ""
-                lines.append(f"- {dec.value}{suffix}")
+                tag = "" if dec.evidence_confirmed else " (unconfirmed)"
+                lines.append(f"- {dec.value}{tag}{suffix}")
+        if topic.unconfirmed_changes:
+            lines.append("Unconfirmed / Pending Changes:")
+            lines.extend(f"- {item}" for item in topic.unconfirmed_changes[-6:])
         if topic.constraints:
             lines.append("Constraints:")
             lines.extend(f"- {item}" for item in topic.constraints[-8:])
@@ -1489,7 +1874,7 @@ def project_legacy_synopsis(checkpoint: StructuredTopicCheckpoint | Mapping[str,
     for topic in ordered:
         prefix = f"[{topic.topic_key}] " if len(ordered) > 1 else ""
         goals.extend(f"{prefix}{item}" for item in topic.goals)
-        decisions.extend(f"{prefix}{dec.value}" for dec in topic.decisions)
+        decisions.extend(f"{prefix}{dec.value}" for dec in topic.decisions if dec.evidence_confirmed)
         rationales.extend(f"{prefix}{item}" for item in topic.rationales)
         constraints.extend(f"{prefix}{item}" for item in topic.constraints)
         active_assumptions.extend(f"{prefix}{item}" for item in topic.active_assumptions)
@@ -1525,12 +1910,8 @@ def extract_evidence_claims(
     *,
     topic_key: Optional[str] = None,
 ) -> tuple[list[str], list[str]]:
-    """Separate evidence-backed verified claims from unverified assumptions deterministically.
+    """Separate evidence-backed verified claims from unverified assumptions and pending changes deterministically."""
 
-    Verified claims come only from confirmed decisions (with a turn or task citation) and
-    recorded tool artifact summaries. Unverified claims come from unconfirmed decisions,
-    active assumptions, and open questions.
-    """
     target_key = topic_key or checkpoint.active_topic
     topic = checkpoint.topics.get(target_key)
     if topic is None:
@@ -1552,11 +1933,12 @@ def extract_evidence_claims(
                 label = f"{label} — {art.summary_text}"
             verified.append(label)
     unverified: list[str] = [
+        *topic.unconfirmed_changes[-6:],
         *unconfirmed_decisions[-4:],
         *topic.active_assumptions[-6:],
         *topic.open_questions[-4:],
     ]
-    return _dedupe_newest_cap(verified, limit=8)[0], _dedupe_newest_cap(unverified, limit=6)[0]
+    return _dedupe_newest_cap(verified, limit=8)[0], _dedupe_newest_cap(unverified, limit=8)[0]
 
 
 def extract_inline_citations(text: str) -> dict[str, set[Any]]:

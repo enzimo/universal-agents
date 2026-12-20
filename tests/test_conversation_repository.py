@@ -1303,16 +1303,20 @@ def test_live_postgres_two_connection_epoch_cas_and_delete_vs_rebake(tmp_path: P
     dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN", "").strip()
     if not dsn:
         pytest.skip("LIVE_TEST_POSTGRES_DSN is not set")
+    import uuid
+
+    run_tag = uuid.uuid4().hex[:8]
     settings = resolve_storage_settings(
         {"backend": "postgres", "postgres": {"dsn": dsn}},
         base_dir=str(tmp_path),
     )
     repo_a = create_conversation_repository(settings, logger=logging.getLogger("pg_a"), artifacts_dir=tmp_path / "a")
     repo_b = create_conversation_repository(settings, logger=logging.getLogger("pg_b"), artifacts_dir=tmp_path / "b")
-    conv_id = f"conv_pg_live_{tmp_path.name}"
+    conv_id = f"conv_pg_live_{run_tag}"
+    team_pg_live = f"team_pg_live_{run_tag}"
     repo_a.ensure_thread(
         conversation_id=conv_id,
-        team_id="team_pg_live",
+        team_id=team_pg_live,
         owner_canonical_user_id="person_pg",
         owner_agent_id="lead",
         owner_agent_name="Lead",
@@ -1429,7 +1433,7 @@ def test_live_postgres_two_connection_epoch_cas_and_delete_vs_rebake(tmp_path: P
                 )
                 """,
                 (
-                    f"epoch_open_{tmp_path.name}",
+                    f"epoch_open_{run_tag}",
                     conv_id,
                     next_idx,
                     "person_pg",
@@ -1448,7 +1452,7 @@ def test_live_postgres_two_connection_epoch_cas_and_delete_vs_rebake(tmp_path: P
                 clear_stored_layer2_snapshots_in_tx(
                     conn_b,
                     POSTGRES,
-                    team_id="team_pg_live",
+                    team_id=team_pg_live,
                     reason="memory_deleted_during_compaction",
                 )
                 conn_b.commit()
@@ -1473,25 +1477,49 @@ def test_live_postgres_two_connection_epoch_cas_and_delete_vs_rebake(tmp_path: P
 
     latest_after_race = repo_a.get_latest_context_epoch(conv_id)
     assert latest_after_race is not None
-    assert latest_after_race["context_epoch_id"] == f"epoch_open_{tmp_path.name}"
+    assert latest_after_race["context_epoch_id"] == f"epoch_open_{run_tag}"
     assert latest_after_race["base_snapshot_json"] is None
     assert latest_after_race["rebake_required"] is True
     assert latest_after_race["rebake_reason"] == "memory_deleted_during_compaction"
     for row in repo_a.list_context_epochs(conv_id, limit=20):
         assert "SECRET_DURING_OPEN_COMPACTION" not in json.dumps(row.get("base_snapshot_json"))
 
-    # 5. Concurrent departure wipe (covering person + team) and team-wide memory-deletion wipe
-    #    across nine threads where the departing person owns the last thread must never deadlock.
+    # 5. Deterministic forced-overlap deadlock tests on PostgreSQL 17:
+    #    (a) Departure wipe vs team-wide wipe: lock conv_01 first on conn_1, start departure on
+    #        thread 2, wait until pg_locks confirms thread 2 is blocked on a Lock, then lock
+    #        conv_09 on conn_1. On code that locks person threads before team threads this
+    #        deterministically raises DeadlockDetected; with single-pass sorted locking it succeeds.
+    #    (b) Departure wipe vs prune_expired (expired personal fact + expired team fact).
+    #    (c) hold_person_records vs personal memory deletion (delete_usermem).
     from datetime import datetime, timezone
     from storage.person_departure_repository import PersonDepartureRepository
+    from storage.pinned_memory_changes import MemoryWriter
+    from storage.pinned_memory_repository import create_pinned_memory_repository
+    from storage.postgres_connection import PINNED_MEMORY_WRITE_LOCK_KEY
 
-    team_dl = f"team_dl_{tmp_path.name}"
-    departing_person = "person_dl_last"
+    def _wait_for_lock_waiter(conn_obs, *, locktype: str | None = None, timeout_s: float = 5.0) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if locktype:
+                row = conn_obs.execute(
+                    "SELECT 1 FROM pg_locks WHERE NOT granted AND locktype = %s LIMIT 1",
+                    (locktype,),
+                ).fetchone()
+            else:
+                row = conn_obs.execute("SELECT 1 FROM pg_locks WHERE NOT granted LIMIT 1").fetchone()
+            if row is not None:
+                return True
+            time.sleep(0.02)
+        return False
+
+    team_dl = f"team_dl_{run_tag}"
+    departing_person = f"person_dl_last_{run_tag}"
     departures = PersonDepartureRepository(settings)
+    mem_repo = create_pinned_memory_repository(settings)
     dl_conv_ids: list[str] = []
     for idx in range(1, 10):
-        cid = f"conv_dl_{tmp_path.name}_{idx:02d}"
-        owner = departing_person if idx == 9 else f"person_dl_{idx:02d}"
+        cid = f"conv_dl_{run_tag}_{idx:02d}"
+        owner = departing_person if idx == 9 else f"person_dl_{run_tag}_{idx:02d}"
         dl_conv_ids.append(cid)
         repo_a.ensure_thread(
             conversation_id=cid,
@@ -1502,7 +1530,7 @@ def test_live_postgres_two_connection_epoch_cas_and_delete_vs_rebake(tmp_path: P
             owner_named_agent_type="TeamArchitect",
             requester_name=owner,
             requester_id=owner,
-            root_task_id=f"task_dl_{idx:02d}",
+            root_task_id=f"task_dl_{run_tag}_{idx:02d}",
         )
         repo_a.commit_context_epoch(
             conversation_id=cid,
@@ -1511,16 +1539,16 @@ def test_live_postgres_two_connection_epoch_cas_and_delete_vs_rebake(tmp_path: P
             through_turn_index=0,
             preserved_suffix_start_turn=1,
             owner_canonical_user_id=owner,
-            base_snapshot_sha256=f"sha_dl_{idx:02d}",
+            base_snapshot_sha256=f"sha_dl_{run_tag}_{idx:02d}",
             base_snapshot_json={"idx": idx},
         )
 
-    dl_barrier = Barrier(2)
+    # 5a. Forced overlap: conn_holder locks conv_01 -> departure starts and blocks on conv_01
+    #     WITHOUT holding conv_09 -> conn_holder locks conv_09 cleanly -> no deadlock.
     dl_errors: list[BaseException] = []
 
-    def _run_departure_wipe() -> None:
+    def _run_departure_disabled() -> None:
         try:
-            dl_barrier.wait()
             departures.clear_departed_person_snapshots_and_briefs(
                 team_dl,
                 departing_person,
@@ -1530,27 +1558,143 @@ def test_live_postgres_two_connection_epoch_cas_and_delete_vs_rebake(tmp_path: P
         except BaseException as exc:  # noqa: BLE001
             dl_errors.append(exc)
 
-    def _run_team_wipe() -> None:
-        try:
-            dl_barrier.wait()
-            repo_b.clear_stored_layer2_snapshots(team_id=team_dl, reason="coremem_deleted")
-        except BaseException as exc:  # noqa: BLE001
-            dl_errors.append(exc)
-
-    t_dep = Thread(target=_run_departure_wipe, daemon=True)
-    t_mem = Thread(target=_run_team_wipe, daemon=True)
-    t_dep.start()
-    t_mem.start()
+    with connect_postgres(dsn, pooled=False) as conn_holder, connect_postgres(dsn, pooled=False) as conn_obs:
+        conn_holder.execute(
+            "SELECT conversation_id FROM conversation_threads WHERE conversation_id = %s FOR UPDATE",
+            (dl_conv_ids[0],),
+        ).fetchone()
+        t_dep = Thread(target=_run_departure_disabled, daemon=True)
+        t_dep.start()
+        assert _wait_for_lock_waiter(conn_obs)
+        # On the old two-wipe code, t_dep already held conv_09 and blocked on conv_01, so locking
+        # conv_09 here immediately deadlocked. With single-pass sorted locking, this acquires cleanly.
+        conn_holder.execute(
+            "SELECT conversation_id FROM conversation_threads WHERE conversation_id = %s FOR UPDATE",
+            (dl_conv_ids[-1],),
+        ).fetchone()
+        clear_stored_layer2_snapshots_in_tx(
+            conn_holder,
+            POSTGRES,
+            team_id=team_dl,
+            reason="coremem_deleted_forced_overlap",
+            threads_already_locked=True,
+        )
+        conn_holder.commit()
     t_dep.join(timeout=15.0)
-    t_mem.join(timeout=15.0)
     assert not t_dep.is_alive()
-    assert not t_mem.is_alive()
     assert dl_errors == []
     for cid in dl_conv_ids:
         ep = repo_a.get_latest_context_epoch(cid)
         assert ep is not None
         assert ep["base_snapshot_json"] is None
         assert ep["rebake_required"] is True
+
+    # 5b. Departure vs prune_expired (expired personal fact followed by expired team fact):
+    #     verify both serialize cleanly on PINNED_MEMORY_WRITE_LOCK_KEY and sorted thread locks.
+    writer = MemoryWriter.system(team_dl)
+    for idx, cid in enumerate(dl_conv_ids, start=1):
+        ep_cur = repo_a.get_latest_context_epoch(cid)
+        assert ep_cur is not None
+        repo_a.commit_context_epoch(
+            conversation_id=cid,
+            trigger="snapshot_rebake",
+            expected_epoch_id=ep_cur["context_epoch_id"],
+            expected_snapshot_revision=ep_cur["snapshot_revision"],
+            expected_delta_rev=ep_cur["delta_rev"],
+            in_place_snapshot_only=True,
+            base_snapshot_sha256=f"sha_dl_b_{run_tag}_{idx:02d}",
+            base_snapshot_json={"idx": idx, "round": "b"},
+        )
+    mem_repo.create_usermem(
+        canonical_user_id=departing_person,
+        fact_text="Expired personal fact",
+        capacity=50,
+        invalid_after_utc="2020-01-01T00:00:00+00:00",
+        writer=writer,
+    )
+    mem_repo.create_coremem(
+        team_id=team_dl,
+        fact_text="Expired team fact",
+        capacity=50,
+        invalid_after_utc="2020-01-01T00:00:00+00:00",
+        writer=writer,
+    )
+    prune_errors: list[BaseException] = []
+
+    def _run_prune_expired() -> None:
+        try:
+            mem_repo.prune_expired(now_utc="2026-12-01T00:00:00+00:00")
+        except BaseException as exc:  # noqa: BLE001
+            prune_errors.append(exc)
+
+    def _run_departure_removed() -> None:
+        try:
+            departures.clear_departed_person_snapshots_and_briefs(
+                team_dl,
+                departing_person,
+                standing="removed",
+                at=datetime(2026, 12, 1, tzinfo=timezone.utc),
+            )
+        except BaseException as exc:  # noqa: BLE001
+            prune_errors.append(exc)
+
+    # Hold PINNED_MEMORY_WRITE_LOCK_KEY on conn_gate so both prune_expired and departure overlap
+    # deterministically behind the shared lock, then release both together.
+    with connect_postgres(dsn, pooled=False) as conn_gate, connect_postgres(dsn, pooled=False) as conn_obs:
+        conn_gate.execute("SELECT pg_advisory_xact_lock(%s)", (PINNED_MEMORY_WRITE_LOCK_KEY,))
+        t_prune = Thread(target=_run_prune_expired, daemon=True)
+        t_dep_rm = Thread(target=_run_departure_removed, daemon=True)
+        t_prune.start()
+        t_dep_rm.start()
+        assert _wait_for_lock_waiter(conn_obs, locktype="advisory")
+        conn_gate.commit()
+    t_prune.join(timeout=15.0)
+    t_dep_rm.join(timeout=15.0)
+    assert not t_prune.is_alive()
+    assert not t_dep_rm.is_alive()
+    assert prune_errors == []
+
+    # 5c. hold_person_records vs personal memory deletion (delete_usermem):
+    #     hold PINNED_MEMORY_WRITE_LOCK_KEY while deleting the personal fact and locking conv_09,
+    #     confirm hold_person_records waits on the advisory lock before touching threads or memory rows.
+    um_created = mem_repo.create_usermem(
+        canonical_user_id=departing_person,
+        fact_text="Personal fact deleted concurrently with hold",
+        capacity=50,
+        writer=writer,
+    )
+    hold_errors: list[BaseException] = []
+
+    def _run_hold() -> None:
+        try:
+            departures.hold_person_records(
+                team_dl,
+                departing_person,
+                at=datetime(2026, 12, 1, tzinfo=timezone.utc),
+            )
+        except BaseException as exc:  # noqa: BLE001
+            hold_errors.append(exc)
+
+    with connect_postgres(dsn, pooled=False) as conn_del, connect_postgres(dsn, pooled=False) as conn_obs:
+        conn_del.execute("SELECT pg_advisory_xact_lock(%s)", (PINNED_MEMORY_WRITE_LOCK_KEY,))
+        conn_del.execute(
+            "DELETE FROM pinned_memory_facts_active WHERE bank = 'usermem' AND canonical_user_id = %s AND memory_id = %s",
+            (departing_person, um_created.fact.memory_id),
+        )
+        t_hold = Thread(target=_run_hold, daemon=True)
+        t_hold.start()
+        assert _wait_for_lock_waiter(conn_obs, locktype="advisory")
+        # Now lock the departing person's thread (matching delete_usermem's exact order); must not deadlock.
+        clear_stored_layer2_snapshots_in_tx(
+            conn_del,
+            POSTGRES,
+            owner_canonical_user_id=departing_person,
+            reason="usermem_deleted_concurrent_with_hold",
+        )
+        conn_del.commit()
+    t_hold.join(timeout=15.0)
+    assert not t_hold.is_alive()
+    assert hold_errors == []
 
 
 def test_postgres_conversation_repository_emits_postgres_sql_for_epoch_cas_and_working_briefs(
