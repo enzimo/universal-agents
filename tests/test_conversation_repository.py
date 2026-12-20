@@ -1117,6 +1117,182 @@ def test_working_brief_isolation_cleanup_retention_departure_and_storage_bytes(t
     assert store.get_working_brief(lineage_key="keep_task_b", owner_agent_id="lead_1") is not None
 
 
+def test_working_brief_sweep_uses_real_delegated_tasks_and_runtime_state_tables(tmp_path: Path) -> None:
+    from storage.delegated_task_repository import DelegatedTaskRepository
+    from storage.runtime_state_repository import create_runtime_state_repository
+    from storage.sqlite_connection import connect_sqlite
+
+    db_path = tmp_path / "sweep_real_tables.db"
+    settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(db_path)}},
+        base_dir=str(tmp_path),
+    )
+    store = ConversationStore(
+        db_path=str(db_path),
+        artifacts_dir=tmp_path / "conversation_artifacts",
+        storage_settings=settings,
+    )
+    delegated_repo = DelegatedTaskRepository(settings)
+    create_runtime_state_repository(settings, logger=logging.getLogger("test_rt"))
+
+    # One open delegated task (queued/running) and one finished delegated task.
+    delegated_repo.record_published(
+        team_id="team_sweep",
+        task_id="child_open",
+        parent_task_id="root_open",
+        root_task_id="root_open",
+        requester_agent_id="lead_1",
+        named_agent_type="ResearchWorker",
+        target_agent_name="Research",
+        publish_sequence=1,
+    )
+    delegated_repo.record_published(
+        team_id="team_sweep",
+        task_id="child_done",
+        parent_task_id="root_done",
+        root_task_id="root_done",
+        requester_agent_id="lead_1",
+        named_agent_type="ResearchWorker",
+        target_agent_name="Research",
+        publish_sequence=2,
+    )
+    delegated_repo.mark_closed(team_id="team_sweep", task_id="child_done", status="finished")
+
+    for lineage_key, task_id, root_task_id in (
+        ("root_open", "child_open", "root_open"),
+        ("root_done", "child_done", "root_done"),
+        ("live_rt_task", "live_rt_task", "live_rt_task"),
+        ("orphan_old", "orphan_old", "orphan_old"),
+    ):
+        store.upsert_working_brief(
+            lineage_key=lineage_key,
+            owner_agent_id="worker_1",
+            task_id=task_id,
+            root_task_id=root_task_id,
+            conversation_id=None,
+            team_id="team_sweep",
+            owner_canonical_user_id="person_1",
+            context_epoch_id=None,
+            base_snapshot_sha256=None,
+            active_topic="general",
+            brief_json={},
+            brief_markdown=f"brief for {lineage_key}",
+        )
+
+    with connect_sqlite(str(db_path)) as conn:
+        conn.execute(
+            "INSERT INTO active_task_runtime_records (owner_agent_id, section, record_id, payload_json, payload_digest) "
+            "VALUES ('worker_1', 'tasks', 'live_rt_task', '{}', 'digest')"
+        )
+        conn.execute("UPDATE task_working_briefs SET updated_at = '2026-01-01T00:00:00+00:00'")
+        conn.commit()
+
+    purged = store.purge_terminal_or_orphaned_working_briefs(older_than_iso="2026-06-01T00:00:00+00:00")
+    assert purged == 2
+    assert store.get_working_brief(lineage_key="root_open", owner_agent_id="worker_1") is not None
+    assert store.get_working_brief(lineage_key="live_rt_task", owner_agent_id="worker_1") is not None
+    assert store.get_working_brief(lineage_key="root_done", owner_agent_id="worker_1") is None
+    assert store.get_working_brief(lineage_key="orphan_old", owner_agent_id="worker_1") is None
+
+
+def test_departure_sweep_clears_team_snapshots_once_per_standing_change(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+    from storage.person_departure_repository import PersonDepartureRepository
+
+    db_path = tmp_path / "departure_once.db"
+    settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(db_path)}},
+        base_dir=str(tmp_path),
+    )
+    store = ConversationStore(
+        db_path=str(db_path),
+        artifacts_dir=tmp_path / "conversation_artifacts",
+        storage_settings=settings,
+    )
+    departures = PersonDepartureRepository(settings)
+
+    for conv_id, owner in (("conv_departed", "person_departed"), ("conv_active", "person_active")):
+        store.ensure_thread(
+            conversation_id=conv_id,
+            team_id="team_once",
+            owner_canonical_user_id=owner,
+            owner_agent_id="lead_1",
+            owner_agent_name="Lead",
+            owner_named_agent_type="TeamArchitect",
+            requester_name=owner,
+            requester_id=owner,
+            root_task_id=f"task_{owner}",
+        )
+        store.commit_context_epoch(
+            conversation_id=conv_id,
+            trigger="snapshot_init",
+            expected_epoch_id=None,
+            through_turn_index=0,
+            preserved_suffix_start_turn=1,
+            owner_canonical_user_id=owner,
+            base_snapshot_sha256=f"sha_{owner}",
+            base_snapshot_json={"owner": owner, "text": "initial"},
+        )
+
+    # First sweep for disabled person clears both snapshots.
+    t1 = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+    departures.clear_departed_person_snapshots_and_briefs("team_once", "person_departed", standing="disabled", at=t1)
+    active_after_first = store.get_latest_context_epoch("conv_active")
+    assert active_after_first is not None
+    assert active_after_first["base_snapshot_json"] is None
+    assert active_after_first["rebake_required"] is True
+
+    # Active person rebakes a fresh snapshot.
+    rebaked_active = store.commit_context_epoch(
+        conversation_id="conv_active",
+        trigger="snapshot_rebake",
+        expected_epoch_id=active_after_first["context_epoch_id"],
+        expected_snapshot_revision=active_after_first["snapshot_revision"],
+        expected_delta_rev=active_after_first["delta_rev"],
+        in_place_snapshot_only=True,
+        base_snapshot_sha256="sha_active_fresh",
+        base_snapshot_json={"owner": "person_active", "text": "fresh"},
+    )
+    fresh_rev = rebaked_active["snapshot_revision"]
+
+    # Repeated sweeps for the same disabled standing must leave the active person's snapshot untouched.
+    departures.clear_departed_person_snapshots_and_briefs("team_once", "person_departed", standing="disabled", at=t1)
+    departures.clear_departed_person_snapshots_and_briefs("team_once", "person_departed", standing="disabled", at=t1)
+    active_after_repeats = store.get_latest_context_epoch("conv_active")
+    assert active_after_repeats is not None
+    assert active_after_repeats["snapshot_revision"] == fresh_rev
+    assert active_after_repeats["rebake_required"] is False
+    assert active_after_repeats["base_snapshot_json"] == {"owner": "person_active", "text": "fresh"}
+
+    # Standing change to removed clears team snapshots once; hold_person_records does not wipe a second time.
+    departures.clear_departed_person_snapshots_and_briefs("team_once", "person_departed", standing="removed", at=t1)
+    active_after_removed = store.get_latest_context_epoch("conv_active")
+    assert active_after_removed is not None
+    assert active_after_removed["rebake_required"] is True
+    rebaked_after_removed = store.commit_context_epoch(
+        conversation_id="conv_active",
+        trigger="snapshot_rebake",
+        expected_epoch_id=active_after_removed["context_epoch_id"],
+        expected_snapshot_revision=active_after_removed["snapshot_revision"],
+        expected_delta_rev=active_after_removed["delta_rev"],
+        in_place_snapshot_only=True,
+        base_snapshot_sha256="sha_active_fresh_2",
+        base_snapshot_json={"owner": "person_active", "text": "fresh_2"},
+    )
+    departures.hold_person_records("team_once", "person_departed", at=t1)
+    active_after_hold = store.get_latest_context_epoch("conv_active")
+    assert active_after_hold is not None
+    assert active_after_hold["snapshot_revision"] == rebaked_after_removed["snapshot_revision"]
+    assert active_after_hold["rebake_required"] is False
+
+    # Restoring the person clears the mark so a future departure clears team snapshots once again.
+    departures.restore_person_records("team_once", "person_departed")
+    departures.clear_departed_person_snapshots_and_briefs("team_once", "person_departed", standing="disabled", at=t1)
+    active_after_second_departure = store.get_latest_context_epoch("conv_active")
+    assert active_after_second_departure is not None
+    assert active_after_second_departure["rebake_required"] is True
+
+
 @pytest.mark.live
 def test_live_postgres_two_connection_epoch_cas_and_delete_vs_rebake(tmp_path: Path) -> None:
     import os
@@ -1211,6 +1387,98 @@ def test_live_postgres_two_connection_epoch_cas_and_delete_vs_rebake(tmp_path: P
     assert after is not None
     assert after["base_snapshot_json"] is None
     assert after["rebake_required"] is True
+
+    # 4. Concurrent delete while an open compaction commit is inserting a new active epoch on PostgreSQL:
+    #    clear_stored_layer2_snapshots_in_tx must lock conversation_threads FOR UPDATE first, wait for
+    #    the open commit, and then wipe the newly inserted active epoch row under READ COMMITTED.
+    import json
+    from threading import Event, Thread
+    from storage.conversation_repository import clear_stored_layer2_snapshots_in_tx
+    from storage.postgres_connection import connect_postgres
+    from storage.sql_dialect import POSTGRES
+
+    inserted_event = Event()
+    release_commit_event = Event()
+    delete_errors: list[BaseException] = []
+
+    def _open_compaction_commit() -> None:
+        with connect_postgres(dsn, pooled=False) as conn_a:
+            conn_a.execute(
+                "SELECT conversation_id FROM conversation_threads WHERE conversation_id = %s FOR UPDATE",
+                (conv_id,),
+            ).fetchone()
+            max_idx_row = conn_a.execute(
+                "SELECT COALESCE(MAX(epoch_index), 0) FROM conversation_context_epochs WHERE conversation_id = %s",
+                (conv_id,),
+            ).fetchone()
+            next_idx = int((max_idx_row[0] if max_idx_row else 0) + 1)
+            conn_a.execute(
+                """
+                INSERT INTO conversation_context_epochs (
+                    context_epoch_id, conversation_id, epoch_index, owner_canonical_user_id,
+                    trigger, status, through_turn_index, preserved_suffix_start_turn,
+                    summary_json, summary_markdown, rehydration_manifest_json,
+                    source_lengths_before_json, source_lengths_after_json,
+                    created_at, updated_at, base_snapshot_sha256, base_snapshot_json,
+                    delta_rev, deltas_json, snapshot_revision, rebake_required, rebake_reason
+                ) VALUES (
+                    %s, %s, %s, %s, 'batch_compaction', 'active', 2, 3,
+                    '{}', '', '{}', '[]', '[]',
+                    '2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00',
+                    'sha_open_commit', %s, 0, '[]', 5, 0, NULL
+                )
+                """,
+                (
+                    f"epoch_open_{tmp_path.name}",
+                    conv_id,
+                    next_idx,
+                    "person_pg",
+                    json.dumps({"secret": "SECRET_DURING_OPEN_COMPACTION"}),
+                ),
+            )
+            inserted_event.set()
+            assert release_commit_event.wait(timeout=10.0)
+            conn_a.commit()
+
+    def _concurrent_delete() -> None:
+        try:
+            assert inserted_event.wait(timeout=10.0)
+            with connect_postgres(dsn, pooled=False) as conn_b:
+                conn_b.begin_write()
+                clear_stored_layer2_snapshots_in_tx(
+                    conn_b,
+                    POSTGRES,
+                    team_id="team_pg_live",
+                    reason="memory_deleted_during_compaction",
+                )
+                conn_b.commit()
+        except BaseException as exc:  # noqa: BLE001
+            delete_errors.append(exc)
+
+    t_commit = Thread(target=_open_compaction_commit, daemon=True)
+    t_delete = Thread(target=_concurrent_delete, daemon=True)
+    t_commit.start()
+    t_delete.start()
+    assert inserted_event.wait(timeout=10.0)
+    # Wait briefly so the delete thread reaches the conversation_threads FOR UPDATE lock before commit.
+    import time
+
+    time.sleep(0.15)
+    release_commit_event.set()
+    t_commit.join(timeout=10.0)
+    t_delete.join(timeout=10.0)
+    assert not t_commit.is_alive()
+    assert not t_delete.is_alive()
+    assert delete_errors == []
+
+    latest_after_race = repo_a.get_latest_context_epoch(conv_id)
+    assert latest_after_race is not None
+    assert latest_after_race["context_epoch_id"] == f"epoch_open_{tmp_path.name}"
+    assert latest_after_race["base_snapshot_json"] is None
+    assert latest_after_race["rebake_required"] is True
+    assert latest_after_race["rebake_reason"] == "memory_deleted_during_compaction"
+    for row in repo_a.list_context_epochs(conv_id, limit=20):
+        assert "SECRET_DURING_OPEN_COMPACTION" not in json.dumps(row.get("base_snapshot_json"))
 
 
 def test_postgres_conversation_repository_emits_postgres_sql_for_epoch_cas_and_working_briefs(

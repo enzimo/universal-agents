@@ -4,19 +4,24 @@ Layer-2 context (SOUL.md / workspace scope, instance delivery setup, team routin
 person role, and domain-grouped coremem/usermem facts) freezes deterministically per
 epoch so system-prompt prefixes stay byte-identical across routine turns.
 
-Routine mid-epoch additions or edits append compact ``<context_delta rev="k">``
+Routine mid-epoch additions or fact edits append compact ``<context_delta rev="k">``
 entries via compare-and-swap on ``(context_epoch_id, snapshot_revision, delta_rev)``
 without modifying the frozen Layer-2 block. Explicit memory deletions or retractions,
-person departures, delta-cap overflows, owner/agent mismatches, and batch compactions
-immediately force a clean snapshot rebake so retracted rules physically disappear.
+section line removals or rewrites, person departures, delta-cap overflows, and batch
+compactions immediately force a clean snapshot rebake so retracted rules physically
+disappear from the frozen snapshot.
 
 Persistence safety rules:
-- Only top-level, unfocused, undegraded turns matching the conversation's bound agent
-  type and verified person, whose memory bank reads succeeded, reconcile or write the
-  stored epoch snapshot.
-- Delegated workers, focused recovery/plan-step turns, overflow-degraded turns, and
-  turns where memory hydration failed receive an ephemeral in-memory snapshot and
-  never overwrite or rebake the conversation's stored epoch.
+- Only top-level, unfocused, undegraded turns matching the conversation thread's
+  bound owner and owning agent type, with ``coremem`` loaded (and ``usermem`` loaded
+  whenever an owner is present), reconcile or write the stored epoch snapshot.
+- Delegated workers, turns for another owner or agent type, focused recovery/plan-step
+  turns, overflow-degraded turns, and turns where required memory banks were not loaded
+  receive an ephemeral in-memory snapshot and never overwrite or rebake the stored epoch.
+- Memory banks are loaded via a fresh callback strictly after reading the current epoch
+  (and again after every CAS conflict), and conversations without an active epoch first
+  commit an empty placeholder epoch marked ``rebake_required`` before loading banks and
+  rebaking in place so concurrent deletions always have an active row to invalidate.
 - Facts are compared by ``(fact_uuid, fact_sha256, summary_sha256)`` and dates are
   formatted using the snapshot's pinned ``display_timezone``, so cross-timezone
   requests never create spurious deltas.
@@ -24,10 +29,12 @@ Persistence safety rules:
 
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import json
 import logging
-from collections.abc import Mapping, Sequence
+import re
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
 
@@ -51,6 +58,25 @@ ORDERED_LAYER2_SECTION_KEYS: tuple[str, ...] = (
 )
 
 BankReadStatus = Literal["loaded", "skipped", "error"]
+MemoryBankLoader = Callable[[], tuple[Sequence[Any], Sequence[Any], Mapping[str, BankReadStatus]]]
+
+_UNSET: Any = object()
+
+_CONTEXT_DELTA_TAG_FULL_RE = re.compile(r"<\s*(/?)\s*(context_delta\b[^>]*)>", re.IGNORECASE)
+_CONTEXT_DELTA_TAG_PARTIAL_RE = re.compile(r"<\s*(/?)\s*(context_delta\b)", re.IGNORECASE)
+
+
+def neutralize_context_delta_tags(text: str) -> str:
+    """Neutralize literal ``<context_delta>`` / ``</context_delta>`` tags inside content text."""
+
+    neutralized = _CONTEXT_DELTA_TAG_FULL_RE.sub(
+        lambda m: f"&lt;{m.group(1)}{m.group(2)}&gt;",
+        str(text or ""),
+    )
+    return _CONTEXT_DELTA_TAG_PARTIAL_RE.sub(
+        lambda m: f"&lt;{m.group(1)}{m.group(2)}",
+        neutralized,
+    )
 
 
 @dataclass(frozen=True)
@@ -114,6 +140,10 @@ class Layer2ReconcileResult:
 
 def _single_line_text(value: str) -> str:
     return " ".join(part.strip() for part in str(value or "").splitlines() if part.strip())
+
+
+def _non_empty_lines(value: str) -> list[str]:
+    return [line.strip() for line in str(value or "").splitlines() if line.strip()]
 
 
 def _normalize_group_label(value: Any) -> str:
@@ -254,7 +284,7 @@ def render_layer2_snapshot(
     for key in ORDERED_LAYER2_SECTION_KEYS:
         if key in excluded:
             continue
-        text = str(sections.get(key) or "").strip()
+        text = neutralize_context_delta_tags(str(sections.get(key) or "").strip())
         if text:
             parts.append(text)
 
@@ -270,7 +300,7 @@ def render_layer2_snapshot(
             f'Use read_memory_facts(bank="{bank}", memory_ids=[...]) for full text of {FACT_SUMMARY_MARKER} facts, tags, or metadata.',
         ]
         for fact in facts:
-            line = str(fact.get("line") or "").strip()
+            line = neutralize_context_delta_tags(str(fact.get("line") or "").strip())
             if line:
                 lines.append(line)
         parts.append("\n".join(lines))
@@ -292,12 +322,17 @@ def render_context_deltas(deltas: Sequence[Mapping[str, Any]]) -> str:
             if kind == "fact":
                 bank = str(change.get("bank") or "")
                 memory_id = change.get("memory_id")
-                line = str(change.get("line") or "").strip()
+                line = neutralize_context_delta_tags(str(change.get("line") or "").strip())
                 if line:
                     lines.append(f"[{bank}:{memory_id}] {line}")
             elif kind == "section":
                 sec_name = str(change.get("section") or "")
-                text = str(change.get("text") or "").strip()
+                added_lines = change.get("added_lines")
+                if isinstance(added_lines, list):
+                    raw_text = "\n".join(str(item).strip() for item in added_lines if str(item).strip())
+                else:
+                    raw_text = str(change.get("text") or "").strip()
+                text = neutralize_context_delta_tags(raw_text)
                 if text:
                     lines.append(f"[section:{sec_name}]\n{text}")
         if lines:
@@ -327,18 +362,43 @@ def consolidate_active_deltas(deltas: Sequence[Mapping[str, Any]]) -> list[dict[
                     "bank": bank,
                     "memory_id": change.get("memory_id"),
                     "fact_uuid": change.get("fact_uuid"),
-                    "line": str(change.get("line") or "").strip(),
+                    "line": neutralize_context_delta_tags(str(change.get("line") or "").strip()),
                 }
             elif kind == "section":
                 sec_name = str(change.get("section") or "")
                 key = ("section", sec_name)
-                by_key[key] = {
-                    "rev": rev,
-                    "kind": "section",
-                    "key": sec_name,
-                    "section": sec_name,
-                    "text": str(change.get("text") or "").strip(),
-                }
+                added_lines = change.get("added_lines")
+                if isinstance(added_lines, list):
+                    clean_added = [
+                        neutralize_context_delta_tags(str(line).strip())
+                        for line in added_lines
+                        if str(line).strip()
+                    ]
+                    prev = by_key.get(key)
+                    merged = (
+                        list(prev.get("added_lines") or [])
+                        if prev and isinstance(prev.get("added_lines"), list)
+                        else []
+                    )
+                    for item in clean_added:
+                        if item not in merged:
+                            merged.append(item)
+                    by_key[key] = {
+                        "rev": rev,
+                        "kind": "section",
+                        "key": sec_name,
+                        "section": sec_name,
+                        "added_lines": merged,
+                        "text": "\n".join(merged),
+                    }
+                else:
+                    by_key[key] = {
+                        "rev": rev,
+                        "kind": "section",
+                        "key": sec_name,
+                        "section": sec_name,
+                        "text": neutralize_context_delta_tags(str(change.get("text") or "").strip()),
+                    }
     return sorted(by_key.values(), key=lambda item: (int(item.get("rev") or 0), str(item.get("key") or "")))
 
 
@@ -371,7 +431,16 @@ def _effective_state(
             elif kind == "section":
                 sec_name = str(change.get("section") or "")
                 if sec_name in ORDERED_LAYER2_SECTION_KEYS:
-                    sections[sec_name] = str(change.get("text") or "")
+                    added_lines = change.get("added_lines")
+                    if isinstance(added_lines, list):
+                        addition = "\n".join(str(line).strip() for line in added_lines if str(line).strip())
+                        existing_text = str(sections.get(sec_name) or "").strip()
+                        if existing_text and addition:
+                            sections[sec_name] = f"{existing_text}\n{addition}"
+                        elif addition:
+                            sections[sec_name] = addition
+                    else:
+                        sections[sec_name] = str(change.get("text") or "")
     return sections, banks
 
 
@@ -396,16 +465,9 @@ def _diff_against_effective(
     """Compare live Layer-2 state against effective epoch state.
 
     Returns ``(rebake_reason, delta_changes)``. A non-empty ``rebake_reason`` means
-    an explicit deletion, retraction, or scope mismatch occurred and requires an
+    an explicit deletion or section retraction/rewrite occurred and requires an
     immediate clean snapshot rebake.
     """
-
-    if str(base_snapshot.get("owner_canonical_user_id") or "") != str(
-        live_snapshot.get("owner_canonical_user_id") or ""
-    ):
-        return "owner_mismatch", []
-    if str(base_snapshot.get("agent_type") or "") != str(live_snapshot.get("agent_type") or ""):
-        return "agent_type_mismatch", []
 
     eff_sections, eff_banks = _effective_state(base_snapshot, deltas)
     live_sections = live_snapshot.get("sections") if isinstance(live_snapshot.get("sections"), Mapping) else {}
@@ -414,14 +476,39 @@ def _diff_against_effective(
     changes: list[dict[str, Any]] = []
 
     for sec_key in ORDERED_LAYER2_SECTION_KEYS:
-        prev_text = str(eff_sections.get(sec_key) or "").strip()
-        live_text = str(live_sections.get(sec_key) or "").strip()
-        if prev_text == live_text:
+        prev_lines = _non_empty_lines(eff_sections.get(sec_key) or "")
+        live_lines = _non_empty_lines(live_sections.get(sec_key) or "")
+        if prev_lines == live_lines:
             continue
-        # Removing or shrinking a static section (e.g. removing a SOUL.md rule) forces a clean rebake.
-        if prev_text and (not live_text or len(live_text) < len(prev_text)):
+        if not prev_lines:
+            changes.append(
+                {
+                    "kind": "section",
+                    "section": sec_key,
+                    "added_lines": live_lines,
+                    "text": "\n".join(live_lines),
+                }
+            )
+            continue
+        # Only allow a section delta when every earlier non-empty line is still present
+        # and new lines were added; any deletion, replacement, or rewrite forces a clean rebake.
+        remaining_prev = Counter(prev_lines)
+        added_lines: list[str] = []
+        for line in live_lines:
+            if remaining_prev[line] > 0:
+                remaining_prev[line] -= 1
+            else:
+                added_lines.append(line)
+        if any(count > 0 for count in remaining_prev.values()) or not added_lines:
             return f"section_retracted:{sec_key}", []
-        changes.append({"kind": "section", "section": sec_key, "text": live_text})
+        changes.append(
+            {
+                "kind": "section",
+                "section": sec_key,
+                "added_lines": added_lines,
+                "text": "\n".join(added_lines),
+            }
+        )
 
     for bank in (COREMEM_BANK, USERMEM_BANK):
         status = bank_status.get(bank, "skipped")
@@ -488,9 +575,11 @@ class Layer2SnapshotManager:
         owner_canonical_user_id: Optional[str],
         request_timezone: Optional[str],
         sections: Mapping[str, str],
-        coremem_rows: Sequence[Any],
-        usermem_rows: Sequence[Any],
-        bank_status: Mapping[str, BankReadStatus],
+        load_memory_banks: MemoryBankLoader,
+        thread: Optional[Mapping[str, Any]] = None,
+        agent_id: Optional[str] = None,
+        expected_owner_canonical_user_id: Any = _UNSET,
+        expected_agent_type: Optional[str] = None,
         min_summary_chars: int = 240,
         context_window_tokens: Optional[int] = None,
         is_top_level: bool = True,
@@ -501,22 +590,40 @@ class Layer2SnapshotManager:
         """Reconcile live Layer-2 inputs against durable epoch state with strict CAS and fail-safe scoping."""
 
         degraded_set = set(degraded_sections or ())
-        can_persist, ephemeral_reason = self._persistence_eligibility(
+        resolved_thread = self._resolve_thread(
             store=store,
             conversation_id=conversation_id,
-            latest_epoch=latest_epoch,
+            thread=thread,
+        )
+        bound_owner, bound_agent_type, bound_agent_id = self._resolve_bound_scope(
+            store=store,
+            thread=resolved_thread,
+            expected_owner_canonical_user_id=expected_owner_canonical_user_id,
+            expected_agent_type=expected_agent_type,
+        )
+        live_owner = str(owner_canonical_user_id or "").strip() or None
+        can_persist_scope, scope_reason = self._scope_persistence_eligibility(
+            store=store,
+            conversation_id=conversation_id,
+            thread=resolved_thread,
+            bound_owner=bound_owner,
+            bound_agent_type=bound_agent_type,
+            bound_agent_id=bound_agent_id,
             agent_type=agent_type,
-            owner_canonical_user_id=owner_canonical_user_id,
-            bank_status=bank_status,
+            agent_id=agent_id,
+            owner_canonical_user_id=live_owner,
             is_top_level=is_top_level,
             is_focused=is_focused,
             degraded_sections=degraded_set,
+            has_explicit_scope=(
+                expected_owner_canonical_user_id is not _UNSET and bool(str(expected_agent_type or "").strip())
+            ),
         )
 
         # If this is an overflow-degraded turn on an eligible conversation with a matching stored
         # snapshot, render that frozen snapshot minus the degraded sections without mutating the epoch.
         if (
-            not can_persist
+            not can_persist_scope
             and degraded_set
             and isinstance(latest_epoch, Mapping)
             and isinstance(latest_epoch.get("base_snapshot_json"), Mapping)
@@ -524,7 +631,7 @@ class Layer2SnapshotManager:
             and self._snapshot_matches_scope(
                 latest_epoch["base_snapshot_json"],
                 agent_type=agent_type,
-                owner_canonical_user_id=owner_canonical_user_id,
+                owner_canonical_user_id=live_owner,
             )
         ):
             stored_doc = dict(latest_epoch["base_snapshot_json"])
@@ -538,67 +645,98 @@ class Layer2SnapshotManager:
                 context_epoch_id=latest_epoch.get("context_epoch_id"),
                 rebaked=False,
                 persisted=False,
-                ephemeral_reason=ephemeral_reason,
+                ephemeral_reason=scope_reason,
             )
 
-        if not can_persist:
-            live_doc = self._build_live_doc(
+        if not can_persist_scope:
+            coremem_rows, usermem_rows, _bank_status = load_memory_banks()
+            return self._ephemeral_result(
                 agent_type=agent_type,
-                owner_canonical_user_id=owner_canonical_user_id,
+                owner_canonical_user_id=live_owner,
                 display_timezone=request_timezone,
                 sections=sections,
                 coremem_rows=coremem_rows,
                 usermem_rows=usermem_rows,
                 min_summary_chars=min_summary_chars,
-            )
-            return Layer2ReconcileResult(
-                snapshot_doc=live_doc,
-                snapshot_sha256=canonical_snapshot_sha256(live_doc),
-                snapshot_text=render_layer2_snapshot(live_doc, exclude_sections=sorted(degraded_set)),
-                deltas=[],
-                delta_rev=0,
-                snapshot_revision=0,
+                degraded_sections=degraded_set,
                 context_epoch_id=(latest_epoch or {}).get("context_epoch_id") if isinstance(latest_epoch, Mapping) else None,
-                rebaked=False,
-                persisted=False,
-                ephemeral_reason=ephemeral_reason,
+                ephemeral_reason=scope_reason,
             )
 
-        # Eligible top-level, unfocused, undegraded turn with verified memory reads.
+        # Eligible top-level, unfocused, undegraded turn matching the thread's owner and owning agent type.
         delta_cap = self.config.effective_delta_cap(context_window_tokens)
         current_epoch: Optional[Mapping[str, Any]] = latest_epoch
-        for attempt in range(max(1, int(max_cas_retries)) + 1):
-            pinned_tz = self._pinned_timezone(current_epoch, fallback_timezone=request_timezone)
-            live_doc = self._build_live_doc(
-                agent_type=agent_type,
-                owner_canonical_user_id=owner_canonical_user_id,
-                display_timezone=pinned_tz,
-                sections=sections,
-                coremem_rows=coremem_rows,
-                usermem_rows=usermem_rows,
-                min_summary_chars=min_summary_chars,
-            )
-            live_sha = canonical_snapshot_sha256(live_doc)
 
-            # Case 1: No active epoch yet -> create initial snapshot epoch with expected_epoch_id=None.
+        # If no active epoch exists yet, verify memory bank readiness and first commit an empty
+        # placeholder epoch marked rebake_required so any concurrent deletion has an active row
+        # to invalidate before we read memory banks and rebake the first frozen snapshot in place.
+        if not isinstance(current_epoch, Mapping):
+            pre_coremem, pre_usermem, pre_status = load_memory_banks()
+            banks_ok, bank_reason = self._bank_status_eligibility(
+                bank_status=pre_status,
+                owner_canonical_user_id=live_owner,
+            )
+            if not banks_ok:
+                return self._ephemeral_result(
+                    agent_type=agent_type,
+                    owner_canonical_user_id=live_owner,
+                    display_timezone=request_timezone,
+                    sections=sections,
+                    coremem_rows=pre_coremem,
+                    usermem_rows=pre_usermem,
+                    min_summary_chars=min_summary_chars,
+                    degraded_sections=degraded_set,
+                    context_epoch_id=None,
+                    ephemeral_reason=bank_reason,
+                )
+            try:
+                current_epoch = store.commit_context_epoch(
+                    conversation_id=str(conversation_id),
+                    trigger="snapshot_init",
+                    expected_epoch_id=None,
+                    through_turn_index=0,
+                    preserved_suffix_start_turn=1,
+                    owner_canonical_user_id=bound_owner,
+                    base_snapshot_sha256=None,
+                    base_snapshot_json=None,
+                    delta_rev=0,
+                    deltas=[],
+                    rebake_required=True,
+                    rebake_reason="snapshot_init",
+                )
+            except ContextEpochConflictError:
+                current_epoch = store.get_latest_context_epoch(str(conversation_id))
+
+        last_coremem_rows: Sequence[Any] = ()
+        last_usermem_rows: Sequence[Any] = ()
+        for _attempt in range(max(1, int(max_cas_retries)) + 1):
             if not isinstance(current_epoch, Mapping):
-                try:
-                    committed = store.commit_context_epoch(
-                        conversation_id=str(conversation_id),
-                        trigger="snapshot_init",
-                        expected_epoch_id=None,
-                        through_turn_index=0,
-                        preserved_suffix_start_turn=1,
-                        owner_canonical_user_id=owner_canonical_user_id,
-                        base_snapshot_sha256=live_sha,
-                        base_snapshot_json=live_doc,
-                        delta_rev=0,
-                        deltas=[],
-                    )
-                    return self._result_from_epoch(committed, rebaked=True, rebake_reason="snapshot_init")
-                except ContextEpochConflictError:
-                    current_epoch = store.get_latest_context_epoch(str(conversation_id))
-                    continue
+                current_epoch = store.get_latest_context_epoch(str(conversation_id))
+                if not isinstance(current_epoch, Mapping):
+                    break
+
+            # Always load memory banks strictly AFTER reading current_epoch (including on CAS retries)
+            # so a conflict retry never writes stale rows read before a concurrent deletion.
+            coremem_rows, usermem_rows, bank_status = load_memory_banks()
+            last_coremem_rows = coremem_rows
+            last_usermem_rows = usermem_rows
+            banks_ok, bank_reason = self._bank_status_eligibility(
+                bank_status=bank_status,
+                owner_canonical_user_id=live_owner,
+            )
+            if not banks_ok:
+                return self._ephemeral_result(
+                    agent_type=agent_type,
+                    owner_canonical_user_id=live_owner,
+                    display_timezone=request_timezone,
+                    sections=sections,
+                    coremem_rows=coremem_rows,
+                    usermem_rows=usermem_rows,
+                    min_summary_chars=min_summary_chars,
+                    degraded_sections=degraded_set,
+                    context_epoch_id=current_epoch.get("context_epoch_id"),
+                    ephemeral_reason=bank_reason,
+                )
 
             epoch_id = str(current_epoch.get("context_epoch_id") or "")
             snap_rev = int(current_epoch.get("snapshot_revision") or 0)
@@ -606,13 +744,13 @@ class Layer2SnapshotManager:
             stored_doc = current_epoch.get("base_snapshot_json")
             stored_deltas = list(current_epoch.get("deltas") or [])
 
-            # Case 2: Existing epoch has no frozen snapshot yet (upgraded legacy row or wiped by deletion/departure)
+            # Case 1: Existing epoch has no frozen snapshot yet (placeholder, upgraded row, or wiped)
             # or explicitly requires a rebake.
             if not isinstance(stored_doc, Mapping) or bool(current_epoch.get("rebake_required")):
                 reason = str(current_epoch.get("rebake_reason") or "snapshot_init")
                 fresh_doc = self._build_live_doc(
                     agent_type=agent_type,
-                    owner_canonical_user_id=owner_canonical_user_id,
+                    owner_canonical_user_id=live_owner,
                     display_timezone=request_timezone,
                     sections=sections,
                     coremem_rows=coremem_rows,
@@ -627,7 +765,7 @@ class Layer2SnapshotManager:
                         expected_epoch_id=epoch_id,
                         expected_snapshot_revision=snap_rev,
                         expected_delta_rev=delta_rev,
-                        owner_canonical_user_id=owner_canonical_user_id,
+                        owner_canonical_user_id=bound_owner,
                         base_snapshot_sha256=fresh_sha,
                         base_snapshot_json=fresh_doc,
                         delta_rev=0,
@@ -639,7 +777,36 @@ class Layer2SnapshotManager:
                     current_epoch = store.get_latest_context_epoch(str(conversation_id))
                     continue
 
-            # Case 3: Stored snapshot exists -> diff live state against (base + deltas).
+            # Guard against any pre-existing stored snapshot from an incompatible owner/agent.
+            if not self._snapshot_matches_scope(
+                stored_doc,
+                agent_type=agent_type,
+                owner_canonical_user_id=live_owner,
+            ):
+                return self._ephemeral_result(
+                    agent_type=agent_type,
+                    owner_canonical_user_id=live_owner,
+                    display_timezone=request_timezone,
+                    sections=sections,
+                    coremem_rows=coremem_rows,
+                    usermem_rows=usermem_rows,
+                    min_summary_chars=min_summary_chars,
+                    degraded_sections=degraded_set,
+                    context_epoch_id=epoch_id,
+                    ephemeral_reason="stored_snapshot_scope_mismatch",
+                )
+
+            # Case 2: Stored snapshot exists -> diff live state against (base + deltas).
+            pinned_tz = self._pinned_timezone(current_epoch, fallback_timezone=request_timezone)
+            live_doc = self._build_live_doc(
+                agent_type=agent_type,
+                owner_canonical_user_id=live_owner,
+                display_timezone=pinned_tz,
+                sections=sections,
+                coremem_rows=coremem_rows,
+                usermem_rows=usermem_rows,
+                min_summary_chars=min_summary_chars,
+            )
             rebake_reason, delta_changes = _diff_against_effective(
                 base_snapshot=stored_doc,
                 deltas=stored_deltas,
@@ -666,11 +833,11 @@ class Layer2SnapshotManager:
                     current_epoch = store.get_latest_context_epoch(str(conversation_id))
                     continue
 
-            # Explicit deletion/retraction, scope mismatch, or delta-cap overflow -> immediate clean rebake.
+            # Explicit deletion/retraction or delta-cap overflow -> immediate clean rebake.
             effective_reason = rebake_reason or "delta_cap_overflow"
             fresh_doc = self._build_live_doc(
                 agent_type=agent_type,
-                owner_canonical_user_id=owner_canonical_user_id,
+                owner_canonical_user_id=live_owner,
                 display_timezone=request_timezone,
                 sections=sections,
                 coremem_rows=coremem_rows,
@@ -685,7 +852,7 @@ class Layer2SnapshotManager:
                     expected_epoch_id=epoch_id,
                     expected_snapshot_revision=snap_rev,
                     expected_delta_rev=delta_rev,
-                    owner_canonical_user_id=owner_canonical_user_id,
+                    owner_canonical_user_id=bound_owner,
                     base_snapshot_sha256=fresh_sha,
                     base_snapshot_json=fresh_doc,
                     delta_rev=0,
@@ -711,27 +878,70 @@ class Layer2SnapshotManager:
             "event=layer2_snapshot_cas_exhausted conversation_id=%s",
             conversation_id,
         )
-        fallback_doc = self._build_live_doc(
+        return self._ephemeral_result(
             agent_type=agent_type,
-            owner_canonical_user_id=owner_canonical_user_id,
+            owner_canonical_user_id=live_owner,
             display_timezone=request_timezone,
             sections=sections,
-            coremem_rows=coremem_rows,
-            usermem_rows=usermem_rows,
+            coremem_rows=last_coremem_rows,
+            usermem_rows=last_usermem_rows,
             min_summary_chars=min_summary_chars,
-        )
-        return Layer2ReconcileResult(
-            snapshot_doc=fallback_doc,
-            snapshot_sha256=canonical_snapshot_sha256(fallback_doc),
-            snapshot_text=render_layer2_snapshot(fallback_doc),
-            deltas=[],
-            delta_rev=0,
-            snapshot_revision=0,
+            degraded_sections=degraded_set,
             context_epoch_id=(current_epoch or {}).get("context_epoch_id") if isinstance(current_epoch, Mapping) else None,
-            rebaked=False,
-            persisted=False,
             ephemeral_reason="cas_retries_exhausted",
         )
+
+    @staticmethod
+    def _resolve_thread(
+        *,
+        store: Any,
+        conversation_id: Optional[str],
+        thread: Optional[Mapping[str, Any]],
+    ) -> Optional[Mapping[str, Any]]:
+        if isinstance(thread, Mapping):
+            return thread
+        if conversation_id and store is not None and callable(getattr(store, "get_thread", None)):
+            fetched = store.get_thread(str(conversation_id))
+            if isinstance(fetched, Mapping):
+                return fetched
+        return None
+
+    @staticmethod
+    def _resolve_bound_scope(
+        *,
+        store: Any,
+        thread: Optional[Mapping[str, Any]],
+        expected_owner_canonical_user_id: Any,
+        expected_agent_type: Optional[str],
+    ) -> tuple[Optional[str], str, Optional[str]]:
+        if expected_owner_canonical_user_id is not _UNSET:
+            bound_owner = str(expected_owner_canonical_user_id or "").strip() or None
+        elif isinstance(thread, Mapping):
+            bound_owner = str(thread.get("owner_canonical_user_id") or "").strip() or None
+        else:
+            bound_owner = None
+
+        bound_agent_id = (
+            str(thread.get("owner_agent_id") or "").strip() or None
+            if isinstance(thread, Mapping)
+            else None
+        )
+
+        bound_agent_type = str(expected_agent_type or "").strip()
+        if not bound_agent_type and isinstance(thread, Mapping):
+            bound_agent_type = str(thread.get("owner_named_agent_type") or "").strip()
+        if (
+            not bound_agent_type
+            and isinstance(thread, Mapping)
+            and thread.get("root_task_id")
+            and store is not None
+            and callable(getattr(store, "get_turn_by_task_id", None))
+        ):
+            root_turn = store.get_turn_by_task_id(str(thread["root_task_id"]))
+            if isinstance(root_turn, Mapping):
+                bound_agent_type = str(root_turn.get("owner_named_agent_type") or "").strip()
+
+        return bound_owner, bound_agent_type, bound_agent_id
 
     @staticmethod
     def _build_live_doc(
@@ -763,6 +973,42 @@ class Layer2SnapshotManager:
             ),
         )
 
+    def _ephemeral_result(
+        self,
+        *,
+        agent_type: str,
+        owner_canonical_user_id: Optional[str],
+        display_timezone: Optional[str],
+        sections: Mapping[str, str],
+        coremem_rows: Sequence[Any],
+        usermem_rows: Sequence[Any],
+        min_summary_chars: int,
+        degraded_sections: set[str],
+        context_epoch_id: Optional[str],
+        ephemeral_reason: Optional[str],
+    ) -> Layer2ReconcileResult:
+        live_doc = self._build_live_doc(
+            agent_type=agent_type,
+            owner_canonical_user_id=owner_canonical_user_id,
+            display_timezone=display_timezone,
+            sections=sections,
+            coremem_rows=coremem_rows,
+            usermem_rows=usermem_rows,
+            min_summary_chars=min_summary_chars,
+        )
+        return Layer2ReconcileResult(
+            snapshot_doc=live_doc,
+            snapshot_sha256=canonical_snapshot_sha256(live_doc),
+            snapshot_text=render_layer2_snapshot(live_doc, exclude_sections=sorted(degraded_sections)),
+            deltas=[],
+            delta_rev=0,
+            snapshot_revision=0,
+            context_epoch_id=context_epoch_id,
+            rebaked=False,
+            persisted=False,
+            ephemeral_reason=ephemeral_reason,
+        )
+
     @staticmethod
     def _pinned_timezone(
         epoch: Optional[Mapping[str, Any]],
@@ -792,18 +1038,22 @@ class Layer2SnapshotManager:
         live_owner = str(owner_canonical_user_id or "").strip()
         return stored_owner == live_owner
 
-    def _persistence_eligibility(
-        self,
+    @staticmethod
+    def _scope_persistence_eligibility(
         *,
         store: Any,
         conversation_id: Optional[str],
-        latest_epoch: Optional[Mapping[str, Any]],
+        thread: Optional[Mapping[str, Any]],
+        bound_owner: Optional[str],
+        bound_agent_type: str,
+        bound_agent_id: Optional[str],
         agent_type: str,
+        agent_id: Optional[str],
         owner_canonical_user_id: Optional[str],
-        bank_status: Mapping[str, BankReadStatus],
         is_top_level: bool,
         is_focused: bool,
         degraded_sections: set[str],
+        has_explicit_scope: bool,
     ) -> tuple[bool, Optional[str]]:
         if not conversation_id:
             return False, "no_conversation_id"
@@ -815,19 +1065,34 @@ class Layer2SnapshotManager:
             return False, "degraded_recovery_turn"
         if store is None or not callable(getattr(store, "commit_context_epoch", None)):
             return False, "store_unsupported"
-        if bank_status.get(COREMEM_BANK) == "error" or bank_status.get(USERMEM_BANK) == "error":
+        if thread is None and not has_explicit_scope:
+            return False, "thread_not_found"
+        if str(bound_owner or "") != str(owner_canonical_user_id or ""):
+            return False, "owner_mismatch"
+        live_agent_id = str(agent_id or "").strip()
+        if bound_agent_id and live_agent_id and bound_agent_id != live_agent_id:
+            return False, "agent_id_mismatch"
+        live_agent_type = str(agent_type or "").strip()
+        if not bound_agent_type:
+            return False, "owner_agent_type_unknown"
+        if live_agent_type != bound_agent_type:
+            return False, "agent_type_mismatch"
+        return True, None
+
+    @staticmethod
+    def _bank_status_eligibility(
+        *,
+        bank_status: Mapping[str, BankReadStatus],
+        owner_canonical_user_id: Optional[str],
+    ) -> tuple[bool, Optional[str]]:
+        coremem_status = bank_status.get(COREMEM_BANK)
+        usermem_status = bank_status.get(USERMEM_BANK)
+        if coremem_status == "error" or usermem_status == "error":
             return False, "memory_read_error"
-        if isinstance(latest_epoch, Mapping):
-            stored_doc = latest_epoch.get("base_snapshot_json")
-            if isinstance(stored_doc, Mapping):
-                stored_agent = str(stored_doc.get("agent_type") or "").strip()
-                live_agent = str(agent_type or "").strip()
-                if stored_agent and live_agent and stored_agent != live_agent:
-                    return False, "agent_type_mismatch"
-                stored_owner = str(stored_doc.get("owner_canonical_user_id") or "").strip()
-                live_owner = str(owner_canonical_user_id or "").strip()
-                if stored_owner != live_owner:
-                    return False, "owner_mismatch"
+        if coremem_status != "loaded":
+            return False, "memory_not_loaded"
+        if owner_canonical_user_id and usermem_status != "loaded":
+            return False, "memory_not_loaded"
         return True, None
 
     @staticmethod
@@ -863,11 +1128,13 @@ __all__ = [
     "Layer2ReconcileResult",
     "Layer2SnapshotConfig",
     "Layer2SnapshotManager",
+    "MemoryBankLoader",
     "ORDERED_LAYER2_SECTION_KEYS",
     "build_fact_entries",
     "build_layer2_snapshot_document",
     "canonical_snapshot_sha256",
     "consolidate_active_deltas",
+    "neutralize_context_delta_tags",
     "render_context_deltas",
     "render_layer2_snapshot",
 ]

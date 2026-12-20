@@ -71,6 +71,7 @@ class ConversationStore:
         root_task_id: str,
         subject_preview: Optional[str] = None,
         owner_canonical_user_id: Optional[str] = None,
+        owner_named_agent_type: Optional[str] = None,
     ) -> dict[str, Any]:
         return self._repository.ensure_thread(
             conversation_id=conversation_id,
@@ -78,6 +79,7 @@ class ConversationStore:
             owner_canonical_user_id=owner_canonical_user_id,
             owner_agent_id=owner_agent_id,
             owner_agent_name=owner_agent_name,
+            owner_named_agent_type=owner_named_agent_type,
             requester_name=requester_name,
             requester_id=requester_id,
             root_task_id=root_task_id,

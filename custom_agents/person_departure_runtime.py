@@ -245,6 +245,11 @@ async def _settle_person_leased(
     person = await asyncio.to_thread(deps.people.person, person_id)
     outcome = PersonWorkOutcomeV1(standing=person.standing)
     if person.standing is PersonStanding.ACTIVE:
+        await asyncio.to_thread(
+            deps.departures.clear_departure_snapshot_mark,
+            deps.team_id,
+            person_id,
+        )
         await _restore_held_records_with_deps(deps, person_id, outcome)
         return outcome
     if person.standing not in _STANDING_WORDS:
@@ -267,11 +272,13 @@ async def _settle_person_leased(
     data_problems = await deps.delete_person_team_data(person_id, command_id)
     outcome.problems.extend(data_problems)
 
-    # Immediately wipe frozen Layer-2 snapshots and transient working briefs for any disabled or removed person.
+    # Wipe the departed person's snapshots and working briefs, and clear team snapshots once per standing change.
     await asyncio.to_thread(
         deps.departures.clear_departed_person_snapshots_and_briefs,
         deps.team_id,
         person_id,
+        standing=person.standing.value,
+        at=deps.clock(),
     )
 
     if person.standing is PersonStanding.REMOVED:
@@ -866,6 +873,11 @@ async def settle_departed_people_with_deps(
             else:
                 sweep.problems.extend(f"{person_id}: {problem}" for problem in outcome.problems)
         elif person.standing is PersonStanding.ACTIVE:
+            await asyncio.to_thread(
+                deps.departures.clear_departure_snapshot_mark,
+                deps.team_id,
+                person_id,
+            )
             hold = await asyncio.to_thread(deps.departures.hold_of, deps.team_id, person_id)
             if hold is not None and hold.restored_at is not None and hold.purged_at is None:
                 try:

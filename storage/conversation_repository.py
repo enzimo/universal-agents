@@ -20,6 +20,7 @@ from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
 from id_generation import new_id
 from topic_tags import TOPIC_TAG_MAX, normalize_topic_tag, normalize_topic_tags
+from storage.delegated_task_repository import OPEN_DELEGATED_STATUSES
 from storage.operation_outcomes import (
     CommandOutcome, StoredOutcome, ensure_outcome_table, stored_outcome, save_refusal, purge_expired,
 )
@@ -267,6 +268,7 @@ class ConversationRepository(Protocol):
         root_task_id: str,
         subject_preview: Optional[str] = None,
         owner_canonical_user_id: Optional[str] = None,
+        owner_named_agent_type: Optional[str] = None,
     ) -> dict[str, Any]: ...
 
     def get_thread(self, conversation_id: str) -> Optional[dict[str, Any]]: ...
@@ -755,6 +757,7 @@ class _RelationalConversationRepository:
                     owner_canonical_user_id TEXT,
                     owner_agent_id TEXT,
                     owner_agent_name TEXT,
+                    owner_named_agent_type TEXT,
                     requester_name TEXT,
                     requester_id TEXT,
                     root_task_id TEXT,
@@ -777,6 +780,7 @@ class _RelationalConversationRepository:
             )
             ensure_column(conn, "conversation_threads", "team_id", "TEXT", logger=self._logger)
             ensure_column(conn, "conversation_threads", "owner_canonical_user_id", "TEXT", logger=self._logger)
+            ensure_column(conn, "conversation_threads", "owner_named_agent_type", "TEXT", logger=self._logger)
             ensure_column(conn, "conversation_threads", "summary_trim_warned_at", "TEXT", logger=self._logger)
             conn.execute(
                 f"""
@@ -1137,6 +1141,7 @@ class _RelationalConversationRepository:
         root_task_id: str,
         subject_preview: Optional[str] = None,
         owner_canonical_user_id: Optional[str] = None,
+        owner_named_agent_type: Optional[str] = None,
     ) -> dict[str, Any]:
         resolved_conversation_id = conversation_id or new_id("conversation_id")
         existing = self.get_thread(resolved_conversation_id)
@@ -1150,12 +1155,13 @@ class _RelationalConversationRepository:
                 f"""
                 INSERT INTO conversation_threads (
                     conversation_id, team_id, owner_canonical_user_id, owner_agent_id, owner_agent_name,
+                    owner_named_agent_type,
                     requester_name, requester_id, root_task_id, latest_task_id,
                     status, subject_preview, created_at, updated_at,
                     synopsis_json, synopsis_markdown, summarized_through_turn_index,
                     last_token_estimate, last_compacted_at, compaction_version,
                     compactor_type, compaction_state_json
-                ) VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind})
+                ) VALUES ({", ".join([self._dialect.bind] * 22)})
                 """,
                 (
                     resolved_conversation_id,
@@ -1163,6 +1169,7 @@ class _RelationalConversationRepository:
                     owner_canonical_user_id,
                     owner_agent_id,
                     owner_agent_name,
+                    owner_named_agent_type,
                     requester_name,
                     requester_id,
                     root_task_id,
@@ -1189,6 +1196,7 @@ class _RelationalConversationRepository:
             row = conn.execute(
                 f"""
                 SELECT conversation_id, team_id, owner_agent_id, owner_agent_name,
+                       owner_named_agent_type,
                        requester_name, requester_id, root_task_id, latest_task_id,
                        status, subject_preview, created_at, updated_at,
                        synopsis_json, synopsis_markdown, summarized_through_turn_index,
@@ -1219,6 +1227,7 @@ class _RelationalConversationRepository:
             "owner_canonical_user_id": row["owner_canonical_user_id"],
             "owner_agent_id": row["owner_agent_id"],
             "owner_agent_name": row["owner_agent_name"],
+            "owner_named_agent_type": row["owner_named_agent_type"],
             "requester_name": row["requester_name"],
             "requester_id": row["requester_id"],
             "root_task_id": row["root_task_id"],
@@ -1559,10 +1568,27 @@ class _RelationalConversationRepository:
                         updated_at = {self._dialect.bind},
                         status = {self._dialect.bind},
                         root_task_id = COALESCE(root_task_id, {self._dialect.bind}),
-                        owner_canonical_user_id = COALESCE(owner_canonical_user_id, {self._dialect.bind})
+                        owner_canonical_user_id = COALESCE(owner_canonical_user_id, {self._dialect.bind}),
+                        owner_named_agent_type = COALESCE(
+                            owner_named_agent_type,
+                            CASE
+                                WHEN owner_agent_id IS NULL OR owner_agent_id = {self._dialect.bind}
+                                THEN {self._dialect.bind}
+                                ELSE NULL
+                            END
+                        )
                     WHERE conversation_id = {self._dialect.bind}
                     """,
-                    (task_id, now_ts, task_status, task_id, resolved_owner, conversation_id),
+                    (
+                        task_id,
+                        now_ts,
+                        task_status,
+                        task_id,
+                        resolved_owner,
+                        owner_agent_id,
+                        owner_named_agent_type,
+                        conversation_id,
+                    ),
                 )
             conn.commit()
         return self.get_turn_by_task_id(task_id) or {}
@@ -3473,6 +3499,8 @@ class _RelationalConversationRepository:
                 f"SELECT conversation_id FROM conversation_context_epochs WHERE context_epoch_id = {bind}",
                 (context_epoch_id,),
             ).fetchone()
+            if existing is not None and existing[0]:
+                self._lock_conversation_thread_in_tx(conn, str(existing[0]))
             conn.execute(
                 f"""
                 UPDATE conversation_context_epochs
@@ -3749,18 +3777,22 @@ class _RelationalConversationRepository:
                         )
                     deleted += int(getattr(cur, "rowcount", 0) or 0)
                 elif table_exists(conn, self._dialect, "active_task_runtime_records"):
-                    delegated_guard = (
-                        """
+                    open_statuses = tuple(sorted(OPEN_DELEGATED_STATUSES))
+                    has_delegated = table_exists(conn, self._dialect, "delegated_tasks")
+                    if has_delegated:
+                        open_status_marks = ", ".join(bind for _ in open_statuses)
+                        delegated_guard = f"""
                           AND NOT EXISTS (
                               SELECT 1 FROM delegated_tasks d
-                              WHERE (d.child_task_id = task_working_briefs.task_id
-                                     OR d.parent_task_id = task_working_briefs.root_task_id)
-                                AND COALESCE(d.status, '') NOT IN ('completed', 'failed', 'cancelled')
+                              WHERE (d.task_id = task_working_briefs.task_id
+                                     OR d.root_task_id = task_working_briefs.root_task_id)
+                                AND d.status IN ({open_status_marks})
                           )
                         """
-                        if table_exists(conn, self._dialect, "delegated_tasks")
-                        else ""
-                    )
+                        query_params: tuple[Any, ...] = (older_than_iso, *open_statuses)
+                    else:
+                        delegated_guard = ""
+                        query_params = (older_than_iso,)
                     cur = conn.execute(
                         f"""
                         DELETE FROM task_working_briefs
@@ -3768,12 +3800,13 @@ class _RelationalConversationRepository:
                           AND {unfinished_guard}
                           AND NOT EXISTS (
                               SELECT 1 FROM active_task_runtime_records r
-                              WHERE r.task_id = task_working_briefs.task_id
-                                 OR r.task_id = task_working_briefs.root_task_id
+                              WHERE r.section = 'tasks'
+                                AND (r.record_id = task_working_briefs.task_id
+                                     OR r.record_id = task_working_briefs.root_task_id)
                           )
                           {delegated_guard}
                         """,
-                        (older_than_iso,),
+                        query_params,
                     )
                     deleted += int(getattr(cur, "rowcount", 0) or 0)
         return deleted
@@ -4012,6 +4045,32 @@ def clear_stored_layer2_snapshots_in_tx(
         return 0
     now_ts = utc_now_iso()
     bind = dialect.bind
+    if dialect == POSTGRES and table_exists(conn, dialect, "conversation_threads"):
+        # Lock every matching conversation_threads row in deterministic conversation_id order
+        # first so concurrent commit_context_epoch transactions finish before our UPDATE takes
+        # its READ COMMITTED snapshot and wipes any newly inserted active epoch row.
+        thread_where: list[str] = []
+        thread_params: list[Any] = []
+        if conversation_id:
+            thread_where.append(f"conversation_id = {bind}")
+            thread_params.append(conversation_id)
+        if team_id:
+            thread_where.append(f"team_id = {bind}")
+            thread_params.append(team_id)
+        if owner_canonical_user_id:
+            thread_where.append(
+                f"(owner_canonical_user_id = {bind} OR conversation_id IN ("
+                f"SELECT DISTINCT conversation_id FROM conversation_context_epochs "
+                f"WHERE owner_canonical_user_id = {bind}))"
+            )
+            thread_params.extend([owner_canonical_user_id, owner_canonical_user_id])
+        if thread_where:
+            conn.execute(
+                f"SELECT conversation_id FROM conversation_threads "
+                f"WHERE {' AND '.join(thread_where)} "
+                f"ORDER BY conversation_id ASC FOR UPDATE",
+                tuple(thread_params),
+            ).fetchall()
     where_clauses: list[str] = []
     params: list[Any] = []
     if conversation_id:

@@ -237,6 +237,13 @@ class PersonDepartureRepository(DualBackendStore):
                 problems_json TEXT NOT NULL,
                 skipped_reason TEXT
             )""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS person_departure_snapshot_marks (
+                team_id TEXT NOT NULL,
+                person_id TEXT NOT NULL,
+                standing TEXT NOT NULL,
+                cleared_at TEXT NOT NULL,
+                PRIMARY KEY (team_id, person_id)
+            )""")
             conn.commit()
 
     # -- the hold record ---------------------------------------------------------------
@@ -514,9 +521,71 @@ class PersonDepartureRepository(DualBackendStore):
             conn.commit()
         return len(job_ids)
 
-    def clear_departed_person_snapshots_and_briefs(self, team_id: str, person_id: str) -> tuple[int, int]:
-        """Wipe stored Layer-2 snapshots for the team and person and delete the person's working briefs."""
+    def _mark_and_clear_team_snapshots_once_in_tx(
+        self,
+        conn: Any,
+        team_id: str,
+        person_id: str,
+        *,
+        standing: str,
+        at: datetime,
+    ) -> int:
+        """Clear team-wide Layer-2 snapshots at most once per (team_id, person_id, standing)."""
 
+        if not team_id:
+            return 0
+        p = self.dialect.bind
+        resolved_standing = str(standing or "departed").strip() or "departed"
+        existing = conn.execute(
+            f"SELECT standing FROM person_departure_snapshot_marks WHERE team_id = {p} AND person_id = {p}",
+            (team_id, person_id),
+        ).fetchone()
+        if existing is not None and str(existing[0] or "") == resolved_standing:
+            return 0
+        cleared = clear_stored_layer2_snapshots_in_tx(
+            conn,
+            self.dialect,
+            team_id=team_id,
+            reason="person_departure",
+        )
+        conn.execute(
+            f"""
+            INSERT INTO person_departure_snapshot_marks (team_id, person_id, standing, cleared_at)
+            VALUES ({p}, {p}, {p}, {p})
+            ON CONFLICT (team_id, person_id) DO UPDATE SET
+                standing = EXCLUDED.standing,
+                cleared_at = EXCLUDED.cleared_at
+            """,
+            (team_id, person_id, resolved_standing, _utc(at)),
+        )
+        return cleared
+
+    def clear_departure_snapshot_mark(self, team_id: str, person_id: str) -> bool:
+        """Remove a person's departure snapshot mark when they return to active standing."""
+
+        if not team_id or not person_id:
+            return False
+        p = self.dialect.bind
+        with self._connect() as conn:
+            conn.begin_write()
+            cur = conn.execute(
+                f"DELETE FROM person_departure_snapshot_marks WHERE team_id = {p} AND person_id = {p}",
+                (team_id, person_id),
+            )
+            conn.commit()
+            return bool(cur.rowcount)
+
+    def clear_departed_person_snapshots_and_briefs(
+        self,
+        team_id: str,
+        person_id: str,
+        *,
+        standing: str = "departed",
+        at: datetime | None = None,
+    ) -> tuple[int, int]:
+        """Wipe the departed person's own snapshots/briefs and clear team snapshots once per standing change."""
+
+        moment = at or datetime.now(timezone.utc)
         with self._connect() as conn:
             conn.begin_write()
             cleared = clear_stored_layer2_snapshots_in_tx(
@@ -525,13 +594,13 @@ class PersonDepartureRepository(DualBackendStore):
                 owner_canonical_user_id=person_id,
                 reason="person_departure",
             )
-            if team_id:
-                cleared += clear_stored_layer2_snapshots_in_tx(
-                    conn,
-                    self.dialect,
-                    team_id=team_id,
-                    reason="person_departure",
-                )
+            cleared += self._mark_and_clear_team_snapshots_once_in_tx(
+                conn,
+                team_id,
+                person_id,
+                standing=standing,
+                at=moment,
+            )
             briefs_deleted = delete_working_briefs_for_owner_in_tx(
                 conn,
                 self.dialect,
@@ -547,21 +616,22 @@ class PersonDepartureRepository(DualBackendStore):
         moved = 0
         with self._connect() as conn:
             conn.begin_write()
-            # Clear frozen Layer-2 snapshot payloads before holding so held rows never retain
-            # team facts that could later be deleted during the hold, and restored threads rebake cleanly.
+            # Clear the departing person's frozen Layer-2 snapshot payloads before holding so held rows
+            # never retain team facts that could later be deleted, and clear team snapshots at most once
+            # for this removal if clear_departed_person_snapshots_and_briefs has not already done so.
             clear_stored_layer2_snapshots_in_tx(
                 conn,
                 self.dialect,
                 owner_canonical_user_id=person_id,
                 reason="person_departure_hold",
             )
-            if team_id:
-                clear_stored_layer2_snapshots_in_tx(
-                    conn,
-                    self.dialect,
-                    team_id=team_id,
-                    reason="person_departure",
-                )
+            self._mark_and_clear_team_snapshots_once_in_tx(
+                conn,
+                team_id,
+                person_id,
+                standing="removed",
+                at=at,
+            )
             position = self._next_position(conn, team_id, person_id)
             for record_set in self._held_record_sets(conn, person_id):
                 if not self._table_exists(conn, record_set.table):
@@ -644,6 +714,10 @@ class PersonDepartureRepository(DualBackendStore):
                     f"DELETE FROM person_held_rows WHERE held_row_id={p}",
                     (held_row_id,),
                 )
+            conn.execute(
+                f"DELETE FROM person_departure_snapshot_marks WHERE team_id = {p} AND person_id = {p}",
+                (team_id, person_id),
+            )
             conn.commit()
         return restored
 
