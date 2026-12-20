@@ -1562,6 +1562,8 @@ class UniversalAgent(BaseModel):
             workspace_dir=self.workspace_dir or ".",
             instance_root=self.instance_root,
             is_team_lead=self.is_team_lead,
+            named_agent_type=self.named_agent_type,
+            team_id=self.team_id,
             instance_config_path=self.instance_config_path,
             memory_plugin_manager=memory_plugin_manager,
             saved_outputs=SavedOutputRetention.for_agent(self),

@@ -241,7 +241,7 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     "custom_agents.context_engine.default": "DP2t",
     "custom_agents.context_engine.layer2_snapshot": "DP2t",
     "custom_agents.context_engine.plugins": "DP2t",
-    "custom_agents.context_engine.thread_renderer": "DP2t",
+    "custom_agents.context_engine.native_history": "DP2t",
     "custom_agents.context_engine.topic_state": "DP2t",
     "custom_agents.context_recovery": "DP2t",
     "custom_agents.contract_drain": "DP3",

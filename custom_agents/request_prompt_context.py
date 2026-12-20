@@ -188,7 +188,7 @@ def build_request_conversation_context(
     elif conversation_id:
         lines.append("- This request is the first top-level turn currently recorded for this thread.")
         lines.append(
-            "- No earlier turns from this thread should be assumed unless an explicit Conversation Thread Context block is present below."
+            "- No earlier turns from this thread should be assumed unless prior conversation messages are present in the history."
         )
         lines.append(
             "- Treat pinned memory, archived tasks, and summaries of older interactions as cross-thread or cross-session context unless the current conversation context explicitly links them to this conversation_id."

@@ -2788,7 +2788,6 @@ FROZEN_SILENT_BROAD_EXCEPTS_BY_FILE: dict[str, int] = {
     "custom_agents/agent_host.py": 8,
     "custom_agents/change_review_runtime.py": 1,
     "custom_agents/context_debug_dump.py": 4,
-    "custom_agents/context_engine/default.py": 1,
     "custom_agents/lead_steering_context.py": 5,
     "custom_agents/model_failover_runtime.py": 1,
     "custom_agents/openai_codex_auth.py": 1,

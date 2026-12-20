@@ -65,6 +65,7 @@ from custom_agents.context_cache_diagnostics import (
     PROMPT_CACHE_TURN_CONTEXT_KEY,
     compute_cache_cost_telemetry,
     count_offloaded_tool_events,
+    is_prompt_cache_middleware_registered,
     summarize_prompt_cache_checks,
     update_context_manifest_offloaded,
 )
@@ -612,18 +613,13 @@ def _attachment_debug_summary(
     return summary
 
 
-def _strands_prompt_input_summary(value: str | list[ContentBlock]) -> dict[str, Any]:
-    if isinstance(value, str):
-        return {
-            "input_type": "text",
-            "text_chars": len(value),
-            "block_count": 0,
-            "image_block_count": 0,
-        }
+def _summarize_content_blocks(
+    blocks_input: list[Any],
+) -> tuple[int, int, list[dict[str, Any]]]:
     image_block_count = 0
     text_chars = 0
     blocks: list[dict[str, Any]] = []
-    for index, block in enumerate(value):
+    for index, block in enumerate(blocks_input):
         if not isinstance(block, dict):
             blocks.append({"index": index, "type": type(block).__name__})
             continue
@@ -662,6 +658,53 @@ def _strands_prompt_input_summary(value: str | list[ContentBlock]) -> dict[str, 
                 "keys": sorted(str(key) for key in block),
             }
         )
+    return text_chars, image_block_count, blocks
+
+
+def _strands_prompt_input_summary(
+    value: str | list[ContentBlock] | list[dict[str, Any]],
+) -> dict[str, Any]:
+    if isinstance(value, str):
+        return {
+            "input_type": "text",
+            "text_chars": len(value),
+            "block_count": 0,
+            "image_block_count": 0,
+        }
+    if value and all(
+        isinstance(item, dict) and "role" in item and "content" in item
+        for item in value
+    ):
+        total_text_chars = 0
+        total_image_blocks = 0
+        total_blocks = 0
+        messages_summary: list[dict[str, Any]] = []
+        for index, message in enumerate(value):
+            content = message.get("content")
+            content_list = content if isinstance(content, list) else []
+            msg_chars, msg_images, msg_blocks = _summarize_content_blocks(content_list)
+            total_text_chars += msg_chars
+            total_image_blocks += msg_images
+            total_blocks += len(content_list)
+            messages_summary.append(
+                {
+                    "index": index,
+                    "role": str(message.get("role") or ""),
+                    "block_count": len(content_list),
+                    "text_chars": msg_chars,
+                    "image_block_count": msg_images,
+                    "blocks": msg_blocks,
+                }
+            )
+        return {
+            "input_type": "messages",
+            "message_count": len(value),
+            "text_chars": total_text_chars,
+            "block_count": total_blocks,
+            "image_block_count": total_image_blocks,
+            "messages": messages_summary,
+        }
+    text_chars, image_block_count, blocks = _summarize_content_blocks(value)
     return {
         "input_type": "content_blocks",
         "text_chars": text_chars,
@@ -949,10 +992,12 @@ class LLMTurnExecutor:
         prompt = f"{assembly.prompt}\n\n{suffix}" if assembly.prompt else suffix
         stable_prompt = str(getattr(assembly, "stable_prompt", "") or "")
         existing_dynamic = str(getattr(assembly, "dynamic_prompt", "") or "")
-        if stable_prompt:
+        has_native_layers = bool(
+            getattr(assembly, "history_messages", None)
+            or getattr(assembly, "current_user_block", "")
+        )
+        if stable_prompt or existing_dynamic or has_native_layers:
             dynamic_prompt = f"{existing_dynamic}\n\n{suffix}" if existing_dynamic else suffix
-        elif existing_dynamic:
-            dynamic_prompt = f"{existing_dynamic}\n\n{suffix}"
         else:
             dynamic_prompt = prompt
         estimator = getattr(self.context(), "estimate_tokens", None)
@@ -1157,14 +1202,17 @@ class LLMTurnExecutor:
         *,
         direct_images: tuple[list[ContentBlock], list[dict[str, Any]]],
         assembly: AssembledContext | None = None,
-    ) -> str | list[ContentBlock]:
-        """The model input for one attempt: stable block, dynamic block, then image blocks.
+        layer2_in_system: bool = False,
+    ) -> str | list[ContentBlock] | list[dict[str, Any]]:
+        """Build the Strands model input for one attempt.
 
-        When the assembled context separates a non-empty stable tier (team/person
-        context and stable memory) from a non-empty dynamic tier (thread history,
-        live digests, and current request), emit them as two text blocks so
-        cache-point providers can cache the stable prefix across turns while
-        leaving dynamic trailing blocks uncached.
+        When native conversation history or a canonical current-turn user block
+        is assembled, emits native alternating ``(user, assistant)`` messages
+        with the canonical user turn text as Block 0 of the final user message
+        and per-turn dynamic context and images as trailing blocks. When the
+        InvokeModelStage middleware is active (``layer2_in_system=True``), the
+        frozen Layer-2 stable prefix is delivered in ``system_prompt`` rather
+        than repeated inside the user message.
 
         ``direct_images`` are this attempt's (``_direct_images_for_attempt``):
         none when the current model takes no images, so building the input
@@ -1208,38 +1256,120 @@ class LLMTurnExecutor:
             )
         stable_prompt = str(getattr(assembly, "stable_prompt", "") or "")
         dynamic_prompt = str(getattr(assembly, "dynamic_prompt", "") or "")
+        history_messages = list(getattr(assembly, "history_messages", None) or [])
+        current_user_block = str(getattr(assembly, "current_user_block", "") or "")
+        deliver_layer2_in_system = bool(
+            layer2_in_system
+            and stable_prompt
+            and (dynamic_prompt or current_user_block or image_blocks)
+        )
+        multimodal_note = (
+            (
+                "\n\nRuntime multimodal input: "
+                + f"{included_count} image attachment(s) are included as native image content blocks after this text. "
+                + "Use those image blocks directly when answering questions about the attached image(s). "
+                + "Use inspect_user_attachment only when you need attachment metadata, text extraction, or fallback inspection."
+            )
+            if image_blocks
+            else ""
+        )
+
+        # Native alternating (user, assistant) message history path.
+        if history_messages or (current_user_block and layer2_in_system):
+            user_blocks: list[ContentBlock] = []
+            if stable_prompt and not deliver_layer2_in_system:
+                user_blocks.append({"text": stable_prompt})
+            if current_user_block:
+                user_blocks.append({"text": current_user_block})
+            trailing_text = (
+                f"{dynamic_prompt}{multimodal_note}"
+                if (dynamic_prompt or multimodal_note)
+                else ""
+            )
+            if trailing_text:
+                user_blocks.append({"text": trailing_text})
+            user_blocks.extend(image_blocks)
+            if not user_blocks:
+                user_blocks.append({"text": full_prompt})
+            return [*history_messages, {"role": "user", "content": user_blocks}]
+
+        # Non-conversation / subtask turn with Layer 2 delivered in system_prompt.
+        if deliver_layer2_in_system:
+            trailing_text = (
+                f"{dynamic_prompt}{multimodal_note}"
+                if (dynamic_prompt or multimodal_note)
+                else ""
+            )
+            if not image_blocks:
+                return trailing_text or full_prompt
+            blocks: list[ContentBlock] = []
+            if trailing_text:
+                blocks.append({"text": trailing_text})
+            blocks.extend(image_blocks)
+            return blocks
+
+        # Fallback when InvokeModelStage middleware is not registered (e.g. stub model tests).
+        tail_prompt = (
+            f"{current_user_block}\n\n{dynamic_prompt}"
+            if (current_user_block and dynamic_prompt)
+            else (current_user_block or dynamic_prompt)
+        )
         split_prompt = bool(
             stable_prompt
-            and dynamic_prompt
-            and f"{stable_prompt}\n\n{dynamic_prompt}" == full_prompt
+            and tail_prompt
+            and f"{stable_prompt}\n\n{tail_prompt}" == full_prompt
         )
         if not image_blocks:
             if split_prompt:
-                return [{"text": stable_prompt}, {"text": dynamic_prompt}]
+                return [{"text": stable_prompt}, {"text": tail_prompt}]
             return full_prompt
-        multimodal_note = (
-            "\n\nRuntime multimodal input: "
-            + f"{included_count} image attachment(s) are included as native image content blocks after this text. "
-            + "Use those image blocks directly when answering questions about the attached image(s). "
-            + "Use inspect_user_attachment only when you need attachment metadata, text extraction, or fallback inspection."
-        )
         if split_prompt:
-            return [
+            split_blocks: list[ContentBlock] = [
                 {"text": stable_prompt},
-                {"text": dynamic_prompt + multimodal_note},
+                {"text": tail_prompt + multimodal_note},
                 *image_blocks,
             ]
-        return [{"text": full_prompt + multimodal_note}, *image_blocks]
+            return split_blocks
+        fallback_blocks: list[ContentBlock] = [
+            {"text": full_prompt + multimodal_note},
+            *image_blocks,
+        ]
+        return fallback_blocks
 
     @staticmethod
     def _dynamic_trailing_blocks_for_prompt_input(
-        strands_prompt_input: str | list[ContentBlock],
+        strands_prompt_input: str | list[ContentBlock] | list[dict[str, Any]],
         assembly: AssembledContext | None,
+        *,
+        layer2_in_system: bool = False,
     ) -> int:
+        if not isinstance(strands_prompt_input, list) or not strands_prompt_input:
+            return 0
+        last_item = strands_prompt_input[-1]
+        if (
+            isinstance(last_item, dict)
+            and "role" in last_item
+            and "content" in last_item
+        ):
+            if last_item.get("role") != "user":
+                return 0
+            content = last_item.get("content")
+            if not isinstance(content, list) or len(content) < 2:
+                return 0
+            current_user_block = str(getattr(assembly, "current_user_block", "") or "")
+            stable_prompt = str(getattr(assembly, "stable_prompt", "") or "")
+            expected_first = (
+                current_user_block
+                if (layer2_in_system and current_user_block)
+                else (stable_prompt or current_user_block)
+            )
+            if expected_first and content[0] == {"text": expected_first}:
+                return len(content) - 1
+            return 0
+
         stable_prompt = str(getattr(assembly, "stable_prompt", "") or "")
         if (
             stable_prompt
-            and isinstance(strands_prompt_input, list)
             and len(strands_prompt_input) >= 2
             and strands_prompt_input[0] == {"text": stable_prompt}
         ):
@@ -1251,7 +1381,7 @@ class LLMTurnExecutor:
         *,
         request: ContextAssemblyRequest,
         assembly: AssembledContext,
-        strands_prompt_input: str | list[ContentBlock],
+        strands_prompt_input: str | list[ContentBlock] | list[dict[str, Any]],
         attempt: int,
     ) -> None:
         plugin = self.debug_dump()
@@ -3031,17 +3161,33 @@ class LLMTurnExecutor:
             turn.invocation_started = time.monotonic()
             while True:
                 try:
+                    model = self._require_model()
+                    layer2_in_system = is_prompt_cache_middleware_registered(model)
+                    direct_images = await self._direct_images_for_attempt(turn)
+                    stable_prompt = str(getattr(turn.assembly, "stable_prompt", "") or "")
+                    dynamic_prompt = str(getattr(turn.assembly, "dynamic_prompt", "") or "")
+                    current_user_block = str(
+                        getattr(turn.assembly, "current_user_block", "") or ""
+                    )
+                    deliver_layer2_in_system = bool(
+                        layer2_in_system
+                        and stable_prompt
+                        and (dynamic_prompt or current_user_block or direct_images[0])
+                    )
                     strands_prompt_input = self._build_strands_prompt_input(
                         turn.full_prompt,
                         turn.prompt_content,
-                        direct_images=await self._direct_images_for_attempt(turn),
+                        direct_images=direct_images,
                         assembly=turn.assembly,
+                        layer2_in_system=layer2_in_system,
                     )
                     invocation_state = turn.invoke_kwargs.get("invocation_state")
                     if isinstance(invocation_state, dict):
                         invocation_state[PROMPT_CACHE_DYNAMIC_TRAILING_BLOCKS_KEY] = (
                             self._dynamic_trailing_blocks_for_prompt_input(
-                                strands_prompt_input, turn.assembly
+                                strands_prompt_input,
+                                turn.assembly,
+                                layer2_in_system=layer2_in_system,
                             )
                         )
                         telemetry_ctx = getattr(turn, "telemetry_context", None)
@@ -3075,8 +3221,15 @@ class LLMTurnExecutor:
                             "model_id": self.settings.model_id,
                             "litellm_api_mode": self.settings.litellm_api_mode,
                             "reasoning_effort": self.settings.reasoning_effort,
-                            "stable_prompt": getattr(turn.assembly, "stable_prompt", "")
-                            or "",
+                            "stable_prompt": stable_prompt,
+                            "stable_first_block": (
+                                current_user_block
+                                if (layer2_in_system and current_user_block)
+                                else (stable_prompt or current_user_block)
+                            ),
+                            "layer2_system_block": (
+                                stable_prompt if deliver_layer2_in_system else ""
+                            ),
                         }
                     prompt_input_summary = _strands_prompt_input_summary(
                         strands_prompt_input
@@ -3093,7 +3246,6 @@ class LLMTurnExecutor:
                         strands_prompt_input=strands_prompt_input,
                         attempt=turn.strands_invocation_attempt,
                     )
-                    model = self._require_model()
                     tool_stop = self._require_tool_stop(turn)
                     call_turn_id = (
                         turn.telemetry_turn_id

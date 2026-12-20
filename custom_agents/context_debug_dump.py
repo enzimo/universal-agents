@@ -764,15 +764,11 @@ class ContextDebugDumpWriter:
             for child in value:
                 self._strip_tool_results(child)
 
-    def _summarize_strands_prompt_input(self, value: Any) -> dict[str, Any]:
-        if isinstance(value, str):
-            return {"input_type": "text", "text_chars": len(value), "image_block_count": 0}
-        if not isinstance(value, list):
-            return {"input_type": type(value).__name__, "image_block_count": 0}
+    def _summarize_content_blocks(self, blocks: list[Any]) -> tuple[int, int, list[dict[str, Any]]]:
         block_summaries: list[dict[str, Any]] = []
         image_count = 0
         text_chars = 0
-        for index, block in enumerate(value):
+        for index, block in enumerate(blocks):
             if not isinstance(block, dict):
                 block_summaries.append({"index": index, "type": type(block).__name__})
                 continue
@@ -797,6 +793,47 @@ class ContextDebugDumpWriter:
                 )
                 continue
             block_summaries.append({"index": index, "type": "unknown", "keys": sorted(str(key) for key in block)})
+        return text_chars, image_count, block_summaries
+
+    def _summarize_strands_prompt_input(self, value: Any) -> dict[str, Any]:
+        if isinstance(value, str):
+            return {"input_type": "text", "text_chars": len(value), "image_block_count": 0}
+        if not isinstance(value, list):
+            return {"input_type": type(value).__name__, "image_block_count": 0}
+        if value and all(
+            isinstance(item, dict) and "role" in item and "content" in item
+            for item in value
+        ):
+            total_text_chars = 0
+            total_images = 0
+            total_blocks = 0
+            message_summaries: list[dict[str, Any]] = []
+            for index, message in enumerate(value):
+                content = message.get("content")
+                content_list = content if isinstance(content, list) else []
+                msg_chars, msg_images, msg_blocks = self._summarize_content_blocks(content_list)
+                total_text_chars += msg_chars
+                total_images += msg_images
+                total_blocks += len(content_list)
+                message_summaries.append(
+                    {
+                        "index": index,
+                        "role": str(message.get("role") or ""),
+                        "block_count": len(content_list),
+                        "text_chars": msg_chars,
+                        "image_block_count": msg_images,
+                        "blocks": msg_blocks,
+                    }
+                )
+            return {
+                "input_type": "messages",
+                "message_count": len(value),
+                "block_count": total_blocks,
+                "image_block_count": total_images,
+                "text_chars": total_text_chars,
+                "messages": message_summaries,
+            }
+        text_chars, image_count, block_summaries = self._summarize_content_blocks(value)
         return {
             "input_type": "content_blocks",
             "block_count": len(value),

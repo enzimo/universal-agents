@@ -202,12 +202,8 @@ def test_default_context_engine_assembles_prompt_sections_with_budgeted_thread_a
 
     prompt = assembly.prompt
     assert prompt.index("Workspace Turn Context:") < prompt.index("Team Routing Context:")
-    assert prompt.index("Team Routing Context:") < prompt.index(
-        "Conversation Thread Context:"
-    )
-    assert prompt.index("Conversation Thread Context:") < prompt.index(
-        "## Execution Digest"
-    )
+    assert prompt.index("Team Routing Context:") < prompt.index("[Turn task_id=prior_task_1]")
+    assert prompt.index("[Turn task_id=prior_task_1]") < prompt.index("## Execution Digest")
     assert prompt.index("## Execution Digest") < prompt.index("Task History:")
     assert prompt.index("Task History:") < prompt.index("Request Time Context:")
     assert prompt.index("Request Time Context:") < prompt.index(
@@ -219,21 +215,24 @@ def test_default_context_engine_assembles_prompt_sections_with_budgeted_thread_a
     assert prompt.index("Incoming Message Envelope:") < prompt.index("Current Request:")
     assert assembly.stable_prompt
     assert assembly.dynamic_prompt
-    assert assembly.prompt == f"{assembly.stable_prompt}\n\n{assembly.dynamic_prompt}"
+    assert assembly.current_user_block
+    assert "Conversation Thread Context:" not in prompt
+    assert [msg["role"] for msg in assembly.history_messages] == ["user", "assistant"]
+    assert "Earlier ask" in assembly.history_messages[0]["content"][0]["text"]
+    assert "Earlier answer" in assembly.history_messages[1]["content"][0]["text"]
     assert "Team Routing Context:" in assembly.stable_prompt
     assert "Request Time Context:" not in assembly.stable_prompt
     assert "Request Time Context:" in assembly.dynamic_prompt
     assert prompt.count("## Execution Digest") == 1
-    assert "### Turn 1 [full] task_id=prior_task_1" in prompt
     assert "Earlier ask" in prompt
     assert "Earlier answer" in prompt
     assert "Earlier ask was answered." not in prompt
     assert "Turn summary:" not in prompt
     assert "Incoming Message Envelope:" in prompt
     assert not prompt.endswith(message_json)
-    assert prompt.rstrip().endswith(
-        "Current Request:\n<<<BEGIN MESSAGE CONTENT>>>\n> Use the prior turn.\n<<<END MESSAGE CONTENT>>>"
-    )
+    assert "> Use the prior turn." in assembly.current_user_block
+    # Current request body is carried in canonical Block 0 (current_user_block), not duplicated in dynamic_prompt.
+    assert "> Use the prior turn." not in assembly.dynamic_prompt
 
     sources = {item["name"]: item for item in assembly.source_lengths}
     assert sources["system_prompt"]["chars"] == len("System prompt text")
@@ -252,10 +251,10 @@ def test_default_context_engine_assembles_prompt_sections_with_budgeted_thread_a
             if section.name == "incoming_message"
         )
     )
-    assert sources["conversation_thread_context"]["pinned"] is False
+    assert sources["conversation_history"]["pinned"] is False
     assert (
-        sources["conversation_thread_context"]["source"]
-        == "BudgetedThreadContextRenderer.render"
+        sources["conversation_history"]["source"]
+        == "NativeHistoryProjector.project"
     )
     assert sources["execution_digest"]["pinned"] is True
     assert assembly.max_context_tokens == 10000
@@ -294,6 +293,7 @@ def test_default_context_engine_preserves_sanitized_inner_request_for_recovery_p
     assert "User Preferences Memory:" not in assembly.prompt
     assert "Team Memory:" not in assembly.prompt
     assert "Long-Term Memory:" not in assembly.prompt
+    assert assembly.history_messages == []
     assert "Conversation Thread Context:" not in assembly.prompt
     assert "current_recovery_conversation" not in assembly.prompt
     assert "Incoming Message Envelope:" in assembly.prompt
@@ -340,14 +340,16 @@ def test_default_context_engine_omits_old_thread_turns_when_thread_budget_is_exh
         )
     )
 
-    assert "Conversation Thread Context:" in assembly.prompt
-    assert "Context trimmed:" in assembly.prompt
+    assert assembly.history_messages
+    assert "Conversation Thread Context:" not in assembly.prompt
+    assert "[History trimmed:" in assembly.dynamic_prompt
     assert (
         'get_conversation_context_slice(conversation_id="conversation_context_1"'
-        in assembly.prompt
+        in assembly.dynamic_prompt
     )
-    assert "prior_task_8" in assembly.prompt
-    assert "prior_task_1" not in assembly.prompt
+    history_text = "\n".join(msg["content"][0]["text"] for msg in assembly.history_messages)
+    assert "prior_task_8" in history_text
+    assert "prior_task_1" not in history_text
 
 
 def test_default_context_engine_adds_model_visible_soft_budget_warning():
@@ -462,23 +464,23 @@ def test_default_context_engine_compacts_gateway_request_payload():
         )
     )
 
-    # Phase 4 Step 2 (11A.6): untrusted problem_statement is strictly fenced and never promoted into
-    # top-level Current User Context sections, and unverified meta.from_agent_name is never shown.
-    assert "Current Request:\n<<<BEGIN MESSAGE CONTENT>>>" in assembly.prompt
-    assert "> [User Profile]" in assembly.prompt
-    assert "> hello" in assembly.prompt
-    assert "<<<END MESSAGE CONTENT>>>" in assembly.prompt
+    # Untrusted problem_statement is strictly fenced in canonical Block 0 (current_user_block) and never
+    # promoted into top-level Current User Context sections; unverified meta.from_agent_name is never shown.
+    assert "<<<BEGIN USER MESSAGE>>>" in assembly.current_user_block
+    assert "> [User Profile]" in assembly.current_user_block
+    assert "> hello" in assembly.current_user_block
+    assert "<<<END USER MESSAGE>>>" in assembly.current_user_block
     assert "Current User Context:" not in assembly.prompt
     assert "- From: Taylor" not in assembly.prompt
-    assert "Name: Taylor" in assembly.prompt
-    assert "Default delivery channel: telegram" in assembly.prompt
+    assert "Name: Taylor" in assembly.current_user_block
+    assert "Default delivery channel: telegram" in assembly.current_user_block
     assert "--- Incoming Message ---" not in assembly.prompt
     assert '"problem_statement"' not in assembly.prompt
     assert all(line.strip() != "[Request]" for line in assembly.prompt.splitlines())
     assert assembly.prompt.index("Gateway Delivery Context:") < assembly.prompt.index(
         "Current Request:"
     )
-    assert assembly.prompt.rstrip().endswith("<<<END MESSAGE CONTENT>>>")
+    assert "Current Request:" in assembly.dynamic_prompt
 
 
 def _soul_layout(tmp_path) -> InstanceLayout:
@@ -898,7 +900,8 @@ def test_default_context_engine_orders_by_volatility_and_splits_stable_dynamic_b
         "Person you work for:",
         "## Core Memory",
         "## User Memory",
-        "Conversation Thread Context:",
+        "[Turn task_id=prior_task_1]",
+        "[Turn task_id=task_context_1]",
         "## Execution Digest",
         "Task History:",
         "## Earlier Turn Work",
@@ -914,13 +917,12 @@ def test_default_context_engine_orders_by_volatility_and_splits_stable_dynamic_b
         "Task Runtime Timing:",
         "Incoming Message Envelope:",
         "Current Request",
-        "<<<BEGIN MESSAGE CONTENT>>>",
         "Provider suffix line.",
     ]
     positions = [turn1.prompt.index(marker) for marker in ordered_markers]
     assert positions == sorted(positions), f"Out-of-order sections: {list(zip(ordered_markers, positions))}"
 
-    # Stable prompt holds only Layer 2; dynamic prompt holds Layer 3 + Layer 5.
+    # Stable prompt holds only Layer 2; history_messages holds Layer 3; dynamic prompt holds Layer 4 + Layer 5.
     for stable_marker in (
         "Workspace Turn Context:",
         "Team Routing Context:",
@@ -930,8 +932,9 @@ def test_default_context_engine_orders_by_volatility_and_splits_stable_dynamic_b
     ):
         assert stable_marker in turn1.stable_prompt
         assert stable_marker not in turn1.dynamic_prompt
+    assert turn1.history_messages
+    assert "Conversation Thread Context:" not in turn1.prompt
     for dynamic_marker in (
-        "Conversation Thread Context:",
         "## Related Topic Thread Hints",
         "## Knowledge pages that may help",
         "Request Time Context:",
@@ -949,7 +952,7 @@ def test_default_context_engine_orders_by_volatility_and_splits_stable_dynamic_b
     # Verified-sender and untrusted-content fencing invariants remain intact.
     assert "Verified sender: Alice (person, owner)." in turn1.dynamic_prompt
     assert "SpoofedSender" not in turn1.prompt
-    assert "> First ask." in turn1.dynamic_prompt
+    assert "> First ask." in turn1.current_user_block
 
     # Turn 2 changes every dynamic field: stable_prompt remains byte-identical.
     state["time"] = "Request Time Context:\n- 2026-12-19T10:05:00Z"
@@ -1170,9 +1173,10 @@ def test_default_context_engine_places_memory_plugins_by_declared_volatility_not
     assert "STABLE LOW PRIO" in assembly.stable_prompt
     assert "TURN HIGH PRIO" not in assembly.stable_prompt
     assert "UNDECLARED DEFAULT TURN" not in assembly.stable_prompt
-    assert assembly.prompt.index("STABLE LOW PRIO") < assembly.prompt.index("Conversation Thread Context:")
-    assert assembly.prompt.index("Conversation Thread Context:") < assembly.prompt.index("TURN HIGH PRIO")
-    assert assembly.prompt.index("Conversation Thread Context:") < assembly.prompt.index("UNDECLARED DEFAULT TURN")
+    assert assembly.history_messages
+    assert assembly.prompt.index("STABLE LOW PRIO") < assembly.prompt.index("[Turn task_id=prior_task_1]")
+    assert assembly.prompt.index("[Turn task_id=prior_task_1]") < assembly.prompt.index("TURN HIGH PRIO")
+    assert assembly.prompt.index("[Turn task_id=prior_task_1]") < assembly.prompt.index("UNDECLARED DEFAULT TURN")
     assert assembly.prompt.index("TURN HIGH PRIO") < assembly.prompt.index("UNDECLARED DEFAULT TURN")
     assert assembly.prompt.index("UNDECLARED DEFAULT TURN") < assembly.prompt.index("Request Time Context:")
 
@@ -1240,10 +1244,15 @@ def test_two_block_user_message_places_cache_point_after_stable_block_across_tur
         task1,
         direct_images=([], []),
         assembly=assembly1_suffixed,
+        layer2_in_system=True,
     )
-    trailing1 = executor._dynamic_trailing_blocks_for_prompt_input(blocks1, assembly1_suffixed)
-    assert isinstance(blocks1, list) and len(blocks1) == 2
+    trailing1 = executor._dynamic_trailing_blocks_for_prompt_input(
+        blocks1, assembly1_suffixed, layer2_in_system=True
+    )
+    assert isinstance(blocks1, list) and len(blocks1) == 3
+    assert [m["role"] for m in blocks1] == ["user", "assistant", "user"]
     assert trailing1 == 1
+    assert blocks1[-1]["content"][0] == {"text": assembly1_suffixed.current_user_block}
 
     # Turn 2 changes timestamp and request AND carries an image attachment.
     now_label["value"] = "Request Time Context:\n- 2026-12-19T10:05:00Z"
@@ -1262,14 +1271,20 @@ def test_two_block_user_message_places_cache_point_after_stable_block_across_tur
         task2,
         direct_images=([img_block], [{"status": "included"}]),
         assembly=assembly2,
+        layer2_in_system=True,
     )
-    trailing2 = executor._dynamic_trailing_blocks_for_prompt_input(blocks2, assembly2)
+    trailing2 = executor._dynamic_trailing_blocks_for_prompt_input(
+        blocks2, assembly2, layer2_in_system=True
+    )
     assert isinstance(blocks2, list) and len(blocks2) == 3
+    assert [m["role"] for m in blocks2] == ["user", "assistant", "user"]
     assert trailing2 == 2
-    assert blocks1[0] == blocks2[0] == {"text": assembly1.stable_prompt}
+    assert blocks1[:2] == blocks2[:2]
+    assert assembly1.stable_prompt == assembly2.stable_prompt
 
-    msg1 = [{"role": "user", "content": blocks1}]
-    msg2 = [{"role": "user", "content": blocks2}]
+    msg1 = blocks1
+    msg2 = blocks2
+    system_blocks = [{"text": "SYS"}, {"text": assembly1.stable_prompt}]
     cache_cfg = CacheConfig(strategy="auto", ttl="1h")
     tool_specs = [
         {
@@ -1279,14 +1294,15 @@ def test_two_block_user_message_places_cache_point_after_stable_block_across_tur
         }
     ]
 
-    # Anthropic format_request: Turn 1 and Turn 2 carry identical cached stable block and <= 4 cache points.
+    # Anthropic format_request: Turn 1 and Turn 2 keep identical system + history prefix and <= 4 cache points.
     am = AnthropicModel(model_id="claude-sonnet-4-6", max_tokens=1024, cache_config=cache_cfg)
-    ar1 = am.format_request(msg1, tool_specs=tool_specs, system_prompt="SYS", dynamic_trailing_blocks=trailing1)
-    ar2 = am.format_request(msg2, tool_specs=tool_specs, system_prompt="SYS", dynamic_trailing_blocks=trailing2)
-    assert ar1["messages"][0]["content"][0] == ar2["messages"][0]["content"][0]
-    assert ar1["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
-    assert "cache_control" not in ar1["messages"][0]["content"][1]
-    assert "cache_control" not in ar2["messages"][0]["content"][1]
+    ar1 = am.format_request(msg1, tool_specs=tool_specs, system_prompt_content=system_blocks, dynamic_trailing_blocks=trailing1)
+    ar2 = am.format_request(msg2, tool_specs=tool_specs, system_prompt_content=system_blocks, dynamic_trailing_blocks=trailing2)
+    assert ar1["system"] == ar2["system"]
+    assert ar1["messages"][:2] == ar2["messages"][:2]
+    assert ar1["messages"][-1]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert "cache_control" not in ar1["messages"][-1]["content"][1]
+    assert "cache_control" not in ar2["messages"][-1]["content"][1]
     ar1_points = (
         sum(1 for t in ar1["tools"] if "cache_control" in t)
         + sum(1 for b in ar1["system"] if "cache_control" in b)
@@ -1294,23 +1310,24 @@ def test_two_block_user_message_places_cache_point_after_stable_block_across_tur
     )
     assert ar1_points <= 4
 
-    # Bedrock format_request: Turn 1 and Turn 2 place identical stable block + cachePoint ahead of dynamic blocks.
+    # Bedrock format_request: Turn 1 and Turn 2 keep identical system + history prefix + cachePoint before dynamic blocks.
     bm = BedrockModel(model_id="us.anthropic.claude-sonnet-4-6", cache_config=cache_cfg)
     br1 = bm.format_request(
         msg1,
         tool_specs=tool_specs,
-        system_prompt_content=[{"text": "SYS"}],
+        system_prompt_content=system_blocks,
         dynamic_trailing_blocks=trailing1,
     )
     br2 = bm.format_request(
         msg2,
         tool_specs=tool_specs,
-        system_prompt_content=[{"text": "SYS"}],
+        system_prompt_content=system_blocks,
         dynamic_trailing_blocks=trailing2,
     )
-    assert br1["messages"][0]["content"][0] == br2["messages"][0]["content"][0]
-    assert br1["messages"][0]["content"][1] == {"cachePoint": {"type": "default", "ttl": "1h"}}
-    assert br2["messages"][0]["content"][1] == {"cachePoint": {"type": "default", "ttl": "1h"}}
+    assert br1["system"] == br2["system"]
+    assert br1["messages"][:2] == br2["messages"][:2]
+    assert br1["messages"][-1]["content"][1] == {"cachePoint": {"type": "default", "ttl": "1h"}}
+    assert br2["messages"][-1]["content"][1] == {"cachePoint": {"type": "default", "ttl": "1h"}}
     br1_points = (
         sum(1 for t in br1.get("toolConfig", {}).get("tools", []) if "cachePoint" in t)
         + sum(1 for b in br1.get("system", []) if "cachePoint" in b)
@@ -1318,13 +1335,164 @@ def test_two_block_user_message_places_cache_point_after_stable_block_across_tur
     )
     assert br1_points <= 4
 
-    # LiteLLM Claude route: Turn 1 and Turn 2 keep identical cached stable block.
+    # LiteLLM Claude route: Turn 1 and Turn 2 keep identical system + history prefix and cached Block 0.
     lm = LiteLLMModel(model_id="anthropic/claude-sonnet-4-6", cache_config=cache_cfg)
-    lr1 = lm.format_request(msg1, tool_specs=tool_specs, system_prompt="SYS", dynamic_trailing_blocks=trailing1)
-    lr2 = lm.format_request(msg2, tool_specs=tool_specs, system_prompt="SYS", dynamic_trailing_blocks=trailing2)
-    user1 = next(m for m in lr1["messages"] if m["role"] == "user")
-    user2 = next(m for m in lr2["messages"] if m["role"] == "user")
-    assert user1["content"][0] == user2["content"][0]
-    assert user1["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
-    assert "cache_control" not in user1["content"][1]
-    assert "cache_control" not in user2["content"][1]
+    lr1 = lm.format_request(msg1, tool_specs=tool_specs, system_prompt_content=system_blocks, dynamic_trailing_blocks=trailing1)
+    lr2 = lm.format_request(msg2, tool_specs=tool_specs, system_prompt_content=system_blocks, dynamic_trailing_blocks=trailing2)
+    users1 = [m for m in lr1["messages"] if m["role"] == "user"]
+    users2 = [m for m in lr2["messages"] if m["role"] == "user"]
+    assert users1[0] == users2[0]
+    assert users1[-1]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert "cache_control" not in users1[-1]["content"][1]
+    assert "cache_control" not in users2[-1]["content"][1]
+
+
+def test_native_history_projector_excludes_unfinished_turns_and_quantizes_omission(tmp_path: Path) -> None:
+    """Unfinished earlier turns stay out of Layer 3 and budget trimming drops in quantized steps."""
+    from custom_agents.context_engine.native_history import NativeHistoryConfig, NativeHistoryProjector
+    from custom_agents.conversation_store import ConversationStore
+
+    store = ConversationStore(
+        db_path=str(tmp_path / "conv.db"),
+        artifacts_dir=tmp_path / "artifacts",
+    )
+    conv_id = "conv_native_rules"
+    store.ensure_thread(
+        conversation_id=conv_id,
+        team_id="team_1",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        owner_named_agent_type="TeamArchitect",
+        requester_name="User",
+        requester_id="user_1",
+        root_task_id="t1",
+    )
+    for idx in range(1, 7):
+        tid = f"t{idx}"
+        store.append_turn(
+            conversation_id=conv_id,
+            task_id=tid,
+            followup_to_task_id=f"t{idx - 1}" if idx > 1 else None,
+            owner_agent_id="lead_1",
+            requester_name="User",
+            requester_id="user_1",
+            correlation_id=f"c{idx}",
+            problem_text=f"User prompt {idx} " + ("a" * 300),
+            task_status="completed" if idx != 4 else "running",
+        )
+        if idx != 4:
+            store.update_turn_completion(
+                task_id=tid,
+                task_status="completed",
+                final_answer_text=f"Assistant answer {idx} " + ("b" * 300),
+                turn_summary_text=f"Summary {idx}",
+            )
+
+    projector = NativeHistoryProjector(config=NativeHistoryConfig(trim_step_turns=4))
+    full = projector.project(store=store, conversation_id=conv_id, available_tokens=50_000)
+    # Turn 4 is still running so it must NOT appear in Layer 3 history_messages.
+    assert [m["role"] for m in full.messages] == ["user", "assistant"] * 5
+    joined_full = "\n".join(m["content"][0]["text"] for m in full.messages)
+    assert "User prompt 4" not in joined_full
+    assert len(full.unfinished_turns) == 1
+    assert "Turn 4" in full.unfinished_notice
+    assert "running" in full.unfinished_notice
+
+    # Tight budget drops turns in quantized step size (4 turns dropped, leaving the final 1 terminal turn).
+    trimmed = projector.project(store=store, conversation_id=conv_id, available_tokens=300)
+    assert trimmed.omitted_turn_count == 4
+    assert trimmed.visible_turn_count == 1
+    assert "[History trimmed: 4 older completed turn(s)" in trimmed.omitted_notice
+    assert "User prompt 6" in trimmed.messages[0]["content"][0]["text"]
+
+
+def test_default_context_engine_freezes_layer2_snapshot_and_emits_context_deltas(tmp_path: Path) -> None:
+    """DefaultContextEngine freezes Layer 2 on Turn 1 and emits bounded <context_delta> on Turn 2 additions."""
+    from storage.config import resolve_storage_settings
+    from storage.pinned_memory_changes import MemoryWriter
+    from storage.pinned_memory_repository import create_pinned_memory_repository
+    from custom_agents.conversation_store import ConversationStore
+
+    db_path = tmp_path / "layer2_live.db"
+    settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(db_path)}},
+        base_dir=str(tmp_path),
+    )
+    store = ConversationStore(
+        db_path=str(db_path),
+        artifacts_dir=tmp_path / "artifacts",
+        storage_settings=settings,
+    )
+    mem_repo = create_pinned_memory_repository(settings)
+    writer = MemoryWriter.system("team_1")
+    mem_repo.create_coremem(team_id="team_1", fact_text="Base team rule.", capacity=50, writer=writer)
+
+    conv_id = "conv_live_l2"
+    store.ensure_thread(
+        conversation_id=conv_id,
+        team_id="team_1",
+        owner_canonical_user_id="usr_1",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        owner_named_agent_type="TeamArchitect",
+        requester_name="Alice",
+        requester_id="usr_1",
+        root_task_id="task_context_1",
+    )
+
+    class _BankMemMgr:
+        def __init__(self) -> None:
+            self.pinned_memory_repository = mem_repo
+
+        def hydrate(self, _request):
+            return []
+
+        def list_active_memory_banks(self, *, team_id=None, canonical_user_id=None):
+            return (
+                mem_repo.list_coremem(team_id=team_id or "team_1"),
+                mem_repo.list_usermem(canonical_user_id=canonical_user_id) if canonical_user_id else [],
+                {"coremem": "loaded", "usermem": "loaded"},
+            )
+
+    engine = DefaultContextEngine(
+        agent_id="lead_1",
+        named_agent_type="TeamArchitect",
+        team_id="team_1",
+        logger=logging.getLogger("test.live_l2"),
+        task_manager=_TaskManager(),
+        conversation_store=store,
+        conversation_compactor=_ConversationCompactor(),
+        memory_plugin_manager=_BankMemMgr(),
+        system_prompt="System prompt text",
+        context_window_tokens=16_000,
+        reserved_output_tokens=1_000,
+        model=_CountingModel(),
+        adapters=ContextEngineAdapters(
+            build_request_time_context=lambda _m: "Request Time Context:\n- 2026-12-19T10:00:00Z",
+            build_request_conversation_context=lambda _m, _t: "",
+            build_team_routing_prompt_context=lambda: "Team Routing Context:\n- engineer",
+            verified_person_of=lambda _m: "usr_1",
+        ),
+    )
+    meta = MessageMeta(from_agent_name="Alice", conversation_id=conv_id, msg_correlation_id="c1")
+    req1 = _request(
+        incoming_content=Task(task_id="task_context_1", task_type=MessageMetaType.REQUEST, problem_statement="Turn one."),
+        incoming_header=MessageHeader(from_agent_id="gateway", agent_signature=""),
+        incoming_meta=meta,
+        incoming_message_json="{}",
+    )
+    a1 = engine.assemble(req1)
+    assert "Base team rule." in a1.stable_prompt
+    assert a1.layer2_snapshot_sha256
+    assert a1.layer2_delta_rev == 0
+    assert a1.layer2_deltas_text == ""
+
+    # Add a new coremem fact after Turn 1: Turn 2 keeps frozen Layer 2 byte-identical and emits <context_delta rev="1">.
+    mem_repo.create_coremem(team_id="team_1", fact_text="Added rule after turn 1.", capacity=50, writer=writer)
+    a2 = engine.assemble(req1)
+    assert a2.stable_prompt == a1.stable_prompt
+    assert a2.layer2_snapshot_sha256 == a1.layer2_snapshot_sha256
+    assert a2.layer2_delta_rev == 1
+    assert '<context_delta rev="1">' in a2.layer2_deltas_text
+    assert "Added rule after turn 1." in a2.dynamic_prompt
+    assert "Added rule after turn 1." not in a2.stable_prompt

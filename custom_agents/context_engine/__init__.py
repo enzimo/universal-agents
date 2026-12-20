@@ -12,10 +12,12 @@ from custom_agents.context_engine.default import (
     ContextEngineAdapters,
     DefaultContextEngine,
 )
-from custom_agents.context_engine.thread_renderer import (
-    BudgetedThreadContextRenderer,
-    BudgetedThreadContextRendererConfig,
-    RenderedThreadContext,
+from custom_agents.context_engine.native_history import (
+    NativeHistoryConfig,
+    NativeHistoryProjector,
+    ProjectedNativeHistory,
+    format_canonical_assistant_turn_text,
+    format_canonical_user_turn_text,
 )
 from custom_agents.context_engine.plugins import (
     ContextLifecycleRecorderPlugin,
@@ -31,11 +33,13 @@ __all__ = [
     "ContextEnginePlugin",
     "ContextEngineAdapters",
     "ContextSection",
-    "BudgetedThreadContextRenderer",
-    "BudgetedThreadContextRendererConfig",
     "ContextLifecycleRecorderPlugin",
     "DefaultContextEngine",
-    "RenderedThreadContext",
+    "NativeHistoryConfig",
+    "NativeHistoryProjector",
+    "ProjectedNativeHistory",
     "TurnFinalizationRequest",
     "build_context_engine_plugins",
+    "format_canonical_assistant_turn_text",
+    "format_canonical_user_turn_text",
 ]

@@ -8,9 +8,9 @@ from typing import Any
 
 from strands.models import Model
 
-from custom_agents.context_engine.thread_renderer import (
-    BudgetedThreadContextRenderer,
-    BudgetedThreadContextRendererConfig,
+from custom_agents.context_engine.native_history import (
+    NativeHistoryConfig,
+    NativeHistoryProjector,
 )
 from custom_agents.conversation_compaction.base import ConversationCompactionConfig
 from custom_agents.conversation_compaction.heuristic_compactor import (
@@ -224,14 +224,15 @@ def test_300_turn_compaction_keeps_bounded_current_synopsis_and_20_delta_epochs(
     assert "Goal turn 292" in added["goals"][0]
     assert "Goal turn 292" in latest_epoch["summary_markdown"]
 
-    # BudgetedThreadContextRenderer still renders the latest epoch cleanly.
-    rendered = BudgetedThreadContextRenderer().render(
+    # NativeHistoryProjector still projects the latest epoch cleanly.
+    projected = NativeHistoryProjector().project(
         store=store,
         conversation_id=conv_id,
         available_tokens=20_000,
     )
-    assert "Goal turn 292" in rendered.text
-    assert "Goal turn 001" not in rendered.text
+    preview = projected.render_transcript_preview()
+    assert "Goal turn 292" in preview
+    assert "Goal turn 001" not in preview
 
 
 def test_newest_wins_dedup_dict_entries_and_nonpositive_cap_guard() -> None:
@@ -337,9 +338,9 @@ def test_compaction_and_prompt_assembly_read_only_uncompacted_turns(tmp_path: Pa
     assert "Turn 51" not in prompt_context
     assert current_task_id not in prompt_context
 
-    # BudgetedThreadContextRenderer also passes after_turn_index.
+    # NativeHistoryProjector also passes after_turn_index.
     recorded_calls.clear()
-    rendered = BudgetedThreadContextRenderer().render(
+    projected = NativeHistoryProjector().project(
         store=store,
         conversation_id=conv_id,
         exclude_task_id=current_task_id,
@@ -348,8 +349,9 @@ def test_compaction_and_prompt_assembly_read_only_uncompacted_turns(tmp_path: Pa
     assert len(recorded_calls) == 1
     assert recorded_calls[0]["after_turn_index"] == 46
     assert recorded_calls[0]["returned_count"] <= 6
-    assert "Goal turn 050" in rendered.text
-    assert "Goal turn 001" not in rendered.text
+    preview = projected.render_transcript_preview()
+    assert "Goal turn 050" in preview
+    assert "Goal turn 001" not in preview
 
     # Fallback store exposing only get_conversation_turns advances start_turn past epoch_through_turn (C04).
     fallback_calls: list[dict[str, Any]] = []
@@ -365,6 +367,7 @@ def test_compaction_and_prompt_assembly_read_only_uncompacted_turns(tmp_path: Pa
                     "conversation_id": conversation_id,
                     "task_id": "task_47",
                     "turn_index": 47,
+                    "task_status": "completed",
                     "problem_text": "Turn 47 request",
                     "final_answer_text": "Turn 47 answer",
                     "requester_type": "user_req",
@@ -372,11 +375,11 @@ def test_compaction_and_prompt_assembly_read_only_uncompacted_turns(tmp_path: Pa
                 }
             ]
 
-    fallback_rendered = BudgetedThreadContextRenderer(
-        config=BudgetedThreadContextRendererConfig(max_turns_to_load=10)
-    ).render(store=_FallbackStore(), conversation_id=conv_id, available_tokens=20_000)
+    fallback_projected = NativeHistoryProjector(
+        config=NativeHistoryConfig(max_turns_to_load=10)
+    ).project(store=_FallbackStore(), conversation_id=conv_id, available_tokens=20_000)
     assert fallback_calls == [{"start_turn": 47, "limit": 10}]
-    assert "Turn 47 request" in fallback_rendered.text
+    assert "Turn 47 request" in fallback_projected.render_transcript_preview()
 
 
 def test_legacy_oversized_synopsis_shrinks_in_heuristic_and_llm_compactors(

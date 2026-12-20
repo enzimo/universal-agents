@@ -1497,18 +1497,60 @@ def test_live_postgres_two_connection_epoch_cas_and_delete_vs_rebake(tmp_path: P
     from storage.pinned_memory_repository import create_pinned_memory_repository
     from storage.postgres_connection import PINNED_MEMORY_WRITE_LOCK_KEY
 
-    def _wait_for_lock_waiter(conn_obs, *, locktype: str | None = None, timeout_s: float = 5.0) -> bool:
+    def _wait_for_lock_waiter(
+        conn_obs,
+        *,
+        locktype: str | None = None,
+        advisory_key: int | None = None,
+        min_waiters: int = 1,
+        timeout_s: float = 5.0,
+    ) -> bool:
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
-            if locktype:
+            if advisory_key is not None:
+                key_hi = (advisory_key >> 32) & 0xFFFFFFFF
+                key_lo = advisory_key & 0xFFFFFFFF
                 row = conn_obs.execute(
-                    "SELECT 1 FROM pg_locks WHERE NOT granted AND locktype = %s LIMIT 1",
+                    """
+                    SELECT COUNT(DISTINCT l.pid)
+                    FROM pg_locks l
+                    JOIN pg_stat_activity a ON a.pid = l.pid
+                    WHERE NOT l.granted
+                      AND l.locktype = 'advisory'
+                      AND a.datname = current_database()
+                      AND l.classid = %s
+                      AND l.objid = %s
+                      AND l.objsubid = 1
+                    """,
+                    (key_hi, key_lo),
+                ).fetchone()
+            elif locktype:
+                row = conn_obs.execute(
+                    """
+                    SELECT COUNT(DISTINCT l.pid)
+                    FROM pg_locks l
+                    JOIN pg_stat_activity a ON a.pid = l.pid
+                    WHERE NOT l.granted
+                      AND l.locktype = %s
+                      AND a.datname = current_database()
+                    """,
                     (locktype,),
                 ).fetchone()
             else:
-                row = conn_obs.execute("SELECT 1 FROM pg_locks WHERE NOT granted LIMIT 1").fetchone()
-            if row is not None:
+                row = conn_obs.execute(
+                    """
+                    SELECT COUNT(DISTINCT l.pid)
+                    FROM pg_locks l
+                    JOIN pg_stat_activity a ON a.pid = l.pid
+                    WHERE NOT l.granted
+                      AND a.datname = current_database()
+                    """
+                ).fetchone()
+            if row is not None and int(row[0] or 0) >= min_waiters:
+                conn_obs.rollback()
                 return True
+            # End the read transaction so PostgreSQL refreshes pg_stat_activity for newly opened backends.
+            conn_obs.rollback()
             time.sleep(0.02)
         return False
 
@@ -1638,15 +1680,19 @@ def test_live_postgres_two_connection_epoch_cas_and_delete_vs_rebake(tmp_path: P
         except BaseException as exc:  # noqa: BLE001
             prune_errors.append(exc)
 
-    # Hold PINNED_MEMORY_WRITE_LOCK_KEY on conn_gate so both prune_expired and departure overlap
-    # deterministically behind the shared lock, then release both together.
+    # Hold PINNED_MEMORY_WRITE_LOCK_KEY on conn_gate and wait until BOTH prune_expired and
+    # clear_departed_person_snapshots_and_briefs are blocked on this exact advisory key in this database.
     with connect_postgres(dsn, pooled=False) as conn_gate, connect_postgres(dsn, pooled=False) as conn_obs:
         conn_gate.execute("SELECT pg_advisory_xact_lock(%s)", (PINNED_MEMORY_WRITE_LOCK_KEY,))
         t_prune = Thread(target=_run_prune_expired, daemon=True)
         t_dep_rm = Thread(target=_run_departure_removed, daemon=True)
         t_prune.start()
         t_dep_rm.start()
-        assert _wait_for_lock_waiter(conn_obs, locktype="advisory")
+        assert _wait_for_lock_waiter(
+            conn_obs,
+            advisory_key=PINNED_MEMORY_WRITE_LOCK_KEY,
+            min_waiters=2,
+        )
         conn_gate.commit()
     t_prune.join(timeout=15.0)
     t_dep_rm.join(timeout=15.0)
@@ -1683,7 +1729,11 @@ def test_live_postgres_two_connection_epoch_cas_and_delete_vs_rebake(tmp_path: P
         )
         t_hold = Thread(target=_run_hold, daemon=True)
         t_hold.start()
-        assert _wait_for_lock_waiter(conn_obs, locktype="advisory")
+        assert _wait_for_lock_waiter(
+            conn_obs,
+            advisory_key=PINNED_MEMORY_WRITE_LOCK_KEY,
+            min_waiters=1,
+        )
         # Now lock the departing person's thread (matching delete_usermem's exact order); must not deadlock.
         clear_stored_layer2_snapshots_in_tx(
             conn_del,

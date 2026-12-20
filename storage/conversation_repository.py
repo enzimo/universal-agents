@@ -214,17 +214,19 @@ MEMORY_REVIEW_AGENT_TYPE = "MemReviewAgent"
 MEMORY_REVIEW_PROMPT_PREFIX = "Review the queued memory job below."
 
 
-def _exclude_memory_review_turns_sql() -> str:
+def _exclude_memory_review_turns_sql(table_alias: str = "") -> str:
+    prefix = f"{table_alias}." if table_alias else ""
     return f"""
-                  AND COALESCE(owner_named_agent_type, '') <> '{MEMORY_REVIEW_AGENT_TYPE}'
-                  AND COALESCE(delivery_mode, '') <> '{MEMORY_REVIEW_DELIVERY_MODE}'
+                  AND COALESCE({prefix}owner_named_agent_type, '') <> '{MEMORY_REVIEW_AGENT_TYPE}'
+                  AND COALESCE({prefix}delivery_mode, '') <> '{MEMORY_REVIEW_DELIVERY_MODE}'
 """
 
 
-def _memory_review_eligible_turn_sql() -> str:
+def _memory_review_eligible_turn_sql(table_alias: str = "") -> str:
+    prefix = f"{table_alias}." if table_alias else ""
     return (
-        "\n                  AND (requester_type IS NULL OR requester_type = 'user_req')"
-        + _exclude_memory_review_turns_sql()
+        f"\n                  AND ({prefix}requester_type IS NULL OR {prefix}requester_type = 'user_req')"
+        + _exclude_memory_review_turns_sql(table_alias=table_alias)
     )
 VALID_TURN_MEMORY_REVIEW_STATUSES = {
     TURN_MEMORY_REVIEW_UNREVIEWED,
@@ -2304,7 +2306,7 @@ class _RelationalConversationRepository:
             JOIN conversation_task_links tl ON tl.conversation_id = ct.conversation_id
             WHERE tl.task_status = 'completed'
               AND tl.memory_review_status = {self._dialect.bind}
-{_memory_review_eligible_turn_sql()}
+{_memory_review_eligible_turn_sql("tl")}
         """
         params: list[Any] = [
             TURN_MEMORY_REVIEW_UNREVIEWED,

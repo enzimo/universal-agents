@@ -174,6 +174,7 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
         parts.agent,
         agent=agent,
         logger_=agent.logger,
+        required=callable(getattr(parts.agent, "add_middleware", None)),
     )
     if agent.strands_runtime.context_debug_dump_plugin is not None:
         register_context_debug_model_observer(

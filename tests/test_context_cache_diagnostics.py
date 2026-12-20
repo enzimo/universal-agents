@@ -91,9 +91,18 @@ class _DummyTaskManager:
         return None
 
 
-class _DummyThreadRenderer:
-    def render(self, **_kwargs):
-        return SimpleNamespace(text="Previous turn summary.", omitted_turn_count=3)
+class _DummyHistoryProjector:
+    def project(self, **_kwargs):
+        msg_u = {"role": "user", "content": [{"text": "Earlier user turn."}]}
+        msg_a = {"role": "assistant", "content": [{"text": "Earlier assistant turn."}]}
+        return SimpleNamespace(
+            messages=[msg_u, msg_a],
+            omitted_turn_count=3,
+            omitted_notice="",
+            unfinished_notice="",
+            estimated_tokens=20,
+            render_transcript_preview=lambda: "Earlier user turn.\nEarlier assistant turn.",
+        )
 
 
 class _ApproxCountingModel:
@@ -129,7 +138,7 @@ def test_context_manifest_built_out_of_band_and_logged_without_private_content(t
         ),
         plugins=[plugin],
     )
-    engine.thread_renderer = _DummyThreadRenderer()
+    engine.history_projector = _DummyHistoryProjector()
 
     secret_user_text = "PRIVATE_USER_SECRET_TOKEN_XYZ_42"
     req = _sample_request(problem_statement=f"Please review {secret_user_text}")
@@ -740,7 +749,7 @@ def test_build_context_manifest_and_log_with_degraded_sections(caplog):
     sections = [
         ContextSection(name="system_prompt", text="sys", priority=0, estimated_tokens=100, volatility="stable"),
         ContextSection(name="workspace_user_context", text="ws", priority=20, estimated_tokens=200, volatility="stable"),
-        ContextSection(name="conversation_thread_context", text="hist", priority=50, estimated_tokens=300, volatility="turn"),
+        ContextSection(name="conversation_history", text="hist", priority=50, estimated_tokens=300, volatility="stable"),
         ContextSection(name="current_request", text="req", priority=110, estimated_tokens=150, volatility="turn"),
     ]
     manifest = build_context_manifest(
@@ -1757,3 +1766,172 @@ def _async_return(value: Any):
         return value
 
     return _fn
+
+
+def test_register_prompt_cache_middleware_required_fails_loudly() -> None:
+    """When required=True, missing or failing add_middleware raises RuntimeError instead of silently continuing."""
+    from custom_agents.context_cache_diagnostics import (
+        is_prompt_cache_middleware_registered,
+        register_prompt_cache_middleware,
+    )
+
+    class _NoMiddlewareAgent:
+        pass
+
+    class _BrokenMiddlewareAgent:
+        def add_middleware(self, *_args, **_kwargs):
+            raise ValueError("broken middleware registry")
+
+    dummy_ua = SimpleNamespace(id="lead_1", named_agent_type="TeamArchitect")
+    with pytest.raises(RuntimeError, match="unavailable"):
+        register_prompt_cache_middleware(_NoMiddlewareAgent(), agent=dummy_ua, required=True)
+    with pytest.raises(RuntimeError, match="broken middleware registry"):
+        register_prompt_cache_middleware(_BrokenMiddlewareAgent(), agent=dummy_ua, required=True)
+    assert is_prompt_cache_middleware_registered(_NoMiddlewareAgent()) is False
+
+
+@pytest.mark.asyncio
+async def test_native_history_and_layer2_system_delivery_achieve_zero_prefix_divergence_across_turns(
+    tmp_path: Path,
+) -> None:
+    """Three sequential turns deliver frozen Layer 2 in system_prompt without mutating shared state and report diverged_at='none'."""
+    from strands import Agent
+    from custom_agents.context_cache_diagnostics import (
+        is_prompt_cache_middleware_registered,
+        register_prompt_cache_middleware,
+        summarize_prompt_cache_checks,
+        tracker_for_agent,
+    )
+    from custom_agents.context_engine.native_history import (
+        format_canonical_assistant_turn_text,
+        format_canonical_user_turn_text,
+    )
+    from custom_agents.prompt_caching import PROMPT_CACHE_DYNAMIC_TRAILING_BLOCKS_KEY
+
+    captured_calls: list[dict[str, Any]] = []
+
+    class _RecordingModel:
+        stateful = False
+
+        def __init__(self) -> None:
+            self.config = {"model_id": "claude-sonnet-4-6"}
+
+        def get_config(self) -> dict[str, Any]:
+            return dict(self.config)
+
+        async def stream(
+            self,
+            messages,
+            tool_specs=None,
+            system_prompt=None,
+            *,
+            system_prompt_content=None,
+            **kwargs,
+        ):
+            captured_calls.append(
+                {
+                    "system_prompt": system_prompt,
+                    "system_prompt_content": system_prompt_content,
+                    "messages": list(messages),
+                    "dynamic_trailing_blocks": kwargs.get("dynamic_trailing_blocks"),
+                }
+            )
+            reply_num = len(captured_calls)
+            yield {"messageStart": {"role": "assistant"}}
+            yield {"contentBlockDelta": {"delta": {"text": f"Answer {reply_num}"}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "end_turn"}}
+
+    sdk_agent = Agent(
+        model=_RecordingModel(),
+        system_prompt="Layer 1 Static Identity",
+        callback_handler=None,
+    )
+    ua_agent = SimpleNamespace(
+        id="lead_1",
+        team_id="team_1",
+        named_agent_type="TeamArchitect",
+        is_team_lead=True,
+        model_provider="anthropic",
+        model_id="claude-sonnet-4-6",
+        litellm_api_mode="chat_completions",
+        reasoning_effort=None,
+        prompt_caching={"enabled": True},
+        strands_runtime=SimpleNamespace(strands_agent=sdk_agent),
+    )
+    tracker = tracker_for_agent(ua_agent)
+    assert register_prompt_cache_middleware(
+        sdk_agent,
+        agent=ua_agent,
+        tracker=tracker,
+        scope_secret=b"test-scope-secret-32-bytes-12345",
+        required=True,
+    ) is True
+    assert is_prompt_cache_middleware_registered(sdk_agent) is True
+
+    layer2_text = "## Core Memory\n- Rule 1: Stay accurate."
+    u1_block = format_canonical_user_turn_text("First request", task_id="t1")
+    a1_block = format_canonical_assistant_turn_text("Answer 1")
+    u2_block = format_canonical_user_turn_text("Second request", task_id="t2")
+    a2_block = format_canonical_assistant_turn_text("Answer 2")
+    u3_block = format_canonical_user_turn_text("Third request", task_id="t3")
+
+    turns_inputs = [
+        (u1_block, [{"role": "user", "content": [{"text": u1_block}, {"text": "Dynamic Turn 1 (10:00)"}]}]),
+        (
+            u2_block,
+            [
+                {"role": "user", "content": [{"text": u1_block}]},
+                {"role": "assistant", "content": [{"text": a1_block}]},
+                {"role": "user", "content": [{"text": u2_block}, {"text": "Dynamic Turn 2 (10:05)"}]},
+            ],
+        ),
+        (
+            u3_block,
+            [
+                {"role": "user", "content": [{"text": u1_block}]},
+                {"role": "assistant", "content": [{"text": a1_block}]},
+                {"role": "user", "content": [{"text": u2_block}]},
+                {"role": "assistant", "content": [{"text": a2_block}]},
+                {"role": "user", "content": [{"text": u3_block}, {"text": "Dynamic Turn 3 (10:10)"}]},
+            ],
+        ),
+    ]
+
+    for idx, (first_block, prompt_messages) in enumerate(turns_inputs, start=1):
+        # Reset Strands conversation messages between turns just like LLMTurnExecutor does.
+        sdk_agent.messages.clear()
+        inv_state = {
+            PROMPT_CACHE_DYNAMIC_TRAILING_BLOCKS_KEY: 1,
+            PROMPT_CACHE_TURN_CONTEXT_KEY: {
+                "team_id": "team_1",
+                "named_agent_type": "TeamArchitect",
+                "is_team_lead": True,
+                "verified_person_id": "usr_alice",
+                "conversation_id": "conv_zero_div",
+                "task_id": f"t{idx}",
+                "provider": "anthropic",
+                "model_id": "claude-sonnet-4-6",
+                "litellm_api_mode": "chat_completions",
+                "stable_prompt": layer2_text,
+                "stable_first_block": first_block,
+                "layer2_system_block": layer2_text,
+            },
+        }
+        result = await sdk_agent.invoke_async(prompt_messages, invocation_state=inv_state)
+        summary = summarize_prompt_cache_checks({"request_state": result.state})
+        assert summary["diverged_at"] == ["none"], f"Turn {idx} diverged: {summary}"
+        assert summary["stable_boundary_applied"] is True
+        # Shared Strands agent system_prompt must NEVER be mutated by per-call Layer-2 injection.
+        assert sdk_agent.system_prompt == "Layer 1 Static Identity"
+
+    assert len(captured_calls) == 3
+    for call in captured_calls:
+        assert call["system_prompt_content"] == [
+            {"text": "Layer 1 Static Identity"},
+            {"text": layer2_text},
+        ]
+        assert call["dynamic_trailing_blocks"] == 1
+    assert captured_calls[0]["messages"][0]["content"][0] == captured_calls[1]["messages"][0]["content"][0]
+    assert captured_calls[1]["messages"][:2] == captured_calls[2]["messages"][:2]
+    assert captured_calls[1]["messages"][2]["content"][0] == captured_calls[2]["messages"][2]["content"][0]
