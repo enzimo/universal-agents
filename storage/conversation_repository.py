@@ -3238,8 +3238,8 @@ class _RelationalConversationRepository:
                 chunk = selected_ids[start : start + 200]
                 marks = ", ".join(bind for _ in chunk)
                 rows = conn.execute(
-                    f"DELETE FROM conversation_artifacts WHERE artifact_id IN ({marks}) RETURNING storage_path",
-                    tuple(chunk),
+                    f"DELETE FROM conversation_artifacts WHERE artifact_id IN ({marks}){filter_sql} RETURNING storage_path",
+                    (*chunk, *filter_params),
                 ).fetchall()
                 deleted_paths.extend(str(row[0] or "") for row in rows)
             conn.commit()

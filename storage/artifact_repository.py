@@ -2921,7 +2921,7 @@ class _RelationalArtifactRepository:
                             created_at_utc=now,
                         )
 
-            # Phase 2: transition expired soft_deleted rows past grace cutoff to purged.
+            # Step 2: transition expired soft_deleted rows past grace cutoff to purged.
             purge_candidates = conn.execute(
                 f"""
                 SELECT a.artifact_id, a.team_id, a.artifact_kind, a.size_bytes
@@ -3012,14 +3012,14 @@ class _RelationalArtifactRepository:
                         prev_b + max(0, int(_row_val(agg, "total_bytes", 2) or 0)),
                     )
 
-            # Phase 3: collect all purged artifacts still awaiting confirmed file unlink (crash retry).
+            # Step 3: collect all purged artifacts still awaiting confirmed file unlink (crash retry).
             pending_removals = (
                 ()
                 if dry_run
                 else tuple(list_unremoved_purged_artifacts_in_tx(conn, self._dialect, limit=safe_limit))
             )
 
-            # Phase 4: prune expired audit log entries.
+            # Step 4: prune expired audit log entries.
             audit_pruned = (
                 0
                 if dry_run

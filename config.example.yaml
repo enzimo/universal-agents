@@ -642,8 +642,8 @@ agent:
       enabled: true                             # Install the curator's per-person and team schedules.
       person_interval_minutes: 1440             # Each person's review of team changes proposed from their work; 0 installs none.
       team_interval_minutes: 1440               # The team run (notes, broken links, pages agents fight over); 0 installs none.
-    catalog:                                    # Frozen Layer-2 hierarchical overview of visible knowledge pages shown to agents before deep search.
-      enabled: true                             # Include the budget-capped topic-and-page catalog in the stable Layer-2 context.
+    catalog:                                    # Compact top-down overview of visible knowledge topics and pages shown to agents at the start of each conversation.
+      enabled: true                             # Include the budget-capped topic-and-page catalog at the start of each conversation.
       token_budget: 4000                        # Target token cap for the catalog (2000-6000; scaled down automatically on <=64K context windows).
       max_expanded_pages: 120                   # Maximum pages expanded with title and compact summary under their topic buckets (1-500).
       max_summary_chars: 140                    # Maximum characters shown per page summary line in the catalog (20-400).

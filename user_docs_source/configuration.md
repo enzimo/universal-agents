@@ -707,10 +707,7 @@ sending chat messages):
   so on, Status lists the 10 largest tables by bytes in **Technical Details**.
 - **Large knowledge base:** when the knowledge base reaches 10,000 pages or
   1 GB of page and revision text (alongside a Status note listing pages with
-  20 or more revisions). Administrators can also tune the Layer-2 top-down
-  knowledge catalog budget under `agent.knowledge.catalog` (`enabled: true`,
-  `token_budget: 4000`, `max_expanded_pages: 120`, `max_summary_chars: 140`)
-  to control how many pages are expanded inline alongside exact topic counts.
+  20 or more revisions).
 - **Large transfer archives (`exports/` and `import/`):** when finished export
   and import folders combined reach 5 GB. Universal Agents never auto-deletes
   archive files in `exports/` or `import/`; the notice reminds administrators to
@@ -1661,6 +1658,24 @@ conversation history crosses a clarity ceiling:
   `recent_full_turns` and `per_turn_summary_max_tokens` keys were retired when
   native conversation history replaced the shifting full/summary window and are
   removed automatically when upgrading older configuration files.
+
+### Knowledge base catalog
+
+At the start of each conversation, agents receive a compact, cache-stable list
+of the knowledge topics and pages visible to the current person so they can
+locate earlier notes before running deeper searches. Four settings under
+`agent.knowledge.catalog` control how much of that list is expanded inline:
+
+- `agent.knowledge.catalog.enabled` (default `true`): include the compact
+  knowledge topic-and-page catalog at the start of each conversation.
+- `agent.knowledge.catalog.token_budget` (default `4000`, range `2000`–`6000`):
+  target token cap for the catalog (automatically scaled down on models with
+  context windows of 64K tokens or less).
+- `agent.knowledge.catalog.max_expanded_pages` (default `120`, range
+  `1`–`500`): maximum number of pages expanded with title and short summary
+  under their topic buckets; exact page counts per topic are always shown.
+- `agent.knowledge.catalog.max_summary_chars` (default `140`, range
+  `20`–`400`): maximum characters shown for each page's summary line.
 
 ## Access workflows
 
