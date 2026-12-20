@@ -49,7 +49,7 @@ from custom_messages.wire.authority_bindings import (
 from custom_messages.wire.frame import ReplayKey, VerifiedFrame
 from custom_messages.wire.refusals import FrameRefused
 from storage.access_repository import AccessRepository
-from storage.change_ledger import open_request
+from storage.change_ledger import open_request, update_request_registry_metadata
 from storage.change_ledger_schema import RequestState
 from storage.config import StorageSettings
 from storage.coordination_repository import (
@@ -61,7 +61,6 @@ from storage.coordination_repository import (
     insert_claim_tx,
     insert_wait_tx,
     lock_team_coordination,
-    update_request_registry_metadata,
 )
 from storage.objective_repository import create_objective_repository
 from storage.schedule_repository import RowWrite, create_schedule_repository

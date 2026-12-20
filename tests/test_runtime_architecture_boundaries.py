@@ -1402,15 +1402,7 @@ _ALLOWED_UPGRADE_SQL_WRITERS = frozenset(
 FROZEN_MULTI_WRITER_SQL_TABLES: dict[str, frozenset[str]] = {}
 # Pre-existing multi-writer tables written via imported table-name constants outside the 15-table scope.
 # Shrink-only: no new table or writer may be added here.
-FROZEN_IMPORTED_CONST_MULTI_WRITER_TABLES: dict[str, frozenset[str]] = {
-    "change_requests": frozenset({"storage.change_ledger", "storage.coordination_repository"}),
-    "coordination_pending_wait_ends": frozenset({"storage.coordination_repository", "team_services.shared_work"}),
-    "protocol1_operation_outcomes": frozenset({"storage.operation_outcomes", "storage.relayed_command_outcomes"}),
-    "resource_notes": frozenset({"storage.coordination_repository", "team_services.shared_work"}),
-    "work_claim_resources": frozenset({"storage.coordination_repository", "team_services.shared_work"}),
-    "work_claims": frozenset({"storage.coordination_repository", "team_services.shared_work"}),
-    "work_waits": frozenset({"storage.coordination_repository", "team_services.shared_work"}),
-}
+FROZEN_IMPORTED_CONST_MULTI_WRITER_TABLES: dict[str, frozenset[str]] = {}
 # Narrow DELETE-only dynamic bulk-deleter exception, pinned by (module, "DELETE", exact call-site count).
 _ALLOWED_DYNAMIC_BULK_DELETERS: frozenset[tuple[str, str, int]] = frozenset(
     {

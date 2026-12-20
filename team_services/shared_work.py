@@ -58,12 +58,15 @@ from custom_messages.wire.sizes import REPLY_BODY_MAX_BYTES, encoded_size
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from id_generation import new_id
 from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
-from storage.change_ledger_schema import CHANGE_REQUESTS_TABLE, RequestState
-from storage.coordination_repository import (
+from storage.change_ledger_schema import (
     CHANGE_REQUESTS_KIND_COLUMN,
     CHANGE_REQUESTS_LAST_ACTIVITY_AT_COLUMN,
     CHANGE_REQUESTS_LAST_ACTIVITY_COLUMN,
+    CHANGE_REQUESTS_TABLE,
     CHANGE_REQUESTS_TITLE_COLUMN,
+    RequestState,
+)
+from storage.coordination_repository import (
     CLAIM_EXTENSION_DURATION,
     CLAIM_INITIAL_DURATION,
     CLAIM_MAX_EXTENSIONS,
@@ -89,18 +92,25 @@ from storage.coordination_repository import (
     cancel_task_waits_tx,
     claim_record_from_row as _row_to_claim,
     count_person_work,
+    delete_pending_wait_end_tx,
+    end_claim_tx,
     end_request_coordination_tx,
+    end_work_wait_tx,
+    enqueue_pending_wait_end_tx,
+    extend_claim_tx,
     find_overlapping_claims,
     find_overlapping_waits,
     format_storage_utc,
     grant_eligible_waits_tx,
     insert_claim_tx,
+    insert_resource_note_tx,
     insert_wait_tx,
     is_file_key,
     is_person_space_key,
     list_pending_wait_ends,
     list_resource_notes,
     lock_team_coordination,
+    mark_pending_wait_end_published_tx,
     note_record_from_row as _row_to_note,
     on_record_removed,
     parse_utc,
@@ -1497,7 +1507,6 @@ class SharedWorkOperations:
         now = _utc(self._clock())
         now_iso = format_storage_utc(now)
         dialect = self._repository.dialect
-        p = dialect.bind
 
         def attempt() -> dict[str, Any]:
             with self._repository.connect() as conn:
@@ -1544,21 +1553,13 @@ class SharedWorkOperations:
                 new_ends_iso = format_storage_utc(new_ends_at)
                 new_extensions = claim.extensions_used + 1
 
-                conn.execute(
-                    f"""
-                    UPDATE {WORK_CLAIMS_TABLE}
-                    SET ends_at_utc = {p}, extensions_used = {p}
-                    WHERE team_id = {p} AND claim_id = {p}
-                    """,
-                    (new_ends_iso, new_extensions, self._team_id, claim_id),
-                )
-                conn.execute(
-                    f"""
-                    UPDATE {WORK_CLAIM_RESOURCES_TABLE}
-                    SET ends_at_utc = {p}
-                    WHERE team_id = {p} AND claim_id = {p} AND state = {p}
-                    """,
-                    (new_ends_iso, self._team_id, claim_id, ClaimState.ACTIVE.value),
+                extend_claim_tx(
+                    conn,
+                    dialect,
+                    team_id=self._team_id,
+                    claim_id=claim_id,
+                    new_ends_at_utc=new_ends_iso,
+                    new_extensions_used=new_extensions,
                 )
 
                 updated = ClaimRecord(
@@ -1605,7 +1606,6 @@ class SharedWorkOperations:
         now = _utc(self._clock())
         now_iso = format_storage_utc(now)
         dialect = self._repository.dialect
-        p = dialect.bind
 
         def attempt() -> dict[str, Any]:
             with self._repository.connect() as conn:
@@ -1628,21 +1628,13 @@ class SharedWorkOperations:
                     released_ts = _wire_ts(claim.ended_at_utc or claim.ends_at_utc)
                 elif claim.ends_at_utc <= now_iso:
                     freed = [(rk, person_scope_for_key(rk, claim.person_id)) for rk in claim.resources]
-                    conn.execute(
-                        f"""
-                        UPDATE {WORK_CLAIMS_TABLE}
-                        SET state = {p}, ended_at_utc = {p}
-                        WHERE team_id = {p} AND claim_id = {p}
-                        """,
-                        (ClaimState.ENDED.value, claim.ends_at_utc, self._team_id, claim_id),
-                    )
-                    conn.execute(
-                        f"""
-                        UPDATE {WORK_CLAIM_RESOURCES_TABLE}
-                        SET state = {p}
-                        WHERE team_id = {p} AND claim_id = {p}
-                        """,
-                        (ClaimState.ENDED.value, self._team_id, claim_id),
+                    end_claim_tx(
+                        conn,
+                        dialect,
+                        team_id=self._team_id,
+                        claim_id=claim_id,
+                        state=ClaimState.ENDED,
+                        ended_at_utc=claim.ends_at_utc,
                     )
                     grant_eligible_waits_tx(conn, dialect, team_id=self._team_id, freed_resources=freed, now=now)
                     if self._on_claim_ended is not None:
@@ -1650,21 +1642,13 @@ class SharedWorkOperations:
                     released_ts = _wire_ts(claim.ends_at_utc)
                 else:
                     freed = [(rk, person_scope_for_key(rk, claim.person_id)) for rk in claim.resources]
-                    conn.execute(
-                        f"""
-                        UPDATE {WORK_CLAIMS_TABLE}
-                        SET state = {p}, ended_at_utc = {p}
-                        WHERE team_id = {p} AND claim_id = {p}
-                        """,
-                        (ClaimState.RELEASED.value, now_iso, self._team_id, claim_id),
-                    )
-                    conn.execute(
-                        f"""
-                        UPDATE {WORK_CLAIM_RESOURCES_TABLE}
-                        SET state = {p}
-                        WHERE team_id = {p} AND claim_id = {p}
-                        """,
-                        (ClaimState.RELEASED.value, self._team_id, claim_id),
+                    end_claim_tx(
+                        conn,
+                        dialect,
+                        team_id=self._team_id,
+                        claim_id=claim_id,
+                        state=ClaimState.RELEASED,
+                        ended_at_utc=now_iso,
                     )
                     grant_eligible_waits_tx(conn, dialect, team_id=self._team_id, freed_resources=freed, now=now)
                     if self._on_claim_ended is not None:
@@ -1773,28 +1757,20 @@ class SharedWorkOperations:
                     )
 
                 note_id = new_id("note")
-                conn.execute(
-                    f"""
-                    INSERT INTO {RESOURCE_NOTES_TABLE} (
-                        team_id, note_id, resource_key, person_scope, request_id, root_task_id, person_id,
-                        agent_id, task_id, text, written_at_utc, expires_at_utc, state
-                    ) VALUES ({', '.join(p for _ in range(13))})
-                    """,
-                    (
-                        self._team_id,
-                        note_id,
-                        resource_key,
-                        scope,
-                        caller.request_id,
-                        caller.root_task_id,
-                        caller.person_id,
-                        caller.agent_id,
-                        caller.task_id,
-                        raw_text,
-                        now_iso,
-                        "",
-                        NoteState.ACTIVE.value,
-                    ),
+                insert_resource_note_tx(
+                    conn,
+                    dialect,
+                    team_id=self._team_id,
+                    note_id=note_id,
+                    resource_key=resource_key,
+                    person_scope=scope,
+                    request_id=caller.request_id,
+                    root_task_id=caller.root_task_id,
+                    person_id=caller.person_id,
+                    agent_id=caller.agent_id,
+                    task_id=caller.task_id,
+                    text=raw_text,
+                    written_at_utc=now_iso,
                 )
 
                 reply = _validate_reply(
@@ -2368,15 +2344,13 @@ class SharedWorkOperations:
                 ).fetchall()
                 for rr in rrows:
                     freed_resources.append((str(rr[0]), str(rr[1])))
-                conn.execute(
-                    f"UPDATE {WORK_CLAIMS_TABLE} SET state = {p}, ended_at_utc = {p} "
-                    f"WHERE team_id = {p} AND claim_id = {p}",
-                    (ClaimState.ENDED.value, ends_str, self._team_id, cid),
-                )
-                conn.execute(
-                    f"UPDATE {WORK_CLAIM_RESOURCES_TABLE} SET state = {p} "
-                    f"WHERE team_id = {p} AND claim_id = {p}",
-                    (ClaimState.ENDED.value, self._team_id, cid),
+                end_claim_tx(
+                    conn,
+                    dialect,
+                    team_id=self._team_id,
+                    claim_id=cid,
+                    state=ClaimState.ENDED,
+                    ended_at_utc=ends_str,
                 )
                 claims_expired += 1
 
@@ -2403,13 +2377,13 @@ class SharedWorkOperations:
                     str(wrow[7]),
                     str(wrow[8]),
                 )
-                conn.execute(
-                    f"""
-                    UPDATE {WORK_WAITS_TABLE}
-                    SET state = {p}, ended_why = 'limit_reached', ended_at_utc = {p}
-                    WHERE team_id = {p} AND wait_id = {p}
-                    """,
-                    (WaitState.ENDED.value, now_iso, self._team_id, wid),
+                end_work_wait_tx(
+                    conn,
+                    dialect,
+                    team_id=self._team_id,
+                    wait_id=wid,
+                    ended_why="limit_reached",
+                    ended_at_utc=now_iso,
                 )
                 if ttype == "resource":
                     if rkey:
@@ -2438,14 +2412,16 @@ class SharedWorkOperations:
                     sort_keys=True,
                     separators=(",", ":"),
                 )
-                conn.execute(
-                    f"""
-                    INSERT INTO {PENDING_WAIT_ENDS_TABLE} (
-                        team_id, wait_id, root_task_id, task_id, agent_id, ended_json, created_at_utc, published_at_utc
-                    ) VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, '')
-                    ON CONFLICT (team_id, wait_id) DO NOTHING
-                    """,
-                    (self._team_id, wid, w_root, w_task, w_agent, ended_payload, now_iso),
+                enqueue_pending_wait_end_tx(
+                    conn,
+                    dialect,
+                    team_id=self._team_id,
+                    wait_id=wid,
+                    root_task_id=w_root,
+                    task_id=w_task,
+                    agent_id=w_agent,
+                    ended_json=ended_payload,
+                    created_at_utc=now_iso,
                 )
                 waits_expired += 1
 
@@ -2481,15 +2457,13 @@ class SharedWorkOperations:
                         ).fetchall()
                         for rr in rrows:
                             freed_resources.append((str(rr[0]), str(rr[1])))
-                        conn.execute(
-                            f"UPDATE {WORK_CLAIMS_TABLE} SET state = {p}, ended_at_utc = {p} "
-                            f"WHERE team_id = {p} AND claim_id = {p}",
-                            (ClaimState.ENDED.value, now_iso, self._team_id, cid),
-                        )
-                        conn.execute(
-                            f"UPDATE {WORK_CLAIM_RESOURCES_TABLE} SET state = {p} "
-                            f"WHERE team_id = {p} AND claim_id = {p}",
-                            (ClaimState.ENDED.value, self._team_id, cid),
+                        end_claim_tx(
+                            conn,
+                            dialect,
+                            team_id=self._team_id,
+                            claim_id=cid,
+                            state=ClaimState.ENDED,
+                            ended_at_utc=now_iso,
                         )
                         claims_expired += 1
 
@@ -2520,13 +2494,13 @@ class SharedWorkOperations:
                         cust_rec.state != STATE_CLAIMED or cust_rec.holder_agent_id != w_agent
                     )
                     if (cr_state is not None and cr_state != RequestState.OPEN.value) or task_lost_holder:
-                        conn.execute(
-                            f"""
-                            UPDATE {WORK_WAITS_TABLE}
-                            SET state = {p}, ended_why = 'cancelled', ended_at_utc = {p}
-                            WHERE team_id = {p} AND wait_id = {p}
-                            """,
-                            (WaitState.ENDED.value, now_iso, self._team_id, wid),
+                        end_work_wait_tx(
+                            conn,
+                            dialect,
+                            team_id=self._team_id,
+                            wait_id=wid,
+                            ended_why="cancelled",
+                            ended_at_utc=now_iso,
                         )
                         if ttype == "resource" and rkey:
                             freed_resources.append((rkey, pscope))
@@ -2593,27 +2567,29 @@ class SharedWorkOperations:
                         str(rw[4]),
                         str(rw[5]),
                     )
-                    conn.execute(
-                        f"""
-                        UPDATE {WORK_WAITS_TABLE}
-                        SET state = {p}, ended_why = 'request_ended', ended_at_utc = {p}
-                        WHERE team_id = {p} AND wait_id = {p}
-                        """,
-                        (WaitState.ENDED.value, now_iso, self._team_id, wid),
+                    end_work_wait_tx(
+                        conn,
+                        dialect,
+                        team_id=self._team_id,
+                        wait_id=wid,
+                        ended_why="request_ended",
+                        ended_at_utc=now_iso,
                     )
                     ended_payload = json.dumps(
                         {"why": "request_ended", "other_root_task_id": t_root or t_req},
                         sort_keys=True,
                         separators=(",", ":"),
                     )
-                    conn.execute(
-                        f"""
-                        INSERT INTO {PENDING_WAIT_ENDS_TABLE} (
-                            team_id, wait_id, root_task_id, task_id, agent_id, ended_json, created_at_utc, published_at_utc
-                        ) VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, '')
-                        ON CONFLICT (team_id, wait_id) DO NOTHING
-                        """,
-                        (self._team_id, wid, w_root, w_task, w_agent, ended_payload, now_iso),
+                    enqueue_pending_wait_end_tx(
+                        conn,
+                        dialect,
+                        team_id=self._team_id,
+                        wait_id=wid,
+                        root_task_id=w_root,
+                        task_id=w_task,
+                        agent_id=w_agent,
+                        ended_json=ended_payload,
+                        created_at_utc=now_iso,
                     )
                     request_waiters_reconciled += 1
 
@@ -2679,15 +2655,13 @@ class SharedWorkOperations:
                         ).fetchall()
                         for rr in rrows:
                             freed.append((str(rr[0]), str(rr[1])))
-                        conn.execute(
-                            f"UPDATE {WORK_CLAIMS_TABLE} SET state = {p}, ended_at_utc = {p} "
-                            f"WHERE team_id = {p} AND claim_id = {p}",
-                            (ClaimState.ENDED.value, now_iso, self._team_id, claim_id),
-                        )
-                        conn.execute(
-                            f"UPDATE {WORK_CLAIM_RESOURCES_TABLE} SET state = {p} "
-                            f"WHERE team_id = {p} AND claim_id = {p}",
-                            (ClaimState.ENDED.value, self._team_id, claim_id),
+                        end_claim_tx(
+                            conn,
+                            dialect,
+                            team_id=self._team_id,
+                            claim_id=claim_id,
+                            state=ClaimState.ENDED,
+                            ended_at_utc=now_iso,
                         )
                         self._logger.info(
                             "Released granted shared-work claim because waiting task has no matching live holder. "
@@ -2701,10 +2675,7 @@ class SharedWorkOperations:
                             custody_state,
                         )
 
-            conn.execute(
-                f"DELETE FROM {PENDING_WAIT_ENDS_TABLE} WHERE team_id = {p} AND wait_id = {p}",
-                (self._team_id, wait_id),
-            )
+            delete_pending_wait_end_tx(conn, dialect, team_id=self._team_id, wait_id=wait_id)
             grants = grant_eligible_waits_tx(
                 conn,
                 dialect,
@@ -2718,13 +2689,14 @@ class SharedWorkOperations:
     def _mark_pending_wait_published_sync(self, wait_id: str) -> None:
         now_iso = format_storage_utc(_utc(self._clock()))
         dialect = self._repository.dialect
-        p = dialect.bind
         with self._repository.connect() as conn:
             conn.begin_write()
-            conn.execute(
-                f"UPDATE {PENDING_WAIT_ENDS_TABLE} SET published_at_utc = {p} "
-                f"WHERE team_id = {p} AND wait_id = {p} AND published_at_utc = ''",
-                (now_iso, self._team_id, wait_id),
+            mark_pending_wait_end_published_tx(
+                conn,
+                dialect,
+                team_id=self._team_id,
+                wait_id=wait_id,
+                published_at_utc=now_iso,
             )
             conn.commit()
 

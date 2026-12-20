@@ -217,6 +217,22 @@ def save_refusal(conn: Any, dialect: SqlDialect, outcome: CommandOutcome, reply:
     return save_outcome(conn, dialect, outcome, reply)
 
 
+def update_outcome_reply(
+    conn: Any,
+    dialect: SqlDialect,
+    team_id: str,
+    retry_key: str,
+    reply: dict[str, Any],
+) -> None:
+    """Replace an admitted command receipt's stored reply JSON in place (the caller commits)."""
+
+    p = dialect.bind
+    conn.execute(
+        f"UPDATE {OUTCOMES_TABLE} SET reply_json = {p} WHERE team_id = {p} AND retry_key = {p}",
+        (json.dumps(reply, separators=(",", ":")), team_id, retry_key),
+    )
+
+
 def _insert(conn: Any, dialect: SqlDialect, outcome: CommandOutcome, reply: dict[str, Any]) -> None:
     p = dialect.bind
     purge_expired(conn, dialect, outcome.now)

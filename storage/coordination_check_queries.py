@@ -13,9 +13,11 @@ from typing import Any
 
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire_text import short_text, utc
-from storage.change_ledger_schema import CHANGE_REQUESTS_TABLE
-from storage.coordination_repository import (
+from storage.change_ledger_schema import (
+    CHANGE_REQUESTS_TABLE,
     CHANGE_REQUESTS_TITLE_COLUMN,
+)
+from storage.coordination_repository import (
     MAX_LIST_ITEMS,
     NOTE_MAX_CHARS,
     find_overlapping_claims,
