@@ -402,13 +402,18 @@ def consolidate_active_deltas(deltas: Sequence[Mapping[str, Any]]) -> list[dict[
     return sorted(by_key.values(), key=lambda item: (int(item.get("rev") or 0), str(item.get("key") or "")))
 
 
+def _section_lines_sha256(lines: Sequence[str]) -> str:
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
 def _effective_state(
     base_snapshot: Mapping[str, Any],
     deltas: Sequence[Mapping[str, Any]],
-) -> tuple[dict[str, str], dict[str, dict[int, dict[str, Any]]]]:
+) -> tuple[dict[str, str], dict[str, str], dict[str, dict[int, dict[str, Any]]]]:
     """Apply active deltas in rev order on top of ``base_snapshot`` using Last-Write-Wins semantics."""
 
     sections = dict(base_snapshot.get("sections") or {})
+    section_live_hashes: dict[str, str] = {}
     banks_raw = base_snapshot.get("banks") if isinstance(base_snapshot.get("banks"), Mapping) else {}
     banks: dict[str, dict[int, dict[str, Any]]] = {
         COREMEM_BANK: {},
@@ -441,7 +446,10 @@ def _effective_state(
                             sections[sec_name] = addition
                     else:
                         sections[sec_name] = str(change.get("text") or "")
-    return sections, banks
+                    live_hash = str(change.get("live_sha256") or "").strip()
+                    if live_hash:
+                        section_live_hashes[sec_name] = live_hash
+    return sections, section_live_hashes, banks
 
 
 def _fact_fingerprint(entry: Mapping[str, Any]) -> tuple[str, str, str, str, Optional[str]]:
@@ -469,7 +477,7 @@ def _diff_against_effective(
     immediate clean snapshot rebake.
     """
 
-    eff_sections, eff_banks = _effective_state(base_snapshot, deltas)
+    eff_sections, eff_section_hashes, eff_banks = _effective_state(base_snapshot, deltas)
     live_sections = live_snapshot.get("sections") if isinstance(live_snapshot.get("sections"), Mapping) else {}
     live_banks_raw = live_snapshot.get("banks") if isinstance(live_snapshot.get("banks"), Mapping) else {}
 
@@ -480,6 +488,11 @@ def _diff_against_effective(
         live_lines = _non_empty_lines(live_sections.get(sec_key) or "")
         if prev_lines == live_lines:
             continue
+        live_hash = _section_lines_sha256(live_lines)
+        # If an earlier delta inserted lines into the middle of the section, the live section's
+        # exact line hash still matches the recorded delta hash even though appended lines differ in order.
+        if sec_key in eff_section_hashes and eff_section_hashes[sec_key] == live_hash:
+            continue
         if not prev_lines:
             changes.append(
                 {
@@ -487,11 +500,12 @@ def _diff_against_effective(
                     "section": sec_key,
                     "added_lines": live_lines,
                     "text": "\n".join(live_lines),
+                    "live_sha256": live_hash,
                 }
             )
             continue
         # Only allow a section delta when every earlier non-empty line is still present
-        # and new lines were added; any deletion, replacement, or rewrite forces a clean rebake.
+        # and new lines were added; any deletion, replacement, or baseline reorder forces a clean rebake.
         remaining_prev = Counter(prev_lines)
         added_lines: list[str] = []
         for line in live_lines:
@@ -507,6 +521,7 @@ def _diff_against_effective(
                 "section": sec_key,
                 "added_lines": added_lines,
                 "text": "\n".join(added_lines),
+                "live_sha256": live_hash,
             }
         )
 
@@ -577,7 +592,6 @@ class Layer2SnapshotManager:
         sections: Mapping[str, str],
         load_memory_banks: MemoryBankLoader,
         thread: Optional[Mapping[str, Any]] = None,
-        agent_id: Optional[str] = None,
         expected_owner_canonical_user_id: Any = _UNSET,
         expected_agent_type: Optional[str] = None,
         min_summary_chars: int = 240,
@@ -595,7 +609,7 @@ class Layer2SnapshotManager:
             conversation_id=conversation_id,
             thread=thread,
         )
-        bound_owner, bound_agent_type, bound_agent_id = self._resolve_bound_scope(
+        bound_owner, bound_agent_type = self._resolve_bound_scope(
             store=store,
             thread=resolved_thread,
             expected_owner_canonical_user_id=expected_owner_canonical_user_id,
@@ -608,9 +622,7 @@ class Layer2SnapshotManager:
             thread=resolved_thread,
             bound_owner=bound_owner,
             bound_agent_type=bound_agent_type,
-            bound_agent_id=bound_agent_id,
             agent_type=agent_type,
-            agent_id=agent_id,
             owner_canonical_user_id=live_owner,
             is_top_level=is_top_level,
             is_focused=is_focused,
@@ -913,19 +925,13 @@ class Layer2SnapshotManager:
         thread: Optional[Mapping[str, Any]],
         expected_owner_canonical_user_id: Any,
         expected_agent_type: Optional[str],
-    ) -> tuple[Optional[str], str, Optional[str]]:
+    ) -> tuple[Optional[str], str]:
         if expected_owner_canonical_user_id is not _UNSET:
             bound_owner = str(expected_owner_canonical_user_id or "").strip() or None
         elif isinstance(thread, Mapping):
             bound_owner = str(thread.get("owner_canonical_user_id") or "").strip() or None
         else:
             bound_owner = None
-
-        bound_agent_id = (
-            str(thread.get("owner_agent_id") or "").strip() or None
-            if isinstance(thread, Mapping)
-            else None
-        )
 
         bound_agent_type = str(expected_agent_type or "").strip()
         if not bound_agent_type and isinstance(thread, Mapping):
@@ -941,7 +947,7 @@ class Layer2SnapshotManager:
             if isinstance(root_turn, Mapping):
                 bound_agent_type = str(root_turn.get("owner_named_agent_type") or "").strip()
 
-        return bound_owner, bound_agent_type, bound_agent_id
+        return bound_owner, bound_agent_type
 
     @staticmethod
     def _build_live_doc(
@@ -1046,9 +1052,7 @@ class Layer2SnapshotManager:
         thread: Optional[Mapping[str, Any]],
         bound_owner: Optional[str],
         bound_agent_type: str,
-        bound_agent_id: Optional[str],
         agent_type: str,
-        agent_id: Optional[str],
         owner_canonical_user_id: Optional[str],
         is_top_level: bool,
         is_focused: bool,
@@ -1069,9 +1073,6 @@ class Layer2SnapshotManager:
             return False, "thread_not_found"
         if str(bound_owner or "") != str(owner_canonical_user_id or ""):
             return False, "owner_mismatch"
-        live_agent_id = str(agent_id or "").strip()
-        if bound_agent_id and live_agent_id and bound_agent_id != live_agent_id:
-            return False, "agent_id_mismatch"
         live_agent_type = str(agent_type or "").strip()
         if not bound_agent_type:
             return False, "owner_agent_type_unknown"

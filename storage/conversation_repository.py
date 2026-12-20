@@ -1571,11 +1571,16 @@ class _RelationalConversationRepository:
                         owner_canonical_user_id = COALESCE(owner_canonical_user_id, {self._dialect.bind}),
                         owner_named_agent_type = COALESCE(
                             owner_named_agent_type,
-                            CASE
-                                WHEN owner_agent_id IS NULL OR owner_agent_id = {self._dialect.bind}
-                                THEN {self._dialect.bind}
-                                ELSE NULL
-                            END
+                            (
+                                SELECT t.owner_named_agent_type
+                                FROM conversation_task_links t
+                                WHERE t.conversation_id = conversation_threads.conversation_id
+                                  AND t.task_id = COALESCE(conversation_threads.root_task_id, {self._dialect.bind})
+                                  AND t.owner_named_agent_type IS NOT NULL
+                                  AND t.owner_named_agent_type <> ''
+                                LIMIT 1
+                            ),
+                            {self._dialect.bind}
                         )
                     WHERE conversation_id = {self._dialect.bind}
                     """,
@@ -1585,7 +1590,7 @@ class _RelationalConversationRepository:
                         task_status,
                         task_id,
                         resolved_owner,
-                        owner_agent_id,
+                        task_id,
                         owner_named_agent_type,
                         conversation_id,
                     ),
@@ -4028,6 +4033,60 @@ def prune_conversation_turns_for_cleanup_in_tx(
     return True, counts
 
 
+def lock_conversation_threads_for_snapshot_clear_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    conversation_id: Optional[str] = None,
+    team_id: Optional[str] = None,
+    owner_canonical_user_id: Optional[str] = None,
+    match_any_scope: bool = False,
+) -> None:
+    """Lock matching ``conversation_threads`` rows in ``conversation_id ASC`` order on PostgreSQL.
+
+    Acquiring every thread row lock for a transaction in one sorted ``FOR UPDATE`` pass prevents
+    both READ COMMITTED missed-insert races against open compaction commits and AB-BA lock-order
+    deadlocks when one transaction clears both a departing person's threads and a team's threads.
+    """
+
+    if dialect != POSTGRES:
+        return
+    if not (conversation_id or team_id or owner_canonical_user_id):
+        return
+    if not table_exists(conn, dialect, "conversation_threads"):
+        return
+    bind = dialect.bind
+    has_epochs = table_exists(conn, dialect, "conversation_context_epochs")
+    thread_where: list[str] = []
+    thread_params: list[Any] = []
+    if conversation_id:
+        thread_where.append(f"conversation_id = {bind}")
+        thread_params.append(conversation_id)
+    if team_id:
+        thread_where.append(f"team_id = {bind}")
+        thread_params.append(team_id)
+    if owner_canonical_user_id:
+        if has_epochs:
+            thread_where.append(
+                f"(owner_canonical_user_id = {bind} OR conversation_id IN ("
+                f"SELECT DISTINCT conversation_id FROM conversation_context_epochs "
+                f"WHERE owner_canonical_user_id = {bind}))"
+            )
+            thread_params.extend([owner_canonical_user_id, owner_canonical_user_id])
+        else:
+            thread_where.append(f"owner_canonical_user_id = {bind}")
+            thread_params.append(owner_canonical_user_id)
+    if not thread_where:
+        return
+    joiner = " OR " if match_any_scope else " AND "
+    conn.execute(
+        f"SELECT conversation_id FROM conversation_threads "
+        f"WHERE {joiner.join(thread_where)} "
+        f"ORDER BY conversation_id ASC FOR UPDATE",
+        tuple(thread_params),
+    ).fetchall()
+
+
 def clear_stored_layer2_snapshots_in_tx(
     conn: Any,
     dialect: SqlDialect,
@@ -4036,6 +4095,7 @@ def clear_stored_layer2_snapshots_in_tx(
     team_id: Optional[str] = None,
     owner_canonical_user_id: Optional[str] = None,
     reason: str = "snapshot_invalidated",
+    threads_already_locked: bool = False,
 ) -> int:
     """Wipe stored Layer-2 snapshot payloads, bump snapshot_revision, and require rebake in the caller's tx."""
 
@@ -4045,32 +4105,15 @@ def clear_stored_layer2_snapshots_in_tx(
         return 0
     now_ts = utc_now_iso()
     bind = dialect.bind
-    if dialect == POSTGRES and table_exists(conn, dialect, "conversation_threads"):
-        # Lock every matching conversation_threads row in deterministic conversation_id order
-        # first so concurrent commit_context_epoch transactions finish before our UPDATE takes
-        # its READ COMMITTED snapshot and wipes any newly inserted active epoch row.
-        thread_where: list[str] = []
-        thread_params: list[Any] = []
-        if conversation_id:
-            thread_where.append(f"conversation_id = {bind}")
-            thread_params.append(conversation_id)
-        if team_id:
-            thread_where.append(f"team_id = {bind}")
-            thread_params.append(team_id)
-        if owner_canonical_user_id:
-            thread_where.append(
-                f"(owner_canonical_user_id = {bind} OR conversation_id IN ("
-                f"SELECT DISTINCT conversation_id FROM conversation_context_epochs "
-                f"WHERE owner_canonical_user_id = {bind}))"
-            )
-            thread_params.extend([owner_canonical_user_id, owner_canonical_user_id])
-        if thread_where:
-            conn.execute(
-                f"SELECT conversation_id FROM conversation_threads "
-                f"WHERE {' AND '.join(thread_where)} "
-                f"ORDER BY conversation_id ASC FOR UPDATE",
-                tuple(thread_params),
-            ).fetchall()
+    if not threads_already_locked:
+        lock_conversation_threads_for_snapshot_clear_in_tx(
+            conn,
+            dialect,
+            conversation_id=conversation_id,
+            team_id=team_id,
+            owner_canonical_user_id=owner_canonical_user_id,
+            match_any_scope=False,
+        )
     where_clauses: list[str] = []
     params: list[Any] = []
     if conversation_id:

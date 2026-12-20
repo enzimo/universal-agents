@@ -1480,6 +1480,78 @@ def test_live_postgres_two_connection_epoch_cas_and_delete_vs_rebake(tmp_path: P
     for row in repo_a.list_context_epochs(conv_id, limit=20):
         assert "SECRET_DURING_OPEN_COMPACTION" not in json.dumps(row.get("base_snapshot_json"))
 
+    # 5. Concurrent departure wipe (covering person + team) and team-wide memory-deletion wipe
+    #    across nine threads where the departing person owns the last thread must never deadlock.
+    from datetime import datetime, timezone
+    from storage.person_departure_repository import PersonDepartureRepository
+
+    team_dl = f"team_dl_{tmp_path.name}"
+    departing_person = "person_dl_last"
+    departures = PersonDepartureRepository(settings)
+    dl_conv_ids: list[str] = []
+    for idx in range(1, 10):
+        cid = f"conv_dl_{tmp_path.name}_{idx:02d}"
+        owner = departing_person if idx == 9 else f"person_dl_{idx:02d}"
+        dl_conv_ids.append(cid)
+        repo_a.ensure_thread(
+            conversation_id=cid,
+            team_id=team_dl,
+            owner_canonical_user_id=owner,
+            owner_agent_id="lead_dl",
+            owner_agent_name="Lead",
+            owner_named_agent_type="TeamArchitect",
+            requester_name=owner,
+            requester_id=owner,
+            root_task_id=f"task_dl_{idx:02d}",
+        )
+        repo_a.commit_context_epoch(
+            conversation_id=cid,
+            trigger="snapshot_init",
+            expected_epoch_id=None,
+            through_turn_index=0,
+            preserved_suffix_start_turn=1,
+            owner_canonical_user_id=owner,
+            base_snapshot_sha256=f"sha_dl_{idx:02d}",
+            base_snapshot_json={"idx": idx},
+        )
+
+    dl_barrier = Barrier(2)
+    dl_errors: list[BaseException] = []
+
+    def _run_departure_wipe() -> None:
+        try:
+            dl_barrier.wait()
+            departures.clear_departed_person_snapshots_and_briefs(
+                team_dl,
+                departing_person,
+                standing="disabled",
+                at=datetime(2026, 12, 1, tzinfo=timezone.utc),
+            )
+        except BaseException as exc:  # noqa: BLE001
+            dl_errors.append(exc)
+
+    def _run_team_wipe() -> None:
+        try:
+            dl_barrier.wait()
+            repo_b.clear_stored_layer2_snapshots(team_id=team_dl, reason="coremem_deleted")
+        except BaseException as exc:  # noqa: BLE001
+            dl_errors.append(exc)
+
+    t_dep = Thread(target=_run_departure_wipe, daemon=True)
+    t_mem = Thread(target=_run_team_wipe, daemon=True)
+    t_dep.start()
+    t_mem.start()
+    t_dep.join(timeout=15.0)
+    t_mem.join(timeout=15.0)
+    assert not t_dep.is_alive()
+    assert not t_mem.is_alive()
+    assert dl_errors == []
+    for cid in dl_conv_ids:
+        ep = repo_a.get_latest_context_epoch(cid)
+        assert ep is not None
+        assert ep["base_snapshot_json"] is None
+        assert ep["rebake_required"] is True
+
 
 def test_postgres_conversation_repository_emits_postgres_sql_for_epoch_cas_and_working_briefs(
     tmp_path: Path, monkeypatch

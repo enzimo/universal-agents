@@ -1144,3 +1144,520 @@ def test_topic_state_follow_up_probes_do_not_create_bogus_topics_or_decisions() 
     )
     assert list(cp6.topics.keys()) == ["billing-worker"]
     assert not any(d.key == "follow-up" for d in cp6.topics["billing-worker"].decisions)
+
+
+def test_topic_state_shared_setting_names_across_interleaved_services() -> None:
+    from custom_agents.context_engine.topic_state import merge_topic_states_heuristic
+
+    turn_billing = {
+        "turn_index": 1,
+        "task_id": "t1",
+        "problem_text": "Configure billing-worker with max_batch_size = 40",
+        "final_answer_text": "Configured billing-worker with max_batch_size = 40.",
+        "context_summary_text": "Active assumptions:\n- Assume max_batch_size = 40 holds under peak load.",
+        "tool_artifact_manifest": [],
+    }
+
+    # Interleaved A -> B -> A where both services share the exact same setting name.
+    cp, _ = merge_topic_states_heuristic(
+        None,
+        [
+            turn_billing,
+            {
+                "turn_index": 2,
+                "task_id": "t2",
+                "problem_text": "Configure payments-reconciler with max_batch_size = 10",
+                "final_answer_text": "Configured payments-reconciler with max_batch_size = 10.",
+                "context_summary_text": "",
+                "tool_artifact_manifest": [],
+            },
+            {
+                "turn_index": 3,
+                "task_id": "t3",
+                "problem_text": "For billing-worker: change max_batch_size to 25.",
+                "final_answer_text": "Updated billing-worker max_batch_size to 25.",
+                "context_summary_text": "",
+                "tool_artifact_manifest": [],
+            },
+        ],
+    )
+    assert set(cp.topics.keys()) == {"billing-worker", "payments-reconciler"}
+    assert {d.key: d.value for d in cp.topics["billing-worker"].decisions if d.key}["max_batch_size"] == (
+        "max_batch_size = 25"
+    )
+    assert {d.key: d.value for d in cp.topics["payments-reconciler"].decisions if d.key}["max_batch_size"] == (
+        "max_batch_size = 10"
+    )
+
+    # All alternate new-subject phrasings keep billing-worker untouched at 40 with its assumption intact.
+    for phrasing, expected_key, expected_val in (
+        ("For payments-reconciler: set max_batch_size = 10", "max_batch_size", "max_batch_size = 10"),
+        ("payments-reconciler needs max_batch_size = 10", "max_batch_size", "max_batch_size = 10"),
+        ("Let's switch to payments-reconciler. Set retry_limit = 5.", "retry_limit", "retry_limit = 5"),
+    ):
+        cp_alt, _ = merge_topic_states_heuristic(
+            None,
+            [
+                turn_billing,
+                {
+                    "turn_index": 2,
+                    "task_id": "t2",
+                    "problem_text": phrasing,
+                    "final_answer_text": "Done.",
+                    "context_summary_text": "",
+                    "tool_artifact_manifest": [],
+                },
+            ],
+        )
+        assert "payments-reconciler" in cp_alt.topics
+        assert {d.key: d.value for d in cp_alt.topics["billing-worker"].decisions if d.key}["max_batch_size"] == (
+            "max_batch_size = 40"
+        )
+        assert len(cp_alt.topics["billing-worker"].active_assumptions) == 1
+        assert {d.key: d.value for d in cp_alt.topics["payments-reconciler"].decisions if d.key}[expected_key] == (
+            expected_val
+        )
+
+
+def test_topic_state_confirmation_failure_and_last_write_probes() -> None:
+    from custom_agents.context_engine.topic_state import (
+        extract_evidence_claims,
+        merge_topic_states_heuristic,
+    )
+
+    base_turn = {
+        "turn_index": 1,
+        "task_id": "t1",
+        "problem_text": "Configure billing-worker with max_batch_size = 40",
+        "final_answer_text": "Configured billing-worker with max_batch_size = 40.",
+        "context_summary_text": "Active assumptions:\n- Assume max_batch_size = 40 holds under peak load.",
+        "tool_artifact_manifest": [],
+    }
+
+    # Probe 1: failed change keeps 40 confirmed and assumption active.
+    cp1, _ = merge_topic_states_heuristic(
+        None,
+        [
+            base_turn,
+            {
+                "turn_index": 2,
+                "task_id": "t2",
+                "problem_text": "Change max_batch_size to 15.",
+                "final_answer_text": "I was unable to change max_batch_size: the config is read-only, so it is still 40.",
+                "context_summary_text": "",
+                "tool_artifact_manifest": [],
+            },
+        ],
+    )
+    assert {d.key: d.value for d in cp1.topics["billing-worker"].decisions if d.key}["max_batch_size"] == (
+        "max_batch_size = 40"
+    )
+    assert len(cp1.topics["billing-worker"].active_assumptions) == 1
+    verified1, _ = extract_evidence_claims(cp1, topic_key="billing-worker")
+    assert any("max_batch_size = 40" in item for item in verified1)
+    assert not any("15" in item for item in verified1)
+
+    # Probe 2: polite request confirmed with "<key> is now <value>" updates to 15 and resolves assumption.
+    cp2, _ = merge_topic_states_heuristic(
+        None,
+        [
+            base_turn,
+            {
+                "turn_index": 2,
+                "task_id": "t2",
+                "problem_text": "Can you change max_batch_size to 15?",
+                "final_answer_text": "Done, max_batch_size is now 15.",
+                "context_summary_text": "",
+                "tool_artifact_manifest": [],
+            },
+        ],
+    )
+    assert {d.key: d.value for d in cp2.topics["billing-worker"].decisions if d.key}["max_batch_size"] == (
+        "max_batch_size = 15"
+    )
+    assert cp2.topics["billing-worker"].active_assumptions == []
+
+    # Probe 3: "No problem, it is now 15." is a confirmation, not a refusal.
+    cp3, _ = merge_topic_states_heuristic(
+        None,
+        [
+            base_turn,
+            {
+                "turn_index": 2,
+                "task_id": "t2",
+                "problem_text": "Please change max_batch_size to 15",
+                "final_answer_text": "No problem, it is now 15.",
+                "context_summary_text": "",
+                "tool_artifact_manifest": [],
+            },
+        ],
+    )
+    assert {d.key: d.value for d in cp3.topics["billing-worker"].decisions if d.key}["max_batch_size"] == (
+        "max_batch_size = 15"
+    )
+
+    # Probe 4: "Stop the worker and set max_batch_size to 15." does not treat "stop" as negating "set".
+    cp4, _ = merge_topic_states_heuristic(
+        None,
+        [
+            base_turn,
+            {
+                "turn_index": 2,
+                "task_id": "t2",
+                "problem_text": "Stop the worker and set max_batch_size to 15.",
+                "final_answer_text": "Done.",
+                "context_summary_text": "",
+                "tool_artifact_manifest": [],
+            },
+        ],
+    )
+    assert {d.key: d.value for d in cp4.topics["billing-worker"].decisions if d.key}["max_batch_size"] == (
+        "max_batch_size = 15"
+    )
+
+    # Probe 5: last value in a turn wins.
+    cp5, _ = merge_topic_states_heuristic(
+        None,
+        [
+            base_turn,
+            {
+                "turn_index": 2,
+                "task_id": "t2",
+                "problem_text": "Set max_batch_size to 15. Actually set max_batch_size to 20.",
+                "final_answer_text": "Done.",
+                "context_summary_text": "",
+                "tool_artifact_manifest": [],
+            },
+        ],
+    )
+    assert {d.key: d.value for d in cp5.topics["billing-worker"].decisions if d.key}["max_batch_size"] == (
+        "max_batch_size = 20"
+    )
+
+    # Probe 6: pronouns ("it") are never stored as decision keys.
+    cp6, _ = merge_topic_states_heuristic(
+        None,
+        [
+            base_turn,
+            {
+                "turn_index": 2,
+                "task_id": "t2",
+                "problem_text": "Set it to 10 for payments-reconciler.",
+                "final_answer_text": "Done.",
+                "context_summary_text": "",
+                "tool_artifact_manifest": [],
+            },
+        ],
+    )
+    assert not any(d.key == "it" for t in cp6.topics.values() for d in t.decisions)
+
+    # Unconfirmed deferral does not replace a confirmed value and keeps new unconfirmed requests out of verified claims.
+    cp_unconf, _ = merge_topic_states_heuristic(
+        None,
+        [
+            base_turn,
+            {
+                "turn_index": 2,
+                "task_id": "t2",
+                "problem_text": "Change max_batch_size to 15 and set timeout to 30.",
+                "final_answer_text": "Let me check before changing anything.",
+                "context_summary_text": "",
+                "tool_artifact_manifest": [],
+            },
+        ],
+    )
+    assert {d.key: d.value for d in cp_unconf.topics["billing-worker"].decisions if d.key}["max_batch_size"] == (
+        "max_batch_size = 40"
+    )
+    verified_u, unverified_u = extract_evidence_claims(cp_unconf, topic_key="billing-worker")
+    assert not any("timeout" in item for item in verified_u)
+    assert any("timeout = 30" in item for item in unverified_u)
+
+
+def test_topic_state_cancellation_clauses_respect_keep_negation_and_cross_topic_isolation() -> None:
+    from custom_agents.context_engine.topic_state import merge_topic_states_heuristic
+
+    base_turn = {
+        "turn_index": 1,
+        "task_id": "t1",
+        "problem_text": "Configure billing-worker with max_batch_size = 40",
+        "final_answer_text": "Configured billing-worker with max_batch_size = 40.",
+        "context_summary_text": "Next-step intent:\n- Enable billing_nightly_cleanup cron",
+        "tool_artifact_manifest": [],
+    }
+
+    # Probe 1: "cancel X but keep Y" keeps Y intact.
+    cp1, _ = merge_topic_states_heuristic(
+        None,
+        [
+            base_turn,
+            {
+                "turn_index": 2,
+                "task_id": "t2",
+                "problem_text": "billing-worker: cancel the weekly report but keep billing_nightly_cleanup next",
+                "final_answer_text": "Cancelled the weekly report and kept billing_nightly_cleanup.",
+                "context_summary_text": "",
+                "tool_artifact_manifest": [],
+            },
+        ],
+    )
+    assert cp1.topics["billing-worker"].next_step_intent == "Enable billing_nightly_cleanup cron"
+
+    # Probe 2: negated completion ("is not completed yet") keeps next step intact.
+    cp2, _ = merge_topic_states_heuristic(
+        None,
+        [
+            base_turn,
+            {
+                "turn_index": 2,
+                "task_id": "t2",
+                "problem_text": "What is the status of billing_nightly_cleanup?",
+                "final_answer_text": "billing_nightly_cleanup is not completed yet.",
+                "context_summary_text": "",
+                "tool_artifact_manifest": [],
+            },
+        ],
+    )
+    assert cp2.topics["billing-worker"].next_step_intent == "Enable billing_nightly_cleanup cron"
+
+    # Probe 3: cancellation on another topic sharing only ordinary words never clears billing-worker's plan.
+    cp3, _ = merge_topic_states_heuristic(
+        None,
+        [
+            {
+                "turn_index": 1,
+                "task_id": "t1",
+                "problem_text": "Configure billing-worker with max_batch_size = 40",
+                "final_answer_text": "Configured billing-worker.",
+                "context_summary_text": "Next-step intent:\n- Run the weekly invoice export",
+                "tool_artifact_manifest": [],
+            },
+            {
+                "turn_index": 2,
+                "task_id": "t2",
+                "problem_text": "For payments-reconciler: cancel the weekly invoice export",
+                "final_answer_text": "Cancelled the weekly invoice export for payments-reconciler.",
+                "context_summary_text": "",
+                "tool_artifact_manifest": [],
+            },
+        ],
+    )
+    assert cp3.topics["billing-worker"].next_step_intent == "Run the weekly invoice export"
+
+
+def test_layer2_snapshot_replacement_lead_with_new_agent_id_reuses_snapshot_and_backfills_type(
+    tmp_path: Path,
+) -> None:
+    from storage.config import resolve_storage_settings
+    from custom_agents.context_engine.layer2_snapshot import Layer2SnapshotManager
+
+    db_path = tmp_path / "layer2_handover.db"
+    settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(db_path)}},
+        base_dir=str(tmp_path),
+    )
+    store = ConversationStore(
+        db_path=str(db_path),
+        artifacts_dir=tmp_path / "conversation_artifacts",
+        storage_settings=settings,
+    )
+    manager = Layer2SnapshotManager()
+    sections = {"workspace_user_context": "SOUL: Stable across handovers."}
+
+    def empty_banks():
+        return ([], [], {"coremem": "loaded", "usermem": "loaded"})
+
+    # 1. Thread created by lead_1 without owner_named_agent_type (simulating upgraded thread),
+    #    with root turn carrying owner_named_agent_type='TeamArchitect'.
+    store.ensure_thread(
+        conversation_id="conv_handover",
+        team_id="team_h",
+        owner_canonical_user_id="person_h",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="person_h",
+        root_task_id="task_h1",
+    )
+    store.append_turn(
+        conversation_id="conv_handover",
+        task_id="task_h1",
+        followup_to_task_id=None,
+        owner_agent_id="lead_1",
+        owner_named_agent_type="TeamArchitect",
+        requester_name="User",
+        requester_id="person_h",
+        correlation_id="corr_h1",
+        problem_text="Initial request",
+        owner_canonical_user_id="person_h",
+    )
+    first = manager.reconcile(
+        store=store,
+        conversation_id="conv_handover",
+        latest_epoch=None,
+        agent_type="TeamArchitect",
+        owner_canonical_user_id="person_h",
+        request_timezone="UTC",
+        sections=sections,
+        load_memory_banks=empty_banks,
+    )
+    assert first.persisted is True
+
+    # Clear owner_named_agent_type on conversation_threads to simulate an upgraded row before lead_2 continues.
+    from storage.sqlite_connection import connect_sqlite
+
+    with connect_sqlite(str(db_path)) as conn:
+        conn.execute(
+            "UPDATE conversation_threads SET owner_named_agent_type = NULL WHERE conversation_id = 'conv_handover'"
+        )
+        conn.commit()
+
+    # 2. Replacement lead (lead_2) of the same agent type continues the thread.
+    store.append_turn(
+        conversation_id="conv_handover",
+        task_id="task_h2",
+        followup_to_task_id="task_h1",
+        owner_agent_id="lead_2",
+        owner_named_agent_type="TeamArchitect",
+        requester_name="User",
+        requester_id="person_h",
+        correlation_id="corr_h2",
+        problem_text="Follow-up after handover",
+        owner_canonical_user_id="person_h",
+    )
+    thread_after = store.get_thread("conv_handover")
+    assert thread_after is not None
+    assert thread_after["owner_named_agent_type"] == "TeamArchitect"
+
+    continued = manager.reconcile(
+        store=store,
+        conversation_id="conv_handover",
+        latest_epoch=store.get_latest_context_epoch("conv_handover"),
+        agent_type="TeamArchitect",
+        owner_canonical_user_id="person_h",
+        request_timezone="UTC",
+        sections=sections,
+        load_memory_banks=empty_banks,
+    )
+    assert continued.persisted is True
+    assert continued.rebaked is False
+    assert continued.snapshot_sha256 == first.snapshot_sha256
+    assert continued.delta_rev == 0
+
+
+def test_layer2_section_middle_insertion_stays_stable_while_baseline_reorder_rebakes(
+    tmp_path: Path,
+) -> None:
+    from storage.config import resolve_storage_settings
+    from custom_agents.context_engine.layer2_snapshot import (
+        Layer2SnapshotManager,
+        render_context_deltas,
+    )
+
+    db_path = tmp_path / "layer2_middle.db"
+    settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(db_path)}},
+        base_dir=str(tmp_path),
+    )
+    store = ConversationStore(
+        db_path=str(db_path),
+        artifacts_dir=tmp_path / "conversation_artifacts",
+        storage_settings=settings,
+    )
+    store.ensure_thread(
+        conversation_id="conv_mid",
+        team_id="team_m",
+        owner_canonical_user_id="person_m",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        owner_named_agent_type="TeamArchitect",
+        requester_name="User",
+        requester_id="person_m",
+        root_task_id="task_m1",
+    )
+    manager = Layer2SnapshotManager()
+
+    def empty_banks():
+        return ([], [], {"coremem": "loaded", "usermem": "loaded"})
+
+    r0 = manager.reconcile(
+        store=store,
+        conversation_id="conv_mid",
+        latest_epoch=None,
+        agent_type="TeamArchitect",
+        owner_canonical_user_id="person_m",
+        request_timezone="UTC",
+        sections={"team_routing_context": "Alpha\nGamma"},
+        load_memory_banks=empty_banks,
+    )
+    assert r0.persisted is True
+    assert r0.delta_rev == 0
+
+    # Insert Beta in the middle -> appends delta rev=1 containing only Beta without rebaking.
+    r1 = manager.reconcile(
+        store=store,
+        conversation_id="conv_mid",
+        latest_epoch=store.get_latest_context_epoch("conv_mid"),
+        agent_type="TeamArchitect",
+        owner_canonical_user_id="person_m",
+        request_timezone="UTC",
+        sections={"team_routing_context": "Alpha\nBeta\nGamma"},
+        load_memory_banks=empty_banks,
+    )
+    assert r1.rebaked is False
+    assert r1.delta_rev == 1
+    assert r1.snapshot_sha256 == r0.snapshot_sha256
+    assert "Beta" in render_context_deltas(r1.deltas)
+    assert "Alpha" not in render_context_deltas(r1.deltas)
+
+    # Two unchanged turns after middle insertion must stay unchanged with zero rebake and zero new deltas.
+    for _ in range(2):
+        r_same = manager.reconcile(
+            store=store,
+            conversation_id="conv_mid",
+            latest_epoch=store.get_latest_context_epoch("conv_mid"),
+            agent_type="TeamArchitect",
+            owner_canonical_user_id="person_m",
+            request_timezone="UTC",
+            sections={"team_routing_context": "Alpha\nBeta\nGamma"},
+            load_memory_banks=empty_banks,
+        )
+        assert r_same.rebaked is False
+        assert r_same.delta_rev == 1
+        assert r_same.snapshot_sha256 == r0.snapshot_sha256
+
+    # Reordering baseline lines directly (with no delta) still forces a clean rebake.
+    store.ensure_thread(
+        conversation_id="conv_reorder",
+        team_id="team_m",
+        owner_canonical_user_id="person_m",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        owner_named_agent_type="TeamArchitect",
+        requester_name="User",
+        requester_id="person_m",
+        root_task_id="task_m2",
+    )
+    b0 = manager.reconcile(
+        store=store,
+        conversation_id="conv_reorder",
+        latest_epoch=None,
+        agent_type="TeamArchitect",
+        owner_canonical_user_id="person_m",
+        request_timezone="UTC",
+        sections={"team_routing_context": "Alpha\nGamma"},
+        load_memory_banks=empty_banks,
+    )
+    assert b0.persisted is True
+    b1 = manager.reconcile(
+        store=store,
+        conversation_id="conv_reorder",
+        latest_epoch=store.get_latest_context_epoch("conv_reorder"),
+        agent_type="TeamArchitect",
+        owner_canonical_user_id="person_m",
+        request_timezone="UTC",
+        sections={"team_routing_context": "Gamma\nAlpha"},
+        load_memory_banks=empty_banks,
+    )
+    assert b1.rebaked is True
+    assert b1.rebake_reason == "section_retracted:team_routing_context"
