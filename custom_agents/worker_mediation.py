@@ -309,7 +309,8 @@ def _sibling_subtasks_summary(
         return []
     try:
         labels = ledger.list_labels(task_id=root_task_id, label_kind="subtask", open_only=False)
-    except Exception:
+    except Exception as exc:
+        _LOGGER.debug("Could not read sibling subtask labels for root=%s: %s", root_task_id, exc)
         return []
     siblings: list[dict[str, Any]] = []
     for row in labels:

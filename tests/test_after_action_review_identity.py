@@ -90,6 +90,7 @@ from tests.broker_access_support import (
 from tests.knowledge_support import BACKENDS, knowledge_storage
 from tests.scheduled_run_support import NOW, bind_test_scheduler
 from tests.task_work_support import bind_task, set_agent_ref
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 TEAM = "team_1"
 ANN = "usr_ann"
@@ -98,8 +99,7 @@ MANAGER_ID = "manager_1"
 LEAD_TYPE = "TeamArchitect"
 COMPLETED_AT = "2026-10-10T00:05:00+00:00"
 ROOT = Path(__file__).resolve().parents[1]
-CEDAR = ROOT / "target" / "debug" / "ua-cedar-authorizer"
-needs_cedar = pytest.mark.skipif(not CEDAR.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+CEDAR = CEDAR_BINARY
 
 
 def _build_world(db_path: str, monkeypatch: pytest.MonkeyPatch | None = None) -> SimpleNamespace:

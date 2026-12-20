@@ -90,7 +90,6 @@ from runtime_settings.transport import (
     reject_plaintext_remote_nats_env_vars,
     reject_removed_nats_auth_env_vars,
 )
-from ua_kernel.removed_env_vars import REMOVED_NATS_AUTH_ENV_VARS
 from runtime_settings.instance_config import resolve_activity_collector_runtime_base_url
 from default_values import (
     EMBEDDING_DEFAULTS,
@@ -247,15 +246,6 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--allow-unverifiable-authority-tokens",
-        action="store_true",
-        help=(
-            "One-shot recovery option when 0.9 signing/verify keys were lost: proceed with the "
-            "authority-token upgrade, clearing unverifiable legacy contexts/permits and reporting "
-            "them to administrators."
-        ),
-    )
-    parser.add_argument(
         "gateway_args",
         nargs=argparse.REMAINDER,
         help="Additional arguments forwarded to assistant_cli.py run-gateway",
@@ -279,50 +269,13 @@ def _render_instance_config_migration_notice(
     )
 
 
-def check_protocol1_ids(
-    config_path: Path,
-    explicit_env_path: str | None,
-    *,
-    allow_bundled_nats_auth_cleanup: bool = False,
-) -> str | None:
-    """The launcher's id check, first in ``main``: before the file's upgrade and any start; the refusal, or None.
-
-    The team's store is found only when the whole check runs, as the processes find it: with
-    the env file under the process environment (``build_process_env``'s order), since
-    ``POSTGRES_DSN`` may be in either. In the Docker bundle the check already ran
-    (``docker.run_bundle``), so its record exists and this returns at once.
-    """
-
-    from instance_upgrades.registry import default_upgrade_registry
-    from ua_kernel.ports.upgrades import UpgradeStepContext
-
-    result = default_upgrade_registry().step_by_id("protocol1_ids").run(
-        UpgradeStepContext(
-            config_path=config_path,
-            explicit_env_path=explicit_env_path,
-            allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
-            env_resolver=lambda cfg, explicit: resolve_env_file_path(
-                cfg, explicit, report_ignored_env_file=False
-            ),
-            env_loader=load_env_file_values,
-            logger=LOGGER,
-        )
-    )
-    return result.refusal
-
-
 def ensure_instance_config_ready_for_headless_launch(
     config_path: Path,
-    *,
-    allow_bundled_nats_auth_cleanup: bool = False,
 ) -> str | None:
     status = inspect_instance_config_version(config_path)
     if not status.needs_migration:
         return None
-    result = migrate_instance_config_file(
-        status.path,
-        allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
-    )
+    result = migrate_instance_config_file(status.path)
     LOGGER.warning(
         "Headless launch migrated stale instance config %s from schema_version %s to %s; backup=%s; steps=%s",
         result.path,
@@ -788,19 +741,12 @@ def build_process_env(
     *,
     env_path: Path | None,
     base_env: Mapping[str, str] | None = None,
-    allow_legacy_signing_keys: bool = False,
-    strip_removed_nats_auth: bool = False,
 ) -> dict[str, str]:
     env_file_values = load_env_file_values(env_path)
     # team.env never carries the bundled server's store folder; the inherited environment
     # may, from the bundle launcher's start of that server (docker.nats_service).
     drop_supplied_bundled_store_dir(env_file_values, source=str(env_path), logger=LOGGER)
     ambient_env = dict(os.environ if base_env is None else base_env)
-    if strip_removed_nats_auth:
-        for base in REMOVED_NATS_AUTH_ENV_VARS:
-            for key in (base, f"{base}_FILE"):
-                env_file_values.pop(key, None)
-                ambient_env.pop(key, None)
     runtime_env = dict(env_file_values)
     runtime_env.update(ambient_env)
     reject_removed_public_url_env_vars(runtime_env)
@@ -812,8 +758,7 @@ def build_process_env(
     reject_removed_web_service_env_vars(runtime_env)
     reject_removed_nats_auth_env_vars(runtime_env)
     reject_plaintext_remote_nats_env_vars(runtime_env)
-    if not allow_legacy_signing_keys:
-        reject_removed_signing_key_env_vars(runtime_env)
+    reject_removed_signing_key_env_vars(runtime_env)
     materialize_secret_file_envs(runtime_env)
     process_env = dict(build_instance_env_defaults(config, env=runtime_env))
     process_env.update(env_file_values)
@@ -2953,99 +2898,62 @@ def main() -> int:
         LOGGER.error("Headless launch refused. %s event=telemetry_binary_missing", exc)
         return 2
 
-    # Run EARLY_PREFLIGHT upgrade steps in exact registry order:
-    # 1. nats_auth_inspect: classify bundled vs external NATS before any disk mutation.
-    # 2. protocol1_ids: check persisted IDs before config upgrade or team.env cleanup.
-    # 3. nats_auth_env_file_cleanup: clean bundled team.env right before config upgrade.
-    # 4. nats_auth_ambient_strip: strip retired ambient NATS auth vars in memory.
     from instance_upgrades.registry import default_upgrade_registry
+    from runtime_settings.transport import precheck_launch_nats_policy
+    from team_transfer.runtime_guard import IMPORT_UNFINISHED_EVENT
+    from team_transfer.service import TransferError, require_finished_import
     from ua_kernel.ports.upgrades import UpgradePhase, UpgradeStepContext
 
     upgrade_registry = default_upgrade_registry()
-    early: Any = None
     startup_notice: str | None = None
-    for upgrade_step in upgrade_registry.steps_for_phase(UpgradePhase.EARLY_PREFLIGHT):
-        if upgrade_step.step_id == "nats_auth_inspect":
-            try:
-                early = upgrade_step.run(
-                    UpgradeStepContext(
-                        config_path=config_path,
-                        explicit_env_path=args.env,
-                        env_resolver=lambda cfg, explicit: resolve_env_file_path(
-                            cfg, explicit, report_ignored_env_file=False
-                        ),
-                        env_loader=load_env_file_values,
-                        logger=LOGGER,
-                    )
-                ).data
-            except (ValueError, FileNotFoundError) as exc:
-                LOGGER.error("Headless launch refused. %s", exc)
+    # Refuse retired NATS auth or plaintext remote NATS and unfinished imports before any disk write.
+    try:
+        precheck_launch_nats_policy(
+            config_path,
+            args.env,
+            env_loader=load_env_file_values,
+        )
+        saved_config = GatewayInstanceConfig.load_saved(config_path)
+        require_finished_import(saved_config.layout)
+    except TransferError as exc:
+        LOGGER.error("Headless launch refused. event=%s %s", IMPORT_UNFINISHED_EVENT, exc)
+        return 2
+    except (ValueError, FileNotFoundError) as exc:
+        LOGGER.error("Headless launch refused. %s", exc)
+        return 2
+
+    early_context = UpgradeStepContext(
+        config=saved_config,
+        config_path=config_path,
+        explicit_env_path=args.env,
+        inherited_env=os.environ,
+        env_resolver=lambda cfg, explicit: resolve_env_file_path(
+            cfg, explicit, report_ignored_env_file=False
+        ),
+        env_loader=load_env_file_values,
+        logger=LOGGER,
+    )
+    try:
+        for upgrade_step in upgrade_registry.steps_for_phase(UpgradePhase.EARLY_PREFLIGHT):
+            early_result = upgrade_step.run(early_context)
+            if early_result.refusal:
+                LOGGER.error("Headless launch refused. %s", early_result.refusal)
                 return 2
-        elif upgrade_step.step_id == "protocol1_ids":
-            if early is None:
-                raise RuntimeError(
-                    "EARLY_PREFLIGHT step 'protocol1_ids' requires 'nats_auth_inspect' to run first."
-                )
-            # First, before the configuration file's upgrade or anything else changes.
-            refusal = check_protocol1_ids(
-                config_path,
-                args.env,
-                allow_bundled_nats_auth_cleanup=bool(early.bundled_local_nats),
-            )
-            if refusal:
-                LOGGER.error("Headless launch refused. %s", refusal)
-                return 2
-        elif upgrade_step.step_id == "nats_auth_env_file_cleanup":
-            if early is None:
-                raise RuntimeError(
-                    "EARLY_PREFLIGHT step 'nats_auth_env_file_cleanup' requires 'nats_auth_inspect' to run first."
-                )
-            bundled_cleanup = bool(early.bundled_local_nats)
-            try:
-                upgrade_step.run(
-                    UpgradeStepContext(
-                        env_path=early.env_file_path,
-                        allow_bundled_nats_auth_cleanup=bundled_cleanup,
-                        logger=LOGGER,
-                    )
-                )
-                startup_notice = ensure_instance_config_ready_for_headless_launch(
-                    config_path,
-                    allow_bundled_nats_auth_cleanup=bundled_cleanup,
-                )
-            except ValueError as exc:
-                LOGGER.error("Headless launch refused. %s", exc)
-                return 2
-        elif upgrade_step.step_id == "nats_auth_ambient_strip":
-            if early is None:
-                raise RuntimeError(
-                    "EARLY_PREFLIGHT step 'nats_auth_ambient_strip' requires 'nats_auth_inspect' to run first."
-                )
-            try:
-                upgrade_step.run(
-                    UpgradeStepContext(
-                        inherited_env=os.environ,
-                        allow_bundled_nats_auth_cleanup=bool(early.bundled_local_nats),
-                        logger=LOGGER,
-                    )
-                )
-            except ValueError as exc:
-                LOGGER.error("Headless launch refused. %s", exc)
-                return 2
-        else:
-            raise RuntimeError(f"Unhandled EARLY_PREFLIGHT upgrade step {upgrade_step.step_id!r}")
+        startup_notice = ensure_instance_config_ready_for_headless_launch(config_path)
+    except (ValueError, FileNotFoundError) as exc:
+        LOGGER.error("Headless launch refused. %s", exc)
+        return 2
+
     # The saved file plus this deployment's details (for the Docker bundle, its
     # own NATS and PostgreSQL), applied in memory and never saved.
-    # A half-imported team must never run (team_transfer.service). Checked
-    # first, so the operator sees this cause rather than a missing folder.
-    from team_transfer.runtime_guard import IMPORT_UNFINISHED_EVENT
-    from team_transfer.service import TransferError, require_finished_import
-
     try:
         config = GatewayInstanceConfig.load_for_process(config_path)
         require_finished_import(config.layout)
     except TransferError as exc:
         LOGGER.error("Headless launch refused. event=%s %s", IMPORT_UNFINISHED_EVENT, exc)
+        return 2
+    except ValueError as exc:
+        LOGGER.error("Headless launch refused. %s", exc)
         return 2
     try:
         validate_runtime_layout(config)
@@ -3088,7 +2996,6 @@ def main() -> int:
 
     post_authority_hooks: list[Callable[[], None]] = []
     try:
-        authority_upgrade_complete = False
         pre_env_context = UpgradeStepContext(
             config=config,
             config_path=config_path,
@@ -3097,15 +3004,11 @@ def main() -> int:
             logger=LOGGER,
         )
         for upgrade_step in upgrade_registry.steps_for_phase(UpgradePhase.PRE_ENV_PREFLIGHT):
-            if upgrade_step.step_id == "authority_signing_key_self_heal":
-                authority_upgrade_complete = bool(upgrade_step.run(pre_env_context).data)
-            else:
-                raise RuntimeError(f"Unhandled PRE_ENV_PREFLIGHT upgrade step {upgrade_step.step_id!r}")
-        inherited_env = build_process_env(
-            config,
-            env_path=env_path,
-            allow_legacy_signing_keys=not authority_upgrade_complete,
-        )
+            pre_env_result = upgrade_step.run(pre_env_context)
+            if pre_env_result.refusal:
+                LOGGER.error("Headless launch refused. %s", pre_env_result.refusal)
+                return 2
+        inherited_env = build_process_env(config, env_path=env_path)
         post_env_context = UpgradeStepContext(
             config=config,
             config_path=config_path,
@@ -3121,7 +3024,6 @@ def main() -> int:
             env_path=env_path,
             inherited_env=inherited_env,
             cli_entrypoint=resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py"),
-            allow_unverifiable=bool(args.allow_unverifiable_authority_tokens),
             run_child=_run_upgrade_child,
             logger=LOGGER,
         )

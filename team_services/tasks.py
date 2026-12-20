@@ -214,11 +214,11 @@ def _format_optional_timestamp(raw: Optional[str]) -> Optional[str]:
     try:
         parsed = parse_timestamp(str(raw))
         return format_timestamp(parsed)
-    except Exception:
+    except (ValueError, TypeError):
         try:
             dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
             return format_timestamp(_utc(dt))
-        except Exception:
+        except (ValueError, TypeError):
             return None
 
 

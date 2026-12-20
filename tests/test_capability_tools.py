@@ -28,9 +28,10 @@ from custom_tools.providers.capabilities import (
 )
 from tests.task_work_support import set_agent_ref
 from tests.change_approval_support import change_agent, run_apply_change, use_signed_contexts
-from tests.test_access_request_tools import BINARY, OWNER, TEAM, decide, make_agent, owner_service
+from tests.test_access_request_tools import OWNER, TEAM, decide, make_agent, owner_service
 from tests.test_access_request_tools import storage as access_storage
 from tests.tool_result_support import tool_json
+from tests.cedar_test_support import needs_cedar
 
 storage = access_storage  # the shared fixture: a manager database and verify keys
 
@@ -81,7 +82,7 @@ def test_a_specialist_is_staged_seen_and_staged_for_removal_through_one_tool(lea
     assert removal.get("change_id") and removal["change_id"] != plan["change_id"], removal
 
 
-@pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+@needs_cedar
 def test_access_is_decided_per_action_so_a_block_stops_exactly_one(storage, tmp_path) -> None:
     from access_control.requests import AccessRequests
     from access_catalog.catalog import load_catalog

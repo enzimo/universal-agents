@@ -120,6 +120,7 @@ from storage.change_ledger import (
     RecordRef,
     check_change,
     open_request,
+    update_request_registry_metadata,
     work_writer,
 )
 from storage.config import SqliteStorageSettings, StorageSettings
@@ -129,7 +130,6 @@ from storage.coordination_repository import (
     insert_claim_tx,
     on_record_removed,
     person_scope_for_key,
-    update_request_registry_metadata,
 )
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import (

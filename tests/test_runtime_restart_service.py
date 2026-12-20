@@ -55,15 +55,15 @@ from docker.launch_headless import pop_runtime_restart_request
 from storage.config import StorageSettings
 from tests.knowledge_support import BACKENDS, knowledge_storage
 from tests.restart_team_support import FakeTeam
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 ROOT = Path(__file__).resolve().parents[1]
-CEDAR_BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
 TEAM = "team_restart"
 LEAD_ID = "agent_team_lead"
 SPECIALIST_ID = "agent_specialist"
 # PostgreSQL runs when LIVE_TEST_POSTGRES_DSN names a server (knowledge_storage).
 
-pytestmark = pytest.mark.skipif(not CEDAR_BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 
 def _now() -> str:

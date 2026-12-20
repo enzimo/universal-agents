@@ -1155,7 +1155,10 @@ class DefaultContextEngine:
             return None
         try:
             epoch = getter(conversation_id)
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).debug(
+                "Could not read latest context epoch for conversation=%s: %s", conversation_id, exc
+            )
             return None
         return epoch.get("context_epoch_id") if isinstance(epoch, dict) else None
 

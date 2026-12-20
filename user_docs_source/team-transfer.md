@@ -448,10 +448,12 @@ release that can read it and export the team again there. Repeat with newer
 releases until this release can read the file. Use the release paths below;
 one intermediate export may still be too old for this release.
 
-This release reads files exported by v0.9.1 and v0.9.2. Files exported by
-v0.8.5 or v0.9.0 are read by v0.9.2: import such a file into v0.9.2, export
-the team again there, and import that file here. Later batches from the older
-file also need v0.9.2, so finish them before you upgrade.
+This release reads files exported by v0.10.x (including v0.10.0). Files
+exported by v0.9.x (v0.9.1 through v0.9.15) are read by v0.10.0: import such a
+file into v0.10.0, export the team again there, and import that file here.
+Files exported by v0.8.5 or v0.9.0 go through v0.9.2 first, then v0.10.0. Later
+batches from an older file also need the intermediate release that read it, so
+finish them before you upgrade.
 
 Files exported by v0.8.1, v0.8.2 or v0.8.3 are read only by v0.8.4: those
 releases export the same section versions.
@@ -537,7 +539,10 @@ added tools stay behind.
    agent-type grants and blocks; v0.9.2 accepts them. Check the access list
    against the saved one before startup. Start it, finish its credential
    import and all wanted batches, then export on v0.9.2 and stop it.
-8. Import the v0.9.2 file into this release, check the access list again
+8. Import the v0.9.2 file into a fresh v0.10.0 instance, check the access list
+   again before startup, finish its credential import and all wanted batches,
+   then export on v0.10.0 and stop it.
+9. Import the v0.10.0 file into this release, check the access list again
    before startup, then finish the credential import as described above.
 
 For moving only pinned memories, see

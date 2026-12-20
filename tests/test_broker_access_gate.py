@@ -55,10 +55,10 @@ from tests.broker_access_support import (
     gateway_headers,
     open_gate,
 )
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar, require_cedar_binary
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
-needs_cedar = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+BINARY = CEDAR_BINARY
 
 MANAGER = BrokerCaller(CALLER_MANAGER)
 OWNER = PersonPrincipal("user-1", TEST_TEAM, ("owner",))
@@ -1394,8 +1394,7 @@ def test_web_research_and_tool_setup_broker_gate_forgery_replay_and_fresh_cedar(
     )
     from tests.broker_access_support import signed_task_token
 
-    if not BINARY.is_file():
-        pytest.skip("build ua-cedar-authorizer first (cargo build)")
+    require_cedar_binary()
 
     with _BrokerGateEnv(
         tmp_path,

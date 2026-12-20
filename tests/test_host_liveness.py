@@ -533,3 +533,46 @@ async def test_the_contract_watch_keeps_running_through_a_failed_watch(monkeypat
     following.cancel()
     assert len(watches) == 2 and seen == [b"record"]
     assert "event=protocol1_contract_watch_failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_liveness_loop_writes_immediately_when_last_host_record_is_already_due(monkeypatch) -> None:
+    now = [START]
+    waits = _fake_waits(monkeypatch, now)
+    host, records = _host(now)
+    await host.publish_liveness("accepting")
+    now[0] = START + timedelta(seconds=15)
+
+    stop = asyncio.Event()
+    records.after_write = lambda: len(records.written) == 3 and stop.set()
+    await host.keep_up(stop)
+
+    # First write after a 15s gap lands immediately (no initial sleep); second write follows 10s later.
+    assert waits == [10.0]
+    accepting = [document for document in records.written if document["state"] == "accepting"]
+    assert [document["issued_at"] - START for document in accepting] == [
+        timedelta(seconds=0),
+        timedelta(seconds=15),
+        timedelta(seconds=25),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_liveness_loop_waits_only_remaining_interval_after_recent_publish(monkeypatch) -> None:
+    now = [START]
+    waits = _fake_waits(monkeypatch, now)
+    host, records = _host(now)
+    await host.publish_liveness("accepting")
+    now[0] = START + timedelta(seconds=4)
+
+    stop = asyncio.Event()
+    records.after_write = lambda: len(records.written) == 3 and stop.set()
+    await host.keep_up(stop)
+
+    assert waits == [6.0, 10.0]
+    accepting = [document for document in records.written if document["state"] == "accepting"]
+    assert [document["issued_at"] - START for document in accepting] == [
+        timedelta(seconds=0),
+        timedelta(seconds=10),
+        timedelta(seconds=20),
+    ]

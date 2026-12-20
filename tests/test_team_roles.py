@@ -24,6 +24,7 @@ from ua_kernel.gateway_domain.identity import TeamRoleHolderRequired
 from assistant_gateway.runtime_ports import MembershipRoleIdentityAuthorizer
 from assistant_gateway.store import GatewayStateStore
 from tests.people_directory_support import people_directory
+from tests.shared_test_doubles import InMemorySecretsStore as _Secrets
 
 TEAM = "team_1"
 
@@ -33,18 +34,6 @@ class _Clock:
         return datetime(2026, 9, 25, 12, 0, tzinfo=timezone.utc)
 
 
-class _Secrets:
-    def hash_secret(self, raw_secret: str) -> str:
-        return f"hashed:{raw_secret}"
-
-    def new_web_user_token(self) -> str:
-        return "uauser_x"
-
-    def new_web_user_invite(self) -> str:
-        return "uainvite_x"
-
-    def new_link_code(self) -> str:
-        return "LINKCODE1"
 
 
 def _people(tmp_path: Path, roles: dict[str, str]) -> tuple[GatewayIdentityService, GatewayStateStore]:

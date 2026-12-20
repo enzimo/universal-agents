@@ -311,10 +311,6 @@ def _export(tmp_path: Path) -> Path:
 
 
 def test_settings_people_and_team_memory_are_imported_under_the_new_id(tmp_path: Path) -> None:
-    from instance_upgrades.protocol1_ids import (
-        check_ids_before_upgrade,
-        load_saved_for_check,
-    )
     from runtime_settings.instance_config import GatewayInstanceConfig
     from storage.gateway_state_repository import create_gateway_state_repository
 
@@ -350,10 +346,6 @@ def test_settings_people_and_team_memory_are_imported_under_the_new_id(tmp_path:
     [report_path] = layout.team_import_dir.glob("report-*.json")
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert (report["team_id"], report["source"]["team_id"]) == (NEW, OLD)
-
-    # The launcher's id check passes: the instance starts on this version.
-    checked = load_saved_for_check(target / "instance_config.yaml")
-    assert check_ids_before_upgrade(checked, lambda: checked.manager_storage_settings) is None
 
 
 def test_a_setting_with_the_old_id_that_this_version_stores_differently_keeps_both_notes(

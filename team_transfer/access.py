@@ -80,7 +80,6 @@ from ua_kernel.chat_commands import ACCOUNTS_SHARE, accounts_command
 from ua_kernel.transfer.format import TransferModel
 from ua_kernel.transfer.errors import TransferError
 from team_transfer.sections import (
-    SECTION_UPGRADES,
     TEAM_ID_RENAMES,
     ExportSource,
     ImportContext,
@@ -106,63 +105,6 @@ class AccessKind(StrEnum):
     PERSON_SETTINGS = "person_settings"
     PROFILE_CHOICE = "profile_choice"
     ACCOUNT_SHARING = "account_sharing"
-
-
-# Operations this version renamed, by their old target id (``tool#operation``).
-# Both supported transfer formats may name them; review and application use
-# the same conversion. Runtime tool calls never accept these old names.
-RENAMED_OPERATIONS: dict[str, str] = {
-    # find_tools left fn:access for fn:tool_loading (tools loaded on request).
-    "fn:access#find_tools": "fn:tool_loading#find_tools",
-    # The memory functions became memory(action=...) and topic_tags(action=...)
-    # (custom_tools.providers.memory). Both banks' functions became one action,
-    # so a block on one bank's now stops the action for both: never less.
-    "fn:memory#list_coremem": "fn:memory#memory.list",
-    "fn:memory#list_usermem": "fn:memory#memory.list",
-    "fn:memory#create_coremem": "fn:memory#memory.create",
-    "fn:memory#create_usermem": "fn:memory#memory.create",
-    "fn:memory#replace_coremem": "fn:memory#memory.replace",
-    "fn:memory#replace_usermem": "fn:memory#memory.replace",
-    "fn:memory#delete_coremem": "fn:memory#memory.delete",
-    "fn:memory#delete_usermem": "fn:memory#memory.delete",
-    "fn:memory#undo_memory_action": "fn:memory#memory.undo",
-    "fn:memory#list_topic_tags": "fn:memory#topic_tags.list",
-    "fn:memory#tag_thread": "fn:memory#topic_tags.tag_thread",
-    "fn:memory#tag_turn": "fn:memory#topic_tags.tag_turn",
-    "fn:memory#untag_thread": "fn:memory#topic_tags.untag",
-    "fn:memory#find_topic_threads": "fn:memory#topic_tags.find",
-    # The capability functions became four action tools
-    # (custom_tools.providers.capabilities). plan_hosted_mcp_server_change
-    # became two actions (plan_install, plan_remove), so a block on it has no
-    # one new name: it stays as it was and blocks the whole tool, for
-    # attention (access_control.stale_blocks).
-    "fn:capabilities#list_mcp_connections": "fn:capabilities#mcp_connections.list",
-    "fn:capabilities#propose_mcp_connection": "fn:capabilities#mcp_connections.propose",
-    "fn:capabilities#list_hosted_mcp_servers": "fn:capabilities#hosted_mcp_servers.list",
-    "fn:capabilities#propose_hosted_mcp_server": "fn:capabilities#hosted_mcp_servers.propose",
-    "fn:capabilities#manage_hosted_mcp_server.start": "fn:capabilities#hosted_mcp_servers.start",
-    "fn:capabilities#manage_hosted_mcp_server.stop": "fn:capabilities#hosted_mcp_servers.stop",
-    "fn:capabilities#list_installed_permissions": "fn:capabilities#installed_permissions.list",
-    "fn:capabilities#propose_installed_permission": "fn:capabilities#installed_permissions.propose",
-    "fn:capabilities#plan_generated_agent_definition": "fn:capabilities#specialist_definitions.plan",
-    "fn:capabilities#get_generated_agent_provisioning_status": "fn:capabilities#specialist_definitions.status",
-    "fn:capabilities#rollback_generated_agent_definition": "fn:capabilities#specialist_definitions.plan_removal",
-    # Thirteen Objective functions became objectives, objective_work_sessions
-    # and objective_work_profiles (custom_tools.providers.objectives).
-    "fn:objectives#get_objective": "fn:objectives#objectives.get",
-    "fn:objectives#list_objectives": "fn:objectives#objectives.list",
-    "fn:objectives#update_objective_progress": "fn:objectives#objectives.update_progress",
-    "fn:objectives#update_objective_status": "fn:objectives#objectives.update_status",
-    "fn:objectives#suggest_objective_work_session": "fn:objectives#objective_work_sessions.suggest",
-    "fn:objectives#enable_objective_work_sessions": "fn:objectives#objective_work_sessions.enable",
-    "fn:objectives#disable_objective_work_sessions": "fn:objectives#objective_work_sessions.disable",
-    "fn:objectives#get_objective_work_status": "fn:objectives#objective_work_sessions.status",
-    "fn:objectives#start_objective_work_session": "fn:objectives#objective_work_sessions.start",
-    "fn:objectives#list_objective_work_profiles": "fn:objectives#objective_work_profiles.list",
-    "fn:objectives#export_objective_work_profile_yaml": "fn:objectives#objective_work_profiles.export",
-    "fn:objectives#apply_objective_work_profile_proposal": "fn:objectives#objective_work_profiles.apply",
-    "fn:objectives#remove_installed_objective_work_profile": "fn:objectives#objective_work_profiles.remove",
-}
 
 
 class AccessRecordV1(TransferModel):
@@ -256,7 +198,7 @@ class AccessSection:
         chosen = _sharing_in_file(records)
         newest = _newest_links(records)
         planned = []
-        for raw in _dependency_order(_rename_operations(records)):
+        for raw in _dependency_order(records):
             record = AccessRecordV1.model_validate(raw)
             key = f"{record.kind.value}/{record.record_id}"
             try:
@@ -293,7 +235,7 @@ class AccessSection:
             context.layout.instance_config_path
         )
         store = _store(config.manager_storage_settings)
-        for raw in _dependency_order(_rename_operations(records)):
+        for raw in _dependency_order(records):
             record = AccessRecordV1.model_validate(raw)
             if f"{record.kind.value}/{record.record_id}" in accepted:
                 _WRITERS[record.kind](store, record.document)
@@ -807,27 +749,6 @@ _WRITERS: dict[AccessKind, Callable[[Any, dict[str, Any]], None]] = {
     AccessKind.ACCOUNT_SHARING: _write_account_sharing,
 }
 
-def _rename_operations(records: SectionRecords) -> SectionRecords:
-    """Point known old operation names at their replacements without changing the source records.
-
-    Idempotent: planning and application use it because version 3 exports may
-    contain old names. Unknown operations keep the existing whole-tool block
-    and attention note.
-    """
-
-    converted = []
-    for raw in records:
-        document = raw.get("document") or {}
-        target = document.get("target") if isinstance(document, dict) else None
-        renamed = (
-            RENAMED_OPERATIONS.get(str(target.get("id") or ""))
-            if isinstance(target, dict) and target.get("kind") == "operation" else None
-        )
-        if raw.get("kind") == AccessKind.GRANT.value and renamed:
-            raw = {**raw, "document": {**document, "target": {**target, "id": renamed}}}
-        converted.append(raw)
-    return converted
-
 
 # Subject kinds whose id names the team (``access_control.entities``): a team subject is the
 # team id itself; role, agent type and schedule subjects are ``<team>/<name>``. Agent and
@@ -887,31 +808,6 @@ def _renamed_access(records: SectionRecords, team_ids: TeamIds) -> SectionRecord
     return renamed
 
 
-def _upgrade_v3_to_v4(records: SectionRecords) -> SectionRecords:
-    """Convert version 3 access records to version 4: stamp ``purpose="account"`` on earlier links and rename operations."""
-
-    converted: SectionRecords = []
-    for raw in _rename_operations(records):
-        document = raw.get("document")
-        if (
-            raw.get("kind") == AccessKind.ACCOUNT_LINK.value
-            and isinstance(document, dict)
-            and "purpose" not in document
-        ):
-            raw = {**raw, "document": {**document, "purpose": LinkPurpose.ACCOUNT.value}}
-        converted.append(raw)
-    return converted
-
-
-def _upgrade_v4_to_v5(records: SectionRecords) -> SectionRecords:
-    """Convert version 4 access records to version 5: GrantV1.for_agent_type defaults to None."""
-
-    return _rename_operations(records)
-
-
-SECTION_UPGRADES[(AccessSection.name, 3, AccessSection.schema_version)] = _upgrade_v3_to_v4
-SECTION_UPGRADES[(AccessSection.name, 4, AccessSection.schema_version)] = _upgrade_v4_to_v5
-SECTION_UPGRADES[(AccessSection.name, 5, AccessSection.schema_version)] = _upgrade_v4_to_v5
 TEAM_ID_RENAMES[AccessSection.name] = _renamed_access
 
-__all__ = ["AccessKind", "AccessRecordV1", "AccessSection", "RENAMED_OPERATIONS", "known_agent_types"]
+__all__ = ["AccessKind", "AccessRecordV1", "AccessSection", "known_agent_types"]

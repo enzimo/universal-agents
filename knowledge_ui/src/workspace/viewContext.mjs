@@ -16,7 +16,67 @@ import {
 
 export const ASK_HIGHLIGHT_NAME = "askctx";
 const ACTIVE_SECTION_OFFSET_PX = 140;
+const SCROLL_BOTTOM_EPSILON_PX = 4;
 const MIN_QUOTE_FALLBACK_CHARS = 12;
+const DEFAULT_VIEWPORT_HEIGHT_PX = 800;
+
+/**
+ * Returns true when a scrollable container (window or inner scroll box) has
+ * actually scrolled (`scrollTop > 0` and `scrollHeight > clientHeight`) and
+ * sits at or within `epsilonPx` of its bottom edge. Non-scrollable pages stay
+ * false so the top section remains active on initial load.
+ */
+export function isScrolledToBottom({
+  scrollTop = 0,
+  clientHeight = 0,
+  scrollHeight = 0,
+  epsilonPx = SCROLL_BOTTOM_EPSILON_PX,
+} = {}) {
+  const top = Number(scrollTop);
+  const height = Number(clientHeight);
+  const total = Number(scrollHeight);
+  const eps = Math.max(0, Number(epsilonPx) || 0);
+  if (!Number.isFinite(top) || !Number.isFinite(height) || !Number.isFinite(total)) {
+    return false;
+  }
+  if (height <= 0 || total <= height || top <= 0) {
+    return false;
+  }
+  return top + height >= total - eps;
+}
+
+/**
+ * Intersects a container element's viewport-relative bounding rect with the
+ * visible browser viewport `[0, viewportHeight]`.
+ *
+ * `.kb-canvas` grows with the document rather than scrolling internally, so
+ * its raw `getBoundingClientRect()` moves upward with `window.scrollY` right
+ * alongside its child `<section>` elements. Clamping to `[0, viewportHeight]`
+ * keeps section and visible-block measurements anchored to what is actually
+ * on screen while preserving any inner scroll container that fits inside the
+ * viewport.
+ */
+export function resolveVisibleContainerRect(
+  containerRect,
+  viewportHeight = DEFAULT_VIEWPORT_HEIGHT_PX,
+) {
+  const numericVh = Number(viewportHeight);
+  const vh =
+    Number.isFinite(numericVh) && numericVh > 0
+      ? numericVh
+      : DEFAULT_VIEWPORT_HEIGHT_PX;
+  if (!containerRect || typeof containerRect !== "object") {
+    return { top: 0, bottom: vh };
+  }
+  const rawTop = Number(containerRect.top);
+  const rawBottom = Number(containerRect.bottom);
+  if (!Number.isFinite(rawTop) || !Number.isFinite(rawBottom)) {
+    return { top: 0, bottom: vh };
+  }
+  const top = Math.min(vh, Math.max(0, rawTop));
+  const bottom = Math.max(top, Math.min(vh, rawBottom));
+  return { top, bottom };
+}
 
 /**
  * Resolves the active section slug using the approved demo precedence:
@@ -32,6 +92,7 @@ export function computeActiveSection({
   pinnedSlug = "",
   selectionSectionSlug = "",
   offsetPx = ACTIVE_SECTION_OFFSET_PX,
+  atScrollBottom = false,
 } = {}) {
   const knownSlugs = new Set();
   for (const sec of sections) {
@@ -50,8 +111,11 @@ export function computeActiveSection({
   }
 
   if (sectionElements.length > 0 && containerRect) {
-    const threshold = Number(containerRect.top || 0) + offsetPx;
+    const topBound = Number(containerRect.top || 0);
+    const bottomBound = Number(containerRect.bottom || 0);
+    const threshold = topBound + offsetPx;
     let active = sectionElements[0]?.getAttribute?.("data-kb-section") || "";
+    let lastInViewport = "";
     for (const el of sectionElements) {
       const slug = el?.getAttribute?.("data-kb-section") || "";
       if (!slug || typeof el.getBoundingClientRect !== "function") continue;
@@ -59,7 +123,11 @@ export function computeActiveSection({
       if (rect.top <= threshold) {
         active = slug;
       }
+      if (atScrollBottom && rect.top >= topBound && rect.top < bottomBound) {
+        lastInViewport = slug;
+      }
     }
+    if (atScrollBottom && lastInViewport) return lastInViewport;
     if (active) return active;
   }
 
@@ -86,6 +154,9 @@ export function collectVisibleBlocksInSection({
   );
   const topBound = Number(containerRect.top ?? 0);
   const bottomBound = Number(containerRect.bottom ?? 0);
+  if (bottomBound <= topBound) {
+    return [];
+  }
   const nodes = sectionElement.querySelectorAll("[data-kb-block-id]");
   const results = [];
   const seen = new Set();

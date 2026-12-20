@@ -22,10 +22,11 @@ from custom_messages.contracts.access_v2 import (
     TargetKind,
     TargetRefV1,
 )
-from tests.test_access_requests import BINARY, LEAD, MEMBER, OWNER, SCHEDULES, TEAM, WORKER, ask, uses
+from tests.test_access_requests import LEAD, MEMBER, OWNER, SCHEDULES, TEAM, WORKER, ask, uses
 from tests.test_access_requests import requests as requests_fixture
+from tests.cedar_test_support import needs_cedar
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 requests = requests_fixture
 LEAD_AGENT = AgentPrincipal("agent-lead", LEAD, "team_lead", TEAM)

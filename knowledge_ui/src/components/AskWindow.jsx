@@ -1,4 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import DOMPurify from "dompurify";
 import { THREAD_SAVED_NOTICE, formatFailureMessage } from "../api/session.mjs";
 import { formatLocalTime } from "../workspace/preferences.mjs";
@@ -7,13 +14,20 @@ import {
   clampFloatingWindowPosition,
   findNewPageProposals,
   formatSentStamp,
+  getAskSendShortcut,
+  getSectionChipPresentation,
   hasNewTerminalAskReply,
   isDefinitePreAcceptanceRefusal,
   mergeAskTimeline,
   renderAskMessageHtml,
   shouldKeepAskStreamOpen,
+  shouldSendAskOnKeyDown,
 } from "../workspace/askState.mjs";
 import { parseMessageCitations } from "../workspace/viewContext.mjs";
+
+const ASK_INPUT_MAX_HEIGHT_PX = 110;
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 function generateRequestId() {
   if (typeof globalThis.crypto?.randomUUID === "function") {
@@ -404,6 +418,7 @@ export function AskWindow({
 
   const isOpen = mode === "open";
   const isMinimized = mode === "minimized";
+  const sendShortcut = useMemo(() => getAskSendShortcut(), []);
 
   const activeSectionTitle = useMemo(() => {
     if (!activeSectionSlug) return "";
@@ -412,6 +427,66 @@ export function AskWindow({
     }
     return activeSectionSlug;
   }, [activeSectionSlug, sectionTitles]);
+
+  const sectionFromSelection = Boolean(
+    !sectionPinned &&
+      selection?.sectionSlug &&
+      selection.sectionSlug === activeSectionSlug,
+  );
+
+  const sectionChip = useMemo(
+    () =>
+      getSectionChipPresentation({
+        title: activeSectionTitle,
+        pinned: sectionPinned,
+        fromSelection: sectionFromSelection,
+        shareView,
+      }),
+    [activeSectionTitle, sectionPinned, sectionFromSelection, shareView],
+  );
+
+  // Grow the single-row composer with multiline drafts up to max-height (110px)
+  // so Enter-inserted newlines stay visible while overflow-y scrolls above the cap.
+  const syncComposerHeight = useCallback(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    if (!el.value) {
+      el.style.height = "";
+      return;
+    }
+    el.style.height = "auto";
+    if (el.scrollHeight > 0) {
+      el.style.height = `${Math.min(el.scrollHeight, ASK_INPUT_MAX_HEIGHT_PX)}px`;
+    } else {
+      el.style.height = "";
+    }
+  }, []);
+
+  useIsomorphicLayoutEffect(() => {
+    syncComposerHeight();
+  }, [draft, isOpen, historyOpen, docked, syncComposerHeight]);
+
+  // Recompute composer height whenever docking, drag-resizing, or viewport changes
+  // alter the textarea's inline width, ignoring height-only notifications.
+  useEffect(() => {
+    if (!isOpen || historyOpen) return undefined;
+    const el = inputRef.current;
+    if (!el || typeof ResizeObserver !== "function") return undefined;
+    let lastWidth = null;
+    const observer = new ResizeObserver(entries => {
+      const entry = entries[entries.length - 1];
+      const nextWidth = entry?.contentRect?.width ?? el.clientWidth;
+      if (lastWidth === null) {
+        lastWidth = nextWidth;
+        return;
+      }
+      if (Math.abs(nextWidth - lastWidth) <= 0.5) return;
+      lastWidth = nextWidth;
+      syncComposerHeight();
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [isOpen, historyOpen, syncComposerHeight]);
 
   const currentPageKey =
     activeArticleRead && page ? `${page.space}/${page.page}` : "";
@@ -790,10 +865,17 @@ export function AskWindow({
 
   async function handleSend(
     rawText,
-    { reuseClientRequestId = "", reuseKnowledgeView = undefined } = {},
+    {
+      reuseClientRequestId = "",
+      reuseKnowledgeView = undefined,
+      returnFocusToInput = false,
+    } = {},
   ) {
     const text = String(rawText ?? "").trim();
     if (!text || preparingSend || startingNewConversation) return;
+    if (returnFocusToInput && inputRef.current && typeof inputRef.current.focus === "function") {
+      inputRef.current.focus();
+    }
     setAskError("");
     setAskNotice(null);
     setPreparingSend(true);
@@ -1403,18 +1485,31 @@ export function AskWindow({
                   className={`kb-ask-chip kb-ask-chip-btn${sectionPinned ? " is-pinned" : ""}`}
                   disabled={!shareView}
                   aria-pressed={sectionPinned}
-                  title={
-                    !shareView
-                      ? "View sharing is off"
-                      : sectionPinned
-                        ? "Pinned — click to follow your scrolling again"
-                        : "Follows your scrolling — click to pin"
-                  }
+                  title={sectionChip.tooltip}
                   data-testid="ask-chip-section"
                   onClick={onTogglePinSection}
                 >
-                  <span className="kb-ask-chip-text">{activeSectionTitle}</span>
-                  <span className="kb-ask-chip-meta">{sectionPinned ? "Pinned" : "Pin"}</span>
+                  <span className="kb-ask-chip-text">{sectionChip.titleText}</span>
+                  <span className="kb-ask-chip-meta">
+                    <span className="kb-ask-chip-sep" aria-hidden="true">{" · "}</span>
+                    {sectionChip.showLockIcon ? (
+                      <svg
+                        className="kb-ask-chip-lock"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.6"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                        data-testid="ask-chip-section-lock-icon"
+                      >
+                        <rect x="3" y="7" width="10" height="7" rx="1.5" />
+                        <path d="M5 7V5a3 3 0 0 1 6 0v2" />
+                      </svg>
+                    ) : null}
+                    <span>{sectionChip.statusLabel}</span>
+                  </span>
                 </button>
               ) : null}
 
@@ -1629,7 +1724,7 @@ export function AskWindow({
         className="kb-ask-form"
         onSubmit={e => {
           e.preventDefault();
-          handleSend(draft);
+          handleSend(draft, { returnFocusToInput: true });
         }}
       >
         <textarea
@@ -1638,29 +1733,41 @@ export function AskWindow({
           className="kb-ask-input"
           placeholder={
             expectingReply
-              ? "Send follow-up guidance while Team lead works…"
+              ? "Send follow-up guidance…"
               : "Ask about what you're reading…"
           }
           aria-label="Ask a question"
+          aria-describedby="kb-ask-composer-hint"
           data-testid="ask-input"
           value={draft}
           onChange={e => setDraft(e.target.value)}
           onKeyDown={e => {
-            if (e.key === "Enter" && !e.shiftKey) {
+            if (shouldSendAskOnKeyDown(e)) {
               e.preventDefault();
               handleSend(draft);
             }
           }}
         />
+        <span
+          id="kb-ask-composer-hint"
+          className="kb-sr-only"
+          data-testid="ask-composer-hint"
+        >
+          {sendShortcut.textLabel} to send. Enter adds a new line.
+        </span>
         <button
           type="submit"
           className="kb-ask-send-btn"
           disabled={preparingSend || startingNewConversation || !draft.trim()}
-          title="Send"
-          aria-label="Send question"
+          title={`Send (${sendShortcut.textLabel})`}
+          aria-label={`Send question (${sendShortcut.textLabel})`}
+          aria-keyshortcuts={sendShortcut.ariaKeyshortcuts}
           data-testid="ask-send-btn"
         >
-          Send
+          <span>Send</span>
+          <kbd className="kb-ask-send-shortcut" aria-hidden="true">
+            {sendShortcut.badgeLabel}
+          </kbd>
         </button>
       </form>
         </>

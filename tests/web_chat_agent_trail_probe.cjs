@@ -135,7 +135,10 @@ async function main() {
   const shots = process.argv[3] || ".";
   const { TRAIL_BACKGROUNDS } = await import(pathToFileURL(path.join(__dirname,
     "../assistant_gateway/onboarding_web/assets/agent_trail.mjs")).href);
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({
+    headless: true,
+    ignoreDefaultArgs: ["--hide-scrollbars"],
+  });
   const checked = [];
   const report = {};
   try {

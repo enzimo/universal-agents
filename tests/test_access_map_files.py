@@ -20,14 +20,15 @@ from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInbo
 from assistant_gateway.access_setup import MembershipRoles
 from ua_kernel.instance_layout import InstanceLayout
 from storage.config import resolve_storage_settings
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
+BINARY = CEDAR_BINARY
 TEAM = "team-1"
 ROLES = {"owner-1": "owner", "member-1": "member", "member-2": "member"}
 NAMES = {"owner-1": "Olive", "member-1": "Max", "member-2": "Mia"}
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 
 class Identity:

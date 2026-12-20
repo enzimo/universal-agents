@@ -908,7 +908,7 @@ def expired_sealbox_record_keys(
             if not is_expired(raw_expires, now=now):
                 continue
             expires_iso = format_utc_timestamp(raw_expires)
-        except Exception:
+        except (ValueError, TypeError):
             continue
         raw_fields = raw.get("fields")
         if not isinstance(raw_fields, Mapping):

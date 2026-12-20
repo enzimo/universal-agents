@@ -20,6 +20,7 @@ the prior-holder redispatch rule and a replacement worker knows what already ran
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Any, Mapping, Optional
@@ -110,7 +111,7 @@ def _parse_authority_token_json(raw_json: Optional[str]) -> Optional[AuthorityTo
         return None
     try:
         return AuthorityTokenRecord.model_validate_json(raw_json)
-    except Exception:  # noqa: BLE001 - fall back to fresh signing / parent token
+    except (ValueError, TypeError):
         return None
 
 
@@ -124,7 +125,7 @@ def _is_valid_unexpired_root_task_token(token: Any, *, task_id: str, now: Option
         return False
     try:
         expires_at = parse_timestamp(str(token.expires_at))
-    except Exception:  # noqa: BLE001
+    except (ValueError, TypeError):
         return False
     return expires_at > (now or datetime.now(timezone.utc))
 
@@ -208,8 +209,8 @@ def _reconstruct_from_local_task(
         drec = delegated_tasks(agent).get(str(agent.team_id), task_id)
         if drec is not None and drec.named_agent_type:
             delegated_type = str(drec.named_agent_type)
-    except Exception:  # noqa: BLE001 - lightweight test stubs
-        pass
+    except Exception as exc:  # noqa: BLE001 - lightweight test stubs
+        logging.getLogger(__name__).debug("Ignoring delegated_tasks lookup error for task=%s: %s", task_id, exc)
     custody_pool = (
         str(custody_row.target_id)
         if custody_row is not None and getattr(custody_row, "target_kind", None) == "pool" and getattr(custody_row, "target_id", None)
@@ -407,7 +408,8 @@ def _reconstruct_from_stored_or_snapshot(
                 continue
             try:
                 snap = decode_runtime_snapshot(snap_row.runtime_state_json)
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).debug("Skipping unreadable runtime snapshot during handback lookup: %s", exc)
                 continue
             for rec in snap.tasks:
                 if rec.task.task_id == task_id:
@@ -1590,7 +1592,7 @@ def _handback_repository(agent: Any) -> WorkerHandbackRepository:
     repo = WorkerHandbackRepository(agent.task_manager.storage_settings)
     try:
         agent._worker_handback_repository = repo
-    except Exception:  # noqa: BLE001 - read-only stub
+    except (AttributeError, TypeError):
         pass
     return repo
 

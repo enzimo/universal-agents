@@ -251,7 +251,7 @@ def _needs_retry_notice_for_system_revoked_link(
         return False
     try:
         return link.revoked_at_utc >= parse_utc_timestamp(expires_at)
-    except Exception:
+    except (ValueError, TypeError):
         return False
 
 

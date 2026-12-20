@@ -154,7 +154,8 @@ def _attachment_scope(config: Any, person_id: str | None) -> WorkspaceScope | No
 
     try:
         workspaces = getattr(config, "workspace_path")
-    except Exception:
+    except Exception as exc:
+        logger.debug("Could not read workspace_path from config: %s", exc)
         return None
     if workspaces is None:
         return None

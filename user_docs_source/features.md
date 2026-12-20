@@ -350,7 +350,8 @@ and supports every page, history, note, and proposal workflow from the classic v
   and always override a page's own design. Keyboard shortcuts work anywhere outside text inputs and
   the editor: `W` cycles reading width, `[` toggles the sidebar, `Cmd/Ctrl+J` opens or minimizes
   the Ask window, `Esc` closes the preferences popover or minimizes Ask, and `Cmd/Ctrl+K` opens the
-  quick switcher.
+  quick switcher. Inside the Ask window composer, `Cmd+Enter` (macOS) or `Ctrl+Enter` (Windows and
+  Linux) sends your question, while `Enter` and `Shift+Enter` add a new line.
 - **Page designs and shared content components**: pages can carry a validated `design:` YAML
   front-matter block (`style`, `accent`, `cover`, `type`, `layout`) choosing from 11 light/dark
   styles, 13 accents, 7 generated covers, 7 locally bundled type pairings, and 3 layouts. Open the
@@ -365,9 +366,11 @@ and supports every page, history, note, and proposal workflow from the classic v
   page with TeamLead. The Ask window can float, drag, resize, dock to the side, or minimize to a
   compact pill showing the active section. It uses a dedicated per-person Web Chat thread
   (**Ask · Knowledge · <your name>**, also visible in Web Chat's thread list) and sends your
-  question along with what you are looking at (page, revision, active or pinned section, visible
-  blocks, and any highlighted passage—inspectable in **What's sent** and toggleable with **Share my
-  view**; each sent message keeps its **Sent with** page summary across reloads). Replies stream
+  question when you press `Cmd+Enter` (macOS) or `Ctrl+Enter` (Windows and Linux) — plain `Enter`
+  adds a new line — along with what you are looking at (page, revision, the section chip showing
+  whether it **Follows scrolling**, is **From your selection**, or is **Locked** after clicking it,
+  visible blocks, and any highlighted passage—inspectable in **What's sent** and toggleable with
+  **Share my view**; each sent message keeps its **Sent with** page summary across reloads). Replies stream
   live with progress steps, turn citations into clickable chips that scroll
   to and highlight the cited passage on the current page (or open another cited page), and show
   inline proposal cards whenever the agent proposes an edit to the page.
@@ -517,7 +520,9 @@ when no conversation is selected, to start one. A thread is named after the
 first message you type in it (slash commands do not count) and keeps that name
 unless you rename it. Updates the team sends you and notes from memory reviews
 appear as their own threads, **Updates** and **Memory review**, once there is
-something in them.
+something in them. If a scheduled run or late reply arrives for a Web Chat
+thread you deleted, the gateway delivers it to **Updates** with a link to
+review the archived chat read-only.
 
 **Run concurrently**, the switch below Send, is a setting of the selected
 thread. **New Chat** and `/new` start with it on. With it on, each request you

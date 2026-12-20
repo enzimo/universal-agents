@@ -15,15 +15,16 @@ from access_control.entities import AgentPrincipal
 from access_control.folders import FolderIdError, covers, folder_chain, grantable_folder_id, normalize_folder_id
 from custom_messages.contracts.access_v2 import AccessLevel, GrantKind, TargetKind, TargetRefV1
 from ua_kernel.instance_layout import person_folder_name
-from tests.test_access_service import ALICE, BINARY, BOA, BOA_TYPE, BOB, LEAD, LEAD_TYPE, TEAM, spec
+from tests.test_access_service import ALICE, BOA, BOA_TYPE, BOB, LEAD, LEAD_TYPE, TEAM, spec
 from tests.test_access_service import world as _service_world
+from tests.cedar_test_support import needs_cedar
 
 world = _service_world  # the real evaluator with an SQLite access store
 # Tests that decide through the evaluator skip until it is built, as in
 # test_access_service.py (whose module-level skip does not reach this module).
 # Without it they ran against a missing binary and failed closed, so a fresh
 # checkout reported five failures that CI, which builds it, never saw.
-needs_evaluator = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+needs_evaluator = needs_cedar
 READ, WRITE = AccessLevel.READ, AccessLevel.WRITE
 SYSTEM = AgentPrincipal("agent_mem", "MemoryReviewAgent", "system", TEAM)
 

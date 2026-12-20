@@ -12,8 +12,16 @@ from assistant_gateway.application.delivery_presentation import (
     GatewayDeliveryAttachmentResolver,
     GatewayDeliveryPresentation,
 )
+from assistant_gateway.application.archived_thread_redirect import (
+    append_archived_chat_footer,
+    is_archived_web_chat_session,
+    is_web_chat_session,
+    resolve_archived_web_chat_updates_session,
+    resolve_web_chat_session_title,
+)
 from assistant_gateway.application.delivery_service import GatewayDeliveryService
 from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
+from assistant_gateway.application.person_maintenance import is_person_maintenance_session_key
 from assistant_gateway.application.ports import GatewayIdGenerator
 from assistant_gateway.application.saved_ask_redirect import (
     resolve_unlocked_saved_ask_redirect,
@@ -23,7 +31,8 @@ from ua_kernel.gateway_domain.sessions import SessionRecord
 from ua_kernel.gateway_domain.repositories import SessionRepository
 from custom_messages.contracts.delivery_v1 import UserNotificationAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import GatewayContext
+from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE, GatewayContext
+from custom_messages.contracts.task_v1 import Task, TaskQuery
 
 
 class GatewayDeliveryRefResolver(Protocol):
@@ -39,6 +48,7 @@ class GatewayDeliveryProjectionSettings:
     default_session_key: str
     default_target_session_key: str | None = None
     default_owner_canonical_user_id: str | None = None
+    proactive_base_session_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -99,9 +109,23 @@ class ResolvedProtocol1Delivery:
     original_message_id: str | None
     owner_canonical_user_id: str | None
     request_record: RequestRecord | None
+    redirected_from_session_key: str | None = None
+    redirected_from_title: str | None = None
 
 
 _DELIVERY_REF_SCAN_LIMIT = 10_000
+_SCHEDULED_DELIVERY_KINDS = frozenset(
+    {
+        "cron",
+        "heartbeat",
+        "automation",
+        "deferred",
+        "internal_improvement",
+        "knowledge_curation",
+        "autonomous",
+    }
+)
+_NOTIFICATION_ROUTING_MODE_DEFAULT_TARGET = "default_target"
 
 
 class GatewayDeliveryProjection:
@@ -117,6 +141,8 @@ class GatewayDeliveryProjection:
         attachments: GatewayDeliveryAttachmentResolver,
         delivery_refs: GatewayDeliveryRefResolver | None = None,
         resolve_default_target_session: Callable[[], SessionRecord | None] | None = None,
+        resolve_default_target_session_for_owner: Callable[[str], SessionRecord | None] | None = None,
+        notification_routing_mode: Callable[[], str] | None = None,
         id_generator: GatewayIdGenerator | None = None,
         resolve_display_name: Callable[[str], str | None] | None = None,
         logger: logging.Logger | None = None,
@@ -128,9 +154,165 @@ class GatewayDeliveryProjection:
         self._attachments = attachments
         self._delivery_refs = delivery_refs
         self._resolve_default_target_session = resolve_default_target_session
+        self._resolve_default_target_session_for_owner = resolve_default_target_session_for_owner
+        self._notification_routing_mode = notification_routing_mode
         self._ids = id_generator
         self._resolve_display_name = resolve_display_name
         self._logger = logger or logging.getLogger(__name__)
+
+    def _proactive_base_session_key(self) -> str:
+        return str(
+            self._settings.proactive_base_session_key
+            or self._settings.default_target_session_key
+            or ""
+        ).strip()
+
+    def _is_default_target_routing_mode(self) -> bool:
+        if self._notification_routing_mode is None:
+            return False
+        mode = str(self._notification_routing_mode() or "").strip().lower()
+        return mode == _NOTIFICATION_ROUTING_MODE_DEFAULT_TARGET
+
+    def _resolve_owner_default_target_session(self, owner: str | None) -> SessionRecord | None:
+        normalized_owner = str(owner or "").strip()
+        if normalized_owner and self._resolve_default_target_session_for_owner is not None:
+            resolved = self._resolve_default_target_session_for_owner(normalized_owner)
+            if resolved is not None:
+                return resolved
+        default_owner = str(self._settings.default_owner_canonical_user_id or "").strip()
+        if (
+            self._resolve_default_target_session is not None
+            and (not normalized_owner or not default_owner or normalized_owner == default_owner)
+        ):
+            return self._resolve_default_target_session()
+        return None
+
+    def _ensure_active_if_archived_web_chat(self, session: SessionRecord) -> SessionRecord:
+        if not is_archived_web_chat_session(session):
+            return session
+        set_status = getattr(self._sessions, "set_session_status", None)
+        if callable(set_status):
+            set_status(session.session_key, "active")
+        return self._sessions.get_session(session.session_key) or session
+
+    @staticmethod
+    def _is_scheduled_protocol1_delivery(
+        *,
+        request_record: RequestRecord | None,
+        scheduled_job_id: str | None,
+        scheduled_targets_only: bool,
+    ) -> bool:
+        if request_record is not None:
+            kind = str(request_record.request_kind or "").strip().lower()
+            return kind in _SCHEDULED_DELIVERY_KINDS
+        return bool(scheduled_job_id or scheduled_targets_only)
+
+    @staticmethod
+    def _is_scheduled_envelope_delivery(
+        *,
+        envelope: MessageEnvelope,
+        metadata: _DeliveryMetadata,
+        request_record: RequestRecord | None,
+        scheduled_job_id: str | None,
+    ) -> bool:
+        if not isinstance(envelope.msg_content, (Task, TaskQuery)):
+            return False
+        if request_record is not None:
+            kind = str(request_record.request_kind or "").strip().lower()
+            return kind in _SCHEDULED_DELIVERY_KINDS
+        delivery_mode = str(
+            getattr(metadata.gateway_context, "delivery_mode", "") or ""
+        ).strip().lower()
+        if delivery_mode == DELIVERY_MODE_INTERACTIVE:
+            return False
+        return bool(scheduled_job_id or delivery_mode in _SCHEDULED_DELIVERY_KINDS)
+
+    def _redirect_scheduled_to_default_target(
+        self,
+        session: SessionRecord,
+        *,
+        proactive_base: str,
+        scheduled_job_id: str | None,
+        correlation_id: str | None,
+    ) -> tuple[SessionRecord, str | None, str | None, bool] | None:
+        owner = session.owner_canonical_user_id or self._settings.default_owner_canonical_user_id
+        default_target = self._resolve_owner_default_target_session(owner)
+        if default_target is None:
+            return None
+        default_target = self._ensure_active_if_archived_web_chat(default_target)
+        if default_target.session_key == session.session_key:
+            return None
+        archived_origin_key: str | None = None
+        archived_origin_title: str | None = None
+        if is_archived_web_chat_session(session) and is_web_chat_session(default_target):
+            archived_origin_key = session.session_key
+            archived_origin_title = resolve_web_chat_session_title(
+                self._sessions,
+                session,
+                proactive_base_session_key=proactive_base,
+            )
+        self._logger.info(
+            "Routed scheduled delivery to the configured default target. "
+            "event=gateway_scheduled_delivery_routed_to_default_target "
+            "old_session_key=%s new_session_key=%s scheduled_job_id=%s correlation_id=%s",
+            session.session_key,
+            default_target.session_key,
+            scheduled_job_id or "-",
+            correlation_id or "-",
+        )
+        return default_target, archived_origin_key, archived_origin_title, True
+
+    def _apply_delivery_redirect(
+        self,
+        session: SessionRecord | None,
+        *,
+        allow_default_target_routing: bool,
+        is_scheduled_delivery: bool,
+        scheduled_job_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> tuple[SessionRecord | None, str | None, str | None, bool]:
+        """Apply default-target routing for scheduled runs and Updates redirect for archived Web Chat threads.
+
+        Returns ``(target_session, archived_origin_session_key, archived_origin_title, redirected)``.
+        """
+
+        if session is None:
+            return None, None, None, False
+        proactive_base = self._proactive_base_session_key()
+
+        if (
+            allow_default_target_routing
+            and is_scheduled_delivery
+            and self._is_default_target_routing_mode()
+            and not is_person_maintenance_session_key(session.session_key)
+        ):
+            routed = self._redirect_scheduled_to_default_target(
+                session,
+                proactive_base=proactive_base,
+                scheduled_job_id=scheduled_job_id,
+                correlation_id=correlation_id,
+            )
+            if routed is not None:
+                return routed
+
+        if proactive_base and is_archived_web_chat_session(session):
+            redirected = resolve_archived_web_chat_updates_session(
+                self._sessions,
+                session,
+                proactive_base_session_key=proactive_base,
+                default_owner_canonical_user_id=self._settings.default_owner_canonical_user_id,
+                ids=self._ids,
+                logger=self._logger,
+            )
+            if redirected is not None:
+                return (
+                    redirected.target_session,
+                    redirected.origin_session_key,
+                    redirected.origin_title,
+                    redirected.target_session.session_key != session.session_key,
+                )
+
+        return session, None, None, False
 
     def project(
         self,
@@ -147,15 +329,43 @@ class GatewayDeliveryProjection:
             request_record=request_record,
         )
         scheduled_job_id = self._resolve_scheduled_job_id(metadata, session_key=session_key)
+        is_scheduled = self._is_scheduled_envelope_delivery(
+            envelope=envelope,
+            metadata=metadata,
+            request_record=request_record,
+            scheduled_job_id=scheduled_job_id,
+        )
+        target_session, archived_origin_key, archived_origin_title, redirected = (
+            self._apply_delivery_redirect(
+                session,
+                allow_default_target_routing=isinstance(envelope.msg_content, (Task, TaskQuery)),
+                is_scheduled_delivery=is_scheduled,
+                scheduled_job_id=scheduled_job_id,
+                correlation_id=metadata.correlation_id,
+            )
+        )
+        effective_conversation_id = metadata.conversation_id
+        effective_text = rendered_text
+        if target_session is not None:
+            session = target_session
+            session_key = target_session.session_key
+            if redirected:
+                effective_conversation_id = target_session.conversation_id
+            if archived_origin_key and is_web_chat_session(target_session):
+                effective_text = append_archived_chat_footer(
+                    effective_text,
+                    archived_session_key=archived_origin_key,
+                    archived_title=archived_origin_title,
+                )
         session_route = self._session_route(session)
         return GatewayDeliveryEvent(
-            text=rendered_text,
+            text=effective_text,
             session_key=session_key,
             channel_name=session_route.channel_name,
             user_id=session_route.user_id,
             chat_id=session_route.chat_id,
             thread_id=session_route.thread_id,
-            conversation_id=metadata.conversation_id,
+            conversation_id=effective_conversation_id,
             scheduled_job_id=scheduled_job_id,
             correlation_id=metadata.correlation_id,
             original_message_id=(
@@ -576,6 +786,7 @@ class GatewayDeliveryProjection:
         message_id: str | None = None,
         require_request_session_match: bool = True,
         scheduled_targets_only: bool = False,
+        allow_default_target_routing: bool = False,
     ) -> ResolvedProtocol1Delivery:
         """Resolve a protocol 1 edge delivery strictly from gateway-owned records (A2).
 
@@ -665,16 +876,41 @@ class GatewayDeliveryProjection:
                 person_id=expected_owner,
                 correlation_id=request_record.correlation_id if request_record is not None else None,
             )
+        is_scheduled = self._is_scheduled_protocol1_delivery(
+            request_record=request_record,
+            scheduled_job_id=resolved_job_id,
+            scheduled_targets_only=scheduled_targets_only,
+        )
+        target_session, archived_origin_key, archived_origin_title, redirected = (
+            self._apply_delivery_redirect(
+                session,
+                allow_default_target_routing=allow_default_target_routing,
+                is_scheduled_delivery=is_scheduled,
+                scheduled_job_id=resolved_job_id,
+                correlation_id=request_record.correlation_id if request_record is not None else None,
+            )
+        )
+        effective_session = target_session or session
+        effective_delivery_ref = delivery_ref
+        effective_conversation_id = conversation_id or (
+            request_record.conversation_id if request_record else None
+        )
+        if redirected:
+            effective_conversation_id = effective_session.conversation_id
+            if self._delivery_refs is not None:
+                effective_delivery_ref = self._delivery_refs.ref(effective_session.session_key)
         return ResolvedProtocol1Delivery(
-            session_key=session.session_key,
-            session=session,
-            delivery_ref=delivery_ref,
-            conversation_id=conversation_id or (request_record.conversation_id if request_record else None),
+            session_key=effective_session.session_key,
+            session=effective_session,
+            delivery_ref=effective_delivery_ref,
+            conversation_id=effective_conversation_id,
             correlation_id=request_record.correlation_id if request_record is not None else None,
             scheduled_job_id=resolved_job_id,
             original_message_id=request_record.original_message_id if request_record is not None else None,
-            owner_canonical_user_id=expected_owner or session.owner_canonical_user_id,
+            owner_canonical_user_id=expected_owner or effective_session.owner_canonical_user_id,
             request_record=request_record,
+            redirected_from_session_key=archived_origin_key,
+            redirected_from_title=archived_origin_title,
         )
 
     def project_protocol1_result(
@@ -689,9 +925,16 @@ class GatewayDeliveryProjection:
     ) -> GatewayDeliveryEvent:
         """Build a channel-neutral delivery event strictly from gateway-resolved session state."""
 
+        effective_text = rendered_text
+        if resolved.redirected_from_session_key and is_web_chat_session(resolved.session):
+            effective_text = append_archived_chat_footer(
+                effective_text,
+                archived_session_key=resolved.redirected_from_session_key,
+                archived_title=resolved.redirected_from_title,
+            )
         route = self._session_route(resolved.session)
         return GatewayDeliveryEvent(
-            text=rendered_text,
+            text=effective_text,
             session_key=resolved.session_key,
             channel_name=route.channel_name,
             user_id=route.user_id,

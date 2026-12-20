@@ -1089,7 +1089,10 @@ class GatewayToolSetups:
 
         try:
             record = self._setups.get_tool_setup(setup_request_id)
-        except Exception:  # noqa: BLE001 - the failure being logged matters more than this read
+        except Exception as exc:  # noqa: BLE001 - the failure being logged matters more than this read
+            logging.getLogger(__name__).debug(
+                "Could not read stored tool setup status for %s: %s", setup_request_id, exc
+            )
             return "unreadable"
         return record.status if record is not None else "missing"
 

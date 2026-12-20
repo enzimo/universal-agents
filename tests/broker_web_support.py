@@ -38,9 +38,9 @@ from tests.broker_access_support import (
     access_store,
     signed_scheduler_task_context,
 )
+from tests.cedar_test_support import CEDAR_BINARY
 
 ROOT = Path(__file__).resolve().parents[1]
-CEDAR_BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
 LEAD_AGENT_TYPE = "TeamArchitect"
 
 

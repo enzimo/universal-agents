@@ -33,7 +33,9 @@ import {
   collectVisibleBlocksInSection,
   computeActiveSection,
   extractArticleSelection,
+  isScrolledToBottom,
   resolveCitationTarget,
+  resolveVisibleContainerRect,
   syncSelectionHighlight,
 } from "./workspace/viewContext.mjs";
 import { Sidebar } from "./components/Sidebar.jsx";
@@ -320,10 +322,31 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     }
     const sectionElements = Array.from(bodyEl.querySelectorAll("section[data-kb-section]"));
     const canvasEl = canvasRef.current;
-    const containerRect =
+    const rawContainerRect =
       canvasEl && typeof canvasEl.getBoundingClientRect === "function"
         ? canvasEl.getBoundingClientRect()
-        : { top: 0, bottom: typeof window !== "undefined" ? window.innerHeight : 800 };
+        : null;
+    const viewportHeight = typeof window !== "undefined" ? window.innerHeight : 800;
+    const containerRect = resolveVisibleContainerRect(rawContainerRect, viewportHeight);
+    const docEl = typeof document !== "undefined" ? document.documentElement : null;
+    const bodyScrollHeight =
+      typeof document !== "undefined" ? document.body?.scrollHeight || 0 : 0;
+    const windowScrollHeight = Math.max(docEl?.scrollHeight || 0, bodyScrollHeight);
+    const windowScrollTop =
+      typeof window !== "undefined"
+        ? window.scrollY ?? window.pageYOffset ?? docEl?.scrollTop ?? 0
+        : 0;
+    const atScrollBottom =
+      isScrolledToBottom({
+        scrollTop: windowScrollTop,
+        clientHeight: viewportHeight,
+        scrollHeight: windowScrollHeight,
+      }) ||
+      isScrolledToBottom({
+        scrollTop: canvasEl?.scrollTop || 0,
+        clientHeight: canvasEl?.clientHeight || 0,
+        scrollHeight: canvasEl?.scrollHeight || 0,
+      });
 
     const nextSection = computeActiveSection({
       sections: renderedMeta.sections,
@@ -331,6 +354,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
       containerRect,
       pinnedSlug: askPinnedSection,
       selectionSectionSlug: askSelection?.sectionSlug || "",
+      atScrollBottom,
     });
     setAskActiveSection(prev => (prev === nextSection ? prev : nextSection));
 

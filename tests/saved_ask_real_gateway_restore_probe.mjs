@@ -21,7 +21,10 @@ if (!baseUrl || !savedSlug || !userToken) {
 }
 
 async function main() {
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({
+    headless: true,
+    ignoreDefaultArgs: ["--hide-scrollbars"],
+  });
   const consoleErrors = [];
   const pageErrors = [];
   try {

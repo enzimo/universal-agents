@@ -645,7 +645,8 @@ def _safe_call_string(func: Any, *args: Any, **kwargs: Any) -> str:
         return ""
     try:
         value = func(*args, **kwargs)
-    except Exception:
+    except Exception as exc:
+        logger.debug("Diagnostic string helper %r failed: %s", func, exc)
         return ""
     return value if isinstance(value, str) else str(value or "")
 
@@ -734,8 +735,8 @@ def _resolve_context_window_tokens(agent: Any) -> int:
     if callable(resolver):
         try:
             return max(1024, int(resolver()))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not resolve context window tokens: %s", exc)
     env_value = os.getenv("LLM_CONTEXT_WINDOW_TOKENS")
     if env_value:
         try:
@@ -778,8 +779,8 @@ def _resolved_tool_call_limit(agent: Any) -> Optional[int]:
     if callable(resolver):
         try:
             return resolver()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Could not resolve max_tool_calls_per_task: %s", exc)
     raw = getattr(agent, "max_tool_calls_per_task", None)
     try:
         value = int(raw)

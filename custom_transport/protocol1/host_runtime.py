@@ -591,8 +591,8 @@ class MessageHost:
                         taken = True
                 except FrameRefused:
                     pass
-        except Exception:  # noqa: BLE001 - best-effort local fallback only
-            pass
+        except Exception as exc:  # noqa: BLE001 - best-effort local fallback only
+            _LOGGER.debug("Best-effort local trust bundle load failed: %s", exc)
         return taken
 
     async def fetch_trust(self, data: bytes) -> bool:
@@ -1252,13 +1252,38 @@ class MessageHost:
                     self.profile.runtime,
                 )
 
+    def _initial_liveness_wait(self) -> timedelta:
+        """Delay before the first liveness write when entering ``_liveness_loop``.
+
+        When ``start()`` (or startup liveness upkeep) already wrote a host record, keep the
+        10-second cadence relative to ``last_host_record_at`` so long startup steps never push
+        the next write past ``LIVENESS_LIFETIME``.
+        """
+
+        if self.last_host_record_at is None:
+            return LIVENESS_INTERVAL
+        elapsed = self.clock() - self.last_host_record_at
+        if elapsed <= timedelta(0):
+            return LIVENESS_INTERVAL
+        remaining = LIVENESS_INTERVAL - elapsed
+        return remaining if remaining > timedelta(0) else timedelta(0)
+
+    async def keep_liveness(self, stop: asyncio.Event) -> None:
+        """Refresh this host's liveness record every ``LIVENESS_INTERVAL`` until ``stop`` is set."""
+
+        await self._liveness_loop(stop)
+
     async def _liveness_loop(self, stop: asyncio.Event) -> None:
-        while not await _stopped_within(stop, LIVENESS_INTERVAL):
+        wait = self._initial_liveness_wait()
+        while not stop.is_set():
+            if wait > timedelta(0) and await _stopped_within(stop, wait):
+                return
             try:
                 await self.publish_liveness(self.state)
             except Exception:
                 self.logger.exception("The host record could not be written; trying again at the next interval. "
                                       "event=protocol1_host_liveness_failed runtime=%s", self.profile.runtime)
+            wait = LIVENESS_INTERVAL
 
     def _upkeep_check_interval(self) -> timedelta:
         """Dynamic upkeep cadence derived from credential lifetime so short JWTs renew before 2/3 expiry."""

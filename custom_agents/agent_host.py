@@ -514,14 +514,14 @@ class AgentProcessHost:
         # C21: Bind host reference so stand-in watchdogs can consult live TeamAgents.left_for_good.
         try:
             agent.protocol1.agent_host = self
-        except Exception:  # noqa: BLE001
+        except (AttributeError, TypeError):
             pass
         identity_settled: concurrent.futures.Future[None] = concurrent.futures.Future()
         identity_lock = threading.Lock()
         try:
             setattr(agent, "_protocol1_identity_settled", identity_settled)
             setattr(agent, "_protocol1_identity_lock", identity_lock)
-        except Exception:  # noqa: BLE001
+        except (AttributeError, TypeError):
             pass
         hosted = _HostedAgent(
             agent,
@@ -1146,12 +1146,42 @@ class AgentProcessHost:
             except asyncio.TimeoutError:
                 pass
 
+    async def _run_startup_cleanup_with_liveness(self) -> None:
+        """Keep host liveness heartbeats running while startup cleanup finishes."""
+
+        assert self.host is not None and self.stop_event is not None
+        keep_liveness = getattr(self.host, "keep_liveness", None)
+        if not callable(keep_liveness):
+            await self._close_earlier_sessions()
+            await self._remove_earlier_records()
+            return
+        cleanup_done = asyncio.Event()
+        liveness_stop = asyncio.Event()
+        stop_event = self.stop_event
+
+        async def _relay_stop() -> None:
+            await _first_of(stop_event, cleanup_done)
+            liveness_stop.set()
+
+        relay = asyncio.create_task(_relay_stop())
+        liveness_task = asyncio.create_task(keep_liveness(liveness_stop))
+        try:
+            await self._close_earlier_sessions()
+            if not stop_event.is_set():
+                await self._remove_earlier_records()
+        finally:
+            cleanup_done.set()
+            liveness_stop.set()
+            if stop_event.is_set():
+                liveness_task.cancel()
+            relay.cancel()
+            await asyncio.gather(liveness_task, relay, return_exceptions=True)
+
     async def _run(self) -> None:
         assert self.host is not None and self.joined_event is not None and self.stop_event is not None
         if not await self._retrying("join", self.host.start):
             return
-        await self._close_earlier_sessions()
-        await self._remove_earlier_records()
+        await self._run_startup_cleanup_with_liveness()
         # The team's view, partition ownership tracker, and team events run as supervised steps and stop with the host.
         team_agents = self.team_agents = TeamAgents(self.host, self.team, logger=self.logger)
         team_agents.listen(self._team_changed)
@@ -1539,6 +1569,48 @@ class AgentProcessHost:
         )
         return wire_dump(reply.require_body(WireModel))
 
+    async def _own_placement_starts(self, now: datetime) -> Optional[dict[str, str]]:
+        """Map ``agent_id -> placed_at`` for verified placements currently held by this host, or ``None`` if unavailable."""
+
+        assert self.host is not None and self.host.records is not None
+        read_report = getattr(self.host.records, "read_report", None)
+        if not callable(read_report):
+            return None
+        prefix = f"{self.team}."
+        try:
+            placement_keys = await self.host.records.keys("placement", prefix, team=self.team)
+        except Exception:
+            self.logger.debug(
+                "Could not list placements before stale-session cleanup; closing all prior sessions. "
+                "event=agent_host_placement_listing_failed runtime=%s",
+                self.profile.runtime,
+                exc_info=True,
+            )
+            return None
+        placed: dict[str, str] = {}
+        for pkey in placement_keys:
+            if pkey.count(".") != 1:
+                continue
+            try:
+                stored = await read_report("placement", pkey, now=now)
+            except FrameRefused:
+                continue
+            except Exception:
+                self.logger.debug(
+                    "Could not read a placement before stale-session cleanup; closing all prior sessions. "
+                    "event=agent_host_placement_read_failed runtime=%s key=%s",
+                    self.profile.runtime,
+                    pkey,
+                    exc_info=True,
+                )
+                return None
+            if stored is None:
+                continue
+            body = stored.record.body
+            if getattr(body, "host", None) == self.profile.runtime:
+                placed[str(body.agent)] = str(body.placed_at)
+        return placed
+
     async def _close_earlier_sessions(self) -> None:
         """Find earlier sessions by their verified records, never a placement's mutable KV revision."""
         assert self.host is not None and self.host.records is not None and self.host.live is not None
@@ -1551,9 +1623,12 @@ class AgentProcessHost:
             self.logger.exception("Earlier sessions could not be listed; trying again during upkeep. "
                                   "event=agent_host_session_listing_failed runtime=%s", self.profile.runtime)
             return
+        own_placements = await self._own_placement_starts(self.host.clock())
         for key in keys:
+            if self.stop_event is not None and self.stop_event.is_set():
+                return
             try:
-                await self._close_earlier_session(key)
+                await self._close_earlier_session(key, own_placements=own_placements)
             except FrameRefused as refused:
                 self.logger.warning("A stored session does not verify and counts as absent. "
                                     "event=agent_host_record_refused runtime=%s record=agent_session key=%s code=%s at=%s",
@@ -1564,10 +1639,19 @@ class AgentProcessHost:
                                       "event=agent_host_stale_session_close_failed runtime=%s key=%s",
                                       self.profile.runtime, key)
 
-    async def _close_earlier_session(self, key: str) -> None:
+    async def _close_earlier_session(
+        self,
+        key: str,
+        *,
+        own_placements: Optional[dict[str, str]] = None,
+    ) -> None:
         assert self.host is not None and self.host.records is not None and self.host.live is not None
-        await self.host.records.take_trust_record("agent_session", key, now=self.host.clock())
+        now = self.host.clock()
         session_id = key.rsplit(".", 1)[-1]
+        existing = self.host.live.trust.store.agent_session(self.host.identity.installation, self.team, session_id)
+        existing_ends_at = getattr(existing, "ends_at", None)
+        if not (isinstance(existing_ends_at, datetime) and existing_ends_at <= now):
+            await self.host.records.take_trust_record("agent_session", key, now=now)
         session = self.host.live.trust.store.agent_session(self.host.identity.installation, self.team, session_id)
         if session is None or session.runtime != self.profile.runtime:
             return
@@ -1581,7 +1665,20 @@ class AgentProcessHost:
                 # re-arm cleanup so any genuinely older session for this agent is closed on upkeep (F8).
                 self._cleanup_needed = True
                 return
-        # A completed close is cheap to repeat and also finishes a failed placement removal.
+        ends_at = getattr(session, "ends_at", None)
+        started_at = getattr(session, "started_at", None)
+        if (
+            own_placements is not None
+            and isinstance(ends_at, datetime)
+            and ends_at <= now
+            and (
+                not isinstance(started_at, datetime)
+                or own_placements.get(session.agent) != format_timestamp(started_at)
+            )
+        ):
+            # Already ended and no matching placement remains on this host; skip redundant close RPC.
+            return
+        # Close still-open prior sessions, or ended sessions whose placement removal previously failed.
         self._pending_closes[session.session] = (session.agent, "failed")
         await self._try_close(session.session)
 
@@ -1992,7 +2089,7 @@ class AgentProcessHost:
                 return False
             try:
                 setattr(hosted.agent, "_runtime_identity_renaming", True)
-            except Exception:  # noqa: BLE001
+            except (AttributeError, TypeError):
                 pass
             return True
 
@@ -2000,7 +2097,7 @@ class AgentProcessHost:
         with hosted.identity_lock:
             try:
                 setattr(hosted.agent, "_runtime_identity_renaming", False)
-            except Exception:  # noqa: BLE001
+            except (AttributeError, TypeError):
                 pass
 
     async def _recover_lost_partition_agent_id(
@@ -2412,8 +2509,8 @@ class AgentProcessHost:
                 except asyncio.TimeoutError:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOGGER.debug("Ignoring background host task error during stop: %s", exc)
         if hosted.subscription is not None:
             try:
                 await hosted.subscription.unsubscribe()
@@ -3441,8 +3538,8 @@ class AgentProcessHost:
                         await wait_in_flight(timeout=5.0)
                     except asyncio.CancelledError:
                         raise
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        _LOGGER.debug("Ignoring outbox wait_in_flight error during drain: %s", exc)
 
             pending_total = 0
             for outbox in outboxes:
@@ -3856,7 +3953,7 @@ async def assign_partition_agent_id(agent: Any, adapter: Any) -> None:
     )
     try:
         setattr(agent, "_protocol1_pending_unowned_claim", pending_unowned_claim)
-    except Exception:  # noqa: BLE001
+    except (AttributeError, TypeError):
         pass
     if new_agent_id == str(getattr(agent, "id", "") or ""):
         return
@@ -3953,7 +4050,7 @@ async def wait_for_initial_identity_settlement(
     finally:
         try:
             setattr(agent, "_protocol1_pending_unowned_claim", False)
-        except Exception:  # noqa: BLE001
+        except (AttributeError, TypeError):
             pass
     if freeze:
         await _freeze_runtime_identity_atomically(agent)

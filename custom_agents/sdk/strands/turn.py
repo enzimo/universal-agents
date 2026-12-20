@@ -1313,7 +1313,7 @@ class LLMTurnExecutor:
                 try:
                     normalized.append(message.model_dump(mode="json"))
                     continue
-                except Exception:
+                except (TypeError, ValueError, AttributeError):
                     pass
             if isinstance(message, dict):
                 normalized.append(message)

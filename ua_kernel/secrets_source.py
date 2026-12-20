@@ -47,9 +47,8 @@ def resolve_launch_env_file_path(
 ) -> Path | None:
     """Resolve the active launch env file from raw or validated settings.
 
-    Shared by ``docker.launch_headless.resolve_env_file_path`` and
-    ``instance_upgrades.nats_auth_cleanup.precheck_early_nats_auth`` so both follow the exact
-    same path rules:
+    Used by ``docker.launch_headless.resolve_env_file_path`` so env-file resolution
+    follows one set of rules:
     - Under ``secrets_source == "environment"``: any explicit env file is refused and no file is read.
     - An explicit ``--env`` / ``TEAM_ASSISTANT_ENV_FILE`` resolves relative to the current working
       directory; missing explicit files raise ``FileNotFoundError``.

@@ -245,8 +245,8 @@ async def _enter_context_safely(
                     asyncio.to_thread(ctx_to_close.__exit__, None, None, None),
                     reraise_on_caller_cancel=False,
                 )
-            except BaseException:
-                pass
+            except BaseException as exc:
+                logging.getLogger(__name__).debug("Ignoring context exit error during SSH error unwind: %s", exc)
         raise
 
 
@@ -1060,11 +1060,11 @@ class SSHSessionBroker:
             if loop is not None:
                 try:
                     loop.remove_reader(fd)
-                except Exception:
+                except (OSError, ValueError, RuntimeError):
                     pass
                 try:
                     loop.remove_writer(fd)
-                except Exception:
+                except (OSError, ValueError, RuntimeError):
                     pass
         for waiter in list(live.active_waiters):
             if not waiter.done():
@@ -1102,7 +1102,7 @@ class SSHSessionBroker:
             if live.master_fd == fd and fd >= 0:
                 try:
                     remove(fd)
-                except Exception:
+                except (OSError, ValueError, RuntimeError):
                     pass
 
     async def write(

@@ -43,13 +43,14 @@ from custom_messages.contracts.access_v2 import (
 )
 from storage.access_repository import AccessRepository, AccessStoreConflict, GrantUseScope, HeldUseMatch
 from storage.config import resolve_storage_settings
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
+BINARY = CEDAR_BINARY
 TEAM = "team_ua"
 READ, WRITE, FULL = AccessLevel.READ, AccessLevel.WRITE, AccessLevel.FULL
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 ALICE = PersonPrincipal("alice", TEAM, ("owner",))
 BOB = PersonPrincipal("bob", TEAM, ("member",))

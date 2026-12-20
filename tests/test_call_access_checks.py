@@ -120,18 +120,17 @@ from tests.execution_access_support import (
     local_profile,
 )
 from tests.task_work_support import bind_task
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
+BINARY = CEDAR_BINARY
 TEAM = "team-1"
 OWNER = PersonPrincipal("user-1", TEAM, ("owner",))
 NOW = datetime(2026, 10, 20, 12, 0, tzinfo=timezone.utc)
 WORKER_TYPE = "WebResearchAgent"
 LEAD_TYPE = "TeamArchitect"
 
-pytestmark = pytest.mark.skipif(
-    not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)"
-)
+pytestmark = needs_cedar
 
 
 class _ScriptedModel(Model):

@@ -3233,8 +3233,8 @@ class AgentProtocol1WorkBridge:
                     )
                     if intent_rec is not None:
                         current_request_intent_version = max(0, int(intent_rec.version))
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("Ignoring request intent lookup error for root=%s: %s", root_tid_for_intent, exc)
             if owner_row is not None:
                 ledger_iv = max(0, int(owner_row.intent_version or 0))
                 if (
@@ -5911,7 +5911,8 @@ class AgentProtocol1WorkBridge:
             return 0
         try:
             identity = self._identity_provider()
-        except Exception:
+        except Exception as exc:
+            _LOGGER.debug("Identity provider unavailable during custody sweep: %s", exc)
             return 0
         if self.agent_id not in getattr(identity, "sessions", ()):
             return 0
@@ -6889,7 +6890,7 @@ def _unexpired_authority(
         return None
     try:
         expires_at = parse_timestamp(raw_expires)
-    except Exception:  # noqa: BLE001 - treat unparseable authority expiry as expired
+    except (ValueError, TypeError):
         return None
     return raw_authority if expires_at > now else None
 
@@ -7307,7 +7308,7 @@ async def handle_agent_outbox_expired(
     if not isinstance(body, Mapping):
         try:
             raw_parsed = json.loads(entry.primary_frame_text)
-        except Exception:  # noqa: BLE001 - malformed saved frame cannot be parsed further
+        except (json.JSONDecodeError, TypeError, ValueError):
             return
         if not isinstance(raw_parsed, Mapping):
             return
@@ -7764,7 +7765,7 @@ def _configured_gateway_response_route(agent: Any) -> Optional[str]:
     if protocol1 is not None:
         try:
             protocol1.gateway_route_cache = (config_path, route)
-        except Exception:  # noqa: BLE001
+        except (AttributeError, TypeError):
             pass
     return route
 
@@ -7802,8 +7803,8 @@ def _task_custody_version_for(agent: Any, task_id: str) -> int:
                 token = getattr(info, "custody_token", None)
                 if isinstance(token, int) and not isinstance(token, bool) and token >= 1:
                     return token
-        except Exception:  # noqa: BLE001 - fall through to coordinator token cache
-            pass
+        except Exception as exc:  # noqa: BLE001 - fall through to coordinator token cache
+            _LOGGER.debug("Ignoring task_manager custody token lookup error for task=%s: %s", task_id, exc)
     custody_coord = agent.protocol1.custody_coordinator
     if custody_coord is None:
         bridge = agent.protocol1.work_bridge
@@ -7814,8 +7815,8 @@ def _task_custody_version_for(agent: Any, task_id: str) -> int:
             cached = last_token_fn(task_id)
             if isinstance(cached, int) and not isinstance(cached, bool) and cached >= 1:
                 return cached
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("Ignoring custody coordinator token cache error for task=%s: %s", task_id, exc)
     return 1
 
 
@@ -8075,8 +8076,8 @@ def _resolve_team_lead_agent_id(
                     cleaned = str(item_id).strip()
                     if cleaned:
                         return cleaned
-    except Exception:  # noqa: BLE001 - fall through to task header lookup
-        pass
+    except Exception as exc:  # noqa: BLE001 - fall through to task header lookup
+        _LOGGER.debug("Ignoring team_agents live lead lookup error: %s", exc)
 
     info = fallback_task_info
     if info is None and fallback_task_id:
@@ -8542,7 +8543,7 @@ async def dispatch_agent_protocol1_outbound(
                         if root_meta is not None and hasattr(root_meta, "root_request_blob_ref"):
                             try:
                                 root_meta.root_request_blob_ref = dict(stored_ref)
-                            except Exception:
+                            except (AttributeError, TypeError):
                                 pass
         raw_decisions_ahead = getattr(meta, "decisions_ahead", None)
         if raw_decisions_ahead and not (
@@ -8577,8 +8578,8 @@ async def dispatch_agent_protocol1_outbound(
                     if intent_rec is not None:
                         propagated_intent_version = max(0, int(intent_rec.version))
                         propagated_intent_text = normalize_intent_text(intent_rec.text)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("Ignoring custody intent lookup error for root=%s: %s", root_task_id, exc)
             if propagated_intent_text is None:
                 work_ledger_for_intent = bridge._work_ledger() if hasattr(bridge, "_work_ledger") else None
                 if work_ledger_for_intent is not None:
@@ -8591,8 +8592,8 @@ async def dispatch_agent_protocol1_outbound(
                                 propagated_intent_version = max(0, int(ledger_root.intent_version or 0))
                             if ledger_root.intent_text:
                                 propagated_intent_text = normalize_intent_text(ledger_root.intent_text)
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        _LOGGER.debug("Ignoring work-ledger intent lookup error for root=%s: %s", root_task_id, exc)
             if propagated_intent_text is None:
                 tm_for_intent = getattr(agent, "task_manager", None)
                 root_info_for_intent = (
@@ -8717,8 +8718,8 @@ async def dispatch_agent_protocol1_outbound(
                 )
                 if worker_ledger_row is not None:
                     result_intent_version = max(0, int(worker_ledger_row.intent_version or 0))
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("Ignoring worker ledger intent version lookup error for task=%s: %s", content.task_id, exc)
         if result_intent_version is None:
             thread_store_for_result = getattr(bridge, "thread_record_store", None)
             if thread_store_for_result is not None and callable(
@@ -8730,8 +8731,8 @@ async def dispatch_agent_protocol1_outbound(
                     )
                     if t_rec is not None:
                         result_intent_version = max(0, int(getattr(t_rec, "intent_version", 0) or 0))
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("Ignoring thread record intent version lookup error for task=%s: %s", content.task_id, exc)
         from custom_agents.worker_steering_hold import (
             extract_last_steering_seen_from_history,
             get_worker_hold_registry,
@@ -9029,7 +9030,7 @@ def build_agent_protocol1_work_bridge(
 
     try:
         agent.protocol1.agent_host = host
-    except Exception:  # noqa: BLE001
+    except (AttributeError, TypeError):
         pass
     from custom_agents.agent_requests import host_loop_runner
     from custom_agents.protocol1_reconnect_barrier import attach_reconnect_barrier, get_reconnect_barrier
@@ -9063,7 +9064,7 @@ def build_agent_protocol1_work_bridge(
         agent.protocol1.control_coordinator = control.control_coordinator
         agent.protocol1.agent_host = host
         agent.protocol1.pending_setup_requests = setup_escalation.pending_setup_requests
-    except Exception:  # noqa: BLE001 - lightweight read-only stubs
+    except (AttributeError, TypeError):
         pass
 
     bridge = create_agent_protocol1_work_bridge(

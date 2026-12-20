@@ -583,7 +583,10 @@ async function checkLifecycleC20AndToggle(browser, baseUrl) {
 async function main() {
   const baseUrl = process.argv[2];
   const shots = process.argv[3] || ".";
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({
+    headless: true,
+    ignoreDefaultArgs: ["--hide-scrollbars"],
+  });
   try {
     const themes = await checkThemesAndContrast(browser, baseUrl, shots);
     const lifecycle = await checkLifecycleC20AndToggle(browser, baseUrl);

@@ -50,6 +50,10 @@ from nats.js.errors import (
     ServiceUnavailableError as NatsServiceUnavailableError,
 )
 
+from assistant_gateway.application.archived_thread_redirect import (
+    append_archived_chat_footer,
+    is_web_chat_session,
+)
 from assistant_gateway.application.delivery_projection import (
     DeliveryPersonMismatch,
     GatewayDeliveryProjection,
@@ -655,6 +659,12 @@ def decode_task_result_envelope(
         wire_dump(body),
         answer_text_override=answer_text_override,
     )
+    if resolved.redirected_from_session_key and is_web_chat_session(resolved.session):
+        rendered_text = append_archived_chat_footer(
+            rendered_text,
+            archived_session_key=resolved.redirected_from_session_key,
+            archived_title=resolved.redirected_from_title,
+        )
 
     issued_at_iso = str(verified.frame.issued_at or format_timestamp(utc_now()))
     staged_attachments = list(attachments)
@@ -768,10 +778,17 @@ def decode_task_question_envelope(
     query_reason, allowed_decisions, pause_trigger, choice_mode, choices, allow_free_text = (
         _decode_question_purpose(wire_dump(body.purpose))
     )
+    question_text = body.text
+    if resolved.redirected_from_session_key and is_web_chat_session(resolved.session):
+        question_text = append_archived_chat_footer(
+            question_text,
+            archived_session_key=resolved.redirected_from_session_key,
+            archived_title=resolved.redirected_from_title,
+        )
     query = TaskQuery(
         task_query_id=body.question_id,
         query_type=MessageMetaType.REQUEST,
-        message=body.text,
+        message=question_text,
         parent_task_id=body.task_id,
         query_reason=query_reason,
         allowed_decisions=allowed_decisions,
@@ -831,9 +848,16 @@ def decode_person_notify_envelope(
     sender_id = _sender_id_from_frame(verified)
     urgency: Literal["normal", "urgent"] = "urgent" if body.urgency == "urgent" else "normal"
     task_id = body.task_id if body.task_id is not MISSING and body.task_id else None
+    notice_text = body.text
+    if resolved.redirected_from_session_key and is_web_chat_session(resolved.session):
+        notice_text = append_archived_chat_footer(
+            notice_text,
+            archived_session_key=resolved.redirected_from_session_key,
+            archived_title=resolved.redirected_from_title,
+        )
     notification = UserNotification(
         notification_id=body.notice_id,
-        text=body.text,
+        text=notice_text,
         urgency=urgency,
         attachments=list(attachments),
         reason=_decode_notify_reason(wire_dump(body.reason)),
@@ -857,6 +881,8 @@ def decode_person_notify_envelope(
             original_message_id=None,
             owner_canonical_user_id=resolved.owner_canonical_user_id,
             request_record=None,
+            redirected_from_session_key=resolved.redirected_from_session_key,
+            redirected_from_title=resolved.redirected_from_title,
         )
         if targets_other_session
         else resolved
@@ -1659,8 +1685,8 @@ class GatewayProtocol1WorkBridge:
             try:
                 if tuple(self._admin_targets_resolver()):
                     self._admin_notify_no_target_events.clear()
-            except Exception:  # noqa: BLE001 - keep existing events visible if admin lookup fails
-                pass
+            except Exception as exc:  # noqa: BLE001 - keep existing events visible if admin lookup fails
+                _LOGGER.debug("Admin targets lookup failed while refreshing notices: %s", exc)
         return tuple(self._admin_notify_no_target_events)
 
     @property
@@ -1674,7 +1700,8 @@ class GatewayProtocol1WorkBridge:
         if callable(raw_js):
             try:
                 js = raw_js()
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("Outbox JetStream accessor raised; treating connection as disconnected: %s", exc)
                 return True
             if js is None:
                 return True
@@ -2720,6 +2747,7 @@ class GatewayProtocol1WorkBridge:
                 message_id=message_id,
                 require_request_session_match=require_request_session_match,
                 scheduled_targets_only=scheduled_targets_only,
+                allow_default_target_routing=kind in {"task.result", "task.question"},
             )
         except (UnknownDeliveryRefError, DeliveryPersonMismatch) as exc:
             self._logger.warning(

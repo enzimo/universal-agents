@@ -958,8 +958,8 @@ class Protocol1DurableReceiver:
                         with contextlib.suppress(Exception):
                             await message.ack()
                     return ALREADY_SETTLED
-            except Exception:  # noqa: BLE001 - fall through to standard handler-error containment
-                pass
+            except Exception as exc:  # noqa: BLE001 - fall through to standard handler-error containment
+                _LOGGER.debug("Replay short-circuit check failed; falling through to handler: %s", exc)
         delivered = delivery_count(message)
         if self.spec.max_deliver > 0 and delivered is not None and delivered >= self.spec.max_deliver:
             self._hold_tracker.hold(

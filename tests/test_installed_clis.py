@@ -63,9 +63,10 @@ from secure_tools.installed_clis import installed_cli_provider
 from secure_tools.providers import ToolContext
 from tests.broker_access_support import agent_context
 from tests.test_access_proposals import world  # noqa: F401 - pytest fixture
-from tests.test_access_request_tools import BINARY, OWNER, TEAM, Context
+from tests.test_access_request_tools import OWNER, TEAM, Context
+from tests.cedar_test_support import needs_cedar
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 SECRET = "gitea-token-8f3c2a91d7e4b605"
 OTHER_SECRET = "someone-elses-token-5d1e77aa"
@@ -486,18 +487,6 @@ def test_a_program_changed_after_approval_is_refused_and_logged(installed, caplo
 
 
 def _no_sharing_choices():
-    """A team that has made no sharing choices: every service has its starting sharing."""
+    from tests.shared_test_doubles import no_sharing_choices
 
-    from access_control.account_sharing import TeamAccountSharing
-
-    class _NoChoices:
-        def account_sharing(self, team_id, subject):
-            return None
-
-        def team_account_sharing(self, team_id):
-            return []
-
-        def set_account_sharing(self, record):
-            raise AssertionError("compiling a proposal records no choice")
-
-    return TeamAccountSharing(_NoChoices(), TEAM)
+    return no_sharing_choices(TEAM)

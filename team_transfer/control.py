@@ -314,12 +314,14 @@ def defined_agent_types(reader: TransferReader) -> list[tuple[str, str]]:
             if unit.kind is ControlKind.TEAM_COMPOSITION:
                 try:
                     found.extend(roster_agent_types_from_yaml(shadow / unit.unit, label=f"control/{unit.unit}"))
-                except Exception:  # noqa: BLE001 - the plan refuses unreadable roster with the loader's reason
+                except Exception as exc:  # noqa: BLE001 - the plan refuses unreadable roster with the loader's reason
+                    logger.debug("Skipping unreadable roster %s during control pre-scan: %s", unit.unit, exc)
                     continue
                 continue
             try:
                 agent_types = load_agent_catalog([shadow / unit.unit], include_configured=False).agent_types
-            except Exception:  # noqa: BLE001 - the plan refuses this unit with the loader's own reason
+            except Exception as exc:  # noqa: BLE001 - the plan refuses this unit with the loader's own reason
+                logger.debug("Skipping unreadable agent catalog unit %s during control pre-scan: %s", unit.unit, exc)
                 continue
             found.extend((agent_type, f"control/{unit.unit}") for agent_type in agent_types)
     return found

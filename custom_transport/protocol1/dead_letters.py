@@ -1160,7 +1160,7 @@ def _parse_nats_headers(encoded_hdrs: Optional[str]) -> dict[str, str]:
         return {}
     try:
         raw = base64.b64decode(encoded_hdrs).decode("utf-8", errors="replace")
-    except Exception:
+    except (ValueError, TypeError):
         return {}
     headers: dict[str, str] = {}
     lines = raw.split("\r\n")

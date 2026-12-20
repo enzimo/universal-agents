@@ -24,6 +24,7 @@ import asyncio
 import copy
 import json
 import logging
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -94,6 +95,7 @@ from custom_messages.wire.frame import (
     VerifiedFrame,
     verify_frame,
 )
+from custom_messages.wire.models import AccessDecisionBody
 from custom_messages.wire.trust import sign_state
 from protocol1_durable.durable_outbox import sign_durable_frame
 from storage.protocol1_durable_types import DeferDelivery, DeliveryRefused, DurableDelivery
@@ -408,20 +410,30 @@ def test_decode_access_decision_all_states_and_invalid_inputs() -> None:
         for attr, value in expected_attrs.items():
             assert getattr(decoded, attr) == value
 
-    # Malformed bodies raise ValueError.
-    for bad_raw in (
-        {"body": "not-a-map"},
-        {"body": {"request_id": "", "task_id": "t1", "status": {"state": "denied"}}},
-        {"body": {"request_id": "r1", "task_id": "t1", "status": {"state": "bogus_state"}}},
+    # Wrong verified body type raises TypeError via VerifiedFrame.require_body.
+    with pytest.raises(TypeError):
+        decode_access_decision(replace(verified, body="not-a-map"))  # type: ignore[arg-type]
+
+    # Malformed AccessDecisionBody payloads raise ValueError.
+    for bad_body in (
+        AccessDecisionBody.model_construct(
+            request_id="",
+            task_id="t1",
+            status=SimpleNamespace(state="denied"),
+        ),
+        AccessDecisionBody.model_construct(
+            request_id="r1",
+            task_id="",
+            status=SimpleNamespace(state="denied"),
+        ),
+        AccessDecisionBody.model_construct(
+            request_id="r1",
+            task_id="t1",
+            status=SimpleNamespace(state="bogus_state"),
+        ),
     ):
-        fake = SimpleNamespace(
-            raw=bad_raw,
-            certificate=SimpleNamespace(roles=("team_services",)),
-            session=None,
-            frame=SimpleNamespace(issuer=SimpleNamespace(agent=None, runtime="ts"), expires_at="2026-12-05T00:00:00Z"),
-        )
         with pytest.raises(ValueError):
-            decode_access_decision(fake)  # type: ignore[arg-type]
+            decode_access_decision(replace(verified, body=bad_body))
 
 
 @pytest.mark.asyncio

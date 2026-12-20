@@ -98,7 +98,6 @@ USERMEM_AUDIT_SCHEDULE_NAME_PREFIX = f"{MEMORY_REVIEW_SCHEDULE_PREFIX}usermem:"
 STALE_CONVERSATION_SCHEDULE_NAME_PREFIX = f"{MEMORY_REVIEW_SCHEDULE_PREFIX}stale_conversations:"
 INTERNAL_IMPROVEMENT_SCHEDULE_NAME_PREFIX = "internal_improvement:maintenance:"
 AFTER_ACTION_REPORT_REVIEW_SCHEDULE_NAME_PREFIX = "after_action_report_batch_review:"
-DELEGATION_ASSURANCE_SCHEDULE_NAME_PREFIX = "delegation_assurance:"
 ISOLATED_RECOVERY_CHECKPOINT_SCHEDULE_NAME_PREFIX = "isolated_recovery_checkpoint:"
 PROVIDER_OVERLOAD_RETRY_SCHEDULE_NAME_PREFIX = "provider_overload_retry:"
 OBJECTIVE_WORK_SESSION_SCHEDULE_NAME_PREFIX = "objective_work_session:"
@@ -208,14 +207,6 @@ SYSTEM_SCHEDULE_KINDS: tuple[SystemScheduleKindSpec, ...] = (
         name_prefix=AFTER_ACTION_REPORT_REVIEW_SCHEDULE_NAME_PREFIX,
         scope=_PERSON,
         internal=True,
-    ),
-    # Obsolete pickup checks, dropped when they fire
-    # (scheduled_runtime.OBSOLETE_DELEGATION_ASSURANCE_PREFIX). Not internal:
-    # their names were never reserved, and none run any more.
-    SystemScheduleKindSpec(
-        kind=SystemScheduleKind.DELEGATION_ASSURANCE,
-        name_prefix=DELEGATION_ASSURANCE_SCHEDULE_NAME_PREFIX,
-        scope=_TEAM,
     ),
     # One-time follow-ups of a person's task.
     SystemScheduleKindSpec(
@@ -395,7 +386,6 @@ def person_system_schedule_name(name_prefix: str, instance_name: str, person_id:
 __all__ = [
     "AFTER_ACTION_REPORT_REVIEW_SCHEDULE_NAME_PREFIX",
     "COREMEM_AUDIT_SCHEDULE_NAME_PREFIX",
-    "DELEGATION_ASSURANCE_SCHEDULE_NAME_PREFIX",
     "HEARTBEAT_DELIVERY_MODE",
     "INTERNAL_IMPROVEMENT_DELIVERY_MODE",
     "INTERNAL_IMPROVEMENT_SCHEDULE_NAME_PREFIX",

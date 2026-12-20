@@ -53,8 +53,8 @@ from tests.model_key_support import env_model_keys
 from tests.task_work_support import bind_task, set_agent_ref
 from tests.tool_result_support import tool_json
 from ua_kernel.instance_layout import InstanceLayout
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
-CEDAR_BINARY = Path(__file__).resolve().parents[1] / "target" / "debug" / "ua-cedar-authorizer"
 
 
 class _FakeTaskManager:
@@ -626,7 +626,7 @@ def _authorization_on(agent) -> None:
     access_runtime._runtime_access.cache_clear()
 
 
-@pytest.mark.skipif(not CEDAR_BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+@needs_cedar
 def test_runtime_settings_with_authorization_on_wait_for_a_person_then_apply_once(tmp_path: Path) -> None:
     config_path = _write_config(tmp_path)
     agent = _fake_agent(config_path)
@@ -672,7 +672,7 @@ def test_runtime_settings_with_authorization_on_wait_for_a_person_then_apply_onc
     assert saved.agent.debug["context_dump"]["mode"] == "always"
 
 
-@pytest.mark.skipif(not CEDAR_BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+@needs_cedar
 def test_runtime_settings_denied_change_is_not_applied(tmp_path: Path) -> None:
     config_path = _write_config(tmp_path, heartbeat_enabled=False)
     agent = _fake_agent(config_path)
@@ -699,7 +699,7 @@ def test_runtime_settings_denied_change_is_not_applied(tmp_path: Path) -> None:
     assert GatewayInstanceConfig.load(config_path).heartbeat.enabled is False
 
 
-@pytest.mark.skipif(not CEDAR_BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+@needs_cedar
 def test_runtime_settings_rejects_authorization_mode_change_after_staging(
     tmp_path: Path,
 ) -> None:

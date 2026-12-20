@@ -93,7 +93,6 @@ from custom_messages.enums import (
 )
 from custom_messages.system_schedules import (
     AFTER_ACTION_REPORT_REVIEW_SCHEDULE_NAME_PREFIX,
-    DELEGATION_ASSURANCE_SCHEDULE_NAME_PREFIX,
     KNOWLEDGE_CURATION_PREPARER,
     MEMORY_REVIEW_PREPARER,
     system_schedule_spec_for_name,
@@ -1258,12 +1257,6 @@ PROVIDER_COOLDOWN_RETRY_DIRECTIVE = (
     "unless the current task history shows it is necessary."
 )
 
-# Delegation pickup checks were one-shot internal schedules named with this
-# prefix until worker pools replaced them (2026-10-04). Remove this handling in
-# the release after the one that ships worker pools.
-OBSOLETE_DELEGATION_ASSURANCE_PREFIX = DELEGATION_ASSURANCE_SCHEDULE_NAME_PREFIX
-
-
 def _schedule_event_kind(schedule_name: str) -> tuple[str, str]:
     """How the runtime coordinator classifies a fired schedule: (event type, event class).
 
@@ -1647,16 +1640,6 @@ async def enqueue_fired_scheduled_task(
     (``run_context.sign`` on ``svc.scheduler``) to get the run signed.
     """
 
-    if str(scheduled_message.schedule_name or "").startswith(OBSOLETE_DELEGATION_ASSURANCE_PREFIX):
-        # Pickup checks of the release before worker pools (ADR-019). One left
-        # by an upgrade is dropped here; it would otherwise run as a task.
-        agent.logger.warning(
-            "Dropped a pickup check left by an older release. "
-            "event=obsolete_delegation_assurance_schedule_dropped agent_id=%s schedule_id=%s",
-            agent.id,
-            schedule_id,
-        )
-        return True
     if (
         not from_runtime_mailbox
         and schedule_admission is None

@@ -108,7 +108,7 @@ def _json_loads(raw: Optional[str]) -> Any:
         return None
     try:
         return json.loads(raw)
-    except Exception:
+    except (json.JSONDecodeError, TypeError, ValueError):
         return None
 
 

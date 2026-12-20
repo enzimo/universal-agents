@@ -1376,7 +1376,7 @@ def get_pending_report_runtime(
                 pass
             try:
                 setattr(agent, "_pending_report_runtime", runtime)
-            except Exception:  # noqa: BLE001 - frozen/slotted agent shim
+            except (AttributeError, TypeError):
                 pass
         return runtime
 
@@ -1521,7 +1521,8 @@ async def _task_info_best_effort(agent: Any, task_id: str) -> Any:
         if callable(run_async):
             return await run_async(getter, task_id)
         return getter(task_id)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        _LOGGER.debug("Ignoring pending-report task lookup error for task=%s: %s", task_id, exc)
         return None
 
 

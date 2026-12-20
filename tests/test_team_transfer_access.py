@@ -33,6 +33,7 @@ from team_transfer.sections import RecordOutcome
 from team_transfer.service import export_source, export_team, import_team
 from team_transfer.settings import SettingsSection
 from tests.pinned_memory_support import new_instance
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 PASSPHRASE = "correct horse battery staple"
 FAST_KEYS = {"opslimit": 1, "memlimit": 8192}
@@ -40,7 +41,7 @@ SECTIONS = (SettingsSection(), PeopleSection(), AccessSection())
 TEAM = "team_a"
 NOW = datetime(2026, 9, 1, tzinfo=timezone.utc)
 OWNER = SubjectRefV1(kind=SubjectKind.USER, id="usr_ana")
-_CEDAR_BINARY = Path(__file__).resolve().parents[1] / "target/debug/ua-cedar-authorizer"
+_CEDAR_BINARY = CEDAR_BINARY
 
 
 def _grant(grant_id: str, subject: SubjectRefV1, target: TargetRefV1, **fields: Any) -> GrantV1:
@@ -173,7 +174,7 @@ def test_lasting_access_arrives_and_what_would_dangle_is_refused(tmp_path: Path)
 
 
 @pytest.mark.integration
-@pytest.mark.skipif(not _CEDAR_BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+@needs_cedar
 def test_imported_agent_access_and_blocks_still_control_real_decisions(tmp_path: Path) -> None:
     from access_catalog.catalog import load_catalog
     from access_control.cedar import CedarAccessClient
@@ -262,64 +263,3 @@ def _block(grant_id: str, operation: str) -> GrantV1:
         kind=GrantKind.BLOCK,
         reason="Not for Ben",
     )
-
-
-def test_every_renamed_operation_names_an_operation_this_version_has() -> None:
-    from access_catalog.catalog import load_catalog
-    from team_transfer.access import RENAMED_OPERATIONS
-
-    catalog = load_catalog(None)
-    for old, new in RENAMED_OPERATIONS.items():
-        tool_id, _, operation = new.partition("#")
-        assert catalog.tools[tool_id].operation(operation) is not None, new
-        old_tool, _, old_operation = old.partition("#")
-        assert catalog.tools[old_tool].operation(old_operation) is None, f"{old} still exists"
-
-
-def test_access_v5_export_upgrades_and_imports_to_current_v6(tmp_path: Path) -> None:
-    """A2: An access v5 export (GrantV1 without v6 action_digest/custody_token) upgrades cleanly into v6."""
-    from dataclasses import replace as _replace_export
-
-    from team_transfer.access import AccessSection
-
-    class AccessAsV5(AccessSection):
-        schema_version = 5
-
-        def export(self, source, files):  # type: ignore[override]
-            exported = super().export(source, files)
-            v5_records = []
-            for rec in exported.records:
-                if rec.get("kind") == "grant" and isinstance(rec.get("document"), dict):
-                    doc = {
-                        k: v
-                        for k, v in rec["document"].items()
-                        if k not in ("action_digest", "custody_token")
-                    }
-                    rec = {**rec, "document": doc}
-                v5_records.append(rec)
-            return _replace_export(exported, records=v5_records)
-
-    config_path, _datasets = _old_instance(tmp_path)
-    out = tmp_path / "team_access_v5.uatransfer"
-    v5_sections = tuple(AccessAsV5() if s.name == "access" else s for s in SECTIONS)
-    export_team(
-        export_source(config_path),
-        out,
-        PASSPHRASE,
-        owner_person_id="usr_ana",
-        sections=v5_sections,
-        key_derivation=new_key_derivation(**FAST_KEYS),
-    )
-
-    target = tmp_path / "new_v6"
-    with TransferReader.open(out, PASSPHRASE) as reader:
-        plan = import_team(reader, target, dry_run=False, sections=SECTIONS)
-
-    outcomes = {r.key: r for r in plan.records if r.section == "access"}
-    assert outcomes["grant/g_schedules"].outcome is RecordOutcome.IMPORT
-    assert outcomes["grant/g_data"].outcome is RecordOutcome.IMPORT
-    imported_store = _target_store(target)
-    g_sched = imported_store.get("g_schedules")
-    assert g_sched is not None
-    assert g_sched.action_digest is None
-    assert g_sched.custody_token is None

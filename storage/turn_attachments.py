@@ -64,8 +64,6 @@ TURN_ATTACHMENT_SUMMARY_FIELDS = (
 # Every dumped file record (``UserTaskAttachment``) has this field and no other
 # message contract does. It says where the bytes are, so it marks a file record.
 _STORAGE_REFS_FIELD = "storage_refs"
-# ``TaskSteering.attachments``: the files a held guidance copy carries.
-_STEERING_ATTACHMENTS_FIELD = "attachments"
 
 
 def _summary_fields(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -256,153 +254,6 @@ def merge_stored_turn_attachments(
     return json.dumps(raw_items), added
 
 
-
-@dataclass(frozen=True)
-class LegacyLocalAttachment:
-    """One 0.9.13 attachment entry carrying a local path, used only by the one-time upgrade step."""
-
-    attachment_id: str
-    sha256: str
-    local_path: str | None
-
-
-def _parse_legacy_local_attachment(item: Any) -> LegacyLocalAttachment | None:
-    if not isinstance(item, dict):
-        return None
-    attachment_id = item.get("attachment_id")
-    sha256 = item.get("sha256")
-    refs = item.get(_STORAGE_REFS_FIELD)
-    if not isinstance(attachment_id, str) or not attachment_id or not isinstance(sha256, str) or not isinstance(refs, list):
-        return None
-    local_path: str | None = None
-    for ref in refs:
-        if isinstance(ref, dict) and ref.get("storage_type") == "local":
-            raw_path = ref.get("path")
-            if isinstance(raw_path, str) and raw_path:
-                local_path = raw_path
-                break
-    return LegacyLocalAttachment(attachment_id=attachment_id, sha256=sha256, local_path=local_path)
-
-
-def decode_legacy_local_attachments(
-    raw: Any,
-    *,
-    logger: logging.Logger,
-    conversation_id: str,
-    task_id: str,
-) -> list[LegacyLocalAttachment]:
-    """Decode 0.9.13 turn attachment entries (including ``storage_type="local"``) for upgrade steps only."""
-
-    if raw in (None, ""):
-        return []
-    try:
-        items = json.loads(raw)
-    except (TypeError, json.JSONDecodeError):
-        logger.warning(
-            "event=conversation_turn_attachments_unreadable conversation_id=%s task_id=%s reason=invalid_json",
-            conversation_id,
-            task_id,
-        )
-        return []
-    if not isinstance(items, list):
-        logger.warning(
-            "event=conversation_turn_attachments_unreadable conversation_id=%s task_id=%s reason=not_a_list",
-            conversation_id,
-            task_id,
-        )
-        return []
-    records: list[LegacyLocalAttachment] = []
-    for position, item in enumerate(items):
-        parsed = _parse_legacy_local_attachment(item)
-        if parsed is not None:
-            records.append(parsed)
-        else:
-            attachment_id = item.get("attachment_id") if isinstance(item, dict) else None
-            logger.warning(
-                "event=conversation_turn_attachment_unreadable conversation_id=%s task_id=%s position=%d "
-                "attachment_id=%s",
-                conversation_id,
-                task_id,
-                position,
-                attachment_id,
-            )
-    return records
-
-
-def decode_legacy_steering_attachments(raw: Any) -> list[LegacyLocalAttachment] | None:
-    """Decode attachments from a 0.9.13 held-guidance ``steering_json`` copy for upgrade steps only.
-
-    Returns ``None`` when the stored JSON is unreadable so the caller can log it and leave it alone.
-    """
-
-    if not isinstance(raw, (str, bytes)):
-        return None
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(payload, dict):
-        return None
-    raw_items = payload.get(_STEERING_ATTACHMENTS_FIELD)
-    if raw_items is None:
-        return []
-    if not isinstance(raw_items, list):
-        return None
-    records: list[LegacyLocalAttachment] = []
-    for item in raw_items:
-        parsed = _parse_legacy_local_attachment(item)
-        if parsed is None:
-            return None
-        records.append(parsed)
-    return records
-
-
-def relocate_turn_attachment(raw: Any, attachment_id: str, local_path: str | None) -> str | None:
-    """One turn's column with ``attachment_id``'s entries moved to ``local_path``, or removed when it is None.
-
-    For the upgrade step that moves files out of the adapter host's transfer
-    folder (``instance_upgrades.adapter_host_files``). It edits the
-    stored JSON, not decoded records, so every other entry, an unreadable one
-    included, is kept exactly as stored: only the matching entries' local
-    storage references change. Returns None when nothing changes (no entry
-    has that id, they already point there, or the value is not a list), so
-    the caller writes nothing.
-    """
-
-    items = _stored_list(raw)
-    if items is None or not any(_has_id(item, attachment_id) for item in items):
-        return None
-    if local_path is None:
-        return json.dumps([item for item in items if not _has_id(item, attachment_id)])
-    changed = [_point_at(item, local_path) for item in items if _has_id(item, attachment_id)]
-    return json.dumps(items) if any(changed) else None
-
-
-def relocate_steering_attachment(raw: Any, attachment_id: str, local_path: str) -> str | None:
-    """A held guidance's stored ``TaskSteering`` with ``attachment_id``'s entries moved to ``local_path``.
-
-    For the same upgrade step, on the gateway's held guidance copies
-    (``gateway_held_guidance.steering_json``), which the gateway signs again
-    at each send, so a rewritten path is the one it signs. Like
-    ``relocate_turn_attachment`` it edits the stored JSON: only the matching
-    entries' local storage references change, every other field is kept as
-    stored, and the result is written in the compact form the gateway's
-    ``model_dump_json`` writes. Returns None when nothing changes (no entry
-    has that id, they already point there, or the value is not a steering
-    object with a list of files).
-    """
-
-    try:
-        steering = json.loads(raw) if isinstance(raw, (str, bytes)) else None
-    except json.JSONDecodeError:
-        return None
-    items = steering.get(_STEERING_ATTACHMENTS_FIELD) if isinstance(steering, dict) else None
-    if not isinstance(items, list):
-        return None
-    changed = [_point_at(item, local_path) for item in items if _has_id(item, attachment_id)]
-    return json.dumps(steering, ensure_ascii=False, separators=(",", ":")) if any(changed) else None
-
-
 def _stored_list(raw: Any) -> list[Any] | None:
     try:
         items = json.loads(raw) if raw not in (None, "") else []
@@ -410,21 +261,6 @@ def _stored_list(raw: Any) -> list[Any] | None:
         return None
     return items if isinstance(items, list) else None
 
-
-def _has_id(item: Any, attachment_id: str) -> bool:
-    return isinstance(item, dict) and item.get("attachment_id") == attachment_id
-
-
-def _point_at(item: dict[str, Any], local_path: str) -> bool:
-    """Set the stored record's local storage references to ``local_path``; whether any changed."""
-
-    local_refs = [
-        ref for ref in item.get(_STORAGE_REFS_FIELD) or [] if isinstance(ref, dict) and ref.get("storage_type") == "local"
-    ]
-    changed = [ref for ref in local_refs if ref.get("path") != local_path]
-    for ref in changed:
-        ref["path"] = local_path
-    return bool(changed)
 
 class NewestFilesFirst:
     """Picks a conversation's files from its turns, given newest turn first.

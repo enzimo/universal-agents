@@ -108,8 +108,9 @@ from tests.broker_access_support import (
 )
 from tests.test_access_request_tools import BINARY, OWNER, TEAM, Context, make_agent
 from tests.test_access_request_tools import storage as access_storage
+from tests.cedar_test_support import needs_cedar
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 storage = access_storage  # the shared fixture: a manager database and verify keys
 MEMBER = PersonPrincipal("member-2", TEAM, ("member",))
