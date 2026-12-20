@@ -71,11 +71,16 @@ def is_coding_worker_for_memory_review(
     is_team_lead: bool = False,
     agent_definition_workload_profile: Optional[str] = None,
 ) -> bool:
-    """Return True when turns belong to a non-lead coding worker and should skip MemReviewAgent."""
+    """Return True when turns belong to a non-lead coding specialist and should skip MemReviewAgent.
+
+    Keyed on the agent's specialist identity (``CodeWritingAgent`` or an agent
+    definition declaring ``workload_profile: "coding"``), not on a team-wide
+    compactor ``workload_profile`` setting, so setting the team compactor to
+    ``coding`` never silences memory review for non-coding workers.
+    """
+    del workload_profile
     if is_team_lead:
         return False
-    if _normalize_profile(workload_profile) == "coding":
-        return True
     return is_coding_specialist(
         named_agent_type,
         is_team_lead=False,

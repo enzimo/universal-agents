@@ -35,6 +35,7 @@ class MemoryPluginManager:
         verified_person_of: VerifiedPersonOf,
         is_team_lead: bool = False,
         workload_profile: Optional[str] = None,
+        agent_definition_workload_profile: Optional[str] = None,
         config: Optional[dict[str, Any]] = None,
         logger: Optional[logging.Logger] = None,
         memory_review_store: Any = None,
@@ -55,6 +56,7 @@ class MemoryPluginManager:
         self.verified_person_of = verified_person_of
         self.is_team_lead = bool(is_team_lead)
         self.workload_profile = workload_profile
+        self.agent_definition_workload_profile = agent_definition_workload_profile
         self.config = normalize_memory_config(config)
         self.logger = logger or logging.getLogger(__name__)
         self.memory_review_store = memory_review_store
@@ -77,6 +79,7 @@ class MemoryPluginManager:
                 agent_id=self.agent_id,
                 is_team_lead=self.is_team_lead,
                 workload_profile=self.workload_profile,
+                agent_definition_workload_profile=self.agent_definition_workload_profile,
                 memory_config=self.config,
                 verified_person_of=self.verified_person_of,
             ),

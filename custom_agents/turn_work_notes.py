@@ -158,6 +158,28 @@ def _apply_result(tool_result: Any, by_id: dict[str, dict[str, Any]]) -> None:
     call = by_id.get(str(tool_result.get("toolUseId") or ""))
     if call is not None:
         call["status"] = str(tool_result.get("status") or "unknown")
+        if call.get("tool") in {"shell", "python_env"}:
+            preview = _extract_shell_result_preview(tool_result)
+            if preview:
+                call["result_preview"] = preview
+
+
+def _extract_shell_result_preview(tool_result: Mapping[str, Any]) -> str:
+    """Capture a single-line bounded outcome preview for shell/python_env calls."""
+    content = tool_result.get("content")
+    if not isinstance(content, list):
+        return ""
+    for block in content:
+        if not isinstance(block, Mapping):
+            continue
+        raw = block.get("text")
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        lines = [line.strip() for line in raw.splitlines() if line.strip()]
+        if not lines:
+            continue
+        return _preview(lines[-1], MAX_INPUT_PREVIEW_CHARS)
+    return ""
 
 
 def _action_content(action: Any) -> Any:

@@ -438,6 +438,7 @@ def enqueue_conversation_window_review_job(
     allow_partial: bool = False,
     is_team_lead: bool = False,
     workload_profile: str | None = None,
+    agent_definition_workload_profile: str | None = None,
     logger: logging.Logger | None = None,
 ) -> ReviewJobRef | None:
     """Queue a review of the conversation's unreviewed turns, made for ``canonical_user_id``.
@@ -464,6 +465,7 @@ def enqueue_conversation_window_review_job(
         named_agent_type=named_agent_type,
         workload_profile=workload_profile,
         is_team_lead=is_team_lead,
+        agent_definition_workload_profile=agent_definition_workload_profile,
     ):
         if logger is not None:
             logger.debug(
@@ -664,6 +666,7 @@ def enqueue_pre_compaction_review_job(
     memory_config: dict[str, Any] | None,
     is_team_lead: bool = False,
     workload_profile: str | None = None,
+    agent_definition_workload_profile: str | None = None,
     logger: logging.Logger | None = None,
 ) -> ReviewJobRef | None:
     """Enqueue one bounded memory review job for unreviewed turns before compaction drops them.
@@ -682,6 +685,7 @@ def enqueue_pre_compaction_review_job(
         named_agent_type=named_agent_type,
         workload_profile=workload_profile,
         is_team_lead=is_team_lead,
+        agent_definition_workload_profile=agent_definition_workload_profile,
     ):
         if logger is not None:
             logger.debug(

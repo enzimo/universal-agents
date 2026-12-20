@@ -206,7 +206,7 @@ def test_memory_review_skips_coding_worker_turns_but_keeps_team_lead_and_other_a
         )
         return conv_store.get_thread(conv_id)
 
-    # 1. Pre-compaction review skips CodeWritingAgent and non-lead coding profile turns.
+    # 1. Pre-compaction review skips CodeWritingAgent and custom coding specialists (definition workload_profile='coding').
     code_thread = _seed_thread("conv_code_pre", "task_code_pre", "coder_1")
     code_turns = conv_store.get_conversation_turns(conversation_id="conv_code_pre", limit=10)
     assert (
@@ -218,6 +218,7 @@ def test_memory_review_skips_coding_worker_turns_but_keeps_team_lead_and_other_a
             agent_id="coder_1",
             is_team_lead=False,
             workload_profile="coding",
+            agent_definition_workload_profile="coding",
             thread=code_thread,
             turns_to_compact=code_turns,
             memory_config=memory_config,
@@ -233,12 +234,31 @@ def test_memory_review_skips_coding_worker_turns_but_keeps_team_lead_and_other_a
             agent_id="coder_2",
             is_team_lead=False,
             workload_profile="coding",
+            agent_definition_workload_profile="coding",
             thread=code_thread,
             turns_to_compact=code_turns,
             memory_config=memory_config,
         )
         is None
     )
+
+    # Non-coding worker under a team-wide 'coding' compactor setting STILL queues pre-compaction review.
+    non_coding_thread = _seed_thread("conv_research_pre", "task_research_pre", "researcher_1")
+    non_coding_turns = conv_store.get_conversation_turns(conversation_id="conv_research_pre", limit=10)
+    non_coding_job = enqueue_pre_compaction_review_job(
+        memory_review_store=review_store,
+        conversation_store=conv_store,
+        team_id=TEAM,
+        named_agent_type="ResearchComparisonAgent",
+        agent_id="researcher_1",
+        is_team_lead=False,
+        workload_profile="coding",
+        agent_definition_workload_profile=None,
+        thread=non_coding_thread,
+        turns_to_compact=non_coding_turns,
+        memory_config=memory_config,
+    )
+    assert non_coding_job is not None
 
     # 2. Pre-compaction review STILL enqueues for person-facing TeamLead turns (even if profile is 'coding').
     lead_thread = _seed_thread("conv_lead_pre", "task_lead_pre", "lead_1")
@@ -308,3 +328,303 @@ def test_memory_review_skips_coding_worker_turns_but_keeps_team_lead_and_other_a
         trigger="turn_cadence",
     )
     assert lead_post_job is not None
+
+
+def _write_git_index_v2(index_path: Path, entries: list[tuple[str, int, int]]) -> None:
+    """Write a minimal valid git index v2 file with ``(rel_path, mtime_sec, file_size)`` entries."""
+    import struct
+
+    chunks = [struct.pack(">4sII", b"DIRC", 2, len(entries))]
+    for rel_path, mtime_sec, file_size in entries:
+        path_bytes = rel_path.encode("utf-8")
+        flags = min(len(path_bytes), 0x0FFF)
+        header = struct.pack(
+            ">10I20sH",
+            0,
+            0,
+            mtime_sec,
+            0,
+            0,
+            0,
+            0o100644,
+            0,
+            0,
+            file_size,
+            b"\x11" * 20,
+            flags,
+        )
+        raw_entry = header + path_bytes + b"\x00"
+        pad = (8 - (len(raw_entry) % 8)) % 8
+        chunks.append(raw_entry + (b"\x00" * pad))
+    index_path.write_bytes(b"".join(chunks))
+
+
+def test_coding_brief_reads_git_index_worktree_task_edits_and_verifications(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+    import struct
+
+    from custom_agents.context_engine.coding_brief import (
+        MAX_CHANGED_FILES,
+        build_coding_workspace_state,
+        render_coding_workspace_brief,
+    )
+    from custom_agents.turn_work_notes import TURN_WORK_EVENT, tool_calls_from_messages
+    from custom_messages.contracts.task_v1 import TaskHistoryEntry
+    from ua_kernel.instance_layout import workspace_scope
+
+    # 1. Standard git repository inside verified WorkspaceScope.
+    ws_root = tmp_path / "workspaces"
+    scope = workspace_scope(ws_root, ALICE)
+    repo_home = scope.home
+    git_dir = repo_home / ".git"
+    (git_dir / "refs" / "heads").mkdir(parents=True)
+    (git_dir / "HEAD").write_text("ref: refs/heads/feat/clean-branch\n", encoding="utf-8")
+    (git_dir / "refs" / "heads" / "feat").mkdir(parents=True, exist_ok=True)
+    (git_dir / "refs" / "heads" / "feat" / "clean-branch").write_text(
+        "abcdef1234567890abcdef1234567890abcdef12\n", encoding="utf-8"
+    )
+    tracked_clean = repo_home / "clean.py"
+    tracked_clean.write_text("print('ok')\n", encoding="utf-8")
+    clean_st = tracked_clean.stat()
+    tracked_dirty = repo_home / "dirty.py"
+    tracked_dirty.write_text("print('modified now')\n", encoding="utf-8")
+    _write_git_index_v2(
+        git_dir / "index",
+        [
+            ("clean.py", int(clean_st.st_mtime), int(clean_st.st_size)),
+            ("dirty.py", 1000, 5),
+        ],
+    )
+
+    # Capture shell verification result_preview through tool_calls_from_messages.
+    recorded_calls = tool_calls_from_messages(
+        [
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "toolUse": {
+                            "toolUseId": "call_write_1",
+                            "name": "file_write",
+                            "input": {"path": "src/app.py", "content": "x = 1"},
+                        }
+                    },
+                    {
+                        "toolUse": {
+                            "toolUseId": "call_test_1",
+                            "name": "shell",
+                            "input": {"command": "pytest -q tests/test_app.py"},
+                        }
+                    },
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"toolResult": {"toolUseId": "call_write_1", "status": "success", "content": [{"text": "ok"}]}},
+                    {
+                        "toolResult": {
+                            "toolUseId": "call_test_1",
+                            "status": "success",
+                            "content": [{"text": "collecting...\n12 passed in 0.42s\n"}],
+                        }
+                    },
+                ],
+            },
+        ]
+    )
+    # Add >MAX_CHANGED_FILES edits to verify deterministic capping.
+    many_edit_calls = [
+        {"tool": "file_write", "input": f'{{"path": "mod_{i}.py"}}', "status": "success"}
+        for i in range(MAX_CHANGED_FILES + 3)
+    ]
+    task = Task(
+        task_id="t_code_1",
+        problem_statement="Implement feature",
+        task_type=MessageMetaType.REQUEST,
+        execution_history=[
+            TaskHistoryEntry(
+                summary="Earlier coding turn",
+                details={"event": TURN_WORK_EVENT, "tool_calls": [*many_edit_calls, *recorded_calls]},
+            )
+        ],
+    )
+
+    state = build_coding_workspace_state(scope=scope, task=task)
+    assert state.branch == "feat/clean-branch"
+    assert state.head_sha == "abcdef123456"
+    assert state.index_modified_files == ("dirty.py",)
+    assert len(state.task_changed_files) == MAX_CHANGED_FILES
+    assert state.task_changed_overflow == 4
+    assert len(state.verifications) == 1
+    assert state.verifications[0].command == "pytest -q tests/test_app.py"
+    assert state.verifications[0].status == "success"
+    assert "12 passed" in state.verifications[0].result_preview
+
+    rendered, est_tokens = render_coding_workspace_brief(state, max_tokens=240)
+    assert "<<<BEGIN CODING WORKSPACE STATE>>>" in rendered
+    assert "Git: feat/clean-branch @ abcdef123456" in rendered
+    assert "Task edited files:" in rendered
+    assert "(+4 more)" in rendered
+    assert "Modified since last index: dirty.py" in rendered
+    assert "pytest -q tests/test_app.py" in rendered
+    assert est_tokens <= 240
+
+    # 2. Index v4 is skipped cleanly with a logged event.
+    (git_dir / "index").write_bytes(struct.pack(">4sII", b"DIRC", 4, 0))
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        v4_state = build_coding_workspace_state(scope=scope, task=None)
+    assert v4_state.branch == "feat/clean-branch"
+    assert v4_state.index_modified_files == ()
+    assert "event=coding_brief_git_index_unsupported_version" in caplog.text
+
+    # 3. Worktree checkout inside WorkspaceScope resolves commondir and packed-refs.
+    main_git = ws_root / "agents" / "main-repo" / ".git"
+    wt_gitdir = main_git / "worktrees" / "wt1"
+    wt_gitdir.mkdir(parents=True)
+    (main_git / "packed-refs").write_text(
+        "# pack-refs\n9988776655443322110099887766554433221100 refs/heads/wt-branch\n",
+        encoding="utf-8",
+    )
+    (wt_gitdir / "HEAD").write_text("ref: refs/heads/wt-branch\n", encoding="utf-8")
+    (wt_gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+    wt_scope = workspace_scope(ws_root, "wt_user")
+    wt_home = wt_scope.home
+    wt_home.mkdir(parents=True, exist_ok=True)
+    (wt_home / ".git").write_text(f"gitdir: {wt_gitdir}\n", encoding="utf-8")
+    wt_state = build_coding_workspace_state(scope=wt_scope, task=None)
+    assert wt_state.branch == "wt-branch"
+    assert wt_state.head_sha == "998877665544"
+
+    # 4. Worktree gitdir OUTSIDE WorkspaceScope is refused and logged cleanly.
+    outside_git = tmp_path / "outside_host_repo" / ".git"
+    outside_git.mkdir(parents=True)
+    (outside_git / "HEAD").write_text("ref: refs/heads/secret-branch\n", encoding="utf-8")
+    escaped_scope = workspace_scope(ws_root, "escaped_user")
+    escaped_home = escaped_scope.home
+    escaped_home.mkdir(parents=True, exist_ok=True)
+    (escaped_home / ".git").write_text(f"gitdir: {outside_git}\n", encoding="utf-8")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        escaped_state = build_coding_workspace_state(scope=escaped_scope, task=None)
+    assert escaped_state.branch is None
+    assert escaped_state.git_skipped_reason == "gitdir_outside_scope"
+    assert "event=coding_brief_gitdir_outside_scope" in caplog.text
+
+
+def test_context_engine_injects_coding_brief_in_layer4_on_delegated_coding_turns(tmp_path: Path) -> None:
+    import logging
+    from types import SimpleNamespace
+
+    from custom_agents.context_engine.base import ContextAssemblyRequest
+    from custom_agents.context_engine.default import ContextEngineAdapters, DefaultContextEngine
+    from custom_agents.turn_work_notes import TURN_WORK_EVENT
+    from custom_messages.contracts.routing_v1 import MessageHeader
+    from custom_messages.contracts.task_v1 import TaskHistoryEntry
+
+    ws_dir = tmp_path / "ws"
+    user_home = ws_dir / "users" / ALICE
+    git_dir = user_home / ".git"
+    (git_dir / "refs" / "heads").mkdir(parents=True)
+    (git_dir / "HEAD").write_text("ref: refs/heads/fix/auth\n", encoding="utf-8")
+    (git_dir / "refs" / "heads" / "fix").mkdir(parents=True, exist_ok=True)
+    (git_dir / "refs" / "heads" / "fix" / "auth").write_text(
+        "1234567890abcdef1234567890abcdef12345678\n", encoding="utf-8"
+    )
+
+    delegated_task = Task(
+        task_id="sub_code_42",
+        parent_task_id="root_lead_1",
+        problem_statement="Fix auth token validation",
+        task_type=MessageMetaType.REQUEST,
+        execution_history=[
+            TaskHistoryEntry(
+                summary="Ran pytest",
+                details={
+                    "event": TURN_WORK_EVENT,
+                    "tool_calls": [
+                        {
+                            "tool": "shell",
+                            "input": '{"command": "pytest -q tests/test_auth.py"}',
+                            "status": "success",
+                            "result_preview": "5 passed in 0.12s",
+                        }
+                    ],
+                },
+            )
+        ],
+    )
+    fake_tm = SimpleNamespace(
+        get_task=lambda tid: delegated_task if tid == "sub_code_42" else None,
+        get_task_info=lambda _tid: None,
+        render_earlier_turn_work_markdown=lambda _tid: "",
+        render_execution_digest_markdown=lambda **_kw: "",
+        summarize_task_history_markdown=lambda **_kw: "",
+        render_task_query_history_markdown=lambda *_a, **_kw: "",
+    )
+    adapters = ContextEngineAdapters(
+        build_request_time_context=lambda _m: "",
+        build_request_conversation_context=lambda _m, _t: "",
+        build_team_routing_prompt_context=lambda: "",
+        verified_person_of=lambda _m: ALICE,
+    )
+    fake_model = SimpleNamespace(
+        count_tokens=lambda messages=None, **_kw: max(1, len(str(messages or "")) // 4)
+    )
+    coding_engine = DefaultContextEngine(
+        agent_id="coder_1",
+        logger=logging.getLogger("test_coding_ce"),
+        task_manager=fake_tm,
+        conversation_store=None,
+        conversation_compactor=None,
+        system_prompt="CodeWritingAgent prompt",
+        model=fake_model,
+        workspace_dir=str(ws_dir),
+        is_team_lead=False,
+        named_agent_type="CodeWritingAgent",
+        team_id=TEAM,
+        workload_profile="coding",
+        adapters=adapters,
+    )
+    chat_engine = DefaultContextEngine(
+        agent_id="chat_1",
+        logger=logging.getLogger("test_chat_ce"),
+        task_manager=fake_tm,
+        conversation_store=None,
+        conversation_compactor=None,
+        system_prompt="Chat prompt",
+        model=fake_model,
+        workspace_dir=str(ws_dir),
+        is_team_lead=False,
+        named_agent_type="ResearchComparisonAgent",
+        team_id=TEAM,
+        workload_profile="chat",
+        adapters=adapters,
+    )
+    meta = MessageMeta(conversation_id="conv_c1")
+    req = ContextAssemblyRequest(
+        incoming_content=delegated_task,
+        incoming_header=MessageHeader(
+            message_id="m_1",
+            from_agent_id="lead_1",
+            response_routing_key="lead_1",
+            timestamp="2026-01-01T00:00:00+00:00",
+        ),
+        incoming_meta=meta,
+        identity_meta=meta,
+        incoming_message_json="{}",
+        execution_task_id="sub_code_42",
+    )
+
+    coding_asm = coding_engine.assemble(req)
+    assert "CODING WORKSPACE STATE" in coding_asm.dynamic_prompt
+    assert "Git: fix/auth @ 1234567890ab" in coding_asm.dynamic_prompt
+    assert "pytest -q tests/test_auth.py" in coding_asm.dynamic_prompt
+    assert "CODING WORKSPACE STATE" not in coding_asm.stable_prompt
+    assert "active_working_brief" in [s.name for s in coding_asm.sections]
+
+    chat_asm = chat_engine.assemble(req)
+    assert "CODING WORKSPACE STATE" not in chat_asm.dynamic_prompt
