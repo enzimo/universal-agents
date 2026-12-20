@@ -19,7 +19,15 @@ import pytest
 
 from custom_messages.enums import ChangeRecordKind, ChangeRefusal, ObjectiveStatus
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
-from storage.change_ledger_schema import CHANGE_REQUESTS_TABLE, RequestState, ensure_ledger_tables
+from storage.change_ledger_schema import (
+    CHANGE_REQUESTS_KIND_COLUMN,
+    CHANGE_REQUESTS_LAST_ACTIVITY_AT_COLUMN,
+    CHANGE_REQUESTS_LAST_ACTIVITY_COLUMN,
+    CHANGE_REQUESTS_TABLE,
+    CHANGE_REQUESTS_TITLE_COLUMN,
+    RequestState,
+    ensure_ledger_tables,
+)
 from storage.change_ledger import (
     ChangeRefused,
     ChangeType,
@@ -29,14 +37,11 @@ from storage.change_ledger import (
     RecordRef,
     check_change,
     open_request,
+    update_request_registry_metadata,
     work_writer,
 )
 from storage.config import PostgresStorageSettings, SqliteStorageSettings, StorageSettings
 from storage.coordination_repository import (
-    CHANGE_REQUESTS_KIND_COLUMN,
-    CHANGE_REQUESTS_LAST_ACTIVITY_AT_COLUMN,
-    CHANGE_REQUESTS_LAST_ACTIVITY_COLUMN,
-    CHANGE_REQUESTS_TITLE_COLUMN,
     ClaimState,
     COORDINATION_LOCKS_TABLE,
     CoordinationRepository,
@@ -325,14 +330,19 @@ def test_sqlite_synchronous_full_and_in_place_change_requests_upgrade(
         assert row is not None
         assert tuple(row) == (RequestState.OPEN.value, "chat", "", "", "")
 
-    repo.update_request_metadata(
-        team_id=TEAM,
-        request_id="req_legacy",
-        kind=RequestKind.PARALLEL_THREAD.value,
-        title="Q3 report draft",
-        last_activity="Drafting summary",
-        last_activity_at=NOW + timedelta(seconds=10),
-    )
+    with repo.connect() as conn:
+        conn.begin_write()
+        update_request_registry_metadata(
+            conn,
+            repo.dialect,
+            team_id=TEAM,
+            request_id="req_legacy",
+            kind=RequestKind.PARALLEL_THREAD.value,
+            title="Q3 report draft",
+            last_activity="Drafting summary",
+            last_activity_at=NOW + timedelta(seconds=10),
+        )
+        conn.commit()
     with repo.connect() as conn:
         row = conn.execute(
             f"SELECT kind, title, last_activity FROM {CHANGE_REQUESTS_TABLE} WHERE request_id = ?",

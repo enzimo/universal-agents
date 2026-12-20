@@ -38,7 +38,17 @@ from typing import Any, Literal, Optional, Sequence, get_args
 from id_generation import new_id
 from custom_messages.enums import ChangeRecordKind
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
-from storage.change_ledger_schema import CHANGE_REQUESTS_TABLE, RequestState, ensure_ledger_tables
+from storage.change_ledger_schema import (
+    CHANGE_REQUESTS_KIND_COLUMN,
+    CHANGE_REQUESTS_LAST_ACTIVITY_AT_COLUMN,
+    CHANGE_REQUESTS_LAST_ACTIVITY_COLUMN,
+    CHANGE_REQUESTS_TABLE,
+    CHANGE_REQUESTS_TITLE_COLUMN,
+    LAST_ACTIVITY_MAX_CHARS,
+    REQUEST_TITLE_MAX_CHARS,
+    RequestState,
+    ensure_ledger_tables,
+)
 from storage.config import StorageSettings
 from storage.operation_outcomes import (
     CommandOutcome,
@@ -66,11 +76,6 @@ RESOURCE_NOTES_TABLE = "resource_notes"
 WORK_WAITS_TABLE = "work_waits"
 PENDING_WAIT_ENDS_TABLE = "coordination_pending_wait_ends"
 
-CHANGE_REQUESTS_KIND_COLUMN = "kind"
-CHANGE_REQUESTS_TITLE_COLUMN = "title"
-CHANGE_REQUESTS_LAST_ACTIVITY_COLUMN = "last_activity"
-CHANGE_REQUESTS_LAST_ACTIVITY_AT_COLUMN = "last_activity_at"
-
 # Coordination timer and bound constants (concurrent_thread_coordination_plan §§7.3-7.6).
 CLAIM_INITIAL_DURATION = timedelta(minutes=15)
 CLAIM_EXTENSION_DURATION = timedelta(minutes=10)
@@ -81,8 +86,6 @@ NOTE_MAX_PER_KEY_PER_REQUEST = 3
 NOTE_MAX_CHARS = 500
 MAX_RESOURCES_PER_CALL = 8
 MAX_LIST_ITEMS = 8
-REQUEST_TITLE_MAX_CHARS = 200
-LAST_ACTIVITY_MAX_CHARS = 500
 COORDINATION_LOCK_TIMEOUT_MS = 5000
 
 @lru_cache(maxsize=1)
@@ -621,40 +624,189 @@ def next_wait_seq(conn: Any, dialect: SqlDialect, team_id: str) -> int:
     return nxt
 
 
-def update_request_registry_metadata(
+def extend_claim_tx(
     conn: Any,
     dialect: SqlDialect,
     *,
     team_id: str,
-    request_id: str,
-    kind: Optional[str] = None,
-    title: Optional[str] = None,
-    last_activity: Optional[str] = None,
-    last_activity_at: Optional[datetime] = None,
+    claim_id: str,
+    new_ends_at_utc: str,
+    new_extensions_used: int,
 ) -> None:
-    """Update non-empty coordination registry metadata fields on an existing ``change_requests`` row."""
+    """Extend an active claim and its active resource rows in the caller's transaction."""
 
     p = dialect.bind
-    assignments: list[str] = []
-    params: list[Any] = []
-    if kind is not None and kind.strip():
-        assignments.append(f"{CHANGE_REQUESTS_KIND_COLUMN} = {p}")
-        params.append(kind.strip())
-    if title is not None and title.strip():
-        assignments.append(f"{CHANGE_REQUESTS_TITLE_COLUMN} = {p}")
-        params.append(title.strip()[:REQUEST_TITLE_MAX_CHARS])
-    if last_activity is not None and last_activity.strip():
-        assignments.append(f"{CHANGE_REQUESTS_LAST_ACTIVITY_COLUMN} = {p}")
-        params.append(last_activity.strip()[:LAST_ACTIVITY_MAX_CHARS])
-    if last_activity_at is not None:
-        assignments.append(f"{CHANGE_REQUESTS_LAST_ACTIVITY_AT_COLUMN} = {p}")
-        params.append(_utc_iso(last_activity_at))
-    if not assignments:
-        return
-    params.extend((team_id, request_id))
     conn.execute(
-        f"UPDATE {CHANGE_REQUESTS_TABLE} SET {', '.join(assignments)} WHERE team_id = {p} AND request_id = {p}",
-        tuple(params),
+        f"""
+        UPDATE {WORK_CLAIMS_TABLE}
+        SET ends_at_utc = {p}, extensions_used = {p}
+        WHERE team_id = {p} AND claim_id = {p}
+        """,
+        (new_ends_at_utc, new_extensions_used, team_id, claim_id),
+    )
+    conn.execute(
+        f"""
+        UPDATE {WORK_CLAIM_RESOURCES_TABLE}
+        SET ends_at_utc = {p}
+        WHERE team_id = {p} AND claim_id = {p} AND state = {p}
+        """,
+        (new_ends_at_utc, team_id, claim_id, ClaimState.ACTIVE.value),
+    )
+
+
+def end_claim_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    claim_id: str,
+    state: ClaimState,
+    ended_at_utc: str,
+) -> None:
+    """Transition a claim and all of its resource rows to a terminal state in the caller's transaction."""
+
+    p = dialect.bind
+    conn.execute(
+        f"""
+        UPDATE {WORK_CLAIMS_TABLE}
+        SET state = {p}, ended_at_utc = {p}
+        WHERE team_id = {p} AND claim_id = {p}
+        """,
+        (state.value, ended_at_utc, team_id, claim_id),
+    )
+    conn.execute(
+        f"""
+        UPDATE {WORK_CLAIM_RESOURCES_TABLE}
+        SET state = {p}
+        WHERE team_id = {p} AND claim_id = {p}
+        """,
+        (state.value, team_id, claim_id),
+    )
+
+
+def insert_resource_note_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    note_id: str,
+    resource_key: str,
+    person_scope: str,
+    request_id: str,
+    root_task_id: str,
+    person_id: str,
+    agent_id: str,
+    task_id: str,
+    text: str,
+    written_at_utc: str,
+) -> None:
+    """Insert an active coordination note in the caller's transaction."""
+
+    p = dialect.bind
+    conn.execute(
+        f"""
+        INSERT INTO {RESOURCE_NOTES_TABLE} (
+            team_id, note_id, resource_key, person_scope, request_id, root_task_id, person_id,
+            agent_id, task_id, text, written_at_utc, expires_at_utc, state
+        ) VALUES ({', '.join(p for _ in range(13))})
+        """,
+        (
+            team_id,
+            note_id,
+            resource_key,
+            person_scope,
+            request_id,
+            root_task_id,
+            person_id,
+            agent_id,
+            task_id,
+            text,
+            written_at_utc,
+            "",
+            NoteState.ACTIVE.value,
+        ),
+    )
+
+
+def end_work_wait_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    wait_id: str,
+    ended_why: str,
+    ended_at_utc: str,
+) -> None:
+    """Mark a work wait ended with ``ended_why`` in the caller's transaction."""
+
+    p = dialect.bind
+    conn.execute(
+        f"""
+        UPDATE {WORK_WAITS_TABLE}
+        SET state = {p}, ended_why = {p}, ended_at_utc = {p}
+        WHERE team_id = {p} AND wait_id = {p}
+        """,
+        (WaitState.ENDED.value, ended_why, ended_at_utc, team_id, wait_id),
+    )
+
+
+def enqueue_pending_wait_end_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    wait_id: str,
+    root_task_id: str,
+    task_id: str,
+    agent_id: str,
+    ended_json: str,
+    created_at_utc: str,
+) -> None:
+    """Stage a ``wait.ended`` notification row in the caller's transaction (idempotent)."""
+
+    p = dialect.bind
+    conn.execute(
+        f"""
+        INSERT INTO {PENDING_WAIT_ENDS_TABLE} (
+            team_id, wait_id, root_task_id, task_id, agent_id, ended_json, created_at_utc, published_at_utc
+        ) VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, '')
+        ON CONFLICT (team_id, wait_id) DO NOTHING
+        """,
+        (team_id, wait_id, root_task_id, task_id, agent_id, ended_json, created_at_utc),
+    )
+
+
+def delete_pending_wait_end_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    wait_id: str,
+) -> None:
+    """Delete a staged ``wait.ended`` row in the caller's transaction."""
+
+    p = dialect.bind
+    conn.execute(
+        f"DELETE FROM {PENDING_WAIT_ENDS_TABLE} WHERE team_id = {p} AND wait_id = {p}",
+        (team_id, wait_id),
+    )
+
+
+def mark_pending_wait_end_published_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    wait_id: str,
+    published_at_utc: str,
+) -> None:
+    """Stamp ``published_at_utc`` on an unpublished ``wait.ended`` row in the caller's transaction."""
+
+    p = dialect.bind
+    conn.execute(
+        f"UPDATE {PENDING_WAIT_ENDS_TABLE} SET published_at_utc = {p} "
+        f"WHERE team_id = {p} AND wait_id = {p} AND published_at_utc = ''",
+        (published_at_utc, team_id, wait_id),
     )
 
 
@@ -1433,30 +1585,6 @@ class CoordinationRepository:
                 exclude_request_id=exclude_request_id,
                 now=now,
             )
-
-    def update_request_metadata(
-        self,
-        *,
-        team_id: str,
-        request_id: str,
-        kind: Optional[str] = None,
-        title: Optional[str] = None,
-        last_activity: Optional[str] = None,
-        last_activity_at: Optional[datetime] = None,
-    ) -> None:
-        with self.connect() as conn:
-            conn.begin_write()
-            update_request_registry_metadata(
-                conn,
-                self.dialect,
-                team_id=team_id,
-                request_id=request_id,
-                kind=kind,
-                title=title,
-                last_activity=last_activity,
-                last_activity_at=last_activity_at,
-            )
-            conn.commit()
 
     def next_wait_seq(self, team_id: str) -> int:
         with self.connect() as conn:
@@ -2843,10 +2971,6 @@ def create_coordination_repository(settings: StorageSettings) -> CoordinationRep
 
 __all__ = [
     "BusyClaimInfo",
-    "CHANGE_REQUESTS_KIND_COLUMN",
-    "CHANGE_REQUESTS_LAST_ACTIVITY_AT_COLUMN",
-    "CHANGE_REQUESTS_LAST_ACTIVITY_COLUMN",
-    "CHANGE_REQUESTS_TITLE_COLUMN",
     "CLAIM_EXTENSION_DURATION",
     "CLAIM_INITIAL_DURATION",
     "CLAIM_MAX_EXTENSIONS",
@@ -2856,7 +2980,6 @@ __all__ = [
     "ClaimState",
     "CoordinationPruneBatch",
     "CoordinationRepository",
-    "LAST_ACTIVITY_MAX_CHARS",
     "MAX_LIST_ITEMS",
     "MAX_RESOURCES_PER_CALL",
     "NOTE_MAX_CHARS",
@@ -2867,7 +2990,6 @@ __all__ = [
     "PENDING_WAIT_ENDS_TABLE",
     "PendingWaitEndRecord",
     "PersonWorkCount",
-    "REQUEST_TITLE_MAX_CHARS",
     "RESOURCE_KEY_MAX_LEN",
     "RESOURCE_KEY_PATTERN",
     "RESOURCE_NOTES_TABLE",
@@ -2889,15 +3011,21 @@ __all__ = [
     "coordination_tables_present",
     "count_person_work",
     "create_coordination_repository",
+    "delete_pending_wait_end_tx",
     "delete_person_coordination_records",
+    "end_claim_tx",
     "end_request_coordination_tx",
+    "end_work_wait_tx",
+    "enqueue_pending_wait_end_tx",
     "ensure_coordination_tables",
+    "extend_claim_tx",
     "find_overlapping_claims",
     "find_overlapping_waits",
     "format_storage_utc",
     "format_wire_timestamp",
     "grant_eligible_waits_tx",
     "insert_claim_tx",
+    "insert_resource_note_tx",
     "insert_wait_tx",
     "is_file_key",
     "is_folder_key",
@@ -2905,6 +3033,7 @@ __all__ = [
     "list_pending_wait_ends",
     "list_resource_notes",
     "lock_team_coordination",
+    "mark_pending_wait_end_published_tx",
     "next_wait_seq",
     "note_record_from_row",
     "on_record_removed",
@@ -2919,7 +3048,6 @@ __all__ = [
     "resource_relation",
     "resources_overlap",
     "safe_validate_resource_key",
-    "update_request_registry_metadata",
     "validate_resource_key",
     "wait_record_from_row",
 ]

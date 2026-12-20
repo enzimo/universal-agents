@@ -219,13 +219,13 @@ Key ownership boundaries and guarded exceptions enforced by
   Owns gateway sessions, requests, owner-migration updates
   (`assign_unowned_gateway_rows_in_tx`), and Web Chat agent trails
   (`record_request_agent`, `rebuild_thread_trail`) in one module.
-- **Zero general multi-writer tables (`FROZEN_MULTI_WRITER_SQL_TABLES == {}`):**
+- **Zero multi-writer tables (`FROZEN_MULTI_WRITER_SQL_TABLES == {}` and
+  `FROZEN_IMPORTED_CONST_MULTI_WRITER_TABLES == {}`):**
   Literal SQL writes, local or imported `{CONST}` writes, `.format(...)`, `%`, and
-  string-concatenation SQL writes are all scanned. Seven pre-existing tables written
-  through imported table-name constants outside this single-owner migration
-  (`change_requests`, `protocol1_operation_outcomes`, and the five coordination tables
-  written by `storage.coordination_repository` and `team_services.shared_work`) are
-  frozen shrink-only in `FROZEN_IMPORTED_CONST_MULTI_WRITER_TABLES`.
+  string-concatenation SQL writes are all scanned, and every persisted table has a
+  single owning writer module (`storage.change_ledger` owns `change_requests`,
+  `storage.operation_outcomes` owns `protocol1_operation_outcomes`, and
+  `storage.coordination_repository` owns the five coordination tables).
 - **Pinned narrow exceptions:**
   - Upgrade modules (`instance_upgrades.authority_tokens`,
     `instance_upgrades.gateway_work`) may write existing tables during one-time

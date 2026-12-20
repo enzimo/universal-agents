@@ -107,14 +107,21 @@ from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
 from storage.change_ledger_schema import (
     ALL_FIELDS,
     CHANGE_CASES_TABLE,
+    CHANGE_REQUESTS_KIND_COLUMN,
+    CHANGE_REQUESTS_LAST_ACTIVITY_AT_COLUMN,
+    CHANGE_REQUESTS_LAST_ACTIVITY_COLUMN,
+    CHANGE_REQUESTS_TITLE_COLUMN,
     CHANGE_REVIEWS_TABLE,
+    LAST_ACTIVITY_MAX_CHARS,
     OPENED_BY_CONFLICT,
+    REQUEST_TITLE_MAX_CHARS,
     RequestState,
     ensure_ledger_tables,
 )
 from storage.config import StorageSettings
 from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
 from storage.read_only import repositories_are_read_only
+from storage.row_codecs import parse_utc as _parse_utc_codec
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect, table_exists
 from storage.sqlite_connection import connect_sqlite
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
@@ -621,6 +628,44 @@ def _derive_request_registry_metadata(
     return kind, title, last_activity, last_activity_at
 
 
+def update_request_registry_metadata(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    request_id: str,
+    kind: str | None = None,
+    title: str | None = None,
+    last_activity: str | None = None,
+    last_activity_at: datetime | str | None = None,
+) -> None:
+    """Update non-empty coordination registry metadata fields on an existing ``change_requests`` row."""
+
+    p = dialect.bind
+    assignments: list[str] = []
+    params: list[Any] = []
+    if kind is not None and kind.strip():
+        assignments.append(f"{CHANGE_REQUESTS_KIND_COLUMN} = {p}")
+        params.append(kind.strip())
+    if title is not None and title.strip():
+        assignments.append(f"{CHANGE_REQUESTS_TITLE_COLUMN} = {p}")
+        params.append(title.strip()[:REQUEST_TITLE_MAX_CHARS])
+    if last_activity is not None and last_activity.strip():
+        assignments.append(f"{CHANGE_REQUESTS_LAST_ACTIVITY_COLUMN} = {p}")
+        params.append(last_activity.strip()[:LAST_ACTIVITY_MAX_CHARS])
+    if last_activity_at is not None:
+        moment = _parse_utc_codec(last_activity_at)
+        assignments.append(f"{CHANGE_REQUESTS_LAST_ACTIVITY_AT_COLUMN} = {p}")
+        params.append(moment.isoformat())
+    if not assignments:
+        return
+    params.extend((team_id, request_id))
+    conn.execute(
+        f"UPDATE change_requests SET {', '.join(assignments)} WHERE team_id = {p} AND request_id = {p}",
+        tuple(params),
+    )
+
+
 def _sync_request_registry_metadata(
     conn: Any,
     dialect: SqlDialect,
@@ -642,7 +687,7 @@ def _sync_request_registry_metadata(
         now=now,
         verified_schedule_id=verified_schedule_id,
     )
-    _coord.update_request_registry_metadata(
+    update_request_registry_metadata(
         conn,
         dialect,
         team_id=team_id,
@@ -2124,5 +2169,6 @@ __all__ = [
     "require_same_request_identity",
     "save_review",
     "unnoticed_changes",
+    "update_request_registry_metadata",
     "work_writer",
 ]

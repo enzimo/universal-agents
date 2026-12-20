@@ -8,13 +8,12 @@ a newer one. People can refresh the queue or setting to see what actually happen
 
 from __future__ import annotations
 
-import json
 from contextlib import contextmanager
 from typing import Any, Iterator
 
 from storage.config import StorageSettings
 from storage.operation_outcomes import (
-    OUTCOMES_TABLE, CommandOutcome, ensure_outcome_table, is_receipt, purge_expired, stored_outcome,
+    CommandOutcome, ensure_outcome_table, is_receipt, purge_expired, stored_outcome, update_outcome_reply,
 )
 from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
 from storage.sql_dialect import POSTGRES, SQLITE
@@ -64,7 +63,5 @@ class RelayedCommandOutcomes:
             previous = outcome.answer_from(held)
             if not is_receipt(previous):
                 return previous
-            p = self.dialect.bind
-            conn.execute(f"UPDATE {OUTCOMES_TABLE} SET reply_json = {p} WHERE team_id = {p} AND retry_key = {p}",
-                         (json.dumps(reply, separators=(",", ":")), outcome.team_id, outcome.retry_key))
+            update_outcome_reply(conn, self.dialect, outcome.team_id, outcome.retry_key, reply)
         return reply
