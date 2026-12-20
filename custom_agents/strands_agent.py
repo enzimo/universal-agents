@@ -153,6 +153,10 @@ from custom_agents.request_prompt_context import (
     ensure_request_timezone,
 )
 from custom_agents.otel_runtime import configure_strands_otel, current_trace_context
+from custom_agents.prompt_caching import (
+    is_upkeep_agent_type,
+    resolve_upkeep_reasoning_effort,
+)
 from custom_agents.runtime_model_switch import probe_strands_model
 from access_catalog.tool_call_limits import (
     ToolCallLimitExceeded,
@@ -812,6 +816,10 @@ class UniversalAgent(BaseModel):
             "continuation. None disables pruning."
         ),
     )
+    prompt_caching: Dict[str, Any] = Field(
+        default_factory=lambda: copy.deepcopy(LLM_DEFAULTS.prompt_caching.value),
+        description=LLM_DEFAULTS.prompt_caching.description,
+    )
     timed_wait_limits: TimedWaitLimits = Field(
         default_factory=TimedWaitLimits,
         description=(
@@ -1353,6 +1361,8 @@ class UniversalAgent(BaseModel):
                 default_model_provider=self.model_provider,
                 default_model_id=self.model_id,
                 temperature=self.temperature,
+                reasoning_effort=self.reasoning_effort,
+                prompt_caching=self.prompt_caching,
                 litellm_api_base=self.litellm_api_base,
                 litellm_api_mode=self.litellm_api_mode,
                 openai_codex=self.openai_codex,
@@ -3180,6 +3190,8 @@ class UniversalAgent(BaseModel):
                 default_model_provider=self.model_provider,
                 default_model_id=self.model_id,
                 temperature=self.temperature,
+                reasoning_effort=self.reasoning_effort,
+                prompt_caching=self.prompt_caching,
                 litellm_api_base=self.litellm_api_base,
                 litellm_api_mode=self.litellm_api_mode,
                 openai_codex=self.openai_codex,
@@ -3678,6 +3690,8 @@ class UniversalAgent(BaseModel):
             default_model_provider=self.model_provider,
             default_model_id=self.model_id,
             temperature=self.temperature,
+            reasoning_effort=self.reasoning_effort,
+            prompt_caching=self.prompt_caching,
             litellm_api_base=self.litellm_api_base,
             litellm_api_mode=self.litellm_api_mode,
             openai_codex=self.openai_codex,
@@ -3704,11 +3718,21 @@ class UniversalAgent(BaseModel):
             field: getattr(self, field) if request_settings is None else request_settings[field]
             for field in request_fields
         }
+        reasoning_effort = (
+            resolve_upkeep_reasoning_effort(
+                self.prompt_caching,
+                profile.reasoning_effort,
+                provider=profile.provider,
+                model_id=profile.model_id,
+            )
+            if is_upkeep_agent_type(self.named_agent_type)
+            else profile.reasoning_effort
+        )
         return build_strands_model(
             StrandsModelFactoryConfig(
                 provider=profile.provider,
                 model_id=profile.model_id,
-                reasoning_effort=profile.reasoning_effort,
+                reasoning_effort=reasoning_effort,
                 reasoning_summary=profile.reasoning_summary,
                 context_window_tokens=profile.context_window_tokens,
                 litellm_api_mode=profile.litellm_api_mode,

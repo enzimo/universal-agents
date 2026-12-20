@@ -485,3 +485,183 @@ def test_tool_index_hook_preserves_real_skills_menu_on_first_call_and_index_chan
     assert seen_prompts[2].count("Your other tools:") == 1
     assert "- calculator(" in seen_prompts[2] and "- knowledge_search(" not in seen_prompts[2]
     assert "Your other tools:" not in seen_prompts[3]
+
+
+def test_tool_index_hook_does_not_mutate_system_prompt_mid_turn_and_updates_next_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Mid-turn holding changes are deferred so system_prompt stays byte-identical within one invocation."""
+
+    from strands import Agent, tool
+
+    from custom_agents.strands_parts import StrandsParts
+    from custom_agents.tool_loading import LoadedTools
+    from tests.test_call_tool import ScriptedStepsModel
+
+    seen_prompts: list[str] = []
+
+    class RecordingModel(ScriptedStepsModel):
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            seen_prompts.append(str(system_prompt or ""))
+            async for event in super().stream(
+                messages, tool_specs=tool_specs, system_prompt=system_prompt, **kwargs
+            ):
+                yield event
+
+    monkeypatch.setattr(
+        "custom_agents.access_runtime.runtime_access",
+        lambda _a: SimpleNamespace(catalog=CATALOG),
+    )
+    sync = SimpleNamespace(held_functions=frozenset({"knowledge_search"}))
+    parts = StrandsParts(agent=None, loaded=LoadedTools(), sync=sync)
+    runtime_agent = SimpleNamespace(
+        id="agent-mid-turn",
+        named_agent_type="",
+        default_tools=(),
+        tools=(),
+        tool_filter={"tool_presentation": TOOL_PRESENTATION_INDEX},
+    )
+
+    @tool
+    def grant_extra_tool() -> str:
+        """Simulate a mid-turn access approval changing held functions."""
+        sync.held_functions = frozenset({"knowledge_search", "calculator"})
+        return "approved: calculator is now available"
+
+    model = RecordingModel(
+        [
+            [("tu-1", "grant_extra_tool", {})],
+        ]
+    )
+    strands_agent = Agent(
+        system_prompt="BASE PROMPT",
+        tools=[grant_extra_tool],
+        model=model,
+        callback_handler=None,
+        hooks=[ToolIndexHook(runtime_agent, parts)],
+    )
+
+    caplog.set_level(logging.INFO)
+    # Turn 1 has 2 model calls: call 1 triggers grant_extra_tool (changing held_functions),
+    # call 2 finishes the turn with the exact same byte-identical system_prompt.
+    strands_agent("first turn")
+    assert len(seen_prompts) == 2
+    assert seen_prompts[0] == seen_prompts[1]
+    assert "- knowledge_search(" in seen_prompts[0]
+    assert "- calculator(" not in seen_prompts[0]
+    assert any(
+        "event=tool_index_mid_turn_update_deferred" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    # Turn 2 picks up the new held tool in the system prompt at the start of the next invocation.
+    strands_agent("second turn")
+    assert len(seen_prompts) == 3
+    assert "- knowledge_search(" in seen_prompts[2]
+    assert "- calculator(" in seen_prompts[2]
+
+
+def test_tool_index_hook_stays_byte_stable_across_turns_with_real_agent_skills(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With AgentSkills active, unchanged turns keep one system prompt and each index change causes one change."""
+
+    from strands import Agent, Skill
+
+    from custom_agents.sdk.strands.skills import PromptBoundedAgentSkills
+    from custom_agents.strands_parts import StrandsParts
+    from custom_agents.tool_loading import LoadedTools
+    from tests.test_call_tool import ScriptedStepsModel
+
+    seen_prompts: list[str] = []
+    seen_contents: list[list[dict[str, object]] | None] = []
+
+    class RecordingModel(ScriptedStepsModel):
+        async def stream(
+            self,
+            messages,
+            tool_specs=None,
+            system_prompt=None,
+            system_prompt_content=None,
+            **kwargs,
+        ):
+            seen_prompts.append(str(system_prompt or ""))
+            seen_contents.append(
+                list(system_prompt_content) if isinstance(system_prompt_content, list) else None
+            )
+            async for event in super().stream(
+                messages,
+                tool_specs=tool_specs,
+                system_prompt=system_prompt,
+                system_prompt_content=system_prompt_content,
+                **kwargs,
+            ):
+                yield event
+
+    monkeypatch.setattr(
+        "custom_agents.access_runtime.runtime_access",
+        lambda _a: SimpleNamespace(catalog=CATALOG),
+    )
+    sync = SimpleNamespace(held_functions=frozenset({"knowledge_search"}))
+    parts = StrandsParts(agent=None, loaded=LoadedTools(), sync=sync)
+    runtime_agent = SimpleNamespace(
+        id="agent-skills-stable",
+        named_agent_type="",
+        default_tools=(),
+        tools=(),
+        tool_filter={"tool_presentation": TOOL_PRESENTATION_INDEX},
+    )
+    plugin = PromptBoundedAgentSkills(
+        skills=[
+            Skill(
+                name="team-settings-and-channels",
+                description="Settings skill.",
+                instructions="Stage settings.",
+            )
+        ]
+    )
+    model = RecordingModel([])
+    strands_agent = Agent(
+        system_prompt="BASE PROMPT",
+        model=model,
+        callback_handler=None,
+        hooks=[ToolIndexHook(runtime_agent, parts)],
+        plugins=[plugin],
+    )
+
+    # Three unchanged turns must produce one byte-identical system prompt (base -> skills -> index).
+    strands_agent("turn 1")
+    strands_agent("turn 2")
+    strands_agent("turn 3")
+
+    assert len(seen_prompts) == 3
+    assert len(set(seen_prompts)) == 1
+    assert seen_contents[0] == seen_contents[1] == seen_contents[2]
+    assert seen_prompts[0].index("BASE PROMPT") < seen_prompts[0].index("<available_skills>")
+    assert seen_prompts[0].index("<available_skills>") < seen_prompts[0].index("Your other tools:")
+
+    # One held-tool change followed by two unchanged turns must produce exactly one new prompt.
+    sync.held_functions = frozenset({"knowledge_search", "calculator"})
+    strands_agent("turn 4")
+    strands_agent("turn 5")
+    strands_agent("turn 6")
+
+    assert len(seen_prompts) == 6
+    assert len(set(seen_prompts)) == 2
+    assert seen_prompts[3] == seen_prompts[4] == seen_prompts[5]
+    assert seen_contents[3] == seen_contents[4] == seen_contents[5]
+    assert seen_prompts[3].index("<available_skills>") < seen_prompts[3].index("Your other tools:")
+    assert "- calculator(" in seen_prompts[3]
+
+    # String-only system_prompt fallback also re-anchors the index at the end when skills move after it.
+    string_agent = SimpleNamespace(system_prompt="BASE PROMPT", system_prompt_content=None)
+    hook = ToolIndexHook(runtime_agent, parts)
+    hook.before_model_call(SimpleNamespace(agent=string_agent))
+    first_string = string_agent.system_prompt
+    string_agent.system_prompt = f"{first_string}\n\n<available_skills>x</available_skills>"
+    hook.before_model_call(SimpleNamespace(agent=string_agent))
+    assert string_agent.system_prompt.endswith(hook._injected)
+    assert string_agent.system_prompt.index("<available_skills>") < string_agent.system_prompt.index(
+        "Your other tools:"
+    )

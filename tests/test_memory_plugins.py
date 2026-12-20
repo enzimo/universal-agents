@@ -275,3 +275,49 @@ def test_fact_summary_per_type_override_validates_ordering_on_merged_settings(tm
         load_config(str(invalid_path), search_default_paths=False)
     with pytest.raises(ValueError, match=expected_msg):
         resolve_agent_type_settings(Config(invalid_yaml), agent_type="TeamLead")
+
+
+def test_builtin_hydration_plugins_declare_volatility_and_manager_propagates_it() -> None:
+    from custom_agents.memory_plugins.hydration import (
+        BaseHydrationPlugin,
+        CorememHydrationPlugin,
+        DomainTopicRecallPlugin,
+        KnowledgeRecallPlugin,
+        UsermemHydrationPlugin,
+    )
+
+    assert BaseHydrationPlugin.volatility == "turn"
+    assert CorememHydrationPlugin.volatility == "stable"
+    assert UsermemHydrationPlugin.volatility == "stable"
+    assert DomainTopicRecallPlugin.volatility == "turn"
+    assert KnowledgeRecallPlugin.volatility == "turn"
+
+    class _FailingPinnedStablePlugin(BaseHydrationPlugin):
+        plugin_id = "failing_stable"
+        default_priority = 30
+        default_pinned = True
+        volatility = "stable"
+
+        def enabled(self, config, context):
+            return True
+
+        def hydrate(self, context):
+            raise RuntimeError("boom")
+
+    manager = MemoryPluginManager(
+        agent_id="agent_1",
+        team_id="team_test",
+        named_agent_type="TeamArchitect",
+        verified_person_of=lambda _meta: "user_123",
+        pinned_memory_repository=_PinnedRepo(),
+        hydration_plugins=[
+            CorememHydrationPlugin(),
+            UsermemHydrationPlugin(),
+            _FailingPinnedStablePlugin(),
+        ],
+    )
+    sections = {section.name: section for section in manager.hydrate(_request())}
+    assert sections["coremem"].volatility == "stable"
+    assert sections["usermem"].volatility == "stable"
+    # Transient failure warning stays in the dynamic turn tier rather than poisoning the stable prefix.
+    assert sections["failing_stable_hydration_warning"].volatility == "turn"

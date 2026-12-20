@@ -253,6 +253,11 @@ class _PersonModelBundleAdapter:
 
         return active_bundle(agent)
 
+    def model_without_cache_config(self, model: Any) -> Any:
+        from custom_agents.prompt_caching import clone_model_without_cache_config
+
+        return clone_model_without_cache_config(model)
+
 
 class _TurnLoopDispatchAdapter:
     def run_on_turn_loop(

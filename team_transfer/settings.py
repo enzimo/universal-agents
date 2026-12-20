@@ -163,7 +163,8 @@ class SettingsSection:
     #     debug_preview_max_chars (default 4096), and otlp_ingest_enabled (default True) joined it.
     # 33: retired mcp.legacy_sse settings left it (legacy MCP SSE transport was removed).
     # 34: gateway.inbox_muted_notice_kinds (default [], muted operational Inbox notice kinds) joined it.
-    schema_version: ClassVar[int] = 34
+    # 35: llm.prompt_caching (enabled, strategy, ttl, upkeep_reasoning_effort) joined it.
+    schema_version: ClassVar[int] = 35
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = SettingV1
@@ -830,10 +831,7 @@ __all__ = [
 
 # V6 added agent.request_conflict_checks, V7 tool_policy.output_retention_days,
 # V8 gateway.storage_warnings and V9 workspace.skill_installation.semantic_review
-# (an older export leaves the review off). Their records keep the same shape and carry
-# only values that differ from defaults, so old choices pass on unchanged and
-# settings absent from an older export use the current defaults. V10 removed
-# V30 (v0.10.0) -> V34:
+# V30 (v0.10.0) -> V35:
 # V31 added transport.tls (ca_cert_path, client_cert_path, client_key_path, check_hostname) for
 # external tls:// NATS connections; not carried (_INSTALLATION_SETTINGS), so older exports omit it
 # and the destination installation keeps its own TLS paths.
@@ -844,15 +842,18 @@ __all__ = [
 # exports drop those keys on import.
 # V34 added gateway.inbox_muted_notice_kinds (default []); older exports omit it and take []
 # while explicit choices travel unchanged.
+# V35 added llm.prompt_caching (enabled=True, strategy='auto', ttl='auto',
+# upkeep_reasoning_effort='low') and per-agent-type llm.prompt_caching overrides; older exports
+# omit it and take the current defaults while explicit choices travel unchanged.
 
 
 def _upgraded_settings(records: SectionRecords) -> SectionRecords:
-    """Convert v0.10.0+ settings records (v30..v33) to version 34 by dropping retired keys."""
+    """Convert v0.10.0+ settings records (v30..v34) to version 35 by dropping retired keys."""
 
     retired = set(RETIRED_LEGACY_SSE_SETTINGS)
     return [record for record in records if tuple(record.get("path", ())) not in retired]
 
 
-for _source in (30, 31, 32, 33):
+for _source in (30, 31, 32, 33, 34):
     SECTION_UPGRADES[(SettingsSection.name, _source, SettingsSection.schema_version)] = _upgraded_settings
 TEAM_ID_RENAMES[SettingsSection.name] = _renamed_team_settings

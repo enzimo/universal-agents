@@ -23,6 +23,8 @@ class ConversationCompactionConfig:
     default_model_provider: str = LLM_DEFAULTS.provider.value
     default_model_id: str = LLM_DEFAULTS.model_id.value
     temperature: float = LLM_DEFAULTS.temperature.value
+    reasoning_effort: Optional[str] = LLM_DEFAULTS.reasoning_effort.value
+    prompt_caching: Optional[Mapping[str, Any]] = None
     litellm_api_base: Optional[str] = None
     litellm_api_mode: str = LLM_DEFAULTS.litellm_api_mode.value
     openai_codex: Optional[Mapping[str, Any]] = None

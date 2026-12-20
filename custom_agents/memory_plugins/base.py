@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Any, Callable, Optional, Protocol
+from typing import Any, Callable, Literal, Optional, Protocol
 
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
 from custom_messages.contracts.task_v1 import Task
@@ -25,6 +25,8 @@ from custom_messages.contracts.task_v1 import Task
 
 # The person a task with this message meta verifiably works for, or None (module docstring).
 VerifiedPersonOf = Callable[[Any], Optional[str]]
+# Whether a hydrated context section belongs to the cache-stable tier or the per-turn dynamic tail.
+ContextVolatility = Literal["stable", "turn"]
 
 
 @dataclass(frozen=True)
@@ -68,6 +70,7 @@ class MemoryHydrationSection:
     scope_kind: str
     degradable: bool = False
     warning: Optional[str] = None
+    volatility: ContextVolatility = "turn"
 
 
 @dataclass(frozen=True)
@@ -97,6 +100,7 @@ class MemoryHydrationPlugin(Protocol):
     default_priority: int
     default_pinned: bool
     scope_kind: str
+    volatility: ContextVolatility
 
     def enabled(self, config: dict[str, Any], context: MemoryPluginContext) -> bool:
         ...

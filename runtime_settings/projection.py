@@ -17,6 +17,7 @@ from default_values import (
     TRANSPORT_DEFAULTS,
 )
 from runtime_settings.governance import RowRetentionSettings, ToolPolicySettings
+from runtime_settings.models import PromptCachingSettings
 from runtime_settings.telemetry import (
     DEBUG_PREVIEW_MAX_CHARS_MAX,
     DEBUG_PREVIEW_MAX_CHARS_MIN,
@@ -140,6 +141,12 @@ def _project_model(
             LLM_DEFAULTS.reasoning_trace_retention_messages.value,
         ),
         "llm_failover": llm_failover,
+        "prompt_caching": PromptCachingSettings.model_validate(
+            deep_merge_dicts(
+                copy.deepcopy(LLM_DEFAULTS.prompt_caching.value),
+                dict(llm_cfg.get("prompt_caching", {}) or {}),
+            )
+        ).model_dump(mode="json"),
         "openai_codex": deep_merge_dicts(
             copy.deepcopy(LLM_DEFAULTS.openai_codex.value),
             dict(llm_cfg.get("openai_codex", {}) or {}),

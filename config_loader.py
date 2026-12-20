@@ -94,7 +94,7 @@ from runtime_settings.projection import (
 logger = logging.getLogger(__name__)
 
 
-CONFIG_SCHEMA_VERSION = 16
+CONFIG_SCHEMA_VERSION = 17
 
 
 DIRECTLY_COMPATIBLE_CONFIG_VERSIONS = {CONFIG_SCHEMA_VERSION}
@@ -464,6 +464,13 @@ def _migrate_config_dict(
             + ("; mcp.legacy_sse removed" if removed else "")
         )
         version = 16
+
+    if version == 16:
+        migrated["schema_version"] = 17
+        applied_steps.append(
+            "16 -> 17: prompt caching settings joined llm.prompt_caching (existing files inherit defaults)"
+        )
+        version = 17
 
     refuse_removed_access_settings(migrated)
     refuse_retired_presence_setting(migrated)

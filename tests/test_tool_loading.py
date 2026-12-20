@@ -3,10 +3,10 @@
 Real Cedar, SQLite, signed task contexts and a real Strands tool registry
 (the fixtures of tests/test_tool_sync.py): the team lead starts without the
 groups the catalog loads on request, use_tools adds one for its task from the
-next model call, an unused group leaves after LOADED_TOOL_IDLE_MODEL_CALLS
-model calls and when the task changes, the model's tool cap is kept, and a
-call to a function that is not loaded loads its group. The last test drives a
-real TeamArchitect built from its definition through a scripted model.
+next model call, loaded groups stay loaded for the active task and leave when
+the task changes, the model's tool cap is kept, and a call to a function that
+is not loaded loads its group. The last test drives a real TeamArchitect built
+from its definition through a scripted model.
 """
 
 from __future__ import annotations
@@ -22,9 +22,8 @@ from strands.types.tools import ToolContext
 
 from access_catalog.catalog import load_catalog
 from access_catalog.tool_functions import functions_of_tools
-from custom_agents import access_runtime
+from custom_agents import access_runtime, tool_loading as tool_loading_mod
 from custom_agents.tool_loading import (
-    LOADED_TOOL_IDLE_MODEL_CALLS,
     LoadedTools,
     OnRequestToolHook,
     ToolLimitHook,
@@ -90,20 +89,105 @@ def use(*tool_ids: str) -> dict:
 # -- the loaded set ---------------------------------------------------------------------
 
 
-def test_a_loaded_group_leaves_after_idle_model_calls_and_when_the_task_changes() -> None:
+def test_a_loaded_group_stays_loaded_for_the_active_task_and_leaves_on_task_change() -> None:
+    assert not hasattr(tool_loading_mod, "LOADED_TOOL_IDLE_MODEL_CALLS")
     state = LoadedTools()
-    state.begin_model_call("task-1")
+    assert state.begin_model_call("task-1") == []
     state.load(["fn:objectives", "fn:heartbeat"])
-    for _ in range(LOADED_TOOL_IDLE_MODEL_CALLS):
-        state.begin_model_call("task-1")
+    for _ in range(15):
+        assert state.begin_model_call("task-1") == []
         state.used("fn:objectives")
 
-    _dropped, idle = state.begin_model_call("task-1")
+    assert state.loaded() == {"fn:objectives", "fn:heartbeat"}, (
+        "loaded groups stay loaded for the active task rather than unloading on idle count"
+    )
+    assert state.by_least_recent() == ["fn:heartbeat", "fn:objectives"], (
+        "LRU tracking stays intact for max_tools_per_request cap eviction"
+    )
+    dropped = state.begin_model_call("task-2")
+    assert dropped == ["fn:heartbeat", "fn:objectives"] and state.loaded() == frozenset()
 
-    assert idle == ["fn:heartbeat"], "unused for more than the idle count"
-    assert state.loaded() == {"fn:objectives"}, "a group in use stays"
-    dropped, _idle = state.begin_model_call("task-2")
-    assert dropped == ["fn:objectives"] and state.loaded() == frozenset()
+
+def test_build_strands_parts_enables_sort_tools_and_orders_specs_deterministically(
+    storage,
+    tmp_path: Path,
+) -> None:
+    from strands import Agent, tool
+
+    from custom_agents.strands_agent_builder import build_strands_parts
+    from tests.test_call_tool import ScriptedStepsModel
+
+    captured_kwargs: dict[str, object] = {}
+
+    class CapturingAgent:
+        def __init__(
+            self,
+            *,
+            system_prompt: str = "",
+            tools: list | None = None,
+            model: object = None,
+            conversation_manager: object = None,
+            callback_handler: object = None,
+            hooks: list | None = None,
+            tool_executor: object = None,
+            plugins: list | None = None,
+            sort_tools: bool = False,
+        ) -> None:
+            captured_kwargs["sort_tools"] = sort_tools
+
+    lead = lead_agent(storage, tmp_path)
+    lead.system_prompt = "BASE"
+    lead.plugins = []
+    lead.structured_output_failure_threshold = 3
+    lead.max_tool_calls_per_task = 20
+    lead.max_tool_result_tokens_per_call = None
+    lead.team_id = "team-sort"
+    lead.team_topology = "hub_and_spoke"
+    lead.allowed_topologies = ("hub_and_spoke",)
+    lead.strands_runtime.strands_model = ScriptedStepsModel([])
+    lead.strands_runtime.context_engine = None
+    lead.strands_runtime.context_debug_dump_plugin = None
+    lead.strands_runtime.strands_generation = 1
+    lead.refresh_skills_plugins = lambda: None
+    lead.instance_root = str(tmp_path)
+
+    build_strands_parts(lead, agent_class=CapturingAgent)
+    assert captured_kwargs.get("sort_tools") is True
+
+    # Real Strands Agent(..., sort_tools=True) emits tool_specs sorted by name regardless of registration order.
+    @tool
+    def zebra_tool(value: str) -> str:
+        """Zebra tool."""
+        return value
+
+    @tool
+    def alpha_tool(value: str) -> str:
+        """Alpha tool."""
+        return value
+
+    @tool
+    def middle_tool(value: str) -> str:
+        """Middle tool."""
+        return value
+
+    seen_names: list[list[str]] = []
+
+    class SpecRecordingModel(ScriptedStepsModel):
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            seen_names.append([str(spec["name"]) for spec in (tool_specs or [])])
+            async for event in super().stream(
+                messages, tool_specs=tool_specs, system_prompt=system_prompt, **kwargs
+            ):
+                yield event
+
+    agent = Agent(
+        model=SpecRecordingModel([]),
+        tools=[zebra_tool, middle_tool, alpha_tool],
+        callback_handler=None,
+        sort_tools=True,
+    )
+    agent("hello")
+    assert seen_names == [["alpha_tool", "middle_tool", "zebra_tool"]]
 
 
 # -- with authorization on ----------------------------------------------------------------

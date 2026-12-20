@@ -1560,6 +1560,41 @@ accepted by the OAuth provider.
 If graph memory is enabled, startup fails closed when the configured embedding
 profile drifts from the active persisted graph profile.
 
+### Prompt caching
+
+Provider prompt caching is enabled by default under `llm.prompt_caching` and
+can also be overridden per agent type under
+`agent_types.<AgentType>.llm.prompt_caching`:
+
+- `llm.prompt_caching.enabled` (default `true`): enables provider prompt
+  caching. One-shot internal calls (conversation compaction, turn summaries,
+  skill semantic review, and model/tool probes) always opt out of caching.
+- `llm.prompt_caching.strategy` (default `"auto"`): selects Strands'
+  cache-point placement strategy (`"auto"` or `"anthropic"`).
+- `llm.prompt_caching.ttl` (default `"auto"`): sets cache lifetime (`"auto"`,
+  `"5m"`, or `"1h"`). Cache lifetimes apply to Anthropic, Bedrock, and LiteLLM
+  Claude routes; OpenAI and xAI routes use content-derived cache routing keys
+  only. In `"auto"` mode, interactive team-lead turns use `"1h"` and workers,
+  scheduled runs, and maintenance agents use `"5m"`. Note that on Anthropic
+  and Bedrock, a 1-hour cache write costs more per write than a 5-minute write
+  when interactive turns are spaced more than an hour apart; set `ttl: "5m"`
+  or `enabled: false` if that does not fit your usage. If a route rejects
+  `ttl: "1h"`, the runtime falls back to `"5m"` (and omits `ttl` if `"5m"` is
+  also rejected) for that model in the current process and logs
+  `event=prompt_cache_ttl_rejected`.
+- `llm.prompt_caching.upkeep_reasoning_effort` (default `"low"`): caps
+  reasoning effort on background maintenance calls (conversation compaction,
+  turn summaries, and `MemReviewAgent` runs) to `"low"` or `"medium"`, or set
+  `"off"` for no cap.
+
+For providers that accept `prompt_cache_key` (OpenAI, xAI, and compatible
+LiteLLM routes), the key is derived using an instance-local HMAC secret stored
+in `trust/prompt-cache-scope.key.json` (mode `0600`) so raw person IDs are never
+sent to the model provider. Repeated requests from the same person and agent
+type intentionally share the same pseudonymous routing key so provider caches
+stay warm; set `llm.prompt_caching.enabled: false` if you do not want a provider
+to link turns by a pseudonymous cache key.
+
 ## Access workflows
 
 Access workflows are the plans the team lead publishes before it asks for

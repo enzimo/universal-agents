@@ -709,6 +709,7 @@ def openai_key_function(endpoint: ModelEndpoint, keys: ModelKeys) -> Callable[[]
 def bind_model_keys(model: Any, endpoint: ModelEndpoint, keys: ModelKeys, *, provider: str, model_id: str) -> Any:
     """Resolve the endpoint's key before each call of ``model`` and turn a rejected key into ``ModelKeyRejectedError``."""
 
+    model._ua_key_binding = (endpoint, keys, provider, model_id)
     for method_name in ("stream", "structured_output"):
         original = getattr(model, method_name, None)
         if original is None or getattr(original, _BINDING_MARKER, False):
@@ -717,6 +718,20 @@ def bind_model_keys(model: Any, endpoint: ModelEndpoint, keys: ModelKeys, *, pro
         setattr(wrapped, _BINDING_MARKER, True)
         setattr(model, method_name, wrapped)
     return model
+
+
+def rebind_model_keys(model: Any) -> Any:
+    """Re-install key-binding wrappers on a shallow-copied model instance."""
+
+    binding = getattr(model, "_ua_key_binding", None)
+    if binding is None:
+        return model
+    for method_name in ("stream", "structured_output"):
+        existing = model.__dict__.get(method_name)
+        if existing is not None and getattr(existing, _BINDING_MARKER, False):
+            del model.__dict__[method_name]
+    endpoint, keys, provider, model_id = binding
+    return bind_model_keys(model, endpoint, keys, provider=provider, model_id=model_id)
 
 
 def _bound_call(
@@ -776,6 +791,7 @@ __all__ = [
     "RECHECK_SECONDS",
     "ResolvedKey",
     "bind_model_keys",
+    "rebind_model_keys",
     "embedding_endpoint_key",
     "call_key",
     "last_call_used_personal_key",

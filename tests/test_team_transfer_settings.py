@@ -613,3 +613,224 @@ def test_settings_v34_carries_inbox_muted_notice_kinds_and_v33_defaults_empty(
         "queued_message_expiring",
         "storage_usage",
     ]
+
+
+def test_settings_v35_carries_prompt_caching_and_upgrades_leave_defaults_unwritten(
+    tmp_path: Path,
+) -> None:
+    """Settings v35 carries llm.prompt_caching; v34/v16/v18 upgrades do not freeze defaults."""
+
+    import yaml
+    from config_loader import (
+        CONFIG_SCHEMA_VERSION,
+        _migrate_config_dict,
+        build_runtime_config_from_instance_config,
+        load_config,
+        resolve_agent_type_settings,
+    )
+    from runtime_settings.agent_types import AgentTypeRuntimeSettings
+    from runtime_settings.instance_config import (
+        INSTANCE_CONFIG_SCHEMA_VERSION,
+        GatewayInstanceConfig,
+        _migrate_instance_config_dict,
+    )
+    from runtime_settings.models import (
+        AgentTypeLLMOverrideSettings,
+        PromptCachingOverrideSettings,
+    )
+
+    # 1. Pure version bump on config.yaml (16 -> 17) and instance_config.yaml (18 -> 19)
+    #    must not inject llm.prompt_caching into upgraded files.
+    upgraded_cfg, cfg_steps = _migrate_config_dict(
+        {"schema_version": 16, "llm": {"provider": "anthropic"}},
+        source_path=tmp_path / "config.yaml",
+    )
+    assert upgraded_cfg["schema_version"] == CONFIG_SCHEMA_VERSION
+    assert "prompt_caching" not in upgraded_cfg["llm"]
+    assert any("16 -> 17" in step for step in cfg_steps)
+
+    upgraded_inst, inst_steps = _migrate_instance_config_dict(
+        {"schema_version": 18, "llm": {"provider": "anthropic"}},
+        source_path=tmp_path / "instance_config.yaml",
+    )
+    assert upgraded_inst["schema_version"] == INSTANCE_CONFIG_SCHEMA_VERSION
+    assert "prompt_caching" not in upgraded_inst["llm"]
+    assert any("18 -> 19" in step for step in inst_steps)
+
+    # Loading a v16 config.yaml yields the current model defaults dynamically.
+    v16_path = tmp_path / "v16.yaml"
+    v16_path.write_text(
+        yaml.safe_dump({"schema_version": 16, "llm": {"provider": "anthropic"}}),
+        encoding="utf-8",
+    )
+    v16_resolved = resolve_agent_type_settings(
+        load_config(str(v16_path), search_default_paths=False), "TeamArchitect"
+    )
+    assert v16_resolved["prompt_caching"] == {
+        "enabled": True,
+        "strategy": "auto",
+        "ttl": "auto",
+        "upkeep_reasoning_effort": "low",
+    }
+
+    # Loading a v18 instance_config.yaml yields the current model defaults dynamically.
+    v18_root = tmp_path / "v18-inst"
+    v18_cfg = GatewayInstanceConfig.create(
+        instance_name="v18-inst",
+        instance_root=str(v18_root),
+        team_id="team_v18",
+        timezone="UTC",
+    ).to_yaml_dict()
+    v18_cfg["schema_version"] = 18
+    v18_cfg["llm"].pop("prompt_caching", None)
+    v18_inst_path = v18_root / "instance_config.yaml"
+    v18_inst_path.parent.mkdir(parents=True, exist_ok=True)
+    v18_inst_path.write_text(yaml.safe_dump(v18_cfg), encoding="utf-8")
+    loaded_v18 = GatewayInstanceConfig.load(v18_inst_path)
+    assert loaded_v18.llm.prompt_caching.model_dump() == {
+        "enabled": True,
+        "strategy": "auto",
+        "ttl": "auto",
+        "upkeep_reasoning_effort": "low",
+    }
+
+    # 2. Settings v34 export imports cleanly with default llm.prompt_caching.
+    class ExportedAsV34(SettingsSection):
+        schema_version = 34
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            records = [SettingV1(path=("heartbeat", "enabled"), value=False)]
+            return SectionExport(records=[record.model_dump(mode="json") for record in records])
+
+    path_v34, _ = _old_instance(tmp_path / "src-v34-pc")
+    target_v34 = tmp_path / "from-v34-pc"
+    plan_v34 = _import(
+        _export(tmp_path / "src-v34-pc", path_v34, ExportedAsV34()),
+        target_v34,
+        dry_run=False,
+    )
+    assert not plan_v34.by_outcome(RecordOutcome.REFUSED)
+    imported_v34 = GatewayInstanceConfig.load(target_v34 / "instance_config.yaml")
+    assert imported_v34.llm.prompt_caching.model_dump() == {
+        "enabled": True,
+        "strategy": "auto",
+        "ttl": "auto",
+        "upkeep_reasoning_effort": "low",
+    }
+
+    # 3. Settings v35 carries explicit choices including upkeep_reasoning_effort="off"
+    #    and partial per-agent-type overrides without overwriting inherited fields.
+    path_v35, cfg_v35 = _old_instance(tmp_path / "src-v35-pc")
+    cfg_v35.llm.prompt_caching.enabled = True
+    cfg_v35.llm.prompt_caching.strategy = "anthropic"
+    cfg_v35.llm.prompt_caching.ttl = "5m"
+    cfg_v35.llm.prompt_caching.upkeep_reasoning_effort = "medium"
+    cfg_v35.agent_types["TeamArchitect"] = AgentTypeRuntimeSettings(
+        llm=AgentTypeLLMOverrideSettings(
+            prompt_caching=PromptCachingOverrideSettings(ttl="1h", upkeep_reasoning_effort="")
+        )
+    )
+    cfg_v35.agent_types["WebResearchAgent"] = AgentTypeRuntimeSettings(
+        llm=AgentTypeLLMOverrideSettings(
+            prompt_caching=PromptCachingOverrideSettings(upkeep_reasoning_effort="off")
+        )
+    )
+    cfg_v35.save(path_v35)
+
+    reloaded_v35 = GatewayInstanceConfig.load(path_v35)
+    reloaded_runtime = build_runtime_config_from_instance_config(reloaded_v35)
+    assert resolve_agent_type_settings(reloaded_runtime, "WebResearchAgent")[
+        "prompt_caching"
+    ] == {
+        "enabled": True,
+        "strategy": "anthropic",
+        "ttl": "5m",
+        "upkeep_reasoning_effort": "off",
+    }
+    assert resolve_agent_type_settings(reloaded_runtime, "TeamArchitect")[
+        "prompt_caching"
+    ] == {
+        "enabled": True,
+        "strategy": "anthropic",
+        "ttl": "1h",
+        "upkeep_reasoning_effort": "medium",
+    }
+
+    target_v35 = tmp_path / "from-v35-pc"
+    plan_v35 = _import(
+        _export(tmp_path / "src-v35-pc", path_v35, SettingsSection()),
+        target_v35,
+        dry_run=False,
+    )
+    assert not plan_v35.by_outcome(RecordOutcome.REFUSED)
+    imported_v35 = GatewayInstanceConfig.load(target_v35 / "instance_config.yaml")
+    assert imported_v35.llm.prompt_caching.model_dump() == {
+        "enabled": True,
+        "strategy": "anthropic",
+        "ttl": "5m",
+        "upkeep_reasoning_effort": "medium",
+    }
+    runtime_cfg = build_runtime_config_from_instance_config(imported_v35)
+    lead_resolved = resolve_agent_type_settings(runtime_cfg, "TeamArchitect")
+    assert lead_resolved["prompt_caching"] == {
+        "enabled": True,
+        "strategy": "anthropic",
+        "ttl": "1h",
+        "upkeep_reasoning_effort": "medium",
+    }
+    worker_resolved = resolve_agent_type_settings(runtime_cfg, "WebResearchAgent")
+    assert worker_resolved["prompt_caching"] == {
+        "enabled": True,
+        "strategy": "anthropic",
+        "ttl": "5m",
+        "upkeep_reasoning_effort": "off",
+    }
+
+
+def test_config_example_and_onboarding_propagate_prompt_caching(tmp_path: Path) -> None:
+    """config.example.yaml documents llm.prompt_caching and onboarding propagates it."""
+
+    from assistant_gateway.onboarding_engine import (
+        apply_onboarding_template,
+        load_base_onboarding_template,
+    )
+    from config_loader import CONFIG_SCHEMA_VERSION, load_config, resolve_agent_type_settings
+    from runtime_settings.instance_config import GatewayInstanceConfig
+
+    example_path = Path(__file__).resolve().parents[1] / "config.example.yaml"
+    cfg = load_config(str(example_path), search_default_paths=False)
+    assert cfg.get("schema_version") == CONFIG_SCHEMA_VERSION
+    resolved = resolve_agent_type_settings(cfg, "TeamArchitect")
+    assert resolved["prompt_caching"] == {
+        "enabled": True,
+        "strategy": "auto",
+        "ttl": "auto",
+        "upkeep_reasoning_effort": "low",
+    }
+
+    custom_base = tmp_path / "base.yaml"
+    custom_base.write_text(
+        f"""schema_version: {CONFIG_SCHEMA_VERSION}
+llm:
+  prompt_caching:
+    enabled: false
+    strategy: anthropic
+    ttl: "5m"
+    upkeep_reasoning_effort: medium
+""",
+        encoding="utf-8",
+    )
+    template = load_base_onboarding_template(custom_base)
+    inst = GatewayInstanceConfig.create(
+        instance_name="pc-onboard",
+        instance_root=str(tmp_path / "inst"),
+        team_id="team_pc",
+        timezone="UTC",
+    )
+    apply_onboarding_template(inst, template)
+    assert inst.llm.prompt_caching.model_dump() == {
+        "enabled": False,
+        "strategy": "anthropic",
+        "ttl": "5m",
+        "upkeep_reasoning_effort": "medium",
+    }

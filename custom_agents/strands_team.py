@@ -808,6 +808,9 @@ def create_strands_agent(config: dict):
         ),
         "compaction_model_provider": config.get("compaction_model_provider"),
         "compaction_model_id": config.get("compaction_model_id"),
+        "prompt_caching": dict(
+            config.get("prompt_caching", LLM_DEFAULTS.prompt_caching.value) or {}
+        ),
         "llm_failover": dict(
             config.get("llm_failover", LLM_DEFAULTS.failover.value) or {}
         ),

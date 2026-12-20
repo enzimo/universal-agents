@@ -6221,11 +6221,15 @@ left out until the agent loads them for its task with `use_tools`
 (`custom_agents/tool_loading.py`): TeamLead's standard tools alone were 140
 functions, OpenAI models refuse more than 128 tools in one request, and the
 definitions cost about 30,000 tokens per call, while a one-line-per-group list
-in the prompt costs under 1,000. A loaded group leaves after 8 unused model
-calls (counted, not timed, because tasks wait days for approvals) and when the
-task changes; objective work sessions keep the objectives tools for their
-checkpoint pass; a call to a function not loaded loads its group and is still
-decided by the access hook. Each model's `max_tools_per_request` (the
+in the prompt costs under 1,000. A loaded group stays for the active task (so
+the cached tool list stays stable across a multi-step turn) and leaves when the
+task changes or when least-recently-used eviction keeps the request under
+`max_tools_per_request`; objective work sessions keep the objectives tools for
+their checkpoint pass; a call to a function not loaded loads its group and is
+still decided by the access hook. Agent tools are deterministically sorted
+(`sort_tools=True` on the Strands `Agent`) for the same reason so tool
+definitions stay byte-identical across model calls. Each model's
+`max_tools_per_request` (the
 `model_capabilities` maps, 128 by default) caps what a request carries: loads
 unload the least recently used groups first, and an agent whose always-shown
 tools alone are over the cap is reported to administrators. Capacity checks,
@@ -6252,7 +6256,13 @@ held tools outside the catalog's `always_shown` groups and per-function
 because live runs showed models skipping or mis-calling `memory` when it lived
 only in the index, while `fn:agent_management`'s rarer control functions stay
 indexed) wait in a compact one-line prompt index (`custom_agents/tool_index.py`,
-`custom_agents/tool_signatures.py`). Each index line shows required inputs plus
+`custom_agents/tool_signatures.py`). `ToolIndexHook` applies the index as the
+final system-prompt block on the first model call of a turn (re-anchoring it
+after `AgentSkills`'s `<available_skills>` menu so block order never flips
+between turns) and freezes it for the rest of that turn so mid-turn holding
+changes do not invalidate the cached system prompt; deferred updates are logged
+as `event=tool_index_mid_turn_update_deferred` and applied on the next turn.
+Each index line shows required inputs plus
 catalog-declared optional `key_inputs` (suffix `?`, validated against each
 tool's real JSON schema in `tests/test_access_catalog.py`) so models do not have
 to guess common optional fields like `query` (`knowledge_search`, `searxng`) or
@@ -6405,12 +6415,49 @@ Model providers sit behind factories and adapters, so task and message
 contracts do not depend on one provider. Context budgeting, compaction, and
 artifact offloading happen in the runtime instead of relying on provider chat
 history as the canonical record. Both places that move a tool result out of
-the transcript (the per-call limit, `custom_agents/tool_result_offloader.py`,
-and the inner-loop context manager,
-`custom_agents/filtered_tool_result_context.py`) save it in one format, a
-folder with `manifest.json` naming its agent, team and task, because
+the transcript (ingestion-time offloading in
+`custom_agents/tool_result_offloader.py` using the shared 12-category
+classifier in `custom_agents/tool_result_hygiene.py`, and overflow/pressure
+reduction in `custom_agents/filtered_tool_result_context.py`) save it in one
+format, a folder with `manifest.json` naming its agent, team and task, because
 `state/tool_results` is outside every agent folder and
 `inspect_tool_result_artifact` is the only way an agent reads it back.
+Ingestion-time hygiene runs once in `AfterToolCallEvent` before the model sees
+the tool result, independently of whether `max_tokens_per_call` is set.
+Valid structured JSON is classified first so compact single-line JSON and
+communications payloads are never hijacked by minified-noise detectors.
+Otherwise, payloads with high markup density (angle-bracket markup density at
+or above 30%) or long lines combined with a strong bundle or binary marker
+(webpack/Next markers, `<script`, or a long base64 run) run pure-noise
+detectors first so HTML documents carrying inline `||` expressions or repeated
+timestamps and bundled scripts still offload eagerly. Clean text — including
+long-line agent transcripts, JSON-lines logs, and wide CSV exports — checks
+semantic categories (`log_or_trace`, `csv_or_table`, `agent_transcript`,
+`code_file`) structurally before pure-noise categories regardless of token
+count. Semantic categories default their
+`ingestion_trigger_tokens` to `max_tokens_per_call` (or 6,250 tokens when
+unset) unless explicitly overridden; when clean text matches a semantic
+category below its threshold, pure-noise detectors are skipped so normal
+tracebacks, diffs, and source files containing markers like `self.__dict__`,
+`<header>`, or inline `<svg>` reach the model whole. Pure-noise categories
+(`html_document`, `javascript_or_bundle`, `css_or_style_blob`,
+`base64_or_binary_like`, `minified_or_low_entropy_noise`, `xml_or_svg`,
+`html_boilerplate_text`) require structural noise signals alongside anchored
+markers (for example, angle-bracket markup density at or above 30% for HTML
+and XML/SVG, or long-line/low-whitespace ratios for JavaScript bundles),
+pipe-delimited tables require at least five lines with the same pipe count of
+three or more, and offload runs only when the serialized replacement payload
+is meaningfully smaller than the original block (at most 60% of the original
+token count, checked before writing any artifact so small blobs near low
+thresholds stay inline instead of adding overhead). `file_read`, `inspect_tool_result_artifact`,
+nested `in_tool_script` calls, and structured output tools are exempt from
+eager hygiene offload (per-call limits and overflow reduction still protect
+the window). Because noisy outputs are cleaned once at ingestion, `FilteredToolResultConversationManager` does not
+rewrite already-seen tool results in place while below projected-pressure or
+overflow thresholds, keeping multi-tool inner-loop prefixes byte-stable for
+prompt caching while preserving projected-pressure, aggressive-budget, and
+reactive-overflow reduction (which collapses old previews to
+`artifact_only=True` reusing their existing manifest).
 Saved results, research results and offloaded conversation outputs are
 deleted after `tool_policy.output_retention_days`
 (`custom_agents/saved_output_retention.py`). Their readers never retry or make up a
@@ -10495,3 +10542,108 @@ direct database connections or widening trust boundaries:
   `tests/test_history_cleanup.py`, `tests/test_history_cleanup_gateway.py`,
   `tests/test_step8_people_set_standing.py`, `knowledge_ui/tests/*.test.mjs`,
   and `tests/test_knowledge_workspace_browser.py` (`RUN_CHROMIUM_TESTS=1`).
+
+### Volatility-Tiered Context Assembly and Cache-Stable Memory Hydration
+
+- **Volatility-ordered prompt assembly (`custom_agents/context_engine/default.py`, `custom_agents/sdk/strands/turn.py`):**
+  `DefaultContextEngine.assemble()` orders context sections strictly from least
+  volatile to most volatile so prompt prefixes stay stable across turns and
+  inner-loop model calls without changing any security or verified-person
+  boundary:
+  1. **Agent-static system prompt** (`system_prompt`, passed separately to Strands).
+  2. **Stable team/person context and stable memory** (`AssembledContext.stable_prompt`,
+     `volatility="stable"`): `workspace_user_context`, `instance_delivery_context`,
+     `team_routing_context`, `person_role_context`, and hydrated memory plugins
+     declaring `volatility = "stable"` (`coremem`, `usermem`).
+  3. **Conversation and task history** (start of `AssembledContext.dynamic_prompt`,
+     `volatility="turn"`): `conversation_thread_context`, `execution_digest`,
+     `task_history`, `task_clarifications` (focused turns), and `earlier_turn_work`.
+  4. **Per-turn dynamic tail and current request** (rest of `dynamic_prompt`,
+     `volatility="turn"`): turn-dependent memory recall plugins (`domain_topic_recall`,
+     `knowledge_recall`), `request_time_context`, `request_conversation_context`,
+     `tool_setup_context`, `changed_records_context`, `shared_work_context`,
+     `work_ledger_digest`, `team_view_context`, `conversation_attachments`,
+     `task_runtime_timing`, optional `context_preflight_warning`, `incoming_message`,
+     `current_request`, and `provider_prompt_suffix`.
+  All pending history and dynamic-tail texts are precomputed before thread
+  budgeting so `BudgetedThreadContextRenderer` reserves their exact token cost.
+- **Tier decisions for runtime digests:**
+  - `tool_setup_context` lives in the dynamic tail rather than the stable tier
+    because `access_control.tool_setup_states.describe_states` orders tools by
+    `changed_at_utc` and formats relative day labels (`worked today`,
+    `worked N days ago`), both of which change when an account tool runs or a
+    setup page finishes.
+  - `changed_records_context`, `shared_work_context`, `work_ledger_digest`, and
+    `team_view_context` are per-turn live state and stay in the dynamic tail
+    with their retry-safe post-invocation cursor commits preserved.
+- **Two-block user message cache boundary:** When both `stable_prompt` and
+  `dynamic_prompt` are non-empty, `LLMTurnExecutor._build_strands_prompt_input`
+  emits the first user message as separate content blocks
+  (`[{"text": stable_prompt}, {"text": dynamic_prompt}, *image_blocks]`,
+  appending any multimodal note to `dynamic_prompt` so `stable_prompt` stays
+  byte-identical) and records the trailing block count in
+  `invocation_state["prompt_cache_dynamic_trailing_blocks"]`. Inside the
+  prompt-cache middleware (`custom_agents/context_cache_diagnostics.py`),
+  `effective_dynamic_trailing_blocks` forwards that trailing count only while
+  the latest user message is still the initial two-block prompt message (exact
+  first-block match with no `toolResult` blocks) and uses `0` for its own count
+  once any `toolResult` message follows, combining with any higher incoming
+  `context.dynamic_trailing_blocks` via `max(...)` so outer Strands middleware
+  trailing counts are preserved; cache-point providers (Anthropic, Bedrock,
+  LiteLLM Claude routes) therefore place the managed conversation cache point
+  after the stable block on the first call of a turn and at the end of the
+  latest `toolResult` message on every subsequent inner-loop call within the
+  4-cache-point budget. Placing the single conversation cache point after the
+  stable block (`S` tokens) rather than at the end of the initial message
+  (`S + D` tokens) saves roughly `1.15S + 0.25D` input-token equivalents on
+  single-call turns at 5m TTL (`1.90S + 1.00D` at 1h TTL) when `S` hits cache,
+  while multi-call turns pay roughly `+0.90D - 1.15S` at 5m (`+0.90D - 1.90S`
+  at 1h) because the second call writes `D`; the runtime keeps the boundary
+  enabled and records separate `stable_boundary` telemetry (`stable_block_tokens`,
+  `dynamic_block_tokens`, `model_calls`, and estimated net delta vs
+  end-of-message placement) so real traffic can be measured before altering
+  the default.
+- **Out-of-band context manifest, prefix-divergence tracking, and cache cost telemetry (`custom_agents/context_cache_diagnostics.py`):**
+  - `DefaultContextEngine.assemble()` attaches a privacy-safe `ContextManifest`
+    to `AssembledContext` with per-layer token budgets (`agent_static`,
+    `stable_context`, `history`, `dynamic_tail`),
+    `stable_block_tokens`, `dynamic_block_tokens`, and `included_count`,
+    `omitted_count`, `degraded_count`, and `offloaded_count`. Manifest data is
+    never inserted into prompt text; `DefaultContextEngine.post_invocation()`
+    updates `offloaded_count` from `tool_result_budget_events` and logs
+    `event=context_manifest`, and `ContextLifecycleRecorderPlugin.assemble()`
+    records the summary counts.
+  - `register_prompt_cache_middleware` registers an `InvokeModelStage.Wrap`
+    middleware in `custom_agents/strands_agent_builder.py` that computes the
+    privacy-safe scope+prefix `prompt_cache_key`, runs a thread-safe bounded
+    `PrefixDivergenceTracker` keyed per `(scope_hash, lane_key)` so concurrent
+    lanes for the same person stay isolated without adding the lane key to the
+    provider cache key or logs (reusing shared SHA-256 helpers with
+    `custom_agents/context_debug_dump.py` and memoizing per-message digests
+    across inner-loop calls so hashing stays linear in newly appended
+    messages), logs `event=prompt_cache_prefix_check` with
+    `diverged_at` (`none|model|tools|system|messages`) plus message and block
+    divergence indices and zero private text or raw person identifiers, clones
+    `context.model` per call with the scoped `CacheConfig` (leaving shared
+    model instances untouched across concurrent lanes), and applies one-step
+    TTL fallback (`event=prompt_cache_ttl_rejected`) if a provider rejects
+    `ttl="1h"`.
+  - `compute_cache_cost_telemetry` extends turn telemetry in
+    `custom_agents/sdk/strands/turn.py` (`event=prompt_cache_turn_telemetry`
+    and `TelemetryTurnRecord.metadata["prompt_cache"]` / `["context_manifest"]`)
+    using Strands' numeric inclusive/exclusive check
+    (`input_tokens + output_tokens == total_tokens`) over LiteLLM's offline
+    bundled price table (zero network fetches; USD fields degrade to `None`
+    when pricing is unavailable) to report `effective_input_tokens`,
+    `cache_hit_ratio`, `cached_cost_usd`, `uncached_equivalent_cost_usd`,
+    `estimated_cache_savings_usd`, and the `stable_boundary` estimate.
+- **Plugin-declared volatility and deterministic domain-grouped memory (`custom_agents/memory_plugins/`):**
+  `BaseHydrationPlugin` declares `volatility: Literal["stable", "turn"] = "turn"`,
+  propagated through `MemoryHydrationSection` and `ContextSection`. Unknown or
+  custom plugins default to `"turn"` so query-dependent output can never
+  invalidate the stable prefix regardless of configured `priority`. `coremem`
+  and `usermem` declare `"stable"` and render facts in deterministic
+  `(domain_group_key, memory_id, fact_uuid)` order (preferring normalized
+  `metadata["domain"]`, then `metadata["category"]`, then the first sorted
+  normalized tag, with untagged facts following by `memory_id`) without
+  printing raw tags or metadata values into the prompt.

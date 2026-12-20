@@ -85,6 +85,7 @@ class _StreamProgress:
 def guard_model_stream(model: Any, limits: ModelStreamLimits) -> Any:
     """Install the watchdog on one Strands model instance and return the model."""
 
+    model._ua_stream_limits = limits
     original_stream = model.stream
     if getattr(original_stream, _WATCHDOG_MARKER, False):
         return model
@@ -100,6 +101,18 @@ def guard_model_stream(model: Any, limits: ModelStreamLimits) -> Any:
     setattr(stream, _WATCHDOG_MARKER, True)
     model.stream = stream
     return model
+
+
+def strip_model_stream_watchdog(model: Any) -> ModelStreamLimits | None:
+    """Remove an instance-level watchdog wrapper from a shallow copy and return its limits."""
+
+    limits = getattr(model, "_ua_stream_limits", None)
+    if limits is None:
+        return None
+    existing = model.__dict__.get("stream")
+    if existing is not None and getattr(existing, _WATCHDOG_MARKER, False):
+        del model.__dict__["stream"]
+    return limits
 
 
 async def watch_model_stream(

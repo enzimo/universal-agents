@@ -7,27 +7,36 @@ import hashlib
 import json
 import logging
 import re
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Literal, Optional, Union
 
+from access_catalog.tool_use_unwrap import unwrap_tool_use
 from strands.hooks import AfterToolCallEvent, HookRegistry
 
 from custom_agents._ports import TOOL_CALL_SCOPE_PORT
 
 from custom_agents.structured_llm_messages import ModelWorkerTurnDecision
-from custom_agents.token_estimation import count_message_tokens, truncate_to_token_budget
+from custom_agents.token_estimation import (
+    count_message_tokens,
+    count_text_tokens,
+    truncate_to_token_budget,
+)
+from custom_agents.tool_result_hygiene import (
+    DEFAULT_MAX_HYGIENE_PAYLOAD_RATIO,
+    DEFAULT_PRESERVE_HEAD_TOKENS,
+    DEFAULT_PRESERVE_TAIL_TOKENS,
+    EAGER_HYGIENE_EXEMPT_TOOLS,
+    SAVED_RESULT_MESSAGE,
+    build_hygiene_replacement_payload,
+    classify_tool_result_text,
+    is_managed_replacement,
+    positive_int,
+)
 
 logger = logging.getLogger(__name__)
-
-# Saved results live in state/tool_results, which file tools and the sandbox
-# cannot reach; inspect_tool_result_artifact is the one way an agent reads them.
-SAVED_RESULT_MESSAGE = (
-    "The full result is saved. Read the parts you need with inspect_tool_result_artifact("
-    "manifest_path=<artifact_manifest_path>, action=\"head\", \"grep\" or \"read_range\"); "
-    "do not read all of it back into context."
-)
 
 STRUCTURED_OUTPUT_TOOL_NAMES = {
     "ModelAgentTurnDecision",
@@ -45,6 +54,12 @@ class ToolResultOffloaderConfig:
     offload_text_blocks: bool = True
     offload_json_blocks: bool = True
     offload_binary_blocks: bool = True
+    hygiene_enabled: bool = True
+    filters: Optional[Dict[str, Dict[str, Any]]] = None
+    preserve_head_tokens: int = DEFAULT_PRESERVE_HEAD_TOKENS
+    preserve_tail_tokens: int = DEFAULT_PRESERVE_TAIL_TOKENS
+    max_hygiene_payload_ratio: float = DEFAULT_MAX_HYGIENE_PAYLOAD_RATIO
+    hygiene_exempt_tools: frozenset[str] = field(default_factory=lambda: EAGER_HYGIENE_EXEMPT_TOOLS)
 
 
 class TaskAwareWorkspaceStorage:
@@ -98,6 +113,23 @@ class TaskAwareWorkspaceStorage:
         )
         return {**stored, "original_status": original_status}
 
+    def plan_artifact_location(
+        self,
+        *,
+        result: Any,
+        identity: Dict[str, Any],
+        tool_name: str,
+        tool_use_id: str,
+    ) -> tuple[Path, Path]:
+        """Compute the exact ``(artifact_dir, manifest_path)`` without writing to disk."""
+
+        digest = hashlib.sha256(_safe_json_dumps(result).encode("utf-8")).hexdigest()[:16]
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        task_slug = _safe_slug(str(identity.get("task_id") or "no_active_task"))
+        stem = f"{timestamp}_{_safe_slug(tool_use_id)}_{_safe_slug(tool_name)}_{digest}"
+        artifact_root = self.artifact_root / task_slug / stem
+        return artifact_root, artifact_root / "manifest.json"
+
     def write_artifact(
         self,
         *,
@@ -107,6 +139,7 @@ class TaskAwareWorkspaceStorage:
         tool_use_id: str,
         reason: str,
         details: Dict[str, Any],
+        artifact_root_override: Optional[Path] = None,
     ) -> Dict[str, Any]:
         """Save one tool result as a manifest folder that inspect_tool_result_artifact opens.
 
@@ -116,15 +149,19 @@ class TaskAwareWorkspaceStorage:
         ownership check) and one file per content block.
         """
 
-        digest = hashlib.sha256(_safe_json_dumps(result).encode("utf-8")).hexdigest()[:16]
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        task_slug = _safe_slug(str(identity.get("task_id") or "no_active_task"))
-        stem = f"{timestamp}_{_safe_slug(tool_use_id)}_{_safe_slug(tool_name)}_{digest}"
-        artifact_root = self.artifact_root / task_slug / stem
+        if artifact_root_override is not None:
+            artifact_root = artifact_root_override
+            manifest_path = artifact_root / "manifest.json"
+        else:
+            artifact_root, manifest_path = self.plan_artifact_location(
+                result=result,
+                identity=identity,
+                tool_name=tool_name,
+                tool_use_id=tool_use_id,
+            )
         artifact_root.mkdir(parents=True, exist_ok=True)
 
         blocks = self._write_blocks(artifact_root, result)
-        manifest_path = artifact_root / "manifest.json"
         manifest = {
             "manifest_version": 1,
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -229,6 +266,7 @@ class TaskAwareToolResultOffloader:
         *,
         config: Optional[ToolResultOffloaderConfig] = None,
         max_tokens_per_call: Optional[int] = None,
+        inner_loop_context: Optional[Mapping[str, Any]] = None,
         model: Any = None,
         artifact_root: Union[str, Path],
         task_manager: Any = None,
@@ -240,6 +278,8 @@ class TaskAwareToolResultOffloader:
         self.config = config or ToolResultOffloaderConfig(max_tokens_per_call=max_tokens_per_call)
         if max_tokens_per_call is not None:
             self.config.max_tokens_per_call = max_tokens_per_call
+        if isinstance(inner_loop_context, Mapping):
+            self._apply_inner_loop_hygiene_config(inner_loop_context)
         self.model = model
         self.task_manager = task_manager
         self.logger = logger_ or logger
@@ -252,6 +292,23 @@ class TaskAwareToolResultOffloader:
             logger_=self.logger,
         )
 
+    def _apply_inner_loop_hygiene_config(self, inner_loop_context: Mapping[str, Any]) -> None:
+        if "enabled" in inner_loop_context:
+            self.config.hygiene_enabled = bool(inner_loop_context.get("enabled", True))
+        raw_filters = inner_loop_context.get("filters")
+        if isinstance(raw_filters, Mapping):
+            self.config.filters = {
+                str(name): dict(value)
+                for name, value in raw_filters.items()
+                if isinstance(value, Mapping)
+            }
+        head_tokens = positive_int(inner_loop_context.get("preserve_head_tokens"))
+        if head_tokens is not None:
+            self.config.preserve_head_tokens = head_tokens
+        tail_tokens = positive_int(inner_loop_context.get("preserve_tail_tokens"))
+        if tail_tokens is not None:
+            self.config.preserve_tail_tokens = tail_tokens
+
     def register_hooks(self, registry: HookRegistry) -> None:
         registry.add_callback(AfterToolCallEvent, self._after_tool_call)
 
@@ -262,12 +319,36 @@ class TaskAwareToolResultOffloader:
             # The result goes to the tool script, not the model; the script's
             # own result is offloaded like any other (custom_tools.tool_script_context).
             return
-        per_call_limit = _resolved_positive_int(self.config.max_tokens_per_call)
-        if per_call_limit is None:
-            return
         if _is_structured_output_tool(event):
             return
         if self._is_already_offloaded(event.result):
+            return
+
+        per_call_limit = _resolved_positive_int(self.config.max_tokens_per_call)
+        tool_name = _tool_name(event)
+        tool_use_id = event.tool_use.get("toolUseId") or self._result_value(event.result, "toolUseId")
+        original_status = self._result_value(event.result, "status")
+        replacement_status = self._normalized_replacement_status(
+            original_status,
+            tool_name=tool_name,
+            tool_use_id=tool_use_id,
+        )
+
+        # Ingestion-time hygiene runs independently of max_tokens_per_call so
+        # noisy payloads are offloaded once before the model sees them and
+        # already-sent tool results stay byte-stable across inner-loop calls.
+        self._apply_ingestion_hygiene(
+            event,
+            tool_name=tool_name,
+            tool_use_id=tool_use_id,
+            original_status=original_status,
+            replacement_status=replacement_status,
+            per_call_limit=per_call_limit,
+        )
+
+        if per_call_limit is None:
+            return
+        if self._all_blocks_offloaded(event.result):
             return
 
         result_text = _safe_json_dumps(event.result)
@@ -275,13 +356,6 @@ class TaskAwareToolResultOffloader:
         if result_tokens <= per_call_limit:
             return
 
-        tool_name = _tool_name(event)
-        original_status = self._result_value(event.result, "status")
-        replacement_status = self._normalized_replacement_status(
-            original_status,
-            tool_name=tool_name,
-            tool_use_id=event.tool_use.get("toolUseId"),
-        )
         try:
             stored = self.storage.store_result(
                 result=event.result,
@@ -297,7 +371,7 @@ class TaskAwareToolResultOffloader:
             self.logger.warning(
                 "Failed to offload oversized tool result: tool=%s toolUseId=%s error=%s",
                 tool_name,
-                event.tool_use.get("toolUseId"),
+                tool_use_id,
                 exc,
             )
             return
@@ -312,9 +386,10 @@ class TaskAwareToolResultOffloader:
         )
         request_state = event.invocation_state.setdefault("request_state", {})
         event_details = {
+            "offload_kind": "per_call_limit",
             "reason": "per_call_limit_exceeded",
             "tool_name": tool_name,
-            "tool_use_id": event.tool_use.get("toolUseId"),
+            "tool_use_id": tool_use_id,
             "result_tokens": result_tokens,
             "result_chars": len(result_text),
             "max_tool_result_tokens_per_call": per_call_limit,
@@ -328,17 +403,165 @@ class TaskAwareToolResultOffloader:
         self.logger.warning(
             "Tool result offloaded: tool=%s toolUseId=%s result_tokens=%s max_tokens=%s manifest=%s",
             tool_name,
-            event.tool_use.get("toolUseId"),
+            tool_use_id,
             result_tokens,
             per_call_limit,
             stored.get("artifact_manifest_path"),
         )
 
         event.result = {
-            "toolUseId": event.tool_use.get("toolUseId") or self._result_value(event.result, "toolUseId"),
+            "toolUseId": tool_use_id,
             "status": replacement_status,
             "content": [{"text": json.dumps(payload, indent=2, sort_keys=True)}],
         }
+
+    def _apply_ingestion_hygiene(
+        self,
+        event: AfterToolCallEvent,
+        *,
+        tool_name: str,
+        tool_use_id: Any,
+        original_status: Any,
+        replacement_status: Literal["success", "error"],
+        per_call_limit: Optional[int],
+    ) -> bool:
+        if not self.config.hygiene_enabled or not self.config.offload_text_blocks:
+            return False
+        if tool_name in self.config.hygiene_exempt_tools:
+            return False
+        if not isinstance(event.result, dict):
+            return False
+        content = event.result.get("content")
+        if not isinstance(content, list) or not content:
+            return False
+
+        model = getattr(getattr(event, "agent", None), "model", None) or self.model
+
+        def estimate(value: str) -> int:
+            return count_text_tokens(model, value)
+        new_content = list(content)
+        changed = False
+        for index, block in enumerate(content):
+            if not isinstance(block, dict) or not isinstance(block.get("text"), str):
+                continue
+            text = block["text"]
+            if not text or is_managed_replacement(text):
+                continue
+            block_tokens = estimate(text)
+            decision = classify_tool_result_text(
+                text,
+                filters=self.config.filters,
+                estimate_tokens=estimate,
+                text_tokens=block_tokens,
+                max_tokens_per_call=per_call_limit,
+            )
+            if decision is None:
+                continue
+            block_result = {"content": [{"text": text}]}
+            identity = self.storage.identity_for(getattr(event, "agent", None))
+            tool_use_id_str = str(tool_use_id or "tool")
+            planned_dir, planned_manifest = self.storage.plan_artifact_location(
+                result=block_result,
+                identity=identity,
+                tool_name=tool_name,
+                tool_use_id=tool_use_id_str,
+            )
+            payload = build_hygiene_replacement_payload(
+                filter_name=decision.filter_name,
+                reason=decision.reason,
+                text=text,
+                artifact_path=str(planned_manifest),
+                estimate_tokens=estimate,
+                preserve_head_tokens=self.config.preserve_head_tokens,
+                preserve_tail_tokens=self.config.preserve_tail_tokens,
+                artifact_only=False,
+                original_chars=len(text),
+                original_tokens=block_tokens,
+                include_offloaded_flag=True,
+                tool_name=tool_name,
+                tool_use_id=str(tool_use_id) if tool_use_id is not None else None,
+                artifact_dir=str(planned_dir),
+            )
+            serialized_payload = json.dumps(payload, indent=2, sort_keys=True)
+            payload_tokens = estimate(serialized_payload)
+            max_payload_tokens = int(block_tokens * self.config.max_hygiene_payload_ratio)
+            if payload_tokens > max_payload_tokens:
+                self.logger.debug(
+                    "Skipping ingestion hygiene offload because replacement is not meaningfully smaller: "
+                    "event=tool_result_hygiene_offload_skipped tool=%s toolUseId=%s filter=%s "
+                    "original_tokens=%s payload_tokens=%s max_payload_tokens=%s",
+                    tool_name,
+                    tool_use_id,
+                    decision.filter_name,
+                    block_tokens,
+                    payload_tokens,
+                    max_payload_tokens,
+                )
+                continue
+            try:
+                stored = self.storage.write_artifact(
+                    result=block_result,
+                    identity=identity,
+                    tool_name=tool_name,
+                    tool_use_id=tool_use_id_str,
+                    reason=decision.filter_name,
+                    details={
+                        "offload_kind": "ingestion_hygiene",
+                        "filter": decision.filter_name,
+                        "original_status": original_status,
+                        "replacement_status": replacement_status,
+                        "original_chars": len(text),
+                        "original_tokens": block_tokens,
+                    },
+                    artifact_root_override=planned_dir,
+                )
+            except Exception as exc:
+                self.logger.warning(
+                    "Failed to offload noisy tool result at ingestion: tool=%s toolUseId=%s filter=%s error=%s",
+                    tool_name,
+                    tool_use_id,
+                    decision.filter_name,
+                    exc,
+                )
+                continue
+
+            new_content[index] = {"text": serialized_payload}
+            changed = True
+            request_state = event.invocation_state.setdefault("request_state", {})
+            request_state.setdefault(self._EVENTS_KEY, []).append(
+                {
+                    "offload_kind": "ingestion_hygiene",
+                    "filter": decision.filter_name,
+                    "reason": decision.reason,
+                    "tool_name": tool_name,
+                    "tool_use_id": tool_use_id,
+                    "result_tokens": block_tokens,
+                    "result_chars": len(text),
+                    "retained_tokens": payload.get("retained_tokens"),
+                    "original_status": original_status,
+                    "artifact_path": stored.get("artifact_manifest_path"),
+                    "artifact_manifest_path": stored.get("artifact_manifest_path"),
+                    "artifact_dir": stored.get("artifact_dir"),
+                }
+            )
+            self.logger.warning(
+                "Tool result hygiene offloaded at ingestion: event=tool_result_hygiene_offloaded "
+                "tool=%s toolUseId=%s filter=%s original_tokens=%s retained_tokens=%s manifest=%s",
+                tool_name,
+                tool_use_id,
+                decision.filter_name,
+                block_tokens,
+                payload.get("retained_tokens"),
+                stored.get("artifact_manifest_path"),
+            )
+
+        if changed:
+            event.result = {
+                "toolUseId": tool_use_id,
+                "status": replacement_status,
+                "content": new_content,
+            }
+        return changed
 
     def _normalized_replacement_status(
         self,
@@ -433,15 +656,25 @@ class TaskAwareToolResultOffloader:
         if not isinstance(result, dict):
             return False
         for block in result.get("content") or []:
-            if not isinstance(block, dict) or "text" not in block:
+            if not isinstance(block, dict) or not isinstance(block.get("text"), str):
                 continue
-            try:
-                payload = json.loads(block.get("text") or "")
-            except (TypeError, ValueError):
-                continue
-            if isinstance(payload, dict) and payload.get("offloaded_tool_result"):
+            if is_managed_replacement(block["text"]):
                 return True
         return False
+
+    @staticmethod
+    def _all_blocks_offloaded(result: Any) -> bool:
+        if not isinstance(result, dict):
+            return False
+        content = result.get("content")
+        if not isinstance(content, list) or not content:
+            return False
+        return all(
+            isinstance(block, dict)
+            and isinstance(block.get("text"), str)
+            and is_managed_replacement(block["text"])
+            for block in content
+        )
 
     @staticmethod
     def _result_value(result: Any, key: str) -> Any:
@@ -458,6 +691,9 @@ def _is_structured_output_tool(event: AfterToolCallEvent) -> bool:
 
 
 def _tool_name(event: AfterToolCallEvent) -> str:
+    unwrapped = unwrap_tool_use(event.tool_use)
+    if unwrapped.name:
+        return unwrapped.name
     return str(event.tool_use.get("name") or getattr(event.selected_tool, "tool_name", None) or "unknown")
 
 

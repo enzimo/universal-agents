@@ -26,11 +26,11 @@ How it works:
   its tool and loads the group; the access hook decides as usual. Without the
   definition the model guessed the inputs, so a wrong call returns an error
   and the next call shows the definition.
-- **Unloading.** A loaded group not used for ``LOADED_TOOL_IDLE_MODEL_CALLS``
-  of the agent's model calls leaves the list, and all loaded groups leave
-  when the agent's task changes. Model calls are counted rather than time,
-  because a task may wait days for an approval and the count behaves the same
-  on every run. Loading again brings a group back.
+- **Unloading.** Loaded groups stay in the tool list for the agent's active
+  task (unless unloaded least recently used to stay within the model's tool
+  cap) and leave when the agent's task changes. Keeping the active task's tool
+  list stable avoids unnecessary prompt-cache prefix churn across multi-step
+  turns. Loading again brings a group back.
 - **Loaded by a skill.** A skill names the groups its procedure needs in its
   SKILL.md frontmatter, under the Agent Skills ``metadata`` map, key
   ``ua-tools`` (``SKILL_TOOLS_METADATA_KEY``), as space-separated catalog
@@ -83,8 +83,6 @@ from custom_agents._ports import TOOL_CALL_SCOPE_PORT
 
 logger = logging.getLogger(__name__)
 
-# Model calls a loaded group may go unused before it leaves the tool list (module docstring).
-LOADED_TOOL_IDLE_MODEL_CALLS = 8
 OBJECTIVES_TOOL_ID = "fn:objectives"
 # After the tool-list sync (-100) and the person's model (-50), before the default hooks.
 TOOL_LIMIT_HOOK_ORDER = -40.0
@@ -117,8 +115,8 @@ class LoadedTools:
     # spend the same capacity; reentrancy lets the transaction use them.
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
-    def begin_model_call(self, work_key: str | None) -> tuple[list[str], list[str]]:
-        """Count a model call: (groups dropped because the task changed, groups unloaded as idle)."""
+    def begin_model_call(self, work_key: str | None) -> list[str]:
+        """Count a model call and return any groups dropped because the task changed."""
 
         with self.lock:
             dropped: list[str] = []
@@ -127,16 +125,9 @@ class LoadedTools:
                 self.last_used.clear()
                 self.work_key = work_key
             self.model_calls += 1
-            idle = sorted(
-                tool_id
-                for tool_id, used_at in self.last_used.items()
-                if self.model_calls - used_at > LOADED_TOOL_IDLE_MODEL_CALLS
-            )
-            for tool_id in idle:
-                del self.last_used[tool_id]
-            if dropped or idle:
+            if dropped:
                 self.version += 1
-            return dropped, idle
+            return dropped
 
     def load(self, tool_ids: Iterable[str]) -> list[str]:
         """Load groups for the current task; the ones newly loaded (a loaded one counts as used again)."""
@@ -346,8 +337,8 @@ def loadable_tools_text(agent: Any, catalog: Any) -> str:
         "Tools you can load:",
         "These tool groups are not in your tool list until you load them for the task with "
         "use_tools(tool_ids=[...]); the result says when they are ready. find_tools searches the rest of the "
-        f"catalog. A loaded group leaves your list after {LOADED_TOOL_IDLE_MODEL_CALLS} model calls without use "
-        "and when the task ends; load it again when you need it.",
+        "catalog. A loaded group stays in your list for the active task (unless unloaded "
+        "to fit the model's tool limit) and leaves when the task ends; load it again when you need it.",
     ]
     groups = on_request_groups(agent, catalog)
     for tool_id in tool_ids:
@@ -757,7 +748,6 @@ def unknown_tool_refusal(agent: Any, registry: Any, name: str) -> str | None:
 
 __all__ = [
     "CALL_TOOL_PLUGIN_TOOLS",
-    "LOADED_TOOL_IDLE_MODEL_CALLS",
     "LoadedTools",
     "OBJECTIVES_TOOL_ID",
     "OnRequestToolHook",

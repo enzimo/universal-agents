@@ -16,9 +16,13 @@ How it works:
   the definition's tools) that are not shown in full. Loading a group does not
   change the index, so the system prompt stays the same while the agent loads
   and unloads groups; it changes only when what the agent holds changes.
-- **Where it goes.** ``ToolIndexHook`` runs before every model call, after the
-  tool-list sync, and appends the index to the Strands agent's system prompt
-  when it changed. Strands reads the system prompt after these hooks.
+- **Where it goes.** ``ToolIndexHook`` updates the Strands agent's system
+  prompt on the first model call of an invocation (after the tool-list sync)
+  and freezes it for the rest of that invocation so ``system_prompt`` stays
+  byte-identical across mid-turn tool loops. Any change to held tools mid-turn
+  takes effect in the index on the next invocation (while access approval tool
+  results already tell the model about newly approved tools during the turn).
+  Strands reads the system prompt after these hooks.
 - **Using a listed function.** ``call_tool`` or a direct call by name
   (``custom_agents.tool_loading.OnRequestToolHook``) runs the function in one
   step without loading its group into later model calls; ``use_tools`` loads
@@ -36,7 +40,13 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from strands.hooks import BeforeModelCallEvent, HookProvider, HookRegistry
+from strands.hooks import (
+    AfterInvocationEvent,
+    BeforeInvocationEvent,
+    BeforeModelCallEvent,
+    HookProvider,
+    HookRegistry,
+)
 
 from ua_kernel.tool_presentation_names import CALL_TOOL_NAME
 from custom_agents.tool_signatures import COMPACT_SIGNATURE_MAX_ENUM, signature
@@ -207,11 +217,15 @@ def described(name: str, tool: Any, catalog: Any, *, scripts: bool) -> dict[str,
 
 
 class ToolIndexHook(HookProvider):
-    """Before every model call, keep the index in the Strands agent's system prompt equal to what it holds.
+    """Apply the held-tool index on the first model call of each invocation without mutating mid-turn.
 
-    Replaces only its own previously injected block in the current system prompt
-    so blocks added by other hooks or plugins (such as AgentSkills'
-    ``<available_skills>`` menu) stay intact across invocations and index updates.
+    Replaces only its own previously injected block and keeps it as the final
+    system-prompt block so plugins that re-append their own block on
+    ``BeforeInvocationEvent`` (such as AgentSkills' ``<available_skills>`` menu)
+    stay in a deterministic order across turns (base -> skills -> tool index).
+    During an active invocation, once the first model call has frozen the index,
+    mid-turn holding changes are deferred to the next invocation so the cached
+    system-prompt prefix remains byte-identical within the turn.
     """
 
     name = "tool_index"
@@ -221,22 +235,49 @@ class ToolIndexHook(HookProvider):
         self.parts = parts
         self._text: str | None = None
         self._injected: str = ""
+        self._in_invocation: bool = False
+        self._applied_in_invocation: bool = False
 
     def register_hooks(self, registry: HookRegistry, **_: Any) -> None:
+        registry.add_callback(BeforeInvocationEvent, self.before_invocation, order=TOOL_INDEX_HOOK_ORDER)
+        registry.add_callback(AfterInvocationEvent, self.after_invocation, order=TOOL_INDEX_HOOK_ORDER)
         registry.add_callback(BeforeModelCallEvent, self.before_model_call, order=TOOL_INDEX_HOOK_ORDER)
+
+    def before_invocation(self, event: BeforeInvocationEvent) -> None:
+        del event
+        self._in_invocation = True
+        self._applied_in_invocation = False
+
+    def after_invocation(self, event: AfterInvocationEvent) -> None:
+        del event
+        self._in_invocation = False
+        self._applied_in_invocation = False
 
     def before_model_call(self, event: BeforeModelCallEvent) -> None:
         try:
             text = self.current_text()
+            if self._in_invocation and self._applied_in_invocation:
+                if text != self._text:
+                    logger.info(
+                        "Deferring mid-turn tool index update to keep system prompt stable. "
+                        "event=tool_index_mid_turn_update_deferred agent_id=%s lines=%d",
+                        getattr(self.agent, "id", None),
+                        text.count("\n- "),
+                    )
+                return
+            if self._in_invocation:
+                self._applied_in_invocation = True
             if self._is_current(event.agent, text):
                 return
+            changed = text != self._text
             self._apply(event.agent, text)
             self._text = text
-            logger.info(
-                "The agent's tool index changed. event=tool_index_applied agent_id=%s lines=%d",
-                getattr(self.agent, "id", None),
-                text.count("\n- "),
-            )
+            if changed:
+                logger.info(
+                    "The agent's tool index changed. event=tool_index_applied agent_id=%s lines=%d",
+                    getattr(self.agent, "id", None),
+                    text.count("\n- "),
+                )
         except Exception:  # noqa: BLE001 - the prompt keeps its last index; access still decides every call
             logger.exception(
                 "Could not update the agent's tool index. event=tool_index_failed agent_id=%s",
@@ -250,9 +291,9 @@ class ToolIndexHook(HookProvider):
             return True
         content = getattr(strands_agent, "system_prompt_content", None)
         if isinstance(content, list):
-            return {"text": self._injected} in content
+            return bool(content) and content[-1] == {"text": self._injected}
         current = str(getattr(strands_agent, "system_prompt", None) or "")
-        return bool(self._injected and self._injected in current)
+        return bool(self._injected and current.endswith(self._injected))
 
     def _apply(self, strands_agent: Any, text: str) -> None:
         content = getattr(strands_agent, "system_prompt_content", None)

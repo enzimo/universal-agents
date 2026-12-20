@@ -74,9 +74,15 @@ def probe_tool_capacity(model: Any, *, tool_count: int, timeout_seconds: float) 
     ]
     messages = [{"role": "user", "content": [{"text": TOOL_CAPACITY_PROBE_PROMPT}]}]
 
+    from custom_agents.prompt_caching import clone_model_without_cache_config
+
+    uncached_model = clone_model_without_cache_config(model)
+
     async def _send() -> None:
         async def _drain() -> None:
-            async for _event in model.stream(messages, tool_specs=tool_specs, system_prompt=TOOL_CAPACITY_PROBE_PROMPT):
+            async for _event in uncached_model.stream(
+                messages, tool_specs=tool_specs, system_prompt=TOOL_CAPACITY_PROBE_PROMPT
+            ):
                 pass
 
         await asyncio.wait_for(_drain(), timeout=resolved_timeout)
@@ -118,9 +124,11 @@ def probe_strands_model(model: Any, *, timeout_seconds: float) -> dict[str, Any]
     if resolved_timeout <= 0:
         raise ValueError("Model switch probe timeout must be greater than zero.")
 
+    from custom_agents.prompt_caching import clone_model_without_cache_config
+
     probe_agent = Agent(
         system_prompt=MODEL_SWITCH_PROBE_SYSTEM_PROMPT,
-        model=model,
+        model=clone_model_without_cache_config(model),
         tools=[],
         callback_handler=None,
     )

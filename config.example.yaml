@@ -5,7 +5,7 @@
 # Do not store secrets in this file. API keys, passwords, and DSNs should live
 # in environment variables or Docker-style *_FILE secret variables.
 
-schema_version: 16                              # Generic config.yaml schema version. This is not the same version as gateway instance_config.yaml.
+schema_version: 17                              # Generic config.yaml schema version. This is not the same version as gateway instance_config.yaml.
 
 # Where an onboarded instance's secrets come from. Onboarding copies this into
 # instance_config.yaml (launch.secrets_source); later onboarding runs and
@@ -193,6 +193,17 @@ llm:
 
   # compaction_model_id: "gpt-4o-mini"          # Optional smaller/faster model id for conversation compaction.
 
+  # Provider prompt caching settings for model requests.
+  # Caching is enabled by default using Strands' cache configuration. On
+  # Anthropic and Bedrock routes, a 1-hour cache write costs more per write than
+  # a 5-minute write when interactive turns are spaced more than an hour apart;
+  # set ttl: "5m" or enabled: false if that does not fit your usage pattern.
+  prompt_caching:
+    enabled: true                               # Turn provider prompt caching on or off globally (one-shot summary/review/probe calls always opt out).
+    strategy: "auto"                            # Strands cache-point strategy: "auto" or "anthropic".
+    ttl: "auto"                                 # Cache lifetime (applies to Anthropic, Bedrock, and LiteLLM Claude routes; OpenAI/xAI use cache routing keys only): "auto" (1h for interactive team-lead turns, 5m for workers and scheduled runs), "5m", or "1h".
+    upkeep_reasoning_effort: "low"              # Cap reasoning effort on background maintenance calls (compaction, turn summaries, memory review): "low", "medium", or "off" for no cap.
+
   # Runtime-owned model-provider failover policy.
   # Strands first performs bounded same-provider retry. If the provider remains
   # overloaded/rate-limited and failover is enabled, this runtime can switch to
@@ -374,7 +385,11 @@ agent:
       max_total_recovery_attempts: 3            # Separate ceilings for reductions within each call and fresh provider calls within a turn.
       min_reduction_tokens: 1                   # Minimum measured message-token reduction required before retrying.
 
-    # Built-in filters for noisy historical tool output.
+    # Built-in ingestion-time hygiene filters for noisy tool output.
+    # Pure-noise categories offload at trigger_tokens before the model sees the
+    # result; semantic categories (code_file, log_or_trace, csv_or_table,
+    # json_large, agent_transcript) default their ingestion threshold to
+    # max_tool_result_tokens_per_call unless ingestion_trigger_tokens is set.
     filters:
       html_document:                                    # Large HTML documents.
         enabled: true

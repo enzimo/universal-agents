@@ -652,8 +652,9 @@ def use_tools(tool_ids: list[str]) -> str:
 
     The prompt's "Tools you can load" list and find_tools name them. Their
     functions are in your tool list from your next step, for this task. A
-    loaded group leaves your list after several model calls without use and
-    when the task ends; load it again when you need it. Loading never gives
+    loaded group stays in your list for the active task (unless unloaded to
+    fit the model's tool limit) and leaves when the task ends; load it again
+    when you need it. Loading never gives
     access: with access control on, a group you have no access to is refused
     with the request_access call that asks for it.
     """

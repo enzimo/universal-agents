@@ -17,6 +17,7 @@ import inspect
 from typing import Any, Dict, Optional
 
 from runtime_settings.runtime_paths import agent_layout
+from custom_agents.context_cache_diagnostics import register_prompt_cache_middleware
 from custom_agents.context_debug_dump import register_context_debug_model_observer
 from custom_agents.person_model_runtime import PersonModelHook
 from custom_agents.protocol1_reconnect_barrier import ReconnectControlBarrierPlugin
@@ -90,8 +91,14 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
         loadable_text = loadable_tools_text(agent, runtime_access(agent).catalog)
         if loadable_text:
             full_system_prompt = f"{full_system_prompt}\n\n{loadable_text}"
+    inner_loop_context = (
+        getattr(agent.strands_runtime.context_engine, "inner_loop_context", None)
+        if agent.strands_runtime.context_engine is not None
+        else getattr(agent, "inner_loop_context", None)
+    )
     tool_result_offloader = TaskAwareToolResultOffloader(
         max_tokens_per_call=agent.max_tool_result_tokens_per_call,
+        inner_loop_context=inner_loop_context,
         model=model,
         artifact_root=agent_layout(agent).tool_results_dir,
         task_manager=agent.task_manager,
@@ -112,6 +119,8 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
     agent_signature = inspect.signature(agent_class)
     retry_strategy_config = model_failover_runtime.retry_strategy_config(agent)
     agent_kwargs: Dict[str, Any] = {}
+    if "sort_tools" in agent_signature.parameters:
+        agent_kwargs["sort_tools"] = True
     if (
         retry_strategy_config is not None
         and "retry_strategy" in agent_signature.parameters
@@ -160,6 +169,11 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
             pauses_task_of=lambda fn, args: runtime_access(agent).catalog.pauses_task(fn, args),
         ),
         **agent_kwargs,
+    )
+    register_prompt_cache_middleware(
+        parts.agent,
+        agent=agent,
+        logger_=agent.logger,
     )
     if agent.strands_runtime.context_debug_dump_plugin is not None:
         register_context_debug_model_observer(

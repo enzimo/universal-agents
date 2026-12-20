@@ -1603,7 +1603,8 @@ def test_r1d_turn_start_changed_records_context_shown_once_and_cached_on_retry(t
     sec_first = [s for s in first.sections if s.name == "changed_records_context"]
     assert len(sec_first) == 1
     assert sec_first[0].pinned is True
-    assert sec_first[0].priority == 26
+    assert sec_first[0].priority == 83
+    assert sec_first[0].volatility == "turn"
     assert "Changed since your last step:" in sec_first[0].text
     assert "\n" not in sec_first[0].text
     assert "##" not in sec_first[0].text

@@ -126,7 +126,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_INSTANCE_ROOT = Path.home() / GATEWAY_DEFAULTS.instance_root_name.value
 
 
-INSTANCE_CONFIG_SCHEMA_VERSION = 18
+INSTANCE_CONFIG_SCHEMA_VERSION = 19
 
 
 DIRECTLY_COMPATIBLE_INSTANCE_CONFIG_VERSIONS = {INSTANCE_CONFIG_SCHEMA_VERSION}
@@ -726,9 +726,10 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "agent.inner_loop_context.reactive_overflow": "Bound reactive transcript reduction and provider reinvocation after a context rejection.",
     "agent.inner_loop_context.reactive_overflow.max_total_recovery_attempts": "Shared per-request ceiling for inner reductions and outer provider reinvocations.",
     "agent.inner_loop_context.reactive_overflow.min_reduction_tokens": "Minimum measured message-token reduction required before retrying the provider.",
-    "agent.inner_loop_context.filters": "Built-in filters for noisy historical tool output.",
-    "agent.inner_loop_context.filters.enabled": "Enable this historical tool-output filter.",
-    "agent.inner_loop_context.filters.trigger_tokens": "Token threshold that activates this historical tool-output filter.",
+    "agent.inner_loop_context.filters": "Built-in ingestion-time hygiene filters for noisy tool output.",
+    "agent.inner_loop_context.filters.enabled": "Enable this tool-output hygiene filter.",
+    "agent.inner_loop_context.filters.trigger_tokens": "Token threshold that activates this tool-output hygiene filter.",
+    "agent.inner_loop_context.filters.ingestion_trigger_tokens": "Optional ingestion-time token threshold overriding the default threshold for this filter.",
     "agent.context_engine": "Outer-loop prompt assembly, durable context, and context-budget enforcement.",
     "agent.context_engine.type": 'Context engine implementation. Only "default" is currently supported.',
     "agent.context_engine.max_context_ratio": "Soft prompt-input budget ratio after reserving output tokens.",
@@ -909,6 +910,11 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "llm.xai_oauth.auth_store_path": "Universal Agents-owned xAI OAuth token store path. Tokens are never stored in YAML.",
     "llm.xai_oauth.refresh_skew_seconds": "Maximum proactive refresh window for xAI OAuth access tokens.",
     "llm.xai_oauth.refresh_timeout_seconds": "HTTP timeout for xAI OAuth discovery, device login, and token refresh requests.",
+    "llm.prompt_caching": "Provider prompt caching settings for model requests.",
+    "llm.prompt_caching.enabled": "Enable provider prompt caching (cache points on Anthropic/Bedrock/LiteLLM Claude routes and cache routing keys on OpenAI/xAI routes). Turning this off disables prompt caching globally.",
+    "llm.prompt_caching.strategy": "Strands cache-point strategy: auto (default) or anthropic.",
+    "llm.prompt_caching.ttl": "Cache lifetime for Anthropic, Bedrock, and LiteLLM Claude routes (OpenAI and xAI routes use cache routing keys only): auto uses 1h for interactive team-lead turns and 5m for workers and scheduled runs; set 5m or 1h explicitly. Note: 1h cache writes cost more per write than 5m on Anthropic/Bedrock when turns are spaced more than 1h apart.",
+    "llm.prompt_caching.upkeep_reasoning_effort": "Reasoning effort cap for background maintenance calls (compaction, summaries, memory review): low, medium, or off for no cap.",
     "llm.failover": "Runtime-owned model-provider failover policy.",
     "llm.failover.enabled": "Master switch for cross-provider failover. false keeps same-provider behavior.",
     "llm.failover.same_provider_retry": "Same-provider throttling retry configuration used before cross-provider failover.",
@@ -1238,8 +1244,9 @@ def _instance_config_repeated_comment(path: str) -> Optional[str]:
     if path.startswith("agent.inner_loop_context.filters."):
         key = path.rsplit(".", 1)[-1]
         return {
-            "enabled": "Enable this historical tool-output filter.",
-            "trigger_tokens": "Token threshold that activates this historical tool-output filter.",
+            "enabled": "Enable this tool-output hygiene filter.",
+            "trigger_tokens": "Token threshold that activates this tool-output hygiene filter.",
+            "ingestion_trigger_tokens": "Optional ingestion-time token threshold overriding the default threshold for this filter.",
             "comms_json_lenient": "Use lenient handling for comms-shaped JSON.",
             "comms_json_trigger_tokens": "Higher token threshold for comms-shaped JSON.",
         }.get(key)
@@ -1657,6 +1664,13 @@ def _migrate_instance_config_dict(
             + ("; mcp.legacy_sse removed" if removed else "")
         )
         version = 18
+
+    if version == 18:
+        migrated["schema_version"] = 19
+        applied_steps.append(
+            "18 -> 19: prompt caching settings joined llm.prompt_caching (existing files inherit defaults)"
+        )
+        version = 19
 
     return migrated, tuple(applied_steps)
 
