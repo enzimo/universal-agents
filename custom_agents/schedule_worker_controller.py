@@ -769,20 +769,6 @@ async def local_schedule_runtime_loop(agent: Any) -> None:
     from custom_agents.worker_pool_controller import reconcile_worker_pools
 
     review_cleanup = ReviewCleanupController(agent)
-    if getattr(agent, "is_team_lead", False):
-        from custom_agents.schedule_execution_digest_upgrade import (
-            run_execution_digest_upgrade,
-        )
-
-        try:
-            await run_execution_digest_upgrade(agent)
-        except Exception:
-            agent.logger.exception(
-                "The one-time scheduled-worker fingerprint upgrade failed; affected "
-                "schedules wait for review. event=schedule_execution_digest_upgrade_failed "
-                "team_id=%s",
-                agent.team_id,
-            )
     while not agent.get_exit_event().is_set():
         try:
             rows = await agent.task_manager.operations_runtime.run(agent.stores.schedule_store.get_all)
