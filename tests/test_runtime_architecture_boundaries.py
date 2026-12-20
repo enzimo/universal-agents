@@ -6033,6 +6033,7 @@ _STANDALONE_SCRIPT_MAIN_ALLOWLIST: dict[str, str] = {
     "scripts.sync_hub_cli_skills": "Skill sync helper; stdlib only.",
     "scripts.sync_setup_guide_renderer": "Setup-guide renderer sync; stdlib only.",
     "scripts.sync_work_report_renderer": "Work-report renderer sync; stdlib only.",
+    "scripts.template_version": "Template version checker and updater; stdlib only.",
     "scripts.upgrade_schema_fixture": "SQLite schema fixture upgrader; reaches no PortSlot.",
     "scripts.validate_release_tag": "Release tag validator; stdlib only.",
     "scripts.write_nats_mapping_config": "NATS mapping YAML writer; reaches no PortSlot.",
