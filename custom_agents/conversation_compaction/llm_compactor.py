@@ -20,6 +20,7 @@ from custom_agents.context_engine.topic_state import (
     merge_topic_states_heuristic,
     normalize_topic_key,
     render_topic_checkpoint_markdown,
+    seed_checkpoint_from_flat_synopsis,
 )
 from custom_agents.conversation_compaction.base import ConversationCompactionConfig
 from custom_agents.conversation_compaction.gate1_verifier import (
@@ -438,12 +439,26 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
                 cp = cp.model_copy(update={"summary_markdown": render_topic_checkpoint_markdown(cp)})
             return cp
 
-        # Model returned only flat synopsis lists: keep deterministic topic states synchronized.
-        merged_cp, _topic_trimmed = merge_topic_states_heuristic(
-            prior_checkpoint,
-            turns,
-            saved_outputs=self.config.saved_outputs,
-        )
+        # Model returned only flat synopsis lists: convert once at store time when no topics
+        # exist yet, or keep existing topics synchronized via deterministic merge.
+        if not prior_checkpoint.topics:
+            merged_cp = seed_checkpoint_from_flat_synopsis(
+                StructuredTopicCheckpoint(citations=prior_checkpoint.citations),
+                capped_synopsis,
+                fallback_summary_markdown=summary_md,
+            )
+            if not merged_cp.topics:
+                merged_cp, _topic_trimmed = merge_topic_states_heuristic(
+                    prior_checkpoint,
+                    turns,
+                    saved_outputs=self.config.saved_outputs,
+                )
+        else:
+            merged_cp, _topic_trimmed = merge_topic_states_heuristic(
+                prior_checkpoint,
+                turns,
+                saved_outputs=self.config.saved_outputs,
+            )
         update_fields: dict[str, Any] = {
             "summary_markdown": summary_md or render_topic_checkpoint_markdown(merged_cp),
             "citations": TopicCheckpointCitations.model_validate(

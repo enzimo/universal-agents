@@ -3768,12 +3768,20 @@ def test_conservative_assumption_resolution_keeps_valid_assumptions_across_ordin
         "tool_artifact_manifest": [],
     }
 
-    # All four ordinary-prose or confirmation turns MUST keep "Database is MySQL 5" active.
+    # All ordinary-prose, status, question, conditional, doubt, and confirmation turns MUST keep
+    # "Database is MySQL 5" active without resolving it.
     keep_cases = [
         ("Actually, please also write docs for the database backup schedule", "Done."),
         ("Use the blue logo instead on the database page", "Updated logo."),
         ("Check disk space.", "The database disk is no longer full."),
         ("Yes, confirmed: the database is MySQL 5", "Confirmed."),
+        ("The database is slow today.", "Noted."),
+        ("The database is down.", "Checking now."),
+        ("The database is MySQL.", "Acknowledged."),
+        ("the database is backed up nightly", "Recorded."),
+        ("I doubt the database is Postgres.", "Understood."),
+        ("If the database is Postgres, tell me.", "Will verify."),
+        ("Is it true that the database is Postgres?", "Let me check."),
     ]
     for req_text, ans_text in keep_cases:
         cp, _ = merge_topic_states_heuristic(
@@ -3794,7 +3802,53 @@ def test_conservative_assumption_resolution_keeps_valid_assumptions_across_ordin
         assert "Database is MySQL 5" in topic.active_assumptions, f"Wrongly cleared by: {req_text!r} / {ans_text!r}"
         assert topic.resolved_assumptions == [], f"Wrongly resolved by: {req_text!r} / {ans_text!r}"
 
-    # An explicit different value for the same subject ("database is Postgres 16") DOES supersede it.
+    # "The service runs fine." must keep "The service runs on port 8080" active.
+    cp_svc, _ = merge_topic_states_heuristic(
+        None,
+        [
+            {
+                "turn_index": 1,
+                "task_id": "s1",
+                "problem_text": "Topic: svc-ops\nInspect service configuration.",
+                "final_answer_text": "Reviewed service.",
+                "context_summary_text": "Active assumptions:\n- The service runs on port 8080",
+                "tool_artifact_manifest": [],
+            },
+            {
+                "turn_index": 2,
+                "task_id": "s2",
+                "problem_text": "The service runs fine.",
+                "final_answer_text": "Good to hear.",
+                "context_summary_text": "",
+                "tool_artifact_manifest": [],
+            },
+        ],
+    )
+    assert "The service runs on port 8080" in cp_svc.topics["svc-ops"].active_assumptions
+    assert cp_svc.topics["svc-ops"].resolved_assumptions == []
+
+    # Ordinary non-correction statement with a different value keeps the assumption active
+    # and records the statement in unconfirmed_changes.
+    cp_unconfirmed, _ = merge_topic_states_heuristic(
+        None,
+        [
+            base_turn,
+            {
+                "turn_index": 2,
+                "task_id": "a_unconf",
+                "problem_text": "The database is Postgres 16.",
+                "final_answer_text": "Noted.",
+                "context_summary_text": "",
+                "tool_artifact_manifest": [],
+            },
+        ],
+    )
+    unconf_topic = cp_unconfirmed.topics["db-ops"]
+    assert "Database is MySQL 5" in unconf_topic.active_assumptions
+    assert unconf_topic.resolved_assumptions == []
+    assert any("Stated in turn 2:" in note and "Postgres 16" in note for note in unconf_topic.unconfirmed_changes)
+
+    # An explicit correction sentence ("Correction: database is Postgres 16.") DOES supersede it.
     cp_replaced, _ = merge_topic_states_heuristic(
         None,
         [
@@ -3811,3 +3865,239 @@ def test_conservative_assumption_resolution_keeps_valid_assumptions_across_ordin
     )
     assert "Database is MySQL 5" not in cp_replaced.topics["db-ops"].active_assumptions
     assert any("Database is MySQL 5" in item for item in cp_replaced.topics["db-ops"].resolved_assumptions)
+
+
+def test_repeated_compactions_do_not_reimport_flat_synopsis_into_general_topic(tmp_path) -> None:
+    from custom_agents.conversation_compaction.base import ConversationCompactionConfig
+    from custom_agents.conversation_compaction.heuristic_compactor import HeuristicSlidingWindowCompactor
+    from custom_agents.conversation_compaction.llm_compactor import LLMSummarizingConversationCompactor
+    from custom_agents.conversation_summary import HeuristicConversationSummaryGenerator, TurnSummaryRequest
+    from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
+    from custom_messages.enums import MessageMetaType, TaskHistoryType
+
+    store = ConversationStore(db_path=str(tmp_path / "repeat_compact.db"), artifacts_dir=tmp_path / "artifacts")
+    heuristic = HeuristicSlidingWindowCompactor(
+        ConversationCompactionConfig(
+            max_recent_turns=1,
+            min_batch_turns=1,
+            max_active_history_tokens=60,
+            target_active_history_tokens=20,
+        )
+    )
+
+    def _add(conv: str, idx: int, req: str, ans: str, ctx_summary: str = "") -> None:
+        tid = f"{conv}_t{idx}"
+        store.append_turn(
+            conversation_id=conv,
+            task_id=tid,
+            followup_to_task_id=f"{conv}_t{idx - 1}" if idx > 1 else None,
+            owner_agent_id="lead",
+            requester_name="User",
+            requester_id="user_1",
+            correlation_id=f"c_{tid}",
+            problem_text=req,
+            task_status="completed",
+        )
+        store.update_turn_completion(
+            task_id=tid,
+            task_status="completed",
+            final_answer_text=ans,
+            turn_summary_text=ctx_summary or ans,
+            context_summary_text=ctx_summary,
+        )
+
+    # 1. Heuristic, one topic: cancelled next step written by HeuristicConversationSummaryGenerator
+    # must stay gone after a second compaction with no extra 'general' topic.
+    conv1 = "conv_repeat_cancel"
+    store.ensure_thread(
+        conversation_id=conv1,
+        team_id="team_1",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="user_1",
+        root_task_id=f"{conv1}_t1",
+    )
+    gen = HeuristicConversationSummaryGenerator()
+    t1_task = Task(
+        task_id=f"{conv1}_t1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Topic: cleanup-ops\nReview storage retention plan.",
+        execution_history=[
+            TaskHistoryEntry(
+                entry_type=TaskHistoryType.PLAN_EVENT,
+                summary="Next step: Delete the legacy-bucket tonight",
+            )
+        ],
+    )
+    t1_summary = gen.summarize_turn(TurnSummaryRequest(task=t1_task, final_answer_text="Plan drafted."))
+    assert "Next-step intent:" in t1_summary.context_summary_text
+    assert "Delete the legacy-bucket tonight" in t1_summary.context_summary_text
+
+    _add(conv1, 1, t1_task.problem_statement, "Plan drafted.", t1_summary.context_summary_text)
+    _add(conv1, 2, "Check storage quota.", "Quota checked.")
+    res1a = heuristic.compact_if_needed(store=store, conversation_id=conv1, force=True)
+    assert res1a.compacted is True
+
+    _add(conv1, 3, "Cancel deleting the legacy-bucket tonight.", "Cancelled deletion.")
+    _add(conv1, 4, "Confirm retention status.", "Retention confirmed.")
+    res1b = heuristic.compact_if_needed(store=store, conversation_id=conv1, force=True)
+    assert res1b.compacted is True
+
+    epoch1 = store.get_latest_context_epoch(conv1)
+    assert epoch1 is not None
+    assert "general" not in (epoch1["topic_states"] or {}).get("topics", {})
+    proj1 = NativeHistoryProjector().project(store=store, conversation_id=conv1)
+    prompt1 = proj1.messages[0]["content"][0]["text"]
+    assert "Delete the legacy-bucket tonight" not in prompt1
+
+    # 2. Heuristic, two topics: resolved assumption under billing-api must not reappear under 'general'.
+    conv2 = "conv_repeat_two_topics"
+    store.ensure_thread(
+        conversation_id=conv2,
+        team_id="team_1",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="user_1",
+        root_task_id=f"{conv2}_t1",
+    )
+    _add(
+        conv2,
+        1,
+        "Topic: billing-api\nReview database migration.",
+        "Reviewed billing-api.",
+        "Active assumptions:\n- Database is MySQL 5",
+    )
+    _add(conv2, 2, "Topic: search-ops\nCheck index lag.", "Index lag is zero.")
+    res2a = heuristic.compact_if_needed(store=store, conversation_id=conv2, force=True)
+    assert res2a.compacted is True
+
+    _add(conv2, 3, "Topic: billing-api\nCorrection: database is Postgres 16.", "Updated to Postgres 16.")
+    _add(conv2, 4, "Topic: search-ops\nVerify shard health.", "Shards are healthy.")
+    res2b = heuristic.compact_if_needed(store=store, conversation_id=conv2, force=True)
+    assert res2b.compacted is True
+
+    epoch2 = store.get_latest_context_epoch(conv2)
+    assert epoch2 is not None
+    assert "general" not in (epoch2["topic_states"] or {}).get("topics", {})
+    proj2 = NativeHistoryProjector().project(store=store, conversation_id=conv2)
+    prompt2 = proj2.messages[0]["content"][0]["text"]
+    assert "Active Assumptions:\n- Database is MySQL 5" not in prompt2
+    assert "Resolved / Superseded Assumptions:" in prompt2
+    assert "Database is MySQL 5" in prompt2
+
+    # 3. Model compactor: topic constraint 'Use port 5432' + flat 'Port for billing is 5432',
+    # replaced with 6432 on batch 2, then LLM fails on batch 3 (heuristic fallback).
+    # Stored topics must have no 'general' topic and the prompt must list only 6432, not 5432.
+    conv3 = "conv_repeat_llm_fallback"
+    store.ensure_thread(
+        conversation_id=conv3,
+        team_id="team_1",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="user_1",
+        root_task_id=f"{conv3}_t1",
+    )
+
+    from strands.models.model import Model
+
+    class _ScriptedPortModel(Model):
+        def __init__(self) -> None:
+            self.config = {"model_id": "fake-port-model"}
+            self.batch_num = 0
+
+        def update_config(self, **model_config) -> None:
+            self.config.update(model_config)
+
+        def get_config(self):
+            return dict(self.config)
+
+        async def structured_output(self, *args, **kwargs):
+            raise AssertionError("Use stream tool")
+            yield
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            self.batch_num += 1
+            if self.batch_num == 1:
+                payload = {
+                    "active_topic": "billing",
+                    "constraints": ["Port for billing is 5432"],
+                    "topics": [
+                        {
+                            "topic_key": "billing",
+                            "title": "billing",
+                            "status": "active",
+                            "constraints": ["Use port 5432"],
+                            "current_state": "Configured billing port.",
+                            "last_turn_index": 1,
+                        }
+                    ],
+                }
+            elif self.batch_num == 2:
+                payload = {
+                    "active_topic": "billing",
+                    "constraints": ["Port for billing is 6432"],
+                    "topics": [
+                        {
+                            "topic_key": "billing",
+                            "title": "billing",
+                            "status": "active",
+                            "constraints": ["Use port 6432"],
+                            "current_state": "Updated billing port.",
+                            "last_turn_index": 3,
+                        }
+                    ],
+                }
+            else:
+                raise RuntimeError("simulated model outage on batch 3")
+            yield {"messageStart": {"role": "assistant"}}
+            yield {
+                "contentBlockStart": {
+                    "start": {
+                        "toolUse": {
+                            "name": "StructuredConversationSynopsis",
+                            "toolUseId": f"port-call-{self.batch_num}",
+                        }
+                    }
+                }
+            }
+            yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(payload)}}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "tool_use"}}
+            yield {"metadata": {"usage": {"inputTokens": 200, "outputTokens": 50, "totalTokens": 250}}}
+
+    llm_compactor = LLMSummarizingConversationCompactor(
+        config=ConversationCompactionConfig(
+            max_recent_turns=1,
+            min_batch_turns=1,
+            max_active_history_tokens=60,
+            target_active_history_tokens=20,
+            warm_compaction_enabled=False,
+        ),
+        summarization_model=_ScriptedPortModel(),
+    )
+    _add(conv3, 1, "Topic: billing\nConfigure initial port.", "Initial port configured.")
+    _add(conv3, 2, "Topic: billing\nCheck health.", "Healthy.")
+    res3a = llm_compactor.compact_if_needed(store=store, conversation_id=conv3, force=True)
+    assert res3a.compacted is True
+
+    _add(conv3, 3, "Topic: billing\nSwitch port setting.", "Switched port setting.")
+    _add(conv3, 4, "Topic: billing\nRecheck health.", "Healthy.")
+    res3b = llm_compactor.compact_if_needed(store=store, conversation_id=conv3, force=True)
+    assert res3b.compacted is True
+
+    _add(conv3, 5, "Topic: billing\nRun smoke test.", "Smoke test passed.")
+    _add(conv3, 6, "Topic: billing\nConfirm logs.", "Logs clean.")
+    res3c = llm_compactor.compact_if_needed(store=store, conversation_id=conv3, force=True)
+    assert res3c.compacted is True
+    assert res3c.quality_degraded is True
+
+    epoch3 = store.get_latest_context_epoch(conv3)
+    assert epoch3 is not None
+    assert "general" not in (epoch3["topic_states"] or {}).get("topics", {})
+    proj3 = NativeHistoryProjector().project(store=store, conversation_id=conv3)
+    prompt3 = proj3.messages[0]["content"][0]["text"]
+    assert "6432" in prompt3
+    assert "5432" not in prompt3

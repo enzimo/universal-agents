@@ -2344,3 +2344,312 @@ async def test_real_engine_and_executor_tool_call_guidance_and_resume_keep_layer
     assert strict_div.diverged_at == "messages"
     assert strict_div.diverged_message_index == 0
     assert strict_div.diverged_block_index == 1
+
+
+@pytest.mark.asyncio
+async def test_turn_executor_records_included_task_ids_and_enables_warm_compaction(tmp_path) -> None:
+    """Running a turn through LLMTurnExecutor records earlier + current task IDs for warm compaction."""
+    import json
+    from contextlib import nullcontext
+    from strands import Agent
+    from strands.models.model import Model
+
+    from custom_agents.context_engine.base import ContextAssemblyRequest
+    from custom_agents.context_engine.default import ContextEngineAdapters, DefaultContextEngine
+    from custom_agents.conversation_compaction.base import ConversationCompactionConfig
+    from custom_agents.conversation_compaction.llm_compactor import LLMSummarizingConversationCompactor
+    from custom_agents.conversation_store import ConversationStore
+    from custom_agents.prompt_caching import pop_warm_compaction_prefix
+    from custom_agents.sdk.strands.turn import LLMTurnExecutor
+    from custom_tools.tool_stop import ToolStop
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, RequesterType
+    from custom_agents._ports import RUNTIME_TRACING_PORT
+    from custom_tools.runtime_context import task_work
+
+    store = ConversationStore(db_path=str(tmp_path / "warm_wire.db"), artifacts_dir=tmp_path / "artifacts")
+    conv_id = "conv_warm_wire_1"
+    store.ensure_thread(
+        conversation_id=conv_id,
+        team_id="team_1",
+        owner_canonical_user_id="usr_alice",
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        owner_named_agent_type="TeamLead",
+        requester_name="Alice",
+        requester_id="usr_alice",
+        root_task_id="t1",
+    )
+    for idx, (tid, req, ans) in enumerate(
+        [
+            ("t1", "Topic: billing-api\nCheck timeout settings.", "Timeout is 30s."),
+            ("t2", "Topic: billing-api\nReview retry limits.", "Retries set to 3."),
+        ],
+        start=1,
+    ):
+        store.append_turn(
+            conversation_id=conv_id,
+            task_id=tid,
+            followup_to_task_id=f"t{idx - 1}" if idx > 1 else None,
+            owner_agent_id="lead_1",
+            requester_name="Alice",
+            requester_id="usr_alice",
+            correlation_id=f"corr_{tid}",
+            problem_text=req,
+            task_status="completed",
+        )
+        store.update_turn_completion(
+            task_id=tid,
+            task_status="completed",
+            final_answer_text=ans,
+            turn_summary_text=ans,
+        )
+
+    stream_calls: list[str] = []
+
+    class _FakeWarmCapableModel(Model):
+        def __init__(self) -> None:
+            self.config = {"model_id": "claude-sonnet-4-6"}
+
+        def update_config(self, **model_config: Any) -> None:
+            self.config.update(model_config)
+
+        def get_config(self) -> dict[str, Any]:
+            return dict(self.config)
+
+        async def stream(
+            self,
+            messages,
+            tool_specs=None,
+            system_prompt=None,
+            *,
+            tool_choice=None,
+            system_prompt_content=None,
+            **kwargs,
+        ):
+            is_warm_compaction = bool(messages) and "COMPACTION REQUEST" in str(messages[-1])
+            stream_calls.append("warm_compaction" if is_warm_compaction else "live_turn")
+            if not is_warm_compaction:
+                reply = "Verified billing-api metrics."
+                usage = {"inputTokens": 300, "outputTokens": 20, "totalTokens": 320}
+            else:
+                reply = json.dumps(
+                    {
+                        "active_topic": "billing-api",
+                        "topics": [
+                            {
+                                "topic_key": "billing-api",
+                                "title": "billing-api",
+                                "status": "active",
+                                "constraints": ["Timeout is 30s", "Retries set to 3"],
+                                "current_state": "Metrics verified.",
+                                "last_turn_index": 3,
+                            }
+                        ],
+                        "citations": {"turn_indexes": [1, 2, 3], "task_ids": ["t1", "t2", "t3"]},
+                    }
+                )
+                usage = {
+                    "inputTokens": 40,
+                    "outputTokens": 60,
+                    "totalTokens": 340,
+                    "cacheReadInputTokens": 240,
+                }
+            yield {"messageStart": {"role": "assistant"}}
+            yield {"contentBlockStart": {"contentBlockIndex": 0, "start": {}}}
+            yield {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": reply}}}
+            yield {"contentBlockStop": {"contentBlockIndex": 0}}
+            yield {"messageStop": {"stopReason": "end_turn"}}
+            yield {"metadata": {"usage": usage, "metrics": {"latencyMs": 12}}}
+
+        async def structured_output(self, output_model, prompt, system_prompt=None, **kwargs):
+            raise AssertionError("Warm compaction should not fall back to cold structured_output")
+
+    fake_model = _FakeWarmCapableModel()
+    sdk_agent = Agent(
+        model=fake_model,
+        system_prompt="Layer 1 Static Identity",
+        tools=[],
+        callback_handler=None,
+    )
+    ua_agent = SimpleNamespace(
+        id="lead_1",
+        team_id="team_1",
+        named_agent_type="TeamLead",
+        is_team_lead=True,
+        model_provider="anthropic",
+        model_id="claude-sonnet-4-6",
+        litellm_api_mode="chat_completions",
+        reasoning_effort=None,
+        prompt_caching={"enabled": True},
+        strands_runtime=SimpleNamespace(strands_agent=sdk_agent),
+    )
+    tracker = PrefixDivergenceTracker()
+    assert register_prompt_cache_middleware(
+        sdk_agent,
+        agent=ua_agent,
+        tracker=tracker,
+        scope_secret=b"test-scope-secret-32-bytes-warm!",
+        required=True,
+    ) is True
+
+    engine = DefaultContextEngine(
+        agent_id="lead_1",
+        named_agent_type="TeamLead",
+        team_id="team_1",
+        system_prompt="Layer 1 Static Identity",
+        logger=logging.getLogger("test.warm.engine"),
+        model=_ApproxCountingModel(),
+        task_manager=_DummyTaskManager(),
+        conversation_store=store,
+        conversation_compactor=None,
+        context_window_tokens=16_000,
+        reserved_output_tokens=1_000,
+        adapters=ContextEngineAdapters(
+            build_team_routing_prompt_context=lambda: "Route coding tasks to engineer.",
+            build_person_role_context=lambda _meta: "Role: administrator.",
+            build_request_time_context=lambda _meta: "2026-12-20T10:00:00Z",
+            build_request_conversation_context=lambda _meta, _text: "",
+            verified_person_of=lambda _meta: "usr_alice",
+        ),
+    )
+
+    meta = MessageMeta(
+        from_agent_name="Alice",
+        conversation_id=conv_id,
+        msg_correlation_id="corr_t3",
+        requester_type=RequesterType.USER_REQUESTER,
+    )
+    task3 = Task(task_id="t3", task_type=MessageMetaType.REQUEST, problem_statement="Topic: billing-api\nVerify metrics.")
+    context_request = ContextAssemblyRequest(
+        incoming_content=task3,
+        incoming_header=MessageHeader(from_agent_id="gateway"),
+        incoming_meta=meta,
+        identity_meta=meta,
+        execution_task_id="t3",
+        incoming_message_json="{}",
+    )
+    assembly = engine.assemble(context_request)
+    assert assembly.visible_history_task_ids == ("t1", "t2")
+
+    async def _no_wait(*_args, **_kwargs):
+        return "ready"
+
+    async def _no_guidance(*_args, **_kwargs):
+        return None
+
+    executor = LLMTurnExecutor.__new__(LLMTurnExecutor)
+    executor.read_settings = lambda: SimpleNamespace(
+        id="lead_1",
+        name="Lead",
+        named_agent_type="TeamLead",
+        is_team_lead=True,
+        team_id="team_1",
+        model_provider="anthropic",
+        model_id="claude-sonnet-4-6",
+        litellm_api_mode="chat_completions",
+        reasoning_effort=None,
+        supports_image_input=False,
+        otel_enabled=False,
+        otel_enable_traces=False,
+    )
+    executor.model = lambda: sdk_agent
+    executor.context = lambda: engine
+    executor.debug_dump = lambda: None
+    executor.logger = logging.getLogger("test.warm.executor")
+    executor.effects = SimpleNamespace(
+        wait_for_steering_hold_before_commit=_no_wait,
+        raise_if_stop_requested=lambda _tid: None,
+        consume_pending_proactive_guidance_message=_no_guidance,
+        telemetry_capture_settings=None,
+        emit_telemetry_turn=lambda _rec: None,
+    )
+
+    async def _no_images(_turn):
+        return ([], [])
+
+    executor._direct_images_for_attempt = _no_images
+    executor._write_strands_prompt_input_debug_dump = lambda **_kw: None
+    executor._emit_turn_telemetry = lambda *_a, **_kw: None
+
+    turn_state = SimpleNamespace(
+        task_id="t3",
+        active_task_id="t3",
+        telemetry_turn_id="turn_t3",
+        telemetry_context=None,
+        span_attributes={},
+        context_request=context_request,
+        assembly=assembly,
+        full_prompt=assembly.prompt,
+        prompt_content=task3,
+        msg_meta=meta,
+        invoke_kwargs={"invocation_state": {}},
+        callback_handler=lambda **_: None,
+        tool_stop=ToolStop(agent_id="lead_1", task_id="t3"),
+        first_token_tracker=None,
+        tool_call_limit_handler=None,
+        result=None,
+        last_call_invocation_state=None,
+        pending_failed_call_telemetry=None,
+        failover_occurred=False,
+        failover_from_model=None,
+        failover_to_model=None,
+        failover_reason=None,
+    )
+
+    class _NoopTracing:
+        def start_runtime_span(self, *_args, **_kwargs):
+            return nullcontext()
+
+    pop_warm_compaction_prefix("t3")
+    with RUNTIME_TRACING_PORT.override(_NoopTracing()):
+        with task_work("t3"):
+            await executor._invoke_model(turn_state)
+
+    warm_prefix = pop_warm_compaction_prefix("t3")
+    assert warm_prefix is not None
+    assert set(warm_prefix["included_task_ids"]) == {"t1", "t2", "t3"}
+
+    # Persist t3 and verify LLMSummarizingConversationCompactor accepts the recorded prefix
+    # and executes warm compaction over all three turns.
+    store.append_turn(
+        conversation_id=conv_id,
+        task_id="t3",
+        followup_to_task_id="t2",
+        owner_agent_id="lead_1",
+        requester_name="Alice",
+        requester_id="usr_alice",
+        correlation_id="corr_t3",
+        problem_text=task3.problem_statement,
+        task_status="completed",
+    )
+    store.update_turn_completion(
+        task_id="t3",
+        task_status="completed",
+        final_answer_text="Verified billing-api metrics.",
+        turn_summary_text="Verified billing-api metrics.",
+    )
+    compactor = LLMSummarizingConversationCompactor(
+        config=ConversationCompactionConfig(
+            default_model_provider="anthropic",
+            default_model_id="claude-sonnet-4-6",
+            reasoning_effort=None,
+            max_recent_turns=0,
+            min_batch_turns=1,
+            max_active_history_tokens=60,
+            target_active_history_tokens=20,
+            warm_compaction_enabled=True,
+        ),
+        summarization_model=fake_model,
+    )
+    turns = store.get_recent_turns(conv_id, limit=10)
+    assert compactor._is_warm_prefix_eligible(warm_prefix, turns=turns) is True
+    compact_res = compactor.compact_if_needed(
+        store=store,
+        conversation_id=conv_id,
+        force=True,
+        warm_prefix=warm_prefix,
+    )
+    assert compact_res.compacted is True
+    assert compact_res.warm_compaction_used is True
+    assert stream_calls == ["live_turn", "warm_compaction"]

@@ -1047,6 +1047,26 @@ def _extract_subject_value_claims(text: str) -> dict[str, str]:
     return claims
 
 
+_CORRECTION_SENTENCE_RE = re.compile(
+    r"(?:^|\n|(?<=[.!?])[ \t]+)(?:correction|corrected)[ \t]*:[ \t]*([^\n!?]*?)([.!?](?=[ \t]|$)|$|\n)",
+    re.IGNORECASE,
+)
+
+
+def _extract_correction_subject_value_claims(text: str) -> dict[str, str]:
+    """Extract ``subject -> value`` claims ONLY from sentences starting with ``Correction: ...``."""
+    claims: dict[str, str] = {}
+    if not text:
+        return claims
+    for line_match in _CORRECTION_SENTENCE_RE.finditer(text):
+        body = line_match.group(1).strip()
+        terminator = line_match.group(2) or ""
+        if not body or terminator.startswith("?") or "?" in body:
+            continue
+        claims.update(_extract_subject_value_claims(body))
+    return claims
+
+
 def _resolve_superseded_assumptions(
     active_assumptions: list[str],
     resolved_assumptions: list[str],
@@ -1065,7 +1085,7 @@ def _resolve_superseded_assumptions(
     old_values = {old.lower() for _key, old, _new in param_updates if old}
     turn_slugs = _slugs_in_text(lowered_turn)
     explicit_retire = any(marker in lowered_turn for marker in _EXPLICIT_RETIRE_ASSUMPTION_MARKERS)
-    turn_claims = _extract_subject_value_claims(turn_text)
+    turn_claims = _extract_correction_subject_value_claims(turn_text)
 
     if not (param_updates or explicit_retire or turn_claims):
         return active_assumptions, resolved_assumptions
@@ -1412,6 +1432,27 @@ def merge_topic_states_heuristic(
                 turn_index=turn_index,
                 protected_confirmed_keys=protected_keys,
             )
+            # When ordinary non-correction text states a different value for an active
+            # assumption's subject, keep the assumption active and record the statement
+            # visibly in unconfirmed_changes.
+            if topic.active_assumptions and not any(
+                f"turn {turn_index}" in item for item in topic.unconfirmed_changes
+            ):
+                prose_claims = _extract_subject_value_claims(combined_text)
+                if prose_claims:
+                    for assumption in topic.active_assumptions:
+                        assumption_claims = _extract_subject_value_claims(assumption)
+                        has_diff = any(
+                            (new_val := prose_claims.get(subj)) is not None and new_val != old_val
+                            for subj, old_val in assumption_claims.items()
+                        )
+                        if has_diff:
+                            note_body = request_text or answer_text
+                            if note_body:
+                                topic.unconfirmed_changes.append(
+                                    f"Stated in turn {turn_index}: {_truncate(note_body, 180)}"
+                                )
+                            break
 
         # Apply cancellations to the active topic and (by exact item slug only) any other topic.
         _apply_cancellations_to_topic(
@@ -1718,17 +1759,19 @@ def seed_checkpoint_from_flat_synopsis(
     *,
     fallback_summary_markdown: str = "",
 ) -> StructuredTopicCheckpoint:
-    """Carry upgraded flat-synopsis entries into topic state so nothing is dropped on compaction.
+    """One-time migration of a flat synopsis into topic state when no topics exist yet.
 
-    Conversations compacted by an earlier release (or by a flat-only LLM response) store their
-    prior goals, decisions, constraints, assumptions, and next step in ``synopsis_json`` without
-    ``topic_states_json``. This seeds any missing entries into the ``general`` topic before new
-    turns are merged so the model-facing checkpoint keeps them across upgrades and fallbacks.
+    Conversations compacted by an earlier release store their prior goals, decisions,
+    constraints, assumptions, and next step only in ``synopsis_json`` without
+    ``topic_states_json``. Once any topic exists in the checkpoint, topic state is the
+    single source of truth and flat lists are never copied back into ``general``.
     """
 
     checkpoint = coerce_topic_checkpoint(existing_checkpoint)
+    if checkpoint.topics:
+        return checkpoint
+
     synopsis = flat_synopsis if isinstance(flat_synopsis, Mapping) else {}
-    had_topics = bool(checkpoint.topics)
 
     list_fields = (
         "goals",
@@ -1746,72 +1789,35 @@ def seed_checkpoint_from_flat_synopsis(
         for k in (*list_fields, "decisions", "artifacts", "current_state", "next_step_intent")
     )
     fallback_md = str(fallback_summary_markdown or synopsis.get("summary_markdown") or "").strip()
-    if not has_flat_content and (had_topics or not fallback_md):
+    if not has_flat_content and not fallback_md:
         return checkpoint
 
-    existing_items_by_field: dict[str, set[str]] = {field: set() for field in list_fields}
-    existing_resolved: set[str] = set()
-    existing_decisions: set[str] = set()
-    existing_artifacts: set[str] = set()
-    for topic_state in checkpoint.topics.values():
-        for field in list_fields:
-            for item in getattr(topic_state, field, ()) or ():
-                key = _norm_item_key(str(item))
-                if key:
-                    existing_items_by_field[field].add(key)
-        for item in topic_state.resolved_assumptions:
-            base_item = re.sub(r"\s*\(resolved at turn \d+\)\s*$", "", str(item), flags=re.IGNORECASE)
-            key = _norm_item_key(base_item)
-            if key:
-                existing_resolved.add(key)
-        for dec in topic_state.decisions:
-            key = _norm_item_key(dec.value)
-            if key:
-                existing_decisions.add(key)
-        for art in topic_state.artifacts:
-            if art.storage_path:
-                existing_artifacts.add(str(art.storage_path).strip())
-
-    def _strip_topic_prefix(val: str) -> str:
-        return re.sub(r"^\[[a-z0-9._-]+\]\s+", "", val, flags=re.IGNORECASE).strip()
-
-    missing_lists: dict[str, list[str]] = {}
+    general = TopicState(topic_key=DEFAULT_TOPIC_KEY, title=DEFAULT_TOPIC_KEY)
     for field in list_fields:
         raw_vals = synopsis.get(field)
         if not isinstance(raw_vals, (list, tuple)):
             continue
-        missing: list[str] = []
-        for raw in raw_vals:
-            text = _coerce_flat_entry(raw)
-            norm = _norm_item_key(text)
-            unprefixed_norm = _norm_item_key(_strip_topic_prefix(text))
-            if not norm:
-                continue
-            if norm in existing_items_by_field[field] or unprefixed_norm in existing_items_by_field[field]:
-                continue
-            if field == "active_assumptions" and (norm in existing_resolved or unprefixed_norm in existing_resolved):
-                continue
-            missing.append(text)
-            existing_items_by_field[field].add(norm)
-        if missing:
-            missing_lists[field] = missing
+        items = [text for raw in raw_vals if (text := _coerce_flat_entry(raw))]
+        if items:
+            capped, _ = _dedupe_newest_cap(items, limit=MAX_ITEMS_PER_TOPIC_LIST)
+            setattr(general, field, capped)
 
-    missing_decisions: list[TopicDecision] = []
     raw_decisions = synopsis.get("decisions")
     if isinstance(raw_decisions, (list, tuple)):
+        seen_dec: set[str] = set()
+        decisions: list[TopicDecision] = []
         for raw in raw_decisions:
             text = _coerce_flat_entry(raw)
             norm = _norm_item_key(text)
-            unprefixed_norm = _norm_item_key(_strip_topic_prefix(text))
-            if norm and norm not in existing_decisions and unprefixed_norm not in existing_decisions:
-                missing_decisions.append(
-                    TopicDecision(key="", value=text, evidence_confirmed=False)
-                )
-                existing_decisions.add(norm)
+            if norm and norm not in seen_dec:
+                seen_dec.add(norm)
+                decisions.append(TopicDecision(key="", value=text, evidence_confirmed=False))
+        general.decisions = decisions[-MAX_DECISIONS_PER_TOPIC:]
 
-    missing_artifacts: list[TopicArtifactRef] = []
     raw_artifacts = synopsis.get("artifacts")
     if isinstance(raw_artifacts, (list, tuple)):
+        seen_art: set[str] = set()
+        artifacts: list[TopicArtifactRef] = []
         for raw in raw_artifacts:
             text = _coerce_flat_entry(raw)
             if not text:
@@ -1822,59 +1828,28 @@ def seed_checkpoint_from_flat_synopsis(
                 path = path.strip()
             else:
                 art_type, path = "artifact", text
-            if path and path not in existing_artifacts:
-                missing_artifacts.append(
-                    TopicArtifactRef(artifact_type=art_type, storage_path=path)
-                )
-                existing_artifacts.add(path)
+            if path and path not in seen_art:
+                seen_art.add(path)
+                artifacts.append(TopicArtifactRef(artifact_type=art_type, storage_path=path))
+        general.artifacts = artifacts[-MAX_ITEMS_PER_TOPIC_LIST:]
 
     flat_current_state = _coerce_flat_entry(synopsis.get("current_state"))
     flat_next_step = _coerce_flat_entry(synopsis.get("next_step_intent"))
+    if flat_current_state:
+        general.current_state = _truncate(flat_current_state, 280)
+    if flat_next_step:
+        general.next_step_intent = _truncate(flat_next_step, 280)
+    if not has_flat_content and fallback_md:
+        md_lines = [
+            line.lstrip("- ").strip()
+            for line in fallback_md.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        if md_lines:
+            general.important_facts, _ = _dedupe_newest_cap(md_lines, limit=MAX_ITEMS_PER_TOPIC_LIST)
 
-    needs_general = bool(
-        missing_lists
-        or missing_decisions
-        or missing_artifacts
-        or (not had_topics and (flat_current_state or flat_next_step or fallback_md))
-    )
-    if not needs_general:
-        return checkpoint
-
-    general = checkpoint.topics.get(DEFAULT_TOPIC_KEY)
-    if general is None:
-        general = TopicState(topic_key=DEFAULT_TOPIC_KEY, title=DEFAULT_TOPIC_KEY)
-        checkpoint.topics[DEFAULT_TOPIC_KEY] = general
-        if not checkpoint.active_topic or checkpoint.active_topic not in checkpoint.topics:
-            checkpoint.active_topic = DEFAULT_TOPIC_KEY
-
-    for field, values in missing_lists.items():
-        current_vals = list(getattr(general, field, ()) or ())
-        merged, _ = _dedupe_newest_cap([*values, *current_vals], limit=MAX_ITEMS_PER_TOPIC_LIST)
-        setattr(general, field, merged)
-
-    if missing_decisions:
-        general.decisions = [*missing_decisions, *general.decisions][-MAX_DECISIONS_PER_TOPIC:]
-
-    if missing_artifacts:
-        general.artifacts = [*missing_artifacts, *general.artifacts][-MAX_ITEMS_PER_TOPIC_LIST:]
-
-    if not had_topics:
-        if flat_current_state and not general.current_state:
-            general.current_state = _truncate(flat_current_state, 280)
-        if flat_next_step and not general.next_step_intent:
-            general.next_step_intent = _truncate(flat_next_step, 280)
-        if not has_flat_content and fallback_md:
-            md_lines = [
-                line.lstrip("- ").strip()
-                for line in fallback_md.splitlines()
-                if line.strip() and not line.strip().startswith("#")
-            ]
-            if md_lines:
-                general.important_facts, _ = _dedupe_newest_cap(
-                    [*md_lines, *general.important_facts],
-                    limit=MAX_ITEMS_PER_TOPIC_LIST,
-                )
-
+    checkpoint.topics[DEFAULT_TOPIC_KEY] = general
+    checkpoint.active_topic = DEFAULT_TOPIC_KEY
     return checkpoint
 
 
