@@ -1005,3 +1005,34 @@ def test_readable_html_fragments_stay_inline_when_small_and_offload_when_large(t
         )
         is None
     )
+
+    # Explicit ingestion_trigger_tokens overrides the semantic floor on readable HTML fragments.
+    from custom_agents.tool_result_hygiene import resolve_ingestion_trigger_tokens
+
+    assert (
+        resolve_ingestion_trigger_tokens(
+            "html_document",
+            {"trigger_tokens": 500},
+            max_tokens_per_call=6250,
+            semantic=True,
+        )
+        == 6250
+    )
+    assert (
+        resolve_ingestion_trigger_tokens(
+            "html_document",
+            {"trigger_tokens": 500, "ingestion_trigger_tokens": 900},
+            max_tokens_per_call=6250,
+            semantic=True,
+        )
+        == 900
+    )
+    explicit_decision = classify_tool_result_text(
+        small_div_fragment,
+        filters={"html_document": {"ingestion_trigger_tokens": 900}},
+        estimate_tokens=lambda s: max(1, len(s) // 4),
+        max_tokens_per_call=6250,
+    )
+    assert explicit_decision is not None
+    assert explicit_decision.filter_name == "html_document"
+    assert explicit_decision.reason == "large HTML fragment detected"

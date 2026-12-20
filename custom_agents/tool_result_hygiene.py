@@ -243,20 +243,27 @@ def resolve_ingestion_trigger_tokens(
     filter_config: Mapping[str, Any],
     *,
     max_tokens_per_call: Optional[int],
+    semantic: Optional[bool] = None,
 ) -> int:
     """Resolve the token threshold for ingestion-time offloading of ``name``.
 
     Explicit ``ingestion_trigger_tokens`` always wins. Otherwise pure-noise
     categories use their low ``trigger_tokens`` eagerly, while semantic
     categories default to ``max(max_tokens_per_call or 6250, trigger_tokens)``
-    so normal tracebacks and source reads reach the model whole.
+    so normal tracebacks and source reads reach the model whole. Pass
+    ``semantic=True`` or ``semantic=False`` to override the category default
+    (for example, readable HTML fragments use the semantic floor even though
+    ``html_document`` is normally a noise filter).
     """
 
     explicit = positive_int(filter_config.get("ingestion_trigger_tokens"))
     if explicit is not None:
         return explicit
     base_trigger = positive_int(filter_config.get("trigger_tokens")) or 1
-    if name in SEMANTIC_HYGIENE_FILTERS:
+    use_semantic = (
+        name in SEMANTIC_HYGIENE_FILTERS if semantic is None else semantic
+    )
+    if use_semantic:
         semantic_floor = positive_int(max_tokens_per_call) or DEFAULT_SEMANTIC_INGESTION_TRIGGER_TOKENS
         return max(semantic_floor, base_trigger)
     return base_trigger
@@ -469,16 +476,12 @@ def _classify_readable_html_fragment(
     filter_config = merged_filter_config(filters, "html_document")
     if not filter_config.get("enabled", True):
         return None
-    explicit = positive_int(filter_config.get("ingestion_trigger_tokens"))
-    if explicit is not None:
-        threshold = explicit
-    else:
-        base_trigger = positive_int(filter_config.get("trigger_tokens")) or 1
-        semantic_floor = (
-            positive_int(max_tokens_per_call)
-            or DEFAULT_SEMANTIC_INGESTION_TRIGGER_TOKENS
-        )
-        threshold = max(semantic_floor, base_trigger)
+    threshold = resolve_ingestion_trigger_tokens(
+        "html_document",
+        filter_config,
+        max_tokens_per_call=max_tokens_per_call,
+        semantic=True,
+    )
     if token_count >= threshold:
         return HygieneDecision(
             filter_name="html_document",
