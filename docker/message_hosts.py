@@ -46,7 +46,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Optional
 
-from custom_agents.prompt_caching import ensure_prompt_cache_scope_key
+from ua_kernel.prompt_cache_scope_key import ensure_prompt_cache_scope_key
 from custom_messages.wire.kinds import CLOCK_SKEW_SECONDS
 from custom_transport.protocol1.bootstrap import BootstrapBundle, BootstrapError, read_bundle, write_bundle
 from custom_transport.protocol1.delivery_refs import ensure_delivery_ref_key

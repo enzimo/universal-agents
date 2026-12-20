@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import inspect
 import logging
+import pkgutil
 import stat
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -12,6 +17,10 @@ import warnings
 
 import pytest
 from strands.models.model import CacheConfig
+from strands.types.exceptions import (
+    ContextWindowOverflowException,
+    ModelThrottledException,
+)
 
 from custom_agents.conversation_compaction.base import ConversationCompactionConfig
 from custom_agents.conversation_compaction.llm_compactor import (
@@ -24,18 +33,20 @@ from custom_agents.conversation_summary import (
 from custom_agents.person_model_runtime import new_summary_agent
 from custom_agents.prompt_caching import (
     PromptCachingPolicy,
+    STRANDS_LEARNED_MODEL_ATTRIBUTES,
     build_cache_config,
     clear_missing_scope_key_warnings,
+    clear_prompt_cache_scope_key_cache,
     clear_rejected_extended_ttl_routes,
     clone_model_with_cache_config,
     clone_model_without_cache_config,
     compute_prompt_cache_key,
-    ensure_prompt_cache_scope_key,
+    is_cache_ttl_rejection_error,
     is_extended_ttl_rejected,
-    load_prompt_cache_scope_key,
     resolve_cache_ttl,
     resolve_upkeep_reasoning_effort,
     stream_with_ttl_fallback,
+    sync_learned_model_state,
 )
 from custom_agents.runtime_model_switch import probe_strands_model, probe_tool_capacity
 from custom_agents.strands_model_factory import (
@@ -45,6 +56,10 @@ from custom_agents.strands_model_factory import (
 from docker.message_hosts import prepare_message_host_trust
 from tests.model_key_support import env_model_keys
 from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.prompt_cache_scope_key import (
+    ensure_prompt_cache_scope_key,
+    load_prompt_cache_scope_key,
+)
 
 
 SAMPLE_TOOL_SPECS = [
@@ -75,9 +90,11 @@ TWO_BLOCK_MESSAGES = [
 def _reset_prompt_caching_globals() -> Any:
     clear_rejected_extended_ttl_routes()
     clear_missing_scope_key_warnings()
+    clear_prompt_cache_scope_key_cache()
     yield
     clear_rejected_extended_ttl_routes()
     clear_missing_scope_key_warnings()
+    clear_prompt_cache_scope_key_cache()
 
 
 def test_resolve_cache_ttl_auto_explicit_and_one_shot() -> None:
@@ -922,3 +939,316 @@ def test_universal_agent_configure_model_for_profile_bounds_mem_review_reasoning
         lead, profile, request_settings=request_settings
     )
     assert lead_model.config["params"]["reasoning"]["effort"] == "high"
+
+
+def test_upkeep_models_do_not_inherit_main_reasoning_effort_onto_different_models() -> None:
+    """Separate compaction/summary models do not receive the main model's reasoning effort."""
+
+    # Compactor: main openai/gpt-5 'high' with compaction model openai/gpt-4o-mini -> no reasoning param.
+    compactor_non_reasoning = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            default_model_provider="openai",
+            default_model_id="gpt-5",
+            compaction_model_provider="openai",
+            compaction_model_id="gpt-4o-mini",
+            reasoning_effort="high",
+            prompt_caching={"enabled": True, "upkeep_reasoning_effort": "low"},
+        )
+    )
+    assert compactor_non_reasoning._summarization_model is not None
+    non_reasoning_params = compactor_non_reasoning._summarization_model.config.get("params") or {}
+    assert "reasoning" not in non_reasoning_params
+    assert "reasoning_effort" not in non_reasoning_params
+
+    # Compactor: main openai/gpt-5 'high' with compaction model openai/gpt-5-mini -> capped to 'low'.
+    compactor_reasoning = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            default_model_provider="openai",
+            default_model_id="gpt-5",
+            compaction_model_provider="openai",
+            compaction_model_id="gpt-5-mini",
+            reasoning_effort="high",
+            prompt_caching={"enabled": True, "upkeep_reasoning_effort": "low"},
+        )
+    )
+    assert compactor_reasoning._summarization_model is not None
+    assert compactor_reasoning._summarization_model.config["params"]["reasoning"]["effort"] == "low"
+
+    # Turn summary: main openai/gpt-5 'high' with summary model openai/gpt-4o-mini -> no reasoning param.
+    summary_non_reasoning = LLMTurnSummaryGenerator(
+        ConversationSummaryConfig(
+            default_model_provider="openai",
+            default_model_id="gpt-5",
+            summary_model_provider="openai",
+            summary_model_id="gpt-4o-mini",
+            reasoning_effort="high",
+            prompt_caching={"enabled": True, "upkeep_reasoning_effort": "low"},
+        )
+    )
+    assert summary_non_reasoning._summarization_model is not None
+    summary_nr_params = summary_non_reasoning._summarization_model.config.get("params") or {}
+    assert "reasoning" not in summary_nr_params
+    assert "reasoning_effort" not in summary_nr_params
+
+    # Turn summary: main openai/gpt-5 'high' with summary model openai/gpt-5-mini -> capped to 'low'.
+    summary_reasoning = LLMTurnSummaryGenerator(
+        ConversationSummaryConfig(
+            default_model_provider="openai",
+            default_model_id="gpt-5",
+            summary_model_provider="openai",
+            summary_model_id="gpt-5-mini",
+            reasoning_effort="high",
+            prompt_caching={"enabled": True, "upkeep_reasoning_effort": "low"},
+        )
+    )
+    assert summary_reasoning._summarization_model is not None
+    assert summary_reasoning._summarization_model.config["params"]["reasoning"]["effort"] == "low"
+
+    # Turn summary: LiteLLM Claude summary model gets no reasoning_effort alongside temperature=0.0.
+    summary_litellm_claude = LLMTurnSummaryGenerator(
+        ConversationSummaryConfig(
+            default_model_provider="openai",
+            default_model_id="gpt-5",
+            summary_model_provider="litellm",
+            summary_model_id="anthropic/claude-haiku-4-5",
+            reasoning_effort="medium",
+            temperature=0.0,
+            prompt_caching={"enabled": True, "upkeep_reasoning_effort": "low"},
+        )
+    )
+    assert summary_litellm_claude._summarization_model is not None
+    claude_params = summary_litellm_claude._summarization_model.config.get("params") or {}
+    assert claude_params.get("temperature") == 0.0
+    assert "reasoning_effort" not in claude_params
+    assert "reasoning" not in claude_params
+
+
+def test_strands_models_learned_attributes_guard() -> None:
+    """Fail if a Strands upgrade adds a self._x assignment outside __init__ missing from sync list."""
+
+    import strands.models
+    from custom_agents import (
+        openai_reasoning_responses_model,
+        reasoning_litellm_model,
+    )
+
+    modules: list[Any] = [reasoning_litellm_model, openai_reasoning_responses_model]
+    for modinfo in pkgutil.walk_packages(
+        strands.models.__path__, strands.models.__name__ + "."
+    ):
+        try:
+            modules.append(__import__(modinfo.name, fromlist=["*"]))
+        except Exception:
+            continue
+
+    discovered: set[str] = set()
+    for mod in modules:
+        try:
+            source = inspect.getsource(mod)
+        except (OSError, TypeError):
+            continue
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ClassDef):
+                continue
+            for item in node.body:
+                if (
+                    isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and item.name != "__init__"
+                ):
+                    for sub in ast.walk(item):
+                        if isinstance(sub, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+                            targets = (
+                                sub.targets
+                                if isinstance(sub, ast.Assign)
+                                else [sub.target]
+                            )
+                            for target in targets:
+                                if (
+                                    isinstance(target, ast.Attribute)
+                                    and isinstance(target.value, ast.Name)
+                                    and target.value.id == "self"
+                                    and target.attr.startswith("_")
+                                ):
+                                    discovered.add(target.attr)
+
+    missing = discovered - set(STRANDS_LEARNED_MODEL_ATTRIBUTES)
+    assert not missing, (
+        "Add newly discovered Strands runtime-learned model attributes to "
+        f"STRANDS_LEARNED_MODEL_ATTRIBUTES: {sorted(missing)}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_sync_learned_model_state_preserves_bedrock_streaming_fallback() -> None:
+    """A Bedrock streaming-tool-use fallback learned on a scoped clone carries onto later clones."""
+
+    from botocore.exceptions import ClientError
+
+    shared_model = build_strands_model(
+        StrandsModelFactoryConfig(
+            provider="bedrock",
+            model_id="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        )
+    )
+    calls: list[str] = []
+
+    class FakeBedrockClient:
+        def converse_stream(self, **kwargs: Any) -> Any:
+            calls.append("converse_stream")
+            raise ClientError(
+                {
+                    "Error": {
+                        "Code": "ValidationException",
+                        "Message": "This model doesn't support tool use in streaming mode",
+                    }
+                },
+                "ConverseStream",
+            )
+
+        def converse(self, **kwargs: Any) -> dict[str, Any]:
+            calls.append("converse")
+            return {
+                "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 10, "outputTokens": 2, "totalTokens": 12},
+                "metrics": {"latencyMs": 1},
+            }
+
+    shared_model.client = FakeBedrockClient()
+    cache_cfg = CacheConfig(strategy="auto", ttl="5m")
+
+    # First scoped call discovers streaming tool use is unsupported and falls back to converse.
+    clone_1 = clone_model_with_cache_config(shared_model, cache_cfg)
+    try:
+        events_1 = [
+            ev
+            async for ev in clone_1.stream(
+                TWO_BLOCK_MESSAGES,
+                tool_specs=SAMPLE_TOOL_SPECS,
+                system_prompt="System.",
+            )
+        ]
+    finally:
+        sync_learned_model_state(clone_1, shared_model)
+
+    assert events_1
+    assert calls == ["converse_stream", "converse"]
+    assert shared_model.config.get("cache_config") is None
+
+    # Second scoped call on a fresh clone skips converse_stream and calls converse directly.
+    clone_2 = clone_model_with_cache_config(shared_model, cache_cfg)
+    try:
+        events_2 = [
+            ev
+            async for ev in clone_2.stream(
+                TWO_BLOCK_MESSAGES,
+                tool_specs=SAMPLE_TOOL_SPECS,
+                system_prompt="System.",
+            )
+        ]
+    finally:
+        sync_learned_model_state(clone_2, shared_model)
+
+    assert events_2
+    assert calls == ["converse_stream", "converse", "converse"]
+
+
+def test_docker_message_hosts_import_does_not_load_strands() -> None:
+    """Importing the launcher's message-host helper does not pull in strands, boto3, or the model factory."""
+
+    probe = (
+        "import sys, docker.message_hosts; "
+        "loaded = [m for m in ('strands', 'boto3', 'custom_agents.strands_model_factory') if m in sys.modules]; "
+        "assert not loaded, f'Unexpected heavy imports: {loaded}'"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+
+
+def test_scope_key_load_caches_existing_key_and_rechecks_while_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Existing scope keys are read once per process; missing keys re-check until created."""
+
+    layout = InstanceLayout(tmp_path / "cached-key-inst")
+    key_path = layout.trust_prompt_cache_scope_key_path
+    real_read_text = Path.read_text
+    read_count = 0
+
+    def counting_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        nonlocal read_count
+        if self == key_path:
+            read_count += 1
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+
+    # While missing, compute_prompt_cache_key falls back and keeps re-checking on each call.
+    fallback_1 = compute_prompt_cache_key(
+        team_id="team_alpha",
+        verified_person_id="person-1",
+        agent_type="TeamArchitect",
+        model_id="gpt-5",
+        layout=layout,
+    )
+    assert read_count == 1
+    fallback_2 = compute_prompt_cache_key(
+        team_id="team_alpha",
+        verified_person_id="person-1",
+        agent_type="TeamArchitect",
+        model_id="gpt-5",
+        layout=layout,
+    )
+    assert fallback_1 == fallback_2
+    assert read_count == 2
+
+    # Once created, the next compute reads disk once and subsequent calls reuse the cached bytes.
+    assert ensure_prompt_cache_scope_key(layout) is True
+    first = compute_prompt_cache_key(
+        team_id="team_alpha",
+        verified_person_id="person-1",
+        agent_type="TeamArchitect",
+        model_id="gpt-5",
+        layout=layout,
+    )
+    second = compute_prompt_cache_key(
+        team_id="team_alpha",
+        verified_person_id="person-1",
+        agent_type="TeamArchitect",
+        model_id="gpt-5",
+        layout=layout,
+    )
+    assert first == second
+    assert first != fallback_1
+    assert read_count == 3
+
+
+def test_ttl_rejection_error_excludes_throttles_overflows_and_unrelated_substrings() -> None:
+    """Throttle/overflow exceptions and words merely containing 'ttl' are never treated as TTL rejections."""
+
+    class Fake400(Exception):
+        status_code = 400
+
+    assert not is_cache_ttl_rejection_error(
+        ModelThrottledException("Request throttled: unexpected burst, please retry")
+    )
+    assert not is_cache_ttl_rejection_error(
+        ContextWindowOverflowException("Context window ttl validation error: invalid input")
+    )
+    assert not is_cache_ttl_rejection_error(
+        Fake400("Bad request: title field is a little too long and not allowed")
+    )
+    assert is_cache_ttl_rejection_error(
+        Fake400("ValidationException: cache_control.ttl '1h' is not supported")
+    )
+    assert is_cache_ttl_rejection_error(
+        Fake400("ValidationException: invalid cachePoint ttl")
+    )

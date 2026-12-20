@@ -63,9 +63,10 @@ pools. Plan execution and recovery stay shown.
   the most words of its search first. Asking to load a group that is always
   shown, such as memory, answers that its functions are already in the list.
   Loading never gives access.
-- A loaded group leaves the list after 8 model calls without use and when the
-  task ends; TeamLead loads it again when it needs it. Objective work sessions
-  always have the objectives tools.
+- A loaded group stays in the list for the active task (unless unloaded least
+  recently used to fit the model's tool cap) and leaves when the task ends;
+  TeamLead loads it again on another task when it needs it. Objective work
+  sessions always have the objectives tools.
 - An agent type whose definition names a group in `default_tools` sees it
   while it has access. Defaults do not grant permission.
 - Workers may also load tools TeamLead can automatically hand on for their

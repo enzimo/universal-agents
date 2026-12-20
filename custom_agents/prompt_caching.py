@@ -16,13 +16,16 @@ import hashlib
 import hmac
 import json
 import logging
-import os
 from pathlib import Path
-import secrets
+import re
 import threading
 from typing import Any, AsyncGenerator, Callable, Literal, Mapping, Optional, Sequence
 
 from strands.models.model import CacheConfig
+from strands.types.exceptions import (
+    ContextWindowOverflowException,
+    ModelThrottledException,
+)
 
 from custom_agents.model_keys import rebind_model_keys
 from custom_agents.model_stream_watchdog import (
@@ -44,12 +47,25 @@ from ua_kernel.model_request_options import (
     normalize_litellm_api_mode,
     normalize_model_provider,
 )
+from ua_kernel.prompt_cache_scope_key import load_prompt_cache_scope_key
 from ua_kernel.provider_errors import iter_exception_chain
 
 logger = logging.getLogger(__name__)
 
 PROMPT_CACHE_SCOPE_DOMAIN = b"universal-agents/prompt-cache-scope/v1\n"
-_SCOPE_KEY_FILE_VERSION = 1
+_TTL_TOKEN_RE = re.compile(
+    r"\bttl\b|cache_control\.ttl|cachepoint\.ttl|cache_point\.ttl",
+    re.IGNORECASE,
+)
+
+# Instance attributes that Strands models assign on ``self`` after a rejected request
+# so later calls skip the unsupported provider feature. Scoped per-call shallow clones
+# copy these back to the shared model after each call finishes or fails.
+STRANDS_LEARNED_MODEL_ATTRIBUTES: tuple[str, ...] = (
+    "_streaming_tool_use_unsupported_model_id",
+    "_tool_result_turn_separation_model_id",
+    "_rejected_reasoning_model_id",
+)
 
 UPKEEP_AGENT_TYPES = frozenset({MEM_REVIEW_AGENT_TYPE})
 _EFFORT_RANK: dict[str, int] = {
@@ -78,6 +94,9 @@ _REJECTED_EXTENDED_TTL_ROUTES: set[tuple[str, str]] = set()
 
 _MISSING_SCOPE_KEY_LOCK = threading.Lock()
 _WARNED_MISSING_SCOPE_KEYS: set[str] = set()
+
+_SCOPE_KEY_CACHE_LOCK = threading.Lock()
+_SCOPE_KEY_CACHE: dict[str, bytes] = {}
 
 
 @dataclass(frozen=True)
@@ -136,11 +155,26 @@ def resolve_upkeep_reasoning_effort(
     *,
     provider: str | None = None,
     model_id: str | None = None,
+    default_provider: str | None = None,
+    default_model_id: str | None = None,
 ) -> Optional[str]:
-    """Return bounded reasoning effort for background upkeep calls when applicable."""
+    """Return bounded reasoning effort for background upkeep calls when applicable.
+
+    When ``default_provider`` / ``default_model_id`` are supplied and the upkeep
+    call targets a different model than the agent's main model, the main model's
+    ``configured_effort`` is not inherited; only models known to accept default
+    reasoning effort receive the upkeep cap.
+    """
 
     resolved_policy = prompt_caching_policy_from_mapping(policy)
-    normalized_configured = str(configured_effort or "").strip().lower() or None
+    effective_configured = configured_effort
+    if (
+        (default_provider is not None or default_model_id is not None)
+        and _normalized_route_key(provider, model_id)
+        != _normalized_route_key(default_provider, default_model_id)
+    ):
+        effective_configured = None
+    normalized_configured = str(effective_configured or "").strip().lower() or None
     cap = resolved_policy.upkeep_reasoning_effort
     if cap == "off":
         return normalized_configured
@@ -326,54 +360,6 @@ def build_cache_config(
     return CacheConfig(cache_key=cache_key)
 
 
-def ensure_prompt_cache_scope_key(layout: InstanceLayout) -> bool:
-    """Create the instance's prompt-cache scope HMAC key (0600) if missing.
-
-    Returns ``True`` when this call created the file and ``False`` when it
-    already existed. Never touches ``trust_delivery_ref_key_path``.
-    """
-
-    path = layout.trust_prompt_cache_scope_key_path
-    if path.exists():
-        return False
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    payload = (
-        json.dumps(
-            {"version": _SCOPE_KEY_FILE_VERSION, "key": secrets.token_urlsafe(32)},
-            sort_keys=True,
-        ).encode("utf-8")
-        + b"\n"
-    )
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        return False
-    try:
-        os.write(fd, payload)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    return True
-
-
-def load_prompt_cache_scope_key(layout: InstanceLayout | None) -> Optional[bytes]:
-    """Read the instance's prompt-cache scope key from disk, or ``None`` if absent/unreadable."""
-
-    if layout is None:
-        return None
-    path = layout.trust_prompt_cache_scope_key_path
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(raw, dict):
-        return None
-    key_text = raw.get("key")
-    if not isinstance(key_text, str) or not key_text.strip():
-        return None
-    return key_text.encode("utf-8")
-
-
 def _warn_missing_scope_key_once(path: Path | None) -> None:
     marker = str(path) if path is not None else "<no-layout>"
     with _MISSING_SCOPE_KEY_LOCK:
@@ -392,6 +378,30 @@ def clear_missing_scope_key_warnings() -> None:
 
     with _MISSING_SCOPE_KEY_LOCK:
         _WARNED_MISSING_SCOPE_KEYS.clear()
+
+
+def _load_cached_prompt_cache_scope_key(layout: InstanceLayout | None) -> Optional[bytes]:
+    """Return the instance scope key, caching valid reads per path and re-checking while missing."""
+
+    if layout is None:
+        return None
+    cache_key = str(layout.trust_prompt_cache_scope_key_path)
+    with _SCOPE_KEY_CACHE_LOCK:
+        cached = _SCOPE_KEY_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    loaded = load_prompt_cache_scope_key(layout)
+    if loaded is not None:
+        with _SCOPE_KEY_CACHE_LOCK:
+            _SCOPE_KEY_CACHE[cache_key] = loaded
+    return loaded
+
+
+def clear_prompt_cache_scope_key_cache() -> None:
+    """Clear per-process cached scope keys (for tests)."""
+
+    with _SCOPE_KEY_CACHE_LOCK:
+        _SCOPE_KEY_CACHE.clear()
 
 
 def _canonical_tool_specs(tool_specs: Sequence[Mapping[str, Any]] | None) -> list[dict[str, Any]]:
@@ -425,7 +435,11 @@ def compute_prompt_cache_key(
     identifier.
     """
 
-    key = scope_secret if scope_secret is not None else load_prompt_cache_scope_key(layout)
+    key = (
+        scope_secret
+        if scope_secret is not None
+        else _load_cached_prompt_cache_scope_key(layout)
+    )
     normalized_team = str(team_id or "").strip()
     normalized_agent_type = str(agent_type or "").strip()
     normalized_person = str(verified_person_id or "").strip() or None
@@ -502,10 +516,29 @@ def clone_model_without_cache_config(model: Any) -> Any:
     return model
 
 
+def sync_learned_model_state(source: Any, target: Any) -> None:
+    """Copy provider-fallback attributes learned during a scoped call back to the shared model."""
+
+    if source is None or target is None or source is target:
+        return
+    for attr in STRANDS_LEARNED_MODEL_ATTRIBUTES:
+        if hasattr(source, attr):
+            value = getattr(source, attr)
+            if value is not None and getattr(target, attr, None) != value:
+                setattr(target, attr, value)
+
+
 def is_cache_ttl_rejection_error(exc: BaseException) -> bool:
     """Return whether ``exc`` looks like a provider rejecting an unsupported cache TTL."""
 
-    for item in iter_exception_chain(exc):
+    chain = list(iter_exception_chain(exc))
+    if any(
+        isinstance(item, (ModelThrottledException, ContextWindowOverflowException))
+        for item in chain
+    ):
+        return False
+
+    for item in chain:
         status = getattr(item, "status_code", None)
         response = getattr(item, "response", None)
         if status is None and isinstance(response, Mapping):
@@ -515,7 +548,7 @@ def is_cache_ttl_rejection_error(exc: BaseException) -> bool:
         if status is not None and int(status) not in (400, 422):
             continue
         text = f"{type(item).__name__}: {item}".lower()
-        mentions_ttl = "ttl" in text
+        mentions_ttl = bool(_TTL_TOKEN_RE.search(text))
         mentions_cache = (
             "cache_control" in text
             or "cachepoint" in text
@@ -599,22 +632,23 @@ async def stream_with_ttl_fallback(
 __all__ = [
     "PROMPT_CACHE_SCOPE_DOMAIN",
     "PromptCachingPolicy",
+    "STRANDS_LEARNED_MODEL_ATTRIBUTES",
     "UPKEEP_AGENT_TYPES",
     "build_cache_config",
     "clear_missing_scope_key_warnings",
+    "clear_prompt_cache_scope_key_cache",
     "clear_rejected_extended_ttl_routes",
     "clone_model_with_cache_config",
     "clone_model_without_cache_config",
     "compute_prompt_cache_key",
-    "ensure_prompt_cache_scope_key",
     "fallback_cache_config_for_rejected_ttl",
     "is_cache_ttl_rejection_error",
     "is_extended_ttl_rejected",
     "is_upkeep_agent_type",
-    "load_prompt_cache_scope_key",
     "prompt_caching_policy_from_mapping",
     "record_extended_ttl_rejected",
     "resolve_cache_ttl",
     "resolve_upkeep_reasoning_effort",
     "stream_with_ttl_fallback",
+    "sync_learned_model_state",
 ]

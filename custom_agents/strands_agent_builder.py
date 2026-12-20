@@ -112,6 +112,8 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
     agent_signature = inspect.signature(agent_class)
     retry_strategy_config = model_failover_runtime.retry_strategy_config(agent)
     agent_kwargs: Dict[str, Any] = {}
+    if "sort_tools" in agent_signature.parameters:
+        agent_kwargs["sort_tools"] = True
     if (
         retry_strategy_config is not None
         and "retry_strategy" in agent_signature.parameters

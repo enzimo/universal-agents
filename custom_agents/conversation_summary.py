@@ -281,6 +281,8 @@ class LLMTurnSummaryGenerator:
             self.config.reasoning_effort,
             provider=provider,
             model_id=model_id,
+            default_provider=self.config.default_model_provider,
+            default_model_id=self.config.default_model_id,
         )
         return build_strands_model(
             StrandsModelFactoryConfig(

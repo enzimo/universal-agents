@@ -485,3 +485,78 @@ def test_tool_index_hook_preserves_real_skills_menu_on_first_call_and_index_chan
     assert seen_prompts[2].count("Your other tools:") == 1
     assert "- calculator(" in seen_prompts[2] and "- knowledge_search(" not in seen_prompts[2]
     assert "Your other tools:" not in seen_prompts[3]
+
+
+def test_tool_index_hook_does_not_mutate_system_prompt_mid_turn_and_updates_next_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Mid-turn holding changes are deferred so system_prompt stays byte-identical within one invocation."""
+
+    from strands import Agent, tool
+
+    from custom_agents.strands_parts import StrandsParts
+    from custom_agents.tool_loading import LoadedTools
+    from tests.test_call_tool import ScriptedStepsModel
+
+    seen_prompts: list[str] = []
+
+    class RecordingModel(ScriptedStepsModel):
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            seen_prompts.append(str(system_prompt or ""))
+            async for event in super().stream(
+                messages, tool_specs=tool_specs, system_prompt=system_prompt, **kwargs
+            ):
+                yield event
+
+    monkeypatch.setattr(
+        "custom_agents.access_runtime.runtime_access",
+        lambda _a: SimpleNamespace(catalog=CATALOG),
+    )
+    sync = SimpleNamespace(held_functions=frozenset({"knowledge_search"}))
+    parts = StrandsParts(agent=None, loaded=LoadedTools(), sync=sync)
+    runtime_agent = SimpleNamespace(
+        id="agent-mid-turn",
+        named_agent_type="",
+        default_tools=(),
+        tools=(),
+        tool_filter={"tool_presentation": TOOL_PRESENTATION_INDEX},
+    )
+
+    @tool
+    def grant_extra_tool() -> str:
+        """Simulate a mid-turn access approval changing held functions."""
+        sync.held_functions = frozenset({"knowledge_search", "calculator"})
+        return "approved: calculator is now available"
+
+    model = RecordingModel(
+        [
+            [("tu-1", "grant_extra_tool", {})],
+        ]
+    )
+    strands_agent = Agent(
+        system_prompt="BASE PROMPT",
+        tools=[grant_extra_tool],
+        model=model,
+        callback_handler=None,
+        hooks=[ToolIndexHook(runtime_agent, parts)],
+    )
+
+    caplog.set_level(logging.INFO)
+    # Turn 1 has 2 model calls: call 1 triggers grant_extra_tool (changing held_functions),
+    # call 2 finishes the turn with the exact same byte-identical system_prompt.
+    strands_agent("first turn")
+    assert len(seen_prompts) == 2
+    assert seen_prompts[0] == seen_prompts[1]
+    assert "- knowledge_search(" in seen_prompts[0]
+    assert "- calculator(" not in seen_prompts[0]
+    assert any(
+        "event=tool_index_mid_turn_update_deferred" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    # Turn 2 picks up the new held tool in the system prompt at the start of the next invocation.
+    strands_agent("second turn")
+    assert len(seen_prompts) == 3
+    assert "- knowledge_search(" in seen_prompts[2]
+    assert "- calculator(" in seen_prompts[2]

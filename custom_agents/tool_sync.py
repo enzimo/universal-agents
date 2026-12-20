@@ -37,7 +37,7 @@ agent's next model call. No MCP server is loaded at startup in either mode.
 In both modes the groups the catalog loads on request (``on_request``) are
 left out until the agent loads them for its task with ``use_tools``
 (``custom_agents.tool_loading``): both hooks count the model call first,
-which unloads groups idle too long or loaded for another task, and then show
+which drops groups loaded for another task, and then show
 only the groups loaded now. A request carries at most the model's tool cap,
 which ``tool_loading.ToolLimitHook`` checks after these hooks.
 
@@ -122,16 +122,15 @@ def startup_tools(agent: Any, tools: list[Any]) -> list[Any]:
 
 
 def _begin_model_call(agent: Any, loaded: LoadedTools) -> None:
-    """Count the model call for loaded groups: those idle too long or loaded for another task leave."""
+    """Count the model call for loaded groups and drop any loaded for another task."""
 
-    dropped, idle = loaded.begin_model_call(work_key(agent))
-    if dropped or idle:
+    dropped = loaded.begin_model_call(work_key(agent))
+    if dropped:
         logger.info(
             "Loaded tool groups left the agent's tool list. event=tool_groups_unloaded agent_id=%s "
-            "task_changed=%s idle=%s",
+            "task_changed=%s",
             getattr(agent, "id", None),
             ",".join(dropped),
-            ",".join(idle),
         )
 
 
