@@ -37,7 +37,6 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_INNER_LOOP_CONTEXT_CONFIG: Dict[str, Any] = {
     "enabled": True,
-    "workload_profile": "chat",
     "max_total_tokens": 225000,
     "warning_ratio": 0.75,
     "aggressive_ratio": 0.90,
@@ -103,6 +102,7 @@ class FilteredToolResultConversationManager(ConversationManager):
     _WARNING_KEY = "filtered_tool_result_context_warning_level"
     _PROJECTED_PRESSURE_WARNING_KEY = "filtered_tool_result_projected_pressure_warning"
     _PROJECTED_ACCOUNTING_KEY = "filtered_tool_result_projected_accounting"
+    _ESTIMATED_ARTIFACT_REPLACEMENT_TOKENS = 180
 
     def __init__(
         self,
@@ -111,6 +111,7 @@ class FilteredToolResultConversationManager(ConversationManager):
         storage: WorkspaceArtifactStorageHandle,
         logger_: Optional[logging.Logger] = None,
         model: Any = None,
+        workload_profile: str = "chat",
     ) -> None:
         super().__init__()
         self.config = merge_inner_loop_context_config(config)
@@ -122,6 +123,7 @@ class FilteredToolResultConversationManager(ConversationManager):
         self.storage = storage
         self.logger = logger_ or logger
         self.model = model
+        self.workload_profile = str(workload_profile or "chat").strip().lower() or "chat"
         self._seen_tool_result_ids: set[str] = set()
         self._pending_tool_result_ids: set[str] = set()
         self._pending_model_call_event: BeforeModelCallEvent | None = None
@@ -393,8 +395,7 @@ class FilteredToolResultConversationManager(ConversationManager):
 
     def _coding_clarity_thresholds(self, agent: Any) -> Optional[tuple[str, int, int, int, Optional[int]]]:
         """Return ``(tier, trigger_tokens, target_tokens, min_batch_reduction, window_limit)`` when active."""
-        workload = str(self.config.get("workload_profile") or "chat").strip().lower()
-        if workload != "coding":
+        if self.workload_profile != "coding":
             return None
         cfg = self._coding_clarity_config()
         if not bool(cfg.get("enabled", True)):
@@ -452,7 +453,12 @@ class FilteredToolResultConversationManager(ConversationManager):
             require_seen=True,
         )
         effective_min_batch = min(min_batch_reduction, max(1, (trigger_tokens - target_tokens) // 4))
-        reclaimable_estimate = sum(max(0, self.estimate_tokens(block.text) - 80) for block in eligible)
+        replacement_cost = self._ESTIMATED_ARTIFACT_REPLACEMENT_TOKENS
+        reclaimable_estimate = sum(
+            savings
+            for block in eligible
+            if (savings := self.estimate_tokens(block.text) - replacement_cost) >= replacement_cost
+        )
         if reclaimable_estimate < effective_min_batch:
             return 0
 

@@ -31,7 +31,11 @@ from typing import Any, Optional
 
 from custom_agents.context_engine.layer2_snapshot import neutralize_context_delta_tags
 from custom_agents.token_estimation import estimate_tokens
-from custom_agents.turn_work_notes import TURN_WORK_EVENT
+from custom_agents.turn_work_notes import (
+    TURN_WORK_EVENT,
+    VERIFICATION_TOOLS as _VERIFICATION_TOOLS,
+    is_verification_command,
+)
 from custom_agents.verified_sender import render_fenced_message_content, sanitize_single_line_metadata
 from ua_kernel.instance_layout import WorkspaceScope
 
@@ -45,13 +49,7 @@ MAX_PACKED_REFS_BYTES = 256 * 1024
 MAX_HEAD_BYTES = 4096
 MAX_VERIFICATION_ITEMS = 2
 
-_VERIFICATION_TOOLS = frozenset({"shell", "python_env"})
 _FILE_MUTATION_TOOLS = frozenset({"file_write", "file_move", "python_env"})
-_VERIFICATION_COMMAND_RE = re.compile(
-    r"\b(pytest|ruff|mypy|pyright|flake8|unittest|vitest|jest|eslint|"
-    r"npm\s+test|pnpm\s+test|yarn\s+test|cargo\s+test|go\s+test|make\s+test)\b",
-    re.IGNORECASE,
-)
 _PATH_FIELD_RE = re.compile(
     r"""["'](?:path|file_path|destination|dest|target_path)["']\s*:\s*["']([^"'\n]{1,240})["']"""
 )
@@ -76,6 +74,8 @@ class CodingWorkspaceState:
     repo_rel_path: Optional[str] = None
     task_changed_files: tuple[str, ...] = ()
     task_changed_overflow: int = 0
+    python_env_changed_files: tuple[str, ...] = ()
+    python_env_changed_overflow: int = 0
     index_modified_files: tuple[str, ...] = ()
     index_modified_overflow: int = 0
     index_entries_scanned: int = 0
@@ -89,6 +89,7 @@ class CodingWorkspaceState:
             self.branch
             or self.head_sha
             or self.task_changed_files
+            or self.python_env_changed_files
             or self.index_modified_files
             or (self.index_entries_total > self.index_entries_scanned)
             or self.verifications
@@ -471,6 +472,8 @@ def _record_call_into_summary(
     scope: WorkspaceScope,
     changed_ordered: list[str],
     changed_seen: set[str],
+    py_env_ordered: list[str],
+    py_env_seen: set[str],
     verifications: list[VerificationSummary],
     candidate_dirs: list[str],
 ) -> None:
@@ -479,17 +482,38 @@ def _record_call_into_summary(
     status = str(call.get("status") or "unknown").strip()
     result_preview = sanitize_single_line_metadata(str(call.get("result_preview") or ""), max_chars=140)
 
-    for wd in call.get("work_dirs") or ():
-        if isinstance(wd, str) and wd.strip():
-            candidate_dirs.append(wd.strip())
+    if tool_name != "python_env":
+        for wd in call.get("work_dirs") or ():
+            if isinstance(wd, str) and wd.strip():
+                candidate_dirs.append(wd.strip())
 
     if tool_name in _FILE_MUTATION_TOOLS and status != "error":
-        py_action = str(call.get("action") or "").strip().lower()
-        is_py_non_mutating = tool_name == "python_env" and (
-            (py_action and py_action not in {"write_file", "delete"})
-            or (not py_action and not any(tok in input_preview for tok in ("write_file", "delete")))
-        )
-        if not is_py_non_mutating:
+        if tool_name == "python_env":
+            py_action = str(call.get("action") or "").strip().lower()
+            is_py_write = (
+                py_action == "write_file"
+                or (not py_action and "write_file" in input_preview)
+            )
+            if is_py_write:
+                env_name = str(call.get("env_name") or "").strip()
+                safe_env = (
+                    env_name
+                    if env_name and "/" not in env_name and "\\" not in env_name and ".." not in env_name
+                    else ""
+                )
+                for raw_path in _extract_call_paths(call):
+                    cleaned = str(raw_path or "").strip()
+                    if not cleaned or ".." in Path(cleaned).parts:
+                        continue
+                    if safe_env and not Path(cleaned).is_absolute():
+                        prefixed = f"python_envs/{safe_env}/{cleaned.lstrip('/')}"
+                        if prefixed not in changed_seen:
+                            changed_seen.add(prefixed)
+                            changed_ordered.append(prefixed)
+                    elif cleaned not in py_env_seen:
+                        py_env_seen.add(cleaned)
+                        py_env_ordered.append(cleaned)
+        else:
             for raw_path in _extract_call_paths(call):
                 norm = _normalize_task_file_path(raw_path, scope=scope)
                 if norm:
@@ -500,7 +524,7 @@ def _record_call_into_summary(
 
     if tool_name in _VERIFICATION_TOOLS:
         for cmd in _extract_commands_from_call(call):
-            if cmd and _VERIFICATION_COMMAND_RE.search(cmd):
+            if is_verification_command(cmd):
                 verifications.append(
                     VerificationSummary(
                         tool=tool_name,
@@ -515,11 +539,13 @@ def _extract_task_changes_and_verifications(
     task: Any,
     *,
     scope: WorkspaceScope,
-) -> tuple[tuple[str, ...], int, tuple[VerificationSummary, ...], tuple[str, ...]]:
+) -> tuple[tuple[str, ...], int, tuple[str, ...], int, tuple[VerificationSummary, ...], tuple[str, ...]]:
     """Extract deterministic changed files, recent verifications, and candidate repo hints from task history."""
     history = getattr(task, "execution_history", None) or ()
     changed_ordered: list[str] = []
     changed_seen: set[str] = set()
+    py_env_ordered: list[str] = []
+    py_env_seen: set[str] = set()
     verifications: list[VerificationSummary] = []
     candidate_dirs: list[str] = []
 
@@ -535,6 +561,8 @@ def _extract_task_changes_and_verifications(
                         scope=scope,
                         changed_ordered=changed_ordered,
                         changed_seen=changed_seen,
+                        py_env_ordered=py_env_ordered,
+                        py_env_seen=py_env_seen,
                         verifications=verifications,
                         candidate_dirs=candidate_dirs,
                     )
@@ -542,10 +570,17 @@ def _extract_task_changes_and_verifications(
                 if isinstance(raw_path, str) and raw_path.strip():
                     norm = _normalize_task_file_path(raw_path, scope=scope)
                     if norm:
-                        candidate_dirs.append(raw_path)
+                        if not norm.startswith("python_envs/"):
+                            candidate_dirs.append(raw_path)
                         if norm not in changed_seen:
                             changed_seen.add(norm)
                             changed_ordered.append(norm)
+            for raw_py_path in details.get("trailing_python_env_paths") or ():
+                if isinstance(raw_py_path, str) and raw_py_path.strip():
+                    cleaned = raw_py_path.strip()
+                    if ".." not in Path(cleaned).parts and cleaned not in py_env_seen:
+                        py_env_seen.add(cleaned)
+                        py_env_ordered.append(cleaned)
             for wd in details.get("trailing_work_dirs") or ():
                 if isinstance(wd, str) and wd.strip():
                     candidate_dirs.append(wd.strip())
@@ -556,6 +591,8 @@ def _extract_task_changes_and_verifications(
                         scope=scope,
                         changed_ordered=changed_ordered,
                         changed_seen=changed_seen,
+                        py_env_ordered=py_env_ordered,
+                        py_env_seen=py_env_seen,
                         verifications=verifications,
                         candidate_dirs=candidate_dirs,
                     )
@@ -591,8 +628,10 @@ def _extract_task_changes_and_verifications(
 
     kept_changed = tuple(changed_ordered[-MAX_CHANGED_FILES:])
     overflow = max(0, len(changed_ordered) - len(kept_changed))
+    kept_py_env = tuple(py_env_ordered[-MAX_CHANGED_FILES:])
+    py_env_overflow = max(0, len(py_env_ordered) - len(kept_py_env))
     recent_verifications = tuple(verifications[-MAX_VERIFICATION_ITEMS:])
-    return kept_changed, overflow, recent_verifications, tuple(candidate_dirs)
+    return kept_changed, overflow, kept_py_env, py_env_overflow, recent_verifications, tuple(candidate_dirs)
 
 
 def _discover_repo_root(
@@ -652,10 +691,19 @@ def build_coding_workspace_state(
 
     task_changed: tuple[str, ...] = ()
     task_overflow = 0
+    py_env_changed: tuple[str, ...] = ()
+    py_env_overflow = 0
     verifications: tuple[VerificationSummary, ...] = ()
     candidate_hints: tuple[str, ...] = ()
     if task is not None:
-        task_changed, task_overflow, verifications, candidate_hints = _extract_task_changes_and_verifications(
+        (
+            task_changed,
+            task_overflow,
+            py_env_changed,
+            py_env_overflow,
+            verifications,
+            candidate_hints,
+        ) = _extract_task_changes_and_verifications(
             task,
             scope=scope,
         )
@@ -691,6 +739,8 @@ def build_coding_workspace_state(
         repo_rel_path=repo_rel_path,
         task_changed_files=task_changed,
         task_changed_overflow=task_overflow,
+        python_env_changed_files=py_env_changed,
+        python_env_changed_overflow=py_env_overflow,
         index_modified_files=index_modified,
         index_modified_overflow=index_overflow,
         index_entries_scanned=index_scanned,
@@ -745,9 +795,21 @@ def render_coding_workspace_brief(
         )
         _try_add([f"Task edited files: {rendered_files}{suffix}"])
 
+    if state.python_env_changed_files:
+        suffix = f" (+{state.python_env_changed_overflow} more)" if state.python_env_changed_overflow else ""
+        rendered_py = ", ".join(
+            sanitize_single_line_metadata(path, max_chars=80) for path in state.python_env_changed_files
+        )
+        _try_add([f"Python env files (request default env): {rendered_py}{suffix}"])
+
     partial_index_note = (
         f" (index checked for {state.index_entries_scanned} of {state.index_entries_total} files)"
         if state.index_entries_total > state.index_entries_scanned > 0
+        else ""
+    )
+    index_scope_label = (
+        f" (in {sanitize_single_line_metadata(state.repo_rel_path, max_chars=60)})"
+        if state.repo_rel_path
         else ""
     )
     if state.index_modified_files:
@@ -755,9 +817,9 @@ def render_coding_workspace_brief(
         rendered_idx = ", ".join(
             sanitize_single_line_metadata(path, max_chars=80) for path in state.index_modified_files
         )
-        _try_add([f"Modified since last index: {rendered_idx}{suffix}{partial_index_note}"])
+        _try_add([f"Modified since last index{index_scope_label}: {rendered_idx}{suffix}{partial_index_note}"])
     elif partial_index_note:
-        _try_add([f"Modified since last index: none detected{partial_index_note}"])
+        _try_add([f"Modified since last index{index_scope_label}: none detected{partial_index_note}"])
 
     if state.verifications:
         ver_lines: list[str] = []

@@ -1279,13 +1279,12 @@ class DefaultContextEngine:
 
         if not self.inner_loop_context.get("enabled", True):
             return None
-        effective_config = dict(self.inner_loop_context)
-        effective_config["workload_profile"] = self.workload_profile
         return FILTERED_TOOL_RESULT_CONTEXT_PORT.require().create_filtered_tool_result_manager(
-            config=effective_config,
+            config=self.inner_loop_context,
             storage=storage,
             logger_=self.logger,
             model=self.model,
+            workload_profile=self.workload_profile,
         )
 
     def _post_history_reserves(self) -> tuple[int, int]:

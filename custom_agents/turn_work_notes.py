@@ -40,6 +40,7 @@ already saw these inputs in the turn that made them.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Iterable, Mapping, Optional
 
 from custom_agents.structured_llm_messages import is_worker_result_escalation
@@ -66,6 +67,27 @@ MAX_NOTES_SHOWN = 6
 # pinned (never dropped for context room), so it needs its own bound: six full
 # notes could reach about 54,000 characters.
 MAX_SECTION_CHARS = 12_000
+
+VERIFICATION_TOOLS = frozenset({"shell", "python_env"})
+VERIFICATION_COMMAND_RE = re.compile(
+    r"\b(pytest|ruff|mypy|pyright|flake8|unittest|vitest|jest|eslint|"
+    r"npm\s+test|pnpm\s+test|yarn\s+test|cargo\s+test|go\s+test|make\s+test)\b",
+    re.IGNORECASE,
+)
+
+
+def is_verification_command(command: str) -> bool:
+    """Whether ``command`` looks like a test, lint, or typecheck verification invocation."""
+    return bool(command and VERIFICATION_COMMAND_RE.search(command))
+
+
+def _call_is_verification(call: Mapping[str, Any]) -> bool:
+    if str(call.get("tool") or "").strip() not in VERIFICATION_TOOLS:
+        return False
+    raw_commands = call.get("commands")
+    if isinstance(raw_commands, list) and raw_commands:
+        return any(isinstance(cmd, str) and is_verification_command(cmd) for cmd in raw_commands)
+    return is_verification_command(str(call.get("input") or ""))
 
 EARLIER_TURN_WORK_HEADING = "## Work already done in this task"
 CONTINUATION_NOTE = (
@@ -152,13 +174,13 @@ def _capture_call_metadata(name: str, tool_input: Any) -> dict[str, Any]:
         action = _sanitize_short(tool_input.get("action"), 32).lower()
         if action:
             meta["action"] = action
+        raw_env = tool_input.get("env_name")
+        if isinstance(raw_env, str) and raw_env.strip():
+            meta["env_name"] = _sanitize_short(raw_env, 80)
         if action == "write_file":
             raw_path = tool_input.get("path")
             if isinstance(raw_path, str) and raw_path.strip():
                 meta["paths"] = [_sanitize_short(raw_path, 240)]
-        raw_wd = tool_input.get("work_dir")
-        if isinstance(raw_wd, str) and raw_wd.strip():
-            meta["work_dirs"] = [_sanitize_short(raw_wd, 240)]
         raw_cmd = tool_input.get("command")
         if isinstance(raw_cmd, str) and raw_cmd.strip():
             meta["commands"] = [_sanitize_short(raw_cmd, MAX_INPUT_PREVIEW_CHARS)]
@@ -477,23 +499,38 @@ def note_details(
         "sent": sent,
     }
     if overflow:
-        trailing_verifications = [
-            call for call in overflow if str(call.get("tool") or "") in {"shell", "python_env"}
-        ][-2:]
+        trailing_verifications = [call for call in overflow if _call_is_verification(call)][-2:]
         if trailing_verifications:
             details["recent_verifications"] = trailing_verifications
         trailing_paths: list[str] = []
+        trailing_py_env_paths: list[str] = []
         trailing_work_dirs: list[str] = []
         for call in overflow:
+            tool_name = str(call.get("tool") or "").strip()
             if str(call.get("status") or "") != "error":
-                for p in call.get("paths") or ():
-                    if isinstance(p, str) and p not in trailing_paths:
-                        trailing_paths.append(p)
-            for wd in call.get("work_dirs") or ():
-                if isinstance(wd, str) and wd not in trailing_work_dirs:
-                    trailing_work_dirs.append(wd)
+                if tool_name == "python_env":
+                    env_name = str(call.get("env_name") or "").strip()
+                    for p in call.get("paths") or ():
+                        if not isinstance(p, str) or not p.strip():
+                            continue
+                        if env_name and "/" not in env_name and ".." not in env_name:
+                            prefixed = f"python_envs/{env_name}/{p.lstrip('/')}"
+                            if prefixed not in trailing_paths:
+                                trailing_paths.append(prefixed)
+                        elif p not in trailing_py_env_paths:
+                            trailing_py_env_paths.append(p)
+                else:
+                    for p in call.get("paths") or ():
+                        if isinstance(p, str) and p not in trailing_paths:
+                            trailing_paths.append(p)
+            if tool_name != "python_env":
+                for wd in call.get("work_dirs") or ():
+                    if isinstance(wd, str) and wd not in trailing_work_dirs:
+                        trailing_work_dirs.append(wd)
         if trailing_paths:
             details["trailing_edited_paths"] = trailing_paths[-12:]
+        if trailing_py_env_paths:
+            details["trailing_python_env_paths"] = trailing_py_env_paths[-12:]
         if trailing_work_dirs:
             details["trailing_work_dirs"] = trailing_work_dirs[-4:]
     return details
@@ -569,10 +606,13 @@ __all__ = [
     "ENDED_BY_TOOL_LIMIT",
     "ENDED_BY_WAIT",
     "TURN_WORK_EVENT",
+    "VERIFICATION_COMMAND_RE",
+    "VERIFICATION_TOOLS",
     "action_starts_wait",
     "decision_finishes_task",
     "decision_starts_wait",
     "is_turn_work_note",
+    "is_verification_command",
     "leaves_task_open",
     "note_details",
     "note_summary",

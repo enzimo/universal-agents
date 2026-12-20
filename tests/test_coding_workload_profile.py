@@ -719,9 +719,25 @@ def test_coding_brief_captures_realistic_long_edits_real_shell_output_late_runs_
                     },
                     {
                         "toolUse": {
-                            "toolUseId": "py_write_long",
+                            "toolUseId": "py_write_named",
                             "name": "python_env",
-                            "input": {"action": "write_file", "content": long_code, "path": "projects/app/src/helper.py"},
+                            "input": {
+                                "action": "write_file",
+                                "env_name": "analysis",
+                                "content": long_code,
+                                "path": "src/helper.py",
+                            },
+                        }
+                    },
+                    {
+                        "toolUse": {
+                            "toolUseId": "py_write_default",
+                            "name": "python_env",
+                            "input": {
+                                "action": "write_file",
+                                "content": long_code,
+                                "path": "src/scratch.py",
+                            },
                         }
                     },
                     {
@@ -745,9 +761,23 @@ def test_coding_brief_captures_realistic_long_edits_real_shell_output_late_runs_
                     },
                     {
                         "toolUse": {
+                            "toolUseId": "shell_git_status_after_tests",
+                            "name": "shell",
+                            "input": {"command": "git status --short", "work_dir": str(app_repo)},
+                        }
+                    },
+                    {
+                        "toolUse": {
+                            "toolUseId": "shell_git_diff_after_tests",
+                            "name": "shell",
+                            "input": {"command": "git diff --stat", "work_dir": str(app_repo)},
+                        }
+                    },
+                    {
+                        "toolUse": {
                             "toolUseId": "py_run_check",
                             "name": "python_env",
-                            "input": {"action": "run", "command": "pytest -q tests/test_helper.py", "work_dir": str(app_repo)},
+                            "input": {"action": "run", "command": "pytest -q tests/test_helper.py", "work_dir": "src"},
                         }
                     },
                 ],
@@ -756,9 +786,24 @@ def test_coding_brief_captures_realistic_long_edits_real_shell_output_late_runs_
                 "role": "user",
                 "content": [
                     {"toolResult": {"toolUseId": "fw_long", "status": "success", "content": [{"text": "written"}]}},
-                    {"toolResult": {"toolUseId": "py_write_long", "status": "success", "content": [{"text": "written"}]}},
+                    {"toolResult": {"toolUseId": "py_write_named", "status": "success", "content": [{"text": "written"}]}},
+                    {"toolResult": {"toolUseId": "py_write_default", "status": "success", "content": [{"text": "written"}]}},
                     {"toolResult": {"toolUseId": "shell_list_pass", "status": pass_status, "content": pass_content}},
                     {"toolResult": {"toolUseId": "shell_list_fail", "status": fail_status, "content": fail_content}},
+                    {
+                        "toolResult": {
+                            "toolUseId": "shell_git_status_after_tests",
+                            "status": "success",
+                            "content": [{"text": "M src/auth.py\n"}],
+                        }
+                    },
+                    {
+                        "toolResult": {
+                            "toolUseId": "shell_git_diff_after_tests",
+                            "status": "success",
+                            "content": [{"text": "1 file changed\n"}],
+                        }
+                    },
                     {
                         "toolResult": {
                             "toolUseId": "py_run_check",
@@ -785,23 +830,33 @@ def test_coding_brief_captures_realistic_long_edits_real_shell_output_late_runs_
         ]
     )
 
+    # Also seed an index-modified file inside projects/app to verify C29's explicit repo folder label.
+    modified_in_repo = app_repo / "src" / "auth.py"
+    modified_in_repo.parent.mkdir(parents=True, exist_ok=True)
+    modified_in_repo.write_text("changed = True\n", encoding="utf-8")
+    _write_git_index_v2(git_dir / "index", [("src/auth.py", 1, 2)])
+
     calls = tool_calls_from_messages(messages)
-    # Verify structured capture before note_details truncation:
-    by_tool = {c["tool"] + ":" + str(c.get("paths") or c.get("commands")): c for c in calls if c["tool"] != "file_read"}
     shell_fail_call = next(c for c in calls if c["tool"] == "shell" and c["status"] == "error")
     assert "Failed: 1" not in shell_fail_call.get("result_preview", "")
     assert "exit 1:" in shell_fail_call["result_preview"]
     assert "1 failed, 5 passed" in shell_fail_call["result_preview"]
-    shell_pass_call = next(c for c in calls if c["tool"] == "shell" and c["status"] == "success")
+    shell_pass_call = next(
+        c
+        for c in calls
+        if c["tool"] == "shell"
+        and c["status"] == "success"
+        and "pytest" in " ".join(c.get("commands") or ())
+    )
     assert "Failed: 0" not in shell_pass_call.get("result_preview", "")
     assert "exit 0: 12 passed in 0.42s" in shell_pass_call["result_preview"]
-    assert by_tool  # non-empty sanity check
 
     details = note_details(tool_calls=calls, sent=[], started_wait=True, ended_by="waiting")
     assert len(details["tool_calls"]) == MAX_TOOL_CALLS_PER_NOTE
     assert details["tool_calls_not_shown"] > 0
     assert "recent_verifications" in details
     assert "trailing_edited_paths" in details
+    assert "trailing_python_env_paths" in details
 
     task = Task(
         task_id="t_subrepo_1",
@@ -814,18 +869,60 @@ def test_coding_brief_captures_realistic_long_edits_real_shell_output_late_runs_
     assert state.head_sha == "deadbeef1234"
     assert state.repo_rel_path == "projects/app"
     assert "projects/app/src/auth.py" in state.task_changed_files
-    assert "projects/app/src/helper.py" in state.task_changed_files
+    assert "python_envs/analysis/src/helper.py" in state.task_changed_files
+    assert "projects/app/src/helper.py" not in state.task_changed_files
+    assert "src/scratch.py" in state.python_env_changed_files
     assert len(state.verifications) == 2
     assert state.verifications[0].command == "pytest -q tests/test_auth.py"
     assert "exit 1:" in state.verifications[0].result_preview
     assert state.verifications[1].tool == "python_env"
     assert "exit 0: 3 passed in 0.11s" in state.verifications[1].result_preview
 
-    rendered, _ = render_coding_workspace_brief(state, max_tokens=240)
+    rendered, _ = render_coding_workspace_brief(state, max_tokens=320)
     assert "Git (projects/app): feat/subfolder-repo @ deadbeef1234" in rendered
     assert "projects/app/src/auth.py" in rendered
-    assert "projects/app/src/helper.py" in rendered
+    assert "python_envs/analysis/src/helper.py" in rendered
+    assert "Python env files (request default env): src/scratch.py" in rendered
+    assert "Modified since last index (in projects/app): src/auth.py" in rendered
     assert "1 failed, 5 passed" in rendered
+
+    # Explicit C27 regression: 40 reads, failing pytest at call 41, then git status and git diff.
+    c27_msgs: list[dict] = []
+    for idx in range(MAX_TOOL_CALLS_PER_NOTE):
+        cid = f"r_{idx}"
+        c27_msgs.append({"role": "assistant", "content": [{"toolUse": {"toolUseId": cid, "name": "file_read", "input": {"path": f"f{idx}.py"}}}]})
+        c27_msgs.append({"role": "user", "content": [{"toolResult": {"toolUseId": cid, "status": "success", "content": [{"text": "ok"}]}}]})
+    c27_msgs.extend(
+        [
+            {
+                "role": "assistant",
+                "content": [
+                    {"toolUse": {"toolUseId": "c27_pytest", "name": "shell", "input": {"command": "pytest -q"}}},
+                    {"toolUse": {"toolUseId": "c27_status", "name": "shell", "input": {"command": "git status --short"}}},
+                    {"toolUse": {"toolUseId": "c27_diff", "name": "shell", "input": {"command": "git diff --stat"}}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"toolResult": {"toolUseId": "c27_pytest", "status": fail_status, "content": fail_content}},
+                    {"toolResult": {"toolUseId": "c27_status", "status": "success", "content": [{"text": "M a.py"}]}},
+                    {"toolResult": {"toolUseId": "c27_diff", "status": "success", "content": [{"text": "1 file"}]}},
+                ],
+            },
+        ]
+    )
+    c27_details = note_details(tool_calls=tool_calls_from_messages(c27_msgs), sent=[], started_wait=True, ended_by="waiting")
+    c27_task = Task(
+        task_id="t_c27",
+        problem_statement="Late pytest followed by git commands",
+        task_type=MessageMetaType.REQUEST,
+        execution_history=[TaskHistoryEntry(summary="Turn", details=c27_details)],
+    )
+    c27_state = build_coding_workspace_state(scope=scope, task=c27_task)
+    assert len(c27_state.verifications) == 1
+    assert c27_state.verifications[0].command == "pytest -q"
+    assert "exit 1:" in c27_state.verifications[0].result_preview
 
 
 def test_coding_brief_index_skips_submodules_skip_worktree_abs_paths_and_notes_partial_scan(
@@ -1133,12 +1230,19 @@ def test_coding_clarity_batched_hysteresis_clearing_frontier_small_unseen_and_ca
     )
 
     # 1. Frontier coding model (200K window): trigger 56K -> target 32K.
+    from default_values import AGENT_DEFAULTS
+
+    assert "coding_clarity_clearing" in AGENT_DEFAULTS.inner_loop_context.value
+    assert AGENT_DEFAULTS.inner_loop_context.value["coding_clarity_clearing"]["frontier_trigger_tokens"] == 56000
+
     frontier_model = _WindowModel(200_000)
     mgr = FilteredToolResultConversationManager(
-        config={"workload_profile": "coding", "preserve_recent_messages": 4},
+        config={"preserve_recent_messages": 4},
         storage=storage,
         model=frontier_model,
+        workload_profile="coding",
     )
+    assert "workload_profile" not in mgr.config
     # Seed 5 old seen tool results (~8K tokens each = ~40K tokens, below 56K trigger).
     messages: list[dict] = []
     for i in range(5):
@@ -1204,12 +1308,72 @@ def test_coding_clarity_batched_hysteresis_clearing_frontier_small_unseen_and_ca
     _complete_call(mgr, agent)
     assert messages[: len(prefix_snapshot)] == prefix_snapshot
 
-    # 2. Small-window coding model (48K window): triggers at 30K, clears to <= 18K.
+    # 2. High-floor clearing that stays above 56K: next_trigger prevents re-clearing on the next call,
+    #    then reaching next_trigger fires a second coarse clearing batch (C30).
+    hf_mgr = FilteredToolResultConversationManager(
+        config={"preserve_recent_messages": 4},
+        storage=storage,
+        model=frontier_model,
+        workload_profile="coding",
+    )
+    hf_msgs: list[dict] = []
+    # Two older seen results (~8K tokens total) + one huge recent/preserved block (~56K tokens) = ~64K.
+    hf_msgs.extend(_make_pair("hf_old_1", 16_000, "hf_old_1"))
+    hf_msgs.extend(_make_pair("hf_old_2", 16_000, "hf_old_2"))
+    hf_msgs.append({"role": "assistant", "content": [{"text": "recent_anchor"}]})
+    hf_msgs.append({"role": "user", "content": [{"text": "H" * 224_000}]})
+    hf_agent = SimpleNamespace(
+        messages=hf_msgs,
+        model=frontier_model,
+        workspace_dir=str(tmp_path),
+        task_manager=SimpleNamespace(operations_runtime=TaskOperationRuntime(), current_task_id="t_clarity_hf"),
+    )
+    # Call 1 marks hf_old_1 and hf_old_2 seen (nothing cleared yet because they are unseen on call 1).
+    _complete_call(hf_mgr, hf_agent)
+    # Call 2 triggers first batch: clears hf_old_1 & hf_old_2, but total stays > 56K (~57K) due to recent block.
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        _complete_call(hf_mgr, hf_agent)
+    assert caplog.text.count("event=coding_clarity_batch_cleared") == 1
+    assert hf_mgr._message_token_count(hf_msgs) > 56_000
+    assert hf_mgr._coding_clarity_next_trigger_tokens is not None
+    assert hf_mgr._coding_clarity_next_trigger_tokens > 56_000
+
+    # Add a new seen block (~4K) — still below next_trigger (~69K) so call 3 makes ZERO mutations!
+    hf_msgs.extend(_make_pair("hf_mid_1", 16_000, "hf_mid_1"))
+    hf_msgs.extend([{"role": "assistant", "content": [{"text": "s1"}]}, {"role": "user", "content": [{"text": "s2"}]}])
+    _complete_call(hf_mgr, hf_agent)  # marks hf_mid_1 seen
+    snap_between_batches = copy.deepcopy(hf_msgs)
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        _complete_call(hf_mgr, hf_agent)
+    assert hf_msgs == snap_between_batches
+    assert "event=coding_clarity_batch_cleared" not in caplog.text
+
+    # Push transcript past next_trigger (~75K) -> second coarse clearing batch fires!
+    hf_msgs.extend(_make_pair("hf_mid_2", 24_000, "hf_mid_2"))
+    hf_msgs.extend(_make_pair("hf_mid_3", 24_000, "hf_mid_3"))
+    hf_msgs.extend([{"role": "assistant", "content": [{"text": "r1"}]}, {"role": "user", "content": [{"text": "r2"}]}])
+    _complete_call(hf_mgr, hf_agent)  # marks hf_mid_2/3 seen & crosses next_trigger
+    # Confirm a second batch clears hf_mid_1/2/3 once seen and past next_trigger.
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        _complete_call(hf_mgr, hf_agent)
+    assert caplog.text.count("event=coding_clarity_batch_cleared") >= 1 or any(
+        "artifact_manifest_path" in item["text"]
+        for m in hf_msgs
+        for c in m.get("content", [])
+        if isinstance(c, dict) and "toolResult" in c and c["toolResult"].get("toolUseId") == "hf_mid_1"
+        for item in c["toolResult"]["content"]
+    )
+
+    # 3. Small-window coding model (48K window): triggers at 30K, clears to <= 18K.
     small_model = _WindowModel(48_000)
     small_mgr = FilteredToolResultConversationManager(
-        config={"workload_profile": "coding", "preserve_recent_messages": 2},
+        config={"preserve_recent_messages": 2},
         storage=storage,
         model=small_model,
+        workload_profile="coding",
     )
     small_msgs: list[dict] = []
     for i in range(4):
@@ -1231,11 +1395,12 @@ def test_coding_clarity_batched_hysteresis_clearing_frontier_small_unseen_and_ca
     assert small_mgr._message_token_count(small_msgs) <= 18_000
     assert small_msgs[-1]["content"][0]["toolResult"]["content"][0]["text"].startswith("SMALL_UNSEEN:")
 
-    # 3. Chat workload profile does NOT trigger coding clarity clearing at 66K on a 200K model.
+    # 4. Chat workload profile does NOT trigger coding clarity clearing at 66K on a 200K model.
     chat_mgr = FilteredToolResultConversationManager(
-        config={"workload_profile": "chat", "preserve_recent_messages": 2},
+        config={"preserve_recent_messages": 2},
         storage=storage,
         model=frontier_model,
+        workload_profile="chat",
     )
     chat_msgs: list[dict] = []
     for i in range(6):
@@ -1251,7 +1416,7 @@ def test_coding_clarity_batched_hysteresis_clearing_frontier_small_unseen_and_ca
     _complete_call(chat_mgr, chat_agent)
     assert chat_msgs == chat_snap
 
-    # 4. DefaultContextEngine passes workload_profile into build_inner_loop_conversation_manager.
+    # 5. DefaultContextEngine passes workload_profile explicitly into build_inner_loop_conversation_manager.
     adapters = ContextEngineAdapters(
         build_request_time_context=lambda _m: "",
         build_request_conversation_context=lambda _m, _t: "",
@@ -1272,4 +1437,5 @@ def test_coding_clarity_batched_hysteresis_clearing_frontier_small_unseen_and_ca
     )
     built_mgr = ce.build_inner_loop_conversation_manager(storage)
     assert isinstance(built_mgr, FilteredToolResultConversationManager)
-    assert built_mgr.config["workload_profile"] == "coding"
+    assert built_mgr.workload_profile == "coding"
+    assert "workload_profile" not in built_mgr.config

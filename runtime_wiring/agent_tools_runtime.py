@@ -154,6 +154,7 @@ class _FilteredToolResultContextAdapter:
         storage: WorkspaceArtifactStorageHandle,
         logger_: Optional[logging.Logger] = None,
         model: Any = None,
+        workload_profile: str = "chat",
     ) -> ConversationManager | None:
         from custom_agents.filtered_tool_result_context import FilteredToolResultConversationManager
 
@@ -162,6 +163,7 @@ class _FilteredToolResultContextAdapter:
             storage=storage,
             logger_=logger_,
             model=model,
+            workload_profile=workload_profile,
         )
 
 

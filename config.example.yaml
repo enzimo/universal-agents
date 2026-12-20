@@ -380,6 +380,16 @@ agent:
       target_ratio: 0.75                        # Target projected context-window ratio after reduction.
       fallback_context_window_tokens: null      # Optional explicit model context window fallback.
 
+    # Batched hysteresis clearing of stale already-seen tool results during coding workloads.
+    coding_clarity_clearing:
+      enabled: true                             # Clear stale already-seen tool results in coarse batches on coding turns.
+      frontier_trigger_tokens: 56000            # Trigger ceiling for models with windows above small_window_cutoff_tokens.
+      frontier_target_tokens: 32000             # Target transcript tokens after a frontier clearing batch.
+      small_window_cutoff_tokens: 64000         # Context-window size at or below which small-window thresholds apply.
+      small_trigger_tokens: 30000               # Trigger ceiling for small-window coding models.
+      small_target_tokens: 18000                # Target transcript tokens after a small-window clearing batch.
+      min_batch_reduction_tokens: 2000          # Minimum estimated savings before mutating the cached transcript prefix.
+
     # Reactive handling after a provider rejects the active transcript as too large.
     reactive_overflow:
       max_total_recovery_attempts: 3            # Separate ceilings for reductions within each call and fresh provider calls within a turn.
