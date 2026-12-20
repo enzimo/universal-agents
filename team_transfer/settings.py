@@ -174,7 +174,8 @@ class SettingsSection:
     # 35: llm.prompt_caching (enabled, strategy, ttl, upkeep_reasoning_effort) joined it.
     # 36: retired thread_window full/summary keys dropped; watermark batch compaction options and
     #     llm_summarizing default joined agent.conversation_compactor.
-    schema_version: ClassVar[int] = 36
+    # 37: agent.knowledge.catalog (enabled, token_budget, max_expanded_pages, max_summary_chars) joined it.
+    schema_version: ClassVar[int] = 37
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = SettingV1
@@ -930,8 +931,12 @@ __all__ = [
 # and take the new defaults for omitted settings while explicit choices travel unchanged.
 
 
+# V37 added agent.knowledge.catalog (enabled=True, token_budget=4000, max_expanded_pages=120,
+# max_summary_chars=140); older exports omit it and take the defaults while explicit choices travel unchanged.
+
+
 def _upgraded_settings(records: SectionRecords) -> SectionRecords:
-    """An older export's records as version 36 reads them: retired settings dropped, a replica count as a whole number."""
+    """An older export's records as version 37 reads them: retired settings dropped, a replica count as a whole number."""
 
     retired = {
         RETIRED_PRESENCE_SETTING,
@@ -952,6 +957,6 @@ def _upgraded_settings(records: SectionRecords) -> SectionRecords:
     return upgraded
 
 
-for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35):
+for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36):
     SECTION_UPGRADES[(SettingsSection.name, _source, SettingsSection.schema_version)] = _upgraded_settings
 TEAM_ID_RENAMES[SettingsSection.name] = _renamed_team_settings

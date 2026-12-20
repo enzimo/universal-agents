@@ -234,6 +234,7 @@ class ArtifactSweepResult:
     purged_ids: tuple[str, ...] = ()
     soft_deleted_details: tuple[tuple[str, str, int], ...] = ()
     purged_details: tuple[tuple[str, str, int], ...] = ()
+    dry_run_totals_by_kind: dict[str, tuple[int, int]] = field(default_factory=dict)
     pending_file_removals: tuple[tuple[str, str], ...] = ()
     skipped_durable_count: int = 0
     skipped_referenced_count: int = 0
@@ -1902,6 +1903,11 @@ class ArtifactRepository(Protocol):
         include_states: Sequence[str] = PROTECTED_ARTIFACT_STATES,
     ) -> bool: ...
 
+    def classify_storage_path_protection(
+        self,
+        storage_path: str,
+    ) -> Optional[str]: ...
+
     def reconcile_durable_stale_references(
         self,
         *,
@@ -2960,6 +2966,52 @@ class _RelationalArtifactRepository:
                         created_at_utc=now,
                     )
 
+            dry_run_totals_by_kind: dict[str, tuple[int, int]] = {}
+            if dry_run:
+                for cls, cutoff in sorted(normalized_cutoffs.items()):
+                    agg_rows = conn.execute(
+                        f"""
+                        SELECT COALESCE(a.artifact_kind, 'tool_result') AS kind,
+                               COUNT(*) AS cnt,
+                               COALESCE(SUM(a.size_bytes), 0) AS total_bytes
+                        FROM {_ARTIFACTS_TABLE} a
+                        WHERE a.state = {b}
+                          AND a.retention_class = {b}
+                          AND a.created_at_utc < {b}
+                          AND NOT EXISTS (SELECT 1 FROM {_ARTIFACT_REFS_TABLE} r WHERE r.artifact_id = a.artifact_id)
+                        GROUP BY COALESCE(a.artifact_kind, 'tool_result')
+                        """,
+                        (STATE_ACTIVE, cls, cutoff),
+                    ).fetchall()
+                    for agg in agg_rows:
+                        k = str(_row_val(agg, "kind", 0) or "tool_result")
+                        prev_c, prev_b = dry_run_totals_by_kind.get(k, (0, 0))
+                        dry_run_totals_by_kind[k] = (
+                            prev_c + int(_row_val(agg, "cnt", 1) or 0),
+                            prev_b + max(0, int(_row_val(agg, "total_bytes", 2) or 0)),
+                        )
+                purge_agg_rows = conn.execute(
+                    f"""
+                    SELECT COALESCE(a.artifact_kind, 'tool_result') AS kind,
+                           COUNT(*) AS cnt,
+                           COALESCE(SUM(a.size_bytes), 0) AS total_bytes
+                    FROM {_ARTIFACTS_TABLE} a
+                    WHERE a.state = {b}
+                      AND a.soft_deleted_at_utc IS NOT NULL
+                      AND a.soft_deleted_at_utc <= {b}
+                      AND NOT EXISTS (SELECT 1 FROM {_ARTIFACT_REFS_TABLE} r WHERE r.artifact_id = a.artifact_id)
+                    GROUP BY COALESCE(a.artifact_kind, 'tool_result')
+                    """,
+                    (STATE_SOFT_DELETED, soft_delete_grace_cutoff_utc),
+                ).fetchall()
+                for agg in purge_agg_rows:
+                    k = str(_row_val(agg, "kind", 0) or "tool_result")
+                    prev_c, prev_b = dry_run_totals_by_kind.get(k, (0, 0))
+                    dry_run_totals_by_kind[k] = (
+                        prev_c + int(_row_val(agg, "cnt", 1) or 0),
+                        prev_b + max(0, int(_row_val(agg, "total_bytes", 2) or 0)),
+                    )
+
             # Phase 3: collect all purged artifacts still awaiting confirmed file unlink (crash retry).
             pending_removals = (
                 ()
@@ -2998,6 +3050,7 @@ class _RelationalArtifactRepository:
             purged_ids=tuple(purged_ids),
             soft_deleted_details=tuple(soft_deleted_details),
             purged_details=tuple(purged_details),
+            dry_run_totals_by_kind=dry_run_totals_by_kind,
             pending_file_removals=pending_removals,
             skipped_durable_count=skipped_durable,
             skipped_referenced_count=skipped_referenced,
@@ -3084,6 +3137,46 @@ class _RelationalArtifactRepository:
                 (*candidates, *valid),
             ).fetchone()
         return row is not None
+
+    def classify_storage_path_protection(
+        self,
+        storage_path: str,
+    ) -> Optional[str]:
+        """Classify why ``storage_path`` is protected from legacy age walks.
+
+        Returns ``"in_use"`` when an active artifact has live references or is
+        durable, or is held for a departed person; ``"managed"`` when it is an
+        unreferenced active or soft-deleted artifact managed by the artifact
+        sweep; or ``None`` when untracked or already purged.
+        """
+        candidates = resolve_candidate_storage_paths(storage_path)
+        valid = tuple(sorted(PROTECTED_ARTIFACT_STATES))
+        b = self._dialect.bind
+        path_placeholders = ", ".join(b for _ in candidates)
+        state_placeholders = ", ".join(b for _ in valid)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT a.state,
+                       a.retention_class,
+                       EXISTS (
+                           SELECT 1 FROM {_ARTIFACT_REFS_TABLE} r WHERE r.artifact_id = a.artifact_id
+                       ) AS has_refs
+                FROM {_ARTIFACTS_TABLE} a
+                WHERE a.storage_path IN ({path_placeholders})
+                  AND a.state IN ({state_placeholders})
+                """,
+                (*candidates, *valid),
+            ).fetchall()
+        if not rows:
+            return None
+        for row in rows:
+            state = str(_row_val(row, "state", 0) or "")
+            retention_class = str(_row_val(row, "retention_class", 1) or "")
+            has_refs = bool(_row_val(row, "has_refs", 2))
+            if state == STATE_HELD or (state == STATE_ACTIVE and (has_refs or retention_class == RETENTION_DURABLE)):
+                return "in_use"
+        return "managed"
 
     def _iter_distinct_ref_ids(
         self,

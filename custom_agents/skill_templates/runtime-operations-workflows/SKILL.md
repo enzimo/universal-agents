@@ -1448,9 +1448,13 @@ user, an administrator), with that person's access, and tells them with
 Before each run, trusted code cleans scratch folders, deletes saved tool
 outputs written longer ago than `tool_policy.output_retention_days` (tool
 results, long tool output saved from conversations, research results and
-execution run folders; the run records the counts and bytes per kind; for the
-first 7 days after retention becomes active it only counts them, and
-administrators get an Inbox notice and a Status page note with the date), runs
+execution run folders; tracked outputs referenced by active Objectives, Plans,
+Tasks, memory facts, or context epochs stay protected and are reported
+separately as kept in use, while expired unreferenced tracked outputs are first
+marked for recoverable deletion before permanent file removal; the run records
+the counts and bytes per kind; for the first 7 days after retention becomes
+active it only counts them, and administrators get an Inbox notice and a Status
+page note with the date), runs
 batched manager database row retention and fail-closed execution artifact
 mark-and-sweep (configured under `retention.*` in **Settings → Team → File
 Retention**, with a 3-day count-only dry run and one silent administrator Inbox

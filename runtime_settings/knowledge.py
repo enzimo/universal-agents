@@ -64,6 +64,17 @@ class KnowledgeSearchSettings(BaseModel):
     max_results: int = Field(default=8, ge=1, le=50)
 
 
+class KnowledgeCatalogSettings(BaseModel):
+    """Budget and expansion settings for the Layer-2 Hierarchical Knowledge Catalog."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    token_budget: int = Field(default=4000, ge=2000, le=6000)
+    max_expanded_pages: int = Field(default=120, ge=1, le=500)
+    max_summary_chars: int = Field(default=140, ge=20, le=400)
+
+
 class KnowledgeSettings(BaseModel):
     """``agent.knowledge`` in ``config.yaml`` and ``instance_config.yaml``."""
 
@@ -76,6 +87,7 @@ class KnowledgeSettings(BaseModel):
     )
     search: KnowledgeSearchSettings = Field(default_factory=KnowledgeSearchSettings)
     curation: KnowledgeCurationSettings = Field(default_factory=KnowledgeCurationSettings)
+    catalog: KnowledgeCatalogSettings = Field(default_factory=KnowledgeCatalogSettings)
 
 
 def knowledge_settings(raw: object) -> KnowledgeSettings:

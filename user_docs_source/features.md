@@ -242,9 +242,18 @@ always be traced and undone.
   for review like any other team change. If saving succeeds but closing the
   report review fails, retrying with the same lesson finishes the review without
   saving a second copy, including after a restart.
-- When the team lead works on a request, it is shown the titles of knowledge
-  pages that match it, so earlier findings are reused instead of researched
-  again.
+- Pages can be organized into hierarchical **topics** (up to four slash-separated
+  levels such as `engineering/deployment/nats`). Both Web Chat and agents
+  (`knowledge_search` with `topic_prefix`, `knowledge_write` with `topic`) can
+  filter and file pages by topic.
+- When the team lead works on a request, it is shown a compact, cache-stable
+  top-down catalog of your visible knowledge topics and pages
+  (`agent.knowledge.catalog`) before reaching for deeper search, so earlier
+  findings are reused without rebuilding the prompt on every turn.
+- Memory review tracks whether external web or tool content entered a turn and
+  refuses to promote ungrounded or externally injected text into remembered
+  facts. You or the review agent can also clear an unwanted fact summary
+  without deleting the underlying remembered fact.
 
 #### The Knowledge page
 

@@ -407,6 +407,19 @@ tool_policy:
   output_retention_days: 90   # 0 keeps saved tool outputs
 ```
 
+Saved tool results and conversation artifacts are tracked by live references:
+any output still referenced by an active Objective, Plan, running Task,
+remembered fact, or active conversation context epoch stays protected and is
+not deleted by age sweeps. For standing and recurring Objectives (and their
+active Plans), automatic task-output protection covers the Objective's creation
+and recovery tasks plus the 20 most recent linked runs so older periodic runs
+still age out normally. Expired unreferenced tracked outputs are first marked
+for deletion with a recoverable grace window (up to 7 days, or
+`output_retention_days` when shorter) before their files are permanently
+removed. Maintenance reports count outputs marked for recoverable deletion and
+outputs kept because they are still in use separately from entries the cleanup
+could not remove.
+
 Conversations, their summaries, task links and completed tasks are kept
 whatever this number is. After a saved output is deleted, an old conversation
 still shows what the output was about, and an agent that tries to open it is
@@ -694,7 +707,10 @@ sending chat messages):
   so on, Status lists the 10 largest tables by bytes in **Technical Details**.
 - **Large knowledge base:** when the knowledge base reaches 10,000 pages or
   1 GB of page and revision text (alongside a Status note listing pages with
-  20 or more revisions).
+  20 or more revisions). Administrators can also tune the Layer-2 top-down
+  knowledge catalog budget under `agent.knowledge.catalog` (`enabled: true`,
+  `token_budget: 4000`, `max_expanded_pages: 120`, `max_summary_chars: 140`)
+  to control how many pages are expanded inline alongside exact topic counts.
 - **Large transfer archives (`exports/` and `import/`):** when finished export
   and import folders combined reach 5 GB. Universal Agents never auto-deletes
   archive files in `exports/` or `import/`; the notice reminds administrators to

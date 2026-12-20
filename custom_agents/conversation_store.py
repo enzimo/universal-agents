@@ -603,21 +603,21 @@ class ConversationStore:
         )
 
     def delete_artifacts_created_before(
-        self, cutoff: str, *, limit: int, exclude_paths: tuple[str, ...] | list[str] = ()
+        self, cutoff: str, *, limit: int, exclude_paths: set[str] | tuple[str, ...] | list[str] = ()
     ) -> tuple[str, ...]:
         """Delete the oldest unprotected artifact records created before ``cutoff``; their files' paths."""
 
         return self._repository.delete_artifacts_created_before(cutoff, limit=limit, exclude_paths=exclude_paths)
 
     def count_artifacts_created_before(
-        self, cutoff: str, *, exclude_paths: tuple[str, ...] | list[str] = ()
+        self, cutoff: str, *, exclude_paths: set[str] | tuple[str, ...] | list[str] = ()
     ) -> int:
         """How many unprotected artifact records ``delete_artifacts_created_before`` would delete (a dry run)."""
 
         return self._repository.count_artifacts_created_before(cutoff, exclude_paths=exclude_paths)
 
     def list_artifact_paths_created_before(
-        self, cutoff: str, *, after_path: str, limit: int, exclude_paths: tuple[str, ...] | list[str] = ()
+        self, cutoff: str, *, after_path: str, limit: int, exclude_paths: set[str] | tuple[str, ...] | list[str] = ()
     ) -> tuple[str, ...]:
         """One bounded page of files that expired unprotected artifact records name, for the retention dry run."""
 

@@ -1439,8 +1439,8 @@ class UniversalAgent(BaseModel):
     def _install_working_brief_cleanup_hooks(self) -> None:
         """Delete ephemeral task working briefs and release task artifact refs on archive, with startup reconciliation."""
 
-        conversation_store = self.stores.conversation_store
-        artifact_repo = self.stores.artifact_repository
+        conversation_store = getattr(self.stores, "conversation_store", None)
+        artifact_repo = getattr(self.stores, "artifact_repository", None)
 
         def _delete_on_archive(task_id: str, _status_label: str) -> None:
             if not task_id:
@@ -1627,6 +1627,12 @@ class UniversalAgent(BaseModel):
                 embed_text_fn=None,
                 review_job_sink=self._dispatch_memory_review_job,
             )
+        from custom_agents.context_engine.kb_catalog import KnowledgeCatalogConfig
+        from runtime_settings.knowledge import knowledge_settings
+
+        kb_catalog_cfg = KnowledgeCatalogConfig.from_raw(
+            knowledge_settings(self.knowledge_config).catalog.model_dump()
+        )
         self.strands_runtime.context_engine = DefaultContextEngine(
             agent_id=self.id,
             logger=self.logger,
@@ -1638,6 +1644,7 @@ class UniversalAgent(BaseModel):
             context_window_tokens=self.resolved_context_window_tokens(),
             turn_context_window=lambda: turn_context_window(self),
             model=self.strands_runtime.strands_model,
+            knowledge_catalog_config=kb_catalog_cfg,
             **context_engine_kwargs_from_config(context_engine_config),
             plugins=context_plugins,
             inner_loop_context=self.inner_loop_context,

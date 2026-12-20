@@ -709,7 +709,7 @@ def test_artifact_repository_retention_grace_zero_days_live_objective_and_failed
     # 5. After soft-delete grace expires, simulate a failed file unlink -> row is purged with file_removed_at_utc=None.
     after_soft_grace = after_grace + 8 * SECONDS_PER_DAY
     real_purge = retention_mod._purge_artifact_storage_path
-    monkeypatch.setattr(retention_mod, "_purge_artifact_storage_path", lambda *args, **kwargs: False)
+    monkeypatch.setattr(retention_mod, "_purge_artifact_storage_path", lambda *args, **kwargs: (False, "tool_result"))
     remove_old_outputs_and_record(
         layout,
         retention_days=DAYS,
@@ -919,7 +919,7 @@ def test_grace_dry_run_and_real_run_report_tracked_artifact_counts_and_keep_in_u
     assert len(notices) == 1
     assert "3 items" in notices[0][1]
     assert _kind(dry, OutputKind.TOOL_RESULTS).skipped == 0
-    assert _kind(dry, OutputKind.TOOL_RESULTS).protected_kept == 4
+    assert _kind(dry, OutputKind.TOOL_RESULTS).protected_kept == 1
     # Nothing mutated during dry run.
     for aid in exp_ids:
         assert art_repo.get_artifact(aid, system_override=True).state == STATE_ACTIVE  # type: ignore[union-attr]
@@ -937,11 +937,130 @@ def test_grace_dry_run_and_real_run_report_tracked_artifact_counts_and_keep_in_u
     assert after.dry_run is False
     assert after.soft_deleted_items == 3
     assert after.soft_delete_recoverable_until is not None
+    assert _kind(after, OutputKind.TOOL_RESULTS).protected_kept == 1
     sentence = after.instruction_sentence()
     assert "marked 3 expired outputs for deletion, recoverable until" in sentence
-    assert "because they are still in use" in sentence
+    assert "kept 1 older entry in place because they are still in use" in sentence
     assert "left 0 entries in place" in sentence
     for aid in exp_ids:
         row = art_repo.get_artifact(aid, include_soft_deleted=True, system_override=True)
         assert row is not None and row.state == STATE_SOFT_DELETED
     assert art_repo.get_artifact(live_row.artifact_id, system_override=True).state == STATE_ACTIVE  # type: ignore[union-attr]
+
+
+def test_large_non_ascii_exclude_paths_and_uncapped_dry_run_and_conv_purge_item_count(
+    tmp_path: Path,
+) -> None:
+    """Over 33,000 non-ASCII excluded paths never hit SQLite variable limits; dry run counts >500; purged conv artifacts count items."""
+    from storage.artifact_repository import (
+        RETENTION_SESSION,
+        RETENTION_TASK,
+        create_artifact_repository,
+    )
+
+    non_ascii_root = tmp_path / "josé_instance"
+    layout = InstanceLayout.at(non_ascii_root)
+    layout.ensure_directories()
+    store = ConversationStore(
+        db_path=str(layout.task_database_path),
+        artifacts_dir=layout.conversation_artifacts_dir,
+    )
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(layout.task_database_path)}})
+    art_repo = create_artifact_repository(settings)
+
+    # 1. Seed 1 kept non-ASCII row and 1 expired unprotected row, then pass 33,500 non-ASCII exclude_paths (> SQLite's 32,766 limit!).
+    kept_file = _file(layout.conversation_artifacts_dir / "conv_1" / "café_kept.txt", "kept", mtime=EXPIRED)
+    del_file = _file(layout.conversation_artifacts_dir / "conv_1" / "café_del.txt", "del", mtime=EXPIRED)
+    with sqlite3.connect(layout.task_database_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO conversation_artifacts
+                (artifact_id, conversation_id, task_id, artifact_type, storage_path, summary_text, created_at)
+            VALUES ('ca_kept', 'conv_1', 't1', 'tool_output', ?, 'k', ?),
+                   ('ca_del', 'conv_1', 't2', 'tool_output', ?, 'd', ?)
+            """,
+            (str(kept_file), _iso(EXPIRED), str(del_file), _iso(EXPIRED + 1.0)),
+        )
+        conn.commit()
+    huge_excludes = {f"{non_ascii_root}/fake/path_{i}.txt" for i in range(33_500)}
+    huge_excludes.add(str(kept_file))
+    assert store.count_artifacts_created_before(_iso(NOW), exclude_paths=huge_excludes) == 1
+    assert store.list_artifact_paths_created_before(_iso(NOW), after_path="", limit=10, exclude_paths=huge_excludes) == (
+        str(del_file),
+    )
+    assert store.delete_artifacts_created_before(_iso(NOW), limit=10, exclude_paths=huge_excludes) == (str(del_file),)
+    assert _artifact_ids(layout) == {"ca_kept"}
+
+    # 2. Dry run counts ALL >500 expired tracked artifacts (not capped at 500!).
+    now_iso = _iso(EXPIRED)
+    with sqlite3.connect(layout.task_database_path) as conn:
+        for i in range(525):
+            conn.execute(
+                """
+                INSERT INTO artifacts (
+                    artifact_id, team_id, owner_canonical_user_id, owner_agent_id,
+                    source_task_id, source_conversation_id, source_tool_name, source_tool_use_id,
+                    artifact_kind, storage_path, sha256, media_type, size_bytes,
+                    retention_class, state, created_at_utc, updated_at_utc, metadata_json
+                ) VALUES (
+                    ?, 'team_ret', 'usr_alice', 'lead_1', 't_bulk', 'c_bulk', '', '',
+                    'tool_result', ?, '', 'application/json', 100,
+                    ?, 'active', ?, ?, '{}'
+                )
+                """,
+                (f"art_bulk_{i:04d}", str(layout.tool_results_dir / f"bulk_{i}" / "manifest.json"), RETENTION_TASK, now_iso, now_iso),
+            )
+        conn.commit()
+    dry = remove_old_outputs(
+        layout,
+        retention_days=DAYS,
+        conversation_records=store,
+        artifact_repository=art_repo,
+        team_id="team_ret",
+        now=NOW,
+        dry_run=True,
+    )
+    assert _kind(dry, OutputKind.TOOL_RESULTS).items_removed == 525
+    assert _kind(dry, OutputKind.TOOL_RESULTS).bytes_removed == 525 * 100
+
+    # Clean up step-1 fixture rows/files so step 3 isolates the session-class tracked conversation artifact.
+    with sqlite3.connect(layout.task_database_path) as conn:
+        conn.execute("DELETE FROM conversation_artifacts")
+        conn.commit()
+    for p in (kept_file, del_file):
+        if p.exists():
+            p.unlink()
+
+    # 3. Purged conversation_artifact (e.g. session class expired at day 15 < 90-day output_retention_days)
+    #    increments items_removed == 1 alongside files_removed == 1.
+    recent_session_ts = NOW - 15 * SECONDS_PER_DAY
+    sess_file = _file(layout.conversation_artifacts_dir / "conv_sess" / "sess.txt", "session text", mtime=recent_session_ts)
+    sess_art = art_repo.register_artifact(
+        team_id="team_ret",
+        storage_path=str(sess_file),
+        owner_canonical_user_id="usr_alice",
+        source_conversation_id="conv_sess",
+        artifact_kind="conversation_artifact",
+        size_bytes=len("session text"),
+        retention_class=RETENTION_SESSION,
+        created_at_utc=_iso(recent_session_ts),
+    )
+    # Soft-delete at day 15, then purge after 7-day soft-delete grace.
+    art_repo.soft_delete_artifact(
+        sess_art.artifact_id,
+        team_id="team_ret",
+        verified_person_id="usr_alice",
+        now_utc=_iso(NOW - 8 * SECONDS_PER_DAY),
+    )
+    purge_res = remove_old_outputs(
+        layout,
+        retention_days=DAYS,
+        conversation_records=store,
+        artifact_repository=art_repo,
+        team_id="team_ret",
+        now=NOW,
+    )
+    conv_counts = _kind(purge_res, OutputKind.CONVERSATION_ARTIFACTS)
+    assert conv_counts.items_removed == 1
+    assert conv_counts.files_removed == 1
+    assert not sess_file.exists()

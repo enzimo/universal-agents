@@ -11178,6 +11178,150 @@ direct database connections or widening trust boundaries:
   warm compaction reuses the exact live prompt prefix with tools disabled to
   emit the checkpoint JSON in one cached call, and rebakes the Layer-2 snapshot
   in the same cache-bust boundary.
+
+### Hierarchical Knowledge Base Topics and Frozen Layer-2 Knowledge Catalog
+
+- **Hierarchical topic paths (`ua_kernel/knowledge/topic_path.py`, `storage/knowledge_repository.py`):**
+  Every knowledge page and pending team contribution carries an optional
+  normalized hierarchical `topic_path` (`""` for uncategorized pages, or up to
+  4 slash-separated lowercase segments such as `engineering/deployment/nats`).
+  The additive `topic_path` column is backfilled on SQLite and PostgreSQL
+  schema setup and carried in `team_transfer` knowledge exports (v3 with
+  automatic v2->v3 upgrade). `knowledge_search` accepts an optional
+  `topic_prefix` filter so agents can search strictly within a topic subtree,
+  `knowledge_write` / `knowledge_propose_team_change` accept optional `topic`,
+  page topics are preserved across publish, revert, and merge, and Web Chat
+  exposes topic badges and topic filtering.
+- **Frozen Layer-2 Hierarchical Knowledge Catalog and `<kb_delta>` (`custom_agents/context_engine/kb_catalog.py`, `layer2_snapshot.py`):**
+  Instead of running a volatile per-turn keyword recall over the knowledge base
+  when the catalog is active, Layer 2 freezes a deterministic two-level
+  overview (`space -> topic bucket -> top pages`) wrapped in a structural
+  read-only fence (`<knowledge_catalog read_only="true">...</knowledge_catalog>`)
+  built from unbounded `GROUP BY` topic counts (`count_catalog_topics`) and
+  deterministic non-recency page ordering (`list_catalog_entries`). Snapshots
+  hash only rendered metadata `(reference, topic_path, title, summary_sha256)`
+  and exact topic counts—never `revision` or `updated_at_utc`—so body-only
+  edits keep the frozen prefix byte-identical with zero delta noise. Mid-epoch
+  page additions, renames, topic moves, or summary edits append bounded
+  `<kb_delta>` entries; page deletions, archives, and reverts invalidate
+  affected Layer-2 snapshots in the same transaction (skipping saved Ask pages
+  which are excluded from the catalog). Configured under
+  `agent.knowledge.catalog` (`enabled`, `token_budget` 2000–6000 scaled down
+  on <=64K windows, `max_expanded_pages`, `max_summary_chars`).
+- **Structural recall-loop fences and retired eager `memory_graph` startup:**
+  Memory hydration and KB catalog sections are wrapped in explicit read-only
+  XML fences (`<recalled_memory read_only="true">`,
+  `<knowledge_catalog read_only="true">`) with inner closing-tag neutralization
+  so recalled text can never escape its fence or feed back into memory writes.
+  Unused `memory_graph` startup initialization is retired from agent boot
+  (retaining lazy opening only when a legacy history-cleanup order still lists
+  non-empty `case_memory_ids`).
+
+### Per-Turn External-Content Provenance and Memory Review Anti-Poisoning
+
+- **Durable per-root-task provenance taint (`custom_agents/turn_provenance.py`, `storage/conversation_repository.py`):**
+  A default-external tool classifier marks every tool call external unless it
+  appears on an explicit trusted-internal allowlist (and unwraps
+  `inspect_tool_result_artifact` manifests back to their originating
+  `tool_name`). `TurnProvenanceHook` runs ahead of `tool_result_offloader` and
+  persists per-root-task taint durably in `task_provenance_taint` (cleaned up
+  on history cleanup, person departure, and 90-day retention). Store read
+  errors fail closed so an unreadable taint row is treated as tainted rather
+  than trusted.
+- **MemReview anti-poisoning and hard `memory` write/undo gate (`custom_agents/memory_review_runtime.py`, `custom_tools/providers/memory.py`):**
+  `MemReviewAgent` receives only person-authored turns before the earliest
+  tainted turn in the review window (omitting post-taint assistant replies and
+  summaries) with all structural recall fences stripped so recalled facts and
+  external web/tool text cannot be recycled into permanent memory. At the
+  tool boundary, `memory` writes (`add`, `replace`, `delete`) and `undo` from
+  `MemReviewAgent` enforce a hard provenance gate requiring a valid
+  `review_job_id` and `source_turn_index`, grounding new or replacement text in
+  the cited person-authored turn, verifying target-fact overlap on `replace`,
+  and checking `event_id` scope, overlap, and taint on `undo`.
+- **Pre-compaction memory-review enqueueing and `clear_summary`:**
+  Before batch compaction compresses uncompacted turns, a bounded,
+  deduplicated, fail-open pre-compaction hook enqueues a memory-review job for
+  the turns about to be summarized so durable user preferences are captured
+  before raw turns leave active context. `memory(action="clear_summary", ...)`
+  clears an unwanted `summary_text` on an active fact and records
+  `summary_declined_sha256 = sha256(fact_text)` in the same transaction
+  (invalidating Layer-2 snapshots without altering `fact_text`,
+  `updated_at_utc`, or `record_digest`) so future review runs do not
+  re-summarize unchanged text.
+
+### Backend-Neutral Reference-Counted Artifact Repository
+
+- **Single-writer store and lock ordering (`storage/artifact_repository.py`):**
+  SQLite and PostgreSQL parity across three tables (`artifacts`,
+  `artifact_references`, `artifact_audit_log`) owned exclusively by
+  `storage/artifact_repository.py` (all other repositories coordinate through
+  exported `*_in_tx` helpers). Every transaction that touches both
+  `conversation_threads` and artifacts acquires the thread lock before
+  `ARTIFACT_REPOSITORY_WRITE_LOCK_KEY` (`7_302_211_559`). Artifacts record
+  `owner_canonical_user_id`, `source_task_id`, `source_conversation_id`,
+  `source_tool_name`, `source_tool_use_id`, `sha256`, `media_type`,
+  `size_bytes`, and one of five retention classes (`transient`: 1 day,
+  `session`: 7 days, `task`: `output_retention_days`, `objective`:
+  `output_retention_days`, `durable`: never age-swept), enforcing verified-person
+  owner isolation and recording state-change-only audit events pruned after
+  180 days.
+- **Live reference lifecycle across all five kinds:**
+  - **`task`**: bound on tool-result offload (`TaskAwareWorkspaceStorage.write_artifact`)
+    and conversation offload (`offload_large_text`); on task archive
+    (`release_task_artifacts` -> `release_task_references_with_handoff`),
+    active artifacts produced by the task are atomically handed off in one
+    write transaction to any live durable Objective or Plan protecting that
+    task before `(task, task_id)` is deleted.
+  - **`context_epoch`**: bound in-transaction on `commit_context_epoch`
+    (dropping inactive/purged citations with a warning) and released across all
+    four epoch deletion paths (cap pruning, history cleanup, turn-batch
+    deletion, and legacy epoch retention).
+  - **`objective`**: bound on `insert_objective`/`change_objective` (and
+    received atomically on task archive handoff), moved atomically on owner
+    rebind (`rebind_objective_owner_in_tx`), and released on terminal status
+    (`satisfied`, `failed`, `cancelled`, `abandoned`, `deleting`, `deleted`) or
+    deletion. **Bounded task protection rule:** `FINITE` and `LONG_HORIZON`
+    Objectives protect all linked tasks (`created_by_task_id`,
+    `promoted_from_task_id`, `recovery_task_ids`, and `related_task_ids`);
+    `STANDING` and `RECURRING` Objectives protect `created_by_task_id`,
+    `promoted_from_task_id`, `recovery_task_ids`, and only the **20 most
+    recent** `related_task_ids` (`MAX_STANDING_OBJECTIVE_PROTECTED_TASKS = 20`)
+    so older periodic run outputs fall back to normal retention cutoffs.
+  - **`plan`**: bound on `save_plan` (and received atomically on task archive
+    handoff), moved atomically on owner rebind (`rebind_plan_owner_in_tx`), and
+    released on terminal status (`completed`, `failed`, `cancelled`,
+    `abandoned`) or deletion. **Bounded task protection rule:** active Plans
+    always protect `root_task_id`, `active_execution_task_id`,
+    `source_task_id`, `recovery_task_ids`, plan-step task IDs, and plan-action
+    task IDs, plus only the **20 most recent** `related_task_ids` so active
+    Plans attached to standing or recurring Objectives do not retain periodic
+    run outputs indefinitely.
+  - **`memory`**: bound on pinned memory create/update/replace/undo and
+    released on delete or when an edit removes the path.
+  - **Durable crash repair:** `reconcile_durable_stale_references` runs
+    team-scoped, keyset-paged single-transaction checks across all five kinds
+    using durable database tables only (never treating "absent from process
+    memory" as dead, and handing off finished task artifacts to live owning
+    Objectives/Plans before dropping stale task references).
+- **Concurrency-safe retention sweeps, recoverable deletion, departure holds, and history cleanup:**
+  `saved_output_retention.remove_old_outputs` integrates the two-stage sweep
+  (`active` -> `soft_deleted` -> recoverable grace -> `purged` -> root-anchored
+  symlink-safe unlink via `old_file_cleanup.remove_artifact_output_path` ->
+  `mark_artifact_files_removed` crash-retry confirmation), respecting
+  `output_retention_days = 0`, the 7-day installation grace dry run (reporting
+  uncapped tracked candidate counts and bytes), and failing closed on sweep
+  errors. `conversation_repository` excludes protected artifacts and active
+  per-conversation context epochs in SQL (with Python keyset filtering for
+  escaped pre-upgrade non-ASCII paths so SQLite/PostgreSQL parameter limits are
+  never exceeded). `inspect_tool_result_artifact` returns non-retryable
+  unavailable/deleted errors for `soft_deleted`, `held`, and `purged` outputs
+  without leaking across owners. Person departure holds artifacts in place
+  without unlinking (`STATE_HELD`), restores them intact on `/user restore`,
+  and removes files, rows, references, and person audit PII on hold expiry
+  (leaving disabled users untouched). History cleanup purges only unreferenced
+  outputs matching the cleaned-up conversation cutoffs or deleted tasks while
+  preserving newer turns' outputs and Objective/Plan/Memory-referenced files,
+  retrying failed unlinks cleanly.
 - **Active Working Brief (`custom_agents/context_engine/working_brief.py`):**
   For multi-turn, multi-topic, or active-delta threads, the runtime persists a
   compact (~300–600 token) topic-scoped working brief per `(lineage_key,

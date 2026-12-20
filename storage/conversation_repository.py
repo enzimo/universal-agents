@@ -528,15 +528,15 @@ class ConversationRepository(Protocol):
     ) -> dict[str, Any]: ...
 
     def delete_artifacts_created_before(
-        self, cutoff: str, *, limit: int, exclude_paths: Sequence[str] = ()
+        self, cutoff: str, *, limit: int, exclude_paths: Collection[str] = ()
     ) -> tuple[str, ...]: ...
 
     def count_artifacts_created_before(
-        self, cutoff: str, *, exclude_paths: Sequence[str] = ()
+        self, cutoff: str, *, exclude_paths: Collection[str] = ()
     ) -> int: ...
 
     def list_artifact_paths_created_before(
-        self, cutoff: str, *, after_path: str, limit: int, exclude_paths: Sequence[str] = ()
+        self, cutoff: str, *, after_path: str, limit: int, exclude_paths: Collection[str] = ()
     ) -> tuple[str, ...]: ...
 
     def list_context_epoch_cited_paths(self, *, batch_size: int = 500) -> set[str]: ...
@@ -3115,9 +3115,7 @@ class _RelationalConversationRepository:
             "created_at": now_ts,
         }
 
-    def _unprotected_artifact_filter_sql(
-        self, conn: Any, *, exclude_paths: Sequence[str] = ()
-    ) -> tuple[str, tuple[Any, ...]]:
+    def _unprotected_artifact_filter_sql(self, conn: Any) -> tuple[str, tuple[Any, ...]]:
         """Indexed SQL predicate and bound params excluding tracked artifacts and conversation context epochs."""
         b = self._dialect.bind
         clauses: list[str] = []
@@ -3145,70 +3143,206 @@ class _RelationalConversationRepository:
                 "'\"' || conversation_artifacts.storage_path || '\"') > 0"
                 ")"
             )
-        clean_excludes = sorted({str(p) for p in exclude_paths if str(p or "").strip()})
-        for start in range(0, len(clean_excludes), 200):
-            chunk = clean_excludes[start : start + 200]
-            marks = ", ".join(b for _ in chunk)
-            clauses.append(f"conversation_artifacts.storage_path NOT IN ({marks})")
-            params.extend(chunk)
         if not clauses:
             return "", ()
         return " AND " + " AND ".join(clauses), tuple(params)
 
+    @staticmethod
+    def _is_path_excluded(raw_path: str, exclude_set: set[str]) -> bool:
+        if not raw_path or not exclude_set:
+            return False
+        if raw_path in exclude_set:
+            return True
+        try:
+            return normalize_storage_path(raw_path) in exclude_set
+        except ArtifactInputError:
+            return False
+
     def delete_artifacts_created_before(
-        self, cutoff: str, *, limit: int, exclude_paths: Sequence[str] = ()
+        self, cutoff: str, *, limit: int, exclude_paths: Collection[str] = ()
     ) -> tuple[str, ...]:
-        """Delete up to ``limit`` unprotected artifact records created before ``cutoff``, oldest first."""
+        """Delete up to ``limit`` unprotected artifact records created before ``cutoff``, oldest first.
+
+        ``exclude_paths`` is filtered in Python over keyset-paged candidates rather
+        than bound as SQL parameters so large non-ASCII deployments never exceed
+        database parameter limits.
+        """
 
         bind = self._dialect.bind
+        safe_limit = max(1, int(limit))
+        exclude_set = {str(p) for p in exclude_paths if str(p or "").strip()}
         with self._connect() as conn:
-            filter_sql, filter_params = self._unprotected_artifact_filter_sql(conn, exclude_paths=exclude_paths)
-            rows = conn.execute(
-                f"""
-                DELETE FROM conversation_artifacts
-                WHERE artifact_id IN (
-                    SELECT artifact_id FROM conversation_artifacts
-                    WHERE created_at < {bind}{filter_sql}
-                    ORDER BY created_at
-                    LIMIT {bind}
-                )
-                RETURNING storage_path
-                """,
-                (cutoff, *filter_params, int(limit)),
-            ).fetchall()
+            filter_sql, filter_params = self._unprotected_artifact_filter_sql(conn)
+            if not exclude_set:
+                rows = conn.execute(
+                    f"""
+                    DELETE FROM conversation_artifacts
+                    WHERE artifact_id IN (
+                        SELECT artifact_id FROM conversation_artifacts
+                        WHERE created_at < {bind}{filter_sql}
+                        ORDER BY created_at
+                        LIMIT {bind}
+                    )
+                    RETURNING storage_path
+                    """,
+                    (cutoff, *filter_params, safe_limit),
+                ).fetchall()
+                conn.commit()
+                return tuple(str(row[0] or "") for row in rows)
+
+            selected_ids: list[str] = []
+            cursor_ts = ""
+            cursor_id = ""
+            page_size = min(max(safe_limit, 500), 1000)
+            while len(selected_ids) < safe_limit:
+                if cursor_id:
+                    cand_rows = conn.execute(
+                        f"""
+                        SELECT artifact_id, created_at, storage_path
+                        FROM conversation_artifacts
+                        WHERE created_at < {bind}{filter_sql}
+                          AND (created_at > {bind} OR (created_at = {bind} AND artifact_id > {bind}))
+                        ORDER BY created_at ASC, artifact_id ASC
+                        LIMIT {bind}
+                        """,
+                        (cutoff, *filter_params, cursor_ts, cursor_ts, cursor_id, page_size),
+                    ).fetchall()
+                else:
+                    cand_rows = conn.execute(
+                        f"""
+                        SELECT artifact_id, created_at, storage_path
+                        FROM conversation_artifacts
+                        WHERE created_at < {bind}{filter_sql}
+                        ORDER BY created_at ASC, artifact_id ASC
+                        LIMIT {bind}
+                        """,
+                        (cutoff, *filter_params, page_size),
+                    ).fetchall()
+                if not cand_rows:
+                    break
+                for row in cand_rows:
+                    aid = str(row[0] or "")
+                    spath = str(row[2] or "")
+                    if aid and not self._is_path_excluded(spath, exclude_set):
+                        selected_ids.append(aid)
+                        if len(selected_ids) >= safe_limit:
+                            break
+                cursor_ts = str(cand_rows[-1][1] or "")
+                cursor_id = str(cand_rows[-1][0] or "")
+                if len(cand_rows) < page_size:
+                    break
+            if not selected_ids:
+                return ()
+            deleted_paths: list[str] = []
+            for start in range(0, len(selected_ids), 200):
+                chunk = selected_ids[start : start + 200]
+                marks = ", ".join(bind for _ in chunk)
+                rows = conn.execute(
+                    f"DELETE FROM conversation_artifacts WHERE artifact_id IN ({marks}) RETURNING storage_path",
+                    tuple(chunk),
+                ).fetchall()
+                deleted_paths.extend(str(row[0] or "") for row in rows)
             conn.commit()
-        return tuple(str(row[0] or "") for row in rows)
+        return tuple(deleted_paths)
 
     def count_artifacts_created_before(
-        self, cutoff: str, *, exclude_paths: Sequence[str] = ()
+        self, cutoff: str, *, exclude_paths: Collection[str] = ()
     ) -> int:
         """How many unprotected artifact records ``delete_artifacts_created_before`` would delete (a dry run)."""
 
+        bind = self._dialect.bind
+        exclude_set = {str(p) for p in exclude_paths if str(p or "").strip()}
         with self._connect() as conn:
-            filter_sql, filter_params = self._unprotected_artifact_filter_sql(conn, exclude_paths=exclude_paths)
-            row = conn.execute(
-                f"SELECT COUNT(*) FROM conversation_artifacts WHERE created_at < {self._dialect.bind}{filter_sql}",
-                (cutoff, *filter_params),
-            ).fetchone()
-        return int(row[0]) if row else 0
+            filter_sql, filter_params = self._unprotected_artifact_filter_sql(conn)
+            if not exclude_set:
+                row = conn.execute(
+                    f"SELECT COUNT(*) FROM conversation_artifacts WHERE created_at < {bind}{filter_sql}",
+                    (cutoff, *filter_params),
+                ).fetchone()
+                return int(row[0]) if row else 0
+
+            total = 0
+            cursor_id = ""
+            page_size = 1000
+            while True:
+                if cursor_id:
+                    rows = conn.execute(
+                        f"""
+                        SELECT artifact_id, storage_path
+                        FROM conversation_artifacts
+                        WHERE created_at < {bind}{filter_sql}
+                          AND artifact_id > {bind}
+                        ORDER BY artifact_id ASC
+                        LIMIT {bind}
+                        """,
+                        (cutoff, *filter_params, cursor_id, page_size),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"""
+                        SELECT artifact_id, storage_path
+                        FROM conversation_artifacts
+                        WHERE created_at < {bind}{filter_sql}
+                        ORDER BY artifact_id ASC
+                        LIMIT {bind}
+                        """,
+                        (cutoff, *filter_params, page_size),
+                    ).fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    if not self._is_path_excluded(str(row[1] or ""), exclude_set):
+                        total += 1
+                cursor_id = str(rows[-1][0] or "")
+                if len(rows) < page_size:
+                    break
+        return total
 
     def list_artifact_paths_created_before(
-        self, cutoff: str, *, after_path: str, limit: int, exclude_paths: Sequence[str] = ()
+        self, cutoff: str, *, after_path: str, limit: int, exclude_paths: Collection[str] = ()
     ) -> tuple[str, ...]:
         """One bounded page of distinct files named by expired unprotected records, for the retention dry run."""
 
         bind = self._dialect.bind
+        safe_limit = max(1, int(limit))
+        exclude_set = {str(p) for p in exclude_paths if str(p or "").strip()}
         with self._connect() as conn:
-            filter_sql, filter_params = self._unprotected_artifact_filter_sql(conn, exclude_paths=exclude_paths)
-            rows = conn.execute(
-                f"""
-                SELECT DISTINCT storage_path FROM conversation_artifacts
-                WHERE created_at < {bind} AND storage_path > {bind}{filter_sql}
-                ORDER BY storage_path LIMIT {bind}
-                """,
-                (cutoff, after_path, *filter_params, int(limit)),
-            ).fetchall()
-        return tuple(str(row[0]) for row in rows)
+            filter_sql, filter_params = self._unprotected_artifact_filter_sql(conn)
+            if not exclude_set:
+                rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT storage_path FROM conversation_artifacts
+                    WHERE created_at < {bind} AND storage_path > {bind}{filter_sql}
+                    ORDER BY storage_path LIMIT {bind}
+                    """,
+                    (cutoff, after_path, *filter_params, safe_limit),
+                ).fetchall()
+                return tuple(str(row[0]) for row in rows)
+
+            collected: list[str] = []
+            cursor_path = after_path
+            page_size = min(max(safe_limit, 500), 1000)
+            while len(collected) < safe_limit:
+                rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT storage_path FROM conversation_artifacts
+                    WHERE created_at < {bind} AND storage_path > {bind}{filter_sql}
+                    ORDER BY storage_path LIMIT {bind}
+                    """,
+                    (cutoff, cursor_path, *filter_params, page_size),
+                ).fetchall()
+                if not rows:
+                    break
+                for row in rows:
+                    spath = str(row[0] or "")
+                    if spath and not self._is_path_excluded(spath, exclude_set):
+                        collected.append(spath)
+                        if len(collected) >= safe_limit:
+                            break
+                cursor_path = str(rows[-1][0] or "")
+                if len(rows) < page_size:
+                    break
+        return tuple(collected)
 
     def list_context_epoch_cited_paths(self, *, batch_size: int = 500) -> set[str]:
         """Collect all normalized paths (and manifest directories) cited by active context epochs in one paged pass."""

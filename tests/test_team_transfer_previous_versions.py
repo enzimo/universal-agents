@@ -85,10 +85,11 @@ def test_previous_release_sections_read_and_validate_with_current_record_models(
         # for 31 taking defaults (512/False/4096/True) for activity_collector telemetry settings,
         # for 32 dropping retired mcp.legacy_sse settings,
         # for 33 taking the default [] for gateway.inbox_muted_notice_kinds,
-        # for 34 taking defaults for llm.prompt_caching, and for 35 dropping retired
-        # thread_window full/summary keys and taking watermark batch compaction defaults.
+        # for 34 taking defaults for llm.prompt_caching, for 35 dropping retired
+        # thread_window full/summary keys and taking watermark batch compaction defaults,
+        # and for 36 taking defaults for agent.knowledge.catalog.
         if name == "settings":
-            allowed.update((6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35))
+            allowed.update((6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36))
         # Access versions 4 and 5 have real export/import cases in test_team_transfer_access.
         if name == "access":
             allowed.update({4, 5})
@@ -203,7 +204,7 @@ def test_an_unsupported_export_is_refused_before_anything_is_written(
     source_sections, expected_problem = {
         "0.8.5": (
             (SettingsAsV085(), PeopleSection(), AccessAsV085()),
-            "This file's settings section is version 3, but this version of Universal Agents reads versions 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35 and 36.",
+            "This file's settings section is version 3, but this version of Universal Agents reads versions 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36 and 37.",
         ),
         "0.9.0": (
             (SettingsSection(), PeopleSection(), AccessSection(), KnowledgeAsV090()),
