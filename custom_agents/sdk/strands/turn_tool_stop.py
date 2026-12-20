@@ -81,10 +81,12 @@ def _invocation_keywords(invoke_kwargs: Mapping[str, Any], tool_stop: ToolStopHa
     """The keywords for one Strands call of a turn: its own, the stop, a fresh state.
 
     ``invoke_kwargs`` is left as it is; the call's ``invocation_state`` is a new
-    dict holding the turn's values and its ToolStop (module docstring).
+    dict holding the turn's values (minus any stale ``request_state``) and its
+    ToolStop (module docstring).
     """
 
     state = dict(invoke_kwargs.get("invocation_state") or {})
+    state.pop("request_state", None)
     state[TOOL_STOP_STATE_KEY] = tool_stop
     return {**invoke_kwargs, "invocation_state": state, "cancel_signal": tool_stop.event}
 
@@ -114,14 +116,20 @@ async def invoke_with_tool_stop(
     invoke_kwargs: Mapping[str, Any],
     callback_handler: Callable[..., Any],
     logger: logging.Logger,
+    on_call_invocation_state: Callable[[dict[str, Any]], None] | None = None,
 ) -> Any:
     """``model.invoke_async(prompt, **invoke_kwargs)`` under the turn's stop and callback handler.
 
     ``invoke_kwargs`` holds only keywords ``Agent.invoke_async`` declares. The
-    call's commands end before it does.
+    call's commands end before it does. When ``on_call_invocation_state`` is
+    provided, it receives the fresh per-call ``invocation_state`` dict before
+    Strands runs so callers can inspect that call's ``request_state`` afterwards
+    without storing Strands bookkeeping back on the turn's own dict.
     """
 
     call_kwargs = _invocation_keywords(invoke_kwargs, tool_stop)
+    if on_call_invocation_state is not None:
+        on_call_invocation_state(call_kwargs["invocation_state"])
     try:
         with _turn_callback_handler(model, callback_handler):
             result = await model.invoke_async(prompt, **call_kwargs)

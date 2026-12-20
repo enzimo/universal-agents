@@ -338,7 +338,16 @@ def classify_tool_result_text(
             token_count=token_count,
             max_tokens_per_call=max_tokens_per_call,
         )
-        return None if semantic_after_noise is _UNMATCHED else semantic_after_noise  # type: ignore[return-value]
+        if semantic_after_noise is not _UNMATCHED:
+            return semantic_after_noise  # type: ignore[return-value]
+        return _classify_readable_html_fragment(
+            normalized=normalized,
+            lower=lower,
+            metrics=metrics,
+            filters=filters,
+            token_count=token_count,
+            max_tokens_per_call=max_tokens_per_call,
+        )
 
     semantic_decision = _classify_non_json_semantic(
         normalized=normalized,
@@ -427,6 +436,64 @@ def _classify_non_json_semantic(
             return HygieneDecision(filter_name=name, reason=structural_reason)
         return None
     return _UNMATCHED
+
+
+def _classify_readable_html_fragment(
+    *,
+    normalized: str,
+    lower: str,
+    metrics: _TextMetrics,
+    filters: Optional[Mapping[str, Any]],
+    token_count: int,
+    max_tokens_per_call: Optional[int],
+) -> Optional[HygieneDecision]:
+    """Classify large readable HTML fragments at the semantic ingestion threshold.
+
+    Full HTML documents and compact/minified tag dumps are handled eagerly by
+    ``_match_html_document``. Pretty-printed markup partials (such as scraped
+    article bodies, HTML tables, or template partials without ``<html>`` or
+    ``<body>`` wrappers) stay whole below the semantic threshold and offload
+    under ``html_document`` once they reach it.
+    """
+
+    if metrics.markup_ratio < 0.30 or _looks_like_code_module(normalized):
+        return None
+    if (
+        any(marker in lower for marker in _XML_DOCUMENT_MARKERS)
+        or "<svg>" in lower
+        or "<svg " in lower
+    ):
+        return None
+    if not _has_at_least_n_tags(normalized, minimum=8):
+        return None
+    filter_config = merged_filter_config(filters, "html_document")
+    if not filter_config.get("enabled", True):
+        return None
+    explicit = positive_int(filter_config.get("ingestion_trigger_tokens"))
+    if explicit is not None:
+        threshold = explicit
+    else:
+        base_trigger = positive_int(filter_config.get("trigger_tokens")) or 1
+        semantic_floor = (
+            positive_int(max_tokens_per_call)
+            or DEFAULT_SEMANTIC_INGESTION_TRIGGER_TOKENS
+        )
+        threshold = max(semantic_floor, base_trigger)
+    if token_count >= threshold:
+        return HygieneDecision(
+            filter_name="html_document",
+            reason="large HTML fragment detected",
+        )
+    return None
+
+
+def _has_at_least_n_tags(text: str, *, minimum: int) -> bool:
+    count = 0
+    for _ in _TAG_RE.finditer(text):
+        count += 1
+        if count >= minimum:
+            return True
+    return False
 
 
 def _classify_noise(

@@ -1280,7 +1280,7 @@ def test_build_strands_parts_and_turn_executor_end_to_end_prompt_cache_and_retry
     from storage.config import resolve_storage_settings
     from tests.llm_turn_fixtures import turn_executor_for
     from ua_kernel.instance_layout import InstanceLayout
-    from ua_kernel.prompt_cache_scope_key import ensure_prompt_cache_scope_key
+    from custom_transport.protocol1.prompt_cache_scope_key import ensure_prompt_cache_scope_key
     from ua_kernel.telemetry_context import TelemetryContext
 
     clear_rejected_extended_ttl_routes()
@@ -1487,10 +1487,12 @@ def test_build_strands_parts_and_turn_executor_end_to_end_prompt_cache_and_retry
 
     with caplog.at_level(logging.INFO):
         asyncio.run(executor._invoke_model(turn))
+        assert "request_state" not in turn.invoke_kwargs["invocation_state"]
+        assert isinstance(turn.last_call_invocation_state, dict)
         engine.post_invocation(
             req,
             assembly,
-            invocation_state=turn.invoke_kwargs["invocation_state"],
+            invocation_state=turn.last_call_invocation_state,
         )
 
     assert len(base_model.observed_calls) == 2
@@ -1498,7 +1500,7 @@ def test_build_strands_parts_and_turn_executor_end_to_end_prompt_cache_and_retry
     assert base_model.observed_calls[0]["dynamic_trailing_blocks"] == 1
     assert base_model.observed_calls[1]["dynamic_trailing_blocks"] == 0
 
-    # Shared request_state survived invoke_with_tool_stop into telemetry and Context Manifest.
+    # Per-call invocation_state reached telemetry and Context Manifest without leaking into turn.invoke_kwargs.
     assert len(emitted_telemetry) == 1
     meta = emitted_telemetry[0]["metadata"]
     assert meta["prompt_cache"]["checks"]["model_calls"] == 2
@@ -1536,7 +1538,218 @@ def test_build_strands_parts_and_turn_executor_end_to_end_prompt_cache_and_retry
     assert emitted_telemetry[0]["metadata"]["prompt_cache"]["checks"]["model_calls"] == 1
     assert emitted_telemetry[1]["outcome"] == "completed"
     assert emitted_telemetry[1]["metadata"]["prompt_cache"]["checks"]["model_calls"] == 1
-    assert len(turn.invoke_kwargs["invocation_state"]["request_state"][PROMPT_CACHE_CHECKS_STATE_KEY]) == 1
+    assert "request_state" not in turn.invoke_kwargs["invocation_state"]
+    assert isinstance(turn.last_call_invocation_state, dict)
+    assert len(turn.last_call_invocation_state["request_state"][PROMPT_CACHE_CHECKS_STATE_KEY]) == 1
+
+    # Late-guidance rerun in _invoke_model also emits isolated per-call checks in telemetry.
+    parts_guidance = build_strands_parts(host, agent_class=Agent, loaded=None)
+    host.strands_runtime.strands_agent = parts_guidance.agent
+    base_model._state["fail_once"] = False
+    base_model._state["attempt_calls"] = 1  # one model call per invocation
+    guidance_queue = ["Please double-check one detail.", None]
+
+    async def _next_guidance(_task_id: Any) -> Any:
+        return guidance_queue.pop(0) if guidance_queue else None
+
+    executor.effects = dataclasses.replace(
+        executor.effects,
+        consume_pending_proactive_guidance_message=_next_guidance,
+    )
+    emitted_telemetry.clear()
+    asyncio.run(executor._invoke_model(turn))
+    assert len(emitted_telemetry) == 2
+    assert emitted_telemetry[0]["metadata"]["prompt_cache"]["checks"]["model_calls"] == 1
+    assert emitted_telemetry[1]["metadata"]["prompt_cache"]["checks"]["model_calls"] == 1
+    assert "request_state" not in turn.invoke_kwargs["invocation_state"]
+
+
+@pytest.mark.asyncio
+async def test_resumed_turn_and_guidance_rerun_start_with_fresh_request_state(
+    tmp_path: Path,
+) -> None:
+    """Paused call -> resumed call -> guidance rerun each start with an empty request_state."""
+    from datetime import datetime, timezone
+    from strands import Agent, tool
+    from strands.hooks import AfterModelCallEvent, BeforeInvocationEvent, HookProvider, HookRegistry
+    from custom_agents.agent_runtime_state import (
+        AgentPendingWorkState,
+        AgentProtocol1Collaborators,
+        AgentRuntimeHousekeepingState,
+        AgentStrandsRuntimeState,
+        AgentTurnExecutionState,
+        AgentWorkerPoolState,
+    )
+    from custom_agents.sdk.strands.turn_tool_stop import invoke_with_tool_stop
+    from custom_agents.task_manager import TaskManager
+    from custom_agents.task_steering_runtime import (
+        StrandsInterruptedTurnSession,
+        _call_until_guidance_read,
+        apply_person_task_steer,
+    )
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ProgressState
+    from custom_tools.runtime_context import task_work
+    from custom_tools.tool_stop import ToolStop
+    from tests.task_work_support import strands_parts
+
+    task_id = "task_resume_fresh_state"
+    seen_initial_request_states: list[dict[str, Any]] = []
+    seen_request_state_ids: list[int] = []
+
+    class _RequestStateProbeHook(HookProvider):
+        def register_hooks(self, registry: HookRegistry, **_: Any) -> None:
+            registry.add_callback(BeforeInvocationEvent, self._before_invocation)
+            registry.add_callback(AfterModelCallEvent, self._after_model_call)
+
+        def _before_invocation(self, event: BeforeInvocationEvent) -> None:
+            # Record whatever request_state exists at invocation entry before writing markers.
+            existing = event.invocation_state.get("request_state")
+            seen_initial_request_states.append(dict(existing) if isinstance(existing, dict) else {})
+
+        def _after_model_call(self, event: AfterModelCallEvent) -> None:
+            req_state = event.invocation_state.setdefault("request_state", {})
+            seen_request_state_ids.append(id(req_state))
+            req_state["guardrail_marker"] = req_state.get("guardrail_marker", 0) + 1
+            req_state.setdefault(PROMPT_CACHE_CHECKS_STATE_KEY, []).append({"call": len(seen_request_state_ids)})
+
+    @tool(context=True)
+    def pause_once(tool_context: Any) -> str:
+        """Pause on interrupt, then return the response."""
+        answer = tool_context.interrupt("approval", reason={"kind": "test_approval"})
+        return f"approved:{answer}"
+
+    class _PauseResumeGuidanceModel(Model):
+        def __init__(self) -> None:
+            self.step = 0
+
+        def update_config(self, **model_config: Any) -> None:
+            pass
+
+        def get_config(self) -> dict[str, Any]:
+            return {"model_id": "scripted-resume"}
+
+        async def structured_output(self, *args: Any, **kwargs: Any):
+            raise AssertionError("not used")
+            yield
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            self.step += 1
+            yield {"messageStart": {"role": "assistant"}}
+            if self.step == 1:
+                yield {
+                    "contentBlockStart": {
+                        "start": {"toolUse": {"toolUseId": "pause-call-1", "name": "pause_once"}}
+                    }
+                }
+                yield {"contentBlockDelta": {"delta": {"toolUse": {"input": "{}"}}}}
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "tool_use"}}
+                return
+            text = "resumed answer" if self.step == 2 else "guidance rerun answer"
+            yield {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": text}}}
+            yield {"contentBlockStop": {"contentBlockIndex": 0}}
+            yield {"messageStop": {"stopReason": "end_turn"}}
+
+    manager = TaskManager(db_path=str(tmp_path / "resume_state.db"))
+    manager.set_owner_identity("lead", "Lead", "team", "TeamArchitect")
+    now = datetime.now(timezone.utc).isoformat()
+    task = Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Check status.")
+    manager.add_task(task, MessageHeader(), MessageMeta(), owner_person_id=None)
+    manager.update_main_task_state(task_id, ProgressState.IN_PROGRESS, now)
+
+    runtime_agent = SimpleNamespace(
+        id="lead",
+        name="Lead",
+        team_id="team",
+        paused=True,
+        task_manager=manager,
+        mid_turn_steering={"enabled": True},
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(
+            pending_proactive_task_steering={},
+            processed_task_steering_ids=set(),
+        ),
+        strands_runtime=AgentStrandsRuntimeState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),
+        named_agent_type_queue_map={},
+        logger=logging.getLogger("tests.resume_request_state"),
+    )
+
+    sdk = Agent(
+        model=_PauseResumeGuidanceModel(),
+        tools=[pause_once],
+        hooks=[_RequestStateProbeHook()],
+        callback_handler=None,
+    )
+    invoke_kwargs: dict[str, Any] = {"invocation_state": {"turn_value": "kept"}}
+    with task_work(task_id):
+        paused = await invoke_with_tool_stop(
+            sdk,
+            "Run pause_once.",
+            tool_stop=ToolStop(agent_id="lead", task_id=task_id),
+            invoke_kwargs=invoke_kwargs,
+            callback_handler=lambda **_: None,
+            logger=runtime_agent.logger,
+        )
+    assert paused.stop_reason == "interrupt"
+    assert "request_state" not in invoke_kwargs["invocation_state"]
+
+    # Queue proactive guidance while paused so _call_until_guidance_read runs a resumed call + one guidance rerun.
+    manager.update_main_task_state(task_id, ProgressState.WAITING, now)
+
+    async def _no_files(*_a: Any, **_kw: Any) -> list[Any]:
+        return []
+
+    await apply_person_task_steer(
+        runtime_agent,
+        task_info=manager.get_task_info(task_id),
+        decoded=SimpleNamespace(
+            steer_id="steer-fresh-state",
+            guidance_text="Also include the summary.",
+            attachments=(),
+            replied_message=None,
+        ),
+        keep_files=_no_files,
+    )
+    manager.update_main_task_state(task_id, ProgressState.IN_PROGRESS, now)
+
+    info = manager.get_task_info(task_id)
+    session = StrandsInterruptedTurnSession(
+        task_id=task_id,
+        strands=strands_parts(sdk),
+        invoke_kwargs=dict(invoke_kwargs),
+        callback_handler=lambda **_: None,
+        full_prompt="",
+        msg_content=info.task,
+        msg_header=info.header,
+        msg_meta=info.meta,
+        created_at=now,
+        interrupts=[],
+    )
+    answers = [{"interruptResponse": {"interruptId": it.id, "response": "ok"}} for it in paused.interrupts]
+    with task_work(task_id):
+        final_result = await _call_until_guidance_read(
+            runtime_agent,
+            session,
+            answers,
+            ToolStop(agent_id="lead", task_id=task_id),
+        )
+
+    assert final_result.stop_reason == "end_turn"
+    # Three invocations ran: paused call, resumed call, and guidance rerun.
+    assert len(seen_initial_request_states) == 3
+    assert seen_initial_request_states == [{}, {}, {}]
+    # Every call received a distinct request_state dict and never leaked into session.invoke_kwargs.
+    assert len(set(seen_request_state_ids)) == 3
+    assert session.invoke_kwargs["invocation_state"] == {"turn_value": "kept"}
+    assert "request_state" not in invoke_kwargs["invocation_state"]
+    # Final call's result.state carries only that latest call's single check/marker.
+    assert final_result.state["guardrail_marker"] == 1
+    assert len(final_result.state[PROMPT_CACHE_CHECKS_STATE_KEY]) == 1
 
 
 def _async_return(value: Any):

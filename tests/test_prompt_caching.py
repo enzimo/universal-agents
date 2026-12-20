@@ -56,7 +56,7 @@ from custom_agents.strands_model_factory import (
 from docker.message_hosts import prepare_message_host_trust
 from tests.model_key_support import env_model_keys
 from ua_kernel.instance_layout import InstanceLayout
-from ua_kernel.prompt_cache_scope_key import (
+from custom_transport.protocol1.prompt_cache_scope_key import (
     ensure_prompt_cache_scope_key,
     load_prompt_cache_scope_key,
 )
@@ -1178,11 +1178,12 @@ def test_scope_key_load_caches_loaded_and_missing_state_and_enforces_private_fil
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Scope keys cache loaded/missing state, tighten trust dir to 0700, reject symlinks/0644, and repair damaged files."""
-    import ua_kernel.prompt_cache_scope_key as scope_key_mod
+    import custom_transport.protocol1.prompt_cache_scope_key as scope_key_mod
+    from custom_transport.protocol1.private_files import TEMPORARY_PREFIX
 
     layout = InstanceLayout(tmp_path / "cached-key-inst")
     key_path = layout.trust_prompt_cache_scope_key_path
-    real_read_private = scope_key_mod._read_private_regular_file
+    real_read_private = scope_key_mod.read_private_file
     read_count = 0
 
     def counting_read_private(path: Path) -> bytes:
@@ -1191,7 +1192,7 @@ def test_scope_key_load_caches_loaded_and_missing_state_and_enforces_private_fil
             read_count += 1
         return real_read_private(path)
 
-    monkeypatch.setattr(scope_key_mod, "_read_private_regular_file", counting_read_private)
+    monkeypatch.setattr(scope_key_mod, "read_private_file", counting_read_private)
 
     # While missing, disk is probed once and the missing state is cached across calls.
     fallback_1 = compute_prompt_cache_key(
@@ -1217,7 +1218,7 @@ def test_scope_key_load_caches_loaded_and_missing_state_and_enforces_private_fil
     assert ensure_prompt_cache_scope_key(layout) is True
     assert stat.S_IMODE(key_path.parent.stat().st_mode) == 0o700
     assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
-    assert not list(key_path.parent.glob(".*.tmp"))
+    assert not [name for name in key_path.parent.iterdir() if name.name.startswith(TEMPORARY_PREFIX)]
 
     clear_prompt_cache_scope_key_cache()
     first = compute_prompt_cache_key(

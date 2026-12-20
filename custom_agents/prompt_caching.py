@@ -47,7 +47,7 @@ from ua_kernel.model_request_options import (
     normalize_litellm_api_mode,
     normalize_model_provider,
 )
-from ua_kernel.prompt_cache_scope_key import load_prompt_cache_scope_key
+from custom_transport.protocol1.prompt_cache_scope_key import load_prompt_cache_scope_key
 from ua_kernel.provider_errors import iter_exception_chain
 
 logger = logging.getLogger(__name__)

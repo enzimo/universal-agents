@@ -368,7 +368,6 @@ async def _finalize_objective_work_invocation(
             RuntimeGuardrailsPlugin._TURN_DECISION_CONTEXT_KEY,
             None,
         )
-        checkpoint_kwargs["invocation_state"]["request_state"] = {}
         checkpoint_prompt = (
             "CHECKPOINT-ONLY BOUNDED OBJECTIVE PASS\n"
             f"Session {session.session_id} reached this boundary: {reason}\n"
@@ -784,6 +783,9 @@ class _TurnState:
     # Keywords for Strands' invoke_async; only ones it declares
     # (sdk.strands.turn_tool_stop). Every call of the turn reuses them.
     invoke_kwargs: dict[str, Any] = field(init=False)
+    # The latest Strands call's own invocation_state copy (holding its fresh
+    # request_state), captured without leaking Strands bookkeeping into invoke_kwargs.
+    last_call_invocation_state: dict[str, Any] | None = None
     # The turn's callback handler; the Strands agent's own during each call.
     callback_handler: Callable[..., None] = field(init=False)
     # The turn's count of fresh reinvocations after the provider rejected its
@@ -2277,6 +2279,20 @@ class LLMTurnExecutor:
                 task_id,
             )
 
+    @staticmethod
+    def _post_invocation_state(turn: _TurnState) -> Optional[dict[str, Any]]:
+        """Return the latest call's invocation_state copy, or the turn's base dict before any call ran."""
+
+        last_state = getattr(turn, "last_call_invocation_state", None)
+        if isinstance(last_state, dict):
+            return last_state
+        invoke_kwargs = getattr(turn, "invoke_kwargs", None)
+        if isinstance(invoke_kwargs, dict):
+            base_state = invoke_kwargs.get("invocation_state")
+            if isinstance(base_state, dict):
+                return base_state
+        return None
+
     async def _run_prepared_turn(self, turn: _TurnState) -> ContentType:
         """Run and recover inside the cancellation owner, including error-handler awaits."""
 
@@ -2293,11 +2309,7 @@ class LLMTurnExecutor:
                 parsed_content=turn.content,
                 after_action_report=turn.after_action_report,
                 error=e,
-                invocation_state=(
-                    turn.invoke_kwargs.get("invocation_state")
-                    if isinstance(getattr(turn, "invoke_kwargs", None), dict)
-                    else None
-                ),
+                invocation_state=self._post_invocation_state(turn),
             )
             await self.effects.record_tool_call_limit_exceeded(
                 msg_content=turn.msg_content, limit_error=e
@@ -2355,11 +2367,7 @@ class LLMTurnExecutor:
                 parsed_content=turn.content,
                 after_action_report=turn.after_action_report,
                 error=e,
-                invocation_state=(
-                    turn.invoke_kwargs.get("invocation_state")
-                    if isinstance(getattr(turn, "invoke_kwargs", None), dict)
-                    else None
-                ),
+                invocation_state=self._post_invocation_state(turn),
             )
             self.logger.error(
                 f"[{self.settings.id}] Failed to parse LLM response as CommsMessage: {e}"
@@ -2374,11 +2382,7 @@ class LLMTurnExecutor:
                 parsed_content=turn.content,
                 after_action_report=turn.after_action_report,
                 error=e,
-                invocation_state=(
-                    turn.invoke_kwargs.get("invocation_state")
-                    if isinstance(getattr(turn, "invoke_kwargs", None), dict)
-                    else None
-                ),
+                invocation_state=self._post_invocation_state(turn),
             )
             raise
         except Exception as e:
@@ -2390,11 +2394,7 @@ class LLMTurnExecutor:
                 parsed_content=turn.content,
                 after_action_report=turn.after_action_report,
                 error=e,
-                invocation_state=(
-                    turn.invoke_kwargs.get("invocation_state")
-                    if isinstance(getattr(turn, "invoke_kwargs", None), dict)
-                    else None
-                ),
+                invocation_state=self._post_invocation_state(turn),
             )
             if isinstance(
                 e, (ProviderTimeoutError, UnroutableTaskInterruptError, TaskWaitLimitReached, TurnActionRefused)
@@ -2866,6 +2866,7 @@ class LLMTurnExecutor:
         tool_seq_delta: Optional[int] = None,
         provider: Optional[str] = None,
         model_id: Optional[str] = None,
+        invocation_state: Optional[dict[str, Any]] = None,
     ) -> None:
         try:
             from custom_agents.telemetry_capture import build_turn_record, extract_strands_turn_usage
@@ -2885,14 +2886,14 @@ class LLMTurnExecutor:
             )
             resolved_provider = provider or self.settings.model_provider
             resolved_model_id = model_id or self.settings.model_id
-            invocation_state = (
-                turn.invoke_kwargs.get("invocation_state")
-                if isinstance(getattr(turn, "invoke_kwargs", None), dict)
-                else None
+            effective_invocation_state = (
+                invocation_state
+                if invocation_state is not None
+                else self._post_invocation_state(turn)
             )
-            checks_summary = summarize_prompt_cache_checks(invocation_state)
+            checks_summary = summarize_prompt_cache_checks(effective_invocation_state)
             manifest = getattr(getattr(turn, "assembly", None), "manifest", None)
-            offloaded_count = count_offloaded_tool_events(invocation_state)
+            offloaded_count = count_offloaded_tool_events(effective_invocation_state)
             manifest_payload: Optional[dict[str, Any]] = None
             if manifest is not None:
                 manifest_payload = update_context_manifest_offloaded(
@@ -3038,7 +3039,6 @@ class LLMTurnExecutor:
                     )
                     invocation_state = turn.invoke_kwargs.get("invocation_state")
                     if isinstance(invocation_state, dict):
-                        invocation_state["request_state"] = {}
                         invocation_state[PROMPT_CACHE_DYNAMIC_TRAILING_BLOCKS_KEY] = (
                             self._dynamic_trailing_blocks_for_prompt_input(
                                 strands_prompt_input, turn.assembly
@@ -3116,6 +3116,13 @@ class LLMTurnExecutor:
                     call_error_kind: Optional[str] = None
                     invocation_span_attrs = {**turn.span_attributes, "ua.turn_id": call_turn_id}
                     defer_failed_telemetry = False
+                    call_invocation_state: Optional[dict[str, Any]] = None
+
+                    def _capture_call_invocation_state(state: dict[str, Any]) -> None:
+                        nonlocal call_invocation_state
+                        call_invocation_state = state
+                        turn.last_call_invocation_state = state
+
                     with tracing_port.start_runtime_span(
                         "llm_invocation",
                         enabled=self.settings.otel_enabled and self.settings.otel_enable_traces,
@@ -3129,6 +3136,7 @@ class LLMTurnExecutor:
                                 invoke_kwargs=turn.invoke_kwargs,
                                 callback_handler=turn.callback_handler,
                                 logger=self.logger,
+                                on_call_invocation_state=_capture_call_invocation_state,
                             )
                             turn.result = call_result
                             if call_paused(call_result):
@@ -3174,6 +3182,7 @@ class LLMTurnExecutor:
                                 "tool_seq_delta": tool_seq_delta,
                                 "provider": call_provider,
                                 "model_id": call_model_id,
+                                "invocation_state": call_invocation_state,
                             }
                             if defer_failed_telemetry:
                                 # C125: Wait for _recover_invocation so a requeue failover annotates
@@ -3795,10 +3804,6 @@ class LLMTurnExecutor:
             result=turn.result,
             parsed_content=turn.content,
             after_action_report=turn.after_action_report,
-            invocation_state=(
-                turn.invoke_kwargs.get("invocation_state")
-                if isinstance(getattr(turn, "invoke_kwargs", None), dict)
-                else None
-            ),
+            invocation_state=self._post_invocation_state(turn),
         )
         return turn.content

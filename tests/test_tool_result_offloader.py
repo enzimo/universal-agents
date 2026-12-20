@@ -922,3 +922,86 @@ def test_ingestion_hygiene_keeps_readable_jsx_and_css_source_whole_below_code_th
     huge_css_payload = json.loads(huge_css_event.result["content"][0]["text"])
     assert huge_css_payload["offloaded_tool_result"] is True
     assert huge_css_payload["filter"] == "code_file"
+
+
+def test_readable_html_fragments_stay_inline_when_small_and_offload_when_large(tmp_path):
+    """Pretty-printed HTML fragments stay whole below semantic threshold and offload as html_document above it."""
+    from custom_agents.tool_result_hygiene import classify_tool_result_text
+    from custom_agents.tool_result_offloader import TaskAwareToolResultOffloader
+
+    offloader = TaskAwareToolResultOffloader(
+        max_tokens_per_call=6250,
+        model=_ApproxTokenModel(),
+        artifact_root=_artifact_root(tmp_path),
+    )
+    bind_task("task_readable_html_fragments")
+
+    # Small readable <div>/<span>/<a> fragment (~1.4K tokens) stays whole.
+    div_row = (
+        '  <div class="article-item">\n'
+        '    <span class="badge">News</span>\n'
+        '    <a href="/articles/42" class="title">Quarterly release notes</a>\n'
+        "  </div>"
+    )
+    small_div_fragment = '<div class="feed">\n' + "\n".join([div_row] * 40) + "\n</div>"
+    assert 1000 <= len(small_div_fragment) // 4 <= 2500
+    small_div_event = _tool_event("web_fetch", small_div_fragment, tool_use_id="html_frag_small")
+    offloader._after_tool_call(small_div_event)
+    assert small_div_event.result["content"][0]["text"] == small_div_fragment
+
+    # Large readable <div>/<span>/<a> fragment (~8K tokens) offloads under html_document with HTML preview.
+    large_div_fragment = '<div class="feed">\n' + "\n".join([div_row] * 260) + "\n</div>"
+    assert len(large_div_fragment) // 4 > 6250
+    large_div_event = _tool_event("web_fetch", large_div_fragment, tool_use_id="html_frag_large")
+    offloader._after_tool_call(large_div_event)
+    large_div_payload = json.loads(large_div_event.result["content"][0]["text"])
+    assert large_div_payload["offloaded_tool_result"] is True
+    assert large_div_payload["filter"] == "html_document"
+    assert large_div_payload["reason"] == "large HTML fragment detected"
+    assert '<div class="feed">' in large_div_payload["head"]
+
+    # Large readable <table> partial (~8K tokens) also offloads under html_document.
+    table_row = (
+        "  <tr>\n"
+        '    <td class="col-id">1042</td>\n'
+        '    <td class="col-name">Service worker queue</td>\n'
+        '    <td class="col-state">healthy</td>\n'
+        "  </tr>"
+    )
+    small_table = "<table>\n" + "\n".join([table_row] * 25) + "\n</table>"
+    assert (
+        classify_tool_result_text(
+            small_table,
+            estimate_tokens=lambda s: max(1, len(s) // 4),
+            max_tokens_per_call=6250,
+        )
+        is None
+    )
+    large_table = "<table>\n" + "\n".join([table_row] * 260) + "\n</table>"
+    table_decision = classify_tool_result_text(
+        large_table,
+        estimate_tokens=lambda s: max(1, len(s) // 4),
+        max_tokens_per_call=6250,
+    )
+    assert table_decision is not None
+    assert table_decision.filter_name == "html_document"
+    assert table_decision.reason == "large HTML fragment detected"
+
+    # Disabling xml_or_svg must not misroute large XML documents into html_document.
+    large_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n<catalog>\n'
+        + "\n".join(
+            f'  <entry id="{i}"><title>Item {i}</title><summary>Description {i}</summary></entry>'
+            for i in range(400)
+        )
+        + "\n</catalog>"
+    )
+    assert (
+        classify_tool_result_text(
+            large_xml,
+            filters={"xml_or_svg": {"enabled": False}},
+            estimate_tokens=lambda s: max(1, len(s) // 4),
+            max_tokens_per_call=6250,
+        )
+        is None
+    )
