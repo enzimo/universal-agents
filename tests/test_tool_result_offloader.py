@@ -687,3 +687,86 @@ def test_shell_html_pages_with_inline_or_scripts_or_timestamps_offload_as_html(t
     )
     assert json_decision is not None
     assert json_decision.filter_name == "json_large"
+
+
+def test_shell_long_line_transcript_jsonl_logs_and_wide_csv_stay_inline(tmp_path):
+    from custom_agents.tool_result_offloader import TaskAwareToolResultOffloader
+
+    offloader = TaskAwareToolResultOffloader(
+        max_tokens_per_call=6250,
+        model=_ApproxTokenModel(),
+        artifact_root=_artifact_root(tmp_path),
+    )
+    bind_task("task_shell_long_line_semantics")
+
+    # 1. ~3,500-token agent transcript with ~600-char turns mentioning JS syntax
+    transcript_lines = []
+    for i in range(11):
+        transcript_lines.append(
+            f"user: Turn {i} review request for data mapping using items.map(x => x.id) and async function( ) "
+            + (f"context detail segment {i} explaining expected behavior across handlers. " * 7)
+        )
+        transcript_lines.append(
+            f"assistant: Turn {i} analysis confirming items.map(x => x.id) preserves ordering and async function( ) "
+            + ("returns structured records for downstream consumers without mutating inputs. " * 7)
+        )
+    long_transcript = "\n".join(transcript_lines)
+    assert 3000 <= len(long_transcript) // 4 <= 5000
+    assert all(len(line) > 500 for line in long_transcript.splitlines())
+    transcript_event = _tool_event("shell", long_transcript, tool_use_id="sh_transcript")
+    offloader._after_tool_call(transcript_event)
+    assert transcript_event.result["content"][0]["text"] == long_transcript
+
+    # 2. ~4,500-token pino-style JSON-lines log with 30 compact ~600-char ISO-timestamped records
+    jsonl_log = "\n".join(
+        json.dumps(
+            {
+                "level": 30,
+                "time": f"2026-12-19T12:{i // 60:02d}:{i % 60:02d}.123Z",
+                "pid": 4200 + i,
+                "hostname": f"worker-node-{i % 4}",
+                "service": "task-executor",
+                "trace_id": f"tr_{i:04d}_" + ("a1b2c3d4" * 8),
+                "span_id": f"sp_{i:04d}_" + ("e5f60718" * 8),
+                "request_path": f"/api/v1/teams/alpha/tasks/{i:04d}/artifacts/status",
+                "msg": f"completed_step_{i}_" + ("payload_field_value_" * 14),
+            },
+            separators=(",", ":"),
+        )
+        for i in range(30)
+    )
+    assert 3000 <= len(jsonl_log) // 4 <= 5000
+    assert all(len(line) > 500 for line in jsonl_log.splitlines())
+    jsonl_event = _tool_event("shell", jsonl_log, tool_use_id="sh_jsonl")
+    offloader._after_tool_call(jsonl_event)
+    assert jsonl_event.result["content"][0]["text"] == jsonl_log
+
+    # 3. ~4,400-token wide no-space CSV export (60 columns, ~540-char rows)
+    csv_header = ",".join(f"col_{c:02d}" for c in range(60))
+    csv_rows = [
+        ",".join(f"r{r:02d}c{c:02d}v{c:02d}" for c in range(60))
+        for r in range(32)
+    ]
+    wide_csv = "\n".join([csv_header, *csv_rows])
+    assert 3000 <= len(wide_csv) // 4 <= 5000
+    assert all(len(line) > 500 for line in csv_rows)
+    assert " " not in wide_csv
+    csv_event = _tool_event("shell", wide_csv, tool_use_id="sh_csv")
+    offloader._after_tool_call(csv_event)
+    assert csv_event.result["content"][0]["text"] == wide_csv
+
+    # 4. Real webpack bundle with long lines still offloads eagerly even if it contains timestamps
+    bundle_with_dates = (
+        "self.__webpack_chunk = ["
+        + "".join(
+            f'function(a,b){{return "2026-12-19 12:00:{i % 60:02d}"+a+b;}},'
+            for i in range(160)
+        )
+        + "];"
+    )
+    assert 1500 <= len(bundle_with_dates) // 4 <= 3000
+    bundle_event = _tool_event("shell", bundle_with_dates, tool_use_id="sh_bundle_dates")
+    offloader._after_tool_call(bundle_event)
+    bundle_payload = json.loads(bundle_event.result["content"][0]["text"])
+    assert bundle_payload["offloaded_tool_result"] is True
+    assert bundle_payload["filter"] == "javascript_or_bundle"

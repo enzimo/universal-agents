@@ -94,6 +94,18 @@ EAGER_HYGIENE_EXEMPT_TOOLS: frozenset[str] = frozenset(
     }
 )
 
+_JS_BUNDLE_MARKERS: tuple[str, ...] = (
+    "<script>",
+    "<script ",
+    "__next_data__",
+    "self.__next_f",
+    "self.__webpack",
+    "window.__next",
+    "window.__webpack",
+    "webpackchunk",
+    "webpackjsonp",
+)
+
 _COMMS_JSON_KEYS: frozenset[str] = frozenset(
     {
         "message_class",
@@ -215,12 +227,15 @@ def classify_tool_result_text(
 
     Valid structured JSON is checked first so compact single-line JSON and
     communications payloads are never misrouted to minified-noise detectors.
-    Otherwise, payloads that already look like markup or minified output
-    (markup character ratio at least 0.30 or more than 30 percent long lines)
-    run the pure-noise pass first so HTML pages containing inline ``||``
-    expressions or repeated timestamps still offload eagerly as markup. Clean
-    text runs semantic categories first so tracebacks, source files, diffs,
-    and tables below their ingestion threshold reach the model whole.
+    Otherwise, payloads with high markup density (markup character ratio at
+    least 0.30) or long lines combined with a strong bundle/binary marker
+    (webpack/Next markers, ``<script``, or a long base64 run) run the
+    pure-noise pass first so HTML pages containing inline ``||`` expressions or
+    repeated timestamps and bundled scripts still offload eagerly. Clean text
+    — including long-line transcripts, JSON-lines logs, and wide CSV exports —
+    runs semantic categories first so tracebacks, logs, tables, transcripts,
+    source files, and diffs below their ingestion threshold reach the model
+    whole.
     """
 
     if not text or is_managed_replacement(text):
@@ -239,7 +254,10 @@ def classify_tool_result_text(
         return json_decision  # type: ignore[return-value]
 
     metrics = _measure_text_metrics(normalized)
-    noise_first = metrics.markup_ratio >= 0.30 or metrics.long_line_ratio > 0.30
+    noise_first = metrics.markup_ratio >= 0.30 or (
+        metrics.long_line_ratio > 0.30
+        and _has_strong_bundle_or_binary_marker(normalized, lower)
+    )
 
     if noise_first:
         noise_decision = _classify_noise(
@@ -488,25 +506,18 @@ def _match_html_document(
     return None
 
 
+def _has_strong_bundle_or_binary_marker(normalized: str, lower: str) -> bool:
+    return any(marker in lower for marker in _JS_BUNDLE_MARKERS) or bool(
+        _BASE64_RUN_RE.search(normalized)
+    )
+
+
 def _match_javascript_or_bundle(
     normalized: str, lower: str, metrics: _TextMetrics
 ) -> Optional[str]:
     if not (metrics.long_line_ratio > 0.30 or metrics.space_ratio < 0.08):
         return None
-    if any(
-        marker in lower
-        for marker in (
-            "<script>",
-            "<script ",
-            "__next_data__",
-            "self.__next_f",
-            "self.__webpack",
-            "window.__next",
-            "window.__webpack",
-            "webpackchunk",
-            "webpackjsonp",
-        )
-    ):
+    if any(marker in lower for marker in _JS_BUNDLE_MARKERS):
         return "JavaScript/script payload detected"
     if "=>" in normalized or "function(" in normalized:
         return "JavaScript-like minified payload detected"

@@ -6439,13 +6439,15 @@ Ingestion-time hygiene runs once in `AfterToolCallEvent` before the model sees
 the tool result, independently of whether `max_tokens_per_call` is set.
 Valid structured JSON is classified first so compact single-line JSON and
 communications payloads are never hijacked by minified-noise detectors.
-Otherwise, payloads that already look like markup or minified output
-(angle-bracket markup density at or above 30% or more than 30% long lines)
-run pure-noise detectors first so HTML documents carrying inline `||`
-expressions or repeated timestamps still offload eagerly as markup, while
-clean text checks semantic categories (`log_or_trace`, `csv_or_table`,
-`agent_transcript`, `code_file`) structurally before pure-noise categories
-regardless of token count. Semantic categories default their
+Otherwise, payloads with high markup density (angle-bracket markup density at
+or above 30%) or long lines combined with a strong bundle or binary marker
+(webpack/Next markers, `<script`, or a long base64 run) run pure-noise
+detectors first so HTML documents carrying inline `||` expressions or repeated
+timestamps and bundled scripts still offload eagerly. Clean text — including
+long-line agent transcripts, JSON-lines logs, and wide CSV exports — checks
+semantic categories (`log_or_trace`, `csv_or_table`, `agent_transcript`,
+`code_file`) structurally before pure-noise categories regardless of token
+count. Semantic categories default their
 `ingestion_trigger_tokens` to `max_tokens_per_call` (or 6,250 tokens when
 unset) unless explicitly overridden; when clean text matches a semantic
 category below its threshold, pure-noise detectors are skipped so normal
