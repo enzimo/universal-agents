@@ -1817,27 +1817,39 @@ def test_prefix_matched_tool_free_warm_compaction_and_fallbacks_without_mutating
     )
 
     class _CapturingWarmModel(Model):
-        def __init__(self, *, fail_warm: bool = False, fail_all: bool = False) -> None:
+        def __init__(
+            self,
+            *,
+            fail_warm: bool = False,
+            fail_all: bool = False,
+            warm_attempt_tool_call: bool = False,
+            warm_cache_read_tokens: int = 900,
+        ) -> None:
             self.fail_warm = fail_warm
             self.fail_all = fail_all
+            self.warm_attempt_tool_call = warm_attempt_tool_call
+            self.warm_cache_read_tokens = warm_cache_read_tokens
             self.calls: list[dict] = []
+            self.config: dict[str, object] = {"model_id": "claude-sonnet-4-5"}
 
         def update_config(self, **config):
-            pass
+            self.config.update(config)
 
         def get_config(self):
-            return {"model_id": "claude-sonnet-4-5"}
+            return dict(self.config)
 
         async def structured_output(self, *args, **kwargs):
-            raise AssertionError("Expected tool-based structured output")
+            raise AssertionError("Expected stream-based output")
             yield
 
         async def stream(self, messages, tool_specs=None, system_prompt=None, system_prompt_content=None, **kwargs):
             call_record = {
                 "messages": deepcopy(messages),
+                "tool_specs": deepcopy(tool_specs),
                 "tool_names": [spec["name"] for spec in (tool_specs or [])],
                 "system_prompt": deepcopy(system_prompt),
                 "system_prompt_content": deepcopy(system_prompt_content),
+                "cache_config": deepcopy(self.config.get("cache_config")),
             }
             self.calls.append(call_record)
             is_warm_call = len(messages) > 1
@@ -1866,6 +1878,40 @@ def test_prefix_matched_tool_free_warm_compaction_and_fallbacks_without_mutating
                 ],
                 "citations": {"turn_indexes": [1, 2], "task_ids": ["task_1", "task_2"]},
             }
+            if is_warm_call:
+                if self.warm_attempt_tool_call:
+                    yield {"messageStart": {"role": "assistant"}}
+                    yield {
+                        "contentBlockStart": {
+                            "start": {
+                                "toolUse": {
+                                    "name": "read_file",
+                                    "toolUseId": "attempt-1",
+                                }
+                            }
+                        }
+                    }
+                    yield {"contentBlockDelta": {"delta": {"toolUse": {"input": '{"path": "/etc/hosts"}'}}}}
+                    yield {"contentBlockStop": {}}
+                    yield {"messageStop": {"stopReason": "tool_use"}}
+                    return
+                yield {"messageStart": {"role": "assistant"}}
+                yield {"contentBlockStart": {"start": {}}}
+                yield {"contentBlockDelta": {"delta": {"text": json.dumps(output)}}}
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "end_turn"}}
+                yield {
+                    "metadata": {
+                        "usage": {
+                            "inputTokens": 1200,
+                            "outputTokens": 150,
+                            "totalTokens": 1350,
+                            "cacheReadInputTokens": self.warm_cache_read_tokens,
+                        }
+                    }
+                }
+                return
+
             yield {"messageStart": {"role": "assistant"}}
             yield {
                 "contentBlockStart": {
@@ -1886,15 +1932,16 @@ def test_prefix_matched_tool_free_warm_compaction_and_fallbacks_without_mutating
                         "inputTokens": 1200,
                         "outputTokens": 150,
                         "totalTokens": 1350,
-                        "cacheReadInputTokens": 900 if is_warm_call else 0,
+                        "cacheReadInputTokens": 0,
                     }
                 }
             }
 
-    # 1. Warm path hits with exact copied Layer-1+2 system_prompt, tool-free tools=[], and zero caller mutation.
+    # 1. Warm path sends the exact live tool_specs, system_prompt_content, cache_config, and leading messages
+    #    byte-for-byte with NO added StructuredConversationSynopsis tool, and reports used=True on cache read > 0.
     store1 = _store(tmp_path / "warm_ok")
     _seed_thread(store1, conversation_id="conv_warm_ok")
-    warm_model = _CapturingWarmModel()
+    warm_model = _CapturingWarmModel(warm_cache_read_tokens=900)
     compactor = LLMSummarizingConversationCompactor(
         ConversationCompactionConfig(
             context_window_tokens=200,
@@ -1904,22 +1951,38 @@ def test_prefix_matched_tool_free_warm_compaction_and_fallbacks_without_mutating
             max_recent_turns=1,
             default_model_provider="anthropic",
             default_model_id="claude-sonnet-4-5",
+            reasoning_effort="low",
             warm_compaction_enabled=True,
         ),
         summarization_model=warm_model,
     )
+    live_tool_specs = [
+        {
+            "name": "read_file",
+            "description": "Read a file",
+            "inputSchema": {"json": {"type": "object", "properties": {"path": {"type": "string"}}}},
+        }
+    ]
     live_system_blocks = [{"text": "Layer 1 system instructions"}, {"text": "Layer 2 frozen snapshot"}]
     live_messages = [
+        {"role": "user", "content": [{"text": "[Compacted Context Epoch 0]"}]},
+        {"role": "assistant", "content": [{"text": "Understood."}]},
         {"role": "user", "content": [{"text": "Request 1"}]},
-        {"role": "assistant", "content": [{"text": "Answer 1"}, {"toolUse": {"name": "ignored_tool", "toolUseId": "t1", "input": {}}}]},
+        {"role": "assistant", "content": [{"text": "Answer 1"}]},
+        {"role": "user", "content": [{"text": "Request 2"}]},
     ]
+    live_cache_cfg = CacheConfig(strategy="anthropic", ttl="5m")
     warm_prefix = {
         "provider": "anthropic",
         "model_id": "claude-sonnet-4-5",
+        "reasoning_effort": "low",
         "cache_enabled": True,
-        "cache_config": CacheConfig(strategy="anthropic"),
-        "system_prompt": live_system_blocks,
+        "cache_config": live_cache_cfg,
+        "tool_specs": live_tool_specs,
+        "system_prompt": None,
+        "system_prompt_content": live_system_blocks,
         "messages": live_messages,
+        "assistant_reply_text": "Answer 2",
     }
     prefix_snapshot_before = deepcopy(warm_prefix)
 
@@ -1934,12 +1997,15 @@ def test_prefix_matched_tool_free_warm_compaction_and_fallbacks_without_mutating
     assert res_warm.warm_compaction_cache_read_tokens == 900
     assert res_warm.quality_degraded is False
     assert res_warm.layer2_rebaked is True
-    # Only the structured-output tool is present (no user/agent tools), and toolUse blocks were stripped from prefix messages.
+    # Exact prefix match against the live request: identical tool_specs, system blocks, and leading messages!
     assert len(warm_model.calls) == 1
-    assert warm_model.calls[0]["tool_names"] == ["StructuredConversationSynopsis"]
+    assert warm_model.calls[0]["tool_specs"] == live_tool_specs
+    assert "StructuredConversationSynopsis" not in warm_model.calls[0]["tool_names"]
     assert warm_model.calls[0]["system_prompt_content"] == live_system_blocks
-    for msg in warm_model.calls[0]["messages"][:-1]:
-        assert all("toolUse" not in blk and "toolResult" not in blk for blk in msg["content"])
+    assert warm_model.calls[0]["messages"][: len(live_messages)] == live_messages
+    assert warm_model.calls[0]["messages"][len(live_messages)]["role"] == "assistant"
+    assert warm_model.calls[0]["messages"][-1]["role"] == "user"
+    assert warm_model.calls[0]["cache_config"] == live_cache_cfg
     # Caller's live warm_prefix / messages were never mutated.
     assert warm_prefix == prefix_snapshot_before
     # Verified LLM decision persisted in topic_states_json with evidence_confirmed=True.
@@ -1947,10 +2013,38 @@ def test_prefix_matched_tool_free_warm_compaction_and_fallbacks_without_mutating
     assert epoch is not None
     assert epoch["topic_states"]["topics"]["billing-worker"]["decisions"][0]["evidence_confirmed"] is True
 
-    # 2. Warm failure falls back cleanly to cold LLM compaction.
+    # 1b. When warm call reads 0 cached tokens, warm_compaction_used is False even though JSON succeeded.
+    store1b = _store(tmp_path / "warm_zero_cache")
+    _seed_thread(store1b, conversation_id="conv_warm_zero")
+    zero_cache_model = _CapturingWarmModel(warm_cache_read_tokens=0)
+    compactor1b = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=200,
+            trigger_ratio=0.01,
+            target_ratio=0.01,
+            min_recent_turns=1,
+            max_recent_turns=1,
+            default_model_provider="anthropic",
+            default_model_id="claude-sonnet-4-5",
+            reasoning_effort="low",
+            warm_compaction_enabled=True,
+        ),
+        summarization_model=zero_cache_model,
+    )
+    res_zero = compactor1b.compact_if_needed(
+        store=store1b,
+        conversation_id="conv_warm_zero",
+        warm_prefix=warm_prefix,
+    )
+    assert res_zero.compacted is True
+    assert res_zero.warm_compaction_attempted is True
+    assert res_zero.warm_compaction_used is False
+    assert res_zero.warm_compaction_cache_read_tokens == 0
+
+    # 2. If warm model attempts to call a tool, tools are NEVER executed; it aborts and falls back to cold LLM.
     store2 = _store(tmp_path / "warm_fallback_cold")
     _seed_thread(store2, conversation_id="conv_warm_cold")
-    fallback_cold_model = _CapturingWarmModel(fail_warm=True)
+    tool_attempt_model = _CapturingWarmModel(warm_attempt_tool_call=True)
     compactor2 = LLMSummarizingConversationCompactor(
         ConversationCompactionConfig(
             context_window_tokens=200,
@@ -1960,9 +2054,10 @@ def test_prefix_matched_tool_free_warm_compaction_and_fallbacks_without_mutating
             max_recent_turns=1,
             default_model_provider="anthropic",
             default_model_id="claude-sonnet-4-5",
+            reasoning_effort="low",
             warm_compaction_enabled=True,
         ),
-        summarization_model=fallback_cold_model,
+        summarization_model=tool_attempt_model,
     )
     res_cold = compactor2.compact_if_needed(
         store=store2,
@@ -1972,9 +2067,9 @@ def test_prefix_matched_tool_free_warm_compaction_and_fallbacks_without_mutating
     assert res_cold.compacted is True
     assert res_cold.warm_compaction_attempted is True
     assert res_cold.warm_compaction_used is False
-    assert len(fallback_cold_model.calls) == 2
+    assert len(tool_attempt_model.calls) == 2
 
-    # 3. Cold LLM failure falls back cleanly to deterministic heuristic compaction.
+    # 3. Cold LLM failure falls back cleanly to deterministic heuristic compaction AND marks quality_degraded=True.
     store3 = _store(tmp_path / "warm_fallback_heur")
     _seed_thread(store3, conversation_id="conv_warm_heur")
     broken_model = _CapturingWarmModel(fail_all=True)
@@ -1987,6 +2082,7 @@ def test_prefix_matched_tool_free_warm_compaction_and_fallbacks_without_mutating
             max_recent_turns=1,
             default_model_provider="anthropic",
             default_model_id="claude-sonnet-4-5",
+            reasoning_effort="low",
             warm_compaction_enabled=True,
         ),
         summarization_model=broken_model,
@@ -1998,8 +2094,10 @@ def test_prefix_matched_tool_free_warm_compaction_and_fallbacks_without_mutating
     )
     assert res_heur.compacted is True
     assert res_heur.warm_compaction_used is False
+    assert res_heur.quality_degraded is True
     epoch3 = store3.get_latest_context_epoch("conv_warm_heur")
     assert epoch3 is not None
+    assert epoch3["quality_degraded"] is True
     assert epoch3["verification_report"].get("llm_fallback_to_heuristic") is True
 
 
@@ -2278,3 +2376,822 @@ def test_compaction_cas_conflict_manual_empty_epoch_repair_and_synchronized_laye
     assert "manual_epoch" in payload
     assert payload["manual_epoch"]["summary_markdown"].strip() != ""
     assert "legacy-svc" in payload["manual_epoch"]["summary_markdown"]
+
+
+def test_manual_compaction_never_skips_unfinished_turns_or_current_task(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+    from custom_agents.agent_runtime_state import AgentStoreRegistry
+    from custom_agents.task_operation_runtime import TaskOperationRuntime
+    from custom_messages.contracts.routing_v1 import GatewayContext
+    from custom_tools.providers.context_memory import compact_conversation_context
+    from storage.config import resolve_storage_settings
+    from tests.broker_access_support import signed_task_token
+    from tests.change_approval_support import use_signed_contexts
+    from tests.task_work_support import set_agent_ref
+
+    use_signed_contexts(monkeypatch)
+    store = _store(tmp_path)
+    compactor = HeuristicSlidingWindowCompactor(ConversationCompactionConfig())
+
+    def _run_manual(conv_id: str, current_tid: str) -> dict:
+        task_info = SimpleNamespace(
+            meta=SimpleNamespace(
+                conversation_id=conv_id,
+                gateway_context=GatewayContext(
+                    canonical_user_id="person_1",
+                    task_context=signed_task_token("person_1", team_id="team_1", roles=("member",)),
+                ),
+            )
+        )
+        fake_agent = SimpleNamespace(
+            id="lead",
+            team_id="team_1",
+            authorization_config={"enabled": False},
+            test_task_id=current_tid,
+            stores=AgentStoreRegistry(
+                conversation_store=store,
+                conversation_compactor=compactor,
+            ),
+            task_manager=SimpleNamespace(
+                operations_runtime=TaskOperationRuntime(),
+                get_task_info=lambda tid: task_info if tid == current_tid else None,
+                storage_settings=resolve_storage_settings(
+                    {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "conversation.db")}}
+                ),
+            ),
+        )
+        set_agent_ref(fake_agent)
+        try:
+            return json.loads(compact_conversation_context(conversation_id=conv_id, reason="manual"))
+        finally:
+            set_agent_ref(None)
+
+    # Case 1: Turn 1 is still in_progress and Turn 2 is the current task making the manual call.
+    conv_unfin = "conv_manual_unfin"
+    store.ensure_thread(
+        conversation_id=conv_unfin,
+        team_id="team_1",
+        owner_canonical_user_id="person_1",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="person_1",
+        root_task_id="t_unfin_1",
+    )
+    store.append_turn(
+        conversation_id=conv_unfin,
+        task_id="t_unfin_1",
+        followup_to_task_id=None,
+        owner_agent_id="lead",
+        requester_name="User",
+        requester_id="person_1",
+        correlation_id="c1",
+        problem_text="Start job one",
+        task_status="in_progress",
+    )
+    store.append_turn(
+        conversation_id=conv_unfin,
+        task_id="t_unfin_2",
+        followup_to_task_id="t_unfin_1",
+        owner_agent_id="lead",
+        requester_name="User",
+        requester_id="person_1",
+        correlation_id="c2",
+        problem_text="Compact manually",
+        task_status="in_progress",
+    )
+    res1 = _run_manual(conv_unfin, "t_unfin_2")
+    assert res1.get("status") == "nothing_to_compact"
+    assert store.get_latest_context_epoch(conv_unfin) is None
+
+    # After both turns complete, native history projection includes BOTH answers verbatim.
+    store.update_turn_completion(
+        task_id="t_unfin_1",
+        task_status="completed",
+        final_answer_text="ANSWER_ONE_VISIBLE",
+        turn_summary_text="Job one finished.",
+    )
+    store.update_turn_completion(
+        task_id="t_unfin_2",
+        task_status="completed",
+        final_answer_text="ANSWER_TWO_VISIBLE",
+        turn_summary_text="Manual check finished.",
+    )
+    projected = NativeHistoryProjector().project(store=store, conversation_id=conv_unfin)
+    preview = projected.render_transcript_preview()
+    assert "ANSWER_ONE_VISIBLE" in preview
+    assert "ANSWER_TWO_VISIBLE" in preview
+
+    # Case 2: First message of a conversation (current task is turn 1).
+    conv_first = "conv_manual_first"
+    store.ensure_thread(
+        conversation_id=conv_first,
+        team_id="team_1",
+        owner_canonical_user_id="person_1",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="person_1",
+        root_task_id="t_first_1",
+    )
+    store.append_turn(
+        conversation_id=conv_first,
+        task_id="t_first_1",
+        followup_to_task_id=None,
+        owner_agent_id="lead",
+        requester_name="User",
+        requester_id="person_1",
+        correlation_id="cf1",
+        problem_text="First turn manual compact",
+        task_status="in_progress",
+    )
+    res2 = _run_manual(conv_first, "t_first_1")
+    assert res2.get("status") == "nothing_to_compact"
+    assert store.get_latest_context_epoch(conv_first) is None
+
+
+def test_heuristic_fallback_projected_history_clears_cancelled_next_step_corrected_assumption_and_preserves_interleaved_topics(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+    compactor = HeuristicSlidingWindowCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=200,
+            trigger_ratio=0.01,
+            target_ratio=0.01,
+            min_recent_turns=1,
+            max_recent_turns=1,
+        )
+    )
+
+    def _add(conv: str, idx: int, req: str, ans: str, ctx_summary: str = "") -> None:
+        tid = f"{conv}_t{idx}"
+        store.append_turn(
+            conversation_id=conv,
+            task_id=tid,
+            followup_to_task_id=f"{conv}_t{idx - 1}" if idx > 1 else None,
+            owner_agent_id="lead",
+            requester_name="User",
+            requester_id="user_1",
+            correlation_id=f"c_{tid}",
+            problem_text=req,
+            task_status="completed",
+        )
+        store.update_turn_completion(
+            task_id=tid,
+            task_status="completed",
+            final_answer_text=ans,
+            turn_summary_text=ans,
+            context_summary_text=ctx_summary,
+        )
+
+    # 1. Cancelled next step does NOT remain in the projected epoch summary.
+    conv_cancel = "conv_fb_cancel"
+    store.ensure_thread(
+        conversation_id=conv_cancel,
+        team_id="team_1",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="user_1",
+        root_task_id=f"{conv_cancel}_t1",
+    )
+    _add(
+        conv_cancel,
+        1,
+        "Topic: billing-worker\nPlan rollout.",
+        "Planned rollout.",
+        "Next-step intent:\n- Deploy billing-worker to production",
+    )
+    _add(conv_cancel, 2, "Cancel deploy billing-worker to production.", "Cancelled deployment.")
+    _add(conv_cancel, 3, "Check metrics.", "Metrics look healthy.")
+    _add(conv_cancel, 4, "Check alerts.", "No alerts.")
+    res_cancel = compactor.compact_if_needed(store=store, conversation_id=conv_cancel)
+    assert res_cancel.compacted is True
+    proj_cancel = NativeHistoryProjector().project(store=store, conversation_id=conv_cancel)
+    epoch_msg_cancel = proj_cancel.messages[0]["content"][0]["text"]
+    assert "Next Step Intent: Deploy billing-worker to production" not in epoch_msg_cancel
+    assert "Cancelled / Decommissioned:" in epoch_msg_cancel
+
+    # 2. Corrected assumption disappears from Active Assumptions in projected history.
+    conv_assume = "conv_fb_assume"
+    store.ensure_thread(
+        conversation_id=conv_assume,
+        team_id="team_1",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="user_1",
+        root_task_id=f"{conv_assume}_t1",
+    )
+    _add(
+        conv_assume,
+        1,
+        "Topic: db-migration\nCheck database settings.",
+        "Reviewed settings.",
+        "Active assumptions:\n- Database is MySQL 5",
+    )
+    _add(conv_assume, 2, "Correction: database is Postgres 16.", "Updated to Postgres 16.")
+    _add(conv_assume, 3, "Continue schema check.", "Schema verified.")
+    res_assume = compactor.compact_if_needed(store=store, conversation_id=conv_assume)
+    assert res_assume.compacted is True
+    proj_assume = NativeHistoryProjector().project(store=store, conversation_id=conv_assume)
+    epoch_msg_assume = proj_assume.messages[0]["content"][0]["text"]
+    assert "Active Assumptions:\n- Database is MySQL 5" not in epoch_msg_assume
+    assert "Resolved / Superseded Assumptions:" in epoch_msg_assume
+    assert "Database is MySQL 5" in epoch_msg_assume
+
+    # 3. Interleaved topics retain earlier topic's decisions even after 10 turns on another topic.
+    conv_multi = "conv_fb_multi"
+    store.ensure_thread(
+        conversation_id=conv_multi,
+        team_id="team_1",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="user_1",
+        root_task_id=f"{conv_multi}_t1",
+    )
+    _add(conv_multi, 1, "Topic: billing-worker\nSet max_batch_size = 42.", "Set max_batch_size = 42.")
+    for i in range(2, 13):
+        _add(conv_multi, i, f"Topic: search-indexer\nSet shard_count_{i} = {i}.", f"Applied shard_count_{i} = {i}.")
+    res_multi = compactor.compact_if_needed(store=store, conversation_id=conv_multi)
+    assert res_multi.compacted is True
+    proj_multi = NativeHistoryProjector().project(store=store, conversation_id=conv_multi)
+    epoch_msg_multi = proj_multi.messages[0]["content"][0]["text"]
+    assert "billing-worker" in epoch_msg_multi
+    assert "max_batch_size = 42" in epoch_msg_multi
+    assert "search-indexer" in epoch_msg_multi
+
+
+def test_llm_compaction_preserves_untouched_topics_and_verified_citations_across_batches(
+    tmp_path: Path,
+) -> None:
+    from strands.models import Model
+    from custom_agents.conversation_compaction.llm_compactor import (
+        LLMSummarizingConversationCompactor,
+    )
+
+    scripted_outputs: list[dict] = [
+        # Batch 1: stores billing topic + turn 1 citation
+        {
+            "goals": ["Keep billing limit at 40"],
+            "summary_markdown": "Billing limit set to 40 in turn 1.",
+            "active_topic": "billing",
+            "topics": [
+                {
+                    "topic_key": "billing",
+                    "title": "billing",
+                    "decisions": [
+                        {
+                            "key": "limit",
+                            "value": "40",
+                            "turn_index": 1,
+                            "task_id": "tm_1",
+                            "evidence_confirmed": True,
+                        }
+                    ],
+                }
+            ],
+            "citations": {"turn_indexes": [1], "task_ids": ["tm_1"]},
+        },
+        # Batch 2: returns ONLY search topic (does not repeat billing or turn 1)
+        {
+            "goals": ["Index search docs"],
+            "summary_markdown": "Search indexing configured in turn 2.",
+            "active_topic": "search",
+            "topics": [
+                {
+                    "topic_key": "search",
+                    "title": "search",
+                    "goals": ["Index search docs"],
+                }
+            ],
+            "citations": {"turn_indexes": [2], "task_ids": ["tm_2"]},
+        },
+        # Batch 3: references earlier turn 1 (must still be authoritative, NOT stripped as fabricated)
+        {
+            "goals": ["Verify search and billing"],
+            "summary_markdown": "Confirmed turn 1 billing limit still holds alongside turn 3.",
+            "active_topic": "search",
+            "topics": [{"topic_key": "search", "title": "search", "goals": ["Verify search"]}],
+            "citations": {"turn_indexes": [1, 3], "task_ids": ["tm_1", "tm_3"]},
+        },
+        # Batch 4: explicitly closes billing topic
+        {
+            "goals": ["Finish search"],
+            "summary_markdown": "Closed billing workstream in turn 4.",
+            "active_topic": "search",
+            "topics": [{"topic_key": "billing", "title": "billing", "status": "closed"}],
+            "citations": {"turn_indexes": [4], "task_ids": ["tm_4"]},
+        },
+    ]
+
+    class _SeqModel(Model):
+        def __init__(self) -> None:
+            self.idx = 0
+
+        def update_config(self, **config):
+            pass
+
+        def get_config(self):
+            return {"model_id": "seq-model"}
+
+        async def structured_output(self, *args, **kwargs):
+            raise AssertionError("Use stream tool")
+            yield
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            out = scripted_outputs[self.idx]
+            self.idx += 1
+            yield {"messageStart": {"role": "assistant"}}
+            yield {
+                "contentBlockStart": {
+                    "start": {"toolUse": {"name": "StructuredConversationSynopsis", "toolUseId": f"c-{self.idx}"}}
+                }
+            }
+            yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(out)}}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "tool_use"}}
+
+    store = _store(tmp_path)
+    conv_id = "conv_preserve_topics"
+    store.ensure_thread(
+        conversation_id=conv_id,
+        team_id="team_1",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="user_1",
+        root_task_id="tm_1",
+    )
+    compactor = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=100_000,
+            trigger_turn_count=1,
+            min_recent_turns=1,
+            max_recent_turns=1,
+        ),
+        summarization_model=_SeqModel(),
+    )
+
+    def _add(i: int) -> None:
+        store.append_turn(
+            conversation_id=conv_id,
+            task_id=f"tm_{i}",
+            followup_to_task_id=f"tm_{i - 1}" if i > 1 else None,
+            owner_agent_id="lead",
+            requester_name="User",
+            requester_id="user_1",
+            correlation_id=f"cm_{i}",
+            problem_text=f"Turn {i}",
+            task_status="completed",
+        )
+        store.update_turn_completion(
+            task_id=f"tm_{i}",
+            task_status="completed",
+            final_answer_text=f"Ans {i}",
+            turn_summary_text=f"Sum {i}",
+        )
+
+    _add(1)
+    _add(2)
+    r1 = compactor.compact_if_needed(store=store, conversation_id=conv_id)
+    assert r1.compacted and not r1.quality_degraded
+
+    _add(3)
+    r2 = compactor.compact_if_needed(store=store, conversation_id=conv_id)
+    assert r2.compacted and not r2.quality_degraded
+    ep2 = store.get_latest_context_epoch(conv_id)
+    assert ep2 is not None
+    assert "billing" in ep2["topic_states"]["topics"]
+    assert "search" in ep2["topic_states"]["topics"]
+    assert ep2["topic_states"]["topics"]["billing"]["decisions"][0]["value"] == "40"
+    assert 1 in ep2["topic_states"]["citations"]["turn_indexes"]
+
+    _add(4)
+    r3 = compactor.compact_if_needed(store=store, conversation_id=conv_id)
+    assert r3.compacted and not r3.quality_degraded
+    ep3 = store.get_latest_context_epoch(conv_id)
+    assert "turn 1" in ep3["summary_markdown"]
+
+    _add(5)
+    r4 = compactor.compact_if_needed(store=store, conversation_id=conv_id)
+    assert r4.compacted and not r4.quality_degraded
+    ep4 = store.get_latest_context_epoch(conv_id)
+    assert "billing" not in ep4["topic_states"]["topics"]
+    assert "search" in ep4["topic_states"]["topics"]
+
+
+def test_finalize_conversation_turn_enforces_fail_closed_memory_ids_flat_list_gate1_and_degraded_fallback(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import logging
+    from types import SimpleNamespace
+    from strands.models import Model
+    from custom_agents.conversation_compaction.llm_compactor import (
+        LLMSummarizingConversationCompactor,
+    )
+    from custom_agents.conversation_runtime import finalize_conversation_turn
+    from custom_agents.task_operation_runtime import TaskOperationRuntime
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+    from storage.config import resolve_storage_settings
+    from storage.pinned_memory_changes import MemoryWriter
+    from storage.pinned_memory_repository import create_pinned_memory_repository
+
+    db_path = tmp_path / "gate1_e2e.db"
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}}, base_dir=str(tmp_path))
+    store = ConversationStore(
+        db_path=str(db_path),
+        artifacts_dir=tmp_path / "artifacts",
+        storage_settings=settings,
+    )
+    mem_repo = create_pinned_memory_repository(settings)
+    writer = MemoryWriter.system("team_1")
+    real_core = mem_repo.create_coremem(team_id="team_1", fact_text="Real team rule", capacity=50, writer=writer)
+    real_core_id = f"coremem:{real_core.fact.memory_id}"
+    other_user = mem_repo.create_usermem(canonical_user_id="other_person", fact_text="Other private rule", capacity=50, writer=writer)
+    other_user_id = f"usermem:{other_user.fact.memory_id}"
+
+    class _FabricatingModel(Model):
+        def __init__(self, *, payload: dict | None = None, fail: bool = False) -> None:
+            self.payload = payload or {}
+            self.fail = fail
+
+        def update_config(self, **config):
+            pass
+
+        def get_config(self):
+            return {"model_id": "fab-model"}
+
+        async def structured_output(self, *args, **kwargs):
+            raise AssertionError("Use stream")
+            yield
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            if self.fail:
+                raise RuntimeError("model outage")
+            yield {"messageStart": {"role": "assistant"}}
+            yield {
+                "contentBlockStart": {
+                    "start": {"toolUse": {"name": "StructuredConversationSynopsis", "toolUseId": "fab-1"}}
+                }
+            }
+            yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(self.payload)}}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "tool_use"}}
+
+    def _run_finalize(conv_id: str, compactor: LLMSummarizingConversationCompactor, task_id: str) -> None:
+        task_info = SimpleNamespace(
+            task=Task(
+                task_id=task_id,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Second turn",
+                answer="Completed second turn",
+            ),
+            meta=MessageMeta(conversation_id=conv_id, msg_correlation_id="c2"),
+            header=MessageHeader(from_agent_id="gateway", agent_signature=""),
+        )
+        tm = SimpleNamespace(
+            operations_runtime=TaskOperationRuntime(),
+            summarize_task_history_markdown=lambda **_kw: "",
+        )
+        asyncio.run(
+            finalize_conversation_turn(
+                conversation_store=store,
+                conversation_compactor=compactor,
+                conversation_artifact_offloader=None,
+                strands_messages=[],
+                task_manager=tm,
+                task_info=task_info,
+                task_status="completed",
+                logger=logging.getLogger("test.gate1.e2e"),
+                agent_id="lead",
+                team_id="team_1",
+                named_agent_type="TeamArchitect",
+            )
+        )
+
+    def _seed_two(conv_id: str) -> str:
+        store.ensure_thread(
+            conversation_id=conv_id,
+            team_id="team_1",
+            owner_canonical_user_id="person_1",
+            owner_agent_id="lead",
+            owner_agent_name="Lead",
+            requester_name="User",
+            requester_id="person_1",
+            root_task_id=f"{conv_id}_1",
+        )
+        store.append_turn(
+            conversation_id=conv_id,
+            task_id=f"{conv_id}_1",
+            followup_to_task_id=None,
+            owner_agent_id="lead",
+            requester_name="User",
+            requester_id="person_1",
+            correlation_id="c1",
+            problem_text="First turn",
+            task_status="completed",
+        )
+        store.update_turn_completion(
+            task_id=f"{conv_id}_1",
+            task_status="completed",
+            final_answer_text="First answer",
+            turn_summary_text="First summary",
+        )
+        t2 = f"{conv_id}_2"
+        store.append_turn(
+            conversation_id=conv_id,
+            task_id=t2,
+            followup_to_task_id=f"{conv_id}_1",
+            owner_agent_id="lead",
+            requester_name="User",
+            requester_id="person_1",
+            correlation_id="c2",
+            problem_text="Second turn",
+            task_status="in_progress",
+        )
+        return t2
+
+    # 1. No load_valid_memory_ids -> fails closed on coremem:99999 AND strips fabricated flat synopsis list refs.
+    t2_a = _seed_two("conv_g1_failclosed")
+    comp_a = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=100_000,
+            trigger_turn_count=1,
+            min_recent_turns=1,
+            max_recent_turns=1,
+        ),
+        summarization_model=_FabricatingModel(
+            payload={
+                "decisions": ["Approved in turn 900 by task_id: fake_1"],
+                "summary_markdown": "Cites coremem:99999 and turn 900.",
+                "citations": {"turn_indexes": [1], "task_ids": ["conv_g1_failclosed_1"], "memory_ids": ["coremem:99999"]},
+            }
+        ),
+    )
+    _run_finalize("conv_g1_failclosed", comp_a, t2_a)
+    ep_a = store.get_latest_context_epoch("conv_g1_failclosed")
+    th_a = store.get_thread("conv_g1_failclosed")
+    assert ep_a is not None and ep_a["quality_degraded"] is True
+    assert ep_a["topic_states"]["citations"]["memory_ids"] == []
+    assert "coremem:99999" not in ep_a["summary_markdown"]
+    assert "turn 900" not in json.dumps(th_a["synopsis_json"]["decisions"])
+    assert "fake_1" not in json.dumps(th_a["synopsis_json"]["decisions"])
+
+    # 2. With load_valid_memory_ids -> real team coremem kept, fabricated & other person's usermem stripped.
+    t2_b = _seed_two("conv_g1_memrepo")
+
+    def _load_visible(team_id, person_id):
+        vis = {f"coremem:{r.memory_id}" for r in mem_repo.list_coremem(team_id=team_id)}
+        if person_id:
+            vis |= {f"usermem:{r.memory_id}" for r in mem_repo.list_usermem(canonical_user_id=person_id)}
+        return vis
+
+    comp_b = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=100_000,
+            trigger_turn_count=1,
+            min_recent_turns=1,
+            max_recent_turns=1,
+            load_valid_memory_ids=_load_visible,
+        ),
+        summarization_model=_FabricatingModel(
+            payload={
+                "summary_markdown": f"Uses {real_core_id} and {other_user_id}.",
+                "citations": {
+                    "turn_indexes": [1],
+                    "task_ids": ["conv_g1_memrepo_1"],
+                    "memory_ids": [real_core_id, other_user_id, "coremem:99999"],
+                },
+            }
+        ),
+    )
+    _run_finalize("conv_g1_memrepo", comp_b, t2_b)
+    ep_b = store.get_latest_context_epoch("conv_g1_memrepo")
+    assert ep_b is not None and ep_b["quality_degraded"] is True
+    assert ep_b["topic_states"]["citations"]["memory_ids"] == [real_core_id]
+    assert real_core_id in ep_b["summary_markdown"]
+    assert other_user_id not in ep_b["summary_markdown"]
+
+    # 3. Failing LLM through finalize_conversation_turn falls back to heuristic and sets quality_degraded=True.
+    t2_c = _seed_two("conv_g1_outage")
+    comp_c = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=100_000,
+            trigger_turn_count=1,
+            min_recent_turns=1,
+            max_recent_turns=1,
+        ),
+        summarization_model=_FabricatingModel(fail=True),
+    )
+    _run_finalize("conv_g1_outage", comp_c, t2_c)
+    ep_c = store.get_latest_context_epoch("conv_g1_outage")
+    assert ep_c is not None
+    assert ep_c["quality_degraded"] is True
+    assert ep_c["verification_report"].get("llm_fallback_to_heuristic") is True
+
+
+def test_default_watermark_config_batches_60_turns_without_two_turn_or_one_turn_thrashing(
+    tmp_path: Path,
+) -> None:
+    # 1. Production defaults on 128K window compact in real batches (not 26x 2-turn compactions).
+    store_128k = _store(tmp_path / "w128k")
+    conv_128k = "conv_60_128k"
+    store_128k.ensure_thread(
+        conversation_id=conv_128k,
+        team_id="team_1",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="user_1",
+        root_task_id="t1",
+    )
+    comp_default = HeuristicSlidingWindowCompactor(ConversationCompactionConfig(context_window_tokens=128_000))
+    compactions_128k = 0
+    for i in range(1, 61):
+        store_128k.append_turn(
+            conversation_id=conv_128k,
+            task_id=f"t{i}",
+            followup_to_task_id=f"t{i - 1}" if i > 1 else None,
+            owner_agent_id="lead",
+            requester_name="User",
+            requester_id="user_1",
+            correlation_id=f"c{i}",
+            problem_text=f"Turn {i}: update workstream item {i}.",
+            task_status="completed",
+        )
+        store_128k.update_turn_completion(
+            task_id=f"t{i}",
+            task_status="completed",
+            final_answer_text=f"Completed item {i}.",
+            turn_summary_text=f"Done {i}.",
+        )
+        res = comp_default.compact_if_needed(store=store_128k, conversation_id=conv_128k)
+        if res.compacted:
+            compactions_128k += 1
+    assert 3 <= compactions_128k <= 6, f"Expected batched compactions (3..6), got {compactions_128k}"
+
+    # 2. Small 8K window with long turns avoids 1-turn thrashing (far fewer than 51 compactions in 60 turns).
+    store_8k = _store(tmp_path / "w8k")
+    conv_8k = "conv_60_8k"
+    store_8k.ensure_thread(
+        conversation_id=conv_8k,
+        team_id="team_1",
+        owner_agent_id="lead",
+        owner_agent_name="Lead",
+        requester_name="User",
+        requester_id="user_1",
+        root_task_id="s1",
+    )
+    comp_8k = HeuristicSlidingWindowCompactor(ConversationCompactionConfig(context_window_tokens=8_000))
+    compactions_8k = 0
+    for i in range(1, 61):
+        store_8k.append_turn(
+            conversation_id=conv_8k,
+            task_id=f"s{i}",
+            followup_to_task_id=f"s{i - 1}" if i > 1 else None,
+            owner_agent_id="lead",
+            requester_name="User",
+            requester_id="user_1",
+            correlation_id=f"cs{i}",
+            problem_text=f"Turn {i} long details: " + ("a" * 1200),
+            task_status="completed",
+        )
+        store_8k.update_turn_completion(
+            task_id=f"s{i}",
+            task_status="completed",
+            final_answer_text=f"Reply {i}: " + ("b" * 1200),
+            turn_summary_text=f"Done {i}.",
+        )
+        res = comp_8k.compact_if_needed(store=store_8k, conversation_id=conv_8k)
+        if res.compacted:
+            compactions_8k += 1
+    assert compactions_8k <= 25, f"Expected batched compactions on 8K window (<=25), got {compactions_8k}"
+
+
+def test_single_flight_compaction_skips_overlapping_calls_and_llm_timeout_falls_back_to_heuristic(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import logging
+    import threading
+    import time
+    from types import SimpleNamespace
+    from strands.models import Model
+    from custom_agents.conversation_compaction.llm_compactor import (
+        LLMSummarizingConversationCompactor,
+    )
+    from custom_agents.conversation_runtime import finalize_conversation_turn
+    from custom_agents.task_operation_runtime import TaskOperationRuntime
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+
+    # 1. Three consecutive turns while one slow compaction is in flight trigger ONLY 1 compaction call.
+    store = _store(tmp_path / "single_flight")
+    conv_id = "conv_sf"
+    _seed_thread(store, conversation_id=conv_id)
+    started = threading.Event()
+    release = threading.Event()
+    call_count = {"n": 0}
+
+    class _BlockingCompactor:
+        config = ConversationCompactionConfig(compaction_timeout_seconds=0.06)
+
+        def compact_if_needed(self, **_kwargs):
+            call_count["n"] += 1
+            started.set()
+            release.wait(timeout=2.0)
+            return None
+
+    tm = SimpleNamespace(
+        operations_runtime=TaskOperationRuntime(),
+        summarize_task_history_markdown=lambda **_kw: "",
+    )
+    async def _run_three_turns() -> None:
+        for idx in range(5, 8):
+            tid = f"task_{idx}"
+            store.append_turn(
+                conversation_id=conv_id,
+                task_id=tid,
+                followup_to_task_id=f"task_{idx - 1}",
+                owner_agent_id="agent_1",
+                requester_name="user",
+                requester_id="user_1",
+                correlation_id=f"c_{idx}",
+                problem_text=f"Turn {idx}",
+                task_status="in_progress",
+            )
+            ti = SimpleNamespace(
+                task=Task(task_id=tid, task_type=MessageMetaType.REQUEST, problem_statement=f"Turn {idx}", answer="Ok"),
+                meta=MessageMeta(conversation_id=conv_id, msg_correlation_id=f"c_{idx}"),
+                header=MessageHeader(from_agent_id="gateway", agent_signature=""),
+            )
+            await finalize_conversation_turn(
+                conversation_store=store,
+                conversation_compactor=_BlockingCompactor(),
+                conversation_artifact_offloader=None,
+                strands_messages=[],
+                task_manager=tm,
+                task_info=ti,
+                task_status="completed",
+                logger=logging.getLogger("test.sf"),
+                agent_id="agent_1",
+                team_id="team_1",
+                named_agent_type="TeamArchitect",
+            )
+        # Release the slow in-flight compaction before the event loop shuts down its executor.
+        release.set()
+
+    asyncio.run(_run_three_turns())
+    assert started.is_set()
+    assert call_count["n"] == 1
+
+    # 2. LLM timeout inside LLMSummarizingConversationCompactor falls back cleanly to heuristic (quality_degraded=True).
+    class _HangingModel(Model):
+        def update_config(self, **config):
+            pass
+
+        def get_config(self):
+            return {"model_id": "hanging-model"}
+
+        async def structured_output(self, *args, **kwargs):
+            raise AssertionError("Use stream")
+            yield
+
+        async def stream(self, messages, tool_specs=None, system_prompt=None, **kwargs):
+            time.sleep(0.5)
+            yield {"messageStart": {"role": "assistant"}}
+
+    store_to = _store(tmp_path / "llm_timeout_fb")
+    _seed_thread(store_to, conversation_id="conv_llm_to")
+    comp_to = LLMSummarizingConversationCompactor(
+        ConversationCompactionConfig(
+            context_window_tokens=200,
+            trigger_ratio=0.01,
+            target_ratio=0.01,
+            min_recent_turns=1,
+            max_recent_turns=1,
+            compaction_timeout_seconds=0.08,
+        ),
+        summarization_model=_HangingModel(),
+    )
+    res_to = comp_to.compact_if_needed(
+        store=store_to,
+        conversation_id="conv_llm_to",
+        timeout_seconds=0.08,
+    )
+    assert res_to.compacted is True
+    assert res_to.quality_degraded is True
+    ep_to = store_to.get_latest_context_epoch("conv_llm_to")
+    assert ep_to is not None
+    assert ep_to["quality_degraded"] is True
+    assert ep_to["verification_report"].get("llm_fallback_timed_out") is True

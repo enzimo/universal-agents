@@ -33,6 +33,7 @@ class WatermarkThresholds:
     target_turns: int
     min_recent_turns: int
     min_batch_turns: int
+    hard_limit_tokens: int = 128_000
 
 
 @dataclass(frozen=True)
@@ -136,6 +137,7 @@ def resolve_watermark_thresholds(
         target_turns=eff_targ_turns,
         min_recent_turns=eff_min_recent,
         min_batch_turns=max(1, eff_min_batch),
+        hard_limit_tokens=window,
     )
 
 
@@ -239,18 +241,22 @@ def select_compaction_batch(
         if batch_len == 0:
             batch_len = 1
 
-    # Enforce minimum batch gain unless forced or under token pressure.
-    if not force and not over_tokens and batch_len < thresholds.min_batch_turns:
-        return BatchCompactionPlan(
-            should_compact=False,
-            reason="below_min_batch_gain",
-            thresholds=thresholds,
-            active_history_tokens=active_tokens,
-            eligible_turn_count=len(eligible),
-            blocked_by_unfinished_turn_index=blocked_turn_idx,
-            turns_to_compact=(),
-            preserved_turns=tuple(eligible),
-        )
+    # Enforce minimum batch gain unless forced, near the hard limit, or freeing substantial tokens.
+    if not force and batch_len < thresholds.min_batch_turns:
+        freed_tokens = sum(per_turn_tokens[:batch_len])
+        near_hard_limit = active_tokens >= int(thresholds.hard_limit_tokens * 0.85)
+        meaningful_token_gain = over_tokens and freed_tokens >= max(200, int(thresholds.trigger_tokens * 0.20))
+        if not (near_hard_limit or meaningful_token_gain):
+            return BatchCompactionPlan(
+                should_compact=False,
+                reason="below_min_batch_gain",
+                thresholds=thresholds,
+                active_history_tokens=active_tokens,
+                eligible_turn_count=len(eligible),
+                blocked_by_unfinished_turn_index=blocked_turn_idx,
+                turns_to_compact=(),
+                preserved_turns=tuple(eligible),
+            )
 
     reason = (
         "manual"

@@ -351,11 +351,45 @@ _RESOLVED_MARKERS = (
     "superseded",
     "replaced",
     "no longer assume",
+    "no longer",
     "verified",
     "changed",
     "updated",
     "set to",
     "is now",
+    "correction",
+    "corrected",
+    "actually",
+    "instead",
+    "switched to",
+    "migrated to",
+    "upgraded to",
+)
+_EXPLICIT_CORRECTION_MARKERS = (
+    "resolved",
+    "confirmed",
+    "no longer assume",
+    "no longer",
+    "superseded",
+    "correction",
+    "corrected",
+    "actually",
+    "instead",
+    "switched to",
+    "migrated to",
+    "upgraded to",
+    "changed to",
+    "updated to",
+    "is now",
+)
+_STRUCTURED_SUMMARY_HEADERS = frozenset(
+    {
+        "decision rationale:",
+        "active assumptions:",
+        "rejected approaches:",
+        "open risks:",
+        "next-step intent:",
+    }
 )
 _COMPLETION_MARKERS = (
     "completed",
@@ -981,6 +1015,27 @@ def _upsert_topic_decision(
     return updated, True
 
 
+def _strip_structured_summary_sections(summary_text: str) -> str:
+    """Drop structured subsections already extracted into dedicated topic fields."""
+    if not summary_text:
+        return ""
+    kept: list[str] = []
+    skipping_bullets = False
+    for raw_line in summary_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            skipping_bullets = False
+            continue
+        if stripped.lower() in _STRUCTURED_SUMMARY_HEADERS:
+            skipping_bullets = True
+            continue
+        if skipping_bullets and stripped.startswith("- "):
+            continue
+        skipping_bullets = False
+        kept.append(raw_line.rstrip())
+    return "\n".join(kept).strip()
+
+
 def _resolve_superseded_assumptions(
     active_assumptions: list[str],
     resolved_assumptions: list[str],
@@ -988,6 +1043,7 @@ def _resolve_superseded_assumptions(
     param_updates: Sequence[tuple[str, Optional[str], str]],
     turn_text: str,
     turn_index: int,
+    protected_confirmed_keys: Collection[str] = (),
 ) -> tuple[list[str], list[str]]:
     if not active_assumptions:
         return active_assumptions, resolved_assumptions
@@ -999,11 +1055,16 @@ def _resolve_superseded_assumptions(
     updated_keys = {key for key, _old, _new in param_updates}
     old_values = {old.lower() for _key, old, _new in param_updates if old}
     turn_slugs = _slugs_in_text(lowered_turn)
+    explicit_correction = any(marker in lowered_turn for marker in _EXPLICIT_CORRECTION_MARKERS)
+    protected = {str(k).strip().lower() for k in protected_confirmed_keys if str(k).strip()}
 
     still_active: list[str] = []
     resolved = list(resolved_assumptions)
     for assumption in active_assumptions:
         lowered_assumption = assumption.lower()
+        if protected and any(_contains_identifier(lowered_assumption, pkey) for pkey in protected):
+            still_active.append(assumption)
+            continue
         superseded = False
         for key in updated_keys:
             if _contains_identifier(lowered_assumption, key):
@@ -1012,12 +1073,10 @@ def _resolve_superseded_assumptions(
         if not superseded and old_values:
             if any(old_val in lowered_assumption for old_val in old_values):
                 superseded = True
-        if not superseded and any(
-            marker in lowered_turn for marker in ("resolved", "confirmed", "no longer assume", "superseded")
-        ):
+        if not superseded and explicit_correction:
             a_tokens = _tokens_for_match(lowered_assumption)
             t_tokens = _tokens_for_match(lowered_turn)
-            if len(a_tokens & t_tokens) >= 2 or bool(turn_slugs & a_tokens):
+            if len(a_tokens & t_tokens) >= 1 or bool(turn_slugs & a_tokens):
                 superseded = True
         if superseded:
             resolved.append(f"{assumption} (resolved at turn {turn_index})")
@@ -1317,6 +1376,24 @@ def merge_topic_states_heuristic(
                 if not any(f"turn {turn_index}" in item for item in target_topic.unconfirmed_changes):
                     target_topic.unconfirmed_changes.append(note)
 
+        # Resolve superseded assumptions on the active topic even for natural-language corrections
+        # that do not match key=value syntax (e.g., "Correction: database is Postgres 16"),
+        # while never resolving assumptions protected by an evidence_confirmed=True decision.
+        if topic.active_assumptions:
+            protected_keys = {
+                _norm_item_key(dec.key)
+                for dec in topic.decisions
+                if dec.evidence_confirmed and dec.key
+            }
+            topic.active_assumptions, topic.resolved_assumptions = _resolve_superseded_assumptions(
+                topic.active_assumptions,
+                topic.resolved_assumptions,
+                param_updates=(),
+                turn_text=combined_text,
+                turn_index=turn_index,
+                protected_confirmed_keys=protected_keys,
+            )
+
         # Apply cancellations to the active topic and (by exact item slug only) any other topic.
         _apply_cancellations_to_topic(
             topic,
@@ -1345,8 +1422,9 @@ def merge_topic_states_heuristic(
             if any(marker in request_text.lower() for marker in ("please ", "remember to", "pending", "todo", "later")):
                 topic.pending_user_asks.append(_truncate(request_text, 240))
 
-        if summary_text:
-            topic.important_facts.append(_truncate(summary_text, 280))
+        prose_summary = _strip_structured_summary_sections(summary_text)
+        if prose_summary:
+            topic.important_facts.append(_truncate(prose_summary, 280))
         if answer_text:
             topic.important_facts.append(_truncate(answer_text, 280))
         if clarification_text and "?" in clarification_text:
@@ -1469,7 +1547,7 @@ def render_topic_checkpoint_markdown(checkpoint: StructuredTopicCheckpoint | Map
         lines = [f"### Topic: {topic.title or topic.topic_key} (status={topic.status}, last_turn={topic.last_turn_index})"]
         if topic.goals:
             lines.append("Goals:")
-            lines.extend(f"- {item}" for item in topic.goals[-6:])
+            lines.extend(f"- {item}" for item in topic.goals[-8:])
         if topic.decisions:
             lines.append("Active Decisions:")
             for dec in topic.decisions[-12:]:
@@ -1490,7 +1568,7 @@ def render_topic_checkpoint_markdown(checkpoint: StructuredTopicCheckpoint | Map
             lines.extend(f"- {item}" for item in topic.resolved_assumptions[-6:])
         if topic.important_facts:
             lines.append("Important Facts:")
-            lines.extend(f"- {item}" for item in topic.important_facts[-8:])
+            lines.extend(f"- {item}" for item in topic.important_facts[-12:])
         if topic.artifacts:
             lines.append("Artifacts:")
             for art in topic.artifacts[-8:]:

@@ -1,6 +1,6 @@
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
@@ -16,7 +16,7 @@ class ConversationCompactionConfig:
     trigger_ratio: float = CONVERSATION_COMPACTION_DEFAULTS.trigger_ratio.value
     target_ratio: float = CONVERSATION_COMPACTION_DEFAULTS.target_ratio.value
     min_recent_turns: int = CONVERSATION_COMPACTION_DEFAULTS.min_recent_turns.value
-    max_recent_turns: int = CONVERSATION_COMPACTION_DEFAULTS.max_recent_turns.value
+    max_recent_turns: Optional[int] = None
     trigger_turn_count: Optional[int] = None
     trigger_message_count: Optional[int] = None
     workload_profile: str = "chat"
@@ -42,6 +42,8 @@ class ConversationCompactionConfig:
     # Tells which offloaded outputs the retention deleted (custom_agents.saved_output_retention);
     # without it every artifact reference is shown as stored.
     saved_outputs: Optional[SavedOutputRetention] = None
+    # Returns visible memory IDs (e.g. {"coremem:1", "usermem:2"}) for (team_id, owner_canonical_user_id).
+    load_valid_memory_ids: Optional[Callable[[Optional[str], Optional[str]], Collection[str]]] = None
 
 
 class ConversationCompactor(ABC):
@@ -78,5 +80,6 @@ class ConversationCompactor(ABC):
         trigger: str = "post_turn",
         warm_prefix: Optional[Mapping[str, Any]] = None,
         valid_memory_ids: Optional[Collection[str]] = None,
+        timeout_seconds: Optional[float] = None,
     ) -> CompactionResult:
         pass

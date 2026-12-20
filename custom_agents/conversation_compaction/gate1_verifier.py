@@ -29,12 +29,17 @@ from custom_agents.context_engine.topic_state import (
     coerce_topic_checkpoint,
 )
 
+from custom_agents.conversation_compaction.synopsis import SYNOPSIS_LIST_FIELDS
+
 _LOGGER = logging.getLogger(__name__)
 
 _TURN_REF_RE = re.compile(r"\bturn(?:_index)?\s*[:=#]?\s*(\d+)\b", re.IGNORECASE)
 _TASK_REF_RE = re.compile(r"\btask_id\s*[:=]\s*([A-Za-z0-9_.:-]+)", re.IGNORECASE)
 _ATTACH_REF_RE = re.compile(r"\battachment_id\s*[:=]\s*([A-Za-z0-9_.:-]+)", re.IGNORECASE)
 _MEMORY_REF_RE = re.compile(r"\b(coremem|usermem)\s*[:#]\s*(\d+)\b", re.IGNORECASE)
+
+MAX_CITED_TURNS = 200
+MAX_CITED_IDS = 128
 
 
 @dataclass(frozen=True)
@@ -47,6 +52,7 @@ class Gate1VerificationResult:
     verified_decision_count: int = 0
     verified_artifact_count: int = 0
     diagnostics: dict[str, Any] = field(default_factory=dict)
+    verified_synopsis: Optional[dict[str, Any]] = None
 
 
 def collect_authoritative_turn_references(
@@ -55,7 +61,11 @@ def collect_authoritative_turn_references(
     prior_checkpoint: Optional[StructuredTopicCheckpoint] = None,
     valid_memory_ids: Optional[Collection[str]] = None,
 ) -> dict[str, set[Any]]:
-    """Collect authoritative turn, task, attachment, artifact, and memory IDs for verification."""
+    """Collect authoritative turn, task, attachment, artifact, and memory IDs for verification.
+
+    Memory IDs fail closed: when ``valid_memory_ids`` is omitted or empty, no memory ID
+    is trusted so fabricated ``coremem:<id>`` / ``usermem:<id>`` citations are stripped.
+    """
 
     turn_indexes: set[int] = set()
     task_ids: set[str] = set()
@@ -76,10 +86,6 @@ def collect_authoritative_turn_references(
             for art in topic.artifacts:
                 if art.storage_path:
                     artifact_paths.add(str(art.storage_path).strip())
-        if valid_memory_ids is None:
-            memory_ids.update(
-                str(mid).strip().lower() for mid in prior_checkpoint.citations.memory_ids if str(mid).strip()
-            )
 
     for turn in turns:
         t_idx = int(turn.get("turn_index") or 0)
@@ -108,6 +114,69 @@ def collect_authoritative_turn_references(
     }
 
 
+def _sanitize_inline_references(
+    text: str,
+    *,
+    valid_turns: set[int],
+    valid_tasks: set[str],
+    valid_attachments: set[str],
+    valid_memories: set[str],
+    check_refs: bool,
+    stripped: list[str],
+    scope_prefix: str = "inline",
+) -> str:
+    """Neutralize context_delta tags and, for LLM output, strip fabricated inline references."""
+
+    cleaned = neutralize_context_delta_tags(str(text or ""))
+    if not cleaned or not check_refs:
+        return cleaned
+
+    had_fabricated = False
+    for match in _TURN_REF_RE.finditer(cleaned):
+        num = int(match.group(1))
+        if num not in valid_turns:
+            stripped.append(f"{scope_prefix}_turn:{num}")
+            had_fabricated = True
+    for match in _TASK_REF_RE.finditer(cleaned):
+        tid = match.group(1).strip()
+        if tid not in valid_tasks:
+            stripped.append(f"{scope_prefix}_task:{tid}")
+            had_fabricated = True
+    for match in _ATTACH_REF_RE.finditer(cleaned):
+        aid = match.group(1).strip()
+        if aid not in valid_attachments:
+            stripped.append(f"{scope_prefix}_attachment:{aid}")
+            had_fabricated = True
+    for match in _MEMORY_REF_RE.finditer(cleaned):
+        mid = f"{match.group(1).lower()}:{match.group(2)}"
+        if mid not in valid_memories:
+            stripped.append(f"{scope_prefix}_memory:{mid}")
+            had_fabricated = True
+
+    if not had_fabricated:
+        return cleaned
+
+    cleaned = _TURN_REF_RE.sub(
+        lambda m: m.group(0) if int(m.group(1)) in valid_turns else "[turn ref removed]",
+        cleaned,
+    )
+    cleaned = _TASK_REF_RE.sub(
+        lambda m: m.group(0) if m.group(1).strip() in valid_tasks else "[task ref removed]",
+        cleaned,
+    )
+    cleaned = _ATTACH_REF_RE.sub(
+        lambda m: m.group(0) if m.group(1).strip() in valid_attachments else "[attachment ref removed]",
+        cleaned,
+    )
+    cleaned = _MEMORY_REF_RE.sub(
+        lambda m: m.group(0)
+        if f"{m.group(1).lower()}:{m.group(2)}" in valid_memories
+        else "[memory ref removed]",
+        cleaned,
+    )
+    return cleaned
+
+
 def verify_checkpoint_gate1(
     checkpoint: Mapping[str, Any] | StructuredTopicCheckpoint,
     *,
@@ -115,9 +184,10 @@ def verify_checkpoint_gate1(
     prior_checkpoint: Optional[StructuredTopicCheckpoint] = None,
     valid_memory_ids: Optional[Collection[str]] = None,
     from_llm: bool = False,
+    synopsis: Optional[Mapping[str, Any]] = None,
     logger: Optional[logging.Logger] = None,
 ) -> Gate1VerificationResult:
-    """Verify and sanitize a structured topic checkpoint against authoritative turn/artifact records."""
+    """Verify and sanitize a structured topic checkpoint (and optional flat synopsis lists)."""
 
     log = logger or _LOGGER
     clean_cp = coerce_topic_checkpoint(checkpoint)
@@ -131,13 +201,12 @@ def verify_checkpoint_gate1(
     valid_attachments: set[str] = auth["attachment_ids"]
     valid_artifacts: set[str] = auth["artifact_paths"]
     valid_memories: set[str] = auth["memory_ids"]
-    check_memory_ids = valid_memory_ids is not None
 
     stripped: list[str] = []
     verified_decisions = 0
     verified_artifacts = 0
 
-    # 1. Verify top-level citations list.
+    # 1. Verify top-level citations list (memory_ids always fail closed).
     kept_turns: list[int] = []
     for idx in clean_cp.citations.turn_indexes:
         num = int(idx)
@@ -175,12 +244,12 @@ def verify_checkpoint_gate1(
         cleaned = str(mid or "").strip().lower()
         if not cleaned:
             continue
-        if not check_memory_ids or cleaned in valid_memories:
+        if cleaned in valid_memories:
             kept_memories.append(cleaned)
         else:
             stripped.append(f"memory:{cleaned}")
 
-    # 2. Verify per-topic decisions and artifacts.
+    # 2. Verify per-topic decisions, artifacts, and text lists.
     verified_topics = {}
     for topic_key, topic in clean_cp.topics.items():
         clean_decisions: list[TopicDecision] = []
@@ -202,11 +271,31 @@ def verify_checkpoint_gate1(
                 confirmed = bool(dec.evidence_confirmed and (turn_ok or task_ok))
             if confirmed:
                 verified_decisions += 1
+            clean_val = _sanitize_inline_references(
+                dec.value,
+                valid_turns=valid_turns,
+                valid_tasks=valid_tasks,
+                valid_attachments=valid_attachments,
+                valid_memories=valid_memories,
+                check_refs=from_llm,
+                stripped=stripped,
+                scope_prefix=f"topic_{topic_key}_decision",
+            )
+            clean_rat = _sanitize_inline_references(
+                dec.rationale,
+                valid_turns=valid_turns,
+                valid_tasks=valid_tasks,
+                valid_attachments=valid_attachments,
+                valid_memories=valid_memories,
+                check_refs=from_llm,
+                stripped=stripped,
+                scope_prefix=f"topic_{topic_key}_rationale",
+            )
             clean_decisions.append(
                 dec.model_copy(
                     update={
-                        "value": neutralize_context_delta_tags(dec.value),
-                        "rationale": neutralize_context_delta_tags(dec.rationale),
+                        "value": clean_val,
+                        "rationale": clean_rat,
                         "turn_index": t_idx,
                         "task_id": tid,
                         "evidence_confirmed": confirmed,
@@ -230,70 +319,130 @@ def verify_checkpoint_gate1(
                     art.model_copy(
                         update={
                             "storage_path": neutralize_context_delta_tags(path),
-                            "summary_text": neutralize_context_delta_tags(art.summary_text),
+                            "summary_text": _sanitize_inline_references(
+                                art.summary_text,
+                                valid_turns=valid_turns,
+                                valid_tasks=valid_tasks,
+                                valid_attachments=valid_attachments,
+                                valid_memories=valid_memories,
+                                check_refs=from_llm,
+                                stripped=stripped,
+                                scope_prefix=f"topic_{topic_key}_artifact",
+                            ),
                             "turn_index": art_turn,
                         }
                     )
                 )
 
-        verified_topics[topic_key] = topic.model_copy(
-            update={
-                "decisions": clean_decisions,
-                "artifacts": clean_artifacts,
-            }
-        )
+        topic_text_updates: dict[str, Any] = {
+            "decisions": clean_decisions,
+            "artifacts": clean_artifacts,
+            "current_state": _sanitize_inline_references(
+                topic.current_state,
+                valid_turns=valid_turns,
+                valid_tasks=valid_tasks,
+                valid_attachments=valid_attachments,
+                valid_memories=valid_memories,
+                check_refs=from_llm,
+                stripped=stripped,
+                scope_prefix=f"topic_{topic_key}_state",
+            ),
+            "next_step_intent": _sanitize_inline_references(
+                topic.next_step_intent,
+                valid_turns=valid_turns,
+                valid_tasks=valid_tasks,
+                valid_attachments=valid_attachments,
+                valid_memories=valid_memories,
+                check_refs=from_llm,
+                stripped=stripped,
+                scope_prefix=f"topic_{topic_key}_next",
+            ),
+        }
+        for list_attr in (
+            "goals",
+            "constraints",
+            "important_facts",
+            "rationales",
+            "active_assumptions",
+            "open_risks",
+            "open_questions",
+            "pending_user_asks",
+        ):
+            items = getattr(topic, list_attr, None)
+            if isinstance(items, list) and items:
+                topic_text_updates[list_attr] = [
+                    _sanitize_inline_references(
+                        item,
+                        valid_turns=valid_turns,
+                        valid_tasks=valid_tasks,
+                        valid_attachments=valid_attachments,
+                        valid_memories=valid_memories,
+                        check_refs=from_llm,
+                        stripped=stripped,
+                        scope_prefix=f"topic_{topic_key}_{list_attr}",
+                    )
+                    for item in items
+                ]
+
+        verified_topics[topic_key] = topic.model_copy(update=topic_text_updates)
 
     # 3. Scan summary_markdown for inline fabricated citations and neutralize delta tags.
-    summary_md = neutralize_context_delta_tags(str(clean_cp.summary_markdown or ""))
-    if summary_md and from_llm:
-        for match in _TURN_REF_RE.finditer(summary_md):
-            num = int(match.group(1))
-            if valid_turns and num not in valid_turns:
-                stripped.append(f"inline_turn:{num}")
-        for match in _TASK_REF_RE.finditer(summary_md):
-            tid = match.group(1).strip()
-            if valid_tasks and tid not in valid_tasks:
-                stripped.append(f"inline_task:{tid}")
-        for match in _ATTACH_REF_RE.finditer(summary_md):
-            aid = match.group(1).strip()
-            if aid not in valid_attachments:
-                stripped.append(f"inline_attachment:{aid}")
-        if check_memory_ids:
-            for match in _MEMORY_REF_RE.finditer(summary_md):
-                mid = f"{match.group(1).lower()}:{match.group(2)}"
-                if mid not in valid_memories:
-                    stripped.append(f"inline_memory:{mid}")
-        if any(item.startswith("inline_") for item in stripped):
-            # Strip fabricated inline reference tokens cleanly from summary_markdown.
-            summary_md = _TURN_REF_RE.sub(
-                lambda m: m.group(0) if (not valid_turns or int(m.group(1)) in valid_turns) else "[turn ref removed]",
-                summary_md,
-            )
-            summary_md = _TASK_REF_RE.sub(
-                lambda m: m.group(0) if (not valid_tasks or m.group(1).strip() in valid_tasks) else "[task ref removed]",
-                summary_md,
-            )
-            summary_md = _ATTACH_REF_RE.sub(
-                lambda m: m.group(0) if m.group(1).strip() in valid_attachments else "[attachment ref removed]",
-                summary_md,
-            )
-            if check_memory_ids:
-                summary_md = _MEMORY_REF_RE.sub(
-                    lambda m: m.group(0)
-                    if f"{m.group(1).lower()}:{m.group(2)}" in valid_memories
-                    else "[memory ref removed]",
-                    summary_md,
+    summary_md = _sanitize_inline_references(
+        str(clean_cp.summary_markdown or ""),
+        valid_turns=valid_turns,
+        valid_tasks=valid_tasks,
+        valid_attachments=valid_attachments,
+        valid_memories=valid_memories,
+        check_refs=from_llm,
+        stripped=stripped,
+        scope_prefix="inline",
+    )
+
+    # 4. Also verify optional flat synopsis lists (goals, decisions, facts, etc.) so fabricated
+    #    references cannot persist in conversation_threads.synopsis_json and feed future compactions.
+    verified_synopsis: Optional[dict[str, Any]] = None
+    if isinstance(synopsis, Mapping):
+        verified_synopsis = dict(synopsis)
+        for field_name in SYNOPSIS_LIST_FIELDS:
+            raw_items = verified_synopsis.get(field_name)
+            if isinstance(raw_items, list):
+                verified_synopsis[field_name] = [
+                    _sanitize_inline_references(
+                        str(entry),
+                        valid_turns=valid_turns,
+                        valid_tasks=valid_tasks,
+                        valid_attachments=valid_attachments,
+                        valid_memories=valid_memories,
+                        check_refs=from_llm,
+                        stripped=stripped,
+                        scope_prefix=f"synopsis_{field_name}",
+                    )
+                    for entry in raw_items
+                ]
+        for text_field in ("current_state", "next_step_intent"):
+            if text_field in verified_synopsis and verified_synopsis[text_field]:
+                verified_synopsis[text_field] = _sanitize_inline_references(
+                    str(verified_synopsis[text_field]),
+                    valid_turns=valid_turns,
+                    valid_tasks=valid_tasks,
+                    valid_attachments=valid_attachments,
+                    valid_memories=valid_memories,
+                    check_refs=from_llm,
+                    stripped=stripped,
+                    scope_prefix=f"synopsis_{text_field}",
                 )
+        if summary_md:
+            verified_synopsis["summary_markdown"] = summary_md
 
     verified_cp = clean_cp.model_copy(
         update={
             "topics": verified_topics,
             "citations": TopicCheckpointCitations(
-                turn_indexes=sorted(set(kept_turns)),
-                task_ids=sorted(set(kept_tasks)),
-                attachment_ids=sorted(set(kept_attachments)),
-                artifact_manifest_paths=sorted(set(kept_artifact_paths)),
-                memory_ids=sorted(set(kept_memories)),
+                turn_indexes=sorted(set(kept_turns))[-MAX_CITED_TURNS:],
+                task_ids=sorted(set(kept_tasks))[-MAX_CITED_IDS:],
+                attachment_ids=sorted(set(kept_attachments))[-MAX_CITED_IDS:],
+                artifact_manifest_paths=sorted(set(kept_artifact_paths))[-MAX_CITED_IDS:],
+                memory_ids=sorted(set(kept_memories))[-MAX_CITED_IDS:],
             ),
             "summary_markdown": summary_md,
         }
@@ -317,11 +466,14 @@ def verify_checkpoint_gate1(
             "verified_decisions": verified_decisions,
             "verified_artifacts": verified_artifacts,
         },
+        verified_synopsis=verified_synopsis,
     )
 
 
 __all__ = [
     "Gate1VerificationResult",
+    "MAX_CITED_IDS",
+    "MAX_CITED_TURNS",
     "collect_authoritative_turn_references",
     "verify_checkpoint_gate1",
 ]

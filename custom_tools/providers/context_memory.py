@@ -16,6 +16,7 @@ from custom_agents.context_engine.topic_state import (
     render_topic_checkpoint_markdown,
 )
 from custom_agents.conversation_compaction.synopsis import build_manual_epoch_summary_json
+from custom_agents.conversation_compaction.watermark_policy import contiguous_completed_prefix
 from custom_agents.saved_output_retention import SavedOutputRetention, with_deleted_outputs_marked
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.enums import AfterActionReportReviewStatus
@@ -778,110 +779,112 @@ def compact_conversation_context(
                 int(thread.get("summarized_through_turn_index") or 0),
                 int((latest_epoch or {}).get("through_turn_index") or 0),
             )
-            turns = agent.stores.conversation_store.get_recent_turns(
-                resolved_conversation_id,
-                include_pending_delivery=False,
-                after_turn_index=summarized_through,
-            )
-            turns = [turn for turn in turns if not is_memory_review_turn(turn)]
-            latest_turn = max(
-                [int(turn.get("turn_index") or 0) for turn in turns]
-                or [summarized_through]
-            )
-            if latest_turn > 0:
-                through_turn = summarized_through or latest_turn
-                summary_markdown = str(thread.get("synopsis_markdown") or "").strip()
-                prior_checkpoint = coerce_topic_checkpoint(
-                    (latest_epoch or {}).get("topic_states") if isinstance(latest_epoch, dict) else None
+            stored_thread_md = str(thread.get("synopsis_markdown") or "").strip()
+            stored_epoch_md = str((latest_epoch or {}).get("summary_markdown") or "").strip()
+            # Only repair a legacy empty manual epoch when a boundary already exists with blank summary text.
+            # Never skip over unfinished turns or the in-flight current task.
+            if summarized_through > 0 and not stored_thread_md and not stored_epoch_md:
+                all_turns = agent.stores.conversation_store.get_recent_turns(
+                    resolved_conversation_id,
+                    include_pending_delivery=False,
                 )
-                # Repair legacy empty manual epochs instead of writing another blank summary.
-                if not summary_markdown:
-                    source_turns = turns or [
-                        t
-                        for t in agent.stores.conversation_store.get_recent_turns(
-                            resolved_conversation_id,
-                            include_pending_delivery=False,
-                        )
-                        if not is_memory_review_turn(t)
-                        and int(t.get("turn_index") or 0) <= through_turn
-                    ]
+                eligible_turns = [
+                    turn
+                    for turn in all_turns
+                    if not is_memory_review_turn(turn)
+                    and turn.get("task_id") != current_task_id
+                    and int(turn.get("turn_index") or 0) <= summarized_through
+                ]
+                completed_prefix, _blocked = contiguous_completed_prefix(eligible_turns)
+                if completed_prefix:
+                    prior_checkpoint = coerce_topic_checkpoint(
+                        (latest_epoch or {}).get("topic_states") if isinstance(latest_epoch, dict) else None
+                    )
                     prior_checkpoint, _topic_trimmed = merge_topic_states_heuristic(
                         prior_checkpoint,
-                        source_turns,
+                        completed_prefix,
                         saved_outputs=SavedOutputRetention.for_agent(agent),
                     )
                     summary_markdown = render_topic_checkpoint_markdown(prior_checkpoint).strip()
-                if summary_markdown:
-                    commit_kwargs: Dict[str, Any] = {
-                        "conversation_id": resolved_conversation_id,
-                        "trigger": "manual",
-                        "expected_epoch_id": (
-                            latest_epoch.get("context_epoch_id")
-                            if isinstance(latest_epoch, dict)
-                            else None
-                        ),
-                        "through_turn_index": through_turn,
-                        "preserved_suffix_start_turn": latest_turn + 1,
-                        "latest_task_id": thread.get("latest_task_id"),
-                        "summary_json": build_manual_epoch_summary_json(
-                            thread.get("synopsis_json") or {},
-                            through_turn_index=through_turn,
-                        ),
-                        "summary_markdown": summary_markdown,
-                        "rehydration_manifest": {
-                            "source_turn_range": [1, latest_turn],
-                            "source_summary_fields": [
-                                "user_request_summary",
-                                "assistant_response_summary",
-                                "context_summary_text",
-                                "artifact_summary_json",
-                                "tool_artifact_manifest_json",
-                            ],
-                            "summary_layering": "manual_epoch_rollup; lower-level turn summaries are not overwritten",
-                        },
-                        "pre_compact_estimated_tokens": getattr(
-                            result, "token_estimate", None
-                        ),
-                        "post_compact_estimated_tokens": getattr(
-                            result, "token_estimate", None
-                        ),
-                        "compactor_type": getattr(
-                            agent.stores.conversation_compactor, "compactor_type", None
-                        ),
-                        "created_by_agent_id": getattr(agent, "id", None),
-                        "base_snapshot_sha256": None,
-                        "base_snapshot_json": None,
-                        "delta_rev": 0,
-                        "deltas": [],
-                        "topic_states": prior_checkpoint.model_dump(mode="json"),
-                        "rebake_required": True,
-                        "rebake_reason": "manual_compaction",
-                        "thread_compaction_update": {
-                            "synopsis_markdown": summary_markdown,
-                            "summarized_through_turn_index": through_turn,
-                        },
-                    }
-                    if isinstance(latest_epoch, dict) and latest_epoch.get("context_epoch_id"):
-                        commit_kwargs["expected_snapshot_revision"] = int(
-                            latest_epoch.get("snapshot_revision") or 0
-                        )
-                    try:
-                        epoch = agent.stores.conversation_store.commit_context_epoch(
-                            **commit_kwargs
-                        )
-                    except ContextEpochConflictError:
-                        epoch = agent.stores.conversation_store.get_latest_context_epoch(
-                            resolved_conversation_id
-                        )
-                    if epoch is not None:
-                        return json.dumps(
-                            {
-                                "conversation_id": resolved_conversation_id,
-                                "compaction": result.__dict__,
-                                "manual_epoch": _public_context_epoch(epoch, mode="summary"),
+                    if summary_markdown:
+                        commit_kwargs: Dict[str, Any] = {
+                            "conversation_id": resolved_conversation_id,
+                            "trigger": "manual",
+                            "expected_epoch_id": (
+                                latest_epoch.get("context_epoch_id")
+                                if isinstance(latest_epoch, dict)
+                                else None
+                            ),
+                            "through_turn_index": summarized_through,
+                            "preserved_suffix_start_turn": summarized_through + 1,
+                            "latest_task_id": thread.get("latest_task_id"),
+                            "summary_json": build_manual_epoch_summary_json(
+                                thread.get("synopsis_json") or {},
+                                through_turn_index=summarized_through,
+                            ),
+                            "summary_markdown": summary_markdown,
+                            "rehydration_manifest": {
+                                "source_turn_range": [1, summarized_through],
+                                "source_summary_fields": [
+                                    "user_request_summary",
+                                    "assistant_response_summary",
+                                    "context_summary_text",
+                                    "artifact_summary_json",
+                                    "tool_artifact_manifest_json",
+                                ],
+                                "summary_layering": "manual_epoch_rollup; lower-level turn summaries are not overwritten",
                             },
-                            default=str,
-                        )
+                            "pre_compact_estimated_tokens": getattr(
+                                result, "token_estimate", None
+                            ),
+                            "post_compact_estimated_tokens": getattr(
+                                result, "token_estimate", None
+                            ),
+                            "compactor_type": getattr(
+                                agent.stores.conversation_compactor, "compactor_type", None
+                            ),
+                            "created_by_agent_id": getattr(agent, "id", None),
+                            "base_snapshot_sha256": None,
+                            "base_snapshot_json": None,
+                            "delta_rev": 0,
+                            "deltas": [],
+                            "topic_states": prior_checkpoint.model_dump(mode="json"),
+                            "rebake_required": True,
+                            "rebake_reason": "manual_compaction",
+                            "thread_compaction_update": {
+                                "synopsis_markdown": summary_markdown,
+                                "summarized_through_turn_index": summarized_through,
+                            },
+                        }
+                        if isinstance(latest_epoch, dict) and latest_epoch.get("context_epoch_id"):
+                            commit_kwargs["expected_snapshot_revision"] = int(
+                                latest_epoch.get("snapshot_revision") or 0
+                            )
+                        try:
+                            epoch = agent.stores.conversation_store.commit_context_epoch(
+                                **commit_kwargs
+                            )
+                        except ContextEpochConflictError:
+                            epoch = agent.stores.conversation_store.get_latest_context_epoch(
+                                resolved_conversation_id
+                            )
+                        if epoch is not None:
+                            return json.dumps(
+                                {
+                                    "conversation_id": resolved_conversation_id,
+                                    "compaction": result.__dict__,
+                                    "manual_epoch": _public_context_epoch(epoch, mode="summary"),
+                                },
+                                default=str,
+                            )
+            return json.dumps(
+                {
+                    "conversation_id": resolved_conversation_id,
+                    "status": "nothing_to_compact",
+                    "compaction": result.__dict__,
+                },
+                default=str,
+            )
         return json.dumps(
             {
                 "conversation_id": resolved_conversation_id,

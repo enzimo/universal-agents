@@ -1,13 +1,16 @@
+import asyncio
 from collections.abc import Collection, Mapping
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from copy import deepcopy
 import json
 import logging
+import re
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
-from custom_agents.context_engine.native_history import NativeHistoryConfig, NativeHistoryProjector
 from custom_agents.context_engine.topic_state import (
+    MAX_TOPICS_PER_CHECKPOINT,
     StructuredTopicCheckpoint,
     TopicCheckpointCitations,
     TopicState,
@@ -17,7 +20,10 @@ from custom_agents.context_engine.topic_state import (
     render_topic_checkpoint_markdown,
 )
 from custom_agents.conversation_compaction.base import ConversationCompactionConfig
-from custom_agents.conversation_compaction.gate1_verifier import verify_checkpoint_gate1
+from custom_agents.conversation_compaction.gate1_verifier import (
+    Gate1VerificationResult,
+    verify_checkpoint_gate1,
+)
 from custom_agents.conversation_compaction.heuristic_compactor import (
     BatchCompactionOutcome,
     HeuristicSlidingWindowCompactor,
@@ -79,50 +85,100 @@ class StructuredConversationSynopsis(BaseModel):
     citations: Optional[TopicCheckpointCitations] = None
 
 
-def _extract_cache_read_tokens(result: Any) -> int:
-    metrics = getattr(result, "metrics", None)
-    usage = getattr(metrics, "accumulated_usage", None)
-    if not isinstance(usage, Mapping):
-        return 0
-    for key in ("cacheReadInputTokens", "cache_read_input_tokens"):
-        val = usage.get(key)
-        if isinstance(val, (int, float)) and val > 0:
-            return int(val)
-    return 0
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.DOTALL | re.IGNORECASE)
 
 
-def _sanitize_warm_prefix_messages(raw_messages: Any) -> list[dict[str, Any]]:
-    """Copy only text-only alternating (user, assistant) messages so a tool-free agent stays valid."""
+class _WarmCompactionToolAttemptError(RuntimeError):
+    """Raised when the model attempts a tool call during warm compaction (tools are never executed)."""
 
-    if not isinstance(raw_messages, list):
-        return []
-    cleaned: list[dict[str, Any]] = []
-    for msg in raw_messages:
-        if not isinstance(msg, Mapping):
-            continue
-        role = str(msg.get("role") or "").strip().lower()
-        if role not in {"user", "assistant"}:
-            continue
-        blocks = msg.get("content")
-        if not isinstance(blocks, list):
-            continue
-        text_blocks = [
-            {"text": str(block["text"])}
-            for block in blocks
-            if isinstance(block, Mapping) and "text" in block and isinstance(block["text"], str)
-        ]
-        if not text_blocks:
-            continue
-        if not cleaned and role != "user":
-            continue
-        if cleaned and cleaned[-1]["role"] == role:
-            cleaned[-1]["content"].extend(text_blocks)
-        else:
-            cleaned.append({"role": role, "content": text_blocks})
-    # Warm compaction appends a trailing user prompt, so prefix must end on an assistant turn.
-    if cleaned and cleaned[-1]["role"] == "user":
-        cleaned.pop()
-    return cleaned
+
+def _parse_json_synopsis(raw_text: str) -> StructuredConversationSynopsis:
+    cleaned = str(raw_text or "").strip()
+    if not cleaned:
+        raise RuntimeError("Warm LLM compactor returned empty text.")
+    fenced = _JSON_FENCE_RE.search(cleaned)
+    candidate = fenced.group(1) if fenced else cleaned
+    if not candidate.startswith("{"):
+        start = candidate.find("{")
+        end = candidate.rfind("}")
+        if start >= 0 and end > start:
+            candidate = candidate[start : end + 1]
+    parsed = json.loads(candidate)
+    if not isinstance(parsed, dict):
+        raise RuntimeError("Warm LLM compactor JSON response must be an object.")
+    return StructuredConversationSynopsis.model_validate(parsed)
+
+
+def _run_coroutine_sync(coro: Any) -> Any:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+async def _collect_warm_stream_json(
+    *,
+    model: Any,
+    messages: list[dict[str, Any]],
+    tool_specs: Optional[list[dict[str, Any]]],
+    system_prompt: Optional[str],
+    system_prompt_content: Optional[list[dict[str, Any]]],
+    timeout_seconds: Optional[float],
+) -> tuple[StructuredConversationSynopsis, int]:
+    """Stream one prefix-matched warm compaction turn without executing any tool calls."""
+
+    async def _consume() -> tuple[str, int]:
+        text_parts: list[str] = []
+        cache_read_tokens = 0
+        stream_kwargs: dict[str, Any] = {
+            "messages": messages,
+            "tool_specs": tool_specs,
+            "system_prompt": system_prompt,
+        }
+        if system_prompt_content is not None:
+            stream_kwargs["system_prompt_content"] = system_prompt_content
+        async for event in model.stream(**stream_kwargs):
+            if not isinstance(event, Mapping):
+                continue
+            start = event.get("contentBlockStart")
+            if isinstance(start, Mapping):
+                inner_start = start.get("start")
+                if isinstance(inner_start, Mapping) and inner_start.get("toolUse"):
+                    raise _WarmCompactionToolAttemptError(
+                        "Warm compaction model attempted a tool call; aborting without executing tools."
+                    )
+            delta = event.get("contentBlockDelta")
+            if isinstance(delta, Mapping):
+                inner_delta = delta.get("delta")
+                if isinstance(inner_delta, Mapping):
+                    if inner_delta.get("toolUse"):
+                        raise _WarmCompactionToolAttemptError(
+                            "Warm compaction model emitted toolUse delta; aborting without executing tools."
+                        )
+                    if isinstance(inner_delta.get("text"), str):
+                        text_parts.append(inner_delta["text"])
+            stop = event.get("messageStop")
+            if isinstance(stop, Mapping) and stop.get("stopReason") == "tool_use":
+                raise _WarmCompactionToolAttemptError(
+                    "Warm compaction model stopped with tool_use; aborting without executing tools."
+                )
+            metadata = event.get("metadata")
+            if isinstance(metadata, Mapping):
+                usage = metadata.get("usage")
+                if isinstance(usage, Mapping):
+                    for key in ("cacheReadInputTokens", "cache_read_input_tokens"):
+                        val = usage.get(key)
+                        if isinstance(val, (int, float)) and val > 0:
+                            cache_read_tokens = max(cache_read_tokens, int(val))
+        return "".join(text_parts), cache_read_tokens
+
+    if timeout_seconds is not None and timeout_seconds > 0:
+        raw_text, cache_read_tokens = await asyncio.wait_for(_consume(), timeout=timeout_seconds)
+    else:
+        raw_text, cache_read_tokens = await _consume()
+    return _parse_json_synopsis(raw_text), cache_read_tokens
 
 
 class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
@@ -136,8 +192,22 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
     ) -> None:
         super().__init__(config=config, logger=logger)
         self._summarization_model = summarization_model
+        provider = self.config.compaction_model_provider or self.config.default_model_provider
+        model_id = self.config.compaction_model_id or self.config.default_model_id
         if self._summarization_model is not None:
+            self._compaction_reasoning_effort: Optional[str] = (
+                str(self.config.reasoning_effort or "").strip().lower() or None
+            )
             return
+        upkeep_effort = resolve_upkeep_reasoning_effort(
+            self.config.prompt_caching,
+            self.config.reasoning_effort,
+            provider=provider,
+            model_id=model_id,
+            default_provider=self.config.default_model_provider,
+            default_model_id=self.config.default_model_id,
+        )
+        self._compaction_reasoning_effort = str(upkeep_effort or "").strip().lower() or None
         try:
             self._summarization_model = self._build_model()
         except Exception as exc:
@@ -217,11 +287,16 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
             return False
         if not isinstance(warm_prefix, Mapping) or not warm_prefix.get("cache_enabled"):
             return False
-        if not warm_prefix.get("system_prompt"):
+        has_system = bool(warm_prefix.get("system_prompt") or warm_prefix.get("system_prompt_content"))
+        raw_messages = warm_prefix.get("messages")
+        if not has_system or not isinstance(raw_messages, list) or not raw_messages:
             return False
         warm_provider = normalize_model_provider(warm_prefix.get("provider"))
         warm_model_id = str(warm_prefix.get("model_id") or "").strip().lower()
         if not warm_provider or not warm_model_id:
+            return False
+        warm_effort = str(warm_prefix.get("reasoning_effort") or "").strip().lower() or None
+        if warm_effort != self._compaction_reasoning_effort:
             return False
         comp_provider, comp_model_id = self._effective_provider_and_model_id()
         # If a person's own model is active, match against that model's config when available.
@@ -237,19 +312,46 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
     def _build_warm_prefix_messages(
         self,
         *,
-        turns: List[Dict[str, Any]],
         warm_prefix: Mapping[str, Any],
+        warm_prompt: str,
     ) -> list[dict[str, Any]]:
-        supplied = _sanitize_warm_prefix_messages(warm_prefix.get("messages"))
-        if supplied:
-            return supplied
-        projector = NativeHistoryProjector(
-            config=NativeHistoryConfig(saved_outputs=self.config.saved_outputs)
+        """Preserve the live request's exact leading messages byte-for-byte, then append the JSON prompt."""
+        raw_live = warm_prefix.get("messages")
+        if not isinstance(raw_live, list) or not raw_live:
+            raise RuntimeError("Warm compaction requires the live turn's leading messages.")
+        messages: list[dict[str, Any]] = [
+            {k: deepcopy(v) for k, v in msg.items() if k != "tracking_id"}
+            for msg in raw_live
+            if isinstance(msg, Mapping)
+        ]
+        if not messages:
+            raise RuntimeError("Warm compaction live message prefix is empty.")
+        # Keep alternating roles valid without modifying any earlier live message.
+        if str(messages[-1].get("role") or "").strip().lower() == "user":
+            reply_text = str(warm_prefix.get("assistant_reply_text") or "").strip() or "[Turn completed]"
+            messages.append({"role": "assistant", "content": [{"text": reply_text}]})
+        messages.append({"role": "user", "content": [{"text": warm_prompt}]})
+        return messages
+
+    @staticmethod
+    def _union_citations(
+        prior: TopicCheckpointCitations,
+        incoming: Optional[Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        inc_model = (
+            TopicCheckpointCitations.model_validate(incoming)
+            if isinstance(incoming, Mapping)
+            else TopicCheckpointCitations()
         )
-        projected: list[dict[str, Any]] = []
-        for turn in turns:
-            projected.extend(projector._build_turn_pair(turn))
-        return projected
+        return {
+            "turn_indexes": sorted(set(prior.turn_indexes) | set(inc_model.turn_indexes)),
+            "task_ids": sorted(set(prior.task_ids) | set(inc_model.task_ids)),
+            "attachment_ids": sorted(set(prior.attachment_ids) | set(inc_model.attachment_ids)),
+            "artifact_manifest_paths": sorted(
+                set(prior.artifact_manifest_paths) | set(inc_model.artifact_manifest_paths)
+            ),
+            "memory_ids": sorted(set(prior.memory_ids) | set(inc_model.memory_ids)),
+        }
 
     def _checkpoint_from_structured_output(
         self,
@@ -262,25 +364,55 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
         raw_topics = raw_output.get("topics")
         raw_citations = raw_output.get("citations")
         summary_md = str(capped_synopsis.get("summary_markdown") or "").strip()
+        merged_citations = self._union_citations(prior_checkpoint.citations, raw_citations)
 
         if isinstance(raw_topics, list) and raw_topics:
-            topic_map: dict[str, Any] = {}
+            # Start from all existing topics so untouched topics are never silently dropped.
+            topic_map: dict[str, Any] = {
+                key: state.model_dump(mode="json")
+                for key, state in prior_checkpoint.topics.items()
+            }
+            latest_batch_turn = max((int(t.get("turn_index") or 0) for t in turns), default=0)
             for item in raw_topics:
                 if not isinstance(item, Mapping):
                     continue
                 key = normalize_topic_key(item.get("topic_key") or item.get("title") or "")
+                status = str(item.get("status") or "active").strip().lower()
+                if status == "closed":
+                    topic_map.pop(key, None)
+                    continue
                 topic_copy = dict(item)
                 topic_copy["topic_key"] = key
+                if not int(topic_copy.get("last_turn_index") or 0) and latest_batch_turn > 0:
+                    topic_copy["last_turn_index"] = latest_batch_turn
                 topic_map[key] = topic_copy
+
             active_raw = str(raw_output.get("active_topic") or "").strip()
-            active_key = normalize_topic_key(active_raw) if active_raw else (
-                next(iter(topic_map.keys())) if topic_map else prior_checkpoint.active_topic
+            active_key = (
+                normalize_topic_key(active_raw)
+                if active_raw
+                else (
+                    prior_checkpoint.active_topic
+                    if prior_checkpoint.active_topic in topic_map
+                    else (next(iter(topic_map.keys())) if topic_map else prior_checkpoint.active_topic)
+                )
             )
+            if len(topic_map) > MAX_TOPICS_PER_CHECKPOINT:
+                ordered_keys = sorted(
+                    topic_map.keys(),
+                    key=lambda k: (
+                        k != active_key,
+                        -int(topic_map[k].get("last_turn_index") or 0),
+                        k,
+                    ),
+                )
+                topic_map = {k: topic_map[k] for k in ordered_keys[:MAX_TOPICS_PER_CHECKPOINT]}
+
             cp = coerce_topic_checkpoint(
                 {
                     "active_topic": active_key,
                     "topics": topic_map,
-                    "citations": raw_citations or {},
+                    "citations": merged_citations,
                     "summary_markdown": summary_md,
                 }
             )
@@ -296,9 +428,10 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
         )
         update_fields: dict[str, Any] = {
             "summary_markdown": summary_md or render_topic_checkpoint_markdown(merged_cp),
+            "citations": TopicCheckpointCitations.model_validate(
+                self._union_citations(merged_cp.citations, raw_citations)
+            ),
         }
-        if isinstance(raw_citations, Mapping):
-            update_fields["citations"] = TopicCheckpointCitations.model_validate(raw_citations)
         active_raw = str(raw_output.get("active_topic") or "").strip()
         if active_raw:
             update_fields["active_topic"] = normalize_topic_key(active_raw)
@@ -350,8 +483,11 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
             prior_checkpoint=prior_checkpoint,
             valid_memory_ids=valid_memory_ids,
             from_llm=True,
+            synopsis=synopsis_only,
             logger=self.logger,
         )
+        if gate1.verified_synopsis is not None:
+            synopsis_only = gate1.verified_synopsis
         if gate1.checkpoint.summary_markdown:
             synopsis_only["summary_markdown"] = gate1.checkpoint.summary_markdown
 
@@ -371,10 +507,8 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
         prior_checkpoint: StructuredTopicCheckpoint,
         turns: List[Dict[str, Any]],
         warm_prefix: Mapping[str, Any],
+        timeout_seconds: Optional[float] = None,
     ) -> tuple[StructuredConversationSynopsis, int]:
-        from strands import Agent
-        from strands.agent.conversation_manager.null_conversation_manager import NullConversationManager
-
         base_model = current_summary_model() or self._summarization_model
         if base_model is None:
             raise RuntimeError("LLM summarization model is not available.")
@@ -385,8 +519,19 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
             if cache_config is not None
             else clone_model_without_cache_config(base_model)
         )
-        copied_system_prompt = deepcopy(warm_prefix["system_prompt"])
-        prefix_messages = self._build_warm_prefix_messages(turns=turns, warm_prefix=warm_prefix)
+        raw_sys_str = warm_prefix.get("system_prompt")
+        raw_sys_blocks = warm_prefix.get("system_prompt_content")
+        if isinstance(raw_sys_str, list) and raw_sys_blocks is None:
+            sys_str: Optional[str] = None
+            sys_blocks: Optional[list[dict[str, Any]]] = deepcopy(raw_sys_str)
+        else:
+            sys_str = str(raw_sys_str) if isinstance(raw_sys_str, str) else None
+            sys_blocks = deepcopy(raw_sys_blocks) if isinstance(raw_sys_blocks, list) else None
+        copied_tool_specs = (
+            deepcopy(list(warm_prefix["tool_specs"]))
+            if isinstance(warm_prefix.get("tool_specs"), list)
+            else None
+        )
 
         turn_refs = [
             {
@@ -403,26 +548,33 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
             for turn in turns
         ]
         warm_prompt = (
-            f"{LLM_COMPACTION_SYSTEM_PROMPT}\n\n"
-            "Compact the preceding conversation turns into a durable structured checkpoint.\n"
+            "COMPACTION REQUEST — DO NOT CALL ANY TOOL.\n"
+            f"{LLM_COMPACTION_SYSTEM_PROMPT}\n"
+            "Return ONLY a single raw JSON object (no tool calls, no prose outside JSON) "
+            "matching keys: goals, decisions, rationales, constraints, active_assumptions, "
+            "important_facts, tool_results, artifacts, rejected_approaches, open_risks, "
+            "open_questions, current_state, next_step_intent, summary_markdown, active_topic, "
+            "topics, citations.\n"
+            "Only include topics updated in this batch (or set status='closed' to retire one); "
+            "untouched prior topics are preserved automatically.\n\n"
             f"Authoritative turn references for this batch:\n{json.dumps(turn_refs, ensure_ascii=True, indent=2)}\n\n"
             f"Existing synopsis JSON:\n{json.dumps(bounded_existing, ensure_ascii=True, indent=2)}\n\n"
             f"Existing topic checkpoint JSON:\n{json.dumps(prior_checkpoint.model_dump(mode='json'), ensure_ascii=True, indent=2)}"
         )
-        # Fresh tool-free agent: never mutates any live turn's Strands agent or messages.
-        warm_agent = Agent(
-            model=warm_model,
-            tools=[],
-            system_prompt=copied_system_prompt,
-            messages=prefix_messages,
-            conversation_manager=NullConversationManager(),
-            callback_handler=None,
+        warm_messages = self._build_warm_prefix_messages(
+            warm_prefix=warm_prefix,
+            warm_prompt=warm_prompt,
         )
-        result = warm_agent(warm_prompt, structured_output_model=StructuredConversationSynopsis)
-        structured_output = result.structured_output
-        if structured_output is None:
-            raise RuntimeError("Warm LLM compactor did not return structured output.")
-        return structured_output, _extract_cache_read_tokens(result)
+        return _run_coroutine_sync(
+            _collect_warm_stream_json(
+                model=warm_model,
+                messages=warm_messages,
+                tool_specs=copied_tool_specs,
+                system_prompt=sys_str,
+                system_prompt_content=sys_blocks,
+                timeout_seconds=timeout_seconds,
+            )
+        )
 
     def _run_cold_compaction(
         self,
@@ -430,6 +582,7 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
         bounded_existing: Dict[str, Any],
         prior_checkpoint: StructuredTopicCheckpoint,
         turns: List[Dict[str, Any]],
+        timeout_seconds: Optional[float] = None,
     ) -> StructuredConversationSynopsis:
         if self._summarization_model is None and current_summary_model() is None:
             raise RuntimeError("LLM summarization model is not available.")
@@ -443,7 +596,24 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
         summarizer = new_summary_agent(
             self._summarization_model, system_prompt=LLM_COMPACTION_SYSTEM_PROMPT
         )
-        result = summarizer(prompt, structured_output_model=StructuredConversationSynopsis)
+        if timeout_seconds is not None and timeout_seconds > 0:
+            pool = ThreadPoolExecutor(max_workers=1)
+            future = pool.submit(
+                summarizer,
+                prompt,
+                structured_output_model=StructuredConversationSynopsis,
+            )
+            try:
+                result = future.result(timeout=timeout_seconds)
+            except FutureTimeoutError as exc:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise TimeoutError(
+                    f"Cold LLM compaction timed out after {timeout_seconds:.2f}s."
+                ) from exc
+            else:
+                pool.shutdown(wait=False)
+        else:
+            result = summarizer(prompt, structured_output_model=StructuredConversationSynopsis)
         structured_output = result.structured_output
         if structured_output is None:
             raise RuntimeError("LLM compactor did not return structured output.")
@@ -457,6 +627,7 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
         turns: List[Dict[str, Any]],
         warm_prefix: Optional[Mapping[str, Any]] = None,
         valid_memory_ids: Optional[Collection[str]] = None,
+        timeout_seconds: Optional[float] = None,
     ) -> BatchCompactionOutcome:
         bounded_existing, existing_trimmed = normalize_synopsis_lists(
             previous_synopsis or {},
@@ -477,6 +648,7 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
                     prior_checkpoint=prior_checkpoint,
                     turns=turns,
                     warm_prefix=warm_prefix,
+                    timeout_seconds=timeout_seconds,
                 )
                 return self._finalize_llm_structured_output(
                     structured_output=structured_output,
@@ -486,8 +658,14 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
                     turns=turns,
                     valid_memory_ids=valid_memory_ids,
                     warm_attempted=True,
-                    warm_used=True,
+                    warm_used=bool(cache_read_tokens > 0),
                     cache_read_tokens=cache_read_tokens,
+                )
+            except _WarmCompactionToolAttemptError as exc:
+                self.logger.warning(
+                    "Warm compaction model attempted a tool call; falling back to cold LLM compaction. "
+                    "event=warm_compaction_attempted_tool_call_fallback_cold error=%s",
+                    exc,
                 )
             except Exception as exc:
                 self.logger.warning(
@@ -501,6 +679,7 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
                 bounded_existing=bounded_existing,
                 prior_checkpoint=prior_checkpoint,
                 turns=turns,
+                timeout_seconds=timeout_seconds,
             )
             return self._finalize_llm_structured_output(
                 structured_output=structured_output,
@@ -514,9 +693,11 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
                 cache_read_tokens=0,
             )
         except Exception as exc:
+            timed_out = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
             self.logger.warning(
                 "LLM-backed conversation compaction failed; falling back to heuristic checkpoint merge. "
-                "event=llm_compaction_failed_fallback_heuristic error=%s",
+                "event=llm_compaction_failed_fallback_heuristic timed_out=%s error=%s",
+                timed_out,
                 exc,
             )
             fallback = super()._compact_batch(
@@ -525,15 +706,32 @@ class LLMSummarizingConversationCompactor(HeuristicSlidingWindowCompactor):
                 turns=turns,
                 warm_prefix=None,
                 valid_memory_ids=valid_memory_ids,
+                timeout_seconds=None,
+            )
+            degraded_gate1 = Gate1VerificationResult(
+                checkpoint=fallback.gate1.checkpoint,
+                quality_degraded=True,
+                stripped_citations=fallback.gate1.stripped_citations,
+                verified_decision_count=fallback.gate1.verified_decision_count,
+                verified_artifact_count=fallback.gate1.verified_artifact_count,
+                diagnostics={
+                    **fallback.gate1.diagnostics,
+                    "llm_fallback_to_heuristic": True,
+                    "llm_fallback_timed_out": timed_out,
+                },
+                verified_synopsis=fallback.gate1.verified_synopsis,
             )
             return BatchCompactionOutcome(
                 merged_synopsis=fallback.merged_synopsis,
                 trimmed_fields=fallback.trimmed_fields,
-                gate1=fallback.gate1,
+                gate1=degraded_gate1,
                 warm_compaction_attempted=warm_attempted,
                 warm_compaction_used=False,
                 warm_compaction_cache_read_tokens=0,
-                extra_diagnostics={"llm_fallback_to_heuristic": True},
+                extra_diagnostics={
+                    "llm_fallback_to_heuristic": True,
+                    "llm_fallback_timed_out": timed_out,
+                },
             )
 
     def _merge_synopsis_with_stats(

@@ -34,6 +34,7 @@ from typing import Any, Optional
 
 from default_values import AGENT_DEFAULTS
 from custom_agents.context_engine.layer2_snapshot import neutralize_context_delta_tags
+from custom_agents.context_engine.topic_state import render_topic_checkpoint_markdown
 from custom_agents.prompt_context_sanitization import extract_display_request_text
 from custom_agents.saved_output_retention import SavedOutputRetention, with_deleted_outputs_marked
 from custom_agents.token_estimation import estimate_tokens
@@ -459,6 +460,10 @@ class NativeHistoryProjector:
         if not summary:
             summary_json = epoch.get("summary_json") if isinstance(epoch.get("summary_json"), Mapping) else {}
             summary = str(summary_json.get("summary_markdown") or "").strip()
+        if not summary:
+            topic_states = epoch.get("topic_states")
+            if isinstance(topic_states, Mapping) and topic_states.get("topics"):
+                summary = render_topic_checkpoint_markdown(topic_states).strip()
         # A snapshot-init placeholder epoch has through_turn_index=0 and no summary -> emit no history pair.
         if through_turn <= 0 and not summary:
             return []

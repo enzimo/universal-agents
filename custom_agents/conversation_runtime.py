@@ -42,7 +42,9 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 import hashlib
+import inspect
 import logging
+import threading
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Awaitable, Callable, Dict, List, Optional
@@ -614,6 +616,21 @@ async def maybe_notify_conversation_summary_trimmed(
     return True
 
 
+_IN_FLIGHT_COMPACTIONS_LOCK = threading.Lock()
+_IN_FLIGHT_COMPACTIONS: set[str] = set()
+
+
+def _supports_kwarg(fn: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == name:
+            return True
+    return False
+
+
 async def finalize_conversation_turn(
     *,
     conversation_store: Any,
@@ -631,7 +648,7 @@ async def finalize_conversation_turn(
     publish: Optional[Callable[..., Awaitable[Any]]] = None,
     agent_name: Optional[str] = None,
 ) -> None:
-    """Persist detached turn data in Stage 1, then run compaction off-lane in Stage 2."""
+    """Persist detached turn data in Stage 1, then run single-flight off-lane compaction in Stage 2."""
     task_id = getattr(getattr(task_info, "task", None), "task_id", None)
     warm_prefix = pop_warm_compaction_prefix(task_id)
 
@@ -655,7 +672,22 @@ async def finalize_conversation_turn(
     if not stage1_meta or not stage1_meta.get("should_compact") or conversation_compactor is None:
         return
 
-    conversation_id = stage1_meta["conversation_id"]
+    conversation_id = str(stage1_meta["conversation_id"])
+    with _IN_FLIGHT_COMPACTIONS_LOCK:
+        if conversation_id in _IN_FLIGHT_COMPACTIONS:
+            logger.info(
+                "[%s] Skipping post-turn compaction because one is already in flight for this conversation. "
+                "event=conversation_compaction_skipped_in_flight conversation_id=%s task_id=%s",
+                agent_id,
+                conversation_id,
+                task_id or "unknown",
+            )
+            return
+        _IN_FLIGHT_COMPACTIONS.add(conversation_id)
+
+    if warm_prefix is not None:
+        warm_prefix["assistant_reply_text"] = str(stage1_meta.get("final_answer_text") or "")
+
     meta_snapshot = deepcopy(getattr(task_info, "meta", None))
     raw_timeout = getattr(
         getattr(conversation_compactor, "config", None),
@@ -663,25 +695,37 @@ async def finalize_conversation_turn(
         45.0,
     )
     timeout_seconds = max(0.05, float(raw_timeout or 45.0))
+    compact_fn = conversation_compactor.compact_if_needed
+    accepts_warm = _supports_kwarg(compact_fn, "warm_prefix")
+    accepts_timeout = _supports_kwarg(compact_fn, "timeout_seconds")
 
     def _run_off_lane_compaction() -> Any:
-        from custom_agents.person_model_runtime import summaries_with_person_model
+        try:
+            from custom_agents.person_model_runtime import summaries_with_person_model
 
-        with summaries_with_person_model(meta_snapshot):
-            kwargs: Dict[str, Any] = {
-                "store": conversation_store,
-                "conversation_id": conversation_id,
-                "latest_request_text": "",
-            }
-            if warm_prefix is not None:
-                kwargs["warm_prefix"] = warm_prefix
-            return conversation_compactor.compact_if_needed(**kwargs)
+            with summaries_with_person_model(meta_snapshot):
+                kwargs: Dict[str, Any] = {
+                    "store": conversation_store,
+                    "conversation_id": conversation_id,
+                    "latest_request_text": "",
+                }
+                if warm_prefix is not None and accepts_warm:
+                    kwargs["warm_prefix"] = warm_prefix
+                if accepts_timeout:
+                    kwargs["timeout_seconds"] = timeout_seconds
+                return compact_fn(**kwargs)
+        finally:
+            with _IN_FLIGHT_COMPACTIONS_LOCK:
+                _IN_FLIGHT_COMPACTIONS.discard(conversation_id)
 
+    # Allow a brief grace buffer when the compactor enforces timeout_seconds internally
+    # (so it can finish its deterministic heuristic fallback cleanly before outer cancellation).
+    outer_timeout = timeout_seconds + 0.5 if accepts_timeout else timeout_seconds
     compaction_result = None
     try:
         compaction_result = await asyncio.wait_for(
             asyncio.to_thread(_run_off_lane_compaction),
-            timeout=timeout_seconds,
+            timeout=outer_timeout,
         )
     except asyncio.TimeoutError:
         logger.warning(
@@ -832,6 +876,7 @@ def _finalize_conversation_turn_storage(
     return {
         "should_compact": bool(not interrupted and not review_turn),
         "conversation_id": task_info.meta.conversation_id,
+        "final_answer_text": final_answer_text,
     }
 
 

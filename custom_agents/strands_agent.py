@@ -1371,6 +1371,7 @@ class UniversalAgent(BaseModel):
                 xai_oauth=self.xai_oauth,
                 instance_root=infer_instance_root(self),
                 saved_outputs=SavedOutputRetention.for_agent(self),
+                load_valid_memory_ids=self._load_visible_memory_ids_for_compaction,
             ),
             logger=self.logger,
         )
@@ -3219,6 +3220,31 @@ class UniversalAgent(BaseModel):
             "litellm_api_mode": candidate.litellm_api_mode,
         }
 
+    def _load_visible_memory_ids_for_compaction(
+        self,
+        team_id: Optional[str],
+        owner_canonical_user_id: Optional[str],
+    ) -> set[str]:
+        """Return memory IDs (coremem:<id>, usermem:<id>) visible to this team and person."""
+        repo = getattr(self.stores, "pinned_memory_repository", None)
+        if repo is None:
+            return set()
+        now_utc = datetime.now(timezone.utc).isoformat()
+        visible: set[str] = set()
+        resolved_team = str(team_id or self.team_id or "").strip()
+        if resolved_team:
+            for row in repo.list_coremem(team_id=resolved_team, now_utc=now_utc) or ():
+                mid = getattr(row, "memory_id", None)
+                if mid is not None:
+                    visible.add(f"coremem:{mid}")
+        resolved_person = str(owner_canonical_user_id or "").strip()
+        if resolved_person:
+            for row in repo.list_usermem(canonical_user_id=resolved_person, now_utc=now_utc) or ():
+                mid = getattr(row, "memory_id", None)
+                if mid is not None:
+                    visible.add(f"usermem:{mid}")
+        return visible
+
     def rebuild_runtime_llm_components(self) -> None:
         """Rebuild every component whose behavior depends on the active model profile."""
 
@@ -3246,6 +3272,7 @@ class UniversalAgent(BaseModel):
                 xai_oauth=self.xai_oauth,
                 instance_root=infer_instance_root(self),
                 saved_outputs=SavedOutputRetention.for_agent(self),
+                load_valid_memory_ids=self._load_visible_memory_ids_for_compaction,
             ),
             logger=self.logger,
         )

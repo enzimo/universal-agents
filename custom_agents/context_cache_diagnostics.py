@@ -1117,6 +1117,9 @@ def register_prompt_cache_middleware(
                 model_id=model_id,
                 system_prompt=effective_system_prompt,
                 cache_config=cache_config,
+                tool_specs=context.tool_specs,
+                messages=context.messages,
+                reasoning_effort=fields["reasoning_effort"],
             )
 
         async def _call_stream(

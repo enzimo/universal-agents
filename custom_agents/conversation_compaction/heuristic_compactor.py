@@ -10,6 +10,7 @@ from custom_agents.context_engine.topic_state import (
     StructuredTopicCheckpoint,
     coerce_topic_checkpoint,
     merge_topic_states_heuristic,
+    project_legacy_synopsis,
     render_topic_checkpoint_markdown,
 )
 from custom_agents.conversation_compaction.base import (
@@ -301,8 +302,9 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
         turns: List[Dict[str, Any]],
         warm_prefix: Optional[Mapping[str, Any]] = None,
         valid_memory_ids: Optional[Collection[str]] = None,
+        timeout_seconds: Optional[float] = None,
     ) -> BatchCompactionOutcome:
-        del warm_prefix
+        del warm_prefix, timeout_seconds
         merged_synopsis, trimmed_fields = HeuristicSlidingWindowCompactor._merge_synopsis_with_stats(
             self,
             previous_synopsis,
@@ -313,10 +315,14 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
             turns,
             saved_outputs=self.config.saved_outputs,
         )
-        summary_md = (
-            str(merged_synopsis.get("summary_markdown") or "").strip()
-            or render_topic_checkpoint_markdown(raw_checkpoint)
-        )
+        # Keep model-facing summary and flat synopsis aligned with topic-keyed state so
+        # resolved assumptions and cancelled next steps never linger in the prompt.
+        topic_summary_md = render_topic_checkpoint_markdown(raw_checkpoint).strip()
+        summary_md = topic_summary_md or str(merged_synopsis.get("summary_markdown") or "").strip()
+        if raw_checkpoint.topics:
+            topic_proj = project_legacy_synopsis(raw_checkpoint)
+            merged_synopsis["active_assumptions"] = list(topic_proj.get("active_assumptions") or [])
+            merged_synopsis["next_step_intent"] = str(topic_proj.get("next_step_intent") or "")
         raw_checkpoint = raw_checkpoint.model_copy(update={"summary_markdown": summary_md})
         gate1 = verify_checkpoint_gate1(
             raw_checkpoint,
@@ -324,8 +330,11 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
             prior_checkpoint=prior_checkpoint,
             valid_memory_ids=valid_memory_ids,
             from_llm=False,
+            synopsis=merged_synopsis,
             logger=self.logger,
         )
+        if gate1.verified_synopsis is not None:
+            merged_synopsis = gate1.verified_synopsis
         if gate1.checkpoint.summary_markdown:
             merged_synopsis["summary_markdown"] = gate1.checkpoint.summary_markdown
         return BatchCompactionOutcome(
@@ -499,6 +508,7 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
         trigger: str = "post_turn",
         warm_prefix: Optional[Mapping[str, Any]] = None,
         valid_memory_ids: Optional[Collection[str]] = None,
+        timeout_seconds: Optional[float] = None,
     ) -> CompactionResult:
         thread = store.get_thread(conversation_id)
         if not thread:
@@ -586,13 +596,32 @@ class HeuristicSlidingWindowCompactor(ConversationCompactor):
         prior_checkpoint = coerce_topic_checkpoint(
             (latest_epoch or {}).get("topic_states") if isinstance(latest_epoch, Mapping) else None
         )
+        resolved_memory_ids = valid_memory_ids
+        if resolved_memory_ids is None and callable(self.config.load_valid_memory_ids):
+            try:
+                resolved_memory_ids = set(
+                    self.config.load_valid_memory_ids(
+                        thread.get("team_id"),
+                        thread.get("owner_canonical_user_id"),
+                    )
+                    or ()
+                )
+            except Exception as exc:
+                self.logger.warning(
+                    "Failed to load visible memory IDs for Gate-1 compaction verification; failing closed. "
+                    "event=compaction_memory_ids_load_failed conversation_id=%s error=%s",
+                    conversation_id,
+                    exc,
+                )
+                resolved_memory_ids = frozenset()
         turns_to_compact = list(plan.turns_to_compact)
         outcome = self._compact_batch(
             previous_synopsis=previous_synopsis,
             prior_checkpoint=prior_checkpoint,
             turns=turns_to_compact,
             warm_prefix=warm_prefix,
-            valid_memory_ids=valid_memory_ids,
+            valid_memory_ids=resolved_memory_ids,
+            timeout_seconds=timeout_seconds,
         )
 
         new_summarized_through = int(turns_to_compact[-1]["turn_index"])

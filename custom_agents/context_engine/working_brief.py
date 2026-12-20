@@ -126,8 +126,9 @@ def _format_consolidated_delta_line(item: Mapping[str, Any]) -> str:
     return ""
 
 
-def _latest_decision_values_by_key(topic: TopicState) -> dict[str, str]:
-    latest: dict[str, str] = {}
+def _latest_decision_values_by_key(topic: TopicState) -> dict[str, tuple[str, str]]:
+    """Return ``key -> (normalized_lower_value, display_value)`` for latest topic decisions."""
+    latest: dict[str, tuple[str, str]] = {}
     for dec in topic.decisions:
         key = str(dec.key or "").strip().lower()
         if not key:
@@ -136,30 +137,69 @@ def _latest_decision_values_by_key(topic: TopicState) -> dict[str, str]:
         if "=" in raw_val:
             raw_val = raw_val.split("=", 1)[1].strip()
         if raw_val:
-            latest[key] = raw_val.lower()
+            latest[key] = (raw_val.lower(), raw_val)
     return latest
 
 
-def _assigns_superseded_decision(text: str, latest_by_key: Mapping[str, str]) -> bool:
+def _assigns_superseded_decision(text: str, latest_by_key: Mapping[str, tuple[str, str]]) -> bool:
     if not text or not latest_by_key:
         return False
     for match in _KEY_ASSIGN_VALUE_RE.finditer(text):
         key = match.group(1).strip().lower()
         assigned_val = match.group(2).strip().rstrip(".,;!?)").lower()
-        current_val = latest_by_key.get(key)
-        if current_val is not None and assigned_val and assigned_val != current_val:
+        current = latest_by_key.get(key)
+        if current is not None and assigned_val and assigned_val != current[0]:
             return True
     return False
 
 
-def _strip_superseded_clauses(text: str, latest_by_key: Mapping[str, str]) -> str:
-    """Drop only sentences/clauses assigning a superseded parameter value, preserving standing rules."""
+_ASSIGNMENT_FILLER_RE = re.compile(
+    r"\b(?:set|use|keep|configure|change|update|make|with|to|and|the|a|an|for|on|in|please|also|then)\b",
+    re.IGNORECASE,
+)
+
+
+def _rewrite_superseded_clause(clause: str, latest_by_key: Mapping[str, tuple[str, str]]) -> str:
+    """Drop standalone superseded assignments; rewrite mixed-rule sentences to preserve standing rules."""
+    if not _assigns_superseded_decision(clause, latest_by_key):
+        return clause
+
+    # Check whether the sentence carries meaningful standing content beyond the assignment(s).
+    stripped = _KEY_ASSIGN_VALUE_RE.sub(" ", clause)
+    stripped = _ASSIGNMENT_FILLER_RE.sub(" ", stripped)
+    remaining_words = re.findall(r"[A-Za-z0-9_]{2,}", stripped)
+    if len(remaining_words) < 2:
+        return ""
+
+    def _replace_match(match: re.Match[str]) -> str:
+        orig_key = match.group(1).strip()
+        key = orig_key.lower()
+        raw_assigned = match.group(2).strip()
+        trailing_punct = ""
+        cleaned_assigned = raw_assigned
+        while cleaned_assigned and cleaned_assigned[-1] in ".,;!?)":
+            trailing_punct = cleaned_assigned[-1] + trailing_punct
+            cleaned_assigned = cleaned_assigned[:-1]
+        current = latest_by_key.get(key)
+        if current is not None and cleaned_assigned and cleaned_assigned.lower() != current[0]:
+            return f"{orig_key} (now {current[1]}){trailing_punct}"
+        return match.group(0)
+
+    return _KEY_ASSIGN_VALUE_RE.sub(_replace_match, clause).strip()
+
+
+def _strip_superseded_clauses(text: str, latest_by_key: Mapping[str, tuple[str, str]]) -> str:
+    """Drop standalone superseded parameter clauses and annotate mixed-rule sentences."""
     if not text or not latest_by_key:
         return text
     clauses = [part.strip() for part in _SENTENCE_CLAUSE_SPLIT_RE.split(text) if part.strip()]
     if not clauses:
         return ""
-    kept = [clause for clause in clauses if not _assigns_superseded_decision(clause, latest_by_key)]
+    kept = [
+        rewritten
+        for clause in clauses
+        if (rewritten := _rewrite_superseded_clause(clause, latest_by_key))
+    ]
     return " ".join(kept).strip()
 
 

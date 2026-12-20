@@ -2387,6 +2387,35 @@ def test_working_brief_drops_replaced_values_and_never_repeats_same_sentence_und
     # The sentence with 'must keep latency below 200ms' appears at most once (never under both Constraints and Goals).
     assert brief_md.count("must keep latency below 200ms") == 1
 
+    # Single sentence combining a standing rule and a replaced value keeps the rule and updates the value inline.
+    for combined_sentence in (
+        "Never deploy on Fridays and set retry_limit = 5.",
+        "Never deploy on Fridays, and set retry_limit = 5.",
+    ):
+        same_sentence_turns = [
+            {
+                "turn_index": 1,
+                "task_id": "t_ss_1",
+                "problem_text": f"Topic: billing\n{combined_sentence}",
+                "final_answer_text": "Done.",
+                "context_summary_text": "",
+                "tool_artifact_manifest": [],
+            },
+            {
+                "turn_index": 2,
+                "task_id": "t_ss_2",
+                "problem_text": "Topic: billing\nSet retry_limit = 7.",
+                "final_answer_text": "Done.",
+                "context_summary_text": "",
+                "tool_artifact_manifest": [],
+            },
+        ]
+        cp_ss, _ = merge_topic_states_heuristic(None, same_sentence_turns)
+        brief_ss, _ = render_working_brief_markdown(checkpoint=cp_ss, active_topic="billing")
+        assert "Never deploy on Fridays" in brief_ss, combined_sentence
+        assert "retry_limit = 5" not in brief_ss, combined_sentence
+        assert "now 7" in brief_ss or "retry_limit = 7" in brief_ss, combined_sentence
+
 
 @pytest.mark.asyncio
 async def test_working_brief_cleanup_on_failed_finalization_task_archive_and_startup_or_periodic_sweep(

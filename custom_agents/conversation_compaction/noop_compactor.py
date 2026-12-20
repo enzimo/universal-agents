@@ -81,8 +81,9 @@ class NoOpConversationCompactor(ConversationCompactor):
         trigger: str = "post_turn",
         warm_prefix: Optional[Mapping[str, Any]] = None,
         valid_memory_ids: Optional[Collection[str]] = None,
+        timeout_seconds: Optional[float] = None,
     ) -> CompactionResult:
-        del force, trigger, warm_prefix, valid_memory_ids
+        del force, trigger, warm_prefix, valid_memory_ids, timeout_seconds
         turns = store.get_recent_turns(conversation_id, include_pending_delivery=False)
         turns = [turn for turn in turns if not is_memory_review_turn(turn)]
         if exclude_task_id:

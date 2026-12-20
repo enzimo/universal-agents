@@ -105,6 +105,19 @@ _WARM_PREFIX_BY_TASK: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _MAX_WARM_PREFIX_ENTRIES = 64
 
 
+def _strip_message_tracking_ids(raw_messages: Any) -> list[dict[str, Any]]:
+    """Deep-copy live Strands messages while dropping non-wire tracking_id annotations."""
+    if not isinstance(raw_messages, list):
+        return []
+    copied: list[dict[str, Any]] = []
+    for msg in raw_messages:
+        if not isinstance(msg, Mapping):
+            continue
+        item = {k: copy.deepcopy(v) for k, v in msg.items() if k != "tracking_id"}
+        copied.append(item)
+    return copied
+
+
 def record_warm_compaction_prefix(
     *,
     task_id: str,
@@ -112,16 +125,31 @@ def record_warm_compaction_prefix(
     model_id: str,
     system_prompt: Any,
     cache_config: Optional[CacheConfig] = None,
+    tool_specs: Any = None,
+    messages: Any = None,
+    reasoning_effort: Optional[str] = None,
 ) -> None:
-    """Record an immutable Layer-1+2 system prefix snapshot for post-turn warm compaction."""
+    """Record an immutable live request prefix snapshot for prefix-matched warm compaction."""
 
     cleaned_task = str(task_id or "").strip()
     if not cleaned_task or not system_prompt:
         return
+    if isinstance(system_prompt, str):
+        sys_str: Optional[str] = system_prompt
+        sys_blocks: Any = None
+    elif isinstance(system_prompt, list):
+        sys_str = None
+        sys_blocks = copy.deepcopy(system_prompt)
+    else:
+        return
     entry = {
         "provider": str(provider or "").strip().lower(),
         "model_id": str(model_id or "").strip().lower(),
-        "system_prompt": copy.deepcopy(system_prompt),
+        "reasoning_effort": str(reasoning_effort or "").strip().lower() or None,
+        "system_prompt": sys_str,
+        "system_prompt_content": sys_blocks,
+        "tool_specs": copy.deepcopy(list(tool_specs)) if isinstance(tool_specs, Sequence) else None,
+        "messages": _strip_message_tracking_ids(messages),
         "cache_enabled": cache_config is not None,
         "cache_config": copy.copy(cache_config) if cache_config is not None else None,
     }
