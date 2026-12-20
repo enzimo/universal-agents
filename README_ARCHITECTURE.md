@@ -227,9 +227,9 @@ Key ownership boundaries and guarded exceptions enforced by
   `storage.operation_outcomes` owns `protocol1_operation_outcomes`, and
   `storage.coordination_repository` owns the five coordination tables).
 - **Pinned narrow exceptions:**
-  - Upgrade modules (`instance_upgrades.authority_tokens`,
-    `instance_upgrades.gateway_work`) may write existing tables during one-time
-    upgrades.
+  - `_ALLOWED_UPGRADE_SQL_WRITERS == frozenset()`: zero one-time upgrade SQL
+    writer exceptions remain after the `0.9 -> 0.10` upgrade modules retired in
+    `0.11`.
   - `_ALLOWED_DYNAMIC_BULK_DELETERS` permits `DELETE`-only bulk clean-up sites in
     `history_cleanup_repository`, `manager_retention`, `person_departure_repository`,
     and `retention_runner`, pinned by exact `(module, "DELETE", call_site_count)` and
@@ -479,9 +479,8 @@ each. They run in parallel on as many workers as the team allows:
   (`protocol1_pool_queue_state`) without `STREAM.MSG.GET` or consumer creation.
   Legacy `runtime_task_custody` host reads/writes and moved Step 7b legacy
   wrapper paths (`WorkerTaskHandbackV1`, non-operational agent-to-agent
-  `ControlInstruction`/`TaskSteering`) are removed, and `runtime_task_custody`
-  is migrated idempotently into `team_services_task_custody` and dropped by
-  Stage-4 `upgrade gateway-work`.
+  `ControlInstruction`/`TaskSteering`) are removed (the one-time `0.9 -> 0.10`
+  `runtime_task_custody` migration ran in `0.10` and retired in `0.11`).
 - **Incremental snapshot takeover and lost-custody handling.** When a
   replacement starts for a gone holder, it leaves the gone holder's
   `active_task_runtime` row intact until `team_services` approves each task via
@@ -3230,25 +3229,13 @@ runs through `schedules.install` on `svc.team` (`team_services/schedules.py`),
 recording `owner_vouched` and storing the idempotent reply in the schedule
 write transaction.
 
-At a 0.9 instance's first 0.10 start, `instance_upgrades/authority_tokens.py`
-(invoked by the launcher after `installation-authority` is ready and before
-`team-services` or any agent starts) verifies stored 0.9 signed contexts and
-permits once with the old public keys, re-signs them with the active `gateway`
-and `team-services` host certificates, converts vouched schedule contexts into
-`owner_vouched = 1` plus fresh permits, backfills `change_requests.token_digest`,
-reports any expired or unverifiable records to administrators without silently
-dropping rows, and writes `state/upgrades/authority-tokens.json`. Once that
-marker exists (and no pending report remains), the launchers automatically
-remove the three retired 0.9 signing-key variables
+`build_process_env` and individually started runtime processes refuse the
+retired `0.9` signing-key environment variables
 (`ACCESS_GATEWAY_SIGNING_KEY`, `ACCESS_SCHEDULER_SIGNING_KEY`,
-`ACCESS_CONTEXT_VERIFY_KEYS`, and their `_FILE` forms) from `team.env` in place
-(`cleanup_removed_signing_key_env_file`,
-`event=upgrade_removed_signing_key_env_vars`, without deleting referenced key
-files on disk) and strip any leftover ambient container / Docker-secret signing
-keys in memory with a warning (`strip_ambient_removed_signing_key_env`,
-`event=upgrade_ignored_removed_signing_key_env_vars`) before starting services,
-while `build_process_env` and individually started runtime processes refuse
-those variables fail-closed.
+`ACCESS_CONTEXT_VERIFY_KEYS`, and their `_FILE` forms in
+`ua_kernel.removed_env_vars.REMOVED_SIGNING_KEY_ENV_VARS`) fail-closed (the
+one-time `0.9 -> 0.10` authority-token conversion and signing-key cleanup step
+retired when `0.11` opened; `0.9` instances upgrade through `v0.10.0` first).
 
 The secure tool broker checks every agent request before it runs anything
 (`secure_tool_broker/access_gate.py`), in both authorization modes: the calling
@@ -7660,9 +7647,9 @@ processes that looked healthy but never received work again.
 ### Upgrading an instance in place
 
 A release upgrades a running instance in place from every earlier release of
-its own minor version and of the previous one (0.10.x opens what any 0.9.x
-wrote), keeping settings, people, access, memory, knowledge, schedules and
-history. Owners upgrade by installing the new version over the old one, and a
+its own minor version and of the previous one (0.11.x opens what any 0.10.x
+wrote; 0.9.x instances upgrade through v0.10.0 first), keeping settings,
+people, access, memory, knowledge, schedules and history. Owners upgrade by installing the new version over the old one, and a
 team transfer for every release would be a heavy step for that. Upgrades only
 go forward: each change that alters what older releases stored brings an
 upgrade step, and the running code reads only the current format, with no
@@ -7689,469 +7676,18 @@ the desktop app never offers an older version.
   statements do, so an instance kept in its own schema works. The default
   keeps older rows correct, as the change ledger's `*` does (see "Upgrading in
   place from 0.9" above).
-- **Queued 0.9 work and legacy streams at the upgrade.** On first start from
-  0.9 or an earlier 0.10 build, `instance_upgrades.gateway_work` (Stage 7)
-  drains every remaining message in the legacy `<prefix>_WORK` stream into
-  `UA1_DLQ_<team>` (`reason="upgrade_old_format"`) with an administrator Inbox
-  notice, prunes retired deferred wrapper entries, and deletes both legacy
-  `<prefix>_WORK` and `<prefix>_DEAD_LETTER` streams cleanly.
-- **Hosted-chat files in conversations.** Up to 0.9.13 a file sent through
-  a chat app the adapter host runs (`execution: "adapter_host"`) stayed in
-  the adapter host's transfer folder (`interactive_apps.adapter_host.upload_dir`,
-  by default `runtime/adapter-host-uploads`), and its path was saved in the
-  gateway's attachment record and in the conversation turns that received it.
-  From 0.10 the file tools open only `state/uploads` ("Files a person sent in
-  a conversation"), and upload retention, history clean-up and a person's
-  removal delete only files there. Chat apps the gateway runs
-  (`execution: "in_process"`, the default) and Web Chat already stored their
-  files in `state/uploads`. So the launcher runs one upgrade step,
-  `assistant_cli upgrade adapter-host-files`
-  (`instance_upgrades.adapter_host_files`, outside `assistant_gateway`
-  because it changes the team's conversation store, which the gateway runtime
-  never imports), as a first-start step
-  after the credential import and before the gateway, the adapter host and
-  the agents start (`docker.launch_headless.build_first_start_tasks`), while
-  `InstanceLayout.adapter_host_files_upgrade_path`
-  (`state/upgrades/adapter-host-files.json`, the finish time, the counts,
-  the id of the list its run wrote and how many listed names records place
-  in another folder)
-  is missing. Nothing else on the host writes the files or their records
-  then. The operator's `--files-gone` run (`docker exec`, while the team
-  runs) is safe beside the team for reasons a later change must keep: no
-  gateway attachment record or conversation entry 0.10 writes names the
-  transfer folder (the 0.10 adapter host's transfer copies have new ids that
-  only its own upload records name; the gateway records the `state/uploads`
-  path), so the step selects nothing the team creates; turns are rewritten
-  from a fresh read under the row locks `merge_turn_attachments` takes, so a
-  file an agent merges into the same turn meanwhile stays; and a turn or
-  gateway record the team deletes meanwhile is skipped. A test pins the fresh
-  read and the skipped record; the PostgreSQL row lock is argued, not tested,
-  because that needs concurrent writers on a real server. Every run holds
-  the step's lock (`state/upgrades/adapter-host-files.lock`) from before it
-  reads anything, and a run that finds it held waits, so the launcher's run
-  and an operator's run never move the same file or share a temporary copy;
-  on a file system without locks the step warns
-  (`event=adapter_host_files_lock_unsupported`) and goes on. A file that moves
-  while the gateway deletes its record is left without a record; upload
-  retention removes it by its age when retention is on, and with
-  `retention_days` 0 it stays until someone deletes it. It finds the gateway records and conversation entries (decoded from
-  the stored JSON) that name a file as 0.9.13 wrote it,
-  `adapter_upload_<id>` directly in the transfer folder, so a folder an
-  operator pointed at other files has none of those moved or dropped. Records are not trusted by themselves, because agent
-  processes write conversation turns: the attachment id must be a plain file
-  name, the file is opened from the folder without following links, must be
-  a regular file with one link and carry the gateway record's sha256, and a
-  conversation entry moves with it only when it names the same path and
-  checksum. The file moves to `state/uploads/<session>/<attachment_id><suffix>`,
-  where new uploads go, by `rename`, which keeps its modification time, so
-  upload retention counts from when it was sent and files older than
-  `retention_days` go at the gateway's first cleanup; across file systems it
-  is copied with its mode and times (each write repeated until all of it is
-  written, because the folder may be a network mount), read back and checked
-  against the record's sha256, renamed into place, and the original is
-  removed only after both records changed. The conversation entries are
-  rewritten first (one transaction, with the row locks
-  `merge_turn_attachments` takes, because remote workers may share a
-  PostgreSQL store), then the gateway record, so a run that stops part way is
-  finished by the next one (a destination already holding the file counts as
-  `already_moved`, without needing the transfer folder). Whether the transfer
-  folder is here is decided only from the folder itself, never from a file an
-  earlier run already moved: it is here when it opens and holds one of the
-  waiting files, or when its device and inode are the ones the progress
-  record names (`InstanceLayout.adapter_host_files_upgrade_progress_path`,
-  `state/upgrades/adapter-host-files.started`). A run that will change
-  anything writes that record first, once the folder opened, so a run that
-  stopped after moving every file still in the folder is finished by the next
-  one, and an empty mount point or another folder is never taken for the
-  folder an earlier run started on (counting a moved file as proof let an
-  empty mount point drop the records of files that still existed). If the
-  folder is not here (not there, an unmounted disk left an empty mount point,
-  the 0.10 adapter host created the folder for a new upload, or another
-  folder holds none of the files), nothing changes and no marker is written:
-  an error (`event=adapter_host_files_folder_missing`, with the recorded and
-  current identity) says to mount it and restart, or, if the files are gone,
-  to run the command with `--files-gone`; startup goes on and the next start
-  tries again. A `--files-gone` run whose folder is not there writes no record
-  and needs none. Device numbers are not stable on every file system (NFS,
-  CIFS, FUSE, 9p, drvfs and overlay assign them at mount time): a folder
-  mounted again that still holds a waiting file is here by its files and the
-  record is rewritten; one that holds none waits until `--files-gone`, which
-  is safe then because every file it held already moved. The log calls
-  `--files-gone` safe only when the device number changed; the same device
-  with another inode is most likely another folder on the same disk (the
-  earlier one moved or renamed, an empty one made at its path), and the log
-  says to put the earlier folder back if so; it stays tentative because a
-  file system that makes up inode numbers at mount time can give the same
-  folder mounted again its old device number and a new inode. Device and inode rather than a token file: the
-  folder belongs to the adapter host and may be read-only, and a mismatch at
-  the start only ever leads to waiting; one found before the drops stops the
-  run with nothing dropped. Before any record is dropped the folder is opened
-  again and must have the same identity, because every look opens it by path
-  and a folder unmounted meanwhile would look empty. A stored name that cannot be looked up (a NUL byte, too long a name)
-  is no sign either way. One error rule holds for every file and path operation of
-  the step (opening, reading, writing, syncing, renaming, removing and
-  looking up a file or folder, and building its path; each catches `OSError`
-  and `ValueError`), because finding rare errors one at a time kept turning
-  up another that either dropped records wrongly or blocked every start:
-  (1) an error that concerns one record or one file (a stored name the file
-  system or `safe_open` refuses, a file it cannot read, a pipe, a link,
-  several links, another sha256, a destination already taken, a copy, sync,
-  rename or removal of that file that fails) refuses only that record, keeps
-  its records and the file as they are, is logged
-  (`event=adapter_host_file_not_moved` with the transfer-folder files its
-  records name (`sources`), the folder, the file, the attachment id,
-  `records=kept` and the reason) and never stops startup; the
-  file tools refuse such a record as outside `state/uploads`, and after the
-  operator fixes the file, deleting the marker and restarting tries the kept
-  records again (moved files are no longer found there, so nothing moves
-  twice); (2) an error that concerns a folder (not there, no permission to
-  read or search it, a read-only or full `state/uploads` or a transfer folder
-  the move cannot remove names from, a folder sync that fails, a progress
-  record or marker that cannot be read or written) changes nothing further,
-  keeps every record not yet finished and writes no marker: a transfer folder
-  that is not here waits as above, any other stops startup with
-  `event=adapter_host_files_folder_unusable` and a message naming the folder
-  and, when one file was being worked on, that file and its attachment id
-  (and `--files-gone` only when the transfer folder vanished during the run,
-  the one cause that option changes), and a restart after the fix finishes
-  the work (so does any
-  other unexpected error, such as a database error); a sync the file system
-  does not offer (`EINVAL`, `EOPNOTSUPP`, as some FUSE, 9p and shared-folder
-  mounts answer) is logged once per folder
-  (`event=adapter_host_files_sync_unsupported`) and is no failure; (3) a
-  record is dropped only when its file moved and both records were
-  rewritten, when the file is proven absent from a transfer folder that is
-  here, or with `--files-gone`. A dropped file's entries are removed from
-  its turns, which are marked as not recording all of their request's files
-  (`attachments_recorded` 0, the marker 0.9.12 shipped), so the model asks
-  the person to send it again, and its gateway record is deleted. Records are
-  dropped only after every file that can move has moved, so a run that stops
-  drops none, and once a file has moved a later error is a folder error, never
-  a refusal, so the next run counts it `already_moved`. A file is not absent
-  while something is at its destination in `state/uploads`, or that cannot be
-  told: a run that stopped between the rename and the record rewrite left it
-  there, so a read error on that copy refuses the file and keeps its records,
-  and a run after the fix counts it `already_moved`. A conversation entry
-  with no gateway record (no chat session for its folder) or naming another
-  path or sha256 is never moved; it is dropped only when its file is proven
-  absent. One line, `event=adapter_host_files_upgraded` with the counts,
-  reports the result, at warning level when a file was not moved. Before it
-  writes the marker, the step also counts the files left in the transfer
-  folder that no record it found names (`files_without_records` in that line
-  and the marker): files of people removed on 0.9, files whose records were
-  deleted while the step waited, and copies of messages the gateway never
-  handled. The owner chose reporting them over deleting them or leaving them
-  unmentioned. Only regular `adapter_upload_*` files directly in the folder
-  count (the names 0.9.13 wrote; an operator's folder may hold other files),
-  looked at with `lstat` only, so no link is followed and no file is opened,
-  and a file a record still names is left out because it has its own
-  not-moved warning. Also left out is a file the 0.10 gateway reads at its
-  start: at startup `AdapterHostApplicationService.start` handles every
-  hosted-chat message still `accepted` in `gateway_adapter_inbox`, 0.9.13's
-  included (the protocol and the tables are unchanged since then), resolves
-  its file references in order (a completed upload of the same registration
-  epoch, stopping at the first that does not resolve), reads those files and
-  removes them. The step resolves them the same way, reading the adapter
-  host's records only when a file no record names is found, because opening
-  them creates their tables on an instance that never ran the adapter host.
-  A nonzero count logs one warning
-  (`event=adapter_host_files_without_records`) with the folder, the count,
-  the files' names and what to do; the owner chose naming them so the advice
-  is exact (F6 of the review of PR #150). The gateway of 0.9.13 and 0.10
-  names every transfer file `adapter_upload_` and 12 lowercase hex digits
-  (`new_id`), so those names hold no one's text. Only names of exactly that
-  form are shown; any other counted name, a longer hex run included, was put
-  there by something else and may be text someone chose, so it is only
-  counted (`unlisted=`). The run that
-  writes the marker writes the shown names, sorted and one per line, to
-  `InstanceLayout.adapter_host_files_without_records_path`
-  (`state/upgrades/adapter-host-files.without-records.txt`) just before the
-  marker, and the warning shows the first ten, so the log line stays short.
-  The list is a file of its own, not part of the marker, because a failure
-  writing it must not stop the start, while a failure writing the marker
-  does; a hex-only name also makes a plain list safe for `xargs`. A failure
-  writing or removing the list is logged
-  (`event=adapter_host_files_without_records_list_failed`), the marker is
-  still written, and the warning then says only the names it shows may go. A
-  list is valid only beside the marker of the run that wrote it: every later
-  run that does not find the marker removes it under the step's lock before
-  it reads any record (a re-run may wait for its folder or stop, and the
-  documented re-run for a folder at another path deletes the marker), and a
-  run with nothing to list removes it too. Removing it can fail while the
-  marker is still written (a bind-mounted file answers `EBUSY`, an immutable
-  one `EPERM`), so a marker beside a list does not prove that its run wrote
-  that list. The run that writes a list therefore stores a new random id for
-  it in the marker (`without_records_list_id`, `null` without a list), and
-  the warning's command deletes exactly the listed files only when the
-  marker holds that id:
-  `if grep -qF -- '"without_records_list_id": "<id>"' <marker>; then cd <folder> && xargs rm -f -- < <list>; else echo 'Nothing deleted: …' >&2; false; fi`,
-  each path quoted for the shell. A command copied from an earlier warning
-  then deletes nothing once a later run has written its marker, even beside
-  a list that run could not remove (F1 of the review of PR #154). Checking
-  the list's sha256 in the command, or giving each run its own list name,
-  would not stop that: the stale list and its name do not change. The
-  refusal prints a line and exits
-  nonzero, because `rm -f` prints nothing when it deletes and a person who
-  pasted a container's paths on its host must see that nothing happened. The
-  list never names a file in the `sources` field of a not-moved warning
-  (both come from the same records; their `file` field may name the
-  `state/uploads` side, such as a destination already taken, so it cannot
-  carry that advice), and the warning says so, so the administrator takes
-  nothing out of the list. The files may go only after the gateway has
-  started on 0.10 since the marker was written and while the instance is
-  stopped: the 0.10 adapter host passes new files through the same folder
-  under the same names, so a list taken while the team runs (the operator's
-  command, with or without `--files-gone`) may name its copies; once the
-  gateway has started, the copies of messages it had taken in are gone, and
-  the rest are never read again: a message it marked `outcome_unknown`
-  because its start recovers only `accepted` messages, and an upload whose
-  message never came because each registration gets a new epoch, so the
-  upload no longer resolves. After a list taken while the team runs, the
-  warning says to restart once before deleting, so the gateway's start
-  follows the list. One case has no bound in code: a remote adapter host
-  keeps its registration epoch until its message arrives or a failed request
-  makes it register again (a heartbeat renews even an expired lease and
-  keeps the epoch, `AdapterHostApplicationService.heartbeat`), so an upload
-  it finished just before the list may still resolve for a message after
-  the gateway's start. The warning therefore says to let the team run a few
-  minutes after that start before stopping it to delete.
-  A folder that was at another path under 0.9.13 (moved, mounted elsewhere
-  or reached through another link) makes the list wrong: its records name
-  that path and match nothing here, so every file people sent looks
-  unrecorded (F7 of the review of PR #154). Before it writes the list, the
-  step therefore checks whether records name a listed file in another
-  folder (`NamedElsewhere`). It collects the gateway names (the same 12-hex
-  rule) of record paths outside the transfer folder from conversation turns
-  and held guidance copies, during the scans it already makes, and from
-  gateway records through
-  `GatewayStateRepository.list_attachment_paths_containing`: one paged scan
-  of two columns, not limited to the transfer folder's prefix as
-  `list_attachments_under` is, run only when there is a name to check. It
-  matches with `instr` in SQLite and `strpos` in PostgreSQL
-  (`SqlDialect.contains`), literally and with case on both, because
-  SQLite's `LIKE` ignores case and would return other rows than
-  PostgreSQL's. One match shows that the folder moved, and every other
-  listed file is equally suspect (its records may have been cleaned up
-  meanwhile), so the run treats the whole list as unsafe: it writes no list
-  and no list id (an earlier warning's command then refuses), gives no
-  command and logs one error instead of the warning
-  (`event=adapter_host_files_folder_moved`, with counts per kind of record).
-  Dropping only the matched names would leave a partial list that looks
-  safe. The run still writes its marker: the owner chose finishing once over
-  holding the marker back until the folder returns, so startup never waits
-  on it and the error is not repeated at every start. The error is
-  therefore said once, at error level, and the marker keeps its count
-  (`named_elsewhere`) as the trace once the log is gone. The error says how
-  to finish. The step moves a file only with its gateway record, so for the
-  files a gateway record names it says to move or mount the folder back at
-  the path those records name (a link does not work, because the step reads
-  only `upload_dir`, resolved through links), set `upload_dir` to it, delete
-  the marker and restart; with several such paths it names them and says to
-  do this for each, because each run moves only the files whose records name
-  the path the folder is at. A file the step refused at the other path
-  keeps records naming that path, so a folder moved back from there is
-  reported again for those files, and the error says so. Files only a
-  conversation turn or a held copy names cannot be moved at any path, and
-  the error says to keep them. Agent processes write conversation turns, so
-  a turn's folder may withhold the command but is never kept, logged or
-  shown; the error names only folders from gateway records and held
-  guidance copies, and never a file. The steps and the shown folders use
-  only records of files people sent in (`_Step._never_named`, SEC-1 of the
-  review of PR #168): the gateway also records the copies of files it sends
-  to people, staged in the person's `scratch/sent/outgoing_<id>/` under a
-  name the agent chose and recorded with a `web_attachment_` id, so such a
-  record can carry a leftover's generated name. Moving the transfer folder
-  there would put every person's leftover files where agents working for
-  that one person read them and scratch retention deletes them, and a run
-  there would move a copy sent back unchanged under the copy's record. Such
-  a record is told from a `scratch/sent` folder anywhere in its path (which
-  holds whatever the instance root was then, and a moved root is the
-  likeliest cause of a moved folder) or from the id prefix
-  (`SENT_FILE_ATTACHMENT_ID_PREFIX`, shared with the gateway's id port); it
-  withholds the command like a turn, counts among the files no run can move
-  (`by_sent_copies`) and is never named. It shows only that the file is one
-  a person sent, so when nothing else names the files the error does not
-  say the folder moved. As a backstop, no folder under this instance's
-  `workspaces/` or `state/` is named or offered either, compared with the
-  root both resolved and as configured (a root reached through a link). A
-  record of receiving there withholds the command too but is counted apart
-  (`by_instance_folders`): a run with the transfer folder there would move
-  its file, so the error points at upgrading.md, which says how to finish
-  if the folder really was there, instead of saying it cannot move. A record in another
-  folder whose name is not listed changes nothing: its file is not here and
-  it names none of the listed files, so withholding the command for it
-  would withhold it on every instance where an earlier `upload_dir`'s
-  records linger. When no
-  conversation turn, held guidance copy or gateway record names a listed
-  file in another folder (all of them cleaned up, for example), the step
-  cannot tell, so the warning keeps its sentence before the command: if the
-  folder was at another path under 0.9.13, do not delete the files, and
-  move the folder back as above. That sentence comes before the command
-  because the command deletes on one paste, and a person who acts on it
-  before reading the whole line must already have read when not to. The
-  adapter host's own upload records (`gateway_adapter_uploads`) hold the
-  old path too, but this check does not read them: the step reads them only
-  for the files the gateway reads at its start, and only at the transfer
-  folder's path. So a file only they name (one sent in a message the
-  gateway had not handled before the upgrade) is still listed when the
-  folder moved, with only that sentence to protect it; reading them in this
-  check is a follow-up. A folder that is not there counts 0. One gone or with
-  another device and inode than the step saw when it started (every look
-  opens it by path, so a folder unmounted or replaced meanwhile would look
-  empty), any other error listing it, a database error reading the adapter
-  host's records and one checking for records in another folder (its text
-  says the files were counted, gives no list and says how to check again)
-  log `event=adapter_host_files_without_records_uncounted` and leave the
-  count unset (`null` in the marker), because the count only reports: it
-  never stops startup, keeps the marker from being written or changes a
-  record. Only the run that writes the marker reports, so the count is said
-  once; a run that stops part way never counts, and the run that finishes
-  it does.
-  `upload_dir` may name a folder holding none of the files (empty, new,
-  missing, or holding only files no record names, for example after
-  `upload_dir` was changed during 0.9) while 0.9's records name the folder
-  they are in; nothing waits there, so the step used to finish without a
-  word about them, or with only a list of an unrelated file, and they never
-  moved (DI-1 of the review of PR #168, and C12 of its fix round). So when
-  no listed name is named in another folder (nothing is listed, or the
-  listed names matched nothing), the run that writes the marker runs the
-  same gateway scan for any name of the gateway's form and counts gateway
-  records of receiving and held guidance copies in another folder; no
-  listed name is among them then, so this report and the usual warning are
-  both true. It reads no conversation turns, because an agent-written turn
-  must not raise an upgrade error, counts no copy sent to a person,
-  because an agent may send a file back under its generated name on any
-  instance, and counts no record inside `state/uploads`, whose file is
-  already where agents open it (an operator may have kept the transfer
-  folder there under 0.9; C13 of that fix round). A normal instance has none: the default `upload_dir` was the
-  same in every 0.9 version, no 0.9 clean-up deletes a transfer file and
-  keeps its record (upload retention deletes only records under
-  `state/uploads`, a person's removal deletes records), and moved files get
-  `<id><suffix>` names. With any, it logs one error under the same event
-  with the folders it may show, the same steps for the folder that holds
-  the files (a folder moved to where `upload_dir` points would still match
-  nothing, because the step finds files by the path their records name),
-  and that nothing more is needed if those files are gone: the step looks
-  up no path, which would follow links in database-named paths and could
-  block on a dead mount, so a record whose folder was deleted under 0.9
-  counts too. The count goes to the marker's own field
-  (`recorded_elsewhere`), because `named_elsewhere` counts listed names. A
-  database error there keeps the count and any list, since the listed names
-  were already checked, and logs
-  `event=adapter_host_files_other_folders_unchecked`; the operator command
-  tells both failed checks apart from an uncounted folder
-  (`UpgradeResult.other_folders_unchecked`).
-  Guidance
-  the gateway still holds (`gateway_held_guidance`) is rewritten with its
-  moved file, between the turns and the gateway record and under the same
-  path-and-sha256 rule, because the gateway signs it again from that copy at
-  each send; a held copy whose file did not move is left as it is and named
-  in the not-moved warning (`held_guidance_ids`). Messages
-  still queued are not rewritten because the message-bound context id hashes
-  each file record's path (`access_control.ownership`), so a rewritten record
-  would no longer match what the gateway signed. Task records an agent
-  already admitted are not rewritten for another reason: the signature was
-  checked once, at admission, but they are the agent's saved work (its
-  runtime snapshot), which only the agent holding it writes, under custody
-  (`storage.runtime_custody`). The module goes with the other
-  upgrade steps from 0.9.
-- **Hosted-chat files in unfinished work.** A request still running or queued
-  at the upgrade keeps its file records as the gateway signed them, pointing
-  into the transfer folder, so it cannot open such a file with its tools; its
-  pull request carries `breaking-change` and says to finish that work before
-  upgrading. Work that was not finished is reported by the team
-  lead's stuck-task check (`custom_agents.stuck_tasks`, condition
-  `task_files_sent_before_upgrade`): on each pass it reads every agent's saved
-  work, finds file records outside `state/uploads` (decided from the record
-  alone by `conversation_attachments.points_into_upload_folder`; for such a record
-  the file tools answer `refused` with reason `outside_upload_folders`) and
-  tells the person in the request's signed context, once and at once, in the
-  Inbox and the request's chat, which files to send again. It reads each
-  task's own files (`TaskAttachments.own`: the request's files and the files
-  kept from guidance, answers and escalation results, the files the tools
-  offer by id) and the files on guidance accepted by releases before 0.9.12,
-  which kept them only in the guidance's history entry. So guidance sent
-  through such a chat app before the upgrade is reported too. Guidance the
-  gateway held across the upgrade is not: the upgrade step points it at
-  the moved file, and one whose file did not move arrives without it
-  (the team lead logs `attachment_outside_upload_folders` and the step's
-  warning names it), which this check cannot see. A copy of guidance passed on to a working
-  specialist carries no files (the team lead keeps them), so it adds none.
-  The files of a request's subtasks, plan steps and recovery tasks (found
-  through the plan-step and recovery links in the team lead's saved work) go
-  into the request's one notice. Without a verified person (also every
-  chat-app request on a team with gateway users off) the message goes only to
-  the request's own chat, the chat the files came from, never to a configured
-  person's chat, and administrators are told the number of files, with no
-  names. It reads saved records only: it opens,
-  moves and copies no file and scans no folder. Limits: it runs only while the
-  stuck-task check is on (`agent.schedule_maintenance.stuck_tasks.enabled`, on
-  by default); work still queued when the team lead starts is reported on the
-  first pass after an agent takes it; work whose request has ended is not
-  reported. The condition goes with the other upgrade steps from 0.9.
-- **Ids protocol 1 carries, checked first.** Protocol 1 puts the team id, each
-  agent's type and each agent's id into NATS subjects, consumer names, record
-  keys and host credentials, with caps of 24, 24 and 32 characters (plan
-  decisions 56 and 98, `custom_messages.wire.ids`). The 0.9-to-0.10 upgrade
-  steps convert the records that hold agent ids and move queued work into the
-  partition streams, so an id over its cap would fail part-way through. The
-  launchers therefore check every id before anything changes
-  (`instance_upgrades.protocol1_ids`, plan 13C.9 step 1): the headless launcher
-  first in `main`, before the configuration file's upgrade; the Docker bundle as
-  soon as its PostgreSQL answers (stored ids may be there) and before it
-  upgrades the file or starts NATS or the launcher, which is why the bundle no
-  longer upgrades the file before loading it. The check reads the team id, the
-  agent catalog's types (with the file that defines each), the types
-  `gateway.startup_agents` names and agent ids over 32 characters in the records
-  the upgrade converts: running tasks and their saved progress, waiting messages,
-  task custody and handbacks the team lead has not dealt with (settled handbacks
-  stay as history, which nothing on 0.9 removes). The configuration refuses a
-  startup agent type that does not fit, so both launchers load the file with
-  those entries set aside (`protocol1_ids.load_saved_for_check`) and the check
-  names them with every other id; nothing starts without them, because the
-  check then refuses. It reads only (SQLite `mode=ro`, a read-only PostgreSQL
-  transaction; the bundle reads its PostgreSQL as the administrator, since the
-  team's role may not exist before seeding), leaves out other teams' rows in a
-  shared database, and fails closed when a store that exists cannot be read.
-  When an id does not fit, startup stops with one line per id saying what to do
-  (`event=protocol1_ids_over_caps`). When all fit and the instance can run as it
-  is (onboarded, with no old-layout moves left, since onboarding writes the team
-  id and those moves bring the task database to where the check reads it), it
-  records `InstanceLayout.protocol1_ids_check_path`
-  (`state/upgrades/protocol1-ids.json`) with the team id and does not run again
-  for that team id, so an agent type added later does not stop the instance:
-  the agent host gives it no session and the Status page says why. A record of
-  any kind means 0.10 has started there, so its stores may already be changed
-  and 0.9 is no longer the way back: with a record for the current team id, a
-  startup agent type that does not fit (which the configuration refuses) stops
-  the start with a short message naming only those entries and what to change
-  (`event=protocol1_startup_agent_types_over_cap`), without reading the
-  catalog or the store; the launchers pass the check a function that finds the
-  store, called only when the whole check runs. Both
-  onboarding routes, the page and the command-line `onboard`, cut the team id
-  they derive to 24 characters and refuse a typed one that does not fit
-  (`onboarding_engine.team_id_answer`), so a new instance never stops here.
-  A team transfer keeps the agent types, and the team id unless the import
-  gives the team a new one (below), so a fresh import applies the same caps
-  before it writes anything (`team_transfer.protocol1_ids`, G1 of pull request
-  152's review): onboarding's Import when the export is opened, before its
-  review is prepared, and every plan for a fresh root
-  (`team_transfer.service._import_context`, which covers the command-line
-  import and the review pages). It checks the team id the import writes and
-  every agent type the control section defines, selected or not, as the
-  launcher checks the whole catalog, and refuses with advice for the instance
-  the export came from (`event=team_import_ids_over_caps`); a team id that
-  does not fit is refused naming how to give the team a new one, and
-  onboarding's Import asks for one instead. A later batch into an instance that
-  exists is not checked: its team id is the instance's, and a type added there
-  later is handled as any type added later.
-  `assistant_cli.py migrate-config` and the command-line tool's offer to upgrade
-  the file run no check, since the check belongs to starting the instance and
-  the command-line tool has no store settings of its own; when such an upgrade
-  came first, the refusal names the backup 0.9 reads
-  (`instance_config.yaml.bak.v12`) to put back before starting 0.9 again, but
-  only while no record exists (the launcher's own upgrade after a check that
-  passed on an instance that was not ready yet leaves the same backup).
+- **Phase-keyed startup upgrade registry (`instance_upgrades.registry`).**
+  Both launchers (`docker/launch_headless.py` and `docker/run_bundle.py`) check
+  `team_transfer.import_state.require_finished_import` first and run every
+  active one-time upgrade step through `instance_upgrades.registry.default_upgrade_registry()`
+  (`ua_kernel.ports.upgrades.UpgradePhase`). Active `0.10.x -> 0.11.x` steps in
+  `POST_ENV_PREFLIGHT` ensure upgraded instances receive
+  `ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN` (`instance_upgrades.telemetry_credentials`)
+  and archive any saved legacy-SSE MCP connection records with an administrator
+  Inbox notice (`instance_upgrades.mcp_legacy_sse_cleanup`). The five one-time
+  `0.9 -> 0.10` upgrade modules (`adapter_host_files`, `authority_tokens`,
+  `gateway_work`, `nats_auth_cleanup`, `protocol1_ids`) retired when `0.11`
+  opened; `0.9.x` instances upgrade through `v0.10.0` first.
 - **Configuration files** carry a `schema_version` and are upgraded one version
   at a time (`runtime_settings.instance_config.migrate_instance_config_file`,
   `config_loader.migrate_config_file`); startup offers the upgrade or names the
@@ -8171,8 +7707,9 @@ the desktop app never offers an older version.
   stores added when they opened
   (`tests/fixtures/upgrade/<version>-sqlite.sql`), so a store that misses an
   upgrade step fails the tests that use it. The fixture comes from the
-  releases' own test suites run with `--capture-schema` (for 0.9: 0.9.4 and
-  0.9.11; 0.9.0 to 0.9.3 predate this repository's history), which records
+  previous minor release's own test suite run with `--capture-schema` (for
+  0.11: `0.10-sqlite.sql` and `0.10-postgres.sql` captured from `v0.10.0`),
+  which records
   only the statements product code runs (tables, indexes, triggers and added
   columns).
   A capture is saved only from a run that passed and lists the tests the run
@@ -9175,9 +8712,6 @@ They serve the team's addresses (`svc.team` and `svc.scheduler`) and answer:
   is refused, and an undo that restores it answers without it. Only a command's own
   mistakes are `invalid_request` (`PinnedMemoryInputError`); any other failure is logged
   and answered `runtime_error`.
-  Queued 0.9 memory commands left in `<prefix>_WORK` at an in-place upgrade are drained
-  into `UA1_DLQ_<team>` (`upgrade_old_format`) with an administrator notice by Stage-7
-  `instance_upgrades.gateway_work`.
 - the Web Chat Knowledge page's commands and agent merge command, `knowledge.list`,
   `.read`, `.history`, `.write`, `.add_note`, `.archive`, `.revert`, `.merge`,
   `.list_contributions`, `.count_contributions`, `.read_contribution`,
@@ -9202,10 +8736,6 @@ They serve the team's addresses (`svc.team` and `svc.scheduler`) and answer:
   flags are capped at the contract's 100, and the message says how many there are. The
   gateway refuses empty notes before sending, normalizes tags as the service stores
   them, and keeps the browser's values within the contract's bounds.
-  A Knowledge page command a 0.9 gateway queued before the upgrade
-  (`ManagerKnowledgeCommand`) is drained from `<prefix>_WORK` into
-  `UA1_DLQ_<team>` (`upgrade_old_format`) with an administrator notice by
-  Stage-7 `instance_upgrades.gateway_work` (like memory commands above);
 - the team's `UA1_BLOBS` object-store ownership index and lifecycle command
   `blobs.register` (`team_services.blobs`,
   `storage.blob_index_repository`, SQLite and PostgreSQL): writers register ownership
@@ -9292,10 +8822,7 @@ They serve the team's addresses (`svc.team` and `svc.scheduler`) and answer:
   command. The gateway, agent tools and automatic tagger use `topic_tags`; invalid
   typed input is refused in plain words before sending. Automatic oversized hashtags
   are skipped with a warning. Existing oversized tags stay stored but are omitted
-  from lists with `event=topic_tags_omitted`, without logging the tag text. A queued
-  0.9 `ManagerTopicCommand` is drained from `<prefix>_WORK` into `UA1_DLQ_<team>`
-  (`upgrade_old_format`) with an administrator notice by Stage-7
-  `instance_upgrades.gateway_work` (like memory and knowledge commands above).
+  from lists with `event=topic_tags_omitted`, without logging the tag text.
 - people's schedule lists and controls, `schedules.list`, `.pause`, `.resume`, `.disable`
   and `.remove` (`team_services.schedules`, the durable `ManagerScheduleCommand` until
   phase 2), on the same schedule store and with the same rules
@@ -9334,9 +8861,6 @@ They serve the team's addresses (`svc.team` and `svc.scheduler`) and answer:
   An invalid saved optional time is omitted with a warning; `invalid_time_fields`
   keeps an invalid pause's Resume control available without inventing a timestamp.
   New pause writes reject invalid or zone-less stored times.
-  A queued 0.9 `ManagerScheduleCommand` is drained from `<prefix>_WORK` into
-  `UA1_DLQ_<team>` (`upgrade_old_format`) with an administrator notice by Stage-7
-  `instance_upgrades.gateway_work` (like the other retired 0.9 command families).
 
 **Delivery references and protocol 1 gateway work** (`custom_transport.protocol1.delivery_refs`,
 `assistant_gateway.protocol1_work`, `custom_agents.protocol1_work`, `team_services.work_inbox`):
@@ -9399,14 +8923,6 @@ or on person restoration (any signed reply also clears them in `GatewayTeamData`
 logs `ERROR` (`event=person_team_data_delete_refused`,
 `event=person_delivery_refs_retry_refused`) and enters `REFUSED_BACKOFF` while retaining the
 pending `delivery_refs` for retry once an administrator resolves the block.
-First-start upgrades from 0.9 (and incremental stage-1 through stage-6 upgrades from earlier
-0.10 builds) run `instance_upgrades.gateway_work` (`state/upgrades/gateway-work.json`,
-`stage: 7`) to convert stored chat fields to delivery references, backfill gateway `edges`,
-drain every remaining queued message in `<prefix>_WORK` into `UA1_DLQ_<team>` as
-`upgrade_old_format`, delete both legacy `<prefix>_WORK` and `<prefix>_DEAD_LETTER` streams,
-and prune remaining obsolete deferred-inbox wrapper rows (including Stage-7 `ControlInstruction`,
-`ScheduledMessage`, `RetiredGatewayCommand`, and the retired 0.9 command classes) with one
-administrator summary notice.
 
 - people's task lists and removals, `tasks.list`, `.list_finished`, `.remove` and `.purge`,
   and the team lead's context dump setting, `debug.dump` (`team_services.relays`): the agent

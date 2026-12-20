@@ -339,7 +339,6 @@ async def test_every_section_moves_through_the_page_under_a_new_id(
     """
 
     import tests.test_team_import_new_team_id_cli as cli_tests
-    from instance_upgrades.protocol1_ids import check_ids_before_upgrade, load_saved_for_check
 
     out, _secret, derived, _registry = cli_tests._exported_every_section(tmp_path, monkeypatch)
     needles = (OLD, *derived.values())
@@ -365,8 +364,6 @@ async def test_every_section_moves_through_the_page_under_a_new_id(
     assert config.gateway.team_id == NEW
     assert {grant.grant_id for grant in AccessRepository(config.manager_storage_settings).list_team(NEW)} == {
         "g_person", "g_lead", "g_team", "g_role"}
-    checked = load_saved_for_check(root / "instance_config.yaml")
-    assert check_ids_before_upgrade(checked, lambda: checked.manager_storage_settings) is None
     # No file (the import reports aside) or stored value names the old id or a derived one; the same search finds
     # the new id.
     assert cli_tests._files_naming(root, needles) == []

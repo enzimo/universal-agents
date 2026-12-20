@@ -32,7 +32,6 @@ from docker.run_bundle import (
     INTERNAL_POSTGRES_HOST,
     INTERNAL_POSTGRES_PORT,
     build_bundle_runtime_env,
-    build_launch_headless_command,
     run_supervised_bundle,
 )
 
@@ -450,381 +449,41 @@ def test_bundled_postgres_address_is_not_replaced_by_a_secret_file(tmp_path: Pat
     assert f"{INTERNAL_POSTGRES_HOST}:{INTERNAL_POSTGRES_PORT}" in child_env["POSTGRES_DSN"]
 
 
-def test_run_bundle_main_allows_legacy_signing_keys_until_upgrade_marker_and_cleans_after(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+def test_run_bundle_refuses_removed_signing_keys_and_nats_auth_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C36 + C38 + v0.10 auto-clean: an upgraded 0.9 bundle instance with legacy signing keys
-    reaches launch_headless for conversion (leaving team.env intact and forwarding
-    --allow-unverifiable-authority-tokens); once the upgrade marker is written, bundle start
-    self-heals team.env in place, strips ambient container/Docker-secret signing keys with a
-    warning before child handoff, and keeps direct build_process_env fail-closed."""
-
-    import json
+    """run_bundle and build_process_env refuse retired signing keys and NATS auth vars fail-closed."""
 
     config = _make_config(tmp_path)
     config.layout.control_dir.mkdir(parents=True, exist_ok=True)
     env_file = config.layout.team_env_path
     config.launch.env_file_path = str(env_file)
     config_path = config.save()
-    original_env = (
-        "ACCESS_GATEWAY_SIGNING_KEY=gw-old:AAAA\n"
-        "ACCESS_SCHEDULER_SIGNING_KEY=sched-old:BBBB\n"
-        "SECURE_TOOL_BROKER_TOKEN=stb_test\n"
-    )
-    env_file.write_text(original_env, encoding="utf-8")
+    original_yaml = config_path.read_text(encoding="utf-8")
 
-    captured: dict[str, object] = {}
-
-    def fake_run_supervised_bundle(**kwargs: object) -> int:
-        captured.update(kwargs)
-        return 0
-
-    monkeypatch.setattr(run_bundle_module, "run_supervised_bundle", fake_run_supervised_bundle)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["run_bundle.py", "--config", str(config_path), "--allow-unverifiable-authority-tokens"],
-    )
+    # 1. Removed signing keys are refused before starting the bundle and never reach bundled Postgres.
+    env_file.write_text("ACCESS_GATEWAY_SIGNING_KEY=gw-old:AAAA\nSECURE_TOOL_BROKER_TOKEN=stb_test\n", encoding="utf-8")
     monkeypatch.setenv("TEAM_BUNDLE_SERVICE_ROOT", str(tmp_path / "services"))
-    for var in (
-        "ACCESS_GATEWAY_SIGNING_KEY",
-        "ACCESS_GATEWAY_SIGNING_KEY_FILE",
-        "ACCESS_SCHEDULER_SIGNING_KEY",
-        "ACCESS_SCHEDULER_SIGNING_KEY_FILE",
-        "ACCESS_CONTEXT_VERIFY_KEYS",
-        "ACCESS_CONTEXT_VERIFY_KEYS_FILE",
-    ):
-        monkeypatch.delenv(var, raising=False)
-
-    # 1. Pre-marker (upgraded 0.9 instance): reaches run_supervised_bundle / launch_headless
-    #    without mutating team.env so legacy keys remain available for conversion.
-    assert run_bundle_module.main() == 0
-    assert captured["env_path"] == env_file.resolve()
-    assert captured["allow_unverifiable_authority_tokens"] is True
-    assert env_file.read_text(encoding="utf-8") == original_env
-
-    # build_launch_headless_command forwards the one-shot recovery flag to launch_headless.
-    cmd = build_launch_headless_command(
-        config_path,
-        [],
-        env_path=env_file,
-        allow_unverifiable_authority_tokens=True,
-    )
-    assert "--allow-unverifiable-authority-tokens" in cmd
-
-    # Bundled postgres env strips removed signing keys even if set in ambient environment.
     monkeypatch.setenv("ACCESS_GATEWAY_SIGNING_KEY", "gw-ambient:CCCC")
-    pg_env = run_bundle_module._postgres_environment()
-    assert "ACCESS_GATEWAY_SIGNING_KEY" not in pg_env
+    assert "ACCESS_GATEWAY_SIGNING_KEY" not in run_bundle_module._postgres_environment()
+    monkeypatch.setattr(run_bundle_module, "run_supervised_bundle", lambda **_kw: pytest.fail("must not start"))
+    monkeypatch.setattr(sys, "argv", ["run_bundle.py", "--config", str(config_path)])
+    assert run_bundle_module.main() == 2
+    assert config_path.read_text(encoding="utf-8") == original_yaml
 
-    # 2. Post-marker: bundle main self-heals team.env, strips ambient Docker-secret/container
-    #    signing keys with a warning, and passes zero signing keys in runtime_env.
-    marker = config.layout.authority_tokens_upgrade_path
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text(json.dumps({"team_id": config.manager.team_id}), encoding="utf-8")
-    monkeypatch.setenv("ACCESS_SCHEDULER_SIGNING_KEY_FILE", "/run/secrets/sched_key")
-    captured.clear()
-    with caplog.at_level(logging.INFO, logger="docker.run_bundle"):
-        code = run_bundle_module.main()
-    assert code == 0
-    assert env_file.read_text(encoding="utf-8") == "SECURE_TOOL_BROKER_TOKEN=stb_test\n"
-    assert "event=upgrade_removed_signing_key_env_vars" in caplog.text
-    assert "event=upgrade_ignored_removed_signing_key_env_vars" in caplog.text
-    assert "gw-ambient:CCCC" not in caplog.text
-    assert "/run/secrets/sched_key" not in caplog.text
-    runtime_env = captured["runtime_env"]
-    assert isinstance(runtime_env, dict)
-    for var in (
-        "ACCESS_GATEWAY_SIGNING_KEY",
-        "ACCESS_GATEWAY_SIGNING_KEY_FILE",
-        "ACCESS_SCHEDULER_SIGNING_KEY",
-        "ACCESS_SCHEDULER_SIGNING_KEY_FILE",
-        "ACCESS_CONTEXT_VERIFY_KEYS",
-        "ACCESS_CONTEXT_VERIFY_KEYS_FILE",
-    ):
-        assert var not in runtime_env
-
-    # Direct build_process_env without launcher stripping stays strictly fail-closed.
+    # 2. Direct build_process_env also refuses removed signing keys and removed NATS auth vars.
     with pytest.raises(ValueError, match="ACCESS_GATEWAY_SIGNING_KEY"):
         run_bundle_module.build_process_env(
             config,
-            env_path=env_file,
+            env_path=None,
             base_env={"ACCESS_GATEWAY_SIGNING_KEY": "gw-ambient:CCCC"},
-            allow_legacy_signing_keys=False,
         )
-
-
-def test_run_bundle_bundled_upgrade_cleans_env_config_ambient_and_hands_off_to_launch_headless(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Real bundled 0.9 upgrade with non-empty transport.nats_password in v16 YAML,
-    NATS_USER/NATS_PASSWORD in team.env (0600 + comments), and NATS_USER/NATS_PASSWORD_FILE in
-    ambient os.environ cleans everything, leaks zero legacy vars to NATS/Postgres/headless, and
-    hands off cleanly to launch_headless.main() with no second strip warning."""
-
-    import stat
-
-    from runtime_settings.instance_config import INSTANCE_CONFIG_SCHEMA_VERSION
-    from docker import launch_headless
-
-    instance_root = tmp_path / "instance"
-    (instance_root / "control").mkdir(parents=True)
-    env_file = instance_root / "team.env"
-    env_file.write_text(
-        "# Keep this comment\n"
-        "OPENAI_API_KEY=sk-keep\n"
-        "NATS_USER=team-env-user\n"
-        "NATS_PASSWORD=team-env-secret\n",
-        encoding="utf-8",
-    )
-    os.chmod(env_file, 0o600)
-    config_path = instance_root / "instance_config.yaml"
-    config_path.write_text(
-        "schema_version: 16\n"
-        "instance_name: bundle-upgrade\n"
-        f"instance_root: {instance_root}\n"
-        "team_id: team_upg\n"
-        "timezone: UTC\n"
-        "launch:\n"
-        "  secrets_source: env_file\n"
-        f"  env_file_path: {env_file}\n"
-        "transport:\n"
-        "  nats_url: nats://127.0.0.1:4222\n"
-        "  nats_user: yaml-user\n"
-        "  nats_password: yaml-secret\n",
-        encoding="utf-8",
-    )
-
-    for key in (
-        "NATS_USER",
-        "NATS_USER_FILE",
-        "NATS_PASSWORD",
-        "NATS_PASSWORD_FILE",
-        "NATS_CREDENTIALS_FILE",
-        "NATS_CREDENTIALS_FILE_FILE",
-        "TEAM_LOCAL_NATS_ENABLED",
-        "NATS_URL",
-        "NATS_SERVERS",
-    ):
-        monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv("NATS_USER", "compose-user")
-    monkeypatch.setenv("NATS_PASSWORD_FILE", "/run/secrets/nats_password")
-    monkeypatch.setenv("TEAM_BUNDLE_SERVICE_ROOT", str(tmp_path / "services"))
-
-    captured_nats_env: dict[str, str] = {}
-    captured_headless_cmd: list[str] = []
-    captured_headless_env: dict[str, str] = {}
-
-    class _FakeProc:
-        def __init__(self, code: int | None) -> None:
-            self._code = code
-
-        def poll(self) -> int | None:
-            return self._code
-
-        def terminate(self) -> None:
-            self._code = 0
-
-    def _fake_start_local_nats(*, env, **_kwargs):
-        captured_nats_env.update(env)
-        env[BUNDLED_NATS_STORE_DIR_ENV] = str(tmp_path / "services" / "nats" / "data")
-        return _FakeProc(None)
-
-    def _fake_popen(command, **kwargs):
-        captured_headless_cmd.extend(command)
-        captured_headless_env.update(kwargs["env"])
-        return _FakeProc(0)
-
-    monkeypatch.setattr(run_bundle_module, "start_local_nats", _fake_start_local_nats)
-    monkeypatch.setattr(run_bundle_module.subprocess, "Popen", _fake_popen)
-    monkeypatch.setattr(run_bundle_module, "terminate_process", lambda *_a, **_kw: None)
-    monkeypatch.setattr(run_bundle_module.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(run_bundle_module.signal, "signal", lambda *_a, **_kw: None)
-    monkeypatch.setattr(sys, "argv", ["run_bundle.py", "--config", str(config_path)])
-
-    # Bundled Postgres env also withholds all 6 removed NATS auth vars from ambient os.environ.
-    pg_env = run_bundle_module._postgres_environment()
-    all_six = (
-        "NATS_USER",
-        "NATS_USER_FILE",
-        "NATS_PASSWORD",
-        "NATS_PASSWORD_FILE",
-        "NATS_CREDENTIALS_FILE",
-        "NATS_CREDENTIALS_FILE_FILE",
-    )
-    for var in all_six:
-        assert var not in pg_env
-
-    with caplog.at_level(logging.INFO):
-        assert run_bundle_module.main() == 0
-
-    # 1. team.env cleaned in place, preserving comments, other keys, and 0600 permissions.
-    cleaned_env_text = env_file.read_text(encoding="utf-8")
-    assert cleaned_env_text == "# Keep this comment\nOPENAI_API_KEY=sk-keep\n"
-    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
-    assert "event=upgrade_removed_nats_auth_env_vars" in caplog.text
-    assert "event=bundled_nats_ignored_removed_auth_env_vars" in caplog.text
-    # config_retired_setting_removed is logged once, at the real upgrade write.
-    assert caplog.text.count("event=config_retired_setting_removed") == 1
-    for secret in ("team-env-secret", "yaml-secret", "compose-user", "/run/secrets/nats_password"):
-        assert secret not in caplog.text
-
-    # 2. instance_config.yaml upgraded to v17 with retired transport auth fields removed.
-    upgraded_yaml = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    assert upgraded_yaml["schema_version"] == INSTANCE_CONFIG_SCHEMA_VERSION
-    assert "nats_user" not in upgraded_yaml.get("transport", {})
-    assert "nats_password" not in upgraded_yaml.get("transport", {})
-
-    # 3. Zero legacy NATS auth vars reached start_local_nats or the headless launcher.
-    for var in all_six:
-        assert var not in captured_nats_env
-        assert var not in captured_headless_env
-    assert captured_headless_env["TEAM_LOCAL_NATS_ENABLED"] == "false"
-
-    # 4. Handoff: running launch_headless.main() with the exact captured env & argv
-    #    passes the early check cleanly with no external refusal and no second strip warning.
-    caplog.clear()
-    for var in all_six:
-        monkeypatch.delenv(var, raising=False)
-    for key, value in captured_headless_env.items():
-        monkeypatch.setenv(key, value)
-    reached_id_check: list[bool] = []
-
-    def _stop_after_early(*_a: object, **_kw: object) -> str:
-        reached_id_check.append(True)
-        return "sentinel stop after passing early check"
-
-    monkeypatch.setattr(launch_headless, "check_protocol1_ids", _stop_after_early)
-    # Forward the exact arguments after launch_headless.py in captured_headless_cmd.
-    lh_idx = next(i for i, tok in enumerate(captured_headless_cmd) if tok.endswith("launch_headless.py"))
-    monkeypatch.setattr(sys, "argv", ["launch_headless.py", *captured_headless_cmd[lh_idx + 1 :]])
-    with caplog.at_level(logging.INFO):
-        assert launch_headless.main() == 2
-    assert reached_id_check == [True]
-    assert "event=bundled_nats_ignored_removed_auth_env_vars" not in caplog.text
-    assert "Removed shared NATS login" not in caplog.text
-
-
-def test_run_bundle_bundled_protocol1_id_refusal_leaves_team_env_and_yaml_untouched(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """When protocol1_ids refuses a bundled upgrade (e.g. over-cap team_id), neither team.env
-    nor instance_config.yaml is mutated on disk so 0.9 rollback stays intact."""
-
-    instance_root = tmp_path / "instance"
-    (instance_root / "control").mkdir(parents=True)
-    env_file = instance_root / "team.env"
-    original_env = "OPENAI_API_KEY=sk-keep\nNATS_USER=u\nNATS_PASSWORD=p\n"
-    env_file.write_text(original_env, encoding="utf-8")
-    config_path = instance_root / "instance_config.yaml"
-    original_yaml = (
-        "schema_version: 12\n"
-        "instance_name: long-team-09\n"
-        f"instance_root: {instance_root}\n"
-        "gateway:\n"
-        f"  team_id: {'team_' + 'x' * 25}\n"
-        "timezone: UTC\n"
-        "launch:\n"
-        "  secrets_source: env_file\n"
-        f"  env_file_path: {env_file}\n"
-    )
-    config_path.write_text(original_yaml, encoding="utf-8")
-
-    for var in ("NATS_USER", "NATS_PASSWORD", "NATS_USER_FILE", "NATS_PASSWORD_FILE", "TEAM_LOCAL_NATS_ENABLED"):
-        monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("TEAM_BUNDLE_SERVICE_ROOT", str(tmp_path / "services"))
-    monkeypatch.setattr(run_bundle_module.signal, "signal", lambda *_a, **_kw: None)
-    monkeypatch.setattr(sys, "argv", ["run_bundle.py", "--config", str(config_path)])
-
-    assert run_bundle_module.main() == 2
-    assert env_file.read_text(encoding="utf-8") == original_env
-    assert config_path.read_text(encoding="utf-8") == original_yaml
-    assert not (instance_root / "trust").exists()
-    assert not (instance_root / "state" / "upgrades" / "protocol1-ids.json").exists()
-
-
-@pytest.mark.parametrize(
-    ("mode", "extra_yaml", "extra_env", "expected_signal"),
-    [
-        ("local_disabled", "", {"TEAM_LOCAL_NATS_ENABLED": "false", "NATS_USER": "ext"}, "TEAM_LOCAL_NATS_ENABLED=false"),
-        ("non_local_url", "", {"NATS_URL": "nats://nats.prod:4222", "NATS_PASSWORD": "ext"}, "NATS_URL"),
-        ("non_local_servers", "", {"NATS_SERVERS": "nats://nats.prod:4222", "NATS_USER": "ext"}, "NATS_SERVERS"),
-        (
-            "non_local_yaml",
-            "transport:\n  nats_url: nats://nats.prod:4222\n",
-            {"NATS_PASSWORD_FILE": "/run/secrets/pw"},
-            "transport.nats_url",
-        ),
-        ("external_signing_key", "", {"NATS_USER": "ext"}, "external operator-mode account signing keys"),
-    ],
-)
-def test_run_bundle_external_nats_refuses_before_any_disk_mutation(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    mode: str,
-    extra_yaml: str,
-    extra_env: dict[str, str],
-    expected_signal: str,
-) -> None:
-    """External NATS setups refuse legacy NATS auth with exit code 2 BEFORE mutating team.env,
-    instance_config.yaml, trust/, or protocol1-ids.json."""
-
-    from custom_transport.protocol1.nats_jwt import NatsSigningKey
-    from custom_transport.protocol1.nats_operator import ensure_external_account_signing_keys
-    from ua_kernel.instance_layout import InstanceLayout
-
-    instance_root = tmp_path / "instance"
-    (instance_root / "control").mkdir(parents=True)
-    env_file = instance_root / "team.env"
-    original_env = "OPENAI_API_KEY=sk-keep\nNATS_USER=ext-file-user\n"
-    env_file.write_text(original_env, encoding="utf-8")
-    config_path = instance_root / "instance_config.yaml"
-    original_yaml = (
-        "schema_version: 12\n"
-        f"instance_name: ext-{mode}\n"
-        f"instance_root: {instance_root}\n"
-        "team_id: team_ext\n"
-        "timezone: UTC\n"
-        "launch:\n"
-        "  secrets_source: env_file\n"
-        f"  env_file_path: {env_file}\n"
-        f"{extra_yaml}"
-    )
-    config_path.write_text(original_yaml, encoding="utf-8")
-    if mode == "external_signing_key":
-        ensure_external_account_signing_keys(
-            InstanceLayout.at(instance_root),
-            account_public_key=NatsSigningKey.generate("account").public_key,
+    with pytest.raises(ValueError, match="NATS_USER"):
+        run_bundle_module.build_process_env(
+            config,
+            env_path=None,
+            base_env={"NATS_USER": "legacy-user"},
         )
-
-    for var in (
-        "NATS_USER",
-        "NATS_USER_FILE",
-        "NATS_PASSWORD",
-        "NATS_PASSWORD_FILE",
-        "NATS_CREDENTIALS_FILE",
-        "NATS_CREDENTIALS_FILE_FILE",
-        "TEAM_LOCAL_NATS_ENABLED",
-        "NATS_URL",
-        "NATS_SERVERS",
-    ):
-        monkeypatch.delenv(var, raising=False)
-    for key, value in extra_env.items():
-        monkeypatch.setenv(key, value)
-    monkeypatch.setattr(run_bundle_module, "run_supervised_bundle", lambda **_kw: pytest.fail("must not start"))
-    monkeypatch.setattr(sys, "argv", ["run_bundle.py", "--config", str(config_path)])
-
-    with caplog.at_level(logging.ERROR, logger="docker.run_bundle"):
-        assert run_bundle_module.main() == 2
-
-    assert env_file.read_text(encoding="utf-8") == original_env
-    assert config_path.read_text(encoding="utf-8") == original_yaml
-    if mode != "external_signing_key":
-        assert not (instance_root / "trust").exists()
-    assert not (instance_root / "state" / "upgrades" / "protocol1-ids.json").exists()
-    assert "external-account-setup" in caplog.text
-    assert expected_signal in caplog.text
 
 
 def test_compose_install_and_run_bundle_shutdown_budget_fit_stop_grace_period() -> None:
@@ -878,7 +537,7 @@ def test_run_supervised_bundle_terminates_headless_nats_postgres_with_budgeted_t
     terminated: list[tuple[str, float | None]] = []
 
     monkeypatch.setattr(run_bundle_module, "start_postgres", lambda: pg_proc)
-    monkeypatch.setattr(run_bundle_module, "check_ids_then_upgrade_config", lambda *_a, **_kw: None)
+    monkeypatch.setattr(run_bundle_module, "prepare_bundle_config", lambda *_a, **_kw: None)
     monkeypatch.setattr(run_bundle_module, "start_local_nats", lambda **_kw: nats_proc)
     monkeypatch.setattr(run_bundle_module, "seed_postgres_from_targets", lambda _targets: None)
     monkeypatch.setattr(run_bundle_module, "build_launch_headless_command", lambda *_a, **_kw: ["headless"])
@@ -904,10 +563,10 @@ def test_run_supervised_bundle_terminates_headless_nats_postgres_with_budgeted_t
     ]
 
 
-def test_bundle_closes_postgres_pools_after_id_check_and_before_stopping_postgres(
+def test_bundle_closes_postgres_pools_after_config_prep_and_before_stopping_postgres(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C65: check_ids_then_upgrade_config closes pooled connections (even on exception),
+    """C65: prepare_bundle_config closes pooled connections (even on exception),
     and run_supervised_bundle closes pooled connections before terminating bundled PostgreSQL."""
     import storage.postgres_connection as pg_conn
 
@@ -920,23 +579,21 @@ def test_bundle_closes_postgres_pools_after_id_check_and_before_stopping_postgre
 
     events: list[str] = []
     monkeypatch.setattr(pg_conn, "close_postgres_pools", lambda *_a, **_kw: events.append("close_pools"))
-    monkeypatch.setattr("instance_upgrades.protocol1_ids.check_due", lambda *_a, **_kw: True)
     monkeypatch.setattr(run_bundle_module, "ensure_instance_config_ready_for_headless_launch", lambda *_a, **_kw: None)
 
-    # 1. check_ids_then_upgrade_config closes pools on normal completion when due.
-    monkeypatch.setattr("instance_upgrades.protocol1_ids.check_ids_before_upgrade", lambda *_a, **_kw: None)
-    assert run_bundle_module.check_ids_then_upgrade_config(config, {}) is None
+    # 1. prepare_bundle_config closes pools on normal completion.
+    assert run_bundle_module.prepare_bundle_config(config, {}) is None
     assert events == ["close_pools"]
 
-    # 2. check_ids_then_upgrade_config also closes pools when the id check raises.
+    # 2. prepare_bundle_config also closes pools when config prep raises.
     events.clear()
 
     def _boom(*_a: object, **_kw: object) -> str | None:
-        raise RuntimeError("id check failed")
+        raise RuntimeError("config prep failed")
 
-    monkeypatch.setattr("instance_upgrades.protocol1_ids.check_ids_before_upgrade", _boom)
-    with pytest.raises(RuntimeError, match="id check failed"):
-        run_bundle_module.check_ids_then_upgrade_config(config, {})
+    monkeypatch.setattr(run_bundle_module, "ensure_instance_config_ready_for_headless_launch", _boom)
+    with pytest.raises(RuntimeError, match="config prep failed"):
+        run_bundle_module.prepare_bundle_config(config, {})
     assert events == ["close_pools"]
 
     # 3. run_supervised_bundle calls close_postgres_pools BEFORE terminate_process(postgres, ...).
@@ -955,7 +612,7 @@ def test_bundle_closes_postgres_pools_after_id_check_and_before_stopping_postgre
     headless_proc = _FakeProc("headless", exit_code=0)
 
     monkeypatch.setattr(run_bundle_module, "start_postgres", lambda: pg_proc)
-    monkeypatch.setattr(run_bundle_module, "check_ids_then_upgrade_config", lambda *_a, **_kw: None)
+    monkeypatch.setattr(run_bundle_module, "prepare_bundle_config", lambda *_a, **_kw: None)
     monkeypatch.setattr(run_bundle_module, "start_local_nats", lambda **_kw: nats_proc)
     monkeypatch.setattr(run_bundle_module, "seed_postgres_from_targets", lambda _targets: None)
     monkeypatch.setattr(run_bundle_module, "build_launch_headless_command", lambda *_a, **_kw: ["headless"])

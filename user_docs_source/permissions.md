@@ -2190,8 +2190,7 @@ they are; each needs to be linked to its tool once.
       --instance-name <name> --env-file <instance_root>/team.env --write
     ```
 
-    When upgrading from 0.9, see [Upgrading](upgrading.md) for the one-time
-    authority-token conversion and automatic cleanup of obsolete signing-key variables.
+    See [Upgrading](upgrading.md) for supported in-place upgrade paths.
 
 2. Start Universal Agents. If installed MCP connection records still carry
     credential binding data (every install from before this version that has
