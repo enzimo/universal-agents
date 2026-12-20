@@ -27,6 +27,7 @@ from custom_messages.enums import RequesterType, TaskActivityStage, TaskActivity
 from custom_tools.providers import telemetry as telemetry_tools
 from tests.task_work_support import acting_as, set_agent_ref
 from tests.telemetry_support import RunningTelemetryCollector
+from tests.cedar_test_support import CEDAR_BINARY
 
 
 @contextmanager
@@ -39,7 +40,7 @@ def _bound_agent(agent: SimpleNamespace):
         set_agent_ref(None)
 
 ROOT = Path(__file__).resolve().parents[1]
-CEDAR_BIN = ROOT / "target" / "debug" / "ua-cedar-authorizer"
+CEDAR_BIN = CEDAR_BINARY
 
 
 def _make_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> GatewayInstanceConfig:

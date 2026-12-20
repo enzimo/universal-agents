@@ -58,9 +58,10 @@ from tests.test_gateway_discord_app import DiscordInteractiveApp, _FakeBot, _Fak
 from tests.test_gateway_discord_app import _config as discord_config
 from tests.test_gateway_telegram_app import TelegramInteractiveApp, _FakeApp
 from tests.test_gateway_telegram_app import _config as telegram_config
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
+BINARY = CEDAR_BINARY
 TEAM = "team-1"
 LEAD = AgentPrincipal("agent-lead", "TeamArchitect", "team_lead", TEAM, work_id="task-1")
 # work_id: the request its task works on (task-only access is bound to it).
@@ -74,7 +75,7 @@ LINKED = {
     ("discord", "333"): ("owner-1", "Owner One"),
 }
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 
 class Identity:

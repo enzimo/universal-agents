@@ -73,8 +73,9 @@ from tests.test_access_requests import (
     ask,
     uses,
 )
+from tests.cedar_test_support import needs_cedar
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 LEAD_SUBJECT = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD}")
 STANDARD_SET = TargetRefV1(kind=TargetKind.TOOL_SET, id="standard")

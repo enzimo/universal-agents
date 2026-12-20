@@ -122,11 +122,9 @@ from tests.broker_access_support import (
 )
 from tests.shared_work_support import make_grant
 from tests.test_access_service import BINARY as CEDAR_BINARY
+from tests.cedar_test_support import needs_cedar
 
-NEEDS_CEDAR = pytest.mark.skipif(
-    not CEDAR_BINARY.is_file(),
-    reason="build ua-cedar-authorizer first (cargo build)",
-)
+NEEDS_CEDAR = needs_cedar
 PERSON_ID = "alice"
 OTHER_PERSON_ID = "bob"
 BASE_NOW = datetime(2026, 11, 26, 12, 0, 0, tzinfo=timezone.utc)

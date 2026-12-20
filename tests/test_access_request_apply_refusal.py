@@ -71,12 +71,13 @@ from ua_kernel.instance_layout import InstanceLayout
 from storage.config import resolve_storage_settings
 from tests.data_folder_support import store_data_folder
 from tests.folder_spelling_support import SimulatedFS, install_simulated_fs
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 TEAM = "team-apply-refusal-test"
 ADMIN = PersonPrincipal("admin-1", TEAM, ("admin",))
 ALICE = PersonPrincipal("alice", TEAM, ("member",))
-BINARY = Path(__file__).resolve().parents[1] / "target" / "debug" / "ua-cedar-authorizer"
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+BINARY = CEDAR_BINARY
+pytestmark = needs_cedar
 
 
 class _RecordingInbox:

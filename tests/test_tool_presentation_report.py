@@ -19,7 +19,6 @@ from strands import Skill
 from ua_kernel.skill_metadata import declared_skill_tool_ids
 from scripts.summarize_tool_presentation_report import COUNTED, main, summarize
 from tests.test_live_tool_presentation import (
-    CEDAR_BINARY,
     TASKS,
     TEST_SKILLS,
     Watch,
@@ -27,6 +26,7 @@ from tests.test_live_tool_presentation import (
     activated_skills,
     call_counts,
 )
+from tests.cedar_test_support import needs_cedar
 
 SUCCESS = {"status": "success", "content": [{"text": "{}"}]}
 
@@ -84,7 +84,7 @@ def test_the_skill_task_uses_a_test_skill_that_declares_a_group_the_index_hides(
     assert {need.tool for need in task.required} == {"skills", "list_runtime_settings_options"}
 
 
-@pytest.mark.skipif(not CEDAR_BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+@needs_cedar
 def test_the_skill_tasks_function_returns_real_data_in_the_harness_team_lead(tmp_path: Path, monkeypatch) -> None:
     # The harness's own TeamArchitect (team_lead()), with a scripted model instead of the endpoint: the skill
     # task's function must answer with data, not an error (the first choice, list_heartbeat_items, needs a
@@ -293,7 +293,7 @@ def test_moved_guidance_task_checks_staged_plan_forbids_apply_and_tracks_skill_a
     assert not ok_applied and misses_applied == ["forbidden:apply_change"]
 
 
-@pytest.mark.skipif(not CEDAR_BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+@needs_cedar
 def test_moved_guidance_task_stages_a_real_quiet_hours_change_in_the_harness_team_lead(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -21,6 +21,7 @@ from tests.test_file_access import _swap_after_check
 from tests.test_workspace_scope_policy import TEAM, as_person, task_agent
 from tests.test_workspace_scope_policy import layout as _people_layout
 from ua_kernel.instance_layout import InstanceLayout
+from tests.cedar_test_support import needs_cedar
 
 # A trimmed stats.json (schema 1) from the coder-critic-team sample run.
 WORK_REPORT_STATS = Path(__file__).parent / "fixtures" / "work_report" / "stats.json"
@@ -469,7 +470,7 @@ def test_a_statistics_file_the_task_may_not_read_is_refused_and_nothing_is_writt
     assert _nothing_published(people_layout)
 
 
-@pytest.mark.skipif(not CEDAR_BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+@needs_cedar
 def test_a_statistics_file_in_a_folder_the_access_service_blocks_is_refused(people_layout: InstanceLayout) -> None:
     from datetime import datetime, timezone
 

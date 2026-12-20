@@ -59,15 +59,16 @@ from tests.broker_access_support import (
     use_broker_authority_verifier,
 )
 from tests.test_account_links import _isolated_credentials, link  # noqa: F401 - autouse fixture
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
+BINARY = CEDAR_BINARY
 TEAM = "team-1"
 PERSON = "user-1"
 GOOGLE_TEAM_APP = json.dumps({"installed": {"client_id": "team-app.apps.googleusercontent.com", "client_secret": "s1"}})
 SECRETS = ("x-access-secret", "x-refresh-secret", "x-app-secret", "s1", "gho_secret_token")
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 
 @pytest.fixture

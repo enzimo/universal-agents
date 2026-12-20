@@ -33,6 +33,7 @@ from team_transfer.sections import RecordOutcome
 from team_transfer.service import export_source, export_team, import_team
 from team_transfer.settings import SettingsSection
 from tests.pinned_memory_support import new_instance
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 PASSPHRASE = "correct horse battery staple"
 FAST_KEYS = {"opslimit": 1, "memlimit": 8192}
@@ -40,7 +41,7 @@ SECTIONS = (SettingsSection(), PeopleSection(), AccessSection())
 TEAM = "team_a"
 NOW = datetime(2026, 9, 1, tzinfo=timezone.utc)
 OWNER = SubjectRefV1(kind=SubjectKind.USER, id="usr_ana")
-_CEDAR_BINARY = Path(__file__).resolve().parents[1] / "target/debug/ua-cedar-authorizer"
+_CEDAR_BINARY = CEDAR_BINARY
 
 
 def _grant(grant_id: str, subject: SubjectRefV1, target: TargetRefV1, **fields: Any) -> GrantV1:
@@ -173,7 +174,7 @@ def test_lasting_access_arrives_and_what_would_dangle_is_refused(tmp_path: Path)
 
 
 @pytest.mark.integration
-@pytest.mark.skipif(not _CEDAR_BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+@needs_cedar
 def test_imported_agent_access_and_blocks_still_control_real_decisions(tmp_path: Path) -> None:
     from access_catalog.catalog import load_catalog
     from access_control.cedar import CedarAccessClient

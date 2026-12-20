@@ -39,9 +39,10 @@ from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 from tests.test_access_requests import RecordingInbox
 from tests.test_access_store_postgres import postgres_storage
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
+BINARY = CEDAR_BINARY
 TEAM = "team-1"
 LEAD = "TeamArchitect"
 OWNER = PersonPrincipal("owner-1", TEAM, ("owner",))
@@ -49,7 +50,7 @@ MEMBER = PersonPrincipal("member-1", TEAM, ("member",))
 SCHEDULES = TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules")
 CREATE = TargetRefV1(kind=TargetKind.OPERATION, id="fn:schedules#create_scheduled_job")
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 
 @pytest.fixture(

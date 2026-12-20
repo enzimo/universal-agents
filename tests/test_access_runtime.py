@@ -42,13 +42,14 @@ from tests.broker_access_support import (
     use_broker_authority_verifier,
 )
 from strands.models.model import Model as _StrandsModel
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
+BINARY = CEDAR_BINARY
 TEAM = "team-1"
 OWNER = PersonPrincipal("user-1", TEAM, ("admin",))
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 
 @pytest.fixture

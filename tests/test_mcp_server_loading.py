@@ -75,11 +75,12 @@ from ua_kernel.mcp_contracts import MCPConnectionLifecycle
 from secure_tool_broker import mcp_hosting_runtime
 from storage.access_repository import AccessRepository
 from tests.broker_access_support import caller_token
-from tests.test_access_request_tools import BINARY, OWNER, TEAM, make_agent
+from tests.test_access_request_tools import OWNER, TEAM, make_agent
 from tests.test_access_request_tools import storage as access_storage
 from tests.test_mcp_follows_grants import TOOL_ID, World
+from tests.cedar_test_support import needs_cedar
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 storage = access_storage  # the shared fixture: a manager database and verify keys
 START = datetime(2026, 9, 25, 10, 0, tzinfo=timezone.utc)

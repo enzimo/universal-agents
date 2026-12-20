@@ -23,7 +23,8 @@ from tests.task_work_support import set_agent_ref
 from ua_kernel.instance_layout import InstanceLayout
 from ua_kernel.credential_scopes import CredentialOwnerScope
 from tests.broker_access_support import TEST_TEAM
-from tests.broker_web_support import CEDAR_BINARY, build_gate, fake_sealbox, isolate_credentials, start_broker, work_for
+from tests.broker_web_support import build_gate, fake_sealbox, isolate_credentials, start_broker, work_for
+from tests.cedar_test_support import needs_cedar
 
 TEAM_EXA_KEY = "team-exa-secret-value"
 PERSON_EXA_KEY = "person-exa-secret-value"
@@ -234,7 +235,7 @@ def test_the_crawl4ai_token_goes_only_to_the_configured_address(broker, agent) -
     assert catalog.resolve_http("POST", "https://crawl4ai.test:11235/crawl").tool_id == "http:unlisted"
 
 
-@pytest.mark.skipif(not CEDAR_BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+@needs_cedar
 def test_with_authorization_on_agents_use_the_web_tools_without_asking_unless_blocked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, secrets, agent
 ) -> None:

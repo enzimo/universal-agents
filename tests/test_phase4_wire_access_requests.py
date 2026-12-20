@@ -55,21 +55,14 @@ from tests.shared_work_support import (
 from tests.shared_work_support import StubJetStream as _StubJetStream
 from tests.shared_work_support import uuid7_like as _uuid7_like
 from tests.task_work_support import bind_task
+from tests.cedar_test_support import require_cedar_binary
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-_CANDIDATE_CEDAR_BINARIES = (
-    REPO_ROOT / "target" / "debug" / "ua-cedar-authorizer",
-    Path("/home/node/projects/ua-scratch/release-target/debug/ua-cedar-authorizer"),
-)
-CEDAR_BINARY = next((p for p in _CANDIDATE_CEDAR_BINARIES if p.is_file()), _CANDIDATE_CEDAR_BINARIES[0])
 TEAM = "team_example"
 OWNER = PersonPrincipal("user-alice", TEAM, ("admin",))
 
 
-def _require_cedar() -> Path:
-    if not CEDAR_BINARY.is_file():
-        pytest.skip("ua-cedar-authorizer binary not found")
-    return CEDAR_BINARY
+_require_cedar = require_cedar_binary
 
 
 # -- A4.1: C02 action_digest + custody_token one-time binding ------------------

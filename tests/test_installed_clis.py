@@ -63,9 +63,10 @@ from secure_tools.installed_clis import installed_cli_provider
 from secure_tools.providers import ToolContext
 from tests.broker_access_support import agent_context
 from tests.test_access_proposals import world  # noqa: F401 - pytest fixture
-from tests.test_access_request_tools import BINARY, OWNER, TEAM, Context
+from tests.test_access_request_tools import OWNER, TEAM, Context
+from tests.cedar_test_support import needs_cedar
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 SECRET = "gitea-token-8f3c2a91d7e4b605"
 OTHER_SECRET = "someone-elses-token-5d1e77aa"

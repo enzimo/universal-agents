@@ -365,7 +365,10 @@ async function main() {
   }
 
   const preview = { baseUrl: baseUrl.replace(/\/+$/, "") };
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({
+    headless: true,
+    ignoreDefaultArgs: ["--hide-scrollbars"],
+  });
 
   const consoleErrors = [];
   const pageErrors = [];
@@ -422,6 +425,22 @@ async function main() {
     const fracCount = await page.locator('[data-testid="article-body"] .mfrac, [data-testid="article-body"] .frac-line').count();
     assert.ok(katexCount >= 2, `Expected >= 2 KaTeX formulas in article, got ${katexCount}`);
     assert.ok(fracCount > 0, "Expected KaTeX fraction layout in article block math");
+    const articleInlineMathOverflow = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('[data-testid="article-body"] span[data-math-mode="inline"]')).map(el => ({
+        text: (el.textContent || "").slice(0, 40),
+        scrollWidth: el.scrollWidth,
+        clientWidth: el.clientWidth,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+      })),
+    );
+    assert.ok(articleInlineMathOverflow.length > 0, "Expected at least one inline KaTeX formula in article");
+    for (const item of articleInlineMathOverflow) {
+      assert.ok(
+        item.scrollWidth <= item.clientWidth && item.scrollHeight <= item.clientHeight,
+        `Article inline KaTeX formula must not scroll (${item.text}: scrollWidth=${item.scrollWidth}, clientWidth=${item.clientWidth}, scrollHeight=${item.scrollHeight}, clientHeight=${item.clientHeight})`,
+      );
+    }
 
     await page.waitForSelector('[data-testid="article-body"] svg');
     const mermaidCheck = await page.evaluate(() => {
@@ -540,10 +559,33 @@ async function main() {
     await page.click('[data-testid="edit-page-btn"]');
     await page.waitForSelector('[data-testid="tiptap-editor-content"]');
 
-    // C80: Editor formula previews have KaTeX layout classes.
+    // C80: Editor formula previews have KaTeX layout classes and inline formulas never acquire scrollbars.
     assert.ok((await page.locator('[data-testid="editor-math-block"] .katex').count()) > 0);
     assert.ok((await page.locator('[data-testid="editor-math-inline"] .katex').count()) > 0);
     assert.ok((await page.locator('[data-testid="editor-math-block"] .mfrac, [data-testid="editor-math-block"] .frac-line').count()) > 0);
+    const editorInlineMathOverflow = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('[data-testid="editor-math-inline"]')).map(el => {
+        const st = getComputedStyle(el);
+        return {
+          text: (el.textContent || "").slice(0, 40),
+          overflowX: st.overflowX,
+          overflowY: st.overflowY,
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+        };
+      }),
+    );
+    assert.ok(editorInlineMathOverflow.length > 0, "Expected inline math preview in editor");
+    for (const item of editorInlineMathOverflow) {
+      const scrollsX = item.overflowX === "scroll" || (item.overflowX === "auto" && item.scrollWidth > item.clientWidth);
+      const scrollsY = item.overflowY === "scroll" || (item.overflowY === "auto" && item.scrollHeight > item.clientHeight);
+      assert.ok(
+        !scrollsX && !scrollsY && item.scrollWidth <= item.clientWidth,
+        `Editor inline KaTeX preview must not scroll (${item.text}: overflowX=${item.overflowX}, overflowY=${item.overflowY}, scrollWidth=${item.scrollWidth}, clientWidth=${item.clientWidth}, scrollHeight=${item.scrollHeight}, clientHeight=${item.clientHeight})`,
+      );
+    }
 
     // C82/C96/C100: Table bar is always mounted in visual mode, explains disabled state inline
     // (no native tooltip dependency), and causes ZERO layout shift on mousedown.

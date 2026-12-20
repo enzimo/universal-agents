@@ -44,9 +44,54 @@ os.environ.setdefault("UA_VERIFY_SINGLE_TASK_SAVES", "1")
 _CHECKOUT_ENTRIES_AT_START: set[str] = set()
 
 
+class _CedarTestPlugin:
+    """Enforce ``@pytest.mark.needs_cedar`` and warn loudly whenever Cedar tests skip."""
+
+    def __init__(self) -> None:
+        self.skipped_cedar_tests: set[str] = set()
+
+    def pytest_runtest_setup(self, item: pytest.Item) -> None:
+        if item.get_closest_marker("needs_cedar") is None:
+            return
+        from tests.cedar_test_support import require_cedar_binary
+
+        require_cedar_binary()
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        if not report.skipped or getattr(report, "wasxfail", False):
+            return
+        reason = ""
+        if isinstance(report.longrepr, tuple) and len(report.longrepr) >= 3:
+            reason = str(report.longrepr[2])
+        elif report.longrepr is not None:
+            reason = str(report.longrepr)
+        if "ua-cedar-authorizer" in reason:
+            self.skipped_cedar_tests.add(report.nodeid)
+
+    def pytest_terminal_summary(self, terminalreporter: Any) -> None:
+        if not self.skipped_cedar_tests:
+            return
+        terminalreporter.write_line("")
+        terminalreporter.write_line(
+            f"WARNING: {len(self.skipped_cedar_tests)} Cedar-backed test(s) were skipped because "
+            "ua-cedar-authorizer was not found. Build it with `cargo build -p ua-cedar-authorizer`, "
+            "set UA_CEDAR_AUTHORIZER_BIN, or set UA_REQUIRE_CEDAR=1 to fail instead of skipping.",
+            yellow=True,
+        )
+
+
 def pytest_sessionstart(session: pytest.Session) -> None:
     global _CHECKOUT_ENTRIES_AT_START
     _CHECKOUT_ENTRIES_AT_START = top_level_entries(PROJECT_ROOT)
+    # Propagate resolved test Cedar binary (including compatible worktree fallback)
+    # so tests calling CedarAccessClient() without an explicit binary path find it too.
+    from tests.cedar_test_support import find_cedar_binary
+
+    resolved_cedar = find_cedar_binary()
+    if resolved_cedar is not None and not os.environ.get("UA_CEDAR_AUTHORIZER_BINARY"):
+        os.environ["UA_CEDAR_AUTHORIZER_BINARY"] = str(resolved_cedar)
+    if not session.config.pluginmanager.has_plugin("ua_cedar_test_support"):
+        session.config.pluginmanager.register(_CedarTestPlugin(), name="ua_cedar_test_support")
     # Wire runtime ports before test collection so module-level skipif probes
     # (e.g. sandbox_refusal() in tests/test_tool_scripts.py) see the real wiring.
     from runtime_wiring import wire_all_runtime_ports

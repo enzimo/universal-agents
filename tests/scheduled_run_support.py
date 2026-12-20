@@ -75,6 +75,7 @@ from tests.broker_access_support import (
     forget_task_context_keys,
 )
 from tests.task_work_support import bind_task
+from tests.cedar_test_support import CEDAR_BINARY, needs_cedar as needs_cedar
 
 TEAM = "team_1"
 ANN = "usr_ann"
@@ -84,8 +85,7 @@ MANAGER_ID = "manager_1"
 SCHEDULE_ID = "sched_launch_check"
 NOW = datetime(2026, 9, 25, 12, 0, tzinfo=timezone.utc)
 ROOT = Path(__file__).resolve().parents[1]
-CEDAR = ROOT / "target" / "debug" / "ua-cedar-authorizer"
-needs_cedar = pytest.mark.skipif(not CEDAR.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+CEDAR = CEDAR_BINARY
 
 
 def fake_verified_frame(

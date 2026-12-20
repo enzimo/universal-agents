@@ -34,13 +34,13 @@ from storage.pinned_memory_repository import SqlitePinnedMemoryRepository, pinne
 from tests.broker_access_support import signed_scheduler_token, signed_task_token
 from tests.memory_support import SYSTEM_MEMORY_WRITER
 from tests.task_work_support import bind_turn, main_parts, set_agent_ref
-from tests.test_access_request_tools import BINARY, MEMBER, OWNER, TEAM, a_request, decide, make_agent, owner_service
+from tests.test_access_request_tools import MEMBER, OWNER, TEAM, a_request, decide, make_agent, owner_service
 from tests.test_access_request_tools import storage as access_storage
 from tests.test_tool_loading import model_view, next_model_call
+from tests.cedar_test_support import needs_cedar
 
 storage = access_storage
 CATALOG = load_catalog(None)
-needs_cedar = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
 
 ANN = OWNER.person_id
 BOB = MEMBER.person_id

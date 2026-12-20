@@ -225,8 +225,13 @@ when it closes. A plain connection does both while it still holds the lock, and
 on a slow CI disk that outlasted the stores' 2.5-second lock wait. Likewise, set
 up files before timing an operation: a new file's first write flushes to disk.
 
-The access tests start the evaluator (`target/debug/ua-cedar-authorizer
-serve-access`) as a real process. After changing the Cedar files in
+The access tests start the evaluator (`ua-cedar-authorizer serve-access`) as a
+real process via `tests/cedar_test_support.py`, which checks
+`UA_CEDAR_AUTHORIZER_BIN` / `UA_CEDAR_AUTHORIZER_BINARY`, `CARGO_TARGET_DIR`,
+this checkout's `target/`, and (in a git worktree whose `rust/ua-cedar-authorizer/`
+sources match the main checkout) a compatible binary in the main checkout's
+`target/`. Pytest prints a terminal warning whenever Cedar tests skip; pass
+`UA_REQUIRE_CEDAR=1` to fail instead of skipping. After changing the Cedar files in
 `ua_definitions/access/cedar/`, check that they still validate strictly:
 
 ```bash

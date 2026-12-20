@@ -53,8 +53,9 @@ from tests.broker_access_support import (
     use_broker_authority_verifier,
 )
 from tests.test_access_request_tools import BINARY, OWNER, TEAM, Context, make_agent
+from tests.cedar_test_support import needs_cedar
 
-pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
+pytestmark = needs_cedar
 
 PORTAINER = {
     "tool_id": "http:portainer",
