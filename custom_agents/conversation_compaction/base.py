@@ -1,5 +1,6 @@
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
@@ -15,9 +16,22 @@ class ConversationCompactionConfig:
     trigger_ratio: float = CONVERSATION_COMPACTION_DEFAULTS.trigger_ratio.value
     target_ratio: float = CONVERSATION_COMPACTION_DEFAULTS.target_ratio.value
     min_recent_turns: int = CONVERSATION_COMPACTION_DEFAULTS.min_recent_turns.value
-    max_recent_turns: int = CONVERSATION_COMPACTION_DEFAULTS.max_recent_turns.value
+    max_recent_turns: Optional[int] = CONVERSATION_COMPACTION_DEFAULTS.max_recent_turns.value
     trigger_turn_count: Optional[int] = None
     trigger_message_count: Optional[int] = None
+    workload_profile: str = CONVERSATION_COMPACTION_DEFAULTS.workload_profile.value
+    max_active_history_tokens: Optional[int] = (
+        CONVERSATION_COMPACTION_DEFAULTS.max_active_history_tokens.value
+    )
+    target_active_history_tokens: Optional[int] = (
+        CONVERSATION_COMPACTION_DEFAULTS.target_active_history_tokens.value
+    )
+    target_recent_turns: Optional[int] = CONVERSATION_COMPACTION_DEFAULTS.target_recent_turns.value
+    min_batch_turns: Optional[int] = CONVERSATION_COMPACTION_DEFAULTS.min_batch_turns.value
+    warm_compaction_enabled: bool = CONVERSATION_COMPACTION_DEFAULTS.warm_compaction_enabled.value
+    compaction_timeout_seconds: float = (
+        CONVERSATION_COMPACTION_DEFAULTS.compaction_timeout_seconds.value
+    )
     compaction_model_provider: Optional[str] = None
     compaction_model_id: Optional[str] = None
     default_model_provider: str = LLM_DEFAULTS.provider.value
@@ -34,6 +48,8 @@ class ConversationCompactionConfig:
     # Tells which offloaded outputs the retention deleted (custom_agents.saved_output_retention);
     # without it every artifact reference is shown as stored.
     saved_outputs: Optional[SavedOutputRetention] = None
+    # Returns visible memory IDs (e.g. {"coremem:1", "usermem:2"}) for (team_id, owner_canonical_user_id).
+    load_valid_memory_ids: Optional[Callable[[Optional[str], Optional[str]], Collection[str]]] = None
 
 
 class ConversationCompactor(ABC):
@@ -66,5 +82,10 @@ class ConversationCompactor(ABC):
         conversation_id: str,
         latest_request_text: str = "",
         exclude_task_id: Optional[str] = None,
+        force: bool = False,
+        trigger: str = "post_turn",
+        warm_prefix: Optional[Mapping[str, Any]] = None,
+        valid_memory_ids: Optional[Collection[str]] = None,
+        timeout_seconds: Optional[float] = None,
     ) -> CompactionResult:
         pass

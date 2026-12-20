@@ -104,7 +104,7 @@ def _seed_conversation(agent, label: str) -> str:
         f"EPOCH_ONLY_{label}: Earlier turn detail {index} belongs to this conversation and remains relevant."
         for index in range(60)
     )
-    epoch = store.create_context_epoch(
+    epoch = store.commit_context_epoch(
         conversation_id=conversation, trigger="manual", through_turn_index=1, preserved_suffix_start_turn=2,
         summary_json={"summary_markdown": summary},
         summary_markdown=summary, rehydration_manifest={"source_turn_range": [1, 1]},

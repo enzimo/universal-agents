@@ -6465,7 +6465,7 @@ deleted one, and call an output deleted only when the retention deleted it:
 the two inspection tools answer `deleted_by_retention` with `retryable: false`
 and a plain note when the result folder's name dates it before the period and
 the folder is gone (a file missing from a folder that still exists is an
-ordinary "not found"); the thread renderer, the compactors and the
+ordinary "not found"); native history projection, the compactors and the
 conversation tools show that note in place of a stored path only when the
 period is above 0, the path is absolute and inside `state/tool_results/` or
 `dbs/conversation_artifacts/`, its `created_at`, when known, is before the
@@ -10554,19 +10554,31 @@ direct database connections or widening trust boundaries:
   2. **Stable team/person context and stable memory** (`AssembledContext.stable_prompt`,
      `volatility="stable"`): `workspace_user_context`, `instance_delivery_context`,
      `team_routing_context`, `person_role_context`, and hydrated memory plugins
-     declaring `volatility = "stable"` (`coremem`, `usermem`).
-  3. **Conversation and task history** (start of `AssembledContext.dynamic_prompt`,
-     `volatility="turn"`): `conversation_thread_context`, `execution_digest`,
-     `task_history`, `task_clarifications` (focused turns), and `earlier_turn_work`.
-  4. **Per-turn dynamic tail and current request** (rest of `dynamic_prompt`,
-     `volatility="turn"`): turn-dependent memory recall plugins (`domain_topic_recall`,
-     `knowledge_recall`), `request_time_context`, `request_conversation_context`,
-     `tool_setup_context`, `changed_records_context`, `shared_work_context`,
-     `work_ledger_digest`, `team_view_context`, `conversation_attachments`,
-     `task_runtime_timing`, optional `context_preflight_warning`, `incoming_message`,
+     declaring `volatility = "stable"` (`coremem`, `usermem`), frozen per epoch
+     and delivered per call in `system_prompt_content` alongside Layer 1 when
+     prompt-cache middleware is active.
+  3. **Native conversation history** (`AssembledContext.history_messages`,
+     `custom_agents/context_engine/native_history.py`): append-only alternating
+     `(user, assistant)` Strands messages rebuilt deterministically from SQL
+     (`conversation_task_links` and `conversation_context_epochs`), starting with an
+     optional leading frozen Epoch Checkpoint followed by immutable uncompacted
+     turn pairs (fenced user/unfinished previews and plain assistant answers).
+     Because turns never rewrite from full to summary as new turns arrive, the
+     conversation prefix stays byte-identical across turns, restarts, worker
+     handovers, and parallel threads while preserving verified-sender and
+     owner-isolation boundaries.
+  4. **Per-turn dynamic tail and current request** (`AssembledContext.dynamic_prompt`,
+     `volatility="turn"`): `execution_digest`, `task_history`,
+     `task_clarifications` (focused turns), `earlier_turn_work`, the trailing
+     Active Working Brief (when applicable), turn-dependent memory recall
+     plugins (`domain_topic_recall`, `knowledge_recall`), `request_time_context`,
+     `request_conversation_context`, `tool_setup_context`,
+     `changed_records_context`, `shared_work_context`, `work_ledger_digest`,
+     `team_view_context`, `conversation_attachments`, `task_runtime_timing`,
+     optional `context_preflight_warning`, `incoming_message`,
      `current_request`, and `provider_prompt_suffix`.
-  All pending history and dynamic-tail texts are precomputed before thread
-  budgeting so `BudgetedThreadContextRenderer` reserves their exact token cost.
+  All pending dynamic-tail texts are precomputed before history budgeting so
+  `NativeHistoryProjector` reserves their exact token cost.
 - **Tier decisions for runtime digests:**
   - `tool_setup_context` lives in the dynamic tail rather than the stable tier
     because `access_control.tool_setup_states.describe_states` orders tools by
@@ -10647,3 +10659,46 @@ direct database connections or widening trust boundaries:
   `metadata["domain"]`, then `metadata["category"]`, then the first sorted
   normalized tag, with untagged facts following by `memory_id`) without
   printing raw tags or metadata values into the prompt.
+- **Frozen Layer-2 epoch snapshots and bounded deltas (`custom_agents/context_engine/layer2_snapshot.py`):**
+  Layer-2 stable context (workspace/routing/role context and domain-grouped
+  `coremem`/`usermem`) is canonically frozen per conversation epoch
+  (`base_snapshot_sha256`, `base_snapshot_json`, `delta_rev`, and `deltas_json`
+  on `conversation_context_epochs` in SQLite and PostgreSQL). On the first turn
+  of a conversation, the runtime creates an initial `conversation_context_epochs`
+  row (`trigger="snapshot_init"`) that holds the frozen Layer-2 snapshot until
+  the first compaction. Routine mid-epoch additions or edits
+  append bounded Last-Write-Wins `<context_delta rev="k">` entries without
+  breaking the cached Layer-2 prefix; Layer-1 system instructions tell the model
+  that newer `<context_delta>` revisions override earlier frozen facts. Explicit
+  memory deletion or retraction, person departure, delta-cap overflow, or a
+  batch compaction immediately forces a clean snapshot rebake so retracted rules
+  physically disappear from the frozen snapshot.
+- **Clarity-capped watermark batch compaction, topic-keyed checkpoints, Gate-1 verification, and warm compaction (`custom_agents/conversation_compaction/`):**
+  `watermark_policy.py` replaces 1-turn sliding compaction with batch compaction
+  triggered when active conversation history crosses a clarity ceiling (24K–32K
+  tokens for smaller/local models, 40K–48K tokens for frontier models, adjusted
+  by `workload_profile`: `chat`, `objective`, or `coding`). The default
+  compactor (`llm_summarizing`) produces structured topic-keyed checkpoints
+  (`topic_states_json` via `custom_agents/context_engine/topic_state.py`) and
+  falls back automatically to a conservative deterministic heuristic merger
+  when no model is configured or the model call fails or times out; the
+  heuristic preserves per-topic decisions across interleaved topics, clears
+  explicitly cancelled next steps and `Correction:`-superseded assumptions, and
+  records unconfirmed prose claims without fabricating confirmed facts. Before
+  committing a successor epoch via compare-and-swap (`commit_context_epoch`),
+  `gate1_verifier.py` deterministically verifies cited `turn_index`, `task_id`,
+  `attachment_id`, `artifact_manifest_path`, and visible `memory_id` entries
+  against authoritative stores (stripping fabricated citations and recording
+  `quality_degraded=True` on degradation or fallback). On cache-capable
+  interactive routes where every batch turn appeared in the live request prefix,
+  warm compaction reuses the exact live prompt prefix with tools disabled to
+  emit the checkpoint JSON in one cached call, and rebakes the Layer-2 snapshot
+  in the same cache-bust boundary.
+- **Active Working Brief (`custom_agents/context_engine/working_brief.py`):**
+  For multi-turn, multi-topic, or active-delta threads, the runtime persists a
+  compact (~300–600 token) topic-scoped working brief per `(lineage_key,
+  owner_agent_id)` in `task_working_briefs` (SQLite and PostgreSQL parity). It
+  consolidates active `<context_delta>` overrides since `rev=0`, emits in the
+  trailing uncached block so it never busts cached prefixes, survives waits and
+  restarts, and is deleted when the task completes without auto-promoting
+  ephemeral notes into `coremem` or `usermem`.

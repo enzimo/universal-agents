@@ -5110,7 +5110,7 @@
       "$ref": "#/$defs/RowRetentionSettings"
     },
     "schema_version": {
-      "default": 19,
+      "default": 20,
       "title": "Schema Version",
       "type": "integer"
     },

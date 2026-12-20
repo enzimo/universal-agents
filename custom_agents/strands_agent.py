@@ -122,7 +122,9 @@ from ua_kernel.agent_constants import MESSAGE_FILL_NAME
 from custom_agents.agent_result_transformers import load_agent_result_transformer
 from custom_agents.agent_state_store import AgentStateStore
 from custom_agents.conversation_runtime import (
+    background_compaction_scheduler_for_agent,
     build_conversation_prompt_context,
+    cancel_agent_background_compactions,
     finalize_conversation_turn,
 )
 from custom_agents.conversation_summary import (
@@ -208,6 +210,7 @@ from custom_agents.agent_host import (
 )
 from custom_agents.agent_requests import process_host
 from custom_agents.conversation_store import ConversationStore
+from storage.task_manager_ports import add_task_archive_callback
 from custom_agents.context_engine import (
     ContextEngineAdapters,
     DefaultContextEngine,
@@ -998,9 +1001,9 @@ class UniversalAgent(BaseModel):
         default=CONVERSATION_COMPACTION_DEFAULTS.min_recent_turns.value,
         description="Minimum number of recent raw conversation turns to preserve.",
     )
-    context_compaction_max_recent_turns: int = Field(
+    context_compaction_max_recent_turns: Optional[int] = Field(
         default=CONVERSATION_COMPACTION_DEFAULTS.max_recent_turns.value,
-        description="Maximum number of recent raw turns to preserve when compaction is active.",
+        description="Optional explicit cap on recent raw turns; null lets clarity-capped watermark batch compaction decide.",
     )
     context_compaction_trigger_turn_count: Optional[int] = Field(
         default=None,
@@ -1009,6 +1012,34 @@ class UniversalAgent(BaseModel):
     context_compaction_trigger_message_count: Optional[int] = Field(
         default=None,
         description="Optional message-count trigger for conversation compaction.",
+    )
+    context_compaction_workload_profile: str = Field(
+        default=CONVERSATION_COMPACTION_DEFAULTS.workload_profile.value,
+        description="Workload clarity profile for batch compaction watermarks (chat, objective, or coding).",
+    )
+    context_compaction_max_active_history_tokens: Optional[int] = Field(
+        default=CONVERSATION_COMPACTION_DEFAULTS.max_active_history_tokens.value,
+        description="Optional explicit active-history token ceiling that triggers batch compaction.",
+    )
+    context_compaction_target_active_history_tokens: Optional[int] = Field(
+        default=CONVERSATION_COMPACTION_DEFAULTS.target_active_history_tokens.value,
+        description="Optional target active-history token budget after batch compaction.",
+    )
+    context_compaction_target_recent_turns: Optional[int] = Field(
+        default=CONVERSATION_COMPACTION_DEFAULTS.target_recent_turns.value,
+        description="Optional target number of raw recent turns preserved after a compaction batch.",
+    )
+    context_compaction_min_batch_turns: Optional[int] = Field(
+        default=CONVERSATION_COMPACTION_DEFAULTS.min_batch_turns.value,
+        description="Optional minimum completed turns compacted per batch.",
+    )
+    context_compaction_warm_compaction_enabled: bool = Field(
+        default=CONVERSATION_COMPACTION_DEFAULTS.warm_compaction_enabled.value,
+        description="Reuse the live interactive prompt prefix cache for compaction when supported.",
+    )
+    context_compaction_timeout_seconds: float = Field(
+        default=CONVERSATION_COMPACTION_DEFAULTS.compaction_timeout_seconds.value,
+        description="Maximum total seconds spent on LLM-backed compaction before falling back to heuristic compaction.",
     )
     activity_collector_base_url: Optional[str] = Field(
         default=ACTIVITY_COLLECTOR_DEFAULTS.base_url.value,
@@ -1312,6 +1343,7 @@ class UniversalAgent(BaseModel):
             logger=self.logger,
             storage_settings=shared_storage_settings,
         )
+        self._install_working_brief_cleanup_hooks()
         self.stores.memory_review_store = MemoryReviewStore(
             db_path=self.task_manager.db_path,
             logger=self.logger,
@@ -1356,6 +1388,13 @@ class UniversalAgent(BaseModel):
                 max_recent_turns=self.context_compaction_max_recent_turns,
                 trigger_turn_count=self.context_compaction_trigger_turn_count,
                 trigger_message_count=self.context_compaction_trigger_message_count,
+                workload_profile=self.context_compaction_workload_profile,
+                max_active_history_tokens=self.context_compaction_max_active_history_tokens,
+                target_active_history_tokens=self.context_compaction_target_active_history_tokens,
+                target_recent_turns=self.context_compaction_target_recent_turns,
+                min_batch_turns=self.context_compaction_min_batch_turns,
+                warm_compaction_enabled=self.context_compaction_warm_compaction_enabled,
+                compaction_timeout_seconds=self.context_compaction_timeout_seconds,
                 compaction_model_provider=self.compaction_model_provider,
                 compaction_model_id=self.compaction_model_id,
                 default_model_provider=self.model_provider,
@@ -1369,6 +1408,7 @@ class UniversalAgent(BaseModel):
                 xai_oauth=self.xai_oauth,
                 instance_root=infer_instance_root(self),
                 saved_outputs=SavedOutputRetention.for_agent(self),
+                load_valid_memory_ids=self._load_visible_memory_ids_for_compaction,
             ),
             logger=self.logger,
         )
@@ -1429,6 +1469,50 @@ class UniversalAgent(BaseModel):
 
         # Create the internal Strands Agent
         self.create_strands_agent()
+
+    def _install_working_brief_cleanup_hooks(self) -> None:
+        """Delete ephemeral task working briefs on task archival and sweep orphaned briefs at lead startup."""
+
+        conversation_store = self.stores.conversation_store
+        if conversation_store is None:
+            return
+
+        def _delete_on_archive(task_id: str, _status_label: str) -> None:
+            deleter = getattr(conversation_store, "delete_working_briefs_for_task", None)
+            if not callable(deleter) or not task_id:
+                return
+            try:
+                deleter(task_id)
+            except Exception as exc:
+                self.logger.warning(
+                    "[%s] Failed to delete working brief on task archive. "
+                    "event=working_brief_archive_cleanup_failed task_id=%s error=%s",
+                    self.id,
+                    task_id,
+                    exc,
+                )
+
+        add_task_archive_callback(self.task_manager, _delete_on_archive)
+
+        if self.is_team_lead:
+            purger = getattr(conversation_store, "purge_terminal_or_orphaned_working_briefs", None)
+            if callable(purger):
+                try:
+                    purged = purger()
+                    if purged:
+                        self.logger.info(
+                            "[%s] Purged terminal or orphaned task working briefs at startup. "
+                            "event=startup_working_briefs_purged count=%s",
+                            self.id,
+                            purged,
+                        )
+                except Exception as exc:
+                    self.logger.warning(
+                        "[%s] Failed to purge orphaned working briefs at startup. "
+                        "event=startup_working_briefs_purge_failed error=%s",
+                        self.id,
+                        exc,
+                    )
 
     def _bind_task_manager_authority_verifier(self) -> None:
         """Pass the active agent host's verifier explicitly into TaskManager's runtime repository (C14)."""
@@ -1562,6 +1646,8 @@ class UniversalAgent(BaseModel):
             workspace_dir=self.workspace_dir or ".",
             instance_root=self.instance_root,
             is_team_lead=self.is_team_lead,
+            named_agent_type=self.named_agent_type,
+            team_id=self.team_id,
             instance_config_path=self.instance_config_path,
             memory_plugin_manager=memory_plugin_manager,
             saved_outputs=SavedOutputRetention.for_agent(self),
@@ -3171,6 +3257,31 @@ class UniversalAgent(BaseModel):
             "litellm_api_mode": candidate.litellm_api_mode,
         }
 
+    def _load_visible_memory_ids_for_compaction(
+        self,
+        team_id: Optional[str],
+        owner_canonical_user_id: Optional[str],
+    ) -> set[str]:
+        """Return memory IDs (coremem:<id>, usermem:<id>) visible to this team and person."""
+        repo = getattr(self.stores, "pinned_memory_repository", None)
+        if repo is None:
+            return set()
+        now_utc = datetime.now(timezone.utc).isoformat()
+        visible: set[str] = set()
+        resolved_team = str(team_id or self.team_id or "").strip()
+        if resolved_team:
+            for row in repo.list_coremem(team_id=resolved_team, now_utc=now_utc) or ():
+                mid = getattr(row, "memory_id", None)
+                if mid is not None:
+                    visible.add(f"coremem:{mid}")
+        resolved_person = str(owner_canonical_user_id or "").strip()
+        if resolved_person:
+            for row in repo.list_usermem(canonical_user_id=resolved_person, now_utc=now_utc) or ():
+                mid = getattr(row, "memory_id", None)
+                if mid is not None:
+                    visible.add(f"usermem:{mid}")
+        return visible
+
     def rebuild_runtime_llm_components(self) -> None:
         """Rebuild every component whose behavior depends on the active model profile."""
 
@@ -3185,6 +3296,13 @@ class UniversalAgent(BaseModel):
                 max_recent_turns=self.context_compaction_max_recent_turns,
                 trigger_turn_count=self.context_compaction_trigger_turn_count,
                 trigger_message_count=self.context_compaction_trigger_message_count,
+                workload_profile=self.context_compaction_workload_profile,
+                max_active_history_tokens=self.context_compaction_max_active_history_tokens,
+                target_active_history_tokens=self.context_compaction_target_active_history_tokens,
+                target_recent_turns=self.context_compaction_target_recent_turns,
+                min_batch_turns=self.context_compaction_min_batch_turns,
+                warm_compaction_enabled=self.context_compaction_warm_compaction_enabled,
+                compaction_timeout_seconds=self.context_compaction_timeout_seconds,
                 compaction_model_provider=self.compaction_model_provider,
                 compaction_model_id=self.compaction_model_id,
                 default_model_provider=self.model_provider,
@@ -3198,6 +3316,7 @@ class UniversalAgent(BaseModel):
                 xai_oauth=self.xai_oauth,
                 instance_root=infer_instance_root(self),
                 saved_outputs=SavedOutputRetention.for_agent(self),
+                load_valid_memory_ids=self._load_visible_memory_ids_for_compaction,
             ),
             logger=self.logger,
         )
@@ -3470,6 +3589,7 @@ class UniversalAgent(BaseModel):
             task_status=task_status,
             publish=getattr(self, "_publish_turn_outbound", None),
             agent_name=getattr(self, "name", None),
+            schedule_background=background_compaction_scheduler_for_agent(self),
         )
         await self.notify_context_after_turn(
             task_info=task_info, task_status=task_status
@@ -4508,6 +4628,7 @@ class UniversalAgent(BaseModel):
     ) -> None:
         self._cancel_scheduler_pass()
         await close_pending_work(self)
+        await cancel_agent_background_compactions(self)
         unregister_local_worker(self.id)
         if self._local_schedule_task is not None:
             self._local_schedule_task.cancel()

@@ -5,7 +5,7 @@
 # Do not store secrets in this file. API keys, passwords, and DSNs should live
 # in environment variables or Docker-style *_FILE secret variables.
 
-schema_version: 17                              # Generic config.yaml schema version. This is not the same version as gateway instance_config.yaml.
+schema_version: 18                              # Generic config.yaml schema version. This is not the same version as gateway instance_config.yaml.
 
 # Where an onboarded instance's secrets come from. Onboarding copies this into
 # instance_config.yaml (launch.secrets_source); later onboarding runs and
@@ -462,11 +462,9 @@ agent:
 
     plugins: []                                 # Optional context lifecycle plugins.
 
-    # Conversation-thread rendering controls.
+    # Native conversation-history loading and notice controls.
     thread_window:
-      recent_full_turns: 4                      # Recent conversation turns kept in full when budget permits.
-      per_turn_summary_max_tokens: 400          # Summary budget for older turns.
-      max_turns_to_load: 100                    # Maximum turns loaded from durable conversation storage.
+      max_turns_to_load: null                   # Optional explicit cap on raw turns loaded from storage; null uses the active epoch and watermark budget.
       omitted_notice_enabled: true              # Include notice when older turns are omitted.
       include_turn_ids: true                    # Include durable turn ids in rendered context.
       retrieval_tool_hint: true                 # Include hint for get_conversation_context_slice retrieval.
@@ -665,14 +663,21 @@ agent:
 
   # Conversation compaction policy for durable conversation history.
   conversation_compactor:
-    type: "heuristic_sliding_window"            # Compactor implementation: heuristic_sliding_window, llm_summarizing, or noop.
+    type: "llm_summarizing"                     # Compactor implementation: llm_summarizing (default; falls back to heuristic on failure or missing model), heuristic_sliding_window, or noop.
 
     # Compactor tuning options.
     options:
-      trigger_ratio: 0.75                       # Trigger compaction when the configured ratio is reached.
-      target_ratio: 0.50                        # Target ratio after compaction.
-      min_recent_turns: 3                       # Minimum recent turns to preserve.
-      max_recent_turns: 8                       # Maximum recent turns to preserve.
+      trigger_ratio: 0.75                       # Context-window fraction fallback trigger when no tighter clarity ceiling applies.
+      target_ratio: 0.50                        # Target context-window fraction after compaction.
+      min_recent_turns: 3                       # Minimum recent raw turns preserved during compaction.
+      max_recent_turns: null                    # Optional explicit raw-turn cap; null lets clarity-capped watermark batch compaction decide.
+      workload_profile: "chat"                  # Workload clarity profile for batch watermarks: chat, objective, or coding.
+      max_active_history_tokens: null           # Optional explicit active-history token ceiling; null uses the model-tier and workload-profile cap.
+      target_active_history_tokens: null        # Optional target active-history token budget after a compaction batch; null uses the workload-profile target.
+      target_recent_turns: null                 # Optional target raw turns kept after a compaction batch; null uses the workload-profile target.
+      min_batch_turns: null                     # Optional minimum completed turns compacted per batch; null uses the workload-profile default.
+      warm_compaction_enabled: true             # Reuse the live interactive prompt prefix cache for compaction when the model route supports caching.
+      compaction_timeout_seconds: 45.0          # Maximum total seconds for LLM-backed compaction before falling back to heuristic compaction.
       # trigger_turn_count: 20                  # Optional turn-count trigger.
       # trigger_message_count: 40               # Optional message-count trigger.
 

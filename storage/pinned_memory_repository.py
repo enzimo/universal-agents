@@ -81,6 +81,11 @@ from .operation_outcomes import (
     stored_outcome,
 )
 from .coordination_repository import on_record_removed, parse_utc
+from .conversation_repository import (
+    clear_stored_layer2_snapshots_in_tx,
+    ensure_conversation_epoch_columns,
+    lock_conversation_threads_for_snapshot_clear_in_tx,
+)
 from .pinned_memory_changes import (
     MemoryWriter,
     fact_coordination_key,
@@ -587,6 +592,7 @@ class _RelationalPinnedMemoryRepository:
             ensure_ledger_tables(conn, self._dialect)
             # People's commands from the team services store their replies in the same transaction too.
             ensure_outcome_table(conn)
+            ensure_conversation_epoch_columns(conn, self._dialect, logger=self._logger)
             conn.commit()
 
 
@@ -850,8 +856,26 @@ class _RelationalPinnedMemoryRepository:
         with self._write() as conn:
             rows = self._expired_rows(conn, now_utc=now)
             changed_at = now_utc or utc_now_iso()
+            if rows:
+                expired_teams = sorted(
+                    {str(r["team_id"] or "").strip() for r in rows if r["bank"] == COREMEM_BANK and r["team_id"]}
+                )
+                expired_owners = sorted(
+                    {
+                        str(r["canonical_user_id"] or "").strip()
+                        for r in rows
+                        if r["bank"] == USERMEM_BANK and r["canonical_user_id"]
+                    }
+                )
+                lock_conversation_threads_for_snapshot_clear_in_tx(
+                    conn,
+                    self._dialect,
+                    team_ids=expired_teams,
+                    owner_canonical_user_ids=expired_owners,
+                    match_any_scope=True,
+                )
             for row in rows:
-                self._expire(conn, row, changed_at=changed_at)
+                self._expire(conn, row, changed_at=changed_at, threads_already_locked=True)
         return len(rows)
 
     def _expired_rows(
@@ -876,7 +900,14 @@ class _RelationalPinnedMemoryRepository:
         ).fetchall()
         return rows
 
-    def _expire(self, conn: Any, row: PinnedMemoryDatabaseRow, *, changed_at: str) -> None:
+    def _expire(
+        self,
+        conn: Any,
+        row: PinnedMemoryDatabaseRow,
+        *,
+        changed_at: str,
+        threads_already_locked: bool = False,
+    ) -> None:
         snapshot = dict(row)
         self._insert_event(
             conn,
@@ -888,7 +919,12 @@ class _RelationalPinnedMemoryRepository:
             actor=dict(_PRUNER_ACTOR),
             created_at=changed_at,
         )
-        self._delete_active(conn, snapshot, changed_at=changed_at)
+        self._delete_active(
+            conn,
+            snapshot,
+            changed_at=changed_at,
+            threads_already_locked=threads_already_locked,
+        )
 
     def _delete_active(
         self,
@@ -897,6 +933,7 @@ class _RelationalPinnedMemoryRepository:
         *,
         changed_at: str,
         team_id: str = "",
+        threads_already_locked: bool = False,
     ) -> None:
         b = self._dialect.bind
         conn.execute(
@@ -906,6 +943,21 @@ class _RelationalPinnedMemoryRepository:
             """,
             (row["bank"], row["team_id"], row["canonical_user_id"], row["memory_id"]),
         )
+        # Lock matching conversation threads BEFORE calling on_record_removed so the team
+        # coordination lock is always acquired last (matching prune_expired).
+        if not threads_already_locked:
+            bank = str(row.get("bank") or "")
+            scope_team = str(row.get("team_id") or "").strip() if bank == COREMEM_BANK else ""
+            scope_owner = str(row.get("canonical_user_id") or "").strip() if bank == USERMEM_BANK else ""
+            if scope_team or scope_owner:
+                lock_conversation_threads_for_snapshot_clear_in_tx(
+                    conn,
+                    self._dialect,
+                    team_id=scope_team or None,
+                    owner_canonical_user_id=scope_owner or None,
+                    match_any_scope=False,
+                )
+                threads_already_locked = True
         res_key, person_scope = fact_coordination_key(row)
         on_record_removed(
             conn,
@@ -915,6 +967,42 @@ class _RelationalPinnedMemoryRepository:
             person_scope=person_scope,
             now=parse_utc(changed_at),
         )
+        self._invalidate_layer2_snapshots_for_row(
+            conn,
+            row,
+            reason="memory_deleted",
+            threads_already_locked=threads_already_locked,
+        )
+
+    def _invalidate_layer2_snapshots_for_row(
+        self,
+        conn: Any,
+        row: Mapping[str, Any],
+        *,
+        reason: str,
+        threads_already_locked: bool = False,
+    ) -> None:
+        bank = str(row.get("bank") or "")
+        if bank == COREMEM_BANK:
+            scope_team = str(row.get("team_id") or "").strip()
+            if scope_team:
+                clear_stored_layer2_snapshots_in_tx(
+                    conn,
+                    self._dialect,
+                    team_id=scope_team,
+                    reason=reason,
+                    threads_already_locked=threads_already_locked,
+                )
+        elif bank == USERMEM_BANK:
+            scope_owner = str(row.get("canonical_user_id") or "").strip()
+            if scope_owner:
+                clear_stored_layer2_snapshots_in_tx(
+                    conn,
+                    self._dialect,
+                    owner_canonical_user_id=scope_owner,
+                    reason=reason,
+                    threads_already_locked=threads_already_locked,
+                )
 
     def get_event(self, event_id: str) -> Optional[PinnedMemoryEventRow]:
         with self._connect() as conn:
@@ -1039,6 +1127,8 @@ class _RelationalPinnedMemoryRepository:
         self._check_ledger(undo.conn, undo.writer, planned, now=undo.now)
         text_changed = str(current["fact_text"]) != str(restored.get("fact_text") or "")
         self._update_active(undo.conn, restored, clear_summary=text_changed)
+        if text_changed:
+            self._invalidate_layer2_snapshots_for_row(undo.conn, restored, reason="memory_retracted")
         outcome = self._record_undo(undo, operation="undo_replace", before=dict(current))
         self._record_ledger(
             undo.conn, undo.writer, planned, version=pinned_memory_record_digest_values(outcome["fact"]), now=undo.now

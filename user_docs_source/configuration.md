@@ -1567,8 +1567,11 @@ can also be overridden per agent type under
 `agent_types.<AgentType>.llm.prompt_caching`:
 
 - `llm.prompt_caching.enabled` (default `true`): enables provider prompt
-  caching. One-shot internal calls (conversation compaction, turn summaries,
-  skill semantic review, and model/tool probes) always opt out of caching.
+  caching. Cold one-shot internal calls (cold conversation compaction, turn
+  summaries, skill semantic review, and model/tool probes) always opt out of
+  caching; when `agent.conversation_compactor.options.warm_compaction_enabled`
+  is `true`, interactive compaction can reuse the live conversation's cached
+  prefix.
 - `llm.prompt_caching.strategy` (default `"auto"`): selects Strands'
   cache-point placement strategy (`"auto"` or `"anthropic"`).
 - `llm.prompt_caching.ttl` (default `"auto"`): sets cache lifetime (`"auto"`,
@@ -1594,6 +1597,51 @@ sent to the model provider. Repeated requests from the same person and agent
 type intentionally share the same pseudonymous routing key so provider caches
 stay warm; set `llm.prompt_caching.enabled: false` if you do not want a provider
 to link turns by a pseudonymous cache key.
+
+### Conversation history and batch compaction
+
+Conversation history is projected from durable storage as native alternating
+`user` and `assistant` messages so earlier turns stay unchanged across turns
+and provider prompt caches remain warm. Rather than rewriting turns from full
+text to summaries on every turn, long threads compact in batches when active
+conversation history crosses a clarity ceiling:
+
+- `agent.conversation_compactor.type` (default `"llm_summarizing"`): selects
+  the compaction strategy (`"llm_summarizing"`, `"heuristic_sliding_window"`,
+  or `"noop"`). Because `"llm_summarizing"` is the default when a model is
+  configured, long conversations make an extra model call whenever a compaction
+  batch runs (reusing the live prompt cache when warm compaction is eligible,
+  or falling back to a cold structured call and then to deterministic heuristic
+  compaction if the call fails or times out). Set `"heuristic_sliding_window"`
+  (or `CONVERSATION_COMPACTOR_TYPE=heuristic_sliding_window`) if you want
+  strictly deterministic local compaction with no extra model calls, or
+  `"noop"` to disable compaction.
+- `agent.conversation_compactor.options.workload_profile` (default `"chat"`):
+  selects the clarity watermark profile (`"chat"`, `"objective"`, or
+  `"coding"`). Smaller/local models compact around 24K–32K active history
+  tokens and frontier models around 40K–48K tokens unless overridden.
+- `agent.conversation_compactor.options.max_active_history_tokens` /
+  `target_active_history_tokens` (default `null`): optional explicit token
+  ceiling and post-batch target; `null` derives both from the active model tier
+  and workload profile.
+- `agent.conversation_compactor.options.min_recent_turns` (default `3`),
+  `max_recent_turns` (default `null`), `target_recent_turns` (default `null`),
+  and `min_batch_turns` (default `null`): control how many raw recent turns stay
+  uncompacted and the minimum batch size. Leaving `max_recent_turns: null`
+  avoids compacting on every turn after a small fixed turn count.
+- `agent.conversation_compactor.options.warm_compaction_enabled` (default
+  `true`): allows interactive compaction to reuse the live turn's cached prompt
+  prefix (with no tool execution) when every turn in the compaction batch was
+  part of that prefix.
+- `agent.conversation_compactor.options.compaction_timeout_seconds` (default
+  `45.0`): total time budget across warm and cold LLM compaction before falling
+  back to deterministic heuristic compaction.
+- `agent.context_engine.thread_window.max_turns_to_load` (default `null`):
+  optional hard cap on raw uncompacted turns loaded from storage; `null` loads
+  all uncompacted turns in the active epoch up to the clarity budget. The older
+  `recent_full_turns` and `per_turn_summary_max_tokens` keys were retired when
+  native conversation history replaced the shifting full/summary window and are
+  removed automatically when upgrading older configuration files.
 
 ## Access workflows
 

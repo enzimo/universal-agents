@@ -10,6 +10,7 @@ leaving the shared model untouched across concurrent execution lanes.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import copy
 from dataclasses import dataclass, replace
 import hashlib
@@ -98,6 +99,92 @@ _WARNED_MISSING_SCOPE_KEYS: set[str] = set()
 
 _SCOPE_KEY_CACHE_LOCK = threading.Lock()
 _SCOPE_KEY_CACHE: dict[str, Optional[bytes]] = {}
+
+_WARM_PREFIX_LOCK = threading.Lock()
+_WARM_PREFIX_BY_TASK: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_MAX_WARM_PREFIX_ENTRIES = 64
+
+
+def _strip_message_tracking_ids(raw_messages: Any) -> list[dict[str, Any]]:
+    """Deep-copy live Strands messages while dropping non-wire tracking_id annotations."""
+    if not isinstance(raw_messages, list):
+        return []
+    copied: list[dict[str, Any]] = []
+    for msg in raw_messages:
+        if not isinstance(msg, Mapping):
+            continue
+        item = {k: copy.deepcopy(v) for k, v in msg.items() if k != "tracking_id"}
+        copied.append(item)
+    return copied
+
+
+def record_warm_compaction_prefix(
+    *,
+    task_id: str,
+    provider: str,
+    model_id: str,
+    system_prompt: Any,
+    cache_config: Optional[CacheConfig] = None,
+    tool_specs: Any = None,
+    messages: Any = None,
+    reasoning_effort: Optional[str] = None,
+    included_task_ids: Any = None,
+    snapshot_revision: Optional[int] = None,
+    base_snapshot_sha256: Optional[str] = None,
+) -> None:
+    """Record an immutable live request prefix snapshot for prefix-matched warm compaction."""
+
+    cleaned_task = str(task_id or "").strip()
+    if not cleaned_task or not system_prompt:
+        return
+    # Follow Strands' split_system_prompt semantics so both string-only providers
+    # (OpenAIModel, OpenAIResponsesModel) and block-list providers (AnthropicModel,
+    # BedrockModel, LiteLLMModel) receive the identical Layer-1 + Layer-2 system prompt.
+    if isinstance(system_prompt, str):
+        sys_str: Optional[str] = system_prompt
+        sys_blocks: Any = [{"text": system_prompt}]
+    elif isinstance(system_prompt, list):
+        sys_blocks = copy.deepcopy(system_prompt)
+        text_parts = [
+            block["text"]
+            for block in sys_blocks
+            if isinstance(block, Mapping) and isinstance(block.get("text"), str)
+        ]
+        sys_str = "\n".join(text_parts) if text_parts else None
+    else:
+        return
+    cleaned_included = frozenset(
+        str(tid).strip() for tid in (included_task_ids or ()) if str(tid).strip()
+    )
+    entry = {
+        "provider": str(provider or "").strip().lower(),
+        "model_id": str(model_id or "").strip().lower(),
+        "reasoning_effort": str(reasoning_effort or "").strip().lower() or None,
+        "system_prompt": sys_str,
+        "system_prompt_content": sys_blocks,
+        "tool_specs": copy.deepcopy(list(tool_specs)) if isinstance(tool_specs, Sequence) else None,
+        "messages": _strip_message_tracking_ids(messages),
+        "included_task_ids": cleaned_included,
+        "snapshot_revision": int(snapshot_revision) if snapshot_revision is not None else None,
+        "base_snapshot_sha256": str(base_snapshot_sha256 or "").strip() or None,
+        "cache_enabled": cache_config is not None,
+        "cache_config": copy.copy(cache_config) if cache_config is not None else None,
+    }
+    with _WARM_PREFIX_LOCK:
+        _WARM_PREFIX_BY_TASK[cleaned_task] = entry
+        _WARM_PREFIX_BY_TASK.move_to_end(cleaned_task)
+        while len(_WARM_PREFIX_BY_TASK) > _MAX_WARM_PREFIX_ENTRIES:
+            _WARM_PREFIX_BY_TASK.popitem(last=False)
+
+
+def pop_warm_compaction_prefix(task_id: Optional[str]) -> Optional[dict[str, Any]]:
+    """Pop and return the recorded warm compaction prefix snapshot for ``task_id``."""
+
+    cleaned_task = str(task_id or "").strip()
+    if not cleaned_task:
+        return None
+    with _WARM_PREFIX_LOCK:
+        return _WARM_PREFIX_BY_TASK.pop(cleaned_task, None)
 
 
 @dataclass(frozen=True)
@@ -672,9 +759,11 @@ __all__ = [
     "is_extended_ttl_rejected",
     "is_ttl_rejected",
     "is_upkeep_agent_type",
+    "pop_warm_compaction_prefix",
     "prompt_caching_policy_from_mapping",
     "record_extended_ttl_rejected",
     "record_ttl_rejected",
+    "record_warm_compaction_prefix",
     "resolve_cache_ttl",
     "resolve_upkeep_reasoning_effort",
     "stream_with_ttl_fallback",

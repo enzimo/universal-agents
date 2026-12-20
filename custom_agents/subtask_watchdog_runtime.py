@@ -19,7 +19,10 @@ from default_values import MAX_UNREACHABLE_OVERDUE_SECONDS
 from custom_agents.control_runtime import handle_interrupted_turn
 from runtime_settings.cutoff_waiting_rules import resolve_cutoff_waiting_settings
 from custom_agents.turn_failure_runtime import settle_failed_turn
-from custom_agents.conversation_runtime import finalize_conversation_turn
+from custom_agents.conversation_runtime import (
+    background_compaction_scheduler_for_agent,
+    finalize_conversation_turn,
+)
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.task_terminalization_runtime import failure_reply_in_flight, mark_requester_notified_best_effort, mark_turn_finalized_best_effort, run_fail_task
 from storage.team_custody_rules import valid_custody_token
@@ -683,6 +686,7 @@ async def _resume_parent_task_when_ready(self: Any, parent_task_id: str) -> None
                     summary_generator=self.stores.conversation_summary_generator,
                     publish=getattr(self, "_publish_turn_outbound", None),
                     agent_name=getattr(self, "name", None),
+                    schedule_background=background_compaction_scheduler_for_agent(self),
                 )
                 await self.notify_context_after_turn(
                     task_info=parent_task_info,
@@ -887,6 +891,7 @@ async def _fail_subtask_and_reconcile_parent(
         team_id=self.team_id,
         named_agent_type=self.named_agent_type,
         summary_generator=self.stores.conversation_summary_generator,
+        schedule_background=background_compaction_scheduler_for_agent(self),
     )
     await self.notify_context_after_turn(
         task_info=parent_task_info,
@@ -988,6 +993,7 @@ async def _prepare_local_task_finalization_before_dispatch(
         summary_generator=self.stores.conversation_summary_generator,
         publish=getattr(self, "_publish_turn_outbound", None),
         agent_name=getattr(self, "name", None),
+        schedule_background=background_compaction_scheduler_for_agent(self),
     )
     await self.notify_context_after_turn(
         task_info=task_info,
@@ -1860,6 +1866,7 @@ async def _recover_stalled_subtasks(self) -> None:
                 team_id=self.team_id,
                 named_agent_type=self.named_agent_type,
                 summary_generator=self.stores.conversation_summary_generator,
+                schedule_background=background_compaction_scheduler_for_agent(self),
             )
             await self.notify_context_after_turn(
                 task_info=task_info,

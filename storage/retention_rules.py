@@ -103,6 +103,7 @@ RETENTION_RULES: tuple[RetentionRule, ...] = (
             "conversation_threads",
             "conversation_thread_tags",
             "conversation_context_epochs",
+            "task_working_briefs",
         ),
         postgres_write_lock_key=CONVERSATION_TAG_WRITE_LOCK_KEY,
     ),

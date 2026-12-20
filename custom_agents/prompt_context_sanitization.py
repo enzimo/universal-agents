@@ -37,6 +37,7 @@ def render_current_request_context(
     *,
     continuing: bool = False,
     verified_sender_line: Optional[str] = None,
+    omit_request_body: bool = False,
 ) -> str:
     """Render the current request with verified sender attribution and strict content fencing (11A.6, C08).
 
@@ -44,6 +45,10 @@ def render_current_request_context(
     ``[Delivery Preferences]``, or ``[Request]`` headers; the entire sender-written payload stays
     strictly fenced inside ``<<<BEGIN MESSAGE CONTENT>>>`` / ``<<<END MESSAGE CONTENT>>>`` with
     per-line ``> `` quoting.
+
+    When ``omit_request_body`` is True, the fenced user request text is already delivered in
+    Block 0 of the turn's user message so this trailing section carries only sender, delivery,
+    replied-message, knowledge-view, and attachment metadata without duplicating the body.
     """
 
     request_text = extract_display_request_text(task.problem_statement)
@@ -63,16 +68,24 @@ def render_current_request_context(
 
     if lines:
         lines.append("")
-    lines.extend(
-        [
-            CONTINUING_REQUEST_LABEL if continuing else "Current Request:",
-            render_fenced_message_content(
-                request_text,
-                label="MESSAGE CONTENT",
-                empty_placeholder="(no request text provided)",
-            ),
-        ]
-    )
+    if omit_request_body:
+        lines.extend(
+            [
+                CONTINUING_REQUEST_LABEL if continuing else "Current Request:",
+                "(See the fenced USER MESSAGE block at the start of this turn.)",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                CONTINUING_REQUEST_LABEL if continuing else "Current Request:",
+                render_fenced_message_content(
+                    request_text,
+                    label="MESSAGE CONTENT",
+                    empty_placeholder="(no request text provided)",
+                ),
+            ]
+        )
     lines.extend(_replied_message_block(getattr(task, "replied_message", None)))
     lines.extend(_knowledge_view_block(task))
     root_req_context = getattr(meta, "root_request_context_text", None) if meta is not None else None

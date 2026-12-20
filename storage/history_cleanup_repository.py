@@ -729,6 +729,7 @@ class HistoryCleanupRepository(DualBackendStore):
                     "conversation_task_links",
                     "conversation_turn_tags",
                     "conversation_context_epochs",
+                    "task_working_briefs",
                     "conversation_artifacts",
                     "conversation_thread_tags",
                     "conversation_threads",
@@ -739,7 +740,18 @@ class HistoryCleanupRepository(DualBackendStore):
                 if self._table_exists(conn, table)
             }
             if plan.deletes_conversations:
-                for item in plan.conversations:
+                ordered_conversations = sorted(
+                    plan.conversations, key=lambda item: item.conversation_id
+                )
+                if self.dialect.name == "postgres" and "conversation_threads" in tables and ordered_conversations:
+                    conv_ids = [item.conversation_id for item in ordered_conversations]
+                    marks = ", ".join(p for _ in conv_ids)
+                    conn.execute(
+                        f"SELECT conversation_id FROM conversation_threads "
+                        f"WHERE conversation_id IN ({marks}) ORDER BY conversation_id ASC FOR UPDATE",
+                        tuple(conv_ids),
+                    ).fetchall()
+                for item in ordered_conversations:
                     self._delete_conversation_turns(conn, item, plan.selected_at, tables, counts)
                 self._delete_memory_graph_rows(conn, plan, turn_tasks, tables, add)
             if plan.deletes_tasks and "completed_tasks" in tables:
@@ -769,7 +781,7 @@ class HistoryCleanupRepository(DualBackendStore):
         """Delete one conversation's selected turns and linked review jobs inside the caller's transaction.
 
         Table lock order: ``conversation_task_links`` -> ``conversation_turn_tags`` ->
-        ``conversation_context_epochs`` -> ``conversation_artifacts`` ->
+        ``conversation_context_epochs`` -> ``task_working_briefs`` -> ``conversation_artifacts`` ->
         ``conversation_threads`` / ``conversation_thread_tags`` -> ``memory_review_jobs``
         (with ``completed_tasks`` deleted afterward in ``delete_manager_records``).
         """

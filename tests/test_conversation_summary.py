@@ -196,7 +196,13 @@ def test_independent_summary_operations_keep_only_their_thread(
     else:
         results = [run(name) for name in ("A", "B")]
 
-    assert results == ["THREAD_A_PRIVATE_SENTINEL", "THREAD_B_PRIVATE_SENTINEL"]
+    if operation == "summary":
+        assert results == ["THREAD_A_PRIVATE_SENTINEL", "THREAD_B_PRIVATE_SENTINEL"]
+    else:
+        assert "THREAD_A_PRIVATE_SENTINEL" in results[0]
+        assert "THREAD_B_PRIVATE_SENTINEL" not in results[0]
+        assert "THREAD_B_PRIVATE_SENTINEL" in results[1]
+        assert "THREAD_A_PRIVATE_SENTINEL" not in results[1]
     assert len(selected_model.calls) == 2
     for messages in selected_model.calls:
         assert len(messages) == 1, "Each operation starts with only its own prompt."
@@ -232,12 +238,17 @@ def test_compaction_preserves_saved_synopsis_after_summarizing_another_thread(tm
     assert len(model.calls) == 3
     assert len(model.calls[-1]) == 1
     prompt = model.calls[-1][0]["content"][0]["text"]
-    existing, turns = prompt.split("Existing synopsis JSON:\n", 1)[1].split("\n\nNew turn block JSON:\n")
+    existing, after_existing = prompt.split("Existing synopsis JSON:\n", 1)[1].split("\n\nNew turn block JSON:\n", 1)
+    turns, topic_checkpoint = after_existing.split("\n\nExisting topic checkpoint JSON:\n", 1)
     assert json.loads(existing) == saved_synopsis
     assert [turn["task_id"] for turn in json.loads(turns)] == ["task_A_2"]
+    assert isinstance(json.loads(topic_checkpoint), dict)
     assert "THREAD_A_PRIVATE_SENTINEL" not in turns
     assert "THREAD_B_PRIVATE_SENTINEL" not in prompt
+    assert "THREAD_B_PRIVATE_SENTINEL" not in topic_checkpoint
     epoch = store.get_context_epoch(result.context_epoch_id)
-    assert epoch["summary_markdown"] == "THREAD_A_NEXT_SENTINEL THREAD_A_PRIVATE_SENTINEL"
+    assert "THREAD_A_PRIVATE_SENTINEL" in epoch["summary_markdown"]
+    assert "THREAD_A_NEXT_SENTINEL" in epoch["summary_markdown"]
+    assert "THREAD_B_PRIVATE_SENTINEL" not in epoch["summary_markdown"]
     assert result.through_turn_index == 2
     assert "Recent turn stays uncompressed." in result.prompt_context

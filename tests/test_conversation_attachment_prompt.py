@@ -189,7 +189,8 @@ async def test_the_prompt_lists_earlier_and_mid_request_files_but_not_the_curren
     assert page_one.attachment_id in current and "local_path" not in current
     # Placed after the conversation history, which the list does not depend on.
     prompt = assembly.prompt
-    assert prompt.index("Conversation Thread Context:") < prompt.index(CONVERSATION_ATTACHMENTS_HEADING)
+    assert assembly.history_messages
+    assert prompt.index(f"[Turn task_id={FIRST}]") < prompt.index(CONVERSATION_ATTACHMENTS_HEADING)
     sources = {item["name"]: item for item in assembly.source_lengths}
     assert sources[CONVERSATION_ATTACHMENTS_SECTION]["pinned"] is True
     assert str(layout.uploads_dir) not in prompt and "storage_refs" not in prompt

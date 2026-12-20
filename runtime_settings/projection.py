@@ -497,6 +497,55 @@ def _project_context(
             "trigger_message_count",
             agent_cfg.get("context_compaction_trigger_message_count"),
         ),
+        "context_compaction_workload_profile": compactor_options.get(
+            "workload_profile",
+            agent_cfg.get(
+                "context_compaction_workload_profile",
+                CONVERSATION_COMPACTION_DEFAULTS.workload_profile.value,
+            ),
+        ),
+        "context_compaction_max_active_history_tokens": compactor_options.get(
+            "max_active_history_tokens",
+            agent_cfg.get(
+                "context_compaction_max_active_history_tokens",
+                CONVERSATION_COMPACTION_DEFAULTS.max_active_history_tokens.value,
+            ),
+        ),
+        "context_compaction_target_active_history_tokens": compactor_options.get(
+            "target_active_history_tokens",
+            agent_cfg.get(
+                "context_compaction_target_active_history_tokens",
+                CONVERSATION_COMPACTION_DEFAULTS.target_active_history_tokens.value,
+            ),
+        ),
+        "context_compaction_target_recent_turns": compactor_options.get(
+            "target_recent_turns",
+            agent_cfg.get(
+                "context_compaction_target_recent_turns",
+                CONVERSATION_COMPACTION_DEFAULTS.target_recent_turns.value,
+            ),
+        ),
+        "context_compaction_min_batch_turns": compactor_options.get(
+            "min_batch_turns",
+            agent_cfg.get(
+                "context_compaction_min_batch_turns",
+                CONVERSATION_COMPACTION_DEFAULTS.min_batch_turns.value,
+            ),
+        ),
+        "context_compaction_warm_compaction_enabled": compactor_options.get(
+            "warm_compaction_enabled",
+            agent_cfg.get(
+                "context_compaction_warm_compaction_enabled",
+                CONVERSATION_COMPACTION_DEFAULTS.warm_compaction_enabled.value,
+            ),
+        ),
+        "context_compaction_timeout_seconds": compactor_options.get(
+            "compaction_timeout_seconds",
+            agent_cfg.get(
+                "context_compaction_timeout_seconds",
+                CONVERSATION_COMPACTION_DEFAULTS.compaction_timeout_seconds.value,
+            ),
+        ),
     }
 
 

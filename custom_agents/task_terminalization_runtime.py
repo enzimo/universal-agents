@@ -934,10 +934,21 @@ async def seconds_until_next_terminalization_retry(agent: Any) -> float | None:
     )
 
 
+def _recovered_closed_turn_status(closed_state: str | None) -> str:
+    state = str(closed_state or "").strip().lower()
+    if state in {"cancelled", "canceled", "abandoned"}:
+        return ProgressState.CANCELLED.value
+    if state == "completed":
+        return ProgressState.COMPLETED.value
+    return ProgressState.FAILED.value
+
+
 async def _finalize_recovered_failed_turn(
     agent: Any,
     manager: Any,
     task_info: Any,
+    *,
+    task_status: str = ProgressState.FAILED.value,
 ) -> None:
     task_id = task_info.task.task_id
     finalize_turn = getattr(agent, "finalize_conversation_turn", None)
@@ -945,12 +956,12 @@ async def _finalize_recovered_failed_turn(
     finalized_ok = False
     if callable(finalize_turn):
         try:
-            await finalize_turn(task_info, task_status=ProgressState.FAILED.value)
+            await finalize_turn(task_info, task_status=task_status)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - best-effort sweep cleanup
             logger.warning(
-                "Failed to finalize conversation turn for recovered FAILED task. "
+                "Failed to finalize conversation turn for recovered terminal task. "
                 "event=recovered_failed_finalize_conversation_error task_id=%s agent_id=%s error_type=%s",
                 task_id,
                 getattr(agent, "id", "-"),
@@ -962,7 +973,7 @@ async def _finalize_recovered_failed_turn(
         # UniversalAgent.finalize_conversation_turn already calls
         # notify_context_after_turn; only call it directly when absent.
         try:
-            await notify_context(task_info=task_info, task_status=ProgressState.FAILED.value)
+            await notify_context(task_info=task_info, task_status=task_status)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - best-effort sweep cleanup
@@ -997,23 +1008,26 @@ async def _send_recovered_error_response(
     await send_error(task_info.task, task_info.header, task_info.meta, reason)
 
 
-async def _custody_reply_status(agent: Any, task_id: str) -> tuple[str, str | None]:
-    """Classify ``team_services_task_custody`` state for a recovered failure reply (C13, C16).
+async def _custody_reply_status(
+    agent: Any, task_id: str
+) -> tuple[str, str | None, bool, str | None]:
+    """Classify ``team_services_task_custody`` state for a recovered failure reply.
 
-    Returns ``("closed", label)`` when custody is already terminal, handed back, or
-    held by another agent; ``("held_by_self", None)`` when ``STATE_CLAIMED`` is still
-    held by this agent (even with ``stop_requested``, which still waits for this
-    holder's closing ``task.result``); ``("lookup_error", None)`` on a transient store
-    error; and ``("absent", None)`` when no repo or row claims this task.
+    Returns ``(status, label, is_terminal, holder_agent_id)`` where ``status`` is:
+    ``"closed"`` when custody is already terminal, handed back, or held by another
+    agent; ``"held_by_self"`` when ``STATE_CLAIMED`` is still held by this agent (even
+    with ``stop_requested``, which still waits for this holder's closing ``task.result``);
+    ``"lookup_error"`` on a transient store error; and ``"absent"`` when no repo or row
+    claims this task.
     """
     team_id = str(getattr(agent, "team_id", "") or "")
     if not team_id:
-        return "absent", None
+        return "absent", None, False, None
     from custom_agents.protocol1_control_work import get_team_custody_repository
 
     custody_repo = get_team_custody_repository(agent)
     if custody_repo is None:
-        return "absent", None
+        return "absent", None, False, None
     try:
         custody_row = await asyncio.to_thread(custody_repo.get, team_id, task_id)
     except asyncio.CancelledError:
@@ -1026,21 +1040,75 @@ async def _custody_reply_status(agent: Any, task_id: str) -> tuple[str, str | No
             getattr(agent, "id", "-"),
             type(exc).__name__,
         )
-        return "lookup_error", None
+        return "lookup_error", None, False, None
     if custody_row is None:
-        return "absent", None
+        return "absent", None, False, None
+    holder = getattr(custody_row, "holder_agent_id", None)
+    holder_str = str(holder) if holder else None
     if getattr(custody_row, "is_terminal", False):
-        return "closed", str(getattr(custody_row, "state", "terminal"))
+        return "closed", str(getattr(custody_row, "state", "terminal")), True, holder_str
     state = str(getattr(custody_row, "state", "") or "")
     if state == STATE_HANDED_BACK:
-        return "closed", STATE_HANDED_BACK
-    holder = getattr(custody_row, "holder_agent_id", None)
+        return "closed", STATE_HANDED_BACK, False, holder_str
     own_id = str(getattr(agent, "id", "") or "")
-    if holder and own_id and str(holder) != own_id:
-        return "closed", f"held_by:{holder}"
-    if state == STATE_CLAIMED and holder and own_id and str(holder) == own_id:
-        return "held_by_self", None
-    return "absent", None
+    if holder_str and own_id and holder_str != own_id:
+        return "closed", f"held_by:{holder_str}", False, holder_str
+    if state == STATE_CLAIMED and holder_str and own_id and holder_str == own_id:
+        return "held_by_self", None, False, holder_str
+    return "absent", None, False, holder_str
+
+
+async def _reconcile_closed_custody_turn(
+    agent: Any,
+    manager: Any,
+    task_info: Any,
+    *,
+    closed_state: str | None,
+    custody_is_terminal: bool,
+    custody_holder_id: str | None,
+    turn_finalized: bool,
+) -> None:
+    """Finalize or conditionally reconcile a turn only when custody is truly terminal.
+
+    When custody is still live on another holder (``held_by:*``) or ``handed_back``,
+    leave the conversation turn and working briefs untouched. When another agent closed
+    the task (or custody says ``completed``), never overwrite the stored answer text or
+    delete briefs — only conditionally set the status if the turn is still unfinished.
+    """
+    if turn_finalized or not custody_is_terminal:
+        return
+    task_id = task_info.task.task_id
+    terminal_status = _recovered_closed_turn_status(closed_state)
+    own_id = str(getattr(agent, "id", "") or "")
+    is_last_holder = bool(own_id and custody_holder_id and custody_holder_id == own_id)
+    if is_last_holder and terminal_status != ProgressState.COMPLETED.value:
+        await _finalize_recovered_failed_turn(
+            agent,
+            manager,
+            task_info,
+            task_status=terminal_status,
+        )
+        return
+    conv_store = getattr(getattr(agent, "stores", None), "conversation_store", None)
+    reconcile_fn = getattr(conv_store, "reconcile_terminal_turns_for_tasks", None)
+    if callable(reconcile_fn):
+        try:
+            await manager.operations_runtime.run(
+                reconcile_fn,
+                {task_id: terminal_status},
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - best-effort sweep cleanup
+            logger.warning(
+                "Failed to reconcile terminal conversation turn status for closed custody task. "
+                "event=recovered_closed_turn_reconcile_error task_id=%s agent_id=%s error_type=%s",
+                task_id,
+                getattr(agent, "id", "-"),
+                type(exc).__name__,
+            )
+        else:
+            await mark_turn_finalized_best_effort(agent, manager, task_id)
 
 
 async def _notify_single_failed_candidate(
@@ -1053,7 +1121,12 @@ async def _notify_single_failed_candidate(
     send_error: Any,
 ) -> None:
     task_id = task_info.task.task_id
-    custody_status, closed_state = await _custody_reply_status(agent, task_id)
+    (
+        custody_status,
+        closed_state,
+        custody_is_terminal,
+        custody_holder_id,
+    ) = await _custody_reply_status(agent, task_id)
     if custody_status == "closed":
         logger.info(
             "Skipping recovered failure reply because team_services custody already closed the task. "
@@ -1061,6 +1134,15 @@ async def _notify_single_failed_candidate(
             task_id,
             getattr(agent, "id", "-"),
             closed_state,
+        )
+        await _reconcile_closed_custody_turn(
+            agent,
+            manager,
+            task_info,
+            closed_state=closed_state,
+            custody_is_terminal=custody_is_terminal,
+            custody_holder_id=custody_holder_id,
+            turn_finalized=turn_finalized,
         )
         await mark_requester_notified_best_effort(
             agent,
@@ -1086,6 +1168,13 @@ async def _notify_single_failed_candidate(
                 task_id,
                 getattr(agent, "id", "-"),
             )
+            if not turn_finalized:
+                await _finalize_recovered_failed_turn(
+                    agent,
+                    manager,
+                    task_info,
+                    task_status=ProgressState.CANCELLED.value,
+                )
             await mark_requester_notified_best_effort(
                 agent,
                 manager,
@@ -1174,7 +1263,12 @@ async def _notify_single_cancelled_candidate(
     unarchived for retry instead of archiving before notifying.
     """
     task_id = task_info.task.task_id
-    custody_status, closed_state = await _custody_reply_status(agent, task_id)
+    (
+        custody_status,
+        closed_state,
+        custody_is_terminal,
+        custody_holder_id,
+    ) = await _custody_reply_status(agent, task_id)
     if custody_status == "closed":
         logger.info(
             "Skipping recovered cancellation reply because team_services custody already closed the task. "
@@ -1182,6 +1276,16 @@ async def _notify_single_cancelled_candidate(
             task_id,
             getattr(agent, "id", "-"),
             closed_state,
+        )
+        rec = manager.execution_state.terminalization_records.get(task_id)
+        await _reconcile_closed_custody_turn(
+            agent,
+            manager,
+            task_info,
+            closed_state=closed_state,
+            custody_is_terminal=custody_is_terminal,
+            custody_holder_id=custody_holder_id,
+            turn_finalized=bool(getattr(rec, "turn_finalized", False)),
         )
         await mark_requester_notified_best_effort(
             agent,

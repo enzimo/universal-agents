@@ -3,6 +3,7 @@
 from __future__ import annotations
 import copy
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any, Dict
@@ -49,6 +50,8 @@ from runtime_settings.values import (
     deep_merge_dicts,
     parse_bool_env_value,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def _apply_env_overrides(
@@ -351,6 +354,12 @@ def _apply_env_overrides(
         if "conversation_compactor" not in config["agent"]:
             config["agent"]["conversation_compactor"] = {}
         config["agent"]["conversation_compactor"]["type"] = env_value
+        if env_value.strip().lower() == "heuristic_sliding_window":
+            logger.warning(
+                "CONVERSATION_COMPACTOR_TYPE=heuristic_sliding_window overrides the default "
+                "llm_summarizing compactor; deterministic heuristic compaction will be used. "
+                "event=compactor_env_override_heuristic"
+            )
     if env_value := os.getenv("SECURITY_LAYER_MODE"):
         config["security_layer"]["mode"] = env_value
     code_execution = dict(config["security_layer"].get("code_execution") or {})
@@ -457,18 +466,64 @@ def _apply_env_overrides(
         internal_website_cfg["docs_root"] = env_value
     if env_value := os.getenv("INTERNAL_WEBSITE_SKILLS_DIR"):
         internal_website_cfg["skills_dir"] = env_value
+    def _set_compactor_option(option_key: str, flat_key: str, value: Any) -> None:
+        config["agent"][flat_key] = value
+        compactor = config["agent"].get("conversation_compactor")
+        if not isinstance(compactor, dict):
+            compactor = {}
+            config["agent"]["conversation_compactor"] = compactor
+        options = compactor.get("options")
+        if not isinstance(options, dict):
+            options = {}
+            compactor["options"] = options
+        options[option_key] = value
+
     if env_value := os.getenv("CONTEXT_COMPACTION_TRIGGER_RATIO"):
-        config["agent"]["context_compaction_trigger_ratio"] = float(env_value)
+        _set_compactor_option("trigger_ratio", "context_compaction_trigger_ratio", float(env_value))
     if env_value := os.getenv("CONTEXT_COMPACTION_TARGET_RATIO"):
-        config["agent"]["context_compaction_target_ratio"] = float(env_value)
+        _set_compactor_option("target_ratio", "context_compaction_target_ratio", float(env_value))
     if env_value := os.getenv("CONTEXT_COMPACTION_MIN_RECENT_TURNS"):
-        config["agent"]["context_compaction_min_recent_turns"] = int(env_value)
-    if env_value := os.getenv("CONTEXT_COMPACTION_MAX_RECENT_TURNS"):
-        config["agent"]["context_compaction_max_recent_turns"] = int(env_value)
+        _set_compactor_option("min_recent_turns", "context_compaction_min_recent_turns", int(env_value))
+    if (env_value := os.getenv("CONTEXT_COMPACTION_MAX_RECENT_TURNS")) is not None:
+        cleaned = env_value.strip().lower()
+        parsed_max_recent = None if cleaned in {"", "none", "null"} else int(cleaned)
+        _set_compactor_option("max_recent_turns", "context_compaction_max_recent_turns", parsed_max_recent)
     if env_value := os.getenv("CONTEXT_COMPACTION_TRIGGER_TURN_COUNT"):
-        config["agent"]["context_compaction_trigger_turn_count"] = int(env_value)
+        _set_compactor_option("trigger_turn_count", "context_compaction_trigger_turn_count", int(env_value))
     if env_value := os.getenv("CONTEXT_COMPACTION_TRIGGER_MESSAGE_COUNT"):
-        config["agent"]["context_compaction_trigger_message_count"] = int(env_value)
+        _set_compactor_option(
+            "trigger_message_count", "context_compaction_trigger_message_count", int(env_value)
+        )
+    if env_value := os.getenv("CONTEXT_COMPACTION_WORKLOAD_PROFILE"):
+        _set_compactor_option(
+            "workload_profile", "context_compaction_workload_profile", env_value.strip().lower()
+        )
+    if env_value := os.getenv("CONTEXT_COMPACTION_MAX_ACTIVE_HISTORY_TOKENS"):
+        _set_compactor_option(
+            "max_active_history_tokens", "context_compaction_max_active_history_tokens", int(env_value)
+        )
+    if env_value := os.getenv("CONTEXT_COMPACTION_TARGET_ACTIVE_HISTORY_TOKENS"):
+        _set_compactor_option(
+            "target_active_history_tokens",
+            "context_compaction_target_active_history_tokens",
+            int(env_value),
+        )
+    if env_value := os.getenv("CONTEXT_COMPACTION_TARGET_RECENT_TURNS"):
+        _set_compactor_option(
+            "target_recent_turns", "context_compaction_target_recent_turns", int(env_value)
+        )
+    if env_value := os.getenv("CONTEXT_COMPACTION_MIN_BATCH_TURNS"):
+        _set_compactor_option("min_batch_turns", "context_compaction_min_batch_turns", int(env_value))
+    if env_value := os.getenv("CONTEXT_COMPACTION_WARM_COMPACTION_ENABLED"):
+        _set_compactor_option(
+            "warm_compaction_enabled",
+            "context_compaction_warm_compaction_enabled",
+            parse_bool_env_value("CONTEXT_COMPACTION_WARM_COMPACTION_ENABLED", env_value),
+        )
+    if env_value := os.getenv("CONTEXT_COMPACTION_TIMEOUT_SECONDS"):
+        _set_compactor_option(
+            "compaction_timeout_seconds", "context_compaction_timeout_seconds", float(env_value)
+        )
 
     if env_value := os.getenv("ACTIVITY_COLLECTOR_BASE_URL"):
         config["activity_collector"]["base_url"] = env_value

@@ -1720,6 +1720,25 @@ async def recover_runtime_after_restart(agent: Any) -> None:
     else:
         restored_runtime = await _restore_with_one_retry(agent, same_role_takeover_enabled)
         if restored_runtime:
+            dropped_terminal = restored_runtime.get("dropped_terminal_task_statuses") or {}
+            conv_store = getattr(getattr(agent, "stores", None), "conversation_store", None)
+            if (
+                dropped_terminal
+                and conv_store is not None
+                and callable(getattr(conv_store, "reconcile_terminal_turns_for_tasks", None))
+            ):
+                try:
+                    await agent.task_manager.operations_runtime.run(
+                        conv_store.reconcile_terminal_turns_for_tasks,
+                        dropped_terminal,
+                    )
+                except Exception as exc:
+                    agent.logger.warning(
+                        "Failed to finalize conversation turns for dropped terminal recovered tasks. "
+                        "event=recovered_dropped_turns_reconcile_failed agent_id=%s error=%s",
+                        agent.id,
+                        exc,
+                    )
             await stop_left_out_delegations(agent, restored_runtime.get("left_out_delegations") or [])
             await prepare_protocol1_takeover_tasks(
                 agent, restored_runtime.get("taken_over_from_owner") or {}

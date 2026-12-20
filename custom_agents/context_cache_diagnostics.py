@@ -28,7 +28,9 @@ from custom_agents.prompt_caching import (
     clone_model_with_cache_config,
     compute_prompt_cache_key,
     is_upkeep_agent_type,
+    pop_warm_compaction_prefix,
     prompt_caching_policy_from_mapping,
+    record_warm_compaction_prefix,
     resolve_cache_ttl,
     stream_with_ttl_fallback,
     sync_learned_model_state,
@@ -49,7 +51,7 @@ PROMPT_CACHE_MESSAGE_MEMO_KEY = "_prompt_cache_message_digest_memo"
 
 HISTORY_SECTION_NAMES: frozenset[str] = frozenset(
     {
-        "conversation_thread_context",
+        "conversation_history",
         "execution_digest",
         "task_history",
         "task_clarifications",
@@ -185,10 +187,11 @@ def digest_messages_memoized(
                 block_digests = (short_digest(sha256_canonical_json(raw_content)),)
             else:
                 block_digests = ()
+            # Exclude Strands SDK's internal per-invocation message tracking_id (never sent on the wire).
             extra_keys = {
                 str(key): value
                 for key, value in message.items()
-                if key not in ("role", "content")
+                if key not in ("role", "content", "tracking_id")
             }
             msg_digest = short_digest(
                 sha256_canonical_json(
@@ -296,10 +299,10 @@ def build_context_manifest(
             included_names.append(name)
         if name == "system_prompt" or priority == 0:
             layer_tokens["agent_static"] += tokens
-        elif volatility == "stable":
-            layer_tokens["stable_context"] += tokens
         elif name in HISTORY_SECTION_NAMES:
             layer_tokens["history"] += tokens
+        elif volatility == "stable":
+            layer_tokens["stable_context"] += tokens
         else:
             layer_tokens["dynamic_tail"] += tokens
 
@@ -404,6 +407,9 @@ class PrefixSnapshot:
     message_block_digests: tuple[tuple[str, ...], ...]
     tool_count: int
     message_count: int
+    cached_last_message_prefix_blocks: Optional[int] = None
+    turn_id: Optional[str] = None
+    is_tool_continuation: bool = False
 
 
 @dataclass(frozen=True)
@@ -442,7 +448,11 @@ class PrefixDivergenceTracker:
     def __init__(self, *, max_scopes: int = _DEFAULT_MAX_TRACKED_SCOPES) -> None:
         self._max_scopes = max(1, int(max_scopes))
         self._lock = threading.Lock()
-        self._snapshots: OrderedDict[str | tuple[str, str], PrefixSnapshot] = OrderedDict()
+        # Maps scope_key -> (last_call_snapshot, turn_base_snapshot).
+        # Within a turn, calls compare strictly against last_call_snapshot; across turns,
+        # the next turn compares against the previous turn's initial turn_base_snapshot
+        # so ephemeral inner-loop tool messages do not trigger false-positive breaks.
+        self._snapshots: OrderedDict[str | tuple[str, str], tuple[PrefixSnapshot, PrefixSnapshot]] = OrderedDict()
 
     def record_and_compare(
         self,
@@ -450,8 +460,38 @@ class PrefixDivergenceTracker:
         snapshot: PrefixSnapshot,
     ) -> PrefixDivergenceResult:
         with self._lock:
-            prior = self._snapshots.get(scope_key)
-            self._snapshots[scope_key] = snapshot
+            prior_pair = self._snapshots.get(scope_key)
+            if prior_pair is None:
+                prior: Optional[PrefixSnapshot] = None
+                allow_cached_prefix_on_last = False
+                self._snapshots[scope_key] = (snapshot, snapshot)
+            else:
+                prior_last, prior_turn_base = prior_pair
+                if snapshot.turn_id is not None and prior_last.turn_id is not None:
+                    if snapshot.turn_id != prior_last.turn_id:
+                        prior = prior_turn_base
+                        allow_cached_prefix_on_last = True
+                        self._snapshots[scope_key] = (snapshot, snapshot)
+                    elif snapshot.is_tool_continuation or len(snapshot.message_digests) > len(prior_last.message_digests):
+                        prior = prior_last
+                        allow_cached_prefix_on_last = False
+                        self._snapshots[scope_key] = (snapshot, prior_turn_base)
+                    else:
+                        prior = prior_turn_base
+                        allow_cached_prefix_on_last = True
+                        self._snapshots[scope_key] = (snapshot, snapshot)
+                elif snapshot.is_tool_continuation:
+                    prior = prior_last
+                    allow_cached_prefix_on_last = False
+                    self._snapshots[scope_key] = (snapshot, prior_turn_base)
+                elif prior_last.is_tool_continuation:
+                    prior = prior_turn_base
+                    allow_cached_prefix_on_last = True
+                    self._snapshots[scope_key] = (snapshot, snapshot)
+                else:
+                    prior = prior_last
+                    allow_cached_prefix_on_last = True
+                    self._snapshots[scope_key] = (snapshot, snapshot)
             self._snapshots.move_to_end(scope_key)
             while len(self._snapshots) > self._max_scopes:
                 self._snapshots.popitem(last=False)
@@ -478,10 +518,22 @@ class PrefixDivergenceTracker:
             return self._divergence(prior, snapshot, diverged_at="system")
 
         shared_len = min(len(prior.message_digests), len(snapshot.message_digests))
+        prior_last_idx = len(prior.message_digests) - 1
         for msg_idx in range(shared_len):
             if prior.message_digests[msg_idx] != snapshot.message_digests[msg_idx]:
                 prior_blocks = prior.message_block_digests[msg_idx]
                 curr_blocks = snapshot.message_block_digests[msg_idx]
+                # Across turns (or on fresh turn resets), only the cached prefix blocks of
+                # the prior turn's prompt message must match; within a turn, comparison stays strict.
+                if (
+                    allow_cached_prefix_on_last
+                    and msg_idx == prior_last_idx
+                    and prior.cached_last_message_prefix_blocks is not None
+                    and prior.cached_last_message_prefix_blocks > 0
+                ):
+                    prefix_k = prior.cached_last_message_prefix_blocks
+                    if len(curr_blocks) >= prefix_k and curr_blocks[:prefix_k] == prior_blocks[:prefix_k]:
+                        continue
                 block_idx = _first_differing_index(prior_blocks, curr_blocks)
                 return self._divergence(
                     prior,
@@ -575,6 +627,19 @@ def _system_prompt_text_for_key(system_prompt: Any) -> str:
     )
 
 
+def _latest_user_is_tool_result(messages: Sequence[Any]) -> bool:
+    for message in reversed(messages):
+        if isinstance(message, Mapping) and message.get("role") == "user":
+            content = message.get("content")
+            if isinstance(content, Sequence):
+                return any(
+                    isinstance(block, Mapping) and "toolResult" in block
+                    for block in content
+                )
+            return False
+    return False
+
+
 def _build_prefix_snapshot(
     *,
     provider: str,
@@ -585,6 +650,8 @@ def _build_prefix_snapshot(
     system_prompt: Any,
     messages: Sequence[Any],
     invocation_state: dict[str, Any],
+    effective_trailing_blocks: int = 0,
+    turn_id: Optional[str] = None,
 ) -> PrefixSnapshot:
     model_digest = short_digest(
         sha256_canonical_json(
@@ -605,6 +672,11 @@ def _build_prefix_snapshot(
         prior_memo if isinstance(prior_memo, list) else None,
     )
     invocation_state[PROMPT_CACHE_MESSAGE_MEMO_KEY] = new_memo
+    cached_last_prefix: Optional[int] = None
+    if effective_trailing_blocks > 0 and block_digests:
+        last_block_count = len(block_digests[-1])
+        if last_block_count > effective_trailing_blocks:
+            cached_last_prefix = last_block_count - effective_trailing_blocks
     return PrefixSnapshot(
         model_digest=model_digest,
         tools_digest=tools_digest,
@@ -613,6 +685,9 @@ def _build_prefix_snapshot(
         message_block_digests=block_digests,
         tool_count=len(tool_list),
         message_count=len(messages),
+        cached_last_message_prefix_blocks=cached_last_prefix,
+        turn_id=turn_id,
+        is_tool_continuation=_latest_user_is_tool_result(messages),
     )
 
 
@@ -771,6 +846,8 @@ def _resolve_call_runtime_fields(
     )
     team_id = str(turn_map.get("team_id") or getattr(agent, "team_id", None) or "")
     stable_prompt = str(turn_map.get("stable_prompt") or "")
+    stable_first_block = str(turn_map.get("stable_first_block") or stable_prompt or "")
+    layer2_system_block = str(turn_map.get("layer2_system_block") or "")
     policy = prompt_caching_policy_from_mapping(getattr(agent, "prompt_caching", None))
 
     layout = None
@@ -788,6 +865,12 @@ def _resolve_call_runtime_fields(
         fallback_lane_id=fallback_lane_id,
     )
 
+    task_id = str(
+        turn_map.get("task_id")
+        or getattr(work, "task_id", None)
+        or ""
+    ).strip() or None
+
     return {
         "provider": normalize_model_provider(provider),
         "model_id": model_id,
@@ -800,11 +883,47 @@ def _resolve_call_runtime_fields(
         "is_one_shot": is_one_shot,
         "reasoning_effort": reasoning_effort,
         "team_id": team_id,
+        "task_id": task_id,
+        "included_task_ids": list(turn_map.get("included_task_ids") or ()),
+        "layer2_snapshot_revision": turn_map.get("layer2_snapshot_revision"),
+        "layer2_snapshot_sha256": turn_map.get("layer2_snapshot_sha256"),
         "stable_prompt": stable_prompt,
+        "stable_first_block": stable_first_block,
+        "layer2_system_block": layer2_system_block,
         "policy": policy,
         "layout": layout,
         "lane_key": lane_key,
     }
+
+
+def _append_layer2_system_block(system_prompt: Any, layer2_system_block: str) -> Any:
+    """Return a per-call system prompt with frozen Layer 2 appended as a system block (never mutating shared state)."""
+
+    layer2_text = str(layer2_system_block or "").strip()
+    if not layer2_text:
+        return system_prompt
+    blocks: list[dict[str, Any]] = []
+    if isinstance(system_prompt, str):
+        if system_prompt:
+            blocks.append({"text": system_prompt})
+    elif isinstance(system_prompt, Sequence):
+        for item in system_prompt:
+            if isinstance(item, Mapping):
+                blocks.append(dict(item))
+            elif item is not None:
+                blocks.append({"text": str(item)})
+    elif system_prompt is not None:
+        blocks.append({"text": str(system_prompt)})
+    # Idempotent guard against duplicate injection if middleware is called on an already-augmented context.
+    if not any(block.get("text") == layer2_text for block in blocks):
+        blocks.append({"text": layer2_text})
+    return blocks
+
+
+def is_prompt_cache_middleware_registered(strands_agent: Any) -> bool:
+    """Return True iff the InvokeModelStage Layer-2 / prompt-cache middleware is registered on ``strands_agent``."""
+
+    return _is_middleware_registered(strands_agent)
 
 
 def _next_middleware_lane_id() -> str:
@@ -837,8 +956,9 @@ def register_prompt_cache_middleware(
     tracker: Optional[PrefixDivergenceTracker] = None,
     scope_secret: bytes | None = None,
     logger_: Optional[logging.Logger] = None,
+    required: bool = False,
 ) -> bool:
-    """Register per-call prompt-caching and prefix-divergence middleware on ``strands_agent``."""
+    """Register per-call Layer-2 system delivery, prompt-caching, and prefix-divergence middleware."""
 
     log = logger_ or logger
     if _is_middleware_registered(strands_agent):
@@ -848,6 +968,10 @@ def register_prompt_cache_middleware(
 
         add_middleware = strands_agent.add_middleware
     except (AttributeError, ImportError) as exc:
+        if required:
+            raise RuntimeError(
+                f"Required Layer-2 / prompt-cache middleware unavailable on Strands agent: {exc}"
+            ) from exc
         log.warning(
             "Prompt-cache middleware unavailable on Strands agent; continuing without it: %s",
             exc,
@@ -877,6 +1001,23 @@ def register_prompt_cache_middleware(
         model_id: str = fields["model_id"]
         litellm_api_mode: str = fields["litellm_api_mode"]
         policy = fields["policy"]
+        effective_system_prompt = _append_layer2_system_block(
+            context.system_prompt,
+            fields["layer2_system_block"],
+        )
+
+        configured_trailing = int(
+            invocation_state.get(PROMPT_CACHE_DYNAMIC_TRAILING_BLOCKS_KEY) or 0
+        )
+        trailing_blocks = effective_dynamic_trailing_blocks(
+            context.messages,
+            configured_trailing_blocks=configured_trailing,
+            stable_prompt=fields["stable_first_block"],
+        )
+        incoming_trailing = max(
+            0, int(getattr(context, "dynamic_trailing_blocks", 0) or 0)
+        )
+        effective_trailing_blocks = max(incoming_trailing, trailing_blocks)
 
         cache_key = compute_prompt_cache_key(
             team_id=fields["team_id"],
@@ -884,7 +1025,7 @@ def register_prompt_cache_middleware(
             agent_type=fields["named_agent_type"],
             model_id=model_id,
             tool_specs=context.tool_specs,
-            system_prompt=_system_prompt_text_for_key(context.system_prompt),
+            system_prompt=_system_prompt_text_for_key(effective_system_prompt),
             layout=fields["layout"],
             scope_secret=scope_secret,
         )
@@ -897,9 +1038,11 @@ def register_prompt_cache_middleware(
             litellm_api_mode=litellm_api_mode,
             reasoning_effort=fields["reasoning_effort"],
             tool_specs=context.tool_specs,
-            system_prompt=context.system_prompt,
+            system_prompt=effective_system_prompt,
             messages=context.messages,
             invocation_state=invocation_state,
+            effective_trailing_blocks=effective_trailing_blocks,
+            turn_id=fields["task_id"],
         )
         divergence = active_tracker.record_and_compare(
             (scope_hash, fields["lane_key"]),
@@ -926,19 +1069,6 @@ def register_prompt_cache_middleware(
             model=context.model,
         )
 
-        configured_trailing = int(
-            invocation_state.get(PROMPT_CACHE_DYNAMIC_TRAILING_BLOCKS_KEY) or 0
-        )
-        trailing_blocks = effective_dynamic_trailing_blocks(
-            context.messages,
-            configured_trailing_blocks=configured_trailing,
-            stable_prompt=fields["stable_prompt"],
-        )
-        incoming_trailing = max(
-            0, int(getattr(context, "dynamic_trailing_blocks", 0) or 0)
-        )
-        effective_trailing_blocks = max(incoming_trailing, trailing_blocks)
-
         check_summary = {
             **divergence.to_dict(),
             "scope_hash": scope_hash,
@@ -947,7 +1077,8 @@ def register_prompt_cache_middleware(
             "cache_enabled": cache_config is not None,
             "cache_ttl": cache_config.ttl if cache_config is not None else None,
             "dynamic_trailing_blocks": effective_trailing_blocks,
-            "stable_boundary_applied": trailing_blocks > 0,
+            "stable_boundary_applied": trailing_blocks > 0 or bool(fields["layer2_system_block"]),
+            "layer2_in_system_prompt": bool(fields["layer2_system_block"]),
         }
         request_state = invocation_state.setdefault("request_state", {})
         if isinstance(request_state, dict):
@@ -977,6 +1108,12 @@ def register_prompt_cache_middleware(
         )
 
         base_model = context.model
+        can_record_warm_prefix = bool(
+            not fields["is_one_shot"]
+            and not fields["is_background_upkeep"]
+            and fields["task_id"]
+            and effective_system_prompt
+        )
 
         async def _call_stream(
             active_cfg: Optional[CacheConfig],
@@ -987,10 +1124,30 @@ def register_prompt_cache_middleware(
             scoped_model = clone_model_with_cache_config(base_model, active_cfg)
             scoped_context = context.replace(
                 model=scoped_model,
+                system_prompt=effective_system_prompt,
                 dynamic_trailing_blocks=effective_trailing_blocks,
             )
+            recorded_for_attempt = False
             try:
                 async for event in next_fn(scoped_context):
+                    if not recorded_for_attempt and can_record_warm_prefix:
+                        recorded_for_attempt = True
+                        if active_cfg is not None:
+                            record_warm_compaction_prefix(
+                                task_id=str(fields["task_id"]),
+                                provider=provider,
+                                model_id=model_id,
+                                system_prompt=effective_system_prompt,
+                                cache_config=active_cfg,
+                                tool_specs=context.tool_specs,
+                                messages=context.messages,
+                                reasoning_effort=fields["reasoning_effort"],
+                                included_task_ids=fields["included_task_ids"],
+                                snapshot_revision=fields.get("layer2_snapshot_revision"),
+                                base_snapshot_sha256=fields.get("layer2_snapshot_sha256"),
+                            )
+                        else:
+                            pop_warm_compaction_prefix(str(fields["task_id"]))
                     yield event
             finally:
                 sync_learned_model_state(scoped_model, base_model)
@@ -1007,6 +1164,10 @@ def register_prompt_cache_middleware(
         add_middleware(InvokeModelStage.Wrap, prompt_cache_middleware)
         _mark_middleware_registered(strands_agent)
     except Exception as exc:
+        if required:
+            raise RuntimeError(
+                f"Required Layer-2 / prompt-cache middleware registration failed: {exc}"
+            ) from exc
         log.warning(
             "Prompt-cache middleware registration failed; continuing without it: %s",
             exc,
@@ -1321,6 +1482,7 @@ __all__ = [
     "count_offloaded_tool_events",
     "digest_messages_memoized",
     "effective_dynamic_trailing_blocks",
+    "is_prompt_cache_middleware_registered",
     "log_context_manifest",
     "register_prompt_cache_middleware",
     "sha256_canonical_json",

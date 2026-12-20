@@ -67,6 +67,12 @@ from storage.knowledge_repository import (
     KNOWLEDGE_RECEIPTS_PERSON_COLUMN,
     KNOWLEDGE_RECEIPTS_TABLE,
 )
+from storage.conversation_repository import (
+    clear_stored_layer2_snapshots_in_tx,
+    delete_working_briefs_for_owner_in_tx,
+    ensure_conversation_epoch_columns,
+    lock_conversation_threads_for_snapshot_clear_in_tx,
+)
 from storage.memory_review_repository import delete_memory_review_jobs_by_ids_in_tx
 from storage.change_ledger_schema import (
     CHANGE_CASES_TABLE,
@@ -79,7 +85,7 @@ from storage.config import StorageSettings
 from storage.coordination_repository import delete_person_coordination_records
 from storage.operation_outcomes import OUTCOME_PERSON_COLUMN, OUTCOMES_TABLE
 from storage.pinned_memory_repository import USERMEM_BANK
-from storage.postgres_connection import connect_postgres
+from storage.postgres_connection import PINNED_MEMORY_WRITE_LOCK_KEY, connect_postgres
 from storage.repository_base import DualBackendStore
 from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import POSTGRES, SQLITE, table_exists
@@ -233,6 +239,14 @@ class PersonDepartureRepository(DualBackendStore):
                 problems_json TEXT NOT NULL,
                 skipped_reason TEXT
             )""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS person_departure_snapshot_marks (
+                team_id TEXT NOT NULL,
+                person_id TEXT NOT NULL,
+                standing TEXT NOT NULL,
+                cleared_at TEXT NOT NULL,
+                PRIMARY KEY (team_id, person_id)
+            )""")
+            ensure_conversation_epoch_columns(conn, self.dialect, logger=logger)
             conn.commit()
 
     # -- the hold record ---------------------------------------------------------------
@@ -479,6 +493,13 @@ class PersonDepartureRepository(DualBackendStore):
             for record_set in self._deleted_record_sets(conn, person_id, include_objectives=include_objectives):
                 if self._table_exists(conn, record_set.table):
                     deleted[record_set.table] = deleted.get(record_set.table, 0) + self._delete(conn, record_set)
+            briefs_deleted = delete_working_briefs_for_owner_in_tx(
+                conn,
+                self.dialect,
+                person_id=person_id,
+            )
+            if briefs_deleted > 0:
+                deleted["task_working_briefs"] = deleted.get("task_working_briefs", 0) + briefs_deleted
             # Canonical lock order (C10): covered-store deletes first, coordination team lock last.
             for table, count in delete_person_coordination_records(
                 conn,
@@ -503,6 +524,123 @@ class PersonDepartureRepository(DualBackendStore):
             conn.commit()
         return len(job_ids)
 
+    def _needs_team_snapshot_clear_in_tx(
+        self,
+        conn: Any,
+        team_id: str,
+        person_id: str,
+        *,
+        standing: str,
+    ) -> bool:
+        if not team_id:
+            return False
+        p = self.dialect.bind
+        resolved_standing = str(standing or "departed").strip() or "departed"
+        existing = conn.execute(
+            f"SELECT standing FROM person_departure_snapshot_marks WHERE team_id = {p} AND person_id = {p}",
+            (team_id, person_id),
+        ).fetchone()
+        return existing is None or str(existing[0] or "") != resolved_standing
+
+    def _record_team_snapshot_clear_mark_in_tx(
+        self,
+        conn: Any,
+        team_id: str,
+        person_id: str,
+        *,
+        standing: str,
+        at: datetime,
+    ) -> None:
+        p = self.dialect.bind
+        resolved_standing = str(standing or "departed").strip() or "departed"
+        conn.execute(
+            f"""
+            INSERT INTO person_departure_snapshot_marks (team_id, person_id, standing, cleared_at)
+            VALUES ({p}, {p}, {p}, {p})
+            ON CONFLICT (team_id, person_id) DO UPDATE SET
+                standing = EXCLUDED.standing,
+                cleared_at = EXCLUDED.cleared_at
+            """,
+            (team_id, person_id, resolved_standing, _utc(at)),
+        )
+
+    def clear_departure_snapshot_mark(self, team_id: str, person_id: str) -> bool:
+        """Remove a person's departure snapshot mark when they return to active standing."""
+
+        if not team_id or not person_id:
+            return False
+        p = self.dialect.bind
+        with self._connect() as conn:
+            conn.begin_write()
+            cur = conn.execute(
+                f"DELETE FROM person_departure_snapshot_marks WHERE team_id = {p} AND person_id = {p}",
+                (team_id, person_id),
+            )
+            conn.commit()
+            return bool(cur.rowcount)
+
+    def clear_departed_person_snapshots_and_briefs(
+        self,
+        team_id: str,
+        person_id: str,
+        *,
+        standing: str = "departed",
+        at: datetime | None = None,
+    ) -> tuple[int, int]:
+        """Wipe the departed person's own snapshots/briefs and clear team snapshots once per standing change."""
+
+        moment = at or datetime.now(timezone.utc)
+        with self._connect() as conn:
+            conn.begin_write()
+            if self.dialect is POSTGRES:
+                # Serialize with pinned-memory writes (deletions, expiry pruning) before
+                # locking conversation threads so departures and memory writes share one lock order.
+                conn.execute("SELECT pg_advisory_xact_lock(%s)", (PINNED_MEMORY_WRITE_LOCK_KEY,))
+            clear_team = self._needs_team_snapshot_clear_in_tx(
+                conn,
+                team_id,
+                person_id,
+                standing=standing,
+            )
+            # Acquire all thread locks for both scopes in one ordered conversation_id ASC pass
+            # so this transaction can never deadlock with concurrent team-wide memory deletions.
+            lock_conversation_threads_for_snapshot_clear_in_tx(
+                conn,
+                self.dialect,
+                team_id=team_id if clear_team else None,
+                owner_canonical_user_id=person_id,
+                match_any_scope=True,
+            )
+            cleared = clear_stored_layer2_snapshots_in_tx(
+                conn,
+                self.dialect,
+                owner_canonical_user_id=person_id,
+                reason="person_departure",
+                threads_already_locked=True,
+            )
+            if clear_team:
+                cleared += clear_stored_layer2_snapshots_in_tx(
+                    conn,
+                    self.dialect,
+                    team_id=team_id,
+                    reason="person_departure",
+                    threads_already_locked=True,
+                )
+                self._record_team_snapshot_clear_mark_in_tx(
+                    conn,
+                    team_id,
+                    person_id,
+                    standing=standing,
+                    at=moment,
+                )
+            briefs_deleted = delete_working_briefs_for_owner_in_tx(
+                conn,
+                self.dialect,
+                person_id=person_id,
+            )
+            conn.commit()
+        return cleared, briefs_deleted
+
     def hold_person_records(self, team_id: str, person_id: str, *, at: datetime) -> int:
         """Move the person's personal memory, own knowledge pages and conversations into the holding table; rows moved."""
 
@@ -510,6 +648,45 @@ class PersonDepartureRepository(DualBackendStore):
         moved = 0
         with self._connect() as conn:
             conn.begin_write()
+            if self.dialect is POSTGRES:
+                # Serialize with pinned-memory writes before locking threads or moving usermem rows.
+                conn.execute("SELECT pg_advisory_xact_lock(%s)", (PINNED_MEMORY_WRITE_LOCK_KEY,))
+            clear_team = self._needs_team_snapshot_clear_in_tx(
+                conn,
+                team_id,
+                person_id,
+                standing="removed",
+            )
+            # Lock all affected conversation threads in one ordered pass before running snapshot wipes.
+            lock_conversation_threads_for_snapshot_clear_in_tx(
+                conn,
+                self.dialect,
+                team_id=team_id if clear_team else None,
+                owner_canonical_user_id=person_id,
+                match_any_scope=True,
+            )
+            clear_stored_layer2_snapshots_in_tx(
+                conn,
+                self.dialect,
+                owner_canonical_user_id=person_id,
+                reason="person_departure_hold",
+                threads_already_locked=True,
+            )
+            if clear_team:
+                clear_stored_layer2_snapshots_in_tx(
+                    conn,
+                    self.dialect,
+                    team_id=team_id,
+                    reason="person_departure",
+                    threads_already_locked=True,
+                )
+                self._record_team_snapshot_clear_mark_in_tx(
+                    conn,
+                    team_id,
+                    person_id,
+                    standing="removed",
+                    at=at,
+                )
             position = self._next_position(conn, team_id, person_id)
             for record_set in self._held_record_sets(conn, person_id):
                 if not self._table_exists(conn, record_set.table):
@@ -592,6 +769,10 @@ class PersonDepartureRepository(DualBackendStore):
                     f"DELETE FROM person_held_rows WHERE held_row_id={p}",
                     (held_row_id,),
                 )
+            conn.execute(
+                f"DELETE FROM person_departure_snapshot_marks WHERE team_id = {p} AND person_id = {p}",
+                (team_id, person_id),
+            )
             conn.commit()
         return restored
 

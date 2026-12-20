@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Optional, Protocol
 
 CONVERSATION_ATTACHMENTS_SECTION = "conversation_attachments"
+MAX_SYNOPSIS_LIST_ENTRIES = 40
 
 
 @dataclass
@@ -22,6 +23,13 @@ class CompactionResult:
     preserved_suffix_start_turn: Optional[int] = None
     summary_trimmed: bool = False
     summary_trim_already_warned: bool = False
+    quality_degraded: bool = False
+    topic_count: int = 0
+    compacted_turn_count: int = 0
+    warm_compaction_attempted: bool = False
+    warm_compaction_cache_read_tokens: int = 0
+    warm_compaction_used: bool = False
+    layer2_rebaked: bool = False
 
 
 class UploadFolderProtocol(Protocol):
@@ -123,6 +131,7 @@ class ConversationFinalizePort(Protocol):
 
 __all__ = [
     "CONVERSATION_ATTACHMENTS_SECTION",
+    "MAX_SYNOPSIS_LIST_ENTRIES",
     "CompactionResult",
     "ConversationAttachmentsPort",
     "ConversationFinalizePort",

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Optional
 from datetime import datetime
@@ -15,6 +15,7 @@ from storage.config import StorageSettings, resolve_storage_settings
 from storage.operation_outcomes import CommandOutcome, StoredOutcome
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.conversation_repository import (
+    ContextEpochConflictError as ContextEpochConflictError,
     MAX_CONTEXT_EPOCHS_PER_CONVERSATION as MAX_CONTEXT_EPOCHS_PER_CONVERSATION,
     create_conversation_repository,
     default_synopsis,
@@ -70,6 +71,7 @@ class ConversationStore:
         root_task_id: str,
         subject_preview: Optional[str] = None,
         owner_canonical_user_id: Optional[str] = None,
+        owner_named_agent_type: Optional[str] = None,
     ) -> dict[str, Any]:
         return self._repository.ensure_thread(
             conversation_id=conversation_id,
@@ -77,6 +79,7 @@ class ConversationStore:
             owner_canonical_user_id=owner_canonical_user_id,
             owner_agent_id=owner_agent_id,
             owner_agent_name=owner_agent_name,
+            owner_named_agent_type=owner_named_agent_type,
             requester_name=requester_name,
             requester_id=requester_id,
             root_task_id=root_task_id,
@@ -591,8 +594,40 @@ class ConversationStore:
 
         return self._repository.conversation_owners()
 
-    def create_context_epoch(self, **kwargs: Any) -> dict[str, Any]:
-        return self._repository.create_context_epoch(**kwargs)
+    def commit_context_epoch(self, **kwargs: Any) -> dict[str, Any]:
+        return self._repository.commit_context_epoch(**kwargs)
+
+    def append_context_epoch_delta(
+        self,
+        *,
+        conversation_id: str,
+        context_epoch_id: str,
+        expected_snapshot_revision: int,
+        expected_delta_rev: int,
+        delta_entry: dict[str, Any],
+    ) -> dict[str, Any]:
+        return self._repository.append_context_epoch_delta(
+            conversation_id=conversation_id,
+            context_epoch_id=context_epoch_id,
+            expected_snapshot_revision=expected_snapshot_revision,
+            expected_delta_rev=expected_delta_rev,
+            delta_entry=delta_entry,
+        )
+
+    def clear_stored_layer2_snapshots(
+        self,
+        *,
+        conversation_id: Optional[str] = None,
+        team_id: Optional[str] = None,
+        owner_canonical_user_id: Optional[str] = None,
+        reason: str = "snapshot_invalidated",
+    ) -> int:
+        return self._repository.clear_stored_layer2_snapshots(
+            conversation_id=conversation_id,
+            team_id=team_id,
+            owner_canonical_user_id=owner_canonical_user_id,
+            reason=reason,
+        )
 
     def get_latest_context_epoch(self, conversation_id: str) -> Optional[dict[str, Any]]:
         return self._repository.get_latest_context_epoch(conversation_id)
@@ -605,3 +640,68 @@ class ConversationStore:
 
     def mark_context_epoch_failed(self, context_epoch_id: str, *, error_text: str) -> Optional[dict[str, Any]]:
         return self._repository.mark_context_epoch_failed(context_epoch_id, error_text=error_text)
+
+    def upsert_working_brief(self, **kwargs: Any) -> dict[str, Any]:
+        return self._repository.upsert_working_brief(**kwargs)
+
+    def get_working_brief(
+        self,
+        *,
+        lineage_key: str,
+        owner_agent_id: str,
+    ) -> Optional[dict[str, Any]]:
+        return self._repository.get_working_brief(
+            lineage_key=lineage_key,
+            owner_agent_id=owner_agent_id,
+        )
+
+    def delete_working_brief(
+        self,
+        *,
+        lineage_key: str,
+        owner_agent_id: Optional[str] = None,
+    ) -> int:
+        return self._repository.delete_working_brief(
+            lineage_key=lineage_key,
+            owner_agent_id=owner_agent_id,
+        )
+
+    def delete_working_briefs_for_task(self, task_id: str) -> int:
+        return self._repository.delete_working_briefs_for_task(task_id)
+
+    def delete_working_briefs_for_conversation(self, conversation_id: str) -> int:
+        return self._repository.delete_working_briefs_for_conversation(conversation_id)
+
+    def delete_working_briefs_for_owner(self, owner_canonical_user_id: str) -> int:
+        return self._repository.delete_working_briefs_for_owner(owner_canonical_user_id)
+
+    def list_working_briefs_for_conversation(self, conversation_id: str) -> list[dict[str, Any]]:
+        return self._repository.list_working_briefs_for_conversation(conversation_id)
+
+    def purge_terminal_or_orphaned_working_briefs(
+        self,
+        *,
+        older_than_iso: Optional[str] = None,
+        live_task_ids: Optional[Collection[str]] = None,
+    ) -> int:
+        return self._repository.purge_terminal_or_orphaned_working_briefs(
+            older_than_iso=older_than_iso,
+            live_task_ids=live_task_ids,
+        )
+
+    def reconcile_terminal_turns_for_tasks(
+        self,
+        task_statuses: Mapping[str, str],
+    ) -> int:
+        return self._repository.reconcile_terminal_turns_for_tasks(task_statuses)
+
+    def reconcile_terminal_turns(
+        self,
+        conversation_id: str,
+        *,
+        after_turn_index: int = 0,
+    ) -> int:
+        return self._repository.reconcile_terminal_turns(
+            conversation_id,
+            after_turn_index=after_turn_index,
+        )

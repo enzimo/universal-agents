@@ -42,6 +42,7 @@ from runtime_settings.common import (
     _default_conversation_compactor_config,
     _merge_missing_defaults,
     _normalize_external_mcp_server_list,
+    validate_conversation_compactor_config,
 )
 from runtime_settings.values import whole_number
 from runtime_settings.tool_presentation_contract import DEFAULT_TOOL_PRESENTATION, TOOL_PRESENTATIONS
@@ -535,10 +536,11 @@ class AgentRuntimeDefaultsSettings(BaseModel):
     @field_validator("conversation_compactor", mode="before")
     @classmethod
     def _merge_conversation_compactor_defaults(cls, value: Any) -> Any:
-        return _merge_missing_defaults(
+        merged = _merge_missing_defaults(
             value or {},
             _default_conversation_compactor_config(),
         )
+        return validate_conversation_compactor_config(merged)
 
     @field_validator("debug", mode="before")
     @classmethod
@@ -613,6 +615,11 @@ class AgentRuntimeOverrideSettings(BaseModel):
     @classmethod
     def _known_tool_presentation(cls, value: Optional[str]) -> Optional[str]:
         return check_tool_presentation(value)
+
+    @field_validator("conversation_compactor", mode="before")
+    @classmethod
+    def _validate_override_conversation_compactor(cls, value: Any) -> Any:
+        return validate_conversation_compactor_config(value)
 
     @field_validator("external_mcp_servers", mode="before")
     @classmethod

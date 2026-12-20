@@ -18,9 +18,8 @@ from custom_agents.agent_runtime_state import (
     AgentStoreRegistry,
     AgentWorkerPoolState,
 )
-from custom_agents.context_engine.thread_renderer import (
-    BudgetedThreadContextRenderer,
-    BudgetedThreadContextRendererConfig,
+from custom_agents.context_engine.native_history import (
+    NativeHistoryProjector,
 )
 from custom_agents.conversation_compaction.base import ConversationCompactionConfig
 from custom_agents.conversation_compaction.heuristic_compactor import (
@@ -1095,16 +1094,16 @@ def test_memory_review_turns_are_hidden_from_rendered_context_and_preserve_base_
         conversation_store, "task_person_1", "You have a design review at 14:00 UTC.", "Answered schedule question."
     )
 
-    renderer = BudgetedThreadContextRenderer()
-    base_rendered = renderer.render(
+    projector = NativeHistoryProjector()
+    base_projected = projector.project(
         store=conversation_store,
         conversation_id="conv_c22",
         available_tokens=20_000,
     )
-    assert base_rendered.visible_turn_count == 1
-    assert "Hi, what is on my schedule today?" in base_rendered.text
-    # Fenced earlier-turn markers (Phase 4 Step 2) add ~21 chars around the two short turns.
-    assert len(base_rendered.text) < 320
+    base_preview = base_projected.render_transcript_preview()
+    assert base_projected.visible_turn_count == 1
+    assert "Hi, what is on my schedule today?" in base_preview
+    assert len(base_preview) < 360
 
     # 2. Queue and dispatch both 10-fact summary jobs (coremem + usermem) and admit them,
     #    plus admit a conversation-review turn and a prefix-only review turn on the same thread.
@@ -1181,17 +1180,18 @@ def test_memory_review_turns_are_hidden_from_rendered_context_and_preserve_base_
     )
 
     # 3. Render next-request thread context: only the person's turn appears, at the exact base size.
-    after_rendered = renderer.render(
+    after_projected = projector.project(
         store=conversation_store,
         conversation_id="conv_c22",
         available_tokens=20_000,
     )
-    assert after_rendered.visible_turn_count == 1
-    assert after_rendered.text == base_rendered.text
-    assert len(after_rendered.text) == len(base_rendered.text)
-    assert MEMORY_REVIEW_PROMPT_PREFIX not in after_rendered.text
-    assert "fact_summary" not in after_rendered.text
-    assert "conversation_window" not in after_rendered.text
+    after_preview = after_projected.render_transcript_preview()
+    assert after_projected.visible_turn_count == 1
+    assert after_preview == base_preview
+    assert len(after_preview) == len(base_preview)
+    assert MEMORY_REVIEW_PROMPT_PREFIX not in after_preview
+    assert "fact_summary" not in after_preview
+    assert "conversation_window" not in after_preview
 
     # 4. Fallback store (no SQL filtering) still hides both trusted review forms via _is_model_visible_turn.
     raw_turns = conversation_store.get_conversation_turns(conversation_id="conv_c22", start_turn=1, limit=20)
@@ -1201,13 +1201,13 @@ def test_memory_review_turns_are_hidden_from_rendered_context_and_preserve_base_
         def get_conversation_turns(self, *, conversation_id: str, start_turn: int = 1, limit: int = 10):
             return raw_turns
 
-    fallback_rendered = renderer.render(
+    fallback_projected = projector.project(
         store=_FallbackStore(),
         conversation_id="conv_c22",
         available_tokens=20_000,
     )
-    assert fallback_rendered.visible_turn_count == 1
-    assert fallback_rendered.text == base_rendered.text
+    assert fallback_projected.visible_turn_count == 1
+    assert fallback_projected.render_transcript_preview() == base_preview
 
     # 5. A real person's message that happens to begin with MEMORY_REVIEW_PROMPT_PREFIX stays visible (F13).
     _append_turn(
@@ -1221,13 +1221,13 @@ def test_memory_review_turns_are_hidden_from_rendered_context_and_preserve_base_
         requester_type="user_req",
         delivery_mode="interactive",
     )
-    rendered_with_person_phrase = renderer.render(
+    projected_with_person_phrase = projector.project(
         store=conversation_store,
         conversation_id="conv_c22",
         available_tokens=20_000,
     )
-    assert rendered_with_person_phrase.visible_turn_count == 2
-    assert "Can you explain what that phrase means?" in rendered_with_person_phrase.text
+    assert projected_with_person_phrase.visible_turn_count == 2
+    assert "Can you explain what that phrase means?" in projected_with_person_phrase.render_transcript_preview()
 
 
 def test_memory_review_turns_are_excluded_from_compaction_epochs_and_history_tools(
@@ -1290,17 +1290,18 @@ def test_memory_review_turns_are_excluded_from_compaction_epochs_and_history_too
         "user_turn_5",
     ]
 
-    # 2. ThreadContextRenderer keeps all 4 recent real turns in full (none displaced by review turns).
-    rendered = BudgetedThreadContextRenderer(
-        config=BudgetedThreadContextRendererConfig(recent_full_turns=4, max_turns_to_load=4)
-    ).render(store=store, conversation_id=conv_id, available_tokens=20_000)
-    assert rendered.metadata["selected_task_ids"] == [
+    # 2. NativeHistoryProjector keeps all 5 real turns (none displaced by review turns).
+    projected = NativeHistoryProjector().project(
+        store=store, conversation_id=conv_id, available_tokens=20_000
+    )
+    assert projected.metadata["selected_task_ids"] == [
+        "user_turn_1",
         "user_turn_2",
         "user_turn_3",
         "user_turn_4",
         "user_turn_5",
     ]
-    assert "Secret review payload" not in rendered.text
+    assert "Secret review payload" not in projected.render_transcript_preview()
 
     # 3. NoOpConversationCompactor excludes review turns.
     noop_result = NoOpConversationCompactor(ConversationCompactionConfig()).compact_if_needed(

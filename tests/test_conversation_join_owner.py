@@ -42,7 +42,7 @@ from custom_agents.agent_runtime_state import (
     AgentStoreRegistry,
     AgentWorkerPoolState,
 )
-from custom_agents.context_engine.thread_renderer import BudgetedThreadContextRenderer
+from custom_agents.context_engine.native_history import NativeHistoryProjector
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.person_departure_runtime import (
@@ -201,9 +201,9 @@ def _say(store: ConversationStore, conversation_id: str, owner: str | None, task
 def _shown(store: ConversationStore, run) -> str:
     """The conversation history the context engine puts into this run's prompt."""
 
-    return BudgetedThreadContextRenderer().render(
+    return NativeHistoryProjector().project(
         store=store, conversation_id=run.meta.conversation_id, exclude_task_id=run.task.task_id
-    ).text
+    ).render_transcript_preview()
 
 
 def _team_schedule(

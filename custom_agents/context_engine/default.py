@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import logging
 import threading
 import uuid
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Literal, Optional
 
@@ -26,10 +28,22 @@ from custom_agents.context_engine.base import (
     TurnFinalizationRequest,
 )
 from custom_agents.context_engine.config import merge_context_engine_config
-from custom_agents.context_engine.thread_renderer import (
-    BudgetedThreadContextRenderer,
-    BudgetedThreadContextRendererConfig,
+from custom_agents.context_engine.layer2_snapshot import (
+    BankReadStatus,
+    Layer2SnapshotManager,
+    render_context_deltas,
 )
+from custom_agents.context_engine.native_history import (
+    NativeHistoryConfig,
+    NativeHistoryProjector,
+    format_canonical_user_turn_text,
+)
+from custom_agents.context_engine.working_brief import (
+    DEFAULT_WORKING_BRIEF_MAX_TOKENS,
+    WorkingBriefManager,
+)
+from runtime_settings.memory_config import fact_summary_min_chars
+from storage.pinned_memory_repository import COREMEM_BANK, USERMEM_BANK
 from custom_agents._ports import CONVERSATION_ATTACHMENTS_PORT
 from custom_agents._ports import FILTERED_TOOL_RESULT_CONTEXT_PORT
 from ua_kernel.ports.conversation import CONVERSATION_ATTACHMENTS_SECTION
@@ -145,10 +159,13 @@ class DefaultContextEngine:
         workspace_dir: str = ".",
         instance_root: Optional[str] = None,
         is_team_lead: bool = False,
+        named_agent_type: Optional[str] = None,
+        team_id: Optional[str] = None,
         instance_config_path: Optional[str] = None,
         adapters: ContextEngineAdapters,
         memory_plugin_manager: Any = None,
         saved_outputs: Optional[SavedOutputRetention] = None,
+        layer2_snapshot_manager: Optional[Layer2SnapshotManager] = None,
     ) -> None:
         self.agent_id = agent_id
         self.logger = logger or logging.getLogger(__name__)
@@ -173,13 +190,29 @@ class DefaultContextEngine:
         self.workspace_dir = workspace_dir or "."
         self.instance_root = instance_root
         self.is_team_lead = bool(is_team_lead)
+        self.named_agent_type = (
+            str(named_agent_type or "").strip()
+            or str(getattr(memory_plugin_manager, "named_agent_type", "") or "").strip()
+            or ("TeamArchitect" if self.is_team_lead else "Worker")
+        )
+        self.team_id = (
+            str(team_id or "").strip()
+            or str(getattr(memory_plugin_manager, "team_id", "") or "").strip()
+            or None
+        )
         self.instance_config_path = instance_config_path
         self.adapters = adapters
         self.memory_plugin_manager = memory_plugin_manager
         self.plugins = list(plugins or [])
-        self.thread_renderer = BudgetedThreadContextRenderer(
-            config=self._thread_renderer_config(thread_window, saved_outputs),
-            estimate_tokens=self.estimate_tokens,
+        self.history_projector = NativeHistoryProjector(
+            config=self._native_history_config(thread_window, saved_outputs),
+            estimate_tokens_fn=self.estimate_tokens,
+        )
+        self.layer2_snapshot_manager = layer2_snapshot_manager or Layer2SnapshotManager(logger_=self.logger)
+        self.working_brief_manager = WorkingBriefManager(
+            max_tokens=DEFAULT_WORKING_BRIEF_MAX_TOKENS,
+            estimate_tokens_fn=self.estimate_tokens,
+            logger=self.logger,
         )
         # C21: Cache the assembled team-view digest per turn so provider-overflow retries
         # (recovery_attempt > 0) reuse the same digest instead of losing it after commit.
@@ -226,30 +259,30 @@ class DefaultContextEngine:
         if incoming_task is not None and is_focused and request.execution_task_id is None:
             raise ValueError("Focused task context requires its original execution task id.")
 
-        # Layer 2: cache-stable team/person context and stable memory sections (ahead of history).
+        conversation_id = getattr(request.incoming_meta, "conversation_id", None)
+        is_top_level_conversation = bool(
+            incoming_task is not None
+            and not is_focused
+            and incoming_task.parent_task_id is None
+            and conversation_id
+        )
+        verified_person = self.adapters.verified_person_of(request.identity_meta)
+        # Single epoch read per assemble() keeps Layer-2 snapshot/deltas and Layer-3 history aligned.
+        effective_epoch: Optional[Mapping[str, Any]] = self._load_latest_context_epoch(
+            conversation_id
+        )
+
+        # Layer 2: cache-stable team/person context and frozen coremem/usermem epoch snapshot.
         workspace_context = (
             ""
             if "workspace_user_context" in degraded_sections
             else build_workspace_turn_context(
-                scope=workspace_scope(
-                    self.workspace_dir, self.adapters.verified_person_of(request.identity_meta)
-                ),
+                scope=workspace_scope(self.workspace_dir, verified_person),
                 soul_file=InstanceLayout.at(self.instance_root).soul_path
                 if self.is_team_lead and self.instance_root
                 else None,
             )
         )
-        self._append_prompt_section(
-            sections,
-            stable_parts,
-            name="workspace_user_context",
-            text=workspace_context,
-            priority=20,
-            pinned=True,
-            source="workspace_prompt_context.build_workspace_turn_context",
-            volatility="stable",
-        )
-
         delivery_context = (
             ""
             if "instance_delivery_context" in degraded_sections
@@ -258,54 +291,130 @@ class DefaultContextEngine:
                 logger=self.logger,
             )
         )
-        self._append_prompt_section(
-            sections,
-            stable_parts,
-            name="instance_delivery_context",
-            text=delivery_context,
-            priority=22,
-            pinned=True,
-            source="instance_delivery_context.build_instance_delivery_context",
-            volatility="stable",
-        )
-
         team_routing_context = self.adapters.build_team_routing_prompt_context()
         if team_routing_context:
             team_routing_context = f"Team Routing Context:\n{team_routing_context}"
-        self._append_prompt_section(
-            sections,
-            stable_parts,
-            name="team_routing_context",
-            text=team_routing_context,
-            priority=24,
-            pinned=True,
-            source="UniversalAgent.build_team_routing_prompt_context",
-            volatility="stable",
+        person_role_context = self.adapters.build_person_role_context(request.incoming_meta)
+
+        layer2_snapshot_sha256: Optional[str] = None
+        layer2_snapshot_revision: Optional[int] = None
+        layer2_delta_rev = 0
+        layer2_deltas_text = ""
+        reconciled_deltas: list[dict[str, Any]] = []
+        working_brief_text = ""
+
+        pinned_repo = (
+            getattr(self.memory_plugin_manager, "pinned_memory_repository", None)
+            if self.memory_plugin_manager is not None
+            else None
+        )
+        use_frozen_layer2 = bool(
+            incoming_task is not None
+            and not is_focused
+            and pinned_repo is not None
+            and getattr(self.memory_plugin_manager, "enabled", True)
         )
 
-        self._append_prompt_section(
-            sections,
-            stable_parts,
-            name="person_role_context",
-            text=self.adapters.build_person_role_context(request.incoming_meta),
-            priority=26,
-            pinned=True,
-            source="person_role_context.person_role_context",
-            volatility="stable",
-        )
+        if use_frozen_layer2:
+            static_sections_map = {
+                "workspace_user_context": workspace_context,
+                "instance_delivery_context": delivery_context,
+                "team_routing_context": team_routing_context,
+                "person_role_context": person_role_context,
+            }
+            reconciled, effective_epoch, memory_warnings = self._reconcile_frozen_layer2(
+                request=request,
+                conversation_id=conversation_id,
+                latest_epoch=effective_epoch,
+                verified_person=verified_person,
+                static_sections=static_sections_map,
+                is_top_level=(
+                    incoming_task is not None and incoming_task.parent_task_id is None
+                ),
+                is_focused=is_focused,
+                degraded_sections=degraded_sections,
+            )
+            layer2_snapshot_sha256 = reconciled.snapshot_sha256
+            layer2_snapshot_revision = int(reconciled.snapshot_revision)
+            layer2_delta_rev = reconciled.delta_rev
+            reconciled_deltas = list(reconciled.deltas)
+            layer2_deltas_text = render_context_deltas(reconciled_deltas)
+            if reconciled.snapshot_text:
+                stable_parts.append(reconciled.snapshot_text)
+                sections.append(
+                    self._section(
+                        name="layer2_frozen_snapshot",
+                        text=reconciled.snapshot_text,
+                        priority=20,
+                        pinned=True,
+                        source="Layer2SnapshotManager.reconcile",
+                        volatility="stable",
+                    )
+                )
+            non_pinned_stable_sections, turn_memory_sections = self._hydrate_memory_tiers(
+                request=request,
+                incoming_task=incoming_task,
+                is_focused=is_focused,
+                degraded_sections=degraded_sections,
+                skip_pinned_banks=True,
+            )
+            for memory_section in non_pinned_stable_sections:
+                sections.append(memory_section)
+                stable_parts.append(memory_section.text)
+            turn_memory_sections = [*memory_warnings, *turn_memory_sections]
+        else:
+            self._append_prompt_section(
+                sections,
+                stable_parts,
+                name="workspace_user_context",
+                text=workspace_context,
+                priority=20,
+                pinned=True,
+                source="workspace_prompt_context.build_workspace_turn_context",
+                volatility="stable",
+            )
+            self._append_prompt_section(
+                sections,
+                stable_parts,
+                name="instance_delivery_context",
+                text=delivery_context,
+                priority=22,
+                pinned=True,
+                source="instance_delivery_context.build_instance_delivery_context",
+                volatility="stable",
+            )
+            self._append_prompt_section(
+                sections,
+                stable_parts,
+                name="team_routing_context",
+                text=team_routing_context,
+                priority=24,
+                pinned=True,
+                source="UniversalAgent.build_team_routing_prompt_context",
+                volatility="stable",
+            )
+            self._append_prompt_section(
+                sections,
+                stable_parts,
+                name="person_role_context",
+                text=person_role_context,
+                priority=26,
+                pinned=True,
+                source="person_role_context.person_role_context",
+                volatility="stable",
+            )
+            stable_memory_sections, turn_memory_sections = self._hydrate_memory_tiers(
+                request=request,
+                incoming_task=incoming_task,
+                is_focused=is_focused,
+                degraded_sections=degraded_sections,
+            )
+            for memory_section in stable_memory_sections:
+                sections.append(memory_section)
+                stable_parts.append(memory_section.text)
 
-        stable_memory_sections, turn_memory_sections = self._hydrate_memory_tiers(
-            request=request,
-            incoming_task=incoming_task,
-            is_focused=is_focused,
-            degraded_sections=degraded_sections,
-        )
-        for memory_section in stable_memory_sections:
-            sections.append(memory_section)
-            stable_parts.append(memory_section.text)
-
-        # Precompute Layer 3 and Layer 5 dynamic texts before thread budgeting so the
-        # conversation thread budget reserves the exact token cost of every trailing section.
+        # Precompute Block 0 (canonical user turn for top-level conversations) and Layer 4/5 dynamic texts
+        # before history budgeting so the Layer-3 budget reserves the exact token cost of every trailing section.
         earlier_turn_work = (
             self.task_manager.render_earlier_turn_work_markdown(request.execution_task_id)
             if incoming_task is not None
@@ -316,12 +425,24 @@ class DefaultContextEngine:
             request,
             verified_sender_line=verified_sender_line,
         )
+        current_user_block = ""
         if incoming_task is not None:
+            if is_top_level_conversation:
+                current_user_block = format_canonical_user_turn_text(
+                    incoming_task.problem_statement or "",
+                    task_id=incoming_task.task_id,
+                    include_turn_ids=getattr(
+                        getattr(self.history_projector, "config", None),
+                        "include_turn_ids",
+                        True,
+                    ),
+                )
             current_request_context = render_current_request_context(
                 incoming_task,
                 request.incoming_meta,
                 continuing=bool(earlier_turn_work),
                 verified_sender_line=verified_sender_line,
+                omit_request_body=bool(current_user_block),
             )
 
         request_time_context = self.adapters.build_request_time_context(request.incoming_meta)
@@ -394,8 +515,15 @@ class DefaultContextEngine:
                     else self._render_task_runtime_timing_context(request)
                 )
 
-        # Layer 3: conversation thread history and task history.
+        # Layer 3: native alternating (user, assistant) conversation history and task history.
         omitted_count = 0
+        history_messages: list[dict[str, Any]] = []
+        visible_history_task_ids: tuple[str, ...] = ()
+        history_preview = ""
+        history_tokens = 0
+        layer2_deltas_section_text = (
+            f"[Context Deltas]\n{layer2_deltas_text}" if layer2_deltas_text else ""
+        )
         if incoming_task is not None and is_focused:
             self._append_prompt_section(
                 sections,
@@ -408,11 +536,21 @@ class DefaultContextEngine:
             )
             self._append_earlier_turn_work(sections, dynamic_parts, earlier_turn_work)
         elif incoming_task is not None:
-            if incoming_task.parent_task_id is None and getattr(request.incoming_meta, "conversation_id", None):
+            post_epoch_terminal_turns: list[dict[str, Any]] = []
+            brief_budget = DEFAULT_WORKING_BRIEF_MAX_TOKENS
+            if is_top_level_conversation and conversation_id:
+                brief_budget, notice_reserve = self._post_history_reserves()
+                post_history_reserve = brief_budget + notice_reserve
+                stable_history_budget = self._stable_history_budget(
+                    sections=sections,
+                    post_history_reserve=post_history_reserve,
+                )
                 available_thread_tokens = self._available_thread_tokens(
                     sections=sections,
                     incoming_message_summary=incoming_message_context,
                     pending_pinned_texts=[
+                        current_user_block,
+                        layer2_deltas_section_text,
                         execution_digest,
                         markdown_summary,
                         earlier_turn_work,
@@ -429,27 +567,63 @@ class DefaultContextEngine:
                         current_request_context,
                         provider_prompt_suffix,
                     ],
+                    extra_reserved_tokens=post_history_reserve,
                 )
-                rendered_thread = self.thread_renderer.render(
+                projected = self.history_projector.project(
                     store=self.conversation_store,
-                    conversation_id=request.incoming_meta.conversation_id,
-                    latest_request_text=incoming_task.problem_statement or "",
+                    conversation_id=conversation_id,
+                    latest_epoch=effective_epoch,
                     exclude_task_id=incoming_task.task_id,
                     available_tokens=available_thread_tokens,
+                    stable_budget_tokens=stable_history_budget,
                 )
-                omitted_count += max(0, int(rendered_thread.omitted_turn_count or 0))
-                conversation_context = rendered_thread.text
-                if conversation_context:
-                    conversation_context = f"Conversation Thread Context:\n{conversation_context}"
-                self._append_prompt_section(
-                    sections,
-                    dynamic_parts,
-                    name="conversation_thread_context",
-                    text=conversation_context,
-                    priority=50,
-                    pinned=False,
-                    source="BudgetedThreadContextRenderer.render",
+                omitted_count += max(0, int(projected.omitted_turn_count or 0))
+                history_messages = list(projected.messages or [])
+                projected_meta = getattr(projected, "metadata", None)
+                visible_history_task_ids = tuple(
+                    str(tid).strip()
+                    for tid in (
+                        (projected_meta.get("selected_task_ids") if isinstance(projected_meta, Mapping) else None)
+                        or ()
+                    )
+                    if str(tid).strip()
                 )
+                post_epoch_terminal_turns = list(getattr(projected, "post_epoch_terminal_turns", None) or [])
+                history_preview = projected.render_transcript_preview()
+                history_tokens = max(0, int(projected.estimated_tokens or 0))
+                if history_messages:
+                    sections.append(
+                        ContextSection(
+                            name="conversation_history",
+                            text=history_preview,
+                            priority=50,
+                            pinned=False,
+                            source="NativeHistoryProjector.project",
+                            char_count=len(history_preview),
+                            estimated_tokens=history_tokens,
+                            volatility="stable",
+                        )
+                    )
+                if projected.omitted_notice:
+                    self._append_prompt_section(
+                        sections,
+                        dynamic_parts,
+                        name="history_omitted_notice",
+                        text=projected.omitted_notice,
+                        priority=72,
+                        pinned=True,
+                        source="NativeHistoryProjector.project",
+                    )
+                if projected.unfinished_notice:
+                    self._append_prompt_section(
+                        sections,
+                        dynamic_parts,
+                        name="unfinished_earlier_turns",
+                        text=projected.unfinished_notice,
+                        priority=73,
+                        pinned=True,
+                        source="NativeHistoryProjector.project",
+                    )
 
             self._append_prompt_section(
                 sections,
@@ -470,6 +644,19 @@ class DefaultContextEngine:
                 source="TaskManager.summarize_task_history_markdown",
             )
             self._append_earlier_turn_work(sections, dynamic_parts, earlier_turn_work)
+
+        # Layer 4: bounded <context_delta> overrides and (inserted below within remaining headroom) Active Working Brief.
+        self._append_prompt_section(
+            sections,
+            dynamic_parts,
+            name="layer2_context_deltas",
+            text=layer2_deltas_section_text,
+            priority=75,
+            pinned=True,
+            source="Layer2SnapshotManager.render_context_deltas",
+        )
+        brief_section_insert_idx = len(sections)
+        brief_dynamic_insert_idx = len(dynamic_parts)
 
         # Layer 5: trailing per-turn dynamic context, live digests, and the current request.
         for memory_section in turn_memory_sections:
@@ -567,6 +754,16 @@ class DefaultContextEngine:
             pinned=True,
             source="prompt_context_sanitization.render_incoming_message_summary",
         )
+        if current_user_block:
+            sections.append(
+                self._section(
+                    name="current_user_block",
+                    text=current_user_block,
+                    priority=105,
+                    pinned=True,
+                    source="native_history.format_canonical_user_turn_text",
+                )
+            )
         if current_request_context:
             sections.append(
                 self._section(
@@ -594,12 +791,98 @@ class DefaultContextEngine:
             final_text=current_request_context,
             suffix_text=provider_prompt_suffix,
         )
-        prompt = self._join_prompt_tiers(stable_prompt, dynamic_prompt)
-        source_lengths = self._source_lengths(sections)
-        estimated_tokens = self._estimate_prompt_tokens(prompt)
         max_tokens = self._window()
         hard_limit = self._hard_limit_tokens()
         soft_limit = int(hard_limit * self.soft_context_ratio) if hard_limit else None
+        estimated_tokens = self._estimate_layered_tokens(
+            stable_prompt=stable_prompt,
+            history_tokens=history_tokens,
+            current_user_block=current_user_block,
+            dynamic_prompt=dynamic_prompt,
+        )
+
+        # Build the optional Layer-4 Active Working Brief using only the headroom remaining below
+        # hard_limit so the brief never pushes an otherwise valid turn over the hard context limit.
+        if is_top_level_conversation and conversation_id and incoming_task is not None:
+            effective_brief_budget = brief_budget
+            if hard_limit is not None:
+                warning_headroom = (
+                    180
+                    if (
+                        soft_limit is not None
+                        and estimated_tokens >= soft_limit
+                        and estimated_tokens + 180 <= hard_limit
+                    )
+                    else 0
+                )
+                remaining_for_brief = max(0, hard_limit - estimated_tokens - warning_headroom)
+                effective_brief_budget = min(brief_budget, remaining_for_brief)
+            if hard_limit is None or effective_brief_budget >= 40:
+                lineage_key = str(request.execution_task_id or incoming_task.task_id or conversation_id)
+                brief_result = self.working_brief_manager.build_and_persist(
+                    store=self.conversation_store,
+                    lineage_key=lineage_key,
+                    owner_agent_id=self.agent_id,
+                    task_id=str(incoming_task.task_id or lineage_key),
+                    root_task_id=lineage_key,
+                    conversation_id=conversation_id,
+                    team_id=self.team_id,
+                    owner_canonical_user_id=verified_person,
+                    latest_epoch=effective_epoch,
+                    post_epoch_turns=post_epoch_terminal_turns,
+                    current_request_text=str(incoming_task.problem_statement or ""),
+                    reconciled_deltas=reconciled_deltas,
+                    context_epoch_id=(
+                        str(effective_epoch.get("context_epoch_id") or "") or None
+                        if isinstance(effective_epoch, Mapping)
+                        else None
+                    ),
+                    base_snapshot_sha256=layer2_snapshot_sha256,
+                    delta_rev=layer2_delta_rev,
+                    saved_outputs=getattr(getattr(self.history_projector, "config", None), "saved_outputs", None),
+                    max_tokens=effective_brief_budget,
+                )
+                if brief_result.emitted and brief_result.markdown:
+                    candidate_dynamic_parts = [
+                        *dynamic_parts[:brief_dynamic_insert_idx],
+                        brief_result.markdown,
+                        *dynamic_parts[brief_dynamic_insert_idx:],
+                    ]
+                    candidate_dynamic_prompt = self._build_prompt(
+                        candidate_dynamic_parts,
+                        final_text=current_request_context,
+                        suffix_text=provider_prompt_suffix,
+                    )
+                    candidate_estimated = self._estimate_layered_tokens(
+                        stable_prompt=stable_prompt,
+                        history_tokens=history_tokens,
+                        current_user_block=current_user_block,
+                        dynamic_prompt=candidate_dynamic_prompt,
+                    )
+                    if hard_limit is None or candidate_estimated <= hard_limit:
+                        dynamic_parts = candidate_dynamic_parts
+                        dynamic_prompt = candidate_dynamic_prompt
+                        estimated_tokens = candidate_estimated
+                        working_brief_text = brief_result.markdown
+                        sections.insert(
+                            brief_section_insert_idx,
+                            self._section(
+                                name="active_working_brief",
+                                text=working_brief_text,
+                                priority=76,
+                                pinned=True,
+                                source="WorkingBriefManager.build_and_persist",
+                            ),
+                        )
+
+        prompt = self._join_prompt_tiers(
+            stable_prompt,
+            self._join_prompt_tiers(
+                history_preview,
+                self._join_prompt_tiers(current_user_block, dynamic_prompt),
+            ),
+        )
+        source_lengths = self._source_lengths(sections)
         fill_ratio = round(estimated_tokens / hard_limit, 4) if hard_limit else None
         warnings = []
         if soft_limit is not None and estimated_tokens >= soft_limit:
@@ -630,8 +913,19 @@ class DefaultContextEngine:
                 final_text=current_request_context,
                 suffix_text=provider_prompt_suffix,
             )
-            warning_prompt = self._join_prompt_tiers(stable_prompt, warning_dynamic_prompt)
-            warning_estimated_tokens = self._estimate_prompt_tokens(warning_prompt)
+            warning_prompt = self._join_prompt_tiers(
+                stable_prompt,
+                self._join_prompt_tiers(
+                    history_preview,
+                    self._join_prompt_tiers(current_user_block, warning_dynamic_prompt),
+                ),
+            )
+            warning_estimated_tokens = self._estimate_layered_tokens(
+                stable_prompt=stable_prompt,
+                history_tokens=history_tokens,
+                current_user_block=current_user_block,
+                dynamic_prompt=warning_dynamic_prompt,
+            )
             if hard_limit is None or warning_estimated_tokens <= hard_limit:
                 self._append_prompt_section(
                     sections,
@@ -685,7 +979,11 @@ class DefaultContextEngine:
             )
 
         assembly_token = uuid.uuid4().hex
-        context_epoch_id = self._latest_context_epoch_id(request)
+        context_epoch_id = (
+            effective_epoch.get("context_epoch_id")
+            if isinstance(effective_epoch, Mapping)
+            else None
+        )
         recovery_attempt = int(request.recovery_attempt or 0)
         sorted_degraded = sorted(degraded_sections)
         manifest = build_context_manifest(
@@ -725,6 +1023,14 @@ class DefaultContextEngine:
             assembly_token=assembly_token,
             stable_prompt=stable_prompt,
             dynamic_prompt=dynamic_prompt,
+            history_messages=history_messages,
+            visible_history_task_ids=visible_history_task_ids,
+            current_user_block=current_user_block,
+            layer2_snapshot_sha256=layer2_snapshot_sha256,
+            layer2_snapshot_revision=layer2_snapshot_revision,
+            layer2_delta_rev=layer2_delta_rev,
+            layer2_deltas_text=layer2_deltas_text,
+            working_brief_text=working_brief_text,
             manifest=manifest,
         )
         for plugin in self.plugins:
@@ -789,6 +1095,8 @@ class DefaultContextEngine:
             conversation_id=conversation_id,
             latest_request_text=getattr(request.incoming_content, "problem_statement", "") or "",
             exclude_task_id=getattr(request.incoming_content, "task_id", None),
+            force=(reason == ContextCompactionReason.OVERFLOW_RECOVERY),
+            trigger=str(reason),
         )
 
     def after_turn(self, request: TurnFinalizationRequest) -> None:
@@ -872,12 +1180,38 @@ class DefaultContextEngine:
             model=self.model,
         )
 
+    def _post_history_reserves(self) -> tuple[int, int]:
+        """Return (working_brief_budget, notices_and_warning_reserve) reserved ahead of history projection."""
+        hard_limit = self._hard_limit_tokens()
+        if not hard_limit:
+            return DEFAULT_WORKING_BRIEF_MAX_TOKENS, 450
+        soft_limit = max(1, int(hard_limit * self.soft_context_ratio))
+        brief_budget = min(DEFAULT_WORKING_BRIEF_MAX_TOKENS, max(120, int(soft_limit * 0.15)))
+        notice_reserve = min(550, max(80, int(soft_limit * 0.10)))
+        return brief_budget, notice_reserve
+
+    def _stable_history_budget(
+        self,
+        *,
+        sections: list[ContextSection],
+        post_history_reserve: int = 0,
+    ) -> int | None:
+        """Fixed Layer-3 history budget derived below soft_limit so variable Layer-5 sections never oscillate history."""
+        hard_limit = self._hard_limit_tokens()
+        if not hard_limit:
+            return None
+        soft_limit = max(1, int(hard_limit * self.soft_context_ratio))
+        fixed_prefix_tokens = sum(section.estimated_tokens for section in sections)
+        fixed_dynamic_reserve = min(4096, max(256, int(soft_limit * 0.25)))
+        return max(0, soft_limit - fixed_prefix_tokens - max(0, int(post_history_reserve)) - fixed_dynamic_reserve)
+
     def _available_thread_tokens(
         self,
         *,
         sections: list[ContextSection],
         incoming_message_summary: str,
         pending_pinned_texts: list[str],
+        extra_reserved_tokens: int = 0,
     ) -> int | None:
         max_tokens = self._window()
         if not max_tokens:
@@ -885,10 +1219,11 @@ class DefaultContextEngine:
         hard_limit = self._hard_limit_tokens()
         if not hard_limit:
             return None
-        soft_limit = int(hard_limit * self.soft_context_ratio)
+        soft_limit = max(1, int(hard_limit * self.soft_context_ratio))
         reserved = self.estimate_tokens(incoming_message_summary)
         reserved += sum(section.estimated_tokens for section in sections)
         reserved += sum(self.estimate_tokens(text) for text in pending_pinned_texts if text)
+        reserved += max(0, int(extra_reserved_tokens))
         return max(0, soft_limit - reserved)
 
     def _conversation_attachments_context(self, request: ContextAssemblyRequest, degraded_sections: set[str]) -> str:
@@ -931,6 +1266,7 @@ class DefaultContextEngine:
         incoming_task: Optional[Task],
         is_focused: bool,
         degraded_sections: set[str],
+        skip_pinned_banks: bool = False,
     ) -> tuple[list[ContextSection], list[ContextSection]]:
         """Split hydrated memory sections by each plugin's declared volatility tier."""
 
@@ -939,6 +1275,8 @@ class DefaultContextEngine:
         stable_sections: list[ContextSection] = []
         turn_sections: list[ContextSection] = []
         for memory_section in self.memory_plugin_manager.hydrate(request):
+            if skip_pinned_banks and memory_section.plugin_id in {COREMEM_BANK, USERMEM_BANK}:
+                continue
             if memory_section.degradable and (
                 memory_section.name in degraded_sections
                 or (memory_section.plugin_id and memory_section.plugin_id in degraded_sections)
@@ -949,6 +1287,137 @@ class DefaultContextEngine:
             else:
                 turn_sections.append(memory_section)
         return stable_sections, turn_sections
+
+    def _reconcile_frozen_layer2(
+        self,
+        *,
+        request: ContextAssemblyRequest,
+        conversation_id: Optional[str],
+        latest_epoch: Optional[Mapping[str, Any]],
+        verified_person: Optional[str],
+        static_sections: Mapping[str, str],
+        is_top_level: bool,
+        is_focused: bool,
+        degraded_sections: set[str],
+    ) -> tuple[Any, Optional[Mapping[str, Any]], list[ContextSection]]:
+        """Reconcile Layer-2 static sections + pinned memory banks via Layer2SnapshotManager."""
+
+        mpm = self.memory_plugin_manager
+        pinned_repo = getattr(mpm, "pinned_memory_repository", None)
+        mem_cfg = getattr(mpm, "config", None) or {}
+        team_id = self.team_id or getattr(mpm, "team_id", None)
+        core_cfg = mem_cfg.get(COREMEM_BANK) or {}
+        user_cfg = mem_cfg.get(USERMEM_BANK) or {}
+        core_enabled = bool(core_cfg.get("enabled", True)) and bool(core_cfg.get("hydrate_into_context", True))
+        user_enabled = bool(user_cfg.get("enabled", True)) and bool(user_cfg.get("hydrate_into_context", True))
+        warnings: list[ContextSection] = []
+        warned_banks: set[str] = set()
+
+        def _load_memory_banks() -> tuple[list[Any], list[Any], dict[str, BankReadStatus]]:
+            now_utc = datetime.now(timezone.utc).isoformat()
+            core_rows: list[Any] = []
+            user_rows: list[Any] = []
+            status: dict[str, BankReadStatus] = {}
+
+            if core_enabled and team_id and COREMEM_BANK not in degraded_sections and pinned_repo is not None:
+                try:
+                    core_rows = list(pinned_repo.list_coremem(team_id=team_id, now_utc=now_utc) or [])
+                    status[COREMEM_BANK] = "loaded"
+                except Exception as exc:
+                    status[COREMEM_BANK] = "error"
+                    self.logger.warning(
+                        "[%s] Failed to load coremem for Layer-2 snapshot reconciliation. "
+                        "event=layer2_coremem_load_failed error=%s",
+                        self.agent_id,
+                        exc,
+                    )
+                    if COREMEM_BANK not in warned_banks:
+                        warned_banks.add(COREMEM_BANK)
+                        warnings.append(
+                            self._section(
+                                name="coremem_hydration_warning",
+                                text="Memory hydration warning: coremem could not be loaded for this turn.",
+                                priority=34,
+                                pinned=True,
+                                source="DefaultContextEngine._reconcile_frozen_layer2",
+                            )
+                        )
+            else:
+                status[COREMEM_BANK] = "skipped"
+
+            if (
+                user_enabled
+                and verified_person
+                and USERMEM_BANK not in degraded_sections
+                and pinned_repo is not None
+            ):
+                try:
+                    user_rows = list(
+                        pinned_repo.list_usermem(canonical_user_id=verified_person, now_utc=now_utc) or []
+                    )
+                    status[USERMEM_BANK] = "loaded"
+                except Exception as exc:
+                    status[USERMEM_BANK] = "error"
+                    self.logger.warning(
+                        "[%s] Failed to load usermem for Layer-2 snapshot reconciliation. "
+                        "event=layer2_usermem_load_failed error=%s",
+                        self.agent_id,
+                        exc,
+                    )
+                    if USERMEM_BANK not in warned_banks:
+                        warned_banks.add(USERMEM_BANK)
+                        warnings.append(
+                            self._section(
+                                name="usermem_hydration_warning",
+                                text="Memory hydration warning: usermem could not be loaded for this turn.",
+                                priority=36,
+                                pinned=True,
+                                source="DefaultContextEngine._reconcile_frozen_layer2",
+                            )
+                        )
+            else:
+                status[USERMEM_BANK] = "skipped"
+
+            return core_rows, user_rows, status
+
+        reconciled = self.layer2_snapshot_manager.reconcile(
+            store=self.conversation_store,
+            conversation_id=conversation_id,
+            latest_epoch=latest_epoch,
+            agent_type=self.named_agent_type,
+            owner_canonical_user_id=verified_person,
+            request_timezone=getattr(request.incoming_meta, "request_timezone", None),
+            sections=static_sections,
+            load_memory_banks=_load_memory_banks,
+            min_summary_chars=fact_summary_min_chars(mem_cfg),
+            context_window_tokens=self._window(),
+            is_top_level=is_top_level,
+            is_focused=is_focused,
+            degraded_sections=sorted(degraded_sections),
+        )
+        refreshed_epoch = latest_epoch
+        if (
+            reconciled.persisted
+            and reconciled.context_epoch_id
+            and (
+                not isinstance(latest_epoch, Mapping)
+                or latest_epoch.get("context_epoch_id") != reconciled.context_epoch_id
+            )
+            and self.conversation_store is not None
+            and callable(getattr(self.conversation_store, "get_context_epoch", None))
+        ):
+            try:
+                fetched = self.conversation_store.get_context_epoch(reconciled.context_epoch_id)
+                if isinstance(fetched, Mapping):
+                    refreshed_epoch = fetched
+            except Exception as exc:
+                self.logger.warning(
+                    "[%s] Failed to reload reconciled context epoch %s; using previous epoch row. error=%s",
+                    self.agent_id,
+                    reconciled.context_epoch_id,
+                    exc,
+                )
+        return reconciled, refreshed_epoch, warnings
 
     @staticmethod
     def _extract_text_and_commit(raw: Any) -> tuple[str, Optional[Callable[[], None]]]:
@@ -1146,8 +1615,7 @@ class DefaultContextEngine:
             include_processing_finished_at=bool(config.get("include_processing_finished_at", False)),
         )
 
-    def _latest_context_epoch_id(self, request: ContextAssemblyRequest) -> str | None:
-        conversation_id = getattr(request.incoming_meta, "conversation_id", None)
+    def _load_latest_context_epoch(self, conversation_id: Optional[str]) -> Optional[dict[str, Any]]:
         if not conversation_id or self.conversation_store is None:
             return None
         getter = getattr(self.conversation_store, "get_latest_context_epoch", None)
@@ -1156,11 +1624,32 @@ class DefaultContextEngine:
         try:
             epoch = getter(conversation_id)
         except Exception as exc:
-            logging.getLogger(__name__).debug(
-                "Could not read latest context epoch for conversation=%s: %s", conversation_id, exc
+            self.logger.warning(
+                "[%s] Failed to load latest context epoch for conversation %s; continuing without epoch. error=%s",
+                self.agent_id,
+                conversation_id,
+                exc,
             )
             return None
-        return epoch.get("context_epoch_id") if isinstance(epoch, dict) else None
+        return epoch if isinstance(epoch, dict) else None
+
+    def _estimate_layered_tokens(
+        self,
+        *,
+        stable_prompt: str,
+        history_tokens: int,
+        current_user_block: str,
+        dynamic_prompt: str,
+    ) -> int:
+        total = self.estimate_tokens(self.system_prompt) if self.system_prompt else 0
+        if stable_prompt:
+            total += self.estimate_tokens(stable_prompt)
+        total += max(0, int(history_tokens or 0))
+        if current_user_block:
+            total += self.estimate_tokens(current_user_block)
+        if dynamic_prompt:
+            total += self.estimate_tokens(dynamic_prompt)
+        return total
 
     def _build_prompt(
         self,
@@ -1238,24 +1727,19 @@ class DefaultContextEngine:
             )
         return "\n".join(lines)
 
-    def _thread_renderer_config(
+    def _native_history_config(
         self, config: Optional[dict[str, Any]], saved_outputs: Optional[SavedOutputRetention] = None
-    ) -> BudgetedThreadContextRendererConfig:
+    ) -> NativeHistoryConfig:
         cfg = dict(config or {})
-        defaults = BudgetedThreadContextRendererConfig()
-        return BudgetedThreadContextRendererConfig(
-            recent_full_turns=int(
-                cfg.get("recent_full_turns", defaults.recent_full_turns)
-                or defaults.recent_full_turns
-            ),
-            per_turn_summary_max_tokens=int(
-                cfg.get("per_turn_summary_max_tokens", defaults.per_turn_summary_max_tokens)
-                or defaults.per_turn_summary_max_tokens
-            ),
-            max_turns_to_load=int(
-                cfg.get("max_turns_to_load", defaults.max_turns_to_load)
-                or defaults.max_turns_to_load
-            ),
+        defaults = NativeHistoryConfig()
+        raw_max_turns = cfg.get("max_turns_to_load")
+        max_turns = (
+            int(raw_max_turns)
+            if raw_max_turns is not None and int(raw_max_turns) > 0
+            else None
+        )
+        return NativeHistoryConfig(
+            max_turns_to_load=max_turns,
             omitted_notice_enabled=bool(
                 cfg.get("omitted_notice_enabled", defaults.omitted_notice_enabled)
             ),
