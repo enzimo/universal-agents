@@ -129,7 +129,8 @@ jobs:
           "$UA_CI_PYTHON" -m venv .ci-skillspector
           .ci-skillspector/bin/python -m pip install --require-hashes -r requirements.skillspector.lock.txt
           env -u LD_LIBRARY_PATH .ci-skillspector/bin/skillspector --version
-          .ci-skillspector/bin/skillspector scan custom_agents/skill_templates/runtime-operations-workflows --no-llm --format json >/dev/null
+          env -u LD_LIBRARY_PATH .ci-skillspector/bin/skillspector scan custom_agents/skill_templates/convert-documents-to-markdown --no-llm --format json \
+            | python -c 'import json, sys; report = json.load(sys.stdin); assert report["risk_assessment"]["recommendation"] == "SAFE", report["risk_assessment"]'
       - name: Run reviewed GitHub skill-installation canary
         if: matrix.profile == 'fast'
         run: >-

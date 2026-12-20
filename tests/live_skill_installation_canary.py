@@ -37,6 +37,10 @@ if str(ROOT) not in sys.path:
 from strands.interrupt import InterruptException
 
 from runtime_settings.instance_config import GatewayInstanceConfig
+from runtime_wiring import wire_all_runtime_ports
+
+# Register runtime ports for this standalone canary process (pytest does this in conftest.py).
+wire_all_runtime_ports()
 
 # Load the trusted catalog composition root as the agent runtime does before
 # services resolve agent definitions.
@@ -252,7 +256,7 @@ def run_canary(
         config = GatewayInstanceConfig.create(
             instance_name="skill-installation-canary",
             instance_root=str(root),
-            team_id="team_skill_installation_canary",
+            team_id="team_skill_canary",
             timezone="UTC",
         )
         config.workspace.skill_installation.scanner_executable = str(scanner)
