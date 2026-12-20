@@ -1172,26 +1172,28 @@ def test_docker_message_hosts_import_does_not_load_strands() -> None:
     assert completed.returncode == 0, completed.stderr or completed.stdout
 
 
-def test_scope_key_load_caches_existing_key_and_rechecks_while_missing(
+def test_scope_key_load_caches_loaded_and_missing_state_and_enforces_private_files(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Existing scope keys are read once per process; missing keys re-check until created."""
+    """Scope keys cache loaded/missing state, tighten trust dir to 0700, reject symlinks/0644, and repair damaged files."""
+    import ua_kernel.prompt_cache_scope_key as scope_key_mod
 
     layout = InstanceLayout(tmp_path / "cached-key-inst")
     key_path = layout.trust_prompt_cache_scope_key_path
-    real_read_text = Path.read_text
+    real_read_private = scope_key_mod._read_private_regular_file
     read_count = 0
 
-    def counting_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+    def counting_read_private(path: Path) -> bytes:
         nonlocal read_count
-        if self == key_path:
+        if path == key_path:
             read_count += 1
-        return real_read_text(self, *args, **kwargs)
+        return real_read_private(path)
 
-    monkeypatch.setattr(Path, "read_text", counting_read_text)
+    monkeypatch.setattr(scope_key_mod, "_read_private_regular_file", counting_read_private)
 
-    # While missing, compute_prompt_cache_key falls back and keeps re-checking on each call.
+    # While missing, disk is probed once and the missing state is cached across calls.
     fallback_1 = compute_prompt_cache_key(
         team_id="team_alpha",
         verified_person_id="person-1",
@@ -1199,7 +1201,6 @@ def test_scope_key_load_caches_existing_key_and_rechecks_while_missing(
         model_id="gpt-5",
         layout=layout,
     )
-    assert read_count == 1
     fallback_2 = compute_prompt_cache_key(
         team_id="team_alpha",
         verified_person_id="person-1",
@@ -1208,10 +1209,17 @@ def test_scope_key_load_caches_existing_key_and_rechecks_while_missing(
         layout=layout,
     )
     assert fallback_1 == fallback_2
-    assert read_count == 2
+    assert read_count == 1
 
-    # Once created, the next compute reads disk once and subsequent calls reuse the cached bytes.
+    # Creating the key tightens an overly open trust dir to 0700; clearing cache reloads it once.
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    key_path.parent.chmod(0o755)
     assert ensure_prompt_cache_scope_key(layout) is True
+    assert stat.S_IMODE(key_path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+    assert not list(key_path.parent.glob(".*.tmp"))
+
+    clear_prompt_cache_scope_key_cache()
     first = compute_prompt_cache_key(
         team_id="team_alpha",
         verified_person_id="person-1",
@@ -1228,7 +1236,37 @@ def test_scope_key_load_caches_existing_key_and_rechecks_while_missing(
     )
     assert first == second
     assert first != fallback_1
-    assert read_count == 3
+    assert read_count == 2  # one read while missing, one read after cache clear
+
+    # Permissive file mode (0644) is refused by load_prompt_cache_scope_key.
+    clear_prompt_cache_scope_key_cache()
+    key_path.chmod(0o644)
+    with caplog.at_level(logging.WARNING):
+        assert load_prompt_cache_scope_key(layout) is None
+    assert "event=prompt_cache_scope_key_unsafe_path" in caplog.text
+
+    # Damaged/truncated regular file is replaced atomically by ensure_prompt_cache_scope_key.
+    clear_prompt_cache_scope_key_cache()
+    key_path.chmod(0o600)
+    key_path.write_text("{truncated", encoding="utf-8")
+    assert load_prompt_cache_scope_key(layout) is None
+    with caplog.at_level(logging.WARNING):
+        assert ensure_prompt_cache_scope_key(layout) is True
+    assert "event=prompt_cache_scope_key_damaged_replaced" in caplog.text
+    repaired = load_prompt_cache_scope_key(layout)
+    assert repaired is not None and len(repaired) >= 16
+    assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+
+    # Symlink key file is never followed or overwritten.
+    symlink_layout = InstanceLayout(tmp_path / "symlink-key-inst")
+    symlink_layout.trust_prompt_cache_scope_key_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    outside_target = tmp_path / "outside_secret.json"
+    outside_target.write_text('{"version":1,"key":"outside-do-not-read"}\n', encoding="utf-8")
+    outside_target.chmod(0o600)
+    symlink_layout.trust_prompt_cache_scope_key_path.symlink_to(outside_target)
+    assert load_prompt_cache_scope_key(symlink_layout) is None
+    assert ensure_prompt_cache_scope_key(symlink_layout) is False
+    assert outside_target.read_text(encoding="utf-8") == '{"version":1,"key":"outside-do-not-read"}\n'
 
 
 def test_ttl_rejection_error_excludes_throttles_overflows_and_unrelated_substrings() -> None:
@@ -1252,3 +1290,183 @@ def test_ttl_rejection_error_excludes_throttles_overflows_and_unrelated_substrin
     assert is_cache_ttl_rejection_error(
         Fake400("ValidationException: invalid cachePoint ttl")
     )
+
+
+def test_deepseek_gateway_routes_excluded_from_cache_points_and_skip_cache_point_blocks() -> None:
+    """Gateway-aliased DeepSeek routes never get cache-point configs and defensively skip cachePoint blocks."""
+    from custom_agents.prompt_caching import PromptCachingPolicy
+    from custom_agents.reasoning_litellm_model import ReasoningAwareLiteLLMModel
+
+    policy = PromptCachingPolicy(enabled=True, strategy="anthropic", ttl="5m")
+    for model_id in ("openrouter/deepseek-r1", "litellm_proxy/deepseek-reasoner"):
+        model = ReasoningAwareLiteLLMModel(model_id=model_id)
+        cfg = build_cache_config(
+            provider="litellm",
+            model_id=model_id,
+            policy=policy,
+            ttl="5m",
+            cache_key="ua-scope1234567890-prefix1234567890",
+            model=model,
+        )
+        assert cfg is None or (cfg.strategy != "anthropic" and cfg.ttl is None)
+
+        # Even if a caller manually passes cachePoint blocks alongside reasoningContent, formatting succeeds.
+        formatted = model.format_request_messages(
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"text": "Solve this."},
+                        {"cachePoint": {"type": "default"}},
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"reasoningContent": {"reasoningText": {"text": "Thinking step."}}},
+                        {"toolUse": {"toolUseId": "t1", "name": "lookup", "input": {}}},
+                        {"cachePoint": {"type": "default"}},
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"toolResult": {"toolUseId": "t1", "status": "success", "content": [{"text": "ok"}]}},
+                        {"cachePoint": {"type": "default"}},
+                    ],
+                },
+            ],
+            system_prompt="System prompt.",
+        )
+        assistant_msgs = [m for m in formatted if m.get("role") == "assistant"]
+        assert len(assistant_msgs) == 1
+        assert assistant_msgs[0]["reasoning_content"] == "Thinking step."
+        assert assistant_msgs[0]["tool_calls"][0]["id"] == "t1"
+
+
+def test_litellm_responses_mode_cache_config_and_non_deepseek_reasoning_plus_cache_point() -> None:
+    """Direct assertions for litellm responses CacheConfig and non-DeepSeek reasoningContent+cachePoint formatting."""
+    from custom_agents.prompt_caching import PromptCachingPolicy
+    from custom_agents.reasoning_litellm_model import ReasoningAwareLiteLLMModel
+    from custom_agents.strands_model_factory import build_strands_model
+
+    # 1. LiteLLM responses mode receives cache_key only (no Claude TTL/strategy) and wires prompt_cache_key.
+    cache_key = "ua-0123456789abcdef-fedcba9876543210"
+    cfg = build_cache_config(
+        provider="litellm",
+        model_id="openai/gpt-5.4",
+        litellm_api_mode="responses",
+        policy=PromptCachingPolicy(enabled=True, strategy="anthropic", ttl="1h"),
+        ttl="1h",
+        cache_key=cache_key,
+    )
+    assert cfg == CacheConfig(cache_key=cache_key)
+    assert cfg.ttl is None
+    assert cfg.cache_key == cache_key
+
+    responses_model = build_strands_model(
+        StrandsModelFactoryConfig(
+            provider="litellm",
+            model_id="gpt-5.4",
+            litellm_api_mode="responses",
+            litellm_api_base="https://proxy.example.invalid/v1",
+            model_keys=env_model_keys("sk-litellm-test"),
+        )
+    )
+    assert responses_model.config.get("cache_config") is None
+    scoped = clone_model_with_cache_config(responses_model, cfg)
+    req = scoped._format_request(
+        messages=[{"role": "user", "content": [{"text": "Hello"}]}],
+        system_prompt="System.",
+    )
+    assert req.get("prompt_cache_key") == cache_key
+
+    # 2. Non-DeepSeek LiteLLM model strips reasoningContent and preserves cachePoint as cache_control.
+    claude_litellm = ReasoningAwareLiteLLMModel(
+        model_id="openrouter/anthropic/claude-sonnet-4-5"
+    )
+    formatted = claude_litellm.format_request_messages(
+        messages=[
+            {
+                "role": "assistant",
+                "content": [
+                    {"reasoningContent": {"reasoningText": {"text": "Hidden thought"}}},
+                    {"text": "Visible answer"},
+                    {"cachePoint": {"type": "default"}},
+                ],
+            }
+        ],
+        system_prompt="System.",
+    )
+    assistant = next(m for m in formatted if m.get("role") == "assistant")
+    assert "reasoning_content" not in assistant
+    assert isinstance(assistant["content"], list)
+    assert any(
+        isinstance(part, dict)
+        and part.get("text") == "Visible answer"
+        and part.get("cache_control") == {"type": "ephemeral"}
+        for part in assistant["content"]
+    )
+
+
+def test_stream_with_ttl_fallback_steps_down_1h_to_5m_to_none_and_remembers_5m_rejection() -> None:
+    """Routes rejecting both 1h and 5m step down to ttl=None and remember the 5m rejection across calls."""
+    from custom_agents.prompt_caching import PromptCachingPolicy, is_ttl_rejected
+
+    clear_rejected_extended_ttl_routes()
+
+    class Fake400(Exception):
+        status_code = 400
+
+    seen_ttls: list[str | None] = []
+
+    async def rejects_all_ttls(active_cfg: CacheConfig | None):
+        seen_ttls.append(active_cfg.ttl if active_cfg is not None else None)
+        if active_cfg is not None and active_cfg.ttl in ("1h", "5m"):
+            raise Fake400(f"Invalid cache_control.ttl '{active_cfg.ttl}': unsupported")
+        yield {"contentBlockDelta": {"delta": {"text": "ok"}}}
+
+    async def _run() -> list[dict[str, Any]]:
+        return [
+            ev
+            async for ev in stream_with_ttl_fallback(
+                rejects_all_ttls,
+                provider="bedrock",
+                model_id="us.anthropic.claude-haiku-4-5",
+                cache_config=CacheConfig(strategy="auto", ttl="1h"),
+            )
+        ]
+
+    events = asyncio.run(_run())
+    assert len(events) == 1
+    assert seen_ttls == ["1h", "5m", None]
+    assert is_extended_ttl_rejected("bedrock", "us.anthropic.claude-haiku-4-5") is True
+    assert is_ttl_rejected("bedrock", "us.anthropic.claude-haiku-4-5", "5m") is True
+
+    # Subsequent calls immediately omit ttl (None) instead of retrying 5m and triggering another 400.
+    policy = PromptCachingPolicy(enabled=True, strategy="auto", ttl="auto")
+    assert (
+        resolve_cache_ttl(
+            policy,
+            is_team_lead=True,
+            provider="bedrock",
+            model_id="us.anthropic.claude-haiku-4-5",
+        )
+        is None
+    )
+    assert (
+        resolve_cache_ttl(
+            policy,
+            is_team_lead=False,
+            provider="bedrock",
+            model_id="us.anthropic.claude-haiku-4-5",
+        )
+        is None
+    )
+    next_cfg = build_cache_config(
+        provider="bedrock",
+        model_id="us.anthropic.claude-haiku-4-5",
+        policy=policy,
+        ttl="5m",
+    )
+    assert next_cfg == CacheConfig(strategy="auto", ttl=None)

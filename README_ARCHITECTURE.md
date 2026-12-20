@@ -11089,8 +11089,8 @@ direct database connections or widening trust boundaries:
   the default.
 - **Out-of-band context manifest, prefix-divergence tracking, and cache cost telemetry (`custom_agents/context_cache_diagnostics.py`):**
   - `DefaultContextEngine.assemble()` attaches a privacy-safe `ContextManifest`
-    to `AssembledContext` with per-layer token budgets (`layer1_agent_static`,
-    `layer2_stable_context`, `layer3_history`, `layer5_dynamic_tail`),
+    to `AssembledContext` with per-layer token budgets (`agent_static`,
+    `stable_context`, `history`, `dynamic_tail`),
     `stable_block_tokens`, `dynamic_block_tokens`, and `included_count`,
     `omitted_count`, `degraded_count`, and `offloaded_count`. Manifest data is
     never inserted into prompt text; `DefaultContextEngine.post_invocation()`

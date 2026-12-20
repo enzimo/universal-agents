@@ -47,7 +47,7 @@ PROMPT_CACHE_TURN_CONTEXT_KEY = "prompt_cache_turn_context"
 PROMPT_CACHE_CHECKS_STATE_KEY = "prompt_cache_checks"
 PROMPT_CACHE_MESSAGE_MEMO_KEY = "_prompt_cache_message_digest_memo"
 
-LAYER3_HISTORY_SECTION_NAMES: frozenset[str] = frozenset(
+HISTORY_SECTION_NAMES: frozenset[str] = frozenset(
     {
         "conversation_thread_context",
         "execution_digest",
@@ -281,10 +281,10 @@ def build_context_manifest(
     """Build a privacy-safe ``ContextManifest`` from assembled sections."""
 
     layer_tokens = {
-        "layer1_agent_static": 0,
-        "layer2_stable_context": 0,
-        "layer3_history": 0,
-        "layer5_dynamic_tail": 0,
+        "agent_static": 0,
+        "stable_context": 0,
+        "history": 0,
+        "dynamic_tail": 0,
     }
     included_names: list[str] = []
     for section in sections:
@@ -295,13 +295,13 @@ def build_context_manifest(
         if name:
             included_names.append(name)
         if name == "system_prompt" or priority == 0:
-            layer_tokens["layer1_agent_static"] += tokens
+            layer_tokens["agent_static"] += tokens
         elif volatility == "stable":
-            layer_tokens["layer2_stable_context"] += tokens
-        elif name in LAYER3_HISTORY_SECTION_NAMES:
-            layer_tokens["layer3_history"] += tokens
+            layer_tokens["stable_context"] += tokens
+        elif name in HISTORY_SECTION_NAMES:
+            layer_tokens["history"] += tokens
         else:
-            layer_tokens["layer5_dynamic_tail"] += tokens
+            layer_tokens["dynamic_tail"] += tokens
 
     normalized_degraded = tuple(sorted({str(name) for name in degraded_sections if str(name)}))
     return ContextManifest(
@@ -364,8 +364,8 @@ def log_context_manifest(
         "[%s] Context manifest recorded: event=context_manifest assembly_token=%s "
         "context_epoch_id=%s recovery_attempt=%s estimated_total_tokens=%s "
         "max_context_tokens=%s soft_limit_tokens=%s hard_limit_tokens=%s "
-        "layer1_agent_static=%s layer2_stable_context=%s layer3_history=%s "
-        "layer5_dynamic_tail=%s stable_block_tokens=%s dynamic_block_tokens=%s "
+        "agent_static=%s stable_context=%s history=%s "
+        "dynamic_tail=%s stable_block_tokens=%s dynamic_block_tokens=%s "
         "included_count=%s omitted_count=%s degraded_count=%s offloaded_count=%s",
         agent_id,
         manifest.assembly_token or "-",
@@ -375,10 +375,10 @@ def log_context_manifest(
         manifest.max_context_tokens,
         manifest.soft_limit_tokens,
         manifest.hard_limit_tokens,
-        layers.get("layer1_agent_static", 0),
-        layers.get("layer2_stable_context", 0),
-        layers.get("layer3_history", 0),
-        layers.get("layer5_dynamic_tail", 0),
+        layers.get("agent_static", 0),
+        layers.get("stable_context", 0),
+        layers.get("history", 0),
+        layers.get("dynamic_tail", 0),
         manifest.stable_block_tokens,
         manifest.dynamic_block_tokens,
         manifest.included_count,
@@ -708,12 +708,18 @@ def _resolve_call_runtime_fields(
 ) -> dict[str, Any]:
     turn_ctx = invocation_state.get(PROMPT_CACHE_TURN_CONTEXT_KEY)
     turn_map: Mapping[str, Any] = turn_ctx if isinstance(turn_ctx, Mapping) else {}
-    work = (
+    raw_work = (
         TURN_CONTEXT_PORT.require().current_task_work()
         if TURN_CONTEXT_PORT.is_bound()
         else None
     )
+    work = (
+        raw_work
+        if (raw_work is not None and not getattr(raw_work, "handling_finished", False))
+        else None
+    )
     person_bundle = getattr(work, "person_model", None) if work is not None else None
+    person_profile = getattr(person_bundle, "profile", None) if person_bundle is not None else None
 
     model_cfg = getattr(context.model, "config", None)
     model_cfg_map: Mapping[str, Any] = model_cfg if isinstance(model_cfg, Mapping) else {}
@@ -725,14 +731,14 @@ def _resolve_call_runtime_fields(
         or "openai"
     )
     model_id = str(
-        getattr(person_bundle, "model_id", None)
+        getattr(person_profile, "model_id", None)
         or model_cfg_map.get("model_id")
         or turn_map.get("model_id")
         or getattr(agent, "model_id", None)
         or ""
     )
     litellm_api_mode = normalize_litellm_api_mode(
-        getattr(person_bundle, "litellm_api_mode", None)
+        getattr(person_profile, "api_mode", None)
         or turn_map.get("litellm_api_mode")
         or getattr(agent, "litellm_api_mode", None)
         or LITELLM_API_MODE_CHAT_COMPLETIONS
@@ -758,8 +764,10 @@ def _resolve_call_runtime_fields(
         else is_upkeep_agent_type(named_agent_type)
     )
     is_one_shot = bool(turn_map.get("is_one_shot", False))
-    reasoning_effort = turn_map.get("reasoning_effort") or getattr(
-        agent, "reasoning_effort", None
+    reasoning_effort = (
+        None
+        if person_bundle is not None
+        else (turn_map.get("reasoning_effort") or getattr(agent, "reasoning_effort", None))
     )
     team_id = str(turn_map.get("team_id") or getattr(agent, "team_id", None) or "")
     stable_prompt = str(turn_map.get("stable_prompt") or "")
@@ -973,6 +981,9 @@ def register_prompt_cache_middleware(
         async def _call_stream(
             active_cfg: Optional[CacheConfig],
         ) -> AsyncGenerator[Any, None]:
+            check_summary["cache_ttl"] = (
+                active_cfg.ttl if active_cfg is not None else None
+            )
             scoped_model = clone_model_with_cache_config(base_model, active_cfg)
             scoped_context = context.replace(
                 model=scoped_model,
@@ -1277,12 +1288,15 @@ def summarize_prompt_cache_checks(
         else None
     )
     checks = [item for item in raw_checks if isinstance(item, Mapping)] if isinstance(raw_checks, list) else []
-    ttls = [str(item["cache_ttl"]) for item in checks if item.get("cache_ttl")]
+    latest_ttl: Optional[str] = None
+    if checks:
+        raw_ttl = checks[-1].get("cache_ttl")
+        latest_ttl = str(raw_ttl) if raw_ttl else None
     return {
         "model_calls": len(checks),
         "diverged_at": [str(item.get("diverged_at") or "none") for item in checks],
         "cache_enabled_calls": sum(1 for item in checks if item.get("cache_enabled")),
-        "cache_ttl": ttls[-1] if ttls else None,
+        "cache_ttl": latest_ttl,
         "stable_boundary_applied": any(
             bool(item["stable_boundary_applied"])
             if "stable_boundary_applied" in item
@@ -1295,7 +1309,7 @@ def summarize_prompt_cache_checks(
 __all__ = [
     "ContextManifest",
     "DivergencePoint",
-    "LAYER3_HISTORY_SECTION_NAMES",
+    "HISTORY_SECTION_NAMES",
     "PROMPT_CACHE_CHECKS_STATE_KEY",
     "PROMPT_CACHE_MESSAGE_MEMO_KEY",
     "PROMPT_CACHE_TURN_CONTEXT_KEY",

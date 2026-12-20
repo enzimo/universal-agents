@@ -511,7 +511,7 @@ class ReasoningAwareLiteLLMModel(LiteLLMModel):
                     else:
                         dropped_reasoning = True
                     continue
-                if any(block_type in content for block_type in ["toolResult", "toolUse"]):
+                if any(block_type in content for block_type in ["toolResult", "toolUse", "cachePoint"]):
                     continue
                 if _has_location_source(content):
                     logger.warning(

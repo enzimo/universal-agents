@@ -843,3 +843,82 @@ def test_single_line_minified_scripts_with_exceptions_dates_or_role_keys_offload
     css_payload = json.loads(css_event.result["content"][0]["text"])
     assert css_payload["offloaded_tool_result"] is True
     assert css_payload["filter"] == "css_or_style_blob"
+
+
+def test_ingestion_hygiene_keeps_readable_jsx_and_css_source_whole_below_code_threshold(tmp_path):
+    """Readable JSX components and CSS stylesheets route to semantic code_file rather than eager web noise."""
+    from custom_agents.tool_result_offloader import TaskAwareToolResultOffloader
+
+    offloader = TaskAwareToolResultOffloader(
+        max_tokens_per_call=6250,
+        artifact_root=tmp_path / "artifacts",
+        agent_id="agent-1",
+        team_id="team-1",
+    )
+
+    # 1. ~3.4K-token readable JSX component read via shell stays whole (not eagerly offloaded as html_document)
+    jsx_rows = "\n".join(
+        f'        <div className="metric-card" key="{i}">'
+        f'<span className="label">Metric {i}</span>'
+        f'<span className="value">{{props.metrics[{i}].formattedValue}}</span>'
+        f"</div>"
+        for i in range(95)
+    )
+    jsx_component = (
+        'import React from "react";\n'
+        'import { DashboardHeader } from "./DashboardHeader";\n'
+        "export function OperationsDashboard(props: { metrics: Array<{ formattedValue: string }> }) {\n"
+        "  const summaryCount = props.metrics.length;\n"
+        "  return (\n"
+        '    <section className="dashboard-shell">\n'
+        "      <DashboardHeader count={summaryCount} />\n"
+        '      <div className="metric-grid">\n'
+        f"{jsx_rows}\n"
+        "      </div>\n"
+        "    </section>\n"
+        "  );\n"
+        "}\n"
+    )
+    assert 3000 <= len(jsx_component) // 4 <= 4500
+    jsx_event = _tool_event("shell", jsx_component, tool_use_id="sh_jsx_3k")
+    offloader._after_tool_call(jsx_event)
+    assert jsx_event.result["content"][0]["text"] == jsx_component
+
+    # 2. ~2.5K-token readable multi-line CSS stylesheet read via shell stays whole (not css_or_style_blob)
+    css_rules = "\n\n".join(
+        f".panel-card-{i} {{\n"
+        f"  display: flex;\n"
+        f"  color: #1f2937;\n"
+        f"  margin: {i % 12}px 8px;\n"
+        f"  padding: 12px 16px;\n"
+        f"  font-size: 14px;\n"
+        f"}}\n"
+        f"@media (max-width: 768px) {{\n"
+        f"  .panel-card-{i} {{\n"
+        f"    display: block;\n"
+        f"    padding: 8px;\n"
+        f"  }}\n"
+        f"}}"
+        for i in range(55)
+    )
+    assert 2000 <= len(css_rules) // 4 <= 3500
+    css_event = _tool_event("shell", css_rules, tool_use_id="sh_css_2k")
+    offloader._after_tool_call(css_event)
+    assert css_event.result["content"][0]["text"] == css_rules
+
+    # 3. Oversized readable JSX and CSS (> 6,250 tokens) offload under semantic code_file
+    huge_jsx = jsx_component + "\n" + jsx_rows * 2
+    assert len(huge_jsx) // 4 > 6250
+    huge_jsx_event = _tool_event("shell", huge_jsx, tool_use_id="sh_jsx_huge")
+    offloader._after_tool_call(huge_jsx_event)
+    huge_jsx_payload = json.loads(huge_jsx_event.result["content"][0]["text"])
+    assert huge_jsx_payload["offloaded_tool_result"] is True
+    assert huge_jsx_payload["filter"] == "code_file"
+
+    huge_css = "\n\n".join([css_rules] * 3)
+    assert len(huge_css) // 4 > 6250
+    huge_css_event = _tool_event("shell", huge_css, tool_use_id="sh_css_huge")
+    offloader._after_tool_call(huge_css_event)
+    huge_css_payload = json.loads(huge_css_event.result["content"][0]["text"])
+    assert huge_css_payload["offloaded_tool_result"] is True
+    assert huge_css_payload["filter"] == "code_file"

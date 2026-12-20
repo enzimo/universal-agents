@@ -91,13 +91,13 @@ _OPENAI_ROUTING_PROVIDERS = frozenset(
 )
 
 _TTL_FALLBACK_LOCK = threading.Lock()
-_REJECTED_EXTENDED_TTL_ROUTES: set[tuple[str, str]] = set()
+_REJECTED_TTL_BY_ROUTE: dict[tuple[str, str], set[str]] = {}
 
 _MISSING_SCOPE_KEY_LOCK = threading.Lock()
 _WARNED_MISSING_SCOPE_KEYS: set[str] = set()
 
 _SCOPE_KEY_CACHE_LOCK = threading.Lock()
-_SCOPE_KEY_CACHE: dict[str, bytes] = {}
+_SCOPE_KEY_CACHE: dict[str, Optional[bytes]] = {}
 
 
 @dataclass(frozen=True)
@@ -197,31 +197,58 @@ def _normalized_route_key(provider: str | None, model_id: str | None) -> tuple[s
     return (normalized_provider, str(model_id or "").strip().lower())
 
 
-def is_extended_ttl_rejected(provider: str | None, model_id: str | None) -> bool:
-    """Return whether this process already observed ``ttl='1h'`` rejected for ``(provider, model_id)``."""
+def is_ttl_rejected(provider: str | None, model_id: str | None, ttl: str) -> bool:
+    """Return whether this process already observed ``ttl`` rejected for ``(provider, model_id)``."""
 
     key = _normalized_route_key(provider, model_id)
     if not key[0] or not key[1]:
         return False
     with _TTL_FALLBACK_LOCK:
-        return key in _REJECTED_EXTENDED_TTL_ROUTES
+        return ttl in _REJECTED_TTL_BY_ROUTE.get(key, ())
+
+
+def is_extended_ttl_rejected(provider: str | None, model_id: str | None) -> bool:
+    """Return whether this process already observed ``ttl='1h'`` rejected for ``(provider, model_id)``."""
+
+    return is_ttl_rejected(provider, model_id, "1h")
+
+
+def record_ttl_rejected(provider: str | None, model_id: str | None, rejected_ttl: str) -> None:
+    """Remember that ``(provider, model_id)`` rejected ``rejected_ttl`` in this process."""
+
+    key = _normalized_route_key(provider, model_id)
+    if not key[0] or not key[1] or rejected_ttl not in ("1h", "5m"):
+        return
+    with _TTL_FALLBACK_LOCK:
+        entry = _REJECTED_TTL_BY_ROUTE.setdefault(key, set())
+        entry.add(rejected_ttl)
+        if rejected_ttl == "5m":
+            entry.add("1h")
 
 
 def record_extended_ttl_rejected(provider: str | None, model_id: str | None) -> None:
     """Remember that ``(provider, model_id)`` rejected extended cache TTL in this process."""
 
-    key = _normalized_route_key(provider, model_id)
-    if not key[0] or not key[1]:
-        return
-    with _TTL_FALLBACK_LOCK:
-        _REJECTED_EXTENDED_TTL_ROUTES.add(key)
+    record_ttl_rejected(provider, model_id, "1h")
 
 
 def clear_rejected_extended_ttl_routes() -> None:
-    """Reset remembered extended-TTL rejections (for tests)."""
+    """Reset remembered rejected-TTL routes (for tests)."""
 
     with _TTL_FALLBACK_LOCK:
-        _REJECTED_EXTENDED_TTL_ROUTES.clear()
+        _REJECTED_TTL_BY_ROUTE.clear()
+
+
+def _step_down_rejected_ttl(
+    provider: str | None,
+    model_id: str | None,
+    ttl: Optional[str],
+) -> Optional[str]:
+    if ttl == "1h" and is_ttl_rejected(provider, model_id, "1h"):
+        ttl = "5m"
+    if ttl == "5m" and is_ttl_rejected(provider, model_id, "5m"):
+        return None
+    return ttl
 
 
 def resolve_cache_ttl(
@@ -234,7 +261,7 @@ def resolve_cache_ttl(
     provider: str | None = None,
     model_id: str | None = None,
 ) -> Optional[str]:
-    """Resolve the Claude-style cache TTL (``'5m'`` or ``'1h'``), or ``None`` when disabled."""
+    """Resolve the Claude-style cache TTL (``'5m'`` or ``'1h'``), or ``None`` when omitted/disabled."""
 
     resolved_policy = prompt_caching_policy_from_mapping(policy)
     if not resolved_policy.enabled or is_one_shot:
@@ -245,9 +272,7 @@ def resolve_cache_ttl(
         ttl = "1h"
     else:
         ttl = "5m"
-    if ttl == "1h" and is_extended_ttl_rejected(provider, model_id):
-        return "5m"
-    return ttl
+    return _step_down_rejected_ttl(provider, model_id, ttl)
 
 
 def _litellm_route_takes_cache_points(
@@ -257,6 +282,10 @@ def _litellm_route_takes_cache_points(
     model: Any = None,
 ) -> bool:
     """Return whether a LiteLLM Chat Completions route uses Claude-style cache points."""
+
+    lowered = str(model_id or "").strip().lower()
+    if "deepseek" in lowered or getattr(model, "_reasoning_replay_mode", None) == "deepseek_tool_calls":
+        return False
 
     if model is not None:
         from strands.models.litellm import LiteLLMModel, _may_take_cache_points
@@ -274,7 +303,6 @@ def _litellm_route_takes_cache_points(
                 return False
             return _may_take_cache_points(backend)
 
-    lowered = str(model_id or "").strip().lower()
     if "gemini" in lowered:
         return False
     if "claude" in lowered or lowered.startswith("anthropic/"):
@@ -323,9 +351,7 @@ def build_cache_config(
 
     normalized_provider = normalize_model_provider(provider)
     normalized_api_mode = normalize_litellm_api_mode(litellm_api_mode)
-    effective_ttl = ttl
-    if effective_ttl == "1h" and is_extended_ttl_rejected(normalized_provider, model_id):
-        effective_ttl = "5m"
+    effective_ttl = _step_down_rejected_ttl(normalized_provider, model_id, ttl)
 
     if normalized_provider == "gemini":
         return None
@@ -382,24 +408,22 @@ def clear_missing_scope_key_warnings() -> None:
 
 
 def _load_cached_prompt_cache_scope_key(layout: InstanceLayout | None) -> Optional[bytes]:
-    """Return the instance scope key, caching valid reads per path and re-checking while missing."""
+    """Return the instance scope key, caching both loaded and missing/unreadable states per path."""
 
     if layout is None:
         return None
     cache_key = str(layout.trust_prompt_cache_scope_key_path)
     with _SCOPE_KEY_CACHE_LOCK:
-        cached = _SCOPE_KEY_CACHE.get(cache_key)
-        if cached is not None:
-            return cached
+        if cache_key in _SCOPE_KEY_CACHE:
+            return _SCOPE_KEY_CACHE[cache_key]
     loaded = load_prompt_cache_scope_key(layout)
-    if loaded is not None:
-        with _SCOPE_KEY_CACHE_LOCK:
-            _SCOPE_KEY_CACHE[cache_key] = loaded
+    with _SCOPE_KEY_CACHE_LOCK:
+        _SCOPE_KEY_CACHE[cache_key] = loaded
     return loaded
 
 
 def clear_prompt_cache_scope_key_cache() -> None:
-    """Clear per-process cached scope keys (for tests)."""
+    """Clear per-process cached scope keys and missing-key markers (for tests)."""
 
     with _SCOPE_KEY_CACHE_LOCK:
         _SCOPE_KEY_CACHE.clear()
@@ -596,38 +620,38 @@ async def stream_with_ttl_fallback(
     model_id: str,
     cache_config: Optional[CacheConfig],
 ) -> AsyncGenerator[Any, None]:
-    """Stream events and retry once with stepped-down TTL if the provider rejects TTL before output."""
+    """Stream events, stepping down rejected cache TTLs (``'1h' -> '5m' -> None``) before output."""
 
-    yielded = False
-    try:
-        async for event in call_stream(cache_config):
-            yielded = True
-            yield event
-        return
-    except Exception as exc:
-        fallback = (
-            fallback_cache_config_for_rejected_ttl(cache_config)
-            if not yielded and is_cache_ttl_rejection_error(exc)
-            else None
-        )
-        if fallback is None:
-            raise
-        rejected_ttl = cache_config.ttl if cache_config is not None else None
-        if rejected_ttl == "1h":
-            record_extended_ttl_rejected(provider, model_id)
-        logger.warning(
-            "Provider rejected prompt cache TTL; retrying once with fallback TTL. "
-            "event=prompt_cache_ttl_rejected provider=%s model_id=%s "
-            "rejected_ttl=%s fallback_ttl=%s error_type=%s",
-            provider,
-            model_id,
-            rejected_ttl,
-            fallback.ttl,
-            type(exc).__name__,
-        )
-
-    async for event in call_stream(fallback):
-        yield event
+    active_config = cache_config
+    while True:
+        yielded = False
+        try:
+            async for event in call_stream(active_config):
+                yielded = True
+                yield event
+            return
+        except Exception as exc:
+            fallback = (
+                fallback_cache_config_for_rejected_ttl(active_config)
+                if not yielded and is_cache_ttl_rejection_error(exc)
+                else None
+            )
+            if fallback is None:
+                raise
+            rejected_ttl = active_config.ttl if active_config is not None else None
+            if rejected_ttl in ("1h", "5m"):
+                record_ttl_rejected(provider, model_id, rejected_ttl)
+            logger.warning(
+                "Provider rejected prompt cache TTL; retrying with fallback TTL. "
+                "event=prompt_cache_ttl_rejected provider=%s model_id=%s "
+                "rejected_ttl=%s fallback_ttl=%s error_type=%s",
+                provider,
+                model_id,
+                rejected_ttl,
+                fallback.ttl,
+                type(exc).__name__,
+            )
+            active_config = fallback
 
 
 __all__ = [
@@ -646,9 +670,11 @@ __all__ = [
     "fallback_cache_config_for_rejected_ttl",
     "is_cache_ttl_rejection_error",
     "is_extended_ttl_rejected",
+    "is_ttl_rejected",
     "is_upkeep_agent_type",
     "prompt_caching_policy_from_mapping",
     "record_extended_ttl_rejected",
+    "record_ttl_rejected",
     "resolve_cache_ttl",
     "resolve_upkeep_reasoning_effort",
     "stream_with_ttl_fallback",

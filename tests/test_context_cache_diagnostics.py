@@ -4,6 +4,7 @@ import asyncio
 import copy
 import json
 import logging
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -142,10 +143,10 @@ def test_context_manifest_built_out_of_band_and_logged_without_private_content(t
     assert manifest.included_count == len(assembly.sections)
     assert manifest.degraded_count == 0
     assert manifest.offloaded_count == 0
-    assert manifest.layer_tokens["layer1_agent_static"] > 0
-    assert manifest.layer_tokens["layer2_stable_context"] > 0
-    assert manifest.layer_tokens["layer3_history"] > 0
-    assert manifest.layer_tokens["layer5_dynamic_tail"] > 0
+    assert manifest.layer_tokens["agent_static"] > 0
+    assert manifest.layer_tokens["stable_context"] > 0
+    assert manifest.layer_tokens["history"] > 0
+    assert manifest.layer_tokens["dynamic_tail"] > 0
     assert manifest.stable_block_tokens > 0
     assert manifest.dynamic_block_tokens > 0
 
@@ -153,7 +154,7 @@ def test_context_manifest_built_out_of_band_and_logged_without_private_content(t
     for prompt_text in (assembly.prompt, assembly.stable_prompt, assembly.dynamic_prompt):
         assert "context_manifest" not in prompt_text
         assert manifest.assembly_token not in prompt_text
-        assert "layer2_stable_context" not in prompt_text
+        assert "stable_context" not in prompt_text
 
     # Lifecycle recorder plugin captures manifest summary counts cleanly.
     recorded = [json.loads(line) for line in recorder_path.read_text(encoding="utf-8").splitlines()]
@@ -758,10 +759,10 @@ def test_build_context_manifest_and_log_with_degraded_sections(caplog):
         offloaded_count=1,
     )
     assert manifest.layer_tokens == {
-        "layer1_agent_static": 100,
-        "layer2_stable_context": 200,
-        "layer3_history": 300,
-        "layer5_dynamic_tail": 150,
+        "agent_static": 100,
+        "stable_context": 200,
+        "history": 300,
+        "dynamic_tail": 150,
     }
     assert manifest.degraded_count == 1
     assert manifest.degraded_sections == ("team_view_context",)
@@ -1086,3 +1087,460 @@ def test_middleware_preserves_higher_incoming_dynamic_trailing_blocks():
     checks = invocation_state["request_state"][PROMPT_CACHE_CHECKS_STATE_KEY]
     assert [c["dynamic_trailing_blocks"] for c in checks] == [2, 2]
     assert [c["stable_boundary_applied"] for c in checks] == [True, False]
+
+
+def test_middleware_updates_check_summary_ttl_on_first_call_fallback_and_summarizes_latest():
+    """First-call 1h->5m and 5m->None fallbacks update check_summary['cache_ttl'] and summary uses latest check."""
+    clear_rejected_extended_ttl_routes()
+
+    class Fake400(Exception):
+        status_code = 400
+
+    class _FallbackModel(_CapturingMultiToolModel):
+        def __init__(self, *, reject_ttls: set[str]) -> None:
+            super().__init__(model_id="claude-sonnet-4-5-20250929", emit_tool_call=False)
+            self._reject_ttls = reject_ttls
+
+        async def stream(
+            self,
+            messages,
+            tool_specs=None,
+            system_prompt=None,
+            *,
+            tool_choice=None,
+            system_prompt_content=None,
+            invocation_state=None,
+            dynamic_trailing_blocks: int = 0,
+            **kwargs,
+        ):
+            cache_cfg = self.config.get("cache_config")
+            ttl = cache_cfg.ttl if cache_cfg is not None else None
+            self.observed_calls.append({"cache_ttl": ttl})
+            if ttl in self._reject_ttls:
+                raise Fake400(f"ValidationException: cache_control.ttl '{ttl}' unsupported")
+            yield {"messageStart": {"role": "assistant"}}
+            yield {"contentBlockDelta": {"delta": {"text": "Done."}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "end_turn"}}
+            yield {"metadata": {"usage": {"inputTokens": 100, "outputTokens": 10, "totalTokens": 110}, "metrics": {"latencyMs": 3}}}
+
+    host = SimpleNamespace(
+        id="lead-fallback",
+        team_id="team-alpha",
+        named_agent_type="TeamLead",
+        is_team_lead=True,
+        model_provider="anthropic",
+        model_id="claude-sonnet-4-5-20250929",
+        litellm_api_mode="chat_completions",
+        reasoning_effort=None,
+        prompt_caching={"enabled": True, "strategy": "auto", "ttl": "auto", "upkeep_reasoning_effort": "low"},
+    )
+
+    # 1. First-call 1h -> 5m fallback records cache_ttl='5m' (not rejected '1h').
+    model_1h = _FallbackModel(reject_ttls={"1h"})
+    agent_1h = Agent(model=model_1h, tools=[], system_prompt="sys", sort_tools=True, callback_handler=None)
+    register_prompt_cache_middleware(agent_1h, agent=host, scope_secret=b"4" * 32)
+    inv_state_1h: dict[str, Any] = {
+        PROMPT_CACHE_TURN_CONTEXT_KEY: {
+            "provider": "anthropic",
+            "model_id": "claude-sonnet-4-5-20250929",
+            "is_team_lead": True,
+        },
+        "request_state": {},
+    }
+    agent_1h("Hello", invocation_state=inv_state_1h)
+    assert [c["cache_ttl"] for c in model_1h.observed_calls] == ["1h", "5m"]
+    summary_1h = summarize_prompt_cache_checks(inv_state_1h)
+    assert summary_1h["cache_ttl"] == "5m"
+
+    # 2. 5m -> None fallback records cache_ttl=None and summarize_prompt_cache_checks reports latest (None).
+    model_5m = _FallbackModel(reject_ttls={"1h", "5m"})
+    agent_5m = Agent(model=model_5m, tools=[], system_prompt="sys", sort_tools=True, callback_handler=None)
+    register_prompt_cache_middleware(agent_5m, agent=host, scope_secret=b"4" * 32)
+    inv_state_5m: dict[str, Any] = {
+        PROMPT_CACHE_TURN_CONTEXT_KEY: {
+            "provider": "anthropic",
+            "model_id": "claude-sonnet-4-5-20250929",
+            "is_team_lead": True,
+        },
+        "request_state": {},
+    }
+    agent_5m("Hello again", invocation_state=inv_state_5m)
+    assert [c["cache_ttl"] for c in model_5m.observed_calls] == ["5m", None]
+    assert summarize_prompt_cache_checks(inv_state_5m)["cache_ttl"] is None
+
+    # 3. Direct check: summarize_prompt_cache_checks returns latest check's cache_ttl even when earlier checks had a TTL.
+    mixed = summarize_prompt_cache_checks(
+        {
+            "request_state": {
+                PROMPT_CACHE_CHECKS_STATE_KEY: [
+                    {"diverged_at": "none", "cache_enabled": True, "cache_ttl": "5m"},
+                    {"diverged_at": "none", "cache_enabled": True, "cache_ttl": None},
+                ]
+            }
+        }
+    )
+    assert mixed["cache_ttl"] is None
+
+
+def test_resolve_call_runtime_fields_reads_person_model_profile_and_guards_handling_finished():
+    """Personal model resolves model_id/api_mode from bundle.profile, clears team reasoning_effort, and ignores finished work."""
+    from custom_agents._ports import TURN_CONTEXT_PORT
+    from custom_agents.context_cache_diagnostics import _resolve_call_runtime_fields
+    from custom_agents.person_model_runtime import PersonModelBundle
+    from custom_messages.contracts.person_settings_v1 import PersonModelProfileV1
+    from custom_messages.endpoints import EndpointKind
+
+    profile = PersonModelProfileV1(
+        kind=EndpointKind.OPENAI_COMPATIBLE,
+        base_url="https://personal-proxy.example.invalid/v1",
+        model_id="openai/gpt-5.4-personal",
+        api_mode="responses",
+        context_window_tokens=128000,
+        tested_at_utc="2026-12-19T00:00:00Z",
+    )
+    bundle = PersonModelBundle(
+        person_id="usr_personal_1",
+        profile=profile,
+        provider="litellm",
+        model=object(),
+        context_window_tokens=128000,
+    )
+    work_box: dict[str, Any] = {
+        "work": SimpleNamespace(
+            task_id="task_personal_1",
+            request_task_id="task_personal_1",
+            person_model=bundle,
+            handling_finished=False,
+        )
+    }
+
+    class _StubTurnContextPort:
+        def current_task_work(self):
+            return work_box["work"]
+
+    host = SimpleNamespace(
+        id="lead-person",
+        team_id="team-alpha",
+        named_agent_type="TeamLead",
+        is_team_lead=True,
+        model_provider="litellm",
+        model_id="anthropic/claude-sonnet-4-5",
+        litellm_api_mode="chat_completions",
+        reasoning_effort="high",
+        prompt_caching={"enabled": True, "strategy": "auto", "ttl": "auto", "upkeep_reasoning_effort": "low"},
+    )
+    ctx = SimpleNamespace(model=SimpleNamespace(config={"model_id": "anthropic/claude-sonnet-4-5"}))
+    inv_state = {
+        PROMPT_CACHE_TURN_CONTEXT_KEY: {
+            "provider": "litellm",
+            "model_id": "anthropic/claude-sonnet-4-5",
+            "litellm_api_mode": "chat_completions",
+            "reasoning_effort": "high",
+            "verified_person_id": "usr_team_fallback",
+        }
+    }
+
+    with TURN_CONTEXT_PORT.override(_StubTurnContextPort()):
+        active = _resolve_call_runtime_fields(host, ctx, inv_state)
+        assert active["provider"] == "litellm"
+        assert active["model_id"] == "openai/gpt-5.4-personal"
+        assert active["litellm_api_mode"] == "responses"
+        assert active["verified_person_id"] == "usr_personal_1"
+        assert active["reasoning_effort"] is None
+
+        # Once handling_finished is True, stale work record is ignored and team fields apply.
+        work_box["work"] = SimpleNamespace(
+            task_id="task_personal_1",
+            request_task_id="task_personal_1",
+            person_model=bundle,
+            handling_finished=True,
+        )
+        finished = _resolve_call_runtime_fields(host, ctx, inv_state)
+        assert finished["model_id"] == "anthropic/claude-sonnet-4-5"
+        assert finished["litellm_api_mode"] == "chat_completions"
+        assert finished["reasoning_effort"] == "high"
+        assert finished["verified_person_id"] == "usr_team_fallback"
+
+
+def test_build_strands_parts_and_turn_executor_end_to_end_prompt_cache_and_retry_isolation(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+):
+    """Real strands.Agent via build_strands_parts + LLMTurnExecutor._invoke_model shares request_state through invoke_with_tool_stop without leaking across retries."""
+    from custom_agents.agent_runtime_state import (
+        AgentProtocol1Collaborators,
+        AgentStrandsRuntimeState,
+        AgentTurnExecutionState,
+    )
+    from custom_agents.sdk.strands.turn import _TurnState
+    from custom_agents.strands_agent_builder import build_strands_parts
+    from custom_agents.telemetry_capture import TelemetryCaptureSettings
+    from custom_tools.tool_stop import ToolStop
+    from storage.config import resolve_storage_settings
+    from tests.llm_turn_fixtures import turn_executor_for
+    from ua_kernel.instance_layout import InstanceLayout
+    from ua_kernel.prompt_cache_scope_key import ensure_prompt_cache_scope_key
+    from ua_kernel.telemetry_context import TelemetryContext
+
+    clear_rejected_extended_ttl_routes()
+    layout = InstanceLayout.at(tmp_path / "e2e-cache-inst")
+    layout.tool_results_dir.mkdir(parents=True, exist_ok=True)
+    ensure_prompt_cache_scope_key(layout)
+
+    @tool
+    def fetch_page() -> str:
+        """Return a large HTML page so ingestion hygiene offloads it."""
+        return (
+            "<!DOCTYPE html><html><head><title>Report</title></head><body>"
+            + ("<div>metric row payload text</div>" * 220)
+            + "</body></html>"
+        )
+
+    class _E2EModel(_CapturingMultiToolModel):
+        def __init__(self) -> None:
+            super().__init__(model_id="claude-sonnet-4-5-20250929", emit_tool_call=True)
+            # Mutable dict survives shallow copy inside clone_model_with_cache_config.
+            self._state = {"fail_once": False, "attempt_calls": 0}
+
+        async def stream(
+            self,
+            messages,
+            tool_specs=None,
+            system_prompt=None,
+            *,
+            tool_choice=None,
+            system_prompt_content=None,
+            invocation_state=None,
+            dynamic_trailing_blocks: int = 0,
+            **kwargs,
+        ):
+            del tool_choice, system_prompt_content, invocation_state, kwargs
+            self._state["attempt_calls"] += 1
+            call_num = self._state["attempt_calls"]
+            self.observed_calls.append(
+                {
+                    "cache_config": self.config.get("cache_config"),
+                    "dynamic_trailing_blocks": dynamic_trailing_blocks,
+                    "message_count": len(messages),
+                }
+            )
+            if self._state["fail_once"]:
+                self._state["fail_once"] = False
+                raise RuntimeError("transient provider disconnect")
+            yield {"messageStart": {"role": "assistant"}}
+            if call_num == 1:
+                yield {"contentBlockStart": {"start": {"toolUse": {"name": "fetch_page", "toolUseId": "fetch_1"}}}}
+                yield {"contentBlockDelta": {"delta": {"toolUse": {"input": "{}"}}}}
+                yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "tool_use"}}
+                yield {"metadata": {"usage": {"inputTokens": 300, "outputTokens": 25, "totalTokens": 325}, "metrics": {"latencyMs": 5}}}
+                return
+            yield {"contentBlockDelta": {"delta": {"text": "Finished summary."}}}
+            yield {"contentBlockStop": {}}
+            yield {"messageStop": {"stopReason": "end_turn"}}
+            yield {
+                "metadata": {
+                    "usage": {
+                        "inputTokens": 80,
+                        "outputTokens": 20,
+                        "totalTokens": 400,
+                        "cacheReadInputTokens": 300,
+                    },
+                    "metrics": {"latencyMs": 4},
+                }
+            }
+
+    base_model = _E2EModel()
+    emitted_telemetry: list[dict[str, Any]] = []
+    engine = DefaultContextEngine(
+        agent_id="lead-e2e",
+        logger=logging.getLogger("test.e2e.context"),
+        task_manager=_DummyTaskManager(),
+        conversation_store=SimpleNamespace(
+            get_latest_context_epoch=lambda _cid: {"context_epoch_id": "epoch-e2e"}
+        ),
+        conversation_compactor=None,
+        system_prompt="Lead system prompt.",
+        model=_ApproxCountingModel(),
+        context_window_tokens=128000,
+        reserved_output_tokens=2000,
+        workspace_dir=str(layout.workspaces_dir),
+        instance_root=str(layout.root),
+        is_team_lead=True,
+        adapters=ContextEngineAdapters(
+            build_request_time_context=lambda _m: "Request Time Context:\n- 2026-12-19T12:00:00Z",
+            build_request_conversation_context=lambda _m, _t: "",
+            build_team_routing_prompt_context=lambda: "Route specialist tasks clearly.",
+            verified_person_of=lambda _m: "usr_alice",
+            build_person_role_context=lambda _m: "Person you work for: Alice.",
+        ),
+    )
+    tm = SimpleNamespace(
+        set_owner_identity=lambda *args: None,
+        add_task_terminal_callback=lambda cb: None,
+        add_task_release_callback=lambda cb: None,
+        storage_settings=resolve_storage_settings(
+            None, sqlite_fallback_path=str(layout.root / "tasks.db")
+        ),
+        get_task_info=lambda tid: SimpleNamespace(
+            task_id=tid,
+            meta=SimpleNamespace(conversation_id="conv-e2e"),
+        ),
+        get_task_attachments=lambda _tid: [],
+    )
+    host = SimpleNamespace(
+        id="lead-e2e",
+        name="Lead E2E",
+        team_id="team-e2e",
+        named_agent_type="TeamLead",
+        is_team_lead=True,
+        model_provider="anthropic",
+        model_id="claude-sonnet-4-5-20250929",
+        litellm_api_mode="chat_completions",
+        reasoning_effort=None,
+        prompt_caching={
+            "enabled": True,
+            "strategy": "auto",
+            "ttl": "auto",
+            "upkeep_reasoning_effort": "low",
+        },
+        authorization_config={"enabled": False},
+        model_fields_set=set(),
+        protocol1=AgentProtocol1Collaborators(worker_launch=None),
+        task_manager=tm,
+        turn_execution=AgentTurnExecutionState(),
+        strands_runtime=AgentStrandsRuntimeState(
+            context_engine=engine,
+            context_debug_dump_plugin=None,
+            strands_model=base_model,
+            strands_generation=1,
+            strands_parts=None,
+            strands_agent=None,
+        ),
+        logger=logging.getLogger("test.e2e.agent"),
+        system_prompt="Lead system prompt.",
+        structured_output_failure_threshold=2,
+        max_tool_calls_per_task=10,
+        max_tool_result_tokens_per_call=6250,
+        tools=[fetch_page],
+        plugins=[],
+        instance_root=str(layout.root),
+        workspace_dir=str(layout.workspaces_dir),
+        instance_config_path=str(layout.root / "instance_config.yaml"),
+        agent_definition_path=None,
+        refresh_skills_plugins=lambda: None,
+        configure_model=lambda: base_model,
+        reset_llm_conversation=lambda: None,
+        wait_for_steering_hold_before_commit=lambda *_a, **_kw: "proceed",
+        emit_telemetry_turn=emitted_telemetry.append,
+        _telemetry_capture_settings=TelemetryCaptureSettings(),
+        otel_enabled=False,
+        otel_enable_traces=False,
+    )
+
+    parts = build_strands_parts(host, agent_class=Agent, loaded=None)
+    host.strands_runtime.strands_parts = parts
+    host.strands_runtime.strands_agent = parts.agent
+
+    req = _sample_request(problem_statement="Fetch the page and summarize.")
+    assembly = engine.assemble(req)
+    import dataclasses
+
+    executor = turn_executor_for(host)
+    executor.effects = dataclasses.replace(
+        executor.effects,
+        wait_for_steering_hold_before_commit=_async_return("proceed"),
+        consume_pending_proactive_guidance_message=_async_return(None),
+    )
+
+    turn = _TurnState(
+        msg_content=req.incoming_content,
+        msg_header=req.incoming_header,
+        msg_meta=req.incoming_meta,
+        telemetry_context=TelemetryContext(
+            visibility_scope="private_owned",
+            owner_canonical_user_id="usr_alice",
+            team_id="team-e2e",
+            conversation_id="conv-e2e",
+            top_level_task_id=req.execution_task_id,
+            task_id=req.execution_task_id,
+            parent_task_id=None,
+            objective_id=None,
+            schedule_id=None,
+            agent_id="lead-e2e",
+            agent_name="Lead E2E",
+            named_agent_type="TeamLead",
+        ),
+        telemetry_turn_id="turn_e2e_1",
+        tool_stop=ToolStop(agent_id="lead-e2e", task_id=req.execution_task_id),
+    )
+    turn.prompt_content = req.incoming_content
+    turn.prompt_meta = req.incoming_meta
+    turn.active_task_id = req.execution_task_id
+    turn.context_request = req
+    turn.assembly = assembly
+    turn.full_prompt = assembly.prompt
+    turn.invoke_kwargs = {"invocation_state": {}}
+    turn.callback_handler = lambda **_kw: None
+    turn.span_attributes = {}
+
+    with caplog.at_level(logging.INFO):
+        asyncio.run(executor._invoke_model(turn))
+        engine.post_invocation(
+            req,
+            assembly,
+            invocation_state=turn.invoke_kwargs["invocation_state"],
+        )
+
+    assert len(base_model.observed_calls) == 2
+    assert base_model.observed_calls[0]["cache_config"] == CacheConfig(strategy="auto", ttl="1h")
+    assert base_model.observed_calls[0]["dynamic_trailing_blocks"] == 1
+    assert base_model.observed_calls[1]["dynamic_trailing_blocks"] == 0
+
+    # Shared request_state survived invoke_with_tool_stop into telemetry and Context Manifest.
+    assert len(emitted_telemetry) == 1
+    meta = emitted_telemetry[0]["metadata"]
+    assert meta["prompt_cache"]["checks"]["model_calls"] == 2
+    assert meta["prompt_cache"]["checks"]["cache_ttl"] == "1h"
+    assert meta["prompt_cache"]["checks"]["stable_boundary_applied"] is True
+    assert meta["context_manifest"]["offloaded_count"] == 1
+    assert assembly.manifest is not None
+    assert assembly.manifest.offloaded_count == 1
+    assert any(
+        "event=prompt_cache_turn_telemetry" in rec.getMessage()
+        and "model_calls=2" in rec.getMessage()
+        and "offloaded_count=1" in rec.getMessage()
+        for rec in caplog.records
+    )
+    assert any(
+        "event=context_manifest" in rec.getMessage()
+        and "offloaded_count=1" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    # Inline retry isolation: a failed attempt's checks must not leak into the retry's request_state.
+    parts_retry = build_strands_parts(host, agent_class=Agent, loaded=None)
+    host.strands_runtime.strands_agent = parts_retry.agent
+    base_model._state["fail_once"] = True
+    base_model._state["attempt_calls"] = 1  # single end-turn response on retry
+
+    async def _recover_once(turn_arg: Any, _exc: Exception) -> None:
+        turn_arg.strands_invocation_attempt += 1
+
+    executor._recover_invocation = _recover_once  # type: ignore[method-assign]
+    emitted_telemetry.clear()
+    asyncio.run(executor._invoke_model(turn))
+    assert len(emitted_telemetry) == 2
+    assert emitted_telemetry[0]["outcome"] == "failed"
+    assert emitted_telemetry[0]["metadata"]["prompt_cache"]["checks"]["model_calls"] == 1
+    assert emitted_telemetry[1]["outcome"] == "completed"
+    assert emitted_telemetry[1]["metadata"]["prompt_cache"]["checks"]["model_calls"] == 1
+    assert len(turn.invoke_kwargs["invocation_state"]["request_state"][PROMPT_CACHE_CHECKS_STATE_KEY]) == 1
+
+
+def _async_return(value: Any):
+    async def _fn(*_args: Any, **_kwargs: Any) -> Any:
+        return value
+
+    return _fn

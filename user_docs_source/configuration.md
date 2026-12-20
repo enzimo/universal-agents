@@ -1582,12 +1582,21 @@ can also be overridden per agent type under
   and Bedrock, a 1-hour cache write costs more per write than a 5-minute write
   when interactive turns are spaced more than an hour apart; set `ttl: "5m"`
   or `enabled: false` if that does not fit your usage. If a route rejects
-  `ttl: "1h"`, the runtime falls back to `"5m"` for that model in the current
-  process and logs `event=prompt_cache_ttl_rejected`.
+  `ttl: "1h"`, the runtime falls back to `"5m"` (and omits `ttl` if `"5m"` is
+  also rejected) for that model in the current process and logs
+  `event=prompt_cache_ttl_rejected`.
 - `llm.prompt_caching.upkeep_reasoning_effort` (default `"low"`): caps
   reasoning effort on background maintenance calls (conversation compaction,
   turn summaries, and `MemReviewAgent` runs) to `"low"` or `"medium"`, or set
   `"off"` for no cap.
+
+For providers that accept `prompt_cache_key` (OpenAI, xAI, and compatible
+LiteLLM routes), the key is derived using an instance-local HMAC secret stored
+in `trust/prompt-cache-scope.key.json` (mode `0600`) so raw person IDs are never
+sent to the model provider. Repeated requests from the same person and agent
+type intentionally share the same pseudonymous routing key so provider caches
+stay warm; set `llm.prompt_caching.enabled: false` if you do not want a provider
+to link turns by a pseudonymous cache key.
 
 ## Access workflows
 

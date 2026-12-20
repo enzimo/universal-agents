@@ -295,3 +295,63 @@ def test_prune_context_dumps_preserves_fresh_empty_task_dir_and_continues_past_u
     assert not (dumps_root / "task_valid").exists()
     assert result.dumps_removed == 1
     assert result.failures >= 1
+
+
+def test_context_debug_dump_plugin_post_invocation_through_default_context_engine_accepts_invocation_state(
+    tmp_path: Path,
+) -> None:
+    """DefaultContextEngine.post_invocation forwards invocation_state to ContextDebugDumpPlugin without TypeError."""
+    import logging
+
+    from custom_agents.context_debug_dump import ContextDebugDumpPlugin
+    from custom_agents.context_engine import DefaultContextEngine
+    from custom_agents.context_engine.default import ContextEngineAdapters
+
+    plugin = ContextDebugDumpPlugin(
+        config={"enabled": True, "mode": "always"},
+        output_dir=_dump_dir(tmp_path),
+        agent_metadata_provider=lambda: {
+            "agent_id": "agent_debug",
+            "system_prompt": "System prompt",
+        },
+        strands_messages_provider=lambda: [],
+    )
+    engine = DefaultContextEngine(
+        agent_id="agent_debug",
+        logger=logging.getLogger("test_context_debug_dump_plugin"),
+        task_manager=None,
+        conversation_store=None,
+        conversation_compactor=None,
+        system_prompt="System prompt",
+        context_window_tokens=4000,
+        adapters=ContextEngineAdapters(
+            build_request_time_context=lambda _m: "",
+            build_request_conversation_context=lambda _m, _t: "",
+            build_team_routing_prompt_context=lambda: "",
+            verified_person_of=lambda _m: None,
+        ),
+        plugins=[plugin],
+    )
+    request = _request()
+    assembly = _assembly()
+
+    # Pre-invocation records dump dir; post_invocation via DefaultContextEngine forwards invocation_state.
+    plugin.assemble(request, assembly)
+    engine.post_invocation(
+        request,
+        assembly,
+        result={"answer": "ok"},
+        parsed_content=Task(
+            task_id="task_debug_1",
+            task_type=MessageMetaType.RESPONSE,
+            answer="ok",
+        ),
+        invocation_state={"request_state": {"tool_result_budget_events": []}},
+    )
+
+    dumps_root = _dump_dir(tmp_path)
+    post_metadata_files = list(dumps_root.rglob("post_metadata.json"))
+    assert len(post_metadata_files) == 1
+    result_files = list(dumps_root.rglob("result.json"))
+    assert len(result_files) == 1
+    assert json.loads(result_files[0].read_text(encoding="utf-8")) == {"answer": "ok"}

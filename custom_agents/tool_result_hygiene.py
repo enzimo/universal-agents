@@ -94,6 +94,34 @@ EAGER_HYGIENE_EXEMPT_TOOLS: frozenset[str] = frozenset(
     }
 )
 
+_HTML_DOCUMENT_MARKERS: tuple[str, ...] = (
+    "<!doctype html",
+    "<html",
+    "<head>",
+    "<head ",
+    "<body>",
+    "<body ",
+)
+
+_XML_DOCUMENT_MARKERS: tuple[str, ...] = (
+    "<?xml",
+    "<rss>",
+    "<rss ",
+    "<feed>",
+    "<feed ",
+    "<urlset",
+    "<sitemapindex",
+)
+
+_CSS_PROPERTY_MARKERS: tuple[str, ...] = (
+    "@media",
+    "font-",
+    "display:",
+    "color:",
+    "margin:",
+    "padding:",
+)
+
 _JS_BUNDLE_MARKERS: tuple[str, ...] = (
     "<script>",
     "<script ",
@@ -273,7 +301,20 @@ def classify_tool_result_text(
         return json_decision  # type: ignore[return-value]
 
     metrics = _measure_text_metrics(normalized)
-    noise_first = metrics.markup_ratio >= 0.30 or (
+    is_minified_or_compact = (
+        metrics.long_line_ratio > 0.30 or metrics.space_ratio < 0.08
+    )
+    has_document_markup = any(
+        marker in lower for marker in _HTML_DOCUMENT_MARKERS
+    ) or any(marker in lower for marker in _XML_DOCUMENT_MARKERS)
+    noise_first = (
+        metrics.markup_ratio >= 0.30
+        and (
+            has_document_markup
+            or is_minified_or_compact
+            or not _looks_like_code_module(normalized)
+        )
+    ) or (
         metrics.long_line_ratio > 0.30
         and _has_strong_bundle_or_binary_marker(normalized, lower)
     )
@@ -511,16 +552,20 @@ def _bounded_preview_budgets(
 
 
 def _match_html_document(
-    _normalized: str, lower: str, metrics: _TextMetrics
+    normalized: str, lower: str, metrics: _TextMetrics
 ) -> Optional[str]:
     if metrics.markup_ratio < 0.30:
         return None
-    if any(
-        marker in lower
-        for marker in ("<!doctype html", "<html", "<head>", "<head ", "<body>", "<body ")
-    ):
+    if any(marker in lower for marker in _HTML_DOCUMENT_MARKERS):
         return "HTML document markup detected"
-    if _count_matches(lower, ("<div", "<span", "<script", "<style", "<meta", "<link")) >= 8:
+    if (
+        not _looks_like_code_module(normalized)
+        and (metrics.long_line_ratio > 0.30 or metrics.space_ratio < 0.08)
+        and _count_matches(
+            lower, ("<div", "<span", "<script", "<style", "<meta", "<link")
+        )
+        >= 8
+    ):
         return "high HTML tag density detected"
     return None
 
@@ -546,13 +591,17 @@ def _match_javascript_or_bundle(
 def _match_css_or_style_blob(
     _normalized: str, lower: str, metrics: _TextMetrics
 ) -> Optional[str]:
-    prop_count = _count_matches(
-        lower, ("@media", "font-", "display:", "color:", "margin:", "padding:")
+    prop_count = _count_matches(lower, _CSS_PROPERTY_MARKERS)
+    is_minified_or_compact = (
+        metrics.long_line_ratio > 0.30 or metrics.space_ratio < 0.08
     )
-    if prop_count >= 10:
-        return "CSS/style payload detected"
     if ("<style>" in lower or "<style " in lower) and (
-        prop_count >= 4 or metrics.long_line_ratio > 0.30
+        prop_count >= 4 or is_minified_or_compact
+    ):
+        return "CSS/style payload detected"
+    if prop_count >= 10 and (
+        is_minified_or_compact
+        or any(marker in lower for marker in _HTML_DOCUMENT_MARKERS)
     ):
         return "CSS/style payload detected"
     return None
@@ -585,10 +634,7 @@ def _match_xml_or_svg(
 ) -> Optional[str]:
     if metrics.markup_ratio < 0.30:
         return None
-    if any(
-        marker in lower
-        for marker in ("<?xml", "<rss>", "<rss ", "<feed>", "<feed ", "<urlset", "<sitemapindex")
-    ):
+    if any(marker in lower for marker in _XML_DOCUMENT_MARKERS):
         return "XML/SVG/feed/sitemap payload detected"
     if ("<svg>" in lower or "<svg " in lower) and not _looks_like_code_module(normalized):
         return "XML/SVG/feed/sitemap payload detected"
@@ -643,17 +689,38 @@ def _match_agent_transcript(
 
 
 def _match_code_file(
-    normalized: str, _lower: str, metrics: _TextMetrics
+    normalized: str, lower: str, metrics: _TextMetrics
 ) -> Optional[str]:
-    if (
-        metrics.markup_ratio >= 0.30
-        or metrics.long_line_ratio > 0.30
-        or metrics.space_ratio < 0.08
-    ):
+    if metrics.long_line_ratio > 0.30 or metrics.space_ratio < 0.08:
         return None
-    if _count_matches(
-        normalized, ("import ", "def ", "class ", "function ", "const ", "let ", "export ")
-    ) >= 20:
+    if any(marker in lower for marker in _HTML_DOCUMENT_MARKERS):
+        return None
+    if (
+        metrics.markup_ratio < 0.30
+        and _count_matches(
+            normalized, ("import ", "def ", "class ", "function ", "const ", "let ", "export ")
+        )
+        >= 20
+    ):
+        return "large source-code payload detected"
+    # Readable JSX/TSX components combine module statements with high tag density.
+    if _looks_like_code_module(normalized) and (
+        metrics.markup_ratio >= 0.15
+        or _count_matches(
+            normalized, ("import ", "export ", "function ", "const ", "return (")
+        )
+        >= 6
+    ):
+        return "large source-code payload detected"
+    # Readable multi-line CSS source files belong to the semantic source threshold,
+    # while minified blobs and inline <style> tags stay under css_or_style_blob.
+    if (
+        metrics.markup_ratio < 0.30
+        and "<style" not in lower
+        and normalized.count("{") >= 5
+        and normalized.count("}") >= 5
+        and _count_matches(lower, _CSS_PROPERTY_MARKERS) >= 10
+    ):
         return "large source-code payload detected"
     return None
 

@@ -992,6 +992,102 @@ def test_default_context_engine_orders_by_volatility_and_splits_stable_dynamic_b
     assert "Related Topic Thread Hints" not in unverified_turn.prompt
 
 
+def test_default_context_engine_places_conversation_attachments_in_trailing_dynamic_slot(
+    tmp_path: Path,
+) -> None:
+    """conversation_attachments lands after team_view_context and before task_runtime_timing in dynamic_prompt only."""
+    from custom_agents._ports import CONVERSATION_ATTACHMENTS_PORT
+    from custom_agents.context_engine.default import DefaultContextEngine
+
+    attachment_text = {"value": "Files from earlier in this conversation:\n- att_1 quarterly_report.pdf"}
+
+    class _AttachmentsTaskManager(_TaskManager):
+        def get_task_info(self, task_id):
+            return SimpleNamespace(task_id=task_id, conversation_id="conversation_context_1")
+
+    class _StubAttachmentsPort:
+        def task_attachments_inventory(
+            self,
+            _task_manager,
+            _task_info,
+            _conversation_store,
+            *,
+            is_team_lead: bool,
+            exclude_ids: list[str],
+        ) -> str:
+            assert is_team_lead is True
+            assert exclude_ids == []
+            return attachment_text["value"]
+
+    layout = _soul_layout(tmp_path)
+    engine = DefaultContextEngine(
+        agent_id="agent_1",
+        logger=logging.getLogger("test.attachments_slot"),
+        task_manager=_AttachmentsTaskManager(runtime_timing="Task Runtime Timing:\n- started 10:00"),
+        conversation_store=_ConversationStore(),
+        conversation_compactor=_ConversationCompactor(),
+        system_prompt="System prompt text",
+        context_window_tokens=16000,
+        reserved_output_tokens=1000,
+        model=_CountingModel(),
+        workspace_dir=str(layout.workspaces_dir),
+        instance_root=str(layout.root),
+        is_team_lead=True,
+        adapters=ContextEngineAdapters(
+            build_request_time_context=lambda _m: "",
+            build_request_conversation_context=lambda _m, _t: "",
+            build_team_routing_prompt_context=lambda: "route to specialists",
+            verified_person_of=lambda _m: None,
+            build_team_view_context=lambda _m: "Team View:\n- worker_1 busy",
+        ),
+    )
+    meta = MessageMeta(
+        from_agent_name="Alice",
+        conversation_id="conversation_context_1",
+        msg_correlation_id="corr_att_1",
+    )
+    with CONVERSATION_ATTACHMENTS_PORT.override(_StubAttachmentsPort()):
+        turn1 = engine.assemble(
+            _request(
+                incoming_content=Task(
+                    task_id="task_context_1",
+                    task_type=MessageMetaType.REQUEST,
+                    problem_statement="Summarize the report.",
+                ),
+                incoming_header=MessageHeader(from_agent_id="gateway", agent_signature=""),
+                incoming_meta=meta,
+                incoming_message_json="{}",
+            )
+        )
+        ordered = [
+            "Team Routing Context:",
+            "Team View:",
+            "Files from earlier in this conversation:",
+            "Task Runtime Timing:",
+            "Current Request",
+        ]
+        positions = [turn1.prompt.index(marker) for marker in ordered]
+        assert positions == sorted(positions)
+        assert "Files from earlier in this conversation:" not in turn1.stable_prompt
+        assert "Files from earlier in this conversation:" in turn1.dynamic_prompt
+
+        attachment_text["value"] = "Files from earlier in this conversation:\n- att_1 quarterly_report.pdf\n- att_2 notes.txt"
+        turn2 = engine.assemble(
+            _request(
+                incoming_content=Task(
+                    task_id="task_context_1",
+                    task_type=MessageMetaType.REQUEST,
+                    problem_statement="Check notes too.",
+                ),
+                incoming_header=MessageHeader(from_agent_id="gateway", agent_signature=""),
+                incoming_meta=meta,
+                incoming_message_json="{}",
+            )
+        )
+        assert turn2.stable_prompt == turn1.stable_prompt
+        assert "att_2 notes.txt" in turn2.dynamic_prompt
+
+
 def test_default_context_engine_places_memory_plugins_by_declared_volatility_not_priority() -> None:
     """Custom plugins land in their declared tier regardless of numeric priority; undeclared defaults to 'turn'."""
 

@@ -368,6 +368,7 @@ async def _finalize_objective_work_invocation(
             RuntimeGuardrailsPlugin._TURN_DECISION_CONTEXT_KEY,
             None,
         )
+        checkpoint_kwargs["invocation_state"]["request_state"] = {}
         checkpoint_prompt = (
             "CHECKPOINT-ONLY BOUNDED OBJECTIVE PASS\n"
             f"Session {session.session_id} reached this boundary: {reason}\n"
@@ -3037,6 +3038,7 @@ class LLMTurnExecutor:
                     )
                     invocation_state = turn.invoke_kwargs.get("invocation_state")
                     if isinstance(invocation_state, dict):
+                        invocation_state["request_state"] = {}
                         invocation_state[PROMPT_CACHE_DYNAMIC_TRAILING_BLOCKS_KEY] = (
                             self._dynamic_trailing_blocks_for_prompt_input(
                                 strands_prompt_input, turn.assembly

@@ -1018,7 +1018,10 @@ class ContextDebugDumpPlugin:
         parsed_content: Any = None,
         after_action_report: Any = None,
         error: BaseException | None = None,
+        invocation_state: Any = None,
+        **_kwargs: Any,
     ) -> None:
+        del invocation_state
         if not self.enabled:
             return
         key = self._key(request)
