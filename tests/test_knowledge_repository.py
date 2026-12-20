@@ -323,3 +323,138 @@ def test_export_snapshot_enforces_space_person_and_redirect_isolation(store):
     }
     assert team_snap.notes_by_page_id == {}
     assert team_snap.revisions_by_page_id == {}
+
+
+def test_topic_path_prefix_search_catalog_queries_and_snapshot_invalidation(tmp_path):
+    """Topic-path scoping, GROUP BY catalog counts, deterministic non-recency ordering, and archive/merge Layer-2 invalidation."""
+    from storage.conversation_repository import create_conversation_repository
+
+    with knowledge_storage("sqlite", tmp_path) as settings:
+        store = create_knowledge_repository(settings)
+        conv_repo = create_conversation_repository(settings, artifacts_dir=tmp_path / "artifacts")
+        svc = KnowledgeService(store, settings=KnowledgeSettings())
+        system = agent("sys")
+        team_id = system.team_id
+        alice = person("alice")
+        bob = person("bob")
+
+        # Seed a conversation with a stored Layer-2 snapshot for Alice and another for Bob.
+        conv_repo.ensure_thread(
+            conversation_id="conv_alice",
+            team_id=team_id,
+            owner_agent_id="lead_1",
+            owner_agent_name="TeamLead",
+            requester_name="Alice",
+            requester_id="alice",
+            root_task_id="task_a1",
+            owner_canonical_user_id="alice",
+            owner_named_agent_type="TeamArchitect",
+        )
+        conv_repo.commit_context_epoch(
+            conversation_id="conv_alice",
+            trigger="snapshot_init",
+            expected_epoch_id=None,
+            through_turn_index=0,
+            preserved_suffix_start_turn=1,
+            owner_canonical_user_id="alice",
+            base_snapshot_sha256="sha_a",
+            base_snapshot_json={"schema_version": 1, "agent_type": "TeamArchitect", "owner_canonical_user_id": "alice"},
+            delta_rev=0,
+            deltas=[],
+        )
+        conv_repo.ensure_thread(
+            conversation_id="conv_bob",
+            team_id=team_id,
+            owner_agent_id="lead_1",
+            owner_agent_name="TeamLead",
+            requester_name="Bob",
+            requester_id="bob",
+            root_task_id="task_b1",
+            owner_canonical_user_id="bob",
+            owner_named_agent_type="TeamArchitect",
+        )
+        conv_repo.commit_context_epoch(
+            conversation_id="conv_bob",
+            trigger="snapshot_init",
+            expected_epoch_id=None,
+            through_turn_index=0,
+            preserved_suffix_start_turn=1,
+            owner_canonical_user_id="bob",
+            base_snapshot_sha256="sha_b",
+            base_snapshot_json={"schema_version": 1, "agent_type": "TeamArchitect", "owner_canonical_user_id": "bob"},
+            delta_rev=0,
+            deltas=[],
+        )
+
+        # Create pages across adjacent topic prefixes to verify exact-or-descendant scoping.
+        p_eng = svc.write(
+            system,
+            "team/deploy-runbook",
+            DraftInput(title="Deploy Runbook", body="Canary deploy steps.", page_type="how-to", topic_path="team/eng/deploy"),
+        ).page
+        svc.write(
+            system,
+            "team/eng-overview",
+            DraftInput(title="Eng Overview", body="Canary engineering overview.", page_type="decision", topic_path="eng"),
+        )
+        svc.write(
+            system,
+            "team/engineering-guide",
+            DraftInput(title="Engineering Guide", body="Canary guide for engineering.", topic_path="team/engineering"),
+        )
+        p_alice = svc.write(
+            alice,
+            "personal/flight-rules",
+            DraftInput(title="Flight Rules", body="Canary airline rule.", topic_path="personal/travel"),
+        ).page
+        svc.write(
+            bob,
+            "personal/bob-travel",
+            DraftInput(title="Bob Travel", body="Canary bob rule.", topic_path="personal/travel"),
+        )
+
+        # Exact-or-descendant prefix: team/eng matches team/eng and team/eng/deploy, NOT team/engineering.
+        eng_hits = svc.search(system, query="canary", topic_path="team/eng")
+        assert {h.page.slug for h in eng_hits} == {"deploy-runbook", "eng-overview"}
+        assert all(h.page.topic_path.startswith("team/eng") for h in eng_hits)
+        sub_hits = svc.search(system, query="canary", topic_path="team/eng/deploy")
+        assert [h.page.slug for h in sub_hits] == ["deploy-runbook"]
+
+        # Unbounded GROUP BY counts and deterministic non-recency catalog entries enforce per-person isolation.
+        alice_counts = dict(((sp, tp), cnt) for sp, tp, cnt in store.count_catalog_topics(team_id=team_id, reader_person_id="alice"))
+        assert alice_counts == {
+            ("personal", "personal/travel"): 1,
+            ("team", "team/eng"): 1,
+            ("team", "team/eng/deploy"): 1,
+            ("team", "team/engineering"): 1,
+        }
+        sys_counts = dict(((sp, tp), cnt) for sp, tp, cnt in store.count_catalog_topics(team_id=team_id, reader_person_id=""))
+        assert ("personal", "personal/travel") not in sys_counts
+        assert sum(sys_counts.values()) == 3
+
+        entries = store.list_catalog_entries(team_id=team_id, reader_person_id="alice")
+        assert [e.reference() for e in entries] == [
+            "personal/flight-rules",
+            "team/eng-overview",
+            "team/deploy-runbook",
+            "team/engineering-guide",
+        ]
+        statuses = store.get_pages_status_by_ids(team_id=team_id, page_ids=[p_eng.page_id, p_alice.page_id, "missing"])
+        assert statuses == {
+            p_eng.page_id: ("active", "team", ""),
+            p_alice.page_id: ("active", "personal", "alice"),
+        }
+
+        # Archiving Alice's personal page invalidates Alice's Layer-2 snapshot only (not Bob's).
+        svc.archive(alice, "personal/flight-rules", base_revision=p_alice.revision, reason="Retired rule")
+        alice_epoch = conv_repo.get_latest_context_epoch("conv_alice")
+        bob_epoch = conv_repo.get_latest_context_epoch("conv_bob")
+        assert alice_epoch["rebake_required"] is True
+        assert alice_epoch["rebake_reason"] == "kb_page_removed:personal"
+        assert bob_epoch["rebake_required"] is False
+
+        # Archiving a team page invalidates every team conversation's Layer-2 snapshot.
+        svc.archive(system, "team/deploy-runbook", base_revision=p_eng.revision, reason="Replaced")
+        bob_epoch_after = conv_repo.get_latest_context_epoch("conv_bob")
+        assert bob_epoch_after["rebake_required"] is True
+        assert bob_epoch_after["rebake_reason"] == "kb_page_removed:team"

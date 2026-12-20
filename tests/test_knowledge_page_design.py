@@ -299,7 +299,7 @@ def test_knowledge_service_revert_archive_metadata_and_preupgrade_proposal(tmp_p
     # Seed a pre-upgrade revision whose body carries an unknown design style directly via the store.
     legacy_invalid_body = "---\ndesign:\n  style: old-theme\n---\n\nLegacy content."
     key = PageKey(alice.team_id, KnowledgeSpace.TEAM, "", "legacy-designed")
-    seeded_draft = PageDraft("Legacy Designed", "reference", "Old summary", ("ops",), legacy_invalid_body)
+    seeded_draft = PageDraft("Legacy Designed", "reference", "Old summary", ("ops",), legacy_invalid_body, "")
     rev1 = repo.apply_page_change(
         PageChange(
             key=key,
@@ -718,7 +718,7 @@ def test_knowledge_service_validates_ua_component_fences_across_write_paths(tmp_
         PageChange(
             key=PageKey(TEAM, KnowledgeSpace.TEAM, "", "legacy-blocks"),
             base_revision=0,
-            draft=PageDraft("Legacy Blocks", "reference", "", (), legacy_body),
+            draft=PageDraft("Legacy Blocks", "reference", "", (), legacy_body, ""),
             status=PageStatus.ACTIVE,
             change_kind=ChangeKind.CREATE,
             change_summary="Pre-upgrade page",
@@ -792,7 +792,7 @@ def test_knowledge_service_validates_ua_component_fences_across_write_paths(tmp_
         PageChange(
             key=PageKey(TEAM, KnowledgeSpace.TEAM, "", "merge-legacy-src"),
             base_revision=0,
-            draft=PageDraft("Legacy Merge Src", "reference", "", (), legacy_source_body),
+            draft=PageDraft("Legacy Merge Src", "reference", "", (), legacy_source_body, ""),
             status=PageStatus.ACTIVE,
             change_kind=ChangeKind.CREATE,
             change_summary="Pre-upgrade legacy source block",

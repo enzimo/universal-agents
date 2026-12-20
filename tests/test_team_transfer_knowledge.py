@@ -254,3 +254,49 @@ def test_knowledge_transfer_accepts_links_written_only_in_front_matter(tmp_path:
     target_service = KnowledgeService(target_store, settings=KnowledgeSettings())
     imported_target = target_service.read(system, "team/release-process")
     assert [backlink.slug for backlink in imported_target.backlinks] == ["deploy-notes"]
+
+
+def test_knowledge_transfer_preserves_topic_path_and_upgrades_v2_exports(tmp_path: Path) -> None:
+    from runtime_settings.instance_config import GatewayInstanceConfig
+    from team_transfer.knowledge import KnowledgeSection
+    from team_transfer.sections import upgrade_records
+    from ua_kernel.transfer.format import SectionDocumentV1
+
+    config_path = _old_instance(tmp_path)
+    source_store = create_knowledge_repository(GatewayInstanceConfig.load(config_path).manager_storage_settings)
+    source = KnowledgeService(source_store, settings=KnowledgeSettings())
+    system = _actor("sys_topic")
+
+    page = source.write(
+        system,
+        "team/deploy-flow",
+        DraftInput(title="Deploy Flow", body="Roll out safely.", topic_path="team/engineering/deployments"),
+    ).page
+    assert page is not None and page.topic_path == "team/engineering/deployments"
+
+    _plan, target = _transfer(tmp_path, config_path)
+    target_store = create_knowledge_repository(
+        GatewayInstanceConfig.load(target / "instance_config.yaml").manager_storage_settings
+    )
+    target_service = KnowledgeService(target_store, settings=KnowledgeSettings())
+    imported = target_service.read(system, "team/deploy-flow")
+    assert imported.page.topic_path == "team/engineering/deployments"
+    revisions = target_service.history(system, "team/deploy-flow")[1]
+    assert revisions[0].topic_path == "team/engineering/deployments"
+
+    # Verify v2 -> v3 upgrade step backfills topic_path="" for page, revision, and contribution rows.
+    v2_doc = SectionDocumentV1(
+        section="knowledge",
+        schema_version=2,
+        records=[
+            {"table": "page", "row": {"page_id": "p1", "title": "Legacy"}},
+            {"table": "revision", "row": {"revision_id": "r1", "title": "Legacy"}},
+            {"table": "contribution", "row": {"contribution_id": "c1", "title": "Legacy"}},
+            {"table": "note", "row": {"note_id": "n1", "body": "Hi"}},
+        ],
+    )
+    upgraded = upgrade_records(v2_doc, KnowledgeSection.schema_version)
+    assert upgraded[0]["row"]["topic_path"] == ""
+    assert upgraded[1]["row"]["topic_path"] == ""
+    assert upgraded[2]["row"]["topic_path"] == ""
+    assert "topic_path" not in upgraded[3]["row"]

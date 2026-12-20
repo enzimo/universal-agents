@@ -47,6 +47,7 @@ def _contribution(contribution: KnowledgeContribution, *, with_text: bool) -> di
                 "summary": contribution.summary,
                 "tags": list(contribution.tags),
                 "page_type": contribution.page_type,
+                "topic_path": contribution.topic_path,
                 "text": contribution.body,
             }
         )
@@ -99,6 +100,7 @@ def publish_contribution(
     title: str = "",
     summary: Optional[str] = None,
     tags: Optional[list[str]] = None,
+    topic_path: Optional[str] = None,
     base_revision: int = 0,
     note: Optional[str] = None,
     page: str = "",
@@ -121,14 +123,15 @@ def publish_contribution(
         title: Edited title; empty keeps the proposed one.
         summary: Edited one-sentence summary; omit to keep the proposed one, or "" to clear it.
         tags: Edited tags; omit to keep the proposed ones.
+        topic_path: Edited hierarchical topic path; omit to keep the proposed one, or "" to clear it.
         base_revision: The current page revision you merged into, when the page changed meanwhile.
         note: The edited note text, for a proposed note; omit to publish the proposed text.
         page: The name for a proposed new page (for example "release-tagging"); without it the page is named from its title.
     """
 
     draft = (
-        DraftInput(title=title, body=body, summary=summary, tags=tags)
-        if (body or title or summary is not None or tags is not None)
+        DraftInput(title=title, body=body, summary=summary, tags=tags, topic_path=topic_path)
+        if (body or title or summary is not None or tags is not None or topic_path is not None)
         else None
     )
 

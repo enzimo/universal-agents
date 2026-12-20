@@ -207,7 +207,7 @@ def test_an_unsupported_export_is_refused_before_anything_is_written(
         ),
         "0.9.0": (
             (SettingsSection(), PeopleSection(), AccessSection(), KnowledgeAsV090()),
-            "This file's knowledge section is version 1, but this version of Universal Agents reads version 2 only.",
+            "This file's knowledge section is version 1, but this version of Universal Agents reads versions 2 and 3.",
         ),
     }[source_release]
     monkeypatch.setattr(service, "application_version", lambda: source_release)

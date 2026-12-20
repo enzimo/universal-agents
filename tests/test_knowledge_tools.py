@@ -315,3 +315,50 @@ def test_agent_tools_search_read_and_refuse_changes_on_saved_ask_pages(tmp_path)
     archive_doc = knowledge_archive.__doc__ or ""
     assert "ask-conversation" in archive_doc and "ask-conversation-part" in archive_doc
     assert "unless the person asks you to" in archive_doc
+
+
+def test_knowledge_tools_support_topic_path_write_topic_only_edit_and_scoped_search(tmp_path):
+    db = str(tmp_path / "kb.db")
+    alice = _Agent(db, signed_for="alice")
+    system = _Agent(db, signed_for=None)
+
+    created = _call(
+        system,
+        knowledge_write,
+        page="team/deploy-checklist",
+        title="Deploy Checklist",
+        body="Verify canary rollout before full traffic.",
+    )
+    assert created["ok"] is True
+
+    # Topic-only edit via knowledge_write succeeds with agent limits active.
+    categorized = _call(
+        system,
+        knowledge_write,
+        page="team/deploy-checklist",
+        topic_path="team/engineering/deployments",
+        base_revision=created["revision"],
+        change_summary="Assign hierarchical topic",
+    )
+    assert categorized["ok"] is True
+
+    read_back = _call(system, knowledge_read, page="team/deploy-checklist")
+    assert read_back["ok"] is True
+    assert read_back["topic_path"] == "team/engineering/deployments"
+
+    _call(
+        alice,
+        knowledge_write,
+        page="personal/flight-prefs",
+        title="Flight Prefs",
+        body="Prefer window seats for canary trips.",
+        topic_path="personal/travel",
+    )
+
+    team_hits = _call(alice, knowledge_search, query="canary", topic_path="team/engineering")
+    assert [hit["page"] for hit in team_hits["results"]] == ["team/deploy-checklist"]
+    assert team_hits["results"][0]["topic_path"] == "team/engineering/deployments"
+
+    personal_hits = _call(alice, knowledge_search, query="canary", topic_path="personal/travel")
+    assert [hit["page"] for hit in personal_hits["results"]] == ["personal/flight-prefs"]
+    assert personal_hits["results"][0]["topic_path"] == "personal/travel"

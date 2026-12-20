@@ -85,7 +85,11 @@ from storage.config import StorageSettings
 from storage.coordination_repository import delete_person_coordination_records
 from storage.operation_outcomes import OUTCOME_PERSON_COLUMN, OUTCOMES_TABLE
 from storage.pinned_memory_repository import USERMEM_BANK
-from storage.postgres_connection import PINNED_MEMORY_WRITE_LOCK_KEY, connect_postgres
+from storage.postgres_connection import (
+    KNOWLEDGE_WRITE_LOCK_KEY,
+    PINNED_MEMORY_WRITE_LOCK_KEY,
+    connect_postgres,
+)
 from storage.repository_base import DualBackendStore
 from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import POSTGRES, SQLITE, table_exists
@@ -649,8 +653,9 @@ class PersonDepartureRepository(DualBackendStore):
         with self._connect() as conn:
             conn.begin_write()
             if self.dialect is POSTGRES:
-                # Serialize with pinned-memory writes before locking threads or moving usermem rows.
+                # Global lock order: pinned_memory -> knowledge -> conversation_threads.
                 conn.execute("SELECT pg_advisory_xact_lock(%s)", (PINNED_MEMORY_WRITE_LOCK_KEY,))
+                conn.execute("SELECT pg_advisory_xact_lock(%s)", (KNOWLEDGE_WRITE_LOCK_KEY,))
             clear_team = self._needs_team_snapshot_clear_in_tx(
                 conn,
                 team_id,

@@ -68,6 +68,7 @@ from custom_messages.records.knowledge import (
     CODE_NOT_PENDING,
     CODE_REPEAT,
     KnowledgeActor,
+    KnowledgeCatalogEntry,
     KnowledgeContribution,
     KnowledgeError,
     KnowledgeExportSnapshot,
@@ -120,6 +121,11 @@ from storage.change_ledger import (
 )
 from storage.read_only import repositories_are_read_only
 from storage.coordination_repository import on_record_removed
+from storage.conversation_repository import (
+    clear_stored_layer2_snapshots_in_tx,
+    ensure_conversation_epoch_columns,
+    lock_conversation_threads_for_snapshot_clear_in_tx,
+)
 from storage.operation_outcomes import (
     CommandOutcome,
     StoredOutcome,
@@ -129,9 +135,14 @@ from storage.operation_outcomes import (
     stored_outcome,
 )
 from storage.sql_dialect import SqlDialect, pg_advisory_xact_lock
+from storage.table_columns import ensure_column
 
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
-from visual_language.ask_conversation import is_saved_ask_conversation_page
+from visual_language.ask_conversation import (
+    ASK_CONVERSATION_PART_TAG,
+    ASK_CONVERSATION_TAG,
+    is_saved_ask_conversation_page,
+)
 from .config import StorageSettings
 from .postgres_connection import (
     KNOWLEDGE_WRITE_LOCK_KEY,
@@ -166,8 +177,8 @@ KNOWLEDGE_RECEIPTS_TABLE = "knowledge_write_receipts"
 KNOWLEDGE_RECEIPTS_PERSON_COLUMN = "work_person_id"
 KNOWLEDGE_REVISION_MILESTONE_NOTICES_TABLE = "knowledge_revision_milestone_notices"
 
-_PAGE_TEXT_COLUMNS = ("title", "summary", "tags_json", "body")
-_REVISION_TEXT_COLUMNS = ("title", "summary", "tags_json", "body", "change_summary")
+_PAGE_TEXT_COLUMNS = ("title", "summary", "tags_json", "body", "topic_path")
+_REVISION_TEXT_COLUMNS = ("title", "summary", "tags_json", "body", "change_summary", "topic_path")
 
 
 def _is_missing_table_error(exc: Exception) -> bool:
@@ -217,6 +228,7 @@ class KnowledgeRepository(Protocol):
         terms: list[str],
         page_type: str = "",
         tag: str = "",
+        topic_path: str = "",
         exclude_tags: tuple[str, ...] = (),
         limit: int,
         offset: int = 0,
@@ -225,9 +237,31 @@ class KnowledgeRepository(Protocol):
 
     def count_pages(
         self, *, team_id: str, reader_person_id: str, spaces: tuple[KnowledgeSpace, ...], terms: list[str],
-        status: PageStatus = PageStatus.ACTIVE, page_type: str = "", tag: str = "",
+        status: PageStatus = PageStatus.ACTIVE, page_type: str = "", tag: str = "", topic_path: str = "",
         exclude_tags: tuple[str, ...] = (),
     ) -> int: ...
+
+    def count_catalog_topics(
+        self,
+        *,
+        team_id: str,
+        reader_person_id: str,
+    ) -> list[tuple[str, str, int]]: ...
+
+    def list_catalog_entries(
+        self,
+        *,
+        team_id: str,
+        reader_person_id: str,
+        limit: int = 1000,
+    ) -> list[KnowledgeCatalogEntry]: ...
+
+    def get_pages_status_by_ids(
+        self,
+        *,
+        team_id: str,
+        page_ids: Sequence[str],
+    ) -> dict[str, tuple[str, str, str]]: ...
 
     def list_personal_pages_by_slug_prefix(
         self,
@@ -401,12 +435,29 @@ class _RelationalKnowledgeRepository:
             self._take_write_lock(conn)
             for statement in self._table_statements():
                 conn.execute(statement)
+            ensure_column(
+                conn, "knowledge_pages", "topic_path", "TEXT NOT NULL DEFAULT ''", logger=self._logger
+            )
+            ensure_column(
+                conn, "knowledge_revisions", "topic_path", "TEXT NOT NULL DEFAULT ''", logger=self._logger
+            )
+            ensure_column(
+                conn, "knowledge_contributions", "topic_path", "TEXT NOT NULL DEFAULT ''", logger=self._logger
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_knowledge_pages_topic
+                ON knowledge_pages(team_id, space, owner_person_id, status, topic_path, slug)
+                """
+            )
             for statement in self._search_index_statements():
                 conn.execute(statement)
             # Personal page changes are recorded in the change ledger, in the same transaction.
             ensure_ledger_tables(conn, self._dialect)
             # People's commands from the team services store their outcomes with the change.
             ensure_outcome_table(conn)
+            # Archive/merge/delete invalidates stored Layer-2 snapshots in the same transaction.
+            ensure_conversation_epoch_columns(conn, self._dialect, logger=self._logger)
             conn.commit()
 
     def _table_statements(self) -> list[str]:
@@ -438,6 +489,7 @@ class _RelationalKnowledgeRepository:
                 updated_by_kind TEXT NOT NULL,
                 updated_by_id TEXT NOT NULL DEFAULT '',
                 updated_by_agent_type TEXT NOT NULL DEFAULT '',
+                topic_path TEXT NOT NULL DEFAULT '',
                 UNIQUE (team_id, space, owner_person_id, slug)
             )
             """,
@@ -468,6 +520,7 @@ class _RelationalKnowledgeRepository:
                 work_id TEXT NOT NULL DEFAULT '',
                 contribution_id TEXT NOT NULL DEFAULT '',
                 created_at_utc TEXT NOT NULL,
+                topic_path TEXT NOT NULL DEFAULT '',
                 UNIQUE (page_id, revision)
             )
             """,
@@ -517,7 +570,8 @@ class _RelationalKnowledgeRepository:
                 decided_by_kind TEXT NOT NULL DEFAULT '',
                 decided_by_id TEXT NOT NULL DEFAULT '',
                 decision_reason TEXT NOT NULL DEFAULT '',
-                published_revision INTEGER NOT NULL DEFAULT 0
+                published_revision INTEGER NOT NULL DEFAULT 0,
+                topic_path TEXT NOT NULL DEFAULT ''
             )
             """,
             """
@@ -742,6 +796,7 @@ class _RelationalKnowledgeRepository:
         terms: list[str],
         page_type: str = "",
         tag: str = "",
+        topic_path: str = "",
         exclude_tags: tuple[str, ...] = (),
         limit: int,
         offset: int = 0,
@@ -750,7 +805,14 @@ class _RelationalKnowledgeRepository:
         """Pages matching all ``terms`` (any term when that finds too few); recent pages without terms."""
 
         where, params = self._visible_pages_filter(
-            team_id, reader_person_id, spaces, page_type, tag, status, exclude_tags=exclude_tags
+            team_id,
+            reader_person_id,
+            spaces,
+            page_type,
+            tag,
+            status,
+            topic_path=topic_path,
+            exclude_tags=exclude_tags,
         )
         with self._connect() as conn:
             if not terms:
@@ -777,7 +839,7 @@ class _RelationalKnowledgeRepository:
 
     def count_pages(
         self, *, team_id: str, reader_person_id: str, spaces: tuple[KnowledgeSpace, ...], terms: list[str],
-        status: PageStatus = PageStatus.ACTIVE, page_type: str = "", tag: str = "",
+        status: PageStatus = PageStatus.ACTIVE, page_type: str = "", tag: str = "", topic_path: str = "",
         exclude_tags: tuple[str, ...] = (),
     ) -> int:
         """How many pages ``search`` finds for these terms and filters, for paged lists (the Web Chat Knowledge page).
@@ -788,7 +850,14 @@ class _RelationalKnowledgeRepository:
         """
 
         where, params = self._visible_pages_filter(
-            team_id, reader_person_id, spaces, page_type, tag, status, exclude_tags=exclude_tags
+            team_id,
+            reader_person_id,
+            spaces,
+            page_type,
+            tag,
+            status,
+            topic_path=topic_path,
+            exclude_tags=exclude_tags,
         )
         with self._connect() as conn:
             if not terms:
@@ -813,6 +882,7 @@ class _RelationalKnowledgeRepository:
         tag: str,
         status: PageStatus = PageStatus.ACTIVE,
         *,
+        topic_path: str = "",
         exclude_tags: tuple[str, ...] = (),
     ) -> tuple[str, tuple[Any, ...]]:
         """Pages of the requested status and spaces; personal pages only for their own person."""
@@ -845,11 +915,168 @@ class _RelationalKnowledgeRepository:
             # Tags are slugs (letters, digits, hyphens), so no LIKE wildcard can appear.
             clauses.append(f"p.tags_json LIKE {p}")
             params.append(f'%"{tag}"%')
+        cleaned_topic = (topic_path or "").strip().strip("/")
+        if cleaned_topic:
+            if cleaned_topic in (KnowledgeSpace.TEAM.value, KnowledgeSpace.PERSONAL.value):
+                clauses.append(f"p.space = {p}")
+                params.append(cleaned_topic)
+            elif cleaned_topic.startswith((f"{KnowledgeSpace.TEAM.value}/", f"{KnowledgeSpace.PERSONAL.value}/")):
+                # Normalized topic segments contain only [a-z0-9-] and '/', so LIKE has no wildcards.
+                clauses.append(f"(p.topic_path = {p} OR p.topic_path LIKE {p})")
+                params.extend([cleaned_topic, f"{cleaned_topic}/%"])
+            else:
+                # Space-relative filter applies to each readable space under its canonical prefix.
+                rel_clauses: list[str] = []
+                for space_item in spaces:
+                    if space_item is KnowledgeSpace.PERSONAL and not reader_person_id:
+                        continue
+                    prefixed = f"{space_item.value}/{cleaned_topic}"
+                    rel_clauses.append(f"(p.space = {p} AND (p.topic_path = {p} OR p.topic_path LIKE {p}))")
+                    params.extend([space_item.value, prefixed, f"{prefixed}/%"])
+                if rel_clauses:
+                    clauses.append("(" + " OR ".join(rel_clauses) + ")")
+                else:
+                    clauses.append("1 = 0")
         for excluded_tag in exclude_tags:
             if excluded_tag:
                 clauses.append(f"p.tags_json NOT LIKE {p}")
                 params.append(f'%"{excluded_tag}"%')
         return " AND ".join(clauses), tuple(params)
+
+    def _catalog_visibility_filter(
+        self,
+        *,
+        team_id: str,
+        reader_person_id: str,
+    ) -> tuple[str, tuple[Any, ...]]:
+        spaces = (
+            (KnowledgeSpace.TEAM, KnowledgeSpace.PERSONAL)
+            if reader_person_id
+            else (KnowledgeSpace.TEAM,)
+        )
+        return self._visible_pages_filter(
+            team_id,
+            reader_person_id,
+            spaces,
+            "",
+            "",
+            PageStatus.ACTIVE,
+            exclude_tags=(ASK_CONVERSATION_TAG, ASK_CONVERSATION_PART_TAG),
+        )
+
+    def count_catalog_topics(
+        self,
+        *,
+        team_id: str,
+        reader_person_id: str,
+    ) -> list[tuple[str, str, int]]:
+        """Return exact active non-saved-ask page counts grouped by ``(space, topic_path)`` across all visible pages."""
+
+        where, params = self._catalog_visibility_filter(
+            team_id=team_id,
+            reader_person_id=reader_person_id,
+        )
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT p.space, COALESCE(p.topic_path, '') AS topic_path, COUNT(*) AS page_count
+                FROM knowledge_pages p
+                WHERE {where}
+                GROUP BY p.space, COALESCE(p.topic_path, '')
+                ORDER BY CASE p.space WHEN 'personal' THEN 0 ELSE 1 END,
+                         COALESCE(p.topic_path, '') ASC
+                """,
+                params,
+            ).fetchall()
+        return [(str(row["space"]), str(row["topic_path"] or ""), int(row["page_count"])) for row in rows]
+
+    def list_catalog_entries(
+        self,
+        *,
+        team_id: str,
+        reader_person_id: str,
+        limit: int = 1000,
+    ) -> list[KnowledgeCatalogEntry]:
+        """List active non-saved-ask page metadata in deterministic non-recency order without reading full bodies."""
+
+        where, params = self._catalog_visibility_filter(
+            team_id=team_id,
+            reader_person_id=reader_person_id,
+        )
+        p = self._dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT p.page_id, p.team_id, p.space, p.owner_person_id, p.slug,
+                       COALESCE(p.topic_path, '') AS topic_path,
+                       p.title, p.page_type, p.summary, p.tags_json, p.revision, p.updated_at_utc
+                FROM knowledge_pages p
+                WHERE {where}
+                ORDER BY CASE p.space WHEN 'personal' THEN 0 ELSE 1 END,
+                         COALESCE(p.topic_path, '') ASC,
+                         CASE p.page_type
+                             WHEN 'decision' THEN 0
+                             WHEN 'how-to' THEN 1
+                             WHEN 'concept' THEN 2
+                             WHEN 'reference' THEN 3
+                             WHEN 'lesson' THEN 4
+                             ELSE 5
+                         END,
+                         p.slug ASC,
+                         p.page_id ASC
+                LIMIT {p}
+                """,
+                (*params, max(1, int(limit))),
+            ).fetchall()
+        return [
+            KnowledgeCatalogEntry(
+                page_id=str(row["page_id"]),
+                team_id=str(row["team_id"]),
+                space=KnowledgeSpace(str(row["space"])),
+                owner_person_id=str(row["owner_person_id"] or ""),
+                slug=str(row["slug"]),
+                topic_path=str(row["topic_path"] or ""),
+                title=str(row["title"]),
+                page_type=str(row["page_type"]),
+                summary=str(row["summary"] or ""),
+                tags=_tags(str(row["tags_json"] or "[]")),
+                revision=int(row["revision"]),
+                updated_at_utc=str(row["updated_at_utc"]),
+            )
+            for row in rows
+        ]
+
+    def get_pages_status_by_ids(
+        self,
+        *,
+        team_id: str,
+        page_ids: Sequence[str],
+    ) -> dict[str, tuple[str, str, str]]:
+        """Return ``{page_id: (status, space, owner_person_id)}`` for targeted Layer-2 removal checks."""
+
+        unique_ids = sorted({str(pid or "").strip() for pid in page_ids if str(pid or "").strip()})
+        if not unique_ids:
+            return {}
+        p = self._dialect.bind
+        found: dict[str, tuple[str, str, str]] = {}
+        with self._connect() as conn:
+            for batch in _id_chunks(unique_ids):
+                marks = ", ".join(p for _ in batch)
+                rows = conn.execute(
+                    f"""
+                    SELECT page_id, status, space, owner_person_id
+                    FROM knowledge_pages
+                    WHERE team_id = {p} AND page_id IN ({marks})
+                    """,
+                    (team_id, *batch),
+                ).fetchall()
+                for row in rows:
+                    found[str(row["page_id"])] = (
+                        str(row["status"]),
+                        str(row["space"]),
+                        str(row["owner_person_id"] or ""),
+                    )
+        return found
 
     def list_personal_pages_by_slug_prefix(
         self,
@@ -1014,6 +1241,13 @@ class _RelationalKnowledgeRepository:
         p = self._dialect.bind
         batch_size = 400
         with self._write() as conn:
+            # Lock order: KNOWLEDGE_WRITE_LOCK_KEY (held by _write) -> conversation_threads -> knowledge_pages.
+            self._lock_threads_for_kb_removal_in_tx(
+                conn,
+                team_id=cleaned_team,
+                space=KnowledgeSpace.PERSONAL,
+                owner_person_id=cleaned_owner,
+            )
             targets: list[KnowledgePage] = []
             if requested_ids is not None:
                 for start in range(0, len(requested_ids), batch_size):
@@ -1154,6 +1388,13 @@ class _RelationalKnowledgeRepository:
                     resource_key=res_key,
                     person_scope=scope,
                     now=now,
+                )
+            if pages_deleted > 0:
+                self._clear_layer2_for_kb_removal_in_tx(
+                    conn,
+                    team_id=cleaned_team,
+                    space=KnowledgeSpace.PERSONAL,
+                    owner_person_id=cleaned_owner,
                 )
 
         self._logger.info(
@@ -1314,6 +1555,65 @@ class _RelationalKnowledgeRepository:
             params.append(page_id)
         return " AND ".join(clauses), tuple(params)
 
+    def _lock_threads_for_kb_removal_in_tx(
+        self,
+        conn: Any,
+        *,
+        team_id: str,
+        space: KnowledgeSpace,
+        owner_person_id: str,
+    ) -> None:
+        """Lock affected conversation threads straight after KNOWLEDGE_WRITE_LOCK_KEY and before writing pages."""
+
+        if space is KnowledgeSpace.PERSONAL:
+            if not owner_person_id:
+                return
+            lock_conversation_threads_for_snapshot_clear_in_tx(
+                conn,
+                self._dialect,
+                owner_canonical_user_id=owner_person_id,
+            )
+        else:
+            if not team_id:
+                return
+            lock_conversation_threads_for_snapshot_clear_in_tx(
+                conn,
+                self._dialect,
+                team_id=team_id,
+            )
+
+    def _clear_layer2_for_kb_removal_in_tx(
+        self,
+        conn: Any,
+        *,
+        team_id: str,
+        space: KnowledgeSpace,
+        owner_person_id: str,
+    ) -> None:
+        """Invalidate stored Layer-2 snapshots in the same transaction as a KB archive, merge, or deletion."""
+
+        reason = f"kb_page_removed:{space.value}"
+        if space is KnowledgeSpace.PERSONAL:
+            if not owner_person_id:
+                return
+            clear_stored_layer2_snapshots_in_tx(
+                conn,
+                self._dialect,
+                owner_canonical_user_id=owner_person_id,
+                reason=reason,
+                threads_already_locked=True,
+            )
+        else:
+            if not team_id:
+                return
+            clear_stored_layer2_snapshots_in_tx(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                reason=reason,
+                threads_already_locked=True,
+            )
+
     # -- writes ----------------------------------------------------------------------------
 
     def apply_page_change(
@@ -1337,6 +1637,14 @@ class _RelationalKnowledgeRepository:
                     receipt = self._write_receipt(conn, change.actor, write_key)
                     if receipt is not None:
                         return self._page_after_write(conn, receipt.page_id)
+                # Lock order: KNOWLEDGE_WRITE_LOCK_KEY -> conversation_threads -> knowledge_pages.
+                if change.status is PageStatus.ARCHIVED:
+                    self._lock_threads_for_kb_removal_in_tx(
+                        conn,
+                        team_id=change.key.team_id,
+                        space=change.key.space,
+                        owner_person_id=change.key.owner_person_id,
+                    )
                 page = self._apply_page_change(conn, change, action=action, limits=limits, now=now)
                 if write_key is not None:
                     self._store_write_receipt(
@@ -1429,6 +1737,12 @@ class _RelationalKnowledgeRepository:
                 resource_key=arch_res_key,
                 person_scope=arch_scope,
                 now=now,
+            )
+            self._clear_layer2_for_kb_removal_in_tx(
+                conn,
+                team_id=page.team_id,
+                space=page.space,
+                owner_person_id=page.owner_person_id,
             )
         return page
 
@@ -1708,6 +2022,13 @@ class _RelationalKnowledgeRepository:
             with self._write() as conn:
                 if command_outcome is not None:
                     command_outcome.raise_if_stored(conn, self._dialect)
+                # Lock order: KNOWLEDGE_WRITE_LOCK_KEY -> conversation_threads -> knowledge_pages.
+                self._lock_threads_for_kb_removal_in_tx(
+                    conn,
+                    team_id=merge.source.key.team_id,
+                    space=merge.source.key.space,
+                    owner_person_id=merge.source.key.owner_person_id,
+                )
                 source, target = self._merge_pages(conn, merge, now=now)
                 if command_outcome is not None:
                     command_outcome.save(conn, self._dialect, target)
@@ -1934,8 +2255,9 @@ class _RelationalKnowledgeRepository:
                     INSERT INTO knowledge_contributions (
                         contribution_id, team_id, owner_person_id, kind, page_id, slug, base_revision,
                         title, page_type, summary, tags_json, body, change_summary, review_kinds_json, status,
-                        actor_kind, actor_id, actor_agent_type, actor_display_name, task_id, work_id, created_at_utc
-                    ) VALUES ({', '.join([p] * 22)})
+                        actor_kind, actor_id, actor_agent_type, actor_display_name, task_id, work_id,
+                        created_at_utc, topic_path
+                    ) VALUES ({', '.join([p] * 23)})
                     """,
                     (
                         stored.contribution_id,
@@ -1960,6 +2282,7 @@ class _RelationalKnowledgeRepository:
                         stored.task_id,
                         _work_key(actor),
                         stored.created_at_utc,
+                        stored.topic_path,
                     ),
                 )
                 self._insert_event(
@@ -2085,6 +2408,18 @@ class _RelationalKnowledgeRepository:
             with self._write() as conn:
                 if command_outcome is not None:
                     command_outcome.raise_if_stored(conn, self._dialect)
+                if archive_changes or (primary_change is not None and primary_change.status is PageStatus.ARCHIVED):
+                    first_key = (
+                        archive_changes[0].key
+                        if archive_changes
+                        else primary_change.key  # type: ignore[union-attr]
+                    )
+                    self._lock_threads_for_kb_removal_in_tx(
+                        conn,
+                        team_id=first_key.team_id,
+                        space=first_key.space,
+                        owner_person_id=first_key.owner_person_id,
+                    )
                 if primary_change is not None:
                     page = self._apply_page_change(
                         conn, primary_change, action=action, limits=None, now=now
@@ -2559,8 +2894,8 @@ class _RelationalKnowledgeRepository:
             INSERT INTO knowledge_pages (
                 page_id, team_id, space, owner_person_id, slug, title, page_type, summary, tags_json, body,
                 status, revision, fingerprint, frozen_until_utc, created_at_utc, updated_at_utc,
-                updated_by_kind, updated_by_id, updated_by_agent_type
-            ) VALUES ({', '.join([p] * 19)})
+                updated_by_kind, updated_by_id, updated_by_agent_type, topic_path
+            ) VALUES ({', '.join([p] * 20)})
             """,
             (
                 page_id,
@@ -2582,6 +2917,7 @@ class _RelationalKnowledgeRepository:
                 change.actor.kind.value,
                 change.actor.actor_id,
                 change.actor.agent_type,
+                change.draft.topic_path,
             ),
         )
         return self._page_after_write(conn, page_id)
@@ -2593,7 +2929,7 @@ class _RelationalKnowledgeRepository:
             UPDATE knowledge_pages
             SET title = {p}, page_type = {p}, summary = {p}, tags_json = {p}, body = {p}, status = {p},
                 revision = {p}, fingerprint = {p}, updated_at_utc = {p}, updated_by_kind = {p},
-                updated_by_id = {p}, updated_by_agent_type = {p}
+                updated_by_id = {p}, updated_by_agent_type = {p}, topic_path = {p}
             WHERE page_id = {p} AND revision = {p}
             """,
             (
@@ -2609,6 +2945,7 @@ class _RelationalKnowledgeRepository:
                 change.actor.kind.value,
                 change.actor.actor_id,
                 change.actor.agent_type,
+                change.draft.topic_path,
                 current.page_id,
                 current.revision,
             ),
@@ -2630,8 +2967,9 @@ class _RelationalKnowledgeRepository:
             INSERT INTO knowledge_revisions (
                 revision_id, page_id, revision, team_id, space, owner_person_id, title, page_type, summary,
                 tags_json, body, status, fingerprint, change_kind, change_summary, actor_kind, actor_id,
-                actor_agent_type, actor_display_name, work_person_id, task_id, work_id, contribution_id, created_at_utc
-            ) VALUES ({', '.join([p] * 24)})
+                actor_agent_type, actor_display_name, work_person_id, task_id, work_id, contribution_id,
+                created_at_utc, topic_path
+            ) VALUES ({', '.join([p] * 25)})
             """,
             (
                 new_id(REVISION_ID_PREFIX),
@@ -2658,6 +2996,7 @@ class _RelationalKnowledgeRepository:
                 _work_key(actor),
                 change.contribution_id,
                 utc_text(now),
+                page.topic_path,
             ),
         )
 
@@ -2959,6 +3298,7 @@ class _RelationalKnowledgeRepository:
             updated_at_utc=str(row["updated_at_utc"]),
             updated_by_kind=str(row["updated_by_kind"]),
             updated_by_agent_type=str(row["updated_by_agent_type"] or ""),
+            topic_path=str(row["topic_path"] or ""),
         )
 
     @staticmethod
@@ -2981,6 +3321,7 @@ class _RelationalKnowledgeRepository:
             work_person_id=str(row["work_person_id"] or ""),
             contribution_id=str(row["contribution_id"] or ""),
             created_at_utc=str(row["created_at_utc"]),
+            topic_path=str(row["topic_path"] or ""),
         )
 
     @staticmethod
@@ -3029,6 +3370,7 @@ class _RelationalKnowledgeRepository:
             decided_by_id=str(row["decided_by_id"] or ""),
             decision_reason=str(row["decision_reason"] or ""),
             published_revision=int(row["published_revision"] or 0),
+            topic_path=str(row["topic_path"] or ""),
         )
 
 
@@ -3040,13 +3382,13 @@ KNOWLEDGE_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
     "knowledge_pages": (
         "page_id", "team_id", "space", "owner_person_id", "slug", "title", "page_type", "summary", "tags_json",
         "body", "status", "revision", "fingerprint", "frozen_until_utc", "created_at_utc", "updated_at_utc",
-        "updated_by_kind", "updated_by_id", "updated_by_agent_type",
+        "updated_by_kind", "updated_by_id", "updated_by_agent_type", "topic_path",
     ),
     "knowledge_revisions": (
         "revision_id", "page_id", "revision", "team_id", "space", "owner_person_id", "title", "page_type",
         "summary", "tags_json", "body", "status", "fingerprint", "change_kind", "change_summary", "actor_kind",
         "actor_id", "actor_agent_type", "actor_display_name", "work_person_id", "task_id", "work_id",
-        "contribution_id", "created_at_utc",
+        "contribution_id", "created_at_utc", "topic_path",
     ),
     "knowledge_notes": (
         "note_id", "page_id", "team_id", "space", "owner_person_id", "body", "status", "actor_kind", "actor_id",
@@ -3061,7 +3403,7 @@ KNOWLEDGE_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
         "contribution_id", "team_id", "owner_person_id", "kind", "page_id", "slug", "base_revision", "title",
         "page_type", "summary", "tags_json", "body", "change_summary", "review_kinds_json", "status", "actor_kind",
         "actor_id", "actor_agent_type", "actor_display_name", "task_id", "work_id", "created_at_utc",
-        "decided_at_utc", "decided_by_kind", "decided_by_id", "decision_reason", "published_revision",
+        "decided_at_utc", "decided_by_kind", "decided_by_id", "decision_reason", "published_revision", "topic_path",
     ),
 }
 KNOWLEDGE_TRANSFER_TABLES = tuple(KNOWLEDGE_TABLE_COLUMNS)
@@ -3089,7 +3431,13 @@ def _id_chunks(values: list[str], size: int = 400) -> Iterator[list[str]]:
 
 
 def _page_values(
-    title: str, page_type: str, summary: str, tags: tuple[str, ...], body: str, status: PageStatus
+    title: str,
+    page_type: str,
+    summary: str,
+    tags: tuple[str, ...],
+    body: str,
+    status: PageStatus,
+    topic_path: str = "",
 ) -> dict[str, str]:
     """A page's fields as the change ledger names them, as text for a brief."""
 
@@ -3100,6 +3448,7 @@ def _page_values(
         "tags": ", ".join(tags),
         "body": body,
         "status": status.value,
+        "topic_path": topic_path,
     }
 
 
@@ -3130,8 +3479,24 @@ def _planned_page_change(change: PageChange, current: Optional[KnowledgePage]) -
             coordination_key=coord_key,
         )
     draft = change.draft
-    now = _page_values(current.title, current.page_type, current.summary, current.tags, current.body, current.status)
-    planned = _page_values(draft.title, draft.page_type, draft.summary, draft.tags, draft.body, change.status)
+    now = _page_values(
+        current.title,
+        current.page_type,
+        current.summary,
+        current.tags,
+        current.body,
+        current.status,
+        current.topic_path,
+    )
+    planned = _page_values(
+        draft.title,
+        draft.page_type,
+        draft.summary,
+        draft.tags,
+        draft.body,
+        change.status,
+        draft.topic_path,
+    )
     changed = frozenset(name for name, value in planned.items() if value != now[name])
     archiving = change.status is PageStatus.ARCHIVED and current.status is not PageStatus.ARCHIVED
     return PlannedChange(

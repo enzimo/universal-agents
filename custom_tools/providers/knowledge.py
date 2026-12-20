@@ -135,6 +135,7 @@ def _page_summary(page: KnowledgePage) -> dict[str, Any]:
         "page": page.reference(),
         "title": page.title,
         "type": page.page_type,
+        "topic_path": page.topic_path,
         "summary": page.summary,
         "tags": list(page.tags),
         "revision": page.revision,
@@ -172,19 +173,30 @@ def _write_payload(result: WriteResult) -> dict[str, Any]:
 
 
 @tool
-def knowledge_search(query: str = "", space: str = "all", page_type: str = "", tag: str = "", limit: int = 8, offset: int = 0) -> str | dict[str, Any]:
+def knowledge_search(
+    query: str = "",
+    space: str = "all",
+    page_type: str = "",
+    tag: str = "",
+    topic_path: str = "",
+    limit: int = 8,
+    offset: int = 0,
+) -> str | dict[str, Any]:
     """
     Search the shared knowledge base before researching something the team may already know.
 
     Finds pages containing all your words (or any of them when that finds too
     little), ranked by relevance. With an empty query, lists the most recently
-    changed pages.
+    changed pages. Pass ``topic_path`` to scope full-text search to one topic
+    or domain subtree (for example ``"team/engineering"`` or
+    ``"personal/travel"``).
 
     Args:
         query: Plain words to look for, such as "github release workflow".
         space: "all" (default), "team", or "personal" (the person this task works for).
         page_type: Optional filter: concept, how-to, decision, lesson, reference or source.
         tag: Optional tag filter.
+        topic_path: Optional hierarchical topic prefix filter, such as "team/engineering" or "team/engineering/deployments".
         limit: How many results to return.
         offset: Skip this many results, to page through more.
     """
@@ -195,7 +207,14 @@ def knowledge_search(query: str = "", space: str = "all", page_type: str = "", t
             "results": [
                 _hit(hit)
                 for hit in service.search(
-                    actor, query=query, space=space, page_type=page_type, tag=tag, limit=limit, offset=offset
+                    actor,
+                    query=query,
+                    space=space,
+                    page_type=page_type,
+                    tag=tag,
+                    topic_path=topic_path,
+                    limit=limit,
+                    offset=offset,
                 )
             ],
         }
@@ -240,7 +259,13 @@ def _read_payload(view: PageView) -> dict[str, Any]:
         payload["frozen_until"] = view.page.frozen_until_utc
     if shown is not None:
         payload.update(
-            {"viewing_revision": shown.revision, "title": shown.title, "summary": shown.summary, "tags": list(shown.tags)}
+            {
+                "viewing_revision": shown.revision,
+                "title": shown.title,
+                "summary": shown.summary,
+                "tags": list(shown.tags),
+                "topic_path": shown.topic_path,
+            }
         )
     if view.pending_contributions:
         payload["pending_changes_from_this_work"] = [
@@ -258,6 +283,7 @@ def knowledge_write(
     summary: Optional[str] = None,
     page_type: str = "",
     tags: Optional[list[str]] = None,
+    topic_path: Optional[str] = None,
     base_revision: int = 0,
     change_summary: str = "",
 ) -> str | dict[str, Any]:
@@ -266,7 +292,8 @@ def knowledge_write(
 
     To create, leave base_revision at 0. To edit, read the page first and pass
     its revision as base_revision; send the whole new body. Empty title and body
-    keep their current values; omit summary to keep it or send "" to clear it.
+    keep their current values; omit summary or topic_path to keep them or send
+    "" to clear them.
     If someone saved first, you get the newer revision
     to merge. If someone else changed your personal page while your request ran,
     you first get a brief of what changed (change_conflict); then save only
@@ -298,11 +325,19 @@ def knowledge_write(
         summary: One sentence saying what the page covers; omit to keep it, or "" to clear it.
         page_type: concept, how-to, decision, lesson, reference (default) or source.
         tags: A few short tags.
+        topic_path: Optional hierarchical topic path, such as "team/engineering/deployments" or "personal/travel"; omit to keep it, or "" to clear it.
         base_revision: 0 to create; the revision you read to edit.
         change_summary: A short description of what you changed and why.
     """
 
-    draft = DraftInput(title=title, body=body, summary=summary, page_type=page_type, tags=tags)
+    draft = DraftInput(
+        title=title,
+        body=body,
+        summary=summary,
+        page_type=page_type,
+        tags=tags,
+        topic_path=topic_path,
+    )
     return _run(
         lambda service, actor: _write_payload(
             service.write(actor, page, draft, base_revision=int(base_revision or 0), change_summary=change_summary)

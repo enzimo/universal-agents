@@ -900,7 +900,7 @@ def test_c11_real_store_planners_record_busy_and_record_removed(tmp_path: Path) 
     team_key = PageKey(team_id=TEAM, space=KnowledgeSpace.TEAM, slug="handbook", owner_person_id="")
     personal_key = PageKey(team_id=TEAM, space=KnowledgeSpace.PERSONAL, slug="trip", owner_person_id=ALICE)
     source_key = PageKey(team_id=TEAM, space=KnowledgeSpace.TEAM, slug="old-guide", owner_person_id="")
-    draft = PageDraft(title="Handbook", page_type="guide", summary="s", tags=(), body="content")
+    draft = PageDraft(title="Handbook", page_type="guide", summary="s", tags=(), body="content", topic_path="")
 
     with coord.connect() as conn:
         conn.begin_write()
@@ -932,7 +932,7 @@ def test_c11_real_store_planners_record_busy_and_record_removed(tmp_path: Path) 
     pers_page = kb.apply_page_change(_pc(personal_key, actor_a, draft), limits=None, now=NOW)
     with pytest.raises(KnowledgeError) as kb_err3:
         kb.apply_page_change(
-            _pc(team_key, actor_b, PageDraft(title="Handbook 2", page_type="guide", summary="s", tags=(), body="new"), base_revision=team_page.revision),
+            _pc(team_key, actor_b, PageDraft(title="Handbook 2", page_type="guide", summary="s", tags=(), body="new", topic_path=""), base_revision=team_page.revision),
             limits=None,
             now=NOW,
         )
@@ -1366,8 +1366,8 @@ def test_c18_no_context_system_agent_and_scheduler_maintenance_claim_and_write_v
 
     # Seed page + coremem fact and claim under the exact identity returned by coordination_identity().
     sys_page_key = PageKey(team_id=TEAM, space=KnowledgeSpace.TEAM, owner_person_id="", slug="sys-page")
-    draft1 = PageDraft(title="Sys Page", page_type="note", summary="v1", tags=(), body="v1")
-    draft2 = PageDraft(title="Sys Page", page_type="note", summary="v2", tags=(), body="v2")
+    draft1 = PageDraft(title="Sys Page", page_type="note", summary="v1", tags=(), body="v1", topic_path="")
+    draft2 = PageDraft(title="Sys Page", page_type="note", summary="v2", tags=(), body="v2", topic_path="")
     kb.apply_page_change(
         PageChange(
             key=sys_page_key, base_revision=0, draft=draft1, status=PageStatus.ACTIVE,
@@ -1923,7 +1923,7 @@ def test_pr298_f1_f2_f3_f6_f7_storage_regressions(tmp_path: Path) -> None:
         request_id="req_a",
         work_id="req_a",
     )
-    draft = PageDraft(title="Guide", page_type="guide", summary="s", tags=("t",), body="Hello world")
+    draft = PageDraft(title="Guide", page_type="guide", summary="s", tags=("t",), body="Hello world", topic_path="")
     src_key = PageKey(team_id=TEAM, space=KnowledgeSpace.TEAM, slug="old-slug", owner_person_id="")
     dst_key = PageKey(team_id=TEAM, space=KnowledgeSpace.TEAM, slug="new-slug", owner_person_id="")
     arch_key = PageKey(team_id=TEAM, space=KnowledgeSpace.TEAM, slug="arch-slug", owner_person_id="")

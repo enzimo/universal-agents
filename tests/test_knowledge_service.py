@@ -221,3 +221,94 @@ def test_a_reviewed_page_name_cannot_choose_a_personal_space(svc):
         svc.publish_contribution(person("alice"), pending.contribution_id, page="personal/proposal")
     assert refused.value.code == CODE_INVALID
     assert svc.get_contribution(alice, pending.contribution_id).status is ContributionStatus.PENDING
+
+
+def test_topic_path_validation_topic_only_edit_and_preservation_across_all_lifecycle_ops(svc):
+    """Topic paths validate strictly, allow topic-only edits under agent limits, and survive archive/restore/revert/merge/publish."""
+    system = agent("sys")
+    alice = agent("w1", person="alice")
+    curator = agent("curator", person="alice", agent_type="KnowledgeCuratorAgent")
+
+    # Cross-space, traversal, and overly deep paths are rejected.
+    for bad in ("personal/ops", "team/../secret", "team/a/b/c/d", "team/"):
+        with pytest.raises(KnowledgeError) as err:
+            svc.write(system, "team/bad-topic", DraftInput(title="Bad", body="Text.", topic_path=bad))
+        assert err.value.code == CODE_INVALID
+
+    # System actor cannot filter personal/ topic paths.
+    with pytest.raises(KnowledgeError) as scope_err:
+        svc.search(system, query="", topic_path="personal/travel")
+    assert scope_err.value.code == CODE_SCOPE
+
+    # Conflicting space and topic_path are refused.
+    with pytest.raises(KnowledgeError) as conflict_err:
+        svc.search(alice, query="", space="team", topic_path="personal/travel")
+    assert conflict_err.value.code == CODE_INVALID
+
+    # Sensitive content in topic_path is refused via _page_texts and pre-normalization check.
+    with pytest.raises(KnowledgeError) as sensitive_err:
+        svc.write(system, "team/sec", DraftInput(title="Sec", body="Safe.", topic_path="team/123-45-6789"))
+    assert sensitive_err.value.code == CODE_SENSITIVE
+
+    # Topic-only edit on an existing uncategorized page succeeds under agent limits (not refused by _check_repeat).
+    created = svc.write(system, "team/runbook", DraftInput(title="Runbook", body="Steps to ship.")).page
+    assert created.topic_path == ""
+    categorized = svc.write(
+        system,
+        "team/runbook",
+        DraftInput(topic_path="engineering/deployments"),
+        base_revision=created.revision,
+        change_summary="Categorize page",
+    ).page
+    assert categorized.topic_path == "team/engineering/deployments"
+    assert categorized.revision == 2
+
+    # Archive and restore preserve topic_path.
+    archived = svc.archive(system, "team/runbook", base_revision=categorized.revision, reason="Temporary pause").page
+    assert archived.topic_path == "team/engineering/deployments"
+    restored = svc.write(system, "team/runbook", DraftInput(), base_revision=archived.revision).page
+    assert restored.topic_path == "team/engineering/deployments"
+
+    # Edit topic, then revert back to revision 2 restores revision 2's topic_path.
+    retopic = svc.write(
+        system,
+        "team/runbook",
+        DraftInput(topic_path="team/ops/releases"),
+        base_revision=restored.revision,
+    ).page
+    assert retopic.topic_path == "team/ops/releases"
+    reverted = svc.revert(
+        system,
+        "team/runbook",
+        to_revision=2,
+        base_revision=retopic.revision,
+        reason="Restore engineering topic",
+    ).page
+    assert reverted.topic_path == "team/engineering/deployments"
+
+    # Merge preserves both source's archived topic_path and target's topic_path.
+    dup = svc.write(
+        system,
+        "team/runbook-old",
+        DraftInput(title="Old Runbook", body="Old steps.", topic_path="team/legacy/deploys"),
+    ).page
+    merged = svc.merge(
+        system,
+        "team/runbook-old",
+        "team/runbook",
+        DraftInput(body="Merged steps."),
+        base_revision=reverted.revision,
+        source_revision=dup.revision,
+    )
+    assert merged.source.topic_path == "team/legacy/deploys"
+    assert merged.target.topic_path == "team/engineering/deployments"
+
+    # Contribution proposal and publication preserve topic_path.
+    contrib = svc.write(
+        alice,
+        "team/new-topic-page",
+        DraftInput(title="New Topic Page", body="Useful team steps.", topic_path="team/platform/ci"),
+    ).contribution
+    assert contrib is not None and contrib.topic_path == "team/platform/ci"
+    published = svc.publish_contribution(curator, contrib.contribution_id).page
+    assert published is not None and published.topic_path == "team/platform/ci"

@@ -225,7 +225,7 @@ def test_real_store_record_busy_atomic_rollback_and_stale_version_refusals(tmp_p
         return PageChange(
             key=key,
             base_revision=base_revision,
-            draft=PageDraft(title=title, page_type="note", summary="seed", tags=(), body=body),
+            draft=PageDraft(title=title, page_type="note", summary="seed", tags=(), body=body, topic_path=""),
             status=PageStatus.ACTIVE,
             change_kind=kind,
             change_summary="test edit",

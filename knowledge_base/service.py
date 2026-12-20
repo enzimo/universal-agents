@@ -76,7 +76,16 @@ from custom_messages.records.knowledge import (
 )
 from knowledge_base.milestones import NoticeSender, notify_revision_milestone_if_needed
 from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
-from knowledge_base.text import link_targets, overlaps, query_terms, slugify, text_fingerprint, written_links
+from knowledge_base.text import (
+    link_targets,
+    normalize_topic_filter,
+    normalize_topic_path,
+    overlaps,
+    query_terms,
+    slugify,
+    text_fingerprint,
+    written_links,
+)
 from storage.operation_outcomes import CommandOutcome
 from storage.knowledge_repository import utc_text
 from ua_kernel.knowledge.vocabulary import (
@@ -207,7 +216,8 @@ class DraftInput:
     """A write request's fields.
 
     Empty title, body and page_type keep the current values on an edit.
-    Omitted summary and tags keep their values; an empty summary or tags clears them.
+    Omitted summary, tags and topic_path keep their values; an empty summary,
+    tags or topic_path clears them.
     """
 
     title: str = ""
@@ -215,6 +225,7 @@ class DraftInput:
     summary: Optional[str] = None
     page_type: str = ""
     tags: Optional[list[str]] = None
+    topic_path: Optional[str] = None
 
 
 class KnowledgeService:
@@ -276,6 +287,32 @@ class KnowledgeService:
             raise KnowledgeError(CODE_SCOPE, "Personal pages exist only in work for a person; this work is for nobody.")
         return (chosen,)
 
+    def _resolve_search_scope(
+        self,
+        actor: KnowledgeActor,
+        space: str,
+        topic_path: str,
+    ) -> tuple[tuple[KnowledgeSpace, ...], str]:
+        spaces = self._readable_spaces(actor, space)
+        try:
+            explicit_space, normalized_topic = normalize_topic_filter(topic_path)
+        except ValueError as exc:
+            raise KnowledgeError(CODE_INVALID, str(exc)) from exc
+        if explicit_space is not None:
+            if explicit_space is KnowledgeSpace.PERSONAL and not actor.work_person_id:
+                raise KnowledgeError(
+                    CODE_SCOPE,
+                    "Personal pages exist only in work for a person; this work is for nobody.",
+                )
+            requested_space = (space or "all").strip().lower()
+            if requested_space not in ("", "all") and explicit_space not in spaces:
+                raise KnowledgeError(
+                    CODE_INVALID,
+                    f"topic_path '{normalized_topic}' does not belong to space '{requested_space}'.",
+                )
+            spaces = (explicit_space,)
+        return spaces, normalized_topic
+
     # -- reads -------------------------------------------------------------------------
 
     def search(
@@ -286,18 +323,21 @@ class KnowledgeService:
         space: str = "all",
         page_type: str = "",
         tag: str = "",
+        topic_path: str = "",
         limit: int = 0,
         offset: int = 0,
     ) -> list[SearchHit]:
         self._require_enabled()
         maximum = self._settings.search.max_results
+        spaces, resolved_topic = self._resolve_search_scope(actor, space, topic_path)
         return self._repository.search(
             team_id=actor.team_id,
             reader_person_id=actor.work_person_id,
-            spaces=self._readable_spaces(actor, space),
+            spaces=spaces,
             terms=query_terms(query),
             page_type=_page_type(page_type) if page_type else "",
             tag=slugify(tag) if tag else "",
+            topic_path=resolved_topic,
             limit=min(max(int(limit or maximum), 1), maximum),
             offset=max(int(offset or 0), 0),
         )
@@ -313,18 +353,20 @@ class KnowledgeService:
         status: PageStatus = PageStatus.ACTIVE,
         page_type: str = "",
         tag: str = "",
+        topic_path: str = "",
     ) -> tuple[list[SearchHit], int]:
         """One page of a person's page list, and how many pages match in all.
 
         For the Web Chat Knowledge page, which pages 20 at a time with a total
         (``ui/DESIGN.md``); ``search`` stays bounded by ``search.max_results``
-        for agents. Spaces, and the type and tag filters, follow the same rules
-        as ``search``, and the total counts with the same filters. Active pages
-        are shown by default; archived pages can be listed separately to restore them.
+        for agents. Spaces, and the type, tag and topic_path filters, follow the
+        same rules as ``search``, and the total counts with the same filters.
+        Active pages are shown by default; archived pages can be listed
+        separately to restore them.
         """
 
         self._require_enabled()
-        spaces = self._readable_spaces(actor, space)
+        spaces, resolved_topic = self._resolve_search_scope(actor, space, topic_path)
         terms = query_terms(query)
         resolved_type = _page_type(page_type) if page_type else ""
         resolved_tag = slugify(tag) if tag else ""
@@ -335,6 +377,7 @@ class KnowledgeService:
             terms=terms,
             page_type=resolved_type,
             tag=resolved_tag,
+            topic_path=resolved_topic,
             limit=min(max(int(limit), 1), _BROWSE_PAGE_LIMIT),
             offset=max(int(offset), 0),
             status=status,
@@ -347,6 +390,7 @@ class KnowledgeService:
             status=status,
             page_type=resolved_type,
             tag=resolved_tag,
+            topic_path=resolved_topic,
         )
         return hits, total
 
@@ -488,7 +532,7 @@ class KnowledgeService:
     ) -> WriteResult:
         """Validate and save the draft; the write dispatcher handles committed retries."""
 
-        metadata = (reference, *(str(tag) for tag in draft.tags or ()))
+        metadata = (reference, draft.topic_path or "", *(str(tag) for tag in draft.tags or ()))
         # Check original names before normalization can remove a credential's
         # identifying punctuation, and before reference errors can echo it.
         self._require_not_blocked(
@@ -591,7 +635,7 @@ class KnowledgeService:
                 f"{base_revision}. Read it again, merge your change, and save with the new revision.",
                 {"page_id": current.page_id, "current_revision": current.revision},
             )
-        page_draft = self._draft(draft, current)
+        page_draft = self._draft(draft, current, space=key.space)
         _require_no_saved_ask_metadata(
             page_draft,
             space=key.space.value,
@@ -838,7 +882,7 @@ class KnowledgeService:
             raise KnowledgeError(CODE_INVALID, f"A page may have at most {limits.max_tags} tags.")
         _validate_saved_ask_tags(tags, meta)
         page_type = _page_type(draft.page_type) if draft.page_type else DEFAULT_PAGE_TYPE.value
-        return PageDraft(title=title, page_type=page_type, summary=summary, tags=tags, body=body), meta
+        return PageDraft(title=title, page_type=page_type, summary=summary, tags=tags, body=body, topic_path=""), meta
 
     def _stale_ask_conversation_archive_changes(
         self,
@@ -867,13 +911,7 @@ class KnowledgeService:
             candidate_meta = resolve_ask_conversation_lenient(candidate.body)
             if candidate_meta is None or candidate_meta.thread_id != thread_id:
                 continue
-            kept_draft = PageDraft(
-                candidate.title,
-                candidate.page_type,
-                candidate.summary,
-                candidate.tags,
-                candidate.body,
-            )
+            kept_draft = _draft_from_page(candidate)
             changes.append(
                 self._change(
                     candidate.key,
@@ -908,7 +946,7 @@ class KnowledgeService:
         if self._needs_contribution(actor, page.key) and not self._publishes_directly(
             actor, review, page_id=page.page_id, slug=page.slug
         ):
-            draft = PageDraft(title=page.title, page_type=page.page_type, summary="", tags=(), body=text)
+            draft = _draft_from_page(page, summary="", tags=(), body=text)
             return self._propose(actor, page.key, ContributionKind.NOTE, draft, page, page.revision, "", review)
         self._require_review_confirmed(actor, review, confirm_review, page_id=page.page_id)
         stored = self._repository.add_note(
@@ -940,7 +978,7 @@ class KnowledgeService:
         review = self._check_content(actor, page.key, (summary,), page_id=page.page_id, action=WriteAction.ARCHIVE)
         # Archiving changes status only and keeps the stored body untouched, so
         # older pages with legacy or invalid design front matter stay archivable (C07).
-        draft = PageDraft(page.title, page.page_type, page.summary, page.tags, page.body)
+        draft = _draft_from_page(page)
         direct_summary = self._direct_summary(actor, page.key, review, ChangeKind.ARCHIVE, summary, page_id=page.page_id)
         if direct_summary is None:
             return self._propose(actor, page.key, ContributionKind.ARCHIVE, draft, page, base_revision, summary, review)
@@ -1064,6 +1102,7 @@ class KnowledgeService:
             summary=contribution.summary,
             page_type=contribution.page_type,
             tags=list(contribution.tags),
+            topic_path=contribution.topic_path,
         )
         chosen = _merge_inputs(proposed, draft)
         key = PageKey(contribution.team_id, KnowledgeSpace.TEAM, "", contribution.slug)
@@ -1072,7 +1111,7 @@ class KnowledgeService:
             raise KnowledgeError(CODE_INVALID, "Only a proposed new page can be published under another name.")
         if contribution.kind is ContributionKind.CREATE:
             raw_reference = _new_page_reference(actor, page, key, chosen.title)
-        metadata = (raw_reference, *(str(tag) for tag in chosen.tags or ()))
+        metadata = (raw_reference, chosen.topic_path or "", *(str(tag) for tag in chosen.tags or ()))
         self._require_not_blocked(actor, metadata, page_id=contribution.page_id)
         if contribution.kind is ContributionKind.CREATE:
             key = self.page_key(actor, raw_reference)
@@ -1124,14 +1163,18 @@ class KnowledgeService:
                     f"{key.reference()} is at revision {current.revision}, not {revision}. Read it again first.",
                     {"page_id": current.page_id, "current_revision": current.revision},
                 )
-            page_draft = PageDraft(current.title, current.page_type, current.summary, current.tags, current.body)
+            page_draft = _draft_from_page(current)
         else:
             if current is not None:
                 _require_not_saved_ask_page(
                     current,
                     detail="Saved Ask conversation pages are read-only and cannot be edited.",
                 )
-            page_draft = self._draft(chosen, current if kind is not ChangeKind.CREATE else None)
+            page_draft = self._draft(
+                chosen,
+                current if kind is not ChangeKind.CREATE else None,
+                space=key.space,
+            )
             _require_no_saved_ask_metadata(
                 page_draft,
                 space=key.space.value,
@@ -1211,7 +1254,7 @@ class KnowledgeService:
         _validate_revert_body_components(
             snapshot.revision, snapshot.body, existing_bodies=(page.body,)
         )
-        draft = PageDraft(snapshot.title, snapshot.page_type, snapshot.summary, snapshot.tags, snapshot.body)
+        draft = _draft_from_revision(snapshot)
         _require_no_saved_ask_metadata(
             draft,
             space=page.space.value,
@@ -1290,8 +1333,14 @@ class KnowledgeService:
         if not (draft.body or "").strip():
             raise KnowledgeError(CODE_INVALID, "Send the merged text of both pages as body.")
         merged = self._draft(
-            DraftInput(title=draft.title, body=draft.body, summary=draft.summary),
+            DraftInput(
+                title=draft.title,
+                body=draft.body,
+                summary=draft.summary,
+                topic_path=draft.topic_path,
+            ),
             target,
+            space=target.space,
             extra_existing_bodies=(source.body,),
         )
         _require_no_saved_ask_metadata(
@@ -1304,7 +1353,7 @@ class KnowledgeService:
             actor, target.key, _page_texts(target.key, merged), page_id=target.page_id, action=WriteAction.MERGE
         )
         self._require_review_confirmed(actor, review, confirm_review, page_id=target.page_id)
-        kept = PageDraft(source.title, source.page_type, source.summary, source.tags, source.body)
+        kept = _draft_from_page(source)
         source_entry = f"Merged into {merged.title} ({target.reference()})"
         target_entry = f"Merged {source.title} ({source.reference()}) into this page"
         stored_source, stored_target = self._repository.merge_pages(
@@ -1586,6 +1635,7 @@ class KnowledgeService:
         draft: DraftInput,
         current: Optional[KnowledgePage],
         *,
+        space: KnowledgeSpace,
         extra_existing_bodies: tuple[str, ...] = (),
     ) -> PageDraft:
         limits = self._limits
@@ -1608,7 +1658,21 @@ class KnowledgeService:
         if len(tags) > limits.max_tags:
             raise KnowledgeError(CODE_INVALID, f"A page may have at most {limits.max_tags} tags.")
         page_type = _page_type(draft.page_type) if draft.page_type else (current.page_type if current else DEFAULT_PAGE_TYPE.value)
-        return PageDraft(title=title, page_type=page_type, summary=summary, tags=tags, body=body)
+        if draft.topic_path is not None:
+            try:
+                topic_path = normalize_topic_path(space, draft.topic_path)
+            except ValueError as exc:
+                raise KnowledgeError(CODE_INVALID, str(exc)) from exc
+        else:
+            topic_path = current.topic_path if current is not None else ""
+        return PageDraft(
+            title=title,
+            page_type=page_type,
+            summary=summary,
+            tags=tags,
+            body=body,
+            topic_path=topic_path,
+        )
 
     def _change(
         self,
@@ -1622,6 +1686,10 @@ class KnowledgeService:
         *,
         contribution_id: str = "",
     ) -> PageChange:
+        fp_parts = [draft.title, draft.page_type, draft.summary, " ".join(draft.tags), draft.body, status.value]
+        if draft.topic_path:
+            # Include topic_path only when non-empty so stored fingerprints of pre-upgrade uncategorized pages stay valid.
+            fp_parts.append(draft.topic_path)
         return PageChange(
             key=key,
             base_revision=int(base_revision),
@@ -1631,7 +1699,7 @@ class KnowledgeService:
             change_summary=" ".join((change_summary or "").split())[: self._limits.max_summary_chars],
             actor=actor,
             link_targets=link_targets(key.space, draft.body),
-            fingerprint=text_fingerprint(draft.title, draft.page_type, draft.summary, " ".join(draft.tags), draft.body, status.value),
+            fingerprint=text_fingerprint(*fp_parts),
             contribution_id=contribution_id,
         )
 
@@ -1663,6 +1731,7 @@ class KnowledgeService:
             body=draft.body,
             change_summary=" ".join((change_summary or "").split())[: self._limits.max_summary_chars],
             review_kinds=review,
+            topic_path=draft.topic_path,
             status=ContributionStatus.PENDING,
             actor_kind=actor.kind.value,
             actor_id=actor.actor_id,
@@ -1847,6 +1916,7 @@ def _saved_ask_unchanged_restore_draft(current: KnowledgePage, draft: DraftInput
         or summary != current.summary
         or page_type != current.page_type
         or tags != current.tags
+        or (draft.topic_path is not None and draft.topic_path.strip() != current.topic_path)
     ):
         raise KnowledgeError(
             CODE_NOT_ALLOWED,
@@ -1854,12 +1924,34 @@ def _saved_ask_unchanged_restore_draft(current: KnowledgePage, draft: DraftInput
             "You can restore an archived conversation without changing its content.",
             {"page_id": current.page_id},
         )
+    return _draft_from_page(current)
+
+
+def _draft_from_page(
+    page: KnowledgePage,
+    *,
+    body: Optional[str] = None,
+    summary: Optional[str] = None,
+    tags: Optional[tuple[str, ...]] = None,
+) -> PageDraft:
     return PageDraft(
-        title=current.title,
-        page_type=current.page_type,
-        summary=current.summary,
-        tags=current.tags,
-        body=current.body,
+        title=page.title,
+        page_type=page.page_type,
+        summary=page.summary if summary is None else summary,
+        tags=page.tags if tags is None else tags,
+        body=page.body if body is None else body,
+        topic_path=page.topic_path,
+    )
+
+
+def _draft_from_revision(revision: KnowledgeRevision) -> PageDraft:
+    return PageDraft(
+        title=revision.title,
+        page_type=revision.page_type,
+        summary=revision.summary,
+        tags=revision.tags,
+        body=revision.body,
+        topic_path=revision.topic_path,
     )
 
 
@@ -1871,6 +1963,7 @@ def _page_matches_active_draft(current: KnowledgePage, page_draft: PageDraft) ->
         and current.summary == page_draft.summary
         and current.tags == page_draft.tags
         and current.body == page_draft.body
+        and current.topic_path == page_draft.topic_path
     )
 
 
@@ -1903,13 +1996,13 @@ def _page_type(value: str) -> str:
 
 
 def _page_texts(key: PageKey, draft: PageDraft) -> tuple[str, ...]:
-    """Every stored page text field, including normalized names and tags.
+    """Every stored page text field, including normalized names, topic path and tags.
 
     Both direct writes and publication scan these fields so adding metadata
     cannot provide a second way to store prohibited content.
     """
 
-    return (key.slug, draft.title, draft.summary, draft.body, *draft.tags)
+    return (key.slug, draft.topic_path, draft.title, draft.summary, draft.body, *draft.tags)
 
 
 def _new_page_reference(actor: KnowledgeActor, page: str, proposed: PageKey, title: str) -> str:
@@ -1943,6 +2036,7 @@ def _merge_inputs(proposed: DraftInput, override: Optional[DraftInput]) -> Draft
         summary=override.summary if override.summary is not None else proposed.summary,
         page_type=override.page_type or proposed.page_type,
         tags=override.tags if override.tags is not None else proposed.tags,
+        topic_path=override.topic_path if override.topic_path is not None else proposed.topic_path,
     )
 
 
