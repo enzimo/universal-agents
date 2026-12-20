@@ -112,29 +112,11 @@ def format_canonical_user_turn_text(
     return fenced
 
 
-def _truncate_artifact_summary(
-    text: str,
-    *,
-    max_tokens: int,
-    estimate_tokens_fn: Callable[[str], int],
-) -> str:
-    cleaned = str(text or "").strip()
-    if estimate_tokens_fn(cleaned) <= max_tokens:
-        return cleaned
-    suffix = "..."
-    head_chars = max(0, max_tokens * 4)
-    candidate = cleaned[:head_chars].rstrip()
-    while candidate and estimate_tokens_fn(f"{candidate}{suffix}") > max_tokens:
-        candidate = candidate[:-16].rstrip()
-    return f"{candidate}{suffix}" if candidate else suffix
-
-
 def format_canonical_assistant_turn_text(
     final_answer_text: Any,
     *,
     artifacts: Sequence[Mapping[str, Any]] = (),
     saved_outputs: SavedOutputRetention | None = None,
-    estimate_tokens_fn: Callable[[str], int] = estimate_tokens,
 ) -> str:
     """Format a completed assistant turn canonically as plain assistant text for native Layer-3 history."""
 
@@ -493,7 +475,6 @@ class NativeHistoryProjector:
             turn.get("final_answer_text") or "",
             artifacts=artifacts if isinstance(artifacts, Sequence) else (),
             saved_outputs=self.config.saved_outputs,
-            estimate_tokens_fn=self.estimate_tokens,
         )
         return [
             {"role": "user", "content": [{"text": user_text}]},

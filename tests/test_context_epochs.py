@@ -5333,6 +5333,63 @@ def test_gate1_preserves_prior_verified_decisions_and_sanitizes_all_topic_lists(
     assert clean_res.quality_degraded is False
     assert clean_res.checkpoint.topics["billing"].decisions[0].evidence_confirmed is True
 
+    # Now verify two-epoch carry-over of inline text references and unconfirmed decision refs
+    # even when the model leaves the top-level citations object empty.
+    ep1_cp = StructuredTopicCheckpoint(
+        active_topic="billing",
+        topics={
+            "billing": TopicState(
+                topic_key="billing",
+                title="Billing",
+                decisions=[
+                    TopicDecision(
+                        key="plan",
+                        value="Customer prefers plan B (turn 3)",
+                        turn_index=3,
+                        task_id="t_ep1_3",
+                        evidence_confirmed=False,
+                    )
+                ],
+                important_facts=["Customer uses plan B (turn 3)"],
+                resolved_assumptions=["Confirmed under task_id: t_ep1_3"],
+                cancelled_items=["Old cron cancelled in turn 2"],
+                last_turn_index=3,
+            )
+        },
+        citations=TopicCheckpointCitations(),
+    )
+    ep1_res = verify_checkpoint_gate1(
+        ep1_cp,
+        turns=[
+            {"turn_index": 1, "task_id": "t_ep1_1"},
+            {"turn_index": 2, "task_id": "t_ep1_2"},
+            {"turn_index": 3, "task_id": "t_ep1_3"},
+        ],
+        from_llm=True,
+    )
+    assert ep1_res.quality_degraded is False
+    assert {2, 3}.issubset(set(ep1_res.checkpoint.citations.turn_indexes))
+    assert "t_ep1_3" in ep1_res.checkpoint.citations.task_ids
+
+    # Epoch 2 (turns 4..6) with the unchanged topic carried forward must keep every verified ref!
+    ep2_res = verify_checkpoint_gate1(
+        ep1_res.checkpoint,
+        turns=[
+            {"turn_index": 4, "task_id": "t_ep2_4"},
+            {"turn_index": 5, "task_id": "t_ep2_5"},
+            {"turn_index": 6, "task_id": "t_ep2_6"},
+        ],
+        prior_checkpoint=ep1_res.checkpoint,
+        from_llm=True,
+    )
+    assert ep2_res.quality_degraded is False
+    b2 = ep2_res.checkpoint.topics["billing"]
+    assert "turn 3" in b2.important_facts[0]
+    assert "t_ep1_3" in b2.resolved_assumptions[0]
+    assert "turn 2" in b2.cancelled_items[0]
+    assert b2.decisions[0].turn_index == 3
+    assert b2.decisions[0].task_id == "t_ep1_3"
+
     # Now verify all five previously skipped TopicState lists strip fabricated refs and context_delta tags.
     dirty_cp = StructuredTopicCheckpoint(
         active_topic="billing",
@@ -5626,64 +5683,320 @@ async def test_background_post_turn_compaction_decouples_reply_and_never_leaks_i
 async def test_recovery_and_compactor_reconcile_stale_unfinished_turns_for_closed_tasks(
     tmp_path: Path,
 ) -> None:
-    """Closed/cancelled recovery paths finalize turns and compactor reconciles archived/cancelled stale turns."""
+    """Recovery protects other holders' turns/briefs, finalizes own closed/cancelled turns, and reconciles dropped/archived turns safely."""
+    from datetime import datetime, timezone
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
-    from custom_agents import task_terminalization_runtime
+    from custom_agents import runtime_recovery, task_terminalization_runtime
+    from custom_agents.agent_runtime_state import (
+        AgentPendingWorkState,
+        AgentProtocol1Collaborators,
+        AgentTurnExecutionState,
+    )
+    from custom_agents.conversation_runtime import finalize_conversation_turn
     from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType, ProgressState
+    from storage.config import resolve_storage_settings
+    from storage.team_custody_fsm import STATE_CLAIMED, STATE_COMPLETED, STATE_FAILED, STATE_HANDED_BACK
+    from storage.team_custody_repository import TeamCustodyRepository
 
-    # 1. _notify_single_failed_candidate finalizes unfinalized turn even when custody is already closed or cancelled.
     db_path = str(tmp_path / "recovery_stale.db")
-    tm = TaskManager(db_path=db_path)
-    tm.set_owner_identity("lead_1", "Lead", "team_rec", "TeamLead")
-    task_info = SimpleNamespace(
-        task=Task(task_id="rec_closed_1", task_type=MessageMetaType.REQUEST, problem_statement="Do work"),
-        protocol1_custody=False,
+    settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": db_path}},
+        base_dir=str(tmp_path),
     )
-    agent = SimpleNamespace(
-        id="lead_1",
-        finalize_conversation_turn=AsyncMock(),
-        protocol1=SimpleNamespace(
-            custody_service=SimpleNamespace(
-                get_task_custody=lambda tid: SimpleNamespace(state="completed", holder_agent_id="other_agent")
+    tm = TaskManager(storage_settings=settings)
+    tm.set_owner_identity("agent_A", "Lead A", "team_rec", "TeamArchitect")
+    store = ConversationStore(db_path=db_path, artifacts_dir=tmp_path / "artifacts")
+    custody_repo = TeamCustodyRepository(settings)
+
+    def _seed_custody(tid: str, state: str, holder: Optional[str]) -> None:
+        now_s = datetime(2026, 12, 5, 12, 0, 0, tzinfo=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        with custody_repo._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                """INSERT INTO team_services_task_custody (
+                        team_id, task_id, root_task_id, request_id, origin,
+                        requester_target, requester_id, target_kind, target_id,
+                        dispatch_message_id, state, progress_state,
+                        holder_agent_id, holder_agent_type,
+                        prior_holder_agent_id, custody_token, custody_sequence,
+                        stop_requested_at, created_at, updated_at
+                    ) VALUES (
+                        ?, ?, ?, ?, 'user_request',
+                        'edge', 'web', 'agent', ?,
+                        ?, ?, ?,
+                        ?, 'TeamArchitect',
+                        ?, 1, 1,
+                        NULL, ?, ?
+                    )""",
+                (
+                    "team_rec",
+                    tid,
+                    tid,
+                    f"req-{tid}",
+                    holder or "agent_A",
+                    f"msg-{tid}",
+                    state,
+                    state,
+                    holder,
+                    "agent_A",
+                    now_s,
+                    now_s,
+                ),
             )
+            conn.commit()
+
+    def _seed_turn_and_brief(conv_id: str, tid: str, *, status: str = "accepted", answer: str = "", brief_owner: str = "agent_B") -> Any:
+        store.ensure_thread(
+            conversation_id=conv_id,
+            team_id="team_rec",
+            owner_agent_id="agent_A",
+            owner_agent_name="Lead A",
+            requester_name="User",
+            requester_id="u1",
+            root_task_id=tid,
+        )
+        store.append_turn(
+            conversation_id=conv_id,
+            task_id=tid,
+            followup_to_task_id=None,
+            owner_agent_id="agent_A",
+            requester_name="User",
+            requester_id="u1",
+            correlation_id=f"corr-{tid}",
+            problem_text=f"Work for {tid}",
+            task_status=status,
+        )
+        if answer:
+            store.update_turn_completion(
+                task_id=tid,
+                task_status=status,
+                final_answer_text=answer,
+                turn_summary_text=answer,
+            )
+        store.upsert_working_brief(
+            lineage_key=tid,
+            owner_agent_id=brief_owner,
+            task_id=tid,
+            root_task_id=tid,
+            conversation_id=conv_id,
+            team_id="team_rec",
+            owner_canonical_user_id=None,
+            context_epoch_id=None,
+            base_snapshot_sha256=None,
+            active_topic="general",
+            brief_json={"checkpoint": {"active_topic": "general", "topics": {}}},
+            brief_markdown=f"Brief for {tid}",
+        )
+        return SimpleNamespace(
+            task=Task(
+                task_id=tid,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement=f"Work for {tid}",
+                errors=["agent A crashed"],
+            ),
+            header=MessageHeader(from_agent_id="gateway", agent_signature=""),
+            meta=MessageMeta(from_agent_name="User", conversation_id=conv_id, msg_correlation_id=f"corr-{tid}"),
+            history=[],
+            protocol1_custody=True,
+        )
+
+    async def _real_finalize(t_info: Any, task_status: str) -> None:
+        await finalize_conversation_turn(
+            conversation_store=store,
+            conversation_compactor=None,
+            conversation_artifact_offloader=None,
+            strands_messages=[],
+            task_manager=tm,
+            task_info=t_info,
+            task_status=task_status,
+            logger=logging.getLogger("test.rec_real"),
+            agent_id="agent_A",
+            team_id="team_rec",
+            named_agent_type="TeamArchitect",
+        )
+
+    agent = SimpleNamespace(
+        id="agent_A",
+        team_id="team_rec",
+        task_manager=tm,
+        stores=SimpleNamespace(
+            conversation_store=store,
+            team_custody_repository=custody_repo,
         ),
+        finalize_conversation_turn=_real_finalize,
     )
+
     orig_mark = task_terminalization_runtime.mark_requester_notified_best_effort
     task_terminalization_runtime.mark_requester_notified_best_effort = AsyncMock()
     try:
+        # 1a. Completed by agent_B with B's answer stored: A must NOT overwrite B's answer!
+        ti_done_b = _seed_turn_and_brief("conv_done_b", "rec_done_b", status="completed", answer="Agent B final answer")
+        _seed_custody("rec_done_b", STATE_COMPLETED, holder="agent_B")
         await task_terminalization_runtime._notify_single_failed_candidate(
-            agent,
-            tm,
-            task_info,
-            reason="crash",
-            turn_finalized=False,
-            send_error=AsyncMock(),
+            agent, tm, ti_done_b, reason="agent A crashed", turn_finalized=False, send_error=AsyncMock(),
         )
-        assert agent.finalize_conversation_turn.await_count == 1
+        row_done_b = store.get_turn_by_task_id("rec_done_b")
+        assert row_done_b is not None
+        assert row_done_b["task_status"] == "completed"
+        assert row_done_b["final_answer_text"] == "Agent B final answer"
+        assert "agent A crashed" not in (row_done_b["final_answer_text"] or "")
+
+        # 1b. Completed by agent_B while turn was still 'accepted': status flips to 'completed' WITHOUT A's error text!
+        ti_done_b_unfin = _seed_turn_and_brief("conv_done_b_u", "rec_done_b_u", status="accepted")
+        _seed_custody("rec_done_b_u", STATE_COMPLETED, holder="agent_B")
+        await task_terminalization_runtime._notify_single_failed_candidate(
+            agent, tm, ti_done_b_unfin, reason="agent A crashed", turn_finalized=False, send_error=AsyncMock(),
+        )
+        row_done_b_u = store.get_turn_by_task_id("rec_done_b_u")
+        assert row_done_b_u is not None
+        assert row_done_b_u["task_status"] == "completed"
+        assert "agent A crashed" not in (row_done_b_u["final_answer_text"] or "")
+
+        # 1c. Claimed/held by agent_B (still running): turn stays 'accepted' AND B's working brief stays intact!
+        ti_held_b = _seed_turn_and_brief("conv_held_b", "rec_held_b", status="accepted", brief_owner="agent_B")
+        _seed_custody("rec_held_b", STATE_CLAIMED, holder="agent_B")
+        await task_terminalization_runtime._notify_single_failed_candidate(
+            agent, tm, ti_held_b, reason="agent A crashed", turn_finalized=False, send_error=AsyncMock(),
+        )
+        row_held_b = store.get_turn_by_task_id("rec_held_b")
+        assert row_held_b is not None and row_held_b["task_status"] == "accepted"
+        assert store.get_working_brief(lineage_key="rec_held_b", owner_agent_id="agent_B") is not None
+
+        # 1d. Handed back (waiting to be picked up): turn stays 'accepted' AND working brief stays intact!
+        ti_hb = _seed_turn_and_brief("conv_hb", "rec_hb", status="accepted", brief_owner="agent_B")
+        _seed_custody("rec_hb", STATE_HANDED_BACK, holder=None)
+        await task_terminalization_runtime._notify_single_failed_candidate(
+            agent, tm, ti_hb, reason="agent A crashed", turn_finalized=False, send_error=AsyncMock(),
+        )
+        row_hb = store.get_turn_by_task_id("rec_hb")
+        assert row_hb is not None and row_hb["task_status"] == "accepted"
+        assert store.get_working_brief(lineage_key="rec_hb", owner_agent_id="agent_B") is not None
+
+        # 1e. Terminal FAILED where agent_A was the last holder: A finalizes the turn as 'failed'.
+        ti_own_fail = _seed_turn_and_brief("conv_own_fail", "rec_own_fail", status="accepted", brief_owner="agent_A")
+        _seed_custody("rec_own_fail", STATE_FAILED, holder="agent_A")
+        await task_terminalization_runtime._notify_single_failed_candidate(
+            agent, tm, ti_own_fail, reason="agent A crashed", turn_finalized=False, send_error=AsyncMock(),
+        )
+        row_own_fail = store.get_turn_by_task_id("rec_own_fail")
+        assert row_own_fail is not None and row_own_fail["task_status"] == "failed"
+
+        # 1f. Durable cancellation tombstone with custody absent: A finalizes the turn as 'cancelled'.
+        ti_tomb = _seed_turn_and_brief("conv_tomb", "rec_tomb", status="accepted", brief_owner="agent_A")
+        tm.runtime_state_store.record_task_cancellations(
+            team_id="team_rec",
+            task_ids=["rec_tomb"],
+            root_task_id="rec_tomb",
+            canonical_user_id=None,
+            command_id="cmd-tomb",
+            reason="user stopped",
+            cancelled_at="2026-12-05T12:00:00Z",
+        )
+        await task_terminalization_runtime._notify_single_failed_candidate(
+            agent, tm, ti_tomb, reason="agent A crashed", turn_finalized=False, send_error=AsyncMock(),
+        )
+        row_tomb = store.get_turn_by_task_id("rec_tomb")
+        assert row_tomb is not None and row_tomb["task_status"] == "cancelled"
     finally:
         task_terminalization_runtime.mark_requester_notified_best_effort = orig_mark
 
-    # 2. Stale 'accepted' turn whose task is already archived in completed_tasks no longer blocks compaction.
-    store = ConversationStore(db_path=db_path, artifacts_dir=tmp_path / "artifacts")
+    # 2. Real restart recovery: a snapshot task already archived in completed_tasks is dropped by
+    # restore_runtime_state and runtime_recovery reconciles its 'accepted' conversation turn to terminal!
+    db_restart = str(tmp_path / "restart_dropped.db")
+    settings_restart = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": db_restart}},
+        base_dir=str(tmp_path),
+    )
+    store_r = ConversationStore(db_path=db_restart, artifacts_dir=tmp_path / "artifacts_r")
+    tm1 = TaskManager(storage_settings=settings_restart)
+    tm1.set_owner_identity("lead_r", "Lead R", "team_r", "TeamArchitect")
+    tm1.add_task(
+        Task(task_id="drop_1", task_type=MessageMetaType.REQUEST, problem_statement="Crash before finalize"),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(conversation_id="conv_drop_1", is_response_requested=True),
+        owner_person_id=None,
+    )
+    tm1.runtime_snapshot_coordinator._persist_runtime_state()
+    store_r.ensure_thread(
+        conversation_id="conv_drop_1",
+        team_id="team_r",
+        owner_agent_id="lead_r",
+        owner_agent_name="Lead R",
+        requester_name="User",
+        requester_id="u1",
+        root_task_id="drop_1",
+    )
+    store_r.append_turn(
+        conversation_id="conv_drop_1",
+        task_id="drop_1",
+        followup_to_task_id=None,
+        owner_agent_id="lead_r",
+        requester_name="User",
+        requester_id="u1",
+        correlation_id="c_drop_1",
+        problem_text="Crash before finalize",
+        task_status="accepted",
+    )
+    # Archive drop_1 so restart recovery drops it as ALREADY_FINISHED.
+    tm1.task_archive_repository.save_completed_task(
+        archive_id="arch_drop_1",
+        task_id="drop_1",
+        owner_agent_id="lead_r",
+        owner_agent_name="Lead R",
+        team_id="team_r",
+        task_json=Task(
+            task_id="drop_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Crash before finalize",
+        ).model_dump_json(),
+        status=ProgressState.FAILED.value,
+    )
+    tm2 = TaskManager(storage_settings=settings_restart)
+    tm2.set_owner_identity("lead_r", "Lead R", "team_r", "TeamArchitect")
+    restart_agent = SimpleNamespace(
+        id="lead_r",
+        name="Lead R",
+        team_id="team_r",
+        named_agent_type="TeamArchitect",
+        is_team_lead=False,
+        same_role_runtime_takeover_enabled=False,
+        task_manager=tm2,
+        stores=SimpleNamespace(conversation_store=store_r),
+        deferred_inbox=SimpleNamespace(
+            stored_team_id=AsyncMock(return_value=None),
+            restore=AsyncMock(return_value=False),
+            clear=AsyncMock(),
+        ),
+        logger=logging.getLogger("test.restart_drop"),
+        protocol1=AgentProtocol1Collaborators(),
+        turn_execution=AgentTurnExecutionState(),
+        pending_work=AgentPendingWorkState(),
+    )
+    await runtime_recovery.recover_runtime_after_restart(restart_agent)
+    drop_row = store_r.get_turn_by_task_id("drop_1")
+    assert drop_row is not None and drop_row["task_status"] == "failed"
+
+    # 3. Stale 'accepted' turn archived in completed_tasks unblocks compaction, while cancellation
+    # markers respect team_id and NEVER prematurely close a task with a live custody/runtime holder!
     conv_id = "conv_stale_reconcile"
     store.ensure_thread(
         conversation_id=conv_id,
         team_id="team_rec",
-        owner_agent_id="lead_1",
-        owner_agent_name="Lead",
+        owner_agent_id="agent_A",
+        owner_agent_name="Lead A",
         requester_name="User",
         requester_id="u1",
         root_task_id="stale_1",
     )
-    # Turn 1 stuck in 'accepted', but archived in completed_tasks!
     store.append_turn(
         conversation_id=conv_id,
         task_id="stale_1",
         followup_to_task_id=None,
-        owner_agent_id="lead_1",
+        owner_agent_id="agent_A",
         requester_name="User",
         requester_id="u1",
         correlation_id="cs_1",
@@ -5693,8 +6006,8 @@ async def test_recovery_and_compactor_reconcile_stale_unfinished_turns_for_close
     tm.task_archive_repository.save_completed_task(
         archive_id="arch_stale_1",
         task_id="stale_1",
-        owner_agent_id="lead_1",
-        owner_agent_name="Lead",
+        owner_agent_id="agent_A",
+        owner_agent_name="Lead A",
         team_id="team_rec",
         task_json=json.dumps({"task_id": "stale_1"}),
         status=ProgressState.FAILED.value,
@@ -5704,7 +6017,7 @@ async def test_recovery_and_compactor_reconcile_stale_unfinished_turns_for_close
             conversation_id=conv_id,
             task_id=f"stale_{i}",
             followup_to_task_id=f"stale_{i - 1}",
-            owner_agent_id="lead_1",
+            owner_agent_id="agent_A",
             requester_name="User",
             requester_id="u1",
             correlation_id=f"cs_{i}",
@@ -5729,6 +6042,81 @@ async def test_recovery_and_compactor_reconcile_stale_unfinished_turns_for_close
     assert res.compacted is True
     t1 = store.get_turn_by_task_id("stale_1")
     assert t1 is not None and t1["task_status"] == "failed"
+
+    # 3b. Cross-team cancellation marker OR live-holder cancellation marker must keep turn as barrier!
+    conv_cancel_guard = "conv_cancel_guard"
+    store.ensure_thread(
+        conversation_id=conv_cancel_guard,
+        team_id="team_rec",
+        owner_agent_id="agent_A",
+        owner_agent_name="Lead A",
+        requester_name="User",
+        requester_id="u1",
+        root_task_id="cg_1",
+    )
+    store.append_turn(
+        conversation_id=conv_cancel_guard,
+        task_id="cg_1",
+        followup_to_task_id=None,
+        owner_agent_id="agent_A",
+        requester_name="User",
+        requester_id="u1",
+        correlation_id="ccg_1",
+        problem_text="Still running turn 1",
+        task_status="accepted",
+    )
+    for i in (2, 3, 4):
+        store.append_turn(
+            conversation_id=conv_cancel_guard,
+            task_id=f"cg_{i}",
+            followup_to_task_id=f"cg_{i - 1}",
+            owner_agent_id="agent_A",
+            requester_name="User",
+            requester_id="u1",
+            correlation_id=f"ccg_{i}",
+            problem_text=f"Completed turn {i}",
+            task_status="completed",
+        )
+        store.update_turn_completion(
+            task_id=f"cg_{i}",
+            task_status="completed",
+            final_answer_text=f"Answer {i}",
+            turn_summary_text=f"Summary {i}",
+        )
+    # Marker for a DIFFERENT team must not touch cg_1.
+    tm.runtime_state_store.record_task_cancellations(
+        team_id="other_team",
+        task_ids=["cg_1"],
+        root_task_id="cg_1",
+        canonical_user_id=None,
+        command_id="cmd-other",
+        reason="other team cancel",
+        cancelled_at="2026-12-05T12:00:00Z",
+    )
+    assert compactor.compact_if_needed(store=store, conversation_id=conv_cancel_guard).compacted is False
+    assert store.get_turn_by_task_id("cg_1")["task_status"] == "accepted"
+
+    # Marker for the SAME team while custody is still CLAIMED (live holder) must also keep cg_1 as barrier!
+    _seed_custody("cg_1", STATE_CLAIMED, holder="agent_A")
+    tm.runtime_state_store.record_task_cancellations(
+        team_id="team_rec",
+        task_ids=["cg_1"],
+        root_task_id="cg_1",
+        canonical_user_id=None,
+        command_id="cmd-same",
+        reason="raced cancel",
+        cancelled_at="2026-12-05T12:00:01Z",
+    )
+    assert compactor.compact_if_needed(store=store, conversation_id=conv_cancel_guard).compacted is False
+    assert store.get_turn_by_task_id("cg_1")["task_status"] == "accepted"
+
+    # Once no live holder remains (custody row gone), the same-team cancellation marker reconciles cg_1.
+    with custody_repo._connect() as conn:
+        conn.begin_write()
+        conn.execute("DELETE FROM team_services_task_custody WHERE team_id = ? AND task_id = ?", ("team_rec", "cg_1"))
+        conn.commit()
+    assert compactor.compact_if_needed(store=store, conversation_id=conv_cancel_guard).compacted is True
+    assert store.get_turn_by_task_id("cg_1")["task_status"] == "cancelled"
 
 
 def test_compaction_budget_ignores_unprojected_execution_history_text(tmp_path: Path) -> None:

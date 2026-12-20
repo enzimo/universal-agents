@@ -84,11 +84,12 @@ def collect_authoritative_turn_references(
         )
         for topic in prior_checkpoint.topics.values():
             for dec in topic.decisions:
-                if dec.evidence_confirmed:
-                    if dec.turn_index is not None and int(dec.turn_index) > 0:
-                        turn_indexes.add(int(dec.turn_index))
-                    if dec.task_id and str(dec.task_id).strip():
-                        task_ids.add(str(dec.task_id).strip())
+                # Gate-1 strips unverified turn/task refs before persisting a checkpoint,
+                # so any surviving decision ref from prior_checkpoint was already verified.
+                if dec.turn_index is not None and int(dec.turn_index) > 0:
+                    turn_indexes.add(int(dec.turn_index))
+                if dec.task_id and str(dec.task_id).strip():
+                    task_ids.add(str(dec.task_id).strip())
             for art in topic.artifacts:
                 if art.storage_path:
                     artifact_paths.add(str(art.storage_path).strip())
@@ -141,36 +142,56 @@ def _sanitize_inline_references(
     check_refs: bool,
     stripped: list[str],
     scope_prefix: str = "inline",
+    verified_turns_out: Optional[set[int]] = None,
+    verified_tasks_out: Optional[set[str]] = None,
+    verified_attachments_out: Optional[set[str]] = None,
+    verified_memories_out: Optional[set[str]] = None,
 ) -> str:
-    """Neutralize context_delta tags and, for LLM output, strip fabricated inline references."""
+    """Neutralize context_delta tags, record verified inline refs, and strip fabricated LLM refs."""
 
     cleaned = neutralize_context_delta_tags(str(text or ""))
-    if not cleaned or not check_refs:
+    if not cleaned:
         return cleaned
 
     had_fabricated = False
     for match in _TURN_REF_RE.finditer(cleaned):
         num = int(match.group(1))
-        if num not in valid_turns:
+        if num in valid_turns:
+            if verified_turns_out is not None:
+                verified_turns_out.add(num)
+        elif check_refs:
             stripped.append(f"{scope_prefix}_turn:{num}")
             had_fabricated = True
     for match in _TASK_REF_RE.finditer(cleaned):
         tid, _punct = _split_trailing_ref_punct(match.group(1))
-        if tid and tid not in valid_tasks:
+        if not tid:
+            continue
+        if tid in valid_tasks:
+            if verified_tasks_out is not None:
+                verified_tasks_out.add(tid)
+        elif check_refs:
             stripped.append(f"{scope_prefix}_task:{tid}")
             had_fabricated = True
     for match in _ATTACH_REF_RE.finditer(cleaned):
         aid, _punct = _split_trailing_ref_punct(match.group(1))
-        if aid and aid not in valid_attachments:
+        if not aid:
+            continue
+        if aid in valid_attachments:
+            if verified_attachments_out is not None:
+                verified_attachments_out.add(aid)
+        elif check_refs:
             stripped.append(f"{scope_prefix}_attachment:{aid}")
             had_fabricated = True
     for match in _MEMORY_REF_RE.finditer(cleaned):
         mid = f"{match.group(1).lower()}:{match.group(2)}"
-        if mid not in valid_memories:
+        if mid in valid_memories:
+            if verified_memories_out is not None:
+                verified_memories_out.add(mid)
+        elif check_refs:
             stripped.append(f"{scope_prefix}_memory:{mid}")
             had_fabricated = True
 
-    if not had_fabricated:
+    if not check_refs or not had_fabricated:
         return cleaned
 
     def _sub_task(m: re.Match[str]) -> str:
@@ -272,6 +293,15 @@ def verify_checkpoint_gate1(
         else:
             stripped.append(f"memory:{cleaned}")
 
+    # Track every reference verified across decisions, artifacts, and text fields so
+    # subsequent epochs carry forward all verified citations even if the model left
+    # the top-level citations object incomplete.
+    verified_inline_turns: set[int] = set()
+    verified_inline_tasks: set[str] = set()
+    verified_inline_attachments: set[str] = set()
+    verified_inline_memories: set[str] = set()
+    verified_artifact_paths: set[str] = set()
+
     # 2. Verify per-topic decisions, artifacts, and text lists.
     verified_topics = {}
     for topic_key, topic in clean_cp.topics.items():
@@ -284,9 +314,13 @@ def verify_checkpoint_gate1(
             if t_idx is not None and not turn_ok:
                 stripped.append(f"decision_turn:{topic_key}:{t_idx}")
                 t_idx = None
+            elif turn_ok and t_idx is not None:
+                verified_inline_turns.add(int(t_idx))
             if tid is not None and not task_ok:
                 stripped.append(f"decision_task:{topic_key}:{tid}")
                 tid = None
+            elif task_ok and tid is not None:
+                verified_inline_tasks.add(tid)
             confirmed = bool(
                 dec.evidence_confirmed and (turn_ok or task_ok or (not from_llm and dec.evidence_confirmed))
             )
@@ -303,6 +337,10 @@ def verify_checkpoint_gate1(
                 check_refs=from_llm,
                 stripped=stripped,
                 scope_prefix=f"topic_{topic_key}_decision",
+                verified_turns_out=verified_inline_turns,
+                verified_tasks_out=verified_inline_tasks,
+                verified_attachments_out=verified_inline_attachments,
+                verified_memories_out=verified_inline_memories,
             )
             clean_rat = _sanitize_inline_references(
                 dec.rationale,
@@ -313,6 +351,10 @@ def verify_checkpoint_gate1(
                 check_refs=from_llm,
                 stripped=stripped,
                 scope_prefix=f"topic_{topic_key}_rationale",
+                verified_turns_out=verified_inline_turns,
+                verified_tasks_out=verified_inline_tasks,
+                verified_attachments_out=verified_inline_attachments,
+                verified_memories_out=verified_inline_memories,
             )
             clean_decisions.append(
                 dec.model_copy(
@@ -336,8 +378,11 @@ def verify_checkpoint_gate1(
             if art_turn is not None and int(art_turn) not in valid_turns:
                 stripped.append(f"artifact_turn:{topic_key}:{art_turn}")
                 art_turn = None
+            elif art_turn is not None:
+                verified_inline_turns.add(int(art_turn))
             if path:
                 verified_artifacts += 1
+                verified_artifact_paths.add(path)
                 clean_artifacts.append(
                     art.model_copy(
                         update={
@@ -351,6 +396,10 @@ def verify_checkpoint_gate1(
                                 check_refs=from_llm,
                                 stripped=stripped,
                                 scope_prefix=f"topic_{topic_key}_artifact",
+                                verified_turns_out=verified_inline_turns,
+                                verified_tasks_out=verified_inline_tasks,
+                                verified_attachments_out=verified_inline_attachments,
+                                verified_memories_out=verified_inline_memories,
                             ),
                             "turn_index": art_turn,
                         }
@@ -369,6 +418,10 @@ def verify_checkpoint_gate1(
                 check_refs=from_llm,
                 stripped=stripped,
                 scope_prefix=f"topic_{topic_key}_state",
+                verified_turns_out=verified_inline_turns,
+                verified_tasks_out=verified_inline_tasks,
+                verified_attachments_out=verified_inline_attachments,
+                verified_memories_out=verified_inline_memories,
             ),
             "next_step_intent": _sanitize_inline_references(
                 topic.next_step_intent,
@@ -379,6 +432,10 @@ def verify_checkpoint_gate1(
                 check_refs=from_llm,
                 stripped=stripped,
                 scope_prefix=f"topic_{topic_key}_next",
+                verified_turns_out=verified_inline_turns,
+                verified_tasks_out=verified_inline_tasks,
+                verified_attachments_out=verified_inline_attachments,
+                verified_memories_out=verified_inline_memories,
             ),
         }
         for list_attr in (
@@ -408,6 +465,10 @@ def verify_checkpoint_gate1(
                         check_refs=from_llm,
                         stripped=stripped,
                         scope_prefix=f"topic_{topic_key}_{list_attr}",
+                        verified_turns_out=verified_inline_turns,
+                        verified_tasks_out=verified_inline_tasks,
+                        verified_attachments_out=verified_inline_attachments,
+                        verified_memories_out=verified_inline_memories,
                     )
                     for item in items
                 ]
@@ -424,6 +485,10 @@ def verify_checkpoint_gate1(
         check_refs=from_llm,
         stripped=stripped,
         scope_prefix="inline",
+        verified_turns_out=verified_inline_turns,
+        verified_tasks_out=verified_inline_tasks,
+        verified_attachments_out=verified_inline_attachments,
+        verified_memories_out=verified_inline_memories,
     )
 
     # 4. Also verify optional flat synopsis lists (goals, decisions, facts, etc.) so fabricated
@@ -466,11 +531,11 @@ def verify_checkpoint_gate1(
         update={
             "topics": verified_topics,
             "citations": TopicCheckpointCitations(
-                turn_indexes=sorted(set(kept_turns))[-MAX_CITED_TURNS:],
-                task_ids=sorted(set(kept_tasks))[-MAX_CITED_IDS:],
-                attachment_ids=sorted(set(kept_attachments))[-MAX_CITED_IDS:],
-                artifact_manifest_paths=sorted(set(kept_artifact_paths))[-MAX_CITED_IDS:],
-                memory_ids=sorted(set(kept_memories))[-MAX_CITED_IDS:],
+                turn_indexes=sorted(set(kept_turns) | verified_inline_turns)[-MAX_CITED_TURNS:],
+                task_ids=sorted(set(kept_tasks) | verified_inline_tasks)[-MAX_CITED_IDS:],
+                attachment_ids=sorted(set(kept_attachments) | verified_inline_attachments)[-MAX_CITED_IDS:],
+                artifact_manifest_paths=sorted(set(kept_artifact_paths) | verified_artifact_paths)[-MAX_CITED_IDS:],
+                memory_ids=sorted(set(kept_memories) | verified_inline_memories)[-MAX_CITED_IDS:],
             ),
             "summary_markdown": summary_md,
         }

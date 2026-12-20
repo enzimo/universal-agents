@@ -3797,10 +3797,15 @@ class _RelationalConversationRepository:
         *,
         after_turn_index: int = 0,
     ) -> int:
-        """Reconcile stale unfinished turns whose task is already terminal/archived or cancelled."""
+        """Reconcile stale unfinished turns whose task is already terminal/archived with no live holder."""
         bind = self._dialect.bind
         now_ts = utc_now_iso()
         with self._write() as conn:
+            thread_row = conn.execute(
+                f"SELECT team_id FROM conversation_threads WHERE conversation_id = {bind} LIMIT 1",
+                (conversation_id,),
+            ).fetchone()
+            thread_team_id = str(thread_row[0]).strip() if thread_row and thread_row[0] else ""
             unfinished = conn.execute(
                 f"""
                 SELECT task_id
@@ -3819,42 +3824,98 @@ class _RelationalConversationRepository:
             has_completed = table_exists(conn, self._dialect, "completed_tasks")
             has_cancellations = table_exists(conn, self._dialect, "runtime_task_cancellations")
             has_custody = table_exists(conn, self._dialect, "team_services_task_custody")
+            has_active_runtime = table_exists(conn, self._dialect, "active_task_runtime_records")
+            has_delegated = table_exists(conn, self._dialect, "delegated_tasks")
+            open_delegated_statuses = tuple(sorted(OPEN_DELEGATED_STATUSES))
+            open_delegated_marks = ", ".join(bind for _ in open_delegated_statuses)
             for tid in task_ids:
                 if has_completed:
-                    row = conn.execute(
-                        f"""
-                        SELECT status
-                        FROM completed_tasks
-                        WHERE task_id = {bind}
-                        ORDER BY timestamp DESC
-                        LIMIT 1
-                        """,
-                        (tid,),
-                    ).fetchone()
+                    if thread_team_id:
+                        row = conn.execute(
+                            f"""
+                            SELECT status
+                            FROM completed_tasks
+                            WHERE task_id = {bind}
+                              AND (team_id = {bind} OR team_id IS NULL)
+                            ORDER BY timestamp DESC
+                            LIMIT 1
+                            """,
+                            (tid, thread_team_id),
+                        ).fetchone()
+                    else:
+                        row = conn.execute(
+                            f"""
+                            SELECT status
+                            FROM completed_tasks
+                            WHERE task_id = {bind}
+                            ORDER BY timestamp DESC
+                            LIMIT 1
+                            """,
+                            (tid,),
+                        ).fetchone()
                     if row is not None:
                         resolved[tid] = _normalize_terminal_turn_status(row[0])
                         continue
-                if has_cancellations:
-                    row = conn.execute(
-                        f"SELECT 1 FROM runtime_task_cancellations WHERE task_id = {bind} LIMIT 1",
-                        (tid,),
-                    ).fetchone()
-                    if row is not None:
-                        resolved[tid] = "cancelled"
-                        continue
-                if has_custody:
-                    row = conn.execute(
+                custody_row = None
+                if has_custody and thread_team_id:
+                    custody_row = conn.execute(
                         f"""
                         SELECT state
                         FROM team_services_task_custody
-                        WHERE task_id = {bind}
-                          AND state IN ('completed', 'failed', 'cancelled', 'abandoned')
+                        WHERE team_id = {bind}
+                          AND task_id = {bind}
                         LIMIT 1
                         """,
-                        (tid,),
+                        (thread_team_id, tid),
                     ).fetchone()
-                    if row is not None:
-                        resolved[tid] = _normalize_terminal_turn_status(row[0])
+                    if custody_row is not None:
+                        custody_state = str(custody_row[0] or "").strip().lower()
+                        if custody_state in {"completed", "failed", "cancelled", "abandoned"}:
+                            resolved[tid] = _normalize_terminal_turn_status(custody_state)
+                            continue
+                # Treat a team-scoped cancellation marker as final only when no live holder
+                # remains in custody, active runtime snapshots, or open delegated tasks.
+                if has_cancellations and thread_team_id:
+                    cancel_row = conn.execute(
+                        f"""
+                        SELECT 1
+                        FROM runtime_task_cancellations
+                        WHERE team_id = {bind}
+                          AND task_id = {bind}
+                        LIMIT 1
+                        """,
+                        (thread_team_id, tid),
+                    ).fetchone()
+                    if cancel_row is not None:
+                        if custody_row is not None:
+                            continue
+                        if has_active_runtime:
+                            active_row = conn.execute(
+                                f"""
+                                SELECT 1
+                                FROM active_task_runtime_records
+                                WHERE section = 'tasks'
+                                  AND record_id = {bind}
+                                LIMIT 1
+                                """,
+                                (tid,),
+                            ).fetchone()
+                            if active_row is not None:
+                                continue
+                        if has_delegated:
+                            delegated_row = conn.execute(
+                                f"""
+                                SELECT 1
+                                FROM delegated_tasks
+                                WHERE task_id = {bind}
+                                  AND status IN ({open_delegated_marks})
+                                LIMIT 1
+                                """,
+                                (tid, *open_delegated_statuses),
+                            ).fetchone()
+                            if delegated_row is not None:
+                                continue
+                        resolved[tid] = "cancelled"
                         continue
             updated = 0
             for tid, status in resolved.items():

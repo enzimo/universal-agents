@@ -811,6 +811,7 @@ def test_history_cleanup_memory_review_and_retention_rollback_and_postgres_parit
 
     pg_conv = _RecordingPostgresConn(
         scripted_results=[
+            _RecordingResult(rows=[("conv-1",)]),  # SELECT conversation_threads FOR UPDATE
             _RecordingResult(rows=[(1,)]),  # matching guard
             _RecordingResult(rowcount=1),  # conversation_task_links
             _RecordingResult(rowcount=1),  # conversation_turn_tags
@@ -839,7 +840,11 @@ def test_history_cleanup_memory_review_and_retention_rollback_and_postgres_parit
     )
     assert matched is True
     assert conv_counts["conversation_threads"] == 1
-    assert pg_conv.statements[1][0].startswith("DELETE FROM conversation_task_links WHERE conversation_id = %s")
+    assert pg_conv.statements[0] == (
+        "SELECT conversation_id FROM conversation_threads WHERE conversation_id = %s FOR UPDATE",
+        ("conv-1",),
+    )
+    assert pg_conv.statements[2][0].startswith("DELETE FROM conversation_task_links WHERE conversation_id = %s")
     assert pg_conv.statements[-1] == ("DELETE FROM conversation_threads WHERE conversation_id = %s", ("conv-1",))
 
     pg_ret = _RecordingPostgresConn(
