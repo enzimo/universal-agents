@@ -1126,6 +1126,9 @@ export function createKnowledgePage({
       return parts;
     }
     if (!current) {
+      if (text(proposal.topic_path)) {
+        parts.push(element(document, "p", "memory-meta knowledge-proposal-topic", "Topic: " + text(proposal.topic_path)));
+      }
       parts.push(element(document, "h3", "", "The new page"), bodyNode(displayText(proposal)));
       return parts;
     }

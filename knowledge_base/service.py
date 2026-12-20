@@ -1056,6 +1056,44 @@ class KnowledgeService:
             raise KnowledgeError(CODE_NOT_FOUND, f"There is no contribution {contribution_id} for this person.")
         return contribution
 
+    def effective_contribution_topic(
+        self,
+        contribution: KnowledgeContribution,
+        current: Optional[KnowledgePage],
+        *,
+        merging_into_existing: bool = False,
+    ) -> str:
+        """Resolve the topic path a contribution applies when merged with ``current``.
+
+        Keeps ``current.topic_path`` when the contribution does not intend to
+        overwrite or clear an existing topic:
+        - archive and note contributions never change page metadata;
+        - an edit whose ``topic_path`` matches its ``base_revision`` did not
+          change the page's topic, so a topic added on a later revision stays;
+        - a proposed new page with no topic merged into an existing page keeps
+          that page's current topic unless the reviewer supplies a new one.
+        """
+
+        if current is None:
+            return contribution.topic_path
+        if contribution.kind in (ContributionKind.ARCHIVE, ContributionKind.NOTE):
+            return current.topic_path
+        if contribution.kind is ContributionKind.EDIT:
+            base_rev = (
+                self._repository.get_revision(current.page_id, contribution.base_revision)
+                if contribution.base_revision > 0
+                else None
+            )
+            if base_rev is not None and contribution.topic_path == base_rev.topic_path:
+                return current.topic_path
+        elif (
+            contribution.kind is ContributionKind.CREATE
+            and merging_into_existing
+            and not contribution.topic_path
+        ):
+            return current.topic_path
+        return contribution.topic_path
+
     def publish_contribution(
         self,
         actor: KnowledgeActor,
@@ -1098,30 +1136,13 @@ class KnowledgeService:
                 CODE_INVALID, "An archive changes only the page's status. Publish without edited page fields."
             )
         key = PageKey(contribution.team_id, KnowledgeSpace.TEAM, "", contribution.slug)
-        current_for_topic = (
-            self._repository.get_page(key)
-            if contribution.kind is ContributionKind.EDIT
-            else None
-        )
-        proposed_topic: Optional[str] = contribution.topic_path
-        if contribution.kind is ContributionKind.EDIT and current_for_topic is not None:
-            # If the proposer did not change the page's topic relative to base_revision
-            # (for example, an edit proposed before the page was categorized), keep the
-            # page's current topic rather than clearing it with "".
-            base_rev = (
-                self._repository.get_revision(current_for_topic.page_id, contribution.base_revision)
-                if contribution.base_revision > 0
-                else None
-            )
-            if base_rev is not None and contribution.topic_path == base_rev.topic_path:
-                proposed_topic = None
         proposed = DraftInput(
             title=contribution.title,
             body=contribution.body,
             summary=contribution.summary,
             page_type=contribution.page_type,
             tags=list(contribution.tags),
-            topic_path=proposed_topic,
+            topic_path=contribution.topic_path,
         )
         chosen = _merge_inputs(proposed, draft)
         raw_reference = key.reference()
@@ -1187,6 +1208,24 @@ class KnowledgeService:
                 _require_not_saved_ask_page(
                     current,
                     detail="Saved Ask conversation pages are read-only and cannot be edited.",
+                )
+            if draft is None or draft.topic_path is None:
+                effective_topic = self.effective_contribution_topic(
+                    contribution,
+                    current,
+                    merging_into_existing=(
+                        contribution.kind is ContributionKind.CREATE
+                        and current is not None
+                        and bool(base_revision)
+                    ),
+                )
+                chosen = DraftInput(
+                    title=chosen.title,
+                    body=chosen.body,
+                    summary=chosen.summary,
+                    page_type=chosen.page_type,
+                    tags=chosen.tags,
+                    topic_path=effective_topic,
                 )
             page_draft = self._draft(
                 chosen,

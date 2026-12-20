@@ -1,5 +1,5 @@
 {
-  "protocol": "1.5",
+  "protocol": "1.6",
   "kind": "task.request",
   "message_id": "01928f3a-7b2c-7204-8000-000000000204",
   "idempotency_key": "task.request:n8ICcHisSy9yXZzYQXKD-qIL1ceHQ-1oxNrpGPYuBDE",
@@ -63,5 +63,5 @@
     "instructions": "Find three places near the office that take a group of eight on Friday."
   },
   "body_digest": "twEbNJUXAmeDuaB_39MYqGsNf2330TadG1H1g1is27E",
-  "signature": "Jf1iDvNpvoz8HBe7EOpa2KDog84tg2HkeOjgFBGtcz0YxBRm5yo_-z1ekhnj5kQzKxx63OWbNL2RELgYDrFCCg"
+  "signature": "jtvBmiBZE_Aba5thDhrsxqpI_NXgtZnV2oAwE12I_abMMol8SeghYuH74E2HEGrL9CJb9gD-xnx2b51Ej-LIBA"
 }

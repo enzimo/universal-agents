@@ -1,5 +1,5 @@
 {
-  "protocol": "1.5",
+  "protocol": "1.6",
   "kind": "dlq.notice",
   "message_id": "01928f3a-7b2c-7707-8000-000000000708",
   "issuer": {
@@ -38,5 +38,5 @@
   },
   "idempotency_key": "dlq.notice:a3edyd3aWbD38slTX8CebdxyIOe7RRNm81iyl2XU0h4",
   "body_digest": "6TTZhA9AmylesYYPLVi0LH4wmo-giXPihM6xBwERhmg",
-  "signature": "xTGogon74Bzm0HBri82dIUExVZL0mex2Z40KDV70GrHqewnSC5S2sOpPnzMPwJ_gGL9YOejqBTdG6AFWt9U5Aw"
+  "signature": "4gax61kMdOBeNLV9g12AFqyR44Z-MARr8nO9irKKeOKOk6bFMHcMuSDeBT2eH9B9wAxQzqu2rZVGXCucDc4UDg"
 }

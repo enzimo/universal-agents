@@ -1405,3 +1405,46 @@ test("classic Knowledge view renders saved Ask conversations read-only while all
   assert.ok(buttonNamed(f.nodes["knowledge-viewer-tools"], "Edit"), "Ordinary page keeps Edit");
   f.page.clear();
 });
+
+test("classic view shows topic changes on proposals and sends topic_path from the editor", async () => {
+  const f = fixture();
+  const topicEditProposal = {
+    ...PROPOSAL,
+    topic_path: "team/platform/releases",
+    current: detail({ topic_path: "team/engineering/deploys" }),
+  };
+  f.page.openProposal("kb_contrib_1");
+  await answer(f.requests, `${KNOWLEDGE_API}/contributions/kb_contrib_1?`,
+    jsonResponse({ status: "ok", contribution: topicEditProposal }));
+  const fieldChangesList = byClass(f.nodes["knowledge-viewer"], "knowledge-field-changes")[0];
+  assert.ok(fieldChangesList, "Field changes list should render when topic changes");
+  assert.match(fieldChangesList.textContent, /Topicteam\/engineering\/deploys → team\/platform\/releases/);
+
+  click(buttonNamed(f.nodes["knowledge-viewer-tools"], "Edit, then publish"));
+  const editor = byClass(f.nodes["knowledge-viewer"], "knowledge-editor")[0];
+  const topicInput = byTag(editor, "input").find(node => node.name === "topic_path");
+  assert.ok(topicInput, "Classic editor should include a Topic path input");
+  assert.equal(topicInput.value, "team/platform/releases");
+  topicInput.value = "team/ops/releases";
+  submit(editor);
+  const published = await answer(
+    f.requests,
+    `${KNOWLEDGE_API}/contributions/kb_contrib_1/publish`,
+    jsonResponse({ status: "ok", page: detail({ revision: 3, topic_path: "team/ops/releases" }) }),
+  );
+  assert.equal(published.body.edited, true);
+  assert.equal(published.body.topic_path, "team/ops/releases");
+
+  // New-page proposals show their proposed topic_path above the page body.
+  const newPageProposal = proposalRow("kb_new_topic", "Release Checklist", {
+    body: "Verify rollback plan.",
+    topic_path: "team/engineering/checklists",
+  });
+  f.page.openProposal("kb_new_topic");
+  await answer(f.requests, `${KNOWLEDGE_API}/contributions/kb_new_topic?`,
+    jsonResponse({ status: "ok", contribution: newPageProposal }));
+  const topicNote = byClass(f.nodes["knowledge-viewer"], "knowledge-proposal-topic")[0];
+  assert.ok(topicNote, "New-page proposal should display its proposed topic_path");
+  assert.equal(topicNote.textContent, "Topic: team/engineering/checklists");
+  f.page.clear();
+});

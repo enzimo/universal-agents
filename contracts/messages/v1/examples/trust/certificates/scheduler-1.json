@@ -1,6 +1,6 @@
 {
   "record": "certificate",
-  "protocol": "1.5",
+  "protocol": "1.6",
   "key": "host.install_example.scheduler-1.1",
   "writer": {
     "type": "authority",
@@ -30,7 +30,7 @@
     "agent_types": [],
     "session_limit": 0,
     "connection_class": "connected",
-    "protocol": "1.5",
+    "protocol": "1.6",
     "deployment": "local",
     "profile_sha256": "CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo",
     "software": {
@@ -41,6 +41,6 @@
     "expires_at": "2026-11-21T00:00:00.000Z"
   },
   "algorithm": "ed25519",
-  "body_digest": "WiHB8gVxgM_jfawWWJrhq0VS3mu_XT94jkn4hSJ9ORM",
-  "signature": "9pLiOT17mvreLe1URZ7bYAEn2dQ8SBfxQzBQYFjq8ylcvTtYfrByAxmogxO-DBbThqogw8IHFsx0ZnVHuqzbDw"
+  "body_digest": "rB3KAkg1zMEpE10mHYr5HUylbDgpceLcA2M2QXQPADQ",
+  "signature": "WVZHTaNKGIEDETDGevstHNXpQTh_nPgA3XEKJ1yJSwfYR104Tw86gAvfOEcBgzkpdtnnCR3jvj_B-2S8LWgNBw"
 }

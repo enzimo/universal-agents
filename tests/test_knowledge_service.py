@@ -381,3 +381,43 @@ def test_publish_revert_and_merge_preserve_topics_across_upgrade_sequences(svc):
     )
     assert merged.target.topic_path == "team/ops/deploys"
     assert merged.source.topic_path == "team/ops/deploys"
+
+    # 4. A CREATE proposal with no topic_path merged into an existing categorized page
+    # keeps the existing page's topic unless draft.topic_path overrides it.
+    create_contrib = svc.write(
+        alice,
+        "team/merge-target-page",
+        DraftInput(title="Merge Target", body="Proposed body."),
+    ).contribution
+    assert create_contrib is not None and create_contrib.topic_path == ""
+    existing_cat = svc.write(
+        system,
+        "team/merge-target-page",
+        DraftInput(title="Merge Target", body="Existing body.", topic_path="team/engineering/architecture"),
+    ).page
+    published_merge = svc.publish_contribution(
+        curator,
+        create_contrib.contribution_id,
+        draft=DraftInput(body="Combined existing and proposed body."),
+        base_revision=existing_cat.revision,
+        page="team/merge-target-page",
+    ).page
+    assert published_merge is not None
+    assert published_merge.page_id == existing_cat.page_id
+    assert published_merge.topic_path == "team/engineering/architecture"
+
+    # 5. An intentional topic clear (proposed against a categorized revision) still clears.
+    clear_contrib = svc.write(
+        alice,
+        "team/merge-target-page",
+        DraftInput(topic_path=""),
+        base_revision=published_merge.revision,
+    ).contribution
+    assert clear_contrib is not None
+    assert svc.effective_contribution_topic(clear_contrib, published_merge) == ""
+    cleared = svc.publish_contribution(
+        curator,
+        clear_contrib.contribution_id,
+        base_revision=published_merge.revision,
+    ).page
+    assert cleared is not None and cleared.topic_path == ""

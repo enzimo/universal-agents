@@ -1252,10 +1252,19 @@ def _contribution(request: _Request, contribution: KnowledgeContribution, *, ful
         shown["content"] = {"type": "inline", "text": contribution.body}
     if contribution.kind is not ContributionKind.CREATE:
         try:
-            shown["current"] = _page(request, f"{KnowledgeSpace.TEAM.value}/{contribution.slug}")
+            view = request.service.read(request.actor, f"{KnowledgeSpace.TEAM.value}/{contribution.slug}")
         except KnowledgeError as error:
             if error.code != CODE_NOT_FOUND:
                 raise
+        else:
+            _page_latest, latest = request.service.history(request.actor, view.page.reference(), limit=1)
+            shown["current"] = _detail(
+                request, view.page, shown=view.revision, backlinks=[_summary(linked) for linked in view.backlinks],
+                open_notes=[_note(request, note, any_editor=True) for note in view.open_notes],
+                pending=_pending(view.pending_contributions), redirected_from=view.redirected_from,
+                updated_by=_revision_editor(request, latest[0]) if latest else {"kind": "system"},
+            )
+            shown["topic_path"] = request.service.effective_contribution_topic(contribution, view.page)
     return shown
 
 

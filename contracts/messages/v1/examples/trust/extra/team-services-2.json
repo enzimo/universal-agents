@@ -1,6 +1,6 @@
 {
   "record": "certificate",
-  "protocol": "1.5",
+  "protocol": "1.6",
   "key": "host.install_example.team-services-2.1",
   "writer": {
     "type": "authority",
@@ -30,7 +30,7 @@
     "agent_types": [],
     "session_limit": 0,
     "connection_class": "connected",
-    "protocol": "1.5",
+    "protocol": "1.6",
     "deployment": "local",
     "profile_sha256": "CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo",
     "software": {
@@ -41,6 +41,6 @@
     "expires_at": "2026-11-21T00:00:00.000Z"
   },
   "algorithm": "ed25519",
-  "body_digest": "4DpCE3H0R1t79wzb3BpSST7ASiIMosprKyanN1TwlU4",
-  "signature": "1DSoWZReVgAgxehBRrXyPso_f0EkYFstSqqGjFX9PTsHclNABtCE1yehD83Wy7jq_x43Xv717WQBANei_EekBQ"
+  "body_digest": "NCi9wx2sJUfSES6UUyMJQMohSLeFPkAN3-DF7nW1GTI",
+  "signature": "BhHlUgKNWnhY99-5IkAxSJvULtV3R3YQey0ZYdDo42PYxIiDRGjr9vrWyx-aKvuVbE2k-rExwDnYYCrCyb5jBw"
 }
