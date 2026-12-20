@@ -1133,3 +1133,31 @@ def test_forget_vectors_skips_opening_memory_graph_when_empty_and_opens_lazily_w
     assert len(opened) == 1
     assert forgotten == [["case_legacy_1", "case_legacy_2"]]
     assert agent.stores.memory_graph_repository is not None
+
+
+def test_history_cleanup_deletes_task_provenance_taint_rows(tmp_path: Path) -> None:
+    """History cleanup deletes task_provenance_taint rows for cleaned-up turns and subtasks."""
+    from custom_agents.history_cleanup import carry_out_manager_part
+
+    agent = _agent(tmp_path, authorization_enabled=False)
+    person = _person(agent)
+    old_tasks = _seed(agent, person, "conv_taint_clean", "Old tainted turn", [120])
+    agent.stores.conversation_store.record_task_provenance_taint(
+        old_tasks[0], team_id=agent.team_id, tainted=True, taint_sources=["exa_search"]
+    )
+    agent.stores.conversation_store.record_task_provenance_taint(
+        f"{old_tasks[0]}_sub", team_id=agent.team_id, tainted=True, taint_sources=["exa_search"]
+    )
+    assert agent.stores.conversation_store.get_task_provenance_taint(old_tasks[0]) is not None
+
+    staged = _stage(agent, what="both", conversation_ids=["conv_taint_clean"])
+    store = HistoryCleanupRepository(agent.storage)
+    assert store.start_deleting(
+        staged["change_id"], approval={"mode": "agreement"}, artifact_paths=[], at=NOW
+    )
+    order = store.get(staged["change_id"])
+    assert order is not None
+    carry_out_manager_part(agent, order)
+
+    assert agent.stores.conversation_store.get_task_provenance_taint(old_tasks[0]) is None
+    assert agent.stores.conversation_store.get_task_provenance_taint(f"{old_tasks[0]}_sub") is None

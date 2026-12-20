@@ -173,7 +173,6 @@ TRUSTED_INTERNAL_TOOLS: frozenset[str] = frozenset(
         "workspace_file_link",
         "inspect_user_attachment",
         "load_local_media_for_model_context",
-        "inspect_tool_result_artifact",
         "publish_single_page_site",
         # Delegation, messaging, and user communication
         "notify_user",
@@ -350,6 +349,8 @@ TRUSTED_INTERNAL_TOOLS: frozenset[str] = frozenset(
 
 _CALL_TOOL_NAME = "call_tool"
 _RUN_TOOL_SCRIPT_NAME = "run_tool_script"
+_INSPECT_ARTIFACT_TOOL_NAME = "inspect_tool_result_artifact"
+_OFFLOADED_SCRIPT_MARKER = "run_tool_script:offloaded"
 _SCHEDULE_PERMIT_PREFIX = "schedule:"
 _SYSTEM_REQUESTER_TYPES = frozenset(
     {"timer_req", "self_req", "system", "schedule", "scheduled", "timer", "heartbeat", "memory_review"}
@@ -371,36 +372,82 @@ def _is_mcp_tool_obj(selected_tool: Any) -> bool:
     return cls_name == "MCPAgentTool" or getattr(selected_tool, "tool_type", None) == "mcp"
 
 
-def _extract_script_calls(tool_result: Any) -> Optional[list[Mapping[str, Any]]]:
-    """Extract the ``calls`` list from a ``run_tool_script`` result payload, or ``None`` if unavailable."""
+def _extract_result_mapping(tool_result: Any) -> Optional[Mapping[str, Any]]:
+    """Extract the primary JSON mapping from a Strands tool result or raw payload."""
 
     if isinstance(tool_result, Mapping):
-        direct = tool_result.get("calls")
-        if isinstance(direct, list):
-            return [item for item in direct if isinstance(item, Mapping)]
         content = tool_result.get("content")
         if isinstance(content, list):
             for block in content:
                 if not isinstance(block, Mapping):
                     continue
-                if isinstance(block.get("json"), Mapping) and isinstance(block["json"].get("calls"), list):
-                    return [item for item in block["json"]["calls"] if isinstance(item, Mapping)]
+                json_block = block.get("json")
+                if isinstance(json_block, Mapping):
+                    return json_block
                 raw_text = block.get("text")
                 if isinstance(raw_text, str) and raw_text.strip().startswith("{"):
                     try:
                         parsed = json.loads(raw_text)
                     except json.JSONDecodeError:
                         continue
-                    if isinstance(parsed, Mapping) and isinstance(parsed.get("calls"), list):
-                        return [item for item in parsed["calls"] if isinstance(item, Mapping)]
-    elif isinstance(tool_result, str) and tool_result.strip().startswith("{"):
+                    if isinstance(parsed, Mapping):
+                        return parsed
+        return tool_result
+    if isinstance(tool_result, str) and tool_result.strip().startswith("{"):
         try:
             parsed = json.loads(tool_result)
         except json.JSONDecodeError:
             return None
-        if isinstance(parsed, Mapping) and isinstance(parsed.get("calls"), list):
-            return [item for item in parsed["calls"] if isinstance(item, Mapping)]
+        if isinstance(parsed, Mapping):
+            return parsed
     return None
+
+
+def _is_offloaded_tool_result(tool_result: Any) -> bool:
+    """Whether ``tool_result`` was replaced by ``TaskAwareToolResultOffloader`` with an offload stub."""
+
+    payload = _extract_result_mapping(tool_result)
+    if isinstance(payload, Mapping) and (
+        payload.get("offloaded") is True
+        or bool(payload.get("artifact_manifest_path"))
+        or bool(payload.get("manifest_path"))
+    ):
+        return True
+    if isinstance(tool_result, Mapping):
+        content = tool_result.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if not isinstance(block, Mapping):
+                    continue
+                raw_text = block.get("text")
+                if isinstance(raw_text, str) and (
+                    "inspect_tool_result_artifact" in raw_text
+                    and ("manifest_path" in raw_text or "manifest.json" in raw_text)
+                ):
+                    return True
+    return False
+
+
+def _extract_script_calls(tool_result: Any) -> Optional[list[Mapping[str, Any]]]:
+    """Extract the ``calls`` list from a ``run_tool_script`` result payload, or ``None`` if unavailable."""
+
+    payload = _extract_result_mapping(tool_result)
+    if isinstance(payload, Mapping):
+        direct = payload.get("calls")
+        if isinstance(direct, list):
+            return [item for item in direct if isinstance(item, Mapping)]
+    return None
+
+
+def _extract_artifact_origin_tool(tool_result: Any) -> str:
+    """Extract the originating ``tool_name`` returned by ``inspect_tool_result_artifact``."""
+
+    payload = _extract_result_mapping(tool_result)
+    if isinstance(payload, Mapping):
+        raw = payload.get("tool_name")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return ""
 
 
 def classify_tool_call(
@@ -456,6 +503,8 @@ def classify_tool_call(
     if name == _RUN_TOOL_SCRIPT_NAME:
         calls = _extract_script_calls(tool_result)
         if calls is None:
+            if _is_offloaded_tool_result(tool_result):
+                return True, [_OFFLOADED_SCRIPT_MARKER]
             return True, ["run_tool_script:unknown"]
         sources: set[str] = set()
         for call in calls:
@@ -471,6 +520,21 @@ def classify_tool_call(
                 sources.update(inner_sources)
         if sources:
             return True, sorted(sources)
+        return False, []
+
+    if name == _INSPECT_ARTIFACT_TOOL_NAME:
+        if _depth >= 2:
+            return True, ["inspect_tool_result_artifact:unknown"]
+        origin_tool = _extract_artifact_origin_tool(tool_result)
+        if not origin_tool or origin_tool == _INSPECT_ARTIFACT_TOOL_NAME:
+            return True, ["inspect_tool_result_artifact:unknown"]
+        origin_ext, origin_sources = classify_tool_call(
+            origin_tool,
+            known_mcp_prefixes=known_mcp_prefixes,
+            _depth=_depth + 1,
+        )
+        if origin_ext:
+            return True, [f"artifact:{src}" for src in origin_sources]
         return False, []
 
     lowered = name.lower()
@@ -491,12 +555,18 @@ def inspect_strands_messages_provenance(
     strands_messages: Optional[Sequence[Mapping[str, Any]]],
     *,
     known_mcp_prefixes: Sequence[str] = (),
+    trust_durable_for_offloaded_scripts: bool = False,
 ) -> tuple[bool, bool, list[str]]:
     """Inspect a turn's Strands messages for external tool usage.
 
     Returns ``(has_transcript, external_tainted, taint_sources)``.
     Pairs ``toolUse`` blocks with their corresponding ``toolResult`` blocks by
-    ``toolUseId`` so ``run_tool_script`` inner calls can be inspected.
+    ``toolUseId`` so ``run_tool_script`` inner calls and inspected artifact
+    origin tools can be checked. When ``trust_durable_for_offloaded_scripts``
+    is True (meaning the pre-offload ``TurnProvenanceHook`` already recorded a
+    clean durable provenance record for this root task), an offloaded
+    ``run_tool_script`` stub in ``strands_messages`` does not override the
+    hook's pre-offload classification.
     """
 
     if not strands_messages:
@@ -535,6 +605,12 @@ def inspect_strands_messages_provenance(
             tool_result=tool_result,
             known_mcp_prefixes=known_mcp_prefixes,
         )
+        if (
+            is_external
+            and trust_durable_for_offloaded_scripts
+            and call_sources == [_OFFLOADED_SCRIPT_MARKER]
+        ):
+            continue
         if is_external:
             sources.update(call_sources)
 
@@ -738,6 +814,7 @@ def resolve_turn_provenance(
 
     durable_tainted = False
     durable_clean = False
+    durable_read_failed = False
     durable_sources: set[str] = set()
 
     if conversation_store is not None and task_id:
@@ -753,8 +830,9 @@ def resolve_turn_provenance(
                 if isinstance(row, Mapping):
                     rows_by_id = {task_id: row}
         except Exception as exc:
+            durable_read_failed = True
             logger.warning(
-                "Failed to read durable task provenance taint; failing closed if transcript is empty. "
+                "Failed to read durable task provenance taint; failing closed to unknown. "
                 "event=task_provenance_taint_read_failed task_id=%s error=%s",
                 task_id,
                 exc,
@@ -773,7 +851,8 @@ def resolve_turn_provenance(
                     durable_sources.add(clean_src)
 
     has_transcript, transcript_tainted, transcript_sources = inspect_strands_messages_provenance(
-        strands_messages
+        strands_messages,
+        trust_durable_for_offloaded_scripts=(durable_clean and not durable_tainted and not durable_read_failed),
     )
 
     tainted = durable_tainted or transcript_tainted
@@ -804,6 +883,15 @@ def resolve_turn_provenance(
     if requester_type in _AGENT_REQUESTER_TYPES:
         return TurnProvenanceResult(
             origin_class=ORIGIN_AGENT,
+            external_content_tainted=False,
+            taint_sources=[],
+        )
+
+    if durable_read_failed:
+        # Fail closed: a transient read failure on task_provenance_taint could hide
+        # external taint recorded by a delegated worker in another process.
+        return TurnProvenanceResult(
+            origin_class=ORIGIN_UNKNOWN,
             external_content_tainted=False,
             taint_sources=[],
         )

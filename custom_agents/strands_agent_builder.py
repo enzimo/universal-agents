@@ -133,8 +133,8 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
         )
 
     agent_hooks = [
-        tool_result_offloader,
         TurnProvenanceHook(agent),
+        tool_result_offloader,
         guardrails,
         ReconnectControlBarrierPlugin(agent),
         WorkerSteeringHoldPlugin(agent),

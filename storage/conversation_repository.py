@@ -4590,6 +4590,74 @@ def delete_working_briefs_for_owner_in_tx(
     return int(getattr(cur, "rowcount", 0) or 0)
 
 
+def delete_task_provenance_taint_for_tasks_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    task_ids: Sequence[str],
+) -> int:
+    """Delete ``task_provenance_taint`` rows for ``task_ids`` inside the caller's transaction."""
+
+    clean_ids = sorted({str(tid or "").strip() for tid in task_ids if str(tid or "").strip()})
+    if not clean_ids or not table_exists(conn, dialect, "task_provenance_taint"):
+        return 0
+    p = dialect.bind
+    deleted = 0
+    chunk_size = 200
+    for idx in range(0, len(clean_ids), chunk_size):
+        chunk = clean_ids[idx : idx + chunk_size]
+        marks = ", ".join(p for _ in chunk)
+        cur = conn.execute(
+            f"DELETE FROM task_provenance_taint WHERE root_task_id IN ({marks})",
+            tuple(chunk),
+        )
+        deleted += int(getattr(cur, "rowcount", 0) or 0)
+    return deleted
+
+
+def prune_task_provenance_taint_batch_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    before_iso: str,
+    batch_size: int,
+    dry_run: bool = False,
+) -> tuple[int, bool, Optional[str]]:
+    """Prune expired ``task_provenance_taint`` rows older than ``before_iso`` (single SQL writer).
+
+    Returns ``(count, more_remaining, oldest_kept)``.
+    """
+
+    if not table_exists(conn, dialect, "task_provenance_taint"):
+        return 0, False, None
+    p = dialect.bind
+    if dry_run:
+        count_row = conn.execute(
+            f"SELECT COUNT(*) FROM task_provenance_taint WHERE updated_at < {p}",
+            (before_iso,),
+        ).fetchone()
+        oldest_row = conn.execute("SELECT MIN(updated_at) FROM task_provenance_taint").fetchone()
+        oldest = str(oldest_row[0]) if oldest_row and oldest_row[0] else None
+        return int(count_row[0] if count_row else 0), False, oldest
+
+    limit = max(1, int(batch_size))
+    rows = conn.execute(
+        f"""
+        SELECT root_task_id FROM task_provenance_taint
+        WHERE updated_at < {p}
+        ORDER BY updated_at ASC, root_task_id ASC
+        LIMIT {p}
+        """,
+        (before_iso, limit),
+    ).fetchall()
+    ids = [str(row[0]) for row in rows if row and row[0]]
+    deleted = delete_task_provenance_taint_for_tasks_in_tx(conn, dialect, task_ids=ids)
+    more = len(ids) >= limit
+    oldest_row = conn.execute("SELECT MIN(updated_at) FROM task_provenance_taint").fetchone()
+    oldest = str(oldest_row[0]) if oldest_row and oldest_row[0] else None
+    return deleted, more, oldest
+
+
 def delete_conversation_turn_batch_in_tx(
     conn: Any,
     dialect: SqlDialect,

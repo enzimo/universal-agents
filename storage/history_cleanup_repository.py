@@ -47,7 +47,10 @@ from ua_kernel import safe_open
 from ua_kernel.safe_open import UnsafePath
 
 from storage.config import StorageSettings
-from storage.conversation_repository import prune_conversation_turns_for_cleanup_in_tx
+from storage.conversation_repository import (
+    delete_task_provenance_taint_for_tasks_in_tx,
+    prune_conversation_turns_for_cleanup_in_tx,
+)
 from storage.memory_review_repository import delete_memory_review_jobs_for_conversation_turns_in_tx
 from storage.repository_base import DualBackendStore
 from storage.schema_setup import begin_schema_setup
@@ -730,6 +733,7 @@ class HistoryCleanupRepository(DualBackendStore):
                     "conversation_turn_tags",
                     "conversation_context_epochs",
                     "task_working_briefs",
+                    "task_provenance_taint",
                     "conversation_artifacts",
                     "conversation_thread_tags",
                     "conversation_threads",
@@ -763,6 +767,14 @@ class HistoryCleanupRepository(DualBackendStore):
                 )
                 if deleted_completed > 0:
                     counts["completed_tasks"] = counts.get("completed_tasks", 0) + deleted_completed
+            if deleted_tasks and "task_provenance_taint" in tables:
+                deleted_taint = delete_task_provenance_taint_for_tasks_in_tx(
+                    conn,
+                    self.dialect,
+                    task_ids=deleted_tasks,
+                )
+                if deleted_taint > 0:
+                    counts["task_provenance_taint"] = counts.get("task_provenance_taint", 0) + deleted_taint
             conn.execute(
                 f"UPDATE {ORDERS_TABLE} SET manager_result_json={p} WHERE order_id={p}",
                 (json.dumps({

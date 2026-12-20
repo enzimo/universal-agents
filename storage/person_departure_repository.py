@@ -69,6 +69,7 @@ from storage.knowledge_repository import (
 )
 from storage.conversation_repository import (
     clear_stored_layer2_snapshots_in_tx,
+    delete_task_provenance_taint_for_tasks_in_tx,
     delete_working_briefs_for_owner_in_tx,
     ensure_conversation_epoch_columns,
     lock_conversation_threads_for_snapshot_clear_in_tx,
@@ -494,6 +495,29 @@ class PersonDepartureRepository(DualBackendStore):
                     (person_id,),
                 ).fetchall()
                 departed_request_ids = [(str(r[0]), str(r[1])) for r in req_rows if r[0] and r[1]]
+            departed_task_ids: set[str] = set()
+            if self._table_exists(conn, "completed_tasks"):
+                departed_task_ids.update(
+                    self._ids(conn, "completed_tasks", "task_id", "owner_canonical_user_id", person_id)
+                )
+            if self._table_exists(conn, "conversation_task_links"):
+                departed_task_ids.update(
+                    self._ids(conn, "conversation_task_links", "task_id", "owner_canonical_user_id", person_id)
+                )
+            if self._table_exists(conn, "person_held_rows"):
+                held_link_rows = conn.execute(
+                    f"SELECT row_json FROM person_held_rows WHERE person_id = {p} "
+                    f"AND source_table = 'conversation_task_links'",
+                    (person_id,),
+                ).fetchall()
+                for held_row in held_link_rows:
+                    try:
+                        payload = json.loads(held_row[0] or "{}")
+                    except (TypeError, ValueError):
+                        payload = {}
+                    tid = str(payload.get("task_id") or "").strip() if isinstance(payload, dict) else ""
+                    if tid:
+                        departed_task_ids.add(tid)
             for record_set in self._deleted_record_sets(conn, person_id, include_objectives=include_objectives):
                 if self._table_exists(conn, record_set.table):
                     deleted[record_set.table] = deleted.get(record_set.table, 0) + self._delete(conn, record_set)
@@ -504,6 +528,13 @@ class PersonDepartureRepository(DualBackendStore):
             )
             if briefs_deleted > 0:
                 deleted["task_working_briefs"] = deleted.get("task_working_briefs", 0) + briefs_deleted
+            taint_deleted = delete_task_provenance_taint_for_tasks_in_tx(
+                conn,
+                self.dialect,
+                task_ids=sorted(departed_task_ids),
+            )
+            if taint_deleted > 0:
+                deleted["task_provenance_taint"] = deleted.get("task_provenance_taint", 0) + taint_deleted
             # Canonical lock order (C10): covered-store deletes first, coordination team lock last.
             for table, count in delete_person_coordination_records(
                 conn,

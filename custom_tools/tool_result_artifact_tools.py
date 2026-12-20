@@ -328,6 +328,8 @@ def inspect_tool_result_artifact(
     if not _owns_artifact(data):
         return _json_result("error", {"status": "failed", "failure_reason": "artifact_owner_required", "message": "Only this agent's tool results for the current task owner are available.", "retryable": False})
 
+    origin_tool_name = str(data.get("tool_name") or "").strip()
+
     if action == "manifest":
         return _json_result("success", {"status": "success", "action": action, "manifest_path": str(manifest), **_manifest_summary(data)})
 
@@ -343,6 +345,7 @@ def inspect_tool_result_artifact(
         return _json_result("error", {"status": "failed", "failure_reason": "block_path_invalid", "message": "Artifact blocks must remain in their manifest directory.", "retryable": False})
 
     stat = {
+        "tool_name": origin_tool_name,
         "block_index": block.get("index"),
         "content_type": block.get("content_type"),
         "path": str(block_path),

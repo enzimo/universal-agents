@@ -104,6 +104,7 @@ RETENTION_RULES: tuple[RetentionRule, ...] = (
             "conversation_thread_tags",
             "conversation_context_epochs",
             "task_working_briefs",
+            "task_provenance_taint",
         ),
         postgres_write_lock_key=CONVERSATION_TAG_WRITE_LOCK_KEY,
     ),
@@ -323,10 +324,14 @@ RETENTION_RULES: tuple[RetentionRule, ...] = (
         table="memory_review_jobs",
         owner=RetentionProcess.MANAGER,
         timestamp_column="updated_at",
-        eligibility="completed/failed/skipped/retired jobs (status NOT IN ('queued','claimed')) older than 90 days",
+        eligibility=(
+            "completed/failed/skipped/retired jobs (status NOT IN ('queued','claimed')) "
+            "and expired task_provenance_taint rows older than 90 days"
+        ),
         setting_group=RetentionSettingGroup.INTERNAL_BOOKKEEPING,
         default_days=90,
         batch_size=500,
+        related_tables=("task_provenance_taint",),
     ),
     RetentionRule(
         rule_id="memory_review_cleanup_events",
