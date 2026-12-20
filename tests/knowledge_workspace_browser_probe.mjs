@@ -299,6 +299,52 @@ async function assertRenderedContrast(page, modeLabel, minRatio) {
   }
 }
 
+async function assertDisabledSendContrast(page, modeLabel, minRatio) {
+  await page.waitForTimeout(100);
+  const info = await page.evaluate(() => {
+    function parseRgb(raw) {
+      const m = String(raw || "").match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?\s*\)/);
+      if (!m) return null;
+      return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
+    }
+    function lum(rgb) {
+      const [r, g, b] = rgb.slice(0, 3).map(c => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+    function ratio(fg, bg) {
+      const la = lum(fg);
+      const lb = lum(bg);
+      return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+    }
+    const btn = document.querySelector('[data-testid="ask-send-btn"]');
+    if (!btn) return { missing: true };
+    const st = getComputedStyle(btn);
+    const fg = parseRgb(st.color);
+    const bg = parseRgb(st.backgroundColor);
+    return {
+      disabled: btn.disabled,
+      opacity: st.opacity,
+      borderStyle: st.borderTopStyle,
+      borderWidth: parseFloat(st.borderTopWidth || "0"),
+      fg: st.color,
+      bg: st.backgroundColor,
+      ratio: fg && bg ? ratio(fg, bg) : 0,
+    };
+  });
+  assert.equal(info.missing, undefined, `Disabled Send check [${modeLabel}]: missing ask-send-btn`);
+  assert.equal(info.disabled, true, `Disabled Send check [${modeLabel}]: expected button disabled`);
+  assert.equal(info.opacity, "1", `Disabled Send check [${modeLabel}]: expected opacity 1, got ${info.opacity}`);
+  assert.equal(info.borderStyle, "solid", `Disabled Send check [${modeLabel}]: expected solid outline`);
+  assert.ok(info.borderWidth >= 1, `Disabled Send check [${modeLabel}]: expected >=1px border`);
+  assert.ok(
+    info.ratio >= minRatio,
+    `Disabled Send check [${modeLabel}] failed: ${info.ratio.toFixed(2)}:1 < ${minRatio}:1 (fg=${info.fg}, bg=${info.bg})`,
+  );
+}
+
 async function main() {
   const baseUrl = process.argv[2];
   if (!baseUrl) {
@@ -979,7 +1025,11 @@ async function main() {
     checks.push("A6.1: Reading preferences (Wide default, Full + hidden sidebar shortcuts, Dark Mermaid, High contrast) and Design panel (Light/Dark Blueprint save + designs-off override)");
 
     // --- 6b. Phase 2 Ask window: selection chip, What's sent preview, drag/dock/minimize, sent knowledge_view, SSE reply + citation chip + proposal card + page divider (A6) ---
-    await page.locator('[data-testid="article-body"] section[data-kb-section="reliability-targets"]').scrollIntoViewIfNeeded();
+    await page.evaluate(() => {
+      const sec = document.querySelector('[data-testid="article-body"] section[data-kb-section="reliability-targets"]');
+      if (sec) sec.scrollIntoView({ block: "start" });
+      window.dispatchEvent(new Event("scroll"));
+    });
     await selectSubstringInArticle(page, "API latency stays within");
     await page.waitForSelector('[data-testid="selection-ask-bar"]');
     await page.click('[data-testid="selection-ask-btn"]');
@@ -987,6 +1037,56 @@ async function main() {
 
     assert.ok((await page.locator('[data-testid="ask-chip-page"]').innerText()).includes("Home"));
     assert.ok((await page.locator('[data-testid="ask-chip-section"]').innerText()).includes("Reliability targets"));
+
+    // A3, A4, C09: Verify quick prompts (no Make a checklist), Send shortcut badge/attrs, and single-line idle placeholder.
+    assert.equal(
+      await page.locator('[data-testid="ask-quick-checklist"]').count(),
+      0,
+      "A3: Make a checklist quick prompt must be removed",
+    );
+    const quickButtonLabels = await page.locator('[data-testid="ask-quick-actions"] button').allInnerTexts();
+    assert.deepEqual(quickButtonLabels.map(s => s.trim()), [
+      "Explain this",
+      "Summarize",
+      "Find sources",
+      "Suggest an edit",
+    ]);
+    const initialComposerMetrics = await page.evaluate(() => {
+      const input = document.querySelector('[data-testid="ask-input"]');
+      const sendBtn = document.querySelector('[data-testid="ask-send-btn"]');
+      const kbd = sendBtn?.querySelector("kbd.kb-ask-send-shortcut");
+      const isApple = /Mac|iPhone|iPad|iPod/.test(navigator.platform || "");
+      return {
+        isApple,
+        placeholder: input?.getAttribute("placeholder") || "",
+        scrollHeight: input ? input.scrollHeight : 0,
+        clientHeight: input ? input.clientHeight : 0,
+        sendDisabled: Boolean(sendBtn?.disabled),
+        badge: kbd?.textContent || "",
+        title: sendBtn?.getAttribute("title") || "",
+        ariaLabel: sendBtn?.getAttribute("aria-label") || "",
+        ariaKeyshortcuts: sendBtn?.getAttribute("aria-keyshortcuts") || "",
+      };
+    });
+    assert.equal(initialComposerMetrics.sendDisabled, true);
+    assert.equal(initialComposerMetrics.badge, initialComposerMetrics.isApple ? "⌘↵" : "Ctrl+↵");
+    assert.equal(
+      initialComposerMetrics.title,
+      initialComposerMetrics.isApple ? "Send (Cmd+Enter)" : "Send (Ctrl+Enter)",
+    );
+    assert.equal(
+      initialComposerMetrics.ariaLabel,
+      initialComposerMetrics.isApple ? "Send question (Cmd+Enter)" : "Send question (Ctrl+Enter)",
+    );
+    assert.equal(
+      initialComposerMetrics.ariaKeyshortcuts,
+      initialComposerMetrics.isApple ? "Meta+Enter" : "Control+Enter",
+    );
+    assert.equal(initialComposerMetrics.placeholder, "Ask about what you're reading…");
+    assert.ok(
+      initialComposerMetrics.scrollHeight <= initialComposerMetrics.clientHeight,
+      `C09: Idle placeholder must fit on one line at default Ask width (scrollHeight=${initialComposerMetrics.scrollHeight}, clientHeight=${initialComposerMetrics.clientHeight})`,
+    );
     assert.ok(
       (await page.locator('[data-testid="ask-chip-selection"]').innerText()).includes("API latency stays within"),
       "Expected selection chip in Ask window",
@@ -1132,6 +1232,22 @@ async function main() {
       false,
       "F1 regression: live progress must render while blocking POST /api/web-chat/chat is still pending",
     );
+    // C09: Busy placeholder must also fit on one line at default Ask width while empty.
+    const busyPlaceholderMetrics = await page.evaluate(() => {
+      const input = document.querySelector('[data-testid="ask-input"]');
+      return {
+        value: input?.value || "",
+        placeholder: input?.getAttribute("placeholder") || "",
+        scrollHeight: input ? input.scrollHeight : 0,
+        clientHeight: input ? input.clientHeight : 0,
+      };
+    });
+    assert.equal(busyPlaceholderMetrics.value, "");
+    assert.equal(busyPlaceholderMetrics.placeholder, "Send follow-up guidance…");
+    assert.ok(
+      busyPlaceholderMetrics.scrollHeight <= busyPlaceholderMetrics.clientHeight,
+      `C09: Busy placeholder must fit on one line at default Ask width (scrollHeight=${busyPlaceholderMetrics.scrollHeight}, clientHeight=${busyPlaceholderMetrics.clientHeight})`,
+    );
     // Mid-turn follow-up guidance while the first POST is still blocked.
     await page.fill('[data-testid="ask-input"]', "Focus on p99 specifically");
     await page.click('[data-testid="ask-send-btn"]');
@@ -1188,34 +1304,750 @@ async function main() {
     await saveShot(page, "07-ask-window-reply-citation-proposal.png");
     page.off("request", onAskChatReq);
 
-    // F2/F11/C53: Verify real Chromium computed WCAG contrast across all four modes
-    // (Light, Dark, Light High Contrast, Dark High Contrast) on Ask bubble, Send button,
-    // avatar, switch thumbs (on & off), and the designed article canvas tokens.
+    // A1/A4/F2/F11/C53: Verify root color-scheme, Ask thin scrollbars, and real Chromium computed
+    // WCAG contrast across all four modes (Light, Dark, Dark High Contrast, Light High Contrast)
+    // for BOTH enabled and disabled Send button states, plus system-dark / system-light color-scheme.
+    // Fill Ask input before opening prefs-popover so focusing the input does not dismiss the popover.
     await page.fill('[data-testid="ask-input"]', "Contrast check");
     await page.click('[data-testid="prefs-trigger-btn"]');
     await page.waitForSelector('[data-testid="prefs-popover"]');
     await page.click('[data-testid="pref-toggle-rail"]'); // keep one OFF switch visible alongside ON switches
-    await assertRenderedContrast(page, "light", 4.5);
 
-    await page.click('[data-testid="pref-mode-dark"]');
-    await page.waitForFunction(() => document.documentElement.getAttribute("data-color-mode") === "dark");
-    await assertRenderedContrast(page, "dark", 4.5);
+    for (const modeCheck of [
+      { label: "light", minRatio: 4.5, expectedScheme: "light", activate: null },
+      {
+        label: "dark",
+        minRatio: 4.5,
+        expectedScheme: "dark",
+        activate: async () => {
+          await page.click('[data-testid="pref-mode-dark"]');
+          await page.waitForFunction(() => document.documentElement.getAttribute("data-color-mode") === "dark");
+        },
+      },
+      {
+        label: "dark-high-contrast",
+        minRatio: 7.0,
+        expectedScheme: "dark",
+        activate: async () => {
+          await page.click('[data-testid="pref-toggle-high-contrast"]');
+          await page.waitForFunction(() => document.documentElement.getAttribute("data-vl-contrast") === "high");
+        },
+      },
+      {
+        label: "light-high-contrast",
+        minRatio: 7.0,
+        expectedScheme: "light",
+        activate: async () => {
+          await page.click('[data-testid="pref-mode-light"]');
+          await page.waitForFunction(() => document.documentElement.getAttribute("data-color-mode") === "light");
+        },
+      },
+    ]) {
+      if (modeCheck.activate) {
+        await modeCheck.activate();
+      }
+      await assertRenderedContrast(page, modeCheck.label, modeCheck.minRatio);
 
-    await page.click('[data-testid="pref-toggle-high-contrast"]');
-    await page.waitForFunction(() => document.documentElement.getAttribute("data-vl-contrast") === "high");
-    await assertRenderedContrast(page, "dark-high-contrast", 7.0);
+      const schemeAndScroll = await page.evaluate(() => {
+        const rootStyle = getComputedStyle(document.documentElement);
+        const log = document.querySelector('[data-testid="ask-log"]');
+        const input = document.querySelector('[data-testid="ask-input"]');
+        return {
+          colorScheme: rootStyle.colorScheme,
+          logScrollbarWidth: log ? getComputedStyle(log).scrollbarWidth : "",
+          logScrollbarColor: log ? getComputedStyle(log).scrollbarColor : "",
+          inputScrollbarWidth: input ? getComputedStyle(input).scrollbarWidth : "",
+        };
+      });
+      assert.equal(
+        schemeAndScroll.colorScheme,
+        modeCheck.expectedScheme,
+        `A1: Expected root color-scheme=${modeCheck.expectedScheme} in ${modeCheck.label}, got ${schemeAndScroll.colorScheme}`,
+      );
+      if (modeCheck.label === "dark") {
+        assert.equal(schemeAndScroll.logScrollbarWidth, "thin", "A1: Ask log must use thin scrollbars");
+        assert.equal(schemeAndScroll.inputScrollbarWidth, "thin", "A1: Ask input must use thin scrollbars");
+        assert.notEqual(schemeAndScroll.logScrollbarColor, "auto", "A1: Ask log must use theme scrollbar-color");
+      }
+    }
 
-    await page.click('[data-testid="pref-mode-light"]');
-    await page.waitForFunction(() => document.documentElement.getAttribute("data-color-mode") === "light");
-    await assertRenderedContrast(page, "light-high-contrast", 7.0);
-
-    await page.click('[data-testid="pref-toggle-high-contrast"]');
-    await page.waitForFunction(() => document.documentElement.getAttribute("data-vl-contrast") === "normal");
+    // Clear Ask input and verify disabled Send button contrast (opacity: 1, outlined) across all 4 modes.
     await page.click('[data-testid="pref-toggle-rail"]'); // restore rail ON
     await page.click('[data-testid="prefs-trigger-btn"]');
     await page.waitForSelector('[data-testid="prefs-popover"]', { state: "detached" });
     await page.fill('[data-testid="ask-input"]', "");
-    checks.push("F2/F11/C53: Rendered WCAG contrast verified in Chromium across Light, Dark, Light High Contrast, and Dark High Contrast");
+    await page.click('[data-testid="prefs-trigger-btn"]');
+    await page.waitForSelector('[data-testid="prefs-popover"]');
+
+    // Currently in light-high-contrast; sweep all 4 modes back to normal light.
+    await assertDisabledSendContrast(page, "light-high-contrast", 7.0);
+    await page.click('[data-testid="pref-mode-dark"]');
+    await page.waitForFunction(() => document.documentElement.getAttribute("data-color-mode") === "dark");
+    await assertDisabledSendContrast(page, "dark-high-contrast", 7.0);
+    await page.click('[data-testid="pref-toggle-high-contrast"]');
+    await page.waitForFunction(() => document.documentElement.getAttribute("data-vl-contrast") === "normal");
+    await assertDisabledSendContrast(page, "dark", 4.5);
+    await page.click('[data-testid="pref-mode-light"]');
+    await page.waitForFunction(() => document.documentElement.getAttribute("data-color-mode") === "light");
+    await assertDisabledSendContrast(page, "light", 4.5);
+
+    // A1 + C05: System color mode resolves color-scheme dark/light from OS prefers-color-scheme.
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.click('[data-testid="pref-mode-system"]');
+    await page.waitForFunction(() => document.documentElement.getAttribute("data-color-mode") === "dark");
+    assert.equal(
+      await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme),
+      "dark",
+      "A1: System mode with dark OS preference must set root color-scheme to dark",
+    );
+    await page.emulateMedia({ colorScheme: "light" });
+    await page.waitForFunction(() => document.documentElement.getAttribute("data-color-mode") === "light");
+    assert.equal(
+      await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme),
+      "light",
+      "A1: System mode with light OS preference must set root color-scheme to light",
+    );
+    await page.emulateMedia({ colorScheme: null });
+    await page.click('[data-testid="pref-mode-light"]');
+    await page.waitForFunction(() => document.documentElement.getAttribute("data-color-mode") === "light");
+    await page.click('[data-testid="prefs-trigger-btn"]');
+    await page.waitForSelector('[data-testid="prefs-popover"]', { state: "detached" });
+    checks.push("A1/A4/F2/F11/C53: Root color-scheme (light/dark/system), Ask thin scrollbars, and enabled+disabled Send WCAG contrast verified in Chromium across all four modes");
+
+    // A2 + A5 + C01 + C02 + C08: Composer Enter/Shift+Enter newline + auto-resize, IME/repeat guard,
+    // Cmd/Ctrl+Enter send, and no horizontal overflow in Ask log with per-box pre/table/VL-component scroll.
+    const countBeforeShortcut = await page.locator('[data-testid="ask-msg-assistant"]').count();
+    const singleLineHeight = await page.evaluate(() => {
+      const input = document.querySelector('[data-testid="ask-input"]');
+      return input ? input.clientHeight : 0;
+    });
+    const askInput = page.locator('[data-testid="ask-input"]');
+    await askInput.click();
+    await page.keyboard.type(
+      "Check https://example.internal/user/unbroken-path-segment-alpha-beta-gamma-delta-epsilon-zeta-eta-theta-iota-kappa-lambda-mu",
+    );
+    await page.keyboard.press("Enter");
+    await page.keyboard.type("Line two [simulate-long-links]");
+    await page.keyboard.press("Shift+Enter");
+    await page.keyboard.type("Line three");
+
+    const multiLineState = await page.evaluate(() => {
+      const input = document.querySelector('[data-testid="ask-input"]');
+      return {
+        value: input?.value || "",
+        clientHeight: input ? input.clientHeight : 0,
+        assistantCount: document.querySelectorAll('[data-testid="ask-msg-assistant"]').length,
+        isApple: /Mac|iPhone|iPad|iPod/.test(navigator.platform || ""),
+      };
+    });
+    assert.equal(multiLineState.assistantCount, countBeforeShortcut, "A5: Enter and Shift+Enter must not send");
+    assert.equal(multiLineState.value.split("\n").length, 3, "A5: Enter and Shift+Enter must insert newlines");
+    assert.ok(
+      multiLineState.clientHeight > singleLineHeight && multiLineState.clientHeight <= 110,
+      `C02: Multiline composer must grow above single-line height (${singleLineHeight}) and stay <= 110, got ${multiLineState.clientHeight}`,
+    );
+
+    // F13: IME composition and key repeat must never send (assert synchronously on defaultPrevented,
+    // unchanged draft, zero outgoing POST /api/web-chat/chat requests, and unchanged user-message count).
+    let askChatPostCount = 0;
+    const onAskChatRequest = req => {
+      if (req.method() === "POST" && req.url().includes("/api/web-chat/chat")) {
+        askChatPostCount += 1;
+      }
+    };
+    page.on("request", onAskChatRequest);
+    try {
+      const userCountBeforeGuard = await page.locator('[data-testid="ask-msg-user"]').count();
+      const guardResult = await page.evaluate(() => {
+        const input = document.querySelector('[data-testid="ask-input"]');
+        const mod = /Mac|iPhone|iPad|iPod/.test(navigator.platform || "") ? "metaKey" : "ctrlKey";
+        const composingEv = new KeyboardEvent("keydown", {
+          key: "Enter",
+          [mod]: true,
+          isComposing: true,
+          bubbles: true,
+          cancelable: true,
+        });
+        input.dispatchEvent(composingEv);
+        const repeatEv = new KeyboardEvent("keydown", {
+          key: "Enter",
+          [mod]: true,
+          repeat: true,
+          bubbles: true,
+          cancelable: true,
+        });
+        input.dispatchEvent(repeatEv);
+        return {
+          composingPrevented: composingEv.defaultPrevented,
+          repeatPrevented: repeatEv.defaultPrevented,
+          draftAfter: input?.value || "",
+          userCountAfter: document.querySelectorAll('[data-testid="ask-msg-user"]').length,
+        };
+      });
+      assert.equal(guardResult.composingPrevented, false, "F13: IME composing Enter must not call preventDefault");
+      assert.equal(guardResult.repeatPrevented, false, "F13: key-repeat Enter must not call preventDefault");
+      assert.equal(guardResult.draftAfter, multiLineState.value, "F13: IME/repeat must leave draft intact");
+      assert.equal(guardResult.userCountAfter, userCountBeforeGuard, "F13: IME/repeat must not append a user bubble");
+      await page.waitForTimeout(200);
+      assert.equal(askChatPostCount, 0, "F13: IME composition and key repeat must trigger zero send requests");
+      assert.equal(
+        await page.locator('[data-testid="ask-msg-user"]').count(),
+        userCountBeforeGuard,
+        "F13: IME composition and key repeat must not enqueue a user message",
+      );
+
+      // Send with platform Cmd/Ctrl+Enter and verify exactly one send request fires.
+      await page.keyboard.press(multiLineState.isApple ? "Meta+Enter" : "Control+Enter");
+      await page.waitForFunction(
+        expectedCount => {
+          const msgs = document.querySelectorAll('[data-testid="ask-msg-assistant"]');
+          if (msgs.length <= expectedCount) return false;
+          const last = msgs[msgs.length - 1];
+          return last.textContent.includes("agent.allowed_topologies_setting_name");
+        },
+        countBeforeShortcut,
+      );
+      assert.equal(askChatPostCount, 1, "F13: real Cmd/Ctrl+Enter must fire exactly one send request");
+    } finally {
+      page.off("request", onAskChatRequest);
+    }
+    const resetHeightAfterSend = await page.evaluate(() => {
+      const input = document.querySelector('[data-testid="ask-input"]');
+      return { value: input?.value || "", clientHeight: input ? input.clientHeight : 0 };
+    });
+    assert.equal(resetHeightAfterSend.value, "");
+    assert.ok(
+      resetHeightAfterSend.clientHeight <= singleLineHeight + 2,
+      `C02: Composer height must reset after send (single=${singleLineHeight}, after=${resetHeightAfterSend.clientHeight})`,
+    );
+
+    await page.evaluate(() => document.fonts.ready);
+    const overflowAudit = await page.evaluate(() => {
+      const log = document.querySelector('[data-testid="ask-log"]');
+      const quick = document.querySelector('[data-testid="ask-quick-actions"]');
+      const userMsgs = document.querySelectorAll('[data-testid="ask-msg-user"] .kb-ask-bubble');
+      const lastUserBubble = userMsgs[userMsgs.length - 1];
+      const replies = document.querySelectorAll('[data-testid="ask-msg-assistant"] .kb-ask-msg-html');
+      const lastReply = replies[replies.length - 1];
+      const logRect = log.getBoundingClientRect();
+      const quickRect = quick.getBoundingClientRect();
+      const quickStyle = getComputedStyle(quick);
+
+      const proseLinks = Array.from(lastReply.querySelectorAll("a")).filter(a => !a.closest("table"));
+      const maxLinkRight = Math.max(0, ...proseLinks.map(a => a.getBoundingClientRect().right));
+      const proseBlocks = Array.from(lastReply.querySelectorAll("p, li")).filter(el => !el.closest("table"));
+      const maxProseRight = Math.max(0, ...proseBlocks.map(el => el.getBoundingClientRect().right));
+      const bubbleRect = lastUserBubble.getBoundingClientRect();
+      const pre = lastReply.querySelector("pre");
+      const codeTable = Array.from(lastReply.querySelectorAll("table")).find(tbl => tbl.querySelector("td code"));
+      const codeCell = codeTable?.querySelector("td code")?.closest("td");
+      const codeCellFontSize = codeCell ? parseFloat(getComputedStyle(codeCell).fontSize || "12") : 12;
+      const blockMath = lastReply.querySelector('div[data-math-mode="block"]');
+      if (blockMath) blockMath.scrollLeft = 40;
+      const inlineMaths = Array.from(lastReply.querySelectorAll('span[data-math-mode="inline"]'));
+      const inlineMath = inlineMaths.find(el => (el.textContent || "").includes("slo_budget_alpha")) || null;
+      if (inlineMath) inlineMath.scrollLeft = 40;
+      const ordinaryInlineMaths = inlineMaths
+        .filter(el => el !== inlineMath)
+        .map(el => ({
+          text: (el.textContent || "").slice(0, 40),
+          scrollWidth: el.scrollWidth,
+          clientWidth: el.clientWidth,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+          right: el.getBoundingClientRect().right,
+        }));
+      const vlComp = lastReply.querySelector('[data-vl-component="comparison"]');
+
+      return {
+        logScrollWidth: log.scrollWidth,
+        logClientWidth: log.clientWidth,
+        logRight: logRect.right,
+        logLeft: logRect.left,
+        logBottom: logRect.bottom,
+        bubbleLeft: bubbleRect.left,
+        bubbleRight: bubbleRect.right,
+        linkCount: proseLinks.length,
+        maxLinkRight,
+        maxProseRight,
+        preScrollWidth: pre ? pre.scrollWidth : 0,
+        preClientWidth: pre ? pre.clientWidth : 0,
+        preRight: pre ? pre.getBoundingClientRect().right : 0,
+        hasCodeTable: Boolean(codeTable),
+        tableScrollWidth: codeTable ? codeTable.scrollWidth : 0,
+        tableClientWidth: codeTable ? codeTable.clientWidth : 0,
+        tableRight: codeTable ? codeTable.getBoundingClientRect().right : 0,
+        codeCellWidth: codeCell ? codeCell.getBoundingClientRect().width : 0,
+        codeCellMinExpected: 4 * codeCellFontSize,
+        hasBlockMath: Boolean(blockMath),
+        blockMathOverflowX: blockMath ? getComputedStyle(blockMath).overflowX : "",
+        blockMathScrollWidth: blockMath ? blockMath.scrollWidth : 0,
+        blockMathClientWidth: blockMath ? blockMath.clientWidth : 0,
+        blockMathScrollHeight: blockMath ? blockMath.scrollHeight : 0,
+        blockMathClientHeight: blockMath ? blockMath.clientHeight : 0,
+        blockMathScrollLeft: blockMath ? blockMath.scrollLeft : 0,
+        blockMathRight: blockMath ? blockMath.getBoundingClientRect().right : 0,
+        hasInlineMath: Boolean(inlineMath),
+        inlineMathOverflowX: inlineMath ? getComputedStyle(inlineMath).overflowX : "",
+        inlineMathScrollWidth: inlineMath ? inlineMath.scrollWidth : 0,
+        inlineMathClientWidth: inlineMath ? inlineMath.clientWidth : 0,
+        inlineMathScrollHeight: inlineMath ? inlineMath.scrollHeight : 0,
+        inlineMathClientHeight: inlineMath ? inlineMath.clientHeight : 0,
+        inlineMathScrollLeft: inlineMath ? inlineMath.scrollLeft : 0,
+        inlineMathRight: inlineMath ? inlineMath.getBoundingClientRect().right : 0,
+        ordinaryInlineMaths,
+        hasVlComp: Boolean(vlComp),
+        vlCompRight: vlComp ? vlComp.getBoundingClientRect().right : 0,
+        quickTop: quickRect.top,
+        quickBorderTopWidth: parseFloat(quickStyle.borderTopWidth || "0"),
+        quickBorderTopStyle: quickStyle.borderTopStyle,
+        quickPaddingTop: parseFloat(quickStyle.paddingTop || "0"),
+      };
+    });
+    assert.ok(
+      overflowAudit.logScrollWidth <= overflowAudit.logClientWidth,
+      `A2: Ask log must not scroll horizontally (scrollWidth=${overflowAudit.logScrollWidth}, clientWidth=${overflowAudit.logClientWidth})`,
+    );
+    assert.ok(
+      overflowAudit.bubbleLeft >= overflowAudit.logLeft - 1 && overflowAudit.bubbleRight <= overflowAudit.logRight + 1,
+      `A2: Long user bubble URL must wrap inside log bounds`,
+    );
+    assert.ok(overflowAudit.linkCount >= 3, `C03: Expected fixture long links to render, got ${overflowAudit.linkCount}`);
+    assert.ok(
+      overflowAudit.maxLinkRight <= overflowAudit.logRight + 1,
+      `A2: Long reply links must wrap inside log bounds (maxLinkRight=${overflowAudit.maxLinkRight}, logRight=${overflowAudit.logRight})`,
+    );
+    assert.ok(
+      overflowAudit.maxProseRight <= overflowAudit.logRight + 1,
+      `A2: Long unbroken reply URLs/paragraphs must wrap inside log bounds (maxProseRight=${overflowAudit.maxProseRight}, logRight=${overflowAudit.logRight})`,
+    );
+    assert.ok(
+      overflowAudit.preScrollWidth > overflowAudit.preClientWidth && overflowAudit.preRight <= overflowAudit.logRight + 1,
+      `A2: Code block must scroll inside its own box (scrollWidth=${overflowAudit.preScrollWidth}, clientWidth=${overflowAudit.preClientWidth})`,
+    );
+    assert.equal(overflowAudit.hasCodeTable, true, "C08: Expected fixture table with inline code cells");
+    assert.ok(
+      overflowAudit.tableScrollWidth > overflowAudit.tableClientWidth && overflowAudit.tableRight <= overflowAudit.logRight + 1,
+      `C01/C08: Wide table with inline code cells must scroll inside its own box (scrollWidth=${overflowAudit.tableScrollWidth}, clientWidth=${overflowAudit.tableClientWidth})`,
+    );
+    assert.ok(
+      overflowAudit.codeCellWidth >= overflowAudit.codeCellMinExpected,
+      `C01/C08: Inline-code table cell must keep readable width (>= ${overflowAudit.codeCellMinExpected.toFixed(1)}px), got ${overflowAudit.codeCellWidth.toFixed(1)}px`,
+    );
+    assert.equal(overflowAudit.hasBlockMath, true, "F1: Expected wide block KaTeX formula in Ask reply");
+    assert.equal(overflowAudit.blockMathOverflowX, "auto", "F1: Block math must have overflow-x: auto");
+    assert.ok(
+      overflowAudit.blockMathScrollWidth > overflowAudit.blockMathClientWidth &&
+        overflowAudit.blockMathScrollLeft > 0 &&
+        overflowAudit.blockMathScrollHeight <= overflowAudit.blockMathClientHeight &&
+        overflowAudit.blockMathRight <= overflowAudit.logRight + 1,
+      `F1: Wide block math must scroll horizontally inside its own box without vertical clipping (scrollWidth=${overflowAudit.blockMathScrollWidth}, clientWidth=${overflowAudit.blockMathClientWidth}, scrollHeight=${overflowAudit.blockMathScrollHeight}, clientHeight=${overflowAudit.blockMathClientHeight}, scrollLeft=${overflowAudit.blockMathScrollLeft})`,
+    );
+    assert.equal(overflowAudit.hasInlineMath, true, "F1: Expected wide inline KaTeX formula in Ask reply");
+    assert.equal(overflowAudit.inlineMathOverflowX, "auto", "F1: Inline math must have overflow-x: auto");
+    assert.ok(
+      overflowAudit.inlineMathScrollWidth > overflowAudit.inlineMathClientWidth &&
+        overflowAudit.inlineMathScrollLeft > 0 &&
+        overflowAudit.inlineMathScrollHeight <= overflowAudit.inlineMathClientHeight &&
+        overflowAudit.inlineMathRight <= overflowAudit.logRight + 1,
+      `F1: Wide inline math must scroll horizontally inside its own box without vertical clipping (scrollWidth=${overflowAudit.inlineMathScrollWidth}, clientWidth=${overflowAudit.inlineMathClientWidth}, scrollHeight=${overflowAudit.inlineMathScrollHeight}, clientHeight=${overflowAudit.inlineMathClientHeight}, scrollLeft=${overflowAudit.inlineMathScrollLeft})`,
+    );
+    assert.equal(
+      overflowAudit.ordinaryInlineMaths.length,
+      5,
+      `C10: Expected 5 ordinary inline KaTeX formulas in Ask reply, got ${overflowAudit.ordinaryInlineMaths.length}`,
+    );
+    for (const item of overflowAudit.ordinaryInlineMaths) {
+      assert.ok(
+        item.scrollWidth <= item.clientWidth &&
+          item.scrollHeight <= item.clientHeight &&
+          item.right <= overflowAudit.logRight + 1,
+        `C10: Ordinary inline KaTeX formula must not scroll or clip (${item.text}: scrollWidth=${item.scrollWidth}, clientWidth=${item.clientWidth}, scrollHeight=${item.scrollHeight}, clientHeight=${item.clientHeight})`,
+      );
+    }
+    assert.equal(overflowAudit.hasVlComp, true, "C01: Expected ua-comparison visual-language component to render in Ask reply");
+    assert.ok(
+      overflowAudit.vlCompRight <= overflowAudit.logRight + 1,
+      `C01: Visual-language component must stay within Ask log bounds`,
+    );
+    assert.ok(
+      overflowAudit.quickBorderTopWidth >= 1 && overflowAudit.quickBorderTopStyle === "solid",
+      `A2: Suggestion row must have a solid top divider`,
+    );
+    assert.ok(overflowAudit.quickPaddingTop >= 8, `A2: Suggestion row must have top spacing`);
+    assert.ok(
+      overflowAudit.quickTop >= overflowAudit.logBottom - 1,
+      `A2: Suggestion row must sit cleanly below Ask log`,
+    );
+
+    // F11: Submitting with Tab + Enter on the Send button returns focus to ask-input (never document.body).
+    const countBeforeBtnSend = await page.locator('[data-testid="ask-msg-assistant"]').count();
+    await askInput.click();
+    await askInput.fill("Keyboard send focus check");
+    await page.keyboard.press("Tab");
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute("data-testid") || ""),
+      "ask-send-btn",
+      "F11: Tab from ask-input should land on ask-send-btn",
+    );
+    await page.keyboard.press("Enter");
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute("data-testid") || ""),
+      "ask-input",
+      "F11: Enter on Send button must return focus to ask-input instead of dropping to body",
+    );
+    await page.waitForFunction(
+      expectedCount => document.querySelectorAll('[data-testid="ask-msg-assistant"]').length > expectedCount,
+      countBeforeBtnSend,
+    );
+
+    // F4: Composer height recomputes when resizing or docking/undocking the Ask window.
+    await askInput.fill(
+      "This single paragraph wraps across multiple lines inside a narrow Ask window and flattens when widened cleanly.",
+    );
+    await page.waitForTimeout(50);
+    const heightAtDefault = await page.evaluate(() => {
+      const el = document.querySelector('[data-testid="ask-input"]');
+      return { clientHeight: el.clientHeight, scrollHeight: el.scrollHeight };
+    });
+    assert.ok(
+      heightAtDefault.clientHeight >= heightAtDefault.scrollHeight - 1 && heightAtDefault.clientHeight > singleLineHeight,
+      `F4: Wrapping draft at default width must grow cleanly (client=${heightAtDefault.clientHeight}, scroll=${heightAtDefault.scrollHeight})`,
+    );
+    await page.evaluate(() => {
+      const win = document.querySelector('[data-testid="ask-window"]');
+      win.style.width = "650px";
+    });
+    await page.waitForFunction(
+      prevH => {
+        const el = document.querySelector('[data-testid="ask-input"]');
+        return el && el.clientHeight < prevH && el.clientHeight >= el.scrollHeight - 1;
+      },
+      heightAtDefault.clientHeight,
+    );
+    const heightAtWide = await page.evaluate(() => document.querySelector('[data-testid="ask-input"]').clientHeight);
+    await page.click('[data-testid="ask-dock-btn"]');
+    await page.waitForFunction(
+      wideH => {
+        const el = document.querySelector('[data-testid="ask-input"]');
+        return el && el.clientHeight > wideH && el.clientHeight >= Math.min(el.scrollHeight, 110) - 1;
+      },
+      heightAtWide,
+    );
+    await page.click('[data-testid="ask-dock-btn"]');
+    await page.evaluate(() => {
+      const win = document.querySelector('[data-testid="ask-window"]');
+      win.style.width = "";
+    });
+    await askInput.fill("");
+
+    // F10: At narrow widths (340px floating and 375px viewport), the shortcut badge hides so the
+    // empty single-line placeholder never wraps or clips; at normal 420px width the badge is visible.
+    const normalComposerFit = await page.evaluate(() => {
+      const input = document.querySelector('[data-testid="ask-input"]');
+      const badge = document.querySelector('[data-testid="ask-send-btn"] .kb-ask-send-shortcut');
+      return {
+        badgeDisplay: badge ? getComputedStyle(badge).display : "",
+        clientHeight: input ? input.clientHeight : 0,
+        scrollHeight: input ? input.scrollHeight : 0,
+      };
+    });
+    assert.notEqual(normalComposerFit.badgeDisplay, "none", "F10: shortcut badge must show at normal Ask width");
+    assert.ok(
+      normalComposerFit.scrollHeight <= normalComposerFit.clientHeight + 1,
+      `F10: empty placeholder must stay single-line at normal width (client=${normalComposerFit.clientHeight}, scroll=${normalComposerFit.scrollHeight})`,
+    );
+    await page.evaluate(() => {
+      document.querySelector('[data-testid="ask-window"]').style.width = "340px";
+    });
+    const narrow340Fit = await page.evaluate(() => {
+      const input = document.querySelector('[data-testid="ask-input"]');
+      const badge = document.querySelector('[data-testid="ask-send-btn"] .kb-ask-send-shortcut');
+      return {
+        badgeDisplay: badge ? getComputedStyle(badge).display : "",
+        clientHeight: input ? input.clientHeight : 0,
+        scrollHeight: input ? input.scrollHeight : 0,
+      };
+    });
+    assert.equal(narrow340Fit.badgeDisplay, "none", "F10: shortcut badge must hide at 340px Ask width");
+    assert.ok(
+      narrow340Fit.scrollHeight <= narrow340Fit.clientHeight + 1,
+      `F10: empty placeholder must stay single-line at 340px width (client=${narrow340Fit.clientHeight}, scroll=${narrow340Fit.scrollHeight})`,
+    );
+    await page.evaluate(() => {
+      document.querySelector('[data-testid="ask-window"]').style.width = "";
+    });
+    await page.setViewportSize({ width: 375, height: 800 });
+    const narrow375Fit = await page.evaluate(() => {
+      const input = document.querySelector('[data-testid="ask-input"]');
+      const badge = document.querySelector('[data-testid="ask-send-btn"] .kb-ask-send-shortcut');
+      return {
+        badgeDisplay: badge ? getComputedStyle(badge).display : "",
+        clientHeight: input ? input.clientHeight : 0,
+        scrollHeight: input ? input.scrollHeight : 0,
+      };
+    });
+    assert.equal(narrow375Fit.badgeDisplay, "none", "F10: shortcut badge must hide at 375px viewport");
+    assert.ok(
+      narrow375Fit.scrollHeight <= narrow375Fit.clientHeight + 1,
+      `F10: empty placeholder must stay single-line at 375px viewport (client=${narrow375Fit.clientHeight}, scroll=${narrow375Fit.scrollHeight})`,
+    );
+    await page.setViewportSize({ width: 1400, height: 920 });
+    checks.push("A2/A3/A5/F1/F4/F10/F11/F13/C01/C02/C08/C09: Ask composer shortcut/IME/repeat/auto-resize/focus-return/narrow-fit, zero horizontal log overflow including block & inline math, per-box pre/table-code/VL-component scroll, and quick-action divider verified in Chromium");
+
+    // A6 + F2 + F3 + F5: Section chip states ('From your selection', 'Follows scrolling', 'Locked'),
+    // scroll-bottom detection on closing sections, focus-ring room on .kb-ask-chips, sharing-off
+    // tooltip, and long-title ellipsis truncation.
+    const clearSelBtn = page.locator('[data-testid="ask-clear-selection-btn"]');
+    assert.ok((await clearSelBtn.count()) > 0, "F3: Expected active text selection before clearing");
+    {
+      // F3: While the earlier text selection holds the section, scrolling away keeps 'From your selection'.
+      await page.evaluate(() => {
+        const sec = document.querySelector('[data-testid="article-body"] section[data-kb-section="reliability-targets"]');
+        if (sec) sec.scrollIntoView({ block: "start" });
+        window.dispatchEvent(new Event("scroll"));
+      });
+      await page.waitForTimeout(150);
+      const chipSelection = await page.evaluate(() => {
+        const chip = document.querySelector('[data-testid="ask-chip-section"]');
+        return {
+          text: chip?.textContent || "",
+          title: chip?.getAttribute("title") || "",
+          pressed: chip?.getAttribute("aria-pressed"),
+          hasLock: Boolean(document.querySelector('[data-testid="ask-chip-section-lock-icon"]')),
+        };
+      });
+      assert.ok(
+        chipSelection.text.endsWith(" · From your selection"),
+        `F3: Active text selection must label chip 'From your selection', got '${chipSelection.text}'`,
+      );
+      assert.equal(
+        chipSelection.title,
+        "The agent gets the section of the text you selected. Clear the selection to follow your scrolling again.",
+      );
+      assert.equal(chipSelection.pressed, "false");
+      assert.equal(chipSelection.hasLock, false);
+      // Clicking while in 'From your selection' still locks the section; clicking again returns to selection state.
+      await page.click('[data-testid="ask-chip-section"]');
+      assert.ok(
+        (await page.locator('[data-testid="ask-chip-section"]').textContent()).endsWith(" · Locked"),
+        "F3: Clicking chip in 'From your selection' state must lock it",
+      );
+      assert.equal(
+        await page.locator('[data-testid="ask-chip-section"]').getAttribute("aria-pressed"),
+        "true",
+      );
+      await page.click('[data-testid="ask-chip-section"]');
+      assert.ok(
+        (await page.locator('[data-testid="ask-chip-section"]').textContent()).endsWith(" · From your selection"),
+        "F3: Unlocking while selection remains must return to 'From your selection'",
+      );
+      await clearSelBtn.click();
+    }
+    await page.evaluate(() => {
+      window.scrollTo(0, 0);
+      window.dispatchEvent(new Event("scroll"));
+    });
+    await page.waitForFunction(() =>
+      (document.querySelector('[data-testid="ask-chip-section"]')?.textContent || "").includes(
+        "Section: Overview · Follows scrolling",
+      ),
+    );
+    // Scroll down to Reliability targets and verify the chip changes to follow the section in view.
+    await page.evaluate(() => {
+      const sec = document.querySelector('[data-testid="article-body"] section[data-kb-section="reliability-targets"]');
+      if (sec) sec.scrollIntoView({ block: "start" });
+      window.dispatchEvent(new Event("scroll"));
+    });
+    await page.waitForFunction(() =>
+      (document.querySelector('[data-testid="ask-chip-section"]')?.textContent || "").includes(
+        "Section: Reliability targets · Follows scrolling",
+      ),
+    );
+    const chipFollowing = await page.evaluate(() => {
+      const chip = document.querySelector('[data-testid="ask-chip-section"]');
+      const chips = document.querySelector(".kb-ask-chips");
+      chip?.focus?.();
+      const chipRect = chip?.getBoundingClientRect();
+      const chipsRect = chips?.getBoundingClientRect();
+      return {
+        text: chip?.textContent || "",
+        title: chip?.getAttribute("title") || "",
+        pressed: chip?.getAttribute("aria-pressed"),
+        hasLock: Boolean(document.querySelector('[data-testid="ask-chip-section-lock-icon"]')),
+        topRoom: chipRect && chipsRect ? chipRect.top - chipsRect.top : 0,
+        bottomRoom: chipRect && chipsRect ? chipsRect.bottom - chipRect.bottom : 0,
+        leftRoom: chipRect && chipsRect ? chipRect.left - chipsRect.left : 0,
+        rightRoom: chipRect && chipsRect ? chipsRect.right - chipRect.right : 0,
+      };
+    });
+    assert.equal(chipFollowing.text, "Section: Reliability targets · Follows scrolling");
+    assert.equal(
+      chipFollowing.title,
+      "The agent gets the section you're reading. Click to lock it to this section.",
+    );
+    assert.equal(chipFollowing.pressed, "false");
+    assert.equal(chipFollowing.hasLock, false);
+    assert.ok(
+      chipFollowing.topRoom >= 3.5 &&
+        chipFollowing.bottomRoom >= 3.5 &&
+        chipFollowing.leftRoom >= 3.5 &&
+        chipFollowing.rightRoom >= 3.5,
+      `F5: .kb-ask-chips must leave >=4px focus-ring room around row-1 section chip (top=${chipFollowing.topRoom}, bottom=${chipFollowing.bottomRoom}, left=${chipFollowing.leftRoom}, right=${chipFollowing.rightRoom})`,
+    );
+
+    // F2: Scrolling to the bottom of the page selects the closing section even on a tall viewport
+    // where the closing section's top stays below the 140px threshold.
+    await page.evaluate(() => {
+      window.scrollTo(0, document.documentElement.scrollHeight);
+      window.dispatchEvent(new Event("scroll"));
+    });
+    await page.waitForFunction(() =>
+      (document.querySelector('[data-testid="ask-chip-section"]')?.textContent || "").includes(
+        "Comprehensive cross-team incident coordination",
+      ),
+    );
+    assert.ok(
+      (await page.locator('[data-testid="ask-chip-section"]').textContent()).endsWith(" · Follows scrolling"),
+      "F2: Reaching bottom at 1400x920 must select closing section while following",
+    );
+    await page.setViewportSize({ width: 1400, height: 1300 });
+    await page.evaluate(() => {
+      window.scrollTo(0, document.documentElement.scrollHeight);
+      window.dispatchEvent(new Event("scroll"));
+    });
+    await page.waitForFunction(() =>
+      (document.querySelector('[data-testid="ask-chip-section"]')?.textContent || "").includes(
+        "Comprehensive cross-team incident coordination",
+      ),
+    );
+    assert.ok(
+      (await page.locator('[data-testid="ask-chip-section"]').textContent()).endsWith(" · Follows scrolling"),
+      "F2: Reaching bottom at tall 1400x1300 viewport must still select closing section",
+    );
+    await page.setViewportSize({ width: 1400, height: 920 });
+
+    // Scroll back to Reliability targets before testing Lock persistence.
+    await page.evaluate(() => {
+      const sec = document.querySelector('[data-testid="article-body"] section[data-kb-section="reliability-targets"]');
+      if (sec) sec.scrollIntoView({ block: "start" });
+      window.dispatchEvent(new Event("scroll"));
+    });
+    await page.waitForFunction(() =>
+      (document.querySelector('[data-testid="ask-chip-section"]')?.textContent || "").includes(
+        "Section: Reliability targets · Follows scrolling",
+      ),
+    );
+
+    // Click to lock; scrolling back to the top keeps the chip locked to Reliability targets.
+    await page.click('[data-testid="ask-chip-section"]');
+    const chipLocked = await page.evaluate(() => {
+      const chip = document.querySelector('[data-testid="ask-chip-section"]');
+      return {
+        text: chip?.textContent || "",
+        title: chip?.getAttribute("title") || "",
+        pressed: chip?.getAttribute("aria-pressed"),
+        hasLock: Boolean(document.querySelector('[data-testid="ask-chip-section-lock-icon"]')),
+      };
+    });
+    assert.equal(chipLocked.text, "Section: Reliability targets · Locked");
+    assert.equal(
+      chipLocked.title,
+      "Locked to this section while you scroll. Click to follow your scrolling again.",
+    );
+    assert.equal(chipLocked.pressed, "true");
+    assert.equal(chipLocked.hasLock, true);
+
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.waitForTimeout(250);
+    assert.equal(
+      await page.locator('[data-testid="ask-chip-section"]').textContent(),
+      "Section: Reliability targets · Locked",
+      "A6: Locked section chip must stay locked while scrolling",
+    );
+
+    // Sharing off disables the section chip and shows 'View sharing is off' while preserving aria-pressed.
+    await page.click('[data-testid="ask-share-toggle"]');
+    const chipOff = await page.evaluate(() => {
+      const chip = document.querySelector('[data-testid="ask-chip-section"]');
+      return {
+        disabled: Boolean(chip?.disabled),
+        title: chip?.getAttribute("title") || "",
+        pressed: chip?.getAttribute("aria-pressed"),
+      };
+    });
+    assert.equal(chipOff.disabled, true);
+    assert.equal(chipOff.title, "View sharing is off");
+    assert.equal(chipOff.pressed, "true");
+    await page.click('[data-testid="ask-share-toggle"]');
+
+    // Unlocking resumes following the scrolled-to section at the top of the page.
+    await page.click('[data-testid="ask-chip-section"]');
+    await page.waitForFunction(() => {
+      const txt = document.querySelector('[data-testid="ask-chip-section"]')?.textContent || "";
+      return txt.endsWith(" · Follows scrolling") && !txt.includes("Reliability targets");
+    });
+
+    // Focus the long-title section via its heading Ask button: chip truncates with ellipsis and never widens Ask window.
+    const askWidthBeforeLong = await page.evaluate(
+      () => document.querySelector('[data-testid="ask-window"]').getBoundingClientRect().width,
+    );
+    const longSection = page.locator(
+      '[data-testid="article-body"] section[data-kb-section^="comprehensive-cross-team-incident-coordination"]',
+    );
+    await longSection.scrollIntoViewIfNeeded();
+    await longSection.locator(".kb-section-ask-btn").focus();
+    await longSection.locator(".kb-section-ask-btn").click();
+    await page.waitForFunction(() =>
+      (document.querySelector('[data-testid="ask-chip-section"]')?.textContent || "").includes(
+        "Comprehensive cross-team incident coordination",
+      ),
+    );
+    const longChipMetrics = await page.evaluate(() => {
+      const win = document.querySelector('[data-testid="ask-window"]');
+      const chips = document.querySelector(".kb-ask-chips");
+      const chip = document.querySelector('[data-testid="ask-chip-section"]');
+      chip?.focus?.();
+      const chipsRect = chips?.getBoundingClientRect();
+      const chipRect = chip?.getBoundingClientRect();
+      const textSpan = chip?.querySelector(".kb-ask-chip-text");
+      const textStyle = textSpan ? getComputedStyle(textSpan) : null;
+      return {
+        winWidth: win ? win.getBoundingClientRect().width : 0,
+        chipRight: chipRect ? chipRect.right : 0,
+        winRight: win ? win.getBoundingClientRect().right : 0,
+        textScrollWidth: textSpan ? textSpan.scrollWidth : 0,
+        textClientWidth: textSpan ? textSpan.clientWidth : 0,
+        textOverflow: textStyle?.textOverflow || "",
+        topRoom: chipRect && chipsRect ? chipRect.top - chipsRect.top : 0,
+        bottomRoom: chipRect && chipsRect ? chipsRect.bottom - chipRect.bottom : 0,
+        leftRoom: chipRect && chipsRect ? chipRect.left - chipsRect.left : 0,
+        rightRoom: chipRect && chipsRect ? chipsRect.right - chipRect.right : 0,
+      };
+    });
+    assert.ok(
+      longChipMetrics.winWidth <= askWidthBeforeLong + 1,
+      `A6: Long section title must not widen Ask window (before=${askWidthBeforeLong}, after=${longChipMetrics.winWidth})`,
+    );
+    assert.ok(
+      longChipMetrics.chipRight <= longChipMetrics.winRight + 1,
+      "A6: Section chip must stay inside Ask window width",
+    );
+    assert.ok(
+      longChipMetrics.topRoom >= 3.5 &&
+        longChipMetrics.bottomRoom >= 3.5 &&
+        longChipMetrics.leftRoom >= 3.5 &&
+        longChipMetrics.rightRoom >= 3.5,
+      `F5: .kb-ask-chips must leave >=4px focus-ring room around wrapped full-width section chip (top=${longChipMetrics.topRoom}, bottom=${longChipMetrics.bottomRoom}, left=${longChipMetrics.leftRoom}, right=${longChipMetrics.rightRoom})`,
+    );
+    assert.equal(longChipMetrics.textOverflow, "ellipsis");
+    assert.ok(
+      longChipMetrics.textScrollWidth > longChipMetrics.textClientWidth,
+      `A6: Long section title must truncate with ellipsis (scrollWidth=${longChipMetrics.textScrollWidth}, clientWidth=${longChipMetrics.textClientWidth})`,
+    );
+    // Unpin so subsequent navigation starts unpinned.
+    await page.click('[data-testid="ask-chip-section"]');
+    checks.push("A6: Section chip labels, lock icon, tooltips, scroll-lock behavior, sharing-off state, and long-title ellipsis truncation verified in Chromium");
 
     // Navigating to another page while Ask is open adds a 'Now looking at <Page>' divider.
     await page.locator('[data-testid="knowledge-workspace"] button', { hasText: "Release process" }).first().click();
