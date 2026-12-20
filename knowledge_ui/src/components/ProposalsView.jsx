@@ -37,7 +37,14 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
   const [confirmAction, setConfirmAction] = useState("");
   const [detailBusy, setDetailBusy] = useState(false);
   const [editMode, setEditMode] = useState(false);
-  const [editDraft, setEditDraft] = useState({ page: "", title: "", summary: "", tags: "", body: "" });
+  const [editDraft, setEditDraft] = useState({
+    page: "",
+    title: "",
+    topic_path: "",
+    summary: "",
+    tags: "",
+    body: "",
+  });
   const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
@@ -146,6 +153,7 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
           payload.body = editDraft.body;
           if (detail.kind !== "note") {
             payload.title = editDraft.title.trim();
+            payload.topic_path = editDraft.topic_path.trim();
             payload.summary = editDraft.summary.trim();
             payload.tags = editDraft.tags
               .split(",")
@@ -531,6 +539,15 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
                     />
                   </label>
                   <label>
+                    <span className="kb-brand-sub">Topic path</span>
+                    <input
+                      className="kb-input"
+                      placeholder="team/domain/topic"
+                      value={editDraft.topic_path}
+                      onChange={e => setEditDraft(d => ({ ...d, topic_path: e.target.value }))}
+                    />
+                  </label>
+                  <label>
                     <span className="kb-brand-sub">Summary</span>
                     <input
                       className="kb-input"
@@ -595,6 +612,11 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
                 </div>
               ) : (
                 <>
+                  {!detail.current && detail.topic_path ? (
+                    <div className="kb-brand-sub" style={{ marginTop: 8 }} data-testid="proposal-topic-path">
+                      Topic: <code>{detail.topic_path}</code>
+                    </div>
+                  ) : null}
                   {detailFieldChanges.length > 0 ? (
                     <div style={{ marginTop: 10 }} data-testid="proposal-field-changes">
                       <h3 style={{ fontSize: "1rem", margin: "0 0 8px" }}>Details that change</h3>
@@ -650,6 +672,7 @@ export function ProposalsView({ apiClient, onCountsChanged, onOpenPage }) {
                       setEditDraft({
                         page: detail.page || "",
                         title: detail.title || "",
+                        topic_path: detail.topic_path || "",
                         summary: detail.summary || "",
                         tags: Array.isArray(detail.tags) ? detail.tags.join(", ") : "",
                         body: detail.body || "",

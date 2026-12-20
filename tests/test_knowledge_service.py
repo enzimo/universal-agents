@@ -312,3 +312,72 @@ def test_topic_path_validation_topic_only_edit_and_preservation_across_all_lifec
     assert contrib is not None and contrib.topic_path == "team/platform/ci"
     published = svc.publish_contribution(curator, contrib.contribution_id).page
     assert published is not None and published.topic_path == "team/platform/ci"
+
+
+def test_publish_revert_and_merge_preserve_topics_across_upgrade_sequences(svc):
+    """Publishing an uncategorized pending edit, reverting to an earlier uncategorized rev, or merging into an uncategorized target keeps topics intact."""
+    system = agent("sys")
+    alice = agent("w1", person="alice")
+    curator = agent("curator", person="alice", agent_type="KnowledgeCuratorAgent")
+
+    # 1. Pending edit created before categorization (topic_path="") published after page gets categorized keeps the page's topic.
+    v1 = svc.write(system, "team/release-plan", DraftInput(title="Release Plan", body="Initial steps.")).page
+    assert v1.topic_path == ""
+    pending_edit = svc.write(
+        alice,
+        "team/release-plan",
+        DraftInput(body="Initial steps with canary checks."),
+        base_revision=v1.revision,
+    ).contribution
+    assert pending_edit is not None and pending_edit.topic_path == ""
+    v2 = svc.write(
+        system,
+        "team/release-plan",
+        DraftInput(topic_path="team/engineering/releases"),
+        base_revision=v1.revision,
+    ).page
+    assert v2.revision == 2 and v2.topic_path == "team/engineering/releases"
+    published = svc.publish_contribution(
+        curator,
+        pending_edit.contribution_id,
+        draft=DraftInput(body="Merged steps with canary checks."),
+        base_revision=v2.revision,
+    ).page
+    assert published is not None and published.topic_path == "team/engineering/releases"
+
+    # 2. Reverting a bad body edit back to uncategorized rev 1 keeps the current topic and reports topic_preserved=True.
+    bad_edit = svc.write(
+        system,
+        "team/release-plan",
+        DraftInput(body="Accidental bad body."),
+        base_revision=published.revision,
+    ).page
+    revert_res = svc.revert(
+        system,
+        "team/release-plan",
+        to_revision=1,
+        base_revision=bad_edit.revision,
+        reason="Undo bad body edit",
+    )
+    assert revert_res.page is not None
+    assert revert_res.page.body == "Initial steps."
+    assert revert_res.page.topic_path == "team/engineering/releases"
+    assert revert_res.topic_preserved is True
+
+    # 3. Merging a categorized source into an uncategorized target inherits source's topic; explicit override also works.
+    target_uncat = svc.write(system, "team/deploy-target", DraftInput(title="Deploy Target", body="Target text.")).page
+    src_cat = svc.write(
+        system,
+        "team/deploy-source",
+        DraftInput(title="Deploy Source", body="Source text.", topic_path="team/ops/deploys"),
+    ).page
+    merged = svc.merge(
+        system,
+        "team/deploy-source",
+        "team/deploy-target",
+        DraftInput(body="Combined text."),
+        base_revision=target_uncat.revision,
+        source_revision=src_cat.revision,
+    )
+    assert merged.target.topic_path == "team/ops/deploys"
+    assert merged.source.topic_path == "team/ops/deploys"

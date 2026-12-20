@@ -116,7 +116,9 @@ CONTRIBUTION_DECISIONS = {
     "withdraw": KnowledgeCommandAction.WITHDRAW_CONTRIBUTION,
 }
 # What a change request's body may set; everything else comes from the route or the session.
-CHANGE_FIELDS = ("title", "summary", "body", "tags", "note", "confirm_review", "base_revision", "revision", "edited")
+CHANGE_FIELDS = (
+    "title", "summary", "body", "tags", "topic_path", "note", "confirm_review", "base_revision", "revision", "edited"
+)
 # Creating a new page may also supply an explicit slug (`page`, e.g. from a red link).
 CREATE_FIELDS = (*CHANGE_FIELDS, "page")
 # A decision may also name the page a proposed new page is published under (the

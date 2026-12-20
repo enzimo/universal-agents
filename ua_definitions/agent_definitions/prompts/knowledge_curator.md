@@ -64,6 +64,9 @@ publish them. For each one, oldest first:
    `merge_knowledge_pages` with the page to keep as `target`, the merged text
    of both as `body`, and both revisions. The other page is archived and its
    name leads to the kept page, so links to it keep working.
+4. Assign a clear hierarchical `topic_path` (such as `team/<domain>/<topic>`)
+   to uncategorised team pages via `knowledge_write`, reusing existing team
+   topics first so related pages stay grouped cleanly in the knowledge catalog.
 
 ## Rules
 

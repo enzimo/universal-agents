@@ -1,6 +1,6 @@
 {
   "files": {
-    "contracts/messages/v1/README.md": "d8cde2a4c31a0fd29c182962a6196e829af2f078d941912b03d295b0251f7148",
+    "contracts/messages/v1/README.md": "eec5a6f2853400387dbddb97e177525ea5e81c157692811a07ad60cef33c59ba",
     "contracts/messages/v1/examples/invalid/access-decision-access-list-on-a-denial.json": "7674317bd87b4ac54f1d6d81126fd0994d89c31d1d583d5762d5dcc089410b26",
     "contracts/messages/v1/examples/invalid/access-decision-access-list-over-seven-days.json": "9d83fbc08b4dfb0e9456adfc215067eb238ef1e71f0c2030e3fd269e0eeb9bc0",
     "contracts/messages/v1/examples/invalid/access-decision-access-list-tool-twice.json": "d80c287c97430c12b5f89e09d39c02c0c0ae07a19bfe141a70063b9ea9c5c968",
@@ -1915,8 +1915,8 @@
     "contracts/messages/v1/examples/valid/wait.ended/limit-reached.json": "311bd79455aaaa6db54abb0fd025ff6febb40268ed38fa88fee82dc53d339954",
     "contracts/messages/v1/examples/valid/wait.ended/record-removed.json": "90aea92c61cfa7e6200d31108d7202b9dca2da61e7e52cdae0fcd83e2a25ca9f",
     "contracts/messages/v1/examples/valid/wait.ended/request-ended.json": "6e973de6953cbba8bb4db945065bd07ae543e46c7dc9e26197d031be755d2946",
-    "contracts/messages/v1/generated/asyncapi.json": "650438368abf30d13e63bf9c2914f62b099ed7d505280be64f3fa8359981fe1f",
-    "contracts/messages/v1/generated/compatibility.json": "8a4e78b71856dace9e44a73fd51d487a2db765b5e2afaacac2e5dc557548fa49",
+    "contracts/messages/v1/generated/asyncapi.json": "d4d50bcdbd36c21f747d6ef5be16a03aad1b7d71a8ea6321b7301ce580c8e797",
+    "contracts/messages/v1/generated/compatibility.json": "8445bc5f479d2a5a33247f965e2b2298972b1750e27587636ce03fcabec604c3",
     "contracts/messages/v1/generated/permissions/edge_adapter.json": "fa76539b1afd854b14c96be865828c3c9392a51239693be22fd8c6a471018019",
     "contracts/messages/v1/generated/permissions/gateway.json": "6917a7bd2b8428dc3da099331334a4c02c4f4458feddfdc9249c362408718c00",
     "contracts/messages/v1/generated/permissions/installation_authority.json": "cb849eaedb77e9e5dc55e9c9aa76f54faf465b5034f8b7dab12ebc80051d7ece",
@@ -1925,10 +1925,10 @@
     "contracts/messages/v1/generated/permissions/scheduler.json": "c56bbbf39fc8ca48a7574062c7f78789797b9327a9d04500fcc6730fba66902a",
     "contracts/messages/v1/generated/permissions/team_services.json": "9a0eb6e114acdc8de9cc5af6df23dd026986da419227df7a50e09521a0acaa9f",
     "contracts/messages/v1/generated/permissions/worker_host.json": "081515f568c4eddbe0beb4d297575edcaf166dd79ccc33cec62571240542dd48",
-    "contracts/messages/v1/generated/registry.json": "924d91426e3a70ca285dfa5f0cffa9687743a0e26a038d2fe8df032035dc1e1f",
+    "contracts/messages/v1/generated/registry.json": "3c200521aa9af8bb63337c523cd0b45c936f034e72fe4fa6a2f57f4a8255a689",
     "contracts/messages/v1/generated/team-topologies.json": "5999f3161225acd9c59f77ddc1b507e2a1c9a6f9781bc25b4696d3b26e4193a9",
     "contracts/messages/v1/generated/transport.json": "1a86ad88a819a14f342085402e6c6bb04e81b653219bcbbc8be9f213897a633c",
-    "contracts/messages/v1/registry.yaml": "e25da60d4f7de7ab0eeb2cf4dadc9b86a0badd4ada9f87b872000f0493f01496",
+    "contracts/messages/v1/registry.yaml": "431c55e983130bba85d4fb3034306e32db658434d7162d79ff56a18a8865b87c",
     "contracts/messages/v1/schemas/bodies/access.decision.schema.json": "82f4006e6fe548a424220dc61c271d7c8e7b4ee476adbd88a079ee17aa98241e",
     "contracts/messages/v1/schemas/bodies/access.request.schema.json": "e8cd058a553924d0602e6de35b742e5efbc537aced7f357f74a64e96151e5928",
     "contracts/messages/v1/schemas/bodies/access.resolved.schema.json": "fe173cef48749d04e815874618b430333ea6dea510145ec9880351adc53164e9",
@@ -2031,8 +2031,8 @@
     "contracts/messages/v1/schemas/bodies/knowledge.merge.reply.schema.json": "464e33026978e92cd0a4fc3088571d5f4f0a4590da9e446f6eb4af9972f64cb3",
     "contracts/messages/v1/schemas/bodies/knowledge.merge.schema.json": "0f25ec2f5580c9f795687e74065c606c430789785567df82f3ef76295fd4c885",
     "contracts/messages/v1/schemas/bodies/knowledge.publish_contribution.reply.schema.json": "bc116cec8f8e6c2aa29eca599f1dc1fefe10489711df9b09dde0ace748918bb6",
-    "contracts/messages/v1/schemas/bodies/knowledge.publish_contribution.schema.json": "b46ef6012d4e83b018ace3edcb1cc4186ed69961d063769c8cfa75c633a78274",
-    "contracts/messages/v1/schemas/bodies/knowledge.read.reply.schema.json": "731b119a81224c4aca64e0abca5ff48442b2f16f439061f1e3c93b80932b0ab8",
+    "contracts/messages/v1/schemas/bodies/knowledge.publish_contribution.schema.json": "dfb706b531d557a69a18389331564342b81e204c2c777d57c4c1e7b9baadf576",
+    "contracts/messages/v1/schemas/bodies/knowledge.read.reply.schema.json": "46f178653b29f34eca5ec46a45f98010fd2486b6dcd6e55b364339822bd752f5",
     "contracts/messages/v1/schemas/bodies/knowledge.read.schema.json": "d3b26a5f8b75e57deae4cf7ee7094cab144199d2759667b4f52be6524389ad61",
     "contracts/messages/v1/schemas/bodies/knowledge.read_contribution.reply.schema.json": "ecead3075de0b5ba589bdb34dccdd38ab71a4d6075a0a420df175ec9460c687b",
     "contracts/messages/v1/schemas/bodies/knowledge.read_contribution.schema.json": "3149277fb0ce1e18552820009c4f6284b313ac753b1e9cf467de28dee9818c60",
@@ -2049,7 +2049,7 @@
     "contracts/messages/v1/schemas/bodies/knowledge.withdraw_contribution.reply.schema.json": "3afa58f78fe792ab1f34488ad1147dab5f6980cb5d2c160cf5a313a87bf549fe",
     "contracts/messages/v1/schemas/bodies/knowledge.withdraw_contribution.schema.json": "eaf73acbec9ac514a19399d4b66d12fba72832e0e624486d4051a952f304891f",
     "contracts/messages/v1/schemas/bodies/knowledge.write.reply.schema.json": "2a2a4f71045e779fc5623006eab532984ed62b87fd2c7895c3bb2d2c30c97cd9",
-    "contracts/messages/v1/schemas/bodies/knowledge.write.schema.json": "04d4c51ddc0680c87ab7c98e6f872680830685fca696345a2d0458249594573b",
+    "contracts/messages/v1/schemas/bodies/knowledge.write.schema.json": "dd7982502d085703c4da718533147e16115db0ce462dd28908fe83379d6b7c60",
     "contracts/messages/v1/schemas/bodies/ledger.fact.schema.json": "3bef8474814a4afd27a1f1f013108527943bd628de08a6b32f467473978d958d",
     "contracts/messages/v1/schemas/bodies/memory.create.reply.schema.json": "f1dfde2bb7df9e46594314e7109a1365a7b50bb5eac4fc706eb98ba2474790ed",
     "contracts/messages/v1/schemas/bodies/memory.create.schema.json": "627596861b22c174b557275b51fca0787e4a45d191f80a85b3457cad80285c51",
@@ -2235,8 +2235,8 @@
     "contracts/messages/v1/signing-vectors/vectors.json": "879d3a45e7df05ed3378b6e07a02f2be47fb7378fae7e81ac47e14c8ed630512",
     "contracts/messages/v1/team-topologies.yaml": "4139ee37792d767fc7cdd2f1c35e7ceab0550d737dfbae37d4ddf6f29926d6f7",
     "contracts/messages/v1/transport.yaml": "522a2543abc34aca358ef4cd356c8ca85ca9b214c086ed4527120d0e2449874b",
-    "custom_messages/wire/kinds.py": "543b2b5e94392ba3bd55d2f289b5817f1b257b3fcae08716cf97fc9629c8464c",
-    "custom_messages/wire/models.py": "f6317894febc41d3526e2edfa55e96321fdd80c8384b01c8f85397faf1bcd163"
+    "custom_messages/wire/kinds.py": "889d9f88b412aa4bc850d191465e29e75e79223694e9888d05d2d2a0b76ea93c",
+    "custom_messages/wire/models.py": "da93332fb1dcd82ce046222ed7b467ff61123d5a402a462f60a0f394617231fb"
   },
-  "protocol": "1.5"
+  "protocol": "1.6"
 }

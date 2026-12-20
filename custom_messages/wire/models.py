@@ -2837,6 +2837,7 @@ class Backlink(WireModel):
     page_type: Literal['concept', 'how-to', 'decision', 'lesson', 'reference', 'source']
     summary: Annotated[str, StringConstraints(min_length=0, max_length=4000)]
     tags: Annotated[list[Annotated[str, StringConstraints(min_length=1, max_length=80)]], Field(max_length=100)]
+    topic_path: Union[Annotated[str, StringConstraints(min_length=0, max_length=160)], MISSING] = Field(default=MISSING)
     status: Literal['active', 'archived']
     seen_version: RecordVersion
     updated_at: Timestamp
@@ -2863,6 +2864,7 @@ class PageInline(WireModel):
     page_type: Literal['concept', 'how-to', 'decision', 'lesson', 'reference', 'source']
     summary: Annotated[str, StringConstraints(min_length=0, max_length=4000)]
     tags: Annotated[list[Annotated[str, StringConstraints(min_length=1, max_length=80)]], Field(max_length=100)]
+    topic_path: Union[Annotated[str, StringConstraints(min_length=0, max_length=160)], MISSING] = Field(default=MISSING)
     status: Literal['active', 'archived']
     seen_version: RecordVersion
     updated_at: Timestamp
@@ -3076,6 +3078,7 @@ class PageSummary(WireModel):
     page_type: Literal['concept', 'how-to', 'decision', 'lesson', 'reference', 'source']
     summary: Annotated[str, StringConstraints(min_length=0, max_length=4000)]
     tags: Annotated[list[Annotated[str, StringConstraints(min_length=1, max_length=80)]], Field(max_length=100)]
+    topic_path: Union[Annotated[str, StringConstraints(min_length=0, max_length=160)], MISSING] = Field(default=MISSING)
     status: Literal['active', 'archived']
     seen_version: RecordVersion
     updated_at: Timestamp
@@ -3111,6 +3114,7 @@ class ContributionSummary(WireModel):
     page_type: Literal['concept', 'how-to', 'decision', 'lesson', 'reference', 'source']
     summary: Annotated[str, StringConstraints(min_length=0, max_length=4000)]
     tags: Annotated[list[Annotated[str, StringConstraints(min_length=1, max_length=80)]], Field(max_length=100)]
+    topic_path: Union[Annotated[str, StringConstraints(min_length=0, max_length=160)], MISSING] = Field(default=MISSING)
     change_summary: Annotated[str, StringConstraints(min_length=0, max_length=4000)]
     base_revision: Count
     state: Literal['pending', 'published', 'withdrawn', 'rejected']
@@ -3168,6 +3172,7 @@ class KnowledgePublishContributionBody(WireModel):
     title: Union[Annotated[str, StringConstraints(min_length=1, max_length=1000)], MISSING] = Field(default=MISSING)
     summary: Union[Annotated[str, StringConstraints(min_length=0, max_length=4000)], MISSING] = Field(default=MISSING)
     tags: Union[Annotated[list[Annotated[str, StringConstraints(min_length=1, max_length=80)]], Field(max_length=100)], MISSING] = Field(default=MISSING)
+    topic_path: Union[Annotated[str, StringConstraints(min_length=0, max_length=160)], MISSING] = Field(default=MISSING)
     content: Union[TextContent, MISSING] = Field(default=MISSING)
     page: Union[Annotated[str, StringConstraints(min_length=1, max_length=240)], MISSING] = Field(default=MISSING)
     note: Union[TextContent, MISSING] = Field(default=MISSING)
@@ -3219,6 +3224,7 @@ class Contribution(WireModel):
     page_type: Literal['concept', 'how-to', 'decision', 'lesson', 'reference', 'source']
     summary: Annotated[str, StringConstraints(min_length=0, max_length=4000)]
     tags: Annotated[list[Annotated[str, StringConstraints(min_length=1, max_length=80)]], Field(max_length=100)]
+    topic_path: Union[Annotated[str, StringConstraints(min_length=0, max_length=160)], MISSING] = Field(default=MISSING)
     content: Union[TextContent, MISSING] = Field(default=MISSING)
     change_summary: Annotated[str, StringConstraints(min_length=0, max_length=4000)]
     base_revision: Count
@@ -3347,6 +3353,7 @@ class KnowledgeWriteBody(WireModel):
     title: Union[Annotated[str, StringConstraints(min_length=1, max_length=1000)], MISSING] = Field(default=MISSING)
     summary: Union[Annotated[str, StringConstraints(min_length=0, max_length=4000)], MISSING] = Field(default=MISSING)
     tags: Union[Annotated[list[Annotated[str, StringConstraints(min_length=1, max_length=80)]], Field(max_length=100)], MISSING] = Field(default=MISSING)
+    topic_path: Union[Annotated[str, StringConstraints(min_length=0, max_length=160)], MISSING] = Field(default=MISSING)
     page_type: Union[Literal['concept', 'how-to', 'decision', 'lesson', 'reference', 'source'], MISSING] = Field(default=MISSING)
     change_summary: Union[Annotated[str, StringConstraints(min_length=1, max_length=4000)], MISSING] = Field(default=MISSING)
     confirm_review: bool

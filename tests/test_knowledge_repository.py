@@ -325,66 +325,50 @@ def test_export_snapshot_enforces_space_person_and_redirect_isolation(store):
     assert team_snap.revisions_by_page_id == {}
 
 
-def test_topic_path_prefix_search_catalog_queries_and_snapshot_invalidation(tmp_path):
-    """Topic-path scoping, GROUP BY catalog counts, deterministic non-recency ordering, and archive/merge Layer-2 invalidation."""
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_topic_path_prefix_search_catalog_queries_and_snapshot_invalidation(backend, tmp_path):
+    """Topic-path scoping, GROUP BY catalog counts, deterministic ordering, and archive/merge/publish/saved-ask Layer-2 invalidation."""
     from storage.conversation_repository import create_conversation_repository
+    from visual_language.ask_conversation import ASK_CONVERSATION_TAG
 
-    with knowledge_storage("sqlite", tmp_path) as settings:
+    with knowledge_storage(backend, tmp_path) as settings:
         store = create_knowledge_repository(settings)
         conv_repo = create_conversation_repository(settings, artifacts_dir=tmp_path / "artifacts")
         svc = KnowledgeService(store, settings=KnowledgeSettings())
         system = agent("sys")
         team_id = system.team_id
         alice = person("alice")
+        alice_agent = agent("w_alice", person="alice")
+        curator = agent("curator", person="alice", agent_type="KnowledgeCuratorAgent")
         bob = person("bob")
 
-        # Seed a conversation with a stored Layer-2 snapshot for Alice and another for Bob.
-        conv_repo.ensure_thread(
-            conversation_id="conv_alice",
-            team_id=team_id,
-            owner_agent_id="lead_1",
-            owner_agent_name="TeamLead",
-            requester_name="Alice",
-            requester_id="alice",
-            root_task_id="task_a1",
-            owner_canonical_user_id="alice",
-            owner_named_agent_type="TeamArchitect",
-        )
-        conv_repo.commit_context_epoch(
-            conversation_id="conv_alice",
-            trigger="snapshot_init",
-            expected_epoch_id=None,
-            through_turn_index=0,
-            preserved_suffix_start_turn=1,
-            owner_canonical_user_id="alice",
-            base_snapshot_sha256="sha_a",
-            base_snapshot_json={"schema_version": 1, "agent_type": "TeamArchitect", "owner_canonical_user_id": "alice"},
-            delta_rev=0,
-            deltas=[],
-        )
-        conv_repo.ensure_thread(
-            conversation_id="conv_bob",
-            team_id=team_id,
-            owner_agent_id="lead_1",
-            owner_agent_name="TeamLead",
-            requester_name="Bob",
-            requester_id="bob",
-            root_task_id="task_b1",
-            owner_canonical_user_id="bob",
-            owner_named_agent_type="TeamArchitect",
-        )
-        conv_repo.commit_context_epoch(
-            conversation_id="conv_bob",
-            trigger="snapshot_init",
-            expected_epoch_id=None,
-            through_turn_index=0,
-            preserved_suffix_start_turn=1,
-            owner_canonical_user_id="bob",
-            base_snapshot_sha256="sha_b",
-            base_snapshot_json={"schema_version": 1, "agent_type": "TeamArchitect", "owner_canonical_user_id": "bob"},
-            delta_rev=0,
-            deltas=[],
-        )
+        def _seed_snapshot(conv_id: str, owner: str, task_id: str) -> None:
+            conv_repo.ensure_thread(
+                conversation_id=conv_id,
+                team_id=team_id,
+                owner_agent_id="lead_1",
+                owner_agent_name="TeamLead",
+                requester_name=owner.title(),
+                requester_id=owner,
+                root_task_id=task_id,
+                owner_canonical_user_id=owner,
+                owner_named_agent_type="TeamArchitect",
+            )
+            conv_repo.commit_context_epoch(
+                conversation_id=conv_id,
+                trigger="snapshot_init",
+                expected_epoch_id=None,
+                through_turn_index=0,
+                preserved_suffix_start_turn=1,
+                owner_canonical_user_id=owner,
+                base_snapshot_sha256=f"sha_{conv_id}",
+                base_snapshot_json={"schema_version": 1, "agent_type": "TeamArchitect", "owner_canonical_user_id": owner},
+                delta_rev=0,
+                deltas=[],
+            )
+
+        _seed_snapshot("conv_alice", "alice", "task_a1")
+        _seed_snapshot("conv_bob", "bob", "task_b1")
 
         # Create pages across adjacent topic prefixes to verify exact-or-descendant scoping.
         p_eng = svc.write(
@@ -392,16 +376,16 @@ def test_topic_path_prefix_search_catalog_queries_and_snapshot_invalidation(tmp_
             "team/deploy-runbook",
             DraftInput(title="Deploy Runbook", body="Canary deploy steps.", page_type="how-to", topic_path="team/eng/deploy"),
         ).page
-        svc.write(
+        p_overview = svc.write(
             system,
             "team/eng-overview",
             DraftInput(title="Eng Overview", body="Canary engineering overview.", page_type="decision", topic_path="eng"),
-        )
-        svc.write(
+        ).page
+        p_extra = svc.write(
             system,
             "team/engineering-guide",
             DraftInput(title="Engineering Guide", body="Canary guide for engineering.", topic_path="team/engineering"),
-        )
+        ).page
         p_alice = svc.write(
             alice,
             "personal/flight-rules",
@@ -412,6 +396,26 @@ def test_topic_path_prefix_search_catalog_queries_and_snapshot_invalidation(tmp_
             "personal/bob-travel",
             DraftInput(title="Bob Travel", body="Canary bob rule.", topic_path="personal/travel"),
         )
+
+        # Saved Ask conversation page is excluded from catalog and archiving it does NOT invalidate Layer-2 snapshots.
+        ask_body = (
+            "---\n"
+            "ask_conversation:\n"
+            "  thread_id: thr_saved_1\n"
+            "  thread_name: Deploy Q&A\n"
+            "  started_at: '2026-10-01T10:00:00Z'\n"
+            "  ended_at: '2026-10-01T10:05:00Z'\n"
+            "  message_count: 2\n"
+            "---\n\n"
+            "### Question\nHow do we deploy?\n"
+        )
+        saved_ask = svc.save_ask_conversation(
+            alice,
+            "saved-ask-1",
+            DraftInput(title="Saved Ask 1", body=ask_body, tags=[ASK_CONVERSATION_TAG]),
+        ).page
+        svc.archive(alice, "personal/saved-ask-1", base_revision=saved_ask.revision, reason="Clean up saved ask")
+        assert conv_repo.get_latest_context_epoch("conv_alice")["rebake_required"] is False
 
         # Exact-or-descendant prefix: team/eng matches team/eng and team/eng/deploy, NOT team/engineering.
         eng_hits = svc.search(system, query="canary", topic_path="team/eng")
@@ -445,7 +449,7 @@ def test_topic_path_prefix_search_catalog_queries_and_snapshot_invalidation(tmp_
             p_alice.page_id: ("active", "personal", "alice"),
         }
 
-        # Archiving Alice's personal page invalidates Alice's Layer-2 snapshot only (not Bob's).
+        # Archiving Alice's ordinary personal page invalidates Alice's Layer-2 snapshot only (not Bob's).
         svc.archive(alice, "personal/flight-rules", base_revision=p_alice.revision, reason="Retired rule")
         alice_epoch = conv_repo.get_latest_context_epoch("conv_alice")
         bob_epoch = conv_repo.get_latest_context_epoch("conv_bob")
@@ -453,8 +457,195 @@ def test_topic_path_prefix_search_catalog_queries_and_snapshot_invalidation(tmp_
         assert alice_epoch["rebake_reason"] == "kb_page_removed:personal"
         assert bob_epoch["rebake_required"] is False
 
-        # Archiving a team page invalidates every team conversation's Layer-2 snapshot.
-        svc.archive(system, "team/deploy-runbook", base_revision=p_eng.revision, reason="Replaced")
+        # Archiving a team page via published archive proposal invalidates team Layer-2 snapshots.
+        archive_proposal = svc.archive(
+            alice_agent, "team/deploy-runbook", base_revision=p_eng.revision, reason="Replaced"
+        ).contribution
+        assert archive_proposal is not None
+        svc.publish_contribution(curator, archive_proposal.contribution_id)
         bob_epoch_after = conv_repo.get_latest_context_epoch("conv_bob")
         assert bob_epoch_after["rebake_required"] is True
         assert bob_epoch_after["rebake_reason"] == "kb_page_removed:team"
+
+        # Merging a team page into another also invalidates team Layer-2 snapshots.
+        _seed_snapshot("conv_merge_check", "bob", "task_b2")
+        assert conv_repo.get_latest_context_epoch("conv_merge_check")["rebake_required"] is False
+        svc.merge(
+            system,
+            "team/engineering-guide",
+            "team/eng-overview",
+            DraftInput(body="Merged engineering overview."),
+            base_revision=p_overview.revision,
+            source_revision=p_extra.revision,
+        )
+        merged_epoch = conv_repo.get_latest_context_epoch("conv_merge_check")
+        assert merged_epoch["rebake_required"] is True
+        assert merged_epoch["rebake_reason"] == "kb_page_removed:team"
+
+
+def test_knowledge_repository_upgrades_legacy_tables_without_topic_path_in_place(tmp_path):
+    """Opening KnowledgeRepository over pre-topic-path tables adds topic_path='' and preserves existing rows."""
+    import sqlite3
+    from storage.config import resolve_storage_settings
+
+    db_path = tmp_path / "legacy_kb.db"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE knowledge_pages (
+                page_id TEXT PRIMARY KEY,
+                team_id TEXT NOT NULL,
+                space TEXT NOT NULL,
+                owner_person_id TEXT NOT NULL DEFAULT '',
+                slug TEXT NOT NULL,
+                title TEXT NOT NULL,
+                page_type TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                body TEXT NOT NULL,
+                status TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                fingerprint TEXT NOT NULL,
+                frozen_until_utc TEXT,
+                created_at_utc TEXT NOT NULL,
+                updated_at_utc TEXT NOT NULL,
+                updated_by_kind TEXT NOT NULL,
+                updated_by_id TEXT NOT NULL DEFAULT '',
+                updated_by_agent_type TEXT NOT NULL DEFAULT '',
+                UNIQUE (team_id, space, owner_person_id, slug)
+            );
+            CREATE TABLE knowledge_revisions (
+                revision_id TEXT PRIMARY KEY,
+                page_id TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                team_id TEXT NOT NULL,
+                space TEXT NOT NULL,
+                owner_person_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                page_type TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                body TEXT NOT NULL,
+                status TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                change_kind TEXT NOT NULL,
+                change_summary TEXT NOT NULL DEFAULT '',
+                actor_kind TEXT NOT NULL,
+                actor_id TEXT NOT NULL DEFAULT '',
+                actor_agent_type TEXT NOT NULL DEFAULT '',
+                actor_display_name TEXT NOT NULL DEFAULT '',
+                work_person_id TEXT NOT NULL DEFAULT '',
+                task_id TEXT NOT NULL DEFAULT '',
+                work_id TEXT NOT NULL DEFAULT '',
+                contribution_id TEXT NOT NULL DEFAULT '',
+                created_at_utc TEXT NOT NULL,
+                UNIQUE (page_id, revision)
+            );
+            CREATE TABLE knowledge_contributions (
+                contribution_id TEXT PRIMARY KEY,
+                team_id TEXT NOT NULL,
+                owner_person_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                page_id TEXT NOT NULL DEFAULT '',
+                slug TEXT NOT NULL,
+                base_revision INTEGER NOT NULL DEFAULT 0,
+                title TEXT NOT NULL DEFAULT '',
+                page_type TEXT NOT NULL DEFAULT '',
+                summary TEXT NOT NULL DEFAULT '',
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                body TEXT NOT NULL DEFAULT '',
+                change_summary TEXT NOT NULL DEFAULT '',
+                review_kinds_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL,
+                actor_kind TEXT NOT NULL,
+                actor_id TEXT NOT NULL DEFAULT '',
+                actor_agent_type TEXT NOT NULL DEFAULT '',
+                actor_display_name TEXT NOT NULL DEFAULT '',
+                task_id TEXT NOT NULL DEFAULT '',
+                work_id TEXT NOT NULL DEFAULT '',
+                created_at_utc TEXT NOT NULL,
+                decided_at_utc TEXT,
+                decided_by_kind TEXT NOT NULL DEFAULT '',
+                decided_by_id TEXT NOT NULL DEFAULT '',
+                decision_reason TEXT NOT NULL DEFAULT '',
+                published_revision INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE VIRTUAL TABLE knowledge_pages_fts USING fts5(
+                title, summary, tags_json, body, content='knowledge_pages', content_rowid='rowid',
+                tokenize='porter unicode61 remove_diacritics 2'
+            );
+            CREATE TRIGGER knowledge_pages_fts_insert AFTER INSERT ON knowledge_pages BEGIN
+                INSERT INTO knowledge_pages_fts(rowid, title, summary, tags_json, body)
+                VALUES (new.rowid, new.title, new.summary, new.tags_json, new.body);
+            END;
+            CREATE TRIGGER knowledge_pages_fts_delete AFTER DELETE ON knowledge_pages BEGIN
+                INSERT INTO knowledge_pages_fts(knowledge_pages_fts, rowid, title, summary, tags_json, body)
+                VALUES ('delete', old.rowid, old.title, old.summary, old.tags_json, old.body);
+            END;
+            CREATE TRIGGER knowledge_pages_fts_update AFTER UPDATE ON knowledge_pages BEGIN
+                INSERT INTO knowledge_pages_fts(knowledge_pages_fts, rowid, title, summary, tags_json, body)
+                VALUES ('delete', old.rowid, old.title, old.summary, old.tags_json, old.body);
+                INSERT INTO knowledge_pages_fts(rowid, title, summary, tags_json, body)
+                VALUES (new.rowid, new.title, new.summary, new.tags_json, new.body);
+            END;
+            """
+        )
+        from knowledge_base.text import text_fingerprint
+
+        system = agent("sys")
+        team_id = system.team_id
+        fp = text_fingerprint("Legacy Guide", "reference", "Old summary", "", "Legacy body text.", "active")
+        conn.execute(
+            """
+            INSERT INTO knowledge_pages VALUES (
+                'kpage_leg1', ?, 'team', '', 'legacy-guide', 'Legacy Guide', 'reference',
+                'Old summary', '[]', 'Legacy body text.', 'active', 1, ?, NULL,
+                '2026-09-01T00:00:00.000000Z', '2026-09-01T00:00:00.000000Z', 'system', 'sys', ''
+            )
+            """,
+            (team_id, fp),
+        )
+        conn.execute(
+            """
+            INSERT INTO knowledge_revisions VALUES (
+                'krev_leg1', 'kpage_leg1', 1, ?, 'team', '', 'Legacy Guide', 'reference',
+                'Old summary', '[]', 'Legacy body text.', 'active', ?, 'create', 'Initial',
+                'system', 'sys', '', '', '', '', '', '', '2026-09-01T00:00:00.000000Z'
+            )
+            """,
+            (team_id, fp),
+        )
+        conn.execute(
+            """
+            INSERT INTO knowledge_contributions VALUES (
+                'kcon_leg1', ?, 'alice', 'edit', 'kpage_leg1', 'legacy-guide', 1,
+                'Legacy Guide', 'reference', 'Old summary', '[]', 'Proposed body.', 'Update', '[]',
+                'pending', 'agent', 'w1', 'Worker', '', 't1', 'w1', '2026-09-01T01:00:00.000000Z',
+                NULL, '', '', '', 0
+            )
+            """,
+            (team_id,),
+        )
+        conn.commit()
+
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+    repo = create_knowledge_repository(settings)
+    svc = KnowledgeService(repo, settings=KnowledgeSettings())
+
+    page = svc.read(system, "team/legacy-guide").page
+    assert page.topic_path == ""
+    revs = svc.history(system, "team/legacy-guide")[1]
+    assert revs[0].topic_path == ""
+    contrib = repo.get_contribution("kcon_leg1")
+    assert contrib is not None and contrib.topic_path == ""
+
+    # Topic-only edit succeeds cleanly after upgrade with agent limits enabled.
+    categorized = svc.write(
+        system,
+        "team/legacy-guide",
+        DraftInput(topic_path="team/platform/guides"),
+        base_revision=page.revision,
+    ).page
+    assert categorized is not None
+    assert categorized.topic_path == "team/platform/guides"
+    assert categorized.revision == 2

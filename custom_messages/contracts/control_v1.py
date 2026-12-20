@@ -604,6 +604,8 @@ class KnowledgeCommandPayload(BaseModel):
     summary: Optional[str] = Field(default=None, max_length=4000)
     body: str = Field(default="", max_length=500000)
     tags: Optional[List[str]] = Field(default=None, max_length=100)
+    # Omitted keeps the existing topic_path; an explicit empty string clears it.
+    topic_path: Optional[str] = Field(default=None, max_length=160)
     note: str = Field(default="", max_length=50000)
     # The person saw the review flags and chose to save anyway.
     confirm_review: bool = False
@@ -641,6 +643,7 @@ class KnowledgePageSummaryPayload(BaseModel):
     page_type: str
     summary: str = ""
     tags: List[str] = Field(default_factory=list)
+    topic_path: str = ""
     revision: int = Field(ge=1)
     status: Literal["active", "archived"]
     updated_at_utc: str
@@ -718,6 +721,7 @@ class KnowledgeContributionPayload(BaseModel):
     page_type: str
     summary: str = ""
     tags: List[str] = Field(default_factory=list)
+    topic_path: str = ""
     body: str = ""
     display_body: Optional[str] = None
     change_summary: str = ""

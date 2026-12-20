@@ -203,6 +203,7 @@ class WriteResult:
     contribution: Optional[KnowledgeContribution] = None
     review_kinds: tuple[str, ...] = field(default=())
     receipt: Optional[KnowledgeWriteReceipt] = None
+    topic_preserved: bool = False
 
     @property
     def pending(self) -> bool:
@@ -1096,16 +1097,33 @@ class KnowledgeService:
             raise KnowledgeError(
                 CODE_INVALID, "An archive changes only the page's status. Publish without edited page fields."
             )
+        key = PageKey(contribution.team_id, KnowledgeSpace.TEAM, "", contribution.slug)
+        current_for_topic = (
+            self._repository.get_page(key)
+            if contribution.kind is ContributionKind.EDIT
+            else None
+        )
+        proposed_topic: Optional[str] = contribution.topic_path
+        if contribution.kind is ContributionKind.EDIT and current_for_topic is not None:
+            # If the proposer did not change the page's topic relative to base_revision
+            # (for example, an edit proposed before the page was categorized), keep the
+            # page's current topic rather than clearing it with "".
+            base_rev = (
+                self._repository.get_revision(current_for_topic.page_id, contribution.base_revision)
+                if contribution.base_revision > 0
+                else None
+            )
+            if base_rev is not None and contribution.topic_path == base_rev.topic_path:
+                proposed_topic = None
         proposed = DraftInput(
             title=contribution.title,
             body=contribution.body,
             summary=contribution.summary,
             page_type=contribution.page_type,
             tags=list(contribution.tags),
-            topic_path=contribution.topic_path,
+            topic_path=proposed_topic,
         )
         chosen = _merge_inputs(proposed, draft)
-        key = PageKey(contribution.team_id, KnowledgeSpace.TEAM, "", contribution.slug)
         raw_reference = key.reference()
         if page and contribution.kind is not ContributionKind.CREATE:
             raise KnowledgeError(CODE_INVALID, "Only a proposed new page can be published under another name.")
@@ -1254,7 +1272,11 @@ class KnowledgeService:
         _validate_revert_body_components(
             snapshot.revision, snapshot.body, existing_bodies=(page.body,)
         )
-        draft = _draft_from_revision(snapshot)
+        topic_preserved = bool(not snapshot.topic_path and page.topic_path)
+        draft = _draft_from_revision(
+            snapshot,
+            topic_path=page.topic_path if topic_preserved else snapshot.topic_path,
+        )
         _require_no_saved_ask_metadata(
             draft,
             space=page.space.value,
@@ -1277,7 +1299,7 @@ class KnowledgeService:
             command_outcome=command_outcome,
         )
         self._maybe_notify_revision_milestone(changed)
-        return WriteResult(page=changed)
+        return WriteResult(page=changed, topic_preserved=topic_preserved)
 
     def merge(
         self,
@@ -1332,12 +1354,17 @@ class KnowledgeService:
                 )
         if not (draft.body or "").strip():
             raise KnowledgeError(CODE_INVALID, "Send the merged text of both pages as body.")
+        effective_merge_topic = (
+            draft.topic_path
+            if draft.topic_path is not None
+            else (source.topic_path if (not target.topic_path and source.topic_path) else None)
+        )
         merged = self._draft(
             DraftInput(
                 title=draft.title,
                 body=draft.body,
                 summary=draft.summary,
-                topic_path=draft.topic_path,
+                topic_path=effective_merge_topic,
             ),
             target,
             space=target.space,
@@ -1944,14 +1971,14 @@ def _draft_from_page(
     )
 
 
-def _draft_from_revision(revision: KnowledgeRevision) -> PageDraft:
+def _draft_from_revision(revision: KnowledgeRevision, *, topic_path: Optional[str] = None) -> PageDraft:
     return PageDraft(
         title=revision.title,
         page_type=revision.page_type,
         summary=revision.summary,
         tags=revision.tags,
         body=revision.body,
-        topic_path=revision.topic_path,
+        topic_path=revision.topic_path if topic_path is None else topic_path,
     )
 
 

@@ -227,7 +227,7 @@ def test_the_index_groups_functions_by_the_group_use_tools_loads() -> None:
     assert "key optional inputs marked '?'" in lines[1]
     assert "fn:knowledge (Knowledge base)" in lines and "fn:memory (Team and personal memory)" in lines
     assert any(
-        line.startswith("- knowledge_search(query?, space?, +4 optional): Search the shared knowledge base")
+        line.startswith("- knowledge_search(query?, space?, topic_path?, +4 optional): Search the shared knowledge base")
         for line in lines
     )
     assert any(
@@ -242,7 +242,7 @@ def test_the_index_groups_functions_by_the_group_use_tools_loads() -> None:
     group_text = group_index_text(CATALOG, "fn:knowledge", {"knowledge_search", "knowledge_read"}, TOOLS, scripts=True)
     assert group_text.startswith("fn:knowledge (Knowledge base)\n")
     assert "- knowledge_read(page, +1 optional) [script]:" in group_text
-    assert "- knowledge_search(query?, space?, +4 optional) [script]:" in group_text
+    assert "- knowledge_search(query?, space?, topic_path?, +4 optional) [script]:" in group_text
     assert group_index_text(CATALOG, "fn:knowledge", set(), TOOLS, scripts=False) == ""
 
 

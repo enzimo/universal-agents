@@ -1241,13 +1241,8 @@ class _RelationalKnowledgeRepository:
         p = self._dialect.bind
         batch_size = 400
         with self._write() as conn:
-            # Lock order: KNOWLEDGE_WRITE_LOCK_KEY (held by _write) -> conversation_threads -> knowledge_pages.
-            self._lock_threads_for_kb_removal_in_tx(
-                conn,
-                team_id=cleaned_team,
-                space=KnowledgeSpace.PERSONAL,
-                owner_person_id=cleaned_owner,
-            )
+            # Saved Ask conversation pages are excluded from the Layer-2 catalog, so deleting
+            # them never needs to lock conversation threads or invalidate frozen snapshots.
             targets: list[KnowledgePage] = []
             if requested_ids is not None:
                 for start in range(0, len(requested_ids), batch_size):
@@ -1388,13 +1383,6 @@ class _RelationalKnowledgeRepository:
                     resource_key=res_key,
                     person_scope=scope,
                     now=now,
-                )
-            if pages_deleted > 0:
-                self._clear_layer2_for_kb_removal_in_tx(
-                    conn,
-                    team_id=cleaned_team,
-                    space=KnowledgeSpace.PERSONAL,
-                    owner_person_id=cleaned_owner,
                 )
 
         self._logger.info(
@@ -1638,7 +1626,12 @@ class _RelationalKnowledgeRepository:
                     if receipt is not None:
                         return self._page_after_write(conn, receipt.page_id)
                 # Lock order: KNOWLEDGE_WRITE_LOCK_KEY -> conversation_threads -> knowledge_pages.
-                if change.status is PageStatus.ARCHIVED:
+                # Skip locking/clearing for saved Ask pages, which are never included in the Layer-2 catalog.
+                if change.status is PageStatus.ARCHIVED and not is_saved_ask_conversation_page(
+                    space=change.key.space.value,
+                    body=change.draft.body,
+                    tags=change.draft.tags,
+                ):
                     self._lock_threads_for_kb_removal_in_tx(
                         conn,
                         team_id=change.key.team_id,
@@ -1738,12 +1731,17 @@ class _RelationalKnowledgeRepository:
                 person_scope=arch_scope,
                 now=now,
             )
-            self._clear_layer2_for_kb_removal_in_tx(
-                conn,
-                team_id=page.team_id,
-                space=page.space,
-                owner_person_id=page.owner_person_id,
-            )
+            if not is_saved_ask_conversation_page(
+                space=page.space.value,
+                body=page.body,
+                tags=page.tags,
+            ):
+                self._clear_layer2_for_kb_removal_in_tx(
+                    conn,
+                    team_id=page.team_id,
+                    space=page.space,
+                    owner_person_id=page.owner_person_id,
+                )
         return page
 
     # -- the change ledger (storage.change_ledger) ---------------------------------------
@@ -2408,18 +2406,6 @@ class _RelationalKnowledgeRepository:
             with self._write() as conn:
                 if command_outcome is not None:
                     command_outcome.raise_if_stored(conn, self._dialect)
-                if archive_changes or (primary_change is not None and primary_change.status is PageStatus.ARCHIVED):
-                    first_key = (
-                        archive_changes[0].key
-                        if archive_changes
-                        else primary_change.key  # type: ignore[union-attr]
-                    )
-                    self._lock_threads_for_kb_removal_in_tx(
-                        conn,
-                        team_id=first_key.team_id,
-                        space=first_key.space,
-                        owner_person_id=first_key.owner_person_id,
-                    )
                 if primary_change is not None:
                     page = self._apply_page_change(
                         conn, primary_change, action=action, limits=None, now=now

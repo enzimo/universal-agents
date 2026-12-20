@@ -307,6 +307,7 @@ def merge_knowledge_pages(
     source_revision: int,
     title: str = "",
     summary: Optional[str] = None,
+    topic_path: Optional[str] = None,
 ) -> str | dict[str, Any]:
     """
     Merge two pages about the same topic into one: the target keeps the merged text, the source is archived.
@@ -327,9 +328,10 @@ def merge_knowledge_pages(
         source_revision: The source's revision you read.
         title: The merged page's title; empty keeps the target's.
         summary: The merged page's one-sentence summary; omit to keep the target's, or "" to clear it.
+        topic_path: Optional hierarchical topic path; omit to keep the target's topic (or inherit the source's when the target has none), or "" to clear it.
     """
 
-    draft = DraftInput(title=title, body=body, summary=summary)
+    draft = DraftInput(title=title, body=body, summary=summary, topic_path=topic_path)
 
     def action(service: KnowledgeService, actor: KnowledgeActor) -> dict[str, Any]:
         result = service.merge(
@@ -345,6 +347,7 @@ def merge_knowledge_pages(
             "status": "merged",
             "page": result.target.reference(),
             "revision": result.target.revision,
+            "topic_path": result.target.topic_path,
             "archived": result.source.reference(),
             "redirects_to": result.target.reference(),
         }
@@ -371,7 +374,15 @@ def revert_knowledge_page(page: str, to_revision: int, base_revision: int, reaso
     def action(service: KnowledgeService, actor: KnowledgeActor) -> dict[str, Any]:
         result = service.revert(actor, page, to_revision=int(to_revision), base_revision=int(base_revision), reason=reason)
         assert result.page is not None
-        return {"ok": True, "page": result.page.reference(), "revision": result.page.revision}
+        payload: dict[str, Any] = {
+            "ok": True,
+            "page": result.page.reference(),
+            "revision": result.page.revision,
+            "topic_path": result.page.topic_path,
+        }
+        if result.topic_preserved:
+            payload["topic_preserved"] = True
+        return payload
 
     return _run(action)
 
